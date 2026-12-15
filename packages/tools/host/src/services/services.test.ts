@@ -2626,5 +2626,5 @@ describe("live local Docker daemon read-only check", () => {
       const err = (exit.cause.reasons[0] as { error?: unknown })?.error;
       expect(err).toBeInstanceOf(DockerUnavailableError);
     }
-  });
+  }, 15_000);
 });

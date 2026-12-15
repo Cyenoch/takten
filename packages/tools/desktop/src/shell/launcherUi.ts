@@ -2105,7 +2105,10 @@ export const LAUNCHER_SCRIPT = `"use strict";
           commitAlias(false);
         }
       });
-      aliasInput.addEventListener("blur", () => commitAlias(true));
+      // Ignore synthetic blur fired synchronously by Chromium while replaceChildren() detaches the previous input.
+      aliasInput.addEventListener("blur", () => {
+        if (!renderingList && aliasInput.isConnected) commitAlias(true);
+      });
       titleLine.appendChild(aliasInput);
       queueMicrotask(() => aliasInput.focus());
     } else {
@@ -2248,7 +2251,9 @@ export const LAUNCHER_SCRIPT = `"use strict";
             finishTag(false);
           }
         });
-        tagInput.addEventListener("blur", () => finishTag(true));
+        tagInput.addEventListener("blur", () => {
+          if (!renderingList && tagInput.isConnected) finishTag(true);
+        });
         tagRow.appendChild(tagInput);
         queueMicrotask(() => tagInput.focus());
       }
@@ -2338,27 +2343,33 @@ export const LAUNCHER_SCRIPT = `"use strict";
     return card;
   }
 
+  let renderingList = false;
   function renderList() {
-    closeOverflowMenu();
-    const { base, filtered } = getFilteredProjects();
+    renderingList = true;
+    try {
+      closeOverflowMenu();
+      const { base, filtered } = getFilteredProjects();
 
-    if (filtered.length === 0) {
-      if (state.selectedProjectDir !== null) {
-        state.selectedProjectDir = null;
+      if (filtered.length === 0) {
+        if (state.selectedProjectDir !== null) {
+          state.selectedProjectDir = null;
+        }
+        renderEmptyState(base.length > 0);
+        return;
       }
-      renderEmptyState(base.length > 0);
-      return;
-    }
 
-    if (!filtered.some((p) => p.canonicalDir === state.selectedProjectDir)) {
-      state.selectedProjectDir = filtered[0].canonicalDir;
-    }
+      if (!filtered.some((p) => p.canonicalDir === state.selectedProjectDir)) {
+        state.selectedProjectDir = filtered[0].canonicalDir;
+      }
 
-    const fragment = document.createDocumentFragment();
-    for (const project of filtered) {
-      fragment.appendChild(renderProjectRow(project));
+      const fragment = document.createDocumentFragment();
+      for (const project of filtered) {
+        fragment.appendChild(renderProjectRow(project));
+      }
+      projectListEl.replaceChildren(fragment);
+    } finally {
+      renderingList = false;
     }
-    projectListEl.replaceChildren(fragment);
   }
 
   function handleScan() {

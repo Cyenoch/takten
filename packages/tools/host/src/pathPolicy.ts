@@ -2257,7 +2257,9 @@ export async function writeProjectRegularFileAtomicAsync(
             try {
               const rst = fstatSync(returned.fd, { bigint: true });
               returnedIsOurs =
-                rst.isFile() && sameInode({ dev: rst.dev, ino: rst.ino }, writtenIdentity);
+                rst.isFile() &&
+                sameInode({ dev: rst.dev, ino: rst.ino }, writtenIdentity) &&
+                readFileSync(returned.fd).equals(contentBytes);
             } finally {
               closeFdQuietly(returned.fd);
             }

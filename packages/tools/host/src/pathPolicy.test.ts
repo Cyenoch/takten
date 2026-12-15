@@ -755,6 +755,49 @@ describe("pathPolicy", () => {
           rmSync(raceAbs, { force: true });
         }
       }
+
+      // 4. Reused-inode rollback guard: overwriting target in-place (preserving `(dev, ino)` while
+      //    changing content, matching ext4 inode reuse after unlink+creat) still fails verification
+      //    and preserves recovery backup instead of silently unlinking someone else's file.
+      const reuseRel = "src/write-rb-inode-reuse.ts";
+      const reuseAbs = join(projectRoot, reuseRel);
+      writeFileSync(reuseAbs, v0);
+      let reuseSwapCount = 0;
+      let reuseErr: unknown;
+      let preservedReuseAbs: string | null = null;
+      try {
+        await writeProjectRegularFileAtomicAsync(projectRoot, reuseRel, "export const v = 9;\n", {
+          expectedHash: hashSha256(v0),
+          onBeforeCommitForTest: () => {
+            writeFileSync(reuseAbs, v1);
+          },
+          renameAtomicAtImpl: (fromFd, fromName, toFd, toName, mode, reportPath) => {
+            const res = renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
+            reuseSwapCount += 1;
+            if (reuseSwapCount === 1 && res.status === "done") {
+              // Overwrite in place so `(dev, ino)` stays identical to `writtenIdentity` while bytes change.
+              writeFileSync(reuseAbs, v2);
+            }
+            return res;
+          },
+        });
+      } catch (err) {
+        reuseErr = err;
+      } finally {
+        try {
+          expect(reuseErr).toBeInstanceOf(UnverifiedRollbackError);
+          const match = /\.takten\/\.takten-recovery-[^\s]+/.exec(
+            String((reuseErr as Error)?.message),
+          );
+          expect(match).not.toBeNull();
+          preservedReuseAbs = join(projectRoot, match![0]);
+          expect(readFileSync(preservedReuseAbs, "utf8")).toBe(v2);
+          expect(readFileSync(reuseAbs, "utf8")).toBe(v1);
+        } finally {
+          if (preservedReuseAbs) rmSync(preservedReuseAbs, { force: true });
+          rmSync(reuseAbs, { force: true });
+        }
+      }
     }
   });
 });

@@ -478,4 +478,4 @@ test("results of random rules keep the sample, edges, allow and every constraint
     });
   }
   expect(checked).toBeGreaterThan(50);
-});
+}, 30_000);

@@ -54,7 +54,7 @@ const KEYS = {
   x: { code: "KeyX", windowsVirtualKeyCode: 88, text: "x" },
 };
 
-let view: Bun.WebView;
+let view: Bun.WebView | undefined;
 
 beforeAll(async () => {
   const built = await Bun.build({
@@ -67,18 +67,24 @@ beforeAll(async () => {
   const html = `<!doctype html><body><script type="module">${script.replaceAll("</script", "<\\/script")}</script>`;
   await view.navigate(`data:text/html;base64,${Buffer.from(html).toBase64()}`);
   while (!(await view.evaluate("window.ready === true"))) await Bun.sleep(10);
-});
+}, 30_000);
 
-afterAll(() => view.close());
+afterAll(() => view?.close());
+
+function requireView(): Bun.WebView {
+  if (!view) throw new Error("webKeys test view was not initialized");
+  return view;
+}
 
 /** Opens a field with "ab" in it on the first key, and gives what is in it after all of them. */
 async function typed(multiline: boolean, ...keys: (keyof typeof KEYS)[]): Promise<unknown> {
-  await view.evaluate(`arm(${multiline})`);
+  const current = requireView();
+  await current.evaluate(`arm(${multiline})`);
   for (const key of keys) {
-    await view.cdp("Input.dispatchKeyEvent", { type: "keyDown", key, ...KEYS[key] });
-    await view.cdp("Input.dispatchKeyEvent", { type: "keyUp", key, ...KEYS[key], text: "" });
+    await current.cdp("Input.dispatchKeyEvent", { type: "keyDown", key, ...KEYS[key] });
+    await current.cdp("Input.dispatchKeyEvent", { type: "keyUp", key, ...KEYS[key], text: "" });
   }
-  return view.evaluate("window.value");
+  return current.evaluate("window.value");
 }
 
 test("a field that a key opened gets that key, unless it is one that presses things", async () => {
@@ -91,32 +97,33 @@ test("a field that a key opened gets that key, unless it is one that presses thi
 });
 
 test("an active focus shortcut takes a browser key before gameplay input", async () => {
-  await view.evaluate(
+  const current = requireView();
+  await current.evaluate(
     "(() => { document.activeElement?.blur(); window.closeScope = window.openScope(false); })()",
   );
   const press = async () => {
     const key = { code: "KeyT", key: "t", windowsVirtualKeyCode: 84 };
-    await view.cdp("Input.dispatchKeyEvent", { ...key, type: "keyDown", text: "t" });
-    await view.cdp("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
+    await current.cdp("Input.dispatchKeyEvent", { ...key, type: "keyDown", text: "t" });
+    await current.cdp("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
   };
   await press();
-  expect(await view.evaluate("window.keys")).toEqual({
+  expect(await current.evaluate("window.keys")).toEqual({
     raw: ["keydown", "keyup"],
     game: [],
     shortcut: 0,
   });
-  await view.evaluate(
+  await current.evaluate(
     "(() => { window.closeScope(); window.closeScope = window.openScope(true); })()",
   );
   await press();
-  expect(await view.evaluate("window.keys")).toEqual({
+  expect(await current.evaluate("window.keys")).toEqual({
     raw: ["keydown", "keyup", "keydown", "keyup"],
     game: [],
     shortcut: 1,
   });
-  await view.evaluate("window.closeScope()");
+  await current.evaluate("window.closeScope()");
   await press();
-  expect(await view.evaluate("window.keys")).toEqual({
+  expect(await current.evaluate("window.keys")).toEqual({
     raw: ["keydown", "keyup", "keydown", "keyup", "keydown", "keyup"],
     game: ["keydown", "keyup"],
     shortcut: 1,

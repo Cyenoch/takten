@@ -993,6 +993,7 @@ export const mountEditorPage = ({
             reloadChanges = pendingForLsp;
             pendingForLsp = [];
           } else {
+            const prevContent = contentState;
             contentState = nextContent;
             contentVersion += 1;
             if (nextCode !== null) lastCodeHash = nextCode.hash;
@@ -1002,11 +1003,14 @@ export const mountEditorPage = ({
               await lsp?.notify(pendingForLsp);
               pendingForLsp = [];
             }
-            if (needsCodeHashCheck) {
+            const contentChanged =
+              JSON.stringify(nextContent.snapshot) !== JSON.stringify(prevContent.snapshot) ||
+              JSON.stringify(nextContent.meta) !== JSON.stringify(prevContent.meta);
+            if (needsCodeHashCheck && (contentChanged || told !== null)) {
               // Pure cell value / display text change: hot-refresh in-memory snapshot and clear any stale error banner.
               told = null;
               send({ contentUpdated: true, buildId: shown?.buildId ?? "", clearError: true });
-            } else {
+            } else if (contentChanged) {
               send({ contentUpdated: true, buildId: shown?.buildId ?? "" });
             }
           }

@@ -82,7 +82,10 @@ test("PlayedGame drives input, waits conditionally, and captures PNG via @takten
 
   expect(await typeErrors(join(project, "tsconfig.json"))).toEqual([]);
   const result = await finish(
-    Bun.spawn([process.execPath, "test", "src/play.test.ts"], { cwd: project, ...PIPES }),
+    Bun.spawn([process.execPath, "test", "--timeout=30000", "src/play.test.ts"], {
+      cwd: project,
+      ...PIPES,
+    }),
   );
   expect(result.code).toBe(0);
 

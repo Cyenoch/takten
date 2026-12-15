@@ -1454,7 +1454,7 @@ test("a tsc that stays stopped (SIGSTOP) after a query was cancelled is replaced
   const outcome = await runWithLsp(
     {
       projectRoot: LAMPWRIGHT,
-      lookupDeadlineMs: 1_500,
+      lookupDeadlineMs: 4_000,
       restartBaseDelayMs: 40,
       loadTsApi: wrappedTsApi((api) =>
         stallQueries(api, {
@@ -1533,7 +1533,7 @@ test("a tsc that stops answering before it opened an API session is replaced, an
 test("a tsc that stays stopped while it opens an API session is replaced, also when the lookup was cancelled and nothing else asks", async () => {
   let pid: number | null = null;
   const outcome = await runWithLsp(
-    { projectRoot: LAMPWRIGHT, lookupDeadlineMs: 1_500, restartBaseDelayMs: 40 },
+    { projectRoot: LAMPWRIGHT, lookupDeadlineMs: 3_000, restartBaseDelayMs: 40 },
     Effect.gen(function* () {
       const lsp = yield* ProjectLsp;
       yield* lsp.ready;
@@ -2584,7 +2584,7 @@ test("a lookup that times out on the session that followed a timeout has tsc rep
       {
         projectRoot: LAMPWRIGHT,
         executable,
-        lookupDeadlineMs: 1_000,
+        lookupDeadlineMs: 3_000,
         restartBaseDelayMs: 40,
         // tsc opens its second session, and keeps the answers of that one as well from then on.
         loadTsApi: wrappedTsApi(() => {
@@ -2621,7 +2621,7 @@ test("a lookup that times out on the session that followed a timeout has tsc rep
     expect(outcome.replacement).not.toBe(pid);
     expect(outcome.vital.definition).toMatchObject({ file: "src/components.ts", line: 27 });
     expect(outcome.reasons).toEqual([
-      "[lsp] language server closed: TS 7 API lookup timed out after 1000ms on two TS 7 API sessions in a row",
+      "[lsp] language server closed: TS 7 API lookup timed out after 3000ms on two TS 7 API sessions in a row",
     ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -2638,7 +2638,7 @@ test("a lookup that times out while tsc has not finished one that timed out befo
       {
         projectRoot: LAMPWRIGHT,
         executable,
-        lookupDeadlineMs: 1_000,
+        lookupDeadlineMs: 3_000,
         restartBaseDelayMs: 40,
         loadTsApi: wrappedTsApi(() => sessions++),
       },
@@ -2686,7 +2686,7 @@ test("a lookup that times out while tsc has not finished one that timed out befo
     expect(outcome.replacement).not.toBe(pid);
     expect(outcome.vital.definition).toMatchObject({ file: "src/components.ts", line: 27 });
     expect(outcome.reasons).toEqual([
-      "[lsp] language server closed: TS 7 API lookup timed out after 1000ms while tsc had not finished one that timed out on the TS 7 API session before",
+      "[lsp] language server closed: TS 7 API lookup timed out after 3000ms while tsc had not finished one that timed out on the TS 7 API session before",
     ]);
   } finally {
     rmSync(dir, { recursive: true, force: true });

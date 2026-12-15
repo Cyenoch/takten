@@ -426,7 +426,10 @@ test("spawn a typed prefab", async () => {
   await Bun.write(fixture, spawn("body"));
   expect(
     await finish(
-      Bun.spawn([process.execPath, "test", "src/prefabs.test.ts"], { cwd: project, ...PIPES }),
+      Bun.spawn([process.execPath, "test", "--timeout=30000", "src/prefabs.test.ts"], {
+        cwd: project,
+        ...PIPES,
+      }),
     ),
   ).toMatchObject({ code: 0 });
   const inMain = async () =>

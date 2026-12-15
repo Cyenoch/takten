@@ -967,7 +967,10 @@ test("the browser and its profile are gone once the last view is closed, and a l
     file,
     `import { readdirSync } from "node:fs";
 import { openWebView } from ${host};
-const left = () => readdirSync(process.env.TMPDIR).length;
+const isChromeHelperTemp = (name: string) =>
+  process.platform === "linux" &&
+  /^(?:com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.chrome_chrome_url_fetcher_\\./.test(name);
+const left = () => readdirSync(process.env.TMPDIR).filter((name) => !isChromeHelperTemp(name)).length;
 const size = { width: 100, height: 100 };
 for (let i = 0; i < 2; i++) {
   const first = await openWebView(size);
@@ -1056,6 +1059,22 @@ async function remainingChromeTempEntries(dir: string): Promise<string[]> {
     ) {
       try {
         if ((await lstat(join(dir, name))).isFile()) continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+    }
+    // On Linux, Chromium utility processes create unowned `com.google.Chrome.chrome_chrome_url_fetcher_.*`
+    // helper directories in TMPDIR with no SingletonSocket or PID link; exclude only those while still
+    // catching any `engine-chrome-*`, `used-*`, or socket-folder leaks.
+    if (
+      process.platform === "linux" &&
+      /^(?:com\.google\.Chrome|org\.chromium\.Chromium)\.chrome_chrome_url_fetcher_\./.test(name)
+    ) {
+      try {
+        const entryDir = join(dir, name);
+        const st = await lstat(entryDir);
+        if (st.isDirectory() && !(await readdir(entryDir)).includes("SingletonSocket")) continue;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;
@@ -1518,7 +1537,7 @@ await Bun.sleep(60_000);`,
     });
     for await (const _ of child.stdout) break;
     expect(await readdir(TMPDIR)).not.toEqual([]);
-    return { child, left: () => readdir(TMPDIR) };
+    return { child, left: () => remainingChromeTempEntries(TMPDIR) };
   };
 
   test.each([

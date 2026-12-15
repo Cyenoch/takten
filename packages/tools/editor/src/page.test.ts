@@ -1449,19 +1449,19 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
 
     messages.length = 0;
     await Bun.write(join(dir, "assets/audio/sfx/boom.txt"), "boom-sound");
-    const deadline = Date.now() + 10_000;
-    while (
-      Date.now() < deadline &&
-      !messages.some(
+    const hasContentUpdated = () =>
+      messages.some(
         (m) =>
           typeof m === "object" &&
           m !== null &&
           "contentUpdated" in m &&
           (m as { readonly contentUpdated?: boolean }).contentUpdated === true,
-      )
-    ) {
+      );
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !hasContentUpdated()) {
       await Bun.sleep(20);
     }
+    expect(hasContentUpdated()).toBe(true);
 
     const state2 = (await (
       await fetch(`${origin}/api/content/state`, { headers })

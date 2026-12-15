@@ -259,6 +259,86 @@ function releaseExitHookIfClean(): void {
   }
 }
 
+function matchesTrackedProfile(args: string, profiles: ReadonlySet<string>): boolean {
+  for (const dir of profiles) {
+    for (const flag of [`--user-data-dir=${dir}`, `--database=${dir}`]) {
+      const idx = args.indexOf(flag);
+      if (idx === -1) continue;
+      const next = args[idx + flag.length];
+      if (next === undefined || next === "/" || next === " " || next === "\t") return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns live (non-zombie) PIDs belonging strictly to `pendingSockets` (its main PID and descendant subtree)
+ * or `pendingProfiles` (processes carrying an exact `pendingProfiles` directory flag).
+ */
+function runningTrackedBrowserPids(): number[] {
+  const roots = new Set<number>();
+  for (const s of pendingSockets.values()) {
+    if (isPidAlive(s.pid)) roots.add(s.pid);
+  }
+  if (
+    (process.platform !== "linux" && process.platform !== "darwin") ||
+    (pendingSockets.size === 0 && pendingProfiles.size === 0)
+  ) {
+    return [...roots];
+  }
+  let psOutput = "";
+  try {
+    const res = Bun.spawnSync(["/bin/ps", "-eo", "pid=,ppid=,stat=,args="]);
+    if (res.exitCode !== 0) return [...roots];
+    psOutput = res.stdout.toString();
+  } catch {
+    return [...roots];
+  }
+
+  const trackedRoots = new Set<number>([...pendingSockets.values()].map((s) => s.pid));
+  const childrenByParent = new Map<number, number[]>();
+  const rows: Array<{ readonly pid: number; readonly stat: string; readonly args: string }> = [];
+  for (const raw of psOutput.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(raw);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const stat = match[3]!;
+    const args = match[4]!;
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    rows.push({ pid, stat, args });
+    let list = childrenByParent.get(ppid);
+    if (!list) {
+      list = [];
+      childrenByParent.set(ppid, list);
+    }
+    list.push(pid);
+  }
+
+  const matched = new Set<number>(roots);
+  const queue = [...trackedRoots];
+  const seenTree = new Set<number>(trackedRoots);
+  const liveByPid = new Map(rows.map((r) => [r.pid, r]));
+  while (queue.length > 0) {
+    const parent = queue.shift()!;
+    for (const child of childrenByParent.get(parent) ?? []) {
+      if (seenTree.has(child)) continue;
+      seenTree.add(child);
+      queue.push(child);
+      const info = liveByPid.get(child);
+      if (info && !info.stat.startsWith("Z")) matched.add(child);
+    }
+  }
+  if (pendingProfiles.size > 0) {
+    for (const row of rows) {
+      if (!row.stat.startsWith("Z") && matchesTrackedProfile(row.args, pendingProfiles)) {
+        matched.add(row.pid);
+      }
+    }
+  }
+  return [...matched];
+}
+
 function endBrowsers(mode: "close-active" | "retry-only" | "exit"): void {
   let firstError: unknown;
 
@@ -286,19 +366,42 @@ function endBrowsers(mode: "close-active" | "retry-only" | "exit"): void {
     }
   }
 
-  const anySocketRunning = () => {
-    for (const s of pendingSockets.values()) {
-      if (isPidAlive(s.pid)) return true;
+  // Wait for Chrome and its helper children (crashpad/utility) to exit BEFORE deleting profiles,
+  // so no reparented child writes to or recreates `dir` right after `rmSync`.
+  try {
+    for (let i = 0; i < 100; i++) {
+      const pids = runningTrackedBrowserPids();
+      if (pids.length === 0) break;
+      if (i === 40 || i === 60) {
+        const sig = i === 40 ? "SIGTERM" : "SIGKILL";
+        for (const pid of pids) {
+          try {
+            process.kill(pid, sig);
+          } catch {
+            // Exited between snapshot and signal.
+          }
+        }
+      }
+      Bun.sleepSync(50);
     }
-    return false;
-  };
+  } catch (err) {
+    firstError ??= err;
+  }
 
   for (const dir of pendingProfiles) {
     try {
-      // Chrome's own processes end a little later and still write to it.
-      for (let i = 0; i < 20 && (existsSync(dir) || anySocketRunning()); i++) {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-        if (existsSync(dir) || anySocketRunning()) Bun.sleepSync(50);
+      for (let i = 0; i < 10; i++) {
+        try {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (i < 9 && (code === "ENOTEMPTY" || code === "EBUSY")) {
+            Bun.sleepSync(50);
+            continue;
+          }
+          throw err;
+        }
       }
       if (lstatIn(dir) === undefined) {
         pendingProfiles.delete(dir);
@@ -306,15 +409,6 @@ function endBrowsers(mode: "close-active" | "retry-only" | "exit"): void {
     } catch (err) {
       firstError ??= err;
     }
-  }
-
-  // Ensure Chrome processes have exited even if `rmSync` on a profile failed early on iteration 0.
-  try {
-    for (let i = 0; i < 20 && anySocketRunning(); i++) {
-      Bun.sleepSync(50);
-    }
-  } catch (err) {
-    firstError ??= err;
   }
 
   for (const [folder, target] of pendingSockets) {
