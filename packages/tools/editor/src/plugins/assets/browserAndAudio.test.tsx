@@ -665,7 +665,24 @@ createRoot(document.getElementById("root")).render(
           return new Response(bundleText, { headers: { "content-type": "text/javascript" } });
         }
         if (url.pathname.startsWith("/assets/")) {
-          return new Response(wavBytes, { headers: { "content-type": "audio/wav" } });
+          const range = req.headers.get("range");
+          if (range) {
+            const [, rawStart, rawEnd] = /bytes=(\d+)-(\d*)/.exec(range) ?? [];
+            const start = Number(rawStart ?? 0);
+            const total = wavBytes.byteLength;
+            const end = rawEnd ? Math.min(total - 1, Number(rawEnd)) : total - 1;
+            return new Response(wavBytes.slice(start, end + 1), {
+              status: 206,
+              headers: {
+                "content-type": "audio/wav",
+                "accept-ranges": "bytes",
+                "content-range": `bytes ${start}-${end}/${total}`,
+              },
+            });
+          }
+          return new Response(wavBytes, {
+            headers: { "content-type": "audio/wav", "accept-ranges": "bytes" },
+          });
         }
         return new Response(
           `<!doctype html><html><head><meta charset="utf-8"><style>${resetCss}\n${bundleCss}</style></head><body><div id="root"></div><script type="module" src="/bundle.js"></script></body></html>`,
@@ -855,6 +872,10 @@ createRoot(document.getElementById("root")).render(
         "inline audio button toggled back to Play",
       );
 
+      await waitFor(
+        `Number(document.querySelector('#assets-wrap [data-audio-waveform]')?.getAttribute('aria-valuemax')) > 0`,
+        "theme.wav duration decoded before scrub",
+      );
       await view.evaluate(`(() => {
         const slider = document.querySelector('#assets-wrap [data-audio-waveform]');
         const rect = slider.getBoundingClientRect();

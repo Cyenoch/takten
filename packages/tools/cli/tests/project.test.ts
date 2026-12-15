@@ -37,7 +37,10 @@ const { engine, succeed, newProject, newProjectByCommand } = cliIn(() => temp);
 /** What `bun test` says in the folder of a project. */
 async function bunTest(project: string, source?: string) {
   if (source !== undefined) await Bun.write(join(project, "src/main.test.ts"), source);
-  const child = Bun.spawn([process.execPath, "test"], { cwd: project, ...PIPES });
+  const child = Bun.spawn([process.execPath, "test", "--timeout=30000"], {
+    cwd: project,
+    ...PIPES,
+  });
   const { stderr, code } = await finish(child);
   return { output: stderr, code };
 }

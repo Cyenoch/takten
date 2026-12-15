@@ -1,7 +1,8 @@
-import { connect } from "node:net";
 import type { ServerWebSocket } from "bun";
 import { logger } from "@takten/log";
 import { Context, Effect, Layer, Schema, type Scope } from "effect";
+
+import { connectTcp } from "./connectTcp";
 
 import { ScopedRegistry, type DuplicateRegistrationError } from "./effectRegistry";
 
@@ -179,13 +180,11 @@ export function assertPortFreeEffect({
 }: EffectListenOptions): Effect.Effect<void, PortInUseError> {
   if (port === 0) return Effect.void;
   return Effect.callback<void, PortInUseError>((resume) => {
-    const socket = connect({ port, host: hostname });
-    let settled = false;
-    const finish = (taken: boolean) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      if (taken) {
+    const controller = new AbortController();
+    void connectTcp({ port, host: hostname, signal: controller.signal }).then(
+      (socket) => {
+        socket.destroy();
+        if (controller.signal.aborted) return;
         resume(
           Effect.fail(
             new PortInUseError({
@@ -195,16 +194,12 @@ export function assertPortFreeEffect({
             }),
           ),
         );
-      } else {
-        resume(Effect.void);
-      }
-    };
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
-    return Effect.sync(() => {
-      settled = true;
-      socket.destroy();
-    });
+      },
+      () => {
+        if (!controller.signal.aborted) resume(Effect.void);
+      },
+    );
+    return Effect.sync(() => controller.abort());
   });
 }
 

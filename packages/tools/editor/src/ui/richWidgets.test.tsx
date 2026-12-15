@@ -425,7 +425,8 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
       await view.navigate(`http://127.0.0.1:${server.port}/`);
       await evalWait(`Boolean(window.__rw)`, "harness mounted");
 
-      // 1. EyeDropper absent -> button hidden cleanly
+      // 1. EyeDropper absent -> button hidden cleanly (Chromium provides native EyeDropper, so clear it first)
+      await view.evaluate(`(() => { delete window.EyeDropper; window.__rw.resetAll(); })()`);
       const hasDropperInitially = await view.evaluate(
         `Boolean(document.querySelector('#standalone-picker button[aria-label="Pick color from screen"]'))`,
       );

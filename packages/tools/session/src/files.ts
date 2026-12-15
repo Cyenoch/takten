@@ -517,6 +517,10 @@ export class ProjectFiles {
         if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
           throw new OutsideProjectError(path);
         }
+        // On Linux realpathSync succeeds on a mode-000 directory; match Darwin's EACCES for unreadable directories.
+        if (statSync(real, { throwIfNoEntry: false })?.isDirectory()) {
+          accessSync(real, constants.R_OK | constants.X_OK);
+        }
         return join(real, ...missing);
       } catch (error) {
         if (!isMissing(error)) throw error;

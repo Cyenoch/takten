@@ -14,10 +14,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    name: Verify
+  check:
+    name: Check
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,12 +36,66 @@ jobs:
           key: electrobun-${{ runner.os }}-${{ hashFiles('packages/tools/desktop/hutch-digests.json') }}
       - run: bun install --frozen-lockfile
       - run: bun install --frozen-lockfile --cwd packages/ecs/effect-check
+      - name: Check
+        run: bun run check
+
+  test-workspace:
+    name: Test workspace (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/ecs/effect-check/bun.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.cache/takten-desktop/*/archives
+          key: electrobun-${{ runner.os }}-${{ hashFiles('packages/tools/desktop/hutch-digests.json') }}
+      - run: bun install --frozen-lockfile
       - name: Install audio converter (ffmpeg)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           ffmpeg -hide_banner -encoders | grep -q libmp3lame
-      - name: Check
-        run: bun run check
-      - name: Test
-        run: bun run test
+      - name: Test workspace shard ${{ matrix.shard }}
+        run: bun scripts/test.ts --partition=workspace --shard=${{ matrix.shard }}
+
+  test-editor:
+    name: Test editor & effect-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/ecs/effect-check/bun.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.cache/takten-desktop/*/archives
+          key: electrobun-${{ runner.os }}-${{ hashFiles('packages/tools/desktop/hutch-digests.json') }}
+      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --cwd packages/ecs/effect-check
+      - name: Install audio converter (ffmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -q libmp3lame
+      - name: Test editor & effect-check
+        run: bun scripts/test.ts --partition=editor,effect-check

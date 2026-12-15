@@ -1,5 +1,6 @@
 import { once } from "node:events";
-import { connect, createServer, type AddressInfo, type Socket } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
+import { connectTcp } from "@takten/tools-host";
 
 /**
  * For tests: an address that stays while the server behind it stops and another one starts. If the second one had to take
@@ -18,13 +19,31 @@ export async function steadyAddress(hostname: string) {
     });
   };
   const server = createServer((client) => {
-    if (target === undefined) {
+    const port = target;
+    if (port === undefined) {
       client.destroy();
       return;
     }
-    const behind = connect(target, hostname);
-    pass(client, behind);
-    pass(behind, client);
+    sockets.add(client);
+    client.pause();
+    const controller = new AbortController();
+    client.once("close", () => {
+      sockets.delete(client);
+      controller.abort();
+    });
+    void connectTcp({ host: hostname, port, signal: controller.signal }).then(
+      (behind) => {
+        if (client.destroyed || target !== port) {
+          behind.destroy();
+          client.destroy();
+          return;
+        }
+        pass(client, behind);
+        pass(behind, client);
+        client.resume();
+      },
+      () => client.destroy(),
+    );
   });
   server.listen(0, hostname);
   await once(server, "listening");

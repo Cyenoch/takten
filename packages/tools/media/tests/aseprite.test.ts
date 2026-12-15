@@ -693,7 +693,10 @@ describe("a new import", () => {
     const { generate, redraw, asset, clip } = await edited("case");
     // Where `run` and `Run` are two files, the additions would have to be moved by hand.
     const isOneFile = existsSync(asset(RUN.toUpperCase()));
-    if (!isOneFile) await rm(asset(RUN));
+    if (!isOneFile) {
+      await rm(asset(RUN));
+      await rm(asset("hero.aseprite/run"), { recursive: true, force: true });
+    }
     await redraw(drawing(FRAMES, [["Run", 0, 2]]));
     const look = () => {
       const dir = dirname(asset(RUN));

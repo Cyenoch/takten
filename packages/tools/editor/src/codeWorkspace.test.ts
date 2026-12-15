@@ -11,12 +11,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { connect as connectTcp, type Socket as TcpSocket } from "node:net";
+import { type Socket as TcpSocket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadAuthoring } from "@takten/build";
 import { createLspCodeReferenceGuard, ProjectFiles, serveSession } from "@takten/session";
 import {
+  connectTcp,
   isCaseInsensitiveRoot,
   MAX_CODE_FILE_BYTES,
   openWebView,
@@ -83,7 +84,8 @@ function encodeMaskedWsFrame(opcode: number, payload: Buffer): Buffer {
  * abort under heavy parallel load while strictly asserting `RSV === 0` on every server frame.
  */
 class TestLspWsClient {
-  private readonly socket: TcpSocket;
+  private socket: TcpSocket | null = null;
+  private readonly abortConnect = new AbortController();
   private phase: "handshaking" | "open" | "closed" = "handshaking";
   private rejectReadyFn!: (err: unknown) => void;
   readonly events: unknown[] = [];
@@ -116,14 +118,17 @@ class TestLspWsClient {
       entry.reject(err);
     }
     this.pending.clear();
+    this.abortConnect.abort();
+    const socket = this.socket;
+    if (!socket) return;
     if (transportAction === "send-close-frame" && wasOpen) {
       const codeBuf = Buffer.allocUnsafe(2);
       codeBuf.writeUInt16BE(1000, 0);
-      this.socket.end(encodeMaskedWsFrame(0x8, codeBuf));
+      socket.end(encodeMaskedWsFrame(0x8, codeBuf));
     } else if (transportAction === "end") {
-      this.socket.end();
+      socket.end();
     } else {
-      this.socket.destroy();
+      socket.destroy();
     }
   }
 
@@ -221,7 +226,7 @@ class TestLspWsClient {
         }
         if (opcode === 0x9) {
           if (this.phase === "open") {
-            this.socket.write(encodeMaskedWsFrame(0x0a, payload));
+            this.socket?.write(encodeMaskedWsFrame(0x0a, payload));
           }
           continue;
         }
@@ -244,53 +249,67 @@ class TestLspWsClient {
       }
     };
 
-    this.socket = connectTcp({ port, host: hostname }, () => {
-      const reqLines = [
-        "GET /_editor/lsp HTTP/1.1",
-        `Host: ${parsed.host}`,
-        "Upgrade: websocket",
-        "Connection: Upgrade",
-        "Sec-WebSocket-Version: 13",
-        `Sec-WebSocket-Key: ${wsKey}`,
-        `Sec-WebSocket-Protocol: ${protocols}`,
-        `Origin: ${origin}`,
-        "",
-        "",
-      ];
-      this.socket.write(reqLines.join("\r\n"));
-    });
-
-    this.socket.on("data", (chunk: Buffer) => {
-      rxBuf = rxBuf.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
-      if (this.phase === "handshaking") {
-        const sep = rxBuf.indexOf("\r\n\r\n");
-        if (sep < 0) return;
-        const headerText = rxBuf.subarray(0, sep).toString("latin1");
-        rxBuf = rxBuf.subarray(sep + 4);
-        const statusLine = headerText.split("\r\n")[0] ?? "";
-        if (!statusLine.startsWith("HTTP/1.1 101")) {
-          this.terminate(`WebSocket upgrade rejected: ${statusLine}`, "destroy");
+    void connectTcp({ port, host: hostname, signal: this.abortConnect.signal }).then(
+      (socket) => {
+        if (this.phase === "closed") {
+          socket.destroy();
           return;
         }
-        this.phase = "open";
-      }
-      if (this.phase === "open") {
-        drainFrames();
-      }
-    });
+        this.socket = socket;
+        socket.on("data", (chunk: Buffer) => {
+          rxBuf = rxBuf.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
+          if (this.phase === "handshaking") {
+            const sep = rxBuf.indexOf("\r\n\r\n");
+            if (sep < 0) return;
+            const headerText = rxBuf.subarray(0, sep).toString("latin1");
+            rxBuf = rxBuf.subarray(sep + 4);
+            const statusLine = headerText.split("\r\n")[0] ?? "";
+            if (!statusLine.startsWith("HTTP/1.1 101")) {
+              this.terminate(`WebSocket upgrade rejected: ${statusLine}`, "destroy");
+              return;
+            }
+            this.phase = "open";
+          }
+          if (this.phase === "open") {
+            drainFrames();
+          }
+        });
 
-    this.socket.on("error", (err) => {
-      this.terminate(`TestLspWsClient socket error: ${err.message}`, "destroy");
-    });
-    this.socket.on("close", () => {
-      this.terminate("TestLspWsClient socket closed", "destroy");
-    });
+        socket.on("error", (err) => {
+          this.terminate(`TestLspWsClient socket error: ${err.message}`, "destroy");
+        });
+        socket.on("close", () => {
+          this.terminate("TestLspWsClient socket closed", "destroy");
+        });
+
+        const reqLines = [
+          "GET /_editor/lsp HTTP/1.1",
+          `Host: ${parsed.host}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          `Sec-WebSocket-Key: ${wsKey}`,
+          `Sec-WebSocket-Protocol: ${protocols}`,
+          `Origin: ${origin}`,
+          "",
+          "",
+        ];
+        socket.write(reqLines.join("\r\n"));
+      },
+      (err) => {
+        this.terminate(
+          `TestLspWsClient socket error: ${err instanceof Error ? err.message : String(err)}`,
+          "destroy",
+        );
+      },
+    );
   }
 
   send<T = unknown>(payload: Record<string, unknown>): Promise<T> {
-    if (this.phase !== "open") {
+    if (this.phase !== "open" || !this.socket) {
       return Promise.reject(new Error(`TestLspWsClient is not open (phase=${this.phase})`));
     }
+    const socket = this.socket;
     const reqId = `t-${++this.seq}`;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(reqId, {
@@ -298,7 +317,7 @@ class TestLspWsClient {
         reject,
       });
       const raw = Buffer.from(JSON.stringify({ ...payload, reqId }), "utf8");
-      this.socket.write(encodeMaskedWsFrame(0x1, raw));
+      socket.write(encodeMaskedWsFrame(0x1, raw));
     });
   }
 
@@ -1419,12 +1438,19 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       // Switch to Code mode and open the left "Files" sidebar panel -> Monaco loads with zero CSP violations.
       await evalWait(
         `(() => {
-          const btn = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === ${JSON.stringify(t.app.viewCode)});
-          if (!btn) return false;
-          btn.click();
+          const codeTab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === ${JSON.stringify(t.app.viewCode)});
+          if (!codeTab) return false;
+          if (codeTab.getAttribute("aria-selected") !== "true") {
+            codeTab.click();
+            return false;
+          }
           const filesTab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === "Files");
-          filesTab?.click();
-          return Boolean(filesTab);
+          if (!filesTab) return false;
+          if (filesTab.getAttribute("aria-selected") !== "true") {
+            filesTab.click();
+            return false;
+          }
+          return true;
         })()`,
         "click Code mode and Files panel",
       );
@@ -2800,10 +2826,17 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         `(() => {
           const codeTab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === ${JSON.stringify(t.app.viewCode)});
           if (!codeTab) return false;
-          codeTab.click();
+          if (codeTab.getAttribute("aria-selected") !== "true") {
+            codeTab.click();
+            return false;
+          }
           const filesTab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === "Files");
-          filesTab?.click();
-          return Boolean(filesTab);
+          if (!filesTab) return false;
+          if (filesTab.getAttribute("aria-selected") !== "true") {
+            filesTab.click();
+            return false;
+          }
+          return true;
         })()`,
         "switch to Code mode and Files tree",
       );
@@ -3521,10 +3554,17 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         `(() => {
           const codeTab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === ${JSON.stringify(t.app.viewCode)});
           if (!codeTab) return false;
-          codeTab.click();
+          if (codeTab.getAttribute("aria-selected") !== "true") {
+            codeTab.click();
+            return false;
+          }
           const filesTab = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === "Files");
-          filesTab?.click();
-          return Boolean(filesTab);
+          if (!filesTab) return false;
+          if (filesTab.getAttribute("aria-selected") !== "true") {
+            filesTab.click();
+            return false;
+          }
+          return true;
         })()`,
         "switch to Code mode and Files tree",
       );

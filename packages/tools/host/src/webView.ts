@@ -2,6 +2,7 @@ import {
   existsSync,
   lstatSync,
   mkdtempSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   rmdirSync,
@@ -112,7 +113,7 @@ function chromeTempRoots(): ChromeTemp {
                 [tmpdir(), "/tmp"].filter((dir) => existsSync(dir)).map((dir) => realpathSync(dir)),
               ),
             ],
-            name: /^\.(?:com\.google\.Chrome\.|org\.chromium\.Chromium\.)[A-Za-z0-9._-]+$/,
+            name: /^\.?(?:com\.google\.Chrome\.|org\.chromium\.Chromium\.)[A-Za-z0-9._-]+$/,
           }
         : { roots: [], name: /$^/ };
   return chromeTemp;
@@ -349,17 +350,44 @@ export function retryWebViewCleanup(): void {
   endBrowsers("retry-only");
 }
 
-function create({ width, height, chrome = process.platform !== "darwin" }: WebViewOptions) {
+function defaultChromeNoSandbox(): boolean {
+  if (process.platform !== "linux") return false;
+  if (process.getuid?.() === 0 || Boolean(process.env["CI"])) return true;
+  try {
+    return (
+      readFileSync("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "utf8").trim() === "1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function chromeSize(options: WebViewOptions): { readonly width: number; readonly height: number } {
+  // Headless Chrome reports height < 100 as hidden (0px window) and suspends requestAnimationFrame.
+  const scale = options.height > 0 && options.height < 100 ? Math.ceil(100 / options.height) : 1;
+  return { width: options.width * scale, height: options.height * scale };
+}
+
+function create(
+  { width, height, chrome = process.platform !== "darwin" }: WebViewOptions,
+  noSandbox: boolean,
+) {
   if (!chrome) return new Bun.WebView({ width, height, backend: "webkit" });
+  const size = chromeSize({ width, height, chrome });
   return new Bun.WebView({
-    width,
-    height,
+    width: size.width,
+    height: size.height,
     // `--disable-gpu` is among the default flags, and WebGL then needs the software renderer.
     // Views have no window, so nobody is there to hear a game they play.
     backend: {
       type: "chrome",
       url: false,
-      argv: ["--enable-unsafe-swiftshader", "--mute-audio"],
+      argv: [
+        "--enable-unsafe-swiftshader",
+        "--mute-audio",
+        "--autoplay-policy=no-user-gesture-required",
+        ...(noSandbox ? ["--no-sandbox"] : []),
+      ],
     },
     dataStore: { directory: chromeProfile() },
   });
@@ -369,18 +397,28 @@ function create({ width, height, chrome = process.platform !== "darwin" }: WebVi
 const ATTEMPTS = 20;
 
 async function createBlank(options: WebViewOptions): Promise<Bun.WebView> {
+  const chrome = options.chrome ?? process.platform !== "darwin";
+  const targetSize = chrome ? chromeSize(options) : options;
+  let noSandbox = defaultChromeNoSandbox();
   for (let attempt = 1; ; attempt++) {
     try {
-      const view = create(options);
+      const view = create(options, noSandbox);
       await view.navigate("about:blank");
       // Chrome counts its window frame in the size, and can only resize a view that has a page.
-      await view.resize(options.width, options.height);
+      await view.resize(targetSize.width, targetSize.height);
       // Before anybody gets the view, who could change what the profile links to.
       if (profile !== undefined && trackedSocket === undefined)
         trackedSocket = socketFolderOf(profile);
       return view;
     } catch (error) {
-      if (attempt === ATTEMPTS || !ended) throw error;
+      const sandboxRetry =
+        chrome &&
+        !noSandbox &&
+        /closed the pipe|sandbox/i.test(error instanceof Error ? error.message : String(error));
+      if (sandboxRetry) {
+        noSandbox = true;
+      }
+      if (attempt === ATTEMPTS || (!ended && !sandboxRetry)) throw error;
       await Bun.sleep(50);
     }
   }

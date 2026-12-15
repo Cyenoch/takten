@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineComponent, i32, u32 } from "@takten/ecs";
@@ -9,7 +8,7 @@ import { ComponentRegistry, type JsonObject } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 import { Deferred, Effect, Exit, Fiber, Schema, Scope } from "effect";
 
-import { createHostEffect, type ToolHost } from "@takten/tools-host";
+import { connectTcp, createHostEffect, type ToolHost } from "@takten/tools-host";
 import { wsAuthProtocols } from "@takten/tools-host/wsAuth";
 
 import { ALIVE_PATH, findSession, publishSession } from "./address";
@@ -198,23 +197,8 @@ test("without this run's token a client learns nothing and can change nothing", 
 
 test("reversed subprotocol order is refused before upgrade without echoing the credential", async () => {
   const url = new URL(SOCKET_PATH, server.url);
+  const sock = await connectTcp({ host: url.hostname, port: Number(url.port) });
   const rawUpgrade = await new Promise<string>((resolve, reject) => {
-    const sock = createConnection({ host: url.hostname, port: Number(url.port) }, () => {
-      sock.write(
-        [
-          `GET ${url.pathname} HTTP/1.1`,
-          `Host: ${url.host}`,
-          `Origin: ${url.origin}`,
-          `Upgrade: websocket`,
-          `Connection: Upgrade`,
-          `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`,
-          `Sec-WebSocket-Version: 13`,
-          `Sec-WebSocket-Protocol: token.${server.token}, ${SESSION_WS_PROTOCOL}`,
-          ``,
-          ``,
-        ].join("\r\n"),
-      );
-    });
     let head = "";
     sock.on("data", (chunk) => {
       head += chunk.toString("utf8");
@@ -224,6 +208,20 @@ test("reversed subprotocol order is refused before upgrade without echoing the c
       }
     });
     sock.on("error", reject);
+    sock.write(
+      [
+        `GET ${url.pathname} HTTP/1.1`,
+        `Host: ${url.host}`,
+        `Origin: ${url.origin}`,
+        `Upgrade: websocket`,
+        `Connection: Upgrade`,
+        `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`,
+        `Sec-WebSocket-Version: 13`,
+        `Sec-WebSocket-Protocol: token.${server.token}, ${SESSION_WS_PROTOCOL}`,
+        ``,
+        ``,
+      ].join("\r\n"),
+    );
   });
 
   expect(rawUpgrade.split("\r\n")[0]).toContain("403");
@@ -290,23 +288,8 @@ test("/_session/alive WebSocket survives session.restart(), closes on session.st
     [origin, `token.${server.token}, ${SESSION_WS_PROTOCOL}`],
   ] as const) {
     const url = new URL(ALIVE_PATH, server.url);
+    const sock = await connectTcp({ host: url.hostname, port: Number(url.port) });
     const rawUpgrade = await new Promise<string>((resolve, reject) => {
-      const sock = createConnection({ host: url.hostname, port: Number(url.port) }, () => {
-        sock.write(
-          [
-            `GET ${url.pathname} HTTP/1.1`,
-            `Host: ${url.host}`,
-            `Origin: ${hdrOrigin}`,
-            `Upgrade: websocket`,
-            `Connection: Upgrade`,
-            `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`,
-            `Sec-WebSocket-Version: 13`,
-            `Sec-WebSocket-Protocol: ${subprotocol}`,
-            ``,
-            ``,
-          ].join("\r\n"),
-        );
-      });
       let head = "";
       sock.on("data", (chunk) => {
         head += chunk.toString("utf8");
@@ -316,6 +299,20 @@ test("/_session/alive WebSocket survives session.restart(), closes on session.st
         }
       });
       sock.on("error", reject);
+      sock.write(
+        [
+          `GET ${url.pathname} HTTP/1.1`,
+          `Host: ${url.host}`,
+          `Origin: ${hdrOrigin}`,
+          `Upgrade: websocket`,
+          `Connection: Upgrade`,
+          `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`,
+          `Sec-WebSocket-Version: 13`,
+          `Sec-WebSocket-Protocol: ${subprotocol}`,
+          ``,
+          ``,
+        ].join("\r\n"),
+      );
     });
     expect(rawUpgrade.split("\r\n")[0]).toContain("403");
     expect(rawUpgrade.toLowerCase()).not.toContain("sec-websocket-protocol");
@@ -395,13 +392,13 @@ test("stop() still closes the server and /_session/alive WebSocket when .takten/
     expect(aliveClosed).toBe(true);
 
     // Port must be released.
-    const refused = await new Promise<boolean>((resolve) => {
-      const sock = createConnection({ host: "localhost", port }, () => {
+    const refused = await connectTcp({ host: "localhost", port }).then(
+      (sock) => {
         sock.destroy();
-        resolve(false);
-      });
-      sock.on("error", () => resolve(true));
-    });
+        return false;
+      },
+      () => true,
+    );
     expect(refused).toBe(true);
     await otherHost.dispose();
   }
@@ -438,13 +435,13 @@ test("serveSession cleans up its listener and routes if LoopbackUrl decoding fai
     expect(realPort).toBeGreaterThan(0);
 
     // Underlying port is closed and no routes leaked, so starting a valid session on the same host succeeds.
-    const closed = await new Promise<boolean>((resolve) => {
-      const sock = createConnection({ host: "localhost", port: realPort }, () => {
+    const closed = await connectTcp({ host: "localhost", port: realPort }).then(
+      (sock) => {
         sock.destroy();
-        resolve(false);
-      });
-      sock.on("error", () => resolve(true));
-    });
+        return false;
+      },
+      () => true,
+    );
     expect(closed).toBe(true);
 
     const recovered = await Effect.runPromise(
@@ -487,13 +484,13 @@ test("interrupting serveSession while listen() hangs releases the port, /_sessio
     await Effect.runPromise(Fiber.interrupt(startupFiber));
     spy.mockRestore();
 
-    const closed = await new Promise<boolean>((resolve) => {
-      const sock = createConnection({ host: "localhost", port: boundPort }, () => {
+    const closed = await connectTcp({ host: "localhost", port: boundPort }).then(
+      (sock) => {
         sock.destroy();
-        resolve(false);
-      });
-      sock.on("error", () => resolve(true));
-    });
+        return false;
+      },
+      () => true,
+    );
     expect(closed).toBe(true);
     expect(await Effect.runPromise(otherHost.host.host.loaded())).not.toContain("commands");
 

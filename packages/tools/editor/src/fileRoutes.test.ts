@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
-import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineComponent, u32 } from "@takten/ecs";
 import { ComponentRegistry } from "@takten/scene";
 import { ProjectFiles, serveSession, type LiveSession } from "@takten/session";
+import { connectTcp } from "@takten/tools-host";
 import { Effect, Scope } from "effect";
 
 import { fileRoutes, clearStaged, type FileUses, type Upload } from "./fileRoutes";
@@ -156,16 +156,15 @@ test("an upload from another machine, or under another name of this one, is refu
   await start();
   // A website that points its own name at this machine, with everything else right.
   const { port } = new URL(session.url);
+  const socket = await connectTcp({ host: new URL(session.url).hostname, port: Number(port) });
   const answer = await new Promise<string>((resolve, reject) => {
-    const socket = connect(Number(port), new URL(session.url).hostname, () =>
-      socket.write(
-        `POST /_editor/upload?name=a.png HTTP/1.1\r\nHost: evil.example:${port}\r\nOrigin: ${origin()}\r\nAuthorization: Bearer ${session.token}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx`,
-      ),
-    );
     let text = "";
     socket.on("data", (chunk) => (text += chunk));
     socket.on("end", () => resolve(text));
     socket.on("error", reject);
+    socket.write(
+      `POST /_editor/upload?name=a.png HTTP/1.1\r\nHost: evil.example:${port}\r\nOrigin: ${origin()}\r\nAuthorization: Bearer ${session.token}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx`,
+    );
   });
   expect(answer).toStartWith("HTTP/1.1 403");
 

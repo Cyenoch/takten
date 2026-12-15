@@ -426,6 +426,7 @@ export {
   type WatchBatch,
   type WatchSubscription,
 } from "./watchStream";
+export { connectTcp, resolveHostAddresses } from "./connectTcp";
 export { openWebView, type WebViewOptions } from "./webView";
 export {
   hasWsAuthToken,

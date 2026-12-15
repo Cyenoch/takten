@@ -277,9 +277,12 @@ test("undoing an upload names it if there is a folder in its place that may not 
   await send(add);
   rmSync(at(TORCH));
   mkdirSync(at(TORCH), { mode: 0 });
-  const error = await send({ type: "undo" });
-  expect(error).toMatchObject({ code: "NOT_ALLOWED", issues: [{ file: TORCH }] });
-  chmodSync(at(TORCH), 0o755);
+  try {
+    const error = await send({ type: "undo" });
+    expect(error).toMatchObject({ code: "NOT_ALLOWED", issues: [{ file: TORCH }] });
+  } finally {
+    chmodSync(at(TORCH), 0o755);
+  }
 });
 
 test("undoing a delete leaves a folder that is in the place of the file", async () => {

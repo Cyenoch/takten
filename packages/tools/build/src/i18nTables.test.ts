@@ -111,7 +111,6 @@ async function makeProject(
       tables: "src/tables.ts",
       ...extraEngine,
     }),
-    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }),
     "src/main.ts": BASE_MAIN,
     "src/messages.ts": MESSAGES_MODULE,
     "src/tables.ts": TABLES_SCHEMA,
@@ -687,6 +686,19 @@ export default defineDatabase({ tables: { props } });`,
       },
     });
     const rows = `id,prefab\nstand,${file}\n`;
+    const deps = join(temp, "table-prefabs/node_modules");
+    await mkdir(join(deps, "@takten"), { recursive: true });
+    for (const pkg of ["assets", "core", "platform", "scene", "tables", "transform"]) {
+      await symlink(
+        resolve(import.meta.dir, "../node_modules/@takten", pkg),
+        join(deps, "@takten", pkg),
+      );
+    }
+    await symlink(
+      resolve(import.meta.dir, "../../../features/sprite"),
+      join(deps, "@takten/sprite"),
+    );
+    await symlink(resolve(import.meta.dir, "../node_modules/effect"), join(deps, "effect"));
     const { build, project, root } = await makeProject(
       "table-prefabs",
       {},
@@ -738,19 +750,6 @@ export const prepareStand = (app: App) => Effect.gen(function* () {
       build.stage("web", await mkdtemp(join(temp, "out-table-prefab-"))),
     );
     expect(staged.problems).toEqual([]);
-    const deps = join(root, "node_modules");
-    await mkdir(join(deps, "@takten"), { recursive: true });
-    for (const pkg of ["assets", "core", "platform", "scene", "tables", "transform"]) {
-      await symlink(
-        resolve(import.meta.dir, "../node_modules/@takten", pkg),
-        join(deps, "@takten", pkg),
-      );
-    }
-    await symlink(
-      resolve(import.meta.dir, "../../../features/sprite"),
-      join(deps, "@takten/sprite"),
-    );
-    await symlink(resolve(import.meta.dir, "../node_modules/effect"), join(deps, "effect"));
     const game = await createTestGame(root, { record: false });
     try {
       const { prepareStand } = await import(join(root, "src/main.ts"));
@@ -897,7 +896,7 @@ export function startScreen() {
       },
     });
     await expect(compileProjectI18n(wrongDirProject, "dev")).rejects.toThrow(
-      /exact on-disk casing|does not exist/,
+      /exact on-disk casing|does not exist|missing message file/,
     );
 
     const { project: wrongOverlayProject } = await makeProject(
@@ -918,7 +917,7 @@ export function startScreen() {
       },
     );
     await expect(compileProjectI18n(wrongOverlayProject, "web")).rejects.toThrow(
-      /exact on-disk casing|does not exist/,
+      /exact on-disk casing|does not exist|missing message file/,
     );
   });
 

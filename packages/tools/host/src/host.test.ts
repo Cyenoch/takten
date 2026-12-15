@@ -977,7 +977,7 @@ import { dirname, join } from "node:path";
 import { openWebView } from ${host};
 const view = await openWebView({ width: 100, height: 100, chrome: true });
 await view.navigate("data:text/html,page");
-const [profile] = readdirSync(process.env.TMPDIR);
+const profile = readdirSync(process.env.TMPDIR).find((n) => n.startsWith("engine-chrome-"))!;
 console.log(dirname(readlinkSync(join(process.env.TMPDIR, profile, "SingletonSocket"))));
 view.close();
 console.log(readdirSync(process.env.TMPDIR).length);`,
@@ -1074,7 +1074,7 @@ const snapAfterCreateFail = getWebViewCleanupSnapshot();
 // 2. Open Chrome, then inject \`EIO\` on \`rmSync(profileDir)\` during \`view.close()\`:
 const view = await openWebView({ width: 100, height: 100, chrome: true });
 await view.navigate("data:text/html,ok");
-const [profileName] = readdirSync(process.env.TMPDIR);
+const profileName = readdirSync(process.env.TMPDIR).find((n) => n.startsWith("engine-chrome-"))!;
 const profileDir = join(process.env.TMPDIR, profileName);
 const socketFolder = dirname(readlinkSync(join(profileDir, "SingletonSocket")));
 
@@ -1190,7 +1190,7 @@ import { getWebViewCleanupSnapshot, openWebView } from ${webViewMod};
 
 const view = await openWebView({ width: 100, height: 100, chrome: true });
 await view.navigate("data:text/html,ok");
-const [profileName] = readdirSync(process.env.TMPDIR);
+const profileName = readdirSync(process.env.TMPDIR).find((n) => n.startsWith("engine-chrome-"))!;
 const profileDir = join(process.env.TMPDIR, profileName);
 const socketFolder = dirname(readlinkSync(join(profileDir, "SingletonSocket")));
 
@@ -1273,7 +1273,7 @@ import { basename, dirname, join } from "node:path";
 import { openWebView } from ${host};
 const view = await openWebView({ width: 100, height: 100, chrome: true });
 await view.navigate("data:text/html,page");
-const [profile] = readdirSync(process.env.TMPDIR);
+const profile = readdirSync(process.env.TMPDIR).find((n) => n.startsWith("engine-chrome-"))!;
 const link = join(process.env.TMPDIR, profile, "SingletonSocket");
 const own = dirname(readlinkSync(link));
 const other = ${other};
@@ -1416,7 +1416,7 @@ test("an empty folder that took the place of Chrome's own once the view is open 
 import { dirname, join } from "node:path";
 import { openWebView } from ${host};
 const view = await openWebView({ width: 100, height: 100, chrome: true });
-const [profile] = readdirSync(process.env.TMPDIR);
+const profile = readdirSync(process.env.TMPDIR).find((n) => n.startsWith("engine-chrome-"))!;
 const own = dirname(readlinkSync(join(process.env.TMPDIR, profile, "SingletonSocket")));
 const moved = \`\${own}-moved-\${crypto.randomUUID()}\`;
 renameSync(own, moved);

@@ -10,13 +10,12 @@ import {
   symlinkSync,
 } from "node:fs";
 import { mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { BunServices } from "@effect/platform-bun";
 import { runTest } from "@takten/core/testing";
-import { openWebView } from "@takten/tools-host";
+import { connectTcp, openWebView } from "@takten/tools-host";
 import { tryAcquireLease } from "@takten/tools-host/lease";
 import { Deferred, Effect, Fiber, FileSystem, Layer, Queue, Redacted, type Scope } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http";
@@ -992,8 +991,8 @@ async function sendRawHttpRequest(
   chunks: readonly string[],
   delayBetweenChunksMs = 0,
 ): Promise<{ readonly status: number; readonly raw: string }> {
+  const socket = await connectTcp({ host: "localhost", port });
   return new Promise((resolve, reject) => {
-    const socket = createConnection({ host: "localhost", port });
     let raw = "";
     let settled = false;
     const finish = () => {
@@ -1031,17 +1030,15 @@ async function sendRawHttpRequest(
       }
     });
 
-    socket.on("connect", () => {
-      (async () => {
-        for (let i = 0; i < chunks.length; i++) {
-          if (settled || socket.destroyed) return;
-          socket.write(chunks[i]!);
-          if (delayBetweenChunksMs > 0 && i < chunks.length - 1) {
-            await Bun.sleep(delayBetweenChunksMs);
-          }
+    (async () => {
+      for (let i = 0; i < chunks.length; i++) {
+        if (settled || socket.destroyed) return;
+        socket.write(chunks[i]!);
+        if (delayBetweenChunksMs > 0 && i < chunks.length - 1) {
+          await Bun.sleep(delayBetweenChunksMs);
         }
-      })().catch(() => {});
-    });
+      }
+    })().catch(() => {});
   });
 }
 

@@ -1,8 +1,8 @@
 import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { readdirSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { defineComponent, u32 } from "@takten/ecs";
 import { assetsPlugin } from "@takten/assets";
 import { createApp, type App, type AppOptions } from "@takten/core";
@@ -23,6 +23,7 @@ import { createTestGame, type BuildTarget } from "./testing";
 setDefaultTimeout(60_000);
 
 const temp = await mkdtemp(join(tmpdir(), "engine-testing-target-"));
+await symlink(resolve(import.meta.dir, "../node_modules"), join(temp, "node_modules"));
 afterAll(() => rm(temp, { recursive: true, force: true }));
 
 const AUTHORING = `import { ComponentRegistry } from "@takten/scene";
@@ -86,7 +87,6 @@ async function createOverlayProject(
         ...extraI18n,
       },
     }),
-    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }),
     "src/main.ts": MAIN_TS,
     "src/messages.ts": MESSAGES_MODULE,
     "src/authoring.ts": AUTHORING,
@@ -128,6 +128,10 @@ async function createOverlayProject(
   } finally {
     await Effect.runPromise(Scope.close(scope, Exit.void));
   }
+  await Bun.write(
+    join(root, "tsconfig.json"),
+    JSON.stringify({ extends: "./.takten/tsconfig.json" }),
+  );
   return root;
 }
 
@@ -144,12 +148,11 @@ test("createTestGame applies target i18n overlays in memory without modifying di
     readonly "ui.keep": never;
   }
 
+  // 1. Default createTestGame(dir) returns base locales/zh-CN.messages and locales/en.messages copy.
+  const baseGame = await createTestGame(root, { record: false });
   const { Texts } = (await import(join(root, "src/messages.ts"))) as {
     readonly Texts: I18nDef<OverlayMessageParams, "zh-CN", "en">;
   };
-
-  // 1. Default createTestGame(dir) returns base locales/zh-CN.messages and locales/en.messages copy.
-  const baseGame = await createTestGame(root, { record: false });
   try {
     const baseI18n = baseGame.app.get(Texts);
     expect(baseI18n.t("currency.bone")).toBe("骨头");
@@ -543,7 +546,6 @@ test("plugins with requires: ['tables'] mount and resolve Tables in createGameAp
       name: "requires-tables-e2e",
       tables: "src/tables.ts",
     }),
-    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }),
     "src/authoring.ts": AUTHORING,
     "src/tables.ts": `import { col, defineDatabase, defineTable } from "@takten/tables/schema";
 const weapons = defineTable("weapons", {
@@ -598,11 +600,15 @@ export const configure = (options: AppOptions) =>
   } finally {
     await Effect.runPromise(Scope.close(hostScope, Exit.void));
   }
+  await Bun.write(
+    join(tablesProjectRoot, "tsconfig.json"),
+    JSON.stringify({ extends: "./.takten/tsconfig.json" }),
+  );
 
+  const testGame = await createTestGame(tablesProjectRoot, { record: false });
   const mainMod = (await import(join(tablesProjectRoot, "src/main.ts"))) as {
     readonly observedDamage: number;
   };
-  const testGame = await createTestGame(tablesProjectRoot, { record: false });
   try {
     expect(mainMod.observedDamage).toBe(17);
     expect(testGame.app.plugins).toContain("tables");

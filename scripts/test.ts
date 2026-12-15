@@ -22,8 +22,14 @@ const root = realpathSync(resolve(import.meta.dir, ".."));
 const editor = "packages/tools/editor";
 const effectCheck = "packages/ecs/effect-check";
 const cpuCount = availableParallelism();
-const workspaceParallel = Math.max(4, Math.min(6, Math.floor(cpuCount / 2)));
-const editorParallel = Math.max(3, Math.min(4, Math.floor(cpuCount / 4)));
+const workspaceParallel = Math.max(3, Math.min(6, Math.floor(cpuCount / 2)));
+const editorParallel = Math.max(2, Math.min(4, Math.floor(cpuCount / 2)));
+const hasFlag = (flags: readonly string[], name: string) =>
+  flags.some((flag) => flag === name || flag.startsWith(`${name}=`));
+const orphanFlags = process.platform === "darwin" ? ["--no-orphans"] : [];
+const isCi = Boolean(process.env["CI"]);
+const DEFAULT_PARTITION_TIMEOUT_MS = isCi ? 12 * 60_000 : 0;
+const DEFAULT_IDLE_TIMEOUT_MS = isCi ? 3 * 60_000 : 0;
 const partitions: readonly Partition[] = [
   {
     name: "workspace",
@@ -85,9 +91,39 @@ const valueFlags = new Set([
   "--jsx-runtime",
 ]);
 
-function parseArgs(args: readonly string[]) {
+interface ParsedArgs {
+  readonly flags: readonly string[];
+  readonly targets: readonly string[];
+  readonly partitions: readonly string[];
+  readonly partitionTimeoutMs: number;
+  readonly idleTimeoutMs: number;
+}
+
+function parsePositiveMs(raw: string, flag: string): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    console.error(
+      `${flag} expects a non-negative millisecond duration, got ${JSON.stringify(raw)}.`,
+    );
+    process.exit(2);
+  }
+  return value;
+}
+
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  return parsePositiveMs(raw, name);
+}
+
+function parseArgs(args: readonly string[]): ParsedArgs {
   const flags: string[] = [];
   const targets: string[] = [];
+  const selectedPartitions: string[] = [];
+  let partitionTimeoutMs = envMs("TAKTEN_TEST_PARTITION_TIMEOUT_MS", DEFAULT_PARTITION_TIMEOUT_MS);
+  let idleTimeoutMs = envMs("TAKTEN_TEST_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS);
+  const validPartitions = new Set(partitions.map((p) => p.name));
+
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--") {
@@ -105,9 +141,35 @@ function parseArgs(args: readonly string[]) {
       process.exit(2);
     }
     let value = equals === -1 ? undefined : arg.slice(equals + 1);
-    if (value === undefined && valueFlags.has(flag)) {
+    if (
+      value === undefined &&
+      (flag === "--partition" ||
+        flag === "--partition-timeout" ||
+        flag === "--idle-timeout" ||
+        valueFlags.has(flag))
+    ) {
       value = args[++i];
       if (value === undefined) throw new Error(`${flag} requires a value`);
+    }
+    if (flag === "--partition") {
+      for (const name of (value ?? "").split(",").filter(Boolean)) {
+        if (!validPartitions.has(name)) {
+          console.error(
+            `Unknown partition ${JSON.stringify(name)}. Valid partitions: ${[...validPartitions].join(", ")}.`,
+          );
+          process.exit(2);
+        }
+        if (!selectedPartitions.includes(name)) selectedPartitions.push(name);
+      }
+      continue;
+    }
+    if (flag === "--partition-timeout") {
+      partitionTimeoutMs = parsePositiveMs(value ?? "", flag);
+      continue;
+    }
+    if (flag === "--idle-timeout") {
+      idleTimeoutMs = parsePositiveMs(value ?? "", flag);
+      continue;
     }
     // Bun accepts an optional number for these flags in the equals form.
     if (value === undefined && (flag === "--bail" || flag === "--parallel")) {
@@ -132,7 +194,7 @@ function parseArgs(args: readonly string[]) {
     }
     flags.push(value === undefined ? flag : `${flag}=${value}`);
   }
-  return { flags, targets };
+  return { flags, targets, partitions: selectedPartitions, partitionTimeoutMs, idleTimeoutMs };
 }
 
 function containsPath(dir: string, path: string): boolean {
@@ -145,12 +207,15 @@ function containsPath(dir: string, path: string): boolean {
   );
 }
 
-function selectPartitions({ flags, targets }: ReturnType<typeof parseArgs>): Partition[] {
+function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Partition[] {
   const selected = targets.map((target) => {
     const path = resolve(target);
     return { path: existsSync(path) ? realpathSync(path) : undefined, target };
   });
-  return partitions.flatMap((partition) => {
+  const partitionPool =
+    only.length > 0 ? partitions.filter((partition) => only.includes(partition.name)) : partitions;
+  const userParallel = hasFlag(flags, "--parallel");
+  return partitionPool.flatMap((partition) => {
     const matching = selected.flatMap(({ path, target }) => {
       if (path === undefined) return [target];
       const owner = partitions.slice(1).find((candidate) => containsPath(candidate.cwd, path));
@@ -159,10 +224,13 @@ function selectPartitions({ flags, targets }: ReturnType<typeof parseArgs>): Par
       return containsPath(path, partition.cwd) ? [partition.cwd] : [];
     });
     if (selected.length > 0 && matching.length === 0) return [];
+    const defaultArgs = userParallel
+      ? partition.args.filter((arg) => !arg.startsWith("--parallel"))
+      : partition.args;
     return [
       {
         ...partition,
-        args: [...flags, ...partition.args, ...(matching.length > 0 ? ["--", ...matching] : [])],
+        args: [...defaultArgs, ...flags, ...(matching.length > 0 ? ["--", ...matching] : [])],
       },
     ];
   });
@@ -194,6 +262,7 @@ function parseSummaryCounts(text: string): { pass: number; fail: number; skip: n
 async function streamAndCapture(
   stream: ReadableStream<Uint8Array>,
   target: NodeJS.WriteStream,
+  onChunk: () => void,
 ): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -201,6 +270,7 @@ async function streamAndCapture(
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
+    onChunk();
     target.write(value);
     tail += decoder.decode(value, { stream: true });
     if (tail.length > 8192) tail = tail.slice(-4096);
@@ -235,10 +305,11 @@ for (const [signal, code] of [
 async function runPartition(
   partition: Partition,
   env: Record<string, string>,
+  limits: { readonly partitionTimeoutMs: number; readonly idleTimeoutMs: number },
 ): Promise<PartitionResult> {
   const start = performance.now();
-  const args = [process.execPath, "test", "--no-orphans", ...partition.args];
-  console.log(`\n=== [${partition.name}] running ===`);
+  const args = [process.execPath, "test", ...orphanFlags, ...partition.args];
+  console.log(`\n=== [${partition.name}] running (${new Date().toISOString()}) ===`);
   const child = Bun.spawn(args, {
     cwd: partition.cwd,
     env,
@@ -247,22 +318,73 @@ async function runPartition(
     stderr: "pipe",
   });
   activeChildren.add(child);
+  let lastActivityAt = performance.now();
+  let lastHeartbeatAt = lastActivityAt;
+  let timedOutReason: string | undefined;
+  const markActivity = () => {
+    lastActivityAt = performance.now();
+  };
+  const watchdog = setInterval(() => {
+    const now = performance.now();
+    const elapsedMs = now - start;
+    const idleMs = now - lastActivityAt;
+    if (isCi && now - lastHeartbeatAt >= 60_000) {
+      lastHeartbeatAt = now;
+      console.log(
+        `=== [${partition.name}] still running (${(elapsedMs / 1000).toFixed(0)}s elapsed, ${(idleMs / 1000).toFixed(0)}s since last output) ===`,
+      );
+    }
+    if (limits.partitionTimeoutMs > 0 && elapsedMs > limits.partitionTimeoutMs) {
+      timedOutReason = `partition timeout exceeded (${Math.round(limits.partitionTimeoutMs / 1000)}s)`;
+    } else if (limits.idleTimeoutMs > 0 && idleMs > limits.idleTimeoutMs) {
+      timedOutReason = `idle output timeout exceeded (${Math.round(limits.idleTimeoutMs / 1000)}s without output)`;
+    } else {
+      return;
+    }
+    clearInterval(watchdog);
+    console.error(`\n=== [${partition.name}] ABORTED: ${timedOutReason} ===`);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Child already exited.
+    }
+    setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Child already exited.
+      }
+    }, 3000).unref();
+  }, 5000);
+  watchdog.unref();
 
-  const [stdoutTail, stderrTail, code] = await Promise.all([
-    streamAndCapture(child.stdout, process.stdout),
-    streamAndCapture(child.stderr, process.stderr),
-    child.exited,
-  ]);
-  activeChildren.delete(child);
+  let stdoutTail = "";
+  let stderrTail = "";
+  let code = 1;
+  try {
+    [stdoutTail, stderrTail, code] = await Promise.all([
+      streamAndCapture(child.stdout, process.stdout, markActivity),
+      streamAndCapture(child.stderr, process.stderr, markActivity),
+      child.exited,
+    ]);
+  } finally {
+    clearInterval(watchdog);
+    activeChildren.delete(child);
+  }
 
   const durationMs = performance.now() - start;
   const counts = parseSummaryCounts(`${stdoutTail}\n${stderrTail}`);
+  const finalCode = timedOutReason ? 124 : code;
+  console.log(
+    `\n=== [${partition.name}] finished in ${(durationMs / 1000).toFixed(2)}s [exit ${finalCode}] ===`,
+  );
   const empty =
-    code === 1 &&
+    !timedOutReason &&
+    finalCode === 1 &&
     counts.fail === 0 &&
     (/^error: regex .* matched 0 tests\. Searched \d+ files? /m.test(stderrTail) ||
       /^The following filters did not match any test files:$/m.test(stderrTail));
-  return { name: partition.name, code, durationMs, ...counts, empty };
+  return { name: partition.name, code: finalCode, durationMs, ...counts, empty };
 }
 
 const extraArgs = process.argv.slice(2);
@@ -275,7 +397,7 @@ const nameFiltered = selection.flags.some((flag) =>
   const results: PartitionResult[] = [];
   const totalStart = performance.now();
   for (const partition of selectPartitions(selection)) {
-    const result = await runPartition(partition, env);
+    const result = await runPartition(partition, env, selection);
     results.push(result);
   }
   const totalSec = ((performance.now() - totalStart) / 1000).toFixed(2);
