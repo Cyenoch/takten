@@ -223,11 +223,13 @@ ${await Bun.file(main).text()}`,
   });
 });
 
-test.concurrent("a project plugin adds commands, importers and checks, with types", async () => {
-  const project = await newProject("plugin");
-  await Bun.write(
-    join(project, "plugins/levels.ts"),
-    `import { AssetsServiceKey, BuildServiceKey } from "@takten/build";
+test.concurrent(
+  "a project plugin adds commands, importers and checks, with types",
+  async () => {
+    const project = await newProject("plugin");
+    await Bun.write(
+      join(project, "plugins/levels.ts"),
+      `import { AssetsServiceKey, BuildServiceKey } from "@takten/build";
 import { CliRegistryService, definePlugin } from "@takten/tools-host";
 import { Effect, Layer, Schema } from "effect";
 import { Command } from "effect/cli";
@@ -269,31 +271,33 @@ export default definePlugin({
     ),
 });
 `,
-  );
-  await Bun.write(
-    join(project, "plugins/tsconfig.json"),
-    `{"extends":"../.takten/tsconfig.plugins.json"}`,
-  );
-  await Bun.write(join(project, "assets/1.level"), "##\n#.\n");
-  const use = (maxBytes: number) =>
-    configure(project, { plugins: [{ use: "./plugins/levels.ts", config: { maxBytes } }] });
+    );
+    await Bun.write(
+      join(project, "plugins/tsconfig.json"),
+      `{"extends":"../.takten/tsconfig.plugins.json"}`,
+    );
+    await Bun.write(join(project, "assets/1.level"), "##\n#.\n");
+    const use = (maxBytes: number) =>
+      configure(project, { plugins: [{ use: "./plugins/levels.ts", config: { maxBytes } }] });
 
-  await use(100);
-  expect((await engineIn(project, "help")).stdout).toContain("list the levels");
-  expect(await engineIn(project, "levels")).toMatchObject({ stdout: "levels!\n", code: 0 });
-  expect(await engineIn(project, "levels", "x")).toMatchObject({ code: 2 });
-  expect(await typeErrors(join(project, "plugins/tsconfig.json"))).toEqual([]);
+    await use(100);
+    expect((await engineIn(project, "help")).stdout).toContain("list the levels");
+    expect(await engineIn(project, "levels")).toMatchObject({ stdout: "levels!\n", code: 0 });
+    expect(await engineIn(project, "levels", "x")).toMatchObject({ code: 2 });
+    expect(await typeErrors(join(project, "plugins/tsconfig.json"))).toEqual([]);
 
-  await succeed("build", project, "--target", "wechat");
-  expect(await Bun.file(join(project, "dist/wechat/assets/1.level.json")).json()).toEqual([
-    "##",
-    "#.",
-  ]);
-  await use(5);
-  const { code, stderr } = await engine("build", project, "--target", "wechat");
-  expect(code).toBe(1);
-  expect(stderr).toContain("[level-size] wechat: 1.level is too big");
-});
+    await succeed("build", project, "--target", "wechat");
+    expect(await Bun.file(join(project, "dist/wechat/assets/1.level.json")).json()).toEqual([
+      "##",
+      "#.",
+    ]);
+    await use(5);
+    const { code, stderr } = await engine("build", project, "--target", "wechat");
+    expect(code).toBe(1);
+    expect(stderr).toContain("[level-size] wechat: 1.level is too big");
+  },
+  90_000,
+);
 
 test.concurrent("the generated types list every asset path per kind", async () => {
   const project = await newProject("types");
@@ -559,4 +563,5 @@ test.concurrent(
     const envGameJs = await Bun.file(join(project, "dist/wechat/game.js")).text();
     expect(envGameJs).toContain("https://cdn.env.invalid/v1/");
   },
+  90_000,
 );

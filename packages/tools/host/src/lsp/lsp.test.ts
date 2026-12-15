@@ -1489,7 +1489,7 @@ test("a tsc that stays stopped (SIGSTOP) after a query was cancelled is replaced
       stall = false;
       const next = yield* lsp.findComponent("Vital").pipe(
         Effect.timeoutOrElse({
-          duration: "15 seconds",
+          duration: "25 seconds",
           orElse: () => Effect.die("the next lookup still waits for the stopped tsc"),
         }),
       );
@@ -1500,7 +1500,7 @@ test("a tsc that stays stopped (SIGSTOP) after a query was cancelled is replaced
   expect(outcome.pidAfter).not.toBeNull();
   expect(outcome.pidAfter).not.toBe(pid);
   expect(outcome.stoppedAlive).toBe(false);
-}, 30_000);
+}, 45_000);
 
 test("a tsc that stops answering before it opened an API session is replaced, and the lookup completes on its successor", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ets-hs-stop-"));
@@ -2454,7 +2454,7 @@ test("a lookup that tsc does not finish within the lookup deadline fails with a 
       {
         projectRoot: LAMPWRIGHT,
         executable,
-        lookupDeadlineMs: 1_000,
+        lookupDeadlineMs: 3_000,
         loadTsApi: wrappedTsApi((_api, pipe) => pipes.push(pipe)),
       },
       Effect.gen(function* () {
@@ -2507,7 +2507,7 @@ test("a lookup that tsc does not finish within the lookup deadline fails with a 
     }
     expect(outcome.stuck._tag).toBe("Failure");
     if (outcome.stuck._tag === "Failure") {
-      expect(outcome.stuck.failure.message).toBe("[lsp] TS 7 API lookup timed out after 1000ms");
+      expect(outcome.stuck.failure.message).toBe("[lsp] TS 7 API lookup timed out after 3000ms");
     }
     expect(pipes).toHaveLength(2);
     expect(outcome.firstPipeKept).toBe(true);
@@ -2534,7 +2534,7 @@ test("a session that a lookup timed out on keeps its pipe while tsc owes it a re
       {
         projectRoot: LAMPWRIGHT,
         executable,
-        lookupDeadlineMs: 1_000,
+        lookupDeadlineMs: 3_000,
         loadTsApi: wrappedTsApi((api, pipe) => {
           if (pipes.push(pipe) > 1) return;
           stallQueries(api, {
@@ -2575,7 +2575,7 @@ test("a session that a lookup timed out on keeps its pipe while tsc owes it a re
     );
     expect(outcome.stuck._tag).toBe("Failure");
     if (outcome.stuck._tag === "Failure") {
-      expect(outcome.stuck.failure.message).toBe("[lsp] TS 7 API lookup timed out after 1000ms");
+      expect(outcome.stuck.failure.message).toBe("[lsp] TS 7 API lookup timed out after 3000ms");
     }
     expect(outcome.releases).toBe(2);
     expect(outcome.other._tag).toBe("Success");

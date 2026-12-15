@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { Readable } from "node:stream";
@@ -24,14 +24,16 @@ const root = realpathSync(resolve(import.meta.dir, ".."));
 const editor = "packages/tools/editor";
 const effectCheck = "packages/ecs/effect-check";
 const cpuCount = availableParallelism();
-const workspaceParallel = Math.max(3, Math.min(6, Math.floor(cpuCount / 2)));
+const isTruthyEnv = (value: string | undefined): boolean =>
+  value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
+const isCi = isTruthyEnv(process.env["CI"]);
+const workspaceParallel = isCi
+  ? Math.max(2, Math.min(4, Math.floor(cpuCount / 2)))
+  : Math.max(3, Math.min(6, Math.floor(cpuCount / 2)));
 const editorParallel = Math.max(2, Math.min(4, Math.floor(cpuCount / 2)));
 const hasFlag = (flags: readonly string[], name: string) =>
   flags.some((flag) => flag === name || flag.startsWith(`${name}=`));
 const orphanFlags = process.platform === "darwin" ? ["--no-orphans"] : [];
-const isTruthyEnv = (value: string | undefined): boolean =>
-  value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
-const isCi = isTruthyEnv(process.env["CI"]);
 const CI_DEFAULT_TEST_TIMEOUT_MS = 20_000;
 const DEFAULT_PARTITION_TIMEOUT_MS = isCi ? 12 * 60_000 : 0;
 const DEFAULT_IDLE_TIMEOUT_MS = isCi ? 3 * 60_000 : 0;
@@ -228,6 +230,93 @@ function containsPath(dir: string, path: string): boolean {
   );
 }
 
+export function parseShardFlag(
+  raw: string,
+): { readonly index: number; readonly total: number } | null {
+  const match = /^(\d+)\/(\d+)$/.exec(raw.trim());
+  if (!match) return null;
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  if (
+    !Number.isSafeInteger(index) ||
+    !Number.isSafeInteger(total) ||
+    total < 1 ||
+    index < 1 ||
+    index > total
+  ) {
+    return null;
+  }
+  return { index, total };
+}
+
+const WORKSPACE_TEST_GLOB = new Bun.Glob("**/*{.test.,.spec.,_test.,_spec.}{ts,tsx,js,jsx}");
+const HEAVY_WORKSPACE_PREFIXES = [
+  "packages/tools/cli/tests/",
+  "packages/tools/host/src/lsp/",
+  "packages/tools/desktop/",
+  "packages/tools/host/src/",
+  "packages/tools/media/tests/",
+  "packages/tools/build/",
+  "examples/",
+] as const;
+
+export function discoverWorkspaceTestFiles(workspaceRoot: string = root): string[] {
+  const files: string[] = [];
+  for (const rawPath of WORKSPACE_TEST_GLOB.scanSync({ cwd: workspaceRoot })) {
+    const file = rawPath.replaceAll("\\", "/");
+    if (
+      file.startsWith(".git/") ||
+      file.includes("/.git/") ||
+      file === "node_modules" ||
+      file.includes("node_modules/") ||
+      file.includes("/.takten/") ||
+      file.includes("/dist/") ||
+      file.startsWith(`${editor}/`) ||
+      file.startsWith(`${effectCheck}/`)
+    ) {
+      continue;
+    }
+    files.push(file);
+  }
+  files.sort();
+  return files;
+}
+
+/**
+ * Distributes workspace test files across `total` shards cleanly and deterministically using
+ * tier-grouped size-descending snake-draft ordering so heavy subprocess/browser/LSP suites never pile onto one shard.
+ */
+export function balanceWorkspaceShards(
+  files: readonly string[],
+  total: number,
+  workspaceRoot: string = root,
+): string[][] {
+  const shards: string[][] = Array.from({ length: total }, () => []);
+  const ranked = files.map((file) => {
+    const tier = HEAVY_WORKSPACE_PREFIXES.findIndex((prefix) => file.startsWith(prefix));
+    let size = 0;
+    try {
+      size = statSync(resolve(workspaceRoot, file)).size;
+    } catch {
+      size = 0;
+    }
+    return {
+      file,
+      tier: tier === -1 ? HEAVY_WORKSPACE_PREFIXES.length : tier,
+      size,
+    };
+  });
+  ranked.sort((a, b) => a.tier - b.tier || b.size - a.size || a.file.localeCompare(b.file));
+  for (let i = 0; i < ranked.length; i++) {
+    const row = Math.floor(i / total);
+    const col = i % total;
+    const bucket = row % 2 === 0 ? col : total - 1 - col;
+    shards[bucket]!.push(ranked[i]!.file);
+  }
+  for (const shard of shards) shard.sort();
+  return shards;
+}
+
 export function withCiDefaultTimeout(
   args: readonly string[],
   flags: readonly string[],
@@ -247,6 +336,12 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
   const partitionPool =
     only.length > 0 ? partitions.filter((partition) => only.includes(partition.name)) : partitions;
   const userParallel = hasFlag(flags, "--parallel");
+  const shardFlag = flags.find((flag) => flag.startsWith("--shard="));
+  const parsedShard = shardFlag ? parseShardFlag(shardFlag.slice("--shard=".length)) : null;
+  if (shardFlag && parsedShard === null) {
+    console.error(`--shard expects <index>/<total> with 1 <= index <= total, got ${shardFlag}.`);
+    process.exit(2);
+  }
   return partitionPool.flatMap((partition) => {
     const matching = selected.flatMap(({ path, target }) => {
       if (path === undefined) return [target];
@@ -259,6 +354,22 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
     const defaultArgs = userParallel
       ? partition.args.filter((arg) => !arg.startsWith("--parallel"))
       : partition.args;
+    if (partition.name === "workspace" && matching.length === 0 && parsedShard !== null) {
+      const shardFiles =
+        balanceWorkspaceShards(discoverWorkspaceTestFiles(root), parsedShard.total, root)[
+          parsedShard.index - 1
+        ] ?? [];
+      const nonShardFlags = flags.filter((flag) => !flag.startsWith("--shard="));
+      return [
+        {
+          ...partition,
+          args: [
+            ...withCiDefaultTimeout([...defaultArgs, ...nonShardFlags], nonShardFlags),
+            ...(shardFiles.length > 0 ? ["--", ...shardFiles] : ["--pass-with-no-tests"]),
+          ],
+        },
+      ];
+    }
     return [
       {
         ...partition,

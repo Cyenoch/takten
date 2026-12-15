@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 
-import { runWithWatchdog, withCiDefaultTimeout } from "./test";
+import {
+  balanceWorkspaceShards,
+  discoverWorkspaceTestFiles,
+  parseShardFlag,
+  runWithWatchdog,
+  withCiDefaultTimeout,
+} from "./test";
 
 function isAlive(pid: number): boolean {
   try {
@@ -148,4 +154,30 @@ test("withCiDefaultTimeout adds --timeout=20000 only in CI when --timeout is omi
     "--timeout=9000",
   ]);
   expect(withCiDefaultTimeout(["--parallel=4"], [], false)).toEqual(["--parallel=4"]);
+});
+
+test("balanceWorkspaceShards covers 100% of workspace test files with zero duplicates or drops and spreads heavy suites", () => {
+  const files = discoverWorkspaceTestFiles();
+  expect(files.length).toBeGreaterThan(300);
+  const shards = balanceWorkspaceShards(files, 4);
+  expect(shards).toHaveLength(4);
+  for (const shard of shards) {
+    expect(shard.length).toBeGreaterThan(0);
+  }
+  const flattened = shards.flat();
+  expect(new Set(flattened).size).toBe(files.length);
+  expect([...flattened].sort()).toEqual([...files].sort());
+
+  // Heavy suites must be spread across shards instead of co-locating on one shard.
+  const cliCounts = shards.map(
+    (shard) => shard.filter((f) => f.startsWith("packages/tools/cli/tests/")).length,
+  );
+  expect(Math.max(...cliCounts) - Math.min(...cliCounts)).toBeLessThanOrEqual(1);
+  const lspCounts = shards.map(
+    (shard) => shard.filter((f) => f.startsWith("packages/tools/host/src/lsp/")).length,
+  );
+  expect(lspCounts).toEqual([1, 1, 1, 1]);
+  expect(parseShardFlag("2/4")).toEqual({ index: 2, total: 4 });
+  expect(parseShardFlag("0/4")).toBeNull();
+  expect(parseShardFlag("5/4")).toBeNull();
 });
