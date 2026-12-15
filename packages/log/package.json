@@ -1,0 +1,26 @@
+{
+  "name": "@takten/log",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Logging conventions over LogTape: categories, runtime levels, step indices, redaction, and sinks for overlays and collection.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./effect": {
+      "types": "./src/effect/index.ts",
+      "default": "./src/effect/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/core": "workspace:*",
+    "@logtape/logtape": "2.4.3",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/ecs": "workspace:*"
+  }
+}

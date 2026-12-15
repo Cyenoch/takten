@@ -1,0 +1,27 @@
+{
+  "name": "@takten/example-mapmaker",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Sample: tile maps made by rules, in the editor and while the game runs.",
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/procgen": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/render-pixi": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/transform": "workspace:*"
+  },
+  "devDependencies": {
+    "@takten/build": "workspace:*"
+  }
+}

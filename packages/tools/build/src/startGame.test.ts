@@ -1,0 +1,513 @@
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
+import { defineComponent, u32 } from "@takten/ecs";
+import { Assets, assetsPlugin } from "@takten/assets";
+import { createApp, type AppOptions } from "@takten/core";
+import {
+  downloadError,
+  Platform,
+  PlatformError,
+  statusError,
+  WebGL2Error,
+  type PlatformApi,
+  type StartState,
+  type StartText,
+} from "@takten/platform";
+import { Headless, headlessPlatform } from "@takten/platform/headless";
+import { DEFAULT_LAYERS, Render, RenderBase, WebGPUError } from "@takten/render";
+import { buildScene, ComponentRegistry, parseDocument } from "@takten/scene";
+import { Transform2D, transformPlugin } from "@takten/transform";
+import { Context, Duration, Effect, Exit, Fiber, Layer, Scope } from "effect";
+import { TestClock } from "effect/testing";
+
+import { runDev } from "./runtime/dev";
+import type { Start } from "./runtime/start/start";
+import { startGame } from "./runtime/startGame";
+
+const openScopes: Scope.Closeable[] = [];
+
+beforeEach(() => {
+  // The failures are written to the log, which is not what is tested.
+  spyOn(console, "error").mockImplementation(() => {});
+  spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(async () => {
+  for (const scope of openScopes.splice(0)) {
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
+  jest.restoreAllMocks();
+});
+
+const Look = defineComponent("StartLook", { picture: u32(0) });
+const Ground = defineComponent("StartGround", { map: u32(0) });
+const registry = new ComponentRegistry()
+  .register(Transform2D)
+  .register(Look, { fields: { picture: { asset: "texture", inSteps: false } } })
+  .register(Ground, { fields: { map: { asset: "map", inSteps: true } } });
+
+const FILE = "room.scene";
+const ENTITIES = {
+  a: { Transform2D: {}, StartLook: { picture: "a.png" } },
+  b: { Transform2D: {}, StartLook: { picture: "b.png" } },
+  ground: { Transform2D: {}, StartGround: { map: "room.map" } },
+};
+const documents = new Map([
+  [FILE, parseDocument(JSON.stringify({ entities: ENTITIES }), FILE, registry)],
+]);
+const scene = buildScene(FILE, { documents, registry });
+const options = { documents: { [FILE]: scene }, startScene: FILE, names: {} };
+
+/** Every text is its own name. */
+const texts = new Proxy({} as Record<StartText, string>, { get: (_, key) => key });
+
+async function settle() {
+  for (let i = 0; i < 100; i++) await Promise.resolve();
+}
+
+/** Throws or waits instead of answering with the file. */
+type Network = (path: string) => Promise<void> | void;
+
+class StartupRender extends RenderBase {
+  constructor(private readonly waitForDrawable: () => Promise<void>) {
+    super(DEFAULT_LAYERS, { width: 320, height: 180, pixelRatio: 1 });
+  }
+
+  override prepare(onProgress?: (fraction: number) => void) {
+    const wait = this.waitForDrawable;
+    return Effect.gen(function* () {
+      yield* Effect.promise(wait);
+      onProgress?.(0.5);
+      yield* Effect.promise(wait);
+      onProgress?.(1);
+    });
+  }
+
+  override textureSize() {
+    return undefined;
+  }
+
+  override screenshot() {
+    return Effect.fail(new PlatformError({ detail: "headless probe" }));
+  }
+}
+
+/** A player whose game loads `engine.wasm` in `configure`, and the files of the room with the registry. */
+function play(
+  network: Network = () => {},
+  {
+    draw = () => {},
+    kinds = ["texture", "map"],
+    render = undefined as StartupRender | undefined,
+    /** The file that needs `golden.egg`, of a kind that nothing loads. */
+    needsEgg = "",
+  } = {},
+) {
+  const asked: string[] = [];
+  const scope = Scope.makeUnsafe();
+  openScopes.push(scope);
+  const layer = Layer.mergeAll(
+    headlessPlatform({
+      async readFile(path) {
+        asked.push(path);
+        await network(path);
+        return new Uint8Array([1]);
+      },
+    }),
+    TestClock.layer(),
+  );
+  const ctx = Effect.runSync(Layer.buildWithScope(layer, scope));
+  const platform = Context.get(ctx, Headless);
+  const counts = { configured: 0, drawn: 0, disposed: 0 };
+  let files: PlatformApi = platform;
+  const game = {
+    inputs: [],
+    configure(appOptions: AppOptions) {
+      return Effect.gen(function* () {
+        files = yield* Platform;
+        counts.configured++;
+        yield* files.fetchBytes("engine.wasm");
+        const builder = createApp({ ...appOptions, maxEntities: 16 })
+          .use(transformPlugin)
+          .use(assetsPlugin)
+          .component(Look, Ground)
+          .layer(
+            Layer.effectDiscard(
+              Effect.addFinalizer(() => Effect.sync(() => void counts.disposed++)),
+            ),
+          )
+          .startup((app) => {
+            const assets = app.get(Assets);
+            for (const kind of kinds) {
+              assets.setLoader(kind, {
+                load: (path, needs) =>
+                  Effect.gen(function* () {
+                    yield* files.fetchBytes(path);
+                    if (path === needsEgg) needs(() => assets.byPath("egg", "golden.egg"));
+                  }),
+                unload() {},
+              });
+            }
+          })
+          .frame("draw", () => () => {
+            draw();
+            counts.drawn++;
+          });
+        if (render) {
+          builder.provide(Render, {
+            backend: "startup-probe",
+            capabilities: { deterministic: true, rollback: true, presentationOnly: true },
+            layer: Layer.succeed(Render, render),
+          });
+        }
+        return builder;
+      });
+    },
+  };
+  const states: StartState[] = [];
+  const start: Start = {
+    texts,
+    show: (state) => void states.push(state),
+    takeOver() {},
+    restart() {},
+  };
+  const fiber = Effect.runForkWith(ctx)(startGame(game, options, start).pipe(Scope.provide(scope)));
+  const result = Effect.runPromiseWith(ctx)(Fiber.join(fiber)).then(
+    () => "plays",
+    (error: Error) => error.message,
+  );
+  const last = () => states.at(-1) as StartState;
+  return {
+    platform,
+    /** What the game loads with, also later. */
+    files: () => files,
+    counts,
+    asked,
+    states,
+    last,
+    result,
+    close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+    answer: (next: Network) => void (network = next),
+    /** Lets this many seconds pass, with their display frames. */
+    async wait(seconds: number) {
+      await settle();
+      for (let i = 0; i < seconds; i++) {
+        await Effect.runPromiseWith(ctx)(TestClock.adjust(Duration.seconds(1)));
+        await settle();
+        platform.clock.advance(16);
+        await settle();
+      }
+    },
+    failed() {
+      const state = last();
+      if (state.status !== "failed") throw new Error(`the start has not failed: ${state.status}`);
+      return state;
+    },
+  };
+}
+
+const offline = () => {
+  throw downloadError("network", "no answer");
+};
+const notFound = (path: string) => (asked: string) => {
+  if (asked === path) throw statusError(path, 404);
+};
+
+test("a slow start shows its progress, which never goes back, until the first picture is drawn", async () => {
+  const arrive: (() => void)[] = [];
+  const start = play(() => new Promise((resolve) => void arrive.push(resolve)));
+  await start.wait(1);
+  while (arrive.length > 0) {
+    arrive.shift()?.();
+    await settle();
+  }
+  expect(start.counts.drawn).toBe(0);
+  const progress = start.states.map((s) => (s.status === "loading" ? s.progress : -1));
+  expect(progress).toEqual([...progress].sort((a, b) => a - b));
+  expect(progress[0]).toBe(0);
+  expect(new Set(progress).size).toBeGreaterThan(3);
+  expect(progress.at(-1)).toBeLessThan(1);
+
+  start.platform.clock.advance(16);
+  await settle();
+  expect(start.counts.drawn).toBe(1);
+  expect(start.states.at(-2)).toEqual({ status: "loading", progress: 1 });
+  expect(start.last()).toEqual({ status: "started" });
+  expect(await start.result).toBe("plays");
+});
+
+test("completed warmup work advances startup before the first frame", async () => {
+  const drawables: (() => void)[] = [];
+  const render = new StartupRender(() => new Promise((resolve) => void drawables.push(resolve)));
+  const start = play(undefined, { render });
+  const progress = () => {
+    const state = start.last();
+    if (state.status !== "loading") throw new Error(`expected loading, got ${state.status}`);
+    return state.progress;
+  };
+
+  await start.wait(1);
+  const beforeWarmup = progress();
+  drawables.shift()?.();
+  await start.wait(1);
+  const duringWarmup = progress();
+  expect(duringWarmup).toBeGreaterThan(beforeWarmup);
+  expect(start.counts.drawn).toBe(0);
+
+  drawables.shift()?.();
+  await settle();
+  expect(progress()).toBeGreaterThan(duringWarmup);
+  expect(progress()).toBeLessThan(1);
+  expect(start.counts.drawn).toBe(0);
+  start.platform.clock.advance(16);
+  expect(await start.result).toBe("plays");
+  expect(start.last()).toEqual({ status: "started" });
+});
+
+// The registry would try its files again by itself, and nobody else does it for the other one.
+test.each(["engine.wasm", "a.png"])(
+  "a start that lost the network at %s says so, and goes on when it is back",
+  async (lost) => {
+    const start = play((path) => (path === lost ? offline() : undefined));
+    await start.wait(5);
+    expect(start.last()).toMatchObject({
+      status: "loading",
+      problem: { reason: "network", text: "network" },
+    });
+    start.answer(() => {});
+    start.platform.goOnline();
+    await start.wait(1);
+    expect(start.last()).toEqual({ status: "started" });
+    expect(start.counts.configured).toBe(1);
+  },
+);
+
+test.each(["engine.wasm", "a.png"])(
+  "after a minute without %s the player starts the next attempt, and only one game",
+  async (lost) => {
+    const start = play((path) => (path === lost ? offline() : undefined));
+    await start.wait(70);
+    const { problem, retry } = start.failed();
+    expect(problem).toEqual({ reason: "network", text: "network" });
+    const attempts = () => start.asked.filter((path) => path === lost).length;
+    const before = attempts();
+    await start.wait(300);
+    expect(attempts()).toBe(before);
+
+    start.answer(() => {});
+    retry?.();
+    retry?.();
+    await start.wait(1);
+    expect(attempts()).toBe(before + 1);
+    expect(start.last()).toEqual({ status: "started" });
+    expect(start.counts.configured).toBe(1);
+    expect(start.counts.disposed).toBe(0);
+  },
+);
+
+test("one press tries all files again that wait, and nothing fails in between", async () => {
+  const start = play((path) => (path === "engine.wasm" ? undefined : offline()));
+  await start.wait(70);
+  const { retry } = start.failed();
+  const before = start.states.length;
+  start.answer(() => {});
+  retry?.();
+  await start.wait(1);
+  // A mini game would open another dialog for it, which nothing but the player can close.
+  expect(start.states.slice(before).map(({ status }) => status)).not.toContain("failed");
+  expect(start.last()).toEqual({ status: "started" });
+});
+
+test("a start that had stopped goes on by itself when the network is back", async () => {
+  const start = play(offline);
+  await start.wait(70);
+  expect(start.failed().problem.reason).toBe("network");
+  start.answer(() => {});
+  start.platform.goOnline();
+  await start.wait(1);
+  expect(start.last()).toEqual({ status: "started" });
+});
+
+test("what the game loads while it plays is its own business: no screen, and no attempts but its own", async () => {
+  const start = play();
+  await start.wait(1);
+  const shown = start.states.length;
+  start.answer(offline);
+  const before = start.asked.length;
+  const later = Effect.runPromise(start.files().fetchBytes("boss.png"));
+  expect(await later.catch((error: Error) => error.message)).toBe("no answer");
+  expect(start.asked).toHaveLength(before + 1);
+  expect(start.states).toHaveLength(shown);
+});
+
+test("a picture the server does not have is named at once, and the player can do without", async () => {
+  const start = play(notFound("b.png"));
+  await start.wait(1);
+  expect(start.failed().problem).toEqual({
+    reason: "brokenFile",
+    text: "brokenFile",
+    detail: "b.png",
+  });
+  start.failed().retry?.();
+  await start.wait(1);
+  expect(start.asked.filter((path) => path === "b.png")).toHaveLength(2);
+  expect(start.counts.drawn).toBe(0);
+  start.failed().playAnyway?.();
+  await start.wait(1);
+  expect(start.last()).toEqual({ status: "started" });
+});
+
+test("without a map the game cannot start, until the map is there", async () => {
+  const start = play(notFound("room.map"));
+  await start.wait(1);
+  const { problem, playAnyway, retry } = start.failed();
+  expect([problem.detail, playAnyway]).toEqual(["room.map", undefined]);
+  start.answer(() => {});
+  retry?.();
+  await start.wait(1);
+  expect(start.last()).toEqual({ status: "started" });
+});
+
+test("a file that the game needs to be built and the server does not have ends the start", async () => {
+  const start = play(notFound("engine.wasm"));
+  await start.wait(1);
+  expect(start.failed()).toMatchObject({
+    problem: { reason: "brokenFile", detail: "engine.wasm: 404" },
+    retry: expect.any(Function),
+  });
+  expect(await start.result).toBe("engine.wasm: 404");
+});
+
+test("a kind that no plugin loads stops the start at once, with its place in the scene and the plugin", async () => {
+  // Nobody has to wait for the map to read it.
+  const slow = (path: string) =>
+    path === "room.map" ? new Promise<void>(() => {}) : Promise.resolve();
+  const start = play(slow, { kinds: ["map"] });
+  await start.wait(1);
+  const missing = (path: string, entity: string) =>
+    `[game] nothing loads "${path}" of kind "texture" (${FILE}, entity "${entity}", StartLook.picture); ` +
+    "add a render backend, e.g. pixiRender of @takten/render-pixi";
+  const message = `${missing("a.png", "a")}\n${missing("b.png", "b")}`;
+  expect(start.failed().problem).toEqual({ reason: "error", text: "failed", detail: message });
+  expect(await start.result).toBe(message);
+  expect(start.counts).toMatchObject({ drawn: 0, disposed: 1 });
+});
+
+test("a file that comes with the next attempt and needs such a kind stops the start too", async () => {
+  const start = play(notFound("b.png"), { needsEgg: "b.png" });
+  await start.wait(1);
+  start.answer(() => {});
+  start.failed().retry?.();
+  await start.wait(1);
+  expect(await start.result).toBe(
+    '[game] nothing loads "golden.egg" of kind "egg" (asked for by code or by another file); ' +
+      'add the plugin that calls setLoader("egg", ...)',
+  );
+  expect(start.failed().problem.reason).toBe("error");
+});
+
+test("an error in the first picture is shown, and the game is gone", async () => {
+  const start = play(undefined, {
+    draw() {
+      throw new Error("no such shader");
+    },
+  });
+  await start.wait(1);
+  expect(start.failed().problem).toEqual({
+    reason: "error",
+    text: "failed",
+    detail: "no such shader",
+  });
+  expect(await start.result).toBe("no such shader");
+  expect(start.states).not.toContainEqual({ status: "started" });
+  expect(start.counts.disposed).toBe(1);
+});
+
+test.each([
+  ["WebGL2", new WebGL2Error({ platform: "wechat", problem: "system" }), "oldSystem"],
+  ["WebGPU", new WebGPUError({ reason: "no adapter" }), "noWebGPU"],
+])("players are told about missing %s, and the error still surfaces", async (_, refusal, text) => {
+  const states: StartState[] = [];
+  const game = {
+    inputs: [],
+    configure: () =>
+      Effect.succeed(
+        createApp().use({
+          name: "render",
+          build: (b) => void b.layer(Layer.effectDiscard(Effect.fail(refusal))),
+        }),
+      ),
+  };
+  const start: Start = {
+    texts,
+    show: (state) => void states.push(state),
+    takeOver() {},
+    restart() {},
+  };
+  const empty = { documents: { [FILE]: { ...scene, entities: [] } }, startScene: FILE, names: {} };
+  const result = Effect.runPromise(
+    startGame(game, empty, start).pipe(Effect.scoped, Effect.provide(headlessPlatform())),
+  );
+  await expect(result).rejects.toThrow(refusal.message);
+  expect(states.at(-1)).toEqual({ status: "failed", problem: { reason: "graphics", text } });
+});
+
+test("closing the scope of a running game stops its frame loop before disposing the World", async () => {
+  const release = play();
+  await release.wait(1);
+  release.platform.clock.advance(16);
+  const drawnBeforeClose = release.counts.drawn;
+  expect(drawnBeforeClose).toBeGreaterThan(1);
+
+  await release.close();
+  expect(release.counts.disposed).toBe(1);
+  expect(() => release.platform.clock.advance(16)).not.toThrow();
+  expect(release.counts.drawn).toBe(drawnBeforeClose);
+
+  const prevLocation = Reflect.get(globalThis, "location");
+  const prevSessionStorage = Reflect.get(globalThis, "sessionStorage");
+  Object.assign(globalThis, {
+    location: { search: "" },
+    sessionStorage: { getItem: () => null, removeItem() {}, setItem() {} },
+  });
+  try {
+    const devScope = Scope.makeUnsafe();
+    const ctx = Effect.runSync(Layer.buildWithScope(headlessPlatform(), devScope));
+    const platform = Context.get(ctx, Headless);
+    let devFrames = 0;
+    const devGame = {
+      inputs: [],
+      configure: (appOptions: AppOptions) =>
+        Effect.succeed(
+          createApp(appOptions)
+            .use(transformPlugin)
+            .frame("count", () => () => void devFrames++),
+        ),
+    };
+    const devStart: Start = { texts, show() {}, takeOver() {} };
+    const empty = {
+      documents: { [FILE]: { ...scene, entities: [] } },
+      startScene: FILE,
+      names: {},
+    };
+    const devFiber = Effect.runForkWith(ctx)(
+      runDev(devGame, empty, { contentHash: "a", codeHash: "b" }, devStart).pipe(
+        Scope.provide(devScope),
+      ),
+    );
+    await settle();
+    platform.clock.advance(16);
+    await Effect.runPromiseWith(ctx)(Fiber.join(devFiber));
+    platform.clock.advance(16);
+    const devBeforeClose = devFrames;
+    expect(devBeforeClose).toBeGreaterThan(1);
+
+    await Effect.runPromise(Scope.close(devScope, Exit.void));
+    expect(() => platform.clock.advance(16)).not.toThrow();
+    expect(devFrames).toBe(devBeforeClose);
+  } finally {
+    if (prevLocation === undefined) Reflect.deleteProperty(globalThis, "location");
+    else Object.assign(globalThis, { location: prevLocation });
+    if (prevSessionStorage === undefined) Reflect.deleteProperty(globalThis, "sessionStorage");
+    else Object.assign(globalThis, { sessionStorage: prevSessionStorage });
+    Reflect.deleteProperty(globalThis, "engineHot");
+  }
+});

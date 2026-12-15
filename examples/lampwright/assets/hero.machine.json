@@ -1,0 +1,80 @@
+{
+  "parameters": {
+    "dash": "trigger",
+    "fallen": false,
+    "hurt": "trigger",
+    "speed": 0,
+    "strike": "trigger"
+  },
+  "start": "move",
+  "states": {
+    "dash": {
+      "clip": "hero-dash.clip.json"
+    },
+    "fallen": {
+      "clip": "hero-fallen.clip.json"
+    },
+    "move": {
+      "blend": {
+        "points": {
+          "idle": {
+            "clip": "hero-idle.clip.json",
+            "x": 0
+          },
+          "run": {
+            "clip": "hero-run.clip.json",
+            "x": 1
+          }
+        },
+        "x": "speed"
+      }
+    },
+    "strike": {
+      "clip": "hero-strike.clip.json"
+    }
+  },
+  "transitions": {
+    "dash": {
+      "from": "*",
+      "priority": 2,
+      "to": "dash",
+      "when": "dash"
+    },
+    "dashed": {
+      "atEnd": true,
+      "duration": 0.08,
+      "from": "dash",
+      "to": "move"
+    },
+    "fall": {
+      "duration": 0.05,
+      "from": "*",
+      "priority": 3,
+      "to": "fallen",
+      "when": "fallen"
+    },
+    "interrupted": {
+      "duration": 0.05,
+      "from": "strike",
+      "to": "move",
+      "when": "hurt"
+    },
+    "rise": {
+      "from": "fallen",
+      "to": "move",
+      "when": "!fallen"
+    },
+    "strike": {
+      "from": "*",
+      "priority": 1,
+      "to": "strike",
+      "when": "strike && !hurt"
+    },
+    "struck": {
+      "atEnd": true,
+      "duration": 0.08,
+      "from": "strike",
+      "to": "move"
+    }
+  }
+}

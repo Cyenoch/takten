@@ -1,0 +1,30 @@
+{
+  "name": "@takten/ecs",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Game-agnostic, deterministic Single-Arena TypeScript ECS with hybrid dense/sparse/tag storage and memcpy snapshots. The core entry has no dependencies; @takten/ecs/effect is an optional Effect 4 adapter.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./effect": {
+      "types": "./effect/index.ts",
+      "default": "./effect/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "peerDependencies": {
+    "effect": "4.2.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
+  }
+}

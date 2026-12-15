@@ -1,0 +1,14 @@
+{
+  "name": "@takten/signals",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Fine-grained reactivity without dependencies: signals, computeds, effects, and scopes that own them.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}

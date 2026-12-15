@@ -1,0 +1,67 @@
+export {
+  Saves,
+  defineSave,
+  diffSaves,
+  inspectSave,
+  savesPlugin,
+  writeSave,
+  type Inspection,
+  type SaveDifference,
+  type SaveKind,
+  type SavesServiceApi,
+} from "../../../../../features/save/src/index";
+
+export {
+  FakeServicesControl,
+  fakeServices,
+  type FakeCall,
+  type FakeServicesController,
+} from "../../../../../features/platform-services/src/fake";
+
+export {
+  AdBusyReason,
+  AdError,
+  Analytics,
+  CancelledReason,
+  CrashReporter,
+  DeniedReason,
+  DouyinError,
+  DouyinServices,
+  Entry,
+  HostFailureReason,
+  InterstitialAd,
+  InvalidStateReason,
+  Leaderboard,
+  LeaderboardError,
+  Login,
+  LoginError,
+  Payment,
+  PaymentError,
+  Privacy,
+  PrivacyDeniedReason,
+  PrivacyError,
+  Profile,
+  ProfileError,
+  RewardedAd,
+  Share,
+  ShareError,
+  SupersededReason,
+  TimedOutReason,
+  UnavailableReason,
+  Updates,
+  Vibration,
+  WechatArenaError,
+  WechatPosterTopicError,
+  WechatRecorderError,
+  WechatServices,
+} from "../../../../../features/platform-services/src/index";
+
+export { defineGameRpcClient } from "../../../../../api-client/src/rpc/index";
+export {
+  EditorVirtualRpcLayer,
+  type EditorVirtualRpcOptions,
+  type VirtualRpcCallContext,
+  type VirtualRpcCallRecord,
+  type VirtualRpcMockOverride,
+  type VirtualRpcOverrides,
+} from "../../../../../api-client/src/rpc/virtual";

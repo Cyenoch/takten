@@ -1,0 +1,50 @@
+{
+  "name": "@takten/tilemap",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Tile maps: tile sets, chunked layers on square, isometric and hexagonal grids, autotiling, editing operations and commands, colliders, navigation and occluders from tiles, Tiled and LDtk import.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    },
+    "./debug": {
+      "types": "./src/debug.ts",
+      "default": "./src/debug.ts"
+    },
+    "./editing": {
+      "types": "./src/editing/index.ts",
+      "default": "./src/editing/index.ts"
+    },
+    "./import": {
+      "types": "./src/import/index.ts",
+      "default": "./src/import/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/light2d": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/navigation": "workspace:*",
+    "@takten/particles": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/platform": "workspace:*"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@takten/release",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Archives releases with their source maps, resolves errors in minified code, and previews and uploads mini games.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@takten/build": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/tools-host": "workspace:*",
+    "@jridgewell/trace-mapping": "0.3.31",
+    "effect": "4.2.0"
+  }
+}

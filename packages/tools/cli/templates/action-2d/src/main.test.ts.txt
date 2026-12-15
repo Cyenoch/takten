@@ -1,0 +1,47 @@
+import { expect, test } from "bun:test";
+import { With } from "@takten/ecs";
+import { createTestGame } from "@takten/build/testing";
+import { Transform2D } from "@takten/transform";
+
+import { ArenaState, Hero } from "./components";
+
+test("hero collects gems along the arena and stops at Box2D tilemap StaticGround2D walls", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 11 });
+  const [hero] = game.entities(With(Hero));
+  if (!hero) throw new Error("the scene has no hero");
+
+  const startX = game.app.world.get(hero, Transform2D).x;
+  expect(startX).toBe(192);
+
+  // Move right through both gems and continue into the right tilemap wall (x = 576).
+  game.hold("move.right");
+  game.step(150);
+
+  const endX = game.app.world.get(hero, Transform2D).x;
+  const stats = game.app.world.resource(ArenaState);
+  expect(stats.totalGems).toBe(2);
+  expect(stats.collected).toBe(2);
+  expect(stats.score).toBe(2);
+  expect(endX).toBeGreaterThan(450);
+  // Wall starts at column 9 (9 * 64 = 576) and hero circle radius is 20.
+  expect(endX).toBeLessThanOrEqual(557);
+  game.close();
+});
+
+test("simulation is bit-deterministic for the same seed and input sequence", async () => {
+  const runOnce = async () => {
+    const game = await createTestGame(import.meta.dir, { seed: 42 });
+    game.hold("move.right");
+    game.step(30);
+    game.hold("dash");
+    game.step(15);
+    game.hold("dash", false);
+    game.hold("move.down");
+    game.step(45);
+    const hash = game.stateHash;
+    game.close();
+    return hash;
+  };
+
+  expect(await runOnce()).toBe(await runOnce());
+});

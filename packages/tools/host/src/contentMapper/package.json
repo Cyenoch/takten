@@ -1,0 +1,22 @@
+{
+  "name": "@takten/content-mapper",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "typescript": {
+    "contentMapper": {
+      "exec": [
+        "bun",
+        "./server.ts"
+      ],
+      "extensions": [
+        ".csv",
+        ".messages",
+        ".scene",
+        ".prefab"
+      ],
+      "dynamicConfig": true
+    }
+  }
+}

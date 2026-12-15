@@ -1,0 +1,43 @@
+{
+  "entities": {
+    "embers": {
+      "ParticleEmitter": {
+        "effect": "embers.particle.json",
+        "emitting": false,
+        "layer": "fx"
+      },
+      "Transform2D": {
+        "y": -96
+      },
+      "parent": "lamp"
+    },
+    "lamp": {
+      "Collider2D": {
+        "layer": "prop",
+        "radius": 20,
+        "shape": "circle"
+      },
+      "Lamp": {},
+      "NavObstacle": {
+        "carve": true,
+        "radius": 22
+      },
+      "PointLight2D": {
+        "castShadows": true,
+        "color": "#ffb860",
+        "enabled": false,
+        "energy": 0.48,
+        "falloff": 1.2,
+        "range": 520,
+        "shadowSoftness": 10
+      },
+      "Sprite": {
+        "anchorY": 0.89,
+        "layer": "actors",
+        "texture": "lamp-cold.png"
+      },
+      "Transform2D": {}
+    }
+  },
+  "root": "lamp"
+}

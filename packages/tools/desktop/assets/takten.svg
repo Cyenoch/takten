@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <filter id="a-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#04070B" flood-opacity="0.46"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#04070B" flood-opacity="0.32"/>
+    </filter>
+    <filter id="a-emblem-shadow" filterUnits="userSpaceOnUse" x="200" y="210" width="624" height="620">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#03080E" flood-opacity="0.50"/>
+    </filter>
+    <linearGradient id="a-bg" x1="120" y1="100" x2="904" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0C1118"/>
+      <stop offset="35%" stop-color="#111822"/>
+      <stop offset="70%" stop-color="#172230"/>
+      <stop offset="100%" stop-color="#1D2B3B"/>
+    </linearGradient>
+    <radialGradient id="a-glow" cx="512" cy="350" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22B8CF" stop-opacity="0.18"/>
+      <stop offset="48%" stop-color="#0E8B9F" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0C8599" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="a-rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="28%" stop-color="#B9EFF7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.30"/>
+    </linearGradient>
+    <linearGradient id="a-beat-left" x1="264" y1="272" x2="408" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AE5F2"/>
+      <stop offset="100%" stop-color="#1CA2B8"/>
+    </linearGradient>
+    <linearGradient id="a-beat-top" x1="446" y1="272" x2="760" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5FEFF"/>
+      <stop offset="45%" stop-color="#9BEBF5"/>
+      <stop offset="100%" stop-color="#25BDD4"/>
+    </linearGradient>
+    <linearGradient id="a-stem" x1="512" y1="428" x2="512" y2="746" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AE5F2"/>
+      <stop offset="45%" stop-color="#28BFD6"/>
+      <stop offset="100%" stop-color="#0F899E"/>
+    </linearGradient>
+    <linearGradient id="a-top-specular" x1="512" y1="272" x2="512" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.78"/>
+      <stop offset="38%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <path id="a-squircle" d="M 398.0,100.0 L 626.0,100.0 C 773.0,100.0 831.8,114.4 870.7,153.3 C 909.6,192.2 924.0,251.0 924.0,398.0 L 924.0,626.0 C 924.0,773.0 909.6,831.8 870.7,870.7 C 831.8,909.6 773.0,924.0 626.0,924.0 L 398.0,924.0 C 251.0,924.0 192.2,909.6 153.3,870.7 C 114.4,831.8 100.0,773.0 100.0,626.0 L 100.0,398.0 C 100.0,251.0 114.4,192.2 153.3,153.3 C 192.2,114.4 251.0,100.0 398.0,100.0 Z"/>
+  </defs>
+
+  <g filter="url(#a-shadow)">
+    <use href="#a-squircle" fill="url(#a-bg)"/>
+  </g>
+  <use href="#a-squircle" fill="url(#a-glow)"/>
+  <path d="M 399.5,101.5 L 624.5,101.5 C 769.5,101.5 829.8,115.0 869.4,154.6 C 909.0,194.2 922.5,254.5 922.5,399.5 L 922.5,624.5 C 922.5,769.5 909.0,829.8 869.4,869.4 C 829.8,909.0 769.5,922.5 624.5,922.5 L 399.5,922.5 C 254.5,922.5 194.2,909.0 154.6,869.4 C 115.0,829.8 101.5,769.5 101.5,624.5 L 101.5,399.5 C 101.5,254.5 115.0,194.2 154.6,154.6 C 194.2,115.0 254.5,101.5 399.5,101.5 Z" stroke="url(#a-rim)" stroke-width="2.5"/>
+
+  <g filter="url(#a-emblem-shadow)">
+    <rect x="264" y="272" width="142" height="114" rx="28" fill="url(#a-beat-left)"/>
+    <rect x="265.25" y="273.25" width="139.5" height="111.5" rx="26.75" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="2.5"/>
+
+    <rect x="446" y="272" width="314" height="114" rx="28" fill="url(#a-beat-top)"/>
+    <rect x="447.25" y="273.25" width="311.5" height="111.5" rx="26.75" stroke="url(#a-top-specular)" stroke-width="2.5"/>
+
+    <rect x="446" y="428" width="132" height="318" rx="28" fill="url(#a-stem)"/>
+    <rect x="447.25" y="429.25" width="129.5" height="315.5" rx="26.75" stroke="#B6F3FB" stroke-opacity="0.34" stroke-width="2.5"/>
+  </g>
+</svg>

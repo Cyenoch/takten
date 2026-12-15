@@ -1,0 +1,50 @@
+{
+  "name": "@takten/net",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Multiplayer: transports, rollback and lockstep sessions, and state replication.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./relay-protocol": {
+      "types": "./src/relayProtocol.ts",
+      "default": "./src/relayProtocol.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    },
+    "./smoothing": {
+      "types": "./src/smoothing.ts",
+      "default": "./src/smoothing.ts"
+    },
+    "./synctest": {
+      "types": "./src/syncTest.ts",
+      "default": "./src/syncTest.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/replay": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "@takten/audio-silent": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/tilemap": "workspace:*"
+  }
+}

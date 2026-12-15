@@ -1,0 +1,119 @@
+{
+  "entities": {
+    "body": {
+      "AnimationPart": {
+        "id": "body"
+      },
+      "Transform2D": {
+        "y": -52
+      },
+      "parent": "squash"
+    },
+    "head": {
+      "Sprite": {
+        "layer": "actors",
+        "texture": "moth-body.png"
+      },
+      "Transform2D": {},
+      "parent": "body"
+    },
+    "left": {
+      "AnimationPart": {
+        "id": "left"
+      },
+      "Sprite": {
+        "anchorX": 0.1,
+        "layer": "actors",
+        "texture": "moth-wing.png",
+        "zIndex": -1
+      },
+      "Transform2D": {
+        "scaleX": -1,
+        "x": -5,
+        "y": -6
+      },
+      "parent": "body"
+    },
+    "moth": {
+      "AiAgent": {
+        "tree": "moth.tree.json"
+      },
+      "AnimationStateMachine": {
+        "machine": "moth.machine.json"
+      },
+      "CharacterController2D": {
+        "upY": 0
+      },
+      "Collider2D": {
+        "layer": "foe",
+        "mask": "prop wall",
+        "radius": 24,
+        "shape": "circle"
+      },
+      "Foe": {},
+      "NavAgent": {
+        "moveTransform": false,
+        "radius": 22,
+        "speed": 210,
+        "stopDistance": 10
+      },
+      "NavAvoidance": {},
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Senses": {
+        "blockers": "wall",
+        "memory": 480,
+        "sightAngle": 3.141592653589793,
+        "sightRange": 620,
+        "targets": "hero"
+      },
+      "SortGroup": {},
+      "SquadMember": {},
+      "Transform2D": {},
+      "Velocity2D": {},
+      "Vital": {}
+    },
+    "rig": {
+      "Rig": {},
+      "Transform2D": {},
+      "parent": "moth"
+    },
+    "right": {
+      "AnimationPart": {
+        "id": "right"
+      },
+      "Sprite": {
+        "anchorX": 0.1,
+        "layer": "actors",
+        "texture": "moth-wing.png",
+        "zIndex": -1
+      },
+      "Transform2D": {
+        "x": 5,
+        "y": -6
+      },
+      "parent": "body"
+    },
+    "shadow": {
+      "Sprite": {
+        "layer": "actors",
+        "texture": "shadow.png",
+        "zIndex": -2
+      },
+      "Transform2D": {
+        "scaleX": 0.6,
+        "scaleY": 0.6
+      },
+      "parent": "moth"
+    },
+    "squash": {
+      "AnimationPart": {
+        "id": "squash"
+      },
+      "Transform2D": {},
+      "parent": "rig"
+    }
+  },
+  "root": "moth"
+}

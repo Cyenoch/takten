@@ -1,0 +1,149 @@
+import { withAssetPaths, type CodeSubpackageLoaders } from "@takten/build/runtime";
+import { Platform, PlatformError, type PlatformApi } from "@takten/platform";
+import { webPlatform } from "@takten/platform/web";
+import { Context, Effect, Layer, type Scope } from "effect";
+
+const toUrl = (path: string) => path.split("/").map(encodeURIComponent).join("/");
+
+export const assetUrl = (path: string) => `/assets/${toUrl(path)}`;
+
+export interface EditorPlatformOptions {
+  /**
+   * Subpackage assignments (e.g. `@table/*.json`, `@locale/*.json`, asset subpackages).
+   * Pass a static map for frozen `PlayRun` instances, or a getter for dynamic `EditView` hot-refresh.
+   */
+  readonly subpackages?:
+    Readonly<Record<string, string>> | (() => Readonly<Record<string, string>>);
+  /**
+   * In-memory text payloads (e.g. frozen `RunDataSnapshot` `@table/*.json` & `@locale/*.json`)
+   * or a dynamic getter for `EditView` hot-refresh, returned by `fetchText` AFTER enforcing `loadSubpackage`.
+   */
+  readonly dataFiles?: Readonly<Record<string, string>> | (() => Readonly<Record<string, string>>);
+  /** Lazy code subpackage loaders (`@takten/build/subpackages`), wired only in `PlayRun`. */
+  readonly codeLoaders?: CodeSubpackageLoaders;
+  /** Declared code subpackage names, wired only in `PlayRun`. */
+  readonly codeSubpackages?: readonly string[];
+  /** Additional declared subpackage names allowed in dynamic `EditView` mode without blocking asset reads. */
+  readonly knownSubpackages?: readonly string[] | (() => readonly string[]);
+}
+
+/**
+ * Wraps a `PlatformApi` with project asset URLs, generated code URLs, subpackage loading guards,
+ * and optional static or dynamic `@table/*` / `@locale/*` text overrides for an isolated `App` instance.
+ */
+export function withEditorDataFiles<P extends PlatformApi>(
+  base: P,
+  assets: readonly string[],
+  generatedFiles: readonly string[] = [],
+  options: EditorPlatformOptions = {},
+): P {
+  const resolveDataFiles =
+    typeof options.dataFiles === "function"
+      ? options.dataFiles
+      : options.dataFiles
+        ? () => options.dataFiles as Readonly<Record<string, string>>
+        : undefined;
+  const resolveSubpackages =
+    typeof options.subpackages === "function"
+      ? options.subpackages
+      : options.subpackages
+        ? () => options.subpackages as Readonly<Record<string, string>>
+        : undefined;
+  const resolveKnownSubpackages =
+    typeof options.knownSubpackages === "function"
+      ? options.knownSubpackages
+      : options.knownSubpackages
+        ? () => options.knownSubpackages as readonly string[]
+        : undefined;
+
+  const isDynamic =
+    typeof options.dataFiles === "function" || typeof options.subpackages === "function";
+
+  if (!isDynamic) {
+    const dataFiles = resolveDataFiles?.();
+    const subpackages = resolveSubpackages?.();
+    const intercepted: P =
+      dataFiles && Object.keys(dataFiles).length > 0
+        ? ({
+            ...base,
+            fetchText: (path: string) =>
+              Object.hasOwn(dataFiles, path)
+                ? Effect.succeed(dataFiles[path]!)
+                : base.fetchText(path),
+          } as P)
+        : base;
+    const fileEntries: [string, string][] = [
+      ...assets.map((path): [string, string] => [path, assetUrl(path)]),
+      ...generatedFiles.map((path): [string, string] => [path, `/code/${toUrl(path)}`]),
+      ...Object.keys(dataFiles ?? {}).map((path): [string, string] => [path, path]),
+    ];
+    return withAssetPaths(
+      intercepted,
+      {
+        files: Object.fromEntries(fileEntries),
+        regions: {},
+        ...(subpackages && Object.keys(subpackages).length > 0 ? { subpackages } : {}),
+        ...(options.codeSubpackages && options.codeSubpackages.length > 0
+          ? { codeSubpackages: options.codeSubpackages }
+          : {}),
+      },
+      options.codeLoaders,
+    );
+  }
+
+  // Dynamic mode (`EditView`): always reads the latest `contentSnapshot` payloads & subpackage guards
+  // without leaking across `App` instances or losing newly published virtual `@table/*` / `@locale/*` paths.
+  const loadedSubpackages = new Set<string>();
+  const fileEntries: [string, string][] = [
+    ...assets.map((path): [string, string] => [path, assetUrl(path)]),
+    ...generatedFiles.map((path): [string, string] => [path, `/code/${toUrl(path)}`]),
+  ];
+  const assetPlatform = withAssetPaths(base, {
+    files: Object.fromEntries(fileEntries),
+    regions: {},
+  });
+  return Object.assign(Object.create(assetPlatform) as P, {
+    fetchText: (path: string) => {
+      const currentFiles = resolveDataFiles?.();
+      if (currentFiles && Object.hasOwn(currentFiles, path)) {
+        const currentSubpkgs = resolveSubpackages?.();
+        const pkg =
+          currentSubpkgs && Object.hasOwn(currentSubpkgs, path) ? currentSubpkgs[path] : undefined;
+        if (pkg !== undefined && !loadedSubpackages.has(pkg)) {
+          return Effect.fail(
+            new PlatformError({
+              detail: `[assets] "${path}" is in the subpackage "${pkg}"; await platform.loadSubpackage("${pkg}") first`,
+            }),
+          );
+        }
+        return Effect.succeed(currentFiles[path]!);
+      }
+      return assetPlatform.fetchText(path);
+    },
+    loadSubpackage: (name: string, onProgress?: Parameters<PlatformApi["loadSubpackage"]>[1]) => {
+      const currentSubpkgs = resolveSubpackages?.();
+      const extraKnown = resolveKnownSubpackages?.();
+      const knownDynamic =
+        (currentSubpkgs !== undefined && Object.values(currentSubpkgs).includes(name)) ||
+        (extraKnown !== undefined && extraKnown.includes(name));
+      if (knownDynamic) {
+        return base
+          .loadSubpackage(name, onProgress)
+          .pipe(Effect.tap(() => Effect.sync(() => void loadedSubpackages.add(name))));
+      }
+      return assetPlatform.loadSubpackage(name, onProgress);
+    },
+  });
+}
+
+/** A platform whose canvas fills `container` and that finds these files of the assets folder and beside the code. */
+export const createPlatform = (
+  container: HTMLElement,
+  assets: readonly string[],
+  generatedFiles: readonly string[] = [],
+  options: EditorPlatformOptions = {},
+): Effect.Effect<PlatformApi, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const ctx = yield* Layer.build(webPlatform({ container }));
+    return withEditorDataFiles(Context.get(ctx, Platform), assets, generatedFiles, options);
+  });

@@ -1,0 +1,20 @@
+{
+  "entities": {
+    "camera": {
+      "Camera2D": {
+        "clearColor": "#17131f",
+        "viewHeight": 1700
+      },
+      "Transform2D": {
+        "x": 1152,
+        "y": 768
+      }
+    },
+    "ground": {
+      "TileLayer": {
+        "map": "crypt.tilemap.json"
+      },
+      "Transform2D": {}
+    }
+  }
+}

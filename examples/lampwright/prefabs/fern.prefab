@@ -1,0 +1,22 @@
+{
+  "entities": {
+    "fern": {
+      "Collider2D": {
+        "layer": "prop",
+        "radius": 26,
+        "shape": "circle"
+      },
+      "NavObstacle": {
+        "carve": true,
+        "radius": 26
+      },
+      "Sprite": {
+        "anchorY": 0.86,
+        "layer": "actors",
+        "texture": "fern.png"
+      },
+      "Transform2D": {}
+    }
+  },
+  "root": "fern"
+}

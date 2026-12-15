@@ -1,0 +1,24 @@
+{
+  "name": "@takten/report",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Problem reports: log, device, input recording and a recent state in one file that replays to the failing step.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/replay": "workspace:*"
+  },
+  "devDependencies": {
+    "@takten/input": "workspace:*",
+    "@takten/platform": "workspace:*"
+  }
+}

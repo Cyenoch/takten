@@ -1,0 +1,53 @@
+{
+  "name": "takten",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cyenoch/takten.git"
+  },
+  "homepage": "https://github.com/Cyenoch/takten#readme",
+  "bugs": {
+    "url": "https://github.com/Cyenoch/takten/issues"
+  },
+  "type": "module",
+  "scripts": {
+    "takten": "bun packages/tools/cli/src/main.ts",
+    "editor:desktop": "bun --no-install packages/tools/desktop/scripts/editorDesktop.ts launch",
+    "editor:desktop:build": "bun --no-install packages/tools/desktop/scripts/editorDesktop.ts build",
+    "docs": "bun packages/commands/scripts/docs.ts",
+    "docs:check": "bun packages/commands/scripts/docs.ts --check",
+    "typecheck": "tsc --noEmit && bun run --cwd packages/atlas typecheck && bun run --cwd packages/ecs typecheck && tsc -p packages/ecs/effect-check/tsconfig.json --noEmit && tsc -p tsconfig.games.json --noEmit && tsc -p packages/tools/editor/tsconfig.json --noEmit && bun run --cwd packages/tools/desktop typecheck",
+    "lint": "oxlint --deny-warnings .",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "test": "bun scripts/test.ts",
+    "bench:engine": "bun scripts/bench-engine.ts",
+    "workspace:check": "bun scripts/check-workspace-imports.ts",
+    "check": "bun run --parallel typecheck lint format:check docs:check workspace:check"
+  },
+  "dependencies": {
+    "pixi.js": "8.23.0"
+  },
+  "devDependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@takten/cli": "workspace:*",
+    "@types/bun": "1.4.5",
+    "effect": "4.2.0",
+    "esbuild": "0.28.2",
+    "oxlint": "1.95.0",
+    "sharp": "0.35.6",
+    "typescript": "7.1.1-rc"
+  },
+  "packageManager": "bun@1.4.5",
+  "trustedDependencies": [
+    "esbuild"
+  ],
+  "workspaces": [
+    "packages/*",
+    "packages/features/*",
+    "packages/backends/*",
+    "packages/tools/*",
+    "examples/*"
+  ]
+}

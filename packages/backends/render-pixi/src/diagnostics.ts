@@ -1,0 +1,590 @@
+import {
+  shaderParamSize,
+  type BatchBreakReason,
+  type BatchBreakRecord,
+  type GpuBackend,
+  type QualityTier,
+  type RenderFrameDiagnostic,
+  type RenderPassRecord,
+  type RenderStats,
+} from "@takten/render";
+import type { Batch, Container, Mesh, Renderer, Shader, TextureSource } from "pixi.js";
+
+import { ColorMesh } from "./batchNodes";
+import { isBatchedSpriteShader } from "./customUniforms";
+import type { FrameCounter } from "./stats";
+
+type DrawKind =
+  | "none"
+  | "batch"
+  | "shaded"
+  | "mesh"
+  | "canvasGroup"
+  | "particle"
+  | "custom"
+  | "uiSdf"
+  | "uiText"
+  | "uiBackdropBlur";
+
+interface ActivePass {
+  readonly id: string;
+  readonly targetName: string;
+  readonly targetFormat: string;
+  readonly width: number;
+  readonly height: number;
+  readonly targetBytes: number;
+  readonly aliasedFrom: string | undefined;
+  readonly startCpuMs: number;
+  readonly startDraws: number;
+  readonly startVertices: number;
+  readonly startTimestampSlot: number;
+  localDraws: number;
+  localVertices: number;
+}
+
+export interface PassTimestampRange {
+  readonly passIndex: number;
+  readonly startSlot: number;
+  readonly endSlot: number;
+}
+
+const sessions = new WeakMap<Renderer, DiagnosticSession>();
+
+/** Returns the active frame diagnostic recorder for `renderer`, or `undefined` on steady-state frames. */
+export function activeDiagnostic(renderer: Renderer): DiagnosticSession | undefined {
+  return sessions.get(renderer);
+}
+
+function shaderLabel(shader: object | undefined): string {
+  if (!shader) return "default";
+  if ("name" in shader && typeof shader.name === "string" && shader.name) return shader.name;
+  const s = shader as { glProgram?: { name?: string }; gpuProgram?: { name?: string } };
+  return s.glProgram?.name ?? s.gpuProgram?.name ?? "shader";
+}
+
+function meshVertexCount(mesh: Mesh): number {
+  const geo = mesh.geometry as { indices?: { length: number }; positions?: { length: number } };
+  if (geo.indices?.length) return geo.indices.length;
+  return geo.positions ? Math.floor(geo.positions.length / 2) : 0;
+}
+
+/**
+ * Per-frame diagnostic capture session attached to a `Renderer` only when `requestFrameDiagnostic()`
+ * is armed. Restores all temporary Pixi `renderPipes` hooks on `dispose()`.
+ */
+export class DiagnosticSession {
+  readonly passes: RenderPassRecord[] = [];
+  readonly batchBreaks: BatchBreakRecord[] = [];
+  readonly passTimestampRanges: PassTimestampRange[] = [];
+  uiSdfDraws = 0;
+  uiTextDraws = 0;
+  uiStencilMasks = 0;
+  uiCanvasGroups = 0;
+  uiBackdropBlurs = 0;
+  uiBackdropBlurPasses = 0;
+  uiPlacements = 0;
+  uiSyncMs = 0;
+
+  private activePass: ActivePass | undefined;
+  private hasUiSync = false;
+  private passDrawIndex = 0;
+  private lastTargetSource: TextureSource | undefined;
+  private pendingReason: { reason: BatchBreakReason; detail: string } | undefined;
+  private lastDrawKind: DrawKind = "none";
+  private lastBatch: Batch | undefined;
+  private lastShader: object | undefined;
+  private lastBlendMode: string | undefined;
+  private readonly restoreHooks: (() => void)[] = [];
+
+  constructor(
+    private readonly renderer: Renderer,
+    private readonly counter: FrameCounter | undefined,
+  ) {
+    sessions.set(renderer, this);
+    this.hookRenderPipes();
+  }
+
+  beginPass(
+    id: string,
+    targetName: string,
+    targetFormat: string,
+    width: number,
+    height: number,
+    targetBytes: number,
+    aliasedFrom: string | undefined,
+    targetSource: TextureSource | undefined,
+  ): void {
+    const startCpuMs = performance.now();
+    const startDraws = this.counter?.drawCount ?? 0;
+    const startVertices = this.counter?.vertexCount ?? 0;
+    const startTimestampSlot = this.counter?.currentTimestampSlot?.() ?? 0;
+
+    if (
+      targetSource !== undefined &&
+      this.lastTargetSource !== undefined &&
+      this.lastTargetSource !== targetSource
+    ) {
+      this.pendingReason = {
+        reason: "render_target_switch",
+        detail: `target ${targetName} (${width}x${height})`,
+      };
+    } else {
+      this.pendingReason = {
+        reason: "initial",
+        detail: `pass ${id} (${targetName})`,
+      };
+    }
+    this.lastTargetSource = targetSource;
+    this.lastDrawKind = "none";
+    this.lastBatch = undefined;
+    this.lastShader = undefined;
+    this.lastBlendMode = undefined;
+    this.passDrawIndex = 0;
+
+    this.activePass = {
+      id,
+      targetName,
+      targetFormat,
+      width,
+      height,
+      targetBytes,
+      aliasedFrom,
+      startCpuMs,
+      startDraws,
+      startVertices,
+      startTimestampSlot,
+      localDraws: 0,
+      localVertices: 0,
+    };
+  }
+
+  endPass(): void {
+    const pass = this.activePass;
+    if (!pass) return;
+    this.activePass = undefined;
+
+    const cpuMs = Math.max(0, performance.now() - pass.startCpuMs);
+    const counterDraws = this.counter ? this.counter.drawCount - pass.startDraws : 0;
+    const counterVertices = this.counter ? this.counter.vertexCount - pass.startVertices : 0;
+    const draws = counterDraws > 0 ? counterDraws : pass.localDraws;
+    const vertices = counterVertices > 0 ? counterVertices : pass.localVertices;
+    const endTimestampSlot = this.counter?.currentTimestampSlot?.() ?? pass.startTimestampSlot;
+
+    const passIndex = this.passes.length;
+    this.passes.push({
+      id: pass.id,
+      targetName: pass.targetName,
+      targetFormat: pass.targetFormat,
+      width: pass.width,
+      height: pass.height,
+      draws,
+      vertices,
+      cpuMs,
+      gpuMs: undefined,
+      ...(pass.aliasedFrom !== undefined ? { aliasedFrom: pass.aliasedFrom } : {}),
+      targetBytes: pass.targetBytes,
+    });
+    if (endTimestampSlot > pass.startTimestampSlot) {
+      this.passTimestampRanges.push({
+        passIndex,
+        startSlot: pass.startTimestampSlot,
+        endSlot: endTimestampSlot,
+      });
+    }
+  }
+
+  onBatcherExecute(batch: Batch, shader: Shader): void {
+    let reason: BatchBreakReason;
+    let detail: string;
+
+    if (this.pendingReason) {
+      ({ reason, detail } = this.pendingReason);
+      this.pendingReason = undefined;
+    } else if (
+      this.lastDrawKind === "batch" &&
+      batch.action === "renderBatch" &&
+      this.lastBatch &&
+      this.lastBatch.batcher === batch.batcher
+    ) {
+      if (this.lastBatch.blendMode !== batch.blendMode) {
+        reason = "blend_mode";
+        detail = `blend ${this.lastBatch.blendMode} -> ${batch.blendMode}`;
+      } else if (this.lastBatch.topology !== batch.topology) {
+        reason = "pipeline_switch";
+        detail = `topology ${this.lastBatch.topology} -> ${batch.topology}`;
+      } else {
+        reason = "texture_limit";
+        detail = `batch exceeded ${batch.batcher.maxTextures} textures`;
+      }
+    } else if (this.lastDrawKind === "batch" && this.lastShader !== shader) {
+      reason = "shader_change";
+      detail = `batch shader ${shaderLabel(this.lastShader)} -> ${shaderLabel(shader)}`;
+    } else if (this.lastDrawKind === "batch" && this.lastBlendMode !== batch.blendMode) {
+      reason = "blend_mode";
+      detail = `blend ${this.lastBlendMode} -> ${batch.blendMode}`;
+    } else {
+      reason = "pipeline_switch";
+      detail =
+        this.lastDrawKind === "batch"
+          ? `batcher ${batch.batcher.name} restart`
+          : `pipe ${this.lastDrawKind} -> batch`;
+    }
+
+    this.recordDraw(reason, detail, "batch", shader, batch.blendMode, batch, batch.size);
+  }
+
+  onNonOpaqueAdditive(additive: boolean): void {
+    this.recordDraw(
+      "non_opaque_additive",
+      `non-opaque target split (${additive ? "add" : "normal"})`,
+      "batch",
+      this.lastShader,
+      additive ? "add" : "normal",
+      this.lastBatch,
+      0,
+    );
+  }
+
+  onShadedExecute(
+    def: { readonly name: string } | undefined,
+    blendMode: string,
+    instances: number,
+  ): void {
+    let reason: BatchBreakReason;
+    let detail: string;
+
+    if (this.pendingReason) {
+      ({ reason, detail } = this.pendingReason);
+      this.pendingReason = undefined;
+    } else if (this.lastDrawKind === "shaded") {
+      if (this.lastShader !== def) {
+        reason = "shader_change";
+        detail = `shaded ${shaderLabel(this.lastShader)} -> ${def?.name ?? "shaded"}`;
+      } else if (this.lastBlendMode !== blendMode) {
+        reason = "blend_mode";
+        detail = `shaded ${def?.name ?? "shaded"} blend ${this.lastBlendMode} -> ${blendMode}`;
+      } else {
+        reason = "texture_limit";
+        detail = `shaded ${def?.name ?? "shaded"} texture/map switch`;
+      }
+    } else {
+      reason = "shader_change";
+      detail = `shader ${shaderLabel(this.lastShader)} -> ${def?.name ?? "shaded"}`;
+    }
+
+    this.recordDraw(reason, detail, "shaded", def, blendMode, undefined, instances * 6);
+  }
+
+  onShadedChunkSplit(def: { readonly name: string } | undefined): void {
+    this.recordDraw(
+      "pipeline_switch",
+      `shaded ${def?.name ?? "shaded"} UBO chunk split`,
+      "shaded",
+      def,
+      this.lastBlendMode,
+      undefined,
+      0,
+    );
+  }
+
+  onCanvasGroupPush(alpha: number, width: number, height: number): void {
+    this.pendingReason = {
+      reason: "fading_group_filter",
+      detail: `CanvasGroup push (alpha=${alpha.toFixed(2)}, ${width}x${height})`,
+    };
+  }
+
+  onCanvasGroupComposite(alpha: number, width: number, height: number): void {
+    this.pendingReason = undefined;
+    if (this.activePass?.id === "ui") this.uiCanvasGroups++;
+    this.recordDraw(
+      "fading_group_filter",
+      `CanvasGroup composite (alpha=${alpha.toFixed(2)}, ${width}x${height})`,
+      "canvasGroup",
+      undefined,
+      undefined,
+      undefined,
+      4,
+    );
+  }
+
+  onUiSdfExecute(instances: number, blendMode: string): void {
+    if (this.activePass?.id === "ui") this.uiSdfDraws++;
+    let reason: BatchBreakReason;
+    let detail: string;
+    if (this.pendingReason) {
+      ({ reason, detail } = this.pendingReason);
+      this.pendingReason = undefined;
+    } else if (this.lastDrawKind === "uiSdf" && this.lastBlendMode !== blendMode) {
+      reason = "blend_mode";
+      detail = `uiSdf blend ${this.lastBlendMode} -> ${blendMode}`;
+    } else {
+      reason = "pipeline_switch";
+      detail =
+        this.lastDrawKind === "uiSdf"
+          ? `uiSdf chunk (${instances} primitives)`
+          : `pipe ${this.lastDrawKind} -> uiSdf (${instances} primitives)`;
+    }
+    this.recordDraw(reason, detail, "uiSdf", undefined, blendMode, undefined, instances * 4);
+  }
+
+  onUiTextExecute(instances: number, blendMode: string): void {
+    if (this.activePass?.id === "ui") this.uiTextDraws++;
+    let reason: BatchBreakReason;
+    let detail: string;
+    if (this.pendingReason) {
+      ({ reason, detail } = this.pendingReason);
+      this.pendingReason = undefined;
+    } else if (this.lastDrawKind === "uiText") {
+      reason = this.lastBlendMode !== blendMode ? "blend_mode" : "texture_limit";
+      detail = `uiText atlas switch (${instances} glyphs)`;
+    } else {
+      reason = "pipeline_switch";
+      detail = `pipe ${this.lastDrawKind} -> uiText (${instances} glyphs)`;
+    }
+    this.recordDraw(reason, detail, "uiText", undefined, blendMode, undefined, instances * 4);
+  }
+
+  onUiBackdropBlurExecute(width: number, height: number, tier: QualityTier, subpasses = 0): void {
+    const inUi = this.activePass?.id === "ui";
+    if (inUi) {
+      this.uiBackdropBlurs++;
+      this.uiBackdropBlurPasses += subpasses;
+    }
+    this.pendingReason = undefined;
+    for (let i = 0; i < subpasses; i++) {
+      this.recordDraw(
+        "render_target_switch",
+        `uiBackdropBlur subpass (${tier}, ${width}x${height})`,
+        "uiBackdropBlur",
+        undefined,
+        "normal",
+        undefined,
+        4,
+      );
+    }
+    this.recordDraw(
+      "render_target_switch",
+      `uiBackdropBlur (${tier}, ${width}x${height})`,
+      "uiBackdropBlur",
+      undefined,
+      "normal",
+      undefined,
+      4,
+    );
+  }
+
+  onUiSync(placements: number, syncMs: number): void {
+    this.uiPlacements = placements;
+    this.uiSyncMs += syncMs;
+    this.hasUiSync = true;
+  }
+
+  onMaskSwitch(pipeName: string, action?: string): void {
+    if (
+      this.activePass?.id === "ui" &&
+      pipeName === "stencilMask" &&
+      (action === "pushMaskBegin" || action === "push")
+    ) {
+      this.uiStencilMasks++;
+    }
+    this.pendingReason = {
+      reason: "mask_switch",
+      detail: action ? `${pipeName}:${action}` : pipeName,
+    };
+  }
+
+  onMeshExecute(mesh: Mesh): void {
+    const vertices = meshVertexCount(mesh);
+    if (
+      mesh instanceof ColorMesh &&
+      mesh.ownerEntity !== 0 &&
+      mesh.customShaderDef &&
+      !isBatchedSpriteShader(mesh.customShaderDef)
+    ) {
+      const floats = shaderParamSize(mesh.customShaderDef);
+      this.pendingReason = undefined;
+      this.recordDraw(
+        "material_over_16_floats",
+        `entity ${mesh.ownerEntity} (Material:${mesh.customShaderDef.name}, ${floats} floats) -> MeshNode`,
+        "mesh",
+        mesh.shader ?? undefined,
+        mesh.blendMode,
+        undefined,
+        vertices,
+      );
+      return;
+    }
+
+    let reason: BatchBreakReason;
+    let detail: string;
+    const shader = mesh.shader ?? undefined;
+
+    if (this.pendingReason) {
+      ({ reason, detail } = this.pendingReason);
+      this.pendingReason = undefined;
+    } else if (shader && this.lastShader !== shader) {
+      reason = "shader_change";
+      detail = `mesh shader ${shaderLabel(this.lastShader)} -> ${shaderLabel(shader)}`;
+    } else if (this.lastDrawKind === "mesh" && this.lastBlendMode !== mesh.blendMode) {
+      reason = "blend_mode";
+      detail = `mesh blend ${this.lastBlendMode} -> ${mesh.blendMode}`;
+    } else {
+      reason = "pipeline_switch";
+      detail =
+        this.lastDrawKind === "mesh"
+          ? `mesh ${shaderLabel(shader)} draw`
+          : `pipe ${this.lastDrawKind} -> mesh`;
+    }
+
+    this.recordDraw(reason, detail, "mesh", shader, mesh.blendMode, undefined, vertices);
+  }
+
+  finish(
+    backend: GpuBackend | "none",
+    tier: QualityTier,
+    stats: RenderStats,
+  ): RenderFrameDiagnostic {
+    if (this.activePass) this.endPass();
+    const hasUi =
+      this.hasUiSync ||
+      this.uiSdfDraws > 0 ||
+      this.uiTextDraws > 0 ||
+      this.uiStencilMasks > 0 ||
+      this.uiCanvasGroups > 0 ||
+      this.uiBackdropBlurs > 0;
+    return {
+      backend,
+      tier,
+      stats,
+      passes: this.passes,
+      batchBreaks: this.batchBreaks,
+      ...(hasUi && {
+        ui: {
+          sdfDraws: this.uiSdfDraws,
+          textDraws: this.uiTextDraws,
+          stencilMasks: this.uiStencilMasks,
+          canvasGroups: this.uiCanvasGroups,
+          backdropBlurs: this.uiBackdropBlurs,
+          backdropBlurPasses: this.uiBackdropBlurPasses,
+          placements: this.uiPlacements,
+          syncMs: this.uiSyncMs,
+        },
+      }),
+    };
+  }
+
+  dispose(): void {
+    for (let i = this.restoreHooks.length - 1; i >= 0; i--) {
+      this.restoreHooks[i]!();
+    }
+    this.restoreHooks.length = 0;
+    sessions.delete(this.renderer);
+  }
+
+  private recordDraw(
+    reason: BatchBreakReason,
+    detail: string,
+    drawKind: DrawKind,
+    shader: object | undefined,
+    blendMode: string | undefined,
+    batch: Batch | undefined,
+    vertices: number,
+  ): void {
+    const passId = this.activePass?.id ?? "frame";
+    this.batchBreaks.push({
+      passId,
+      drawIndex: this.passDrawIndex++,
+      reason,
+      detail,
+    });
+    if (this.activePass) {
+      this.activePass.localDraws++;
+      this.activePass.localVertices += vertices;
+    }
+    this.lastDrawKind = drawKind;
+    this.lastShader = shader;
+    this.lastBlendMode = blendMode;
+    this.lastBatch = batch;
+  }
+
+  private hookRenderPipes(): void {
+    const pipes = this.renderer.renderPipes as unknown as Record<
+      string,
+      { execute?: (instruction: unknown) => unknown } | undefined
+    >;
+    if (!pipes) return;
+
+    this.wrapPipe(pipes, "mesh", (mesh) => {
+      const m = mesh as Mesh;
+      if (m.isRenderable) this.onMeshExecute(m);
+    });
+    for (const maskPipe of ["stencilMask", "alphaMask", "colorMask", "scissorMask"] as const) {
+      this.wrapPipe(pipes, maskPipe, (instr) => {
+        const action =
+          instr && typeof instr === "object" && "action" in instr
+            ? String((instr as { action: unknown }).action)
+            : undefined;
+        this.onMaskSwitch(maskPipe, action);
+      });
+    }
+    this.wrapPipe(pipes, "particle", (container) => {
+      const c = container as
+        (Container & { readonly particleChildren?: readonly unknown[] }) | undefined;
+      if (!c?.particleChildren?.length) return;
+      if (this.pendingReason) {
+        const { reason, detail } = this.pendingReason;
+        this.pendingReason = undefined;
+        this.recordDraw(reason, detail, "particle", undefined, c.groupBlendMode, undefined, 0);
+      } else {
+        this.recordDraw(
+          "pipeline_switch",
+          `pipe ${this.lastDrawKind} -> particle`,
+          "particle",
+          undefined,
+          c.groupBlendMode,
+          undefined,
+          0,
+        );
+      }
+    });
+    this.wrapPipe(pipes, "customRender", (container) => {
+      const c = container as { readonly isRenderable?: boolean } | undefined;
+      if (!c?.isRenderable) return;
+      if (this.pendingReason) {
+        const { reason, detail } = this.pendingReason;
+        this.pendingReason = undefined;
+        this.recordDraw(reason, detail, "custom", undefined, undefined, undefined, 0);
+      } else {
+        this.recordDraw(
+          "pipeline_switch",
+          `pipe ${this.lastDrawKind} -> customRender`,
+          "custom",
+          undefined,
+          undefined,
+          undefined,
+          0,
+        );
+      }
+    });
+  }
+
+  private wrapPipe(
+    pipes: Record<string, { execute?: (instruction: unknown) => unknown } | undefined>,
+    name: string,
+    beforeExecute: (arg: unknown) => void,
+  ): void {
+    const pipe = pipes[name];
+    const orig = pipe?.execute;
+    if (!pipe || typeof orig !== "function") return;
+    const inherited = !Object.hasOwn(pipe, "execute");
+    pipe.execute = (arg: unknown) => {
+      beforeExecute(arg);
+      return orig.call(pipe, arg);
+    };
+    this.restoreHooks.push(() => {
+      if (inherited) delete pipe.execute;
+      else pipe.execute = orig;
+    });
+  }
+}

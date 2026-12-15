@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "ESNext.Disposable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "types": ["bun"],
+    "typeRoots": ["../../../node_modules/@types"],
+    "paths": {
+      "effect": ["./node_modules/effect/dist/index.d.ts"]
+    }
+  },
+  "include": ["adapter.test.ts", "entry.ts"]
+}

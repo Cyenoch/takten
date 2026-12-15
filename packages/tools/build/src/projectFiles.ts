@@ -1,0 +1,45 @@
+import { readdirSync, type Dirent } from "node:fs";
+import { join } from "node:path";
+import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
+
+/** Project files matching `suffix`, excluding links, generated files, and unreadable child directories. */
+export function listProjectFiles(
+  root: string,
+  suffix = /\.(?:json|csv|scene|prefab|messages)$/,
+  onUnreadable: (problems: readonly Problem[]) => void = failUnreadable,
+): string[] {
+  const files: string[] = [];
+  const problems: Problem[] = [];
+  const visit = (folder: string) => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(join(root, folder), { withFileTypes: true });
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (folder === "" || (code !== "EACCES" && code !== "EPERM")) throw error;
+      problems.push({
+        severity: "error",
+        code: "project",
+        file: folder.slice(0, -1),
+        message: `Cannot read directory (${code})`,
+      });
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const path = folder + entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name !== "node_modules" && entry.name !== "dist") visit(`${path}/`);
+      } else if (entry.isFile() && suffix.test(path)) {
+        files.push(path);
+      }
+    }
+  };
+  visit("");
+  if (problems.length) onUnreadable(problems.sort((a, b) => (a.file! < b.file! ? -1 : 1)));
+  return files.sort();
+}
+
+function failUnreadable(problems: readonly Problem[]): never {
+  throw new ProblemError(problems.map(formatProblem).join("\n"), problems);
+}

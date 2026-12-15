@@ -1,0 +1,59 @@
+{
+  "name": "@takten/tools-host",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Effect-based tools host, plugin system, CLI registry, project watcher, and local HTTP/WebSocket server.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./engineSources": {
+      "types": "./src/engineSources.ts",
+      "default": "./src/engineSources.ts"
+    },
+    "./lsp": {
+      "types": "./src/lsp/index.ts",
+      "default": "./src/lsp/index.ts"
+    },
+    "./contentMapper": {
+      "types": "./src/contentMapper/index.ts",
+      "default": "./src/contentMapper/index.ts"
+    },
+    "./contentMapper/protocol": {
+      "types": "./src/contentMapper/protocol.ts",
+      "default": "./src/contentMapper/protocol.ts"
+    },
+    "./lease": {
+      "types": "./src/lease.ts",
+      "default": "./src/lease.ts"
+    },
+    "./publish": {
+      "types": "./src/publish.ts",
+      "default": "./src/publish.ts"
+    },
+    "./wsAuth": {
+      "types": "./src/wsAuth.ts",
+      "default": "./src/wsAuth.ts"
+    },
+    "./plugins": {
+      "types": "./src/effectPlugins.ts",
+      "default": "./src/effectPlugins.ts"
+    },
+    "./jsonc": {
+      "types": "./src/jsonc.ts",
+      "default": "./src/jsonc.ts"
+    },
+    "./pathPolicy": {
+      "types": "./src/pathPolicy.ts",
+      "default": "./src/pathPolicy.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/log": "workspace:*",
+    "effect": "4.2.0",
+    "typescript": "7.1.1-rc"
+  }
+}

@@ -1,0 +1,155 @@
+# Tween & Motion
+
+## Purpose
+
+Takten motion separates into two layers: procedural TypeScript motion (`@takten/tween` and `@takten/ui` `timeline()`/`animate()`) for dynamic and staggered motion, and one unified declarative timeline kernel (`@takten/animation` `UnifiedTimelinePlayer` + pluggable `TimelineTargetAdapter`s for Entity Components, UI Nodes, Camera, Audio Cues, and Sub-Clips, alongside TS-as-Data `defineMachine` / `extendMachine` state machines and `.clip.json` / `.machine.json` / `.skin.json`). Path owns curves, markers and follow progress. Simulation motion updates ECS data. Presentation motion may update local state only.
+
+## Requirements
+
+### Requirement: Fixed-step tween scheduling
+
+The system SHALL express simulation scheduling in fixed steps and support sequencing, parallel composition, repeats, yoyo, stagger and explicit cancellation or replacement. The system SHALL resolve competing field writes deterministically and report conflicts between independently scheduled systems and use shortest-arc angular interpolation while writing the exact terminal value.
+
+#### Scenario: Fixed-step tween scheduling
+
+- **WHEN** a test will tween from 3 radians to -3 radians through the shortest arc
+- **THEN** Replacement preserves a single writer and the endpoint is exactly -3. Restore mid-tween and verify step values and timing.
+
+### Requirement: Animation layers and rollback
+
+The system SHALL keep simulation tween, clip and path progress restorable and support motion cues with deterministic ordering and no duplicate presentation delivery. Layer weighted, additive and priority-controlled poses. Skin swaps preserve animation progress. The system SHALL resolve IK and secondary bone motion in stable order and expose explicit capacity failures.
+
+#### Scenario: Animation layers and rollback
+
+- **WHEN** a test will trigger layered reaction and recoil, swap a skin, and finish both layers
+- **THEN** Pose remains continuous and settles to its underlying values. Drive root motion into a wall on the first motion step and verify no clipping and replay parity.
+
+### Requirement: Paths and physics root motion
+
+The system SHALL apply path progression and root motion in the required physics phase. Root motion goes through collision resolution. The system SHALL resolve authored path samples, markers, waits, nearest points and endpoint behavior consistently. Multiple markers crossed by one step fire in traversal order.
+
+#### Scenario: Paths and physics root motion
+
+- **WHEN** a test will cross three path markers in one step and pause at a configured marker
+- **THEN** Restore while waiting and verify identical marker order, position and departure step. Inspect active animation layers and parameters without changing the hash.
+
+### Requirement: Local motion and freeze
+
+The system SHALL support local springs, squash, flash, camera kick and temporary freeze without modifying collider shape for visual effects and scope local freeze to intended animation and tween targets and retain user pause independently.
+
+#### Scenario: Local motion and freeze
+
+- **WHEN** A temporary local freeze expires while user pause is active
+- **THEN** Target motion stays paused until user pause is released. Visual squash leaves colliders unchanged.
+
+### Requirement: Presentation sprite sequence playback
+
+The sprite plugin SHALL advance a `SpriteAnimation` in the presentation world using elapsed scaled frame time. An editor single-step SHALL advance it by one simulation step. The associated sprite SHALL show the sampled texture in the current frame. A non-looping sequence SHALL stop on its final frame.
+
+#### Scenario: Slowing a presentation sequence
+
+- **GIVEN** a non-looping sprite sequence in the presentation world
+- **WHEN** simulation time is held and then released
+- **THEN** the sprite keeps its frame during the hold, resumes from that frame, and finishes on its final texture.
+
+### Requirement: Per-entity presentation marker subscriptions
+
+`@takten/animation` SHALL provide `onEntityMarker(target, entity, handler)` to subscribe to presentation markers emitted for a single entity without maintaining a global listener map. The subscription SHALL return an idempotent manual disposer and SHALL automatically unsubscribe when the entity is destroyed. Calling `onEntityMarker` with a non-presentation target or a non-active entity SHALL fail explicitly.
+
+#### Scenario: Entity destruction cleans up marker listener
+
+- **GIVEN** a presentation entity subscribed via `onEntityMarker`
+- **WHEN** the entity is destroyed before a subsequent presentation frame crosses a marker
+- **THEN** the handler stops firing and the listener entry is removed without leaking.
+
+#### Scenario: Manual disposer unsubscribes early
+
+- **GIVEN** a presentation entity subscribed via `onEntityMarker`
+- **WHEN** the caller invokes the returned disposer
+- **THEN** subsequent marker crossings on that entity do not invoke the handler.
+
+### Requirement: Synchronous post-seek pose sampling
+
+`seek(target, entity, seconds, options)` SHALL default to deferred sampling on the next frame or step (`sampleNow: false`) and SHALL support `sampleNow: true` to sample the entity's pose, sought sub-clips, and `SkinSet` dressing synchronously. In presentation mode with `sampleNow: true` and `emitMarkers: true`, crossed forward markers SHALL be delivered synchronously right after posing and consumed before the next frame.
+
+#### Scenario: Reading animated components immediately after seek
+
+- **GIVEN** an entity with an animation clip or state machine and a sub-clip part
+- **WHEN** the caller calls `seek(target, entity, seconds, { emitMarkers: true, sampleNow: true })`
+- **THEN** animated component fields on the entity and sub-clip parts reflect the target time immediately before `app.frame()` runs
+- **AND** crossed forward markers are delivered synchronously after the pose update and are not re-emitted on the next frame.
+
+### Requirement: Actionable clip JSON validation diagnostics
+
+Clip JSON validation SHALL report `DocumentError` issues with file, JSON pointer path, expected shape, and an example when a track lacks `{ "keys": { ... } }`, supplies a non-object or empty `keys`, omits `"value"` in a keyframe object, or supplies wrong keyframe value types (including `0`/`1` on boolean tracks).
+
+#### Scenario: Invalid clip track wrapper or boolean keyframe
+
+- **GIVEN** a clip JSON document with a track missing its `"keys"` wrapper and a boolean track keyframe using `1` instead of `true`
+- **WHEN** `parseClip` or `normalizeClip` validates the document
+- **THEN** the thrown `DocumentError` identifies each failing track/keyframe JSON pointer, states that keyframes must be wrapped in `"keys"`, and states that boolean tracks require `true` or `false` rather than `0`/`1` numbers with an example.
+
+### Requirement: Canonical state machine transition trigger validation
+
+State machine document normalization (`normalizeMachine`, `parseMachine`, `serializeMachine`) SHALL require every transition to specify at least one active trigger (`when`, `atEnd: true`, or `after`). Transitions whose sole trigger is `after: 0` SHALL preserve `"after": 0` in canonical JSON so repeated normalization and serialization remain idempotent, while `atEnd: false` without `when` or `after` SHALL be rejected with a `DocumentError`.
+
+#### Scenario: Round-tripping immediate and disabled-atEnd transitions
+
+- **GIVEN** a `.machine.json` transition with `{ "from": "a", "to": "b", "after": 0 }` and another with `{ "from": "a", "to": "b", "atEnd": false }`
+- **WHEN** validating and serializing each document with `serializeMachine`
+- **THEN** the `after: 0` transition preserves `"after": 0` across repeated `serializeMachine(JSON.parse(text))` calls, and the `atEnd: false` transition fails validation requiring `"when"`, `"atEnd"`, or `"after"`.
+
+### Requirement: Unified declarative timeline kernel and pluggable target adapters
+
+`@takten/animation` SHALL provide `TimelineDocSchema` and `UnifiedTimelinePlayer` driving multi-target tracks, named `markers`, one-shot `cues`, and nested `subclips` through pluggable `TimelineTargetAdapter`s. `seek(time, { scrub: true })` MUST evaluate all tracks and sub-clips without firing markers or cues, while `advance(dt)` MUST dispatch them in timestamp order with epoch-guarded re-entrancy safety and per-player buffer isolation.
+
+#### Scenario: Multi-target unified timeline scrub, advance, and re-entrant marker safety
+
+- **GIVEN** a validated `TimelineDoc` driving Entity Components (`createEntityTimelineAdapter`), TSX `UiNode` properties (`createUiNodeTimelineAdapter`), Camera (`createCameraTimelineAdapter`), Audio Cues (`createAudioCueTimelineAdapter`), and a nested Sub-Clip (`subclips`) together in one `UnifiedTimelinePlayer`
+- **WHEN** callers scrub forward and backward with `seek(time, { scrub: true })`, advance in fixed steps with `advance(dt)`, and invoke `seek` or `reset` inside a marker or cue callback
+- **THEN** scrubbing deterministically updates entity components, `GlobalTransform2D`, TSX `UiNode` visual channels (with zero per-frame signal writes or dev warnings), camera state, and sub-clip state without firing any markers or audio cues, `advance(dt)` delivers markers and cues in exact timestamp order including `t = 0` and loop wraps without double-firing, and the epoch guard aborts outer continuation after re-entrant `seek` or `reset`.
+
+### Requirement: First-class TS-as-Data animation state machines
+
+`@takten/animation` SHALL provide `defineMachine`, `extendMachine`, and `enumParam` to author strongly-typed animation state machines in TypeScript with synchronous registration (`animationPlugin({ machines })` and `Animations.defineMachine` / `Animations.machine`). Definitions MUST validate parameters, states, and targets eagerly, expose deeply-frozen `metadata`, and evaluate `when(ctx)` predicates and `anyState` transitions deterministically with snapshot/rollback parity.
+
+#### Scenario: Multi-state TS-as-Data machine with compound predicates, anyState interrupts, and rollback parity
+
+- **GIVEN** a character state machine authored with `defineMachine` and composed with `extendMachine` using `enumParam`, compound TypeScript `when` predicates, `anyState` interrupts (`priority`, `allowSelf: false`), `atEnd`, and `after`, registered synchronously via `animationPlugin({ machines })`
+- **WHEN** gameplay drives parameters and triggers via `machineParameters(app, anim.machine(machine))`, triggers an interrupt mid-crossfade, and restores an earlier `world.snapshot()`
+- **THEN** transitions evaluate deterministically by priority and declaration order, `allowSelf: false` prevents self-restarts, `extendMachine` leaves the base machine unmutated and deeply frozen, and replaying from the restored snapshot produces identical state hashes and events.
+
+#### Scenario: Eager validation of invalid TS-as-Data machine definitions
+
+- **GIVEN** invalid `defineMachine` configs with an unknown `initial` state, an unknown transition `to` target, an empty state name, duplicate transition IDs, negative `after`, non-finite `priority`, or a transition missing `when`, `atEnd: true`, and `after`
+- **WHEN** `defineMachine` is invoked
+- **THEN** each invalid definition fails eagerly with a contextual error identifying the machine and offending field.
+
+### Requirement: Group delay and staggered parallel starts
+
+The system SHALL let a tween group wait a delay before its first round and SHALL let a parallel group stagger its members so that member `k`, by its place when the group was created, starts `k` times the stagger after the first in the group's own time, whatever the members' speeds, rounded once to whole steps. The wait SHALL be part of the restorable simulation state and SHALL repeat when an enclosing group starts a new round.
+
+#### Scenario: Staggered members start on evenly spaced steps
+
+- **WHEN** a parallel group of three one-second tweens is created at 60 steps per second with a stagger of 0.1 seconds
+- **THEN** the members finish on steps 60, 66 and 72 and the group finishes on step 72
+
+#### Scenario: Stagger ignores member speed and repeats each round
+
+- **WHEN** a parallel group with one repeat and a 0.1-second stagger holds a one-second tween at speed 1 and one at speed 2
+- **THEN** the fast member finishes on steps 36 and 96 and the group on step 120
+
+#### Scenario: A member that leaves keeps the others' starts
+
+- **WHEN** the target of the first member of a three-member parallel group of one-second tweens with a 0.5-second stagger is destroyed on step 10 at 60 steps per second
+- **THEN** the remaining members still finish on steps 90 and 120
+
+#### Scenario: Group delay waits once before repeating rounds
+
+- **WHEN** a sequence with a 0.5-second delay and one repeat of a 0.5-second tween runs at 60 steps per second
+- **THEN** it finishes on step 90, not 120
+
+#### Scenario: Restore during a stagger
+
+- **WHEN** a world is restored to a snapshot taken while staggered members are still waiting
+- **THEN** stepping again yields the same state hashes as the first run

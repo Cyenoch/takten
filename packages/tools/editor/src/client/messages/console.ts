@@ -1,0 +1,18 @@
+export const console = {
+  title: "Console",
+  level: "Min Level",
+  levels: { trace: "Trace", debug: "Debug", info: "Info", warning: "Warning", error: "Error" },
+  from: "Source",
+  everywhere: "All Sources",
+  place: { editor: "Editor", edit: "View", play: "Play" },
+  category: "Category",
+  allCategories: "All Categories",
+  search: "Search logs…",
+  clear: "Clear",
+  clearTooltip: "Clear logs",
+  empty: "No log entries",
+  notLoaded: (file: string) => `Not loaded: ${file}`,
+  step: "Step",
+  jumpToStep: (step: number) => `Jump to step ${step}`,
+  openSource: "Open in Code Editor",
+} as const;

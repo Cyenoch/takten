@@ -1,0 +1,9 @@
+{
+  "name": "fullstack-rpc",
+  "entry": "src/client/main.ts",
+  "server": {
+    "entry": "src/server/main.ts",
+    "apiPrefix": "/api",
+    "wsPrefix": "/rooms"
+  }
+}

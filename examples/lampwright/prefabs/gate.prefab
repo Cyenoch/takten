@@ -1,0 +1,25 @@
+{
+  "entities": {
+    "bars": {
+      "Sprite": {
+        "anchorY": 1,
+        "layer": "ground",
+        "texture": "gate.png",
+        "zIndex": 11
+      },
+      "Transform2D": {},
+      "parent": "gate"
+    },
+    "gate": {
+      "Gate": {},
+      "Sprite": {
+        "anchorY": 1,
+        "layer": "ground",
+        "texture": "doorway.png",
+        "zIndex": 10
+      },
+      "Transform2D": {}
+    }
+  },
+  "root": "gate"
+}

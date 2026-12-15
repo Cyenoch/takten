@@ -1,0 +1,115 @@
+{
+  "electrobun": "2.0.8",
+  "hutch": "0.31.0",
+  "bun": "1.4.4",
+  "platforms": {
+    "macos-arm64": {
+      "hutch": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-hutch-macos-arm64.tar.gz",
+        "bytes": 1332071,
+        "sha256": "cbcd604b47290325f7e930d4244dffc3d52895424b8474cbd6902ed84fb6c067"
+      },
+      "core": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-core-darwin-arm64.tar.gz",
+        "bytes": 7798223,
+        "sha256": "ca5ce353c13ba9f2478d4c2d029d9276c352b4ce4685be028e70759e257c4839"
+      },
+      "bun": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-darwin-aarch64.zip",
+        "bytes": 40323673,
+        "sha256": "c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510",
+        "binary": "0a2237cdcfa0d16ef501d9acca9f0026309ef348bea7393a64e8d1e3609565cc"
+      }
+    },
+    "macos-x64": {
+      "hutch": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-hutch-macos-x64.tar.gz",
+        "bytes": 1283035,
+        "sha256": "a29b831c5e0528d466b8317727429d982214ff73822d583ad5082e04a35a2d08"
+      },
+      "core": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-core-darwin-x64.tar.gz",
+        "bytes": 8332039,
+        "sha256": "2bf5695c2f1aaf59d743e13d07975d3df4a068fc1ed8b168a1d03a5ad6564b81"
+      },
+      "bun": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-darwin-x64.zip",
+        "bytes": 43442571,
+        "sha256": "50a3491f73abc2fe81673171a85762d3bc2cc1680ccecadd983de99adf77977e",
+        "binary": "c35307c7d45d65c5a385a58c4a6cb0bb9499e4e626abdee207c177a77ba666ab"
+      }
+    },
+    "linux-arm64": {
+      "hutch": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-hutch-linux-arm64.tar.gz",
+        "bytes": 1377922,
+        "sha256": "93f4decdcfd44c6c6d33ec34d2cef39cedf31e8bdf036fbd6e92205e10dc4073"
+      },
+      "core": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-core-linux-arm64.tar.gz",
+        "bytes": 25202294,
+        "sha256": "153f11b204bbea739afec07363aaf564465184524523f96507e9baf21e7e298a"
+      },
+      "bun": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-aarch64.zip",
+        "bytes": 51644673,
+        "sha256": "baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e",
+        "binary": "354c2b049c716aca07b2e5cddb887928ac58950675d1258bb6312083917793b6"
+      }
+    },
+    "linux-x64": {
+      "hutch": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-hutch-linux-x64.tar.gz",
+        "bytes": 1314686,
+        "sha256": "c2bc90ba6edcec1ecd067eaa82f53c907142a5b2dc9d8fb457d6ff7735c77e9e"
+      },
+      "core": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-core-linux-x64.tar.gz",
+        "bytes": 26135677,
+        "sha256": "0bc2f96c92f7018fb60159317300d598620857d8f214616368147c5fb010f1d5"
+      },
+      "bun": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip",
+        "bytes": 51794595,
+        "sha256": "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c",
+        "binary": "10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235"
+      }
+    },
+    "windows-x64": {
+      "hutch": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-hutch-windows-x64.tar.gz",
+        "bytes": 1466069,
+        "sha256": "15808c7fa6bd8fcad06c29613d29a38610deb16f70a7fc23cbad8e90c8d82abf"
+      },
+      "core": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-core-win-x64.tar.gz",
+        "bytes": 13053179,
+        "sha256": "88b56c61a89f2a9c15af874a376f22382d7e5a9fb7caefa0f13763cfd7ad0ced"
+      },
+      "bun": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip",
+        "bytes": 54731706,
+        "sha256": "cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5",
+        "binary": "cb1d8e6564e655e49d30cead359750a1cbbd12f42651caa4b62244d7bd93c244"
+      }
+    },
+    "windows-arm64": {
+      "hutch": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-hutch-windows-arm64.tar.gz",
+        "bytes": 1894094,
+        "sha256": "2f9beb605299885819e97afe05e047111954f458c479c08d6858b06d36882329"
+      },
+      "core": {
+        "url": "https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/electrobun-core-win-arm64.tar.gz",
+        "bytes": 14086684,
+        "sha256": "9cf2f3a66d8e89a170043d71cec3b83dc14ab782a51efa467e57c9b72ab6854c"
+      },
+      "bun": {
+        "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-aarch64.zip",
+        "bytes": 49392935,
+        "sha256": "2d57a0eec0cb44d95c918c3f9734f60455a1306ae5085d76fc68f44e3ee30d09",
+        "binary": "ee42e8757c6dce6d60435f079942960e56941c1783b77b7b72d3bb75c8677859"
+      }
+    }
+  }
+}

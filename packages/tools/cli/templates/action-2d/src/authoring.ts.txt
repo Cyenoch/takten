@@ -1,0 +1,38 @@
+import { authoring as camera } from "@takten/camera/authoring";
+import { authoring as physics2d } from "@takten/physics2d/authoring";
+import { authoring as render } from "@takten/render/authoring";
+import { ComponentRegistry, defineAuthoring } from "@takten/scene";
+import { authoring as scene } from "@takten/scene/authoring";
+import { authoring as sprite } from "@takten/sprite/authoring";
+import {
+  authoring as tilemap,
+  tilemapCommands,
+  tilemapKind,
+  tilesetKind,
+} from "@takten/tilemap/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+
+import { Gem, Hero } from "./components";
+import { names } from "./setup";
+
+const game = defineAuthoring({
+  components: [
+    [Hero, {}],
+    [Gem, { fields: { collected: { state: true } } }],
+  ],
+});
+
+/** The components that scenes may use. Only the tools load this file. */
+export const registry: ComponentRegistry = new ComponentRegistry({ names }).use(
+  scene,
+  transform,
+  render,
+  sprite,
+  camera,
+  physics2d,
+  tilemap,
+  game,
+);
+
+export const dataKinds = [tilesetKind, tilemapKind];
+export const commands = [...tilemapCommands];

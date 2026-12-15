@@ -1,0 +1,1149 @@
+import type { Vec2 } from "@takten/math";
+import { logger } from "@takten/log";
+import type { DebugDraw } from "@takten/render";
+import { UiApi } from "@takten/ui";
+import { definePlugin } from "@takten/tools-host/plugins";
+import * as stylex from "@stylexjs/stylex";
+import { Effect, Layer } from "effect";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type DragEvent,
+  type RefObject,
+} from "react";
+
+import {
+  Button,
+  Icon,
+  IconButton,
+  Menu,
+  MenuAt,
+  MenuChoice,
+  MenuItems,
+  MenuSeparator,
+  ScrollFade,
+  Select,
+  Separator,
+  shared,
+  Toolbar,
+} from "../../ui";
+import { color, font, radius, size, space } from "../../ui/tokens.stylex";
+import type { WheelBehavior } from "../../ui/zoom";
+import { draggedFilesOver, takeFiles } from "../assets/drag";
+import { canPlace, computePlacementLayout, placeFiles } from "../assets/files";
+import type { ConsoleLog } from "../console/log";
+import { ViewportContextMenu, type ViewportMenuTarget } from "../contextMenu";
+import { EditorServiceKey, type EditorService } from "../editor";
+import { useDocument, useEditor, useExtensions, useSession, useUi } from "../hooks";
+import { imageSize } from "../imageSize";
+import { focusPanel } from "../layout/actions";
+import type { WorkspaceState } from "../layout/workspace";
+import { t } from "../messages";
+import { DisplayMenu } from "../play/displayMenu";
+import { PlayServiceKey, type PlayService } from "../play/plugin";
+import type { PlayRun } from "../play/run";
+import { pickUiNodeAt, syncUiDebugTargets } from "../../plugins/uiInspector/overlay";
+import { shortcutLabel } from "../shortcuts";
+import { Store, useStore } from "../store";
+import { entityName, instanceRoots } from "../tree";
+import { EditCamera } from "./camera";
+import { drawPlacementGhost } from "./draw";
+import { EditView } from "./editView";
+import { frameHandles } from "./frameHandles";
+import { DragHudPill, ViewportStatusHud } from "./hud";
+import { Values } from "./values";
+
+/** What can be switched on and off in the edit view. */
+const SWITCHES = [
+  { name: "lighting", icon: "light", shortcut: "Shift+L" },
+  { name: "ui", icon: "window", shortcut: "Shift+U" },
+  { name: "grid", icon: "grid", shortcut: "G" },
+  { name: "snap", icon: "snap", shortcut: "S" },
+] as const;
+
+const switchesOf = ({ registry }: EditorService) =>
+  SWITCHES.filter(({ name }) => name !== "lighting" || registry.get("AmbientLight2D"));
+
+const GRID_SIZES = [1, 4, 8, 16, 32, 64].map((value) => ({
+  value,
+  title: `${value} px`,
+}));
+const ZOOMS = [0.1, 0.25, 0.5, 1, 2, 4];
+const ZOOM_STEP_FACTOR = 1.25;
+const WHEEL_PREF_KEY = "takten-editor.wheelBehavior";
+
+function readWheelBehavior(): WheelBehavior {
+  try {
+    return globalThis.localStorage?.getItem(WHEEL_PREF_KEY) === "pan" ? "pan" : "zoom";
+  } catch {
+    return "zoom";
+  }
+}
+
+function writeWheelBehavior(behavior: WheelBehavior): void {
+  try {
+    globalThis.localStorage?.setItem(WHEEL_PREF_KEY, behavior);
+  } catch {
+    // Ignore storage unavailability in tests or restricted contexts.
+  }
+}
+
+type WheelStore = Store<{ readonly behavior: WheelBehavior }>;
+
+const styles = stylex.create({
+  fill: { position: "absolute", inset: 0, overflow: "hidden" },
+  edit: { backgroundColor: color.canvas },
+  gameHost: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#000",
+    visibility: "hidden",
+  },
+  game: { position: "relative", backgroundColor: "#000", overflow: "hidden" },
+  gameFill: { width: "100%", height: "100%" },
+  visible: { visibility: "inherit" },
+  pinnedBanner: {
+    position: "absolute",
+    top: space.l,
+    left: "50%",
+    transform: "translateX(-50%)",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.m,
+    paddingInline: space.l,
+    paddingBlock: space.xs,
+    borderRadius: radius.panel,
+    backgroundColor: color.panel,
+    boxShadow: color.shadow,
+    fontSize: size.small,
+    fontWeight: font.strong,
+    color: color.ink,
+    whiteSpace: "nowrap",
+    zIndex: 4,
+  },
+  /** Around the running game, above its canvas. */
+  running: {
+    borderWidth: 2,
+    borderStyle: "solid",
+    borderColor: color.run,
+    borderRadius: radius.panel,
+    pointerEvents: "none",
+  },
+  uiPickOverlay: {
+    cursor: "crosshair",
+  },
+  /** What is dragged would be put here. */
+  drop: {
+    borderWidth: 2,
+    borderStyle: "solid",
+    borderColor: color.accent,
+    borderRadius: radius.panel,
+    pointerEvents: "none",
+  },
+  bar: {
+    position: "absolute",
+    top: space.l,
+    padding: space.xs,
+    borderRadius: radius.panel,
+    backgroundColor: color.panel,
+    boxShadow: color.shadow,
+  },
+  selection: { top: "auto", bottom: space.l },
+  prefab: { color: color.prefab },
+  /** At the edge, so that tools which come and go do not move the others. */
+  from: (left: number, right: number) => ({
+    insetInlineStart: left,
+    maxWidth: `calc(100% - ${left + right}px)`,
+  }),
+  grid: { width: 74, backgroundColor: { default: "transparent", ":hover": color.hover } },
+  zoom: { minWidth: 66, paddingInline: space.m, justifyContent: "space-between" },
+  note: {
+    position: "absolute",
+    inset: 0,
+    display: "grid",
+    placeItems: "center",
+    color: color.muted,
+    pointerEvents: "none",
+  },
+  fatalWrap: {
+    position: "absolute",
+    inset: 0,
+    display: "grid",
+    placeItems: "center",
+    padding: space.xl,
+    pointerEvents: "none",
+  },
+  fatalCard: {
+    pointerEvents: "auto",
+    display: "flex",
+    flexDirection: "column",
+    gap: space.m,
+    width: "min(480px, 100%)",
+    maxHeight: "65%",
+    padding: space.xl,
+    borderRadius: radius.panel,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: color.line,
+    backgroundColor: color.raised,
+    boxShadow: color.shadow,
+    color: color.ink,
+  },
+  fatalHeader: {
+    display: "flex",
+    alignItems: "center",
+    gap: space.s,
+    fontWeight: font.strong,
+    fontSize: size.text,
+  },
+  fatalIcon: { color: color.error, flexShrink: 0 },
+  fatalActions: {
+    display: "flex",
+    alignItems: "center",
+    gap: space.s,
+    justifyContent: "flex-end",
+  },
+  fatalChip: {
+    position: "absolute",
+    bottom: space.l,
+    insetInlineEnd: space.l,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: space.xs,
+    padding: space.xs,
+    borderRadius: radius.panel,
+    backgroundColor: color.panel,
+    boxShadow: color.shadow,
+  },
+  problemScroll: {
+    flex: "1 1 auto",
+    minHeight: 0,
+    maxHeight: 180,
+    padding: space.m,
+    borderRadius: radius.control,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: color.line,
+    backgroundColor: color.frame,
+    color: color.error,
+    fontFamily: font.code,
+    fontSize: size.small,
+    overflow: "auto",
+    whiteSpace: "pre-wrap",
+    userSelect: "text",
+    cursor: "text",
+  },
+});
+
+const viewportLog = logger("editor");
+
+const TOOLBAR_EDGE_GAP = 8;
+const isMac = /Mac|iP(?:hone|ad|od)/.test(globalThis.navigator?.platform ?? "");
+
+/** Snaps a world coordinate to the active grid when snapping is enabled and Mod is not held. */
+export function snapPlacementPoint(raw: Vec2, snap: boolean, gridSize: number, mod = false): Vec2 {
+  if (snap && !mod && gridSize > 0) {
+    return {
+      x: Math.round(raw.x / gridSize) * gridSize,
+      y: Math.round(raw.y / gridSize) * gridSize,
+    };
+  }
+  return { x: Math.round(raw.x), y: Math.round(raw.y) };
+}
+
+interface ActiveDropPreview {
+  readonly token: number;
+  readonly view: EditView;
+  readonly files: readonly string[];
+  readonly at: Vec2;
+  overlay: (draw: DebugDraw) => void;
+}
+
+const sameFiles = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((file, index) => file === b[index]);
+
+/**
+ * Manages the active drop preview state with a monotonic drag token and viewport ownership so
+ * late image decodes only update dimensions for the active drag at its latest snapped point,
+ * and concurrent external drops keep their own immutable target coordinates and document identity.
+ */
+export function createDropPreviewController(
+  editor: EditorService,
+  options: {
+    readonly loadImageSize?: (
+      url: string,
+    ) => Promise<{ readonly width: number; readonly height: number } | null>;
+    readonly onActiveChange?: (active: boolean) => void;
+  } = {},
+) {
+  const loadSize = options.loadImageSize ?? imageSize;
+  const imageSizes = new Map<string, { readonly width: number; readonly height: number }>();
+  const inFlight = new Set<string>();
+  const failedImages = new Set<string>();
+  let currentView: EditView | null = null;
+  let active: ActiveDropPreview | null = null;
+  let nextToken = 0;
+
+  const setActiveFlag = (next: boolean) => options.onActiveChange?.(next);
+
+  const syncDropCursor = (view: EditView, world: Vec2 | null, screen: Vec2 | null) => {
+    const target = view as EditView & {
+      setDropCursor?: (world: Vec2 | null, screen: Vec2 | null) => void;
+    };
+    if (target.setDropCursor) target.setDropCursor(world, screen);
+    else target.cursor?.set({ world, screen });
+  };
+
+  const applyOverlay = (preview: ActiveDropPreview) => {
+    const layout = computePlacementLayout(editor, preview.files, preview.at, imageSizes);
+    const nextOverlay = (draw: DebugDraw) => drawPlacementGhost(draw, preview.view, layout);
+    preview.overlay = nextOverlay;
+    preview.view.overlay = nextOverlay;
+  };
+
+  const clear = () => {
+    nextToken++;
+    if (active) {
+      if (active.view.overlay === active.overlay) active.view.overlay = null;
+      syncDropCursor(active.view, null, null);
+      active = null;
+    }
+    setActiveFlag(false);
+  };
+
+  const setView = (view: EditView | null) => {
+    if (currentView === view) return;
+    clear();
+    currentView = view;
+  };
+
+  const update = (files: readonly string[], at: Vec2, screen: Vec2 | null) => {
+    const view = currentView;
+    if (!view || files.length === 0) {
+      clear();
+      return;
+    }
+    const token =
+      active && active.view === view && sameFiles(active.files, files) ? active.token : ++nextToken;
+    const preview: ActiveDropPreview = {
+      token,
+      view,
+      files: [...files],
+      at,
+      overlay: active?.overlay ?? (() => {}),
+    };
+    active = preview;
+    syncDropCursor(view, at, screen);
+    applyOverlay(preview);
+    setActiveFlag(true);
+
+    for (const file of files) {
+      const assetPath = editor.assetPathOf(file);
+      if (!editor.kindOf(file)?.isPicture || assetPath === null) continue;
+      if (imageSizes.has(assetPath) || inFlight.has(assetPath) || failedImages.has(assetPath)) {
+        continue;
+      }
+      inFlight.add(assetPath);
+      void loadSize(editor.assetUrl(assetPath)).then(
+        (loaded) => {
+          inFlight.delete(assetPath);
+          if (!loaded) return;
+          imageSizes.set(assetPath, loaded);
+          if (active && active.token === token && active.view === currentView) {
+            applyOverlay(active);
+          }
+        },
+        (error: unknown) => {
+          inFlight.delete(assetPath);
+          failedImages.add(assetPath);
+          editor.report?.(error);
+        },
+      );
+    }
+  };
+
+  const snappedAt = (view: EditView, event: DragEvent): Vec2 => {
+    const raw = view.worldAt({ clientX: event.clientX, clientY: event.clientY });
+    const { snap, gridSize } = editor.viewport.state;
+    const mod = isMac ? event.metaKey : event.ctrlKey;
+    return snapPlacementPoint(raw, snap, gridSize, mod);
+  };
+
+  const dragOver = (
+    event: DragEvent,
+    containerRect?: { readonly left: number; readonly top: number } | null,
+  ) => {
+    const view = currentView;
+    const files = view ? draggedFilesOver(event, (candidate) => canPlace(editor, candidate)) : null;
+    if (!view || !files) {
+      clear();
+      return;
+    }
+    const at = snappedAt(view, event);
+    const screen = containerRect
+      ? { x: event.clientX - containerRect.left, y: event.clientY - containerRect.top }
+      : null;
+    update(files, at, screen);
+  };
+
+  const drop = (event: DragEvent): boolean => {
+    const view = currentView;
+    clear();
+    if (!view) return false;
+    const targetFile = editor.document.kind === "ok" ? editor.document.file : null;
+    if (targetFile === null) return false;
+    const target = {
+      at: snappedAt(view, event),
+      file: targetFile,
+      view,
+    };
+    return takeFiles(
+      event,
+      (candidate) => currentView === target.view && canPlace(editor, candidate),
+      (files) => {
+        if (currentView !== target.view) return;
+        if (editor.document.kind !== "ok" || editor.document.file !== target.file) return;
+        void placeFiles(editor, files, { at: target.at, file: target.file }).catch((error) => {
+          editor.report?.(error);
+        });
+        target.view.focus();
+      },
+      (error) => editor.report?.(error),
+    );
+  };
+
+  return { setView, update, dragOver, drop, clear };
+}
+
+/**
+ * Horizontal inset and trailing clearance for viewport overlays (`ToolBar`, `SelectionName`).
+ * Uses scaled `regions[side].size` to match `<Float>` in `client/layout/regions.tsx`.
+ */
+export const viewportOverlayLeft = (state: Pick<WorkspaceState, "floats" | "regions">): number =>
+  (state.floats.left === undefined ? 0 : state.regions.left.size) + TOOLBAR_EDGE_GAP;
+
+export const viewportOverlayRight = (state: Pick<WorkspaceState, "floats" | "regions">): number =>
+  (state.floats.right === undefined ? 0 : state.regions.right.size) + TOOLBAR_EDGE_GAP;
+
+function ToolBar({ camera, wheel }: { readonly camera: EditCamera; readonly wheel: WheelStore }) {
+  const editor = useEditor();
+  useExtensions((state) => state.tools);
+  useUi((state) => state.selection);
+  useDocument();
+  const tools = editor.usableTools();
+  const settings = useStore(editor.viewport, (state) => state);
+  const wheelBehavior = useStore(wheel, (state) => state.behavior);
+  const active = editor.activeTool;
+  const zoom = useStore(camera, (state) => state.zoom);
+  const left = useStore(editor.workspace, viewportOverlayLeft);
+  const right = useStore(editor.workspace, viewportOverlayRight);
+  const setWheelBehavior = (behavior: WheelBehavior) => {
+    wheel.set({ behavior });
+    writeWheelBehavior(behavior);
+  };
+  return (
+    <Toolbar label={t.viewport.tools} style={[styles.bar, styles.from(left, right)]}>
+      {tools.map(({ id, title, icon, shortcut }) => (
+        <IconButton
+          key={id}
+          icon={icon}
+          label={title}
+          shortcut={shortcut && shortcutLabel(shortcut)}
+          pressed={id === active?.id}
+          onClick={() => editor.viewport.set({ tool: id })}
+        />
+      ))}
+      <Separator />
+      {switchesOf(editor).map(({ name, icon, shortcut }) => (
+        <IconButton
+          key={name}
+          icon={icon}
+          label={t.viewport[name]}
+          shortcut={shortcutLabel(shortcut)}
+          pressed={settings[name]}
+          onClick={() => editor.viewport.set({ [name]: !settings[name] })}
+        />
+      ))}
+      <Select
+        label={t.viewport.gridSize}
+        value={settings.gridSize}
+        items={GRID_SIZES}
+        style={[styles.grid, shared.number]}
+        onChange={(gridSize) => editor.viewport.set({ gridSize })}
+      />
+      <Menu
+        trigger={
+          <Button
+            look="quiet"
+            aria-label={`${t.viewport.zoom} ${Math.round(zoom * 100)}%`}
+            style={[styles.zoom, shared.number]}
+          >
+            {Math.round(zoom * 100)}%
+            <Icon name="down" size={12} />
+          </Button>
+        }
+      >
+        <MenuItems
+          items={[
+            {
+              id: "zoomIn",
+              title: "Zoom in",
+              hint: shortcutLabel("Mod+="),
+              run: () => camera.zoomAt(ZOOM_STEP_FACTOR, camera.state),
+            },
+            {
+              id: "zoomOut",
+              title: "Zoom out",
+              hint: shortcutLabel("Mod+-"),
+              run: () => camera.zoomAt(1 / ZOOM_STEP_FACTOR, camera.state),
+            },
+            {
+              id: "resetZoom",
+              title: "Reset zoom (100%)",
+              icon: "reset",
+              hint: shortcutLabel("Mod+0"),
+              run: () => camera.zoomAt(1 / camera.state.zoom, camera.state),
+            },
+            {
+              id: "fit",
+              title: t.viewport.frameAll,
+              icon: "frame",
+              hint: shortcutLabel("Shift+F"),
+              run: () => editor.view.state.current?.frameAll(),
+            },
+          ]}
+        />
+        <MenuSeparator />
+        <MenuChoice
+          closes
+          value={String(ZOOMS.find((to) => Math.round(zoom * 100) === Math.round(to * 100)) ?? "")}
+          items={ZOOMS.map((to) => ({ value: String(to), title: `${to * 100}%` }))}
+          onChange={(to) => camera.zoomAt(Number(to) / zoom, camera.state)}
+        />
+        <MenuSeparator />
+        <MenuChoice
+          title="Mouse wheel"
+          value={wheelBehavior}
+          items={[
+            { value: "zoom", title: "Wheel to zoom" },
+            { value: "pan", title: "Wheel to pan" },
+          ]}
+          onChange={setWheelBehavior}
+        />
+      </Menu>
+      {active?.options && (
+        <>
+          <Separator />
+          <active.options />
+        </>
+      )}
+    </Toolbar>
+  );
+}
+
+interface ViewportProps {
+  readonly camera: EditCamera;
+  readonly wheel: WheelStore;
+  readonly play: PlayService;
+  readonly log: ConsoleLog;
+}
+
+function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
+  const editor = useEditor();
+  const assets = useSession((state) => state.assets);
+  const sessionReady = useSession((state) => state.source !== null);
+  const contentReady = useStore(
+    editor.contentState,
+    (state) =>
+      state.status === "ready" || (state.status === "error" && state.lastValid !== undefined),
+  );
+  const ready = sessionReady && contentReady;
+  const run = useStore(play.state, (state) => state.run);
+  const viewportFit = useStore(play.viewportFit, (state) => state.mode);
+  const view = useStore(editor.view, (state) => state.current);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [failureDismissed, setFailureDismissed] = useState(false);
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const edit = useRef<HTMLDivElement>(null);
+  const gameHost = useRef<HTMLDivElement>(null);
+  const game = useRef<HTMLDivElement>(null);
+  const [fitSize, setFitSize] = useState<{
+    readonly width: number;
+    readonly height: number;
+  } | null>(null);
+  const [menuTarget, setMenuTarget] = useState<ViewportMenuTarget | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+  const [dropPreview] = useState(() =>
+    createDropPreviewController(editor, { onActiveChange: setDropActive }),
+  );
+  const left = useStore(editor.workspace, viewportOverlayLeft);
+  const right = useStore(editor.workspace, viewportOverlayRight);
+
+  useEffect(() => {
+    dropPreview.setView(run === null ? view : null);
+  }, [dropPreview, run, view]);
+
+  useEffect(() => {
+    if (!view || run !== null) dropPreview.clear();
+    const cancel = () => dropPreview.clear();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancel();
+    };
+    window.addEventListener("dragend", cancel);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("dragend", cancel);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("keydown", onKeyDown);
+      cancel();
+    };
+  }, [dropPreview, run, view]);
+
+  // Starts again when files of the assets folder change, because loaded ones are kept by their name.
+  useEffect(() => {
+    const container = edit.current;
+    if (!container || !ready) return;
+    let disposed = false;
+    let opened: EditView | null = null;
+    setFailure(null);
+    setFailureDismissed(false);
+    log.restarts("edit");
+    EditView.open({
+      editor,
+      container,
+      camera,
+      log,
+      wheelBehavior: () => wheel.state.behavior,
+    }).then(
+      (next) => {
+        if (disposed) return next.dispose();
+        opened = next;
+        editor.view.set({ current: next });
+      },
+      (error: unknown) => {
+        if (disposed) return;
+        viewportLog.error("{error}", { error });
+        setFailure(error instanceof Error ? error.message : String(error));
+      },
+    );
+    return () => {
+      disposed = true;
+      editor.view.set({ current: null });
+      opened?.dispose();
+    };
+  }, [editor, camera, wheel, log, assets, ready, bootAttempt]);
+  // A panel that comes or goes beside it moves the middle of the view. The picture stays where it is.
+  useLayoutEffect(() => {
+    const container = edit.current;
+    if (!container) return;
+    const middle = () => {
+      const { left, top, width, height } = container.getBoundingClientRect();
+      return { x: left + width / 2, y: top + height / 2 };
+    };
+    camera.centre(middle());
+    const observer = new ResizeObserver(() =>
+      camera.centre(middle(), editor.view.state.current?.frameAgain()),
+    );
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [editor, camera]);
+  useEffect(() => {
+    play.container = game.current;
+    return () => void (play.container = null);
+  }, [play]);
+  useLayoutEffect(() => {
+    const host = gameHost.current;
+    if (!host || viewportFit !== "fit-16-9") {
+      setFitSize(null);
+      return;
+    }
+    const update = () => {
+      const rect = host.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const width = Math.max(1, Math.floor(Math.min(rect.width, (rect.height * 16) / 9)));
+      const height = Math.max(1, Math.floor((width * 9) / 16));
+      setFitSize((prev) =>
+        prev && prev.width === width && prev.height === height ? prev : { width, height },
+      );
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [viewportFit]);
+  // The keyboard goes to whichever of the two is visible now.
+  useEffect(() => (run ? game : edit).current?.focus(), [run]);
+
+  const logicalView = {
+    width: editor.project.viewSize?.width > 0 ? editor.project.viewSize.width : 1280,
+    height: editor.project.viewSize?.height > 0 ? editor.project.viewSize.height : 720,
+  };
+  const fitScale =
+    viewportFit === "fit-16-9" && fitSize
+      ? Math.min(fitSize.width / logicalView.width, fitSize.height / logicalView.height)
+      : 1;
+
+  return (
+    <div {...stylex.props(styles.fill)}>
+      <ViewportContextMenu
+        target={menuTarget}
+        trigger={
+          <div
+            {...stylex.props(styles.fill)}
+            aria-hidden={run !== null}
+            onDragOver={(event: DragEvent) =>
+              dropPreview.dragOver(event, edit.current?.getBoundingClientRect())
+            }
+            onDragLeave={(event: DragEvent) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                dropPreview.clear();
+              }
+            }}
+            onDrop={(event: DragEvent) => {
+              dropPreview.drop(event);
+            }}
+          >
+            <div
+              ref={edit}
+              {...stylex.props(styles.fill, styles.edit, shared.focus)}
+              tabIndex={0}
+              role="application"
+              aria-label={t.viewport.title}
+              onContextMenu={(event) => {
+                if (!view || editor.document.kind !== "ok" || !view.canOpenContextMenu(event)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  return;
+                }
+                const { under, world } = view.menuTargetAt(event);
+                const screen = { x: event.clientX, y: event.clientY };
+                setMenuTarget(
+                  under.length > 0
+                    ? { kind: "entity", under, screen }
+                    : { kind: "canvas", world, screen },
+                );
+              }}
+            />
+          </div>
+        }
+      />
+      <div
+        ref={gameHost}
+        {...stylex.props(styles.fill, styles.gameHost, run && styles.visible)}
+        aria-hidden={!run}
+      >
+        <div
+          {...stylex.props(styles.game, viewportFit === "fill" && styles.gameFill)}
+          style={
+            viewportFit === "fit-16-9" && fitSize
+              ? { width: `${fitSize.width}px`, height: `${fitSize.height}px` }
+              : undefined
+          }
+        >
+          <div
+            ref={game}
+            {...stylex.props(!(viewportFit === "fit-16-9" && fitSize) && styles.fill)}
+            style={
+              viewportFit === "fit-16-9" && fitSize
+                ? {
+                    position: "absolute",
+                    left: "50%",
+                    top: "50%",
+                    width: `${logicalView.width}px`,
+                    height: `${logicalView.height}px`,
+                    transform: `translate(-50%, -50%) scale(${fitScale})`,
+                    transformOrigin: "center",
+                  }
+                : undefined
+            }
+            data-game
+            data-viewport-fit={viewportFit}
+            tabIndex={-1}
+          />
+          {run && <Paused run={run} game={game} />}
+          {run && <UiPickOverlay run={run} game={game} />}
+        </div>
+      </div>
+      {run && <PlayPinnedBanner run={run} />}
+      {run && <div {...stylex.props(styles.fill, styles.running)} />}
+      {dropActive && <div {...stylex.props(styles.fill, styles.drop)} />}
+      {!run && <ToolBar camera={camera} wheel={wheel} />}
+      {run && <DisplayMenu run={run} />}
+      <SelectionName />
+      {!run && failure !== null && !failureDismissed && (
+        <div data-viewport-fatal-error="" {...stylex.props(styles.fatalWrap)}>
+          <div role="alert" {...stylex.props(styles.fatalCard)}>
+            <div {...stylex.props(styles.fatalHeader)}>
+              <Icon name="problem" size={16} style={styles.fatalIcon} />
+              <span>Viewport failed to start</span>
+            </div>
+            <ScrollFade style={styles.problemScroll}>
+              <pre>{failure}</pre>
+            </ScrollFade>
+            <div {...stylex.props(styles.fatalActions)}>
+              <Button look="quiet" onClick={() => setBootAttempt((n) => n + 1)}>
+                Retry
+              </Button>
+              <Button
+                look="quiet"
+                onClick={() => {
+                  editor.showPanel("console");
+                  focusPanel(editor.workspace, "console");
+                }}
+              >
+                {t.notices.console}
+              </Button>
+              <Button look="quiet" onClick={() => setFailureDismissed(true)}>
+                Dismiss
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {!run && failure !== null && failureDismissed && (
+        <div data-viewport-fatal-chip="" {...stylex.props(styles.fatalChip)}>
+          <Button look="quiet" onClick={() => setFailureDismissed(false)}>
+            <Icon name="problem" size={14} style={styles.fatalIcon} />
+            <span>Viewport error</span>
+          </Button>
+          <Button
+            look="quiet"
+            onClick={() => {
+              editor.showPanel("console");
+              focusPanel(editor.workspace, "console");
+            }}
+          >
+            {t.notices.console}
+          </Button>
+        </div>
+      )}
+      {failure === null && !view && <p {...stylex.props(styles.note)}>{t.viewport.starting}</p>}
+      {view && !run && <MarkerMenu view={view} />}
+      {view && !run && <Values view={view} />}
+      {view && !run && <DragHudPill view={view} />}
+      {view && !run && (
+        <ViewportStatusHud view={view} camera={camera} log={log} left={left} right={right} />
+      )}
+    </div>
+  );
+}
+
+/** Shows a non-obstructive banner when inspecting another document tab while Play stays pinned. */
+function PlayPinnedBanner({ run }: { readonly run: PlayRun }) {
+  const editor = useEditor();
+  const openFile = useUi((state) => state.file);
+  const activeScene = useStore(run.state, (state) => state.activeScene ?? run.from ?? "");
+  if (!openFile || !activeScene || openFile === activeScene || openFile === run.from) return null;
+  const labelScene = activeScene.split("/").pop() ?? activeScene;
+  const returnTarget = editor.canOpen(activeScene) ? activeScene : run.from;
+  return (
+    <div role="status" data-play-pinned-banner="" {...stylex.props(styles.pinnedBanner)}>
+      <span>{t.play.livePlayBanner(labelScene)}</span>
+      {returnTarget && (
+        <Button look="quiet" onClick={() => editor.open(returnTarget, { recordHistory: false })}>
+          {t.play.returnToPlay}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** The only place that says what is selected while the panels that do are not there. */
+function SelectionName() {
+  const editor = useEditor();
+  const open = useDocument();
+  const selection = useUi((state) => state.selection);
+  const left = useStore(editor.workspace, viewportOverlayLeft);
+  const right = useStore(editor.workspace, viewportOverlayRight);
+  const isShown = useStore(editor.workspace, ({ regions, floats, away }) =>
+    ["entities", "components"].some(
+      (id) =>
+        away.has(id) ||
+        Object.values(floats).includes(id) ||
+        Object.values(regions).some(({ groups }) => groups.some(({ shown }) => shown === id)),
+    ),
+  );
+  const [id] = selection;
+  if (isShown || id === undefined || open.kind !== "ok") return null;
+  const { resolved } = open;
+  const isOne = selection.length === 1;
+  const isInstance = isOne && instanceRoots(resolved).has(id);
+  const hasChildren =
+    isOne && [...resolved.entities.values()].some((entity) => entity.parent === id);
+  const rawIcon = isOne
+    ? editor.iconOf(resolved.entities.get(id)?.components ?? {}, hasChildren)
+    : null;
+  const icon = isInstance && (rawIcon === "group" || rawIcon === "place") ? "prefab" : rawIcon;
+  return (
+    <div {...stylex.props(styles.bar, styles.selection, styles.from(left, right))}>
+      <Button
+        look="quiet"
+        title={t.components.title}
+        onClick={() => editor.showPanel("components")}
+      >
+        {icon && <Icon name={icon} style={isInstance ? styles.prefab : shared.muted} />}
+        {isOne ? entityName(resolved, id) : t.components.selected(selection.length)}
+      </Button>
+    </div>
+  );
+}
+
+/** Maps pointer client coordinates relative to the fitted Play canvas logical dimensions rather than scaled/outer boxes. */
+export function playCanvasCoordinates(
+  clientX: number,
+  clientY: number,
+  gameContainer: HTMLElement | null,
+  fallbackTarget: HTMLElement,
+): { readonly x: number; readonly y: number } {
+  const target = gameContainer?.querySelector("canvas") ?? gameContainer ?? fallbackTarget;
+  const rect = target.getBoundingClientRect();
+  const scaleX = rect.width > 0 && target.clientWidth > 0 ? target.clientWidth / rect.width : 1;
+  const scaleY = rect.height > 0 && target.clientHeight > 0 ? target.clientHeight / rect.height : 1;
+  return { x: (clientX - rect.left) * scaleX, y: (clientY - rect.top) * scaleY };
+}
+
+/** Captures pointer hover and click over the Play viewport while UI Pick Mode is active. */
+export function UiPickOverlay({
+  run,
+  game,
+}: {
+  readonly run: PlayRun;
+  readonly game?: RefObject<HTMLElement | null>;
+}) {
+  const editor = useEditor();
+  const active = useStore(run.uiPick, (state) => state.active);
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const ui = run.app.tryGet(UiApi);
+      const next = { ...run.uiPick.state, active: false, hoveredId: null };
+      run.uiPick.set(next);
+      if (ui) syncUiDebugTargets(ui, run.uiDebug, next);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [active, run]);
+
+  if (!active) return null;
+  return (
+    <div
+      data-ui-pick-overlay=""
+      {...stylex.props(styles.fill, styles.uiPickOverlay)}
+      onMouseMove={(event) => {
+        const ui = run.app.tryGet(UiApi);
+        if (!ui) return;
+        const { x, y } = playCanvasCoordinates(
+          event.clientX,
+          event.clientY,
+          game?.current ?? null,
+          event.currentTarget,
+        );
+        const hit = pickUiNodeAt(ui, x, y);
+        const next = { ...run.uiPick.state, hoveredId: hit?.id ?? null };
+        run.uiPick.set(next);
+        syncUiDebugTargets(ui, run.uiDebug, next);
+      }}
+      onMouseLeave={() => {
+        const ui = run.app.tryGet(UiApi);
+        const next = { ...run.uiPick.state, hoveredId: null };
+        run.uiPick.set(next);
+        if (ui) syncUiDebugTargets(ui, run.uiDebug, next);
+      }}
+      onMouseDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const ui = run.app.tryGet(UiApi);
+        if (!ui) return;
+        const { x, y } = playCanvasCoordinates(
+          event.clientX,
+          event.clientY,
+          game?.current ?? null,
+          event.currentTarget,
+        );
+        const hit = pickUiNodeAt(ui, x, y);
+        const next = {
+          ...run.uiPick.state,
+          active: false,
+          hoveredId: null,
+          selectedId: hit?.id ?? null,
+          pickSeq: (run.uiPick.state.pickSeq ?? 0) + 1,
+        };
+        run.uiPick.set(next);
+        syncUiDebugTargets(ui, run.uiDebug, next);
+        if (hit) editor.showPanel("uiInspector");
+      }}
+    />
+  );
+}
+
+/** Over a game that is paused: what is clicked is selected, and the game does not hear of it. */
+function Paused({
+  run,
+  game,
+}: {
+  readonly run: PlayRun;
+  readonly game: RefObject<HTMLElement | null>;
+}) {
+  const paused = useStore(run.state, (state) => state.mode === "paused");
+  // The keys are for the game again, also after somebody has typed a value.
+  useEffect(() => {
+    if (!paused) game.current?.focus();
+  }, [game, paused]);
+  if (!paused) return null;
+  return (
+    <div
+      data-play-paused-overlay=""
+      {...stylex.props(styles.fill)}
+      // Unlike the one for pointers, this event counts the clicks.
+      onMouseDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        const { x, y } = playCanvasCoordinates(
+          event.clientX,
+          event.clientY,
+          game.current,
+          event.currentTarget,
+        );
+        const add = event.shiftKey || event.metaKey || event.ctrlKey;
+        run.select(x, y, { add, clicks: event.detail });
+      }}
+    />
+  );
+}
+
+/** Which of the entities under one marker is meant. */
+function MarkerMenu({ view }: { readonly view: EditView }) {
+  const editor = useEditor();
+  const { at, ids } = useStore(view.choice, (state) => state);
+  const open = useDocument();
+  return (
+    <MenuAt at={at && view.toPage(at)} onClose={() => view.choice.set({ at: null })}>
+      <MenuItems
+        items={ids.map((id) => ({
+          id,
+          title: open.kind === "ok" ? entityName(open.resolved, id) : id,
+          icon: editor.iconOf(
+            (open.kind === "ok" && open.resolved.entities.get(id)?.components) || {},
+          ),
+          run: () => editor.select([id]),
+        }))}
+      />
+    </MenuAt>
+  );
+}
+
+/** The edit view with its tools. */
+export const createViewportPlugin = (log: ConsoleLog) =>
+  definePlugin({
+    name: "editor-viewport",
+    requires: [EditorServiceKey, PlayServiceKey],
+    layer: () =>
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          const editor = yield* EditorServiceKey;
+          const play = yield* PlayServiceKey;
+          const owner = "editor-viewport";
+          const camera = new EditCamera(sessionStorage);
+          const wheel: WheelStore = new Store({ behavior: readWheelBehavior() });
+          yield* Effect.acquireRelease(
+            Effect.sync(() => camera.persist()),
+            (stop) => Effect.sync(stop),
+          );
+          yield* editor.panel(
+            {
+              id: "viewport",
+              title: t.viewport.title,
+              icon: "scene",
+              area: "center",
+              render: () => <ViewportPanel camera={camera} wheel={wheel} play={play} log={log} />,
+            },
+            owner,
+          );
+          // Selecting is what every tool leaves the pointer to, so this one only adds the corners to scale with.
+          yield* editor.viewportTool(
+            {
+              id: "select",
+              title: t.viewport.select,
+              icon: "select",
+              shortcut: "Q",
+              create: frameHandles,
+            },
+            owner,
+          );
+          yield* editor.action(
+            {
+              id: "viewport.frame",
+              icon: "frame",
+              title: () =>
+                editor.ui.state.selection.length > 0 ? t.viewport.frame : t.viewport.frameAll,
+              shortcut: "F",
+              blocked: () => (editor.view.state.current ? null : t.blocked.starting),
+              run: () => editor.view.state.current?.frameSelection(),
+            },
+            owner,
+          );
+          yield* editor.action(
+            {
+              id: "viewport.frameAll",
+              icon: "frame",
+              title: t.viewport.frameAll,
+              shortcut: "Shift+F",
+              blocked: () => (editor.view.state.current ? null : t.blocked.starting),
+              run: () => editor.view.state.current?.frameAll(),
+            },
+            owner,
+          );
+          yield* editor.action(
+            {
+              id: "viewport.resetZoom",
+              icon: "reset",
+              title: "Reset zoom (100%)",
+              shortcut: "Mod+0",
+              blocked: () => (editor.view.state.current ? null : t.blocked.starting),
+              run: () => camera.zoomAt(1 / camera.state.zoom, camera.state),
+            },
+            owner,
+          );
+          yield* editor.action(
+            {
+              id: "viewport.zoomIn",
+              title: "Zoom in",
+              shortcut: "Mod+=",
+              blocked: () => (editor.view.state.current ? null : t.blocked.starting),
+              run: () => camera.zoomAt(ZOOM_STEP_FACTOR, camera.state),
+            },
+            owner,
+          );
+          yield* editor.action(
+            {
+              id: "viewport.zoomOut",
+              title: "Zoom out",
+              shortcut: "Mod+-",
+              blocked: () => (editor.view.state.current ? null : t.blocked.starting),
+              run: () => camera.zoomAt(1 / ZOOM_STEP_FACTOR, camera.state),
+            },
+            owner,
+          );
+          for (const { name, icon, shortcut } of switchesOf(editor)) {
+            yield* editor.action(
+              {
+                id: `viewport.${name}`,
+                title: t.viewport[name],
+                icon,
+                shortcut,
+                run: () => editor.viewport.set({ [name]: !editor.viewport.state[name] }),
+              },
+              owner,
+            );
+          }
+        }),
+      ),
+  });

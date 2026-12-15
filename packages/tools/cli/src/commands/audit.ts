@@ -1,0 +1,177 @@
+import { AssetsServiceKey, AuditServiceKey, BuildServiceKey } from "@takten/build";
+import {
+  CliExitError,
+  CliRegistryService,
+  definePlugin,
+  jsonFlag,
+  optionalDirArg,
+  remoteUrlFlag,
+  reserveStdout,
+  resolveCliProjectOverrides,
+  ToolHostKey,
+  wholeNumberFlag,
+} from "@takten/tools-host";
+import { Effect, Layer, Option } from "effect";
+import { Argument, Command, Flag } from "effect/cli";
+
+import {
+  answer,
+  nextActionsForProblems,
+  sortProblemsBySeverity,
+  splitGlobPatterns,
+  summarizeProblems,
+} from "../answer";
+import { auditRender, formatRenderAuditReport } from "../renderAudit";
+
+export const auditCommand = definePlugin({
+  name: "command-audit",
+  requires: [CliRegistryService, ToolHostKey, AuditServiceKey, BuildServiceKey, AssetsServiceKey],
+  layer: () =>
+    Layer.effectDiscard(
+      Effect.gen(function* () {
+        const cli = yield* CliRegistryService;
+        const host = yield* ToolHostKey;
+        const audit = yield* AuditServiceKey;
+
+        const renderSubcommand = Command.make(
+          "render",
+          {
+            scene: Argument.String("scene").pipe(
+              Argument.withDescription("Scene file path or name (defaults to startScene)"),
+              Argument.optional,
+            ),
+            project: Flag.String("project").pipe(
+              Flag.filter(
+                (value) => value.trim().length > 0,
+                () => "--project must not be empty",
+              ),
+              Flag.withDescription("Project directory (defaults to current working directory)"),
+              Flag.withDefault("."),
+            ),
+            steps: wholeNumberFlag("steps", {
+              min: 0,
+              max: 0xffffffff,
+              default: 1,
+              description: "Simulation steps before the first diagnostic capture",
+            }),
+            frames: wholeNumberFlag("frames", {
+              min: 1,
+              max: 0xffffffff,
+              default: 1,
+              description: "Number of consecutive frames to capture",
+            }),
+            seed: wholeNumberFlag("seed", {
+              min: 0,
+              max: 0xffffffff,
+              default: 0,
+              description: "Deterministic RNG seed",
+            }),
+            maxDraws: wholeNumberFlag("max-draws", {
+              description: "Maximum allowed draw calls",
+            }).pipe(Flag.optional),
+            maxBatchBreaks: wholeNumberFlag("max-batch-breaks", {
+              description: "Maximum allowed batch breaks",
+            }).pipe(Flag.optional),
+            maxTargetBytes: wholeNumberFlag("max-target-bytes", {
+              description: "Maximum allowed render target bytes",
+            }).pipe(Flag.optional),
+            maxOver16Fallbacks: wholeNumberFlag("max-over16-fallbacks", {
+              description: "Maximum allowed >16 float shader fallbacks",
+            }).pipe(Flag.optional),
+            remoteUrl: remoteUrlFlag,
+            json: jsonFlag,
+          },
+          ({
+            scene,
+            project,
+            steps,
+            frames,
+            seed,
+            maxDraws,
+            maxBatchBreaks,
+            maxTargetBytes,
+            maxOver16Fallbacks,
+            remoteUrl,
+            json,
+          }) =>
+            Effect.gen(function* () {
+              const print = reserveStdout();
+              const overrides = yield* resolveCliProjectOverrides({ remoteUrl });
+              yield* host.project.open(
+                project,
+                overrides !== undefined ? { overrides } : undefined,
+              );
+              const report = yield* auditRender(host, {
+                scene: Option.getOrUndefined(scene),
+                steps,
+                frames,
+                seed,
+                budgets: {
+                  maxDraws: Option.getOrUndefined(maxDraws),
+                  maxBatchBreaks: Option.getOrUndefined(maxBatchBreaks),
+                  maxTargetBytes: Option.getOrUndefined(maxTargetBytes),
+                  maxOver16Fallbacks: Option.getOrUndefined(maxOver16Fallbacks),
+                },
+              });
+              if (json) {
+                print(JSON.stringify(report));
+              } else {
+                for (const line of formatRenderAuditReport(report)) print(line);
+              }
+              if (!report.ok) return yield* new CliExitError({ code: 1, message: "" });
+            }),
+        ).pipe(
+          Command.withDescription(
+            "capture frame diagnostics in headless mode and check optional render budgets",
+          ),
+        );
+
+        const command = Command.make(
+          "audit",
+          {
+            dir: optionalDirArg(),
+            remoteUrl: remoteUrlFlag,
+            ignoreUnusedAssets: Flag.atLeast(Flag.String("ignore-unused-assets"), 0).pipe(
+              Flag.withDescription(
+                "Asset glob(s) to ignore in unused-asset checks (repeatable or comma-separated)",
+              ),
+            ),
+            json: jsonFlag,
+          },
+          ({ dir, remoteUrl, ignoreUnusedAssets, json }) =>
+            Effect.gen(function* () {
+              const print = reserveStdout();
+              const overrides = yield* resolveCliProjectOverrides({ remoteUrl });
+              yield* host.project.open(
+                Option.getOrElse(dir, () => "."),
+                overrides !== undefined ? { overrides } : undefined,
+              );
+              const globs = splitGlobPatterns(ignoreUnusedAssets);
+              const problems = sortProblemsBySeverity(
+                yield* audit.run(globs.length > 0 ? { ignoreUnusedAssets: globs } : undefined),
+              );
+              const next_actions = json
+                ? nextActionsForProblems(["audit", Option.getOrElse(dir, () => ".")], problems)
+                : undefined;
+              const code = answer(
+                print,
+                json,
+                {
+                  problems,
+                  ...(json ? { result: { summary: summarizeProblems(problems) } } : {}),
+                  ...(next_actions !== undefined ? { next_actions } : {}),
+                },
+                [],
+                { structured: true },
+              );
+              if (code !== 0) return yield* new CliExitError({ code, message: "" });
+            }),
+        ).pipe(
+          Command.withDescription("failed build checks, unreferenced assets and package sizes"),
+          Command.withSubcommands([renderSubcommand]),
+        );
+
+        yield* cli.register(command, "command-audit");
+      }),
+    ),
+});

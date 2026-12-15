@@ -1,0 +1,101 @@
+{
+  "events": {
+    "hits": {
+      "event": "StrikeHits",
+      "keys": {
+        "0.05": {
+          "on": true
+        },
+        "0.13": {
+          "on": false
+        }
+      }
+    }
+  },
+  "length": 0.32,
+  "tracks": {
+    "body:Transform2D.rotation": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": -0.22,
+        "0.06": 0.26,
+        "0.2": 0.16,
+        "0.32": 0
+      }
+    },
+    "body:Transform2D.scaleX": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": 0.92,
+        "0.06": 1.14,
+        "0.32": 1
+      }
+    },
+    "body:Transform2D.scaleY": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": 1.08,
+        "0.06": 0.9,
+        "0.32": 1
+      }
+    },
+    "body:Transform2D.y": {
+      "keys": {
+        "0": 8
+      }
+    },
+    "pole:Transform2D.rotation": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": -1.5,
+        "0.1": 2.25,
+        "0.2": 2.3,
+        "0.32": 0.2
+      }
+    },
+    "pole:Transform2D.x": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": 22,
+        "0.07": 52,
+        "0.32": 36
+      }
+    },
+    "pole:Transform2D.y": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": -46,
+        "0.07": -34,
+        "0.32": -30
+      }
+    },
+    "slash:Sprite.alpha": {
+      "ease": "quadIn",
+      "keys": {
+        "0": 0,
+        "0.05": {
+          "ease": "step",
+          "value": 0
+        },
+        "0.066": 0.95,
+        "0.2": 0
+      }
+    },
+    "slash:Transform2D.scaleX": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": 0.8,
+        "0.05": 0.8,
+        "0.2": 1.12
+      }
+    },
+    "slash:Transform2D.scaleY": {
+      "ease": "cubicOut",
+      "keys": {
+        "0": 0.7,
+        "0.05": 0.75,
+        "0.2": 1.06
+      }
+    }
+  }
+}

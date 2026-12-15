@@ -1,0 +1,24 @@
+{
+  "name": "@takten/relay",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Development relay for @takten/net: rooms with a join code over WebSocket. Not a production service.",
+  "exports": {
+    ".": {
+      "types": "./src/relay.ts",
+      "default": "./src/relay.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@takten/log": "workspace:*",
+    "@takten/net": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/core": "workspace:*",
+    "@takten/platform": "workspace:*"
+  }
+}

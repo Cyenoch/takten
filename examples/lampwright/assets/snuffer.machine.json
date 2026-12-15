@@ -1,0 +1,60 @@
+{
+  "parameters": {
+    "phase": 0,
+    "speed": 0
+  },
+  "start": "free",
+  "states": {
+    "free": {
+      "blend": {
+        "x": "speed",
+        "nearest": true,
+        "fade": 0.15,
+        "points": {
+          "stand": {
+            "x": 0,
+            "clip": "snuffer-stand.clip.json"
+          },
+          "walk": {
+            "x": 1,
+            "clip": "snuffer-walk.clip.json"
+          }
+        }
+      }
+    },
+    "windup": {
+      "clip": "snuffer-windup.clip.json"
+    },
+    "attack": {
+      "clip": "snuffer-slam.clip.json"
+    },
+    "rest": {
+      "clip": "snuffer-rest.clip.json"
+    }
+  },
+  "transitions": {
+    "windup": {
+      "from": "*",
+      "to": "windup",
+      "when": "phase == 1",
+      "duration": 0.06
+    },
+    "attack": {
+      "from": "*",
+      "to": "attack",
+      "when": "phase == 2"
+    },
+    "rest": {
+      "from": "*",
+      "to": "rest",
+      "when": "phase == 3",
+      "duration": 0.08
+    },
+    "free": {
+      "from": "*",
+      "to": "free",
+      "when": "phase == 0",
+      "duration": 0.12
+    }
+  }
+}

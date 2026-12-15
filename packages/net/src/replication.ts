@@ -1,0 +1,1474 @@
+import type { ComponentInit, ComponentSchema, ComponentSnapshot, EntityId } from "@takten/ecs";
+import type { App, FrameClock } from "@takten/core";
+
+import { ByteReader, ByteWriter, MalformedMessage, MAX_UINT64 } from "./bytes";
+import { Delivery, type Told } from "./delivery";
+import type { PeerAuth } from "./host";
+import { Link, RateLimit } from "./link";
+import { checkedInteger } from "./plugin";
+import { readHello, readTiming, writeHello, writeTiming } from "./protocol";
+import { Replicas, type Arrival, type Source } from "./replicas";
+import {
+  Networked,
+  Replication,
+  type NetMessage,
+  type ReplicationConfig,
+} from "./replicationPlugin";
+import type { Values } from "./schemaCodec";
+import { log } from "./session";
+import { HOST, isCongested, type PeerId, type Transport, type TransportEvent } from "./transport";
+
+/**
+ * The first byte of what is sent. Not shared with `protocol.ts`: the fingerprints never match.
+ * `messages` holds any number of game messages, one after the other.
+ */
+const WorldMessage = { hello: 1, welcome: 2, state: 3, messages: 4 } as const;
+
+const MAX_PACKET_BYTES = { lossy: 1100, lossless: 16 * 1024 };
+/** Game messages to one machine. Who receives them allows a few more, because they can arrive closer together. */
+const MESSAGES_PER_SECOND = 1000;
+/** Game messages wait for each other this long at most, in milliseconds. */
+const COLLECT_FOR = 15;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
+const SPECTATOR_PLAYER = -1;
+
+/** Welcome player byte indicating spectator admission (aligned with `NO_SEAT`). */
+export const SPECTATOR_WELCOME = 0xff;
+
+/** Explicit connection lifecycle role for replication peers. */
+export type PeerRole =
+  | { readonly phase: "pending_handshake" }
+  | { readonly phase: "player"; readonly playerNum: number }
+  | { readonly phase: "spectator" }
+  | { readonly phase: "host" };
+
+/** Monotonic room fence tracked by clients across reconnects and split failovers. */
+export interface RoomFence {
+  readonly roomId: string;
+  readonly fenceEpoch: bigint;
+  readonly roomIncarnation: string;
+}
+
+let nextDefaultIncarnation = 0;
+let nextDefaultClientSeq = 0;
+
+interface RuntimeClockGlobals {
+  readonly crypto?: {
+    readonly randomUUID?: () => string;
+    readonly getRandomValues?: (array: Uint8Array) => Uint8Array;
+  };
+  readonly performance?: { readonly now?: () => number };
+  readonly wx?: { readonly getPerformance?: () => { readonly now?: () => number } | undefined };
+  readonly tt?: { readonly getPerformance?: () => { readonly now?: () => number } | undefined };
+}
+
+function generateDefaultClientId(clockNow?: number): string {
+  const g = globalThis as RuntimeClockGlobals;
+  if (typeof g.crypto?.randomUUID === "function") {
+    return g.crypto.randomUUID();
+  }
+  if (typeof g.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    g.crypto.getRandomValues(bytes);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += (bytes[i] as number).toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+  const wallNow = Date.now();
+  const wallMs = Number.isFinite(wallNow) ? Math.trunc(wallNow) : 0;
+  const rawPerf =
+    g.performance?.now?.() ??
+    g.wx?.getPerformance?.()?.now?.() ??
+    g.tt?.getPerformance?.()?.now?.();
+  const perfTick =
+    typeof rawPerf === "number" && Number.isFinite(rawPerf) ? Math.trunc(rawPerf * 1000) : 0;
+  const clockTick =
+    typeof clockNow === "number" && Number.isFinite(clockNow) ? Math.trunc(clockNow * 1000) : 0;
+  return `client-${wallMs.toString(36)}-${perfTick.toString(36)}-${clockTick.toString(36)}-${(++nextDefaultClientSeq).toString(36)}`;
+}
+
+export interface WorldOptions {
+  readonly transport: Transport;
+  /** `platform.clock`. */
+  readonly clock: Pick<FrameClock, "now">;
+  /** Updates per second that this machine sends, 1 to 60. Default 20. */
+  readonly rate?: number;
+  /**
+   * How many milliseconds in the past the entities of others are shown, so that there is always a next position to move
+   * to. Default two updates of the machine they come from, and 30 ms.
+   */
+  readonly interpolationDelay?: number;
+  /** Seconds without a sign of life before a peer is dropped. Default 5. */
+  readonly timeout?: number;
+}
+
+export type WorldEvent =
+  /** Host only. After `leave`, the host owns what was theirs. */
+  | { readonly type: "join"; readonly player: number }
+  | { readonly type: "leave"; readonly player: number; readonly reason: string }
+  /** Client only: `player` is this machine's number from now on. */
+  | { readonly type: "start"; readonly player: number }
+  /** Client only: this machine was admitted as a spectator. */
+  | { readonly type: "spectating" }
+  | { readonly type: "lost"; readonly reason: string };
+
+type Handler = (values: Values, from: number) => void;
+
+class Peer implements Source {
+  clockOffset: number | undefined;
+  interval = 50;
+  /** Seconds of our own frames in which nothing we sent was answered. */
+  unansweredFor = 0;
+  role: PeerRole;
+  auth: PeerAuth | undefined;
+  connectedAt: number;
+  fence: RoomFence | undefined;
+  client = "";
+  cursor = 0;
+  isGone = false;
+  readonly delivery = new Delivery();
+  /** By unreliable message: how many were sent, and the newest one that arrived. */
+  readonly messagesSent = new Map<NetMessage, number>();
+  readonly newestMessage = new Map<NetMessage, number>();
+  /** Game messages that go out with the next frame. */
+  readonly outbox = { reliable: new ByteWriter(), unreliable: new ByteWriter() };
+  readonly sending: RateLimit;
+  readonly receiving: RateLimit;
+
+  constructor(
+    readonly id: PeerId,
+    readonly link: Link,
+    now: number,
+    role: PeerRole = { phase: "pending_handshake" },
+    auth: PeerAuth | undefined = undefined,
+  ) {
+    this.role = role;
+    this.auth = auth;
+    this.connectedAt = now;
+    this.sending = new RateLimit(MESSAGES_PER_SECOND, now);
+    this.receiving = new RateLimit(MESSAGES_PER_SECOND * 1.5, now);
+  }
+}
+
+/** The part of replication that host and clients share. */
+export abstract class WorldSession {
+  protected readonly config: ReplicationConfig;
+  protected readonly replicas: Replicas;
+  protected readonly writer = new ByteWriter();
+  protected readonly clock: Pick<FrameClock, "now">;
+  protected readonly interval: number;
+  private readonly rate: number;
+  private readonly delay: number | undefined;
+  private readonly timeout: number;
+  private readonly handlers = new Map<NetMessage, Set<Handler>>();
+  private readonly listeners = new Set<(event: WorldEvent) => void>();
+  private readonly stepListeners = new Set<() => void>();
+  private readonly closeListeners = new Set<() => void>();
+  private lastFrameAt: number;
+  private lastUpdateAt = -Infinity;
+  private lastMessagesAt = -Infinity;
+
+  constructor(
+    protected readonly app: App,
+    protected transport: Transport,
+    options: WorldOptions,
+  ) {
+    const config = app.get(Replication);
+    if (config.session) {
+      throw new Error("[net] this App already has a session; close it first");
+    }
+    this.config = config;
+    this.clock = options.clock;
+    this.rate = checkedInteger("rate", options.rate ?? 20, 1, 60);
+    this.interval = 1000 / this.rate;
+    this.delay = options.interpolationDelay;
+    this.timeout = options.timeout ?? 5;
+    this.replicas = new Replicas(app.world, config.components);
+    this.lastFrameAt = this.clock.now();
+    config.session = {
+      beforeStep: () => this.beforeStep(),
+      frame: () => this.frame(),
+      close: () => this.close("the game was closed"),
+    };
+  }
+
+  /** This machine's player number: 0 for the host, undefined until the host gave one. */
+  abstract get player(): number | undefined;
+  protected abstract get peers(): Iterable<Peer>;
+  protected abstract drop(peer: Peer, reason: string): void;
+  protected abstract receive(peer: Peer, type: number, r: ByteReader): void;
+
+  onEvent(listener: (event: WorldEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** @internal Runs before each fixed simulation step on this App. */
+  onBeforeStep(listener: () => void): () => void {
+    this.stepListeners.add(listener);
+    return () => this.stepListeners.delete(listener);
+  }
+
+  /** @internal Runs synchronously when `close()` ends the session. */
+  onClose(listener: () => void): () => void {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+
+  /**
+   * Handles messages of one kind. `from` is the player who sent it, which the sender cannot fake. Everything in `values`
+   * can be: check it. Called between steps.
+   */
+  onMessage<S extends ComponentSchema>(
+    message: NetMessage<S>,
+    handler: (values: ComponentSnapshot<S>, from: number) => void,
+  ): () => void {
+    const key = message as unknown as NetMessage;
+    this.indexOf(key);
+    const set = this.handlers.get(key) ?? new Set<Handler>();
+    this.handlers.set(key, set);
+    set.add(handler as unknown as Handler);
+    return () => set.delete(handler as unknown as Handler);
+  }
+
+  /** The shared entity with this id, on this machine. */
+  entity(id: number): EntityId | undefined {
+    const replica = this.replicas.byId.get(id);
+    if (!replica || replica.dead) return undefined;
+    const { world } = this.app;
+    return world.isAlive(replica.eid) && world.has(replica.eid, Networked)
+      ? replica.eid
+      : undefined;
+  }
+
+  /**
+   * Others see the entity at its next position at once, instead of moving there: after a teleport or a respawn.
+   * Only has an effect on the machine that decides about the entity.
+   */
+  jump(eid: EntityId): void {
+    const replica = this.replicas.of(eid);
+    if (!replica) throw new Error(`[net] entity ${eid} is not shared`);
+    if (replica.owner === this.player) replica.jumps = (replica.jumps + 1) & 0xff;
+  }
+
+  /** Ends the session. The entities stay. */
+  close(reason = "left the game"): void {
+    if (!this.config.session) return;
+    this.config.session = undefined;
+    for (const listener of this.closeListeners) listener();
+    for (const peer of this.peers) this.sendMessages(peer);
+    this.transport.close(reason);
+  }
+
+  protected emit(event: WorldEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+
+  protected newPeer(
+    id: PeerId,
+    role: PeerRole = { phase: "pending_handshake" },
+    auth?: PeerAuth,
+  ): Peer {
+    const now = this.clock.now();
+    return new Peer(id, new Link(0, 400, now), now, role, auth);
+  }
+
+  /** Puts a game message into the next ones that go out. */
+  protected sendMessage(
+    peer: Peer,
+    message: NetMessage,
+    values: ComponentInit<ComponentSchema>,
+  ): void {
+    const bytes = message.codec.encode(values as Values, "message");
+    if (!peer.sending.take(this.clock.now())) {
+      throw new Error(
+        `[net] more than ${MESSAGES_PER_SECOND} messages per second to one machine, the last one "${message.name}"`,
+      );
+    }
+    const w = message.reliable ? peer.outbox.reliable : peer.outbox.unreliable;
+    const { lossy, lossless } = MAX_PACKET_BYTES;
+    const most = this.transport.lossy && !message.reliable ? lossy : lossless;
+    if (w.length > 0 && w.length + 5 + bytes.length > most) this.sendMessages(peer);
+    if (w.length === 0) w.u8(WorldMessage.messages);
+    w.u8(this.indexOf(message));
+    if (!message.reliable) {
+      const number = (peer.messagesSent.get(message) ?? 0) + 1;
+      peer.messagesSent.set(message, number);
+      w.u32(number);
+    }
+    w.raw(bytes);
+  }
+
+  protected sendMessages({ id, outbox }: Peer): void {
+    const { reliable, unreliable } = outbox;
+    if (reliable.length > 0) this.transport.send(id, reliable.bytes(), true);
+    if (unreliable.length > 0 && !isCongested(this.transport, id)) {
+      this.transport.send(id, unreliable.bytes(), false);
+    }
+    reliable.reset();
+    unreliable.reset();
+  }
+
+  protected readMessages(peer: Peer, r: ByteReader, from: number): void {
+    const received: (() => void)[] = [];
+    while (r.remaining > 0) received.push(this.readMessage(peer, r, from));
+    // A handler may remove the player.
+    for (const handle of received) if (!peer.isGone) handle();
+  }
+
+  private readMessage(peer: Peer, r: ByteReader, from: number): () => void {
+    if (!peer.receiving.take(this.clock.now())) throw new MalformedMessage("too many messages");
+    const message = this.config.messages[r.u8()];
+    if (!message) throw new MalformedMessage("an unknown message");
+    const number = message.reliable ? undefined : r.u32();
+    const values = message.codec.decode(r.raw(message.codec.byteLength));
+    return () => {
+      if (number !== undefined) {
+        if (number <= (peer.newestMessage.get(message) ?? 0)) return;
+        peer.newestMessage.set(message, number);
+      }
+      for (const handler of this.handlers.get(message) ?? []) handler(values, from);
+    };
+  }
+
+  /** Undefined for a state packet that a newer one has overtaken. */
+  protected readStateHeader(peer: Peer, r: ByteReader): Arrival | undefined {
+    const now = this.clock.now();
+    const timing = readTiming(r);
+    peer.link.receiveTiming(timing, now);
+    const rate = r.u8();
+    if (rate < 1 || rate > 60) throw new MalformedMessage(`${rate} updates per second`);
+    const { isNewest, hasAnswer } = peer.delivery.readHeader(r);
+    if (hasAnswer) peer.unansweredFor = 0;
+    if (!isNewest) return undefined;
+    peer.interval = 1000 / rate;
+    const offset = timing.sentAt - now;
+    peer.clockOffset =
+      peer.clockOffset === undefined || Math.abs(offset - peer.clockOffset) > 1000
+        ? offset
+        : peer.clockOffset + (offset - peer.clockOffset) * 0.1;
+    return { time: timing.sentAt, now };
+  }
+
+  /** Reads a message and drops the peer if it makes no sense. */
+  protected handle(peer: Peer, bytes: Uint8Array): void {
+    try {
+      peer.link.accept(bytes, this.clock.now());
+      const r = new ByteReader(bytes);
+      this.receive(peer, r.u8(), r);
+    } catch (error) {
+      if (!(error instanceof MalformedMessage)) throw error;
+      this.drop(peer, `broke the protocol: ${error.message}`);
+    }
+  }
+
+  private indexOf(message: NetMessage): number {
+    const index = this.config.messages.indexOf(message);
+    if (index < 0) throw new Error(`[net] message "${message.name}" is not in replicationPlugin`);
+    return index;
+  }
+
+  protected get simulationViewer(): number | undefined {
+    return this.player;
+  }
+
+  private beforeStep(): void {
+    const viewer = this.simulationViewer;
+    if (viewer !== undefined) {
+      const delayOf = ({ interval }: Source) => this.delay ?? 2 * interval + 30;
+      this.replicas.interpolate(viewer, this.clock.now(), delayOf);
+    }
+    for (const listener of this.stepListeners) listener();
+  }
+
+  private frame(): void {
+    const now = this.clock.now();
+    this.beforeFrame(now);
+    const seconds = Math.min(0.25, (now - this.lastFrameAt) / 1000);
+    this.lastFrameAt = now;
+    for (const peer of Array.from(this.peers)) {
+      peer.link.silentFor += seconds;
+      peer.unansweredFor = peer.delivery.isUnanswered ? peer.unansweredFor + seconds : 0;
+      if (peer.link.silentFor > this.timeout) this.drop(peer, "timed out");
+      // Otherwise everything that was ever destroyed would be kept for them.
+      else if (peer.unansweredFor > this.timeout) this.drop(peer, "ignores what it is sent");
+    }
+    if (now - this.lastMessagesAt >= COLLECT_FOR) {
+      this.lastMessagesAt = now;
+      for (const peer of this.peers) this.sendMessages(peer);
+    }
+    const viewer = this.simulationViewer;
+    if (viewer === undefined || now - this.lastUpdateAt < this.interval * 0.9) return;
+    this.lastUpdateAt = now;
+    this.beforeUpdate();
+    if (viewer >= 0) this.replicas.scan(viewer, now);
+    for (const peer of this.peers) {
+      switch (peer.role.phase) {
+        case "pending_handshake":
+          break;
+        case "player":
+        case "spectator":
+        case "host":
+          this.sendState(peer, viewer, now);
+          break;
+      }
+    }
+  }
+
+  protected beforeFrame(_now: number): void {}
+  protected beforeUpdate(): void {}
+  protected readonly isVisible: WorldHostOptions["isVisible"];
+  protected readonly isVisibleSpectator: WorldHostOptions["isVisibleSpectator"];
+
+  private sendState(peer: Peer, self: number, now: number): void {
+    if (isCongested(this.transport, peer.id)) return;
+    const { lossy } = this.transport;
+    const w = this.writer.reset().u8(WorldMessage.state);
+    writeTiming(w, peer.link.timing(0, now));
+    w.u8(this.rate);
+    const packet = peer.delivery.writeHeader(w);
+    const told: Told[] = [];
+    if (self < 0) {
+      // Spectator client sends a zero-entity control tail to keep link/RTT and packet ACKs alive.
+      w.u8(0);
+    } else {
+      const peerPlayer =
+        peer.role.phase === "player"
+          ? peer.role.playerNum
+          : peer.role.phase === "spectator"
+            ? SPECTATOR_PLAYER
+            : HOST;
+      const { isVisible, isVisibleSpectator } = this;
+      peer.cursor = this.replicas.write(w, peer.delivery, told, {
+        peerPlayer,
+        self,
+        cursor: peer.cursor,
+        budget: lossy ? MAX_PACKET_BYTES.lossy : MAX_PACKET_BYTES.lossless,
+        now,
+        resendAfter: (peer.link.rtt ?? 200) * 1.25 + this.interval,
+        isVisible:
+          peer.role.phase === "spectator"
+            ? isVisibleSpectator
+              ? (eid, had) => isVisibleSpectator(eid, had)
+              : undefined
+            : isVisible && peer.role.phase === "player"
+              ? (eid, had) => isVisible(eid, peerPlayer, had)
+              : undefined,
+      });
+    }
+    peer.delivery.sent(packet, told, now);
+    this.transport.send(peer.id, w.bytes(), false);
+  }
+}
+
+export interface WorldHostOptions extends WorldOptions {
+  /** Most players, the host included, 1 to 64. Default 8. */
+  readonly maxPlayers?: number;
+  /** Maximum concurrent spectators (0 to 64). Defaults to 0 when `isVisible` is set without `isVisibleSpectator`, else 4. */
+  readonly maxSpectators?: number;
+  /**
+   * Which entities a player gets, e.g. those near them: the others do not exist on their machine and cost no traffic.
+   * Asked for every entity, player and update; players always get what they own. `had` says whether they have it now:
+   * let them keep it a little longer than it takes to get it, or it comes and goes at the border.
+   */
+  readonly isVisible?: (eid: EntityId, player: number, had: boolean) => boolean;
+  /** Visibility filter for spectators; required when `isVisible` is set and `maxSpectators > 0`. */
+  readonly isVisibleSpectator?: (eid: EntityId, had: boolean) => boolean;
+  /** Authoritative peer identity resolver; when set, `Hello.client` and `Hello.spectator` are ignored. */
+  readonly resolvePeerAuth?: (peer: PeerId) => PeerAuth | null | undefined;
+  /** Authoritative monotonic room fence epoch written into `welcome` (`>= 1n`). Default `1n`. */
+  readonly fenceEpoch?: bigint;
+  /** Authoritative room incarnation identifier written into `welcome`. */
+  readonly roomIncarnation?: string;
+  /** Grace window (ms) preserving disconnected player slot and entity ownership before `leave`. */
+  readonly gracePeriodMs?: number;
+  /** Maximum ms a connection may stay in `pending_handshake` before being dropped. Default `5000`. */
+  readonly handshakeTimeoutMs?: number;
+  /** Maximum simultaneous connections awaiting `hello`. */
+  readonly maxPendingHandshakes?: number;
+}
+
+type PlayerSlot =
+  | {
+      readonly state: "connected";
+      readonly playerNum: number;
+      readonly playerId: string;
+      readonly peerId: PeerId;
+      readonly connectionGen: number;
+    }
+  | {
+      readonly state: "suspended";
+      readonly playerNum: number;
+      readonly playerId: string;
+      readonly connectionGen: number;
+      readonly authoritative: boolean;
+      readonly reason: string;
+      readonly graceUntil: number;
+    };
+
+class HostWorld extends WorldSession {
+  readonly player = HOST;
+  protected override readonly isVisible: WorldHostOptions["isVisible"];
+  protected override readonly isVisibleSpectator: WorldHostOptions["isVisibleSpectator"];
+  protected readonly peersById = new Map<PeerId, Peer>();
+  private readonly pendingHandshakes = new Map<PeerId, Peer>();
+  private readonly committedGenByPlayer = new Map<string, number>();
+  private readonly slotsByPlayerId = new Map<string, PlayerSlot>();
+  private readonly maxPlayers: number;
+  private readonly maxSpectators: number;
+  private readonly resolvePeerAuth: WorldHostOptions["resolvePeerAuth"];
+  private readonly fenceEpoch: bigint;
+  private readonly roomIncarnation: string;
+  private readonly gracePeriodMs: number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly maxPendingHandshakes: number;
+  private nextId = 1;
+
+  constructor(app: App, options: WorldHostOptions) {
+    super(app, options.transport, options);
+    this.maxPlayers = checkedInteger("maxPlayers", options.maxPlayers ?? 8, 1, 64);
+    const explicitMaxSpectators =
+      options.maxSpectators !== undefined
+        ? checkedInteger("maxSpectators", options.maxSpectators, 0, 64)
+        : undefined;
+    if (options.isVisible && !options.isVisibleSpectator) {
+      if (explicitMaxSpectators !== undefined && explicitMaxSpectators > 0) {
+        throw new Error(
+          "[net] maxSpectators > 0 with isVisible requires isVisibleSpectator to isolate spectator visibility",
+        );
+      }
+      this.maxSpectators = 0;
+    } else {
+      this.maxSpectators = explicitMaxSpectators ?? 4;
+    }
+    this.isVisible = options.isVisible;
+    this.isVisibleSpectator = options.isVisibleSpectator;
+    this.resolvePeerAuth = options.resolvePeerAuth;
+    this.fenceEpoch = options.fenceEpoch ?? 1n;
+    if (
+      typeof this.fenceEpoch !== "bigint" ||
+      this.fenceEpoch < 1n ||
+      this.fenceEpoch > MAX_UINT64
+    ) {
+      throw new RangeError(
+        `[net] fenceEpoch must be a bigint in 1n..${MAX_UINT64}, got ${String(this.fenceEpoch)}`,
+      );
+    }
+    this.roomIncarnation = options.roomIncarnation ?? `host-${++nextDefaultIncarnation}`;
+    if (this.roomIncarnation.length < 1 || this.roomIncarnation.length > 255) {
+      throw new Error("[net] roomIncarnation must be 1..255 UTF-16 code units");
+    }
+    this.gracePeriodMs = options.gracePeriodMs ?? (options.resolvePeerAuth ? 30_000 : 0);
+    if (!Number.isFinite(this.gracePeriodMs) || this.gracePeriodMs < 0) {
+      throw new RangeError(`[net] gracePeriodMs must be >= 0, got ${this.gracePeriodMs}`);
+    }
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    if (!Number.isFinite(this.handshakeTimeoutMs) || this.handshakeTimeoutMs <= 0) {
+      throw new RangeError(`[net] handshakeTimeoutMs must be > 0, got ${this.handshakeTimeoutMs}`);
+    }
+    this.maxPendingHandshakes = checkedInteger(
+      "maxPendingHandshakes",
+      options.maxPendingHandshakes ?? this.maxPlayers + this.maxSpectators + 8,
+      1,
+      256,
+    );
+    this.transport.onEvent((event) => this.receiveEvent(event));
+  }
+
+  protected get peers(): Iterable<Peer> {
+    return this.peersById.values();
+  }
+
+  get players(): readonly { readonly player: number; readonly rtt: number | undefined }[] {
+    const others = [...this.peersById.values()].flatMap(({ role, link }) =>
+      role.phase === "player" ? [{ player: role.playerNum, rtt: link.rtt }] : [],
+    );
+    return [{ player: HOST, rtt: undefined }, ...others].sort((a, b) => a.player - b.player);
+  }
+
+  /** Whether `id` has already been assigned by `share` on this host (even if the entity was since destroyed). */
+  wasShared(id: number): boolean {
+    return Number.isInteger(id) && id >= 1 && id < this.nextId;
+  }
+
+  /**
+   * Makes an entity exist on every machine, with the components it has now. `owner` decides about it from then on.
+   * Returns its id.
+   */
+  share(eid: EntityId, { owner = HOST, kind = 0 } = {}): number {
+    this.checkPlayer(owner);
+    if (this.replicas.of(eid)) throw new Error(`[net] entity ${eid} is shared already`);
+    const id = this.nextId++;
+    this.replicas.capture(this.replicas.add(id, eid, owner, kind), this.clock.now());
+    return id;
+  }
+
+  /** Lets another player decide about a shared entity. */
+  setOwner(eid: EntityId, owner: number): void {
+    const replica = this.replicas.of(eid);
+    if (!replica) throw new Error(`[net] entity ${eid} is not shared`);
+    this.checkPlayer(owner);
+    if (replica.owner === owner) return;
+    // What the host wrote since the last update is still its own decision.
+    if (replica.owner === HOST) this.replicas.capture(replica, this.clock.now());
+    const concerned = [...this.peersById.values()].filter(
+      ({ role }) =>
+        role.phase === "player" && (role.playerNum === owner || role.playerNum === replica.owner),
+    );
+    this.replicas.setOwner(replica, owner, concerned);
+    if (this.app.world.isAlive(eid)) this.app.world.setField(eid, Networked, "owner", owner);
+  }
+
+  /** Without `to`, every other active player and spectator gets it. */
+  send<S extends ComponentSchema>(
+    message: NetMessage<S>,
+    values: ComponentSnapshot<S>,
+    to?: number,
+  ): void {
+    for (const peer of this.peersById.values()) {
+      if (peer.role.phase !== "player" && peer.role.phase !== "spectator") continue;
+      if (to !== undefined && (peer.role.phase !== "player" || peer.role.playerNum !== to))
+        continue;
+      this.sendMessage(peer, message as unknown as NetMessage, values as Values);
+    }
+  }
+
+  kick(player: number, reason: string): void {
+    if (!Number.isInteger(player) || player <= HOST || player >= this.maxPlayers) return;
+    this.evictPlayerSeat(player, reason);
+  }
+
+  /**
+   * Releases an occupied or grace-reserved remote player seat (`1 .. maxPlayers - 1`),
+   * clearing reconnection grace and `slotsByPlayerId`, evicting any bound peer or pending
+   * handshake, and returning owned entities to `HOST`. Returns `false` for `HOST` (`0`),
+   * out-of-range seats, or already-vacant seats.
+   */
+  releaseSeat(seat: number, reason = "seat released"): boolean {
+    if (!Number.isInteger(seat) || seat <= HOST || seat >= this.maxPlayers) {
+      return false;
+    }
+    return this.evictPlayerSeat(seat, reason);
+  }
+
+  private evictPlayerSeat(playerNum: number, reason: string): boolean {
+    let released = false;
+    const evictedPlayerIds = new Set<string>();
+    for (const peer of Array.from(this.peersById.values())) {
+      if (peer.role.phase !== "player" || peer.role.playerNum !== playerNum) continue;
+      if (peer.auth) evictedPlayerIds.add(peer.auth.playerId);
+      const key = this.slotKeyForPeer(peer);
+      if (key !== undefined) this.slotsByPlayerId.delete(key);
+      this.drop(peer, reason);
+      this.releasePlayerEntities(playerNum, reason);
+      released = true;
+    }
+    for (const [key, slot] of Array.from(this.slotsByPlayerId.entries())) {
+      if (slot.playerNum !== playerNum) continue;
+      evictedPlayerIds.add(key);
+      if (slot.state === "suspended") {
+        this.releaseSuspendedSlot(key, slot, reason);
+      } else {
+        this.slotsByPlayerId.delete(key);
+        this.releasePlayerEntities(slot.playerNum, reason);
+      }
+      released = true;
+    }
+    for (const [pendingId, pending] of Array.from(this.pendingHandshakes.entries())) {
+      const pendingAuth = pending.auth;
+      const matchesSeat = pendingAuth?.seat === playerNum;
+      const matchesPlayer = pendingAuth !== undefined && evictedPlayerIds.has(pendingAuth.playerId);
+      if (!matchesSeat && !matchesPlayer) continue;
+      if (pendingAuth) {
+        const committed = this.committedGenByPlayer.get(pendingAuth.playerId) ?? 0;
+        if (pendingAuth.connectionGen > committed) {
+          this.committedGenByPlayer.set(pendingAuth.playerId, pendingAuth.connectionGen);
+        }
+      }
+      this.pendingHandshakes.delete(pendingId);
+      pending.isGone = true;
+      this.transport.disconnect(pendingId, reason);
+      released = true;
+    }
+    return released;
+  }
+
+  protected override beforeFrame(now: number): void {
+    for (const pending of Array.from(this.pendingHandshakes.values())) {
+      if (now - pending.connectedAt >= this.handshakeTimeoutMs) {
+        this.pendingHandshakes.delete(pending.id);
+        pending.isGone = true;
+        this.transport.disconnect(pending.id, "handshake timed out");
+      }
+    }
+    for (const [playerId, slot] of Array.from(this.slotsByPlayerId.entries())) {
+      if (slot.state !== "suspended" || now < slot.graceUntil) continue;
+      // Double-check both slot identity and committed generation before releasing ownership.
+      if (this.slotsByPlayerId.get(playerId) !== slot) continue;
+      if (slot.authoritative && this.committedGenByPlayer.get(playerId) !== slot.connectionGen) {
+        continue;
+      }
+      this.releaseSuspendedSlot(playerId, slot);
+    }
+  }
+
+  protected override beforeUpdate(): void {
+    const { world } = this.app;
+    for (const replica of this.replicas.byId.values()) {
+      if (!replica.dead && !(world.isAlive(replica.eid) && world.has(replica.eid, Networked))) {
+        replica.dead = true;
+      }
+      if (replica.dead && this.replicas.isForgettable(replica, this.peersById.values())) {
+        this.replicas.delete(replica);
+      }
+    }
+  }
+
+  protected drop(peer: Peer, reason: string): void {
+    this.sendMessages(peer);
+    this.transport.disconnect(peer.id, reason);
+    this.forget(peer.id, reason);
+  }
+
+  protected receive(peer: Peer, type: number, r: ByteReader): void {
+    switch (peer.role.phase) {
+      case "pending_handshake": {
+        if (type !== WorldMessage.hello) {
+          throw new MalformedMessage("it did not introduce itself");
+        }
+        this.promotePending(peer, r);
+        return;
+      }
+      case "player": {
+        const playerNum = peer.role.playerNum;
+        if (type === WorldMessage.state) {
+          const arrival = this.readStateHeader(peer, r);
+          if (!arrival) return;
+          this.replicas.readFromClient(r, playerNum, peer, peer.delivery, arrival);
+          r.end();
+        } else if (type === WorldMessage.messages) {
+          this.readMessages(peer, r, playerNum);
+        } else {
+          throw new MalformedMessage(`unknown message ${type}`);
+        }
+        return;
+      }
+      case "spectator": {
+        if (type === WorldMessage.state) {
+          this.readStateHeader(peer, r);
+          const count = r.u8();
+          if (count !== 0) throw new MalformedMessage("spectators cannot send entities");
+          r.end();
+        } else if (type === WorldMessage.messages) {
+          throw new MalformedMessage("spectators cannot send messages");
+        } else {
+          throw new MalformedMessage(`unknown message ${type}`);
+        }
+        return;
+      }
+      case "host":
+        throw new MalformedMessage("unexpected host role on server peer");
+    }
+  }
+
+  private promotePending(peer: Peer, r: ByteReader): void {
+    const auth = peer.auth;
+    const hello = readHello(r);
+    if (typeof hello === "string") return this.drop(peer, hello);
+    if (hello.fingerprint !== this.config.fingerprint) {
+      return this.drop(peer, "the client runs another version of the game");
+    }
+
+    if (auth) {
+      const committed = this.committedGenByPlayer.get(auth.playerId) ?? 0;
+      if (auth.connectionGen <= committed) {
+        return this.drop(peer, "stale connection generation");
+      }
+      if (auth.role === "spectator") {
+        const existingSpec = this.findActiveSpectatorByPlayerId(auth.playerId);
+        if (this.countSpectators(existingSpec) >= this.maxSpectators) {
+          return this.drop(peer, "there are enough spectators");
+        }
+        // Single synchronous critical section: promote spectator, release any prior player slot/peer, and detach old spectator.
+        const existingSlot = this.slotsByPlayerId.get(auth.playerId);
+        const oldPlayerPeer =
+          existingSlot?.state === "connected" ? this.peersById.get(existingSlot.peerId) : undefined;
+        this.pendingHandshakes.delete(peer.id);
+        this.committedGenByPlayer.set(auth.playerId, auth.connectionGen);
+        if (existingSlot) {
+          this.slotsByPlayerId.delete(auth.playerId);
+          if (oldPlayerPeer && oldPlayerPeer !== peer) {
+            this.detachOldPeer(oldPlayerPeer, "switched to spectator");
+          }
+          this.releasePlayerEntities(existingSlot.playerNum, "switched to spectator");
+        }
+        peer.client = auth.playerId;
+        peer.role = { phase: "spectator" };
+        this.peersById.set(peer.id, peer);
+        if (existingSpec && existingSpec !== peer) {
+          this.detachOldPeer(existingSpec, "connected again");
+        }
+        this.sendWelcome(peer, SPECTATOR_WELCOME);
+        return;
+      }
+
+      const existingSpec = this.findActiveSpectatorByPlayerId(auth.playerId);
+      const existingSlot = this.slotsByPlayerId.get(auth.playerId);
+      let playerNum: number | undefined;
+      if (auth.seat !== undefined) {
+        if (existingSlot && existingSlot.playerNum !== auth.seat) {
+          return this.drop(peer, "seat mismatch for player");
+        }
+        for (const [otherId, slot] of this.slotsByPlayerId) {
+          if (otherId !== auth.playerId && slot.playerNum === auth.seat) {
+            return this.drop(peer, "seat is taken by another player");
+          }
+        }
+        playerNum = auth.seat;
+      } else if (existingSlot) {
+        playerNum = existingSlot.playerNum;
+      } else {
+        playerNum = this.findFreePlayerNum();
+        if (playerNum === undefined) return this.drop(peer, "the game is full");
+      }
+
+      // Single synchronous critical section: commit gen, detach any old spectator/player peer, and rebind slot.
+      const oldPeer =
+        existingSlot?.state === "connected" ? this.peersById.get(existingSlot.peerId) : undefined;
+      this.pendingHandshakes.delete(peer.id);
+      this.committedGenByPlayer.set(auth.playerId, auth.connectionGen);
+      if (existingSpec && existingSpec !== peer) {
+        this.detachOldPeer(existingSpec, "switched to player");
+      }
+      peer.client = auth.playerId;
+      peer.role = { phase: "player", playerNum };
+      this.peersById.set(peer.id, peer);
+      this.slotsByPlayerId.set(auth.playerId, {
+        state: "connected",
+        playerNum,
+        playerId: auth.playerId,
+        peerId: peer.id,
+        connectionGen: auth.connectionGen,
+      });
+      if (oldPeer && oldPeer !== peer) {
+        this.detachOldPeer(oldPeer, "connected again");
+      }
+      this.sendWelcome(peer, playerNum);
+      if (!existingSlot) {
+        log.info("Player {player} joined", { player: playerNum });
+        this.emit({ type: "join", player: playerNum });
+      }
+      return;
+    }
+
+    // Unauthenticated mode (for local games and tests without `resolvePeerAuth`).
+    if (hello.spectator) {
+      if (this.countSpectators() >= this.maxSpectators) {
+        return this.drop(peer, "there are enough spectators");
+      }
+      this.pendingHandshakes.delete(peer.id);
+      peer.client = hello.client;
+      peer.role = { phase: "spectator" };
+      this.peersById.set(peer.id, peer);
+      this.sendWelcome(peer, SPECTATOR_WELCOME);
+      return;
+    }
+
+    const slotKey = hello.client ? `client:${hello.client}` : `peer:${peer.id}`;
+    const existingSlot = hello.client ? this.slotsByPlayerId.get(slotKey) : undefined;
+    const oldPeer =
+      existingSlot?.state === "connected" ? this.peersById.get(existingSlot.peerId) : undefined;
+    const playerNum = existingSlot ? existingSlot.playerNum : this.findFreePlayerNum();
+    if (playerNum === undefined) return this.drop(peer, "the game is full");
+
+    this.pendingHandshakes.delete(peer.id);
+    peer.client = hello.client;
+    peer.role = { phase: "player", playerNum };
+    this.peersById.set(peer.id, peer);
+    this.slotsByPlayerId.set(slotKey, {
+      state: "connected",
+      playerNum,
+      playerId: slotKey,
+      peerId: peer.id,
+      connectionGen: 0,
+    });
+    if (oldPeer && oldPeer !== peer) {
+      this.detachOldPeer(oldPeer, "connected again");
+    }
+    this.sendWelcome(peer, playerNum);
+    if (!existingSlot) {
+      log.info("Player {player} joined", { player: playerNum });
+      this.emit({ type: "join", player: playerNum });
+    }
+  }
+
+  private sendWelcome(peer: Peer, playerByte: number): void {
+    const welcome = this.writer
+      .reset()
+      .u8(WorldMessage.welcome)
+      .u8(playerByte)
+      .u64(this.fenceEpoch)
+      .text(this.roomIncarnation);
+    this.transport.send(peer.id, welcome.bytes(), true);
+  }
+
+  private detachOldPeer(oldPeer: Peer, reason: string): void {
+    this.peersById.delete(oldPeer.id);
+    oldPeer.isGone = true;
+    oldPeer.outbox.reliable.reset();
+    oldPeer.outbox.unreliable.reset();
+    this.replicas.detachSource(oldPeer);
+    this.transport.disconnect(oldPeer.id, reason);
+  }
+
+  private findFreePlayerNum(): number | undefined {
+    const taken = new Set<number>([HOST]);
+    for (const slot of this.slotsByPlayerId.values()) taken.add(slot.playerNum);
+    for (let player = 1; player < this.maxPlayers; player++) {
+      if (!taken.has(player)) return player;
+    }
+    return undefined;
+  }
+
+  private findActiveSpectatorByPlayerId(playerId: string): Peer | undefined {
+    for (const peer of this.peersById.values()) {
+      if (peer.role.phase === "spectator" && peer.auth?.playerId === playerId) return peer;
+    }
+    return undefined;
+  }
+
+  private countSpectators(exclude?: Peer): number {
+    let count = 0;
+    for (const peer of this.peersById.values()) {
+      if (peer !== exclude && peer.role.phase === "spectator") count++;
+    }
+    return count;
+  }
+
+  private validateAuth(auth: PeerAuth): string | undefined {
+    if (!auth.playerId) return "invalid peer auth: empty playerId";
+    if (auth.role !== "player" && auth.role !== "spectator") {
+      return "invalid peer auth: invalid role";
+    }
+    if (!Number.isInteger(auth.connectionGen) || auth.connectionGen < 1) {
+      return "invalid peer auth: invalid connectionGen";
+    }
+    if (auth.seat !== undefined) {
+      if (auth.role === "spectator") return "spectators cannot take a seat";
+      if (!Number.isInteger(auth.seat) || auth.seat < 1 || auth.seat >= this.maxPlayers) {
+        return "invalid peer auth: seat out of range";
+      }
+    }
+    return undefined;
+  }
+
+  private receiveEvent(event: TransportEvent): void {
+    if (event.type === "connect") {
+      if (this.pendingHandshakes.size >= this.maxPendingHandshakes) {
+        this.transport.disconnect(event.peer, "too many pending handshakes");
+        return;
+      }
+      let auth: PeerAuth | undefined;
+      if (this.resolvePeerAuth) {
+        const resolved = this.resolvePeerAuth(event.peer);
+        if (!resolved) {
+          this.transport.disconnect(event.peer, "unauthorized");
+          return;
+        }
+        const authError = this.validateAuth(resolved);
+        if (authError) {
+          this.transport.disconnect(event.peer, authError);
+          return;
+        }
+        const committed = this.committedGenByPlayer.get(resolved.playerId) ?? 0;
+        if (resolved.connectionGen <= committed) {
+          this.transport.disconnect(event.peer, "stale connection generation");
+          return;
+        }
+        if (resolved.seat !== undefined) {
+          const existingSlot = this.slotsByPlayerId.get(resolved.playerId);
+          if (existingSlot && existingSlot.playerNum !== resolved.seat) {
+            this.transport.disconnect(event.peer, "seat mismatch for player");
+            return;
+          }
+          for (const [otherId, slot] of this.slotsByPlayerId) {
+            if (otherId !== resolved.playerId && slot.playerNum === resolved.seat) {
+              this.transport.disconnect(event.peer, "seat is taken by another player");
+              return;
+            }
+          }
+          for (const pending of this.pendingHandshakes.values()) {
+            if (
+              pending.auth &&
+              pending.auth.playerId !== resolved.playerId &&
+              pending.auth.seat === resolved.seat
+            ) {
+              this.transport.disconnect(event.peer, "seat is taken by another player");
+              return;
+            }
+          }
+        }
+        // Only supersede an older un-promoted pending handshake for the same playerId; never touch live peers here.
+        for (const [pendingId, pending] of Array.from(this.pendingHandshakes.entries())) {
+          if (pending.auth?.playerId === resolved.playerId) {
+            if (resolved.connectionGen <= pending.auth.connectionGen) {
+              this.transport.disconnect(event.peer, "stale connection generation");
+              return;
+            }
+            this.pendingHandshakes.delete(pendingId);
+            pending.isGone = true;
+            this.transport.disconnect(pendingId, "superseded pending handshake");
+          }
+        }
+        auth = resolved;
+      }
+      this.pendingHandshakes.set(
+        event.peer,
+        this.newPeer(event.peer, { phase: "pending_handshake" }, auth),
+      );
+    } else if (event.type === "disconnect") {
+      this.forget(event.peer, event.reason);
+    } else if (event.type === "close") {
+      for (const pending of this.pendingHandshakes.values()) pending.isGone = true;
+      this.pendingHandshakes.clear();
+      for (const id of Array.from(this.peersById.keys())) this.forget(id, event.reason);
+      this.slotsByPlayerId.clear();
+      this.emit({ type: "lost", reason: event.reason });
+    } else {
+      const peer = this.pendingHandshakes.get(event.peer) ?? this.peersById.get(event.peer);
+      if (peer) this.handle(peer, event.bytes);
+    }
+  }
+
+  private slotKeyForPeer(peer: Peer): string | undefined {
+    if (peer.auth) return peer.auth.playerId;
+    return peer.client ? `client:${peer.client}` : `peer:${peer.id}`;
+  }
+
+  private forget(id: PeerId, reason: string): void {
+    const pending = this.pendingHandshakes.get(id);
+    if (pending) {
+      this.pendingHandshakes.delete(id);
+      pending.isGone = true;
+      return;
+    }
+    const peer = this.peersById.get(id);
+    if (!peer) return;
+    this.peersById.delete(id);
+    peer.isGone = true;
+    this.replicas.detachSource(peer);
+    if (peer.role.phase !== "player") return;
+    const playerNum = peer.role.playerNum;
+    const key = this.slotKeyForPeer(peer);
+    if (key === undefined) return;
+    const slot = this.slotsByPlayerId.get(key);
+    if (!slot || slot.state !== "connected" || slot.peerId !== id) return;
+    if (peer.auth) {
+      const committed = this.committedGenByPlayer.get(peer.auth.playerId);
+      if (slot.connectionGen !== peer.auth.connectionGen || committed !== peer.auth.connectionGen) {
+        return;
+      }
+    }
+    if (this.gracePeriodMs <= 0) {
+      this.slotsByPlayerId.delete(key);
+      this.releasePlayerEntities(playerNum, reason);
+      return;
+    }
+    const now = this.clock.now();
+    this.slotsByPlayerId.set(key, {
+      state: "suspended",
+      playerNum,
+      playerId: key,
+      connectionGen: peer.auth ? peer.auth.connectionGen : 0,
+      authoritative: peer.auth !== undefined,
+      reason,
+      graceUntil: now + this.gracePeriodMs,
+    });
+  }
+
+  private releaseSuspendedSlot(
+    playerId: string,
+    slot: Extract<PlayerSlot, { readonly state: "suspended" }>,
+    reason = slot.reason,
+  ): void {
+    this.slotsByPlayerId.delete(playerId);
+    this.releasePlayerEntities(slot.playerNum, reason);
+  }
+
+  private releasePlayerEntities(playerNum: number, reason: string): void {
+    for (const replica of this.replicas.byId.values()) {
+      if (replica.owner === playerNum && !replica.dead) this.setOwner(replica.eid, HOST);
+    }
+    log.info("Player {player} is gone: {reason}", { player: playerNum, reason });
+    this.emit({ type: "leave", player: playerNum, reason });
+  }
+
+  private checkPlayer(player: number): void {
+    if (!this.players.some((p) => p.player === player)) {
+      throw new Error(`[net] there is no player ${player}`);
+    }
+  }
+}
+
+export interface WorldJoinOptions extends WorldOptions {
+  /** Completes an entity that the host shared, e.g. with a sprite for its `kind`. Its shared components are set. */
+  readonly onSpawn?: (eid: EntityId, kind: number) => void;
+  /** Whether to join as a spectator. */
+  readonly spectator?: boolean;
+  /** Optional deterministic client id for unauthenticated reconnects. */
+  readonly client?: string;
+  /** Room identifier tracked by `activeRoomFence`. */
+  readonly roomId?: string;
+  /** Optional initial `activeRoomFence` carried from an outer join session. */
+  readonly activeRoomFence?: RoomFence;
+}
+
+interface PendingClientConnection {
+  readonly token: number;
+  readonly roomId: string;
+  readonly transport: Transport;
+  readonly host: Peer;
+  unsubscribe: () => void;
+}
+
+class ClientWorld extends WorldSession {
+  /** `lost`: the connection is gone or was refused; `reconnect` or `close`. */
+  status: "joining" | "playing" | "spectating" | "lost" = "joining";
+  reason: string | undefined;
+  private number: number | undefined;
+  private host: Peer;
+  private unsubscribe = () => {};
+  private activeConnToken = 0;
+  private nextConnToken = 0;
+  private pending: PendingClientConnection | undefined;
+  private roomId: string;
+  private fence: RoomFence | undefined;
+  private readonly clientId: string;
+
+  constructor(
+    app: App,
+    private readonly options: WorldJoinOptions,
+  ) {
+    super(app, options.transport, options);
+    if (
+      options.roomId !== undefined &&
+      options.activeRoomFence !== undefined &&
+      options.roomId !== options.activeRoomFence.roomId
+    ) {
+      throw new Error(
+        `[net] roomId "${options.roomId}" does not match activeRoomFence.roomId "${options.activeRoomFence.roomId}"`,
+      );
+    }
+    this.roomId = options.roomId ?? options.activeRoomFence?.roomId ?? "";
+    this.fence = options.activeRoomFence;
+    this.clientId = options.client ?? generateDefaultClientId(options.clock.now());
+    this.host = this.newPeer(HOST);
+    this.connectActive(options.transport);
+  }
+
+  get player(): number | undefined {
+    return this.number;
+  }
+
+  get rtt(): number | undefined {
+    return this.host.link.rtt;
+  }
+
+  /** Current monotonic `(roomId, fenceEpoch, roomIncarnation)` fence accepted by this client. */
+  get activeRoomFence(): RoomFence | undefined {
+    return this.fence;
+  }
+
+  protected override get simulationViewer(): number | undefined {
+    if (this.status === "playing") return this.number;
+    if (this.status === "spectating") return SPECTATOR_PLAYER;
+    return undefined;
+  }
+
+  protected get peers(): Iterable<Peer> {
+    return this.status === "lost" ? [] : [this.host];
+  }
+
+  /** Comes back over a new transport. All shared entities are removed, and arrive again from the host. */
+  reconnect(
+    transport: Transport,
+    options?: { readonly roomId?: string; readonly resetFence?: boolean },
+  ): void {
+    if (this.status !== "lost") {
+      throw new Error(`[net] reconnect needs a lost connection, but the session is ${this.status}`);
+    }
+    this.cancelPending();
+    if (options?.resetFence) this.fence = undefined;
+    if (options?.roomId !== undefined) this.roomId = options.roomId;
+    this.clearReplicas();
+    this.transport = transport;
+    this.host = this.newPeer(HOST);
+    this.status = "joining";
+    this.reason = undefined;
+    this.connectActive(transport);
+  }
+
+  /**
+   * Connects a replacement transport for live failover. Existing connection and replicas remain isolated until
+   * a valid higher-epoch `welcome` promotes, at which point old transport & replicas are atomically cleared.
+   */
+  switchTransport(transport: Transport, options?: { readonly roomId?: string }): void {
+    if (!this.config.session) {
+      throw new Error("[net] cannot switchTransport on a closed session");
+    }
+    const targetRoomId = options?.roomId ?? this.roomId;
+    this.cancelPending();
+    const token = ++this.nextConnToken;
+    const pendingHost = this.newPeer(HOST);
+    const entry: PendingClientConnection = {
+      token,
+      roomId: targetRoomId,
+      transport,
+      host: pendingHost,
+      unsubscribe: () => {},
+    };
+    this.pending = entry;
+    const unsub = transport.onEvent((event) => {
+      const isActive = token === this.activeConnToken;
+      const isPending = this.pending?.token === token;
+      if (!isActive && !isPending) return;
+      if (event.type === "connect") {
+        this.sendHello(transport);
+      } else if (event.type === "message") {
+        this.handle(pendingHost, event.bytes);
+      } else if (isPending) {
+        this.cancelPending(event.reason, true);
+      } else {
+        this.drop(this.host, event.reason);
+      }
+    });
+    if (this.pending === entry) {
+      entry.unsubscribe = unsub;
+    } else if (this.activeConnToken === token) {
+      this.unsubscribe = unsub;
+    } else {
+      unsub();
+    }
+  }
+
+  /** Explicitly leaves the room, clears `activeRoomFence`, and closes the session. */
+  leaveRoom(reason = "left the room"): void {
+    this.fence = undefined;
+    this.close(reason);
+  }
+
+  /** Clears `activeRoomFence` after an ended room / new join session without closing the instance. */
+  resetFence(): void {
+    this.fence = undefined;
+  }
+
+  override close(reason = "left the game"): void {
+    this.cancelPending();
+    this.activeConnToken = ++this.nextConnToken;
+    const unsub = this.unsubscribe;
+    this.unsubscribe = () => {};
+    unsub();
+    this.host.isGone = true;
+    super.close(reason);
+  }
+
+  /** Tells the host. Others only hear of it if the host passes it on. */
+  send<S extends ComponentSchema>(message: NetMessage<S>, values: ComponentSnapshot<S>): void {
+    if (this.status !== "playing") return;
+    this.sendMessage(this.host, message as unknown as NetMessage, values as Values);
+  }
+
+  protected drop(peer: Peer, reason: string): void {
+    if (this.pending && peer === this.pending.host) {
+      this.cancelPending(reason, true);
+      return;
+    }
+    if (peer !== this.host || this.status === "lost") return;
+    // Invalidate token & unsubscribe before closing transport so snapshot close/message callbacks cannot re-enter.
+    this.activeConnToken = ++this.nextConnToken;
+    this.host.isGone = true;
+    const unsub = this.unsubscribe;
+    this.unsubscribe = () => {};
+    unsub();
+    this.status = "lost";
+    this.reason = reason;
+    this.number = undefined;
+    this.transport.close(reason);
+    log.info("Lost the host: {reason}", { reason });
+    this.emit({ type: "lost", reason });
+  }
+
+  protected receive(peer: Peer, type: number, r: ByteReader): void {
+    if (type === WorldMessage.welcome) {
+      const player = r.u8();
+      const fenceEpoch = r.u64();
+      const roomIncarnation = r.text();
+      r.end();
+      if (fenceEpoch === 0n) {
+        throw new MalformedMessage("invalid fenceEpoch 0");
+      }
+      if (roomIncarnation.length === 0) {
+        throw new MalformedMessage("empty roomIncarnation");
+      }
+      if (player === HOST || (player !== SPECTATOR_WELCOME && player >= 64)) {
+        throw new MalformedMessage("an unexpected welcome");
+      }
+      if (peer.role.phase === "host") {
+        throw new MalformedMessage("an unexpected welcome");
+      }
+      const targetRoomId =
+        this.pending && peer === this.pending.host ? this.pending.roomId : this.roomId;
+      if (this.isStaleFence(targetRoomId, fenceEpoch, roomIncarnation)) {
+        throw new MalformedMessage("stale room fence");
+      }
+      this.promoteConnection(peer, player, targetRoomId, fenceEpoch, roomIncarnation);
+    } else if (peer.role.phase !== "host") {
+      // State and unreliable messages may overtake the welcome.
+      if (type !== WorldMessage.state && type !== WorldMessage.messages) {
+        throw new MalformedMessage("it did not say welcome");
+      }
+    } else if (!this.matchesActiveFence(peer.fence)) {
+      // Unconditionally discard late state/messages from any superseded fence before readFromHost/readMessages.
+      return;
+    } else if (type === WorldMessage.state) {
+      const arrival = this.readStateHeader(peer, r);
+      if (!arrival) return;
+      const self =
+        this.status === "spectating" ? SPECTATOR_PLAYER : (this.number ?? SPECTATOR_PLAYER);
+      this.replicas.readFromHost(r, self, peer, peer.delivery, arrival, ({ eid, kind }) =>
+        this.options.onSpawn?.(eid, kind),
+      );
+      r.end();
+    } else if (type === WorldMessage.messages) {
+      this.readMessages(peer, r, HOST);
+    } else {
+      throw new MalformedMessage(`unknown message ${type}`);
+    }
+  }
+
+  private promoteConnection(
+    peer: Peer,
+    player: number,
+    targetRoomId: string,
+    fenceEpoch: bigint,
+    roomIncarnation: string,
+  ): void {
+    const nextFence: RoomFence = {
+      roomId: targetRoomId,
+      fenceEpoch,
+      roomIncarnation,
+    };
+    const isSwitch = this.pending !== undefined && peer === this.pending.host;
+    let oldTransport: Transport | undefined;
+    let oldUnsubscribe: (() => void) | undefined;
+    if (isSwitch && this.pending) {
+      const { token, transport, unsubscribe } = this.pending;
+      this.pending = undefined;
+      oldTransport = this.transport;
+      oldUnsubscribe = this.unsubscribe;
+      // Advance token & install new transport/host BEFORE closing oldTransport so snapshot close events are ignored.
+      this.fence = nextFence;
+      this.roomId = targetRoomId;
+      this.activeConnToken = token;
+      this.host.isGone = true;
+      this.transport = transport;
+      this.unsubscribe = unsubscribe;
+      this.host = peer;
+      this.clearReplicas();
+    } else {
+      this.fence = nextFence;
+      this.roomId = targetRoomId;
+    }
+
+    peer.role = { phase: "host" };
+    peer.fence = nextFence;
+    this.reason = undefined;
+    if (oldUnsubscribe) oldUnsubscribe();
+    if (oldTransport) oldTransport.close("switched room fence");
+    if (player === SPECTATOR_WELCOME) {
+      this.number = undefined;
+      this.status = "spectating";
+      this.emit({ type: "spectating" });
+    } else {
+      this.number = player;
+      this.status = "playing";
+      this.emit({ type: "start", player });
+    }
+  }
+
+  private isStaleFence(targetRoomId: string, fenceEpoch: bigint, roomIncarnation: string): boolean {
+    const active = this.fence;
+    if (!active || active.roomId !== targetRoomId) return false;
+    if (fenceEpoch < active.fenceEpoch) return true;
+    return fenceEpoch === active.fenceEpoch && roomIncarnation !== active.roomIncarnation;
+  }
+
+  private matchesActiveFence(fence: RoomFence | undefined): boolean {
+    const active = this.fence;
+    if (!active || !fence) return false;
+    return (
+      fence.roomId === active.roomId &&
+      fence.fenceEpoch === active.fenceEpoch &&
+      fence.roomIncarnation === active.roomIncarnation
+    );
+  }
+
+  private clearReplicas(): void {
+    for (const replica of Array.from(this.replicas.byId.values())) {
+      this.replicas.delete(replica);
+      this.app.world.destroyImmediate(replica.eid);
+    }
+  }
+
+  private sendHello(transport: Transport): void {
+    const { fingerprint } = this.config;
+    writeHello(this.writer.reset(), {
+      fingerprint,
+      client: this.clientId,
+      spectator: this.options.spectator ?? false,
+    });
+    transport.send(HOST, this.writer.bytes(), true);
+  }
+
+  private connectActive(transport: Transport): void {
+    const token = ++this.nextConnToken;
+    this.activeConnToken = token;
+    this.unsubscribe = transport.onEvent((event) => {
+      if (token !== this.activeConnToken) return;
+      if (event.type === "connect") {
+        this.sendHello(transport);
+      } else if (event.type === "message") {
+        this.handle(this.host, event.bytes);
+      } else {
+        this.drop(this.host, event.reason);
+      }
+    });
+  }
+
+  private cancelPending(reason = "cancelled", updateLostReason = false): void {
+    if (!this.pending) return;
+    const { unsubscribe, transport, host } = this.pending;
+    this.pending = undefined;
+    host.isGone = true;
+    unsubscribe();
+    transport.close(reason);
+    // Keep primary connection intact if still joining/playing/spectating; never re-emit "lost" if already lost.
+    if (updateLostReason && this.status === "lost") {
+      this.reason = reason;
+    }
+  }
+}
+
+export type { ClientWorld as WorldClient, HostWorld as WorldHost };
+
+/** Shares entities of this App's World with the machines that join. The host decides what exists and who owns it. */
+export function hostWorld(app: App, options: WorldHostOptions): HostWorld {
+  return new HostWorld(app, options);
+}
+
+/** Joins the World of the host at the other end. Every machine runs its own simulation; shared entities appear in it. */
+export function joinWorld(app: App, options: WorldJoinOptions): ClientWorld {
+  return new ClientWorld(app, options);
+}

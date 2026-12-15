@@ -1,0 +1,27 @@
+{
+  "name": "@takten/physics2d-builtin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "2D physics backend in TypeScript, deterministic, all state in the ECS Arena. Replaced by @takten/physics2d-box2d and removed after the device checks.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/animation": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/scene": "workspace:*"
+  }
+}

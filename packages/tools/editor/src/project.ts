@@ -1,0 +1,88 @@
+import type { AnimationEventDef } from "@takten/animation";
+import type { CodeSubpackageLoaders, GameModule, NamedAsset } from "@takten/build/runtime";
+import type { DataKind } from "@takten/commands";
+import type { ComponentRegistry } from "@takten/scene";
+
+/** What the generated entry of the page hands over. */
+export interface ProjectModules {
+  readonly name: string;
+  /** Relative to the project, with a slash at the end. */
+  readonly assetsFolder: string;
+  /** Exports of `src/authoring.ts`. */
+  readonly authoring: Readonly<Record<string, unknown>>;
+  /** Names of the commands that the session runs: the built-in ones and the project's. */
+  readonly commands: readonly string[];
+  /** Exports of the project's entry module. */
+  readonly game: Readonly<Record<string, unknown>>;
+  /** Of `takten.json`. */
+  readonly startScene: string;
+  /** Of `@takten/build`, for recordings. */
+  readonly codeHash: string;
+  readonly playedByCode: readonly NamedAsset[];
+  /** Logical pixels of the canvas that the frame of a camera is drawn for. */
+  readonly viewSize: { readonly width: number; readonly height: number };
+  /** Declared local Docker service names from `takten.json` (empty/omitted when unconfigured). */
+  readonly services?: readonly string[];
+  /** Subpackage names declared in `takten.json` (asset, scene, table, i18n, or code subpackages). */
+  readonly subpackages?: readonly string[];
+  /** Lazy code subpackage loaders (`@takten/build/subpackages`), wired only in `PlayRun`. */
+  readonly codeLoaders?: CodeSubpackageLoaders;
+  /** Optional project-relative path to the editor plugin entry (e.g. `plugins/editor.tsx`). */
+  readonly editorPluginPath?: string;
+  /** Optional exports from the project's editor plugin entry module. */
+  readonly editorPlugins?: Readonly<Record<string, unknown>> | readonly unknown[];
+  /** Optional compile/bundle diagnostic when the project's editor plugin entry failed to build. */
+  readonly editorPluginError?: string;
+}
+
+export interface EditableProject extends Pick<
+  ProjectModules,
+  "name" | "startScene" | "codeHash" | "assetsFolder" | "playedByCode" | "viewSize"
+> {
+  /** What build plugins and packages with WASM add to the assets, by the names the game uses. */
+  readonly generatedFiles: readonly string[];
+  readonly registry: ComponentRegistry;
+  readonly dataKinds: readonly DataKind[];
+  readonly commands: ReadonlySet<string>;
+  readonly animationEvents: readonly AnimationEventDef[];
+  readonly game: GameModule;
+  readonly services?: readonly string[];
+  readonly subpackages?: readonly string[];
+  readonly codeLoaders?: CodeSubpackageLoaders;
+}
+
+/** Throws with the names of what is missing. */
+export function editableProject(
+  modules: ProjectModules,
+  generatedFiles: readonly string[],
+): EditableProject {
+  const { registry, dataKinds = [], animationEvents = [] } = modules.authoring;
+  const { inputs, configure } = modules.game;
+  const missing = [
+    registry === undefined && "src/authoring.ts does not export registry",
+    inputs === undefined && "the entry module does not export inputs",
+    configure === undefined && "the entry module does not export configure",
+  ].filter((problem) => problem !== false);
+  if (missing.length > 0) throw new Error(`[editor] ${missing.join("; ")}`);
+  const { name, startScene, codeHash, assetsFolder, playedByCode, viewSize, game, codeLoaders } =
+    modules;
+  const commands = new Set(modules.commands);
+  const project = {
+    name,
+    startScene,
+    codeHash,
+    assetsFolder,
+    playedByCode,
+    generatedFiles,
+    viewSize,
+    registry,
+    dataKinds,
+    commands,
+    animationEvents,
+    game,
+    services: modules.services ?? [],
+    subpackages: modules.subpackages ?? [],
+    ...(codeLoaders ? { codeLoaders } : {}),
+  };
+  return project as unknown as EditableProject;
+}

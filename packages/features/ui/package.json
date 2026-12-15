@@ -1,0 +1,54 @@
+{
+  "name": "@takten/ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Canvas UI base: plain functions with fine-grained signals, Flexbox and Grid, themes, transitions, focus navigation per seat, scrolling and world anchors.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./compose": {
+      "types": "./src/compose.ts",
+      "default": "./src/compose.ts"
+    },
+    "./jsx-runtime": {
+      "types": "./src/jsx-runtime.ts",
+      "default": "./src/jsx-runtime.ts"
+    },
+    "./jsx-dev-runtime": {
+      "types": "./src/jsx-dev-runtime.ts",
+      "default": "./src/jsx-dev-runtime.ts"
+    },
+    "./debug": {
+      "types": "./src/debug.ts",
+      "default": "./src/debug.ts"
+    },
+    "./hmr": {
+      "types": "./src/hmr.ts",
+      "default": "./src/hmr.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/signals": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/tween": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/audio-silent": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/input": "workspace:*"
+  }
+}

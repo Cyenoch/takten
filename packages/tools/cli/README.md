@@ -1,0 +1,620 @@
+# @takten/cli
+
+The `takten` command. Everything in it is a plugin on the context of `@takten/tools-host`, also the built-in commands.
+
+```bash
+# In a project linking @takten/cli (workspace or external):
+./node_modules/.bin/takten <command>
+bunx takten <command>
+
+# Or inside the Takten monorepo:
+bun run takten <command>
+packages/tools/cli/src/main.ts <command>
+```
+
+Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "workspace:*"` in a workspace, or `"@takten/cli": "link:<path-to-takten>/packages/tools/cli"` / `bun link @takten/cli` in a standalone project) and run `bun install` so `node_modules/.bin/takten` and `bunx takten` resolve locally with Bun. When running `src/main.ts` directly, execute the file itself rather than `bun main.ts`: its first line turns off Bun's habit of downloading packages that are missing.
+
+| Command                                                                                                                                                           | Does                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `takten new <dir> [--template empty]`                                                                                                                             | Creates a project in a new or empty folder.                                                                                                                                             |
+| `takten dev [dir] [--port 3100] [--host localhost] [--scene file]`                                                                                                | Serves the game. After a change it [goes on where it was](#changes-while-the-game-runs). `--host 0.0.0.0` opens it to phones on the network; otherwise it only answers for `localhost`. |
+| `takten editor [dir] [--port 4310]`                                                                                                                               | Edits scenes and prefabs in the browser.                                                                                                                                                |
+| `takten build [dir] --target web\|wechat\|douyin [--out dir]`                                                                                                     | Writes a release build to `<dir>/dist/<target>`.                                                                                                                                        |
+| `takten run [dir] --steps N [--seed S] [--scene file] [--record file \| --synctest D]`                                                                            | Simulates N steps without a screen or input and prints `step N hash xxxxxxxx`. `--synctest` checks rollback, see below.                                                                 |
+| `takten replay <recording \| report> [dir] [--scene file]`                                                                                                        | Plays a recording and reports the first step whose state differs, or a problem report and its error.                                                                                    |
+| `takten screenshot [dir \| script.ts] [--script file.ts] [--project dir] [--out file.png] [--out-dir dir] [--step N] [--seed S] [--scene file] [--size 1280x720]` | A picture after `N` steps or after running a strongly-typed TypeScript screenshot scenario. Needs nothing on macOS, and an installed Chrome elsewhere.                                  |
+| `takten check [dir] [--frozen] [--ignore-unused-assets <glob>]`                                                                                                   | Everything that can be checked: types, scenes and other files, all of `takten audit`, and whether recordings still play the same. Writes no build.                                      |
+| `takten apply <edit.json \| -> [dir]`                                                                                                                             | Runs editing commands on scenes and prefabs.                                                                                                                                            |
+| `takten mcp [dir]`                                                                                                                                                | Lets agents read, edit, run and look at the project, over stdio.                                                                                                                        |
+| `takten audit [dir] [--ignore-unused-assets <glob>]`                                                                                                              | Builds the web and the mini games in `takten.json`; reports failed checks, unreferenced assets and package sizes.                                                                       |
+| `takten release`, `symbolicate`, `preview`, `upload`                                                                                                              | See `@takten/release` in `tools/release`.                                                                                                                                               |
+| `takten docs [dir]`                                                                                                                                               | Writes `.takten/docs`: a page for each component that scenes may use, the project's own too, and for each command. Start with `llms.txt`.                                               |
+| `takten types [dir] [--check]`                                                                                                                                    | Writes `.takten/`, which `tsc` needs in a fresh clone. With `--check`, verifies `.takten/` matches current inputs without modifying files.                                              |
+
+Results go to standard output, logs and errors to standard error.
+Exit codes: 0 success, 1 the project or the build failed, 2 wrong usage. A replay that differs is 1.
+
+### For programs: `--json`
+
+`check`, `audit`, `build`, `run` and `replay` take `--json` and then print one JSON object, also when they fail:
+
+```json
+{
+  "ok": false,
+  "problems": [
+    {
+      "severity": "error",
+      "code": "document",
+      "message": "unknown component \"Playr\"",
+      "file": "scenes/main.scene",
+      "path": "/entities/player/Playr",
+      "entity": "player"
+    },
+    {
+      "severity": "error",
+      "code": "types",
+      "message": "...",
+      "file": "src/main.ts",
+      "line": 14,
+      "column": 14
+    }
+  ]
+}
+```
+
+| Field            |                                                                                                                                                                                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `severity`       | `error`, `warning` or `info`. `ok` is false, and the exit code not 0, if there is an error.                                                                                                                                                                        |
+| `code`           | What found it: `types`, `document` for scenes and other JSON files, `project` for `takten.json`, `bundle`, `recording`, `synctest`, `usage`, or the name of a check such as `sizes` or `scene-assets`. `internal` is an error of the game or of the engine itself. |
+| `message`        |                                                                                                                                                                                                                                                                    |
+| `file`           | Relative to the project; absolute for files outside of it.                                                                                                                                                                                                         |
+| `line`, `column` | In source files, from 1.                                                                                                                                                                                                                                           |
+| `path`, `entity` | In JSON files: a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), and the id of the entity.                                                                                                                                                                 |
+| `target`         | If it only concerns the build for that target.                                                                                                                                                                                                                     |
+| `fix`            | What to do, if that is known.                                                                                                                                                                                                                                      |
+| `stack`          | Of an `internal` error.                                                                                                                                                                                                                                            |
+
+All but the first three can be missing. The schema is `problemSchema` of `@takten/tools-host`. Some commands add a `result`:
+
+| Command  | `result`                                                |
+| -------- | ------------------------------------------------------- |
+| `build`  | `target`, `dir`, `buildId`, `files` (how many), `bytes` |
+| `run`    | `steps`, `hash`                                         |
+| `replay` | `diverged`, `summary`                                   |
+
+`takten check` plays every file in the folder `recordings/` of the project, made with `takten run --record` or `recording()` in a test,
+and fails if one ends differently. Record them again when the game is meant to play differently.
+
+## Project
+
+```text
+my-game/
+  takten.json
+  src/main.ts       exports configure and inputs
+  src/authoring.ts  exports registry: which components scenes may use
+  scenes/           *.scene; *.prefab can be in any folder
+  assets/           everything the game loads
+  plugins/          optional: the project's own plugins for the tools
+  .takten/          generated: compiled scenes, types, JSON schemas, caches (not in Git)
+  dist/             builds (not in Git)
+  releases/         archives of `takten release` (not in Git, back them up)
+```
+
+`takten.json` (JSONC: `//` and `/* */` comments and trailing commas are allowed); only `name` is required, the rest shows the defaults:
+
+```json
+{
+  "name": "my-game",
+  "entry": "src/main.ts",
+  "assets": "assets",
+  "startScene": "scenes/main.scene",
+  "subpackages": {},
+  "orientation": "landscape",
+  "viewSize": { "width": 1280, "height": 720 },
+  "targets": {
+    "wechat": { "appid": "wx...", "budgets": { "main": 4000000, "total": 20000000 } },
+    "douyin": { "appid": "tt...", "budgets": { "main": 4000000, "total": 20000000 } }
+  },
+  "startScreen": {
+    "background": "#000000",
+    "foreground": "#ffffff",
+    "texts": { "en": {}, "zh-CN": {} }
+  },
+  "licenses": { "packages": {}, "assets": [] },
+  "plugins": []
+}
+```
+
+Without an `appid` a build keeps the one in the `project.config.json` it replaces. Budgets are in bytes. `viewSize` is in logical pixels; only the editor reads it, for the frame it
+draws around what a camera sees. For `licenses` see `tools/release/README.md`.
+
+### `src/main.ts`
+
+```ts
+export const inputs = [actions.resource];
+export const configure = (
+  options: AppOptions,
+  start?: { readonly scene?: string },
+): Effect.Effect<AppBuilder, unknown, Platform>;
+```
+
+`configure(options, start)` is an Effect that reads `Platform` (`const platform = yield* Platform;`) and returns the game with all its plugins, not built yet and without the entities of any scene. Everything that runs a
+game (releases, `dev`, `run`, `replay`, `screenshot`, the editor) does the rest with `createGameApp` of `@takten/build/runtime`:
+run `configure`, add its own plugins, build the `App` with `buildApp` inside a `Scope`, spawn the start scene and wait for its assets and shaders. The result is `{ app, scene }`. So the game:
+
+- spreads `options` into `createApp` last, because `--seed` arrives there;
+- takes all input and files from `platform`, never from `window` or `wx`;
+- uses a render backend without a canvas when `platform.name === "headless"`;
+- lists every raw resource it reads as input in `inputs`, which recordings consist of;
+- never calls `startLoop`.
+
+The renderer without a canvas needs no other plugins, but `pixiRender` needs `sprite`, and `pixiTilemap` needs `tilemap`. So `takten check` and every build also
+call `configure` as the release would, with a platform named like the target, without building the game:
+
+- **In a process of its own**, which is ended with everything the game started there. `platform` has the files of the game there, no device
+  and no downloads. The web has a `location` of `http://localhost/`, a small `navigator`, and a `localStorage` and `sessionStorage` that are empty at first. Mini games
+  have `wx` or `tt`, where every use fails for want of a device, and the `navigator` that their release brings along. `process`, `Buffer`, `global` and `Bun` are missing, as on every device.
+- **An error** is a plugin that is missing or added too late, by name, and everything else that fails on every device: a plugin added twice, an unknown phase, no
+  `configure`, a forgotten import, `localStorage` in a mini game, or `wechatServices()` on another target than `wechat`, and the same for `douyinServices()`. What fails within a second after `configure`, e.g. in a timer, counts too.
+- **A warning** is what only fails without a device, such as `document` on the web or a server that does not answer, or takes more than 10 seconds. Missing plugins are not
+  found then. It is an error for the web if the code says `"webgpu"` and `pixiRender` was not called before, because the build cannot tell what the release needs.
+- **What it gets wrong:** it follows variables such as `const { clipboard: copy } = navigator` by the text of the code, but not into functions that take a global of the browser
+  apart: `const ask = ({ clipboard }) => clipboard.readText(); ask(navigator)` is an error although it works on a device. Do that in a `b.layer(...)` or `startup` callback, which only runs when the App is built. The process also has
+  what mini games may lack, such as `fetch`, `URL` and `WebSocket`, so it does not find those; use `platform`.
+
+`start.scene` is set when the tools were asked to begin in a scene: by the play button of the editor, by `--scene` of `takten run`,
+`screenshot` and `dev`, or by `scene` in `createTestGame` and in the tools for agents. That scene is entered already, and a game with a title skips
+it and plays, also if the scene is its `startScene`. For players it is undefined. A recording knows the scene, so its replay begins in the same way.
+
+```ts
+export const configure = (options: AppOptions, start: { readonly scene?: string } = {}) =>
+  Effect.succeed(createApp(options).use(titlePlugin({ skip: start.scene !== undefined })));
+```
+
+A game whose scenes use asset kinds that a plugin resolves also exports `resolveAsset`, e.g.
+`(app) => app.get(Animations).resolveAsset`.
+
+### Start screen
+
+Every release and `takten dev` show something from the start until the first picture of the game, without code of the game:
+the progress, what is wrong while files do not come, and a button to try again. It fades when the first picture is drawn.
+
+| What happens                               | What the player sees                                                                                       |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Files come                                 | How far it is; on the web nothing but the background in the first 0.3 seconds                              |
+| The network or the server does not answer  | Why, and that it is tried again: for a minute, and at once when the player is back or online               |
+| That minute is over, or the device is full | Why, and "Try again". The start then goes on where it was; it does not begin again                         |
+| A file is missing or damaged               | Its name, "Try again", and "Play anyway" unless steps of the start scene read it, like a tile map          |
+| The game throws before its first picture   | That it could not start, and the message. "Try again" loads the page again; a mini game has no such button |
+| There is no WebGL2 or WebGPU               | What helps, if anything does                                                                               |
+
+- It counts everything the game loads through `Platform` while starting. So a file that `configure` or a plugin layer awaits holds up the start, also if the game would catch the error. Load what the game can do without later via `app.fork(...)`.
+- Every error is in the log as well.
+- `background` and `foreground` are for the web. Mini games have the colours of the host.
+- `texts` has the languages of the game, and each can change texts: `"en": { "retry": "Again" }`. The player gets the best match, like with `i18nPlugin`, and the first one if none fits. The engine has English and Chinese; another language needs all texts, which `StartText` of `@takten/platform` lists. A language that the player chose in the game is not known yet.
+- The web page contains the script of the screen (about 4 KB compressed), because it has to run before the game has arrived. A server with a `Content-Security-Policy` has to allow it, by its hash or with `'unsafe-inline'`.
+
+**Your own:** `"use": "./src/startScreen.ts"` replaces it on all targets. The default is made the same way.
+
+```ts
+import type { StartScreen } from "@takten/platform";
+
+export const startScreen: StartScreen = ({ background, foreground, texts }) => {
+  const line = document.body.appendChild(document.createElement("p"));
+  return (state) => {
+    if (state.status === "started") return line.remove();
+    line.textContent = state.problem?.text ?? `${Math.round(state.progress * 100)}%`;
+    line.onclick = state.status === "failed" ? (state.retry ?? null) : null;
+  };
+};
+```
+
+It is bundled without the game, so import nothing big. In a mini game there is no `document`; compare `import.meta.env.PLATFORM`.
+Do not ask the main canvas for a 2D context there: the game needs its WebGL2 context.
+
+**Mini games** use the host's own loading sign and dialog. All of this is unverified on a device:
+
+- WeChat removes its own cover when the game calls `getContext` ([high performance mode, Q3](https://developers.weixin.qq.com/minigame/dev/guide/performance/perf-high-performance.html)), which is before the files of the scene. From then on [`wx.showLoading`](https://developers.weixin.qq.com/minigame/dev/api/ui/interaction/wx.showLoading.html) (base library 1.1.0) shows the progress as text. It stays until `wx.hideLoading`.
+- [`wx.showModal`](https://developers.weixin.qq.com/minigame/dev/api/ui/interaction/wx.showModal.html) shows what is wrong. Labels can have 4 characters, so a 2-character Chinese label fits and `"Try again"` does not: then the host writes its own, and confirm tries again. Android below WeChat 6.7.2 calls `fail` for cancel, which counts as cancel.
+- Douyin: `tt.showLoading` and `tt.showModal` have the same names and limits in `@douyin-microapp/typings` 1.3.1 and in the documentation of [mini programs](https://developer.open-douyin.com/docs/resource/zh-CN/mini-app/develop/api/interface/interfeedback/tt-show-modal). They say that the title of the loading sign shows 7 Chinese characters, so the end of a longer localized retrying title may be cut off.
+
+Check on a phone, with a game that has a remote subpackage for its start:
+
+1. Start it in flight mode, after the mini game itself was downloaded: the sign says that there is no network. Leave flight mode: the game starts by itself.
+2. Again, and wait for a minute: a dialog with a retry button. Press it in flight mode, then without: the game starts.
+3. Between the host's cover and the first picture there is no black screen without the sign, and no sign is left over the game.
+
+### Scenes
+
+`src/authoring.ts` exports `registry`, and optionally `commands` and `dataKinds` for editing. The registry is made of the `./authoring` entries of the packages the game uses and its own components
+(see the [Takten README](../../../README.md#authoring-entries)). Only tools load it: a build that contains it, or a plugin, fails.
+
+Every bundle starts with compiling all `*.scene` and `*.prefab` files. Games get the result from `@project/documents`:
+
+```ts
+import { documents, names, prefabFiles } from "@project/documents";
+
+const options = { components: app.components, relations: app.relations, resolveAsset, names };
+const prefabs = loadPrefabs(prefabFiles, documents, options); // of @takten/scene/runtime
+spawnPrefab(app, prefabs.slime, { body: { Health: { max: 50 } } }); // wrong names do not compile
+```
+
+Systems switch to any scene of the project with `requestScene(world, "rooms/cave.scene")` of `@takten/scene/runtime`. A game with
+systems in the phase `first` that read entities of the scene adds `scenesPlugin` before them.
+
+For completion in a text editor, map `*.scene` to `.takten/scene.schema.json` and `*.prefab` to `.takten/prefab.schema.json`. Agents should not read generated `.takten/scene.schema.json` or `.takten/documents.ts` directly; use `.takten/docs/llms.txt` and the MCP tools (`components`, `list`, `read`, `edit`) instead.
+
+### Animations
+
+Clips, machines, skins and skin sets (`*.clip.json`, `*.machine.json`, `*.skin.json`, `*.skinset.json`) are in the assets folder. Games get the compiled form under
+the same path, so `animationPlugin({ readText: platform.fetchText, ... })` works in `dev`, `run` and releases, and they can be in
+subpackages. `src/authoring.ts` exports the events that clips may fire as `animationEvents`.
+
+### Changes while the game runs
+
+A changed picture is swapped in the running game, between two frames. The simulation does not notice. Images of bitmap
+fonts are the exception, if the font is in the same folder: they count as any other file.
+
+After any other change the page loads again and plays the recorded input from step 0 to the step where it was, with the new
+scenes and code. So the game is where the same input leads _now_: if a wall has moved, the player may stand somewhere else.
+A long run takes longer to come back, and a counter in the corner shows how far it is.
+
+- An error in a step stays on screen until its cause is repaired. Then the game goes on at that step.
+- With other components, another `maxEntities` or other input actions the recording does not fit. The game starts over, and the console says why.
+- Loading the page by hand starts over.
+- `takten dev` can print into a file of the project. That file is no change if it is named with `>`, or if it ends in `.log`. With `| tee out.txt` the page loads once more for every new text; the same build error is therefore printed only once.
+- Only what is in the recording comes back: the seed and the input. What a game got from a server or from its saves may differ.
+
+### Recordings
+
+`takten run --record` records a run without input. To record a person, open `takten dev` with `?debug` and call
+`engine.saveRecording()` in the console. `takten replay` then says whether the content (any scene, prefab or animation) or the code
+(what a headless run contains) changed since.
+
+`takten replay` also takes the problem reports of `@takten/report`. It prints the report, plays its input up to the step that failed
+for the player, and prints the error with its stack. It exits with 1 if the game diverges before that or the error does not come back.
+
+`takten run --steps 600 --synctest 8` runs the last 8 steps again after every step and names the first field that then differs: state
+outside the World, which a rollback does not undo. The game runs with `rollback: true` and without input.
+It ends with the hash of a plain run.
+
+### Tests
+
+`createTestGame` starts the game in `bun test`, without a screen, from the project's `takten.json`, scenes and assets:
+
+```ts
+import { createTestGame } from "@takten/build/testing";
+
+const game = await createTestGame(import.meta.dir, { seed: 5 });
+const [hero] = game.entities(With(Hero));
+game.hold("move.right");
+game.step(60);
+expect(game.app.world.get(hero, Transform2D).x).toBeCloseTo(240);
+game.close();
+```
+
+- The game runs in the process of the test, so a test imports components, events and contracts from the game's own files.
+- `hold(action)` presses the key that the player has for an action, until `hold(action, false)`. Directions are `move.left` and so on, and a wrong name fails with a list of all. For single devices, touches and gamepads there are `game.platform.input.emit` and `setGamepads`.
+- `step(n)` runs simulation steps only. `frame(n)` runs display frames of one step each, with the UI, `onceEvent` and everything else that runs per frame; a pause or a hit-stop holds the steps in them.
+- `goTo(step)` goes back to that step and forgets the later ones; input that is held stays held. `stateHash` is equal for equal states, and `app.world.snapshot()` and `restore()` work as everywhere.
+- `recording()` is for `takten replay`: write it to a file to play the same run again. If the World jumped to a state the run did not step through, the recording starts there.
+- Options: `seed`, `scene` (default `startScene`), `viewport`, and `configure`, which replaces the one of `src/main.ts`, e.g. to pass what the game reads from its address otherwise. With `record: false` there is no `goTo` and no `recording()`; use it for tests that run very many steps, or the same ones often, as a network session does.
+- An asset that is missing fails the test. When a scene or prefab changed since `.takten/documents.ts` was written, `createTestGame` regenerates `.takten/documents.ts` and refreshes already-imported document exports in-place so the first test run passes; pass `{ frozen: true }` (or set `TAKTEN_FROZEN=1`) to fail with `StaleDocumentsError` when `.takten/documents.ts` had to be regenerated.
+- In a fresh clone, run `takten types` once before `bun test`. Files named for a platform, such as `share.headless.ts`, are not picked here.
+- To evaluate `.tsx` UI views with compile-time auto-reactivity in `bun test`, configure `[test]\npreload = ["@takten/build/tsx-preload"]` in `bunfig.toml` (included in `takten new` projects).
+
+### Scripted screenshots and `@takten/build/play`
+
+`takten screenshot ./shots/arena.ts` (or `takten screenshot [dir] --script ./shots/arena.ts --out-dir ./artifacts`) runs a strongly-typed TypeScript scenario against `PlayedGame`:
+
+```ts
+import { defineScreenshotScenario } from "@takten/build/play";
+
+export default defineScreenshotScenario(async (game) => {
+  await game.waitForText("Play");
+  await game.uiClick({ focusId: "play-button" });
+  await game.waitForScene("arena");
+  await game.frames({ actions: { "move.right": true } }, 30);
+  await game.shot("arena.png");
+});
+```
+
+`PlayedGame` exposes bounded conditional waits (`waitUntil`, `waitForText`, `waitForFocus`, `waitForScene`), deterministic stepping and UI/input helpers (`frames`, `goTo`, `entities`, `uiTree`, `uiFocus`, `uiClick`), and path-contained screenshot captures (`shot(relativeOutPath)` resolved inside `--out-dir`, `dirname(--out)`, or the current directory). All WebView, route, and server resources are released automatically via Effect `Scope` on success, timeout, or failure.
+
+For programmatic capture scripts in a project, import `PlayedGame`, `defineScreenshotScenario`, `openPlayHost`, `captureScreenshot`, `takeScreenshot`, and `loadScreenshotScenario` from `@takten/build/play` (mapped in `.takten/tsconfig.json`).
+
+### Assets
+
+Game code names a file by its path inside the assets folder: `assets.texture("ui/icon.png")`, `platform.fetchText("rooms/1.json")`.
+The generated code maps that to the file of the build (content-hashed on the web). A name that is not in the folder is an error.
+Backends that load files on their own have to be given the platform's loader, e.g. `webAudio({ loadBytes })`.
+
+`.takten/assets.d.ts` lists every path per asset kind, so that a wrong one is a type error. `dev`, `build`, `run` and `types` update it.
+Use `assets.byPath(kind, path)` for paths that come from data.
+Images, sounds and fonts go by their extension; `glow.shader.json` is of kind `shader`, and so on for every `<name>.<kind>.json`.
+
+### Subpackages
+
+Mini games download their main package before they start, and the other packages when the game asks:
+
+```json
+"subpackages": { "boss": ["boss/**", "music/boss.mp3"] }
+```
+
+The patterns are relative to the assets folder, and an asset belongs to the first subpackage that matches. The game awaits
+`platform.loadSubpackage("boss", onProgress)` before it asks for one of those files; until then they are an error on every target,
+so that a missing call shows up in `takten dev` and not on a phone. That includes the `src` of an audio stream. Spawn scenes that
+use them afterwards. Code is always in the main package, and no atlas page mixes packages.
+
+The data of a scene is in the code, unless a subpackage names it:
+
+```json
+"subpackages": { "cave": { "assets": ["cave/**"], "scenes": ["scenes/cave.scene"] } }
+```
+
+```ts
+await platform.loadSubpackage("cave");
+const assets = app.get(Assets);
+for (const { asset, path } of sceneAssets([providedScene(app.world, CAVE)]))
+  assets.byPath(asset, path);
+await assets.whenLoaded();
+// From now on a system may call requestScene(world, CAVE) and the switch needs nothing more.
+```
+
+- `requestScene` before that throws and names the subpackage. Such a scene is not in `@project/documents`.
+- Prefabs stay in the code, and so does the start scene.
+- A build fails if a scene of a subpackage names an asset of another one, or the start scene one of any. It does not see what prefabs and maps name.
+- When loading ends is not part of the simulation. A system that waits for it can act in another step in a replay, so let it reach the simulation as input. `takten run` and `takten replay` load the scenes of all subpackages before the first step.
+
+WeChat (8.0.70 and later, on iOS and Android) can [download a subpackage early](https://developers.weixin.qq.com/minigame/dev/guide/performance/predownload-of-minigame-packages.html),
+before or while the game starts. `preload` says which, and for which launches:
+
+```json
+"targets": { "wechat": { "preload": { "boss": { "platforms": ["iOS"], "query": { "room": "boss" } } } } }
+```
+
+Without `platforms` it is both, and without `query` every launch; with several entries in `query` all have to match. The game calls
+`platform.loadSubpackage` as before. WeChat only does this for published versions, so the effect has not been tried; its DevTools plugin
+for WeChat Mini Game subpackage preload configuration checks the rules before that.
+
+#### From your own server
+
+What does not fit into the packages can be on a server. Games call `platform.loadSubpackage` as before:
+
+```json
+"remoteUrl": "https://cdn.example.com/my-game/",
+"subpackages": { "cave": { "assets": ["cave/**"], "scenes": ["scenes/cave.scene"], "remote": true } }
+```
+
+1. `takten release --target wechat` writes the files to `dist/wechat-remote`, next to the package. The names are hash and size of the content, so one folder on the server can serve all versions and both hosts. The folder has the files of the last successful build. Let them be cached for good (`Cache-Control: public, max-age=31536000, immutable`).
+2. Copy them to `remoteUrl`, before the build. `takten upload` asks the server for every file first, and stops if one is missing.
+3. List the domain for `downloadFile` in the console of the host. It needs HTTPS.
+
+The names are part of the code. A version always gets the files it was built with, and new content needs a new version. Files of a version that is still played have to stay; `remote` in the manifest of its archive lists them.
+
+A game keeps the files on the device, so a later start needs no network for them. Files that the version does not use are deleted before the first download. WeChat allows 200 MB for all files of a game.
+
+A download is tried again for a minute, at once when the device is online again, not while the game is in the background, and not for an answer like 404. Meanwhile the progress has a `problem`. Each file is checked against its name. After that `loadSubpackage` fails with a `DownloadError`, and can be called again; files that arrived are kept:
+
+```ts
+import { DownloadError } from "@takten/platform";
+
+try {
+  await platform.loadSubpackage("cave", ({ loaded, total, problem }) => {
+    showProgress(loaded / total);
+    showNoConnection(problem !== undefined);
+  });
+} catch (error) {
+  if (!(error instanceof DownloadError)) throw error;
+  showRetry(error.problem); // "network", "server" or "storage"
+}
+```
+
+- On the web, in `takten dev` and in all other tools, `remote` changes nothing.
+- WASM has to be in the package, so it cannot be in such a subpackage.
+- Unverified: everything on a phone. It was tried with a stand-in for WeChat and a local server. For Douyin, the path `ttfile://user` and the API come from the documentation of mini programs.
+
+### Package sizes
+
+`budgets` are the project's own targets, `main` for the main package and `total` for all of them together. Exceeding one is a warning.
+Exceeding the host's limit fails the build. Both messages show the two numbers, what is left or over, and the largest files;
+`takten audit` shows them for every build.
+
+| Host                                                                                                                  | `main`                     | `total` |
+| --------------------------------------------------------------------------------------------------------------------- | -------------------------- | ------- |
+| [WeChat](https://developers.weixin.qq.com/minigame/dev/guide/base-ability/subPackage/useSubPackage.html)              | 4M                         | 30M     |
+| [Douyin](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game) | 4MB, only with subpackages | 20MB    |
+
+Read in December 2026. The documents do not define M, and the check uses 1024 × 1024. If a host accepts more from your account, set
+`"limits": { "main": ..., "total": ... }` next to `budgets`. The upload tool has the last word.
+
+### Friend leaderboards
+
+Mini-game hosts let only a separate script, the open data context, read friends' scores. `"openDataContext"` in `takten.json` names it:
+`"@takten/platform-services/open-data"`, or `"./src/openData.ts"` for one of the project's own. Mini-game builds bundle it apart from
+`game.js` and declare it in `game.json`.
+Without it games have no `Leaderboard`.
+
+### Platform differences
+
+- `import.meta.env.PLATFORM` is `"web"`, `"wechat"`, `"douyin"` or, in `takten run`, `"headless"`. Builds replace it with the literal and drop the branches of other platforms.
+- `import.meta.env.BUILD_ID` identifies a release: it changes with the code, the scenes and the names of assets. It is `"dev"` elsewhere.
+- `targets.<host>.highPerformancePlus: true` turns on the host's high performance+ mode on iOS. Not tried on a device yet.
+- `import "./share"` uses `share.wechat.ts` in a WeChat build if there is one, and `share.ts` otherwise. It looks in the folder of the entry file and below. The same goes for the other names above.
+
+### Oldest clients
+
+Games run on iOS and Safari 15.5, Chrome and Android WebView 94, and Firefox 93, or newer. In WeChat that is base library 2.25.3, to be set as the minimum in its console. So they can use the JavaScript library of ES2022, such as `at` and `Object.hasOwn`, but not `findLast`, `toSorted`, `structuredClone` or `Promise.withResolvers`.
+
+- iOS 15.5 is the first with a WebGL2 that works, in Safari and in WeChat's high performance mode.
+- On Android, WeChat's own engine can be as old as Chrome 66, but the base library adds what is missing, see [its list](https://github.com/wechat-miniprogram/miniprogram-compat). `WeakRef` is not in it, so ask for it first. The build turns newer syntax into ES2018 for mini games.
+- Douyin does not say which engines it uses. Not tried on old phones yet.
+- **WebAssembly:** `box2d.wasm` only has what the first version of WebAssembly has, so it fits all of these. Rapier also needs bulk memory, conversions that saturate and sign extension, which are in iOS 15.1, Chrome 75 and Firefox 79. So it does not load in a WeChat on Android whose engine is older than Chrome 75; use Box2D for those. Neither uses SIMD, which iOS has from 16.4 on. No check reads the WASM files of a project.
+
+Two checks look for what is newer:
+
+- **Types, in `takten check`:** `.takten/tsconfig.game.json` covers what ships, which is the entry, files for one platform such as `share.wechat.ts`, the start screen and the open data context, with everything they import. It knows ES2022 and nothing of Bun. Tests, `*.headless.ts` and other code that does not ship can use all of Bun. It reads every `*.d.ts` of the project, but not the `types` of your `tsconfig.json`: name such a package in a `*.d.ts`, with `/// <reference types="minigame-api-typings" />`. None of them may name `bun` in that way, also if only scripts need it: the check would then know all of Bun. Your editor uses `tsconfig.json`, which is for both, so it does not mark what is too new.
+- **The finished scripts, in every build:** they contain the installed packages, Pixi too. The build fails with the file and line of static functions such as `Object.groupBy`, newer classes, methods with a name of their own such as `toSorted`, static blocks of classes, and lookbehinds in regular expressions. It leaves such methods in TypeScript files to the types.
+
+What the second one gets wrong:
+
+- A file that asks for something once may use it everywhere. It asks with `typeof x`, `"x" in y`, or by reading it without a call.
+- It does not find methods with common names (`with`, `union`, `transfer`), calls by a computed name or through `globalThis`, newer flags and groups in regular expressions, and newer browser functions outside the language, such as `OffscreenCanvas`. Nobody checks the latter in TypeScript either.
+- It also reports a method of a package's own class if the class is in another file, and a function or a lookbehind that is only tried, with `try` and `catch`.
+
+### Engine packages
+
+`@takten/*` and `@takten/ecs` always resolve to the engine this CLI belongs to; a project does not install them.
+`src/authoring.ts` runs with the tools' own engine, so its commands and errors are theirs. A tool keeps the engine it started with: once a file of the engine that `src/authoring.ts` imports changes, `takten dev` and the editor say which and refuse to go on until they are started again.
+Projects inside this repository's workspace (`samples/`) also need a `package.json` that lists them, for the repository's own typecheck.
+
+## Editing from outside the editor
+
+`takten apply` takes the commands of [`@takten/commands`](../../commands/README.md). Together they are one undo step, and if one fails nothing changes:
+
+```json
+{
+  "label": "Add a lamp",
+  "commands": [
+    {
+      "name": "entity.create",
+      "input": { "file": "scenes/main.scene", "entity": "lamp", "preset": "sprite/sprite" }
+    }
+  ]
+}
+```
+
+If the project is open in the editor, the edit appears there, made by an agent, and stays unsaved. Otherwise the files are written.
+
+An import can be refused until somebody changes a document, e.g. a clip that shows a picture its drawing has lost. `takten build` and `takten release` fail then. `takten apply` and the tool `edit` still work: they run the import again after the edit, and say what is still refused.
+
+`asset.rename`, `asset.add` and `asset.delete` each have to be the only command of an edit, because they move files. They move them at once, also while the editor is open. A rename also saves the documents that name the files, but not what is unsaved in them. Undo in the editor only takes back what you did there yourself, so to take back the rename of an agent, rename the file again.
+
+`takten mcp` lets agents work on a project. To add it to Claude Code:
+`claude mcp add my-game -- <path to>/tools/cli/src/main.ts mcp <path to project>`.
+
+- `list`, `read`, `components`, `edit` and `save` are for scenes, prefabs, tables and other files (`read` returns standard CSV with LF line endings for managed `.csv` tables and JSON for other files). Use them and `llms.txt` instead of reading generated `.takten/scene.schema.json` or `.takten/documents.ts`. Edits follow the rule above, and `save` writes everything that is unsaved, including what people in the editor are working on.
+- `explain_tiles` says why a cell of a tile map has its tile under the rules of a `*.wfc.json` file. Only projects with the command `wfc.generate` have it.
+- `check` returns what `takten check --json` prints.
+- `run` simulates steps without input, and `screenshot` shows the game after some.
+- `run_start` starts the game with its real renderer and returns a handle. Nothing moves until `run_frames`, which also holds actions by name and keys, and taps the screen. `run_entities` reads components, `run_picture` shows the screen, `run_back` goes back to an earlier step to try something else, and `run_close` ends it. Answers contain what the game logged since the last one, with positions in the source files.
+
+A run uses the files as they were at its start. At most four are open, and each closes after ten minutes without use. Pictures need nothing on macOS, and an installed Chrome elsewhere.
+
+## Plugins
+
+Plugins extend the tools, never the game: they run in Bun, and a build refuses a game that contains `@takten/build`, `@takten/tools-host`, or a plugin of `takten.json`.
+They are Effect `ToolPlugin` modules created with `definePlugin` from `@takten/tools-host`, listed in `takten.json` in the order they load:
+
+```json
+"plugins": [
+  { "use": "@takten/build/atlas", "config": { "maxImageSize": 256 } },
+  { "use": "./plugins/levels.ts", "config": { "maxBytes": 20000 } },
+  { "use": "some-installed-package" }
+]
+```
+
+Nothing is downloaded: a package has to be in the project's `node_modules`. `effect` and `@takten/*` come with the tools, also for installed packages.
+
+```ts
+import { AssetsServiceKey, BuildServiceKey } from "@takten/build";
+import { CliRegistryService, definePlugin } from "@takten/tools-host";
+import { Effect, Layer, Schema } from "effect";
+import { Command } from "effect/cli";
+
+export default definePlugin({
+  name: "levels",
+  requires: [AssetsServiceKey, BuildServiceKey, CliRegistryService],
+  Config: Schema.Struct({ maxBytes: Schema.Int.check(Schema.isGreaterThan(0)) }),
+  layer: (config) =>
+    Layer.effectDiscard(
+      Effect.gen(function* () {
+        const assets = yield* AssetsServiceKey;
+        const build = yield* BuildServiceKey;
+        const cli = yield* CliRegistryService;
+        yield* assets.importer("levels", {
+          kind: "level",
+          extensions: ["level"],
+          async convert({ path, content }) {
+            const rows = (await content.text()).trim().split("\n");
+            return { name: `${path}.json`, content: new Blob([JSON.stringify(rows)]) };
+          },
+        });
+        yield* build.check("level-size", ({ files }) =>
+          files
+            .filter((file) => file.asset?.endsWith(".level") && file.bytes > config.maxBytes)
+            .map((file) => `${file.asset} is too big`),
+        );
+        yield* cli.register(
+          Command.make("levels", {}, () => Effect.sync(() => console.log("levels!"))).pipe(
+            Command.withDescription("list the levels"),
+          ),
+          "levels",
+        );
+      }),
+    ),
+});
+```
+
+| Service              | Plugins add                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CliRegistryService` | `register(command, owner?)` with an `effect/cli` `Command.make(...)`. Found when `takten` runs in the project's folder.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `AssetsServiceKey`   | `importer(name, { extensions, kind?, convert? })` for single files, also in `dev` and `run`; `combine(name, step)` for many files at once, in release builds only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `BuildServiceKey`    | `check(name, output => problems)`. A problem fails the build unless it is `{ severity: "warning", message }`; `audit` reports both. Instead of a text it can be an object with `severity`, `message` and the place: `file`, `line`, `path`, `entity`, `fix`, as in `--json`. `before(name, project => …)` runs before the files of the project are read, also in `takten dev`, to write some of them from others; it has to leave a file alone that is right already. `owned(name, file => reason)` says why such a file cannot be renamed. `module(name, { source(project) })` writes a module that games import as `@project/<name>`. `file(path, { content(code) })` adds a text next to `index.html` or `game.js`, made after bundling; games read it with `platform.fetchText(path)`. |
+| `AuditServiceKey`    | `check(name, input => findings)`, for what should be reported without failing a build.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `ServerServiceKey`   | `route(path, handler)` and `socket(path, handler)` on the server of `takten dev`. A path can end in `/*`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `ProjectServiceKey`  | `current`, the open project; `watch(listener)` / `subscribe()` / `changes` for changed files.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+- What a plugin adds disappears automatically when its `Scope` closes on unload. Wrap anything else it starts in `Effect.acquireRelease` or `Effect.addFinalizer`.
+- `takten dev` reloads the project's plugins when `takten.json` or a file of a local plugin changes. Files outside the project folder need a restart.
+- A plugin is bundled before it runs, so `import.meta.dir` is not its folder. Read the project root from `ProjectServiceKey.current`.
+- For types, put `{ "extends": "../.takten/tsconfig.plugins.json" }` into `plugins/tsconfig.json`.
+- A new service is a `Context.Service` tag provided by a `definePlugin` `Layer` (`provides: [PanelsServiceKey]`). A `ScopedRegistry` from `@takten/tools-host` inside it gives its entries the same `Scope`-bound lifetime rule.
+
+### `@takten/build/atlas`
+
+Packs images into pages in release builds; `dev` and `run` use the loose files. The game still asks for `texture("hero.png")`, or a cell of it.
+
+| Config                             | Default                               |                                                                                                                           |
+| ---------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `groups`                           | `{ "main": { "include": ["**/*"] } }` | Images of a group share pages; the first group that includes one gets it. `exclude` and the packing options are optional. |
+| `maxImageSize`                     | 512                                   | Images with a longer side stay loose.                                                                                     |
+| `padding`, `extrude`, `maxSize`    | 2, 1, 2048                            | Pixels.                                                                                                                   |
+| `formats.web`                      | `{ "type": "webp" }`                  | `webp`, `avif` or `png`; lossless unless `quality` is set.                                                                |
+| `formats.wechat`, `formats.douyin` | `{ "type": "png", "palette": false }` | `palette` reduces a page to 256 colours.                                                                                  |
+
+Exclude images that repeat across a surface, and images that code loads as a file and not as a texture. Transparent borders are not trimmed. An image that is stored rotated (EXIF) is refused.
+
+### `@takten/build/images`
+
+Converts images per target, e.g. for mini games, which do not accept webp. `takten build` prints the sizes before and after.
+
+```json
+{
+  "use": "@takten/build/images",
+  "config": {
+    "web": [{ "include": ["photos/**"], "to": "webp", "quality": 85 }],
+    "wechat": [{ "include": ["backgrounds/**"], "to": "jpg", "quality": 85 }, { "to": "png" }]
+  }
+}
+```
+
+The first rule that includes an image applies. Without config, mini games get webp and avif files as png, and the web is left alone.
+
+The plugins for fonts and sounds, `@takten/media/fonts` and `@takten/media/audio`, are described in [tools/media](../media/README.md).
+
+## Mini games
+
+`game.js` is a single script in ES2018 without `eval` or `new Function`. Pixi's generated functions are replaced by
+`pixi.js/unsafe-eval`. File types the host does not accept on upload (`.webp`, for one) fail the build.
+On Douyin `x.wasm` ships as `x.wasm.br`, the only form it loads; the game still asks for `x.wasm`.
+
+Packages can bring WASM along, on every target:
+
+```ts
+import file from "./physics.wasm"; // a path for the platform, not the bytes
+const instance = await platform.loadWasm(file, imports);
+```
+
+The build copies the file to `assets/wasm/` in the main package if the code that uses it is in the game, and counts it like any other file.
+File names have to be unique in a game.

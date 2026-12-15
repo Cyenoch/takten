@@ -1,0 +1,170 @@
+# Takten components and commands
+
+> Components are what scenes and prefabs consist of. Commands are the only way to change those files. Do not read generated `.takten/scene.schema.json` or `.takten/documents.ts` directly (they are large files for editor completion and TypeScript checking); use this `llms.txt` index and the MCP tools (`components`, `list`, `read`, `edit`) instead.
+
+## Commands
+
+- [Sample project](commands/sample-project.md): The files the examples work on.
+- [asset.add](commands/asset.add.md): Moves files that wait in .takten/files, e.g. uploads, into the assets folder.
+- [asset.delete](commands/asset.delete.md): Moves a picture, sound or other file of the assets folder to .takten/files, where undo finds it.
+- [asset.rename](commands/asset.rename.md): Renames or moves a file or folder of the project, also scenes and prefabs, and every reference in documents and data files.
+- [component.add](commands/component.add.md): Adds a component; fields that are not given have their defaults.
+- [component.remove](commands/component.remove.md): Removes a component.
+- [component.set](commands/component.set.md): Sets fields of a component.
+- [data.set](commands/data.set.md): Sets one value of a data file such as a tile set, or removes it when `value` is left out.
+- [document.write](commands/document.write.md): Creates, replaces or (with null) deletes a whole document, e.g. after its file changed on disk.
+- [entity.create](commands/entity.create.md): Creates an entity from a preset, from the given components, or both.
+- [entity.delete](commands/entity.delete.md): Deletes an entity or a prefab instance, with everything parented to it.
+- [entity.duplicate](commands/entity.duplicate.md): Copies entities with everything below them next to the originals.
+- [entity.paste](commands/entity.paste.md): Adds copied entities with new ids; references among them follow, references to others only within the same document.
+- [entity.rename](commands/entity.rename.md): Changes the id of an entity and every mention of it, in all documents.
+- [entity.reparent](commands/entity.reparent.md): Moves an entity under another parent, or to the top level with null.
+- [i18n.key.delete](commands/i18n.key.delete.md): Deletes a message key across all locale catalog files; guarded by EditSession reference and coverage checks.
+- [i18n.key.rename](commands/i18n.key.rename.md): Renames a message key across all locale files, tables (col.message), and scene/prefab Text2D components in one atomic step.
+- [i18n.patch](commands/i18n.patch.md): Batch-sets or clears message entries across one or more locale catalog files.
+- [names.rename](commands/names.rename.md): Replaces a name of one of the project's lists, e.g. a layer, in every document.
+- [override.apply](commands/override.apply.md): Moves overridden fields of an instance into its prefab, so every instance gets them.
+- [override.revert](commands/override.revert.md): Drops what an instance changes about an entity of its prefab: one field, one component, or everything.
+- [prefab.extract](commands/prefab.extract.md): Saves an entity with everything below it as a new prefab and puts an instance of it in its place.
+- [prefab.instantiate](commands/prefab.instantiate.md): Creates an instance of a prefab, optionally with overrides.
+- [prefab.makeLocal](commands/prefab.makeLocal.md): Turns a prefab instance into plain entities with the same values, no longer linked to the prefab.
+- [table.patch](commands/table.patch.md): Batch-inserts, updates, or deletes rows and columns in a table file in one atomic step.
+- [table.row.delete](commands/table.row.delete.md): Deletes a table row; guarded by EditSession reference and coverage checks.
+- [table.row.insert](commands/table.row.insert.md): Inserts a new table row before/after an anchor row (or at the end) with initial column values.
+- [table.row.move](commands/table.row.move.md): Moves a table row before or after another row by updating row order weights.
+- [table.row.rename](commands/table.row.rename.md): Renames a table row primary key and atomically updates all cross-table col.ref references in the session.
+
+## Components of @takten/ai
+
+- [AiAgent](components/AiAgent.md): An entity that thinks.
+- [Senses](components/Senses.md): Eyes, ears and the memory of where the target was last.
+- [Squad](components/Squad.md): Agents that share a limit on attacks.
+- [SquadMember](components/SquadMember.md): Set `squad`; the engine writes the rest.
+
+## Components of @takten/animation
+
+- [AnimationPart](components/AnimationPart.md): Names an entity for the clips, skins and scripts of the animated entity above it: a track `arm:Transform2D.x` moves the descendant whose `AnimationPart.id` is `partId("arm")`.
+- [AnimationPlayer](components/AnimationPlayer.md): Plays clips on its entity and the `AnimationPart`s below it.
+- [AnimationStateMachine](components/AnimationStateMachine.md): Chooses what to play by the states, transitions and parameters of a state machine asset.
+- [Bone2D](components/Bone2D.md): A joint.
+- [IkChain2D](components/IkChain2D.md): Put on the last bone of a chain: turns the chain so that the end of this bone reaches `target`, after the clips of the step have posed it.
+- [JiggleBone2D](components/JiggleBone2D.md): The end of this bone hangs on a spring: it lags behind when the bone moves and swings until it is still.
+- [PhysicalBone2D](components/PhysicalBone2D.md): A bone that physics can take over: a body that follows the animation until `setPhysicalBones` lets it fall.
+- [RootMotion2D](components/RootMotion2D.md): On an animated entity: the `Transform2D` position and rotation tracks of one part do not move that part.
+- [SkinSet](components/SkinSet.md): The look of an animated entity: textures, anchors and meshes of its parts.
+- [SkinnedMesh2D](components/SkinnedMesh2D.md): A mesh bent by bones.
+
+## Components of @takten/audio
+
+- [AudioListener2D](components/AudioListener2D.md): The ears.
+- [AudioSource2D](components/AudioSource2D.md): A sound that follows its entity (torch, engine hum).
+
+## Components of @takten/camera
+
+- [Camera2D](components/Camera2D.md): Looks at its entity's `Transform2D` position (the transform's rotation and scale are ignored).
+- [CameraShake](components/CameraShake.md): How a camera shakes on this device, after `LocalCamera.shake` and `kick`.
+- [CameraTarget](components/CameraTarget.md): Kept in the picture by cameras whose `group` is the same.
+- [CameraZone](components/CameraZone.md): A room: a camera with `zones` that follows a target inside it shows only this rectangle around the entity.
+- [VisibilityNotifier](components/VisibilityNotifier.md): Reports when the entity enters or leaves the picture, through `Visibility`.
+
+## Components of @takten/light2d
+
+- [AmbientLight2D](components/AmbientLight2D.md): The light where no lamp shines.
+- [DirectionalLight2D](components/DirectionalLight2D.md): Shines everywhere along the entity's local x axis: sun, moon.
+- [LightExposure2D](components/LightExposure2D.md): All the light of the scene together: ambient light and lamps, on every world layer.
+- [LightOccluder2D](components/LightOccluder2D.md): Blocks light along its outline, in local units of the transform (scale included).
+- [PointLight2D](components/PointLight2D.md): Shines from the entity's transform.
+- [SpriteNormal](components/SpriteNormal.md): Gives a `Sprite`, also with a `NineSlice` or `TilingSprite`, or a `SkinnedMesh2D` a surface that lights shade by direction.
+
+## Components of @takten/navigation
+
+- [NavAgent](components/NavAgent.md): Walks an entity with a `Transform2D` to a goal.
+- [NavAvoidance](components/NavAvoidance.md): Makes a `NavAgent` steer around other agents that have this and around `NavObstacle`s.
+- [NavLink](components/NavLink.md): A way between two points of the map that are not connected by walking: a jump, a ladder, a teleporter.
+- [NavObstacle](components/NavObstacle.md): Something in the way: a circle around its transform, or an outline in its local space (world space without a transform).
+
+## Components of @takten/particles
+
+- [ParticleEmitter](components/ParticleEmitter.md): Particles for the eye: smoke, sparks, rain.
+- [SimParticles](components/SimParticles.md): Particles that gameplay depends on: embers that burn, coins to collect.
+
+## Components of @takten/path
+
+- [PathFollow](components/PathFollow.md): Moves its entity along a path by writing `Transform2D` every step: in `update`, and again after `postUpdate` if an animation or another system has changed `distance` or `offset` since.
+
+## Components of @takten/physics2d
+
+- [Area2D](components/Area2D.md): Changes gravity and damping for the dynamic bodies that overlap the sensor collider on the same entity.
+- [CharacterController2D](components/CharacterController2D.md): State of a character moved by `moveAndSlide`.
+- [Collider2D](components/Collider2D.md): One shape, in world units relative to the entity's `Transform2D`.
+- [Joint2D](components/Joint2D.md): Connects two bodies.
+- [JointA](components/JointA.md)
+- [JointB](components/JointB.md): Missing: the joint holds `a` at a fixed place in the world.
+- [RayCast2D](components/RayCast2D.md): Casts a ray in every step, right after physics has moved the bodies, and keeps the first hit.
+- [RigidBody2D](components/RigidBody2D.md): Makes an entity move under physics.
+- [ShapeCast2D](components/ShapeCast2D.md): Like `RayCast2D` for a convex shape, which it sweeps to the target without turning it.
+- [SurfaceVelocity2D](components/SurfaceVelocity2D.md): Makes the surface of the collider on the same entity drag along what touches it, like a conveyor belt, without moving itself.
+- [Velocity2D](components/Velocity2D.md): World units per second, radians per second.
+
+## Components of @takten/shapes
+
+- [Line2D](components/Line2D.md): A line of any width through points.
+- [Mesh2D](components/Mesh2D.md): Any triangles, from a "mesh" asset.
+- [Polygon2D](components/Polygon2D.md): A filled outline, convex or not, in either winding.
+- [Primitive2D](components/Primitive2D.md): A rectangle (with round corners) or an ellipse around the entity's position.
+
+## Components of @takten/sprite
+
+- [AfterImage2D](components/AfterImage2D.md): Leaves silhouettes behind a moving entity and the sprites below it (`ChildOf`), e.g. during a dash.
+- [Flash2D](components/Flash2D.md): Replaces the colours of the entity and of everything below it (`ChildOf`) by one colour.
+- [NineSlice](components/NineSlice.md): Next to a `Sprite`: draws its texture at any size while the corners keep theirs.
+- [Parallax](components/Parallax.md): Draws the entity and everything below it (`ChildOf`) shifted, so that it seems to move at another speed than the world when the camera moves.
+- [Sprite](components/Sprite.md)
+- [SpriteAnimation](components/SpriteAnimation.md): Plays a texture sequence by writing `Sprite.texture`.
+- [SpriteOutline](components/SpriteOutline.md): Draws a line around the entity and everything below it (`ChildOf`).
+- [Squash2D](components/Squash2D.md): Presses the picture of the entity and of everything below it (`ChildOf`) flat around the entity's origin, and lets it spring back.
+- [TilingSprite](components/TilingSprite.md): Next to a `Sprite`: repeats its texture over an area.
+
+## Components of @takten/text
+
+- [Text2D](components/Text2D.md): Text at the entity's transform.
+- [Typewriter](components/Typewriter.md): Reveals `Text2D` character by character.
+
+## Components of @takten/tilemap
+
+- [TileFocus](components/TileFocus.md): Put it on players and whatever else has to collide far from them: as soon as one entity has it, only chunks near such an entity are solid and have occluders.
+- [TileLayer](components/TileLayer.md): Shows one layer of a tile map at the entity's transform.
+- [TileNavigation](components/TileNavigation.md): Put it on a `TileLayer`: one can walk where it has tiles, except where they are solid or their area is "blocked".
+
+## Components of @takten/timer
+
+- [Lifetime](components/Lifetime.md): Destroys its entity when `remaining` reaches 0 (bullets, effects, pickups).
+- [Timer](components/Timer.md): Fires `TimerFired` after `first` seconds, and with `repeat` again every `interval` seconds.
+
+## Components of @takten/transform
+
+- [CopyTransform](components/CopyTransform.md): Writes this entity's transform into another entity every step, so that something stays on it without being its child: a camera on a vehicle's seat, a weapon in a hand.
+- [Inherit2D](components/Inherit2D.md): On a child that does not follow everything its parent does: a health bar that never turns, a foot that stays level under a bent leg.
+- [Transform2D](components/Transform2D.md): Local transform, relative to the `ChildOf` parent (or the world when there is none).
+
+## Components of @takten/net
+
+- [SmoothCorrection2D](components/SmoothCorrection2D.md): When a rollback moves this entity, the picture slides to the new place instead of jumping there.
+
+## Components of @takten/render
+
+- [Bloom](components/Bloom.md): Bright parts of the picture glow.
+- [ChromaticAberration](components/ChromaticAberration.md): Splits the colours towards the edges of the picture.
+- [ColorAdjust](components/ColorAdjust.md)
+- [Crt](components/Crt.md): Curved glass, scan lines and a shadow mask.
+- [Material](components/Material.md): Changes how the entity's `Sprite` is drawn.
+- [Pixelate](components/Pixelate.md): Draws the camera's picture in blocks.
+- [PostShader](components/PostShader.md): A custom full-screen shader, see `ShaderDef`.
+- [RenderTarget2D](components/RenderTarget2D.md): Next to a `Camera2D`: the camera draws into a texture instead of onto the canvas.
+- [SortGroup](components/SortGroup.md): Makes an entity and everything below it (`ChildOf`) one picture: nothing else is ever drawn between its parts, and in a layer with `sort: "y"` all of it stands where this entity does.
+- [SortOrigin](components/SortOrigin.md): Where an entity stands, for layers with `sort: "y"`.
+- [Vignette](components/Vignette.md)
+
+## Components of @takten/scene
+
+- [KeepOnSceneSwitch](components/KeepOnSceneSwitch.md): The entity, and everything below it in `ChildOf`, stays when the scene is left.

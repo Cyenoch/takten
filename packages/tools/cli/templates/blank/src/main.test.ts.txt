@@ -1,0 +1,19 @@
+import { expect, test } from "bun:test";
+import { With } from "@takten/ecs";
+import { createTestGame } from "@takten/build/testing";
+import { Transform2D } from "@takten/transform";
+
+import { Player } from "./components";
+
+test("the player walks to the right while the key is down", async () => {
+  const game = await createTestGame(import.meta.dir);
+  const [player] = game.entities(With(Player));
+  if (!player) throw new Error("the scene has no player");
+  const x = () => game.app.world.get(player, Transform2D).x;
+  expect(x()).toBe(0);
+
+  game.platform.input.emit({ type: "keydown", code: "KeyD" });
+  game.step(60);
+  expect(x()).toBeCloseTo(240);
+  game.close();
+});

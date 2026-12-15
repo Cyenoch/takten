@@ -1,0 +1,55 @@
+{
+  "name": "@takten/server",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Standalone authoritative game server and bundled Effect HttpApi server.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./auth": {
+      "types": "./src/auth/index.ts",
+      "default": "./src/auth/index.ts"
+    },
+    "./cache": {
+      "types": "./src/cache/index.ts",
+      "default": "./src/cache/index.ts"
+    },
+    "./db": {
+      "types": "./src/db/index.ts",
+      "default": "./src/db/index.ts"
+    },
+    "./redis": {
+      "types": "./src/redis/index.ts",
+      "default": "./src/redis/index.ts"
+    },
+    "./rpc": {
+      "types": "./src/rpc/index.ts",
+      "default": "./src/rpc/index.ts"
+    },
+    "./split": {
+      "types": "./src/split/index.ts",
+      "default": "./src/split/index.ts"
+    },
+    "./storage": {
+      "types": "./src/storage/index.ts",
+      "default": "./src/storage/index.ts"
+    },
+    "./testing": {
+      "types": "./src/testing.ts",
+      "default": "./src/testing.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@takten/api-client": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/net": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

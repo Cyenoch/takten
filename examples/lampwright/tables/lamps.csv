@@ -1,0 +1,3 @@
+id,nameKey,lightRadius,energy,note
+oil,lamp.oil.name,180,1.2,Default corridor lamp
+brazier,lamp.brazier.name,260,1.5,Large hall brazier

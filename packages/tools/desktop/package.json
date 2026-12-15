@@ -1,0 +1,30 @@
+{
+  "name": "@takten/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "The Electrobun shell: windows, the messages it accepts, and desktop builds with a verified toolchain.",
+  "exports": {
+    "./protocol": {
+      "types": "./src/protocol.ts",
+      "default": "./src/protocol.ts"
+    }
+  },
+  "scripts": {
+    "hutch": "bun --no-install scripts/hutch.ts",
+    "editor:build": "bun --no-install scripts/editorDesktop.ts build",
+    "editor:launch": "bun --no-install scripts/editorDesktop.ts launch",
+    "typecheck": "bun --no-install scripts/devkit.ts && tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@takten/log": "workspace:*",
+    "@takten/session": "workspace:*",
+    "@takten/tools-host": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/core": "workspace:*"
+  }
+}

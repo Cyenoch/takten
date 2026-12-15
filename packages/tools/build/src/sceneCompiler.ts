@@ -1,0 +1,190 @@
+import type { AnimationEventDef } from "@takten/animation";
+import { animationKinds } from "@takten/animation/authoring";
+import { compileAnimations, skinSetConflicts } from "@takten/animation/documents";
+import { findDataKind, parseData, type DataKind } from "@takten/commands";
+import {
+  buildScene,
+  DocumentError,
+  documentKind,
+  generateJsonSchema,
+  generatePrefabTypes,
+  jsonPointer,
+  loadDocuments,
+  resolveDocument,
+  type ComponentRegistry,
+  type DocumentSet,
+  type DocumentIssue,
+  type NameList,
+  type SceneData,
+} from "@takten/scene";
+
+import { runContentHash } from "./content";
+
+/** What the build uses of `src/authoring.ts`. */
+export interface Authoring {
+  readonly registry: ComponentRegistry;
+  readonly dataKinds?: readonly DataKind[];
+  /** The events that clips may fire. */
+  readonly animationEvents?: readonly AnimationEventDef[];
+}
+
+/** Paths are relative to one folder. */
+export interface TextFiles {
+  /** Where that is in the project, "" or with a "/" at the end. */
+  readonly folder: string;
+  readonly paths: readonly string[];
+  readText(path: string): Promise<string>;
+}
+
+/** A place in a data file, e.g. a clip, that names a file in the assets folder. */
+export interface NamedByData {
+  /** Relative to the project. */
+  readonly file: string;
+  /** JSON Pointer. */
+  readonly path: string;
+  readonly asset: string;
+  readonly projectRelative?: true;
+}
+
+export interface CompiledDocuments {
+  /** By file, relative to the project. */
+  readonly data: Readonly<Record<string, SceneData>>;
+  /** The lists of the registry, e.g. the layers, which the game needs to load the data. */
+  readonly names: Readonly<Record<string, NameList>>;
+  /** What games load instead of the clips, machines, skins and skin sets in the assets folder: JSON by path. */
+  readonly animations: ReadonlyMap<string, string>;
+  /** Text of a module that exports `prefabFiles`. */
+  readonly prefabTypes: string;
+  readonly schemas: { readonly scene: string; readonly prefab: string };
+  /** E.g. overrides of something a prefab no longer has, or a clip and a skin set that choose the same texture. */
+  readonly warnings: readonly DocumentIssue[];
+  readonly namedByData: readonly NamedByData[];
+  /** For recordings; see `runContentHash`. */
+  contentHashFrom(startScene: string, scene?: string): string;
+}
+
+/** Checks the files of these formats, e.g. tile sets, CSV tables, and message catalogs, and returns the files that they name. */
+async function checkData(
+  kinds: readonly DataKind[],
+  { folder, paths, readText }: TextFiles,
+): Promise<NamedByData[]> {
+  const issues: DocumentIssue[] = [];
+  const named: NamedByData[] = [];
+  for (const path of paths) {
+    const kind = findDataKind(kinds, folder + path);
+    if (!kind) continue;
+    try {
+      const data = parseData(kind, await readText(path), folder + path);
+      for (const { path: keys, asset, key, projectRelative } of kind.assets?.(data) ?? []) {
+        // A key is for when that file is used too, e.g. how long to fade from that clip.
+        if (asset !== "" && !key) {
+          named.push({
+            file: folder + path,
+            path: jsonPointer(keys),
+            asset,
+            ...(projectRelative && { projectRelative }),
+          });
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof DocumentError)) throw error;
+      issues.push(...error.issues);
+    }
+  }
+  if (issues.length > 0) throw new DocumentError({ issues });
+  return named;
+}
+
+/** Runs all of them, then throws what is wrong with the files of any as one error. */
+async function allValid<const T extends readonly unknown[]>(tasks: {
+  readonly [K in keyof T]: { readonly folder: string; run(): Promise<T[K]> };
+}): Promise<T> {
+  const results: unknown[] = [];
+  const issues: DocumentIssue[] = [];
+  for (const { folder, run } of tasks) {
+    try {
+      results.push(await run());
+    } catch (error) {
+      if (!(error instanceof DocumentError)) throw error;
+      issues.push(...error.issues.map((issue) => ({ ...issue, file: folder + issue.file })));
+    }
+  }
+  if (issues.length > 0) throw new DocumentError({ issues });
+  return results as unknown as T;
+}
+
+export interface ExtraRunContent {
+  readonly tables?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>;
+  readonly messages?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+}
+
+/** Compiles the document data shared by client and server bundles. */
+export function compileSceneData(
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+): Pick<CompiledDocuments, "data" | "names" | "prefabTypes"> {
+  const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
+  return {
+    data: Object.fromEntries(
+      files.map((file) => [file, buildScene(file, { documents, registry })]),
+    ),
+    names: registry.nameLists,
+    prefabTypes: generatePrefabTypes(documents, registry),
+  };
+}
+
+/** Runs in a bundle together with the project's `src/authoring.ts`, so both use one copy of the engine. */
+export async function compileDocuments(
+  { registry, dataKinds = [], animationEvents: events = [] }: Authoring,
+  /** Every JSON and CSV file of the project. */
+  project: TextFiles,
+  assets: TextFiles,
+  extraContent: ExtraRunContent = {},
+): Promise<CompiledDocuments> {
+  const scenes = project.paths.filter((path) => documentKind(path) !== null);
+  const schema = { registry, events };
+  const [{ documents }, compiled, namedByData] = await allValid([
+    { folder: project.folder, run: () => loadDocuments(project, registry, scenes) },
+    {
+      folder: assets.folder,
+      run: () => compileAnimations(schema, assets.readText, assets.paths),
+    },
+    { folder: project.folder, run: () => checkData(dataKinds, project) },
+  ]);
+  // Clips need no kind in the project to be compiled, only to be edited.
+  const others = animationKinds(schema).filter(
+    ({ suffix }) => !dataKinds.some((kind) => kind.suffix === suffix),
+  );
+  const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
+  const animations = new Map(
+    Object.entries(compiled)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([path, data]) => [path, JSON.stringify(data)]),
+  );
+  return {
+    ...compileSceneData(documents, registry),
+    animations,
+    schemas: {
+      scene: generateJsonSchema("scene", registry),
+      prefab: generateJsonSchema("prefab", registry),
+    },
+    warnings: [
+      ...files.flatMap((file) => resolveDocument(documents, registry, file).diagnostics),
+      ...skinSetConflicts(compiled).map((issue) => ({
+        ...issue,
+        file: assets.folder + issue.file,
+      })),
+    ],
+    namedByData: [...namedByData, ...(await checkData(others, assets))],
+    contentHashFrom: (startScene, scene) =>
+      runContentHash({
+        documents,
+        registry,
+        animations: compiled,
+        ...(extraContent.tables !== undefined && { tables: extraContent.tables }),
+        ...(extraContent.messages !== undefined && { messages: extraContent.messages }),
+        startScene,
+        scene,
+      }),
+  };
+}

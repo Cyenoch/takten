@@ -1,0 +1,40 @@
+{
+  "name": "@takten/debug",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "For development: timings, draw calls, counts, outlines and picking as data, and an overlay that shows them.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./overlay": {
+      "types": "./src/overlay.ts",
+      "default": "./src/overlay.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/shapes": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/ui": "workspace:*",
+    "@takten/ui-kit": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/ai": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/text": "workspace:*"
+  }
+}

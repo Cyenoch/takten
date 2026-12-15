@@ -1,0 +1,58 @@
+{
+  "loop": "loop",
+  "length": 0.34,
+  "tracks": {
+    "body:Transform2D.y": {
+      "keys": {
+        "0": 8,
+        "0.17": -9,
+        "0.34": 8
+      },
+      "ease": "sineInOut"
+    },
+    "body:Transform2D.scaleY": {
+      "keys": {
+        "0": 0.88,
+        "0.09": 1.08,
+        "0.25": 1.03,
+        "0.34": 0.88
+      },
+      "ease": "sineInOut"
+    },
+    "body:Transform2D.scaleX": {
+      "keys": {
+        "0": 1.1,
+        "0.09": 0.95,
+        "0.25": 0.98,
+        "0.34": 1.1
+      },
+      "ease": "sineInOut"
+    },
+    "body:Transform2D.rotation": {
+      "keys": {
+        "0": 0.09
+      }
+    },
+    "pole:Transform2D.rotation": {
+      "keys": {
+        "0": 0.42,
+        "0.17": 0.3,
+        "0.34": 0.42
+      },
+      "ease": "sineInOut"
+    },
+    "pole:Transform2D.x": {
+      "keys": {
+        "0": 38
+      }
+    },
+    "pole:Transform2D.y": {
+      "keys": {
+        "0": -26,
+        "0.17": -40,
+        "0.34": -26
+      },
+      "ease": "sineInOut"
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "name": "@takten/platform",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "What the engine needs from its host: canvas, display clock, viewport, storage, lifecycle, raw input events and file loading. Targets: web, headless, wechat, douyin.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./web": {
+      "types": "./src/web.ts",
+      "default": "./src/web.ts"
+    },
+    "./headless": {
+      "types": "./src/headless.ts",
+      "default": "./src/headless.ts"
+    },
+    "./wechat": {
+      "types": "./src/wechat.ts",
+      "default": "./src/wechat.ts"
+    },
+    "./douyin": {
+      "types": "./src/douyin.ts",
+      "default": "./src/douyin.ts"
+    },
+    "./sandbox": {
+      "types": "./src/sandbox.ts",
+      "default": "./src/sandbox.ts"
+    },
+    "./testing": {
+      "types": "./src/testing.ts",
+      "default": "./src/testing.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/core": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/tools-host": "workspace:*"
+  }
+}

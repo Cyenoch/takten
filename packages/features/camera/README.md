@@ -1,0 +1,104 @@
+# `@takten/camera`
+
+Cameras for `@takten/render`, screen shake, and knowing what is visible.
+
+```ts
+const camera = world.spawn();
+addTransform(world, camera);
+world.add(camera, Camera2D, { viewHeight: 360, follow: player, smoothing: 0.1 });
+world.add(camera, CameraShake);
+
+world.set(camera, Camera2D, { deadZoneX: 25, deadZoneY: 15, lookahead: 0.15 });
+limitToLayer(world, camera, app.get(Tilemaps).layer(ground));
+
+// What this device shows, outside the World: in a network game every player follows their own character.
+const local = app.get(LocalCamera);
+local.show(camera);
+local.follow(myPlayer);
+local.insets = platform.getViewport().safeArea;
+platform.onResize(({ safeArea }) => (local.insets = safeArea));
+local.strength = settings.shake; // 0 to 1
+
+// Shake when something happened in a step: once, even when a rollback runs the step again.
+app.onceEvent(
+  Hit,
+  (ev) => ev.target,
+  (ev) => {
+    if (ev.heavy) local.impact(SHAKES.heavyHit, { direction: { x: ev.dx, y: ev.dy } });
+  },
+);
+
+// Another camera, moved over to in half a second.
+local.show(bossCamera, { seconds: 0.5 });
+
+// Pixel art, scaled up by any factor. Names on a layer with `fullResolution` stay sharp.
+world.set(camera, Camera2D, { pixelSize: 1 });
+
+// Co-op: keep both players in the picture.
+world.set(camera, Camera2D, { group: 1, zoomSmoothing: 0.3 });
+for (const p of players) world.add(p, CameraTarget, { radius: 24 });
+
+// Rooms: the camera takes the bounds of the room its target is in.
+world.set(camera, Camera2D, { zones: true });
+world.add(room, CameraZone, { width: 640, height: 360 });
+
+world.add(waterfall, VisibilityNotifier, { width: 200, height: 400 });
+app.get(Visibility).onChange(({ entity, visible }) => setWaterfallSound(entity, visible));
+```
+
+- Following with `Camera2D.follow` is part of the simulation. Everything else is presentation and never changes the camera's transform: interpolation, the window's size, `LocalCamera`, framing a group, look-ahead, `offsetX`/`offsetY`, zoom smoothing, zones, blends and shake.
+- `LocalCamera` never writes to the World, so state hashes stay equal on machines that show different things. Its follow uses the camera's `smoothing`, dead zone, look-ahead and bounds. Following a target that moves in a straight line at constant speed gives the same path at any frame rate; one that turns within a frame differs slightly at low frame rates.
+- **Shake belongs to the device.** `shake`, `kick` and `impact` affect the cameras with `CameraShake` that this device draws, or one of them in split screen. Call them from `app.onceEvent`, never from a system: a system runs again after a rollback, and the shake would start again. `SHAKES` has starting values; ordinary hits should not shake. Trauma decays with `FrameInfo.dt`, so the view stays still while the game is paused or frozen by hit-stop.
+- A group frames every `CameraTarget` with the camera's `group`: it zooms out at once, so none of them leaves the picture, and back in over `zoomSmoothing`. `zoom` is the closest it goes, `minZoom` the furthest.
+- Zones change bounds over 0.4 s. A blend goes from what was shown, so changing the camera again halfway does not jump; the new camera's bounds apply throughout.
+- `limitToLayer` takes the box around the tiles of the map once. Call it again when the layer moves or another map is loaded.
+- **Pixel art:** `pixelSize: 1` draws the world with pixels of one unit and scales the picture up, so that all pixels are equally large at 1.5 or 2.37 times, while the view scrolls slowly, zooms, shakes or turns. Set `textureFilter: "nearest"` in `pixiRender`. Without it, or where a pixel would be no larger than one of the device, nothing changes.
+  - Things in the world go from pixel to pixel. The view itself moves smoothly, so a target that it follows closely trembles by up to one pixel. With `pixelSnap` the view goes from pixel to pixel as well: the target stands still, and slow scrolling advances in steps of one pixel. Choose by what the player looks at.
+  - Parts below a `SortGroup` keep their place on each other. Without one, each entity goes to its own nearest pixel.
+  - Text becomes pixels too. Small Chinese text is not readable that way: put it on a world layer with `fullResolution: true`, which is drawn sharp on top, or on a screen layer.
+  - Sprites that are turned or scaled by themselves get pixels of the picture, not turned ones. Lights are drawn with the pixels of the picture, post effects at full resolution.
+  - It costs one more draw, or four with lights. On a phone-sized view (844 x 390 at 2 pixels per unit, 900 sprites) in WebKit on an Apple M5 Pro, drawing a frame and waiting for the GPU took 0.8 to 1.9 ms without it, and with it up to 0.15 ms more without lights and 0.2 to 0.65 ms more with 8 lights, while other work kept the machine busy. Not measured on phones. `pixels/run.ts --perf` of `@takten/render-pixi` repeats it.
+- `LocalCamera.insets` puts the point a camera looks at in the middle of what notches and a permanent HUD leave free. Bounds go first, so at the edge of the map the target can still be covered. Set `LocalCamera.insetsCoverOutside` to let the HUD cover what is outside the bounds instead: the bounds then keep only the free part of the view inside, and the edge of the map comes out from under the HUD.
+- Shake may show up to `maxOffset` beyond the bounds, so that a single-screen arena still shakes. With `CameraShake.insideBounds` it stays inside: at an edge it only swings inwards, and where the view is as large as the bounds it does not shake.
+- `Visibility` is presentation too, because what is visible depends on the size of the window. Use it for sounds, effects and loading. **Systems must not depend on it:** they would run differently on another screen, in a replay and after a rollback. For enemies that sleep when far away, compare positions in the simulation.
+
+Use `local.raiseShake(trauma, camera?)` to maintain a minimum trauma level across repeated hits. `local.shake` adds trauma. `local.setMotion(camera, { maxTrauma: 0.45, clock: "real" })` caps trauma and lets local follow, framing, and shake continue during a hold. Without an override, the cap is 1 and motion uses scaled time. Pass `null` to reset the options.
+
+## Visual-angle shake
+
+Set `local.visualShake` to author positional shake and the corner displacement caused by roll in visual degrees. Keep `CameraShake` on the camera and call `local.shake(trauma)` as before. Use `kickDegrees(dx, dy, camera?)` for directional impulses measured in visual degrees along the world axes.
+
+```ts
+local.visualShake = { offsetDegrees: 0.45, rollDegrees: 0.25 };
+local.shake(0.65);
+local.kickDegrees(0.3, 0);
+```
+
+The existing `kick` and `impact` still take world units for the kick. On an angular canvas view the new limits cap their combined displacement with shake. Set `local.visualShake = undefined` to restore the `CameraShake.maxOffset` and `maxRotation` limits. Texture targets use world-unit motion. Set `local.presentation.visualShake` for cameras in the presentation world.
+
+The camera uses the host's device pixel ratio and physical DPI where available. The fallback estimates full display size and viewing distance based on phone, tablet, desktop or TV. Override `physicalDpi`, `viewingDistanceCm` or `deviceClass` when you know the setup. Each frame uses the current display and each view's own dimensions. Translation is capped at 6% of the viewport's shorter side, and pixel-snapped views stay on their pixel grid within the cap. `local.strength` scales the angular motion live, and the platform's reduced-motion preference suppresses it.
+
+## Authoritative world view rect and safe area
+
+Do not derive world-space camera edges (`viewEdge`) separately from `Camera2D`: use `@takten/camera` so gameplay rules, visibility/spawn checks, and HUD framing share the exact same projection (`cameraView` / `View2D` / `LocalCamera.insets`):
+
+- `viewWorldRect(view, options?)` projects any `View2D` (from `render.views` or `cameraView`) to a `WorldViewRect` (`x`, `y`, `width`, `height`, `minX`, `minY`, `maxX`, `maxY`, `center`, `zoom`, `rotation`, `corners`, `screenRect`). Pass `insets` (and `canvasSize` for canvas-wide margins), `viewportInsets`, or `worldInsets` to trim the rect inward.
+- `cameraWorldRect(world, camera, size, options?)` computes the deterministic simulation-time `WorldViewRect` of a `Camera2D` entity from its `Transform2D`, `offsetX`/`offsetY`, `zoom`, `rotation`, `viewHeight`, `fovMode`, `minVisibleWorldSpan`, `viewport*`, `bounded` limits, and optional HUD/safe-area insets.
+- `cameraViewRect(cam, pose, size, options?)` wraps `cameraView` directly for custom poses.
+- `renderedViewWorldRect(app, options?)` returns the live `WorldViewRect` of the rendered view (incorporating `LocalCamera` follow, shake, blends, `CameraZone`, group framing, and `LocalCamera.insets` / per-camera `setInsets`). Pass `{ safeArea: false }` for the full viewport bounds or `{ worldInsets }` for an extra world-space margin.
+
+```ts
+// Deterministic gameplay check (simulation system, using a fixed logical reference size):
+const spawnRect = cameraWorldRect(
+  world,
+  camera,
+  { width: 1280, height: 720 },
+  {
+    insets: { top: 64 },
+    worldInsets: { left: 16, right: 16 },
+  },
+);
+
+// Presentation / HUD check using the currently rendered view and LocalCamera.insets:
+const safeRect = renderedViewWorldRect(app);
+```

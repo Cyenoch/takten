@@ -1,0 +1,43 @@
+{
+  "max": 8,
+  "lifetime": [0.25, 0.45],
+  "loop": false,
+  "bursts": [
+    {
+      "at": 0,
+      "count": 7
+    }
+  ],
+  "spread": 0.7,
+  "speed": [60, 240],
+  "damping": 420,
+  "scale": {
+    "min": 0.3,
+    "max": 0.6,
+    "curve": [
+      {
+        "t": 0,
+        "v": 0.6
+      },
+      {
+        "t": 0.3,
+        "v": 1
+      },
+      {
+        "t": 1,
+        "v": 0
+      }
+    ]
+  },
+  "color": [
+    {
+      "t": 0,
+      "color": "#d9cfe4"
+    },
+    {
+      "t": 1,
+      "color": "#a99fb9"
+    }
+  ],
+  "textures": ["puff.png"]
+}

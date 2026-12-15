@@ -1,0 +1,14 @@
+{
+  "name": "lampwright",
+  "startScene": "scenes/cellar.scene",
+  "i18n": {
+    "dir": "locales",
+    "source": "en",
+    "locales": ["zh-CN"],
+    "module": "src/messages.ts"
+  },
+  "tables": "src/tables.ts",
+  "plugins": [
+    { "use": "@takten/build/navigation", "config": { "scenes": ["scenes/glasshouse.scene"] } }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "name": "@takten/media",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Build plugins for fonts, sounds, textures, Aseprite drawings and maps of Tiled and LDtk: subsets, transcoding, loudness and loop checks, ASTC, imports. Uses Bun; games only get the data.",
+  "exports": {
+    "./fonts": {
+      "types": "./src/fonts/plugin.ts",
+      "default": "./src/fonts/plugin.ts"
+    },
+    "./aseprite": {
+      "types": "./src/aseprite/plugin.ts",
+      "default": "./src/aseprite/plugin.ts"
+    },
+    "./audio": {
+      "types": "./src/audio/plugin.ts",
+      "default": "./src/audio/plugin.ts"
+    },
+    "./maps": {
+      "types": "./src/maps/plugin.ts",
+      "default": "./src/maps/plugin.ts"
+    },
+    "./textures": {
+      "types": "./src/textures/plugin.ts",
+      "default": "./src/textures/plugin.ts"
+    }
+  },
+  "dependencies": {
+    "@audio/decode-flac": "1.3.5",
+    "@audio/decode-mp3": "1.3.1",
+    "@audio/decode-vorbis": "1.3.4",
+    "@audio/decode-wav": "1.5.1",
+    "@audio/encode-mp3": "2.0.1",
+    "@audio/loudness-lufs": "1.2.0",
+    "@audio/loudness-truepeak": "1.1.7",
+    "@takten/build": "workspace:*",
+    "@takten/i18n": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/tools-host": "workspace:*",
+    "@gpu-tex-enc/astc": "4.7.1",
+    "aseprite-io": "0.1.0",
+    "effect": "4.2.0",
+    "fontverter": "2.1.0",
+    "harfbuzzjs": "1.6.4",
+    "sharp": "0.35.6",
+    "subset-font": "2.10.0"
+  },
+  "devDependencies": {
+    "@takten/platform": "workspace:*",
+    "@takten/session": "workspace:*"
+  }
+}

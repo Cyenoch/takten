@@ -1,0 +1,226 @@
+# Multi-Target Build & Packaging
+
+## Purpose
+
+One TypeScript game project builds for web, desktop, WeChat Mini Game and Douyin Mini Game. Target differences live in platform adapters and packaging tools.
+
+`@takten/build` owns target builds, `@takten/desktop` owns desktop packaging, and `@takten/release` owns release archives and upload.
+
+- Target-specific bundles, validation reports, asset budgets, optional packages and runtime capabilities.
+- Browser development and reload, native desktop game packaging, mini-game preview and upload.
+- Reproducible release archives with upload receipts and private source maps.
+
+## Requirements
+
+### Requirement: Portable runtime dependency graph
+
+Runtime imports MUST work on web and mini-game hosts. The system SHALL reject tool, server, Bun and Node-only modules, unresolved dynamic imports and dynamic code evaluation in device bundles, including transitive dependencies and keep tooling and debug entry points out of shipping graphs.
+
+#### Scenario: Portable target builds
+
+- **WHEN** a test will build the same project for every declared target and inspect each dependency graph
+- **THEN** An indirect server import, dynamic evaluation or undeclared preload package fails with source context.
+
+### Requirement: Package metrics and host limits
+
+The system SHALL track project budgets separately from hard host limits and report code, assets and subpackage sizes, along with the largest contributors. The system SHALL validate preload rules against declared packages and initialize host prerequisites before the game, select WebGL2 for mini games and make host-specific performance flags opt-in until device verification.
+
+#### Scenario: Portable target builds
+
+- **WHEN** a test will build the same project for every declared target and inspect each dependency graph
+- **THEN** An indirect server import, dynamic evaluation or undeclared preload package fails with source context.
+
+### Requirement: Desktop packaging
+
+The system SHALL keep desktop packaging in the desktop package. Verify downloaded toolchain and core archive digests, stage builds privately and sign whole macOS bundles. The system SHALL use declared copies, disable built-in updates and telemetry, and bundle native graphics libraries only when the target requires them.
+
+#### Scenario: Desktop packaging
+
+- **WHEN** a test will build and run a signed desktop artifact
+- **THEN** Check focus loss and display scaling, then confirm normal quit and crash release owned processes and windows. Compare the same recording's step hashes across desktop and web.
+
+### Requirement: Host lifecycle and capabilities
+
+The system SHALL preserve input layout and deterministic configuration across targets and treat host capability absence explicitly and support load retry, safe areas and lifecycle handling. Resume from background without simulating elapsed background time. Defer optional updates until the game reaches an appropriate state.
+
+#### Scenario: Host lifecycle and capabilities
+
+- **WHEN** a device test on real WeChat and Douyin devices covers cold and warm boot, interrupted subpackage loads, background/resume, context recovery, audio unlock, edge touch and save after force-quit
+- **THEN** Record device, OS, host version, boot time, frame percentiles, peak memory and sustained frame time.
+
+### Requirement: Release reproducibility and reload
+
+Hash release contents and capture source revision, target, sizes, notices and build configuration. The system SHALL store source maps in the archive outside upload payloads. Redact credentials and expose host tool failures and receipts. A texture-only change can reload without advancing or resetting simulation. Structural changes MUST start from a compatible snapshot or replay.
+
+#### Scenario: Release reproducibility and reload
+
+- **WHEN** a test will rebuild a fixed revision with the same tools and compare artifact hashes
+- **THEN** Map a minified failure back to the source line using the private archive. Confirm the upload bundle excludes source maps and secrets.
+
+### Requirement: Consent and entitlement handling
+
+The system SHALL gate privacy-sensitive platform calls on consent and treat ad readiness and completion separately from share. The system SHALL validate payment receipts server-side and grant at most once despite retries and release host-created resources when leaving their feature.
+
+#### Scenario: Consent and entitlement handling
+
+- **WHEN** a test will exercise consent denial and payment retry after client interruption
+- **THEN** The game remains playable with restricted services unavailable and grants a paid entitlement exactly once after confirmation.
+
+### Requirement: Workspace dependency declarations
+
+The repository check SHALL reject a runtime import of another workspace package when the importing package does not declare it. A production source import MUST have a runtime dependency declaration.
+
+#### Scenario: A linked package is available without a declaration
+
+- **GIVEN** two workspace packages and a source file importing a sibling's exported subpath
+- **WHEN** the importing manifest omits the sibling or declares it only as a development dependency and the workspace check runs
+- **THEN** the check fails and identifies the importing file and missing declaration.
+
+### Requirement: Authored documents in server builds
+
+Server, API, and game-server builds SHALL resolve `@project/documents` and `@project/prefabs` from the project's authored documents. The build SHALL generate these modules in memory when imported and SHALL include scenes assigned to client subpackages. Document references SHALL NOT cause the server build to package client asset files.
+
+#### Scenario: Spawn a prefab during a server step
+
+- **GIVEN** a server entry imports a shared system that spawns a prefab from the generated document module
+- **WHEN** the server target builds and runs its first simulation step
+- **THEN** the step spawns the prefab with its authored component values and the server artifact needs no generated source files on disk.
+
+#### Scenario: Build an API entry independently of scene validity
+
+- **GIVEN** the project has an invalid scene
+- **WHEN** an API entry with no document imports is built
+- **THEN** the scene does not affect the API build.
+
+### Requirement: Dev engine source changes
+
+The development server MUST refuse game builds whose engine sources disagree with the running tools. It SHALL deliver a restart instruction to open game pages independently of their load state. The CLI SHALL restart its server on the same address after a short debounce, and open pages SHALL reload when it returns.
+
+#### Scenario: Engine source changes while the game loads
+
+- **GIVEN** a browser is loading the game from a development server
+- **WHEN** a source file used by the tools or the browser build changes
+- **THEN** the page shows that the server needs a restart before the page finishes loading
+- **AND** a fresh page request reports the restart with the changed path.
+
+#### Scenario: Resume development after restarting the server
+
+- **GIVEN** a browser page shows the restart instruction
+- **WHEN** a fresh dev server starts on the same address
+- **THEN** the browser loads the game from that server.
+
+#### Scenario: Restore the original engine sources
+
+- **GIVEN** the server has reported changed engine sources
+- **WHEN** all changed sources are restored before the server restarts
+- **THEN** the reload channel SHALL clear the diagnostic and reload from the active server.
+
+#### Scenario: Replacement server fails to start
+
+- **GIVEN** the CLI has detected a source change and shown a restart instruction
+- **WHEN** the replacement server fails at startup
+- **THEN** the CLI SHALL stop its restart attempts and report the failure while open pages retain the restart instruction.
+
+### Requirement: Timeline notification after dev resume
+
+When dev resume successfully moves the App to a different step, the runtime SHALL deliver one timeline seek notification after replay, with the destination step minus the App step before restoring the recording.
+
+#### Scenario: Resume a recording with a retained snapshot
+
+- **GIVEN** a recording with a retained snapshot and App listeners registered before or during replay
+- **WHEN** the development page resumes at the end of the recording
+- **THEN** each listener observes the final App step and receives its delta from the App's step before restore.
+
+### Requirement: Test project document freshness
+
+`createTestGame` SHALL regenerate stale `.takten/documents.ts` and `.takten/prefabs.ts` files and refresh already-imported document exports in-place by default so tests pass on the first run after scene or prefab edits, and SHALL fail with `StaleDocumentsError` when strict frozen mode (`{ frozen: true }` or `TAKTEN_FROZEN=1`) is requested or an export cannot be updated in-place.
+
+#### Scenario: Pre-imported documents edited before createTestGame
+
+- **GIVEN** a test file imports `@project/documents` before calling `createTestGame` after a scene edit
+- **WHEN** `createTestGame` runs in default mode
+- **THEN** `.takten/documents.ts` is regenerated, the imported `documents` export reflects the updated scene in-place, and the first test run succeeds.
+
+#### Scenario: Frozen mode detects regenerated documents
+
+- **GIVEN** a scene was edited since `.takten/documents.ts` was last generated
+- **WHEN** `createTestGame` runs with `{ frozen: true }` or `TAKTEN_FROZEN=1`
+- **THEN** `createTestGame` throws `StaleDocumentsError` instructing the caller to rerun, and the subsequent run succeeds.
+
+### Requirement: Public playtest capture host export
+
+`@takten/build` SHALL expose `@takten/build/play` in its package `exports` map and map `@takten/build/play` in generated `.takten/tsconfig.json` `paths` so consuming projects and scripts can import `PlayedGame`, `defineScreenshotScenario`, `openPlayHost`, `takeScreenshot`, `captureScreenshot`, `loadScreenshotScenario`, `resolveScreenshotOutPath`, and their TypeScript types without internal source paths, while client game bundles continue to reject `@takten/build/play`.
+
+#### Scenario: Consuming project typechecks and runs a playtest capture via `@takten/build/play`
+
+- **GIVEN** a consuming project whose `tsconfig.json` extends `.takten/tsconfig.json` after `takten types`
+- **WHEN** a test or script imports `PlayedGame` and `openPlayHost` from `@takten/build/play`
+- **THEN** `tsc` resolves full TypeScript types without errors, the script drives `PlayedGame` and closes its scope cleanly, and shipping game bundles still reject importing `@takten/build/play`.
+
+### Requirement: Build-derived UI hot-mount metadata and truthful swaps
+
+`@takten/ui` and `@takten/ui/hmr` SHALL expose `mountHot(ui, id, View, props?, options?)`. In development builds, `@takten/build` SHALL derive `{ modulePath, exportName }` automatically from static imports or local exports, emit `ui-hmr` warnings for dynamic/unexported views, and report truthful swap statuses (`swapped`, `partial`, `unmatched`, `error`) falling back to full reload on partial swaps.
+
+#### Scenario: Dev build derives import metadata and rejects partial swaps truthfully
+
+- **GIVEN** a project calling `mountHot(ui, "primary", AliasedView, props)` and `mountHot(ui, "secondary", SecondaryView)` where both views come from `src/hud.tsx`
+- **WHEN** the dev build runs and `src/hud.tsx` is edited first with both exports intact and later with `SecondaryView` removed
+- **THEN** the dev build attaches `{ modulePath: "src/hud.tsx", exportName }` automatically with zero hand-written strings, the first edit hot-swaps both mounts in-place preserving `props` and `hotSignal` state, and the second edit reports a `partial` swap (`ok: false`) and triggers a full reload rather than falsely succeeding.
+
+### Requirement: Production stripping of UI hot-mount machinery
+
+In release builds (`web`, `wechat`, `douyin`), `@takten/build` SHALL lower `mountHot` directly to `ui.mount` (preserving `props` and `MountOptions`) and `hotSignal` to `signal`, and MUST eliminate all hot-mount registry code from shipping bundles.
+
+#### Scenario: Production build strips hot-mount calls and registry machinery
+
+- **GIVEN** a project using `mountHot` from `@takten/ui` or `@takten/ui/hmr` and `hotSignal` in its UI views
+- **WHEN** the project is bundled for a release target (`web`, `wechat`, or `douyin`)
+- **THEN** `mountHot` is lowered directly to `ui.mount(...)` preserving `props` and `MountOptions`, `hotSignal` becomes `signal`, and zero hot-mount registry symbols or strings remain in the emitted bundle.
+
+### Requirement: Compile-time TSX auto-reactive tracking
+
+In dev, incremental UI HMR, headless, web, mini-game builds, and `bun test` via `@takten/build/tsx-preload`, `@takten/build` SHALL wrap reactive JSX props, reactive `style` properties, and reactive expression children in `() => (...)` thunks while leaving static literals, event handlers, structural props, callbacks, and non-Takten JSX untouched. The transform MUST preserve line numbers 1:1 for `jsxDEV` `debugSource`, and `@takten/ui` JSX runtimes SHALL support reactive `style` objects cleanly.
+
+#### Scenario: `bun test` evaluates TSX views reactively via `@takten/build/tsx-preload`
+
+- **GIVEN** a Takten project configuring `[test] preload = ["@takten/build/tsx-preload"]` in `bunfig.toml` (or passing `--preload @takten/build/tsx-preload`) and a `.tsx` test mounting `<Box style={{ width: count() * 10 }}><Text>{count()}</Text></Box>`
+- **WHEN** `bun test` executes the `.tsx` test and updates `count` via `count.set(...)`
+- **THEN** the rendered `Box` layout width and `Text` value update reactively, source line numbers in stack traces remain intact, non-JSX `.ts` and React `.tsx` modules remain unaffected, and repeated imports of `@takten/build/tsx-preload` are idempotent.
+
+#### Scenario: Natural TSX updates UI layout and text reactively while preserving `debugSource` lines
+
+- **GIVEN** a Takten `.tsx` view writing `<Box width={hp() * 200} style={{ height: maxHp() / 2, padding: 8 }}><Text>{`HP: ${hp()} / ${maxHp()}`}</Text></Box>` alongside static props, `onClick` handlers, and manual `() =>` bindings
+- **WHEN** `@takten/build` transforms and bundles the module for `web-dev`, `web`, `wechat`, or incremental dev HMR and signals (`hp`, `maxHp`) update at runtime
+- **THEN** reactive layout dimensions, style properties, and text children update automatically without manual `() =>` wrappers, static siblings and handlers incur zero extra wrapping or re-evaluation, manual `() =>` props continue to work, and every JSX element's `jsxDEV` `debugSource` line number matches the original `.tsx` line 1:1.
+
+#### Scenario: React and non-Takten TSX files remain untouched
+
+- **GIVEN** a `.tsx` module importing from `react` or declaring a non-Takten `@jsxImportSource` pragma
+- **WHEN** the TSX auto-reactive transform runs
+- **THEN** the file is returned unmodified without wrapping props or children.
+
+### Requirement: Automatic TSX Fast Refresh preserving signal state and focus
+
+In development builds, `@takten/build` SHALL automatically register ordinary `ui.mount(...)` calls referencing static project views for hot-swapping and preserve `.tsx` `signal(...)` state without shifting source lines. `@takten/ui/hmr` SHALL restore the focused `focusId` and focus-visible modality without scroll clobbering, while release builds MUST keep plain `ui.mount`/`signal` and strip all HMR code.
+
+#### Scenario: Ordinary `ui.mount` TSX view hot-swaps in place preserving signals and `focusId`
+
+- **GIVEN** a project mounting a `.tsx` screen via ordinary `ui.mount(() => <Hud ... />)` with plain `signal(...)` state and a focused control carrying `focusId`
+- **WHEN** `src/hud.tsx` is modified in `takten dev`
+- **THEN** the dev server incrementally swaps the UI view without a page reload, preserves both component/module `signal(...)` values and the focused `focusId` (without clobbering scroll offsets), and release builds emit plain `ui.mount` and `signal` calls with zero HMR runtime code.
+
+### Requirement: Simulation system snapshot HMR and cold-restart fallback
+
+In development builds, `@takten/core` SHALL expose `App.hotSwapSystems(...)` (and `App.hotSwapPlugin(...)`) to verify `App.layoutHash` and schemas, snapshot and restore the `World` around atomic system replacement, and roll back cleanly on failure. `@takten/build` SHALL deliver `systems-hmr` updates in place, fall back to cold restart with `layout-changed` or `swap-error` on schema change or failure, and keep system-HMR code out of release builds.
+
+#### Scenario: Gameplay system edit hot-swaps in place via `world.snapshot()` and `world.restore()`
+
+- **GIVEN** a running `takten dev` session with live entities simulated past step 0 and an isolated simulation system module whose ECS component layout is unchanged
+- **WHEN** the system module's gameplay logic is edited
+- **THEN** `@takten/build` delivers a `systems-hmr` update, `App` verifies `layoutHash`, snapshots and restores the `World`, swaps the updated system callbacks in place without reloading or replaying from step 0, and applies the updated system logic on the very next step.
+
+#### Scenario: ECS layout change or broken system swap falls back to cold restart cleanly
+
+- **GIVEN** a running `takten dev` session with live entities simulated past step 0
+- **WHEN** an ECS component layout changes (added, removed, or resized component) or a broken system module throws during load, factory creation, or `world.restore()`
+- **THEN** the live `World` and active system callbacks remain uncorrupted prior to reload, an explicit diagnostic reason (`layout-changed` or `swap-error`) is reported, and the page performs a clean cold restart from step 0.

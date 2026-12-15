@@ -1,0 +1,27 @@
+{
+  "grid": {
+    "shape": "square",
+    "width": 64,
+    "height": 64
+  },
+  "collision": {
+    "walls": {
+      "layer": "wall",
+      "friction": 0
+    }
+  },
+  "sources": {
+    "1": {
+      "texture": "tiles.png",
+      "columns": 2,
+      "rows": 1,
+      "tiles": {
+        "1,0": {
+          "collision": {
+            "walls": true
+          }
+        }
+      }
+    }
+  }
+}

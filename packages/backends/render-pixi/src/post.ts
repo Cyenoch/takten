@@ -1,0 +1,370 @@
+import type { EntityId, World } from "@takten/ecs";
+import {
+  PostShader,
+  qualityRenderProfile,
+  readShaderParamsInto,
+  type GlobalShaderParamsDef,
+  type PostPass,
+  type PostStage,
+  type QualityTier,
+  type ShaderDef,
+} from "@takten/render";
+import {
+  Matrix,
+  Texture,
+  type Renderer,
+  type TextureSource,
+  type UniformData,
+  type UniformGroup,
+} from "pixi.js";
+
+import { BloomPass } from "./bloom";
+import { paramUniformName, paramVectorCount } from "./customUniforms";
+import type { Drawable } from "./device";
+import { FullscreenPass } from "./pass";
+import type { TargetPool } from "./pool";
+import { stageFragment, stageKey, type StageColorSpace } from "./postShaders";
+
+const float = (): UniformData => ({ value: 0, type: "f32" });
+const vec = (n: 2 | 3 | 4): UniformData => ({ value: new Float32Array(n), type: `vec${n}<f32>` });
+
+/** Uniforms and textures of each effect, under the names its shader uses. */
+const INPUTS: Record<
+  PostPass["kind"],
+  {
+    readonly uniforms: (custom?: ShaderDef) => Record<string, UniformData>;
+    readonly textures: readonly string[];
+  }
+> = {
+  pixelate: { uniforms: () => ({ uPixelSize: float() }), textures: [] },
+  aberration: { uniforms: () => ({ uAberration: float() }), textures: [] },
+  bloom: {
+    uniforms: () => ({ uBloomIntensity: float(), uBloomTint: vec(3) }),
+    textures: ["uBloom"],
+  },
+  color: {
+    uniforms: () => ({ uGrade: vec(4), uGradeTint: vec(3), uLutInfo: vec(2), uLutFrame: vec(4) }),
+    textures: ["uLut"],
+  },
+  vignette: { uniforms: () => ({ uVignette: vec(4), uVignetteRadius: float() }), textures: [] },
+  crt: { uniforms: () => ({ uCrt: vec(4) }), textures: [] },
+  shader: {
+    uniforms: (custom) => {
+      const vectors = paramVectorCount(custom);
+      return {
+        [paramUniformName(custom)]: {
+          value: new Float32Array(vectors * 4),
+          type: "vec4<f32>",
+          size: vectors,
+        },
+        uMapMatrix: { value: new Matrix(), type: "mat3x3<f32>" },
+        uMapClamp: vec(4),
+      };
+    },
+    textures: ["uMap"],
+  },
+};
+
+function writeChannels(dst: Float32Array, c: number, linear: boolean): void {
+  const r = ((c >> 16) & 0xff) / 255;
+  const g = ((c >> 8) & 0xff) / 255;
+  const b = (c & 0xff) / 255;
+  dst[0] = linear ? r ** 2.2 : r;
+  dst[1] = linear ? g ** 2.2 : g;
+  dst[2] = linear ? b ** 2.2 : b;
+}
+
+export function stageColorSpace(
+  linearHdr: boolean,
+  stageIndex: number,
+  stageCount: number,
+): StageColorSpace {
+  if (!linearHdr) return "ldr";
+  if (stageCount <= 1) return "hdr-io";
+  if (stageIndex === 0) return "hdr-in";
+  if (stageIndex === stageCount - 1) return "hdr-out";
+  return "hdr-mid";
+}
+
+export interface PostView {
+  /** Logical pixels. */
+  readonly width: number;
+  readonly height: number;
+  readonly pixelRatio: number;
+  /** Simulated seconds. */
+  readonly time: number;
+  readonly tier: QualityTier;
+  /** Camera entity that owns these post effects (needed for extended `PostShader` uniform buffers). */
+  readonly camera?: EntityId;
+  /** The World of `camera`, where that is not the one of the game. */
+  readonly cameraWorld?: World | undefined;
+}
+
+const EMPTY_STAGE: PostStage = { reader: undefined, colors: [] };
+
+/** Runs the stages of one view, from its finished picture to where it belongs. */
+export class PostRenderer {
+  private readonly programs = new Map<string, FullscreenPass>();
+  readonly bloom: BloomPass;
+  private readonly stageTextures: Record<string, TextureSource> = {};
+
+  constructor(
+    private readonly targets: TargetPool,
+    private readonly textureOf: (handle: number) => Texture | undefined,
+    private readonly shaderOf: (handle: number) => ShaderDef | undefined,
+    private readonly halfFloat: boolean,
+    private readonly world?: World,
+    private readonly globalGroup?: (def: GlobalShaderParamsDef) => UniformGroup,
+  ) {
+    this.bloom = new BloomPass(targets, halfFloat);
+  }
+
+  /** Whether `stage`'s custom shader (if any) is loaded and ready to execute. */
+  isReady({ reader }: PostStage): boolean {
+    return reader?.kind !== "shader" || this.shaderOf(reader.shader) !== undefined;
+  }
+
+  run(
+    renderer: Renderer,
+    stages: readonly PostStage[],
+    picture: Texture,
+    target: Texture,
+    view: PostView,
+  ): void {
+    const profile = qualityRenderProfile(view.tier, this.halfFloat);
+    let readyCount = 0;
+    for (let i = 0; i < stages.length; i++) {
+      if (this.isReady(stages[i] as PostStage)) readyCount++;
+    }
+    if (readyCount === 0) {
+      this.stage(renderer, EMPTY_STAGE, picture, target, undefined, view, "ldr", profile.dither);
+      return;
+    }
+    let from = picture;
+    let drawn = 0;
+    for (let i = 0; i < stages.length; i++) {
+      const stage = stages[i] as PostStage;
+      if (!this.isReady(stage)) continue;
+      const cs = stageColorSpace(profile.linearHdr, drawn, readyCount);
+      drawn++;
+      const isFinal = drawn === readyCount;
+      const to = isFinal ? target : this.between(drawn - 1, view);
+      const bloomTex =
+        stage.reader?.kind === "bloom"
+          ? this.bloom.render(
+              renderer,
+              from,
+              stage.reader,
+              view.tier,
+              cs === "ldr" ? 0 : cs === "hdr-in" || cs === "hdr-io" ? 1 : 2,
+            )
+          : undefined;
+      this.stage(renderer, stage, from, to, bloomTex, view, cs, isFinal && profile.dither);
+      from = to;
+    }
+  }
+
+  /** Executes a single RenderGraph-scheduled post stage with precomputed `bloomTex` (if any). */
+  runStage(
+    renderer: Renderer,
+    stage: PostStage,
+    from: Texture,
+    to: Texture,
+    bloomTex: Texture | undefined,
+    view: PostView,
+    colorSpace: StageColorSpace,
+    dither: boolean,
+  ): void {
+    this.stage(renderer, stage, from, to, bloomTex, view, colorSpace, dither);
+  }
+
+  /** What these stages draw with. Custom shaders that are not loaded are left out, as in `run`. */
+  drawables(stages: readonly PostStage[], target: Texture, tier: QualityTier): Drawable[] {
+    const profile = qualityRenderProfile(tier, this.halfFloat);
+    const between = this.between(0, { width: 1, height: 1, pixelRatio: 1, time: 0, tier });
+    const ready = stages.filter((stage) => this.isReady(stage));
+    return ready.flatMap((stage, i) => [
+      this.program(stage, stageColorSpace(profile.linearHdr, i, ready.length)).into(
+        i === ready.length - 1 ? target : between,
+      ),
+      ...(stage.reader?.kind === "bloom" ? this.bloom.drawables(tier) : []),
+    ]);
+  }
+
+  dispose(): void {
+    for (const pass of this.programs.values()) pass.destroy();
+    this.bloom.destroy();
+    this.clearStageTextures();
+  }
+
+  private clearStageTextures(): void {
+    for (const key in this.stageTextures) delete this.stageTextures[key];
+  }
+
+  private between(i: number, { width, height, pixelRatio, tier }: PostView): Texture {
+    return this.targets.get(`post${i % 2}`, {
+      width,
+      height,
+      resolution: pixelRatio,
+      format: qualityRenderProfile(tier, this.halfFloat).hdrFormat,
+    });
+  }
+
+  private stage(
+    renderer: Renderer,
+    stage: PostStage,
+    from: Texture,
+    to: Texture,
+    bloomTex: Texture | undefined,
+    view: PostView,
+    colorSpace: StageColorSpace,
+    dither: boolean,
+  ): void {
+    const linear = colorSpace !== "ldr";
+    const cameras = view.cameraWorld ?? this.world;
+    const pass = this.program(stage, colorSpace);
+    if (stage.reader?.kind === "shader" && this.globalGroup) {
+      const custom = this.shaderOf(stage.reader.shader);
+      if (custom?.globals) pass.setGlobalGroup(this.globalGroup(custom.globals));
+    }
+    const textures = this.stageTextures;
+    textures["uTexture"] = from.source;
+    pass.uniforms["uTime"] = view.time;
+    pass.uniforms["uDither"] = dither ? 1 / 255 : 0;
+    const uSize = pass.uniforms["uSize"] as Float32Array;
+    uSize[0] = view.width;
+    uSize[1] = view.height;
+    if (stage.reader) {
+      this.setInputs(pass.uniforms, textures, stage.reader, view.camera, linear, cameras);
+      if (stage.reader.kind === "bloom" && bloomTex) {
+        textures["uBloom"] = bloomTex.source;
+      }
+    }
+    for (let i = 0; i < stage.colors.length; i++) {
+      this.setInputs(
+        pass.uniforms,
+        textures,
+        stage.colors[i] as PostPass,
+        view.camera,
+        linear,
+        cameras,
+      );
+    }
+    try {
+      pass.draw(renderer, textures, to);
+    } finally {
+      this.clearStageTextures();
+    }
+  }
+
+  private setInputs(
+    u: Record<string, unknown>,
+    textures: Record<string, TextureSource>,
+    effect: PostPass,
+    camera: EntityId | undefined,
+    linear: boolean,
+    world: World | undefined,
+  ): void {
+    switch (effect.kind) {
+      case "pixelate":
+        u["uPixelSize"] = effect.size;
+        break;
+      case "aberration":
+        u["uAberration"] = effect.offset;
+        break;
+      case "bloom":
+        u["uBloomIntensity"] = effect.intensity;
+        writeChannels(u["uBloomTint"] as Float32Array, effect.tint, linear);
+        break;
+      case "color": {
+        const grade = u["uGrade"] as Float32Array;
+        grade[0] = 2 ** effect.exposure;
+        grade[1] = effect.contrast;
+        grade[2] = effect.saturation;
+        grade[3] = effect.tonemap;
+        writeChannels(u["uGradeTint"] as Float32Array, effect.tint, linear);
+        const lut = effect.lut === 0 ? undefined : this.textureOf(effect.lut);
+        if (lut && lut.width !== lut.height * lut.height) {
+          throw new Error(
+            `[render-pixi] a colour table is n*n x n pixels, got ${lut.width}x${lut.height}`,
+          );
+        }
+        const lutInfo = u["uLutInfo"] as Float32Array;
+        lutInfo[0] = lut ? lut.height : 0;
+        lutInfo[1] = effect.lutStrength;
+        const lutFrame = u["uLutFrame"] as Float32Array;
+        if (lut) {
+          const { uvs } = lut;
+          lutFrame[0] = uvs.x0;
+          lutFrame[1] = uvs.y0;
+          lutFrame[2] = uvs.x2 - uvs.x0;
+          lutFrame[3] = uvs.y2 - uvs.y0;
+        } else {
+          lutFrame[0] = 0;
+          lutFrame[1] = 0;
+          lutFrame[2] = 1;
+          lutFrame[3] = 1;
+        }
+        textures["uLut"] = (lut ?? Texture.EMPTY).source;
+        break;
+      }
+      case "vignette": {
+        const vignette = u["uVignette"] as Float32Array;
+        writeChannels(vignette, effect.color, linear);
+        vignette[3] = effect.strength;
+        u["uVignetteRadius"] = effect.radius;
+        break;
+      }
+      case "crt": {
+        const crt = u["uCrt"] as Float32Array;
+        crt[0] = effect.curvature;
+        crt[1] = effect.scanlines;
+        crt[2] = effect.lineSize;
+        crt[3] = effect.mask;
+        break;
+      }
+      case "shader": {
+        const custom = this.shaderOf(effect.shader);
+        const paramTarget = u[paramUniformName(custom)] as Float32Array;
+        if (custom && world && camera !== undefined) {
+          const written = readShaderParamsInto(world, camera, PostShader, custom, paramTarget);
+          paramTarget.fill(0, written);
+        } else {
+          paramTarget.fill(0);
+          const n = Math.min(effect.params.length, paramTarget.length);
+          for (let i = 0; i < n; i++) paramTarget[i] = effect.params[i] as number;
+        }
+        const map = this.textureOf(effect.map) ?? Texture.EMPTY;
+        textures["uMap"] = map.source;
+        u["uMapMatrix"] = map.textureMatrix.mapCoord;
+        (u["uMapClamp"] as Float32Array).set(map.textureMatrix.uClampFrame);
+        break;
+      }
+    }
+  }
+
+  private program(stage: PostStage, colorSpace: StageColorSpace): FullscreenPass {
+    const key = stageKey(stage, colorSpace);
+    const known = this.programs.get(key);
+    if (known) return known;
+    const { reader, colors } = stage;
+    const custom = reader?.kind === "shader" ? this.shaderOf(reader.shader) : undefined;
+    const kinds = colors.map((c) => c.kind);
+    const inputs = [...(reader ? [reader.kind] : []), ...kinds].map((kind) => INPUTS[kind]);
+    const pass = new FullscreenPass(
+      {
+        gl: stageFragment(reader?.kind, kinds, custom, colorSpace),
+        wgsl: (code) => code.stageWgsl(reader?.kind, kinds, custom, colorSpace),
+      },
+      Object.assign(
+        { uSize: vec(2), uTime: float(), uDither: float() },
+        ...inputs.map((i) => i.uniforms(custom)),
+      ),
+      ["uTexture", ...inputs.flatMap((i) => i.textures)],
+      "none",
+      reader?.kind === "shader" ? custom?.globals : undefined,
+    );
+    this.programs.set(key, pass);
+    return pass;
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "length": 0.13,
+  "tracks": {
+    "body:Transform2D.y": {
+      "keys": {
+        "0": 12
+      }
+    },
+    "body:Transform2D.rotation": {
+      "keys": {
+        "0": 0
+      }
+    },
+    "body:Transform2D.scaleY": {
+      "keys": {
+        "0": 0.6,
+        "0.13": 0.72
+      }
+    },
+    "body:Transform2D.scaleX": {
+      "keys": {
+        "0": 1.4,
+        "0.13": 1.28
+      }
+    },
+    "eye:Transform2D.scaleY": {
+      "keys": {
+        "0": 0.3
+      }
+    },
+    "eye:Transform2D.x": {
+      "keys": {
+        "0": 0
+      }
+    }
+  }
+}

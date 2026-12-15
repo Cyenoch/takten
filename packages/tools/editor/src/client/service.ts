@@ -1,0 +1,79 @@
+import { wsAuthProtocols } from "@takten/tools-host/wsAuth";
+
+import type { ServiceJsonResponse } from "./servicesState";
+
+/** Requests to the editor's service besides those of the session. */
+export class ServiceClient {
+  constructor(private readonly token: string) {}
+
+  /** Builds the `Sec-WebSocket-Protocol` subprotocol pair carrying the bearer token out of the URL. */
+  wsProtocols(protocol: string): [string, string] {
+    return wsAuthProtocols(protocol, this.token);
+  }
+
+  /** Sends an authenticated JSON request and returns `{ ok, status, data, text }` without throwing on 4xx/5xx. */
+  async requestJson<T = unknown>(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<ServiceJsonResponse<T>> {
+    const response = await fetch(path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {}),
+      cache: "no-store",
+      ...(signal ? { signal } : {}),
+    });
+    const text = await response.text();
+    let data: T | null = null;
+    if (text.length > 0) {
+      try {
+        data = JSON.parse(text) as T;
+      } catch {
+        data = null;
+      }
+    }
+    return { ok: response.ok, status: response.status, data, text };
+  }
+
+  /** Authenticated GET returning parsed JSON; throws with the answer's text unless it succeeds. */
+  async get(path: string): Promise<unknown> {
+    const response = await fetch(path, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${this.token}` },
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`${path}: ${await response.text()}`);
+    return response.status === 204 ? null : response.json();
+  }
+
+  /** Throws with the answer's text unless it is a success. */
+  post(path: string, body: unknown, signal?: AbortSignal): Promise<unknown> {
+    return this.send(path, JSON.stringify(body), "application/json", signal);
+  }
+
+  /** The same with the bytes of a file. */
+  upload(path: string, file: Blob): Promise<unknown> {
+    return this.send(path, file, "application/octet-stream");
+  }
+
+  private async send(
+    path: string,
+    body: BodyInit,
+    type: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.token}`, "Content-Type": type },
+      body,
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) throw new Error(`${path}: ${await response.text()}`);
+    return response.status === 204 ? null : response.json();
+  }
+}

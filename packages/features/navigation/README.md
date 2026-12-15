@@ -1,0 +1,178 @@
+# `@takten/navigation`
+
+Paths, crowds and steering on a map of grid cells or polygons.
+
+```ts
+const app =
+  yield *
+  buildApp(
+    createApp()
+      .use(transformPlugin)
+      .use(
+        navigationPlugin({
+          backend: gridNavigation({
+            cols: 64,
+            rows: 40,
+            cellSize: 16,
+            areaOf: (c, r) => areaAt(c, r),
+          }),
+          areas: { 2: { cost: 3 }, 3: { layers: 0b10 } }, // 2: mud; 3: water, only for agents with layer 2
+        }),
+      ),
+  );
+
+// Few agents, exact paths.
+world.add(guard, NavAgent, { speed: 90, radius: 6, stopDistance: 24 });
+setDestination(world, guard, player.x, player.y);
+
+// Crowds with one target share a flow field, and keep out of each other's way.
+world.add(slime, NavAgent, { speed: 40, radius: 6, mode: NAV_FLOW });
+world.add(slime, NavAvoidance);
+
+// Physics moves the body, see below.
+world.add(robot, NavAgent, { speed: 60, moveTransform: false, stopDistance: 4 });
+
+world.add(boulder, NavObstacle, { radius: 12, carve: true }); // paths lead around it
+world.add(fire, NavObstacle, { radius: 30, carve: true, area: 4 }); // ground of area 4: give it a high cost
+world.add(ladder, NavLink, { startX: 40, startY: 80, endX: 40, endY: 20, manual: true });
+
+const nav = app.get(Navigation);
+nav.findPath(x0, y0, x1, y1, { radius: 6, partial: true }); // { points, partial, cost } | null
+nav.areas.set(2, { cost: 1 }); // the mud has dried: agents look for shorter ways within 10 steps
+```
+
+Polygons instead of cells, with the same agents and queries:
+
+```ts
+meshNavigation({
+  source: {
+    polygons: [{ points: [0, 0, 800, 0, 800, 600, 0, 600] }],
+    holes: [[300, 200, 420, 260, 340, 330]],
+  },
+  agentRadii: [6, 20], // walls are kept clear by the smallest one that fits the agent
+});
+app.get(NavigationMesh).bake(nextLevel);
+```
+
+Ground that follows the World comes from feeds, added once after `build()`:
+
+```ts
+import { colliderFeed } from "@takten/navigation/physics2d";
+
+const mesh = app.get(NavigationMesh);
+mesh.addFeed(colliderFeed(app, { mask: WALLS })); // static colliders become holes
+mesh.addFeed({ watch, read }); // your own; for tiles, call `feedNavigation` of @takten/tilemap
+while (mesh.prepare(32) > 0) await nextFrame(); // bake bit by bit behind a loading screen
+```
+
+The first step on a mesh that nobody has prepared bakes all it needs at once. Before a room switch, do it ahead:
+
+```ts
+// Authored rooms: the build bakes them. In the build config: { "@takten/build/navigation": { scenes: ["rooms/b.scene"] } }
+mesh.loadBaked(await platform.fetchText(bakedSceneFile("rooms/b.scene")));
+
+// Generated rooms: bake a few regions in each frame while the player walks to the door.
+const bake = mesh.bakeAhead([groundOfNextRoom]); // `tilemapGround` of @takten/tilemap makes it from a tile map
+bake(4); // returns how many regions are left
+```
+
+Both only save time: ground that turns out different is baked as usual, and no result depends on them.
+
+Agents whose bodies belong to physics:
+
+```ts
+import { navigationPhysics2d } from "@takten/navigation/physics2d";
+
+createApp().use(transformPlugin).use(physics2dPlugin({ ... })).use(navigationPlugin({ ... })).use(navigationPhysics2d);
+```
+
+- It moves every agent with `moveTransform: false` that has a `CharacterController2D` (with `moveAndSlide`; set `upX` and `upY` to 0) or a kinematic or dynamic `RigidBody2D` (with `Velocity2D`). Steering starts from the velocity that collisions left.
+- A blow to a walking body fades with the `acceleration` of its agent; without one it lasts a single step. `stopAgent` stops the body once and then leaves it to you, except while it gives way (see avoidance below).
+- Without it, read `vx` / `vy` in a system after `navigation.steer`.
+
+- **Grid or mesh?** A grid is fast to edit and cheap on dense maps. A mesh has walls at any angle and large open spaces at little cost, but more work after an edit. The benchmark has both.
+- `app.get(NavigationGrid)` edits cells (`grid.setArea`, `grid.reset`) and answers in cells (`findCellPath`, `flowField`).
+- Cells, polygons, areas and agents live in the Arena. Everything else is derived and follows edits and rollbacks by itself.
+- A mesh is baked into convex four-sided cells (`NavigationMesh.cells()` draws them), not triangles. Ground that touches only in a point is not connected, like diagonal cells on a grid.
+- `NavigationGrid.addFeed` takes feeds with holes only, such as `colliderFeed`. They block every cell they touch, so a gap next to a collider can close when it is less than two cells wide.
+- A mesh is baked in squares of `regionSize` (default 128 units), when a query or step first needs them. After an edit only the squares around it are baked again. The result depends on the ground alone, not on the order of edits.
+- A feed is read again only when its `watch` numbers change or the World was restored. `read` returns the ground in pieces, and a piece that has not changed must be the same object as before: only the squares around other pieces are baked. Small pieces, like 8x8 tiles, make edits fast. On a grid, all cells are loaded again.
+- After a change of the map, agents whose way is closed search at once. Those that may have a shorter way now search within the next 10 steps, the others not at all.
+- All path searches of agents together look at no more than `searchBudget` nodes in a step (default 2000; on a mesh a few more). A search that needs more goes on in the next step, and the other agents wait their turn. How far it has got is in the Arena, so a rollback goes on from there.
+- That cap holds except in steps with a change of the map: an unfinished search is then repeated up to where it was, and goes on from there. On caves of 128x128 with 500 path agents, up to 7,968 nodes in a step with an edit every 60 steps and 10,457 with an edit every 10, where the longest step took 2.5 ms. It grows with the map: with an edit in every step up to 51,766 nodes and 12 ms on 256x256, and 206,390 nodes and 43 ms on 512x512, where a single search had got through most of the map. A* alone costs about the same there (13 and 37 ms). Counting only new nodes would keep the cap, but a map that changes in every step would never let anybody finish. A game that changes a large map all the time should gather its edits and apply them together every few steps.
+- After a rollback, the same nodes are looked at again without counting, or the machines would serve different agents. `nav.stats.repeated` tells how many.
+- Flow fields spread from their goals by `flowBudget` nodes in a step (default 4000, shared between them). An agent waits until its field gets to it, and uses a path of its own if that takes longer than half a second.
+- `nav.stats` tells the nodes, flow nodes, searches, waiting agents, longest wait and new flow fields of the last step.
+- The budgets count searches, not the preparation of the map: on a mesh baking and the gates of its squares, on a large grid the gates of its blocks. On a mesh, call `prepare` before play. On a grid of 256x256 the first steps of 500 agents take up to 9 ms for it.
+- `NavObstacle.radius` makes a circle. With `points` it counts for nothing, in carving and in avoidance.
+- `nav.areaAt(x, y)` tells the area of the ground, with what obstacles make of it. Where several obstacles with an `area` overlap, the highest number counts, and nothing blocked opens. The area replaces that of the ground: on water that only some `layers` may enter, it lets in whoever may enter the new area.
+- Paths on a mesh are not always the shortest. They were less than 3 % longer on all maps we measured, but a search over a long way may return up to 8 % more. With a `maxCost` they are exact.
+- `colliderFeed` looks at every static collider before each query and step: about 5 µs for 100 colliders, 50 µs for 1000. When tiles feed the mesh themselves, leave them out here: `include: (e) => tileLayerOf(world, e) === undefined`.
+- `colliderFeed` also makes holes of the static ground of physics (`StaticGround2D`): `mask` picks the layers of its shapes, and `include` is asked about its owner. It reads the shapes again only where `changesSince` says the ground changed, also after a restore, so only the squares around a change are baked. With 16,384 shapes, reading one changed chunk takes about 1 to 1.5 ms, after a step or a restore alike. Backends without static ground, like the builtin one, give it nothing.
+- On grids of 256x256 cells or more, a path first looks for a route over gates between blocks of 16x16 cells, then for the best way inside the blocks along it. On caves, rooms and random walls that takes 12 to 20 % less time than A* alone, and 35 to 50 % less for the slowest 1 %. Paths were on average at most 0.3 % longer than the best. Of 610,000 trips one was more than 15 % longer, by 19.8 %. Whether a goal can be reached is always the same. With a `maxCost`, and on maps where areas that the agent may enter have different costs (mud), A* alone is used. An edit only computes the blocks that it touches again, when a search next gets there.
+- Costs are at least 1. Make preferred ground normal and the rest expensive.
+- Without a way to the goal, an agent walks to the closest point it can reach (`partial`) with the status `NAV_UNREACHABLE`, and goes on when a way opens.
+- With `NavAvoidance`, agents that have arrived step aside for others, and walk back only from more than 1.25 times `stopDistance` away. An idle agent stands still until it is within the avoidance `distance` of one that is jammed, and both avoid each other's `layers`; then it gives way like one that has arrived, and stops again when nobody presses it. It keeps the status `NAV_IDLE`, and its body is moved only meanwhile. Give crowds with one goal a `stopDistance` with room for all of them.
+- Agents change their velocity at once. `acceleration`, `turnRate` and `slowRadius` make that gradual; they apply before avoidance, which may still turn an agent faster. With a `turnRate`, an agent slows down in sharp turns.
+- When two agents of one priority block each other, the one farther from its goal backs out, so groups get past each other in a gap as wide as one agent. In a long two-way tunnel they can still jam for a while. Avoidance stops them at walls instead of sliding past each other along them, so their centres stay at least 83 % of the sum of their radii apart (`corridors.bench.ts`, 15 and 30 on each side). On a mesh that takes time: 15 on each side swap rooms through a corridor for one in 32 s, and in 14 s on a grid, where bodies below half a cell may be anywhere in their cell, also partly in a wall.
+- On a grid, bodies of any `radius` walk in the middle of cells: one of 1.5 cells fits through a gap of 3 cells, but a radius of 1 cell needs 3 as well. Above half a cell, each radius class and set of layers keeps a copy of the cells.
+- After an edit of up to 256 cells, the grid repairs finished flow fields around it, or searches again when that is faster. The result is the same.
+- Flow mode is for shared goals. With more goals at once than `maxFlowFields` (default 8, at most 64), those with the most walking agents (at least two) get the fields. The other agents use paths, and a warning is logged once.
+- `capacity` sets the room for each component. The Arena and every snapshot hold all of it, used or not:
+
+  | `navigationPlugin({ capacity })` | Component      | Default | Bytes each | Default total |
+  | -------------------------------- | -------------- | ------- | ---------- | ------------- |
+  | `agents`                         | `NavAgent`     | 1024    | 338        | 338 KB        |
+  | `avoidance`                      | `NavAvoidance` | 1024    | 35         | 35 KB         |
+  | `obstacles`                      | `NavObstacle`  | 256     | 162        | 41 KB         |
+  | `links`                          | `NavLink`      | 256     | 65         | 16 KB         |
+
+  On top come 32 KB for what agents know of the map, 2.6 KB for flow fields and the unfinished search, and 2 bytes per component for every entity of `maxEntities`. `meshNavigation({ maxPoints })` takes 16 bytes per point and limits only `source` and `bake`, not feeds.
+
+- An obstacle outline has up to 8 points; use several obstacles for more.
+- `@takten/navigation/authoring` has the editor hints and presets. All layers and masks use the project's `navigation` list of names.
+- Agents must not have a `ChildOf` parent. Colliders belong to physics; the map only knows its own cells, polygons and obstacles.
+- `NavGraph` finds paths between free points, such as rooms or stations.
+
+Benchmarks: `bun packages/features/navigation/bench/navigation.bench.ts`, and `corridors.bench.ts` beside it for groups that swap rooms.
+
+500 agents in flow mode with 4 goals, no avoidance, whole `app.step()` on an Apple M5 Pro in Bun, with other work running:
+
+|                             | First step    | Median later  | p99            |
+| --------------------------- | ------------- | ------------- | -------------- |
+| Grid of 128x128, 25 % walls | 1.4 to 2.4 ms | 0.3 to 1.0 ms | 0.7 to 1.8 ms  |
+| Mesh with 100 pillars       | 3.6 to 6.0 ms | 0.7 to 2.5 ms | 2.1 to 11.0 ms |
+
+The lower medians are for goals that stand still, the higher ones for goals that move 2 units a step.
+
+An agent keeps the direction from its field for a few steps. With four fixed goals, slightly fewer arrive within 20 s than if it looked every step: 328 instead of 332 on the mesh with pillars, 360 instead of 370 on a mesh of caves, 293 instead of 296 on the grid (1.0 to 2.7 %).
+
+500 path agents on caves of 160x160 cells, body radius 6, after the code is warm:
+
+|                                       | Grid          | Mesh, 8x8 tiles in a piece |
+| ------------------------------------- | ------------- | -------------------------- |
+| Step of an edit, median               | 0.25 ms       | 0.5 to 0.9 ms              |
+| Step of an edit, p99                  | 2.4 to 2.7 ms | 3.9 to 6.2 ms              |
+| Steps with 500 new goals at once, p99 | 0.7 to 1.0 ms | 1.7 to 3.2 ms              |
+
+The very first steps of a process take longer, up to 14 ms on a mesh, until the engine has compiled the code.
+
+## vs packages
+
+We keep our own code for every part. Measured on an Apple M5 Pro in Bun, with other work running, on cave maps with tiles of 16 units and body radius 6. The numbers of the packages are from an earlier run than ours, so small differences mean nothing.
+
+|                                             | Here                     | recast-navigation (WASM)            | navcat                   |
+| ------------------------------------------- | ------------------------ | ----------------------------------- | ------------------------ |
+| Bake the squares around one changed tile    | 0.14 ms (8x8 tiles)      | 1.39 ms (16x16 tiles)               | 2.41 ms (16x16 tiles)    |
+| Path on 160x160 tiles                       | 0.08 to 0.10 ms          | 0.04 to 0.05 ms                     | 0.11 to 0.26 ms          |
+| Path of 14,000 units on 992x992 tiles       | 1.4 to 1.5 ms            | 2.8 ms                              | not measured             |
+| Longer than the best path                   | at most 2.6 %            | on average 1.1 to 2.5 %, up to 14 % | the same range           |
+| Distance kept from walls                    | exactly the radius       | not measured                        | 4.0 to 4.35 instead of 6 |
+| 200 agents with 4 goals: arrived after 30 s | 196 to 200               | 185                                 | 168                      |
+| Overlapping pairs at a time                 | 0.06                     | 43                                  | 0                        |
+| State                                       | in the Arena, rolls back | its own                             | its own                  |
+
+- The crowd rows are the same kind of scene, but not the same starts and goals: ours are 24 runs on 12 maps, theirs one run each.
+- `clipper2-ts` with `earcut` bakes a square of 16x16 tiles in 0.09 ms against our 0.27 ms, but replaces only part of the work, adds 42 KB and rounds corners with native trigonometry.
+- `rvo2` is a native Node.js addon, and `rvo-js` is no longer maintained. Our avoidance is adapted from RVO2.
+- A large mesh needs much memory: 1000x1000 tiles took 450 to 800 MB in all. Use smaller maps on phones.

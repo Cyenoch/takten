@@ -1,0 +1,31 @@
+{
+  "name": "@takten/physics2d-rapier",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "2D physics backend: Rapier 0.21 (deterministic build) as WebAssembly, state in the ECS Arena.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@dimforge/rapier2d-deterministic": "0.21.0",
+    "@takten/ecs": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/build": "workspace:*",
+    "@takten/net": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/tools-host": "workspace:*"
+  }
+}

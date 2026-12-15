@@ -1,0 +1,20 @@
+{
+  // Electrobun's types are its TypeScript source, which `scripts/devkit.ts` unpacks from the verified core archive. It is
+  // checked together with this package, and two of its functions do not return on every path.
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": {
+    "noImplicitReturns": false,
+    "paths": {
+      "electrobun": ["../../../node_modules/.cache/takten-desktop/2.0.8/api/sdks/main/index.ts"],
+      "electrobun/main": [
+        "../../../node_modules/.cache/takten-desktop/2.0.8/api/sdks/main/index.ts"
+      ],
+      "electrobun/main/*": [
+        "../../../node_modules/.cache/takten-desktop/2.0.8/api/sdks/main/entries/*.ts"
+      ],
+      "electrobun/view": ["../../../node_modules/.cache/takten-desktop/2.0.8/api/browser/index.ts"]
+    }
+  },
+  "include": ["./src/**/*.ts", "./scripts/**/*.ts", "./checks/**/*.ts"],
+  "exclude": ["**/node_modules/**"]
+}

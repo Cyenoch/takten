@@ -1,0 +1,37 @@
+{
+  "name": "@takten/atlas",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Type-safe, extensible sprite atlas packer, Bun build plugin, and optional PixiJS v8 runtime adapter.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./plugin": {
+      "types": "./src/pluginEntry.ts",
+      "default": "./src/pluginEntry.ts"
+    },
+    "./pixi": {
+      "types": "./pixi/index.ts",
+      "default": "./pixi/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "sharp": "0.35.6"
+  },
+  "peerDependencies": {
+    "pixi.js": "8.23.0"
+  },
+  "peerDependenciesMeta": {
+    "pixi.js": {
+      "optional": true
+    }
+  }
+}

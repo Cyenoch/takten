@@ -1,0 +1,151 @@
+import { createApp } from "@takten/core";
+import { blockInput, netPlugin } from "@takten/net";
+import { createBundledServer } from "@takten/server";
+import { Cause, Context, Effect, Exit, Redacted, Runtime } from "effect";
+
+import { makeGameApiLayer } from "./api";
+
+const MIN_SECRET_BYTES = 32;
+const MIN_DISTINCT_CHARS = 8;
+const PLACEHOLDER_SECRET_RE =
+  /(?:change[-_]?me|replace[-_]?with|replace[-_]?me|your[-_]?secret|placeholder|example|dev[-_]?secret|default[-_]?secret|takten-fullstack-rpc)/i;
+
+function hasPredictableSecretPattern(secret: string): boolean {
+  const counts = new Map<string, number>();
+  for (const ch of secret) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  if (counts.size < MIN_DISTINCT_CHARS) return true;
+  for (const count of counts.values()) {
+    if (count * 3 > secret.length) return true;
+  }
+
+  // Reject global cyclic repetition of any short/medium period (including 1..8+ char repeats such as `"abcdefgh".repeat(4)`).
+  const maxPeriod = Math.floor(secret.length / 2);
+  for (let period = 1; period <= maxPeriod; period++) {
+    let periodic = true;
+    for (let i = period; i < secret.length; i++) {
+      if (secret[i] !== secret[i % period]) {
+        periodic = false;
+        break;
+      }
+    }
+    if (periodic) return true;
+  }
+
+  // Reject contiguous repeated blocks covering at least half of the secret.
+  const halfLen = Math.ceil(secret.length / 2);
+  for (let unit = 1; unit <= 16; unit++) {
+    for (let start = 0; start + unit * 2 <= secret.length; start++) {
+      const chunk = secret.slice(start, start + unit);
+      let end = start + unit;
+      while (end + unit <= secret.length && secret.slice(end, end + unit) === chunk) {
+        end += unit;
+      }
+      if (end - start >= halfLen && end - start >= unit * 2) return true;
+    }
+  }
+
+  // Reject monotonic sequential runs (e.g. `abcdefghijklmnopqrstuvwxyz012345`).
+  let adjacentSteps = 0;
+  for (let i = 1; i < secret.length; i++) {
+    const delta = secret.charCodeAt(i) - secret.charCodeAt(i - 1);
+    if (delta >= -1 && delta <= 1) adjacentSteps++;
+  }
+  return adjacentSteps * 4 >= (secret.length - 1) * 3;
+}
+
+export interface StartServerOptions {
+  readonly hostname?: string;
+  readonly port?: number;
+  readonly ticketSecret?: string | Redacted.Redacted<string>;
+}
+
+export function validateTicketSecret(
+  raw: string | Redacted.Redacted<string> | undefined,
+): Effect.Effect<Redacted.Redacted<string>, Error> {
+  const unwrapped =
+    raw === undefined ? "" : Redacted.isRedacted(raw) ? Redacted.value(raw) : raw;
+  const trimmed = unwrapped.trim();
+  if (trimmed.length === 0 || Buffer.byteLength(trimmed, "utf8") < MIN_SECRET_BYTES) {
+    return Effect.fail(
+      new Error(
+        `[server] invalid TICKET_SECRET: signing secret must be at least ${MIN_SECRET_BYTES} bytes (generate one with \`openssl rand -hex 32\` and set TICKET_SECRET in .env)`,
+      ),
+    );
+  }
+  if (PLACEHOLDER_SECRET_RE.test(trimmed) || hasPredictableSecretPattern(trimmed)) {
+    return Effect.fail(
+      new Error(
+        "[server] invalid TICKET_SECRET: placeholder, periodic, or low-entropy signing secrets are forbidden (generate a high-entropy secret with `openssl rand -hex 32`)",
+      ),
+    );
+  }
+  return Effect.succeed(Redacted.make(trimmed));
+}
+
+export function startServer(options?: StartServerOptions) {
+  return Effect.gen(function* () {
+    const port = options?.port ?? Number(Bun.env["PORT"] ?? 3200);
+    const hostname = options?.hostname ?? Bun.env["HOST"] ?? "127.0.0.1";
+    const ticketSecret = yield* validateTicketSecret(
+      options?.ticketSecret ?? Bun.env["TICKET_SECRET"],
+    );
+
+    return yield* createBundledServer({
+      hostname,
+      port,
+      apiLayer: makeGameApiLayer(),
+      rooms: {
+        ticketSecret,
+        buildApp: ({ seed, stepRate, maxPlayers }) =>
+          createApp({ seed, stepRate, deterministic: true, rollback: true }).use(
+            netPlugin({
+              mode: "rollback",
+              seats: maxPlayers,
+              input: blockInput({
+                name: "room_input",
+                seats: maxPlayers,
+                byteLength: 4,
+                sample: () => {},
+              }),
+              version: "fullstack-rpc-1",
+            }),
+          ),
+      },
+    });
+  });
+}
+
+if (import.meta.main) {
+  const runMain = Runtime.makeRunMain(({ fiber, teardown }) => {
+    let shuttingDown = false;
+    const onSignal = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      fiber.interruptUnsafe(fiber.id, Context.make(Runtime.InterruptExitCode, 0));
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    fiber.addObserver((exit) => {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) {
+        const error = Cause.squash(exit.cause);
+        console.error(error instanceof Error ? error.message : Cause.pretty(exit.cause));
+      }
+      teardown(exit, (code) => process.exit(code));
+    });
+  });
+  runMain(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* startServer();
+        process.send?.({ type: "takten:server-ready", url: server.url });
+        console.log(`server listening on ${server.url}`);
+        return yield* Effect.never;
+      }),
+    ),
+    { disableErrorReporting: true },
+  );
+}

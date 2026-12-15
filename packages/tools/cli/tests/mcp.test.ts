@@ -1,0 +1,1010 @@
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadAuthoring } from "@takten/build";
+import { defineCommand } from "@takten/commands";
+import { ComponentRegistry } from "@takten/scene";
+import { describeCatalog } from "@takten/session";
+import { Effect, Schema } from "effect";
+import sharp from "sharp";
+
+import { editInputOf } from "../src/editing";
+import { ScopedRuns } from "../src/mcp/openRuns";
+import { defineTool } from "../src/mcp/server";
+
+import {
+  cliIn,
+  configure,
+  connectAgent,
+  createLamp,
+  errorOf,
+  eventually,
+  followPage,
+  openTestTools,
+  SCENE,
+  serve,
+  stopAll,
+} from "./testbed";
+
+setDefaultTimeout(60_000);
+
+/** Outside the repository: nothing may depend on its node_modules. */
+let temp: string;
+beforeAll(async () => {
+  temp = await mkdtemp(join(tmpdir(), "engine-cli-test-"));
+});
+afterAll(() => rm(temp, { recursive: true, force: true }));
+
+const { newProject } = cliIn(() => temp);
+
+describe("takten mcp, with the client of the official SDK", () => {
+  test("an agent can read, edit, run and look at the project", async () => {
+    const project = await newProject("mcp");
+    // Output of the game must not end up between the messages.
+    const main = join(project, "src/main.ts");
+    await Bun.write(main, `console.log("hello from the game");\n${await Bun.file(main).text()}`);
+    await Bun.write(
+      join(project, "plugins/loud.ts"),
+      `import { definePlugin } from "@takten/tools-host";
+import { Layer } from "effect";
+console.log("hello from the plugin");
+process.stdout.write("written directly\\n");
+export default definePlugin({ name: "loud", layer: () => Layer.empty });`,
+    );
+    await configure(project, { plugins: [{ use: "./plugins/loud.ts" }] });
+    const { client, errors, call, json } = await connectAgent(project);
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.map(({ name }) => name)).toContain("edit");
+      expect(tools.map(({ name }) => name)).not.toContain("explain_tiles");
+      const allDescriptions = tools.map(({ description }) => description ?? "").join("\n");
+      expect(allDescriptions).toContain(".takten/scene.schema.json");
+      expect(allDescriptions).toContain(".takten/documents.ts");
+      expect(tools.find(({ name }) => name === "read")?.description).toContain("CSV");
+      const before = await json("run", { steps: 5 });
+      expect((await call("edit", { commands: [createLamp("a")] })).failed).toBe(false);
+      expect(Object.keys((await json("read", { file: SCENE })).entities)).toEqual(["a", "player"]);
+      expect((await json("run", { steps: 5 })).hash).not.toBe(before.hash);
+
+      const refused = await call("edit", {
+        commands: [{ name: "entity.create", input: { file: SCENE } }],
+      });
+      expect(refused.failed).toBe(true);
+      expect(refused.text).toContain("entity");
+
+      expect((await call("list")).failed).toBe(false);
+      expect((await call("list", { force: true })).failed).toBe(true);
+      expect(() => defineTool("bad", "Does nothing.", Schema.Struct({}), async () => [])).toThrow(
+        /emptyInput/,
+      );
+
+      await Bun.write(join(project, "assets/unused.mp3"), "a sound");
+      const rename = {
+        name: "asset.rename",
+        input: { from: "assets/unused.mp3", to: "assets/hop.mp3" },
+      };
+      const mixed = await call("edit", { commands: [rename, createLamp("b")] });
+      expect([mixed.failed, mixed.text]).toEqual([true, expect.stringContaining("only command")]);
+      expect((await call("edit", { commands: [rename] })).text).toBe(
+        "moved assets/unused.mp3 to assets/hop.mp3",
+      );
+      expect(await Bun.file(join(project, "assets/unused.mp3")).exists()).toBe(false);
+      expect(await Bun.file(join(project, "assets/hop.mp3")).text()).toBe("a sound");
+
+      const { image } = await call("screenshot", { width: 64, height: 36 });
+      expect(await sharp(image).metadata()).toMatchObject({ format: "png", width: 64, height: 36 });
+      expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("with the editor open, the commands that agents are told and may run are those of its session", async () => {
+    const project = await newProject("mcp-live");
+    const authoring = join(project, "src/authoring.ts");
+    const template = await Bun.file(authoring).text();
+    // A command of the project that does what a built-in one does.
+    const withCommand = (name: string) => `${template}
+import { builtinCommands } from "@takten/commands";
+const remove = builtinCommands.find((command) => command.name === "entity.delete");
+export const commands = [{ ...remove, name: "${name}" }];
+`;
+    await Bun.write(authoring, withCommand("test.old"));
+    const servers: Bun.Subprocess[] = [];
+    const sockets: WebSocket[] = [];
+    const link = await serve(join(import.meta.dir, "../src/main.ts"), servers, "editor", project);
+    const page = followPage(sockets, link);
+    const { client, call } = await connectAgent(project);
+    const told = async () => {
+      const { tools } = await client.listTools();
+      const edit = JSON.stringify(tools.find(({ name }) => name === "edit")?.inputSchema);
+      return ["test.old", "test.new"].filter((name) => edit.includes(`"${name}"`));
+    };
+    const run = (name: string, entity: string) =>
+      call("edit", { commands: [{ name, input: { file: SCENE, entity } }] });
+    try {
+      expect(await told()).toEqual(["test.old"]);
+      expect((await call("edit", { commands: [createLamp("a"), createLamp("b")] })).failed).toBe(
+        false,
+      );
+      // The editor keeps its commands while the lamps are not saved.
+      await Bun.write(authoring, withCommand("test.new"));
+      await eventually(
+        async () => errorOf(page.at(-1)),
+        (error) => error === null,
+      );
+      expect(await told()).toEqual(["test.old"]);
+      expect(await run("test.old", "a")).toMatchObject({ failed: false });
+      expect(await run("test.new", "b")).toMatchObject({
+        failed: true,
+        text: expect.stringContaining('UNKNOWN_COMMAND: there is no command "test.new"'),
+      });
+
+      expect((await call("save")).failed).toBe(false);
+      await eventually(
+        async () => page.at(-1),
+        (message) => message === "reload",
+      );
+      expect(await told()).toEqual(["test.new"]);
+      expect(await run("test.new", "b")).toMatchObject({ failed: false });
+      expect(await run("test.old", "player")).toMatchObject({
+        failed: true,
+        text: expect.stringContaining('UNKNOWN_COMMAND: there is no command "test.old"'),
+      });
+    } finally {
+      await client.close();
+      for (const socket of sockets) socket.close();
+      await stopAll(servers);
+    }
+  }, 120_000);
+
+  test("a long-lived MCP client reflects reloaded startScene and assets from the live editor", async () => {
+    const project = await newProject("mcp-live-config");
+    const servers: Bun.Subprocess[] = [];
+    const sockets: WebSocket[] = [];
+    const link = await serve(join(import.meta.dir, "../src/main.ts"), servers, "editor", project);
+    const page = followPage(sockets, link);
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const before = await json("list");
+      expect(before.openInEditor).toBe(true);
+      expect(before.startScene).toBe(SCENE);
+      expect(before.assets).toEqual(["player.png"]);
+
+      const altScene = "scenes/alt.scene";
+      const samplePng = await Bun.file(join(project, "assets/player.png")).bytes();
+      await Bun.write(join(project, altScene), JSON.stringify({ entities: {} }));
+      await Bun.write(join(project, "media/star.png"), samplePng);
+      await configure(project, { startScene: altScene, assets: "media" });
+      await eventually(
+        async () => {
+          const next = await json("list");
+          return next.startScene === altScene && next.assets.includes("star.png") ? next : null;
+        },
+        (next) => next !== null,
+      );
+      const after = await json("list");
+      expect(after.openInEditor).toBe(true);
+      expect(after.startScene).toBe(altScene);
+      expect(after.assets).toEqual(["star.png"]);
+
+      // The restarted live session owns `media/` in ProjectDocuments too, so `asset.add` accepts `media/pending.png`.
+      await Bun.write(join(project, ".takten/files/pending.png"), samplePng);
+      const added = await call("edit", {
+        commands: [
+          {
+            name: "asset.add",
+            input: {
+              files: [{ from: ".takten/files/pending.png", to: "media/pending.png" }],
+            },
+          },
+        ],
+      });
+      expect(added.failed).toBe(false);
+      expect(await Bun.file(join(project, "media/pending.png")).exists()).toBe(true);
+
+      const fresh = await connectAgent(project);
+      try {
+        const freshList = await fresh.json("list");
+        expect(freshList.startScene).toBe(after.startScene);
+        expect(freshList.assets).toContain("star.png");
+      } finally {
+        await fresh.client.close();
+      }
+
+      // While unsaved edits hold back session restart, changing `assets` in takten.json must not leak the new folder.
+      expect((await call("edit", { commands: [createLamp("hold")] })).failed).toBe(false);
+      expect((await json("list")).unsaved).toContain(SCENE);
+      const heldAt = page.length;
+      await Bun.write(join(project, "extra/moon.png"), samplePng);
+      await configure(project, { startScene: altScene, assets: "extra" });
+      await eventually(
+        async () => page.slice(heldAt).at(-1),
+        (message) => errorOf(message) === null,
+      );
+      const heldList = await json("list");
+      expect(heldList.assets).toContain("star.png");
+      expect(heldList.assets).not.toContain("moon.png");
+      // Editor HTTP asset reads and upload validation must also stay bound to the active session's `media/` folder.
+      const editorOrigin = new URL(link).origin;
+      const { token } = (await Bun.file(join(project, ".takten/session.json")).json()) as {
+        readonly token: string;
+      };
+      const upload = (folder: string, name: string) =>
+        fetch(
+          `${editorOrigin}/_editor/upload?folder=${encodeURIComponent(folder)}&name=${encodeURIComponent(name)}`,
+          {
+            method: "POST",
+            headers: { origin: editorOrigin, authorization: `Bearer ${token}` },
+            body: samplePng,
+          },
+        );
+      expect((await fetch(`${editorOrigin}/assets/star.png`)).status).toBe(200);
+      expect((await fetch(`${editorOrigin}/assets/moon.png`)).status).toBe(404);
+      expect((await upload("media", "held.png")).status).toBe(200);
+      expect((await upload("extra", "too-early.png")).status).toBe(403);
+
+      // Saving releases the restart and switches the live session, MCP list, and HTTP asset routes atomically to `extra/`.
+      expect((await call("save")).failed).toBe(false);
+      await eventually(
+        async () => {
+          const next = await json("list");
+          return next.assets.includes("moon.png") && !next.assets.includes("star.png")
+            ? next
+            : null;
+        },
+        (next) => next !== null,
+      );
+      expect((await fetch(`${editorOrigin}/assets/moon.png`)).status).toBe(200);
+      expect((await fetch(`${editorOrigin}/assets/star.png`)).status).toBe(404);
+      expect((await upload("extra", "after-save.png")).status).toBe(200);
+      expect((await upload("media", "old-folder.png")).status).toBe(403);
+    } finally {
+      await client.close();
+      for (const socket of sockets) socket.close();
+      await stopAll(servers);
+    }
+  }, 120_000);
+
+  test("what the game starts while it is checked does not go on in the server", async () => {
+    const project = await newProject("mcp-check");
+    let calls = 0;
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        calls++;
+        return new Response();
+      },
+    });
+    const main = join(project, "src/main.ts");
+    const start = `if (import.meta.env.PLATFORM !== "headless") setInterval(() => void fetch("${server.url}"), 20);\n`;
+    await Bun.write(main, start + (await Bun.file(main).text()));
+    const { client, errors, call } = await connectAgent(project);
+    try {
+      for (let checks = 0; checks < 2; checks++) {
+        const before = calls;
+        expect((await call("check")).text).not.toContain("configure");
+        expect(calls).toBeGreaterThan(before);
+        const after = calls;
+        await Bun.sleep(300);
+        expect(calls).toBe(after);
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("an agent can fill a tile map by rules and ask why a cell has its tile", async () => {
+    const project = await newProject("mcp-wfc");
+    const authoring = join(project, "src/authoring.ts");
+    await Bun.write(
+      authoring,
+      `import { generateTiles, wfcKind } from "@takten/procgen/authoring";
+import { tilemapKind, tilesetKind } from "@takten/tilemap/authoring";
+${await Bun.file(authoring).text()}
+export const dataKinds = [tilemapKind, tilesetKind, wfcKind];
+export const commands = [generateTiles];
+`,
+    );
+    const tileset = "crypt.tileset.json";
+    const layers = [{ name: "ground", tileset }];
+    await Bun.write(join(project, "assets/crypt.tilemap.json"), JSON.stringify({ layers }));
+    const rules = {
+      tileset,
+      model: "patterns",
+      samples: [{ rows: ["5*1:0,0", ...Array(3).fill("1:0,0 3*1:1,0 1:0,0"), "5*1:0,0"] }],
+      names: { wall: "1:0,0", floor: "1:1,0" },
+      edges: ["wall"],
+    };
+    await Bun.write(join(project, "assets/crypt.wfc.json"), JSON.stringify(rules));
+    const where = {
+      file: "assets/crypt.tilemap.json",
+      layer: "ground",
+      rules: "assets/crypt.wfc.json",
+      region: { x: 0, y: 0, width: 5, height: 5 },
+    };
+    const { client, call } = await connectAgent(project);
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.map((tool) => tool.name)).toContain("explain_tiles");
+      const created = await call("edit", {
+        commands: [
+          {
+            name: "wfc.createRules",
+            input: {
+              file: "assets/extra.wfc.json",
+              tileset,
+              samples: [{ rows: ["1:0,0 1:1,0 1:0,0", "1:1,0 1:1,0 1:1,0", "1:0,0 1:1,0 1:0,0"] }],
+            },
+          },
+        ],
+      });
+      expect(created).toEqual({ text: "saved: assets/extra.wfc.json", failed: false });
+      const bad = await call("edit", {
+        commands: [
+          {
+            name: "wfc.createRules",
+            input: {
+              file: "assets/bad.wfc.json",
+              tileset,
+              samples: [{ rows: ["1:0,0 1:1,0 1:0,0", "1:1,0 bad 1:1,0", "1:0,0 1:1,0 1:0,0"] }],
+            },
+          },
+        ],
+      });
+      expect(bad.failed).toBe(true);
+      expect(bad.text).toContain("INVALID_DOCUMENT");
+      expect(bad.text).toContain("/samples/0/rows/1");
+      const filled = await call("edit", { commands: [{ name: "wfc.generate", input: where }] });
+      expect(filled).toEqual({ text: "saved: assets/crypt.tilemap.json", failed: false });
+      const why = await call("explain_tiles", { ...where, cell: { x: 0, y: 2 } });
+      expect(why.text).toContain('at the edge of the map and can only be "wall"');
+      const wrong = await call("explain_tiles", { ...where, layer: "grund" });
+      expect(wrong).toEqual({
+        text: 'assets/crypt.tilemap.json has no layer "grund"; it has ground',
+        failed: true,
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("an agent can try its own change: play, look, go back and play again", async () => {
+    const project = await newProject("mcp-play");
+    const main = join(project, "src/main.ts");
+    const code = await Bun.file(main).text();
+    const loud = code.replace(
+      "transform.x += move.x * SPEED * dt;",
+      `$&
+          if (move.y > 0) throw new Error("no way down");
+          if (move.x > 0 && transform.x > 200) console.warn("far right");`,
+    );
+    expect(loud).not.toBe(code);
+    await Bun.write(main, loud);
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const { run, step } = await json("run_start", { seed: 7, width: 320, height: 180 });
+      expect(step).toBe(0);
+      const x = async () => {
+        const { entities } = await json("run_entities", {
+          run,
+          components: ["Player", "Transform2D"],
+        });
+        return entities[0].components.Transform2D.x ?? 0;
+      };
+      const still = await json("run_frames", { run, frames: 30 });
+      expect(still).toMatchObject({ step: 30, scene: SCENE, log: [] });
+      const start = await call("run_picture", { run });
+
+      const moved = await json("run_frames", { run, frames: 60, actions: { "move.right": true } });
+      expect(moved.step).toBe(90);
+      expect(moved.log[0]).toMatchObject({ level: "warn", text: "far right" });
+      expect(await x()).toBeCloseTo(240, 0);
+      const end = await call("run_picture", { run });
+      expect(await sharp(end.image).metadata()).toMatchObject({ width: 320, height: 180 });
+      expect(end.image?.equals(start.image as Buffer)).toBe(false);
+
+      expect(await json("run_back", { run, step: 30 })).toMatchObject({
+        step: 30,
+        hash: still.hash,
+      });
+      expect(await x()).toBe(0);
+      expect((await json("run_frames", { run, frames: 60 })).hash).toBe(moved.hash);
+
+      const crash = await call("run_frames", { run, keys: { KeyS: true } });
+      expect(crash.failed).toBe(true);
+      expect(crash.text).toContain("no way down");
+      const line = loud.split("\n").findIndex((text) => text.includes("no way down")) + 1;
+      expect(crash.text).toContain(`src/main.ts:${line}:`);
+
+      expect((await call("run_close", { run })).failed).toBe(false);
+      const closed = await call("run_frames", { run });
+      expect(closed.failed).toBe(true);
+      expect(closed.text).toContain(`there is no ${run}`);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("a recursive command schema keeps its own root references inside the MCP edit schema", async () => {
+    const project = await newProject("mcp-recursive");
+    const authoring = join(project, "src/authoring.ts");
+    await Bun.write(
+      authoring,
+      `${await Bun.file(authoring).text()}
+import { defineCommand } from "@takten/commands";
+import { Cause, Effect, Exit, Fiber, Runtime, Schema, Scope, Stream } from "effect";
+interface Tree {
+  readonly file?: string;
+  readonly id: string;
+  readonly meta?: { readonly $ref: string };
+  readonly children?: readonly Tree[];
+}
+const tree: Schema.Codec<Tree> = Schema.suspend((): Schema.Codec<Tree> =>
+  Schema.Struct({
+    file: Schema.optionalKey(Schema.String),
+    id: Schema.String,
+    meta: Schema.optionalKey(
+      Schema.Struct({ $ref: Schema.String }).annotate({ default: { $ref: "#" } }),
+    ),
+    children: Schema.optionalKey(Schema.Array(tree)),
+  }).annotate({ identifier: "Node" }),
+);
+const otherNode = Schema.Struct({
+  entity: Schema.String,
+  x: Schema.Int,
+}).annotate({ identifier: "Node" });
+export const commands = [
+  defineCommand("tree.place", "Places a tree of entities.", tree, (draft, root) => {
+    const file = root.file ?? "${SCENE}";
+    const visit = (node: Tree, parent?: string) => {
+      draft.set(file, ["entities", node.id], parent === undefined ? {} : { parent });
+      for (const child of node.children ?? []) visit(child, node.id);
+    };
+    visit(root);
+  }),
+  defineCommand("node.move", "Moves an entity.", otherNode, (draft, { entity, x }) => {
+    draft.set("${SCENE}", ["entities", entity, "Transform2D", "x"], x);
+  }),
+];
+`,
+    );
+    const mcpClientEntry = Bun.resolveSync(
+      "@modelcontextprotocol/sdk/client/index.js",
+      import.meta.dir,
+    );
+    const { default: Ajv2020 } = (await import(
+      Bun.resolveSync("ajv/dist/2020.js", mcpClientEntry)
+    )) as {
+      default: new (options: { strict: boolean }) => {
+        compile(schema: object): (data: unknown) => boolean;
+      };
+    };
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const { tools } = await client.listTools();
+      const inputSchema = tools.find(({ name }) => name === "edit")?.inputSchema as
+        | { $defs?: Record<string, { properties?: Record<string, { default?: unknown }> }> }
+        | undefined;
+      expect(inputSchema).toBeDefined();
+      expect(inputSchema?.$defs?.Node?.properties?.meta?.default).toEqual({ $ref: "#" });
+      const validate = new Ajv2020({ strict: true }).compile(inputSchema!);
+      const nested = {
+        commands: [
+          {
+            name: "tree.place",
+            input: {
+              file: SCENE,
+              id: "trunk",
+              children: [{ id: "branch", children: [{ id: "leaf" }] }],
+            },
+          },
+          { name: "node.move", input: { entity: "player", x: 12 } },
+        ],
+      };
+      expect(validate(nested)).toBe(true);
+      expect(
+        validate({
+          commands: [{ name: "tree.place", input: { id: "trunk", children: [{ wrong: 1 }] } }],
+        }),
+      ).toBe(false);
+      expect(
+        validate({
+          commands: [{ name: "node.move", input: { id: "trunk" } }],
+        }),
+      ).toBe(false);
+
+      expect(await call("edit", nested)).toMatchObject({ failed: false });
+      const scene = await json("read", { file: SCENE });
+      expect(scene.entities.trunk).toEqual({});
+      expect(scene.entities.branch).toEqual({ parent: "trunk" });
+      expect(scene.entities.leaf).toEqual({ parent: "branch" });
+      expect(scene.entities.player.Transform2D.x).toBe(12);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("a command whose input has an unrepresentable leaf keeps its enclosing JSON Schema, notes the leaf, and runs through MCP edit", async () => {
+    const project = await newProject("mcp-date");
+    const authoring = join(project, "src/authoring.ts");
+    await Bun.write(
+      authoring,
+      `${await Bun.file(authoring).text()}
+import { defineCommand } from "@takten/commands";
+import { Schema, SchemaTransformation } from "effect";
+const isoDateString = Schema.declare(
+  (value): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value)),
+  { expected: "an ISO date string" },
+);
+const isoDate = isoDateString.pipe(
+  Schema.decodeTo(
+    Schema.Date,
+    SchemaTransformation.transform({
+      decode: (value) => new Date(value),
+      encode: (value) => value.toISOString(),
+    }),
+  ),
+);
+export const commands = [
+  defineCommand(
+    "test.stamp",
+    "Moves an entity to the year of a date.",
+    Schema.Struct({ entity: Schema.String, when: isoDate }),
+    (draft, { entity, when }) => {
+      draft.set("${SCENE}", ["entities", entity, "Transform2D", "x"], when.getUTCFullYear());
+    },
+  ),
+  defineCommand(
+    "test.year",
+    "Moves player to the year of a bare date string.",
+    isoDate,
+    (draft, when) => {
+      draft.set("${SCENE}", ["entities", "player", "Transform2D", "y"], when.getUTCFullYear());
+    },
+  ),
+];
+`,
+    );
+    const mcpClientEntry = Bun.resolveSync(
+      "@modelcontextprotocol/sdk/client/index.js",
+      import.meta.dir,
+    );
+    const { default: Ajv2020 } = (await import(
+      Bun.resolveSync("ajv/dist/2020.js", mcpClientEntry)
+    )) as {
+      default: new (options: { strict: boolean }) => {
+        compile(schema: object): (data: unknown) => boolean;
+      };
+    };
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const { tools } = await client.listTools();
+      const inputSchema = tools.find(({ name }) => name === "edit")?.inputSchema as {
+        properties?: {
+          commands?: {
+            items?: {
+              oneOf?: {
+                properties?: { name?: { const?: string }; input?: Record<string, unknown> };
+              }[];
+            };
+          };
+        };
+      };
+      const stampEntry = inputSchema.properties?.commands?.items?.oneOf?.find(
+        (item) => item.properties?.name?.const === "test.stamp",
+      );
+      expect(stampEntry?.properties?.input).toEqual({
+        type: "object",
+        properties: {
+          entity: { type: "string" },
+          when: {
+            description: expect.stringContaining(
+              "an ISO date string cannot be represented in JSON Schema",
+            ),
+          },
+        },
+        required: ["entity", "when"],
+        additionalProperties: false,
+      });
+      const yearEntry = inputSchema.properties?.commands?.items?.oneOf?.find(
+        (item) => item.properties?.name?.const === "test.year",
+      );
+      expect(yearEntry?.properties?.input).toEqual({
+        description: expect.stringContaining(
+          "an ISO date string cannot be represented in JSON Schema",
+        ),
+      });
+
+      const validate = new Ajv2020({ strict: true }).compile(inputSchema);
+      expect(validate({ commands: [{ name: "component.set", input: {} }] })).toBe(false);
+      expect(validate({ commands: [{ name: "test.stamp", input: {} }] })).toBe(false);
+      const validCall = {
+        commands: [
+          { name: "test.stamp", input: { entity: "player", when: "2026-06-01T00:00:00.000Z" } },
+          { name: "test.year", input: "2027-06-01T00:00:00.000Z" },
+        ],
+      };
+      expect(validate(validCall)).toBe(true);
+
+      expect(await call("edit", validCall)).toMatchObject({ failed: false });
+      expect((await json("read", { file: SCENE })).entities.player.Transform2D).toEqual({
+        x: 2026,
+        y: 2027,
+      });
+
+      const badCall = {
+        commands: [{ name: "test.stamp", input: { entity: "player", when: "not-a-date" } }],
+      };
+      expect(await call("edit", badCall)).toMatchObject({
+        failed: true,
+        text: expect.stringContaining("INVALID_INPUT"),
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("a run that nobody uses closes by itself", async () => {
+    let closed = 0;
+    const runs = new ScopedRuns<{ readonly id: string }>(100);
+    const run = { id: "demo" };
+    const name = await Effect.runPromise(
+      runs.start(
+        Effect.acquireRelease(Effect.succeed(run), () =>
+          Effect.sync(() => {
+            closed++;
+          }),
+        ),
+      ),
+    );
+    for (let i = 0; i < 4; i++) {
+      await Bun.sleep(50);
+      expect(await Effect.runPromise(runs.get(name))).toBe(run);
+    }
+    await Bun.sleep(300);
+    expect(closed).toBe(1);
+    await expect(Effect.runPromise(runs.get(name))).rejects.toThrow(`there is no ${name}`);
+  });
+
+  test("read returns standard CSV (LF line endings) for managed tables using the session's own schema generation, and JSON for scenes and custom .csv dataKinds", async () => {
+    const project = await newProject("mcp-tables-csv");
+    await configure(project, {
+      tables: { schema: "src/tables.ts", dir: "tables" },
+    });
+    const tableSchema = (
+      rarityMode: "none" | "optional" | "required",
+    ) => `import { col, defineDatabase, defineTable } from "@takten/tables/schema";
+const weapons = defineTable("weapons", {
+  columns: {
+    id: col.id(),
+    title: col.string(),
+    damage: col.int({ min: 1 }),
+    tags: col.list(col.string()),${
+      rarityMode === "optional"
+        ? "\n    rarity: col.string({ optional: true }),"
+        : rarityMode === "required"
+          ? "\n    rarity: col.string(),"
+          : ""
+    }
+  },
+});
+export default defineDatabase({ tables: { weapons } });
+`;
+    await Bun.write(join(project, "src/tables.ts"), tableSchema("none"));
+    const authoring = join(project, "src/authoring.ts");
+    await Bun.write(
+      authoring,
+      `${await Bun.file(authoring).text()}
+export const dataKinds = [
+  {
+    suffix: ".demo.csv",
+    parse: (text: string) => ({ raw: text.trim() }),
+    normalize: (raw: unknown) => raw as { readonly raw: string },
+    serialize: (data: { readonly raw: string }) => \`\${data.raw}\\n\`,
+  },
+];
+`,
+    );
+    const initialCsv = 'id,title,damage,tags\nfork,"Iron, Fork",12,melee|light\n';
+    await Bun.write(join(project, "tables/weapons.csv"), initialCsv);
+    await Bun.write(join(project, "data/sample.demo.csv"), "alpha,beta\n");
+
+    const tools = await openTestTools(project);
+    const live = await tools.serveLive({
+      port: 0,
+      authoring: await loadAuthoring(tools.project),
+    });
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const before = await call("read", { file: "tables/weapons.csv" });
+      expect(before.failed).toBe(false);
+      expect(before.text).toBe(initialCsv);
+
+      // A custom .demo.csv DataKind without format: "csv" keeps returning JSON.
+      expect(await json("read", { file: "data/sample.demo.csv" })).toEqual({ raw: "alpha,beta" });
+
+      // Unsaved edit against the open live session appears in MCP read as CSV while disk stays unchanged.
+      const inserted = await call("edit", {
+        commands: [
+          {
+            name: "table.row.insert",
+            input: {
+              file: "tables/weapons.csv",
+              id: "ladle",
+              after: "fork",
+              values: { title: "Soup, Ladle", damage: 25, tags: ["heavy", "soup"] },
+            },
+          },
+        ],
+      });
+      expect(inserted.failed).toBe(false);
+      expect(inserted.text).toContain("not saved yet");
+      expect(await Bun.file(join(project, "tables/weapons.csv")).text()).toBe(initialCsv);
+      expect((await json("list")).unsaved).toContain("tables/weapons.csv");
+
+      const expectedUnsavedCsv =
+        'id,title,damage,tags\nfork,"Iron, Fork",12,melee|light\nladle,"Soup, Ladle",25,heavy|soup\n';
+      const after = await call("read", { file: "tables/weapons.csv" });
+      expect(after.failed).toBe(false);
+      expect(after.text).toBe(expectedUnsavedCsv);
+
+      // Scenes still return JSON.
+      const scene = await json("read", { file: SCENE });
+      expect(Object.keys(scene.entities)).toEqual(["player"]);
+
+      // Mid-edit two-phase disk change (adding a required column before updating disk CSV) breaks disk imports,
+      // yet both existing and newly connected MCP clients must still run tools/list, list, and read against the live editor.
+      await Bun.write(join(project, "src/tables.ts"), tableSchema("required"));
+      const midEditCsv = await call("read", { file: "tables/weapons.csv" });
+      expect(midEditCsv.failed).toBe(false);
+      expect(midEditCsv.text).toBe(expectedUnsavedCsv);
+      expect(Object.keys((await json("read", { file: SCENE })).entities)).toEqual(["player"]);
+
+      const fresh = await connectAgent(project);
+      try {
+        const listed = await fresh.client.listTools();
+        expect(listed.tools.map(({ name }) => name)).toContain("read");
+        const liveList = await fresh.json("list");
+        expect(liveList.openInEditor).toBe(true);
+        expect(liveList.unsaved).toContain("tables/weapons.csv");
+        expect(await fresh.call("read", { file: "tables/weapons.csv" })).toEqual({
+          text: expectedUnsavedCsv,
+          failed: false,
+        });
+        expect(Object.keys((await fresh.json("read", { file: SCENE })).entities)).toEqual([
+          "player",
+        ]);
+      } finally {
+        await fresh.client.close();
+      }
+
+      // Adding an optional column on disk must not leak into the live session's CSV read (which still runs the older schema).
+      const upgradedDiskCsv =
+        'id,title,damage,tags,rarity\nfork,"Iron, Fork",12,melee|light,common\n';
+      await Bun.write(join(project, "src/tables.ts"), tableSchema("optional"));
+      await Bun.write(join(project, "tables/weapons.csv"), upgradedDiskCsv);
+      const stillLive = await call("read", { file: "tables/weapons.csv" });
+      expect(stillLive.failed).toBe(false);
+      expect(stillLive.text).toBe(expectedUnsavedCsv);
+
+      // Once the live editor closes, offline read uses the new disk schema and returns the upgraded CSV.
+      await live.stop();
+      const offline = await call("read", { file: "tables/weapons.csv" });
+      expect(offline.failed).toBe(false);
+      expect(offline.text).toBe(upgradedDiskCsv);
+    } finally {
+      await client.close();
+      await live.stop();
+      await tools.dispose();
+    }
+  });
+
+  test("describeCatalog and editInputOf preserve command $ref '#' scope across named roots, nested $id resources, spaced $defs keys, and '%' command names", async () => {
+    const mcpClientEntry = Bun.resolveSync(
+      "@modelcontextprotocol/sdk/client/index.js",
+      import.meta.dir,
+    );
+    const { default: Ajv2020 } = (await import(
+      Bun.resolveSync("ajv/dist/2020.js", mcpClientEntry)
+    )) as {
+      default: new (options: { strict: boolean }) => {
+        compile(schema: object): (data: unknown) => boolean;
+      };
+    };
+
+    const spacedTag = Schema.String.check(Schema.isMinLength(1)).annotate({ identifier: "a b" });
+    const selfRef = Schema.Json.check(
+      Schema.makeFilter(() => true, { toJsonSchema: () => ({ $ref: "#" }) }),
+    );
+    const nestedResource = Schema.Json.check(
+      Schema.makeFilter(() => true, {
+        toJsonSchema: () => ({
+          $id: "https://example.test/tree",
+          type: "object",
+          properties: {
+            label: { type: "string" },
+            next: { $ref: "#" },
+          },
+          required: ["label"],
+          additionalProperties: false,
+        }),
+      }),
+    );
+    const nestedLabelRef = Schema.Json.check(
+      Schema.makeFilter(() => true, {
+        toJsonSchema: () => ({ $ref: "#/properties/nested/properties/label" }),
+      }),
+    );
+    const protoField = Schema.String.annotate({ identifier: "__proto__" });
+    interface SharedTree {
+      readonly id: string;
+      readonly beforeLabel?: unknown;
+      readonly child?: unknown;
+      readonly children?: readonly SharedTree[];
+      readonly tag?: string;
+      readonly nested?: unknown;
+      readonly afterLabel?: unknown;
+      readonly meta?: { readonly $ref: string };
+      readonly __proto__?: string;
+    }
+    const namedTree: Schema.Codec<SharedTree> = Schema.suspend((): Schema.Codec<SharedTree> =>
+      Schema.Struct({
+        id: Schema.String,
+        beforeLabel: Schema.optionalKey(nestedLabelRef),
+        child: Schema.optionalKey(selfRef),
+        children: Schema.optionalKey(Schema.Array(namedTree)),
+        tag: Schema.optionalKey(spacedTag),
+        nested: Schema.optionalKey(nestedResource),
+        afterLabel: Schema.optionalKey(nestedLabelRef),
+        meta: Schema.optionalKey(
+          Schema.Struct({ $ref: Schema.String }).annotate({ default: { $ref: "#" } }),
+        ),
+        ["__proto__"]: Schema.optionalKey(protoField),
+      }).annotate({ identifier: "NamedTree" }),
+    );
+
+    const catalog = describeCatalog(new ComponentRegistry(), [
+      defineCommand(
+        "tree%name",
+        "Named root with literal '#', nested $id, and spaced $defs.",
+        namedTree,
+        () => {},
+      ),
+      defineCommand(
+        "tree.second",
+        "Second command sharing the same named recursive root and nested $id resource.",
+        namedTree,
+        () => {},
+      ),
+      defineCommand("plain.cmd", "Plain command.", Schema.Struct({ ok: Schema.Boolean }), () => {}),
+    ]);
+
+    const schema = editInputOf(catalog) as {
+      $defs?: Record<
+        string,
+        {
+          $id?: string;
+          properties?: Record<
+            string,
+            {
+              $ref?: string;
+              default?: unknown;
+              $id?: string;
+              properties?: Record<string, { $ref?: string }>;
+            }
+          >;
+        }
+      >;
+    };
+
+    const deref = (
+      node:
+        | {
+            $ref?: string;
+            $id?: string;
+            properties?: Record<
+              string,
+              {
+                $ref?: string;
+                default?: unknown;
+                $id?: string;
+                properties?: Record<string, { $ref?: string }>;
+              }
+            >;
+          }
+        | undefined,
+    ) => {
+      if (!node?.$ref?.startsWith("#/$defs/")) return node;
+      const key = decodeURIComponent(node.$ref.slice("#/$defs/".length));
+      return schema.$defs?.[key];
+    };
+    const cmdDef = deref(schema.$defs?.["command:tree%name"]);
+    const secondDef = deref(schema.$defs?.["command:tree.second"]);
+    expect(cmdDef?.properties?.child?.$ref).toBe("#/$defs/command:tree%25name");
+    expect(secondDef?.properties?.child?.$ref).toBe("#/$defs/command:tree.second");
+    expect(cmdDef?.properties?.tag?.$ref).toBe("#/$defs/a%20b");
+    expect(cmdDef?.properties?.nested?.$ref).toBe("#/$defs/resource");
+    expect(secondDef?.properties?.nested?.$ref).toBe("#/$defs/resource");
+    expect(cmdDef?.properties?.beforeLabel?.$ref).toBe("#/$defs/resource/properties/label");
+    expect(cmdDef?.properties?.afterLabel?.$ref).toBe("#/$defs/resource/properties/label");
+    expect(secondDef?.properties?.beforeLabel?.$ref).toBe("#/$defs/resource/properties/label");
+    expect(secondDef?.properties?.afterLabel?.$ref).toBe("#/$defs/resource/properties/label");
+    expect(schema.$defs?.resource?.$id).toBe("https://example.test/tree");
+    expect(schema.$defs?.resource?.properties?.next?.$ref).toBe("#");
+    expect(cmdDef?.properties?.meta?.default).toEqual({ $ref: "#" });
+    expect(Object.hasOwn(cmdDef?.properties ?? {}, "__proto__")).toBe(true);
+    expect(Object.hasOwn(schema.$defs ?? {}, "__proto__")).toBe(true);
+    expect(schema.$defs?.["a b"]).toBeDefined();
+    expect(schema.$defs?.NamedTree).toBeUndefined();
+
+    const validate = new Ajv2020({ strict: true }).compile(schema);
+    expect(
+      validate({
+        commands: [
+          {
+            name: "tree%name",
+            input: {
+              id: "root",
+              beforeLabel: "before",
+              tag: "hero",
+              child: { id: "leaf", child: { id: "tip" } },
+              children: [{ id: "branch" }],
+              nested: { label: "a", next: { label: "b" } },
+              afterLabel: "after",
+            },
+          },
+          {
+            name: "tree.second",
+            input: {
+              id: "root2",
+              beforeLabel: "ok",
+              child: { id: "leaf2" },
+              nested: { label: "x", next: { label: "y" } },
+              afterLabel: "ok2",
+            },
+          },
+          { name: "plain.cmd", input: { ok: true } },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      validate({
+        commands: [{ name: "tree%name", input: { id: "root", beforeLabel: 123 } }],
+      }),
+    ).toBe(false);
+    expect(
+      validate({
+        commands: [{ name: "tree.second", input: { id: "root", afterLabel: 456 } }],
+      }),
+    ).toBe(false);
+    // '#' inside NamedTree must not match the outer edit schema.
+    expect(
+      validate({
+        commands: [
+          {
+            name: "tree%name",
+            input: {
+              id: "root",
+              child: { commands: [{ name: "plain.cmd", input: { ok: true } }] },
+            },
+          },
+        ],
+      }),
+    ).toBe(false);
+    // '#' inside the nested $id resource must validate against https://example.test/tree, not NamedTree.
+    expect(
+      validate({
+        commands: [
+          {
+            name: "tree%name",
+            input: { id: "root", nested: { label: "a", next: { id: "wrong-shape" } } },
+          },
+        ],
+      }),
+    ).toBe(false);
+  });
+});

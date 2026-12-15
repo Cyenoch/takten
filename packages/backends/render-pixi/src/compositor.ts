@@ -1,0 +1,1464 @@
+import type { EntityId, World } from "@takten/ecs";
+import { Time, type App } from "@takten/core";
+import type { LightGroup } from "@takten/light2d";
+import {
+  buildRenderGraph,
+  planPost,
+  planPostInto,
+  POST_EFFECTS,
+  postChain,
+  postEffects,
+  qualityRenderProfile,
+  showsLayer,
+  worldOfCamera,
+  type CompiledRenderGraph,
+  type CompiledRenderPass,
+  type FeatureRecordContext,
+  type GlobalShaderParamsDef,
+  type Layers,
+  type MutablePostStage,
+  type PostPass,
+  type PostPassScratchPool,
+  type PostScope,
+  type PostStage,
+  type QualityRenderProfile,
+  type QualityTier,
+  type RenderFeature,
+  type RenderGraphBuilder,
+  type RenderPassContext,
+  type RenderPassHook,
+  type ShaderDef,
+  type View,
+} from "@takten/render";
+import { Effect } from "effect";
+import {
+  Matrix,
+  type Container,
+  type Renderer,
+  type RenderTexture,
+  type Texture,
+  type TextureSource,
+  type TEXTURE_FORMATS,
+  type UniformGroup,
+  type WebGLRenderer,
+} from "pixi.js";
+
+import { batchDrawables } from "./batcher";
+import type { BloomInputMode, BloomLevelDesc } from "./bloom";
+import { isBatchedSpriteShader } from "./customUniforms";
+import type { Drawable } from "./device";
+import { activeDiagnostic } from "./diagnostics";
+import type { DrawList } from "./drawList";
+import { canvasGroupPipe } from "./groupFade";
+import { LightRenderer, type LightBufferInfo } from "./lights";
+import { COPY_FRAGMENT } from "./lightShaders";
+import { createMeshShaderWarmup } from "./meshNode";
+import { FullscreenPass } from "./pass";
+import { pixelGrid, PixelPass, type PixelGrid } from "./pixelPicture";
+import { TargetPool } from "./pool";
+import { PostRenderer, stageColorSpace } from "./post";
+import { RunQuads } from "./shadedSprites";
+import { bytesPerPixel } from "./stats";
+import { uiBackdropBlurPipe } from "./uiBackdropBlur";
+import { yieldWarmupTask } from "./warmupTask";
+
+type Rgba = [number, number, number, number];
+
+/** Where a view goes. Without `clear` the target already has its background. */
+export interface ViewOutput {
+  readonly target: Texture;
+  readonly clear: Rgba | undefined;
+  readonly pixelRatio: number;
+  /** Of the pictures in between. Default rgba8unorm. */
+  readonly format?: TEXTURE_FORMATS;
+  /** Physical-pixel-aligned viewport override in logical coordinates (defaults to `view.viewport`). */
+  readonly viewport?: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+export interface CompositorOptions {
+  readonly app: App;
+  readonly layers: Layers;
+  /** Holds the world layers; `containers` has one per layer, in the order of `layers`. */
+  readonly world: Container;
+  readonly containers: readonly Container[];
+  readonly drawList: DrawList;
+  readonly textureOf: (handle: number) => Texture | undefined;
+  readonly shaderOf: (handle: number) => ShaderDef | undefined;
+  readonly halfFloat: boolean;
+  readonly antialias: boolean;
+  readonly features?: () => readonly RenderFeature[];
+  readonly featureVersion?: () => number;
+  readonly globalGroup?: (def: GlobalShaderParamsDef) => UniformGroup;
+}
+
+/** 0xRRGGBB as a premultiplied clear colour. */
+export const clearColor = (color: number, alpha = 1): Rgba => [
+  (((color >> 16) & 0xff) / 255) * alpha,
+  (((color >> 8) & 0xff) / 255) * alpha,
+  ((color & 0xff) / 255) * alpha,
+  alpha,
+];
+
+interface GroupFrameData {
+  readonly layers: number[];
+  readonly info: LightBufferInfo;
+  normalsDrawn: boolean;
+}
+
+interface ViewFrameState {
+  view: View;
+  out: ViewOutput;
+  pixelRatio: number;
+  viewportX: number;
+  viewportY: number;
+  width: number;
+  height: number;
+  time: number;
+  tier: QualityTier;
+  groups: LightGroup[] | undefined;
+  grid: PixelGrid | undefined;
+  clear: Rgba | undefined;
+  readonly shownLayers: number[];
+  readonly pixelLayers: number[];
+  readonly sharpLayers: number[];
+  readonly groupData: GroupFrameData[];
+  readonly sharpGroupData: GroupFrameData[];
+  readonly stages: PostStage[];
+  readonly readyStages: PostStage[];
+}
+
+interface ViewPlan {
+  targetSource: TextureSource;
+  camera: EntityId;
+  usedAt: number;
+  readonly tokens: (string | number | boolean)[];
+  readonly stagePool: MutablePostStage[];
+  readonly passScratch: PostPass[];
+  readonly postPassPool: PostPassScratchPool;
+  readonly frameState: ViewFrameState;
+  compiled: CompiledRenderGraph;
+}
+
+const PLAN_KEEP_FRAMES = 60;
+
+interface AfterUiScissor {
+  readonly gl: WebGL2RenderingContext;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface AfterUiPlan {
+  readonly scope: PostScope;
+  readonly target: Texture;
+  readonly camera: EntityId;
+  usedAt: number;
+  readonly tokens: (string | number | boolean)[];
+  compiled: CompiledRenderGraph;
+  view: View;
+  width: number;
+  height: number;
+  pixelRatio: number;
+  tier: QualityTier;
+}
+
+function createGroupFrameData(): GroupFrameData {
+  return {
+    layers: [],
+    info: { width: 1, height: 1, useNormals: false, lightFormat: "rgba8unorm" },
+    normalsDrawn: false,
+  };
+}
+
+function tokensEqual(
+  a: readonly (string | number | boolean)[],
+  b: readonly (string | number | boolean)[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function filterIntersect(
+  source: readonly number[],
+  allowed: readonly number[],
+  out: number[],
+): void {
+  out.length = 0;
+  for (let i = 0; i < source.length; i++) {
+    const l = source[i]!;
+    if (allowed.includes(l)) out.push(l);
+  }
+}
+
+/** Draws one view via a compiled RenderGraph: its layers, the light on them, then its post effects. */
+export class Compositor {
+  private readonly targets = new TargetPool();
+  private readonly lights: LightRenderer | undefined;
+  private readonly post: PostRenderer;
+  private readonly copy = new FullscreenPass(
+    { gl: COPY_FRAGMENT, wgsl: (code) => code.COPY_WGSL },
+    {},
+    ["uTexture"],
+    "normal",
+  );
+  private readonly pixels = new PixelPass();
+  private readonly matrix = new Matrix();
+  private readonly viewPlans: ViewPlan[] = [];
+  private readonly tokensScratch: (string | number | boolean)[] = [];
+  private readonly resolvedScratch: (RenderTexture | undefined)[] = [];
+  private readonly aliasedFromScratch: (string | undefined)[] = [];
+  private readonly bloomLevelsScratch: BloomLevelDesc[] = [];
+  private readonly measureSizeScratch = { width: 1, height: 1, pixelRatio: 1 };
+  private readonly postViewScratch: {
+    width: number;
+    height: number;
+    pixelRatio: number;
+    time: number;
+    tier: QualityTier;
+    camera: EntityId | undefined;
+    cameraWorld: World | undefined;
+  } = {
+    width: 1,
+    height: 1,
+    pixelRatio: 1,
+    time: 0,
+    tier: "low",
+    camera: undefined,
+    cameraWorld: undefined,
+  };
+  private readonly passCtx: RenderPassContext;
+  private readonly afterUiPlans: AfterUiPlan[] = [];
+  private activeOutput: Texture | undefined;
+  private frame = 0;
+  private tier: QualityTier = "low";
+  private _compileCount = 0;
+  private _lastGraph: CompiledRenderGraph | undefined;
+
+  constructor(
+    private readonly renderer: Renderer,
+    private readonly options: CompositorOptions,
+  ) {
+    const { app, layers, drawList, textureOf, shaderOf, halfFloat } = options;
+    this.lights = app.plugins.includes("light2d")
+      ? new LightRenderer(app, layers, textureOf, this.targets, halfFloat, drawList)
+      : undefined;
+    this.post = new PostRenderer(
+      this.targets,
+      textureOf,
+      shaderOf,
+      halfFloat,
+      app.world,
+      options.globalGroup,
+    );
+    canvasGroupPipe(renderer)?.setPool(this.targets);
+    uiBackdropBlurPipe(renderer)?.setPool(this.targets);
+    this.passCtx = {
+      texture: <T = unknown>(handle: number): T => {
+        const tex = handle === 0 ? this.activeOutput : this.resolvedScratch[handle];
+        if (!tex) {
+          throw new Error(
+            `[render-pixi] RenderGraph pass requested unavailable texture handle ${handle}`,
+          );
+        }
+        return tex as unknown as T;
+      },
+    };
+  }
+
+  get targetPool(): TargetPool {
+    return this.targets;
+  }
+
+  copyToTarget(source: Texture, target: Texture): void {
+    this.copy.draw(this.renderer, { uTexture: source.source }, target);
+  }
+
+  /** Number of RenderGraph compilations performed since creation (0 on steady-state frames). */
+  get compileCount(): number {
+    return this._compileCount;
+  }
+
+  /** Most recently executed compiled RenderGraph plan (for diagnostics/testing). */
+  get lastGraph(): CompiledRenderGraph | undefined {
+    return this._lastGraph;
+  }
+
+  /**
+   * Compiles what the world is drawn with: batches, these shaders on sprites, lights, and the effects of all cameras,
+   * with and without those that do not show now.
+   */
+  prepare(
+    compile: (what: Drawable) => Effect.Effect<void>,
+    defs: Iterable<ShaderDef>,
+    tier: QualityTier,
+    onProgress?: (fraction: number) => void,
+  ): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      const { app, shaderOf } = this.options;
+      const { world } = app;
+      const canvas = this.renderer.view.texture;
+      // Also of cameras that are visuals, so that their first frame compiles nothing.
+      const worlds = app.hasPresentation ? [world, app.presentation] : [world];
+      const chains = worlds.flatMap((of) => {
+        const cameras = new Set<EntityId>();
+        for (const def of Object.values(POST_EFFECTS)) {
+          const q = of.query(def);
+          for (let i = 0, n = q.count(); i < n; i++) cameras.add(q.seek(i));
+        }
+        return [...cameras].flatMap((camera) => [
+          postChain(of, camera, tier),
+          postEffects(of, camera),
+        ]);
+      });
+      const picture = this.picture(1, 1, 1, tier);
+      const targets = chains.some((chain) => chain.length > 0) ? [canvas, picture] : [canvas];
+      const inPost = chains.flat().map((e) => e.kind === "shader" && shaderOf(e.shader));
+      const onSprites = [...defs]
+        .filter((d) => !inPost.includes(d))
+        .map((d) => (isBatchedSpriteShader(d) ? new RunQuads(d) : createMeshShaderWarmup(d)));
+      const groupPipe = canvasGroupPipe(this.renderer);
+      const drawables = [
+        ...targets.flatMap((target) => [
+          ...batchDrawables(this.renderer, target),
+          ...onSprites.map((quads) => quads.into(target)),
+          ...(groupPipe ? [groupPipe.into(target)] : []),
+          ...(this.lights?.drawables(tier, target) ?? []),
+        ]),
+        ...chains.flatMap((chain) => this.post.drawables(planPost(chain), canvas, tier)),
+      ];
+      // One after the other: where compiling holds up the page, a loading screen can move in between.
+      const yieldTask = Effect.promise(yieldWarmupTask);
+      return Effect.forEach(
+        drawables,
+        (what, index) =>
+          Effect.gen(function* () {
+            yield* compile(what);
+            onProgress?.((index + 1) / drawables.length);
+            yield* yieldTask;
+          }),
+        { discard: true },
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            for (const quads of onSprites) quads.destroy();
+          }),
+        ),
+      );
+    });
+  }
+
+  /** Once per frame, before any view. */
+  update(alpha: number, tier: QualityTier): void {
+    this.tier = tier;
+    this.lights?.update(alpha, tier);
+  }
+
+  draw(view: View, out: ViewOutput): void {
+    const plan = this.acquireViewPlan(view, out);
+    const state = plan.frameState;
+    const { app, layers } = this.options;
+    const { defs } = layers;
+
+    const vp = out.viewport ?? view.viewport;
+    state.view = view;
+    state.out = out;
+    state.pixelRatio = out.pixelRatio;
+    state.viewportX = vp.x;
+    state.viewportY = vp.y;
+    state.width = vp.width;
+    state.height = vp.height;
+    state.time = app.world.resource(Time).elapsed;
+    state.tier = this.tier;
+    state.clear = out.clear;
+
+    state.shownLayers.length = 0;
+    for (let i = 0; i < defs.length; i++) {
+      if (defs[i]!.space === "world" && showsLayer(view, i)) state.shownLayers.push(i);
+    }
+
+    state.grid = pixelGrid(view, out.pixelRatio, vp);
+    state.pixelLayers.length = 0;
+    state.sharpLayers.length = 0;
+    if (state.grid) {
+      for (let i = 0; i < state.shownLayers.length; i++) {
+        const idx = state.shownLayers[i]!;
+        if (defs[idx]?.fullResolution) state.sharpLayers.push(idx);
+        else state.pixelLayers.push(idx);
+      }
+    }
+
+    state.groups = this.lights?.forView(view);
+    if (state.groups && this.lights) {
+      const targetLayers = state.grid ? state.pixelLayers : state.shownLayers;
+      const sz = this.measureSizeScratch;
+      const targetW = state.grid ? state.grid.view.viewport.width : state.width;
+      const targetH = state.grid ? state.grid.view.viewport.height : state.height;
+      const targetRatio = state.grid ? 1 : state.pixelRatio;
+      for (let i = 0; i < state.groups.length; i++) {
+        const group = state.groups[i]!;
+        const data = (state.groupData[i] ??= createGroupFrameData());
+        sz.width = targetW;
+        sz.height = targetH;
+        sz.pixelRatio = targetRatio;
+        filterIntersect(group.layers, targetLayers, data.layers);
+        this.lights.measureGroup(group, data.layers, sz, this.tier, data.info);
+        if (state.grid && state.sharpLayers.length > 0) {
+          const sharpData = (state.sharpGroupData[i] ??= createGroupFrameData());
+          sz.width = state.width;
+          sz.height = state.height;
+          sz.pixelRatio = state.pixelRatio;
+          filterIntersect(group.layers, state.sharpLayers, sharpData.layers);
+          this.lights.measureGroup(group, sharpData.layers, sz, this.tier, sharpData.info);
+        }
+      }
+    }
+
+    planPostInto(
+      worldOfCamera(view, app.world),
+      view.camera,
+      this.tier,
+      plan.stagePool,
+      state.stages,
+      plan.passScratch,
+      plan.postPassPool,
+    );
+    state.readyStages.length = 0;
+    for (let i = 0; i < state.stages.length; i++) {
+      const stage = state.stages[i]!;
+      if (this.post.isReady(stage)) state.readyStages.push(stage);
+    }
+
+    const profile = qualityRenderProfile(this.tier, this.options.halfFloat);
+    const outFormat = out.format ?? "rgba8unorm";
+    const hasPost = state.stages.length > 0;
+    const tokens = this.tokensScratch;
+    tokens.length = 0;
+    tokens.push(
+      this.tier,
+      state.width,
+      state.height,
+      state.pixelRatio,
+      outFormat,
+      profile.hdrFormat,
+      this.options.antialias,
+      out.clear !== undefined,
+      hasPost,
+      state.readyStages.length,
+    );
+    if (state.grid) {
+      tokens.push(
+        true,
+        state.grid.view.viewport.width,
+        state.grid.view.viewport.height,
+        state.sharpLayers.length > 0,
+      );
+    } else {
+      tokens.push(false, 0, 0, false);
+    }
+    const groupCount = state.groups?.length ?? 0;
+    tokens.push(groupCount);
+    for (let i = 0; i < groupCount; i++) {
+      const group = state.groups![i]!;
+      const gd = state.groupData[i]!;
+      tokens.push(
+        group.lit,
+        gd.layers.length > 0,
+        gd.info.useNormals,
+        gd.info.width,
+        gd.info.height,
+        gd.info.lightFormat,
+      );
+      if (state.grid && state.sharpLayers.length > 0) {
+        const sgd = state.sharpGroupData[i]!;
+        tokens.push(
+          sgd.layers.length > 0,
+          sgd.info.useNormals,
+          sgd.info.width,
+          sgd.info.height,
+          sgd.info.lightFormat,
+        );
+      }
+    }
+    const readyCount = state.readyStages.length;
+    const picPxW = Math.max(1, Math.round(state.width * state.pixelRatio));
+    const picPxH = Math.max(1, Math.round(state.height * state.pixelRatio));
+    for (let k = 0; k < readyCount; k++) {
+      const stage = state.readyStages[k]!;
+      const cs = stageColorSpace(profile.linearHdr, k, readyCount);
+      tokens.push(
+        stage.reader?.kind === "shader"
+          ? `shader${stage.reader.shader}`
+          : (stage.reader?.kind ?? ""),
+      );
+      for (let c = 0; c < stage.colors.length; c++) tokens.push(stage.colors[c]!.kind);
+      tokens.push(cs);
+      if (stage.reader?.kind === "bloom") {
+        const levels = this.post.bloom.planLevels(
+          picPxW,
+          picPxH,
+          this.tier,
+          this.bloomLevelsScratch,
+        );
+        tokens.push("bloomLevels", levels);
+        for (let b = 0; b < levels; b++) {
+          const lv = this.bloomLevelsScratch[b]!;
+          tokens.push(lv.width, lv.height, lv.format);
+        }
+      }
+    }
+    const features = this.options.features?.();
+    tokens.push(this.options.featureVersion?.() ?? 0);
+    if (features) {
+      for (let i = 0; i < features.length; i++) {
+        const f = features[i]!;
+        if (f.hook !== "afterUI" && f.isActive(view, app.world, this.tier)) {
+          tokens.push(f.hook, f.id);
+        }
+      }
+    }
+
+    if (!tokensEqual(plan.tokens, tokens)) {
+      plan.tokens.length = tokens.length;
+      for (let i = 0; i < tokens.length; i++) plan.tokens[i] = tokens[i]!;
+      this._compileCount++;
+      plan.compiled = this.compileViewGraph(plan, profile, outFormat, hasPost);
+    }
+
+    this._lastGraph = plan.compiled;
+    this.executeCompiledGraph(plan.compiled, out.target, outFormat, out.pixelRatio);
+  }
+
+  /** Runs active `afterUI` `RenderFeature`s matching `scope` (`"screen"` by default) on `target`. */
+  drawAfterUI(
+    view: View,
+    target: Texture,
+    pixelRatio: number,
+    scope: PostScope = "screen",
+    viewport?: { readonly width: number; readonly height: number },
+  ): void {
+    const features = this.options.features?.();
+    if (!features || features.length === 0) return;
+    const { world } = this.options.app;
+    const tokens = this.tokensScratch;
+    tokens.length = 0;
+    const vp = viewport ?? view.viewport;
+    tokens.push(
+      scope,
+      this.tier,
+      vp.width,
+      vp.height,
+      pixelRatio,
+      this.options.featureVersion?.() ?? 0,
+    );
+    let activeCount = 0;
+    for (let i = 0; i < features.length; i++) {
+      const f = features[i]!;
+      const fScope = f.postScope ?? "screen";
+      if (f.hook === "afterUI" && fScope === scope && f.isActive(view, world, this.tier)) {
+        tokens.push(f.id);
+        activeCount++;
+      }
+    }
+    if (activeCount === 0) return;
+
+    let plan: AfterUiPlan | undefined;
+    for (let i = 0; i < this.afterUiPlans.length; i++) {
+      const candidate = this.afterUiPlans[i]!;
+      if (
+        candidate.scope === scope &&
+        candidate.target === target &&
+        candidate.camera === view.camera
+      ) {
+        plan = candidate;
+        plan.usedAt = this.frame;
+        break;
+      }
+    }
+    if (!plan || !tokensEqual(plan.tokens, tokens)) {
+      const copied = tokens.slice();
+      const holder: AfterUiPlan = plan ?? {
+        scope,
+        target,
+        camera: view.camera,
+        usedAt: this.frame,
+        tokens: copied,
+        compiled: undefined as unknown as CompiledRenderGraph,
+        view,
+        width: vp.width,
+        height: vp.height,
+        pixelRatio,
+        tier: this.tier,
+      };
+      holder.tokens.length = copied.length;
+      for (let i = 0; i < copied.length; i++) holder.tokens[i] = copied[i]!;
+      holder.view = view;
+      holder.width = vp.width;
+      holder.height = vp.height;
+      holder.pixelRatio = pixelRatio;
+      holder.tier = this.tier;
+      holder.compiled = buildRenderGraph((builder, outputTarget) => {
+        const ctx: FeatureRecordContext = {
+          get view() {
+            return holder.view;
+          },
+          world,
+          get tier() {
+            return holder.tier;
+          },
+          colorTarget: outputTarget,
+          outputTarget,
+          get pixelRatio() {
+            return holder.pixelRatio;
+          },
+          get width() {
+            return holder.width;
+          },
+          get height() {
+            return holder.height;
+          },
+        };
+        for (let i = 0; i < features.length; i++) {
+          const f = features[i]!;
+          const fScope = f.postScope ?? "screen";
+          if (
+            f.hook === "afterUI" &&
+            fScope === scope &&
+            f.isActive(holder.view, world, holder.tier)
+          ) {
+            f.record(builder, ctx);
+          }
+        }
+      });
+      if (!plan) this.afterUiPlans.push(holder);
+      plan = holder;
+    } else {
+      plan.view = view;
+      plan.width = vp.width;
+      plan.height = vp.height;
+      plan.pixelRatio = pixelRatio;
+      plan.tier = this.tier;
+    }
+
+    const gl =
+      scope === "per-view" && this.renderer.name === "webgl"
+        ? (this.renderer as WebGLRenderer).gl
+        : undefined;
+    const canScissor =
+      gl !== undefined &&
+      target.source.pixelHeight > 1 &&
+      typeof gl.scissor === "function" &&
+      typeof gl.enable === "function" &&
+      typeof gl.disable === "function" &&
+      typeof gl.isEnabled === "function" &&
+      typeof gl.getParameter === "function";
+
+    let scissor: AfterUiScissor | undefined;
+    if (canScissor && gl) {
+      const res = target.source._resolution || pixelRatio || 1;
+      const px = Math.round(target.frame.x * res);
+      const py = Math.round(target.frame.y * res);
+      const pw = Math.max(1, Math.round(target.frame.width * res));
+      const ph = Math.max(1, Math.round(target.frame.height * res));
+      const scissorY =
+        target.source === this.renderer.view?.texture?.source
+          ? target.source.pixelHeight - py - ph
+          : py;
+      scissor = { gl, x: px, y: scissorY, width: pw, height: ph };
+    }
+    this.executeCompiledGraph(
+      plan.compiled,
+      target,
+      target.source.format ?? "rgba8unorm",
+      pixelRatio,
+      scissor,
+    );
+  }
+
+  private executeCompiledGraph(
+    compiled: CompiledRenderGraph,
+    outputTarget: Texture,
+    outputFormat: string,
+    pixelRatio: number,
+    scissor?: AfterUiScissor,
+  ): void {
+    const diag = activeDiagnostic(this.renderer);
+    this.targets.resolveGraph(
+      compiled,
+      this.resolvedScratch,
+      diag ? this.aliasedFromScratch : undefined,
+    );
+    this.activeOutput = outputTarget;
+    const prevScissorTest = scissor
+      ? Boolean(scissor.gl.isEnabled(scissor.gl.SCISSOR_TEST))
+      : false;
+    const prevScissorBox = scissor
+      ? (scissor.gl.getParameter(scissor.gl.SCISSOR_BOX) as Int32Array | undefined)
+      : undefined;
+    const runPass = (pass: CompiledRenderPass) => {
+      if (scissor) {
+        if (pass.writes.includes(compiled.outputHandle)) {
+          scissor.gl.enable(scissor.gl.SCISSOR_TEST);
+          scissor.gl.scissor(scissor.x, scissor.y, scissor.width, scissor.height);
+        } else {
+          scissor.gl.disable(scissor.gl.SCISSOR_TEST);
+        }
+      }
+      pass.execute(this.passCtx);
+    };
+    try {
+      const { passes, textures } = compiled;
+      if (!diag) {
+        for (let i = 0; i < passes.length; i++) {
+          runPass(passes[i]!);
+        }
+        return;
+      }
+
+      const viewTextureSource = this.renderer.view?.texture?.source;
+      const isScreen = outputTarget.source === viewTextureSource;
+      const outFmt = outputTarget.source.format || outputFormat;
+      const outRes = outputTarget.source.resolution || pixelRatio || 1;
+      const outW = Math.max(
+        1,
+        Math.round((outputTarget.frame.width || outputTarget.source.width) * outRes),
+      );
+      const outH = Math.max(
+        1,
+        Math.round((outputTarget.frame.height || outputTarget.source.height) * outRes),
+      );
+      const outName = isScreen ? "canvas" : outputTarget.label || "output";
+      const outBytes = isScreen ? 0 : outW * outH * bytesPerPixel(outFmt);
+
+      for (let i = 0; i < passes.length; i++) {
+        const pass = passes[i]!;
+        const writeHandle = pass.writes[0] ?? 0;
+        if (writeHandle === 0) {
+          diag.beginPass(
+            pass.name,
+            outName,
+            outFmt,
+            outW,
+            outH,
+            outBytes,
+            undefined,
+            outputTarget.source,
+          );
+        } else {
+          const tex = textures.find((t) => t.handle === writeHandle);
+          const resolved = this.resolvedScratch[writeHandle];
+          const tW = tex
+            ? Math.max(1, Math.round(tex.desc.width * tex.desc.resolution))
+            : (resolved?.source.pixelWidth ?? 1);
+          const tH = tex
+            ? Math.max(1, Math.round(tex.desc.height * tex.desc.resolution))
+            : (resolved?.source.pixelHeight ?? 1);
+          const tFmt = tex?.desc.format ?? resolved?.source.format ?? "rgba8unorm";
+          const tName = tex?.debugName ?? `target${writeHandle}`;
+          const tBytes = tW * tH * bytesPerPixel(tFmt);
+          diag.beginPass(
+            pass.name,
+            tName,
+            tFmt,
+            tW,
+            tH,
+            tBytes,
+            this.aliasedFromScratch[writeHandle],
+            resolved?.source,
+          );
+        }
+        try {
+          runPass(pass);
+        } finally {
+          diag.endPass();
+        }
+      }
+    } finally {
+      if (scissor) {
+        if (prevScissorBox) {
+          scissor.gl.scissor(
+            prevScissorBox[0]!,
+            prevScissorBox[1]!,
+            prevScissorBox[2]!,
+            prevScissorBox[3]!,
+          );
+        }
+        if (prevScissorTest) scissor.gl.enable(scissor.gl.SCISSOR_TEST);
+        else scissor.gl.disable(scissor.gl.SCISSOR_TEST);
+      }
+      this.activeOutput = undefined;
+    }
+  }
+
+  endFrame(): void {
+    this.targets.endFrame();
+    this.frame++;
+    for (let i = this.viewPlans.length - 1; i >= 0; i--) {
+      if (this.frame - this.viewPlans[i]!.usedAt > PLAN_KEEP_FRAMES) {
+        this.viewPlans.splice(i, 1);
+      }
+    }
+    for (let i = this.afterUiPlans.length - 1; i >= 0; i--) {
+      if (this.frame - this.afterUiPlans[i]!.usedAt > PLAN_KEEP_FRAMES) {
+        this.afterUiPlans.splice(i, 1);
+      }
+    }
+  }
+
+  releaseBorrowedTargets(): void {
+    canvasGroupPipe(this.renderer)?.abort();
+    this.targets.releaseAll();
+  }
+
+  dispose(): void {
+    canvasGroupPipe(this.renderer)?.abort();
+    canvasGroupPipe(this.renderer)?.setPool(undefined);
+    this.lights?.dispose();
+    this.post.dispose();
+    this.copy.destroy();
+    this.pixels.destroy();
+    this.targets.dispose();
+    this.viewPlans.length = 0;
+    this.afterUiPlans.length = 0;
+    this._lastGraph = undefined;
+  }
+
+  private acquireViewPlan(view: View, out: ViewOutput): ViewPlan {
+    const { source } = out.target;
+    for (let i = 0; i < this.viewPlans.length; i++) {
+      const plan = this.viewPlans[i]!;
+      if (plan.targetSource === source && plan.camera === view.camera) {
+        plan.usedAt = this.frame;
+        return plan;
+      }
+    }
+    const vp = out.viewport ?? view.viewport;
+    const plan: ViewPlan = {
+      targetSource: source,
+      camera: view.camera,
+      usedAt: this.frame,
+      tokens: [],
+      stagePool: [],
+      passScratch: [],
+      postPassPool: {},
+      frameState: {
+        view,
+        out,
+        pixelRatio: out.pixelRatio,
+        viewportX: vp.x,
+        viewportY: vp.y,
+        width: vp.width,
+        height: vp.height,
+        time: 0,
+        tier: this.tier,
+        groups: undefined,
+        grid: undefined,
+        clear: out.clear,
+        shownLayers: [],
+        pixelLayers: [],
+        sharpLayers: [],
+        groupData: [],
+        sharpGroupData: [],
+        stages: [],
+        readyStages: [],
+      },
+      compiled: undefined as unknown as CompiledRenderGraph,
+    };
+    this.viewPlans.push(plan);
+    return plan;
+  }
+
+  private compileViewGraph(
+    plan: ViewPlan,
+    profile: QualityRenderProfile,
+    outFormat: TEXTURE_FORMATS,
+    hasPost: boolean,
+  ): CompiledRenderGraph {
+    const state = plan.frameState;
+    const { world } = this.options.app;
+    const features = this.options.features?.();
+    const fullSpec = this.wholePixels(state.width, state.height, state.pixelRatio);
+    const picFormat = hasPost ? profile.hdrFormat : (outFormat as "rgba8unorm" | "rgba16float");
+
+    return buildRenderGraph((builder, outputTarget) => {
+      const colorTarget = hasPost
+        ? builder.createTexture("picture", {
+            width: fullSpec.width,
+            height: fullSpec.height,
+            resolution: fullSpec.resolution,
+            format: profile.hdrFormat,
+            scaleMode: "linear",
+            antialias: this.options.antialias,
+          })
+        : outputTarget;
+
+      const featureCtx: FeatureRecordContext = {
+        get view() {
+          return plan.frameState.view;
+        },
+        world,
+        get tier() {
+          return plan.frameState.tier;
+        },
+        colorTarget,
+        outputTarget,
+        get pixelRatio() {
+          return plan.frameState.pixelRatio;
+        },
+        get width() {
+          return plan.frameState.width;
+        },
+        get height() {
+          return plan.frameState.height;
+        },
+      };
+
+      const emitFeatures = (hook: RenderPassHook) => {
+        if (!features) return;
+        for (let i = 0; i < features.length; i++) {
+          const f = features[i]!;
+          if (f.hook === hook && f.isActive(state.view, world, state.tier)) {
+            f.record(builder, featureCtx);
+          }
+        }
+      };
+
+      emitFeatures("beforeWorld");
+
+      const recordGroupTarget = (
+        targetHandle: number,
+        targetFormat: "rgba8unorm" | "rgba16float",
+        isMainPassTarget: boolean,
+        useGrid: boolean,
+        useSharp: boolean,
+      ) => {
+        const readView = (s: ViewFrameState) => (useGrid ? s.grid!.view : s.view);
+        const readOriginX = (s: ViewFrameState) =>
+          useGrid ? s.grid!.view.viewport.x : s.viewportX;
+        const readOriginY = (s: ViewFrameState) =>
+          useGrid ? s.grid!.view.viewport.y : s.viewportY;
+        const readLayers = (s: ViewFrameState) =>
+          useGrid ? s.pixelLayers : useSharp ? s.sharpLayers : s.shownLayers;
+        const readGroupData = (s: ViewFrameState, gi: number) =>
+          useSharp ? s.sharpGroupData[gi]! : s.groupData[gi]!;
+        const readSize = (s: ViewFrameState) => {
+          const sz = this.measureSizeScratch;
+          if (useGrid) {
+            sz.width = s.grid!.view.viewport.width;
+            sz.height = s.grid!.view.viewport.height;
+            sz.pixelRatio = 1;
+          } else {
+            sz.width = s.width;
+            sz.height = s.height;
+            sz.pixelRatio = s.pixelRatio;
+          }
+          return sz;
+        };
+
+        const preservesIncoming =
+          isMainPassTarget && !hasPost && state.clear === undefined && !useGrid;
+
+        if (!state.groups) {
+          builder.declarePass({
+            name: useGrid ? "worldPixels" : useSharp ? "worldSharp" : "world",
+            reads: preservesIncoming || useSharp ? [targetHandle] : [],
+            writes: [targetHandle],
+            execute: (ctx) => {
+              const s = plan.frameState;
+              const clear = useSharp
+                ? undefined
+                : isMainPassTarget && !hasPost
+                  ? s.clear
+                  : (s.clear ?? clearColor(s.view.clearColor));
+              this.drawLayers(
+                readView(s),
+                readLayers(s),
+                ctx.texture<Texture>(targetHandle),
+                clear,
+                readOriginX(s),
+                readOriginY(s),
+              );
+            },
+          });
+          if (!useSharp) emitFeatures("afterOpaque");
+          return;
+        }
+
+        let opaqueEmitted = false;
+        const groupCount = state.groups.length;
+        for (let gi = 0; gi < groupCount; gi++) {
+          const group = state.groups[gi]!;
+          const gd = readGroupData(state, gi);
+          const first = gi === 0 && isMainPassTarget && !useSharp;
+          if (gd.layers.length === 0 && !first) continue;
+
+          if (first || !group.lit) {
+            const readsExisting = (first && preservesIncoming) || !first;
+            builder.declarePass({
+              name: `worldGroup${gi}`,
+              reads: readsExisting ? [targetHandle] : [],
+              writes: [targetHandle],
+              execute: (ctx) => {
+                const s = plan.frameState;
+                const clear = first
+                  ? hasPost || useGrid
+                    ? (s.clear ?? clearColor(s.view.clearColor))
+                    : s.clear
+                  : undefined;
+                this.drawLayers(
+                  readView(s),
+                  readGroupData(s, gi).layers,
+                  ctx.texture<Texture>(targetHandle),
+                  clear,
+                  readOriginX(s),
+                  readOriginY(s),
+                );
+              },
+            });
+            if (!useSharp && !opaqueEmitted) {
+              opaqueEmitted = true;
+              emitFeatures("afterOpaque");
+            }
+            if (group.lit && this.lights) {
+              this.recordLightPasses(
+                builder,
+                plan,
+                targetHandle,
+                gi,
+                gd.info,
+                readView,
+                readOriginX,
+                readOriginY,
+                readGroupData,
+                readSize,
+              );
+            }
+            continue;
+          }
+
+          // Isolated lit group: render into transient `layer`, light it, then copy over `targetHandle`.
+          const layerSpec = useGrid
+            ? {
+                width: state.grid!.view.viewport.width,
+                height: state.grid!.view.viewport.height,
+                resolution: 1,
+                format: targetFormat,
+                scaleMode: "linear" as const,
+              }
+            : {
+                width: fullSpec.width,
+                height: fullSpec.height,
+                resolution: fullSpec.resolution,
+                format: targetFormat,
+                scaleMode: "linear" as const,
+              };
+          const layerHandle = builder.createTexture(`layer${gi}`, layerSpec);
+          builder.declarePass({
+            name: `layerDraw${gi}`,
+            reads: [],
+            writes: [layerHandle],
+            execute: (ctx) => {
+              const s = plan.frameState;
+              this.drawLayers(
+                readView(s),
+                readGroupData(s, gi).layers,
+                ctx.texture<Texture>(layerHandle),
+                [0, 0, 0, 0],
+                readOriginX(s),
+                readOriginY(s),
+              );
+            },
+          });
+          if (this.lights) {
+            this.recordLightPasses(
+              builder,
+              plan,
+              layerHandle,
+              gi,
+              gd.info,
+              readView,
+              readOriginX,
+              readOriginY,
+              readGroupData,
+              readSize,
+            );
+          }
+          builder.declarePass({
+            name: `layerCopy${gi}`,
+            reads: [layerHandle, targetHandle],
+            writes: [targetHandle],
+            execute: (ctx) => {
+              this.copy.draw(
+                this.renderer,
+                { uTexture: ctx.texture<Texture>(layerHandle).source },
+                ctx.texture<Texture>(targetHandle),
+              );
+            },
+          });
+        }
+        if (!useSharp && !opaqueEmitted) {
+          emitFeatures("afterOpaque");
+        }
+      };
+
+      if (!state.grid) {
+        recordGroupTarget(colorTarget, picFormat, true, false, false);
+      } else {
+        const pixelsFormat = hasPost
+          ? profile.hdrFormat
+          : ((outFormat === "rgba16float" ? "rgba16float" : "rgba8unorm") as
+              "rgba8unorm" | "rgba16float");
+        const pixelsHandle = builder.createTexture("pixels", {
+          width: state.grid.view.viewport.width,
+          height: state.grid.view.viewport.height,
+          resolution: 1,
+          format: pixelsFormat,
+          scaleMode: "linear",
+        });
+        recordGroupTarget(pixelsHandle, pixelsFormat, true, true, false);
+        builder.declarePass({
+          name: "pixelUpscale",
+          reads:
+            !hasPost && state.clear === undefined ? [pixelsHandle, colorTarget] : [pixelsHandle],
+          writes: [colorTarget],
+          execute: (ctx) => {
+            const s = plan.frameState;
+            this.pixels.draw(
+              this.renderer,
+              s.grid!,
+              ctx.texture<Texture>(pixelsHandle),
+              ctx.texture<Texture>(colorTarget),
+            );
+          },
+        });
+        if (state.sharpLayers.length > 0) {
+          recordGroupTarget(colorTarget, picFormat, false, false, true);
+        }
+      }
+
+      emitFeatures("afterWorld");
+      emitFeatures("beforePost");
+
+      if (hasPost) {
+        const readyCount = state.readyStages.length;
+        if (readyCount === 0) {
+          builder.declarePass({
+            name: "postFallbackCopy",
+            reads: [colorTarget],
+            writes: [outputTarget],
+            execute: (ctx) => {
+              const s = plan.frameState;
+              this.post.run(
+                this.renderer,
+                s.stages,
+                ctx.texture<Texture>(colorTarget),
+                ctx.texture<Texture>(outputTarget),
+                this.fillPostView(s),
+              );
+            },
+          });
+        } else {
+          let fromHandle = colorTarget;
+          const picPxW = Math.max(1, Math.round(state.width * state.pixelRatio));
+          const picPxH = Math.max(1, Math.round(state.height * state.pixelRatio));
+          for (let k = 0; k < readyCount; k++) {
+            const stage = state.readyStages[k]!;
+            const isFinal = k === readyCount - 1;
+            const toHandle = isFinal
+              ? outputTarget
+              : builder.createTexture(`post${k}`, {
+                  width: fullSpec.width,
+                  height: fullSpec.height,
+                  resolution: fullSpec.resolution,
+                  format: profile.hdrFormat,
+                  scaleMode: "linear",
+                });
+            const cs = stageColorSpace(profile.linearHdr, k, readyCount);
+            const stageFrom = fromHandle;
+            const stageIndex = k;
+            const stageDither = isFinal && profile.dither;
+
+            if (stage.reader?.kind === "bloom") {
+              const count = this.post.bloom.planLevels(
+                picPxW,
+                picPxH,
+                state.tier,
+                this.bloomLevelsScratch,
+              );
+              const bloomHandles: number[] = [];
+              for (let b = 0; b < count; b++) {
+                const lv = this.bloomLevelsScratch[b]!;
+                bloomHandles.push(
+                  builder.createTexture(`bloom${b}`, {
+                    width: lv.width,
+                    height: lv.height,
+                    resolution: 1,
+                    format: lv.format,
+                    scaleMode: "linear",
+                  }),
+                );
+              }
+              const firstBloom = bloomHandles[0]!;
+              const bloomInputMode: BloomInputMode =
+                cs === "ldr" ? 0 : cs === "hdr-in" || cs === "hdr-io" ? 1 : 2;
+              builder.declarePass({
+                name: `bloomPrefilter${stageIndex}`,
+                reads: [stageFrom],
+                writes: [firstBloom],
+                execute: (ctx) => {
+                  const s = plan.frameState;
+                  const settings = s.readyStages[stageIndex]!.reader as PostPass<"bloom">;
+                  this.post.bloom.runPrefilter(
+                    this.renderer,
+                    ctx.texture<Texture>(stageFrom),
+                    ctx.texture<Texture>(firstBloom),
+                    settings,
+                    bloomInputMode,
+                  );
+                },
+              });
+              for (let b = 1; b < count; b++) {
+                const prevH = bloomHandles[b - 1]!;
+                const currH = bloomHandles[b]!;
+                builder.declarePass({
+                  name: `bloomDown${stageIndex}_${b}`,
+                  reads: [prevH],
+                  writes: [currH],
+                  execute: (ctx) => {
+                    this.post.bloom.runDown(
+                      this.renderer,
+                      ctx.texture<Texture>(prevH),
+                      ctx.texture<Texture>(currH),
+                    );
+                  },
+                });
+              }
+              for (let b = count - 1; b > 0; b--) {
+                const srcH = bloomHandles[b]!;
+                const dstH = bloomHandles[b - 1]!;
+                builder.declarePass({
+                  name: `bloomUp${stageIndex}_${b}`,
+                  reads: [srcH, dstH],
+                  writes: [dstH],
+                  execute: (ctx) => {
+                    const s = plan.frameState;
+                    const settings = s.readyStages[stageIndex]!.reader as PostPass<"bloom">;
+                    this.post.bloom.runUp(
+                      this.renderer,
+                      ctx.texture<Texture>(srcH),
+                      ctx.texture<Texture>(dstH),
+                      settings,
+                    );
+                  },
+                });
+              }
+              builder.declarePass({
+                name: `postStage${stageIndex}`,
+                reads: [stageFrom, firstBloom],
+                writes: [toHandle],
+                execute: (ctx) => {
+                  const s = plan.frameState;
+                  this.post.runStage(
+                    this.renderer,
+                    s.readyStages[stageIndex]!,
+                    ctx.texture<Texture>(stageFrom),
+                    ctx.texture<Texture>(toHandle),
+                    ctx.texture<Texture>(firstBloom),
+                    this.fillPostView(s),
+                    cs,
+                    stageDither,
+                  );
+                },
+              });
+            } else {
+              builder.declarePass({
+                name: `postStage${stageIndex}`,
+                reads: [stageFrom],
+                writes: [toHandle],
+                execute: (ctx) => {
+                  const s = plan.frameState;
+                  this.post.runStage(
+                    this.renderer,
+                    s.readyStages[stageIndex]!,
+                    ctx.texture<Texture>(stageFrom),
+                    ctx.texture<Texture>(toHandle),
+                    undefined,
+                    this.fillPostView(s),
+                    cs,
+                    stageDither,
+                  );
+                },
+              });
+            }
+            fromHandle = toHandle;
+          }
+        }
+      }
+
+      emitFeatures("afterPost");
+    });
+  }
+
+  private recordLightPasses(
+    builder: RenderGraphBuilder,
+    plan: ViewPlan,
+    targetHandle: number,
+    groupIndex: number,
+    info: LightBufferInfo,
+    readView: (s: ViewFrameState) => View,
+    readOriginX: (s: ViewFrameState) => number,
+    readOriginY: (s: ViewFrameState) => number,
+    readGroupData: (s: ViewFrameState, gi: number) => GroupFrameData,
+    readSize: (s: ViewFrameState) => {
+      readonly width: number;
+      readonly height: number;
+      readonly pixelRatio: number;
+    },
+  ): void {
+    const lights = this.lights!;
+    let normalHandle: number | undefined;
+    if (info.useNormals) {
+      normalHandle = builder.createTexture(`normal${groupIndex}`, {
+        width: info.width,
+        height: info.height,
+        resolution: 1,
+        format: "rgba8unorm",
+        scaleMode: "linear",
+      });
+      const nH = normalHandle;
+      builder.declarePass({
+        name: `normalPass${groupIndex}`,
+        reads: [],
+        writes: [nH],
+        execute: (ctx) => {
+          const s = plan.frameState;
+          const v = readView(s);
+          const sz = readSize(s);
+          const gd = readGroupData(s, groupIndex);
+          gd.normalsDrawn = lights.drawNormals(
+            this.renderer,
+            gd.layers,
+            ctx.texture<Texture>(nH),
+            this.viewMatrix(v, readOriginX(s), readOriginY(s)),
+            gd.info.width,
+            gd.info.height,
+            sz.width,
+            sz.height,
+          );
+        },
+      });
+    }
+    const lightHandle = builder.createTexture(`light${groupIndex}`, {
+      width: info.width,
+      height: info.height,
+      resolution: 1,
+      format: info.lightFormat,
+      scaleMode: "linear",
+    });
+    const nH = normalHandle;
+    builder.declarePass({
+      name: `lightDraw${groupIndex}`,
+      reads: nH !== undefined ? [nH] : [],
+      writes: [lightHandle],
+      execute: (ctx) => {
+        const s = plan.frameState;
+        const v = readView(s);
+        const sz = readSize(s);
+        const gd = readGroupData(s, groupIndex);
+        lights.drawLights(
+          this.renderer,
+          s.groups![groupIndex]!,
+          ctx.texture<Texture>(lightHandle),
+          nH !== undefined && gd.normalsDrawn ? ctx.texture<Texture>(nH) : undefined,
+          this.viewMatrix(v, readOriginX(s), readOriginY(s)),
+          gd.info.width,
+          gd.info.height,
+          sz.width,
+          sz.height,
+          s.tier,
+        );
+      },
+    });
+    builder.declarePass({
+      name: `lightComposite${groupIndex}`,
+      reads: [lightHandle, targetHandle],
+      writes: [targetHandle],
+      execute: (ctx) => {
+        const s = plan.frameState;
+        lights.compositeLights(
+          this.renderer,
+          s.groups![groupIndex]!,
+          ctx.texture<Texture>(lightHandle),
+          ctx.texture<Texture>(targetHandle),
+          s.tier,
+        );
+      },
+    });
+  }
+
+  /** What a view with post effects is drawn into first. */
+  private picture(width: number, height: number, pixelRatio: number, tier: QualityTier): Texture {
+    const { halfFloat, antialias } = this.options;
+    return this.targets.get("picture", {
+      ...this.wholePixels(width, height, pixelRatio),
+      format: qualityRenderProfile(tier, halfFloat).hdrFormat,
+      antialias,
+    });
+  }
+
+  private wholePixels(width: number, height: number, resolution: number) {
+    const whole = (v: number) => Math.max(1, Math.round(v * resolution)) / resolution;
+    return { width: whole(width), height: whole(height), resolution };
+  }
+
+  private drawLayers(
+    view: View,
+    layers: readonly number[],
+    target: Texture,
+    clear: Rgba | undefined,
+    originX = view.viewport.x,
+    originY = view.viewport.y,
+  ): void {
+    const { containers, world } = this.options;
+    for (let i = 0; i < containers.length; i++) {
+      const container = containers[i]!;
+      if (container.parent === world) container.visible = layers.includes(i);
+    }
+    this.renderer.render({
+      container: world,
+      target,
+      transform: this.viewMatrix(view, originX, originY),
+      clear: clear !== undefined,
+      ...(clear ? { clearColor: clear } : {}),
+    });
+  }
+
+  private fillPostView(s: ViewFrameState) {
+    const pv = this.postViewScratch;
+    pv.width = s.width;
+    pv.height = s.height;
+    pv.pixelRatio = s.pixelRatio;
+    pv.time = s.time;
+    pv.tier = s.tier;
+    pv.camera = s.view.camera;
+    pv.cameraWorld = s.view.cameraWorld;
+    return pv;
+  }
+
+  /** World to viewport pixels: a render target starts at its own top-left corner. */
+  private viewMatrix(
+    { matrix: m, viewport }: View,
+    originX = viewport.x,
+    originY = viewport.y,
+  ): Matrix {
+    return this.matrix.set(m.a, m.b, m.c, m.d, m.tx - originX, m.ty - originY);
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "entities": {
+    "camera": {
+      "Bloom": {
+        "intensity": 0.8
+      },
+      "Camera2D": {
+        "bounded": true,
+        "clearColor": "#0b0912",
+        "lookahead": 0.1,
+        "smoothing": 0.14,
+        "viewHeight": 860
+      },
+      "CameraShake": {
+        "decay": 2,
+        "maxOffset": 18,
+        "maxRotation": 0.02
+      },
+      "Transform2D": {},
+      "Vignette": {
+        "radius": 0.45,
+        "strength": 0.5
+      }
+    }
+  },
+  "root": "camera"
+}

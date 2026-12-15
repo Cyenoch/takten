@@ -1,0 +1,28 @@
+{
+  "name": "@takten/sprite",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Sprites: plain, animated, nine-slice, tiled, and shifted by parallax.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/tween": "workspace:*"
+  }
+}

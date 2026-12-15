@@ -1,0 +1,34 @@
+{
+  "name": "@takten/session",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "The live edit session of a project: documents, saving, disk changes, conflicts, and connecting clients.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./client": {
+      "types": "./src/client.ts",
+      "default": "./src/client.ts"
+    },
+    "./loopback": {
+      "types": "./src/loopback.ts",
+      "default": "./src/loopback.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/build": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/tools-host": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/transform": "workspace:*"
+  }
+}

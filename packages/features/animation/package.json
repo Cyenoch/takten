@@ -1,0 +1,60 @@
+{
+  "name": "@takten/animation",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Keyframe clips, animation players, state machines with blend spaces, skeletons and inverse kinematics.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    },
+    "./debug": {
+      "types": "./src/debug.ts",
+      "default": "./src/debug.ts"
+    },
+    "./documents": {
+      "types": "./src/documents.ts",
+      "default": "./src/documents.ts"
+    },
+    "./editing": {
+      "types": "./src/editing.ts",
+      "default": "./src/editing.ts"
+    },
+    "./import": {
+      "types": "./src/import/index.ts",
+      "default": "./src/import/index.ts"
+    },
+    "./physics": {
+      "types": "./src/physics.ts",
+      "default": "./src/physics.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/particles": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/shapes": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/tween": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/audio-silent": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*"
+  }
+}

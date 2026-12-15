@@ -1,0 +1,35 @@
+{
+  "name": "@takten/i18n",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "description": "Typed messages with plurals and select, locale fallback and switching, number and date formatting, localized assets, pseudo-locale.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./locales": {
+      "types": "./src/locales.ts",
+      "default": "./src/locales.ts"
+    },
+    "./compiler": {
+      "types": "./src/compiler.ts",
+      "default": "./src/compiler.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/signals": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/render": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/ui": "workspace:*"
+  }
+}

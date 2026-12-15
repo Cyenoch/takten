@@ -1,0 +1,2 @@
+- [x] Spawn and release a presentation-only layer and verify state hash isolation.
+- [x] Draw the layer through the Pixi presentation world and verify removal on despawn.

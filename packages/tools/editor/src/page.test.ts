@@ -1,0 +1,1702 @@
+import { afterAll, beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { chmodSync } from "node:fs";
+import { copyFile, cp, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { hashCode } from "@takten/build";
+import { findSession } from "@takten/session";
+import { ENGINE_ROOT, openWebView, type Problem } from "@takten/tools-host";
+import { Effect } from "effect";
+
+import { refuseImport } from "../../media/tests/refusedImport";
+import type { PageAction } from "@takten/desktop/protocol";
+import { codeWsProtocols } from "./authGuard";
+import type { EditorContentStateResponse } from "./contentTypes";
+import { buildEditorCsp } from "./page";
+import { openEditor } from "./run";
+import { createEditorTestHost } from "./testing";
+import { OVERVIEW_HTML } from "./ui/overview/serve";
+
+setDefaultTimeout(60_000);
+
+let root: string;
+beforeAll(async () => {
+  root = await mkdtemp(join(tmpdir(), "takten-editor-page-"));
+});
+afterAll(() => rm(root, { recursive: true, force: true }));
+
+const FILES = {
+  "takten.json": JSON.stringify({ name: "page", plugins: [{ use: "@takten/media/aseprite" }] }),
+  "src/main.ts": `import { createApp } from "@takten/core";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = (options) => Effect.succeed(createApp(options));
+`,
+  "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as sprite } from "@takten/sprite/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform, sprite);
+`,
+  "scenes/main.scene": `{"entities":{}}`,
+};
+
+test("a project with a refused import opens, and the page knows the place until a save repairs it", async () => {
+  for (const [path, text] of Object.entries(FILES)) await Bun.write(join(root, path), text);
+  const env = await createEditorTestHost(root);
+  const build = await env.build();
+  const { file, path, clip, show } = await refuseImport(root, () =>
+    Effect.runPromise(build.generate()),
+  );
+
+  const openedEditor = await openEditor(env.host, 0);
+  const { url, token, stop } = openedEditor;
+  expect(url).not.toContain("#");
+  expect("link" in openedEditor).toBe(false);
+  expect(token.length).toBeGreaterThan(0);
+  const { origin } = new URL(url);
+  const page = new WebSocket(`${origin.replace("http", "ws")}/_editor/code`, {
+    protocols: [...codeWsProtocols(token)],
+    headers: { origin },
+  } as never);
+  let refused: readonly Problem[] | undefined;
+  page.onmessage = ({ data }) => {
+    const message = JSON.parse(data as string);
+    if (message.refused) ({ refused } = message);
+  };
+  const until = async (isTrue: () => boolean) => {
+    while (!isTrue()) await Bun.sleep(10);
+  };
+  const { client, close } = await env.openSession();
+  try {
+    expect((await fetch(origin)).status).toBe(200);
+    await until(() => refused !== undefined);
+    expect(refused).toEqual([expect.objectContaining({ code: "aseprite", file, path })]);
+
+    // Nothing in the editor shows clips, so the code editor does.
+    const open = async (body: object) => {
+      const headers = { Origin: origin, Authorization: `Bearer ${token}` };
+      const init = { method: "POST", headers, body: JSON.stringify(body) };
+      return (await fetch(`${origin}/_editor/open`, init)).status;
+    };
+    const opened = join(root, "opened.txt");
+    // By this name it gets the line behind the file.
+    const program = join(root, "zed");
+    await Bun.write(program, `#!/bin/sh\nprintf %s "$1" > "${opened}"\n`);
+    chmodSync(program, 0o755);
+    const { LAUNCH_EDITOR } = process.env;
+    process.env["LAUNCH_EDITOR"] = program;
+    try {
+      expect(await open({ file: "../outside.json" })).toBe(404);
+      expect(await open({ file, line: 0 })).toBe(400);
+      expect(await open({ file, line: 3 })).toBe(204);
+    } finally {
+      if (LAUNCH_EDITOR === undefined) delete process.env["LAUNCH_EDITOR"];
+      else process.env["LAUNCH_EDITOR"] = LAUNCH_EDITOR;
+    }
+    await until(() => Bun.file(opened).size > 0);
+    expect(await Bun.file(opened).text()).toEndWith(`${file}:3:1`);
+
+    const { name, input } = show(1);
+    await client.run(name, input);
+    expect(refused).toHaveLength(1);
+    await client.request({ type: "save" });
+    await until(() => refused?.length === 0);
+    expect(Object.keys((await clip()).tracks["Sprite.texture"].keys)).toEqual(["0", "0.1"]);
+  } finally {
+    page.close();
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("the page finds the WASM files that the code imports", async () => {
+  const project = join(root, "wasm");
+  const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+  const main = `import physics from "./physics.wasm";
+export const inputs = [physics];
+export const configure = () => {};
+`;
+  const files = { ...FILES, "takten.json": `{"name":"wasm"}`, "src/main.ts": main };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  await Bun.write(join(project, "src/physics.wasm"), bytes);
+  const env = await createEditorTestHost(project);
+  const { url, stop } = await openEditor(env.host, 0);
+  try {
+    const { origin } = new URL(url);
+    expect(await (await fetch(origin)).text()).toContain("wasm/physics.wasm");
+    expect(await (await fetch(`${origin}/code/wasm/physics.wasm`)).bytes()).toEqual(bytes);
+  } finally {
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("a folder of assets that may not be read does not keep the editor closed, and an editor that cannot open leaves no session", async () => {
+  const project = join(root, "closed");
+  const files = { ...FILES, "takten.json": `{"name":"closed"}`, "assets/closed/a.png": "a" };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const envs: Awaited<ReturnType<typeof createEditorTestHost>>[] = [];
+  const nextEnv = async () => {
+    const env = await createEditorTestHost(project);
+    envs.push(env);
+    return env;
+  };
+  const assets = join(project, "assets");
+  const closed = join(assets, "closed");
+  chmodSync(closed, 0);
+  try {
+    const first = await nextEnv();
+    const { stop } = await openEditor(first.host, 0);
+    const second = await nextEnv();
+    const { client, close } = await second.openSession();
+    expect(client.state.status.diskProblems).toMatchObject([{ file: "assets/closed" }]);
+    close();
+    await stop?.();
+
+    // Without its assets there is no page.
+    chmodSync(assets, 0);
+    await expect(nextEnv().then((env) => openEditor(env.host, 0))).rejects.toThrow("EACCES");
+    expect(await findSession(project)).toBeNull();
+  } finally {
+    chmodSync(assets, 0o755);
+    chmodSync(closed, 0o755);
+  }
+  try {
+    const fourth = await nextEnv();
+    await (await openEditor(fourth.host, 0)).stop?.();
+  } finally {
+    for (const env of envs) await env.dispose();
+  }
+});
+
+// The session, the generated types and the page have to describe the same components and commands.
+test("opening the editor runs the code of src/authoring.ts once, and again when that code changes", async () => {
+  const project = join(root, "once");
+  const runs = join(root, "once.txt");
+  const authoring = (layer: string) => `import { appendFileSync } from "node:fs";
+${FILES["src/authoring.ts"].replace("world", layer)}
+appendFileSync(${JSON.stringify(runs)}, "${layer}\\n");
+`;
+  const files = { ...FILES, "takten.json": `{"name":"once"}`, "src/authoring.ts": authoring("a") };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  const ran = async () => (await Bun.file(runs).text()).trim().split("\n");
+  const { url, stop } = await openEditor(env.host, 0);
+  try {
+    const page = async () => (await fetch(new URL(url).origin)).text();
+    const first = await page();
+    expect(await ran()).toEqual(["a"]);
+    await Bun.write(join(project, "src/authoring.ts"), authoring("b"));
+    // The page is the last thing that a build makes.
+    while ((await page()) === first) await Bun.sleep(10);
+    expect(await ran()).toEqual(["a", "b"]);
+  } finally {
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+/**
+ * Runs `save` once, when a build has read the code and has not made the page of it yet: before the first bundle for
+ * a browser.
+ */
+function saveBeforeThePage(save: () => unknown) {
+  const { build } = Bun;
+  let isSaved = false;
+  return spyOn(Bun, "build").mockImplementation((async (config: Bun.BuildConfig) => {
+    if (config.target === "browser" && !isSaved) {
+      isSaved = true;
+      await save();
+    }
+    return build(config);
+  }) as typeof build);
+}
+
+test("the page is built from the code that the session has loaded, also if the files have changed since", async () => {
+  const project = join(root, "same");
+  // Outside the project nobody watches it, so no later build puts right what this one did.
+  const names = join(root, "same-names.ts");
+  const later = join(root, "same-names-later.ts");
+  await Bun.write(names, `export const layer = "layer-as-loaded";\n`);
+  await Bun.write(later, `export const layer = "layer-saved-later";\n`);
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"same"}`,
+    "src/authoring.ts": `import { layer } from "../../same-names";
+${FILES["src/authoring.ts"].replace('"world"', "layer")}`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  using _save = saveBeforeThePage(() => copyFile(later, names));
+  const { url, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  try {
+    const { origin } = new URL(url);
+    const [, script] = /src="(\/code\/[^"]+)"/.exec(await (await fetch(origin)).text()) ?? [];
+    const code = await (await fetch(`${origin}${script}`)).text();
+    expect(code).toContain("layer-as-loaded");
+    expect(code).not.toContain("layer-saved-later");
+    // The session takes the layer that the page offers.
+    const entity = { file: "scenes/main.scene", entity: "a" };
+    await client.run("entity.create", entity);
+    const sprite = (layer: string) =>
+      client.run("component.add", { ...entity, component: "Sprite", fields: { layer } });
+    await expect(sprite("layer-saved-later")).rejects.toThrow('there is no "layer-saved-later"');
+    await sprite("layer-as-loaded");
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("no page is made of another file than the one that the session has loaded for the same import", async () => {
+  const project = join(root, "edges");
+  // Outside the project nobody watches them, so no later build puts right what this one did.
+  const later = join(root, "edges-names-later.ts");
+  await Bun.write(join(root, "edges-names/index.ts"), `export const layer = "layer-as-loaded";\n`);
+  await Bun.write(later, `export const layer = "layer-saved-later";\n`);
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"edges"}`,
+    "src/authoring.ts": `import { layer } from "../../edges-names";
+${FILES["src/authoring.ts"].replace('"world"', "layer")}`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  // A new file, which "../../edges-names" means from then on.
+  using _save = saveBeforeThePage(() => copyFile(later, join(root, "edges-names.ts")));
+  const { url, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  try {
+    const shown = await fetch(new URL(url).origin);
+    const text = await shown.text();
+    expect(shown.status).toBe(500);
+    expect(text).toContain("edges-names.ts");
+    expect(text).toContain("edges-names/index.ts");
+    // The session goes on with what it has loaded.
+    const entity = { file: "scenes/main.scene", entity: "a" };
+    await client.run("entity.create", entity);
+    const fields = { layer: "layer-as-loaded" };
+    await client.run("component.add", { ...entity, component: "Sprite", fields });
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+/** The script of the page that is shown now, without its source map: megabytes that no pattern should have to walk. */
+async function shownCode(link: string): Promise<string> {
+  const { origin } = new URL(link);
+  const [, script] = /src="(\/code\/[^"]+)"/.exec(await (await fetch(origin)).text()) ?? [];
+  if (script === undefined) return "";
+  const code = await (await fetch(`${origin}${script}`)).text();
+  const map = code.lastIndexOf("//# sourceMappingURL=");
+  return map === -1 ? code : code.slice(0, map);
+}
+
+/** How the code names the constant that has `text`. */
+const constantOf = (code: string, text: string) =>
+  new RegExp(`(\\w+) = "${text}"`).exec(code)?.[1] ?? `no constant has ${text}`;
+
+test("what the page offers is what the session has loaded, also where a file for the web stands in for the game", async () => {
+  const project = join(root, "platforms");
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"platforms","entry":"src/game/main.ts"}`,
+    "src/game/names.ts": `export const layer = "layer-common";\n`,
+    "src/game/names.headless.ts": `export const layer = "layer-headless";\n`,
+    "src/game/names.web.ts": `export const layer = "layer-for-web";\n`,
+    "src/authoring.ts": `import { layer } from "./game/names";
+${FILES["src/authoring.ts"].replace('"world"', "layer")}`,
+    // Not a part of what describes the documents: the game has the file of its platform.
+    "src/game/main.ts": `import { layer } from "./names";
+export const playedLayer = layer;
+${FILES["src/main.ts"]}`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  const { url, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  try {
+    const code = await shownCode(url);
+    const [, offered] = /names:\s*\{\s*layer:\s*\[(\w+)\]/.exec(code) ?? [];
+    expect(offered).toBe(constantOf(code, "layer-headless"));
+    const [, played] = /playedLayer = (\w+)/.exec(code) ?? [];
+    expect(played).toBe(constantOf(code, "layer-for-web"));
+    const entity = { file: "scenes/main.scene", entity: "a" };
+    await client.run("entity.create", entity);
+    const sprite = (layer: string) =>
+      client.run("component.add", { ...entity, component: "Sprite", fields: { layer } });
+    await expect(sprite("layer-for-web")).rejects.toThrow('there is no "layer-for-web"');
+    await sprite("layer-headless");
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("a new web override that appears after authoring loads never replaces the pinned authoring module", async () => {
+  const project = join(root, "platforms-later");
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"platforms-later"}`,
+    "src/names.ts": `export const layer = "layer-common";\n`,
+    "src/authoring.ts": `import { layer } from "./names";
+${FILES["src/authoring.ts"].replace('"world"', "layer")}`,
+    "src/main.ts": `import { layer } from "./names";
+export const playedLayer = layer;
+${FILES["src/main.ts"]}`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  using _save = saveBeforeThePage(() =>
+    Bun.write(join(project, "src/names.web.ts"), `export const layer = "layer-for-web";\n`),
+  );
+  const { url, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  try {
+    const checkLayers = async () => {
+      const code = await shownCode(url);
+      const [, offered] = /names:\s*\{\s*layer:\s*\[(\w+)\]/.exec(code) ?? [];
+      const [, played] = /playedLayer = (\w+)/.exec(code) ?? [];
+      expect(offered).toBe(constantOf(code, "layer-common"));
+      expect(played).toBe(constantOf(code, "layer-for-web"));
+    };
+    await checkLayers();
+    // Wait for the watcher rebuild triggered by src/names.web.ts and verify both still hold.
+    await Bun.sleep(150);
+    await checkLayers();
+    const entity = { file: "scenes/main.scene", entity: "a" };
+    await client.run("entity.create", entity);
+    const sprite = (layer: string) =>
+      client.run("component.add", { ...entity, component: "Sprite", fields: { layer } });
+    await expect(sprite("layer-for-web")).rejects.toThrow('there is no "layer-for-web"');
+    await sprite("layer-common");
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("a save that comes while the editor opens is taken, without another one", async () => {
+  for (const when of ["before-watch", "during-first-build"] as const) {
+    const project = join(root, `opening-${when}`);
+    const names = join(project, "src/names.ts");
+    const later = join(root, `opening-later-${when}.ts`);
+    const saved = join(root, `opening-saved-${when}`);
+    await Bun.write(later, `export const layer = "layer-saved-later";\n`);
+    const files = {
+      ...FILES,
+      "takten.json": JSON.stringify({ name: `opening-${when}` }),
+      "src/names.ts": `export const layer = "layer-as-loaded";\n`,
+      "src/authoring.ts":
+        when === "before-watch"
+          ? `import { copyFileSync, existsSync, writeFileSync } from "node:fs";
+import { layer } from "./names";
+${FILES["src/authoring.ts"].replace('"world"', "layer")}
+if (!existsSync(${JSON.stringify(saved)})) {
+  writeFileSync(${JSON.stringify(saved)}, "");
+  copyFileSync(${JSON.stringify(later)}, ${JSON.stringify(names)});
+}
+`
+          : `import { layer } from "./names";
+${FILES["src/authoring.ts"].replace('"world"', "layer")}`,
+    };
+    for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+    const env = await createEditorTestHost(project);
+    using _save =
+      when === "during-first-build" ? saveBeforeThePage(() => copyFile(later, names)) : undefined;
+    const { url, stop } = await openEditor(env.host, 0);
+    const { client, close } = await env.openSession();
+    try {
+      const offered = async () => {
+        const code = await shownCode(url);
+        return ["layer-as-loaded", "layer-saved-later"].filter((layer) => code.includes(layer));
+      };
+      for (const deadline = Date.now() + 10_000; ; await Bun.sleep(20)) {
+        const layers = await offered();
+        if (layers.join() === "layer-saved-later") break;
+        if (Date.now() > deadline) throw new Error(`${when}: the page still offers ${layers}`);
+      }
+      while (client.state.connection !== "open") await Bun.sleep(5);
+      const entity = { file: "scenes/main.scene", entity: "a" };
+      await client.run("entity.create", entity);
+      const fields = { layer: "layer-saved-later" };
+      await client.run("component.add", { ...entity, component: "Sprite", fields });
+    } finally {
+      close();
+      await stop?.();
+      await env.dispose();
+    }
+  }
+});
+
+test("the hash that a page gives its recordings is of the game that the page runs, also if the game is saved meanwhile", async () => {
+  const project = join(root, "hashed");
+  const main = (logic: string) => `export const logic = "${logic}";\n${FILES["src/main.ts"]}`;
+  const files = { ...FILES, "takten.json": `{"name":"hashed"}`, "src/main.ts": main("logic-a") };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  const hashOnDisk = async () => (await hashCode(await env.currentProject())).hash;
+  const before = await hashOnDisk();
+  using _save = saveBeforeThePage(() => Bun.write(join(project, "src/main.ts"), main("logic-b")));
+  const { url, stop } = await openEditor(env.host, 0);
+  try {
+    const shown = async () => {
+      const code = await shownCode(url);
+      const [, hash] = /codeHash: "(\w+)"/.exec(code) ?? [];
+      return { hash, logic: ["logic-a", "logic-b"].filter((logic) => code.includes(logic)) };
+    };
+    expect(await shown()).toEqual({ hash: before, logic: ["logic-a"] });
+    // The save is followed like any other.
+    for (const deadline = Date.now() + 10_000; ; await Bun.sleep(20)) {
+      const now = await shown();
+      if (now.logic.join() === "logic-b") {
+        expect(now.hash).not.toBe(before);
+        expect(now.hash).toBe(await hashOnDisk());
+        break;
+      }
+      if (Date.now() > deadline) throw new Error(`the page still runs ${now.logic}`);
+    }
+  } finally {
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("a command whose input has no JSON Schema does not stop the editor from opening and still runs", async () => {
+  const project = join(root, "unrepresentable");
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"unrepresentable"}`,
+    "src/main.ts": `import { Schema } from "effect";
+export const gameSchema = Schema.String;
+${FILES["src/main.ts"]}`,
+    "src/authoring.ts": `import { defineCommand } from "@takten/commands";
+import { Schema, SchemaTransformation } from "effect";
+${FILES["src/authoring.ts"]}
+const isoDateString = Schema.declare(
+  (value): value is string => typeof value === "string" && !Number.isNaN(Date.parse(value)),
+  { expected: "an ISO date string" },
+);
+const isoDate = isoDateString.pipe(
+  Schema.decodeTo(
+    Schema.Date,
+    SchemaTransformation.transform({
+      decode: (value) => new Date(value),
+      encode: (value) => value.toISOString(),
+    }),
+  ),
+);
+export const commands = [
+  defineCommand(
+    "test.stamp",
+    "Places an entity at the year.",
+    Schema.Struct({ file: Schema.String, entity: Schema.String, when: isoDate }),
+    (draft, { file, entity, when }) => {
+      draft.set(file, ["entities", entity], { Transform2D: { x: when.getUTCFullYear() } });
+    },
+  ),
+];
+`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  const { url, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  try {
+    expect((await fetch(new URL(url).origin)).status).toBe(200);
+    await expect(
+      client.run("test.stamp", { file: "scenes/main.scene", entity: "a", when: "not-a-date" }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await client.run("test.stamp", {
+      file: "scenes/main.scene",
+      entity: "a",
+      when: "2026-06-01T00:00:00.000Z",
+    });
+    expect(client.state.documents.get("scenes/main.scene")).toEqual({
+      entities: { a: { Transform2D: { x: 2026 } } },
+    });
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("nobody hears of the new name of a picture while its rename is at work, nor if that is taken back", async () => {
+  const project = join(root, "assets");
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"assets"}`,
+    "assets/a.png": "a",
+    "scenes/one.scene": `{"entities":{"a":{"Sprite":{"texture":"a.png"}}}}`,
+    "scenes/two.scene": `{"entities":{"a":{"Sprite":{"texture":"a.png"}}}}`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+  const env = await createEditorTestHost(project);
+  const { stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  const seen = new Set<string>();
+  client.subscribe(() => {
+    for (const asset of client.state.assets) seen.add(asset);
+  });
+  const { write } = Bun;
+  let parts = 0;
+  const writing = spyOn(Bun, "write").mockImplementation((async (
+    ...args: Parameters<typeof write>
+  ) => {
+    if (String(args[1]).includes('"texture": "b.png"') && ++parts === 2) {
+      // The watcher has long seen it by then.
+      await Bun.sleep(1000);
+      throw new Error("ENOSPC: no space left on device");
+    }
+    return write(...args);
+  }) as typeof write);
+  const rename = () => client.run("asset.rename", { from: "assets/a.png", to: "assets/b.png" });
+  try {
+    await expect(rename()).rejects.toMatchObject({ code: "MOVE_FAILED" });
+    writing.mockRestore();
+    await Bun.write(join(project, "assets/c.png"), "c");
+    while (!client.state.assets.includes("c.png")) await Bun.sleep(10);
+    expect([...seen].sort()).toEqual(["a.png", "c.png"]);
+    await rename();
+    while (!client.state.assets.includes("b.png")) await Bun.sleep(10);
+    expect(client.state.assets).toEqual(["b.png", "c.png"]);
+  } finally {
+    writing.mockRestore();
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+async function copyMapmaker(destination: string): Promise<void> {
+  await cp(resolve(ENGINE_ROOT, "../examples/mapmaker"), destination, {
+    recursive: true,
+    filter: (src) => !src.includes("/node_modules") && !src.includes("/.takten"),
+  });
+}
+
+async function waitInView<T>(
+  view: Bun.WebView,
+  expression: string,
+  timeoutMs = 15_000,
+): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = (await view.evaluate(expression)) as T | null | undefined | false;
+    if (value) return value as NonNullable<T>;
+    await Bun.sleep(40);
+  }
+  const info = await view.evaluate(`document.body.innerText.replace(/\\s+/g, " ").slice(0, 300)`);
+  throw new Error(`timed out waiting in view for: ${expression} (body: ${String(info)})`);
+}
+
+const CLICK_HELPER = `(() => {
+  const SELECTOR = "button, [role=button], [role=tab], [role=treeitem], [role=option], [role=menuitem]";
+  const nameOf = (el) => {
+    const by = el.getAttribute("aria-labelledby");
+    const labelled = by ? document.getElementById(by)?.innerText : null;
+    return (el.getAttribute("aria-label") ?? labelled ?? el.innerText ?? "").replace(/\\s+/g, " ").trim();
+  };
+  const matches = (actual, wanted) =>
+    wanted.startsWith("^") ? new RegExp(wanted).test(actual) : actual === wanted;
+  window.__clickByLabel = (label, scopeSelector) => {
+    const scope = scopeSelector ? document.querySelector(scopeSelector) : document;
+    if (!scope) return false;
+    const found = [...scope.querySelectorAll(SELECTOR)].find(
+      (el) => el.checkVisibility({ visibilityProperty: true }) && matches(nameOf(el), label),
+    );
+    if (!found) return false;
+    found.click();
+    return true;
+  };
+  window.__hasVisibleLabel = (label, scopeSelector) => {
+    const scope = scopeSelector ? document.querySelector(scopeSelector) : document;
+    if (!scope) return false;
+    return [...scope.querySelectorAll(SELECTOR)].some(
+      (el) => el.checkVisibility({ visibilityProperty: true }) && matches(nameOf(el), label),
+    );
+  };
+  return true;
+})()`;
+
+test("WFC panel hides Apply and never sends tilemap.paint when the session lacks tilemap commands", async () => {
+  const project = join(root, "wfc-no-paint");
+  await copyMapmaker(project);
+  await Bun.write(
+    join(project, "src/authoring.ts"),
+    `import { authoring as camera } from "@takten/camera/authoring";
+import { wfcKind } from "@takten/procgen/authoring";
+import { DEFAULT_LAYERS } from "@takten/render";
+import { authoring as render } from "@takten/render/authoring";
+import { ComponentRegistry } from "@takten/scene";
+import { authoring as tilemap, tilemapKind, tilesetKind } from "@takten/tilemap/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+
+export const registry = new ComponentRegistry({
+  names: { layer: DEFAULT_LAYERS.defs.map((layer) => layer.name) },
+}).use(transform, render, camera, tilemap);
+
+const formatOnlyTilemap = { ...tilemapKind, commands: [] };
+export const dataKinds = [tilesetKind, formatOnlyTilemap, wfcKind];
+`,
+  );
+
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  await using view = await openWebView({ width: 1280, height: 800 });
+  try {
+    await view.navigate(`${url}#${token}`);
+    await waitInView(view, `document.querySelectorAll("button, [role=tab]").length > 5`);
+    await waitInView(
+      view,
+      `(() => {
+        const viewport = document.querySelector('main[data-canvas]');
+        if (!viewport) return false;
+        if (viewport.querySelector('pre')) return true;
+        const canvas = viewport.querySelector('[role="application"] canvas');
+        if (!canvas) return false;
+        const rect = canvas.getBoundingClientRect();
+        return (
+          canvas.width > 0 &&
+          canvas.height > 0 &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          !viewport.innerText.includes("Starting")
+        );
+      })()`,
+    );
+    const viewportState = (await view.evaluate(`(() => {
+      const viewport = document.querySelector('main[data-canvas]');
+      const canvas = viewport?.querySelector('[role="application"] canvas');
+      const rect = canvas?.getBoundingClientRect();
+      return {
+        error: viewport?.querySelector('pre')?.textContent ?? null,
+        hasStarting: viewport?.innerText.includes("Starting") ?? true,
+        hasNoBackend: viewport?.innerText.includes("no backend provides") ?? true,
+        canvasReady: Boolean(
+          canvas &&
+            canvas.width > 0 &&
+            canvas.height > 0 &&
+            rect &&
+            rect.width > 0 &&
+            rect.height > 0,
+        ),
+      };
+    })()`)) as {
+      readonly error: string | null;
+      readonly hasStarting: boolean;
+      readonly hasNoBackend: boolean;
+      readonly canvasReady: boolean;
+    };
+    expect(viewportState.error).toBeNull();
+    expect(viewportState.hasStarting).toBe(false);
+    expect(viewportState.hasNoBackend).toBe(false);
+    expect(viewportState.canvasReady).toBe(true);
+    await view.evaluate(CLICK_HELPER);
+    await view.evaluate(`(() => {
+      window.__sentPaint = 0;
+      const origSend = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        if (typeof data === "string" && data.includes('"tilemap.paint"')) window.__sentPaint++;
+        return origSend.call(this, data);
+      };
+      return true;
+    })()`);
+
+    await waitInView(view, `window.__clickByLabel("ground")`);
+    await waitInView(view, `window.__clickByLabel("Generate Tiles")`);
+    await waitInView(view, `window.__clickByLabel("Generate")`);
+    await waitInView(view, `window.__hasVisibleLabel("Discard")`);
+
+    const hasApply = await view.evaluate(`window.__hasVisibleLabel("Apply")`);
+    expect(hasApply).toBe(false);
+
+    await view.evaluate(`(() => {
+      const firstResult = document.querySelector('[role=group][aria-label="Results"] button');
+      firstResult?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      return true;
+    })()`);
+    await Bun.sleep(100);
+    expect(await view.evaluate(`window.__sentPaint`)).toBe(0);
+    expect(await view.evaluate(`document.body.innerText.includes("UNKNOWN_COMMAND")`)).toBe(false);
+  } finally {
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("unmounting the standalone tileset create form while its write is pending keeps the current editor view", async () => {
+  const project = join(root, "tileset-unmount");
+  await copyMapmaker(project);
+
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const { client, close } = await env.openSession();
+  await using view = await openWebView({ width: 1280, height: 800 });
+  try {
+    await view.navigate(`${url}#${token}`);
+    await waitInView(view, `document.querySelectorAll("button, [role=tab]").length > 5`);
+    await view.evaluate(CLICK_HELPER);
+    await view.evaluate(`(() => {
+      window.__heldTilesetCreates = [];
+      const origSend = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) {
+        if (typeof data === "string" && data.includes('"tilemap.createTileset"')) {
+          window.__heldTilesetCreates.push(() => origSend.call(this, data));
+          return;
+        }
+        return origSend.call(this, data);
+      };
+      return true;
+    })()`);
+
+    await waitInView(view, `window.__clickByLabel("Assets")`);
+    await waitInView(view, `window.__clickByLabel("New")`);
+    await waitInView(view, `window.__clickByLabel("Tileset")`);
+    await waitInView(view, `window.__clickByLabel("^Texture:")`);
+    await waitInView(view, `window.__clickByLabel("crypt.png", "[role=dialog] [role=listbox]")`);
+    await waitInView(
+      view,
+      `(() => { const btn = document.querySelector('button[type="submit"]:not(:disabled)'); if (!btn) return false; btn.click(); return true; })()`,
+    );
+    await waitInView(view, `window.__heldTilesetCreates.length === 1`);
+
+    // Switch sidebar tab to Entities while tilemap.createTileset is in flight, unmounting AssetsTilesetForm!
+    await waitInView(view, `window.__clickByLabel("Entities")`);
+    await Bun.sleep(60);
+
+    await view.evaluate(`(() => { window.__heldTilesetCreates.shift()(); return true; })()`);
+    const deadline = Date.now() + 10_000;
+    while (!client.state.data.has("assets/maps/tiles.tileset.json") && Date.now() < deadline) {
+      await Bun.sleep(20);
+    }
+    expect(client.state.data.has("assets/maps/tiles.tileset.json")).toBe(true);
+    await Bun.sleep(150);
+
+    // The tileset view ("Add Atlas" / "Tile Properties") must NOT have opened over the current scene!
+    const jumpedToTileset = await view.evaluate(
+      `window.__hasVisibleLabel("Add Atlas") || document.body.innerText.includes("Tile Properties")`,
+    );
+    expect(jumpedToTileset).toBe(false);
+  } finally {
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("reverting a broken src/main.ts to the same build clears the banner without reloading or aborting an active drag transaction", async () => {
+  const project = join(root, "same-build-recovery");
+  const files = {
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "same-build-recovery" }),
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const { origin } = new URL(url);
+  const { client, close } = await env.openSession();
+
+  const received: unknown[] = [];
+  const ws = new WebSocket(`${origin.replace("http", "ws")}/_editor/code`, {
+    protocols: [...codeWsProtocols(token)],
+    headers: { origin },
+  } as never);
+  ws.onmessage = ({ data }) => {
+    received.push(JSON.parse(data as string));
+  };
+
+  let reconnectWs: WebSocket | undefined;
+  const until = async (check: () => boolean, label: string) => {
+    const deadline = Date.now() + 15_000;
+    while (!check()) {
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for ${label}; received=${JSON.stringify(received)}`);
+      }
+      await Bun.sleep(20);
+    }
+  };
+
+  try {
+    await until(
+      () =>
+        received.some(
+          (m) => typeof m === "object" && m !== null && "buildId" in m && !("contentUpdated" in m),
+        ),
+      "initial handshake",
+    );
+    const initialHandshake = received.find(
+      (m) => typeof m === "object" && m !== null && "buildId" in m && !("contentUpdated" in m),
+    ) as { buildId: string; clearError?: boolean };
+    expect(initialHandshake.clearError).toBe(true);
+
+    // Create an unsaved entity and open an active uncommitted drag transaction.
+    await client.run("entity.create", { file: "scenes/main.scene", entity: "hero" });
+    await client.run("component.add", {
+      file: "scenes/main.scene",
+      entity: "hero",
+      component: "Transform2D",
+      fields: { x: 1, y: 2 },
+    });
+    expect(client.state.status.unsaved).toContain("scenes/main.scene");
+
+    const drag = client.drag("move-hero");
+    drag.update([
+      {
+        name: "component.set",
+        input: {
+          file: "scenes/main.scene",
+          entity: "hero",
+          component: "Transform2D",
+          fields: { x: 42 },
+        },
+      },
+    ]);
+    const heroX = () => {
+      const doc = client.state.documents.get("scenes/main.scene") as
+        { entities?: { hero?: { Transform2D?: { x?: number } } } } | undefined;
+      return doc?.entities?.hero?.Transform2D?.x;
+    };
+    await until(
+      () => client.state.status.busy !== null && heroX() === 42,
+      "active drag transaction",
+    );
+
+    // Break src/main.ts so the editor broadcasts a build error banner.
+    await Bun.write(join(project, "src/main.ts"), "export const broken = (;\n");
+    await until(
+      () =>
+        received.some(
+          (m) =>
+            typeof m === "object" &&
+            m !== null &&
+            "error" in m &&
+            typeof (m as { error: unknown }).error === "string",
+        ),
+      "build error message",
+    );
+
+    const beforeRecoveryCount = received.length;
+    // Revert src/main.ts back to the exact original source (same build).
+    await Bun.write(join(project, "src/main.ts"), files["src/main.ts"]);
+    await until(
+      () =>
+        received
+          .slice(beforeRecoveryCount)
+          .some(
+            (m) =>
+              typeof m === "object" &&
+              m !== null &&
+              "contentUpdated" in m &&
+              (m as { clearError?: unknown }).clearError === true,
+          ),
+      "same-build clearError recovery",
+    );
+
+    const afterRecovery = received.slice(beforeRecoveryCount);
+    expect(afterRecovery).not.toContain("reload");
+    expect(afterRecovery).toContainEqual({
+      contentUpdated: true,
+      buildId: initialHandshake.buildId,
+      clearError: true,
+    });
+
+    // A client reconnecting after same-build recovery gets `{ buildId, clearError: true }` and no `{ error }`.
+    const reconnectMessages: unknown[] = [];
+    reconnectWs = new WebSocket(`${origin.replace("http", "ws")}/_editor/code`, {
+      protocols: [...codeWsProtocols(token)],
+      headers: { origin },
+    } as never);
+    reconnectWs.onmessage = ({ data }) => {
+      reconnectMessages.push(JSON.parse(data as string));
+    };
+    await until(() => reconnectMessages.length >= 2, "reconnect handshake");
+    expect(reconnectMessages[0]).toEqual({
+      buildId: initialHandshake.buildId,
+      clearError: true,
+    });
+    expect(reconnectMessages.some((m) => typeof m === "object" && m !== null && "error" in m)).toBe(
+      false,
+    );
+
+    // Active drag transaction and unsaved entity edits survived untouched.
+    expect(client.state.status.busy).not.toBeNull();
+    expect(heroX()).toBe(42);
+    await drag.commit();
+    expect(client.state.status.busy).toBeNull();
+  } finally {
+    reconnectWs?.close();
+    ws.close();
+    close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("POST /_editor/code/rebuild enforces auth and reports build success or failure explicitly", async () => {
+  const project = join(root, "rebuild-route");
+  const files = {
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "rebuild-route" }),
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
+
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const origin = new URL(url).origin;
+
+  try {
+    const badMethod = await fetch(`${origin}/_editor/code/rebuild`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(badMethod.status).toBe(405);
+    expect(badMethod.headers.get("cache-control")).toBe("no-store");
+
+    const unauthorized = await fetch(`${origin}/_editor/code/rebuild`, {
+      method: "POST",
+      headers: { Origin: origin, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(unauthorized.status).toBe(403);
+    expect(unauthorized.headers.get("cache-control")).toBe("no-store");
+
+    const badOrigin = await fetch(`${origin}/_editor/code/rebuild`, {
+      method: "POST",
+      headers: {
+        Origin: "http://evil.example",
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(badOrigin.status).toBe(403);
+    expect(badOrigin.headers.get("cache-control")).toBe("no-store");
+
+    const excessField = await fetch(`${origin}/_editor/code/rebuild`, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ extra: 1 }),
+    });
+    expect(excessField.status).toBe(400);
+    expect(excessField.headers.get("cache-control")).toBe("no-store");
+
+    // Concurrent rebuild requests coalesce and each caller gets its own independent 200 JSON response
+    const [ok1, ok2] = await Promise.all([
+      fetch(`${origin}/_editor/code/rebuild`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+      fetch(`${origin}/_editor/code/rebuild`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+    ]);
+    expect(ok1.status).toBe(200);
+    expect(ok2.status).toBe(200);
+    expect(ok1.headers.get("cache-control")).toBe("no-store");
+    expect(ok2.headers.get("cache-control")).toBe("no-store");
+    expect(await ok1.json()).toEqual({ ok: true, pendingSave: false });
+    expect(await ok2.json()).toEqual({ ok: true, pendingSave: false });
+
+    // Corrupt takten.json and verify rebuild refreshes projectService and fails with 500
+    await Bun.write(join(project, "takten.json"), "{ broken json");
+    const cfgErrRes = await fetch(`${origin}/_editor/code/rebuild`, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(cfgErrRes.status).toBe(500);
+    expect(cfgErrRes.headers.get("cache-control")).toBe("no-store");
+    const cfgErrBody = (await cfgErrRes.json()) as { ok: boolean; error: string };
+    expect(cfgErrBody.ok).toBe(false);
+    expect(cfgErrBody.error.length).toBeGreaterThan(0);
+
+    // Restore valid takten.json and break src/main.ts, then fix src/main.ts
+    await Bun.write(join(project, "takten.json"), files["takten.json"]);
+    await Bun.write(join(project, "src/main.ts"), "export const broken = ;\n");
+    const errRes = await fetch(`${origin}/_editor/code/rebuild`, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(errRes.status).toBe(500);
+    const body = (await errRes.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error.length).toBeGreaterThan(0);
+
+    // Closing while a rebuild is queued/running fails closed (503 or connection error), never 200
+    await Bun.write(join(project, "src/main.ts"), files["src/main.ts"]);
+    const closingRebuild = fetch(`${origin}/_editor/code/rebuild`, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    }).then(
+      (res) => res.status,
+      () => 503,
+    );
+    await stop?.();
+    const closingStatus = await closingRebuild;
+    expect(closingStatus).not.toBe(200);
+  } finally {
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+function assertBrandSvgFaviconHtml(html: string, cspHeader: string | null): string {
+  if (cspHeader !== null) expect(cspHeader).toContain("img-src 'self' data:");
+  expect(html).not.toContain('href="data:,"');
+  const match = /<link rel="icon" href="(data:image\/svg\+xml,[^"]+)"\s*\/>/.exec(html);
+  expect(match).not.toBeNull();
+  const decodedSvg = decodeURIComponent(match![1]!.slice("data:image/svg+xml,".length));
+  expect(decodedSvg).toContain("<svg ");
+  expect(decodedSvg).toContain('viewBox="0 0 64 64"');
+  expect(decodedSvg).toContain("#0C1118");
+  expect(decodedSvg).toContain("#22B8CF");
+  return match![1]!;
+}
+
+test("normal, failure, and overview editor HTML pages share the Scheme A vector favicon allowed by CSP", async () => {
+  const overviewHref = assertBrandSvgFaviconHtml(OVERVIEW_HTML, null);
+  const normalProject = join(root, "favicon-normal");
+  for (const [path, text] of Object.entries({
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "favicon-normal" }),
+  })) {
+    await Bun.write(join(normalProject, path), text);
+  }
+  const normalEnv = await createEditorTestHost(normalProject);
+  const normalOpened = await openEditor(normalEnv.host, 0);
+  let normalHref = "";
+  try {
+    const res = await fetch(new URL(normalOpened.url).origin);
+    expect(res.status).toBe(200);
+    normalHref = assertBrandSvgFaviconHtml(
+      await res.text(),
+      res.headers.get("content-security-policy"),
+    );
+    expect(normalHref).toBe(overviewHref);
+  } finally {
+    await normalOpened.stop?.();
+    await normalEnv.dispose();
+  }
+
+  const brokenProject = join(root, "favicon-failure");
+  for (const [path, text] of Object.entries({
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "favicon-failure" }),
+    "src/main.ts": "export const broken = (;\n",
+  })) {
+    await Bun.write(join(brokenProject, path), text);
+  }
+  const brokenEnv = await createEditorTestHost(brokenProject);
+  const brokenOpened = await openEditor(brokenEnv.host, 0);
+  try {
+    const res = await fetch(new URL(brokenOpened.url).origin);
+    expect(res.status).toBe(500);
+    const failureHref = assertBrandSvgFaviconHtml(
+      await res.text(),
+      res.headers.get("content-security-policy"),
+    );
+    expect(failureHref).toBe(normalHref);
+  } finally {
+    await brokenOpened.stop?.();
+    await brokenEnv.dispose();
+  }
+});
+
+test("desktopBridge enables desktop WS hello, menu command push, and authenticated POST /_editor/desktop/action while Web mode refuses it", async () => {
+  const webProject = join(root, "desktop-bridge-web");
+  const desktopProject = join(root, "desktop-bridge-desktop");
+  for (const project of [webProject, desktopProject]) {
+    for (const [path, text] of Object.entries({
+      ...FILES,
+      "takten.json": JSON.stringify({ name: "bridge-test" }),
+    })) {
+      await Bun.write(join(project, path), text);
+    }
+  }
+
+  // Keep CSP strictly unchanged.
+  expect(buildEditorCsp("http://127.0.0.1:4310").meta).toBe(
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:4310 data: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'",
+  );
+
+  // 1. Web mode (desktopBridge omitted): no desktop flag in hello, POST /_editor/desktop/action refuses with 404.
+  const webEnv = await createEditorTestHost(webProject);
+  const webOpened = await openEditor(webEnv.host, 0);
+  const webOrigin = new URL(webOpened.url).origin;
+  const webMessages: unknown[] = [];
+  const webWs = new WebSocket(`${webOrigin.replace("http", "ws")}/_editor/code`, {
+    protocols: [...codeWsProtocols(webOpened.token)],
+    headers: { origin: webOrigin },
+  } as never);
+  webWs.onmessage = ({ data }) => webMessages.push(JSON.parse(data as string));
+
+  try {
+    const deadline = Date.now() + 15_000;
+    while (webMessages.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    expect(webMessages[0]).toMatchObject({ clearError: true });
+    expect("desktop" in (webMessages[0] as Record<string, unknown>)).toBe(false);
+
+    const webActionRes = await fetch(`${webOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: webOrigin,
+        Authorization: `Bearer ${webOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "OpenLauncher" }),
+    });
+    expect(webActionRes.status).toBe(404);
+  } finally {
+    webWs.close();
+    await webOpened.stop?.();
+    await webEnv.dispose();
+  }
+
+  // 2. Desktop mode (desktopBridge provided): hello has desktop: true, menu commands push over WS, POST validates auth + PageAction schema.
+  const actions: PageAction[] = [];
+  const listeners = new Set<(command: string) => void>();
+  let unsubscribed = false;
+
+  const desktopEnv = await createEditorTestHost(desktopProject);
+  const desktopOpened = await openEditor(desktopEnv.host, 0, {
+    desktopBridge: {
+      onPageAction: (action) => actions.push(action),
+      subscribeMenuCommand: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          unsubscribed = true;
+        };
+      },
+    },
+  });
+  const desktopOrigin = new URL(desktopOpened.url).origin;
+  const desktopMessages: unknown[] = [];
+  const desktopWs = new WebSocket(`${desktopOrigin.replace("http", "ws")}/_editor/code`, {
+    protocols: [...codeWsProtocols(desktopOpened.token)],
+    headers: { origin: desktopOrigin },
+  } as never);
+  desktopWs.onmessage = ({ data }) => desktopMessages.push(JSON.parse(data as string));
+
+  try {
+    const deadline = Date.now() + 15_000;
+    while (desktopMessages.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    expect(desktopMessages[0]).toMatchObject({ clearError: true, desktop: true });
+
+    for (const listener of listeners) listener("edit.undo");
+    const menuDeadline = Date.now() + 15_000;
+    while (
+      !desktopMessages.some(
+        (m) =>
+          typeof m === "object" && m !== null && (m as { type?: string }).type === "desktopMenu",
+      ) &&
+      Date.now() < menuDeadline
+    ) {
+      await Bun.sleep(10);
+    }
+    expect(desktopMessages).toContainEqual({ type: "desktopMenu", command: "edit.undo" });
+
+    // Auth checks
+    const noAuth = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: { Origin: desktopOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ _tag: "OpenLauncher" }),
+    });
+    expect(noAuth.status).toBe(403);
+
+    const badOrigin = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: "http://evil.example",
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "OpenLauncher" }),
+    });
+    expect(badOrigin.status).toBe(403);
+
+    // Invalid payloads rejected by PageAction Schema
+    const badPath = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "Reveal", path: ".takten/secret.ts" }),
+    });
+    expect(badPath.status).toBe(400);
+
+    const badExcess = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "OpenLauncher", extra: true }),
+    });
+    expect(badExcess.status).toBe(400);
+
+    const badMetrics = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "SetTitlebarMetrics", barHeight: 10 }),
+    });
+    expect(badMetrics.status).toBe(400);
+
+    const malformedJson = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{bad json",
+    });
+    expect(malformedJson.status).toBe(400);
+
+    const oversizedJson = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "SetTitle", title: "x".repeat(70_000), unsaved: false }),
+    });
+    expect(oversizedJson.status).toBe(413);
+
+    const unknownTag = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "DeleteDisk" }),
+    });
+    expect(unknownTag.status).toBe(400);
+
+    for (const badRevealPath of [
+      "../escape.ts",
+      ".git/config",
+      "src\\main.ts",
+      "src/\u0000main.ts",
+    ]) {
+      const badReveal = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+        method: "POST",
+        headers: {
+          Origin: desktopOrigin,
+          Authorization: `Bearer ${desktopOpened.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ _tag: "Reveal", path: badRevealPath }),
+      });
+      expect(badReveal.status).toBe(400);
+    }
+    expect(actions).toEqual([]);
+
+    // Valid actions accepted and forwarded
+    const validReveal = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "Reveal", path: "src/main.ts" }),
+    });
+    expect(validReveal.status).toBe(200);
+    expect(validReveal.headers.get("cache-control")).toBe("no-store");
+
+    const validMetrics = await fetch(`${desktopOrigin}/_editor/desktop/action`, {
+      method: "POST",
+      headers: {
+        Origin: desktopOrigin,
+        Authorization: `Bearer ${desktopOpened.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ _tag: "SetTitlebarMetrics", barHeight: 40 }),
+    });
+    expect(validMetrics.status).toBe(200);
+
+    expect(actions).toEqual([
+      { _tag: "Reveal", path: "src/main.ts" },
+      { _tag: "SetTitlebarMetrics", barHeight: 40 },
+    ]);
+  } finally {
+    desktopWs.close();
+    await desktopOpened.stop?.();
+    await desktopEnv.dispose();
+  }
+  expect(unsubscribed).toBe(true);
+});
+
+test("editor page wires codeLoaders into entry bundle and exposes asset/scene subpackages only in PlayRun metadata", async () => {
+  const dir = join(root, "subpackages-wiring");
+  const files = {
+    "takten.json": JSON.stringify(
+      {
+        name: "subpkg-demo",
+        plugins: [
+          {
+            use: "@takten/build/subpackages",
+            config: {
+              entries: { play: "src/playSubpackage.ts" },
+            },
+          },
+        ],
+        subpackages: {
+          sfx: { assets: ["audio/sfx/**"] },
+          scenes: { scenes: ["scenes/coop.scene"] },
+        },
+      },
+      null,
+      2,
+    ),
+    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2),
+    "src/playSubpackage.ts": `export const playMarker = "loaded-play-subpackage";\n`,
+    "src/main.ts": `import { createApp } from "@takten/core";
+import { requireSubpackage } from "@project/subpackages";
+import { Effect } from "effect";
+export const inputs = [];
+export const getMarker = () => requireSubpackage("play").playMarker;
+export const configure = (options) => Effect.succeed(createApp(options));
+`,
+    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform);
+`,
+    "scenes/main.scene": `{"entities":{}}`,
+    "scenes/coop.scene": `{"entities":{}}`,
+    "assets/audio/sfx/hit.txt": "hit-sound",
+    "assets/ui/logo.txt": "logo-data",
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+
+  const env = await createEditorTestHost(dir);
+  const opened = await openEditor(env.host, 0);
+  const { origin } = new URL(opened.url);
+  const headers = { Authorization: `Bearer ${opened.token}` };
+  const messages: unknown[] = [];
+  const ws = new WebSocket(`${origin.replace("http", "ws")}/_editor/code`, {
+    protocols: [...codeWsProtocols(opened.token)],
+    headers: { origin },
+  } as never);
+  ws.onmessage = ({ data }) => {
+    messages.push(JSON.parse(data as string));
+  };
+
+  try {
+    const html = await (await fetch(origin)).text();
+    const scriptMatch = /src="(\/code\/[^"]+)"/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    const bundleText = await (await fetch(`${origin}${scriptMatch![1]}`)).text();
+    expect(bundleText).toContain("codeLoaders");
+    expect(bundleText).toContain("loaded-play-subpackage");
+
+    const state1 = (await (
+      await fetch(`${origin}/api/content/state`, { headers })
+    ).json()) as EditorContentStateResponse;
+    // EditView snapshot.subpackages stays restricted to tables/locales (no asset/scene load gates in EditView).
+    expect(state1.snapshot.subpackages).toEqual({});
+    expect(state1.snapshot.assetSubpackages).toEqual({ "audio/sfx/hit.txt": "sfx" });
+    expect(state1.snapshot.sceneSubpackages).toEqual({ "scenes/coop.scene": "scenes" });
+
+    messages.length = 0;
+    await Bun.write(join(dir, "assets/audio/sfx/boom.txt"), "boom-sound");
+    const deadline = Date.now() + 10_000;
+    while (
+      Date.now() < deadline &&
+      !messages.some(
+        (m) =>
+          typeof m === "object" &&
+          m !== null &&
+          "contentUpdated" in m &&
+          (m as { readonly contentUpdated?: boolean }).contentUpdated === true,
+      )
+    ) {
+      await Bun.sleep(20);
+    }
+
+    const state2 = (await (
+      await fetch(`${origin}/api/content/state`, { headers })
+    ).json()) as EditorContentStateResponse;
+    expect(state2.snapshot.assetSubpackages).toEqual({
+      "audio/sfx/boom.txt": "sfx",
+      "audio/sfx/hit.txt": "sfx",
+    });
+  } finally {
+    ws.close();
+    await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("asset-only path changes omit clearError and preserve told while code-hash-verified content updates send clearError: true", async () => {
+  const dir = join(root, "asset-clear-error-guard");
+  const validMain = `import { createApp } from "@takten/core";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = (options) => Effect.succeed(createApp(options));
+`;
+  const files = {
+    "takten.json": JSON.stringify(
+      {
+        name: "asset-clear-error-guard",
+        i18n: { dir: "locales", source: "zh-CN", locales: [] },
+        subpackages: { sfx: { assets: ["audio/sfx/**"] } },
+      },
+      null,
+      2,
+    ),
+    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2),
+    "src/main.ts": validMain,
+    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform);
+`,
+    "scenes/main.scene": `{"entities":{}}`,
+    "locales/zh-CN.messages": JSON.stringify({ hello: "Hello" }, null, 2) + "\n",
+    "assets/audio/sfx/hit.txt": "hit-sound",
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+
+  const env = await createEditorTestHost(dir);
+  const opened = await openEditor(env.host, 0);
+  const { origin } = new URL(opened.url);
+  const messages: Record<string, unknown>[] = [];
+  const connectWs = (sink: unknown[]) => {
+    const sock = new WebSocket(`${origin.replace("http", "ws")}/_editor/code`, {
+      protocols: [...codeWsProtocols(opened.token)],
+      headers: { origin },
+    } as never);
+    sock.onmessage = ({ data }) => {
+      const parsed = JSON.parse(data as string) as unknown;
+      if (typeof parsed === "object" && parsed !== null) sink.push(parsed);
+      else sink.push({ raw: parsed });
+    };
+    return sock;
+  };
+  const until = async (pred: () => boolean) => {
+    const deadline = Date.now() + 25_000;
+    while (Date.now() < deadline && !pred()) await Bun.sleep(20);
+    if (!pred()) {
+      throw new Error(`until timeout: messages=${JSON.stringify(messages)}`);
+    }
+  };
+
+  const ws1 = connectWs(messages);
+  const { client, close: closeSession } = await env.openSession();
+  try {
+    await until(() => messages.some((m) => "buildId" in m));
+
+    // 1. Active build error (`told = { error: "..." }`): adding an asset must NOT send clearError or wipe told.
+    messages.length = 0;
+    await Bun.write(join(dir, "src/main.ts"), "export const broken = (;\n");
+    await until(() => messages.some((m) => typeof m["error"] === "string"));
+
+    messages.length = 0;
+    await Bun.write(join(dir, "assets/audio/sfx/boom.txt"), "boom-sound");
+    await until(() => messages.some((m) => m["contentUpdated"] === true));
+    const assetMsgOnError = messages.find((m) => m["contentUpdated"] === true)!;
+    expect(assetMsgOnError["clearError"]).toBeUndefined();
+
+    const probe1: Record<string, unknown>[] = [];
+    const wsProbe1 = connectWs(probe1);
+    try {
+      await until(() => probe1.some((m) => typeof m["error"] === "string"));
+    } finally {
+      wsProbe1.close();
+    }
+
+    // 2. Restore valid main (same-build recovery clears banner without reload), hold unsaved scene edits, edit main -> `told = { error: null }`.
+    messages.length = 0;
+    await Bun.write(join(dir, "src/main.ts"), validMain);
+    await until(() =>
+      messages.some((m) => m["contentUpdated"] === true && m["clearError"] === true),
+    );
+
+    await client.run("entity.create", { file: "scenes/main.scene", entity: "pending" });
+    messages.length = 0;
+    await Bun.write(join(dir, "src/main.ts"), `${validMain}export const extraFlag = 1;\n`);
+    await until(() => messages.some((m) => m["error"] === null));
+
+    // Adding an asset while waiting for unsaved edits must keep `told = { error: null }` so saving later still reloads.
+    messages.length = 0;
+    await Bun.write(join(dir, "assets/audio/sfx/pending.txt"), "pending-sound");
+    await until(() => messages.some((m) => m["contentUpdated"] === true));
+    const assetMsgOnPending = messages.find((m) => m["contentUpdated"] === true)!;
+    expect(assetMsgOnPending["clearError"]).toBeUndefined();
+
+    messages.length = 0;
+    await client.request({ type: "save" });
+    await until(() => messages.some((m) => m["raw"] === "reload"));
+
+    // 3. Managed i18n edit (`needsCodeHashCheck === true`) verifies code hash and sends `clearError: true`.
+    messages.length = 0;
+    await Bun.write(
+      join(dir, "locales/zh-CN.messages"),
+      JSON.stringify({ hello: "Hi" }, null, 2) + "\n",
+    );
+    await until(() => messages.some((m) => m["contentUpdated"] === true));
+    const i18nMsg = messages.find((m) => m["contentUpdated"] === true)!;
+    expect(i18nMsg["clearError"]).toBe(true);
+  } finally {
+    ws1.close();
+    closeSession();
+    await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("editor page merges auto-discovered defineComponent exports into client registry and passes declared subpackages", async () => {
+  const dir = join(root, "discovered-components-editor-page");
+  const files = {
+    "takten.json": JSON.stringify(
+      {
+        name: "discovered-demo",
+        subpackages: {
+          sfx: ["audio/sfx/**"],
+          art: { assets: ["art/**"] },
+        },
+      },
+      null,
+      2,
+    ),
+    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2),
+    "src/components.ts": `import { defineComponent, f32 } from "@takten/ecs";
+export const InlineStats = defineComponent("InlineStats", { hp: f32(10) });
+`,
+    "src/main.ts": `import { createApp } from "@takten/core";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = (options) => Effect.succeed(createApp(options));
+`,
+    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform);
+`,
+    "prefabs/hero.prefab": JSON.stringify(
+      { root: "hero", entities: { hero: { InlineStats: { hp: 25 } } } },
+      null,
+      2,
+    ),
+    "scenes/main.scene": JSON.stringify(
+      { entities: { hero: { prefab: "prefabs/hero" } } },
+      null,
+      2,
+    ),
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+
+  const env = await createEditorTestHost(dir);
+  const opened = await openEditor(env.host, 0);
+  const { origin } = new URL(opened.url);
+  try {
+    const html = await (await fetch(origin)).text();
+    const scriptMatch = /src="(\/code\/[^"]+)"/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    const bundleText = await (await fetch(`${origin}${scriptMatch![1]}`)).text();
+    expect(bundleText.includes("InlineStats")).toBe(true);
+    expect(bundleText.includes("mergeDiscoveredComponents")).toBe(true);
+    expect(/subpackages:\s*\[\s*"sfx",\s*"art"\s*\]/.test(bundleText)).toBe(true);
+  } finally {
+    await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("editor page bundle instruments project .tsx files with jsxDEV debugSource while preserving auto-reactivity", async () => {
+  const dir = join(root, "play-tsx-debug-source");
+  const files = {
+    "takten.json": JSON.stringify({ name: "play-tsx-debug-source" }, null, 2),
+    "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2),
+    "src/hud.tsx":
+      [
+        `import { Box, signal, Text } from "@takten/ui";`,
+        `const hp = signal(100);`,
+        `export function Hud() {`,
+        `  return (`,
+        `    <Box sourceId="hud-root" style={{ width: 200, height: 60 }}>`,
+        `      <Text sourceId="hud-hp">{hp()}</Text>`,
+        `    </Box>`,
+        `  );`,
+        `}`,
+      ].join("\n") + "\n",
+    "src/main.ts": `import { createApp } from "@takten/core";
+import { Effect } from "effect";
+export { Hud } from "./hud";
+export const inputs = [];
+export const configure = (options) => Effect.succeed(createApp(options));
+`,
+    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(transform);
+`,
+    "scenes/main.scene": JSON.stringify({ entities: {} }, null, 2),
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+
+  const env = await createEditorTestHost(dir);
+  const opened = await openEditor(env.host, 0);
+  const { origin } = new URL(opened.url);
+  try {
+    const html = await (await fetch(origin)).text();
+    const scriptMatch = /src="(\/code\/[^"]+)"/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    const bundleText = await (await fetch(`${origin}${scriptMatch![1]}`)).text();
+    expect(bundleText).toContain('fileName: "src/hud.tsx"');
+    expect(bundleText).toContain("lineNumber: 5");
+    expect(bundleText).toContain("columnNumber: 5");
+    // Auto-reactive child wrapping `() => hp()` is preserved alongside debugSource.
+    expect(bundleText).toMatch(/\(\)\s*=>\s*hp\(\)/);
+  } finally {
+    await opened.stop?.();
+    await env.dispose();
+  }
+});

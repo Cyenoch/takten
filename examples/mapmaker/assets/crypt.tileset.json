@@ -1,0 +1,14 @@
+{
+  "grid": {
+    "shape": "square",
+    "width": 64,
+    "height": 64
+  },
+  "sources": {
+    "1": {
+      "texture": "crypt.png",
+      "columns": 5,
+      "rows": 1
+    }
+  }
+}

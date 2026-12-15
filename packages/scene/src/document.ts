@@ -1,0 +1,535 @@
+import { DocumentError, jsonPointer, type DocumentIssue } from "./errors";
+import { documentKind, isEntityPath, isLocalId, isPrefabRef, isReservedKey } from "./ids";
+import {
+  changedKeys,
+  isDocumentValue,
+  isObject,
+  own,
+  sortedKeys,
+  stringifyCanonical,
+  type JsonObject,
+  type JsonValue,
+} from "./json";
+import {
+  isOmittable,
+  normalizeField,
+  type ComponentRegistry,
+  type ComponentType,
+} from "./registry";
+
+/**
+ * A scene or prefab in memory: the canonical JSON of the file without `versions`, with every component
+ * at its current version. Never mutated; editing produces a new object that shares unchanged parts.
+ */
+export type SourceDocument = JsonObject;
+export type DocumentSet = ReadonlyMap<string, SourceDocument>;
+
+/** An entity as written: `parent` plus components, or `parent`, `prefab` and an instance layer. */
+export type EntitySource = JsonObject;
+
+type Fields = JsonObject;
+export type ComponentMap = Readonly<Record<string, Fields>>;
+
+/** Declared UI screen/overlay entry on a `.scene` document. */
+export interface SceneUiDeclaration {
+  readonly id: string;
+  readonly layer?: string;
+  readonly order?: number;
+  readonly props?: JsonObject;
+}
+
+// The shape of a SourceDocument is checked when it is created, so these only give it types.
+
+export function entitiesOf(doc: SourceDocument): Readonly<Record<string, EntitySource>> {
+  return (own(doc, "entities") ?? {}) as Record<string, EntitySource>;
+}
+
+export function uiOf(doc: SourceDocument): Readonly<Record<string, SceneUiDeclaration>> {
+  return (own(doc, "ui") ?? {}) as unknown as Readonly<Record<string, SceneUiDeclaration>>;
+}
+
+export function textOf(
+  object: JsonObject,
+  key: "parent" | "prefab" | "base" | "root",
+): string | undefined {
+  return own(object, key) as string | undefined;
+}
+
+export function componentsOf(entity: EntitySource): ComponentMap {
+  const out: Record<string, Fields> = {};
+  for (const key of sortedKeys(entity)) {
+    if (!isReservedKey(key)) out[key] = entity[key] as Fields;
+  }
+  return out;
+}
+
+/** The changes an instance (or a variant prefab) makes to the prefab it comes from. */
+export interface Layer {
+  readonly overrides: Readonly<Record<string, ComponentMap>>;
+  /** With `parent`: a new entity. Without: components added to an entity of the prefab. */
+  readonly added: Readonly<Record<string, EntitySource>>;
+  readonly removed: Readonly<Record<string, true | Readonly<Record<string, true>>>>;
+}
+
+export function layerOf(source: JsonObject): Layer {
+  return {
+    overrides: own(source, "overrides") ?? {},
+    added: own(source, "added") ?? {},
+    removed: own(source, "removed") ?? {},
+  } as unknown as Layer;
+}
+
+class Reader {
+  readonly issues: DocumentIssue[] = [];
+
+  constructor(
+    private readonly file: string,
+    private readonly registry: ComponentRegistry,
+    /** Versions the file was written with; null when the document is already current. */
+    private readonly versions: Readonly<Record<string, number>> | null,
+  ) {}
+
+  fail(path: readonly string[], message: string): void {
+    this.issues.push({ file: this.file, path: jsonPointer(path), message });
+  }
+
+  private object(path: readonly string[], value: unknown): JsonObject {
+    if (isObject(value)) return value;
+    this.fail(path, "expected an object");
+    return {};
+  }
+
+  private component(path: readonly string[], name: string): ComponentType | undefined {
+    const type = this.registry.get(name);
+    if (!type) this.fail(path, `unknown component "${name}"`);
+    return type;
+  }
+
+  fields(path: readonly string[], type: ComponentType, raw: unknown, mode: "full" | "override") {
+    let written = this.object(path, raw);
+    for (let v = own(this.versions ?? undefined, type.name) ?? 1; this.versions; v++) {
+      const migrate = type.migrations[v];
+      if (v >= type.version || !migrate) break;
+      written = migrate(written);
+    }
+    const out: Record<string, JsonValue> = {};
+    for (const name of sortedKeys(written)) {
+      const at = [...path, name];
+      const field = type.fields.get(name);
+      const unknown = written[name];
+      if (!field && mode === "override" && isDocumentValue(unknown)) {
+        // Kept so that nothing is lost; `resolveDocument` reports it as an orphan.
+        if (!isObject(unknown) || Object.keys(unknown).length > 0) out[name] = unknown;
+        continue;
+      }
+      if (!field) {
+        this.fail(at, `${type.name} has no field "${name}"`);
+        continue;
+      }
+      const value = normalizeField(field, written[name], mode, (message, item) =>
+        this.fail(item === undefined ? at : [...at, item], message),
+      );
+      if (value === undefined) continue;
+      // An override equal to the default still overrides a different value in the prefab.
+      if (mode === "full" && isOmittable(field, value)) continue;
+      if (mode === "override" && isObject(value) && Object.keys(value).length === 0) continue;
+      out[name] = value;
+    }
+    return out;
+  }
+
+  private components(path: readonly string[], raw: JsonObject, out: Record<string, JsonValue>) {
+    for (const name of sortedKeys(raw)) {
+      if (isReservedKey(name)) continue;
+      const type = this.component([...path, name], name);
+      if (type) out[name] = this.fields([...path, name], type, raw[name], "full");
+    }
+  }
+
+  private prefabRef(path: readonly string[], value: unknown): string {
+    if (typeof value === "string" && isPrefabRef(value)) return value;
+    this.fail(path, `expected a prefab path such as "prefabs/slime" (no extension)`);
+    return "";
+  }
+
+  entity(path: readonly string[], raw: unknown): EntitySource {
+    const source = this.object(path, raw);
+    const out: Record<string, JsonValue> = {};
+    const parent = own(source, "parent");
+    if (parent !== undefined) {
+      if (typeof parent === "string" && isEntityPath(parent)) out["parent"] = parent;
+      else this.fail([...path, "parent"], "expected an entity id");
+    }
+    if (Object.hasOwn(source, "prefab")) {
+      out["prefab"] = this.prefabRef([...path, "prefab"], source["prefab"]);
+      for (const key of sortedKeys(source)) {
+        if (isReservedKey(key)) continue;
+        this.fail([...path, key], `an instance changes components through "overrides" and "added"`);
+      }
+      this.layer(path, source, out);
+      return out;
+    }
+    for (const key of ["overrides", "added", "removed"]) {
+      if (Object.hasOwn(source, key))
+        this.fail([...path, key], `only an instance can have "${key}"`);
+    }
+    this.components(path, source, out);
+    return out;
+  }
+
+  entityMap(path: readonly string[], raw: unknown): Record<string, EntitySource> {
+    const source = this.object(path, raw);
+    const out: Record<string, EntitySource> = {};
+    for (const id of sortedKeys(source)) {
+      if (!isLocalId(id)) {
+        this.fail([...path, id], `"${id}" is not a valid id (letters, digits, "-" and "_")`);
+      } else {
+        out[id] = this.entity([...path, id], source[id]);
+      }
+    }
+    return out;
+  }
+
+  /** Reads `overrides`, `added` and `removed`; whatever says nothing is left out. */
+  layer(path: readonly string[], source: JsonObject, out: Record<string, JsonValue>): void {
+    const read = (
+      section: "overrides" | "added" | "removed",
+      one: (at: readonly string[], key: string, value: unknown) => JsonValue,
+    ) => {
+      if (!Object.hasOwn(source, section)) return;
+      const raw = this.object([...path, section], source[section]);
+      const kept: Record<string, JsonValue> = {};
+      for (const key of sortedKeys(raw)) {
+        const at = [...path, section, key];
+        if (!isEntityPath(key)) {
+          this.fail(at, `"${key}" is not an entity id`);
+          continue;
+        }
+        const value = one(at, key, raw[key]);
+        if (!isObject(value) || Object.keys(value).length > 0) kept[key] = value;
+      }
+      if (Object.keys(kept).length > 0) out[section] = kept;
+    };
+
+    read("added", (at, key, value) => {
+      const raw = this.object(at, value);
+      if (Object.hasOwn(raw, "parent")) {
+        if (!isLocalId(key)) this.fail(at, `a new entity needs a single id, not a path`);
+        return this.entity(at, raw);
+      }
+      const components: Record<string, JsonValue> = {};
+      for (const reserved of sortedKeys(raw).filter(isReservedKey)) {
+        this.fail([...at, reserved], `a new entity needs a "parent"`);
+      }
+      this.components(at, raw, components);
+      return components;
+    });
+
+    read("overrides", (at, _key, value) => {
+      const raw = this.object(at, value);
+      const components: Record<string, JsonValue> = {};
+      for (const name of sortedKeys(raw)) {
+        const type = this.component([...at, name], name);
+        if (!type) continue;
+        const fields = this.fields([...at, name], type, raw[name], "override");
+        if (Object.keys(fields).length > 0) components[name] = fields;
+      }
+      return components;
+    });
+
+    read("removed", (at, _key, value) => {
+      if (value === true) return true;
+      const raw = this.object(at, value);
+      for (const name of sortedKeys(raw)) {
+        if (raw[name] !== true) this.fail([...at, name], "expected true");
+      }
+      return raw;
+    });
+  }
+
+  private checkUiProps(path: readonly string[], raw: unknown): JsonObject {
+    const source = this.object(path, raw);
+    const out: Record<string, JsonValue> = {};
+    for (const key of sortedKeys(source)) {
+      const at = [...path, key];
+      const value = source[key];
+      if (isObject(value)) {
+        out[key] = this.checkUiProps(at, value);
+      } else if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))
+      ) {
+        out[key] = value === 0 ? 0 : value;
+      } else {
+        this.fail(
+          at,
+          Array.isArray(value)
+            ? "documents have no arrays; use a keyed object instead"
+            : "expected a finite JSON value",
+        );
+      }
+    }
+    return out;
+  }
+
+  private uiEntry(path: readonly string[], raw: unknown): JsonObject {
+    const source = this.object(path, raw);
+    const allowed = ["id", "layer", "order", "props"];
+    for (const key of sortedKeys(source)) {
+      if (!allowed.includes(key)) {
+        this.fail([...path, key], `unexpected key; expected ${allowed.join(", ")}`);
+      }
+    }
+    const out: Record<string, JsonValue> = {};
+    const id = own(source, "id");
+    if (typeof id === "string" && id.length > 0) {
+      out["id"] = id;
+    } else {
+      this.fail([...path, "id"], "expected a non-empty UI screen/overlay id");
+    }
+    if (Object.hasOwn(source, "layer")) {
+      const layer = source["layer"];
+      if (typeof layer === "string" && layer.length > 0) out["layer"] = layer;
+      else this.fail([...path, "layer"], "expected a non-empty layer name");
+    }
+    if (Object.hasOwn(source, "order")) {
+      const order = source["order"];
+      if (typeof order === "number" && Number.isFinite(order)) {
+        const normalized = order === 0 ? 0 : order;
+        if (normalized !== 0) out["order"] = normalized;
+      } else {
+        this.fail([...path, "order"], "expected a finite number");
+      }
+    }
+    if (Object.hasOwn(source, "props")) {
+      const props = this.checkUiProps([...path, "props"], source["props"]);
+      if (Object.keys(props).length > 0) out["props"] = props;
+    }
+    return out;
+  }
+
+  private uiMap(path: readonly string[], raw: unknown): Record<string, JsonObject> {
+    const source = this.object(path, raw);
+    const out: Record<string, JsonObject> = {};
+    for (const key of sortedKeys(source)) {
+      if (!isLocalId(key)) {
+        this.fail([...path, key], `"${key}" is not a valid id (letters, digits, "-" and "_")`);
+      } else {
+        out[key] = this.uiEntry([...path, key], source[key]);
+      }
+    }
+    return out;
+  }
+
+  document(raw: unknown): SourceDocument {
+    const source = this.object([], raw);
+    const out: Record<string, JsonValue> = {};
+    const isPrefab = documentKind(this.file) === "prefab";
+    const isVariant = isPrefab && Object.hasOwn(source, "base");
+    const allowed = isVariant
+      ? ["base", "overrides", "added", "removed"]
+      : isPrefab
+        ? ["root", "entities"]
+        : ["entities", "ui"];
+    for (const key of sortedKeys(source)) {
+      if (key === "versions" && this.versions) continue;
+      if (!allowed.includes(key))
+        this.fail([key], `unexpected key; expected ${allowed.join(", ")}`);
+    }
+    if (isVariant) {
+      out["base"] = this.prefabRef(["base"], source["base"]);
+      this.layer([], source, out);
+      return out;
+    }
+    const entities = this.entityMap(["entities"], own(source, "entities"));
+    out["entities"] = entities;
+    if (!isPrefab) {
+      if (Object.hasOwn(source, "ui")) {
+        const ui = this.uiMap(["ui"], source["ui"]);
+        if (Object.keys(ui).length > 0) out["ui"] = ui;
+      }
+      return out;
+    }
+    const root = own(source, "root");
+    if (typeof root !== "string" || !own(entities, root)) {
+      this.fail(["root"], "expected the id of one of the entities");
+      return out;
+    }
+    out["root"] = root;
+    for (const [id, entity] of Object.entries(entities)) this.prefabParent(id, entity, root);
+    return out;
+  }
+
+  prefabParent(id: string, entity: EntitySource, root: string): void {
+    const hasParent = Object.hasOwn(entity, "parent");
+    if (id === root && hasParent) this.fail(["entities", id, "parent"], "the root has no parent");
+    if (id !== root && !hasParent) {
+      this.fail(["entities", id], `every entity except the root "${root}" needs a "parent"`);
+    }
+  }
+}
+
+function assertKind(file: string): void {
+  if (documentKind(file) === null) {
+    const message = `a document file ends in ".scene" or ".prefab"`;
+    throw new DocumentError({ issues: [{ file, path: "", message }] });
+  }
+}
+
+function readVersions(
+  raw: unknown,
+  file: string,
+  registry: ComponentRegistry,
+): Record<string, number> {
+  const issues: DocumentIssue[] = [];
+  const out: Record<string, number> = {};
+  const source = isObject(raw) ? (own(raw, "versions") ?? {}) : {};
+  const fail = (path: string[], message: string) =>
+    issues.push({ file, path: jsonPointer(["versions", ...path]), message });
+  if (!isObject(source)) fail([], "expected an object");
+  else {
+    for (const [name, version] of Object.entries(source)) {
+      const current = registry.get(name)?.version;
+      if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+        fail([name], "expected a version number");
+      } else if (current !== undefined && version > current) {
+        fail([name], `written by a newer build (version ${version}, this build has ${current})`);
+      } else {
+        out[name] = version;
+      }
+    }
+  }
+  if (issues.length > 0) throw new DocumentError({ issues });
+  return out;
+}
+
+function read(
+  raw: unknown,
+  file: string,
+  registry: ComponentRegistry,
+  versions: Readonly<Record<string, number>> | null,
+): SourceDocument {
+  assertKind(file);
+  const reader = new Reader(file, registry, versions);
+  const doc = reader.document(raw);
+  if (reader.issues.length > 0) throw new DocumentError({ issues: reader.issues });
+  return doc;
+}
+
+/** Checks the JSON of a file, migrates its components and brings it into canonical form. */
+export function decodeDocument(
+  raw: unknown,
+  file: string,
+  registry: ComponentRegistry,
+): SourceDocument {
+  return read(raw, file, registry, readVersions(raw, file, registry));
+}
+
+/** Like `decodeDocument` for a document built in memory, whose components are already current. */
+export function normalizeDocument(
+  doc: unknown,
+  file: string,
+  registry: ComponentRegistry,
+): SourceDocument {
+  return read(doc, file, registry, null);
+}
+
+/**
+ * Ids of the entities that are not the same object in both, including new and deleted ones. Null if something
+ * else is different too, or if the document is a variant, which has no entities of its own.
+ */
+export function changedEntities(before: SourceDocument, after: SourceDocument): string[] | null {
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (key !== "entities" && own(before, key) !== own(after, key)) return null;
+  }
+  if (!Object.hasOwn(before, "entities") || !Object.hasOwn(after, "entities")) return null;
+  return changedKeys(entitiesOf(before), entitiesOf(after));
+}
+
+/** `normalizeDocument` for some entities of a document whose other parts are canonical already. */
+export function normalizeEntities(
+  doc: SourceDocument,
+  ids: readonly string[],
+  file: string,
+  registry: ComponentRegistry,
+): ReadonlyMap<string, EntitySource | undefined> {
+  const reader = new Reader(file, registry, null);
+  const entities = entitiesOf(doc);
+  const root = textOf(doc, "root");
+  const out = new Map<string, EntitySource | undefined>();
+  for (const id of ids) {
+    const entity = own(reader.entityMap(["entities"], pick(entities, id)), id);
+    if (entity && root !== undefined) reader.prefabParent(id, entity, root);
+    if (!entity && id === root) reader.fail(["root"], "expected the id of one of the entities");
+    out.set(id, entity);
+  }
+  if (reader.issues.length > 0) throw new DocumentError({ issues: reader.issues });
+  return out;
+}
+
+const pick = (entities: Readonly<Record<string, EntitySource>>, id: string): JsonObject => {
+  const entity = own(entities, id);
+  return entity === undefined ? {} : { [id]: entity };
+};
+
+export function parseDocument(
+  text: string,
+  file: string,
+  registry: ComponentRegistry,
+): SourceDocument {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (error) {
+    throw new DocumentError({
+      issues: [{ file, path: "", message: `not valid JSON: ${String(error)}` }],
+    });
+  }
+  return decodeDocument(raw, file, registry);
+}
+
+/** Calls `visit` for every place in a document that holds fields of a component. */
+export function eachComponentIn(
+  doc: SourceDocument,
+  visit: (name: string, fields: Fields, path: readonly string[]) => void,
+): void {
+  const layer = (source: JsonObject, path: readonly string[]) => {
+    const { overrides, added } = layerOf(source);
+    for (const [key, components] of Object.entries(overrides)) {
+      for (const [name, fields] of Object.entries(components)) {
+        visit(name, fields, [...path, "overrides", key, name]);
+      }
+    }
+    for (const [key, entity] of Object.entries(added)) visitEntity(entity, [...path, "added", key]);
+  };
+  const visitEntity = (entity: EntitySource, path: readonly string[]) => {
+    for (const [name, fields] of Object.entries(componentsOf(entity))) {
+      visit(name, fields, [...path, name]);
+    }
+    layer(entity, path);
+  };
+  for (const [id, entity] of Object.entries(entitiesOf(doc))) visitEntity(entity, ["entities", id]);
+  layer(doc, []);
+}
+
+/**
+ * The text of the file. `versions` lists the components that are past version 1.
+ * `serializeDocument(parseDocument(text))` returns `text` unchanged when it is already canonical.
+ */
+export function serializeDocument(
+  doc: SourceDocument,
+  file: string,
+  registry: ComponentRegistry,
+): string {
+  const canonical = normalizeDocument(doc, file, registry);
+  const versions: Record<string, number> = {};
+  eachComponentIn(canonical, (name) => {
+    const version = registry.get(name)?.version ?? 1;
+    if (version > 1) versions[name] = version;
+  });
+  return stringifyCanonical(
+    Object.keys(versions).length > 0 ? { ...canonical, versions } : canonical,
+  );
+}

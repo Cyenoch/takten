@@ -1,0 +1,481 @@
+import { EcsError, type EntityId, type World } from "@takten/ecs";
+import { angleDelta } from "@takten/math";
+
+import { MalformedMessage, type ByteReader, type ByteWriter } from "./bytes";
+import type { Delivery, Told } from "./delivery";
+import { Networked, type ReplicatedComponent } from "./replicationPlugin";
+import type { Values } from "./schemaCodec";
+import { sameBytes } from "./stream";
+import { HOST } from "./transport";
+
+/** Where news about a replica comes from, for playing it back in that machine's time. */
+export interface Source {
+  /** Milliseconds to add to our clock to get the sender's. */
+  clockOffset: number | undefined;
+  /** Milliseconds between its updates. */
+  interval: number;
+}
+
+interface Sample {
+  readonly time: number;
+  readonly values: Values;
+}
+
+export interface Replica {
+  readonly id: number;
+  readonly eid: EntityId;
+  readonly kind: number;
+  owner: number;
+  dead: boolean;
+  /**
+   * Goes up when the owner changes; on the wire modulo 256. Then the host's state counts, also for the old and the new
+   * owner, and what an owner wrote before is ignored.
+   */
+  headerVersion: number;
+  /** Per component: goes up with every change. */
+  readonly versions: number[];
+  /** Per component: its newest bytes, undefined while the entity lacks it. */
+  readonly data: (Uint8Array | undefined)[];
+  /** Per component, on our clock: when it last changed, and since when it has been changing with every update. */
+  readonly changedAt: number[];
+  readonly movingSince: number[];
+  /** Goes up with every jump, modulo 256, and the last value that came with each component. */
+  jumps: number;
+  readonly seenJumps: number[];
+  /** Per component: what interpolation still needs, oldest first. Times are those of `source`. */
+  readonly samples: Sample[][];
+  source: Source | undefined;
+}
+
+const HEADER_SLOT = 15;
+/** Told to a peer that has the entity and should no longer: it was destroyed, or is not visible to them any more. */
+const GONE_SLOT = 14;
+const GONE_VERSION = 1;
+const keyOf = (id: number, slot: number) => id * 16 + slot;
+const FLAG_HEADER = 1;
+const FLAG_GONE = 2;
+const MAX_SAMPLES = 64;
+
+const onWire = ({ headerVersion }: Replica) => headerVersion & 0xff;
+
+/** A packet: when it was sent, on the sender's clock, and when it came, on ours. */
+export interface Arrival {
+  readonly time: number;
+  readonly now: number;
+}
+
+function clearSamples({ samples }: Replica): void {
+  for (const each of samples) each.length = 0;
+}
+
+/** Refuses what a player may not do to a component of their own entity. `values` is undefined if they removed it. */
+function checkClaim(
+  { def, isValid, optional }: ReplicatedComponent,
+  values: Values | undefined,
+  hasIt: boolean,
+): void {
+  if (!optional && hasIt !== (values !== undefined)) {
+    throw new MalformedMessage(`it ${hasIt ? "removed" : "added"} ${def.name}`);
+  }
+  if (values && isValid && !isValid(values)) {
+    throw new MalformedMessage(`an impossible ${def.name}`);
+  }
+}
+
+function forgetSlots(delivery: Delivery, id: number): void {
+  for (let slot = 0; slot <= HEADER_SLOT; slot++) delivery.forget(keyOf(id, slot));
+}
+
+/** The shared entities of one World, and their bytes on the wire. */
+export class Replicas {
+  readonly byId = new Map<number, Replica>();
+  private readonly byEntity = new Map<EntityId, Replica>();
+  private readonly recordBytes: number;
+  private scannedAt = 0;
+
+  constructor(
+    private readonly world: World,
+    private readonly components: readonly ReplicatedComponent[],
+  ) {
+    this.recordBytes = 13 + components.reduce((sum, c) => sum + 2 + c.codec.byteLength, 0);
+  }
+
+  of(eid: EntityId): Replica | undefined {
+    return this.byEntity.get(eid);
+  }
+
+  add(id: number, eid: EntityId, owner: number, kind: number): Replica {
+    this.world.add(eid, Networked, { id, owner, kind });
+    const replica: Replica = {
+      id,
+      eid,
+      kind,
+      owner,
+      dead: false,
+      headerVersion: 0,
+      versions: this.components.map(() => 0),
+      data: this.components.map(() => undefined),
+      changedAt: this.components.map(() => -Infinity),
+      movingSince: this.components.map(() => 0),
+      jumps: 0,
+      seenJumps: this.components.map(() => 0),
+      samples: this.components.map(() => []),
+      source: undefined,
+    };
+    this.byId.set(id, replica);
+    this.byEntity.set(eid, replica);
+    return replica;
+  }
+
+  /** Whoever gets or loses an entity may have missed something or have written to it: they get everything again. */
+  setOwner(replica: Replica, owner: number, concerned: Iterable<{ delivery: Delivery }>): void {
+    replica.owner = owner;
+    replica.headerVersion++;
+    // The host goes on from where it shows it. Another player's entity keeps moving to where the old owner left it, until
+    // news of the new owner comes.
+    if (owner === HOST) clearSamples(replica);
+    for (const { delivery } of concerned) {
+      this.components.forEach((_, slot) => delivery.forget(keyOf(replica.id, slot)));
+    }
+  }
+
+  /** Whether none of these peers has the entity any more. */
+  isForgettable({ id }: Replica, peers: Iterable<{ delivery: Delivery }>): boolean {
+    for (const { delivery } of peers) {
+      if (delivery.knows(keyOf(id, HEADER_SLOT)) || this.isLeaving(id, delivery)) return false;
+    }
+    return true;
+  }
+
+  /** Whether the peer still has to be told that the entity is gone. */
+  private isLeaving(id: number, delivery: Delivery): boolean {
+    const key = keyOf(id, GONE_SLOT);
+    if (delivery.has(key, GONE_VERSION)) delivery.forget(key);
+    return delivery.knows(key);
+  }
+
+  delete(replica: Replica): void {
+    this.byId.delete(replica.id);
+    this.byEntity.delete(replica.eid);
+  }
+
+  /** Clears clock source references and interpolation samples tied to a detached peer. */
+  detachSource(source: Source): void {
+    for (const replica of this.byId.values()) {
+      if (replica.source === source) {
+        replica.source = undefined;
+        clearSamples(replica);
+      }
+    }
+  }
+
+  /** Notes what changed on the entities that `player` decides about. */
+  scan(player: number, now: number): void {
+    for (const replica of this.byId.values()) {
+      if (replica.owner === player && !replica.dead) this.capture(replica, now);
+    }
+    this.scannedAt = now;
+  }
+
+  capture(replica: Replica, now: number): void {
+    const { world } = this;
+    if (!world.isAlive(replica.eid)) return;
+    this.components.forEach(({ def, codec }, i) => {
+      const bytes = world.has(replica.eid, def)
+        ? codec.encode(world.get(replica.eid, def), `entity ${replica.eid}`)
+        : undefined;
+      const known = replica.data[i];
+      if (bytes === known || (bytes && known && sameBytes(bytes, known))) return;
+      replica.data[i] = bytes;
+      (replica.versions[i] as number)++;
+      if ((replica.changedAt[i] as number) < this.scannedAt) {
+        replica.movingSince[i] = this.scannedAt;
+      }
+      replica.changedAt[i] = now;
+    });
+  }
+
+  /**
+   * Writes what a peer does not know yet, up to `budget` bytes, beginning with the replica after `cursor`.
+   * Returns the cursor for the next call.
+   */
+  write(
+    w: ByteWriter,
+    delivery: Delivery,
+    told: Told[],
+    options: {
+      /** The host (0) describes every entity, a client only its own and without header. */
+      readonly self: number;
+      readonly peerPlayer: number;
+      readonly cursor: number;
+      readonly budget: number;
+      readonly now: number;
+      readonly resendAfter: number;
+      /** Whether the peer gets an entity of somebody else. `had`: it has the entity now. */
+      readonly isVisible: ((eid: EntityId, had: boolean) => boolean) | undefined;
+    },
+  ): number {
+    const { self, peerPlayer, cursor, budget, now, resendAfter, isVisible } = options;
+    const isHost = self === HOST;
+    const all = [...this.byId.values()];
+    const limit = w.length + budget;
+    const countAt = w.reserve(1);
+    let count = 0;
+    let next = 0;
+    for (let i = 0; i < all.length; i++) {
+      const at = (cursor + i) % all.length;
+      const replica = all[at] as Replica;
+      if (count === 255 || (count > 0 && w.length + this.recordBytes > limit)) {
+        next = at;
+        break;
+      }
+      if (!isHost && replica.owner !== self) continue;
+      const headerKey = keyOf(replica.id, HEADER_SLOT);
+      const isDue = (slot: number, version: number) =>
+        delivery.isDue(keyOf(replica.id, slot), version, now, resendAfter);
+      if (isHost) {
+        const goneKey = keyOf(replica.id, GONE_SLOT);
+        const had = delivery.knows(headerKey);
+        const gets =
+          !replica.dead &&
+          (replica.owner === peerPlayer || !isVisible || isVisible(replica.eid, had));
+        if (!gets) {
+          if (had) {
+            forgetSlots(delivery, replica.id);
+            delivery.announce(goneKey);
+          }
+          if (!this.isLeaving(replica.id, delivery) || !isDue(GONE_SLOT, GONE_VERSION)) continue;
+          w.u32(replica.id).u8(FLAG_GONE);
+          told.push({ key: goneKey, version: GONE_VERSION });
+          count++;
+          continue;
+        }
+        // It came back. Whether the peer still has it or not, it gets everything again.
+        delivery.forget(goneKey);
+      }
+      const lacksHeader = isHost && !delivery.has(headerKey, replica.headerVersion);
+      // Its owner knows better, except while it does not know that it is the owner.
+      if (isHost && replica.owner === peerPlayer && !lacksHeader) continue;
+      let due = lacksHeader && isDue(HEADER_SLOT, replica.headerVersion);
+      let changed = 0;
+      let present = 0;
+      replica.versions.forEach((version, slot) => {
+        if (replica.data[slot]) present |= 1 << slot;
+        if (delivery.has(keyOf(replica.id, slot), version)) return;
+        if (isDue(slot, version)) due = true;
+        // An entity appears with everything it has.
+        else if (!lacksHeader) return;
+        changed |= 1 << slot;
+      });
+      if (!due) continue;
+      w.u32(replica.id).u8(isHost ? (lacksHeader ? FLAG_HEADER : 0) : onWire(replica));
+      if (lacksHeader) {
+        w.u8(replica.owner).u8(onWire(replica)).u16(replica.kind);
+        told.push({ key: headerKey, version: replica.headerVersion });
+      }
+      w.u16(changed).u16(present).u8(replica.jumps);
+      replica.data.forEach((bytes, slot) => {
+        if (!(changed & (1 << slot))) return;
+        if (bytes) w.raw(bytes);
+        if (bytes && this.isInterpolated(slot)) {
+          w.u16(Math.min(0xffff, Math.max(0, now - (replica.movingSince[slot] as number))));
+        }
+        told.push({ key: keyOf(replica.id, slot), version: replica.versions[slot] as number });
+      });
+      count++;
+    }
+    w.patchU8(countAt, count);
+    return next;
+  }
+
+  /** Reads one packet of a client, about the entities it owns. */
+  readFromClient(
+    r: ByteReader,
+    player: number,
+    source: Source,
+    delivery: Delivery,
+    { time, now }: Arrival,
+  ) {
+    for (let count = r.u8(); count > 0; count--) {
+      const replica = this.byId.get(r.u32());
+      // The owner may have changed while this was on its way, also to somebody else and back.
+      const version = r.u8();
+      const accepted =
+        replica?.owner === player && onWire(replica) === version && !replica.dead
+          ? replica
+          : undefined;
+      // Samples are in the time of their source.
+      if (accepted && accepted.source !== source) clearSamples(accepted);
+      if (accepted) accepted.source = source;
+      this.readComponents(r, accepted, delivery, { time, now, atOnce: false, isTrusted: false });
+    }
+  }
+
+  /** Reads one packet of the host. */
+  readFromHost(
+    r: ByteReader,
+    self: number,
+    source: Source,
+    delivery: Delivery,
+    { time, now }: Arrival,
+    onSpawn: (replica: Replica) => void,
+  ): void {
+    for (let count = r.u8(); count > 0; count--) {
+      const id = r.u32();
+      const flags = r.u8();
+      let replica = this.byId.get(id);
+      if (flags === FLAG_GONE) {
+        if (!replica) continue;
+        // It may come back, and then starts anew.
+        forgetSlots(delivery, id);
+        this.delete(replica);
+        this.world.destroyImmediate(replica.eid);
+        continue;
+      }
+      if (flags !== 0 && flags !== FLAG_HEADER) throw new MalformedMessage("unknown entity flags");
+      let isNew = false;
+      let ownerIsNew = false;
+      if (flags === FLAG_HEADER) {
+        const [owner, version, kind] = [r.u8(), r.u8(), r.u16()];
+        if (!replica) {
+          isNew = true;
+          replica = this.spawn(id, owner, kind);
+          replica.headerVersion = version;
+        } else if (onWire(replica) !== version) {
+          ownerIsNew = true;
+          // Those that are left from before we had it.
+          if (replica.owner === self) clearSamples(replica);
+          replica.owner = owner;
+          replica.headerVersion = version;
+          if (this.world.isAlive(replica.eid)) {
+            this.world.setField(replica.eid, Networked, "owner", owner);
+          }
+        }
+        replica.source = source;
+      }
+      const own = replica?.owner === self;
+      const isKnownBetter = own && !isNew && !ownerIsNew;
+      // An owner goes on from the state the host gave it, not from where it was shown.
+      const atOnce = isNew || own;
+      const target = isKnownBetter ? undefined : replica;
+      this.readComponents(r, target, delivery, { time, now, atOnce, isTrusted: true });
+      if (isNew && replica) onSpawn(replica);
+    }
+  }
+
+  /** Moves the entities of others to where they were `delayOf(source)` milliseconds ago. */
+  interpolate(player: number, now: number, delayOf: (source: Source) => number): void {
+    for (const replica of this.byId.values()) {
+      const { source } = replica;
+      if (replica.owner === player || source?.clockOffset === undefined || replica.dead) continue;
+      const time = now + source.clockOffset - delayOf(source);
+      this.components.forEach(({ def, interpolate }, slot) => {
+        const samples = replica.samples[slot] as Sample[];
+        if (samples.length < 2 || !this.world.has(replica.eid, def)) return;
+        while (samples.length > 2 && (samples[1] as Sample).time <= time) samples.shift();
+        const [a, b] = samples as [Sample, Sample];
+        const t = Math.max(0, Math.min(1, (time - a.time) / (b.time - a.time)));
+        const patch: Record<string, number> = {};
+        for (const [field, how] of interpolate) {
+          const [from, to] = [a.values[field] as number, b.values[field] as number];
+          // Arrived: exactly the owner's value, not one a turn away.
+          patch[field] =
+            t === 1 ? to : from + (how === "angle" ? angleDelta(from, to) : to - from) * t;
+        }
+        this.world.set(replica.eid, def, patch);
+        // Arrived, and nothing to move until there is news.
+        if (t === 1) samples.shift();
+      });
+    }
+  }
+
+  private spawn(id: number, owner: number, kind: number): Replica {
+    return this.withCapacity(() => this.add(id, this.world.spawn(), owner, kind));
+  }
+
+  /** A full World is the fault of whoever asked for one entity too many. */
+  private withCapacity<T>(run: () => T): T {
+    try {
+      return run();
+    } catch (error) {
+      if (!(error instanceof EcsError) || error.code !== "CAPACITY_EXCEEDED") throw error;
+      throw new MalformedMessage(`too much for this World: ${error.message}`, { cause: error });
+    }
+  }
+
+  /** Reads the components of one record; `replica` is undefined when they must be skipped. */
+  private readComponents(
+    r: ByteReader,
+    replica: Replica | undefined,
+    delivery: Delivery,
+    how: Arrival & {
+      /** Whether to show it at once instead of moving there. */
+      readonly atOnce: boolean;
+      /** Whether it comes from the host, which may do everything. */
+      readonly isTrusted: boolean;
+    },
+  ): void {
+    const [changed, present, jumps] = [r.u16(), r.u16(), r.u8()];
+    if (changed >> this.components.length) throw new MalformedMessage("an unknown component");
+    this.components.forEach((component, slot) => {
+      if (!(changed & (1 << slot))) return;
+      const isPresent = (present & (1 << slot)) !== 0;
+      const bytes = isPresent ? r.raw(component.codec.byteLength).slice() : undefined;
+      const values = bytes && component.codec.decode(bytes);
+      const movingFor = isPresent && this.isInterpolated(slot) ? r.u16() : 0;
+      if (!replica || !this.world.isAlive(replica.eid)) return;
+      if (!how.isTrusted) checkClaim(component, values, replica.data[slot] !== undefined);
+      const jumped = replica.seenJumps[slot] !== jumps;
+      replica.jumps = replica.seenJumps[slot] = jumps;
+      replica.movingSince[slot] = how.now - movingFor;
+      replica.changedAt[slot] = how.now;
+      replica.data[slot] = bytes;
+      (replica.versions[slot] as number)++;
+      delivery.know(keyOf(replica.id, slot), replica.versions[slot] as number);
+      if (values) {
+        const atOnce = how.atOnce || jumped;
+        this.apply(replica, slot, { time: how.time, values }, movingFor, atOnce);
+      } else {
+        this.world.remove(replica.eid, component.def);
+      }
+    });
+  }
+
+  private isInterpolated(slot: number): boolean {
+    return (this.components[slot] as ReplicatedComponent).interpolate.length > 0;
+  }
+
+  private apply(
+    replica: Replica,
+    slot: number,
+    { time, values }: Sample,
+    movingFor: number,
+    atOnce: boolean,
+  ): void {
+    const { def, interpolate } = this.components[slot] as ReplicatedComponent;
+    const samples = replica.samples[slot] as Sample[];
+    if (atOnce) samples.length = 0;
+    if (!this.world.has(replica.eid, def)) {
+      this.withCapacity(() => this.world.add(replica.eid, def, values));
+      samples.length = 0;
+    } else if (atOnce || interpolate.length === 0) {
+      this.world.set(replica.eid, def, values);
+    } else {
+      const smooth = new Set(interpolate.map(([field]) => field));
+      const rest = Object.entries(values).filter(([field]) => !smooth.has(field));
+      this.world.set(replica.eid, def, Object.fromEntries(rest));
+    }
+    if (interpolate.length === 0) return;
+    const last = samples.at(-1);
+    if (!last) {
+      // From where it is shown now, which is the same place unless somebody else decided about it until now.
+      const shown = this.world.get(replica.eid, def);
+      samples.push({ time: time - (replica.source?.interval ?? 0), values: shown });
+    } else if (last.time < time - movingFor) {
+      // It stood still until then; without this it would already have moved since `last`, only very slowly.
+      samples.push({ time: time - movingFor, values: last.values });
+    }
+    if (time > (samples.at(-1) as Sample).time) samples.push({ time, values });
+    if (samples.length > MAX_SAMPLES) samples.shift();
+  }
+}

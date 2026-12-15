@@ -1,0 +1,49 @@
+{
+  "name": "@takten/procgen",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Deterministic generation from a seed: noise, point sets, dungeons, caves, mazes, room graphs, templates, wave function collapse, endless chunks.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    },
+    "./documents": {
+      "types": "./src/documents.ts",
+      "default": "./src/documents.ts"
+    },
+    "./noise": {
+      "types": "./src/noise.ts",
+      "default": "./src/noise.ts"
+    },
+    "./scene": {
+      "types": "./src/scene.ts",
+      "default": "./src/scene.ts"
+    },
+    "./tilemap": {
+      "types": "./src/tilemap.ts",
+      "default": "./src/tilemap.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0",
+    "fastnoise-lite": "1.1.1"
+  },
+  "devDependencies": {
+    "@takten/navigation": "workspace:*"
+  }
+}

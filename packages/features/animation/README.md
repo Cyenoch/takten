@@ -1,0 +1,486 @@
+# `@takten/animation`
+
+Keyframe clips, players, state machines with blend spaces, root motion, skeletons, inverse kinematics, jiggle bones, skins and skin sets. Playback in `app.world` is deterministic and rolls back. Players and state machines in `app.presentation` run on frame time.
+
+```ts
+import { names } from "@project/documents";
+
+const app =
+  yield *
+  buildApp(
+    createApp()
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(spritePlugin)
+      .use(animationPlugin({ events: [HitboxOn], names, readText: platform.fetchText }))
+      .use(hero), // controllers that use root motion come after the animation plugin
+  );
+const anim = app.get(Animations);
+const swing = anim.clip("hero/swing.clip.json"); // starts loading
+const idle = anim.clip("hero/idle.clip.json");
+yield * app.get(Assets).whenLoaded();
+play(app, player, swing, { fade: 0.1 });
+queueClip(app, player, idle);
+```
+
+| Entry                         | For                                                                                          |
+| ----------------------------- | -------------------------------------------------------------------------------------------- |
+| `@takten/animation`           | Games. Plays compiled data only: no component registry, no reading of documents              |
+| `@takten/animation/physics`   | Games with ragdolls: `animationPhysicsPlugin`. The only entry that needs `@takten/physics2d` |
+| `@takten/animation/authoring` | `src/authoring.ts` of a project: the components, `animationKinds` and `animationCommands`    |
+| `@takten/animation/debug`     | Development builds: `inspectAnimation` and the layer `animationDebug` for `@takten/debug`    |
+| `@takten/animation/documents` | Tools and tests: the file formats, typed builders, edits of keys and the compiler            |
+| `@takten/animation/editing`   | Editors: a pose without a step, the entities of parts, curves as the game plays them         |
+
+Clips (`*.clip.json`), state machines (`*.machine.json`), skins (`*.skin.json`) and skin sets (`*.skinset.json`) are files in the assets folder. The build checks and compiles them, and `readText` gets the compiled form by the path of the source. Data of another version, or a file that was not compiled, is an error that names the file.
+
+Set `capacity` to have more of a component than it has room for by default, e.g. `animationPlugin({ capacity: { JiggleBone2D: 1024 } })`. `IkChain2D`, `JiggleBone2D`, `SkinnedMesh2D` and `PhysicalBone2D` have 512, `RootMotion2D` and `AnimationCapture` 256, players, state machines and one-shots 1024, `AnimationPart` and `Bone2D` 4096. The Arena and every snapshot hold all of it, used or not.
+
+## Clips
+
+A clip is a JSON file. Tests and tools can also write it in TypeScript, with every path, value, event and payload checked:
+
+```ts
+import { clipBuilder, compileClip } from "@takten/animation/documents";
+
+const clip = clipBuilder({ components: [Transform2D, Sprite], events: [HitboxOn] });
+const doc = clip({
+  tracks: {
+    "arm:Transform2D.rotation": {
+      keys: { 0: 0, 0.1: { value: -0.6, ease: "backOut" }, 0.3: 1.8 },
+    },
+    "Sprite.flipX": { keys: { 0: false } },
+  },
+  sprites: { body: { keys: { 0: { sequence: "hero-swing", fps: 12 } } } },
+  events: {
+    hitbox: { event: "HitboxOn", part: "arm", keys: { 0.2: { on: true }, 0.28: { on: false } } },
+  },
+  sounds: { whoosh: { part: "arm", keys: { 0.15: "sfx/whoosh.mp3" } } },
+  effects: { dust: { part: "foot", layer: "ground", keys: { 0.2: "fx/dust.particle.json" } } },
+  clips: { face: { part: "face", keys: { 0: "hero/shout.clip.json" } } },
+});
+// `registry` is the one of the project's `src/authoring.ts`.
+const swing = anim.defineClip("swing", compileClip(doc, "swing", { registry, events: [HitboxOn] }));
+```
+
+- Keys are in seconds and become whole thousandths of a step, so a key is shown with exactly its value on its step.
+- `arm:` is the descendant with `AnimationPart { id: partId("arm") }`; without a prefix the track is on the animated entity. Tracks whose part or component is missing are skipped, because parts come and go; `missingTargets` lists them.
+- Interpolation per key: every easing of `@takten/tween`, `step`, `smooth` (Catmull-Rom) and `bezier` with handles. Flags, names and asset paths switch. `shortest: true` turns angles the shorter way between keys.
+- `loop` is `none`, `loop` (the last key runs into the first; put a key at the end to hold) or `pingPong`.
+- Events and sounds are sent once per pass, in order, even if one step covers several of them or several rounds. Events need an `entity` field, which is filled in. Only the newest clip sends them, so an attack that is fading out cannot switch its hitbox on.
+- `stopWithClip: true` on a sound track fades its sounds out when the clip ends, is paused or gives way to another one, or when the entity is gone, e.g. for a charge that can be interrupted. In a state machine the state counts, not the clip. Other sounds play to their end.
+- A field that a tween also writes in the same step keeps the clip's value, and the log category `engine.animation` warns once per entity and field. `resetPose` and other single writes do not count: the tween goes on from there.
+- Effects start at the part, turned and scaled like it, and stay there. They need `particlesPlugin` and must not loop; a rollback does not play them twice. For something that keeps coming out of a part, animate a `ParticleEmitter`.
+- Colours are written as in scenes, e.g. `"#ff8800"`.
+- Sound paths, effects, textures and sub-clips start loading with the clip. Playing a clip that has not loaded throws.
+- Clips and state machines that the code of a project names by their whole path, e.g. `"hero/swing.clip.json"`, are there before step 0. The build finds them with the search of `takten audit`. For a path that is put together at runtime, and for files that are in a subpackage or need something from one, await `assets.whenLoaded([handle])` before the step that plays them.
+
+- `fadeFrom: { run: 0.2 }` gives a clip its own crossfade from particular clips, in place of `AnimationPlayer.fade`.
+- `imported` is a note of [`@takten/media/aseprite`](../../tools/media/README.md#taktenmediaaseprite) about what it wrote. Editors keep it, and games do not get it.
+- `play(app, e, clip, { fade: 0.3, capture: true })` fades from what the fields held at that moment, e.g. after physics moved them.
+- `seek` shows a clip, or the state a machine is in, at a time. Clips it has started on its parts by then move along, and those it starts later stop.
+- A sound key can play a piece of a file: `{ sound: "steps.mp3", from: 0.4, duration: 0.2 }`.
+
+`AnimationPlayer` also works without functions: setting `clip` plays it (in a scene document by name; load scenes with `resolveAsset: anim.resolveAsset`), crossfading over `fade` seconds. `reset` is a clip whose first frame is the rest pose: fields that the current clip does not animate return to it.
+
+### Clip JSON format
+
+Every `.clip.json` file is a JSON object (documents use objects keyed by path, id, or time in seconds rather than arrays). Every track entry **must** wrap its keyframes inside `"keys": { "<seconds>": ... }`:
+
+```json
+{
+  "length": 0.4,
+  "loop": "none",
+  "tracks": {
+    "arm:Transform2D.rotation": {
+      "keys": {
+        "0": 0,
+        "0.1": { "value": -0.6, "ease": "backOut" },
+        "0.3": 1.8
+      }
+    },
+    "Sprite.visible": {
+      "keys": { "0": true, "0.3": false }
+    }
+  },
+  "markers": {
+    "beats": { "keys": { "0.25": "land" } }
+  },
+  "events": {
+    "hitbox": { "event": "HitboxOn", "part": "arm", "keys": { "0.2": { "on": true } } }
+  },
+  "sounds": {
+    "whoosh": { "part": "arm", "keys": { "0.15": "sfx/whoosh.mp3" } }
+  },
+  "effects": {
+    "dust": { "part": "foot", "layer": "ground", "keys": { "0.2": "fx/dust.particle.json" } }
+  },
+  "clips": {
+    "face": { "part": "face", "keys": { "0": "hero/shout.clip.json" } }
+  }
+}
+```
+
+- Every track under `tracks`, `sprites`, `events`, `markers`, `sounds`, `effects`, and `clips` requires a `{ "keys": { ... } }` object. Time keys are non-negative canonical decimal strings in seconds (`"0"`, `"0.25"`, not `"0.10"`).
+- Property tracks under `tracks` accept either a direct scalar value (`0`, `true`, `"#ff8800"`) or `{ "value": ... }` (with optional `ease`, `in`, `out` for numeric/angle/color fields).
+- Boolean tracks require JSON `true` or `false` (never `0` or `1`). Boolean, enum, flags, and asset tracks switch discretely at each key and do not allow `ease`, `shortest`, `in`, or `out`.
+
+### Presentation playback
+
+With `createApp({ presentationEntities })`, a prefab spawned into `app.presentation` can use the same `AnimationPlayer`, `AnimationStateMachine` and named `AnimationPart` components. Pass `presentationAnimation(app)` to animation controls such as `play`, `seek` and `machineParameters`. Load the clips before playing and flush queued prefab components before calling those controls.
+
+Register visual-only fields with `builder.presentationComponent(VisualPose)` in the shared App configuration and add the definition to the project's authoring registry to key it in a clip. When loading a presentation prefab, pass `app.presentationComponents` as its component map. Headless Apps share the presentation schema for clip loading. Presentation-only components are outside the recorded simulation arena.
+
+```ts
+const target = presentationAnimation(app);
+const { root } = spawnPrefab(target, viewPrefab);
+target.world.flush();
+play(target, root, intro);
+seek(target, root, elapsedSeconds);
+```
+
+- `animationPlugin({ presentationClock: "real" })` uses real frame time by default. Use `"scaled"` to follow `app.time`. To drive a pose from an external clock, set `AnimationPlayer.playing` or `AnimationStateMachine.playing` to `false` and call `seek(target, root, seconds)` as the clock changes.
+- **Sampling & marker timing contract**:
+  - By default (`sampleNow: false`), `seek(target, root, seconds)` updates the clip/state/sub-clip playheads and marks them pending; the pose is sampled on the next `app.frame(...)` (or simulation `step()`). Multiple `seek` calls in one frame coalesce, using the first seek's origin (excluded) and the final seek's destination (included) and `emitMarkers` flag.
+  - Pass `seek(target, root, seconds, { sampleNow: true })` to sample the entity's pose (and any sought sub-clip child parts, plus `SkinSet` dressing) synchronously before `seek` returns so reading animated components on the same frame returns the updated pose.
+  - When `sampleNow: true` is combined with `emitMarkers: true` in presentation mode, crossed forward markers are delivered synchronously right after posing (so marker callbacks also observe updated components) and consumed so they do not fire again on the next `app.frame(...)`. Backward seeks and `emitMarkers: false` emit no markers (and clear any prior deferred marker range for that entity). Seeks clamp at the clip end, including for looping clips.
+- During a seek, markers in a looping sub-clip are visited only on the first pass.
+- A marker track such as `markers: { beats: { keys: { 0.25: "land", 0.75: "reveal" } } }` delivers `{ entity, name }` on crossings in the presentation World, either globally via `animationPlugin({ onPresentationMarker })` or per entity via `onEntityMarker(target, entity, handler)`. `onEntityMarker` automatically unsubscribes when `entity` is destroyed and returns a manual disposer. A track can name a `part` to emit with that part's entity ID. Simulation players ignore markers, and presentation players ignore simulation events, sounds and effects.
+- Open the prefab and select its player to preview its pose in the editor timeline. Marker keys can be added, edited, moved and undone there. Scrubbing only samples the pose.
+
+## Unified Declarative Timelines
+
+Takten separates motion into two layers:
+
+1. **Procedural TypeScript motion**: `@takten/tween` and `@takten/ui`'s `timeline()` / `animate()` for dynamic, staggered, and reactive motion.
+2. **Unified declarative timeline kernel (`UnifiedTimelinePlayer`)**: one shared curve, easing, bezier, marker, cue, and sub-clip engine in `@takten/animation` (`TimelineDocSchema`, `parseTimeline`, `validateTimeline`, `serializeTimeline`, `compileTimelineDoc` in `@takten/animation/documents`) with pluggable `TimelineTargetAdapter`s (`kind -> adapter`):
+
+- **Entity Components** (`createEntityTimelineAdapter` from `@takten/scene` / `@takten/scene/runtime`): targets scene/prefab entities by stable name or part ref (`Component.field`) and refreshes `GlobalTransform2D`.
+- **UI Nodes** (`createUiNodeTimelineAdapter` from `@takten/ui`): targets TSX-mounted `UiNode`s by `sourceId`/`focusId` directly on visual paint channels with zero signal writes or layout passes.
+- **Camera** (`createCameraTimelineAdapter` from `@takten/animation`): drives `Camera2D` + `Transform2D` entities or plain camera rig objects.
+- **Audio Cues** (`createAudioCueTimelineAdapter` from `@takten/animation`): dispatches one-shot sound cues through `@takten/audio` (`emitSound`).
+- **Sub-Clips** (`options.subclips` and `createSubClipTimelineAdapter` from `@takten/animation`): evaluates nested timelines or custom sub-clip targets with `start`, `duration`, `clipIn`, `speed`, and `loop`.
+
+```ts
+import {
+  createAudioCueTimelineAdapter,
+  createCameraTimelineAdapter,
+  createUnifiedTimelinePlayer,
+} from "@takten/animation";
+import { compileTimelineDoc } from "@takten/animation/documents";
+import { createEntityTimelineAdapter } from "@takten/scene/runtime";
+import { createUiNodeTimelineAdapter } from "@takten/ui";
+
+const compiled = compileTimelineDoc(timelineJson, "cutscenes/intro.timeline.json", { registry });
+const player = createUnifiedTimelinePlayer(compiled, {
+  adapters: {
+    entity: createEntityTimelineAdapter({ app, targets: sceneInstance }),
+    ui: createUiNodeTimelineAdapter({ ui }),
+    camera: createCameraTimelineAdapter({ app, targets: { main: cam } }),
+    audio: createAudioCueTimelineAdapter({ world: app.world, assets: app.get(Assets) }),
+  },
+  subclips: { "ui/banner": bannerTimeline },
+  onMarker: (m) => {
+    /* handle named timeline markers */
+  },
+});
+
+player.seek(0.5, { scrub: true }); // Deterministic visual/component sampling with zero markers or cues
+player.advance(1 / 60); // Exact timestamp-ordered markers/cues with epoch-guarded re-entrancy
+```
+
+## State machines
+
+### When to use `AnimationStateMachine` vs direct clip playback
+
+- **Use `AnimationPlayer` (`play`, `queueClip`, `playOneShot`)** for simple props, UI/presentation intros, or 1–2 clip sequences where gameplay already owns the sequence (`torch`, `chest.open`, `play(app, e, swing)` followed by `queueClip(app, e, idle)`).
+- **Use `AnimationStateMachine` (`defineMachine`)** for characters and multi-state actors driven by gameplay state: continuous locomotion/blend spaces (`speed`, `aim`), priority-based interrupts (`hit` interrupting `run` or `attack`), exit-time chains (`atEnd` / `after`), crossfades between states, grouped sub-states (`air/jump`, `air/fall`), or deterministic rollback-safe transitions with `AnimationStateChanged` events.
+
+Do not attach both `AnimationPlayer` and `AnimationStateMachine` to the same entity. Additive or priority overlay reactions (such as a hit flash or recoil over locomotion) still work on top of a state machine via `playOneShot`.
+
+### Authoring with TS-as-Data (`defineMachine` and `extendMachine`)
+
+`defineMachine` is the canonical first-class API for authoring animation state machines in TypeScript — with full parameter, state, and target inference, real TypeScript transition predicates `(ctx) => boolean`, composable variants via `extendMachine`, deeply-frozen inspectable `metadata`, and synchronous registration without `.machine.json` files or `.takten/animation.d.ts` codegen patches:
+
+```ts
+import {
+  AnimationStateMachine,
+  Animations,
+  animationPlugin,
+  defineMachine,
+  enumParam,
+  extendMachine,
+  machineParameters,
+} from "@takten/animation";
+
+const RUN_THRESHOLD = 0.1;
+const canMove = (speed: number, stunned: boolean, dashing: boolean) =>
+  (speed > RUN_THRESHOLD && !stunned) || dashing;
+
+export const locomotionMachine = defineMachine("locomotion", {
+  params: {
+    speed: 0,
+    stunned: false,
+    dashing: false,
+    stance: enumParam(["unarmed", "armed"], "unarmed"),
+  },
+  initial: "idle",
+  states: {
+    idle: {
+      clip: "hero/idle.clip.json",
+      tags: ["locomotion", "grounded"],
+      transitions: [
+        {
+          id: "startRun",
+          to: "run",
+          when: ({ params: p }) => canMove(p.speed, p.stunned, p.dashing),
+          fade: 0.1,
+        },
+      ],
+    },
+    run: {
+      clip: "hero/run.clip.json",
+      speed: "speed",
+      tags: ["locomotion"],
+      transitions: [
+        {
+          id: "stopRun",
+          to: "idle",
+          when: ({ params: p }) => !canMove(p.speed, p.stunned, p.dashing),
+          fade: 0.1,
+        },
+      ],
+    },
+  },
+});
+
+export const heroMachine = extendMachine("hero", locomotionMachine, {
+  params: { attack: "trigger", hit: "trigger" },
+  states: {
+    idle: {
+      transitions: [
+        {
+          id: "idleAttack",
+          to: "attack",
+          when: ({ params: p }) => p.attack && !p.stunned && p.stance === "armed",
+        },
+      ],
+    },
+    attack: {
+      clip: "hero/attack.clip.json",
+      loop: false,
+      tags: ["combat"],
+      transitions: [{ id: "attackEnd", to: "idle", atEnd: true, fade: 0.08 }],
+    },
+    hit: {
+      clip: "hero/hit.clip.json",
+      loop: false,
+      tags: ["combat", "stagger"],
+      transitions: [{ id: "recover", to: "idle", atEnd: true, fade: 0.1 }],
+    },
+  },
+  anyState: [
+    {
+      id: "takeHit",
+      label: "Hit Interrupt",
+      to: "hit",
+      when: ({ params: p }) => p.hit,
+      priority: 10,
+      allowSelf: false,
+      fade: 0.05,
+    },
+  ],
+});
+
+// Synchronous startup registration (or register at runtime via `anim.defineMachine(heroMachine)`):
+const app =
+  yield *
+  buildApp(
+    createApp()
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(spritePlugin)
+      .use(animationPlugin({ machines: [heroMachine], readText: platform.fetchText })),
+  );
+
+const anim = app.get(Animations);
+const heroHandle = anim.machine(heroMachine); // fully typed without .takten/animation.d.ts
+yield * app.get(Assets).whenLoaded([heroHandle]);
+
+const e = app.world.spawn();
+app.world.add(e, AnimationStateMachine, { machine: heroHandle });
+const params = machineParameters(app, heroHandle);
+params.set(e, "stance", "armed");
+params.set(e, "speed", 1);
+params.trigger(e, "attack");
+```
+
+- **Parameters (`params`)**: finite numbers (`speed: 0`), booleans (`stunned: false`), single-evaluation triggers (`hit: "trigger"`), and closed string enums (`enumParam(["unarmed", "armed"], "unarmed")`) stored deterministically as integer indices inside the Arena (up to 16 parameters total; snapshot and rollback safe).
+- **Transition predicates (`when`)**: pure synchronous TypeScript functions `(ctx) => boolean` receiving `{ params, time, normalizedTime, atEnd, state }`, supporting arbitrary boolean expressions, parentheses, shared constants, and helper functions. Predicates MUST be pure and deterministic.
+- **`anyState` and deterministic ordering**: `anyState` transitions can interrupt from any state (with `allowSelf` defaulting to `false` so states like `hit` or `dead` do not restart themselves unless `allowSelf: true` is set). Transitions are evaluated in descending `priority` order, breaking ties deterministically by declaration order (`anyState` in array order, then the current state's `transitions` in array order).
+- **Triggers (`atEnd`, `after`, `when`)**: every transition requires at least one of `when`, `atEnd: true`, or non-negative `after` (seconds in state). Optional `fade` (crossfade seconds), `ease`, `sync`, `id`, and `label` control blending and debug/editor labels.
+- **Composition (`extendMachine`)**: derives a new validated machine from a base machine without mutating it, merging `params`, `groups`, and `states`, and appending `transitions` and `anyState` by default (or transforming via `(prev) => next`).
+- **Inspectable metadata (`machine.metadata`)**: `defineMachine` and `extendMachine` eagerly validate every state, parameter, and transition target and return a deeply-frozen object whose `metadata` (`initial`, `params`, `states`, `groups`, `transitions`, `anyState`, `tags`, `clips`, `label`) is ready for Editor graph inspection.
+- **Groups and blend spaces**: slash-separated state names like `"air/jump"` and `"air/fall"` form group `"air"` (`groups: { air: "air/jump" }`). States support `clip` (with optional `at: "<numberParam>"`), `blend`, `add`, `loop` override (`boolean | LoopMode`), `speed` (number or number parameter), and `tags`.
+- A transition can interrupt another one's crossfade without a jump. At most four crossfades overlap; a fifth drops the oldest layer.
+- A trigger is seen by the next evaluation only. Buffering a press belongs to the input.
+- Clips of a blend space are stretched to stay in step, and only the one with the most weight sends events.
+- `travel(app, e, "ready")` goes to a state by the shortest way through the transitions. Their conditions do not count, but `atEnd` and `after` do. A transition of higher priority that applies goes first and ends the journey.
+- `{ blend: { x: "weapon", nearest: true, fade: 0.1, points } }` switches between its points with a crossfade, inside whatever motion it is part of.
+- `{ clip: "aim", at: "pitch" }` shows the clip at the second a parameter says instead of playing it.
+- `playOneShot` covers just the fields its clip animates, on a player or a state machine, and fades in and out. `additive: true` adds the change instead.
+- Up to three one-shots play at once. Additive ones add to all others, so a recoil stays visible while a hit covers the same field. Where two that cover have the same field, the higher `priority` is shown, then the newer one. A clip that already plays starts again. With three others playing, the lowest priority gives way, then the oldest; a new one lower than all of them does not play.
+- A new one-shot does not end the ones before it: their events go on. `stopOneShot(app, e, clip)` ends the one with this clip, without `clip` all of them, and `isOneShotPlaying(world, e, clip)` asks for one.
+
+### Legacy `.machine.json` & `stateMachine` format
+
+Existing asset-pipeline projects and editor tooling continue to support `*.machine.json` files (and the `@takten/animation/documents` `stateMachine` / `compileMachine` / `machineTypes` helpers):
+
+- Each `*.machine.json` file is a canonical JSON object keyed by id/name (`parameters`, `start`, `groups`, `states`, `transitions`, optional `editor`), with parenthesis-free string `when` expressions (`&&` / `||` over `<boolOrTrigger>`, `!<boolOrTrigger>`, `<number> <op> <literal>`) and optional sub-machine inlining (`{ "machine": "other.machine.json" }`).
+- Runtime wiring loads `anim.machine("hero.machine.json")` via `readText` and `takten types` generates `.takten/animation.d.ts` via `machineTypes`. See [machineSample.test.ts](src/machineSample.test.ts) for a complete `.machine.json` sample and [machineDef.test.ts](src/machineDef.test.ts) for TS-as-Data `defineMachine` / `extendMachine` tests.
+
+## Root motion
+
+```ts
+world.add(hero, RootMotion2D); // or { part: partId("hips") }
+
+// In a system of `update`, of a plugin added after the animation plugin:
+const way = rootMotionOf(world, hero, v2.vec2());
+world.set(hero, CharacterController2D, { vx: way.x / dt, vy: way.y / dt });
+moveAndSlide(app, hero);
+```
+
+The position and rotation tracks of the root then no longer move it. `RootMotion2D` holds how far they go in this step, over any number of rounds, mixed like the pose. A looping walk needs its last key at the end of the clip, or it walks back into the first one.
+
+Entities with `RootMotion2D` are moved on in `update`, all others in `postUpdate`, where every pose is written. So a controller moves its character in the step that shows the pose the motion belongs to. What it starts or sets after that (clips, one-shots, parameters, triggers) still shows in the same step; its motion begins in the next one, as a clip shows its first frame for one step. The step itself still has the motion of what played before. A controller that runs before `animation.advance`, because its plugin was added earlier, gets the motion of the step before.
+
+## Skeletons
+
+```ts
+const upper = spawnBone(world, { name: "upper", parent: body, length: 12 });
+const lower = spawnBone(world, { name: "lower", parent: upper, x: 12, length: 10 });
+world.add(lower, IkChain2D, { target: handGoal }); // two bones
+world.add(tail, IkChain2D, { target: lure, bones: 6, solver: IK_SOLVERS.fabrik });
+world.add(ear, JiggleBone2D, { frequency: 4, damping: 0.2, gravityY: 400 });
+```
+
+Bones are entities with `Transform2D`, `Bone2D` (rest pose, length, limits) and `ChildOf`. IK runs on the animated pose of the step and works under moved, turned, uniformly scaled and mirrored parents.
+
+`Inherit2D` of `@takten/transform` makes a bone ignore the rotation or the scale above it, e.g. a foot that stays level while the leg turns. Clips, IK, jiggle and skins respect it. The solver `ccd` refuses chains with such a bone inside, and physical bones do not know it.
+
+A `JiggleBone2D` lags behind and swings. Put it on every bone of a strand. It swings around the pose of the clips and IK, or around the rotation the bone was given if nothing animates it. It is the spring of `springStep`: how fast it swings and dies down does not depend on the step rate.
+
+In a long strand with little damping each bone drives the next one harder. The end of a bone then swings past its joint, and the bone turns round within a step. That never grows without limit, as the end stays within the length of the bone from its goal, but it can take long to come to rest: in a test of 64 strands of eight bones, thrown about for 5 seconds, 2.4 seconds at a damping of 0.7, 5 at 0.4 and 29 at 0.1. Use 0.4 or more for such strands.
+
+Until the spring was shared with `springStep`, jiggle bones swung a little further or less far depending on the step rate (8% at 8 swings per second). Angles differ from then by 0.002 radians in the median of that test, and by up to half a turn for a moment where a bone turns round a step earlier or later. Recorded hashes of scenes with jiggle bones do not fit any more.
+
+`SkinnedMesh2D` bends a textured mesh (a "skin" asset) by the bones below its entity, or below `skeleton`. Add `pixiSkinnedMeshes()` of `@takten/render-pixi` to see it. The vertices are computed on the CPU into one array per mesh. `skinVertices` returns them for the simulation. The mesh is drawn around the bones in their rest pose; `binds` in the skin has the matrices of bones that were somewhere else when it was made.
+
+### Skin sets
+
+A skin set (`*.skinset.json`) is one look of a character: textures, anchors and meshes by the names of its parts.
+
+```json
+{
+  "parts": {
+    "hat": { "texture": "hero/helmet.png", "anchorY": 1 },
+    "cape": { "skin": "hero/cape.skin.json", "texture": "hero/cape.png" },
+    "plume": { "texture": null }
+  }
+}
+```
+
+```ts
+world.add(hero, SkinSet, { set: anim.skinSet("hero/iron.skinset.json") }); // loads its images and meshes too
+world.setField(hero, SkinSet, "set", anim.skinSet("hero/gold.skinset.json")); // at any time
+```
+
+The next step dresses the parts; what plays goes on. It is simulation state, so a rollback brings the old look back. `texture: null` shows nothing. A part that a set does not name stays as it is, so sets to choose from should name the same parts. After adding a part, set `SkinSet.shown` to 0 to dress it too. A clip that writes the same field wins while it plays, and the build warns about it.
+
+For a presentation entity, set `SkinSet.set` in `app.presentation` or add an asset key such as `"SkinSet.set": { "keys": { "0": "hero/iron.skinset.json" } }` to a clip. The animation frame applies the selection before drawing. Use a single texture writer for each part.
+
+### Ragdolls
+
+```ts
+import {
+  addPhysicalBone,
+  animationPhysicsPlugin,
+  setPhysicalBones,
+} from "@takten/animation/physics";
+
+builder.use(physics2dPlugin({ backend })).use(animationPhysicsPlugin);
+
+for (const bone of [hips, chest, head]) addPhysicalBone(world, bone, { radius: 5, follow: 0.2 }); // from the top down
+setPhysicalBones(world, hero, true); // falls on with the speed the animation had
+setPhysicalBones(world, hero, false);
+play(app, hero, getUp, { fade: 0.4, capture: true });
+```
+
+Each bone gets a body and a joint to the physical bone above it, limited by `minAngle` and `maxAngle` of its `Bone2D`. Until it falls, the body follows the animation, so it can be hit. While it falls, clips, IK and jiggle leave its place alone.
+
+`PhysicalBone2D.active` and `follow` belong to one bone: a hit arm can hang while the rest is animated. `follow` is the part of the way to its animated angle that a falling bone turns in each step: 0 is limp, 1 holds the pose as far as collisions and joints let it.
+
+In a scene, give a bone with a `length` the component `PhysicalBone2D: { radius }`, and no body of its own. Its body and joint are built at the end of the first step. A `Collider2D` it has keeps everything but its shape.
+
+## Editing
+
+```ts
+// src/authoring.ts of the project
+import {
+  animationKinds,
+  authoring as animation,
+  animationCommands,
+} from "@takten/animation/authoring";
+
+export const registry = new ComponentRegistry({ names }).use(transform, sprite, animation);
+export const animationEvents = [HitboxOn]; // what clips may send; the build needs it too
+export const dataKinds = animationKinds({ registry, events: animationEvents });
+export const commands = animationCommands;
+```
+
+- The files then have the checks, undo and saving of scenes. They have no arrays and leave defaults out, and mistakes are reported together, each with its JSON pointer.
+- `clip.insertKey`, `clip.moveKeys`, `clip.scaleKeys` and `clip.deleteKeys` edit keys, which are named by section, track and time: `{ section: "tracks", id: "arm:Transform2D.x", time: 0.2 }`. `data.set` changes everything else. `moveKeys` and the others in `@takten/animation/documents` do the same to a document, e.g. to draw a drag.
+- `clip.record` sets several properties at one time, creates the tracks they need and keeps the ease of keys that are there.
+- `machine.renameState` (also for a group), `machine.deleteStates` and `machine.renameParameter` reach every mention in the file. Machines that states stand for keep their own names. `editor` in a machine holds where its graph shows states, groups and `*`; games do not get it.
+- `showPose(app, root, clip, seconds)` writes a frame between two steps: parts, clips started on them, inverse kinematics and matrices. `partEntities` says which entity a part is, and `trackCurve` gives the value over time as the game plays it. `playedTime` is the moment that the game shows after so many steps, and `cueStep` the step in which it sends an event.
+- `names.rename` reaches the layers and other named fields that clips animate, the layers of their effects and the buses of their sounds. A name that the project no longer has is an error of the build.
+- `anim.replaceClip`, `replaceMachine` and `replaceSkin` replace what may be in use, between two steps; the next step or frame shows it. Snapshots from before do not fit any more.
+  - Whatever is past the end of a shorter clip goes to its end; what had finished goes on in a longer one. Paused entities show the change too. A loop mode that does not fit a blend space in use is refused.
+  - The states of a machine, its running crossfades, its parameters and the goal of `travel` go on under their names. An entity whose current state is gone starts over, with its parameters as they are. Load new clips first: a machine in use that names one which has not loaded is refused, and the old one goes on.
+
+## Debugging
+
+`inspectAnimation(app, e)` of `@takten/animation/debug` returns what an entity plays: each layer with its state, weight, time and clips, the parameters, the id of the transition that led to the current state, where `travel` is going, and the one-shots. It only reads, so hashes stay the same. `animationDebug` shows this for a picked entity, or for the animated one it is a part of, and draws bones (green: jiggle, orange: moved by physics) and the targets of inverse kinematics.
+
+## Other tools
+
+### DragonBones
+
+`@takten/animation/import` turns a DragonBones 5.5 file (`*_ske.json`) into documents. Text in, text out, for tools:
+
+```ts
+import { importDragonBones } from "@takten/animation/import";
+
+const { documents, issues } = importDragonBones({
+  text: await Bun.file("art/knight_ske.json").text(),
+  folder: "heroes/knight",
+  texture: (name) => `heroes/knight/${name}.png`, // the default
+  layer: "actors",
+});
+```
+
+- Each armature becomes a prefab with its bones, sprites, meshes and inverse kinematics. It starts with its default animation.
+- Each animation becomes a clip: movement, rotation, scale, curves, displays, colours and draw order. `<armature>-rest.clip.json` is what fields return to.
+- With several skins, each becomes a skin set, the default one too.
+- Export the images as single files: an atlas of DragonBones is not read.
+- Importing again overwrites the documents. Keep your own components in a prefab that contains the imported one.
+
+`issues` names everything else by armature and place: skew, mesh deformation, nested armatures, bounding boxes, blend modes, colour offsets, changes of inverse kinematics, and events and sounds, which you add to the clips. Bones that do not inherit the position, rotation or scale above them get `Inherit2D`. Where such a bone is below a mirrored one, the two may differ, and the import says so.
+
+Compared with the official runtime on six of its samples, in the first 12 animations of each armature, up to 2 seconds, every fifth step: visibility, draw order and alpha were the same. Bones, pictures and meshes were the same to 0.5 pixels in `body` (bones that ignore rotation and scale, inverse kinematics, meshes of another pose), `mecha_1406`, `mecha_1502b` and `mecha_1002_101d_show`. In `mecha_1004d` and `mecha_2903`, bones are within 0.6 pixels of their place, but skewed ones have another shape. Mesh deformation is left out, so it was not compared.
+
+Between two frames, the import follows the easing curve itself, and the official runtime a coarse copy of it: one sample per frame, with straight lines between them. At every step of `body`, they are up to 0.65 pixels apart in `angry` and 0.99 in `shock` for that reason, both 1/60 s after the start, and less than 0.5 in the other animations. With four times the samples in the runtime it is at most 0.05 pixels.
+
+### Spine
+
+The [Spine Runtimes License](https://esotericsoftware.com/spine-runtimes-license) lets others integrate or build on the runtimes only under conditions, among them that each user of the product has a Spine Editor license of their own, with an exception for licensed developers. An engine cannot promise that for its users, so it neither contains nor ports runtime code. Reading exported files without the runtimes is not mentioned there or in the [editor license](https://esotericsoftware.com/spine-editor-license), so there is no importer either.

@@ -1,0 +1,39 @@
+{
+  "name": "@takten/particles",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Particle effects as assets, presentation emitters on frame time, and deterministic particles in the simulation.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    },
+    "./emit": {
+      "types": "./src/playEffect.ts",
+      "default": "./src/playEffect.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/tween": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/platform": "workspace:*"
+  }
+}

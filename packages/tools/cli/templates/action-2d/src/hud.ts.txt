@@ -1,0 +1,50 @@
+import { NULL_ENTITY, Read } from "@takten/ecs";
+import type { App, Plugin } from "@takten/core";
+import { Box, poll, Row, Text, UiApi, type UiChild } from "@takten/ui";
+
+import { ArenaState, Hero } from "./components";
+
+function Hud(app: App): UiChild {
+  const heroes = app.world.query(Read(Hero));
+  const collected = poll(() => app.world.resource(ArenaState).collected);
+  const totalGems = poll(() => app.world.resource(ArenaState).totalGems);
+  const dashReady = poll(() => {
+    const hero = heroes.first();
+    if (hero === NULL_ENTITY) return true;
+    return app.world.getField(hero, Hero, "dashCooldown") === 0;
+  });
+
+  return Box(
+    {
+      position: "absolute",
+      top: 16,
+      left: 16,
+      paddingX: "md",
+      paddingY: "sm",
+      background: "#121622cc",
+      radius: "md",
+      borderWidth: 1,
+      borderColor: "#3b445e",
+    },
+    [
+      Row({ gap: "md", align: "center" }, [
+        Text(() => `Gems ${collected()}/${totalGems()}`, { fontSize: 16, color: "#f4f7ff" }),
+        Text(() => (dashReady() ? "Dash Ready" : "Dash Recharging"), {
+          fontSize: 14,
+          color: "#6ee7ff",
+          opacity: () => (dashReady() ? 1 : 0.55),
+        }),
+      ]),
+    ],
+  );
+}
+
+export const hudPlugin: Plugin = {
+  name: "action.hud",
+  requires: ["ui", "action.gameplay"],
+  build(b) {
+    b.startup((app) => {
+      app.get(UiApi).mount(() => Hud(app));
+    });
+  },
+};

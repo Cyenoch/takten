@@ -1,0 +1,168 @@
+import { expect, test } from "bun:test";
+import { With } from "@takten/ecs";
+import { createTestGame } from "@takten/build/testing";
+import { PlatformError } from "@takten/platform";
+import { headlessPlatform } from "@takten/platform/headless";
+import { Transform2D } from "@takten/transform";
+import { Effect, Exit, Schema } from "effect";
+
+import { resolveApiBaseUrl } from "./client/api";
+import { API_ORIGINS, makeApiClient } from "./client/main";
+import { startServer } from "./server/main";
+import { Player } from "./shared/components";
+import { InvalidNameError, PlayerNotFoundError } from "./shared/contract";
+
+const TEST_SIGNING_SECRET = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+test("shared HttpApi contract roundtrips over real HTTP server and Platform.httpSend with typed errors", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* startServer({
+          port: 0,
+          ticketSecret: TEST_SIGNING_SECRET,
+        });
+
+        const rawPing = yield* Effect.promise(() => fetch(`${server.url}/api/ping`));
+        expect(rawPing.status).toBe(200);
+        expect(rawPing.headers.get("cache-control")).toBe("no-store");
+
+        const client = yield* makeApiClient({ headless: server.url });
+
+        const ping = yield* client.ping();
+        expect(ping).toEqual({ ok: true, service: "fullstack-rpc" });
+
+        const saved = yield* client.profiles.save({
+          payload: { id: "p1", name: "  Ada  ", score: 100 },
+        });
+        expect(saved).toEqual({ id: "p1", name: "Ada", score: 100 });
+
+        const loaded = yield* client.profiles.get({ params: { playerId: "p1" } });
+        expect(loaded).toEqual({ id: "p1", name: "Ada", score: 100 });
+
+        const missingExit = yield* Effect.exit(
+          client.profiles.get({ params: { playerId: "missing" } }),
+        );
+        expect(Exit.isFailure(missingExit)).toBe(true);
+        if (Exit.isFailure(missingExit)) {
+          const reason = missingExit.cause.reasons[0];
+          expect(reason?._tag).toBe("Fail");
+          if (reason?._tag === "Fail") {
+            expect(reason.error).toBeInstanceOf(PlayerNotFoundError);
+            expect(Schema.is(PlayerNotFoundError)(reason.error)).toBe(true);
+            if (reason.error instanceof PlayerNotFoundError) {
+              expect(reason.error.playerId).toBe("missing");
+            }
+          }
+        }
+
+        const blankExit = yield* Effect.exit(
+          client.profiles.save({ payload: { id: "p2", name: "   ", score: 0 } }),
+        );
+        expect(Exit.isFailure(blankExit)).toBe(true);
+        if (Exit.isFailure(blankExit)) {
+          const reason = blankExit.cause.reasons[0];
+          expect(reason?._tag).toBe("Fail");
+          if (reason?._tag === "Fail") {
+            expect(reason.error).toBeInstanceOf(InvalidNameError);
+          }
+        }
+      }).pipe(Effect.provide(headlessPlatform())),
+    ),
+  );
+});
+
+test("resolveApiBaseUrl enforces strict URL origin rules and rejects malformed ports, paths, userinfo, and non-https mini-game URLs", async () => {
+  expect(await Effect.runPromise(resolveApiBaseUrl("web", API_ORIGINS))).toBe("");
+  expect(
+    await Effect.runPromise(
+      resolveApiBaseUrl("wechat", { miniGame: "https://api.example.com:8443" }),
+    ),
+  ).toBe("https://api.example.com:8443");
+
+  const rejectedMiniGame = [
+    "",
+    "http://api.example.com",
+    "https://api.example.com/",
+    "https://api.example.com/v1",
+    "https://api.example.com?env=prod",
+    "https://api.example.com#top",
+    "https://user:pass@api.example.com",
+    "https://api.example.com:0",
+    "https://api.example.com:99999",
+    "https://api.example.com:abc",
+    " https://api.example.com",
+  ];
+  for (const bad of rejectedMiniGame) {
+    const exit = await Effect.runPromiseExit(resolveApiBaseUrl("wechat", { miniGame: bad }));
+    expect(Exit.isFailure(exit)).toBe(true);
+    if (Exit.isFailure(exit) && exit.cause.reasons[0]?._tag === "Fail") {
+      expect(exit.cause.reasons[0].error).toBeInstanceOf(PlatformError);
+    }
+  }
+
+  // Exercise the URL-less fallback path (`typeof URL !== "function"`, e.g. bare mini-game runtimes)
+  // against valid and malformed RFC IPv4, IPv6, and domain hosts.
+  const globalWithUrl = globalThis as { URL?: unknown };
+  const savedUrl = globalWithUrl.URL;
+  globalWithUrl.URL = undefined;
+  try {
+    const acceptedWithoutUrl = [
+      "https://api.example.com",
+      "https://api.example.com:8443",
+      "https://192.0.2.1:8443",
+      "https://0.0.0.0",
+      "https://255.255.255.255",
+      "https://[::1]:8443",
+      "https://[2001:db8::1]",
+      "https://[2001:db8:1:2:3:4:5:6]:9443",
+    ];
+    for (const good of acceptedWithoutUrl) {
+      expect(await Effect.runPromise(resolveApiBaseUrl("wechat", { miniGame: good }))).toBe(good);
+    }
+    expect(
+      await Effect.runPromise(resolveApiBaseUrl("headless", { headless: "http://localhost:3200" })),
+    ).toBe("http://localhost:3200");
+
+    const rejectedWithoutUrl = [
+      "https://999.1.1.1",
+      "https://256.0.0.1",
+      "https://1.2.3.4.5",
+      "https://01.2.3.4",
+      "https://1.02.3.4",
+      "https://1.2.3",
+      "https://12345",
+      "https://1.2.3.0x4",
+      "https://[:::]",
+      "https://[gggg::1]",
+      "https://[1:2:3]",
+      "https://[1:2:3:4:5:6:7:8:9]",
+      "https://[1:2:3:4:5:6:7:8::]",
+      "https://[1::2::3]",
+      "https://[:1]",
+      "https://[1:]",
+      "https://[12345::1]",
+      "https://[]",
+      "https://-bad.example.com",
+      "https://bad-.example.com",
+      "https://example..com",
+      "https://api.example.com:443",
+    ];
+    for (const bad of rejectedWithoutUrl) {
+      const exit = await Effect.runPromiseExit(resolveApiBaseUrl("wechat", { miniGame: bad }));
+      expect(Exit.isFailure(exit)).toBe(true);
+    }
+  } finally {
+    globalWithUrl.URL = savedUrl;
+  }
+});
+
+test("client simulation runs in headless test game", async () => {
+  const game = await createTestGame(import.meta.dir);
+  const [player] = game.entities(With(Player));
+  if (!player) throw new Error("the scene has no player");
+  game.hold("move.right");
+  game.step(60);
+  expect(game.app.world.get(player, Transform2D).x).toBeCloseTo(240);
+  game.close();
+});

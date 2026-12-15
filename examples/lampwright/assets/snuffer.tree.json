@@ -1,0 +1,52 @@
+{
+  "brain": "snuffer",
+  "root": {
+    "type": "priority",
+    "children": [
+      {
+        "type": "guard",
+        "name": "knows",
+        "child": {
+          "type": "sequence",
+          "children": [
+            {
+              "type": "act",
+              "name": "chase",
+              "with": {
+                "reach": 150
+              }
+            },
+            {
+              "type": "act",
+              "name": "slam"
+            }
+          ]
+        }
+      },
+      {
+        "type": "guard",
+        "name": "lampBurns",
+        "child": {
+          "type": "sequence",
+          "children": [
+            {
+              "type": "act",
+              "name": "goToLamp",
+              "with": {
+                "reach": 170
+              }
+            },
+            {
+              "type": "act",
+              "name": "slam"
+            }
+          ]
+        }
+      },
+      {
+        "type": "act",
+        "name": "patrol"
+      }
+    ]
+  }
+}

@@ -1,0 +1,345 @@
+{
+  "entities": {
+    "ambient": {
+      "AmbientLight2D": {
+        "color": "#4a8f9a",
+        "energy": 0.58,
+        "layerMask": "actors ground"
+      },
+      "Dark": {
+        "dawn": 0.35,
+        "energy": 0.58
+      }
+    },
+    "ambient-fx": {
+      "AmbientLight2D": {
+        "layerMask": "fx"
+      }
+    },
+    "camera": {
+      "overrides": {
+        "camera": {
+          "Camera2D": {
+            "follow": "hero",
+            "maxX": 2688,
+            "maxY": 1824
+          },
+          "Transform2D": {
+            "x": 336,
+            "y": 920
+          }
+        }
+      },
+      "prefab": "prefabs/camera"
+    },
+    "fern-1": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 240,
+            "y": 248
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-2": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 2544,
+            "y": 248
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-3": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 816,
+            "y": 824
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-4": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 2064,
+            "y": 824
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-5": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 240,
+            "y": 1112
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-6": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 1008,
+            "y": 1400
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-7": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 1680,
+            "y": 1400
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "fern-8": {
+      "overrides": {
+        "fern": {
+          "Transform2D": {
+            "x": 2544,
+            "y": 1592
+          }
+        }
+      },
+      "prefab": "prefabs/fern"
+    },
+    "floor": {
+      "TileLayer": {
+        "layer": "ground",
+        "map": "glasshouse.tilemap.json"
+      },
+      "TileNavigation": {},
+      "Transform2D": {}
+    },
+    "hero": {
+      "overrides": {
+        "hero": {
+          "Transform2D": {
+            "x": 336,
+            "y": 920
+          }
+        }
+      },
+      "prefab": "prefabs/hero"
+    },
+    "lamp-1": {
+      "overrides": {
+        "lamp": {
+          "Transform2D": {
+            "x": 432,
+            "y": 344
+          }
+        }
+      },
+      "prefab": "prefabs/lamp"
+    },
+    "lamp-2": {
+      "overrides": {
+        "lamp": {
+          "Transform2D": {
+            "x": 2256,
+            "y": 344
+          }
+        }
+      },
+      "prefab": "prefabs/lamp"
+    },
+    "lamp-3": {
+      "overrides": {
+        "lamp": {
+          "Transform2D": {
+            "x": 1392,
+            "y": 1016
+          }
+        }
+      },
+      "prefab": "prefabs/lamp"
+    },
+    "lamp-4": {
+      "overrides": {
+        "lamp": {
+          "Transform2D": {
+            "x": 432,
+            "y": 1496
+          }
+        }
+      },
+      "prefab": "prefabs/lamp"
+    },
+    "lamp-5": {
+      "overrides": {
+        "lamp": {
+          "Transform2D": {
+            "x": 2256,
+            "y": 1592
+          }
+        }
+      },
+      "prefab": "prefabs/lamp"
+    },
+    "motes": {
+      "ParticleEmitter": {
+        "effect": "motes.particle.json",
+        "layer": "fx"
+      },
+      "Transform2D": {
+        "x": 1344,
+        "y": 912
+      }
+    },
+    "moth-1": {
+      "overrides": {
+        "moth": {
+          "SquadMember": {
+            "squad": "hero"
+          },
+          "Transform2D": {
+            "x": 1296,
+            "y": 344
+          }
+        }
+      },
+      "prefab": "prefabs/moth"
+    },
+    "moth-2": {
+      "overrides": {
+        "moth": {
+          "SquadMember": {
+            "squad": "hero"
+          },
+          "Transform2D": {
+            "x": 1488,
+            "y": 440
+          }
+        }
+      },
+      "prefab": "prefabs/moth"
+    },
+    "moth-3": {
+      "overrides": {
+        "moth": {
+          "SquadMember": {
+            "squad": "hero"
+          },
+          "Transform2D": {
+            "x": 2160,
+            "y": 1016
+          }
+        }
+      },
+      "prefab": "prefabs/moth"
+    },
+    "moth-4": {
+      "overrides": {
+        "moth": {
+          "SquadMember": {
+            "squad": "hero"
+          },
+          "Transform2D": {
+            "x": 2256,
+            "y": 1112
+          }
+        }
+      },
+      "prefab": "prefabs/moth"
+    },
+    "moth-5": {
+      "overrides": {
+        "moth": {
+          "SquadMember": {
+            "squad": "hero"
+          },
+          "Transform2D": {
+            "x": 624,
+            "y": 1400
+          }
+        }
+      },
+      "prefab": "prefabs/moth"
+    },
+    "moth-6": {
+      "overrides": {
+        "moth": {
+          "SquadMember": {
+            "squad": "hero"
+          },
+          "Transform2D": {
+            "x": 816,
+            "y": 1496
+          }
+        }
+      },
+      "prefab": "prefabs/moth"
+    },
+    "snuffer-1": {
+      "overrides": {
+        "snuffer": {
+          "Beat": {
+            "toX": 1296,
+            "toY": 826
+          },
+          "Transform2D": {
+            "x": 1296,
+            "y": 536
+          }
+        }
+      },
+      "prefab": "prefabs/snuffer"
+    },
+    "snuffer-2": {
+      "overrides": {
+        "snuffer": {
+          "Beat": {
+            "toX": 1456,
+            "toY": 1400
+          },
+          "Transform2D": {
+            "x": 2256,
+            "y": 1400
+          }
+        }
+      },
+      "prefab": "prefabs/snuffer"
+    },
+    "sun": {
+      "AmbientLight2D": {
+        "color": "#fff0cc",
+        "energy": 0,
+        "layerMask": "actors ground"
+      },
+      "Dark": {
+        "dawn": 0.8,
+        "energy": 0
+      }
+    },
+    "walls": {
+      "TileLayer": {
+        "index": 1,
+        "layer": "ground",
+        "map": "glasshouse.tilemap.json",
+        "zIndex": 5
+      },
+      "TileNavigation": {
+        "order": 1
+      },
+      "Transform2D": {}
+    }
+  }
+}

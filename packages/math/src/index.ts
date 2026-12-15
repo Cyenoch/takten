@@ -1,0 +1,24 @@
+export * from "./detMath";
+export { createRng } from "./rng";
+export * as v2 from "./vec2";
+export type { Vec2 } from "./vec2";
+export * as mat2d from "./mat2d";
+export type { Mat2d } from "./mat2d";
+export { hashString, xxHash32Words } from "./hash";
+export { rectContains, type Rect } from "./rect";
+export { gridOutlines } from "./gridOutline";
+export { closestOnSegment } from "./segment";
+export { angleDelta, wrapAngle } from "./angle";
+export { cubicBezier, solveCubicBezier } from "./bezier";
+export { decomposeTRS, type Trs } from "./trs";
+export { polygonArea, segmentsCross, triangulate } from "./triangulate";
+export { colorText, multiplyColors, parseColor, WHITE } from "./color";
+export {
+  bakeCurve2d,
+  closestDistanceOnCurve2d,
+  locateOnCurve2d,
+  sampleCurve2d,
+  type Curve2d,
+  type CurvePoint,
+  type CurveSample,
+} from "./curve2d";

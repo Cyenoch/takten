@@ -1,0 +1,409 @@
+import type { EntityId, World } from "@takten/ecs";
+import type { App } from "@takten/core";
+import { easeId, type EaseName } from "@takten/tween";
+
+import type { AnimationMarker, MachineCursor } from "./animator";
+import { AnimationOneShot, AnimationPlayer, AnimationStateMachine, MAX_QUEUE } from "./components";
+import type { ParameterDocs } from "./condition";
+import { AnimatorContract } from "./layer";
+import { Animations, type MachineHandle } from "./library";
+import type { Machine } from "./machine";
+import type { EnumParamDef, MachineParamsSchema } from "./machineDef";
+import { oneShotCount, startOneShot } from "./oneShots";
+import { PartFinder } from "./parts";
+import { TICKS_PER_STEP, clipTimeAt, toFadeSteps, toTicks } from "./time";
+
+export { AnimatorContract };
+
+export interface PresentationAnimationTarget {
+  readonly world: World;
+  readonly stepDt: number;
+  readonly library: Animations["Service"];
+  /** @internal */
+  readonly animator: AnimatorContract["Service"]["simulation"];
+}
+
+/** @internal Used by the editor pose sampler. */
+export type AnimationTarget = App | PresentationAnimationTarget;
+
+/** @internal */
+export const animatorOf = (target: AnimationTarget) =>
+  "animator" in target ? target.animator : target.get(AnimatorContract).simulation;
+/** @internal */
+export const libraryOf = (target: AnimationTarget) =>
+  "library" in target ? target.library : target.get(Animations);
+
+/** Selects the presentation World for the animation control functions. */
+export function presentationAnimation(app: App): PresentationAnimationTarget {
+  return {
+    world: app.presentation,
+    stepDt: app.stepDt,
+    library: app.get(Animations),
+    animator: app.get(AnimatorContract).presentation!,
+  };
+}
+
+export interface PlayOptions {
+  /** Seconds of crossfade from what is playing; default `AnimationPlayer.fade`. */
+  readonly fade?: number;
+  readonly ease?: EaseName;
+  /** On top of `AnimationPlayer.speed`; negative plays backwards, from the end unless `from` is given. */
+  readonly speed?: number;
+  /** Seconds into the clip. */
+  readonly from?: number;
+  /** Starts over if the clip is already playing; without it nothing happens then. */
+  readonly restart?: boolean;
+  /**
+   * Fades from what the fields hold now, e.g. after physics or code moved them, instead of from the clip that was
+   * playing. At most 64 fields; flags and names switch at once.
+   */
+  readonly capture?: boolean;
+}
+
+/** Plays a clip (a handle from `Animations`) and forgets the queue. It shows its first frame in the same step. */
+export function play(
+  app: AnimationTarget,
+  e: EntityId,
+  clip: number,
+  options: PlayOptions = {},
+): void {
+  const animator = animatorOf(app);
+  if (options.capture) animator.beginCapture(e);
+  app.world.mutate(e, AnimationPlayer, (p) => {
+    const current = p.depth > 0 && p.clip === clip && p.source.get(p.depth - 1) === clip;
+    p.queue.fill(0);
+    p.playing = true;
+    if (current && !animator.isAtEnd(p) && !options.restart && options.from === undefined) return;
+    const { fade, ease, speed, from, capture } = options;
+    animator.startClip(p, clip, { fade, ease: ease && easeId(ease), speed, from, capture });
+  });
+}
+
+/** Plays a clip after the current one ends or, if that one loops, completes its round. */
+export function queueClip(app: AnimationTarget, e: EntityId, clip: number): void {
+  const animator = animatorOf(app);
+  app.world.mutate(e, AnimationPlayer, (p) => {
+    if (p.clip === 0) {
+      animator.startClip(p, clip);
+      return;
+    }
+    const free = p.queue.indexOf(0);
+    if (free < 0) throw new Error(`[animation] entity ${e} already has ${MAX_QUEUE} queued clips`);
+    p.queue.set(free, clip);
+  });
+}
+
+/** Stops and forgets the queue. The pose stays as it is unless `reset` is set: then it goes to the reset clip. */
+export function stopAnimation(
+  app: AnimationTarget,
+  e: EntityId,
+  { reset = false }: { readonly reset?: boolean } = {},
+): void {
+  app.world.mutate(e, AnimationPlayer, (p) => {
+    p.clip = 0;
+    p.depth = 0;
+    p.pending = 0;
+    p.ended = false;
+    p.queue.fill(0);
+  });
+  if (reset) resetPose(app, e);
+}
+
+/** Writes the rest pose, the first frame of the entity's `reset` clip, at once. */
+export function resetPose(app: AnimationTarget, e: EntityId): void {
+  const reset = app.world.has(e, AnimationPlayer)
+    ? app.world.getField(e, AnimationPlayer, "reset")
+    : app.world.getField(e, AnimationStateMachine, "reset");
+  if (reset === 0) throw new Error(`[animation] entity ${e} has no reset clip`);
+  animatorOf(app).applyClip(e, reset);
+}
+
+export interface SeekOptions {
+  /**
+   * On a forward presentation seek, deliver crossed markers after sampling the next frame (or synchronously right
+   * after posing when `sampleNow` is true).
+   */
+  readonly emitMarkers?: boolean;
+  /**
+   * Sample the entity's pose (and any sought sub-clip parts) immediately so animated components reflect the target time
+   * on the same frame. In presentation mode, when combined with `emitMarkers: true`, crossed forward markers are also
+   * delivered synchronously right after sampling and consumed so they do not fire again on the next frame.
+   */
+  readonly sampleNow?: boolean;
+}
+
+/**
+ * Moves the current clip or state to a time. By default (`sampleNow: false`), the pose is sampled in the next step or
+ * presentation frame (even while paused); pass `sampleNow: true` to sample immediately on the same frame.
+ * Clips that its `clips` tracks have started by then move with it. Passes no simulation events or sounds.
+ */
+export function seek(
+  app: AnimationTarget,
+  e: EntityId,
+  seconds: number,
+  { emitMarkers = false, sampleNow = false }: SeekOptions = {},
+): void {
+  animatorOf(app).seek(e, toTicks(seconds, app.stepDt, "seek"), emitMarkers, sampleNow);
+}
+
+/**
+ * Subscribes to presentation animation markers emitted for `entity`. Automatically unsubscribes when `entity` is
+ * destroyed and returns a manual disposer to unsubscribe earlier.
+ */
+export function onEntityMarker(
+  app: AnimationTarget,
+  entity: EntityId,
+  handler: (marker: AnimationMarker) => void,
+): () => void {
+  return animatorOf(app).onEntityMarker(entity, handler);
+}
+
+/** Seconds into the current clip of a player; 0 if there is none. */
+export function animationTime(app: AnimationTarget, e: EntityId): number {
+  return app.world.read(e, AnimationPlayer, (p) => {
+    if (p.depth === 0) return 0;
+    const { length, loop } = libraryOf(app).clipOf(p.source.get(p.depth - 1));
+    return (clipTimeAt(p.time.get(p.depth - 1), length, loop) / TICKS_PER_STEP) * app.stepDt;
+  });
+}
+
+export interface OneShotOptions {
+  readonly fadeIn?: number;
+  readonly fadeOut?: number;
+  /** Adds the clip's changes since its first frame to the pose below, e.g. recoil while running. */
+  readonly additive?: boolean;
+  /** Greater than 0. */
+  readonly speed?: number;
+  /** A whole number. Default: 0. */
+  readonly priority?: number;
+}
+
+/**
+ * Plays a clip on top of the entity's player or state machine, only on the fields the clip has tracks for, then
+ * gives them back. Up to three play at once, e.g. recoil and a hit: additive ones add to all others, and where two
+ * that cover have the same field, the one with the higher priority is shown, then the newer one. A clip that already
+ * plays starts again. With three others playing, the lowest priority gives way, then the oldest; a new one that is
+ * lower than all of them does not play.
+ */
+export function playOneShot(
+  app: AnimationTarget,
+  e: EntityId,
+  clip: number,
+  { fadeIn = 0, fadeOut = 0, additive = false, speed = 1, priority = 0 }: OneShotOptions = {},
+): void {
+  if (!(speed >= 1 / TICKS_PER_STEP)) {
+    throw new Error(`[animation] the speed of a one-shot must be positive, got ${speed}`);
+  }
+  libraryOf(app).clipOf(clip);
+  const shot = {
+    clip,
+    additive: additive ? 1 : 0,
+    priority,
+    speed,
+    time: 0,
+    elapsed: 0,
+    left: -1,
+    ended: 0,
+    fadeIn: toFadeSteps(fadeIn, app.stepDt),
+    fadeOut: toFadeSteps(fadeOut, app.stepDt),
+  };
+  const { world } = app;
+  if (!world.has(e, AnimationOneShot)) world.add(e, AnimationOneShot);
+  world.mutate(e, AnimationOneShot, (o) => startOneShot(o, shot));
+}
+
+/** Whether `playOneShot` started the clip on the entity and it has neither ended nor given way to another one. */
+export function isOneShotPlaying(world: World, e: EntityId, clip: number): boolean {
+  if (!world.has(e, AnimationOneShot)) return false;
+  return world.read(e, AnimationOneShot, (o) => {
+    for (let i = 0, n = oneShotCount(o); i < n; i++) {
+      if (o.clip.get(i) === clip) return o.ended.get(i) === 0;
+    }
+    return false;
+  });
+}
+
+/** Fades out early the one-shot that plays `clip`, or all of them; the way to end one that loops. */
+export function stopOneShot(app: AnimationTarget, e: EntityId, clip?: number): void {
+  if (!app.world.has(e, AnimationOneShot)) return;
+  app.world.mutate(e, AnimationOneShot, (o) => {
+    for (let i = 0, n = oneShotCount(o); i < n; i++) {
+      if (clip !== undefined && o.clip.get(i) !== clip) continue;
+      if (o.left.get(i) < 0) o.left.set(i, o.fadeOut.get(i));
+    }
+  });
+}
+
+/** Numbers stay numbers; switches stay booleans; enums resolve to their literal union. */
+type ParameterValue<V> = V extends number
+  ? number
+  : V extends "trigger"
+    ? boolean
+    : V extends boolean
+      ? boolean
+      : V extends EnumParamDef<infer TValues, any>
+        ? TValues[number]
+        : never;
+
+export interface MachineParameters<P extends MachineParamsSchema> {
+  /** Sets a number, boolean, or enum parameter. */
+  set<K extends keyof P & string>(
+    e: EntityId,
+    name: P[K] extends "trigger" ? never : K,
+    value: ParameterValue<P[K]>,
+  ): void;
+  get<K extends keyof P & string>(e: EntityId, name: K): ParameterValue<P[K]>;
+  /** On for the next evaluation of the transitions only, whether or not one of them uses it. */
+  trigger(
+    e: EntityId,
+    name: { [K in keyof P & string]: "trigger" extends P[K] ? K : never }[keyof P & string],
+  ): void;
+}
+
+/** Access to the parameters of every entity that runs `machine`. Typed with a handle from `machine`, `defineMachine`, or `anim.machine`. */
+export function machineParameters<P extends MachineParamsSchema>(
+  app: AnimationTarget,
+  machine: MachineHandle<P>,
+): MachineParameters<P>;
+export function machineParameters<P extends ParameterDocs>(
+  app: AnimationTarget,
+  machine: MachineHandle<P>,
+): MachineParameters<P>;
+export function machineParameters<P extends MachineParamsSchema>(
+  app: AnimationTarget,
+  machine: MachineHandle<P>,
+): MachineParameters<P> {
+  const animator = animatorOf(app);
+  /** Returns the value the parameter had, after storing `value` if there is one. */
+  const access = (e: EntityId, name: string, value?: number): number => {
+    const index = libraryOf(app).machineOf(machine).parameterNames.indexOf(name);
+    if (index < 0) throw new Error(`[animation] the state machine has no parameter "${name}"`);
+    return app.world.mutate(e, AnimationStateMachine, (m) => {
+      if (m.machine !== machine) {
+        throw new Error(`[animation] entity ${e} runs another state machine`);
+      }
+      animator.prepareMachine(m);
+      const before = m.parameters.get(index);
+      if (value !== undefined) m.parameters.set(index, value);
+      return before;
+    });
+  };
+  return {
+    set: (e, name, value) => {
+      const { parameters, enumIndices } = libraryOf(app).machineOf(machine);
+      const def = parameters[name];
+      if (def === undefined) {
+        throw new Error(`[animation] the state machine has no parameter "${name}"`);
+      }
+      if (typeof def === "object" && "enum" in def) {
+        const idx = typeof value === "string" ? enumIndices.get(name)?.get(value) : undefined;
+        if (idx === undefined) {
+          throw new Error(
+            `[animation] parameter "${name}" of entity ${e} expected one of [${def.enum.join(", ")}], got ${String(value)}`,
+          );
+        }
+        access(e, name, idx);
+        return;
+      }
+      if (!Number.isFinite(Number(value))) {
+        throw new Error(
+          `[animation] parameter "${name}" of entity ${e} cannot be ${String(value)}`,
+        );
+      }
+      access(e, name, Number(value));
+    },
+    get: (e, name) => {
+      const value = access(e, name);
+      const { parameters } = libraryOf(app).machineOf(machine);
+      const def = parameters[name];
+      if (typeof def === "object" && def !== null && "enum" in def) {
+        return (def.enum[value] ?? def.enum[0]) as never;
+      }
+      return (typeof def === "number" ? value : value !== 0) as never;
+    },
+    trigger: (e, name) => void access(e, name, 1),
+  };
+}
+
+/** Name of the state an entity is in, e.g. `air/jump`. */
+export function currentState(app: AnimationTarget, e: EntityId): string {
+  return app.world.mutate(e, AnimationStateMachine, (m) => {
+    const machine = animatorOf(app).prepareMachine(m);
+    return (machine.states[m.source.get(m.depth - 1)] as { name: string }).name;
+  });
+}
+
+export interface EnterOptions {
+  readonly fade?: number;
+  readonly ease?: EaseName;
+  /** Fades from what the fields hold now, see `PlayOptions.capture`. */
+  readonly capture?: boolean;
+}
+
+function withState(
+  app: AnimationTarget,
+  e: EntityId,
+  state: string,
+  enter: (m: MachineCursor, machine: Machine, index: number) => void,
+): void {
+  const animator = animatorOf(app);
+  app.world.mutate(e, AnimationStateMachine, (m) => {
+    const machine = animator.prepareMachine(m);
+    const index = machine.states.findIndex((s) => s.name === state);
+    if (index < 0) throw new Error(`[animation] "${machine.name}" has no state "${state}"`);
+    enter(m, machine, index);
+  });
+}
+
+/** Enters a state without a transition, e.g. a cutscene pose. */
+export function enterState(
+  app: AnimationTarget,
+  e: EntityId,
+  state: string,
+  { fade = 0, ease = "linear", capture = false }: EnterOptions = {},
+): void {
+  if (capture) animatorOf(app).beginCapture(e);
+  const start = { time: 0, fadeSteps: toFadeSteps(fade, app.stepDt), ease: easeId(ease), capture };
+  withState(app, e, state, (m, machine, index) =>
+    animatorOf(app).enterState(m, machine, index, start),
+  );
+}
+
+/**
+ * Goes to a state by the shortest way through the transitions, with their crossfades. Their conditions do not count,
+ * but `atEnd` and `after` do, so a sword is drawn before it is swung. A transition of higher priority that applies on
+ * the way goes first and ends the journey. Where no way leads, the state is entered directly with `options`.
+ */
+export function travel(
+  app: AnimationTarget,
+  e: EntityId,
+  state: string,
+  options: EnterOptions = {},
+): void {
+  let found = false;
+  withState(app, e, state, (m, machine, index) => {
+    found = animatorOf(app).travel(m, machine, index);
+  });
+  if (!found) enterState(app, e, state, options);
+}
+
+/**
+ * Tracks of a clip that would do nothing on this entity, because the part or its component does not exist.
+ * Playing skips them, since parts may come and go; use this in tools and tests to find typing errors.
+ */
+export function missingTargets(app: AnimationTarget, e: EntityId, clip: number): string[] {
+  const { world } = app;
+  const parts = new PartFinder(
+    world,
+    (d) => world.has(d, AnimationPlayer) || world.has(d, AnimationStateMachine),
+  );
+  parts.begin(e);
+  return libraryOf(app)
+    .clipOf(clip)
+    .tracks.flatMap(({ channel }) => {
+      const target = parts.find(channel.part);
+      return target !== undefined && animatorOf(app).outputOf(channel)?.has(target)
+        ? []
+        : [channel.path];
+    });
+}

@@ -1,0 +1,199 @@
+import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import process from "node:process";
+import { Worker } from "node:worker_threads";
+import type { AnyPlugin } from "@takten/core";
+import { Platform, type PlatformApi } from "@takten/platform";
+import { headlessPlatform } from "@takten/platform/headless";
+import type { Target } from "@takten/tools-host";
+import { Cause, Context, Effect, Exit, Layer, Scope } from "effect";
+
+import { asksForDevice, becomeDevice } from "./configureDevice";
+import type { Guarded } from "./configureGuard";
+import type { GameModule } from "./runtime/createGameApp";
+
+/**
+ * The process that `configureGame` starts: bun configureRunner.ts <bundle> <target> <id of that process>. It only talks over IPC, because the
+ * game prints what it likes.
+ */
+
+export interface Failure {
+  readonly message: string;
+  readonly stack: string;
+  /** Asks for something that a device has and this process has not, so it says little about the game. */
+  readonly device: boolean;
+}
+
+/** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
+export interface Seen {
+  readonly pixiRender: readonly { readonly stack: string; readonly backend: string }[];
+  readonly defineShader: readonly {
+    readonly stack: string;
+    readonly name: string;
+    readonly hasWgsl: boolean;
+  }[];
+  /** Without an API of the game's own. */
+  readonly wechatServices: readonly { readonly stack: string }[];
+  readonly douyinServices: readonly { readonly stack: string }[];
+}
+
+export type FromRunner =
+  | { readonly type: "read"; readonly id: number; readonly path: string }
+  | { readonly type: "result"; readonly seen: Seen; readonly failure?: Failure };
+
+export interface ToRunner {
+  readonly id: number;
+  readonly bytes?: Uint8Array<ArrayBuffer>;
+  readonly error?: string;
+}
+
+/** How long something may still fail that `configure` started and did not wait for. */
+const LATE_MS = 1000;
+/** Nothing in this process ends by itself before that of its parent. */
+const FOREVER_MS = 2 ** 30;
+
+const [bundle, target, parent] = process.argv.slice(2) as [string, Target, string];
+const send = (message: FromRunner) => process.send?.(message);
+
+const guarded: Guarded = { parent: Number(parent), folder: dirname(bundle) };
+const guard = new Worker(new URL("./configureGuard.ts", import.meta.url), { workerData: guarded });
+guard.unref();
+process.on("disconnect", () => guard.postMessage("end"));
+
+// The place of an error in the game may be far below where it is thrown.
+Error.stackTraceLimit = 100;
+becomeDevice(target);
+
+interface Read {
+  resolve(bytes: Uint8Array<ArrayBuffer>): void;
+  reject(message: string | undefined): void;
+}
+const reads = new Map<number, Read>();
+/** The channel does not keep the process open, so that it ends when the game has nothing more to do. */
+let waiting: Timer | undefined;
+process.on("message", ({ id, bytes, error }: ToRunner) => {
+  const read = reads.get(id);
+  reads.delete(id);
+  if (reads.size === 0) clearInterval(waiting);
+  if (bytes) read?.resolve(bytes);
+  else read?.reject(error);
+});
+process.channel?.unref();
+
+let lastRead = 0;
+async function readFile(path: string): Promise<Uint8Array<ArrayBuffer>> {
+  if (/^https?:/i.test(path)) {
+    throw new Error(`[platform/headless] cannot load "${path}": a build downloads nothing`);
+  }
+  if (reads.size === 0) waiting = setInterval(() => {}, FOREVER_MS);
+  // Made here, because nothing of the game is in the stack when the answer comes.
+  const error = new Error();
+  const { promise, resolve, reject } = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+  const id = ++lastRead;
+  reads.set(id, {
+    resolve,
+    reject: (message = "") => reject(Object.assign(error, { message })),
+  });
+  send({ type: "read", id, path });
+  return promise;
+}
+
+const scope = Scope.makeUnsafe();
+const platformCtx = Effect.runSync(Layer.buildWithScope(headlessPlatform({ readFile }), scope));
+const platform = Context.get(platformCtx, Platform);
+let seen: Seen = { pixiRender: [], defineShader: [], wechatServices: [], douyinServices: [] };
+let isOver = false;
+
+/** The game can throw anything, also what cannot be read. */
+function describe(error: unknown, isDevice: boolean | undefined, extraStack?: string): Failure {
+  try {
+    const { message, stack } = error instanceof Error ? error : new Error(String(error));
+    const device = isDevice ?? asksForDevice(target, error, () => readFileSync(bundle, "utf8"));
+    const fullStack = extraStack ? `${String(stack)}\n${extraStack}` : String(stack);
+    return { message: String(message), stack: fullStack, device };
+  } catch {
+    return { message: "it throws something that cannot be read", stack: "", device: false };
+  }
+}
+
+async function finish(thrown?: {
+  readonly error: unknown;
+  readonly device?: boolean;
+  readonly extraStack?: string | undefined;
+}): Promise<void> {
+  if (isOver) return;
+  isOver = true;
+  // Keep the process alive while async scope finalizers complete and until the parent ends it.
+  setInterval(() => {}, FOREVER_MS);
+  const closeExit = await Effect.runPromiseExit(
+    Scope.close(scope, thrown ? Exit.fail(thrown.error) : Exit.void),
+  );
+  let failure = thrown && describe(thrown.error, thrown.device, thrown.extraStack);
+  if (!failure && Exit.isFailure(closeExit)) {
+    const error = Cause.squash(closeExit.cause);
+    let extraStack: string | undefined;
+    try {
+      extraStack = Cause.prettyErrors(closeExit.cause)[0]?.stack;
+    } catch {
+      extraStack = undefined;
+    }
+    failure = describe(error, undefined, extraStack);
+  }
+  send({ type: "result", seen, ...(failure && { failure }) });
+}
+
+process.on("uncaughtException", (error) => {
+  void finish({ error });
+});
+process.on("unhandledRejection", (error) => {
+  void finish({ error });
+});
+let isConfigured = false;
+process.on("beforeExit", () => {
+  if (isConfigured) void finish();
+  // Such as for a tap.
+  else void finish({ error: new Error("it waits for something that never comes"), device: true });
+});
+
+// Not awaited by this module, which would keep a process open that has nothing left to do.
+async function configure(): Promise<void> {
+  try {
+    const code = (await import(bundle)) as {
+      readonly game: GameModule;
+      readonly seen: Seen;
+      readonly defaultPlugins: readonly AnyPlugin[];
+    };
+    ({ seen } = code);
+    if (typeof code.game.configure !== "function") {
+      throw new Error("[game] the entry module of the project does not export `configure`");
+    }
+    const named = Object.assign(Object.create(platform) as PlatformApi, { name: target });
+    const configured = code.game.configure({ defaultPlugins: code.defaultPlugins }, {});
+    const exit = await Effect.runPromiseExit(
+      Effect.isEffect(configured)
+        ? (configured as Effect.Effect<unknown, unknown, Platform | Scope.Scope>).pipe(
+            Effect.provide(Context.add(platformCtx, Platform, named)),
+            Scope.provide(scope),
+          )
+        : Effect.die(new Error("[game] `configure` must return an Effect<AppBuilder>")),
+    );
+    if (Exit.isFailure(exit)) {
+      const error = Cause.squash(exit.cause);
+      let extraStack: string | undefined;
+      try {
+        extraStack = Cause.prettyErrors(exit.cause)[0]?.stack;
+      } catch {
+        extraStack = undefined;
+      }
+      await finish({ error, extraStack });
+      return;
+    }
+    isConfigured = true;
+    setTimeout(() => {
+      void finish();
+    }, LATE_MS).unref();
+  } catch (error) {
+    await finish({ error });
+  }
+}
+void configure();

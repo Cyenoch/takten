@@ -1,0 +1,11 @@
+{
+  "entities": {
+    "camera": {
+      "Camera2D": {
+        "clearColor": "#10151f",
+        "viewHeight": 720
+      },
+      "Transform2D": {}
+    }
+  }
+}

@@ -1,0 +1,27 @@
+node_modules
+dist
+.takten
+.takten-desktop*
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+
+# Local scratch and environment files
+/.scratch/
+docs/local/
+.env
+.env.*
+!.env.example
+
+# Local WeChat DevTools MCP config (contains local --token; never commit)
+.mcp.json
+.agents/plugins/wechat-devtools/mcp_config.json
+.codex/config.toml
+
+# Local server SQLite runtime data (never commit)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3

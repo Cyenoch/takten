@@ -1,0 +1,22 @@
+import { bool, defineBinaryResource, defineComponent, f64, u16, u32 } from "@takten/ecs";
+
+export const Hero = defineComponent("Hero", {
+  /** Last non-zero facing direction, used when dashing without held direction. */
+  faceX: f64(1),
+  faceY: f64(0),
+  /** Remaining simulation steps of active dash. */
+  dashTicks: u16(0),
+  /** Remaining cooldown steps before the next dash. */
+  dashCooldown: u16(0),
+});
+
+export const Gem = defineComponent("Gem", {
+  value: u16(1),
+  collected: bool(false),
+});
+
+export const ArenaState = defineBinaryResource("ArenaState", {
+  score: u32(0),
+  collected: u16(0),
+  totalGems: u16(0),
+});

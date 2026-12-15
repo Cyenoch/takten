@@ -1,0 +1,34 @@
+{
+  "name": "@takten/platform-services",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Optional host services: login, share, ads, payment, leaderboard, vibration, analytics and crash reports, for WeChat and Douyin mini games, with a fake for development.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./wechat": {
+      "types": "./src/wechat.ts",
+      "default": "./src/wechat.ts"
+    },
+    "./douyin": {
+      "types": "./src/douyin.ts",
+      "default": "./src/douyin.ts"
+    },
+    "./open-data": {
+      "types": "./src/openData/main.ts",
+      "default": "./src/openData/main.ts"
+    },
+    "./fake": {
+      "types": "./src/fake.ts",
+      "default": "./src/fake.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/core": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

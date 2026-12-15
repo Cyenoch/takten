@@ -1,0 +1,234 @@
+import { Assets, type AssetLoadError, type LoadFailure } from "@takten/assets";
+import { startLoop, type App } from "@takten/core";
+import { logger } from "@takten/log";
+import {
+  downloadErrorIn,
+  Platform,
+  type DownloadError,
+  type PlatformApi,
+  type StartProblem,
+  type StartText,
+  type WebGL2Error,
+} from "@takten/platform";
+import { Render, type WebGPUError } from "@takten/render";
+import { missingInSteps } from "@takten/scene/runtime";
+import { Effect, Exit, Scope } from "effect";
+
+import {
+  createGameApp,
+  type GameApp,
+  type GameAppOptions,
+  type GameModule,
+  type StartOptions,
+} from "./createGameApp";
+import { loadFiles } from "./loadFiles";
+import { downloadProblem, problemOf, showFiles, type Start } from "./start/start";
+import { StartFiles } from "./start/startFiles";
+
+/** Text that changes in every frame never gets there. */
+const MAX_FIRST_FRAMES = 60;
+const FILES_READY = 0.5;
+const RENDER_READY = 0.95;
+
+const NO_WEBGL2 = {
+  system: "oldSystem",
+  app: "oldApp",
+  device: "noWebGL2",
+} as const satisfies Record<WebGL2Error["problem"], StartText>;
+
+/** Lets `files` follow everything that is loaded. */
+function followed(platform: PlatformApi, files: StartFiles): PlatformApi {
+  const { compressedTexture } = platform;
+  const own: Partial<PlatformApi> = {
+    loadImage: (...args) => files.load(Effect.suspend(() => platform.loadImage(...args))),
+    loadFont: (...args) => files.load(Effect.suspend(() => platform.loadFont(...args))),
+    fetchBytes: (...args) => files.load(Effect.suspend(() => platform.fetchBytes(...args))),
+    fetchText: (...args) => files.load(Effect.suspend(() => platform.fetchText(...args))),
+    loadWasm: (...args) => files.load(Effect.suspend(() => platform.loadWasm(...args))),
+    loadSubpackage: (name, onProgress) =>
+      files.follow((change) =>
+        Effect.suspend(() =>
+          platform.loadSubpackage(name, (progress) => {
+            const { loaded, total, problem } = progress;
+            change({ part: total > 0 ? Math.min(1, loaded / total) : 0, problem });
+            onProgress?.(progress);
+          }),
+        ),
+      ),
+    ...(compressedTexture && {
+      compressedTexture(path) {
+        const ask = () => compressedTexture.call(platform, path);
+        // Only asking tells whether there is one.
+        const first = ask();
+        let next = first;
+        return (
+          first &&
+          files.load(
+            Effect.suspend(() => {
+              const bytes = next ?? ask();
+              next = undefined;
+              return bytes!;
+            }),
+          )
+        );
+      },
+    }),
+  };
+  return Object.assign(Object.create(platform) as PlatformApi, own);
+}
+
+/** Until every file is there or the player wants to play without. */
+const settleFiles = (app: App, scene: string, { show, texts }: Start): Effect.Effect<void, Error> =>
+  Effect.gen(function* () {
+    const assets = app.tryGet(Assets);
+    if (!assets) return;
+    for (;;) {
+      const broken: readonly LoadFailure[] = assets.failures();
+      if (broken.length === 0) return;
+      const canPlay = missingInSteps(app, scene).length === 0;
+      const again = yield* Effect.callback<boolean>((resume) => {
+        show({
+          status: "failed",
+          problem: {
+            reason: "brokenFile",
+            text: texts.brokenFile,
+            detail: broken.map(({ path }) => path).join("\n"),
+          },
+          retry: () => resume(Effect.succeed(true)),
+          ...(canPlay && { playAnyway: () => resume(Effect.succeed(false)) }),
+        });
+      });
+      if (!again) return;
+      // What fails again is the next thing to show.
+      yield* loadFiles(
+        app,
+        broken.map(({ handle }) => handle),
+      );
+    }
+  });
+
+/** Draws the state as it is. */
+const drawFirst = (app: App, { clock }: PlatformApi): Effect.Effect<void, unknown> =>
+  Effect.gen(function* () {
+    const render = app.tryGet(Render);
+    for (let frames = 0; frames < MAX_FIRST_FRAMES; frames++) {
+      yield* Effect.callback<void>((resume) => {
+        const handle = clock.requestFrame(() => resume(Effect.void));
+        return Effect.sync(() => clock.cancelFrame(handle));
+      });
+      yield* Effect.try({
+        try: () => app.frame(0),
+        catch: (error) => error,
+      });
+      if (!render?.pending) return;
+    }
+  });
+
+/**
+ * Runs `create` behind the start screen, which is gone when the first picture is there. The caller then starts the loop.
+ * Errors are shown and re-failed.
+ */
+export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <E, R>(
+  scene: string,
+  start: Start,
+  create: (
+    options: Pick<GameAppOptions, "onSceneRequested" | "onPrepareProgress">,
+  ) => Effect.Effect<GameApp, E, R | Scope.Scope | Platform>,
+): Effect.fn.Return<App, unknown, Exclude<R, Scope.Scope | Platform> | Scope.Scope | Platform> {
+  const platform = yield* Platform;
+  start.takeOver();
+  let renderProgress = 0;
+  const showProgress = () =>
+    showFiles(start, files, Math.max(files.progress * FILES_READY, renderProgress));
+  const files = new StartFiles(platform, showProgress);
+  const parentScope = yield* Scope.Scope;
+  const appScope = yield* Scope.fork(parentScope, "sequential");
+
+  const reportStartError = (error: unknown, problem: StartProblem, isGraphics = false) =>
+    Effect.gen(function* () {
+      files.end();
+      logger("game").fatal("The game failed to start", { error });
+      const { restart } = start;
+      start.show({
+        status: "failed",
+        problem,
+        ...(!isGraphics && restart && { retry: restart }),
+      });
+      yield* Scope.close(appScope, Exit.fail(error));
+    });
+
+  const inner = Effect.gen(function* () {
+    const { app } = yield* create({
+      onSceneRequested: () => files.sceneRequested(),
+      onPrepareProgress: (fraction) => {
+        renderProgress = FILES_READY + (RENDER_READY - FILES_READY) * fraction;
+        showProgress();
+      },
+    }).pipe(Effect.provideService(Platform, followed(platform, files)), Scope.provide(appScope));
+    yield* settleFiles(app, scene, start);
+    renderProgress = RENDER_READY;
+    showProgress();
+    yield* drawFirst(app, platform) as Effect.Effect<void, Error>;
+    files.end();
+    start.show({ status: "loading", progress: 1 });
+    start.show({ status: "started" });
+    return app;
+  }) as Effect.Effect<
+    App,
+    WebGL2Error | WebGPUError | DownloadError | AssetLoadError | Error,
+    Exclude<R, Scope.Scope | Platform>
+  >;
+
+  return yield* inner.pipe(
+    Effect.catchTags(
+      {
+        WebGL2Error: (error) =>
+          reportStartError(
+            error,
+            { reason: "graphics", text: start.texts[NO_WEBGL2[error.problem]] },
+            true,
+          ).pipe(Effect.andThen(Effect.fail(error))),
+        WebGPUError: (error) =>
+          reportStartError(error, { reason: "graphics", text: start.texts.noWebGPU }, true).pipe(
+            Effect.andThen(Effect.fail(error)),
+          ),
+        DownloadError: (error) =>
+          reportStartError(error, downloadProblem(error, start.texts)).pipe(
+            Effect.andThen(Effect.fail(error)),
+          ),
+        AssetLoadError: (error) => {
+          const download = downloadErrorIn(error.cause);
+          return reportStartError(
+            error,
+            download
+              ? downloadProblem(download, start.texts)
+              : { reason: "brokenFile", text: start.texts.brokenFile, detail: error.message },
+          ).pipe(Effect.andThen(Effect.fail(error)));
+        },
+      },
+      (error) =>
+        reportStartError(error, problemOf(error, start.texts)).pipe(
+          Effect.andThen(Effect.fail(error)),
+        ),
+    ),
+    Effect.catchDefect((defect) =>
+      reportStartError(defect, problemOf(defect, start.texts)).pipe(
+        Effect.andThen(Effect.die(defect)),
+      ),
+    ),
+  );
+});
+
+/** How releases start: the game runs until the page or the mini game is closed. */
+export const startGame = Effect.fn("Game.start")(function* (
+  game: GameModule,
+  options: StartOptions,
+  start: Start,
+): Effect.fn.Return<void, unknown, Scope.Scope | Platform> {
+  const platform = yield* Platform;
+  const app = yield* startBehindScreen(options.startScene, start, (on) =>
+    createGameApp(game, { ...options, ...on, app: {} }),
+  );
+  const stop = startLoop(app, platform.clock);
+  yield* Effect.addFinalizer(() => Effect.sync(stop));
+});

@@ -1,0 +1,49 @@
+{
+  "length": 0.24,
+  "tracks": {
+    "body:Transform2D.y": {
+      "keys": {
+        "0": 8
+      }
+    },
+    "body:Transform2D.rotation": {
+      "keys": {
+        "0": 0.34,
+        "0.18": 0.28,
+        "0.24": 0
+      }
+    },
+    "body:Transform2D.scaleX": {
+      "keys": {
+        "0": 1.28,
+        "0.15": 1.14,
+        "0.24": 0.94
+      },
+      "ease": "cubicOut"
+    },
+    "body:Transform2D.scaleY": {
+      "keys": {
+        "0": 0.76,
+        "0.15": 0.88,
+        "0.24": 1.07
+      },
+      "ease": "cubicOut"
+    },
+    "pole:Transform2D.x": {
+      "keys": {
+        "0": 24
+      }
+    },
+    "pole:Transform2D.y": {
+      "keys": {
+        "0": -24
+      }
+    },
+    "pole:Transform2D.rotation": {
+      "keys": {
+        "0": -0.85,
+        "0.24": -0.5
+      }
+    }
+  }
+}

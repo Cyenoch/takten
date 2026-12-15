@@ -1,0 +1,2429 @@
+{
+  "ignorePatterns": [".agents/**", ".claude/**", ".takten/**", "**/.takten/**"],
+  "rules": {
+    "no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "zod",
+            "message": "Do not import zod; use Effect Schema for validation and data formats"
+          },
+          {
+            "name": "cordis",
+            "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+          },
+          {
+            "name": "electrobun",
+            "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+          }
+        ],
+        "patterns": [
+          {
+            "group": ["zod/**"],
+            "message": "Do not import zod; use Effect Schema for validation and data formats"
+          },
+          {
+            "group": ["@cordisjs/*"],
+            "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+          },
+          {
+            "group": ["electrobun/**"],
+            "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+          },
+          {
+            "group": [
+              ".takten/tables.data",
+              ".takten/tables.data.ts",
+              "**/.takten/tables.data",
+              "**/.takten/tables.data.ts",
+              "@project/tables.data",
+              "@project/tables.data.ts"
+            ],
+            "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+          }
+        ]
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["packages/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "regex": "(?:^|/)\\.\\./(?:\\./)*examples(?:/|\\?|$)",
+                "message": "Engine packages must not import example game code (examples/); inject dependencies from the game project"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/tools/desktop/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun/main",
+                "importNames": ["default", "Updater", "Insights"],
+                "message": "Do not use Electrobun Updater or Insights (including via default exports); import events from electrobun/main/events (see docs/plans/electrobun.md Section 2 Rule 6)"
+              },
+              {
+                "name": "electrobun",
+                "importNames": ["default", "Updater", "Insights"],
+                "message": "Do not use Electrobun Updater or Insights (including via default exports); import events from electrobun/main/events (see docs/plans/electrobun.md Section 2 Rule 6)"
+              }
+            ],
+            "patterns": [
+              {
+                "regex": "(?:^|/)\\.\\./(?:\\./)*examples(?:/|\\?|$)",
+                "message": "Engine packages must not import example game code (examples/); inject dependencies from the game project"
+              },
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": [
+                  "electrobun/main/updater",
+                  "electrobun/main/insights",
+                  "electrobun/bun",
+                  "electrobun/bun/**"
+                ],
+                "message": "Do not use Electrobun Updater or Insights (including via default exports); import events from electrobun/main/events (see docs/plans/electrobun.md Section 2 Rule 6)"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/ecs/src/**",
+        "packages/core/**",
+        "packages/math/**",
+        "packages/platform/**",
+        "packages/input/**",
+        "packages/assets/**",
+        "packages/render/**",
+        "packages/scene/**",
+        "packages/commands/**",
+        "packages/replay/**",
+        "packages/net/**",
+        "packages/log/**",
+        "packages/signals/**",
+        "packages/features/**",
+        "packages/backends/**"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "regex": "(?:^|/)\\.\\./(?:\\./)*examples(?:/|\\?|$)",
+                "message": "Engine packages must not import example game code (examples/); inject dependencies from the game project"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+              }
+            ]
+          }
+        ],
+        "no-console": "error"
+      }
+    },
+    {
+      "files": [
+        "packages/ecs/src/**",
+        "packages/core/src/**",
+        "packages/math/src/**",
+        "packages/input/src/**",
+        "packages/assets/src/**",
+        "packages/render/src/**",
+        "packages/scene/src/**",
+        "packages/commands/src/**",
+        "packages/replay/src/**",
+        "packages/net/src/**",
+        "packages/log/src/**",
+        "packages/signals/src/**",
+        "packages/features/*/src/**"
+      ],
+      "excludeFiles": [
+        "packages/commands/src/docs/**",
+        "packages/features/save/src/scenarios.ts",
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "packages/**/tests/**",
+        "packages/**/bench/**",
+        "packages/**/testing/**",
+        "packages/**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "name": "bun",
+                "message": "Runtime packages must not import bun; access host capabilities via @takten/platform (Platform Context.Service)"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "regex": "(?:^|/)\\.\\./(?:\\./)*examples(?:/|\\?|$)",
+                "message": "Engine packages must not import example game code (examples/); inject dependencies from the game project"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+              },
+              {
+                "group": ["node:*", "bun:*"],
+                "message": "Runtime packages must not import node:* or bun:*; access host capabilities via @takten/platform (Platform Context.Service)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/ecs/src/**",
+        "packages/math/**",
+        "packages/features/**",
+        "packages/backends/physics2d-*/**"
+      ],
+      "excludeFiles": [
+        "packages/features/i18n/**",
+        "packages/features/platform-services/**",
+        "packages/features/save/**",
+        "packages/features/ai/src/layer.ts",
+        "packages/features/animation/src/layer.ts",
+        "packages/features/audio/src/layer.ts",
+        "packages/features/camera/src/layer.ts",
+        "packages/features/debug/src/layer.ts",
+        "packages/features/navigation/src/layer.ts",
+        "packages/features/particles/src/layer.ts",
+        "packages/features/path/src/layer.ts",
+        "packages/features/physics2d/src/layer.ts",
+        "packages/features/procgen/src/layer.ts",
+        "packages/features/shapes/src/layer.ts",
+        "packages/features/tables/src/layer.ts",
+        "packages/features/tables/src/schema/**",
+        "packages/features/text/src/layer.ts",
+        "packages/features/tilemap/src/serviceLayer.ts",
+        "packages/features/tween/src/layer.ts",
+        "packages/features/ui/src/layer.ts",
+        "packages/backends/physics2d-box2d/src/index.ts",
+        "packages/backends/physics2d-box2d/src/layer.ts",
+        "packages/backends/physics2d-builtin/src/layer.ts",
+        "packages/backends/physics2d-rapier/src/index.ts",
+        "packages/backends/physics2d-rapier/src/layer.ts",
+        "packages/backends/physics2d-*/native/**",
+        "packages/**/command.ts",
+        "packages/**/commands.ts",
+        "packages/**/*Commands.ts",
+        "packages/**/editing/**",
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "packages/**/bench/**",
+        "packages/**/testing/**",
+        "packages/**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "effect",
+                "message": "Do not import Effect in per-step, per-frame, or pure computation code; put wiring in separate files listed in excludeFiles (see docs/plans/effect.md Section 1)"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "name": "bun",
+                "message": "Runtime packages must not import bun; access host capabilities via @takten/platform (Platform Context.Service)"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "regex": "(?:^|/)\\.\\./(?:\\./)*examples(?:/|\\?|$)",
+                "message": "Engine packages must not import example game code (examples/); inject dependencies from the game project"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["effect/**", "@effect/**"],
+                "message": "Do not import Effect in per-step, per-frame, or pure computation code; put wiring in separate files listed in excludeFiles (see docs/plans/effect.md Section 1)"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": ["node:*", "bun:*"],
+                "message": "Runtime packages must not import node:* or bun:*; access host capabilities via @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/features/ui-kit/src/**"],
+      "excludeFiles": [
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "packages/**/testing/**",
+        "packages/**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "effect",
+                "message": "Do not import Effect in per-step, per-frame, or pure computation code; put wiring in separate files listed in excludeFiles (see docs/plans/effect.md Section 1)"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "name": "bun",
+                "message": "Runtime packages must not import bun; access host capabilities via @takten/platform (Platform Context.Service)"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "regex": "(?:^|/)\\.\\./(?:\\./)*examples(?:/|\\?|$)",
+                "message": "Engine packages must not import example game code (examples/); inject dependencies from the game project"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["effect/**", "@effect/**"],
+                "message": "Do not import Effect in per-step, per-frame, or pure computation code; put wiring in separate files listed in excludeFiles (see docs/plans/effect.md Section 1)"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": ["node:*", "bun:*"],
+                "message": "Runtime packages must not import node:* or bun:*; access host capabilities via @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) and @project/tables"
+              },
+              {
+                "regex": "^(?:@takten/ui/src(?:/|$)|(?:\\./)?(?:\\.\\./)+(?:features/)?ui/)",
+                "message": "@takten/ui-kit uses only the public entries of @takten/ui (@takten/ui, @takten/ui/compose); see openspec/specs/system-ui-kit/spec.md"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/**"],
+      "excludeFiles": [
+        "packages/atlas/**",
+        "packages/ecs/bench-compare/**",
+        "packages/ecs/effect-check/**",
+        "packages/tools/build/src/runtime/start/**",
+        "packages/tools/build/src/configureRunner.ts",
+        "packages/tools/desktop/src/shell/app.ts",
+        "packages/tools/editor/src/client/runtime.ts",
+        "packages/tools/build/src/testProject.ts",
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "packages/**/tests/**",
+        "packages/**/bench/**",
+        "packages/**/pixels/**",
+        "packages/**/testing/**",
+        "packages/**/testing.ts",
+        "packages/features/save/src/defaults.ts",
+        "packages/tools/editor/src/plugins/tilemap/createModel.ts",
+        "packages/tools/session/src/documents.ts"
+      ],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Effect",
+            "property": "runSync",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runSyncExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromiseExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation); see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runForkWith",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runCallback",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "ManagedRuntime",
+            "property": "make",
+            "message": "ManagedRuntime.make is only allowed in the editor web app, desktop shell, and tool entry points; see docs/plans/effect.md Sections 2.3 and 3.1"
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/core/**",
+        "packages/input/**",
+        "packages/features/ai/**",
+        "packages/features/animation/**",
+        "packages/features/navigation/**",
+        "packages/features/path/**",
+        "packages/features/physics2d/**",
+        "packages/features/procgen/**",
+        "packages/features/tilemap/**",
+        "packages/features/timer/**",
+        "packages/features/transform/**",
+        "packages/features/tween/**",
+        "packages/backends/physics2d-builtin/**"
+      ],
+      "excludeFiles": ["packages/tools/editor/src/plugins/tilemap/createModel.ts"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "Date",
+            "message": "Do not read wall-clock Date inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "name": "localStorage",
+            "message": "Runtime and simulation packages must not call localStorage directly; use @takten/save (Saves) or Platform.storage Context.Service"
+          },
+          {
+            "name": "sessionStorage",
+            "message": "Runtime and simulation packages must not call sessionStorage directly; use Platform.storage Context.Service"
+          },
+          {
+            "name": "indexedDB",
+            "message": "Runtime and simulation packages must not call indexedDB directly; use Platform.fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "name": "fetch",
+            "message": "Runtime and simulation packages must not call fetch directly; use @takten/platform (Platform.httpSend Context.Service)"
+          },
+          {
+            "name": "XMLHttpRequest",
+            "message": "Runtime and simulation packages must not call XMLHttpRequest directly; use @takten/platform (Platform.httpSend Context.Service)"
+          },
+          {
+            "name": "WebSocket",
+            "message": "Runtime and simulation packages must not call WebSocket directly; use @takten/platform (Platform.connectSocket Context.Service)"
+          },
+          {
+            "name": "wx",
+            "message": "Do not call wx directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "tt",
+            "message": "Do not call tt directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "my",
+            "message": "Do not call my directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "qg",
+            "message": "Do not call qg directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "Bun",
+            "message": "Runtime packages must not use the Bun global; access host capabilities via @takten/platform (Platform Context.Service)"
+          }
+        ],
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Date",
+            "property": "now",
+            "message": "Do not call Date.now inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "object": "performance",
+            "property": "now",
+            "message": "Do not call performance.now inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "object": "Effect",
+            "property": "runSync",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runSyncExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromiseExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation); see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runForkWith",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "Effect",
+            "property": "runCallback",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers; see docs/plans/effect.md Section 2.3"
+          },
+          {
+            "object": "ManagedRuntime",
+            "property": "make",
+            "message": "ManagedRuntime.make is only allowed in the editor web app, desktop shell, and tool entry points; see docs/plans/effect.md Sections 2.3 and 3.1"
+          },
+          {
+            "object": "Math",
+            "property": "sin",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "cos",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "tan",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "asin",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "acos",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "atan",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "atan2",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "sinh",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "cosh",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "tanh",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "exp",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "expm1",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "log",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "log1p",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "log2",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "log10",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "pow",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "hypot",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "cbrt",
+            "message": "Simulation must be bitwise deterministic across JS engines; use @takten/math deterministic functions (add missing ones there)"
+          },
+          {
+            "object": "Math",
+            "property": "random",
+            "message": "Randomness must come only from a seed; use world.rng or @takten/math RNG"
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "src/**/*.ts",
+        "src/**/*.tsx",
+        "examples/**/src/**/*.ts",
+        "examples/**/src/**/*.tsx"
+      ],
+      "excludeFiles": [
+        "src/server/**",
+        "src/adapters/**",
+        "examples/**/src/server/**",
+        "examples/**/src/adapters/**",
+        "examples/device-check/**",
+        "examples/tether/src/netPlayer.ts",
+        "examples/tether/src/testGame.ts",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/tests/**",
+        "**/testing/**",
+        "**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "localStorage",
+            "message": "Do not call localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service for sandbox rollback and mini-game compatibility"
+          },
+          {
+            "name": "sessionStorage",
+            "message": "Do not call sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "name": "indexedDB",
+            "message": "Do not call indexedDB directly; use (yield* Platform).fileStore for large caches and @takten/save (Saves Context.Service) for saves"
+          },
+          {
+            "name": "caches",
+            "message": "Do not call caches (CacheStorage) directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "name": "cookieStore",
+            "message": "Do not call cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "name": "fetch",
+            "message": "Do not call fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "name": "XMLHttpRequest",
+            "message": "Do not call XMLHttpRequest directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "name": "WebSocket",
+            "message": "Do not call WebSocket directly; use @takten/api-client (GameRpcClient Context.Service), backed by (yield* Platform).connectSocket"
+          },
+          {
+            "name": "EventSource",
+            "message": "Do not call EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "name": "BroadcastChannel",
+            "message": "Do not call BroadcastChannel directly; cross-instance/multiplayer messaging is managed via @takten/net or Platform Context.Service"
+          },
+          {
+            "name": "Worker",
+            "message": "Do not call Worker directly; mini-game hosts lack general Web Workers, so use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "name": "SharedWorker",
+            "message": "Do not call SharedWorker directly; mini-game hosts lack SharedWorker, so use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "name": "wx",
+            "message": "Do not call wx directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service (Login/RewardedAd/Payment/WechatServices, etc.)"
+          },
+          {
+            "name": "tt",
+            "message": "Do not call tt directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service (Login/RewardedAd/Payment/DouyinServices, etc.)"
+          },
+          {
+            "name": "my",
+            "message": "Do not call my directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "qg",
+            "message": "Do not call qg directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "Bun",
+            "message": "Game clients and shared code must not use the Bun global; access host capabilities via @takten/platform (Platform Context.Service)"
+          },
+          {
+            "name": "setTimeout",
+            "message": "Do not call setTimeout directly; use @takten/timer or Time.elapsed in simulation, or Effect.sleep / Schedule in async flows (governed by timelineEpoch and Clock Context.Service)"
+          },
+          {
+            "name": "setInterval",
+            "message": "Do not call setInterval directly; use @takten/timer in simulation, or Schedule in async flows (governed by timelineEpoch and Clock Context.Service)"
+          },
+          {
+            "name": "requestAnimationFrame",
+            "message": "Do not call requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "name": "cancelAnimationFrame",
+            "message": "Do not call cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "name": "AudioContext",
+            "message": "Do not call AudioContext directly; use @takten/audio AudioMixer Context.Service or emitSound"
+          },
+          {
+            "name": "OfflineAudioContext",
+            "message": "Do not call OfflineAudioContext directly; access audio via @takten/audio (AudioMixer Context.Service)"
+          }
+        ],
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "window",
+            "property": "localStorage",
+            "message": "Do not call window.localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "localStorage",
+            "message": "Do not call globalThis.localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "localStorage",
+            "message": "Do not call self.localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "sessionStorage",
+            "message": "Do not call window.sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "sessionStorage",
+            "message": "Do not call globalThis.sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "sessionStorage",
+            "message": "Do not call self.sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "indexedDB",
+            "message": "Do not call window.indexedDB directly; use (yield* Platform).fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "indexedDB",
+            "message": "Do not call globalThis.indexedDB directly; use (yield* Platform).fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "indexedDB",
+            "message": "Do not call self.indexedDB directly; use (yield* Platform).fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "caches",
+            "message": "Do not call window.caches directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "object": "globalThis",
+            "property": "caches",
+            "message": "Do not call globalThis.caches directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "object": "self",
+            "property": "caches",
+            "message": "Do not call self.caches directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "object": "window",
+            "property": "cookieStore",
+            "message": "Do not call window.cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "cookieStore",
+            "message": "Do not call globalThis.cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "cookieStore",
+            "message": "Do not call self.cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "fetch",
+            "message": "Do not call window.fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "object": "globalThis",
+            "property": "fetch",
+            "message": "Do not call globalThis.fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "object": "self",
+            "property": "fetch",
+            "message": "Do not call self.fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "object": "window",
+            "property": "XMLHttpRequest",
+            "message": "Do not call window.XMLHttpRequest directly; use @takten/api-client or (yield* Platform).httpSend Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "XMLHttpRequest",
+            "message": "Do not call globalThis.XMLHttpRequest directly; use @takten/api-client or (yield* Platform).httpSend Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "XMLHttpRequest",
+            "message": "Do not call self.XMLHttpRequest directly; use @takten/api-client or (yield* Platform).httpSend Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "WebSocket",
+            "message": "Do not call window.WebSocket directly; use @takten/api-client (GameRpcClient Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "object": "globalThis",
+            "property": "WebSocket",
+            "message": "Do not call globalThis.WebSocket directly; use @takten/api-client (GameRpcClient Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "object": "self",
+            "property": "WebSocket",
+            "message": "Do not call self.WebSocket directly; use @takten/api-client (GameRpcClient Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "object": "window",
+            "property": "EventSource",
+            "message": "Do not call window.EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "EventSource",
+            "message": "Do not call globalThis.EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "EventSource",
+            "message": "Do not call self.EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "BroadcastChannel",
+            "message": "Do not call window.BroadcastChannel directly; use @takten/net or Platform Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "BroadcastChannel",
+            "message": "Do not call globalThis.BroadcastChannel directly; use @takten/net or Platform Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "BroadcastChannel",
+            "message": "Do not call self.BroadcastChannel directly; use @takten/net or Platform Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "Worker",
+            "message": "Do not call window.Worker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "Worker",
+            "message": "Do not call globalThis.Worker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "Worker",
+            "message": "Do not call self.Worker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "SharedWorker",
+            "message": "Do not call window.SharedWorker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "SharedWorker",
+            "message": "Do not call globalThis.SharedWorker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "SharedWorker",
+            "message": "Do not call self.SharedWorker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "wx",
+            "message": "Do not call window.wx directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "wx",
+            "message": "Do not call globalThis.wx directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "wx",
+            "message": "Do not call self.wx directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "tt",
+            "message": "Do not call window.tt directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "tt",
+            "message": "Do not call globalThis.tt directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "tt",
+            "message": "Do not call self.tt directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "my",
+            "message": "Do not call window.my directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "my",
+            "message": "Do not call globalThis.my directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "my",
+            "message": "Do not call self.my directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "qg",
+            "message": "Do not call window.qg directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "qg",
+            "message": "Do not call globalThis.qg directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "qg",
+            "message": "Do not call self.qg directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "Bun",
+            "message": "Game clients and shared code must not use globalThis.Bun; access host capabilities via @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "setTimeout",
+            "message": "Do not call window.setTimeout directly; use @takten/timer in simulation or Effect.sleep / Clock Context.Service in async flows"
+          },
+          {
+            "object": "globalThis",
+            "property": "setTimeout",
+            "message": "Do not call globalThis.setTimeout directly; use @takten/timer in simulation or Effect.sleep / Clock Context.Service in async flows"
+          },
+          {
+            "object": "self",
+            "property": "setTimeout",
+            "message": "Do not call self.setTimeout directly; use @takten/timer in simulation or Effect.sleep / Clock Context.Service in async flows"
+          },
+          {
+            "object": "window",
+            "property": "setInterval",
+            "message": "Do not call window.setInterval directly; use @takten/timer in simulation or Schedule / Clock Context.Service in async flows"
+          },
+          {
+            "object": "globalThis",
+            "property": "setInterval",
+            "message": "Do not call globalThis.setInterval directly; use @takten/timer in simulation or Schedule / Clock Context.Service in async flows"
+          },
+          {
+            "object": "self",
+            "property": "setInterval",
+            "message": "Do not call self.setInterval directly; use @takten/timer in simulation or Schedule / Clock Context.Service in async flows"
+          },
+          {
+            "object": "window",
+            "property": "requestAnimationFrame",
+            "message": "Do not call window.requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "requestAnimationFrame",
+            "message": "Do not call globalThis.requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "requestAnimationFrame",
+            "message": "Do not call self.requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "cancelAnimationFrame",
+            "message": "Do not call window.cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "cancelAnimationFrame",
+            "message": "Do not call globalThis.cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "cancelAnimationFrame",
+            "message": "Do not call self.cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "navigator",
+            "property": "sendBeacon",
+            "message": "Do not call navigator.sendBeacon directly; use Analytics Context.Service from @takten/platform-services"
+          },
+          {
+            "object": "navigator",
+            "property": "locks",
+            "message": "Do not call navigator.locks directly; locking is managed by @takten/save (Saves Context.Service / SaveHost.lock)"
+          },
+          {
+            "object": "navigator",
+            "property": "clipboard",
+            "message": "Do not call navigator.clipboard directly; use (yield* Platform).clipboard Context.Service from @takten/platform"
+          },
+          {
+            "object": "document",
+            "property": "cookie",
+            "message": "Do not access document.cookie directly; sessions are managed by @takten/api-client and local saves by @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runSync",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runSyncExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromiseExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runForkWith",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runCallback",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "ManagedRuntime",
+            "property": "make",
+            "message": "ManagedRuntime.make is only allowed in the editor web app, desktop shell, and tool entry points (use app.fork or Layer Context.Service in game code)"
+          }
+        ],
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "name": "bun",
+                "message": "Game clients and shared code must not import bun; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "name": "@takten/server",
+                "message": "Game clients and shared code must not import @takten/server; consume @takten/api-client (GameRpcClient/ApiClient Context.Service)"
+              },
+              {
+                "name": "pg",
+                "message": "Clients and shared code must not import pg; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "postgres",
+                "message": "Clients and shared code must not import postgres; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "mysql2",
+                "message": "Clients and shared code must not import mysql2; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "redis",
+                "message": "Clients and shared code must not import redis; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "ioredis",
+                "message": "Clients and shared code must not import ioredis; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) Context.Service and @project/tables"
+              },
+              {
+                "group": ["node:*"],
+                "message": "Clients and shared code must not import node:*; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": ["bun:*"],
+                "message": "Clients and shared code must not import bun:*; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": ["@effect/platform-*"],
+                "message": "Clients and shared code must not import @effect/platform-*; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": ["@takten/server/**"],
+                "message": "Clients and shared code must not import @takten/server/**; consume @takten/api-client (GameRpcClient/ApiClient Context.Service)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "src/systems/**/*.ts",
+        "src/systems/**/*.tsx",
+        "src/sim/**/*.ts",
+        "src/sim/**/*.tsx",
+        "examples/**/src/systems/**/*.ts",
+        "examples/**/src/systems/**/*.tsx",
+        "examples/**/src/sim/**/*.ts",
+        "examples/**/src/sim/**/*.tsx"
+      ],
+      "excludeFiles": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/tests/**",
+        "**/testing/**",
+        "**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "Date",
+            "message": "Do not read wall-clock Date inside simulation steps; read world.resource(Time).elapsed or step (use Clock Context.Service outside simulation)"
+          },
+          {
+            "name": "localStorage",
+            "message": "Do not call localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service for sandbox rollback and mini-game compatibility"
+          },
+          {
+            "name": "sessionStorage",
+            "message": "Do not call sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "name": "indexedDB",
+            "message": "Do not call indexedDB directly; use (yield* Platform).fileStore for large caches and @takten/save (Saves Context.Service) for saves"
+          },
+          {
+            "name": "caches",
+            "message": "Do not call caches (CacheStorage) directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "name": "cookieStore",
+            "message": "Do not call cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "name": "fetch",
+            "message": "Do not call fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "name": "XMLHttpRequest",
+            "message": "Do not call XMLHttpRequest directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "name": "WebSocket",
+            "message": "Do not call WebSocket directly; use @takten/api-client (GameRpcClient Context.Service), backed by (yield* Platform).connectSocket"
+          },
+          {
+            "name": "EventSource",
+            "message": "Do not call EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "name": "BroadcastChannel",
+            "message": "Do not call BroadcastChannel directly; cross-instance/multiplayer messaging is managed via @takten/net or Platform Context.Service"
+          },
+          {
+            "name": "Worker",
+            "message": "Do not call Worker directly; mini-game hosts lack general Web Workers, so use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "name": "SharedWorker",
+            "message": "Do not call SharedWorker directly; mini-game hosts lack SharedWorker, so use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "name": "wx",
+            "message": "Do not call wx directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service (Login/RewardedAd/Payment/WechatServices, etc.)"
+          },
+          {
+            "name": "tt",
+            "message": "Do not call tt directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service (Login/RewardedAd/Payment/DouyinServices, etc.)"
+          },
+          {
+            "name": "my",
+            "message": "Do not call my directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "qg",
+            "message": "Do not call qg directly; consume @takten/platform (Platform) or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "Bun",
+            "message": "Game clients and simulation code must not use the Bun global; access host capabilities via @takten/platform (Platform Context.Service)"
+          },
+          {
+            "name": "setTimeout",
+            "message": "Do not call setTimeout directly; use @takten/timer or Time.elapsed in simulation, or Effect.sleep / Schedule in async flows (governed by timelineEpoch and Clock Context.Service)"
+          },
+          {
+            "name": "setInterval",
+            "message": "Do not call setInterval directly; use @takten/timer in simulation, or Schedule in async flows (governed by timelineEpoch and Clock Context.Service)"
+          },
+          {
+            "name": "requestAnimationFrame",
+            "message": "Do not call requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "name": "cancelAnimationFrame",
+            "message": "Do not call cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "name": "AudioContext",
+            "message": "Do not call AudioContext directly; use @takten/audio AudioMixer Context.Service or emitSound"
+          },
+          {
+            "name": "OfflineAudioContext",
+            "message": "Do not call OfflineAudioContext directly; access audio via @takten/audio (AudioMixer Context.Service)"
+          }
+        ],
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Date",
+            "property": "now",
+            "message": "Do not call Date.now inside simulation steps; read world.resource(Time).elapsed or step (use Clock Context.Service outside simulation)"
+          },
+          {
+            "object": "window",
+            "property": "Date",
+            "message": "Do not read wall-clock window.Date inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "object": "globalThis",
+            "property": "Date",
+            "message": "Do not read wall-clock globalThis.Date inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "object": "self",
+            "property": "Date",
+            "message": "Do not read wall-clock self.Date inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "object": "performance",
+            "property": "now",
+            "message": "Do not call performance.now inside simulation steps; read world.resource(Time).elapsed or step"
+          },
+          {
+            "object": "Math",
+            "property": "random",
+            "message": "Do not call Math.random inside simulation steps; use world.rng or @takten/math deterministic seeded RNG"
+          },
+          {
+            "object": "Math",
+            "property": "sin",
+            "message": "Bitwise determinism across engines: use @takten/math detSin or another deterministic implementation"
+          },
+          {
+            "object": "Math",
+            "property": "cos",
+            "message": "Bitwise determinism across engines: use @takten/math detCos or another deterministic implementation"
+          },
+          {
+            "object": "Math",
+            "property": "tan",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "asin",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "acos",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "atan",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "atan2",
+            "message": "Bitwise determinism across engines: use @takten/math detAtan2 or another deterministic implementation"
+          },
+          {
+            "object": "Math",
+            "property": "sinh",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "cosh",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "tanh",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "exp",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "expm1",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "log",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "log1p",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "log2",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "log10",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "pow",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "hypot",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "Math",
+            "property": "cbrt",
+            "message": "Bitwise determinism across engines: use @takten/math deterministic math implementations"
+          },
+          {
+            "object": "window",
+            "property": "localStorage",
+            "message": "Do not call window.localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "localStorage",
+            "message": "Do not call globalThis.localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "localStorage",
+            "message": "Do not call self.localStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "sessionStorage",
+            "message": "Do not call window.sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "sessionStorage",
+            "message": "Do not call globalThis.sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "sessionStorage",
+            "message": "Do not call self.sessionStorage directly; use @takten/save (Saves/openKv) or (yield* Platform).storage Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "indexedDB",
+            "message": "Do not call window.indexedDB directly; use (yield* Platform).fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "indexedDB",
+            "message": "Do not call globalThis.indexedDB directly; use (yield* Platform).fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "indexedDB",
+            "message": "Do not call self.indexedDB directly; use (yield* Platform).fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "caches",
+            "message": "Do not call window.caches directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "object": "globalThis",
+            "property": "caches",
+            "message": "Do not call globalThis.caches directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "object": "self",
+            "property": "caches",
+            "message": "Do not call self.caches directly; asset caching is managed by @takten/assets (Assets Context.Service) and (yield* Platform).fileStore"
+          },
+          {
+            "object": "window",
+            "property": "cookieStore",
+            "message": "Do not call window.cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "cookieStore",
+            "message": "Do not call globalThis.cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "cookieStore",
+            "message": "Do not call self.cookieStore directly; use @takten/api-client or @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "fetch",
+            "message": "Do not call window.fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "object": "globalThis",
+            "property": "fetch",
+            "message": "Do not call globalThis.fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "object": "self",
+            "property": "fetch",
+            "message": "Do not call self.fetch directly; use @takten/api-client (GameRpcClient/ApiClient Context.Service), backed by (yield* Platform).httpSend"
+          },
+          {
+            "object": "window",
+            "property": "XMLHttpRequest",
+            "message": "Do not call window.XMLHttpRequest directly; use @takten/api-client or (yield* Platform).httpSend Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "XMLHttpRequest",
+            "message": "Do not call globalThis.XMLHttpRequest directly; use @takten/api-client or (yield* Platform).httpSend Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "XMLHttpRequest",
+            "message": "Do not call self.XMLHttpRequest directly; use @takten/api-client or (yield* Platform).httpSend Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "WebSocket",
+            "message": "Do not call window.WebSocket directly; use @takten/api-client (GameRpcClient Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "object": "globalThis",
+            "property": "WebSocket",
+            "message": "Do not call globalThis.WebSocket directly; use @takten/api-client (GameRpcClient Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "object": "self",
+            "property": "WebSocket",
+            "message": "Do not call self.WebSocket directly; use @takten/api-client (GameRpcClient Context.Service) or (yield* Platform).connectSocket"
+          },
+          {
+            "object": "window",
+            "property": "EventSource",
+            "message": "Do not call window.EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "EventSource",
+            "message": "Do not call globalThis.EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "EventSource",
+            "message": "Do not call self.EventSource directly; use @takten/api-client (GameRpcClient Stream Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "BroadcastChannel",
+            "message": "Do not call window.BroadcastChannel directly; use @takten/net or Platform Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "BroadcastChannel",
+            "message": "Do not call globalThis.BroadcastChannel directly; use @takten/net or Platform Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "BroadcastChannel",
+            "message": "Do not call self.BroadcastChannel directly; use @takten/net or Platform Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "Worker",
+            "message": "Do not call window.Worker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "Worker",
+            "message": "Do not call globalThis.Worker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "Worker",
+            "message": "Do not call self.Worker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "SharedWorker",
+            "message": "Do not call window.SharedWorker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "globalThis",
+            "property": "SharedWorker",
+            "message": "Do not call globalThis.SharedWorker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "self",
+            "property": "SharedWorker",
+            "message": "Do not call self.SharedWorker directly; use @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "wx",
+            "message": "Do not call window.wx directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "wx",
+            "message": "Do not call globalThis.wx directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "wx",
+            "message": "Do not call self.wx directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "tt",
+            "message": "Do not call window.tt directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "tt",
+            "message": "Do not call globalThis.tt directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "tt",
+            "message": "Do not call self.tt directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "my",
+            "message": "Do not call window.my directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "my",
+            "message": "Do not call globalThis.my directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "my",
+            "message": "Do not call self.my directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "qg",
+            "message": "Do not call window.qg directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "qg",
+            "message": "Do not call globalThis.qg directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "qg",
+            "message": "Do not call self.qg directly; consume @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "Bun",
+            "message": "Game clients and simulation code must not use globalThis.Bun; access host capabilities via @takten/platform (Platform Context.Service)"
+          },
+          {
+            "object": "window",
+            "property": "setTimeout",
+            "message": "Do not call window.setTimeout directly; use @takten/timer in simulation or Effect.sleep / Clock Context.Service in async flows"
+          },
+          {
+            "object": "globalThis",
+            "property": "setTimeout",
+            "message": "Do not call globalThis.setTimeout directly; use @takten/timer in simulation or Effect.sleep / Clock Context.Service in async flows"
+          },
+          {
+            "object": "self",
+            "property": "setTimeout",
+            "message": "Do not call self.setTimeout directly; use @takten/timer in simulation or Effect.sleep / Clock Context.Service in async flows"
+          },
+          {
+            "object": "window",
+            "property": "setInterval",
+            "message": "Do not call window.setInterval directly; use @takten/timer in simulation or Schedule / Clock Context.Service in async flows"
+          },
+          {
+            "object": "globalThis",
+            "property": "setInterval",
+            "message": "Do not call globalThis.setInterval directly; use @takten/timer in simulation or Schedule / Clock Context.Service in async flows"
+          },
+          {
+            "object": "self",
+            "property": "setInterval",
+            "message": "Do not call self.setInterval directly; use @takten/timer in simulation or Schedule / Clock Context.Service in async flows"
+          },
+          {
+            "object": "window",
+            "property": "requestAnimationFrame",
+            "message": "Do not call window.requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "requestAnimationFrame",
+            "message": "Do not call globalThis.requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "requestAnimationFrame",
+            "message": "Do not call self.requestAnimationFrame directly; register frame callbacks with AppBuilder.frame() or via (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "window",
+            "property": "cancelAnimationFrame",
+            "message": "Do not call window.cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "cancelAnimationFrame",
+            "message": "Do not call globalThis.cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "self",
+            "property": "cancelAnimationFrame",
+            "message": "Do not call self.cancelAnimationFrame directly; frame loops are managed by @takten/core startLoop and (yield* Platform).clock Context.Service"
+          },
+          {
+            "object": "navigator",
+            "property": "sendBeacon",
+            "message": "Do not call navigator.sendBeacon directly; use Analytics Context.Service from @takten/platform-services"
+          },
+          {
+            "object": "navigator",
+            "property": "locks",
+            "message": "Do not call navigator.locks directly; locking is managed by @takten/save (Saves Context.Service / SaveHost.lock)"
+          },
+          {
+            "object": "navigator",
+            "property": "clipboard",
+            "message": "Do not call navigator.clipboard directly; use (yield* Platform).clipboard Context.Service from @takten/platform"
+          },
+          {
+            "object": "document",
+            "property": "cookie",
+            "message": "Do not access document.cookie directly; sessions are managed by @takten/api-client and local saves by @takten/save (Saves Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runSync",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runSyncExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromiseExit",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runForkWith",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "Effect",
+            "property": "runCallback",
+            "message": "Effect.run* is only allowed in game/tool entry points and test helpers (use app.fork in presentation; see docs/plans/effect.md Section 2.3)"
+          },
+          {
+            "object": "ManagedRuntime",
+            "property": "make",
+            "message": "ManagedRuntime.make is only allowed in the editor web app, desktop shell, and tool entry points (use app.fork or Layer Context.Service in game code)"
+          }
+        ],
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "name": "effect",
+                "message": "Keep simulation steps pure synchronous and zero-allocation without importing effect; fetch services via app.get(Context.Service) during setup and fork async work in frame/UI via app.fork"
+              },
+              {
+                "name": "bun",
+                "message": "Deterministic game simulation must not import bun; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "name": "@takten/server",
+                "message": "Client and simulation code must not import @takten/server; consume @takten/api-client (GameRpcClient/ApiClient Context.Service)"
+              },
+              {
+                "name": "pg",
+                "message": "Client and simulation code must not import pg; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "postgres",
+                "message": "Client and simulation code must not import postgres; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "mysql2",
+                "message": "Client and simulation code must not import mysql2; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "redis",
+                "message": "Client and simulation code must not import redis; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              },
+              {
+                "name": "ioredis",
+                "message": "Client and simulation code must not import ioredis; talk to the server via @takten/api-client (GameRpcClient Context.Service)"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) Context.Service and @project/tables"
+              },
+              {
+                "group": ["effect/**", "@effect/**"],
+                "message": "Keep simulation steps pure synchronous and zero-allocation without importing effect; fetch services via app.get(Context.Service) during setup and fork async work in frame/UI via app.fork"
+              },
+              {
+                "group": ["node:*"],
+                "message": "Client and simulation code must not import node:*; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": ["bun:*"],
+                "message": "Client and simulation code must not import bun:*; consume @takten/platform (Platform Context.Service)"
+              },
+              {
+                "group": ["@takten/server/**"],
+                "message": "Client and simulation code must not import @takten/server/**; consume @takten/api-client (GameRpcClient/ApiClient Context.Service)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "src/server/**/*.ts",
+        "src/server/**/*.tsx",
+        "examples/**/src/server/**/*.ts",
+        "examples/**/src/server/**/*.tsx"
+      ],
+      "excludeFiles": [
+        "src/server/main.ts",
+        "examples/**/src/server/main.ts",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/tests/**",
+        "**/testing/**",
+        "**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "Bun",
+            "message": "Server handlers must not use the Bun global directly; use yield* SqlClient.SqlClient (@takten/server/db Context.Service), KeyValueStore (@takten/server/cache), and ObjectStore (@takten/server/storage)"
+          },
+          {
+            "name": "WebSocket",
+            "message": "Server handlers must not call WebSocket directly; manage rooms and connections via @takten/server / @takten/net Context.Service"
+          },
+          {
+            "name": "fetch",
+            "message": "Server handlers must not call fetch directly; use Effect HttpClient.HttpClient Context.Service"
+          }
+        ],
+        "no-restricted-properties": [
+          "error",
+          {
+            "object": "Date",
+            "property": "now",
+            "message": "Server handlers must not call Date.now directly; use Effect Clock.currentTimeMillis or DateTime Context.Service for sandbox and TestClock control"
+          },
+          {
+            "object": "globalThis",
+            "property": "Bun",
+            "message": "Server handlers must not use globalThis.Bun directly; consume @takten/server Context.Service (SqlClient/KeyValueStore/ObjectStore)"
+          },
+          {
+            "object": "globalThis",
+            "property": "fetch",
+            "message": "Server handlers must not call globalThis.fetch directly; use Effect HttpClient.HttpClient Context.Service"
+          },
+          {
+            "object": "globalThis",
+            "property": "WebSocket",
+            "message": "Server handlers must not call globalThis.WebSocket directly; manage rooms and connections via @takten/server / @takten/net Context.Service"
+          },
+          {
+            "object": "Effect",
+            "property": "runSync",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runSyncExit",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromise",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runPromiseExit",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runFork",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runForkWith",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "Effect",
+            "property": "runCallback",
+            "message": "Effect.run* is only allowed in src/server/main.ts and test helpers (handlers should return Effect and consume Context.Service)"
+          },
+          {
+            "object": "ManagedRuntime",
+            "property": "make",
+            "message": "ManagedRuntime.make is only allowed in tool/process entry points (wire server Context.Services via Layer)"
+          }
+        ],
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "zod",
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "name": "cordis",
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "name": "electrobun",
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "name": "bun",
+                "message": "Server handlers must not import bun directly; use yield* SqlClient.SqlClient (@takten/server/db), ObjectStore (@takten/server/storage), and KeyValueStore (@takten/server/cache)"
+              },
+              {
+                "name": "bun:sqlite",
+                "message": "Do not import bun:sqlite directly; use yield* SqlClient.SqlClient (@takten/server/db Context.Service) so the in-memory SQLite sandbox works"
+              },
+              {
+                "name": "bun:sql",
+                "message": "Do not import bun:sql directly; use yield* SqlClient.SqlClient (@takten/server/db Context.Service) so the in-memory SQLite sandbox works"
+              },
+              {
+                "name": "pg",
+                "message": "Do not import pg directly; use yield* SqlClient.SqlClient (@takten/server/db Context.Service) so the in-memory SQLite sandbox works"
+              },
+              {
+                "name": "postgres",
+                "message": "Do not import postgres directly; use yield* SqlClient.SqlClient (@takten/server/db Context.Service) so the in-memory SQLite sandbox works"
+              },
+              {
+                "name": "mysql2",
+                "message": "Do not import mysql2 directly; use yield* SqlClient.SqlClient (@takten/server/db Context.Service)"
+              },
+              {
+                "name": "redis",
+                "message": "Do not import redis directly; consume @takten/server/cache Context.Service (KeyValueStore / DistributedLock / LeaderboardStore)"
+              },
+              {
+                "name": "ioredis",
+                "message": "Do not import ioredis directly; consume @takten/server/cache Context.Service (KeyValueStore / DistributedLock / LeaderboardStore)"
+              },
+              {
+                "name": "minio",
+                "message": "Do not import minio directly; consume ObjectStore Context.Service from @takten/server/storage"
+              },
+              {
+                "name": "node:fs",
+                "message": "Server handlers must not import node:fs directly; consume ObjectStore Context.Service from @takten/server/storage"
+              },
+              {
+                "name": "node:fs/promises",
+                "message": "Server handlers must not import node:fs/promises directly; consume ObjectStore Context.Service from @takten/server/storage"
+              },
+              {
+                "name": "node:net",
+                "message": "Server handlers must not import node:net directly; access network resources via @takten/server Context.Service"
+              },
+              {
+                "name": "node:http",
+                "message": "Server handlers must not import node:http directly; use Effect HttpClient.HttpClient Context.Service"
+              },
+              {
+                "name": "node:https",
+                "message": "Server handlers must not import node:https directly; use Effect HttpClient.HttpClient Context.Service"
+              },
+              {
+                "name": "node:child_process",
+                "message": "Server handlers must not import node:child_process directly; spawning child processes in handlers is forbidden"
+              }
+            ],
+            "patterns": [
+              {
+                "group": ["zod/**"],
+                "message": "Do not import zod; use Effect Schema for validation and data formats"
+              },
+              {
+                "group": ["@cordisjs/*"],
+                "message": "Do not import cordis; tool plugins must use definePlugin + Context.Service + ScopedRegistry from @takten/tools-host"
+              },
+              {
+                "group": ["electrobun/**"],
+                "message": "Only packages/tools/desktop may import electrobun; see docs/plans/electrobun.md Section 7.2"
+              },
+              {
+                "group": [
+                  ".takten/tables.data",
+                  ".takten/tables.data.ts",
+                  "**/.takten/tables.data",
+                  "**/.takten/tables.data.ts",
+                  "@project/tables.data",
+                  "@project/tables.data.ts"
+                ],
+                "message": ".takten/tables.data.ts is reserved for host default Tables Layer wiring; business code must read via app.get(Tables) Context.Service and @project/tables"
+              },
+              {
+                "group": ["bun:*"],
+                "message": "Server handlers must not import bun:* drivers directly; use SqlClient.SqlClient (@takten/server/db), KeyValueStore (@takten/server/cache), and ObjectStore (@takten/server/storage)"
+              },
+              {
+                "group": ["node:fs/*"],
+                "message": "Server handlers must not import node:fs/* directly; consume ObjectStore Context.Service from @takten/server/storage"
+              },
+              {
+                "group": ["@aws-sdk/*"],
+                "message": "Server handlers must not import @aws-sdk/* directly; consume ObjectStore Context.Service from @takten/server/storage"
+              },
+              {
+                "group": [
+                  "@effect/sql-pg",
+                  "@effect/sql-pg/**",
+                  "@effect/sql-sqlite-*",
+                  "@effect/sql-mysql2",
+                  "@effect/platform-bun/BunRedis"
+                ],
+                "message": "Server handlers must not import low-level driver layers directly; consume SqlClient.SqlClient (@takten/server/db) or @takten/server/cache Context.Service (wire drivers only in src/server/main.ts)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/ecs/src/**",
+        "packages/math/src/**",
+        "packages/assets/src/**",
+        "packages/render/src/**",
+        "packages/scene/src/**",
+        "packages/commands/src/**",
+        "packages/replay/src/**",
+        "packages/net/src/**",
+        "packages/log/src/**",
+        "packages/signals/src/**",
+        "packages/features/audio/src/**",
+        "packages/features/camera/src/**",
+        "packages/features/debug/src/**",
+        "packages/features/i18n/src/**",
+        "packages/features/light2d/src/**",
+        "packages/features/particles/src/**",
+        "packages/features/platform-services/src/**",
+        "packages/features/save/src/**",
+        "packages/features/shapes/src/**",
+        "packages/features/sprite/src/**",
+        "packages/features/tables/src/**",
+        "packages/features/text/src/**",
+        "packages/features/ui/src/**",
+        "packages/features/ui-kit/src/**"
+      ],
+      "excludeFiles": [
+        "packages/features/platform-services/src/wechat.ts",
+        "packages/features/platform-services/src/douyin.ts",
+        "packages/features/platform-services/src/wechat/**",
+        "packages/features/platform-services/src/douyin/**",
+        "packages/features/platform-services/src/minigame/**",
+        "packages/features/platform-services/src/openData/**",
+        "packages/features/save/src/directory.ts",
+        "packages/features/save/src/scenarios.ts",
+        "packages/commands/src/docs/**",
+        "packages/net/src/testReplay.ts",
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "packages/**/tests/**",
+        "packages/**/bench/**",
+        "packages/**/testing/**",
+        "packages/**/testing.ts"
+      ],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "localStorage",
+            "message": "Runtime packages must not call localStorage directly; use @takten/save (Saves) or Platform.storage Context.Service"
+          },
+          {
+            "name": "sessionStorage",
+            "message": "Runtime packages must not call sessionStorage directly; use Platform.storage Context.Service"
+          },
+          {
+            "name": "indexedDB",
+            "message": "Runtime packages must not call indexedDB directly; use Platform.fileStore or @takten/save (Saves Context.Service)"
+          },
+          {
+            "name": "fetch",
+            "message": "Runtime packages must not call fetch directly; use @takten/platform (Platform.httpSend Context.Service)"
+          },
+          {
+            "name": "XMLHttpRequest",
+            "message": "Runtime packages must not call XMLHttpRequest directly; use @takten/platform (Platform.httpSend Context.Service)"
+          },
+          {
+            "name": "WebSocket",
+            "message": "Runtime packages must not call WebSocket directly; use @takten/platform (Platform.connectSocket Context.Service)"
+          },
+          {
+            "name": "wx",
+            "message": "Do not call wx directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "tt",
+            "message": "Do not call tt directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "my",
+            "message": "Do not call my directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "qg",
+            "message": "Do not call qg directly outside platform adapters; use @takten/platform or @takten/platform-services Context.Service"
+          },
+          {
+            "name": "Bun",
+            "message": "Runtime packages must not use the Bun global; access host capabilities via @takten/platform (Platform Context.Service)"
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "packages/**/*.test.ts",
+        "packages/**/*.test.tsx",
+        "packages/**/tests/**",
+        "packages/**/bench/**",
+        "packages/**/bench-compare/**",
+        "packages/**/effect-check/**",
+        "packages/**/pixels/**",
+        "packages/**/testing/**",
+        "packages/**/testing.ts",
+        "examples/**/*.test.ts",
+        "examples/**/*.test.tsx",
+        "examples/**/testing/**",
+        "examples/**/testing.ts",
+        "src/**/*.test.ts",
+        "src/**/*.test.tsx",
+        "src/**/testing/**",
+        "src/**/testing.ts"
+      ],
+      "rules": {
+        "no-console": "off",
+        "no-restricted-globals": "off",
+        "no-restricted-properties": "off"
+      }
+    }
+  ]
+}

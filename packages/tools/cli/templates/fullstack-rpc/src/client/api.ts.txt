@@ -1,0 +1,198 @@
+import { createApiClient, type ApiClient } from "@takten/api-client";
+import { Platform, PlatformError, type PlatformApi } from "@takten/platform";
+import { Effect } from "effect";
+
+import { GameApi } from "../shared/contract";
+
+export type RuntimePlatformName = PlatformApi["name"];
+
+const STRUCTURAL_ORIGIN_RE = /^(https?:)\/\/(\[[^\]]*\]|[A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$/;
+const IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
+const IPV6_HEXTET_RE = /^[0-9a-f]{1,4}$/;
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isValidIpv4(host: string): boolean {
+  const octets = host.split(".");
+  if (octets.length !== 4) return false;
+  for (const octet of octets) {
+    if (!IPV4_OCTET_RE.test(octet)) return false;
+    const value = Number(octet);
+    if (value < 0 || value > 255) return false;
+  }
+  return true;
+}
+
+function isValidIpv6(inner: string): boolean {
+  if (inner.length === 0 || inner !== inner.toLowerCase() || inner.includes(":::")) {
+    return false;
+  }
+  const halves = inner.split("::");
+  if (halves.length > 2) return false;
+  if (halves.length === 1) {
+    if (inner.startsWith(":") || inner.endsWith(":")) return false;
+    const groups = inner.split(":");
+    return groups.length === 8 && groups.every((group) => IPV6_HEXTET_RE.test(group));
+  }
+  const [leftRaw = "", rightRaw = ""] = halves;
+  if (
+    leftRaw.startsWith(":") ||
+    leftRaw.endsWith(":") ||
+    rightRaw.startsWith(":") ||
+    rightRaw.endsWith(":")
+  ) {
+    return false;
+  }
+  const left = leftRaw === "" ? [] : leftRaw.split(":");
+  const right = rightRaw === "" ? [] : rightRaw.split(":");
+  if (left.length + right.length > 7) return false;
+  return (
+    left.every((group) => IPV6_HEXTET_RE.test(group)) &&
+    right.every((group) => IPV6_HEXTET_RE.test(group))
+  );
+}
+
+function isValidHostSyntax(host: string): boolean {
+  if (host.startsWith("[")) {
+    if (!host.endsWith("]")) return false;
+    return isValidIpv6(host.slice(1, -1));
+  }
+  if (host.length === 0 || host.length > 253 || host !== host.toLowerCase()) return false;
+  const labels = host.split(".");
+  const lastLabel = labels[labels.length - 1] ?? "";
+  // Per WHATWG URL "ends in a number" & RFC 1123, numeric-ending hosts must be valid 4-octet IPv4.
+  if (
+    labels.every((label) => /^\d+$/.test(label)) ||
+    /^(?:\d+|0x[0-9a-f]*)$/.test(lastLabel)
+  ) {
+    return isValidIpv4(host);
+  }
+  if (labels.length === 1 && !/^[a-z]/.test(lastLabel)) return false;
+  return labels.every((label) => DOMAIN_LABEL_RE.test(label));
+}
+
+function validateStrictOrigin(
+  raw: string,
+  allowedProtocols: ReadonlySet<string>,
+): string | undefined {
+  if (raw.length === 0 || /\s/.test(raw) || /[@?#\\]/.test(raw) || raw.endsWith("/")) {
+    return undefined;
+  }
+  const match = STRUCTURAL_ORIGIN_RE.exec(raw);
+  if (!match) return undefined;
+  const [, protocol = "", host = "", portText] = match;
+  if (!allowedProtocols.has(protocol)) return undefined;
+  if (!isValidHostSyntax(host)) return undefined;
+  if (portText !== undefined) {
+    const port = Number(portText);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    if ((protocol === "https:" && port === 443) || (protocol === "http:" && port === 80)) {
+      return undefined;
+    }
+  }
+  if (typeof URL === "function") {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return undefined;
+    }
+    if (
+      parsed.origin !== raw ||
+      !allowedProtocols.has(parsed.protocol) ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      return undefined;
+    }
+    if (parsed.port !== "") {
+      const port = Number(parsed.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    }
+  } else if (raw !== raw.toLowerCase()) {
+    return undefined;
+  }
+  return raw;
+}
+
+const HTTPS_ONLY: ReadonlySet<string> = new Set(["https:"]);
+const HTTP_OR_HTTPS: ReadonlySet<string> = new Set(["http:", "https:"]);
+
+export interface ApiOriginConfig {
+  /**
+   * Web API origin. Defaults to `""` (same-origin `/api`, proxied automatically by `takten dev`
+   * to `takten.json`'s `server.entry` and reverse-proxied in web production).
+   */
+  readonly web?: string;
+  /**
+   * Required on `"wechat"` and `"douyin"` mini-games, which have no document origin and require
+   * an explicit registered `https://` backend origin (`url.origin === raw`, no path/query/hash/slash).
+   */
+  readonly miniGame?: string;
+  /**
+   * Required on `"headless"` runs and automated tests (`http://` or `https://` server origin).
+   */
+  readonly headless?: string;
+}
+
+/** Validates the exact API origin (`url.origin === raw`, valid `1..65535` port, no userinfo/path/query/hash/slash). */
+export function resolveApiBaseUrl(
+  platform: RuntimePlatformName,
+  origins: ApiOriginConfig = {},
+): Effect.Effect<string, PlatformError> {
+  if (platform === "web") {
+    const raw = origins.web ?? "";
+    if (raw === "") return Effect.succeed("");
+    const validated = validateStrictOrigin(raw, HTTP_OR_HTTPS);
+    if (validated === undefined) {
+      return Effect.fail(
+        new PlatformError({
+          detail: `[api] invalid web API origin "${raw}": expected "" (same-origin) or an exact http(s)://host[:port] origin`,
+        }),
+      );
+    }
+    return Effect.succeed(validated);
+  }
+
+  if (platform === "wechat" || platform === "douyin") {
+    const raw = origins.miniGame ?? "";
+    const validated = validateStrictOrigin(raw, HTTPS_ONLY);
+    if (validated === undefined) {
+      return Effect.fail(
+        new PlatformError({
+          detail: `[api] platform "${platform}" requires a strict "https://host[:port]" miniGame API origin (got "${raw}")`,
+        }),
+      );
+    }
+    return Effect.succeed(validated);
+  }
+
+  const raw = origins.headless ?? "";
+  const validated = validateStrictOrigin(raw, HTTP_OR_HTTPS);
+  if (validated === undefined) {
+    return Effect.fail(
+      new PlatformError({
+        detail: `[api] platform "headless" requires a strict "http(s)://host[:port]" headless API origin (got "${raw}")`,
+      }),
+    );
+  }
+  return Effect.succeed(validated);
+}
+
+/** Cross-platform (Web, WeChat, Douyin, Headless) typed API client backed by `@takten/platform`. */
+export function createGameApiClient(baseUrl: string): ApiClient<typeof GameApi> {
+  return createApiClient(GameApi, { baseUrl });
+}
+
+/** Resolves `Platform`, validates the target's API origin, and returns a typed `GameApi` client. */
+export function makeGameApiClient(
+  origins?: ApiOriginConfig,
+): Effect.Effect<ApiClient<typeof GameApi>, PlatformError, Platform> {
+  return Effect.gen(function* () {
+    const platform = yield* Platform;
+    const baseUrl = yield* resolveApiBaseUrl(platform.name, origins);
+    return createGameApiClient(baseUrl);
+  });
+}

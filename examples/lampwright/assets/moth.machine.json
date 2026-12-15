@@ -1,0 +1,46 @@
+{
+  "parameters": {
+    "phase": 0,
+    "speed": 0
+  },
+  "start": "free",
+  "states": {
+    "free": {
+      "clip": "moth-fly.clip.json"
+    },
+    "windup": {
+      "clip": "moth-windup.clip.json"
+    },
+    "attack": {
+      "clip": "moth-dive.clip.json"
+    },
+    "rest": {
+      "clip": "moth-rest.clip.json"
+    }
+  },
+  "transitions": {
+    "windup": {
+      "from": "*",
+      "to": "windup",
+      "when": "phase == 1",
+      "duration": 0.06
+    },
+    "attack": {
+      "from": "*",
+      "to": "attack",
+      "when": "phase == 2"
+    },
+    "rest": {
+      "from": "*",
+      "to": "rest",
+      "when": "phase == 3",
+      "duration": 0.08
+    },
+    "free": {
+      "from": "*",
+      "to": "free",
+      "when": "phase == 0",
+      "duration": 0.12
+    }
+  }
+}

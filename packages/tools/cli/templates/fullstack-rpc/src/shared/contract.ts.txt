@@ -1,0 +1,54 @@
+import { Schema } from "effect";
+import { HttpApi, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+
+export class InvalidNameError extends Schema.TaggedError<InvalidNameError>()(
+  "InvalidNameError",
+  { reason: Schema.String },
+  { httpApiStatus: 400 },
+) {}
+
+export class PlayerNotFoundError extends Schema.TaggedError<PlayerNotFoundError>()(
+  "PlayerNotFoundError",
+  { playerId: Schema.String },
+  { httpApiStatus: 404 },
+) {}
+
+export const ProfileSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  score: Schema.Int,
+});
+
+export type Profile = Schema.Schema.Type<typeof ProfileSchema>;
+
+const HealthGroup = HttpApiGroup.make("health", { topLevel: true })
+  .add(
+    HttpApiEndpoint.get("ping", "/ping", {
+      success: Schema.Struct({
+        ok: Schema.Boolean,
+        service: Schema.String,
+      }),
+    }),
+  )
+  .prefix("/api");
+
+const ProfilesGroup = HttpApiGroup.make("profiles")
+  .add(
+    HttpApiEndpoint.post("save", "/profiles", {
+      payload: Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        score: Schema.Int,
+      }),
+      success: ProfileSchema,
+      error: [InvalidNameError],
+    }),
+    HttpApiEndpoint.get("get", "/profiles/:playerId", {
+      params: { playerId: Schema.String },
+      success: ProfileSchema,
+      error: [PlayerNotFoundError],
+    }),
+  )
+  .prefix("/api");
+
+export const GameApi = HttpApi.make("game").add(HealthGroup, ProfilesGroup);

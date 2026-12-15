@@ -1,0 +1,111 @@
+{
+  "entities": {
+    "body": {
+      "AnimationPart": {
+        "id": "body"
+      },
+      "Sprite": {
+        "anchorY": 1,
+        "layer": "actors",
+        "texture": "snuffer-bell.png"
+      },
+      "Transform2D": {
+        "y": 10
+      },
+      "parent": "squash"
+    },
+    "eye": {
+      "AnimationPart": {
+        "id": "eye"
+      },
+      "Sprite": {
+        "layer": "actors",
+        "texture": "snuffer-eye.png",
+        "zIndex": 1
+      },
+      "Transform2D": {
+        "y": -92
+      },
+      "parent": "body"
+    },
+    "rig": {
+      "Rig": {},
+      "Transform2D": {},
+      "parent": "snuffer"
+    },
+    "shadow": {
+      "Sprite": {
+        "layer": "actors",
+        "texture": "shadow.png",
+        "zIndex": -2
+      },
+      "Transform2D": {
+        "scaleX": 1.7,
+        "scaleY": 1.5
+      },
+      "parent": "snuffer"
+    },
+    "snuffer": {
+      "AiAgent": {
+        "tree": "snuffer.tree.json"
+      },
+      "AnimationStateMachine": {
+        "machine": "snuffer.machine.json"
+      },
+      "Beat": {},
+      "CharacterController2D": {
+        "upY": 0
+      },
+      "Collider2D": {
+        "layer": "foe",
+        "mask": "prop wall",
+        "radius": 44,
+        "shape": "circle"
+      },
+      "Foe": {
+        "kind": "snuffer"
+      },
+      "NavAgent": {
+        "moveTransform": false,
+        "radius": 46,
+        "speed": 125,
+        "stopDistance": 10
+      },
+      "NavAvoidance": {
+        "priority": 1
+      },
+      "PointLight2D": {
+        "color": "#62e0d0",
+        "energy": 0.32,
+        "range": 190
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Senses": {
+        "blockers": "wall",
+        "hearing": 0.5,
+        "memory": 240,
+        "sightAngle": 1.2,
+        "sightRange": 460,
+        "targets": "hero"
+      },
+      "SortGroup": {},
+      "Transform2D": {},
+      "Velocity2D": {},
+      "Vital": {
+        "hp": 9,
+        "light": 0.12,
+        "max": 9
+      }
+    },
+    "squash": {
+      "AnimationPart": {
+        "id": "squash"
+      },
+      "Transform2D": {},
+      "parent": "rig"
+    }
+  },
+  "root": "snuffer"
+}

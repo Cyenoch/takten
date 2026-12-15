@@ -1,0 +1,46 @@
+{
+  "name": "@takten/cli",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "The `takten` command: create, serve, build, run and audit projects.",
+  "bin": {
+    "takten": "./src/main.ts"
+  },
+  "exports": {
+    "./templates": {
+      "types": "./src/newProject.ts",
+      "default": "./src/newProject.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/build": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/editor": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/procgen": "workspace:*",
+    "@takten/release": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/render-pixi": "workspace:*",
+    "@takten/replay": "workspace:*",
+    "@takten/report": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/session": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/tools-host": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0",
+    "typescript": "7.1.1-rc"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "esbuild": "0.28.2",
+    "sharp": "0.35.6"
+  }
+}

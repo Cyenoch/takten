@@ -1,0 +1,453 @@
+import { basename } from "node:path";
+import {
+  AssetsServiceKey,
+  BuildServiceKey,
+  bundleCode,
+  localeDataPath,
+  localesInProject,
+  localesInSubpackages,
+  resolveCodeSubpackages,
+  scanAssets,
+  tableDataPath,
+  tablesInSubpackages,
+} from "@takten/build";
+import {
+  createGameApp,
+  withAssetPaths,
+  type CodeSubpackageLoaders,
+  type GameAppOptions,
+  type GameModule,
+  type PublishedAssets,
+} from "@takten/build/runtime";
+import { logLayer } from "@takten/log/effect";
+import { Platform } from "@takten/platform";
+import { Headless, headlessPlatform } from "@takten/platform/headless";
+import {
+  Render,
+  summarizeRenderDiagnostic,
+  type RenderDiagnosticSummary,
+  type RenderFrameDiagnostic,
+} from "@takten/render";
+import {
+  CliUsageError,
+  importCode,
+  matchesAny,
+  type Project,
+  type ToolHost,
+} from "@takten/tools-host";
+import { Context, Effect, Layer } from "effect";
+
+export interface RenderAuditBudgets {
+  readonly maxDraws?: number;
+  readonly maxBatchBreaks?: number;
+  readonly maxTargetBytes?: number;
+  readonly maxOver16Fallbacks?: number;
+}
+
+export type RenderAuditBudgetMetric =
+  "draws" | "batchBreaks" | "targetBytes" | "over16FloatFallbacks";
+
+export interface RenderAuditBudgetViolation {
+  readonly budget: keyof RenderAuditBudgets;
+  readonly metric: RenderAuditBudgetMetric;
+  readonly limit: number;
+  readonly actual: number;
+  readonly message: string;
+}
+
+export interface RenderAuditBudgetEvaluation {
+  readonly budgets: RenderAuditBudgets;
+  readonly violations: readonly RenderAuditBudgetViolation[];
+  readonly ok: boolean;
+}
+
+export interface RenderAuditFrame extends RenderAuditBudgetEvaluation {
+  readonly steps: number;
+  readonly diagnostic: RenderFrameDiagnostic;
+  readonly summary: RenderDiagnosticSummary;
+}
+
+interface RenderAuditRun {
+  readonly scene: string;
+  readonly seed: number;
+}
+
+export type RenderAuditReport = RenderAuditRun &
+  (
+    | RenderAuditFrame
+    | {
+        readonly frames: readonly RenderAuditFrame[];
+        readonly ok: boolean;
+      }
+  );
+
+export interface AuditRenderOptions {
+  readonly scene?: string;
+  readonly steps?: number;
+  readonly frames?: number;
+  readonly seed?: number;
+  readonly budgets?: RenderAuditBudgets;
+}
+
+const DEFAULT_VIEW_SIZE = { width: 1280, height: 720 } as const;
+const MAX_UINT32 = 0xffffffff;
+
+interface BudgetRule {
+  readonly budget: keyof RenderAuditBudgets;
+  readonly metric: RenderAuditBudgetMetric;
+  readonly actual: (summary: RenderDiagnosticSummary) => number;
+}
+
+const BUDGET_RULES: readonly BudgetRule[] = [
+  { budget: "maxDraws", metric: "draws", actual: (summary) => summary.draws },
+  {
+    budget: "maxBatchBreaks",
+    metric: "batchBreaks",
+    actual: (summary) => summary.topBatchBreaks.reduce((sum, entry) => sum + entry.count, 0),
+  },
+  {
+    budget: "maxTargetBytes",
+    metric: "targetBytes",
+    actual: (summary) => summary.totalTargetBytes,
+  },
+  {
+    budget: "maxOver16Fallbacks",
+    metric: "over16FloatFallbacks",
+    actual: (summary) => summary.over16FloatFallbacks.length,
+  },
+];
+
+function assertNonNegativeInt(name: string, value: number, max = Number.MAX_SAFE_INTEGER): number {
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > max) {
+    throw new CliUsageError({
+      message: `[audit-render] ${name} must be a finite integer from 0 to ${max}, got ${String(value)}`,
+    });
+  }
+  return value;
+}
+
+/** Validates and normalizes configured render budgets before building or evaluating. */
+function normalizeBudgets(budgets: RenderAuditBudgets | undefined): RenderAuditBudgets {
+  if (budgets === undefined) return {};
+  const normalized: Record<string, number> = {};
+  for (const rule of BUDGET_RULES) {
+    const limit = budgets[rule.budget];
+    if (limit === undefined) continue;
+    normalized[rule.budget] = assertNonNegativeInt(rule.budget, limit);
+  }
+  return normalized as RenderAuditBudgets;
+}
+
+/** Validates budget thresholds and evaluates `summary` against any configured render budgets. */
+export function evaluateRenderBudgets(
+  summary: RenderDiagnosticSummary,
+  budgets: RenderAuditBudgets = {},
+): RenderAuditBudgetEvaluation {
+  const normalized = normalizeBudgets(budgets);
+  const violations: RenderAuditBudgetViolation[] = [];
+
+  for (const rule of BUDGET_RULES) {
+    const limit = normalized[rule.budget];
+    if (limit === undefined) continue;
+    const actual = rule.actual(summary);
+    if (actual > limit) {
+      violations.push({
+        budget: rule.budget,
+        metric: rule.metric,
+        limit,
+        actual,
+        message: `${rule.metric} ${actual} exceeds ${rule.budget} budget ${limit}`,
+      });
+    }
+  }
+
+  return {
+    budgets: normalized,
+    violations,
+    ok: violations.length === 0,
+  };
+}
+
+/** Resolves an optional CLI/MCP scene argument (exact path or unambiguous scene name) against compiled scenes. */
+export function resolveScenePath(sceneFiles: readonly string[], requested: string): string {
+  const trimmed = requested.trim();
+  if (trimmed.length === 0) {
+    throw new CliUsageError({ message: "[audit-render] scene must not be empty" });
+  }
+  if (sceneFiles.includes(trimmed)) return trimmed;
+
+  const normalized = trimmed.replaceAll("\\", "/");
+  if (sceneFiles.includes(normalized)) return normalized;
+
+  const candidates = sceneFiles.filter(
+    (file) =>
+      file === `${normalized}.scene` ||
+      file === `scenes/${normalized}` ||
+      file === `scenes/${normalized}.scene` ||
+      basename(file, ".scene") === normalized,
+  );
+  if (candidates.length === 1) return candidates[0]!;
+  if (candidates.length > 1) {
+    throw new Error(
+      `[audit-render] ambiguous scene "${requested}" matches multiple scenes: ${candidates.join(", ")}`,
+    );
+  }
+  throw new Error(
+    `[audit-render] unknown scene "${requested}"; available scenes: ${sceneFiles.length > 0 ? sceneFiles.join(", ") : "(none)"}`,
+  );
+}
+
+/** Formats a render audit report as concise human-readable lines for terminal output. */
+export function formatRenderAuditReport(report: RenderAuditReport): readonly string[] {
+  if ("frames" in report) {
+    return report.frames.flatMap((frame) =>
+      formatRenderAuditReport({ ...frame, scene: report.scene, seed: report.seed }),
+    );
+  }
+  const { scene, steps, seed, summary, violations, ok } = report;
+  const breakCount = summary.topBatchBreaks.reduce((sum, entry) => sum + entry.count, 0);
+  const gpuText = summary.totalGpuMs === undefined ? "n/a" : `${summary.totalGpuMs.toFixed(2)}ms`;
+  const lines = [
+    `render audit ${ok ? "PASS" : "FAIL"}: scene=${scene} steps=${steps} seed=${seed} backend=${summary.backend} tier=${summary.tier}`,
+    `  draws=${summary.draws} vertices=${summary.vertices} passes=${summary.passes} batchBreaks=${breakCount} targetBytes=${summary.totalTargetBytes} over16Fallbacks=${summary.over16FloatFallbacks.length} cpu=${summary.totalCpuMs.toFixed(2)}ms gpu=${gpuText}`,
+  ];
+  if (summary.topBatchBreaks.length > 0) {
+    lines.push(
+      `  batch breaks: ${summary.topBatchBreaks.map((entry) => `${entry.reason}=${entry.count}`).join(", ")}`,
+    );
+  }
+  for (const fallback of summary.over16FloatFallbacks) {
+    lines.push(`  >16 float fallback: ${fallback}`);
+  }
+  for (const violation of violations) {
+    lines.push(`  violation [${violation.budget}]: ${violation.message}`);
+  }
+  return lines;
+}
+
+interface LoadedGameEntry {
+  readonly game: GameModule;
+  readonly mainTableData?: GameAppOptions["tablesData"];
+  readonly codeLoaders?: CodeSubpackageLoaders;
+}
+
+function buildHeadlessSubpackageAssets(
+  project: Project,
+  compiledKeys: Iterable<string>,
+  wasmKeys: Iterable<string>,
+  codeSubpackages: readonly string[],
+): {
+  readonly baseAssets: PublishedAssets;
+  readonly scenesInSubpackages: Readonly<Record<string, string>>;
+} {
+  const assetPaths = scanAssets(project).map((asset) => asset.path);
+  const subpkgEntries = Object.entries(project.config.subpackages);
+  const assetSubpkgs = assetPaths.flatMap((path) => {
+    const found = subpkgEntries.find(([, { assets }]) => matchesAny(assets, path));
+    return found ? ([[path, found[0]]] as const) : [];
+  });
+  const scenesInSubpkgs = Object.fromEntries(
+    subpkgEntries.flatMap(([name, { scenes }]) => scenes.map((file) => [file, name] as const)),
+  );
+  const sceneSubpkgs = Object.entries(scenesInSubpkgs).map(
+    ([file, name]) => [`@scene/${file}`, name] as const,
+  );
+  const tableSubpkgs = Object.entries(tablesInSubpackages(project)).map(
+    ([table, name]) => [tableDataPath(table), name] as const,
+  );
+  const localePaths = localesInProject(project).map((locale) => localeDataPath(locale));
+  const localeSubpkgs = Object.entries(localesInSubpackages(project)).map(
+    ([locale, name]) => [localeDataPath(locale), name] as const,
+  );
+  const filePaths = new Set<string>([
+    ...assetPaths,
+    ...sceneSubpkgs.map(([path]) => path),
+    ...tableSubpkgs.map(([path]) => path),
+    ...localePaths,
+    ...compiledKeys,
+    ...wasmKeys,
+  ]);
+  const subpackages = Object.fromEntries([
+    ...assetSubpkgs,
+    ...sceneSubpkgs,
+    ...tableSubpkgs,
+    ...localeSubpkgs,
+  ]);
+  return {
+    baseAssets: {
+      files: Object.fromEntries([...filePaths].map((path) => [path, path])),
+      regions: {},
+      ...(Object.keys(subpackages).length > 0 ? { subpackages } : {}),
+      ...(codeSubpackages.length > 0 ? { codeSubpackages } : {}),
+    },
+    scenesInSubpackages: scenesInSubpkgs,
+  };
+}
+
+/**
+ * Opens the currently selected project in headless mode, advances `steps` deterministically with `seed`,
+ * captures diagnostics for the requested frames and evaluates any specified budgets.
+ */
+export const auditRender = Effect.fn("Cli.auditRender")(function* (
+  host: ToolHost,
+  options: AuditRenderOptions = {},
+): Effect.fn.Return<RenderAuditReport, unknown> {
+  const { steps, frames, seed, validatedBudgets } = yield* Effect.try({
+    try: () => {
+      const steps = assertNonNegativeInt("steps", options.steps ?? 1, MAX_UINT32);
+      const frames = assertNonNegativeInt("frames", options.frames ?? 1, MAX_UINT32);
+      if (frames === 0 || steps + frames - 1 > MAX_UINT32) {
+        throw new RangeError(
+          "[audit-render] frame range must be nonempty and end within the simulation step limit",
+        );
+      }
+      return {
+        steps,
+        frames,
+        seed: assertNonNegativeInt("seed", options.seed ?? 0, MAX_UINT32),
+        validatedBudgets: normalizeBudgets(options.budgets),
+      };
+    },
+    catch: (error) => error,
+  });
+
+  const project = yield* host.project.current;
+  const build = yield* host.service(BuildServiceKey);
+  const assetsService = yield* host.service(AssetsServiceKey);
+  const documents = yield* build.generate();
+
+  const sceneFiles = Object.keys(documents.data)
+    .filter((file) => file.endsWith(".scene"))
+    .sort();
+  const scene = yield* Effect.try({
+    try: () => resolveScenePath(sceneFiles, options.scene ?? project.config.startScene),
+    catch: (error) => error,
+  });
+
+  const hasTables = project.config.tables !== undefined;
+  const codeEntries = resolveCodeSubpackages(project).entries;
+  const codeEntryPairs = Object.entries(codeEntries);
+  const hasCodeLoaders = codeEntryPairs.length > 0;
+  const entrySource = [
+    `import * as game from ${JSON.stringify(project.entry)};`,
+    ...(hasTables ? ['import { mainTableData } from "@project/tables.data";'] : []),
+    ...(hasCodeLoaders
+      ? [
+          "const codeLoaders = {",
+          ...codeEntryPairs.map(
+            ([name, entryPath]) =>
+              `  ${JSON.stringify(name)}: () => import(${JSON.stringify(entryPath)}),`,
+          ),
+          "};",
+        ]
+      : []),
+    `export { game${hasTables ? ", mainTableData" : ""}${hasCodeLoaders ? ", codeLoaders" : ""} };`,
+  ].join("\n");
+
+  const bundle = yield* Effect.tryPromise({
+    try: () =>
+      bundleCode(project, "headless", entrySource, {
+        modules: documents.modules,
+        externalEngine: true,
+        splitting: false,
+      }),
+    catch: (cause) => cause,
+  });
+  const { game, mainTableData, codeLoaders } = yield* Effect.tryPromise({
+    try: () => importCode<LoadedGameEntry>(bundle.entry),
+    catch: (cause) => cause,
+  });
+  const generated = yield* build.files.contents({
+    project,
+    target: "dev",
+    modules: bundle.modules,
+  });
+
+  const { baseAssets, scenesInSubpackages } = buildHeadlessSubpackageAssets(
+    project,
+    documents.compiled?.keys() ?? [],
+    bundle.wasm.keys(),
+    Object.keys(codeEntries),
+  );
+  const publishedAssets = build.files.publish(baseAssets, (path) => path);
+
+  const readFile = async (path: string): Promise<Uint8Array<ArrayBuffer>> => {
+    const wasmFile = bundle.wasm.get(path);
+    if (wasmFile !== undefined) return Bun.file(wasmFile).bytes();
+    const batchText = documents.compiled?.get(path);
+    if (batchText !== undefined) return new TextEncoder().encode(batchText);
+    const content = await assetsService.read(project, path);
+    if (content) return content.bytes();
+    const text = generated.get(path);
+    if (text !== undefined) return new TextEncoder().encode(text);
+    throw new Error(`[assets] there is no ${path}`);
+  };
+
+  const viewSize = project.config.viewSize ?? DEFAULT_VIEW_SIZE;
+  const captured = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const baseLayer = headlessPlatform({
+        readFile,
+        viewport: { width: viewSize.width, height: viewSize.height },
+      }).pipe(Layer.provideMerge(logLayer));
+      const context = yield* Layer.build(baseLayer);
+      const basePlatform = Context.get(context, Headless);
+      const platform = withAssetPaths(basePlatform, publishedAssets, codeLoaders);
+
+      const { app } = yield* createGameApp(game, {
+        app: { seed },
+        documents: documents.data,
+        names: documents.names,
+        startScene: scene,
+        asked: true,
+        playedByCode: documents.playedByCode,
+        ...(Object.keys(scenesInSubpackages).length > 0 ? { scenesInSubpackages } : {}),
+        ...(mainTableData !== undefined ? { tablesData: mainTableData } : {}),
+        loadAllScenes: true,
+      }).pipe(Effect.provideService(Platform, platform), Effect.provide(context));
+
+      const render = app.tryGet(Render);
+      if (!render) {
+        return yield* Effect.fail(
+          new Error(`[audit-render] project has no active Render service for scene "${scene}"`),
+        );
+      }
+
+      return yield* Effect.try({
+        try: () => {
+          if (steps > 0) app.stepN(steps);
+          const samples: RenderAuditFrame[] = [];
+          app.setStepper(() => ({ steps: 0, alpha: 1 }));
+          try {
+            for (let i = 0; i < frames; i++) {
+              if (i > 0) app.step();
+              render.requestFrameDiagnostic();
+              app.frame(i === 0 ? 0 : app.stepDt);
+              const diagnostic = render.consumeFrameDiagnostic();
+              if (!diagnostic) {
+                throw new Error(
+                  `[audit-render] active Render service (${render.backend}) did not produce a frame diagnostic at step ${steps + i}`,
+                );
+              }
+              const summary = summarizeRenderDiagnostic(diagnostic);
+              samples.push({
+                steps: steps + i,
+                diagnostic,
+                summary,
+                ...evaluateRenderBudgets(summary, validatedBudgets),
+              });
+            }
+          } finally {
+            app.setStepper(undefined);
+          }
+          return samples;
+        },
+        catch: (error) => error,
+      });
+    }),
+  );
+
+  return captured.length === 1
+    ? { scene, seed, ...captured[0]! }
+    : { scene, seed, frames: captured, ok: captured.every((frame) => frame.ok) };
+});

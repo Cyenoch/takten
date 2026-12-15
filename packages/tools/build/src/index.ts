@@ -1,0 +1,277 @@
+import type { AnyToolPlugin } from "@takten/tools-host";
+
+import { assetsServicePlugin } from "./assets";
+import { auditChecks, auditServicePlugin } from "./audit";
+import { buildServicePlugin } from "./build";
+import { buildChecks } from "./checks";
+import { builtinImporters } from "./importers";
+
+/** Adds `AssetsServiceKey`, `BuildServiceKey`, and `AuditServiceKey` with the steps and checks every project has. */
+export const buildTools: readonly AnyToolPlugin[] = [
+  assetsServicePlugin,
+  buildServicePlugin,
+  auditServicePlugin,
+  builtinImporters,
+  buildChecks,
+  auditChecks,
+];
+
+export {
+  AssetsServiceKey,
+  assetsServicePlugin,
+  scanAssets,
+  type Asset,
+  type AssetBuild,
+  type AssetChange,
+  type AssetContext,
+  type AssetImporter,
+  type AssetsService,
+  type AssetsServiceShape,
+  type AssetTarget,
+  type CombinedAssets,
+  type CombineStep,
+  type ImportedFile,
+  type RemoteFile,
+} from "./assets";
+export {
+  auditChecks,
+  AuditServiceKey,
+  auditServicePlugin,
+  type AuditCheck,
+  type AuditInput,
+  type AuditRunOptions,
+  type AuditService,
+  type AuditServiceShape,
+  type UnusedAssetRule,
+} from "./audit";
+export {
+  formatBreakdown,
+  formatBytes,
+  formatPackages,
+  formatPackageSize,
+  packageSizes,
+  totalBytes,
+  type OutputFile,
+  type Package,
+  type PackageSize,
+} from "./budget";
+export {
+  BuildServiceKey,
+  buildServicePlugin,
+  formatOwnedReasonEn,
+  type BuildCheck,
+  type BuildOutput,
+  type BuildReport,
+  type BuildService,
+  type BuildServiceShape,
+  type CheckResult,
+  type GeneratedModule,
+  type ImportStepOptions,
+  type ModuleContext,
+  type OwnedFileInfo,
+  type ServerBuildReport,
+  type StageOptions,
+  type StagedBuild,
+  type TypeChangeInput,
+} from "./build";
+export {
+  buildChecks,
+  clientRpcGate,
+  findDirectClientRpcReferences,
+  serverLeakCheck,
+} from "./checks";
+export {
+  ensureUtf8TextCodecGlobal,
+  prependUtf8Prelude,
+  PureUtf8TextDecoder,
+  PureUtf8TextEncoder,
+  shiftSourceMapMappings,
+  stripUtf8Prelude,
+  UTF8_PRELUDE_END,
+  UTF8_PRELUDE_START,
+} from "./utf8Prelude";
+export { getMiniGameUtf8Prelude, parseMiniGameAppid } from "./miniGame";
+export {
+  compileProjectMigrations,
+  MigrationDiscoveryError,
+  MigrationSqlForbiddenError,
+  MigrationSqlSyntaxError,
+  scanAndSplitSqlMigration,
+  type CompiledMigrationEntry,
+  type CompiledProjectMigrations,
+  type MigrationDialect,
+  type MigrationManifestEntry,
+  type MigrationScanMeta,
+} from "./migrations";
+export {
+  compileProjectShaders,
+  compileShaderFile,
+  compileShaderSource,
+  computePackedParamLayout,
+  computeStd140Layout,
+  discoverProjectShaders,
+  isManagedShaderFile,
+  mapGeneratedShaderLine,
+  MAX_SHADER_UNIFORM_VECTORS,
+  MAX_UNIFORM_BLOCK_SIZE,
+  ShaderCompileError,
+  ShaderDiscoveryError,
+  shaderSourceRoots,
+  type CompiledProjectShaders,
+  type CompiledShader,
+  type CompileProjectShadersOptions,
+  type GeneratedChunk,
+  type MappedShaderLocation,
+  type PackedParamLayout,
+  type ShaderBuiltinUsage,
+  type Std140FieldLayout,
+  type Std140Layout,
+} from "./shaders";
+export { builtinImporters } from "./importers";
+export type { GeneratorInput, TypeGenInput, TypeGenTarget } from "./projectTypes";
+export { detectStaleTypes, type TypesFreshnessResult } from "./typesFreshness";
+export { formatRemote, remoteFolder } from "./remoteFolder";
+export { isRemoteFile, remoteName } from "./runtime/remoteFiles";
+export type { FinishedCode, GeneratedFile } from "./generatedFiles";
+export { hashCode, type HashedCode } from "./codeHash";
+export { playedByCode } from "./references";
+export { runContentHash, type RunContent } from "./content";
+export { toolsEffect } from "./engineResolver";
+export {
+  bundleCode,
+  gameEntry,
+  type Bundle,
+  type BundleOptions,
+  type BundleTarget,
+} from "./bundle";
+export { buildDevPage, type DevBuild } from "./devPage";
+export {
+  assetRoutes,
+  registerAssetRoutes,
+  startDevServer,
+  type DevServerOptions,
+} from "./devServer";
+export {
+  LOCALE_DATA,
+  compileProjectI18n,
+  createMessagesDataKind,
+  localeDataPath,
+  localesInProject,
+  localesInSubpackages,
+  managedLocaleFiles,
+  validateProjectSceneMessages,
+  type CompiledProjectI18n,
+  type OverriddenMessageEntry,
+} from "./i18n";
+export {
+  assertNoTargetOverlayLeak,
+  checkTargetOverlayLeaks,
+  OVERLAY_HELPER_MARKERS,
+} from "./overlayGate";
+export {
+  OVERRIDES_PLUGIN_USE,
+  resolveAllTargetOverrides,
+  resolveAssetsForTarget,
+  validateTargetOverrides,
+  type OverridesConfig,
+  type ResolvedTargetOverrides,
+} from "./overrides";
+export { overridesPlugin } from "./plugins/overrides";
+export {
+  generateSubpackagesModule,
+  resolveCodeSubpackages,
+  SUBPACKAGES_PLUGIN_USE,
+  type ResolvedCodeSubpackages,
+  type SubpackagesConfig,
+} from "./subpackages";
+export { subpackagesPlugin } from "./plugins/subpackages";
+export {
+  TABLE_DATA,
+  compileProjectTables,
+  createTableDataKinds,
+  finalizeProjectTablesAssets,
+  formatTableProblem,
+  loadTablesDatabase,
+  loadTablesSchema,
+  tableDataPath,
+  tablesInSubpackages,
+  type CompileProjectTablesOptions,
+  type CompiledProjectTables,
+  type LoadedTablesSchema,
+  type TableProblem,
+} from "./tables";
+export {
+  assertEngineCurrent,
+  EngineRestartRequired,
+  assertSameImports,
+  authoringFile,
+  editorAuthoringSource,
+  loadAuthoring,
+  withOneAuthoring,
+  withOneAuthoringEffect,
+  type KnownAuthoring,
+  type LoadedAuthoring,
+} from "./authoring";
+export {
+  discoverComponentFiles,
+  parseComponentExports,
+  registerDiscoveredComponents,
+  type DiscoveredComponentExport,
+  type DiscoveredComponentFile,
+  type DiscoveredComponentRuntimeEntry,
+} from "./componentDiscovery";
+export {
+  PlayedGame,
+  type CapturedShot,
+  type PlayOptions,
+  type ShotOptions,
+  type UiClickTarget,
+  type WaitUntilOptions,
+} from "./playedGame";
+export { openPlayHost } from "./playHost";
+export type {
+  KeyPlayEvent,
+  LogLine,
+  PlayAnswer,
+  PlayCalls,
+  PlayInput,
+  PlayState,
+  PointerPlayEvent,
+} from "./runtime/play";
+export type { EntityQuery, SeenEntity } from "./runtime/seeEntities";
+export {
+  HotReplayError,
+  hotReplay,
+  type HotReplayDiagnostics,
+  type HotReplayOptions,
+  type HotReplayResult,
+} from "./runtime/hotReload";
+export {
+  captureScreenshot,
+  takeScreenshot,
+  type CapturedCheckpoint,
+  type CaptureScreenshotOptions,
+  type ScreenshotResult,
+} from "./screenshot";
+export {
+  defineScreenshotScenario,
+  isScreenshotScenarioPath,
+  loadScreenshotScenario,
+  resolveScreenshotOutPath,
+  type ScreenshotScenario,
+} from "./screenshotScript";
+export {
+  bakeNavigationHeadless,
+  replayHeadless,
+  runHeadless,
+  syncTestHeadless,
+  type HeadlessRun,
+} from "./headless";
+export type { BuildServices, DevServerServices } from "./services";
+export {
+  transformTsxAutoReactive,
+  tsxAutoReactivePlugin,
+  type ProjectUiSourceTransformPluginOptions,
+  type TsxAutoReactiveOptions,
+  type TsxAutoReactiveResult,
+} from "./tsxAutoReactiveTransform";

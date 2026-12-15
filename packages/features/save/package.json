@@ -1,0 +1,57 @@
+{
+  "name": "@takten/save",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Typed save slots and settings on platform storage: versioned schemas, migrations, interruption-safe writes, world snapshots.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./kv": {
+      "types": "./src/kv.ts",
+      "default": "./src/kv.ts"
+    },
+    "./scenarios": {
+      "types": "./src/scenarios.ts",
+      "default": "./src/scenarios.ts"
+    },
+    "./testing": {
+      "types": "./src/testing.ts",
+      "default": "./src/testing.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/ai": "workspace:*",
+    "@takten/animation": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "@takten/audio-silent": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/light2d": "workspace:*",
+    "@takten/navigation": "workspace:*",
+    "@takten/particles": "workspace:*",
+    "@takten/path": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/shapes": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/timer": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/tween": "workspace:*"
+  }
+}

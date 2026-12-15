@@ -1,0 +1,74 @@
+# `@takten/assets`
+
+Files by handle. A handle is a whole number made from the kind and the path, the same on every machine, so it can stand in components, snapshots and hashes.
+
+```ts
+const assets = app.get(Assets);
+const hero = assets.texture("hero.png"); // starts loading
+const cell = assets.texture(regionPath("sheet.png", 32, 0, 32, 32));
+const jump = assets.asset("sound", "jump.mp3");
+assets.defineSequence("walk", ["walk1.png", "walk2.png"]);
+yield * assets.whenLoaded(); // fails with AssetLoadError naming every path that failed
+yield * assets.whenLoaded([hero, cave]); // only these and what they need, such as the images of a tile map
+```
+
+The backend that uses a kind of file loads it: `setLoader("texture", loader)`. Simulation code must not ask for `status`, because loading ends at a different step on every machine. Files that the simulation reads (tile sets, behaviour trees) go through `createDataAssets`.
+
+## Freeing memory
+
+```ts
+assets.release(oldScene, nextScene); // handles; frees what only the old one needs, and what is still drawn stays
+assets.releaseUnused(30); // everything that was not used for 30 seconds
+builder.use(memoryPlugin(platform.lifecycle)); // the same when the host runs out of memory
+```
+
+`memoryPlugin` frees what was unused for 30 seconds on `low`, and everything that the last frame did not use on `critical`. Games started by the build have it already.
+
+A freed asset has the status `released`. Its handle stays valid, and it loads again as soon as something draws, plays or names it; until then it is missing on screen. To have it in time, wait for `whenLoaded(handles)` before the scene starts, which loads again what was freed. Nothing in the World changes.
+
+| Kind                              | Freed when                                                                               |
+| --------------------------------- | ---------------------------------------------------------------------------------------- |
+| Images                            | No region of the image was drawn. The pages of an atlas and the frames of a sequence too |
+| Pictures that a camera draws into | Never: there is no file to load them from                                                |
+| Sounds                            | No voice plays them                                                                      |
+| Fonts                             | Never: hosts cannot take a font back. The pages of bitmap fonts are images               |
+| Files that the simulation reads   | Never: a step cannot wait for a file                                                     |
+
+## When the network is gone
+
+A file that does not come because of the network, or because the server is busy (408, 429, 5xx), is tried again after 1, 2, 4, 8, 15 and 30 seconds. Its status stays `pending`, so `whenLoaded` and `prepareScene` go on waiting. A missing file (404) or one that cannot be read fails at once, with its name. A kind that nothing loads is a mistake in the game: `whenLoaded` rejects at once with a `NoLoaderError`. While a game starts, the error also names the entity and field, if the scene names the file, and the plugin to add.
+
+`connectionPlugin(platform)` ends the pause as soon as the device is online again or the player is back, with a new minute of attempts, and nothing is tried in the background. Games started by the build have it already.
+
+```ts
+const lost = assets.failures().filter(({ state }) => state !== "broken");
+const seconds = (Date.now() - Math.min(...lost.map(({ since }) => since))) / 1000;
+if (lost.length > 0 && seconds > 2) showNoConnection();
+```
+
+| `state`    | What it means                      | What a game can do                                                          |
+| ---------- | ---------------------------------- | --------------------------------------------------------------------------- |
+| `retrying` | Another attempt runs or follows    | Show that it waits. `retry(handle)` tries now                               |
+| `stopped`  | The minute is over                 | Offer "try again": `retry(handle)`, or `whenLoaded(handles)`/`prepareScene` |
+| `broken`   | No such file, or it cannot be read | Nothing: the makers have to repair it                                       |
+
+Steps never wait for a file. A game that has to wait holds its time, and a switch to a scene is refused as long as files are missing that steps read.
+
+A loader gets this by letting the `DownloadError` of `platform.fetchText` and the others through in the Effect error channel, or as the `cause` of its own error.
+
+## Writing a loader
+
+A file that names other files asks for them within the second parameter of `load`, as in `load: (path, needs) => Effect.map(read(path), (text) => needs(() => parse(text)))`. Without it `whenLoaded(handles)` does not know them. `createDataAssets` does it for its `parse`.
+
+An asset gets another value in two ways, and both put the value and what it needs in place together:
+
+| Who                                  | Call                                       | When it is there                                                                      |
+| ------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------- |
+| A tool that saw a file change        | `registry.reload(kind, file)`              | At the start of the frame after it loaded; a file that cannot be read changes nothing |
+| An editor with content not saved yet | `binding.replace(path, () => parse(data))` | At once; if it throws, nothing changes                                                |
+
+`reload` works for loaders with `fileChanged`: images, where several regions change together and the last frame may still be drawn. A PNG that is only half written counts as read in Chrome, with the missing rows empty, until the rest is saved. `replace` is for data, where nothing has to be freed, and `createDataAssets` passes it on.
+
+`missingInSteps(handles)` names which of these assets have not loaded, for an error before the step that would need them. Whoever calls it knows which files steps read; for a scene that is the hint `inSteps` of each field. Of the files that these need, it names the kinds whose loader has `readInSteps: true` (`createDataAssets` takes it as an option): the tile set of a map, but not its picture.
+
+A loader with `inUse` lets its values be freed. An asset counts as used in every frame in which `binding.get(handle)` was called for it, so whoever keeps a value longer calls `get` each frame, also while it is hidden. `inUse` adds use that no frame sees, like a voice that still plays. `shared` names what can only go together, like the image of several regions.

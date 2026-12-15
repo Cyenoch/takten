@@ -1,0 +1,134 @@
+import { NULL_ENTITY, Read, With } from "@takten/ecs";
+import { assetsPlugin } from "@takten/assets";
+import { cameraPlugin } from "@takten/camera";
+import { createApp, type AppOptions, type Plugin } from "@takten/core";
+import { inputPlugin, readInput } from "@takten/input";
+import { detHypot } from "@takten/math";
+import { CharacterController2D, moveAndSlide, physics2dPlugin } from "@takten/physics2d";
+import { box2dPhysics2d } from "@takten/physics2d-box2d";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { pixiRender, pixiText, pixiTilemap, pixiUi } from "@takten/render-pixi";
+import { scenesPlugin } from "@takten/scene/runtime";
+import { Sprite, spritePlugin } from "@takten/sprite";
+import { textPlugin } from "@takten/text";
+import { tilemapPhysics2dPlugin, tilemapPlugin } from "@takten/tilemap";
+import { Transform2D, transformPlugin } from "@takten/transform";
+import { uiPlugin } from "@takten/ui";
+import { Effect } from "effect";
+
+import { ArenaState, Gem, Hero } from "./components";
+import { hudPlugin } from "./hud";
+import { actions, layers, names } from "./setup";
+
+const MOVE_SPEED = 240;
+const DASH_SPEED = 560;
+const DASH_TICKS = 10;
+const DASH_COOLDOWN = 30;
+const PICKUP_RADIUS = 32;
+const PICKUP_RADIUS_SQ = PICKUP_RADIUS * PICKUP_RADIUS;
+
+const gameplayPlugin: Plugin = {
+  name: "action.gameplay",
+  requires: ["transform", "sprite", "input", "physics2d", "tilemap.physics2d"],
+  build(b) {
+    b.component(Hero, Gem).resource(ArenaState);
+
+    b.system("update", "hero.move", (app) => {
+      const { world } = app;
+      const input = readInput(app, actions);
+      const heroes = world.query(With(Hero), With(CharacterController2D));
+      const move = { x: 0, y: 0 };
+
+      return () => {
+        const hero = heroes.first();
+        if (hero === NULL_ENTITY) return;
+        const h = { ...world.get(hero, Hero) };
+        input.vector("move", move);
+
+        const len = detHypot(move.x, move.y);
+        if (len > 1e-6) {
+          const inv = 1 / len;
+          h.faceX = move.x * inv;
+          h.faceY = move.y * inv;
+        }
+
+        if (h.dashCooldown > 0) h.dashCooldown--;
+        if (h.dashTicks === 0 && h.dashCooldown === 0 && input.justPressed("dash")) {
+          h.dashTicks = DASH_TICKS;
+          h.dashCooldown = DASH_COOLDOWN;
+        }
+
+        let vx = move.x * MOVE_SPEED;
+        let vy = move.y * MOVE_SPEED;
+        if (h.dashTicks > 0) {
+          h.dashTicks--;
+          vx = h.faceX * DASH_SPEED;
+          vy = h.faceY * DASH_SPEED;
+        }
+
+        world.set(hero, Hero, h);
+        world.set(hero, CharacterController2D, { vx, vy });
+        moveAndSlide(app, hero);
+      };
+    });
+
+    b.system("update", "gems.collect", (app) => {
+      const { world } = app;
+      const heroes = world.query(Read(Transform2D), With(Hero));
+      const gems = world.query(Read(Transform2D), Gem, Sprite);
+      const [gemTransform, gemData, gemSprite] = gems.cursors;
+
+      return () => {
+        const hero = heroes.first();
+        if (hero === NULL_ENTITY) return;
+        const heroPos = world.get(hero, Transform2D);
+        const state = world.resource(ArenaState);
+        const total = gems.count();
+        state.totalGems = total;
+
+        for (let i = 0; i < total; i++) {
+          gems.seek(i);
+          if (gemData.collected) continue;
+          const dx = gemTransform.x - heroPos.x;
+          const dy = gemTransform.y - heroPos.y;
+          if (dx * dx + dy * dy <= PICKUP_RADIUS_SQ) {
+            gemData.collected = true;
+            gemSprite.visible = false;
+            state.collected += 1;
+            state.score += gemData.value;
+          }
+        }
+      };
+    });
+  },
+};
+
+export const inputs = [actions.resource];
+
+/** The arena and entities are in `scenes/main.scene`. */
+export const configure = (options: AppOptions) =>
+  Effect.gen(function* () {
+    const platform = yield* Platform;
+    const headless = platform.name === "headless";
+    const ui = uiPlugin({ platform });
+    const app = createApp({ maxEntities: 512, deterministic: true, rollback: true, ...options })
+      .use(scenesPlugin)
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(spritePlugin)
+      .use(cameraPlugin)
+      .use(headless ? headlessRender({ platform, layers }) : pixiRender({ layers }))
+      .use(textPlugin(headless ? {} : { platform }))
+      .use(ui)
+      .use(inputPlugin(actions, ui.input))
+      .use(physics2dPlugin({ backend: box2dPhysics2d(), settings: { gravityY: 0 } }))
+      .use(tilemapPlugin({ files: platform, names }))
+      .use(tilemapPhysics2dPlugin)
+      .use(gameplayPlugin)
+      .use(hudPlugin);
+    if (!headless) {
+      app.use(pixiTilemap()).use(pixiText()).use(pixiUi());
+    }
+    return app;
+  });

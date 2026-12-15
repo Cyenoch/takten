@@ -1,0 +1,12 @@
+{
+  "kind": "editor",
+  "name": "Takten",
+  "identifier": "dev.takten.editor",
+  "version": "0.1.0",
+  "entry": "src/shell/main.ts",
+  "icons": {
+    "mac": "assets/takten.iconset",
+    "win": "assets/takten.ico",
+    "linux": "assets/takten.png"
+  }
+}

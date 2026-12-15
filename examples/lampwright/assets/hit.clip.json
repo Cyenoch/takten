@@ -1,0 +1,23 @@
+{
+  "length": 0.22,
+  "tracks": {
+    "squash:Transform2D.scaleX": {
+      "keys": {
+        "0": 1.35,
+        "0.08": 0.84,
+        "0.15": 1.07,
+        "0.22": 1
+      },
+      "ease": "sineInOut"
+    },
+    "squash:Transform2D.scaleY": {
+      "keys": {
+        "0": 0.68,
+        "0.08": 1.18,
+        "0.15": 0.95,
+        "0.22": 1
+      },
+      "ease": "sineInOut"
+    }
+  }
+}

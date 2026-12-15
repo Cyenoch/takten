@@ -1,0 +1,99 @@
+{
+  "name": "@takten/build",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Builds, serves, runs and audits engine projects. Uses Bun; only ./src/runtime ends up in games.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./atlas": {
+      "types": "./src/plugins/atlas.ts",
+      "default": "./src/plugins/atlas.ts"
+    },
+    "./audit": {
+      "types": "./src/plugins/audit.ts",
+      "default": "./src/plugins/audit.ts"
+    },
+    "./content": {
+      "types": "./src/content.ts",
+      "default": "./src/content.ts"
+    },
+    "./images": {
+      "types": "./src/plugins/images.ts",
+      "default": "./src/plugins/images.ts"
+    },
+    "./messages": {
+      "types": "./src/plugins/messages.ts",
+      "default": "./src/plugins/messages.ts"
+    },
+    "./navigation": {
+      "types": "./src/plugins/navigation.ts",
+      "default": "./src/plugins/navigation.ts"
+    },
+    "./overrides": {
+      "types": "./src/plugins/overrides.ts",
+      "default": "./src/plugins/overrides.ts"
+    },
+    "./play": {
+      "types": "./src/play.ts",
+      "default": "./src/play.ts"
+    },
+    "./subpackages": {
+      "types": "./src/plugins/subpackages.ts",
+      "default": "./src/plugins/subpackages.ts"
+    },
+    "./tables": {
+      "types": "./src/plugins/tables.ts",
+      "default": "./src/plugins/tables.ts"
+    },
+    "./testing": {
+      "types": "./src/testing.ts",
+      "default": "./src/testing.ts"
+    },
+    "./tsx-preload": {
+      "types": "./src/tsxPreload.ts",
+      "default": "./src/tsxPreload.ts"
+    },
+    "./runtime": {
+      "types": "./src/runtime/index.ts",
+      "default": "./src/runtime/index.ts"
+    }
+  },
+  "dependencies": {
+    "@babel/parser": "7.29.17",
+    "@babel/traverse": "7.29.17",
+    "@takten/atlas": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/animation": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/i18n": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/navigation": "workspace:*",
+    "@takten/net": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/procgen": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/replay": "workspace:*",
+    "@takten/report": "workspace:*",
+    "@takten/save": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/tables": "workspace:*",
+    "@takten/tools-host": "workspace:*",
+    "effect": "4.2.0",
+    "esbuild": "0.28.2",
+    "fflate": "0.8.3",
+    "sharp": "0.35.6"
+  },
+  "devDependencies": {
+    "@takten/transform": "workspace:*",
+    "@types/babel__traverse": "7.28.0"
+  }
+}

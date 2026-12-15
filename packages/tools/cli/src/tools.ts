@@ -1,0 +1,55 @@
+import { buildTools } from "@takten/build";
+import { editorCommand } from "@takten/editor";
+import { releaseCommands } from "@takten/release";
+import {
+  createHostEffect,
+  type AnyToolPlugin,
+  type PluginHostError,
+  type ToolHost,
+} from "@takten/tools-host";
+import { Effect, type Scope } from "effect";
+
+import { applyCommand } from "./commands/apply";
+import { auditCommand } from "./commands/audit";
+import { buildCommand } from "./commands/build";
+import { checkCommand } from "./commands/check";
+import { devCommand } from "./commands/dev";
+import { docsCommand } from "./commands/docs";
+import { mcpCommand } from "./commands/mcp";
+import { newCommand } from "./commands/new";
+import { queryCommand } from "./commands/query";
+import { replayCommand } from "./commands/replay";
+import { runCommand } from "./commands/run";
+import { screenshotCommand } from "./commands/screenshot";
+import { servicesCommand } from "./commands/services";
+import { typesCommand } from "./commands/types";
+
+/** Everything `takten` can do before a project is open. */
+export const builtinTools: readonly AnyToolPlugin[] = [
+  ...buildTools,
+  newCommand,
+  devCommand,
+  editorCommand,
+  buildCommand,
+  runCommand,
+  replayCommand,
+  screenshotCommand,
+  checkCommand,
+  auditCommand,
+  typesCommand,
+  docsCommand,
+  applyCommand,
+  queryCommand,
+  mcpCommand,
+  servicesCommand,
+  ...releaseCommands,
+];
+
+/** Builds a scoped `ToolHost` loaded with all built-in engine plugins and commands. */
+export function createToolsEffect(): Effect.Effect<ToolHost, PluginHostError, Scope.Scope> {
+  return Effect.gen(function* () {
+    const host = yield* createHostEffect();
+    yield* host.host.loadAll(builtinTools.map((plugin) => ({ plugin })));
+    return host;
+  });
+}

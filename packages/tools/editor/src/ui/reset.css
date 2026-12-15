@@ -1,0 +1,236 @@
+:root {
+  color-scheme: light dark;
+  --tk-muted: light-dark(#5c5f77, #a6adc8);
+  --tk-accent: light-dark(#1856d6, #89b4fa);
+  --tk-accent-soft: light-dark(#dce6fa, #313953);
+  --tk-ink: light-dark(#4c4f69, #cdd6f4);
+  --tk-scrollbar: light-dark(rgb(76 79 105 / 0.24), rgb(166 173 200 / 0.24));
+  --tk-scrollbar-hover: light-dark(rgb(76 79 105 / 0.40), rgb(166 173 200 / 0.40));
+}
+*,
+::before,
+::after {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--tk-scrollbar) transparent;
+}
+html,
+body,
+#editor {
+  height: 100%;
+  margin: 0;
+}
+html,
+body {
+  overscroll-behavior-x: none;
+}
+body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+/* As in a native app: only what is typed into or meant to be copied can be selected, and the pointer is an arrow. */
+html,
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+html {
+  cursor: default;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+input,
+textarea,
+[contenteditable="true"],
+[contenteditable=""],
+.monaco-editor,
+.monaco-editor *,
+pre,
+code,
+[data-selectable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+input,
+textarea,
+[contenteditable="true"],
+[contenteditable=""] {
+  cursor: auto;
+  caret-color: var(--tk-accent);
+}
+img {
+  -webkit-user-drag: none;
+}
+button,
+input,
+textarea {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+p,
+ul,
+ol,
+dl,
+dd,
+pre,
+h2,
+h3 {
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  list-style: none;
+}
+::placeholder {
+  color: var(--tk-muted);
+  opacity: 1;
+}
+::selection {
+  background: var(--tk-accent-soft);
+  color: var(--tk-ink);
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: var(--tk-scrollbar);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--tk-scrollbar-hover);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@property --fade-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-bottom {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-left {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-right {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+[data-scroll-fade] {
+  --fade-size: 20px;
+  --fade-top: 0px;
+  --fade-bottom: 0px;
+  --fade-left: 0px;
+  --fade-right: 0px;
+  transition-property: --fade-top, --fade-bottom, --fade-left, --fade-right;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 min(var(--fade-top), 25%),
+      #000 calc(100% - min(var(--fade-bottom), 25%)),
+      transparent 100%
+    ),
+    linear-gradient(
+      to right,
+      transparent 0,
+      #000 min(var(--fade-left), 25%),
+      #000 calc(100% - min(var(--fade-right), 25%)),
+      transparent 100%
+    );
+  mask-image:
+    linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 min(var(--fade-top), 25%),
+      #000 calc(100% - min(var(--fade-bottom), 25%)),
+      transparent 100%
+    ),
+    linear-gradient(
+      to right,
+      transparent 0,
+      #000 min(var(--fade-left), 25%),
+      #000 calc(100% - min(var(--fade-right), 25%)),
+      transparent 100%
+    );
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+}
+[data-scroll-fade="inset"] {
+  -webkit-mask-image:
+    linear-gradient(
+      to bottom,
+      #000 0,
+      #000 var(--fade-top-inset, 0px),
+      transparent var(--fade-top-inset, 0px),
+      #000 calc(var(--fade-top-inset, 0px) + min(var(--fade-top), 25%)),
+      #000 calc(100% - min(var(--fade-bottom), 25%)),
+      transparent 100%
+    ),
+    linear-gradient(
+      to right,
+      transparent 0,
+      #000 min(var(--fade-left), 25%),
+      #000 calc(100% - min(var(--fade-right), 25%)),
+      transparent 100%
+    );
+  mask-image:
+    linear-gradient(
+      to bottom,
+      #000 0,
+      #000 var(--fade-top-inset, 0px),
+      transparent var(--fade-top-inset, 0px),
+      #000 calc(var(--fade-top-inset, 0px) + min(var(--fade-top), 25%)),
+      #000 calc(100% - min(var(--fade-bottom), 25%)),
+      transparent 100%
+    ),
+    linear-gradient(
+      to right,
+      transparent 0,
+      #000 min(var(--fade-left), 25%),
+      #000 calc(100% - min(var(--fade-right), 25%)),
+      transparent 100%
+    );
+}
+[data-scroll-fade][data-fade-top] {
+  --fade-top: var(--fade-size);
+}
+[data-scroll-fade][data-fade-bottom] {
+  --fade-bottom: var(--fade-size);
+}
+[data-scroll-fade][data-fade-left] {
+  --fade-left: var(--fade-size);
+}
+[data-scroll-fade][data-fade-right] {
+  --fade-right: var(--fade-size);
+}

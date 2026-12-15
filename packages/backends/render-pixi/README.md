@@ -1,0 +1,92 @@
+# @takten/render-pixi
+
+Draws the contract of [`@takten/render`](../../render/README.md) with PixiJS 8 on WebGL2 and, where a game asks for it, on WebGPU. Which one a game gets, what it needs for it and how to write shaders is described there. This page is about how it draws, what that costs, and the limits.
+
+## A frame on the GPU
+
+- **Batches.** Sprites, text, shapes, particles and small meshes share Pixi's batches with one batcher of our own (`src/batcher.ts`). A flash or additive blending does not end a batch.
+- **Sprites with a custom shader** are instances (`src/shadedSprites.ts`). Neighbours in the draw order with the same shader, image file, `map` and blend mode are one draw call; parameters, colour and flash come with each sprite. All of them in a layer are sent in one write before the first is drawn. WebGPU then picks a run with `firstInstance`, WebGL2 by moving the start of the attributes. Dynamic offsets are not needed: no sprite has uniforms of its own.
+- **One submit on WebGPU** (`src/gpuFrame.ts`). Pixi submits after every `render`, and a frame with bloom has 14 of them. Buffer writes take effect at once and Pixi reuses its buffers between passes, so submits alone cannot be put off. The writes of a frame go into one upload buffer, and copies in front of each pass bring them where they belong. A write to a texture cannot be put off, so it sends what is finished first: a frame that fills an atlas in the middle of drawing has two submits.
+- **A steady frame makes no GPU objects.** On WebGPU the image files of a batch are a bind group, and Pixi numbers them in the order in which they are drawn. Here every file has a place that stays, in a table of as many as a shader can read (`src/textureTables.ts`), and a batch uses any table that has its files. So another order, or fewer of the files, needs no new one. A batch that shows what another camera drew does not use the tables, because WebGPU forbids binding what is being drawn to; there a new order still makes a bind group.
+- **Shaders are compiled ahead** by `render.prepare()`, see below.
+
+## Cost per frame
+
+A scene of 1280 x 720 in which everything moves, on the tier `high`, in WebKit on an Apple M5 Pro with other programs running. CPU is the time of `app.frame`. GPU is the time of the render passes by their timestamps, without the copies in front of them and without what the browser adds. Every number is the mean of three runs of 300 frames (120 for the GPU), old and new code in turn; "before" is the code before instancing and the single submit. `lampwright` was played for 3,000 steps, the same game to the last state hash, two pairs of runs on WebGL2 and one on WebGPU; its CPU time is the whole frame with the game, and the difference is within the noise.
+
+| Scene                                                  | WebGL2 draws | writes | CPU before → now | WebGPU draws | writes before → now | submits before → now | CPU before → now | GPU before → now |
+| ------------------------------------------------------ | ------------ | ------ | ---------------- | ------------ | ------------------- | -------------------- | ---------------- | ---------------- |
+| 4,000 sprites                                          | 1            | 1      | 2.1 → 2.1 ms     | 1            | 4 → 1               | 2 → 1                | 2.2 → 2.2 ms     | 0.5 → 0.3 ms     |
+| and 2,000 particles and bloom                          | 13           | 1      | 2.5 → 2.5 ms     | 13           | 28 → 1              | 14 → 1               | 2.5 → 2.7 ms     | 0.9 → 0.8 ms     |
+| that, 2,000 of the sprites with a shader               | 2,013 → 14   | 2      | 10.6 → 3.4 ms    | 2,013 → 14   | 2,028 → 1           | 14 → 1               | 12.2 → 3.1 ms    | 1.5 → 0.8 ms     |
+| that, all with a shader                                | 4,012 → 13   | 1      | 17.8 → 3.1 ms    | 13           | error → 1           | error → 1            | error → 3.5 ms   | error → 0.8 ms   |
+| that, every 8th with a shader, plain ones between      | 1,012        | 2      | 5.0 → 3.7 ms     | 1,012        | 528 → 1             | 14 → 1               | 7.1 → 4.8 ms     | 1.1 → 1.0 ms     |
+| that, 2,000 with a shader and two image files in turn  | 2,013        | 2      | 10.9 → 5.9 ms    | 2,013        | 2,028 → 1           | 14 → 1               | 13.3 → 4.5 ms    | 1.3 → 1.0 ms     |
+| 500 sprites, 32 lights with shadows, bloom             | 15           | 2      | 0.7 → 0.8 ms     | 15           | 34 → 1              | 16 → 1               | 1.1 → 1.0 ms     | 1.0 → 1.2 ms     |
+| `examples/lampwright`, played by its bot (whole frame) | 22           | 4      | 1.8 → 1.8 ms     | 22           | 46 → 1              | 20 → 1               | 2.3 → 2.1 ms     | not measured     |
+
+- **New GPU objects:** none in any frame of the first seven scenes, on both, before and now. In 1,608 frames in one room of `lampwright`, the same game each time, WebGL2 made an object in 1 frame. WebGPU did in 66 before the tables, with 60 bind groups, and in 15 now, with 8. 33 of the 60 were the same files in another order, and none of the 8 is: 3 have files that no table had together, and 5 the same files for another shader or sampler. The rest is 10 buffers and 1 texture, as before. The CPU time is the same with and without the tables.
+- **WebGPU is not faster by itself.** With few draws it takes as much CPU time as WebGL2 or up to 0.6 ms more. With a thousand draws between plain sprites it takes 1.1 ms more. Our guess is the work around each pass and draw in JavaScript: an encoder, copies and a command buffer per pass, and checks of all bind groups per draw. Nobody has profiled it. It is faster only where WebGL2 has to move attributes for every run.
+- **GPU time of WebGL2 is not in the table:** WebKit and the Chrome that Bun opens have no `EXT_disjoint_timer_query_webgl2`. WebGPU has `timestamp-query` in WebKit; only the checks ask for it, the engine does not. Differences of 0.3 ms between runs are normal.
+- **Nobody has measured a phone, Firefox, or WebGPU in Chrome.** The Chrome that Bun opens has no WebGPU adapter.
+
+`bun packages/backends/render-pixi/pixels/run.ts perf-work --perf [--webgpu]` measures this again, and `perf-first-use` the next table.
+
+## The first time something is drawn
+
+`render.prepare()` compiles what the world can need, and the start of a game waits for it: the batches with and without a flash, loaded custom shaders on sprites, lights if the game has `light2dPlugin`, and the post effects of every camera. An effect with `enabled: false` counts, so give a camera the bloom that comes with the boss and turn it on then. On WebGPU it uses `createRenderPipelineAsync`; Pixi alone makes every pipeline in the frame that needs it. WebGL2 links the programs.
+
+Milliseconds until the GPU has drawn the first frame with it, with sources no cache had seen. Once the browser has cached a shader, all of this is shorter.
+
+| First use of        | WebGL2 | after `prepare` | WebGPU | after `prepare` |
+| ------------------- | ------ | --------------- | ------ | --------------- |
+| a flash             | 0      | 1               | 170    | 10              |
+| a custom shader     | 200    | 18              | 430    | 20              |
+| a blend mode        | 9      | 9               | 1      | 3               |
+| bloom               | 517    | 48              | 1,554  | 47              |
+| colour and vignette | 188    | 30              | 404    | 24              |
+| a light             | 344    | 50              | 809    | 43              |
+
+- **`prepare` takes** 0.3 to 0.8 s on WebGL2 and 0.9 to 2.8 s on WebGPU the first time, with the same sources. The page stands still for at most 0.2 s at once, because it compiles one after the other; WebKit holds up the page although the calls return at once. All at once took as long and stopped the page for up to 3.2 s.
+- **What is left** is the driver: WebGL2 finishes a shader when it is first drawn, and WebKit's WebGPU waits for the GPU process when a pass gets its first buffers.
+- **Not prepared:** custom shaders on nine-slices, tilings, shapes and meshes, normal maps of sprites, blend modes, two effects of a camera turned on in a combination that is neither the one at the time of `prepare` nor all of them, and what a later scene brings. Call `prepare` again behind the loading screen of that scene.
+
+## Shader loops
+
+- The lights search for shadows in a loop of 8 steps and blur in one of 16, and read the shadow map by computed coordinates. There is no array to index, so there is no check of array bounds to save. Written out instead of as loops, with the same reads and the same picture, 48 lights with soft shadows took 0.5 to 0.6 ms of GPU time instead of 0.8 in WebKit. It stays a loop: the shader is shorter, and only this one browser was measured.
+- Batches choose one of 16 textures with a `switch`. WGSL has no arrays of textures without an extension, so this cannot be an index.
+
+## Mini games
+
+Their hosts have no DOM, so `src/miniGame.ts` gives Pixi a `DOMAdapter` from the platform when the platform is WeChat or Douyin:
+
+- **Precision.** Pixi asks a new canvas for WebGL to learn what shaders can do, and writes `mediump` into its own shaders if it gets none. The platform's canvases have a 2D context already, so the answer comes from the game's context. Pixi does not get that context itself, because it ends those that it tests.
+- **A lost context.** The canvas need not be an event target, so the platform watches the context, and Pixi learns that it is back.
+- **`performance`**, which Pixi's garbage collector reads, is the platform's clock where the host has none. `navigator` is read while Pixi loads and comes from the build.
+- Pixi's own `Text` and `Assets` do not work there. They ask for fonts, files or classes of the browser and throw an error that says so.
+
+`tools/build/src/miniGameStart.test.ts` runs whole builds for both hosts without `document`, `window` and `navigator`. The WebGL2 context in it only answers. **Nothing has run on a WeChat or Douyin client.**
+
+## Limits
+
+- About 2,000 things with a shader of their own per `render` on WebGPU: nine-slices, tilings, shapes and meshes with a custom shader, and large or repeating meshes. Pixi keeps the uniforms of all of them in one buffer of 65,535 numbers and throws "ubo batch got too big" beyond it. Sprites do not count.
+- Two image files in turn, or plain sprites between those with a shader, end the instances. Put images of one effect on one atlas page and give them their own `zIndex` range.
+
+## Pixi's own features
+
+| Pixi has                                | Why it is not enough                                                                             |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Filters for effects of a sprite         | A render target and two passes for each sprite                                                   |
+| `Mesh` with a `Shader`                  | One draw call and one uniform group for each; used for meshes                                    |
+| `ParticleContainer` with its own shader | One texture source and no place in the draw order between other sprites; no flash or limits      |
+| A `Batcher` of one's own                | Used for batches, but a custom shader per sprite still ends the batch and cannot have parameters |
+| Submitting several `render`s together   | There is nothing for it: `GpuEncoderSystem.postrender` always submits                            |
+| Compiling ahead                         | `prepare` of Pixi uploads textures and geometry. It makes no pipelines                           |
+
+## Prefab portraits
+
+`PixiRender.acquirePrefabPortrait(options)` (and standalone `renderPrefabPortrait` / `PrefabPortraitCache` in `src/prefabPortrait.ts`) renders a `CompiledPrefab` hierarchy offscreen into a cached, ref-counted `RenderTexture` exposed as a negative texture handle usable directly by `@takten/ui` `Image` nodes:
+
+- **Framing & bounds:** Computes the combined world-space bounds of visible sprites (including `texture.trim`, optional `opaqueBounds`, `NineSlice`, `TilingSprite`, `SpriteOutline`, `Flash2D`, `Material`, and `Transform2D`/`Inherit2D` hierarchies) and shapes (`Primitive2D`, `Polygon2D`, `Line2D`, `Mesh2D`), fits (`"contain"` / `"cover"`), centers with optional `padding`, `flipX`/`flipY`, `background`/`backgroundAlpha`, and optional two-pass silhouette `outline`.
+- **Cache & lifecycle:** Deduplicates structurally identical `(prefab, partId, overrides, options, assetVersions)` requests under a deterministic cache key, tracks per-handle ref-counts (`release()`), supports explicit invalidation (`invalidatePrefabPortrait`, `invalidatePrefabPortraitsFor`, `evictUnused`, `clear`), re-renders after WebGL/WebGPU context loss, and destroys all `RenderTexture`s on `dispose()`.
+- **UI integration:** `createPrefabPortraitSource(pixiRender)` adapts `PixiRender` into the `PrefabPortraitSource` interface consumed by `PrefabPortrait` in `@takten/ui-kit`.

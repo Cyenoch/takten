@@ -1,0 +1,30 @@
+{
+  "name": "@takten/api-client",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Typed Effect HttpApi client over @takten/platform httpSend (Web, WeChat, Douyin, headless).",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./rpc": {
+      "types": "./src/rpc/index.ts",
+      "default": "./src/rpc/index.ts"
+    },
+    "./rpc/virtual": {
+      "types": "./src/rpc/virtual.ts",
+      "default": "./src/rpc/virtual.ts"
+    },
+    "./split": {
+      "types": "./src/split/index.ts",
+      "default": "./src/split/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/platform": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

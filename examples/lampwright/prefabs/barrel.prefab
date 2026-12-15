@@ -1,0 +1,22 @@
+{
+  "entities": {
+    "barrel": {
+      "Collider2D": {
+        "layer": "prop",
+        "radius": 32,
+        "shape": "circle"
+      },
+      "NavObstacle": {
+        "carve": true,
+        "radius": 32
+      },
+      "Sprite": {
+        "anchorY": 0.86,
+        "layer": "actors",
+        "texture": "barrel.png"
+      },
+      "Transform2D": {}
+    }
+  },
+  "root": "barrel"
+}

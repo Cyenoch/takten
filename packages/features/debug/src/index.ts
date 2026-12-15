@@ -1,0 +1,41 @@
+export {
+  attachDebugBridge,
+  createDebugCommandHost,
+  createDisabledDebugCommandHost,
+  DEBUG_GLOBAL_KEY,
+  DebugCommandError,
+  DebugCommandErrorCode,
+  defineDebugCommand,
+  emptyDebugInput,
+  getDebugBridge,
+  type AnyDebugCommand,
+  type DebugCommand,
+  type DebugCommandBridge,
+  type DebugCommandContext,
+  type DebugCommandField,
+  type DebugCommandFieldKind,
+  type DebugCommandHost,
+  type DebugCommandHostOptions,
+  type DebugCommandPreset,
+  type DebugCommandSummary,
+} from "./commands";
+export type { DescribedComponent, DescribedEntity } from "./describe";
+export { entityName } from "./describe";
+export {
+  FRAME_HISTORY,
+  FrameHistory,
+  type FrameRecord,
+  type FrameTiming,
+  type TimedEntry,
+} from "./frames";
+export type { LayerSwitch } from "./layers";
+export { Debug, debugPlugin, type DebugApi, type DebugPluginOptions } from "./plugin";
+export type { Samples } from "./samples";
+export {
+  HISTORY,
+  SPAN_ROWS,
+  slowestSpans,
+  type SpanTiming,
+  type Timing,
+  type Timings,
+} from "./timings";

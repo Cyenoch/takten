@@ -1,0 +1,32 @@
+{
+  "name": "@takten/physics2d-box2d",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Default 2D physics backend: Box2D 3.2 as WebAssembly, with its state in the Arena so it rolls back exactly.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./testing": {
+      "types": "./src/testing/index.ts",
+      "default": "./src/testing/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/net": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/physics2d-builtin": "workspace:*",
+    "@takten/tilemap": "workspace:*"
+  }
+}

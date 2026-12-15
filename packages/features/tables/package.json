@@ -1,0 +1,25 @@
+{
+  "name": "@takten/tables",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Typed CSV data tables: Effect Schema column combinators, RFC 4180 lossless round-trip, code generation, and per-App runtime Tables service with subpackage validation.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./schema": {
+      "types": "./src/schema.ts",
+      "default": "./src/schema.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

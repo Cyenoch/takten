@@ -1,0 +1,193 @@
+# @takten/media
+
+Build plugins for fonts, sounds, textures, Aseprite drawings and maps of Tiled and LDtk. The imports run before every build, also in `takten dev`, and the rest in release builds; games only get the files and `@project/sounds`. Results are cached by content in `.takten/cache/media`, and the same input gives the same bytes.
+
+```json
+"plugins": [
+  { "use": "@takten/media/fonts", "config": { "i18n": "src/text.ts" } },
+  { "use": "@takten/media/audio", "config": { "loops": [{ "include": ["music/**"] }] } }
+]
+```
+
+## `@takten/media/fonts`
+
+Reduces each TrueType or OpenType font to the characters the game shows: ASCII, the messages of the project's catalogs, and the texts in its scenes. The web gets WOFF2, mini games get TrueType. A character that the font lacks fails the build:
+
+```
+[fonts] body.ttf has no glyph for 1 character(s) … U+946B in message "menu.start" (zh-CN, locales/zh-CN.json)
+```
+
+| Option    | Meaning                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------- |
+| `i18n`    | The module that exports the result of `defineI18n`. Without it, messages are not read.                  |
+| `fonts`   | Rules. The first one whose `include` matches a font applies; a font without a rule is shipped as it is. |
+| `screens` | Messages that each screen shows, as patterns of keys. See below.                                        |
+
+A rule:
+
+| Option            | Default | Meaning                                                                                                                 |
+| ----------------- | ------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `include`         | `**/*`  | Fonts, relative to the assets folder.                                                                                   |
+| `keys`, `locales` | all     | Messages and languages that this font shows.                                                                            |
+| `text`            |         | More characters.                                                                                                        |
+| `files`           |         | Files of the project whose characters are all needed, e.g. tables with names.                                           |
+| `input`           |         | What players can type: `"gb2312"` (6,763 Chinese characters and the symbols of that set), or files with the characters. |
+| `allowMissing`    |         | Characters that the device may draw instead.                                                                            |
+| `axes`            |         | Fixes axes of a variable font, e.g. `{ "wght": 400 }`.                                                                  |
+
+- The plugin cannot see strings that only code has. Put them into the catalog, `text` or `files`.
+- Text of other players is input too: a font for names or chat needs `input`.
+- Fonts with CFF outlines (most `.otf`) are refused for mini games, which read TrueType only.
+- Features and tables for vertical text are removed, because `@takten/text` has none.
+
+### Characters by screen
+
+With `"screens": { "menu": ["menu.*", "common.*"] }`, a loading screen can draw the characters of the next screen ahead:
+
+```ts
+import { characters } from "@project/characters";
+await app.get(PixiText).warmUp(characters.menu["zh-CN"], style);
+```
+
+- It has the characters of the messages in each language, without ASCII, `…`, `•` and emoji. It also works in `takten dev`.
+- A message that a language lacks counts with its text in every language, because one of them is shown instead.
+- Messages in no screen are a warning; a pattern that matches no message is an error.
+- `warmUp` prepares ASCII, `…` and `•` itself. Parameters, e.g. names of players, have to be passed in.
+- Texts in scenes are not in it: the scene's data in `@project/documents` has them, with their font and size.
+
+## `@takten/media/audio`
+
+Turns WAV, FLAC and Ogg Vorbis into mp3, which every target plays. mp3 files keep their bytes and are only measured. There is no decoder for m4a, aac and webm here: list such files in `keep`.
+
+A sound that is cut off, e.g. by a download that stopped, is an error. This cannot be seen in a WAV whose header does not say its length, in such a FLAC if it ends exactly between two of its frames, and in files of `keep`.
+
+| Option                               | Default              | Meaning                                                                                       |
+| ------------------------------------ | -------------------- | --------------------------------------------------------------------------------------------- |
+| `music`                              | `music/**`, `bgm/**` | Stays in stereo, and is measured as a whole. Every other sound is an effect and becomes mono. |
+| `loops`                              |                      | `{ include, start?, end? }` in seconds: what repeats, by default the whole file.              |
+| `stereo`                             |                      | Effects that stay in stereo, which takes twice the memory.                                    |
+| `keep`                               |                      | Shipped as they are, without an entry in `@project/sounds`.                                   |
+| `loudness.music`, `loudness.effects` | -16                  | LUFS that `gain` aims at.                                                                     |
+| `quality.music`, `quality.effects`   | 3, 4                 | Variable bit rate, 0 (best) to 6.                                                             |
+
+```ts
+import { sounds } from "@project/sounds";
+sounds["hit.wav"]; // { duration: 0.4, loudness: -11.43, peak: -2.03, gain: 0.5907, delay: 0.025057 }
+```
+
+- The path is the one in the assets folder. `gain` is never baked into the file, and it never lifts a sound into clipping.
+- Effects are measured by their loudest 400 ms, and mono as the same signal from both speakers.
+- `delay` is the silence in front of the sound on hosts that ignore the mp3's gapless tag. Such a host decodes a buffer longer than `duration`.
+- Pass the map to `audioPlugin({ levels: sounds })`, which applies `gain` and `delay`. A decoder that plays the gapless tag itself as silence would start another 1,152 samples later, and loops would click; nobody has checked WeChat and Douyin for this.
+- A loop with silence at its ends or a jump at the seam fails the build. The converted file is checked too, not only the original. Whether a loop is gapless on a device also depends on how the host plays it.
+- A warning says when mini-game music would need a `gain` above 1, which hosts cannot play.
+
+## `@takten/media/aseprite`
+
+Turns Aseprite files into pictures and clips. The Aseprite file stays the source: save it, and `takten dev` shows the change.
+
+```json
+{ "use": "@takten/media/aseprite", "config": { "from": "art", "separate": ["units/*"] } }
+```
+
+`art/units/hero.aseprite` becomes the folder `assets/units/hero.aseprite`:
+
+| In Aseprite               | In the game                                                                                                                                                                         |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frame                     | A picture with the size of the canvas: `run/0.png` for the first frame of the tag `run`, `7.png` for one without a tag.                                                             |
+| Tag                       | `run.clip.json` with a track on `Sprite.texture`. Without tags, all frames are one clip with the name of the file.                                                                  |
+| Duration of a frame       | The time of its key.                                                                                                                                                                |
+| Direction, repeat         | The order of the keys. A clip loops unless the tag has a number of repeats.                                                                                                         |
+| Layers                    | One picture. With `separate`, each visible layer or group at the top of the list has its own pictures, in a folder with its name, and a track for the `AnimationPart` of that name. |
+| Slices, nine-patch, pivot | `slices` of `@project/aseprite`, in pixels, by drawing, slice and picture.                                                                                                          |
+
+```ts
+import { slices } from "@project/aseprite";
+const { borders } = slices["ui/panel.aseprite"].frame["ui/panel.aseprite/0.png"]; // for a NineSlice
+```
+
+- **In a clip, the import owns the track with the pictures, `length`, `loop` and `imported`.** That track is `Sprite.texture`, or with `separate` one for each layer. Everything else is yours, e.g. events, sounds and other tracks, also tracks with pictures of the drawing. It stays when the drawing changes, and its keys stay on their frame when frames are inserted or take longer. If several parts of an animation change at once, keys go by the position of their frame.
+- `imported` says which tracks the import wrote, and what the frames looked like. Leave it in: without it, the import takes a track that it would write for yours.
+- The build fails, and nothing of the drawing is written, if an addition has no place any more. `takten editor`, `takten apply`, `takten mcp` and `takten types` still open the project and name the place, so that you can repair it there.
+  - A layer, or a change of `separate`, needs a track that you added.
+  - An addition shows a picture that no drawing has any more, also because the drawing has another name now.
+  - A tag or a whole drawing is gone or has another name, and its clip has additions. Rename the clip or the folder in the same way, or delete it.
+- Pictures the drawing no longer has are deleted: every file in its folder that is named with a number only.
+- If somebody saves a clip during the import, it starts again with that version. If that goes on, or the disk is full, the build fails with a part of the files written, and the next import goes on from there. A read-only file stops it before anything is written.
+- **A save in the same instant can still be lost without a message**, here and in the import of maps:
+  - On Windows, and on disks that cannot swap two files in one step, such as exFAT and some network drives: if it falls between the last comparison and the replacement. That is short, but a busy computer can make it longer.
+  - On all others: if the program has had the file open since before the replacement and writes into it more than 5 ms later, or if it reads the file in the instant before the import takes its own version back.
+- The files in the assets folder are ordinary files, written before every build, and only if they change. Commit the clips. The pictures can be left out of the repository if the drawings are in it.
+- The editor refuses to rename the drawings and what is made from them, because the names come from the drawing, and to delete the clips.
+- Hidden layers and reference layers are left out. The blend modes `hue`, `saturation`, `color` and `luminosity` are an error, as are pixels that are not square.
+- Blend modes follow the W3C formulas. The pictures have not been compared with an export from Aseprite yet.
+- Drawings are not trusted: the sizes that a file names are checked before anything is allocated for them. 512 MB are allowed for one picture, and for the unpacked pixels of all cels and tile sets together. The whole import can need more than that.
+- Transparent borders are not cut off, so all frames fit on each other. With `separate`, small parts on a large canvas take as much room in an atlas page as large ones.
+
+## `@takten/media/maps`
+
+Turns maps of Tiled and LDtk into tile sets and tile maps. The file of the map editor stays the source: save it, and `takten dev` shows the change.
+
+```json
+{ "use": "@takten/media/maps", "config": { "from": "maps", "solid": { "Collisions": [1, 2] } } }
+```
+
+| In the folder `maps`                 | In the assets folder                                                                                                                         |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tiled: `caves/one.tmj`               | `maps/caves/one.tilemap.json`. All Tiled maps share `maps/tiled.tileset.json`, with one more file per other grid.                            |
+| LDtk: `world.ldtk`                   | `maps/<level>.tilemap.json` for every level, and `maps/world.tileset.json`.                                                                  |
+| Objects, entities, custom properties | `maps/caves/one.objects.json` or `maps/<level>.objects.json`: an `ImportedMap` of `@takten/tilemap/import`. Spawning them is up to the game. |
+
+- **Save Tiled maps and tile sets as JSON** (`.tmj`, `.tsj`). A `.tmx` without a `.tmj` next to it is an error.
+- **Images have to be in the assets folder.** Choose them there in the map editor.
+- `solid` says which IntGrid values of LDtk are walls. Every LDtk project in the folder needs the layers it names.
+- What the engine's editor adds to the documents, e.g. areas and the `zIndex` of a layer, survives a new import. [What exactly](../../features/tilemap/README.md#importing-again) depends on the map editor. If an addition has no place any more, the build fails and writes nothing. The editor and the other tools still open the project, as with drawings. That includes the `zIndex` and `ySort` of a map that is gone or has another name: rename its two files in the same way, or delete them.
+- The documents are written before every build, and only if they change. Commit them, or the additions are lost.
+- If somebody saves a document during the import, it starts again with that version. If that goes on, or the disk is full, the build fails with a part of the files written, and the next import goes on from there. A read-only file stops it before anything is written. [Saves in the same instant](#taktenmediaaseprite) have the same limits as there.
+- If a tile set file is gone but imported maps still name it, the build fails: their numbers of tiles come from it, and a new one would begin again. Bring it back, or delete the imported maps too. Then maps of your own that use the tile set may show other tiles.
+- What could not be converted is a warning of `takten build`.
+- `asset.rename` refuses the maps, their generated outputs, and the images they name: the next import would bring the old names back. `document.write` refuses to delete the documents. To rename an image, choose a copy with the new name in the map editor. An image that is not there, or only with other upper and lower case, is an error.
+- Other files of deleted or renamed maps stay in the assets folder. Delete them by hand; `takten audit` lists those that nothing refers to.
+
+## `@takten/media/textures`
+
+Ships an ASTC form next to chosen images. `@takten/render-pixi` uses it on GPUs that can read ASTC, and the normal image on all others. Not tried on a phone or a mini-game host yet.
+
+```json
+{
+  "use": "@takten/media/textures",
+  "config": {
+    "astc": [{ "include": ["atlas/main-*"] }, { "include": ["backgrounds/**"], "block": "6x6" }]
+  }
+}
+```
+
+It is off unless a project lists images, because both files have to ship. It saves memory on the GPU, not package size; `takten build` prints how many bytes each ASTC form adds. Measured on a 2048×2048 page of this game's sprites and on a blurry 2048×1024 background, both compared over black, grey and white after a round trip (astcenc 4.7 at `-medium`, PSNR; the plugin uses `-thorough`, which was 0.3 to 0.4 dB better on the sprites):
+
+| Format        | GPU memory of the sprites | File, with gzip | Sprites | Pixels off by more than 16 of 255 | Background |
+| ------------- | ------------------------- | --------------- | ------- | --------------------------------- | ---------- |
+| PNG, as RGBA8 | 16.0 MB                   | 3.3 MB          |         |                                   |            |
+| ASTC 4×4      | 4.0 MB                    | 1.4 MB          | 41.1 dB | 0.19 %                            | 58.8 dB    |
+| ASTC 5×5      | 2.6 MB                    | 0.9 MB          | 37.1 dB | 1.43 %                            | 54.8 dB    |
+| ASTC 6×6      | 1.8 MB                    | 0.6 MB          | 33.8 dB | 4.63 %                            | 52.1 dB    |
+| ASTC 8×8      | 1.0 MB                    | 0.4 MB          | 29.2 dB | 12.37 %                           | 49.8 dB    |
+| ETC2 RGBA8    | 4.0 MB                    | 0.9 MB          | 30.1 dB | 6.17 %                            |            |
+
+- Sprites with outlines and alpha edges: 4×4. Larger blocks lose visible detail there, and in atlas pages they mix neighbouring images at the edges. Soft backgrounds of their own: 6×6 or 8×8.
+- There is no ETC2: it takes as much memory as ASTC 4×4 and looks worse, and the encoder needed 17.8 s instead of 0.3 s at full effort.
+- Put it before `@takten/build/images` in `plugins`, so that it gets the image before that reduces its colours.
+- A pattern that matches no image fails the build.
+- Never for colour tables (`ColorAdjust.lut`), normal maps and other images that are read as numbers.
+
+## Packages
+
+| Package                                                     | Licence           | Why                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `subset-font`, `harfbuzzjs`, `fontverter`                   | BSD-3, MIT, BSD-3 | HarfBuzz as WebAssembly: nothing to install on the machine, unlike `pyftsubset`, which needs Python.                                                                                                                                                                                                                                                                      |
+| `@gpu-tex-enc/astc`                                         | Apache-2.0        | Arm's `astcenc` 4.7 for macOS, Windows and Linux on x64; not for Linux on ARM. `@gpu-tex-enc/etc` was measured for ETC2. Basis Universal was not used, because games would have to ship its transcoder.                                                                                                                                                                   |
+| `aseprite-io`                                               | MIT               | Reads the file and says what is wrong with it, and writes the files of the tests. `ase-parser` is used more, but checks nothing; `@pixelation/aseprite` cannot write. It is young: 0.1.0 was two weeks old when it came in, so it is pinned exactly, and is being checked for security by somebody else. None of them draws layers into one picture, so that is our code. |
+| `@audio/encode-mp3`, `@audio/decode-*`, `@audio/loudness-*` | MIT               | WebAssembly or plain code, the same on every machine. `ffmpeg` would have to be installed.                                                                                                                                                                                                                                                                                |
+
+The mp3 code is compiled from LAME and mpg123 (LGPL). It runs in the tools only and is in no game.
+
+The test font is a subset of ZCOOL KuaiLe, under the Open Font License in `tests/fixtures/OFL.txt`.

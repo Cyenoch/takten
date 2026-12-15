@@ -1,0 +1,239 @@
+import { parseTexturePath, type AssetLoader } from "@takten/assets";
+import { PlatformError, type DownloadError, type PlatformApi as Platform } from "@takten/platform";
+import { isCanvasTexturePath, isTargetPath } from "@takten/render";
+import { Deferred, Effect, FiberMap, type Scope } from "effect";
+import {
+  CompressedSource,
+  ImageSource,
+  Rectangle,
+  RenderTexture,
+  Texture,
+  type ImageResource,
+  type TextureSource,
+} from "pixi.js";
+
+import { astcFile } from "./astc";
+
+export type TextureFilter = "linear" | "nearest";
+
+interface LoadedImage {
+  readonly source: TextureSource;
+  /** Of the image; a compressed one can be in a larger texture. */
+  readonly width: number;
+  readonly height: number;
+}
+
+type TextureLoadError = DownloadError | PlatformError | Error;
+
+/** An image on the GPU, for as long as one of its regions is there or on the way. */
+interface SharedImage {
+  readonly url: string;
+  readonly deferred: Deferred.Deferred<LoadedImage, TextureLoadError>;
+  source: TextureSource | undefined;
+  users: number;
+}
+
+/**
+ * WebKit copies an image element into a WebGPU texture with its colours mixed up. Pixi 8.23.0 means to copy a canvas
+ * instead, but still passes the element. WebGL2 draws the same from the bitmap, so a fallback can use it.
+ */
+const forWebGPU = (image: unknown): Effect.Effect<unknown, PlatformError> =>
+  typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement
+    ? Effect.tryPromise({
+        try: () => createImageBitmap(image, { premultiplyAlpha: "none" }),
+        catch: (cause) =>
+          new PlatformError({
+            detail: `[render-pixi] failed to decode image bitmap: ${cause instanceof Error ? cause.message : String(cause)}`,
+            cause,
+          }),
+      })
+    : Effect.succeed(image);
+
+function splitTextureAlphaQuery(url: string): {
+  readonly fetchUrl: string;
+  readonly cacheKey: string;
+  readonly alphaMode: "premultiply-alpha-on-upload" | "no-premultiply-alpha";
+} {
+  const qIndex = url.indexOf("?");
+  if (qIndex < 0) {
+    return { fetchUrl: url, cacheKey: url, alphaMode: "premultiply-alpha-on-upload" };
+  }
+  const base = url.slice(0, qIndex);
+  const query = url.slice(qIndex + 1);
+  const params = new URLSearchParams(query);
+  const mode = params.get("alphaMode");
+  if (mode !== "no-premultiply-alpha") {
+    return { fetchUrl: url, cacheKey: url, alphaMode: "premultiply-alpha-on-upload" };
+  }
+  params.delete("alphaMode");
+  const rest = params.toString();
+  const fetchUrl = rest ? `${base}?${rest}` : base;
+  return {
+    fetchUrl,
+    cacheKey: `${fetchUrl}?alphaMode=no-premultiply-alpha`,
+    alphaMode: "no-premultiply-alpha",
+  };
+}
+
+/**
+ * Regions of one image share its GPU texture, so sprites of a sheet batch together. They are freed together, because a
+ * region alone frees nothing. What a camera draws into has no file to load again and stays.
+ */
+export const createTextureLoader = (
+  platform: Pick<Platform, "loadImage" | "texturePath" | "compressedTexture">,
+  scaleMode: TextureFilter,
+  readsAstc: () => boolean,
+  /** Whether the game asked for WebGPU. */
+  webGPU: boolean,
+): Effect.Effect<AssetLoader<Texture, TextureLoadError>, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const images = new Map<string, SharedImage>();
+    const imageOf = new WeakMap<Texture, SharedImage>();
+    const imageFibers = yield* FiberMap.make<SharedImage>();
+    const runImage = yield* FiberMap.runtime(imageFibers)<never>();
+
+    const loadSource = (
+      fetchUrl: string,
+      alphaMode: "premultiply-alpha-on-upload" | "no-premultiply-alpha",
+    ): Effect.Effect<LoadedImage, TextureLoadError> =>
+      Effect.gen(function* () {
+        const compressed = readsAstc() ? platform.compressedTexture?.(fetchUrl) : undefined;
+        if (compressed) {
+          const bytes = yield* compressed;
+          const { width, height, texture } = yield* Effect.try({
+            try: () => astcFile(bytes, fetchUrl),
+            catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+          });
+          return {
+            source: new CompressedSource({ ...texture, scaleMode, alphaMode }),
+            width,
+            height,
+          };
+        }
+        const { source: loaded } = yield* platform.loadImage(fetchUrl);
+        const resource = webGPU ? yield* forWebGPU(loaded) : loaded;
+        // Pixi's type leaves out ImageData, which no platform returns; mini-game images have the same shape.
+        const source = new ImageSource({
+          resource: resource as ImageResource,
+          scaleMode,
+          alphaMode,
+        });
+        return { source, width: source.width, height: source.height };
+      });
+
+    const join = (
+      cacheKey: string,
+      fetchUrl: string,
+      alphaMode: "premultiply-alpha-on-upload" | "no-premultiply-alpha",
+    ): SharedImage => {
+      let image = images.get(cacheKey);
+      if (!image) {
+        const shared: SharedImage = {
+          url: cacheKey,
+          deferred: Deferred.makeUnsafe<LoadedImage, TextureLoadError>(),
+          source: undefined,
+          users: 0,
+        };
+        image = shared;
+        images.set(cacheKey, shared);
+        runImage(
+          shared,
+          loadSource(fetchUrl, alphaMode).pipe(
+            Effect.tap((loaded) =>
+              Effect.sync(() => {
+                shared.source = loaded.source;
+              }),
+            ),
+            Effect.onExit((exit) => Deferred.done(shared.deferred, exit)),
+          ),
+          { onlyIfMissing: true },
+        );
+      }
+      image.users++;
+      return image;
+    };
+
+    const leave = (image: SharedImage): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        if (--image.users > 0) return;
+        // A file that changed has another image by now.
+        if (images.get(image.url) === image) images.delete(image.url);
+        yield* FiberMap.remove(imageFibers, image);
+        const { source } = image;
+        if (!source) return;
+        // Not `destroy`: nodes that wait for their next use still point to it, and Pixi warns about each.
+        source.unload();
+        source.resource = null;
+      });
+
+    const leaveSync = (image: SharedImage): void => {
+      if (--image.users > 0) return;
+      if (images.get(image.url) === image) images.delete(image.url);
+      const { source } = image;
+      if (!source) return;
+      source.unload();
+      source.resource = null;
+    };
+
+    return {
+      load: (path) =>
+        Effect.gen(function* () {
+          const { url, region } = parseTexturePath(platform.texturePath?.(path) ?? path);
+          if (isTargetPath(url)) {
+            if (region) return yield* Effect.fail(new Error("a render target has no regions"));
+            // Its camera gives it the real size before drawing into it.
+            return RenderTexture.create({ width: 1, height: 1, scaleMode, dynamic: true });
+          }
+          if (isCanvasTexturePath(url)) {
+            return yield* Effect.fail(
+              new Error("live canvas textures are created via createCanvasTexture(), not Assets"),
+            );
+          }
+          const { fetchUrl, cacheKey, alphaMode } = splitTextureAlphaQuery(url);
+          const image = join(cacheKey, fetchUrl, alphaMode);
+          let kept = false;
+          return yield* Deferred.await(image.deferred).pipe(
+            Effect.flatMap(({ source, width, height }) => {
+              if (
+                region &&
+                (region.x + region.width > width || region.y + region.height > height)
+              ) {
+                return Effect.fail(
+                  new Error(`the region lies outside the ${width}x${height} image`),
+                );
+              }
+              const { x, y, width: w, height: h } = region ?? { x: 0, y: 0, width, height };
+              const texture =
+                region?.origWidth !== undefined
+                  ? new Texture({
+                      source,
+                      frame: new Rectangle(x, y, w, h),
+                      orig: new Rectangle(0, 0, region.origWidth, region.origHeight),
+                      trim: new Rectangle(region.trimX!, region.trimY!, w, h),
+                    })
+                  : new Texture({ source, frame: new Rectangle(x, y, w, h) });
+              imageOf.set(texture, image);
+              kept = true;
+              return Effect.succeed(texture);
+            }),
+            Effect.ensuring(Effect.suspend(() => (kept ? Effect.void : leave(image)))),
+          );
+        }),
+      unload(texture) {
+        const image = imageOf.get(texture);
+        texture.destroy(texture instanceof RenderTexture);
+        if (image) leaveSync(image);
+      },
+      fileChanged(file) {
+        const { fetchUrl, cacheKey } = splitTextureAlphaQuery(
+          parseTexturePath(platform.texturePath?.(file) ?? file).url,
+        );
+        images.delete(fetchUrl);
+        images.delete(cacheKey);
+        images.delete(`${fetchUrl}?alphaMode=no-premultiply-alpha`);
+      },
+      inUse: (texture) => texture instanceof RenderTexture,
+      shared: (texture) => texture.source,
+      byteSize: (texture) => texture.source.width * texture.source.height * 4,
+    };
+  });

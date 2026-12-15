@@ -1,0 +1,70 @@
+import { expect, test } from "bun:test";
+
+import { badConnection, type BadConnectionOptions, type TransportEvent } from "./index";
+import type { Transport } from "./transport";
+
+/** A transport that only notes what reaches it, and what it was told to do. */
+function wire(options: Partial<BadConnectionOptions>) {
+  const sent: string[] = [];
+  let tell: (event: TransportEvent) => void = () => {};
+  const inner: Transport = {
+    lossy: true,
+    send: (_peer, [value], reliable) => void sent.push(`${reliable ? "r" : "u"}${value}`),
+    waitingBytes: () => 0,
+    disconnect: (peer, reason) => void sent.push(`disconnect ${peer}: ${reason}`),
+    onEvent(listener) {
+      tell = listener;
+      return () => {};
+    },
+    close: (reason) => void sent.push(`close: ${reason}`),
+  };
+  const connection = badConnection(inner, { clock: performance, ...options });
+  const received: number[] = [];
+  connection.onEvent((event) => {
+    if (event.type === "message") received.push(event.bytes[0] as number);
+  });
+  return {
+    connection,
+    sent,
+    received,
+    receive: (value: number) => tell({ type: "message", peer: 1, bytes: Uint8Array.of(value) }),
+  };
+}
+
+const numbers = (count: number) => Array.from({ length: count }, (_, i) => i);
+
+test("messages get lost and overtake each other, but never the reliable ones", async () => {
+  const { connection, sent } = wire({ latency: 5, jitter: 25, loss: 0.2, reorder: 0.1 });
+  // One buffer for all, as sessions do it.
+  const bytes = new Uint8Array(1);
+  for (const i of numbers(100)) {
+    bytes[0] = i;
+    connection.send(1, bytes, i % 2 === 0);
+  }
+  connection.disconnect(1, "bye");
+  await Bun.sleep(200);
+  const values = (kind: string) => sent.filter((s) => s.startsWith(kind)).map((s) => +s.slice(1));
+  expect(values("r")).toEqual(numbers(50).map((i) => i * 2));
+  expect(sent.indexOf("disconnect 1: bye")).toBeGreaterThan(sent.indexOf("r98"));
+  const unreliable = values("u");
+  expect(unreliable.length).toBeGreaterThan(25);
+  expect(unreliable.length).toBeLessThan(48);
+  expect(unreliable).not.toEqual(unreliable.toSorted((a, b) => a - b));
+});
+
+test("nothing passes a cut connection, and afterwards the reliable messages arrive in order", async () => {
+  const { connection, sent, received, receive } = wire({});
+  connection.cut();
+  for (const i of [1, 2, 3]) {
+    connection.send(1, Uint8Array.of(i), true);
+    connection.send(1, Uint8Array.of(i), false);
+    receive(i);
+  }
+  await Bun.sleep(20);
+  expect([sent, received]).toEqual([[], []]);
+  expect(connection.waitingBytes(1)).toBe(3);
+  connection.restore();
+  await Bun.sleep(20);
+  expect(sent).toEqual(["r1", "r2", "r3"]);
+  expect(received).toEqual([1, 2, 3]);
+});

@@ -1,0 +1,443 @@
+import { describe, expect, test } from "bun:test";
+import { Context, Effect, Exit, Layer, Scope } from "effect";
+
+import { Platform, type InputCapabilities } from "./types";
+import { webPlatform } from "./web";
+
+function withMockBrowserDom<T>(
+  config: {
+    readonly maxTouchPoints?: number;
+    readonly coarsePointer?: boolean;
+    readonly fineAnyPointer?: boolean;
+    readonly getGamepads?: () => readonly (Gamepad | null)[];
+  },
+  run: (env: { readonly windowTarget: EventTarget }) => T,
+): T {
+  const keys = [
+    "window",
+    "document",
+    "navigator",
+    "matchMedia",
+    "HTMLElement",
+    "getComputedStyle",
+    "ResizeObserver",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+  ] as const;
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  for (const key of keys) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+  const setGlobal = (key: string, value: unknown) =>
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+
+  const windowTarget = new EventTarget();
+  const docTarget = new EventTarget();
+  const container = {
+    clientWidth: 1280,
+    clientHeight: 720,
+    appendChild: () => {},
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: 0,
+      right: 1280,
+      bottom: 720,
+      width: 1280,
+      height: 720,
+    }),
+  };
+  const createElement = (tag: string) =>
+    Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      clientWidth: 1280,
+      clientHeight: 720,
+      style: { cssText: "", setProperty: () => {} },
+      parentElement: container,
+      appendChild: () => {},
+      remove: () => {},
+      setPointerCapture: () => {},
+      getBoundingClientRect: () => ({
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+        width: 1280,
+        height: 720,
+      }),
+    });
+
+  const matchMedia = (query: string) => ({
+    matches:
+      query === "(pointer: coarse)"
+        ? Boolean(config.coarsePointer)
+        : query === "(any-pointer: fine)"
+          ? Boolean(config.fineAnyPointer)
+          : false,
+    addEventListener: () => {},
+  });
+  setGlobal("matchMedia", matchMedia);
+  setGlobal("HTMLElement", class {});
+  setGlobal(
+    "window",
+    Object.assign(windowTarget, {
+      innerWidth: 1280,
+      innerHeight: 720,
+      devicePixelRatio: 1,
+      matchMedia,
+    }),
+  );
+  setGlobal(
+    "document",
+    Object.assign(docTarget, {
+      hidden: false,
+      body: { appendChild: () => {} },
+      activeElement: null,
+      fonts: { delete: () => {} },
+      createElement,
+    }),
+  );
+  setGlobal("navigator", {
+    onLine: true,
+    maxTouchPoints: config.maxTouchPoints ?? 0,
+    languages: ["en-US"],
+    ...(config.getGamepads !== undefined ? { getGamepads: config.getGamepads } : {}),
+  });
+  setGlobal("getComputedStyle", () => ({
+    paddingTop: "0px",
+    paddingRight: "0px",
+    paddingBottom: "0px",
+    paddingLeft: "0px",
+  }));
+  setGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  setGlobal("requestAnimationFrame", () => 1);
+  setGlobal("cancelAnimationFrame", () => {});
+
+  try {
+    return run({ windowTarget });
+  } finally {
+    for (const key of keys) {
+      const desc = saved.get(key);
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+}
+
+describe("web platform input capabilities", () => {
+  test("reacts to gamepadconnected and gamepaddisconnected hot-plug events and keyboard observation on tablet", () => {
+    let pads: (Gamepad | null)[] = [];
+    withMockBrowserDom(
+      {
+        maxTouchPoints: 5,
+        coarsePointer: true,
+        fineAnyPointer: false,
+        getGamepads: () => pads,
+      },
+      ({ windowTarget }) => {
+        const scope = Scope.makeUnsafe();
+        try {
+          const ctx = Effect.runSync(
+            Layer.buildWithScope(
+              webPlatform({
+                container: (
+                  globalThis as unknown as { document: { createElement(t: string): HTMLElement } }
+                ).document.createElement("div"),
+              }),
+              scope,
+            ),
+          );
+          const platform = Context.get(ctx, Platform);
+          const seen: InputCapabilities[] = [];
+          const stop = platform.input.onCapabilitiesChange?.((caps) => seen.push(caps));
+
+          expect(platform.input.touchPrimary).toBe(true);
+          expect(platform.input.getCapabilities?.()).toEqual({
+            hasKeyboard: false,
+            hasTouch: true,
+            gamepadApiSupported: true,
+            connectedGamepads: [],
+          });
+
+          pads = [
+            {
+              index: 0,
+              id: "DualSense",
+              connected: true,
+              axes: [0, 0],
+              buttons: [],
+            } as unknown as Gamepad,
+          ];
+          windowTarget.dispatchEvent(new Event("gamepadconnected"));
+
+          windowTarget.dispatchEvent(
+            Object.assign(new Event("keydown"), { code: "KeyW", key: "w" }),
+          );
+
+          pads = [];
+          windowTarget.dispatchEvent(new Event("gamepaddisconnected"));
+
+          expect(seen).toEqual([
+            {
+              hasKeyboard: false,
+              hasTouch: true,
+              gamepadApiSupported: true,
+              connectedGamepads: [{ index: 0, id: "DualSense" }],
+            },
+            {
+              hasKeyboard: true,
+              hasTouch: true,
+              gamepadApiSupported: true,
+              connectedGamepads: [{ index: 0, id: "DualSense" }],
+            },
+            {
+              hasKeyboard: true,
+              hasTouch: true,
+              gamepadApiSupported: true,
+              connectedGamepads: [],
+            },
+          ]);
+          stop?.();
+        } finally {
+          Effect.runSync(Scope.close(scope, Exit.void));
+        }
+      },
+    );
+  });
+
+  test("degrades cleanly when navigator.getGamepads throws SecurityError", () => {
+    withMockBrowserDom(
+      {
+        maxTouchPoints: 0,
+        getGamepads: () => {
+          throw new DOMException("blocked", "SecurityError");
+        },
+      },
+      () => {
+        const scope = Scope.makeUnsafe();
+        try {
+          const ctx = Effect.runSync(
+            Layer.buildWithScope(
+              webPlatform({
+                container: (
+                  globalThis as unknown as { document: { createElement(t: string): HTMLElement } }
+                ).document.createElement("div"),
+              }),
+              scope,
+            ),
+          );
+          const platform = Context.get(ctx, Platform);
+          expect(platform.input.touchPrimary).toBe(false);
+          expect(platform.input.getCapabilities?.()).toEqual({
+            hasKeyboard: true,
+            hasTouch: false,
+            gamepadApiSupported: false,
+            connectedGamepads: [],
+          });
+          expect(platform.input.getGamepads()).toEqual([]);
+        } finally {
+          Effect.runSync(Scope.close(scope, Exit.void));
+        }
+      },
+    );
+  });
+
+  test("isolates capability snapshots from caller mutation, observes touch dynamically, and stops emitting after scope close", () => {
+    let pads: (Gamepad | null)[] = [
+      { index: 0, id: "Xbox", connected: true, axes: [0, 0], buttons: [] } as unknown as Gamepad,
+    ];
+    withMockBrowserDom(
+      {
+        maxTouchPoints: 0,
+        getGamepads: () => pads,
+      },
+      ({ windowTarget }) => {
+        const scope = Scope.makeUnsafe();
+        const seen: InputCapabilities[] = [];
+        let platformRef!: Context.Service.Shape<typeof Platform>;
+        try {
+          const ctx = Effect.runSync(
+            Layer.buildWithScope(
+              webPlatform({
+                container: (
+                  globalThis as unknown as {
+                    document: { createElement(t: string): HTMLElement };
+                  }
+                ).document.createElement("div"),
+              }),
+              scope,
+            ),
+          );
+          platformRef = Context.get(ctx, Platform);
+          platformRef.input.onCapabilitiesChange?.((caps) => {
+            // Mutate payload received by listener; internal tracker must stay isolated.
+            (caps as { hasKeyboard: boolean }).hasKeyboard = false;
+            (caps.connectedGamepads as { index: number; id: string }[]).push({
+              index: 99,
+              id: "Mutated",
+            });
+            seen.push(caps);
+          });
+
+          const snap = platformRef.input.getCapabilities!();
+          (snap as { hasKeyboard: boolean }).hasKeyboard = false;
+          (snap.connectedGamepads as { index: number; id: string }[])[0]!.id = "Corrupted";
+          (snap.connectedGamepads as { index: number; id: string }[]).push({
+            index: 77,
+            id: "Fake",
+          });
+
+          expect(platformRef.input.getCapabilities!()).toEqual({
+            hasKeyboard: true,
+            hasTouch: false,
+            gamepadApiSupported: true,
+            connectedGamepads: [{ index: 0, id: "Xbox" }],
+          });
+
+          // Dynamic touch observation on a desktop-like browser upgrades hasTouch: false -> true.
+          const canvas = platformRef.getCanvas() as unknown as EventTarget;
+          canvas.dispatchEvent(
+            Object.assign(new Event("pointerdown"), {
+              pointerId: 1,
+              pointerType: "touch",
+              clientX: 20,
+              clientY: 30,
+              buttons: 1,
+            }),
+          );
+          expect(platformRef.input.getCapabilities!().hasTouch).toBe(true);
+          expect(seen).toHaveLength(1);
+        } finally {
+          Effect.runSync(Scope.close(scope, Exit.void));
+        }
+
+        // After scope close, further window events must not trigger capability listeners.
+        pads = [];
+        windowTarget.dispatchEvent(new Event("gamepaddisconnected"));
+        windowTarget.dispatchEvent(Object.assign(new Event("keydown"), { code: "KeyA", key: "a" }));
+        expect(seen).toHaveLength(1);
+      },
+    );
+  });
+
+  test("maps pointer coordinates and deltas cleanly when canvas is visually CSS-scaled below logical viewSize", () => {
+    withMockBrowserDom({}, () => {
+      const scope = Scope.makeUnsafe();
+      try {
+        const container = (
+          globalThis as unknown as {
+            document: { createElement(t: string): HTMLElement };
+          }
+        ).document.createElement("div");
+        const containerChildren: unknown[] = [];
+        const bodyChildren: unknown[] = [];
+        const docObj = (
+          globalThis as unknown as {
+            document: {
+              body: { appendChild: (el: unknown) => void };
+              fullscreenElement?: Element | null;
+              hasFocus?: () => boolean;
+              createElement: (tag: string) => Record<string, unknown>;
+            };
+          }
+        ).document;
+        const origAppend = docObj.body.appendChild;
+        docObj.body.appendChild = (el) => bodyChildren.push(el);
+        docObj.fullscreenElement = null;
+        docObj.hasFocus = () => true;
+        const origCreate = docObj.createElement;
+        docObj.createElement = (tag: string) => {
+          const el = origCreate(tag) as Record<string, unknown>;
+          el.setAttribute = () => {};
+          el.focus = () => {};
+          el.setSelectionRange = () => {};
+          el.selectionStart = 0;
+          el.selectionEnd = 0;
+          return el;
+        };
+        (container as unknown as { appendChild: (el: unknown) => void }).appendChild = (el) =>
+          containerChildren.push(el);
+
+        const ctx = Effect.runSync(Layer.buildWithScope(webPlatform({ container }), scope));
+        const platform = Context.get(ctx, Platform);
+        const canvas = platform.getCanvas() as unknown as {
+          clientWidth: number;
+          clientHeight: number;
+          getBoundingClientRect: () => DOMRectReadOnly;
+        } & EventTarget;
+
+        // Logical 1280x720 canvas scaled visually via CSS transform into 880x495 at (100, 120).
+        canvas.clientWidth = 1280;
+        canvas.clientHeight = 720;
+        canvas.getBoundingClientRect = () =>
+          ({
+            left: 100,
+            top: 120,
+            right: 980,
+            bottom: 615,
+            width: 880,
+            height: 495,
+          }) as DOMRectReadOnly;
+
+        const events: unknown[] = [];
+        platform.input.onEvent((e) => events.push(e));
+
+        canvas.dispatchEvent(
+          Object.assign(new Event("pointerdown"), {
+            pointerId: 1,
+            pointerType: "mouse",
+            clientX: 540, // center X: 100 + 880 / 2
+            clientY: 367.5, // center Y: 120 + 495 / 2
+            buttons: 1,
+          }),
+        );
+        canvas.dispatchEvent(
+          Object.assign(new Event("pointermove"), {
+            pointerId: 1,
+            pointerType: "mouse",
+            clientX: 980, // bottom-right corner
+            clientY: 615,
+            movementX: 11,
+            movementY: -9,
+            buttons: 1,
+          }),
+        );
+
+        expect(events[0]).toMatchObject({ type: "pointerdown", x: 640, y: 360 });
+        expect(events[1]).toMatchObject({
+          type: "pointermove",
+          x: 1280,
+          y: 720,
+          dx: 16,
+          dy: (-9 * 720) / 495,
+        });
+
+        // IME field must mount onto `document.body` (outside CSS-transformed `container`) with visually scaled fixed CSS box.
+        const containerCountBeforeIme = containerChildren.length;
+        const bodyCountBeforeIme = bodyChildren.length;
+        const textSession = platform.textInput.open(
+          { rect: { x: 640, y: 360, width: 160, height: 32 } },
+          () => {},
+        );
+        expect(containerChildren.length).toBe(containerCountBeforeIme);
+        expect(bodyChildren.length).toBe(bodyCountBeforeIme + 1);
+        const imeField = bodyChildren[bodyChildren.length - 1] as { style: { cssText: string } };
+        expect(imeField.style.cssText).toContain("left:540px;");
+        expect(imeField.style.cssText).toContain("top:367.5px;");
+        expect(imeField.style.cssText).toContain("width:110px;");
+        expect(imeField.style.cssText).toContain("height:22px;");
+        textSession.close();
+        docObj.body.appendChild = origAppend;
+        docObj.createElement = origCreate;
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+    });
+  });
+});

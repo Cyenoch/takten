@@ -1,0 +1,19 @@
+{
+  "name": "@takten/audio-silent",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Audio backend without output for tests and headless runs; records what was played.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

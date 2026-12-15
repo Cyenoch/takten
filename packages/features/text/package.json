@@ -1,0 +1,33 @@
+{
+  "name": "@takten/text",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Text: fonts as assets, layout and measurement, world-space Text2D. The Text contract is what UI and the renderer agree on.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0",
+    "linebreak": "2.1.0",
+    "unicode-segmenter": "0.17.3"
+  },
+  "devDependencies": {
+    "@takten/i18n": "workspace:*"
+  }
+}

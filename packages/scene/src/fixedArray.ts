@@ -1,0 +1,38 @@
+import { sortedKeys, type JsonObject, type JsonValue } from "./json";
+import type { ListFieldType } from "./registry";
+
+/** The zero-based slot of an explicit scalar or point coordinate key. */
+export function fixedArrayIndex(key: string): number | undefined {
+  const slot = /^slot-(0|[1-9]\d*)$/.exec(key);
+  if (slot) return Number(slot[1]);
+  const point = /^p(0|[1-9]\d*)([xy])$/.exec(key);
+  return point ? 2 * Number(point[1]) + Number(point[2] === "y") : undefined;
+}
+
+/** Entries in storage order, including default values for positional gaps, or a layout diagnostic. */
+export function fixedArrayEntries(
+  type: ListFieldType,
+  items: JsonObject,
+  minimumLength = 0,
+): [string, JsonValue][] | string {
+  const keys = sortedKeys(items);
+  const positions = keys.map(fixedArrayIndex);
+  if (keys.length > 0 && positions.every((index) => index === undefined)) {
+    if (keys.length > type.capacity) {
+      return `holds ${keys.length} items, at most ${type.capacity} fit`;
+    }
+    return keys.map((key) => [key, items[key] as JsonValue]);
+  }
+  const entries: [string, JsonValue][] = [];
+  for (const [i, key] of keys.entries()) {
+    const index = positions[i];
+    if (index === undefined) return `cannot mix positional keys with item ID "${key}"`;
+    if (index >= type.capacity) return `"${key}" is outside the ${type.capacity} available slots`;
+    if (entries[index]) return `"${key}" and "${entries[index][0]}" name the same slot`;
+    entries[index] = [key, items[key] as JsonValue];
+  }
+  for (let i = 0; i < Math.max(entries.length, Math.min(minimumLength, type.capacity)); i++) {
+    entries[i] ??= [`slot-${i}`, type.item.default];
+  }
+  return entries;
+}

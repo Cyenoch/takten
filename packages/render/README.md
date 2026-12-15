@@ -1,0 +1,143 @@
+# @takten/render
+
+The render contract: layers, views, materials, render targets, post effects and quality tiers, all as plain data. Backends implement it (`@takten/render-pixi`); `headlessRender` draws nothing: pass it the platform and it reads the size of every image and reports missing files, leave the platform out and every asset counts as loaded. No backend types appear here.
+
+A camera makes a **view**. A view draws its **layers**, then the **light** on them (`@takten/light2d`), then its **post effects**. Screen layers come last, over every view, without light or effects. With a `pixelSize` the world layers are drawn with large pixels, except those with `fullResolution`, which come after them (see `@takten/camera`).
+
+## WebGL2 and WebGPU
+
+A game draws with WebGL2 and never asks the browser for WebGPU, unless it turns it on:
+
+```ts
+pixiRender({ backend: "webgpu" }); // an error where WebGPU does not work
+pixiRender({ backend: "webgpu", fallback: "webgl2" }); // WebGL2 there
+```
+
+- **What is checked:** there is an adapter, it is not software, it reads 16 textures in a shader, the device opens, a test picture is drawn and read back, and the canvas gives a context. Without `fallback`, `buildApp` fails with `WebGPUError` and names the check that failed. With it, `PixiRender.fallbackReason` does. `render.backend` is what is in use. Players of a release without `fallback` read a text from `takten.json`, see [`tools/cli`](../tools/cli/README.md).
+- **A lost device** is replaced once. The second loss is an error, or with `fallback` WebGL2 on a new canvas, so never keep the result of `platform.getCanvas()`. Nobody waits for a promise then, so the error is reported to the page like one that nothing caught, and `render.backend` is `none`.
+- **Custom shaders** need `wgsl` then. Drawing with one that has none throws with its name, also with `fallback`: it is a mistake in the game. `takten check` and builds list them all in one error, with their files. For a function that only returns `defineShader(...)` that is the file that calls it.
+- **Mini games** have no WebGPU, and their builds fail if the game asks for it there. A game for both asks on the web only:
+
+  ```ts
+  pixiRender({ backend: import.meta.env.PLATFORM === "web" ? "webgpu" : "webgl2" });
+  import.meta.env.PLATFORM === "web"
+    ? pixiRender({ backend: "webgpu", fallback: "webgl2" })
+    : pixiRender();
+  ```
+
+- **The build reads the choice from the code**, so there is no second setting. It calls `configure` for every target with a platform that has files and no canvas, and looks at what `pixiRender` and `defineShader` get. Two `pixiRender` calls with different backends are an error, and so is a `configure` that fails. If it fails only for want of a device, that is an error for the web where the project's own code says `"webgpu"`, and otherwise a warning.
+- **The build does not see** shaders that are defined later than `configure`, and a choice that turns out differently in the player's browser. A shader it missed throws when it is drawn. If it missed `"webgpu"`, the release has no WebGPU code and says so when it starts, also with `fallback`. The build warns where the project's code or a JSON file it imports says `"webgpu"` and `pixiRender` did not get it, e.g. `platform.webGPU ? "webgpu" : "webgl2"`; `fallback` is for that.
+- **Size:** only a web release that asks for WebGPU contains its code. All scripts of `examples/lampwright` are 1,793 KB then and 1,678 KB without, or 576 KB and 542 KB with gzip. A browser that falls back to WebGL2 has loaded the code of WebGPU as well.
+- **Same picture:** a release of `examples/lampwright`, played by its bot in WebKit with both, differs by at most 3 of 255 in five pictures of 2560 x 1440. Nobody has tried WebGPU in Chrome, in Firefox or on a phone.
+- **Speed:** WebGPU is not faster by itself. The [README of `@takten/render-pixi`](../backends/render-pixi/README.md) has both side by side, and what the first use of an effect costs.
+
+## Draw order
+
+Everything in a layer is drawn by one rule, whatever kind it is: sprites, text, shapes, meshes, particles and tiles. The keys are the `zIndex`, then in layers with `sort: "y"` where it stands, then the entity.
+
+```ts
+const layers = defineLayers(
+  "ground",
+  { name: "actors", sort: "y" },
+  { name: "ui", space: "screen" },
+);
+
+world.add(tree, SortOrigin, { offsetY: 60 }); // stands at its foot, not at its centre
+world.add(hero, SortGroup); // with its weapon, hat and shadow: nothing is drawn between them
+world.setField(hero, SortGroup, "alpha", 0.4); // the hero fades as one picture
+```
+
+- `SortGroup` covers the entity and everything below it. Inside, parts are sorted by their own `zIndex`. Of nested groups the topmost counts.
+- `SortGroup.alpha` between 0 and 1 draws the group into a picture of its own first: one more render pass per group and view. At 0 nothing is drawn, at 1 it costs nothing. A blend mode inside a fading group works on the group alone, except for additive sprites and particles, which still light up what is behind it.
+- Sorting by y keeps the batches. As long as the order stays the same, moving entities cost no more than without it.
+
+## What is left out
+
+Entities whose picture no view shows are not drawn. They come back 32 px before they reach the edge and go 96 px behind it, so something trembling there does not rebuild the layer every time. Tile layers leave out whole chunks. Always drawn: skinned meshes, `InstancedMesh2D`, particle trails, endless tilings and entities with a `Parallax`.
+
+## Numbers and parts for tools
+
+`const stop = render.collectStats()` makes `render.stats` count draw calls, vertices, passes, uploads, texture memory, and what was drawn and left out, until `stop()` is called. Without a collector nothing is counted.
+
+`render.drawnParts()` lists what the last frame drew, back to front, with matrix, bounds and a hit test; `drawnPartsOf(entity)` also finds what is out of view. They are worked out when asked.
+
+## Debug drawing
+
+`render.debug` draws over everything, for one frame. It is for frame callbacks, not for systems.
+
+```ts
+const paths = render.debug.channel("paths"); // can be turned off: paths.enabled = false
+paths.line(x, y, goalX, goalY, { color: 0x7aa2ff });
+paths.text(x, y - 20, "waits", { size: 12 }); // pixels, whatever the zoom
+render.debug.circle(hitX, hitY, 6, { seconds: 0.5 }); // stays, also if a rollback takes the hit back
+render.debug.rect(8, 8, 100, 20, { screen: true, fill: true, alpha: 0.5 });
+```
+
+- Calls on a channel that is off do nothing. Check `enabled` before gathering what to draw.
+- `seconds` is real time from when the renderer is ready: it also runs while the game is paused.
+- Shapes in the world are one draw call per view, those on the screen one more, over them. Where views overlap, the shapes of all of them are on top. Text can show 256 different characters.
+
+## Post effects
+
+Effects are components on the camera's entity, so every camera has its own: `Pixelate`, `ChromaticAberration`, `Bloom`, `ColorAdjust`, `Vignette`, `Crt`, `PostShader`.
+
+```ts
+world.add(camera, Bloom, { threshold: 0.8 });
+world.add(camera, ColorAdjust, { contrast: 1.1, lut: assets.texture("dusk.png") });
+world.setField(camera, Bloom, "enabled", false);
+```
+
+- They run by `order`. Below `minQuality` an effect is skipped; effects whose settings change nothing cost nothing.
+- Colour effects join the full-screen draw of the effect before them: bloom, colours and vignette together are one draw plus the small blur passes of bloom.
+- An effect that is turned on later is compiled in that frame, unless it was on the camera with `enabled: false` when the game started or `await render.prepare()` ran last. Call that behind your own loading screens, after `whenLoaded`.
+- `render.quality` is picked for the device (phones: low). `render.setQuality("medium")` overrides it, `"auto"` goes back.
+- `render.setMaxPixelRatio(1.25)` caps canvas resolution immediately and through later resizes. The effective ratio still follows the requested ratio and any split-screen budget. Pixi starts with the cap from `pixiRender({ maxPixelRatio })`, which defaults to `2`.
+
+## Materials and shaders
+
+`Material` sets a blend mode, a custom shader, or both. It works on sprites (also nine-slice and tiled), shapes, meshes, instances and skinned meshes. With only a blend mode they are still batched. Plain sprites that follow each other with the same shader, `map` and image file are one draw call, also with different parameters; anything else with a shader is one each. In the shader, `custom` holds the numbers of `Instances.setCustom`; elsewhere it is 0.
+
+```ts
+const dissolve = defineShader({
+  name: "dissolve",
+  uniforms: { amount: "float", edge: "vec3" },
+  fragment: `vec4 effect(vec2 uv) {
+    vec4 c = source(uv);
+    float left = map(uv).r - amount;
+    return left < 0.0 ? vec4(0.0) : left < 0.05 ? vec4(edge, 1.0) * c.a : c;
+  }`,
+  wgsl: `fn effect(uv: vec2<f32>) -> vec4<f32> {
+    let c = source(uv);
+    let left = map(uv).r - amount;
+    if (left < 0.0) { return vec4<f32>(0.0); }
+    if (left < 0.05) { return vec4<f32>(edge, 1.0) * c.a; }
+    return c;
+  }`,
+});
+world.add(e, Material, {
+  shader: shaderHandle(assets, dissolve),
+  map: assets.texture("noise.png"),
+});
+setUniforms(world, e, Material, dissolve, { amount: 0.4, edge: [1, 0.6, 0.2] }); // names and types are checked
+```
+
+The same definition as JSON in a file loads with `assets.asset("shader", "dissolve.shader.json")`. The backend adds the version and `precision highp float`, so a custom shader cannot get the precision wrong. `fragment` runs on WebGL2. `wgsl` runs on WebGPU and has to draw the same; a game that does not turn on WebGPU leaves it out.
+
+## Render targets
+
+`RenderTarget2D` next to a `Camera2D` makes it draw into a texture that sprites, materials and lights can use.
+
+```ts
+const minimap = targetTexture(assets, "minimap"); // in documents: "target:minimap"
+world.add(mapCamera, Camera2D, { viewHeight: 4000 });
+world.add(mapCamera, RenderTarget2D, { texture: minimap, width: 256, height: 256, everyFrames: 4 });
+world.add(hudIcon, Sprite, { texture: minimap, layer: layers.index("ui") });
+```
+
+- **Read what is behind a sprite** (water, heat haze): a target camera at the main camera's place draws the layers below; the sprite's shader reads them with `map(screenUv)`.
+
+## Pixel checks
+
+`bun packages/backends/render-pixi/pixels/run.ts [group] [--webgpu | --compare] [--chrome] [--perf] [--out <folder>]` draws small scenes in a real browser and compares colours, GPU calls and memory. It loads its code in chunks and its image files as a release does, because WebGPU has failed in releases only. WebKit is the default on a Mac. `--webgpu` draws with WebGPU and expects the same pictures; only WebKit can, because the Chrome that Bun opens has no WebGPU that works. `group` runs only the groups whose name contains it, and `--out` keeps the pictures. A new check is a function in one of the `pixels/*Checks.ts` files.
+
+`bun packages/backends/render-pixi/pixels/run.ts --compare` draws lit tiles, sprites, nine-slices, skins and tilings with WebGL2 and with WebGPU, with and without normal maps, on every quality tier. It fails if any pixel differs by more than 2 of 255 in any channel, and prints where and both colours. It takes about 3 seconds on an Apple M5 Pro, so run it after every change to shaders, batches or lights. Only WebKit can, as with `--webgpu`. It runs nothing else, and the runs without it leave it out. `--compare skins` runs one kind, and `--out` keeps the pictures of both. The scenes are in `pixels/backendChecks.ts`. Keep their edges off the centres of pixels, as `TILT` there explains, instead of allowing a larger difference.

@@ -1,0 +1,192 @@
+# ECS Core & Determinism
+
+## Purpose
+
+`@takten/ecs` owns entity IDs, component and relation storage, queries, schedules and Single-Arena snapshots. `@takten/core` owns the app, plugin composition and fixed-step loop. `@takten/math` owns deterministic math and random streams. Transform and timer packages own their respective data and systems.
+
+## Requirements
+
+### Requirement: Entity lifetime and phase ordering
+
+Entities are IDs, components are plain data, and systems hold behavior. The system SHALL define phase and dependency order explicitly, with deterministic ties and cycle diagnostics and express system gating and app or scene state transitions with explicit state. Scene changes remove scene-owned entities and preserve designated persistent entities.
+
+#### Scenario: Entity lifetime and deterministic scheduling case 1
+
+- **WHEN** a test will run the same composite recording with identical build inputs on Bun, Node, a browser and supported devices
+- **THEN** Compare per-step state hashes. Introduce a controlled difference and verify the reported first divergent step and field.
+
+#### Scenario: Entity lifetime and deterministic scheduling case 2
+
+- **WHEN** a test will reverse registration order for dependent systems and confirm equal results
+- **THEN** Introduce an ordering cycle or select an incompatible rollback backend and observe named startup errors. Simulate a long frame and confirm dropped steps and pause arbitration without a resume burst.
+
+### Requirement: Deterministic step inputs and work
+
+The system SHALL advance gameplay using fixed step counts, Arena-backed input and seeded randomness and ban wall-clock reads, unseeded random values and native transcendental math in simulation. The system SHALL use total ordering when iteration affects output and deterministic work budgets measured in operations. Surface non-finite writes with system, entity, component and field context.
+
+#### Scenario: Entity lifetime and deterministic scheduling case 1
+
+- **WHEN** a test will run the same composite recording with identical build inputs on Bun, Node, a browser and supported devices
+- **THEN** Compare per-step state hashes. Introduce a controlled difference and verify the reported first divergent step and field.
+
+#### Scenario: Entity lifetime and deterministic scheduling case 2
+
+- **WHEN** a test will reverse registration order for dependent systems and confirm equal results
+- **THEN** Introduce an ordering cycle or select an incompatible rollback backend and observe named startup errors. Simulate a long frame and confirm dropped steps and pause arbitration without a resume burst.
+
+### Requirement: Rollback compatibility and restoration
+
+The system SHALL store state required by rollback in the Arena or provide an exact backend snapshot or rebuild hook and reject configurations whose selected backend cannot support required rollback capabilities. Restore derived caches before any system observes restored state.
+
+#### Scenario: Rollback compatibility and restoration
+
+- **WHEN** a test will restore before a timer, teleport, scene exit or input correction
+- **THEN** Replaying the suffix reproduces hashes and event order. Observe no camera sweep on teleport and no duplicate presentation events on correction.
+
+### Requirement: Presentation isolation and time control
+
+The system SHALL keep frame interpolation, local time, UI, locale, renderer, audio and haptics outside gameplay state and deduplicate presentation events by stable step and event identity across resimulation, including late-discovered events. The system SHALL arbitrate time requests so expiry of a temporary freeze cannot override an active pause. Clear accumulated background time on resume and report dropped steps.
+
+#### Scenario: Presentation isolation and time control
+
+- **WHEN** a test will reverse registration order for dependent systems and confirm equal results
+- **THEN** Introduce an ordering cycle or select an incompatible rollback backend and observe named startup errors. Simulate a long frame and confirm dropped steps and pause arbitration without a resume burst.
+
+#### Scenario: Headless and presented determinism parity
+
+- **WHEN** the same seeded simulation runs successfully in headless mode and presented mode with identical inputs
+- **THEN** Both runs produce identical state hashes at every step.
+
+### Requirement: Transform propagation and timers
+
+The system SHALL propagate hierarchical transforms after writes in dependency order and preserve world pose on supported reparent operations and reset interpolation for teleports and affected descendants. The system SHALL compute timer due steps without accumulated rounding drift and order simultaneous fires explicitly.
+
+#### Scenario: Transform propagation and timers
+
+- **WHEN** a test will restore before a timer, teleport, scene exit or input correction
+- **THEN** Replaying the suffix reproduces hashes and event order. Observe no camera sweep on teleport and no duplicate presentation events on correction.
+
+### Requirement: Scoped backend resources
+
+Feature packages own contracts. Backends implement Effect services with declared capabilities. The system SHALL resolve host resources inside `buildApp` scopes.
+
+#### Scenario: Backend startup failure releases acquired resources
+
+- **WHEN** backend startup fails after acquiring one or more resources
+- **THEN** Startup returns an explicit failure, releases each acquired resource exactly once in reverse acquisition order, and leaves no open handles from that startup.
+
+### Requirement: Scoped backends and Effect boundaries
+
+The system SHALL use Effect 4.2.0 for composition, boundary validation, I/O and lifetime management. Synchronous pure computation and per-step and per-frame hot paths MUST remain Effect-free. `Effect.run*` and `ManagedRuntime.make` MUST be restricted to game/tool entry points and test helpers. The system SHALL validate external data once at each owning boundary.
+
+#### Scenario: Effect runtime entry points and hot paths
+
+- **WHEN** verification checks an Effect call in a synchronous pure computation or hot path, or an `Effect.run*` or `ManagedRuntime.make` call outside the permitted entry points and test helpers
+- **THEN** The offending call is reported as a boundary violation.
+
+### Requirement: Cancellable timed presentation time requests
+
+The system SHALL return an independent, idempotent release handle for every timed freeze and slow-motion request. Timed requests SHALL expire in real time and apply the slowest active scale subject to the shared freeze budget. Slow-motion recovery SHALL support a pure normalized easing function and default to linear recovery.
+
+#### Scenario: Release an overlapping request
+
+- **GIVEN** two overlapping freezes and two overlapping slow-motion requests
+- **WHEN** the caller releases one freeze and the slower slow-motion request
+- **THEN** the other freeze lasts until its deadline and the remaining slow-motion request then determines the scale.
+
+#### Scenario: Curved recovery
+
+- **GIVEN** a request that recovers from half speed over 200 ms with quadratic easing
+- **WHEN** 100 ms of real recovery time has elapsed
+- **THEN** the scale is 0.625 and reaches full speed after another 100 ms.
+
+### Requirement: Blueprint allocation and component order
+
+A successful blueprint spawn SHALL allocate its entity ID at the same point as `spawn` and add each component in blueprint entry order. It SHALL add extra components in override entry order after the blueprint components. An incremental construction at the same point with the same component insertion sequence and merged values SHALL produce the same entity IDs and packed component row order.
+
+#### Scenario: Blueprint and incremental insertion from identical state
+
+- **GIVEN** two Worlds with the same live entities and recycled slots
+- **WHEN** one queues a blueprint and the other queues the equivalent spawn, component and tag commands
+- **THEN** both allocate the same ID and have the same query iteration order and Arena state after flush.
+
+### Requirement: Presentation animation playback
+
+The animation runtime SHALL play clips and state machines in the presentation World on real or scaled frame time. Seeking SHALL sample the requested pose. An opted-in forward seek SHALL deliver crossed markers in order after posing. Default, backward, and simulation seeks MUST be silent. Playback SHALL invoke presentation callbacks in crossing order. Presentation animation MUST NOT dispatch simulation events or mutate the simulation World.
+
+#### Scenario: Advance independent presentation clocks and seek
+
+- **GIVEN** a player and a state machine on presentation entities with clips loaded and game time paused
+- **WHEN** the app advances a frame and a game callback seeks one clip to a supplied time
+- **THEN** the real-time animator advances and the scaled-time animator holds, and seeking shows the requested pose without firing crossed markers.
+
+#### Scenario: Play over visual markers
+
+- **GIVEN** a presentation clip with multiple named markers and simulation event keys
+- **WHEN** frame advancement crosses the keys
+- **THEN** the named markers reach presentation callbacks in order and no ECS events are sent by that playback.
+
+#### Scenario: Seek forward with marker delivery enabled
+
+- **GIVEN** a paused presentation player and an externally advanced playhead
+- **WHEN** code seeks forward with marker delivery enabled and the App draws a frame
+- **THEN** markers on the player and its sub-clips arrive in parent timeline order after posing, using the interval from the first seek's origin to the final seek's destination in that frame.
+- **AND** zero-length and backward intervals deliver no markers, and seeking past a looping clip's end stops at its end without wrapping.
+
+### Requirement: Presentation-only component registration
+
+The App builder SHALL support registering component definitions only in the presentation World. The presentation schema SHALL expose those definitions for prefab loading and clip binding, including on a headless App. Presentation-only registrations MUST leave the simulation layout, snapshot bytes and state hash unchanged.
+
+#### Scenario: Animate an authored visual component
+
+- **GIVEN** a graphical App and a headless App with identical simulation configuration and a shared presentation-only component declaration
+- **WHEN** both load a clip that targets that component and the graphical App samples it on a presentation entity
+- **THEN** the visual World contains the sampled value and the two simulations produce identical snapshot bytes and state hashes.
+
+### Requirement: Snapshot-safe symbolic and short-string component fields
+
+The ECS schema SHALL provide `enumField` (closed string symbol table backed by compact integer indices) and `shortString` (bounded UTF-8 string stored inline as zero-padded Arena bytes) for components, binary resources, and fixed arrays. Both field types MUST reject out-of-set symbols or byte-length overflows explicitly and MUST produce bitwise-identical snapshots and state hashes across `snapshot()` and `restore()`.
+
+#### Scenario: Round-trip symbolic and short-string fields through snapshots
+
+- **GIVEN** a component with an `enumField` and a `shortString` field
+- **WHEN** code sets values, captures a snapshot, overwrites the fields with other values, and restores the snapshot
+- **THEN** the restored entity has the exact earlier strings and identical `stateHash()`, and invalid symbols or oversized UTF-8 strings throw before mutating Arena memory.
+
+### Requirement: Typed component lifecycle hooks
+
+`World.observe` and `AppBuilder` (`onAdd`, `onRemove`, `observe`) SHALL provide typed `onAdd` and `onRemove` component and tag lifecycle subscriptions. An `onAdd` callback MAY return a cleanup callback that MUST execute deterministically when the component is removed, the entity is destroyed, or the subscription is disposed.
+
+#### Scenario: Component cleanup runs on removal and unsubscribe
+
+- **GIVEN** an `observe` subscription whose `onAdd` returns a cleanup function
+- **WHEN** the component is removed from one entity and the subscription is later unsubscribed while another entity still carries the component
+- **THEN** the first entity's cleanup executes on removal after `onRemove` reads its data, and the second entity's cleanup executes on unsubscribe.
+
+### Requirement: Presentation World
+
+The system SHALL offer an App a second World, with the components and relations of the simulation World, for entities that only show the game. It SHALL NOT be part of snapshots, state hashes, recordings or restores, and its entities SHALL NOT change any id, snapshot byte or state hash of the simulation World. Render backends SHALL draw both Worlds in one sort order.
+
+#### Scenario: Visuals leave the simulation untouched
+
+- **WHEN** two equal simulations run the same steps and only one spawns, moves and destroys presentation entities between steps
+- **THEN** the next gameplay entity id, the snapshot bytes and the state hash are equal in both after every step
+
+#### Scenario: Visuals survive a restore
+
+- **WHEN** the simulation World is restored to an earlier snapshot while a presentation entity exists whose id is also alive in the simulation World
+- **THEN** the presentation entity keeps its handle and pose and is still drawn
+
+### Requirement: Cameras and listeners of the presentation World
+
+While the presentation World has a camera to show on the canvas, the system SHALL show its cameras there and not those of the simulation World; cameras that draw into a texture SHALL draw from either World. Post effects of a camera SHALL be read from its own World. While the presentation World has a listener, the system SHALL hear the game from the listeners there. A choice among cameras or listeners SHALL belong to the World it was made for and SHALL NOT be looked up in the other.
+
+#### Scenario: Cameras that are visuals
+
+- **WHEN** the presentation World gets two active cameras with a post effect on one and the simulation World is restored to an earlier snapshot
+- **THEN** the views are those two cameras where the game last put them, the post effect is found for its view, and once neither is active the camera of the simulation World shows again
+
+#### Scenario: A choice made among the cameras of the game
+
+- **WHEN** one of two cameras of the simulation World was chosen to be shown and a camera of the presentation World with the id of the other becomes active
+- **THEN** no error is raised, the presentation camera shows, and the chosen camera shows again once the presentation camera is inactive

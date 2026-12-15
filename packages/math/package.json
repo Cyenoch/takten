@@ -1,0 +1,17 @@
+{
+  "name": "@takten/math",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Deterministic math for the engine: cross-engine bit-exact transcendental functions, seeded RNG, 2D vectors and affine matrices.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/ecs": "workspace:*"
+  }
+}

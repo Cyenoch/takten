@@ -1,0 +1,88 @@
+# Tilemap & Dual-Grid
+
+## Purpose
+
+`@takten/tilemap` owns tile sets, layers, cell edits, terrain rules, chunks and derived geometry. Physics owns colliders, rendering owns draw order, and navigation owns route queries. These consumers receive tile changes through explicit integration points.
+
+## Requirements
+
+### Requirement: Logical and display cells
+
+The system SHALL separate authored logical cells from derived display cells. Dual-grid terrain evaluates neighbor masks with explicit boundary and missing-variant rules. The system SHALL resolve alternative tiles using stable seeds and ordering and preserve layer transforms, Y-sort origins and named collision, navigation and lighting metadata.
+
+#### Scenario: Logical and display cells
+
+- **WHEN** a test will paint and erase terrain across a chunk boundary
+- **THEN** Incremental outputs match a full rebuild cell-for-cell, including edges, corners, variants and contours. Undo restores the serialized map bytes.
+
+### Requirement: Incremental terrain and derived data
+
+The system SHALL process tile edits through deterministic dirty regions and update all affected neighbors and chunks and use the same terrain evaluator for editor preview, full build and runtime edits. The system SHALL derive collision contours, occluders, navigation areas and visible tiles from the same committed state.
+
+#### Scenario: Incremental terrain and derived data
+
+- **WHEN** a test will remove a wall and query rendering, lighting, pathfinding and collision after the tile update phase
+- **THEN** Restore a pre-edit snapshot and verify all queries return the original result and replay hashes agree.
+
+#### Scenario: Live drawn bounds
+
+- **WHEN** a committed edit adds a drawn cell outside a finite layer's current bounds, erases an outermost drawn cell, or a snapshot restores the layer's cells
+- **THEN** `drawnBox` reflects the smallest rectangle containing the live drawn cells, or is `undefined` if no cells are drawn. Editor selection bounds follow this rectangle, and calling `limitToLayer` uses the current rectangle to set camera limits.
+
+### Requirement: Chunk streaming and restoration
+
+The system SHALL stream presentation chunks per view and determine simulation collision and occlusion coverage from authoritative focus components rather than a local camera. The system SHALL preserve continuity across adjacent chunks, including borders, holes and transformed layers. Restore edited cells and regenerate invalidated caches before queries.
+
+#### Scenario: Chunk streaming and restoration
+
+- **WHEN** a test will cross a streamed boundary repeatedly while running the same input with different local cameras
+- **THEN** Collision remains continuous and hashes agree. A single-cell edit rebuilds only the affected neighborhood rather than every map chunk.
+
+### Requirement: Map authoring and interoperability
+
+The system SHALL expose palette search, brush, line, rectangle, fill, terrain and erase operations as atomic authoring edits and preserve stable custom metadata and expose import diagnostics for unsupported features. Document interoperability by format and supported capability.
+
+#### Scenario: Map authoring and interoperability
+
+- **WHEN** a test will paint and erase terrain across a chunk boundary
+- **THEN** Incremental outputs match a full rebuild cell-for-cell, including edges, corners, variants and contours. Undo restores the serialized map bytes.
+
+### Requirement: Presentation dual-grid layers
+
+The system SHALL support read-only dual-grid display layers in the presentation world. Creating and destroying them SHALL leave simulation tile edits, colliders, and state hashes unchanged. Pixi SHALL render them using the owning presentation world's transforms.
+
+#### Scenario: Decorative terrain in a rollback game
+
+- **GIVEN** a game with simulation and presentation worlds
+- **WHEN** a decorative dual-grid layer is spawned and later destroyed
+- **THEN** Pixi draws the layer until it is destroyed and the simulation hash and tile edit count stay unchanged.
+
+### Requirement: Presentation tilemap assets
+
+The system SHALL spawn loaded and defined explicit-cell maps as read-only presentation tile layers under a common presentation root. Pixi SHALL apply the map layer offsets and draw order together with the spawn placement. Despawning the root SHALL remove all of its layers and leave simulation state and tile edits unchanged.
+
+#### Scenario: Decorative map across the life of a scene
+
+- **GIVEN** a tilemap asset with multiple authored layers and distinct offsets
+- **WHEN** the map is spawned in the presentation world and its root is later despawned
+- **THEN** Pixi draws all visible layers with their authored offsets and removes them after despawn, with the simulation hash and edit count unchanged throughout.
+
+#### Scenario: Reloaded map asset
+
+- **GIVEN** a presentation map already drawing a loaded asset
+- **WHEN** an existing layer of that asset is replaced with updated cells or placement
+- **THEN** its presentation entity draws the updated layer on the next frame.
+
+### Requirement: Dual-grid masks from an atlas block
+
+The system SHALL derive the 16 dual-grid mask tiles from an atlas block given its source, origin cell, tiles per row and the corner mask drawn at each position, and SHALL reject a layout that does not name every mask from 0 to 15 exactly once, reporting the offending position.
+
+#### Scenario: Tiles follow the drawn layout
+
+- **WHEN** a dual grid is built from a block of two rows of eight tiles at atlas cell (2, 5) whose order differs from mask order, and one logical cell is filled
+- **THEN** each visual cell around it shows the atlas tile whose layout entry equals its corner mask
+
+#### Scenario: Invalid layout
+
+- **WHEN** a layout repeats a mask, has fewer than 16 entries or contains 16
+- **THEN** the call fails and the message names the layout index and, for a repeat, the earlier index

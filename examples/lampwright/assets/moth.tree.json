@@ -1,0 +1,43 @@
+{
+  "brain": "moth",
+  "root": {
+    "type": "priority",
+    "children": [
+      {
+        "type": "turn",
+        "kind": "melee",
+        "child": {
+          "type": "sequence",
+          "children": [
+            {
+              "type": "act",
+              "name": "approach",
+              "with": {
+                "reach": 250
+              }
+            },
+            {
+              "type": "act",
+              "name": "dive"
+            }
+          ]
+        }
+      },
+      {
+        "type": "act",
+        "name": "surround",
+        "with": {
+          "distance": 235,
+          "gap": 26
+        }
+      },
+      {
+        "type": "act",
+        "name": "approach",
+        "with": {
+          "reach": 260
+        }
+      }
+    ]
+  }
+}

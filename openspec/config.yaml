@@ -1,0 +1,16 @@
+schema: spec-driven
+
+context: |
+  Takten is an Apache-2.0, 2D-first ECS game engine written in TypeScript.
+  Effect 4.2.0 handles composition, I/O and resource lifetimes. Synchronous pure computation and per-step and per-frame hot paths remain Effect-free. Effect.run* and ManagedRuntime.make are restricted to game/tool entry points and test helpers.
+  Write public artifacts in English. State Takten requirements directly. Exclude external-engine competitive comparisons and copy or port framing.
+
+rules:
+  proposal:
+    - State the user-facing change, scope and affected capabilities.
+  specs:
+    - Give each normative requirement at least one observable WHEN and THEN scenario.
+  design:
+    - Record package ownership, runtime targets and any determinism or migration constraints.
+  tasks:
+    - Use checkable implementation and verification tasks tied to the spec scenarios.

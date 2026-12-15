@@ -1,0 +1,1443 @@
+import type { EntityId } from "@takten/ecs";
+import { AssetLoadError, Assets, NoLoaderError } from "@takten/assets";
+import { createGameApp, type CodeSubpackageLoaders } from "@takten/build/runtime";
+import { SandboxRegistry, type App, type Plugin } from "@takten/core";
+import { logPlugin } from "@takten/log";
+import type { Vec2 } from "@takten/math";
+import {
+  createSandboxClipboard,
+  createSandboxFileStore,
+  createSandboxStorage,
+  Platform,
+  PlatformError,
+  type PlatformApi,
+  type PlatformHttpRequest,
+  type PlatformHttpResponse,
+  wrapPlatformWithSandbox,
+} from "@takten/platform";
+import { Render } from "@takten/render";
+import {
+  currentScene,
+  DocumentError,
+  resolveDocument,
+  type ResolvedDocument,
+  type SceneData,
+} from "@takten/scene";
+import { sceneAssets } from "@takten/scene/runtime";
+import { CommandError } from "@takten/commands";
+import { RequestError, type ClientState } from "@takten/session/client";
+import { createUiDebug, type UiDebugController } from "@takten/ui/debug";
+import { Effect, Exit, Layer, Option, type Scope } from "effect";
+
+import {
+  createUiPickStore,
+  uiPickOverlayPlugin,
+  type UiPickState,
+} from "../../plugins/uiInspector/overlay";
+
+import type { SandboxControlResult } from "../../sandboxServer";
+import { stepOf, type ConsoleLog } from "../console/log";
+import { freezeRunDataSnapshot, type RunDataSnapshot } from "../contentSnapshot";
+import type { EditorService } from "../editor";
+import { t } from "../messages";
+import { createPlatform, type EditorPlatformOptions } from "../platform";
+import { documents, updateProjectDocuments } from "../projectDocuments";
+import { closeEditorScope, openScopedEditor, runEditorPromise } from "../runtime";
+import { Store } from "../store";
+import { PlayRuntimeError, UserError } from "../userError";
+import { canvasColor } from "../viewport/colors";
+import { AppDataFiles } from "../viewport/dataFiles";
+import { assetResolver } from "../viewport/editView";
+import { EntityShapes } from "../viewport/entityShapes";
+import { CLICK_RANGE, selectAt } from "../viewport/select";
+import type { ShownWorld } from "../viewport/types";
+import { drawGhostTrajectory, type GhostTrajectorySnapshot } from "./ghostTrajectory";
+import {
+  drawPhysicsOverlaps,
+  type MtvPushOutResult,
+  type PausedOverlapReport,
+} from "./physicsOverlap";
+import { editorDebugPlugin } from "./debug";
+import type { EditScopeMode, PlayEdits } from "./edits";
+import { runHashes } from "./hashes";
+import {
+  createLiveDevGuard,
+  defaultRunEnvState,
+  type EditorRunEnvState,
+  type HttpWriteMethod,
+  type NetworkCallRecord,
+} from "./liveDevGuard";
+import { FakeServicesControl, fakeServices, savesPlugin } from "./sandboxDeps";
+import {
+  createSandboxDbBridge,
+  type NetworkEndpointRule,
+  type PlatformContractId,
+  type ServiceOutcomePreset,
+} from "./sandboxDevtools";
+import type {
+  NetworkSliderConditions,
+  RemoteRoomReplayController,
+  TwoPlayerRollbackSandbox,
+} from "./multiplayerSandbox";
+import { decodeTaktenReproRecording, type TaktenRepro } from "./reproExport";
+import { PlaySession, type PlayState, type PrepareSeekHook, type SandboxHandles } from "./session";
+import { Timeline, type StepFault } from "./timeline";
+
+export {
+  transitionPlayLifecycle,
+  type PlayLifecycleEvent,
+  type PlayRunLifecycle,
+  type PlayState,
+  type PrepareSeekHook,
+  type SandboxHandles,
+  type SeekPreparationContext,
+} from "./session";
+
+type Content = Pick<ClientState, "documents" | "data">;
+
+/** Supported playback speed multipliers for Editor Play mode. */
+export const PLAY_SPEEDS = [0.25, 0.5, 1, 2] as const;
+export type PlaySpeed = (typeof PLAY_SPEEDS)[number];
+
+/** Scales a raw frame delta (clamped to 0.25s) by the active Play speed multiplier. */
+export function scalePlayFrameDt(rawDtSeconds: number, speed: PlaySpeed): number {
+  const clamped = Math.min(0.25, Math.max(0, rawDtSeconds));
+  return clamped * speed;
+}
+
+const nowMs = (): number =>
+  (globalThis as { readonly performance?: { now(): number } }).performance?.now() ?? Date.now();
+
+const ASSET_ERROR_PREFIX_RE = /^(?:\[scene\]\s+\S+\s+cannot be prepared:\s*)?\[assets\]\s/;
+
+function toPlayRuntimeError(error: unknown): unknown {
+  if (
+    error instanceof UserError ||
+    error instanceof PlayRuntimeError ||
+    error instanceof DocumentError ||
+    error instanceof AssetLoadError ||
+    error instanceof NoLoaderError ||
+    error instanceof RequestError ||
+    error instanceof CommandError ||
+    (error instanceof Error && ASSET_ERROR_PREFIX_RE.test(error.message))
+  ) {
+    return error;
+  }
+  return new PlayRuntimeError(error);
+}
+
+const EDITOR_HTTP_PREFIXES = [
+  "/_editor/",
+  "/_sandbox/",
+  "/api/content/",
+  "/api/services/",
+  "/api/repair/",
+  "/assets/",
+  "/code/",
+  "/@",
+  "/src/",
+  "/node_modules/",
+] as const;
+
+function parseRequestTarget(url: string): {
+  readonly pathname: string;
+  readonly isLocalOrRelative: boolean;
+} {
+  if (url.startsWith("/")) {
+    return { pathname: url.split(/[?#]/, 1)[0] ?? url, isLocalOrRelative: true };
+  }
+  try {
+    const loc = (globalThis as { readonly location?: { readonly origin?: string } }).location;
+    const base = loc?.origin && /^https?:\/\//.test(loc.origin) ? loc.origin : "http://localhost";
+    const parsed = new URL(url, base);
+    const sameOrigin =
+      (loc?.origin ? parsed.origin === loc.origin : false) ||
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1";
+    return { pathname: parsed.pathname, isLocalOrRelative: sameOrigin };
+  } catch {
+    return { pathname: url, isLocalOrRelative: false };
+  }
+}
+
+function isEditorInternalHttpPath(pathname: string): boolean {
+  return EDITOR_HTTP_PREFIXES.some((prefix) => pathname.startsWith(prefix));
+}
+
+function parseJsonOrStringPayload(raw: string | ArrayBuffer | undefined): unknown {
+  if (raw === undefined) return null;
+  if (typeof raw !== "string") return `[binary:${raw.byteLength}]`;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return raw;
+    }
+  }
+  return raw.length > 0 ? raw : null;
+}
+
+function matchNetworkRule(
+  rules: readonly NetworkEndpointRule[],
+  method: string,
+  pathname: string,
+  url: string,
+): NetworkEndpointRule | undefined {
+  const candidates = [`${method} ${pathname}`, pathname, `${method} ${url}`, url];
+  return rules.find((r) => candidates.includes(r.tag));
+}
+
+export interface InterceptedHttpRequest {
+  readonly url: string;
+  readonly method?: string;
+  readonly data?: string;
+}
+
+function normalizeHttpMethod(rawMethod?: string): HttpWriteMethod {
+  const upper = (rawMethod ?? "GET").toUpperCase();
+  if (upper === "POST" || upper === "PUT" || upper === "PATCH" || upper === "DELETE") {
+    return upper;
+  }
+  return "GET";
+}
+
+/**
+ * Intercepts game HTTP / `fetch` traffic in `Sandbox` mode (such as `/api/auth/guest` and `/api/telemetry`)
+ * so `Virtual RPC & Network` logs and applies endpoint mock rules instead of hitting Editor localhost with 404s.
+ */
+export function createSandboxHttpInterceptor(options: {
+  readonly getRunEnv: () => EditorRunEnvState;
+  readonly getRules: () => readonly NetworkEndpointRule[];
+  readonly recordCall: (
+    entry: Omit<NetworkCallRecord, "seq" | "stepIndex" | "timelineEpoch">,
+  ) => void;
+}) {
+  const evaluate = (request: InterceptedHttpRequest) => {
+    const env = options.getRunEnv();
+    if (env.mode !== "sandbox") return null;
+    const { pathname, isLocalOrRelative } = parseRequestTarget(request.url);
+    if (isEditorInternalHttpPath(pathname)) return null;
+    const method = normalizeHttpMethod(request.method);
+    const rule = matchNetworkRule(options.getRules(), method, pathname, request.url);
+    if (rule) {
+      if (rule.mode === "passthrough") return null;
+      return { kind: "rule" as const, rule, method, pathname };
+    }
+    const isGameApi = isLocalOrRelative && pathname.startsWith("/api/");
+    if (!isGameApi && env.rpcBackend !== "schema-mock") return null;
+    if (!isGameApi && !pathname.startsWith("/api/") && !pathname.startsWith("/rpc")) return null;
+    return { kind: "schema-mock" as const, method, pathname };
+  };
+
+  const delayMsFor = (match: NonNullable<ReturnType<typeof evaluate>>): number => {
+    if (match.kind !== "rule") return 0;
+    const d = match.rule.delayMs;
+    return d !== undefined && Number.isFinite(d) && d > 0 ? d : 0;
+  };
+
+  const resolveMatchedResponse = (
+    request: InterceptedHttpRequest,
+    match: NonNullable<ReturnType<typeof evaluate>>,
+    delayMs: number,
+  ): PlatformHttpResponse => {
+    const payload = parseJsonOrStringPayload(request.data);
+    const tag = `${match.method} ${match.pathname}`;
+    if (match.kind === "rule") {
+      const { rule } = match;
+      if (rule.mode === "error") {
+        const errorTag = rule.errorTag?.trim() || "InjectedHttpError";
+        const errorMessage = rule.errorMessage?.trim() || `Injected ${errorTag} for ${tag}`;
+        options.recordCall({
+          channel: "HttpApi",
+          tag,
+          method: match.method,
+          payload,
+          ok: false,
+          dryRun: true,
+          durationMs: delayMs,
+          errorTag,
+          errorMessage,
+        });
+        throw new PlatformError({ detail: errorMessage });
+      }
+      let parsed: unknown = {};
+      if (rule.valueJson !== undefined && rule.valueJson.trim().length > 0) {
+        try {
+          parsed = JSON.parse(rule.valueJson);
+        } catch {
+          parsed = rule.valueJson;
+        }
+      }
+      options.recordCall({
+        channel: "HttpApi",
+        tag,
+        method: match.method,
+        payload,
+        response: parsed,
+        ok: true,
+        dryRun: true,
+        durationMs: delayMs,
+      });
+      return {
+        statusCode: 200,
+        header: { "content-type": "application/json" },
+        data: typeof parsed === "string" ? parsed : JSON.stringify(parsed ?? {}),
+      };
+    }
+
+    const responseBody = {};
+    options.recordCall({
+      channel: "HttpApi",
+      tag,
+      method: match.method,
+      payload,
+      response: responseBody,
+      ok: true,
+      dryRun: true,
+      durationMs: 0,
+    });
+    return {
+      statusCode: 200,
+      header: { "content-type": "application/json" },
+      data: "{}",
+    };
+  };
+
+  return {
+    tryHttpSend(
+      request: PlatformHttpRequest,
+    ): Effect.Effect<PlatformHttpResponse, PlatformError> | null {
+      const match = evaluate(request);
+      if (!match) return null;
+      return Effect.gen(function* () {
+        const delayMs = delayMsFor(match);
+        if (delayMs > 0) yield* Effect.sleep(delayMs);
+        return yield* Effect.try({
+          try: () => resolveMatchedResponse(request, match, delayMs),
+          catch: (e) => (e instanceof PlatformError ? e : new PlatformError({ detail: String(e) })),
+        });
+      });
+    },
+    shouldInterceptUrl(url: string, method = "GET"): boolean {
+      return evaluate({ url, method: method.toUpperCase() }) !== null;
+    },
+    async executeForFetch(request: InterceptedHttpRequest): Promise<Response | null> {
+      const match = evaluate(request);
+      if (!match) return null;
+      const delayMs = delayMsFor(match);
+      if (delayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      }
+      const res = resolveMatchedResponse(request, match, delayMs);
+      return new Response(typeof res.data === "string" ? res.data : new Uint8Array(res.data), {
+        status: res.statusCode,
+        headers: res.header,
+      });
+    },
+  };
+}
+
+/**
+ * Guards `target.fetch` in `Sandbox` mode while invoking bypassed calls via `origFetch.call(target, ...)`
+ * so WebIDL hosts (`window.fetch` in Chromium/WebKit) never throw `TypeError: Illegal invocation`.
+ */
+export function installSandboxFetchGuard(
+  sandboxHttp: ReturnType<typeof createSandboxHttpInterceptor>,
+  target: { fetch: typeof globalThis.fetch } = globalThis,
+): () => void {
+  const origFetch = target.fetch;
+  target.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const reqUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = (
+      init?.method ?? (input instanceof Request ? input.method : "GET")
+    ).toUpperCase();
+    if (sandboxHttp.shouldInterceptUrl(reqUrl, method)) {
+      let bodyData: string | undefined;
+      if (typeof init?.body === "string") bodyData = init.body;
+      else if (init?.body instanceof URLSearchParams) bodyData = init.body.toString();
+      else if (init?.body !== undefined && typeof init.body !== "object")
+        bodyData = String(init.body);
+      else if (input instanceof Request) {
+        bodyData = await input
+          .clone()
+          .text()
+          .catch(() => undefined);
+      }
+      const platformReq: InterceptedHttpRequest =
+        method === "POST" || method === "PUT" || method === "PATCH"
+          ? {
+              url: reqUrl,
+              method,
+              ...(bodyData !== undefined ? { data: bodyData } : {}),
+            }
+          : { url: reqUrl, method: method === "DELETE" ? "DELETE" : "GET" };
+      const mocked = await sandboxHttp.executeForFetch(platformReq);
+      if (mocked) return mocked;
+    }
+    return origFetch.call(target, input, init);
+  }) as typeof globalThis.fetch;
+  return () => {
+    target.fetch = origFetch;
+  };
+}
+
+function normalizeAssetPath(raw: string): string {
+  return raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+}
+
+function resolveRelativeJsonAsset(baseFile: string, ref: string): string {
+  const cleanRef = normalizeAssetPath(ref);
+  if (!ref.startsWith("./") && !ref.startsWith("../")) return cleanRef;
+  const baseDir = normalizeAssetPath(baseFile).split("/").slice(0, -1);
+  for (const segment of normalizeAssetPath(ref).split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (baseDir.length > 0) baseDir.pop();
+    } else {
+      baseDir.push(segment);
+    }
+  }
+  return baseDir.join("/");
+}
+
+function extractAssetStrings(value: unknown, out: Set<string>): void {
+  if (typeof value === "string") {
+    out.add(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractAssetStrings(item, out);
+    return;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const v of Object.values(value)) extractAssetStrings(v, out);
+  }
+}
+
+/**
+ * Computes all subpackages referenced directly or via nested scenes by `sceneFile` so `Play Current Scene`
+ * can preload them before `enterScene` instead of failing on unloaded subpackage assets.
+ */
+export function collectRequiredSubpackagesForScene(
+  sceneFile: string,
+  allDocs: Readonly<Record<string, SceneData>>,
+  snapshot: Pick<RunDataSnapshot, "assetSubpackages" | "sceneSubpackages" | "subpackages">,
+): { readonly subpackages: readonly string[]; readonly jsonAssets: readonly string[] } {
+  const pkgs = new Set<string>();
+  const jsonAssets = new Set<string>();
+  const visitedScenes = new Set<string>();
+  const queue = [sceneFile];
+
+  while (queue.length > 0) {
+    const file = normalizeAssetPath(queue.pop()!);
+    if (visitedScenes.has(file)) continue;
+    visitedScenes.add(file);
+    const scenePkg = Object.hasOwn(snapshot.sceneSubpackages, file)
+      ? snapshot.sceneSubpackages[file]
+      : undefined;
+    if (scenePkg !== undefined) pkgs.add(scenePkg);
+    const doc = allDocs[file];
+    if (!doc) continue;
+    for (const { asset, path } of sceneAssets([doc])) {
+      const normalized = normalizeAssetPath(path);
+      if (asset === "scene") {
+        if (Object.hasOwn(allDocs, path)) queue.push(path);
+        else if (Object.hasOwn(allDocs, normalized)) queue.push(normalized);
+      }
+      const pkg =
+        (Object.hasOwn(snapshot.assetSubpackages, path)
+          ? snapshot.assetSubpackages[path]
+          : undefined) ??
+        (Object.hasOwn(snapshot.assetSubpackages, normalized)
+          ? snapshot.assetSubpackages[normalized]
+          : undefined) ??
+        (Object.hasOwn(snapshot.subpackages, path) ? snapshot.subpackages[path] : undefined) ??
+        (Object.hasOwn(snapshot.subpackages, normalized)
+          ? snapshot.subpackages[normalized]
+          : undefined) ??
+        (Object.hasOwn(snapshot.sceneSubpackages, path)
+          ? snapshot.sceneSubpackages[path]
+          : undefined) ??
+        (Object.hasOwn(snapshot.sceneSubpackages, normalized)
+          ? snapshot.sceneSubpackages[normalized]
+          : undefined);
+      if (pkg !== undefined) pkgs.add(pkg);
+      if (normalized.endsWith(".json")) jsonAssets.add(normalized);
+    }
+  }
+
+  return { subpackages: [...pkgs], jsonAssets: [...jsonAssets] };
+}
+
+export interface PlaySubpackageWiring {
+  readonly platformOptions: Pick<
+    EditorPlatformOptions,
+    "subpackages" | "dataFiles" | "codeLoaders" | "codeSubpackages"
+  >;
+  readonly playDocuments: Readonly<Record<string, SceneData>>;
+  readonly scenesInSubpackages?: Readonly<Record<string, string>>;
+}
+
+/**
+ * Builds isolated `PlayRun` platform options and deferred scene maps from a frozen snapshot
+ * so `PlayRun` enforces code, asset, and scene subpackages without affecting `EditView`.
+ */
+export function buildPlaySubpackageWiring(
+  snapshot: Pick<
+    RunDataSnapshot,
+    "subpackages" | "dataFiles" | "assetSubpackages" | "sceneSubpackages"
+  >,
+  allDocuments: Readonly<Record<string, SceneData>>,
+  codeLoaders?: CodeSubpackageLoaders,
+): PlaySubpackageWiring {
+  const sceneSubpackages = snapshot.sceneSubpackages;
+  const hasSceneSubpackages = Object.keys(sceneSubpackages).length > 0;
+  const sceneDataFiles: Record<string, string> = {};
+  const sceneSubpackageEntries: Record<string, string> = {};
+  for (const [sceneFile, pkg] of Object.entries(sceneSubpackages)) {
+    const dataPath = `@scene/${sceneFile}`;
+    sceneSubpackageEntries[dataPath] = pkg;
+    if (Object.hasOwn(allDocuments, sceneFile)) {
+      sceneDataFiles[dataPath] = JSON.stringify(allDocuments[sceneFile]);
+    }
+  }
+  const subpackages: Record<string, string> = {
+    ...snapshot.subpackages,
+    ...snapshot.assetSubpackages,
+    ...sceneSubpackageEntries,
+  };
+  const dataFiles: Record<string, string> = {
+    ...snapshot.dataFiles,
+    ...sceneDataFiles,
+  };
+  const codeSubpackages = codeLoaders ? Object.keys(codeLoaders) : undefined;
+  const playDocuments = hasSceneSubpackages
+    ? Object.fromEntries(
+        Object.entries(allDocuments).filter(
+          ([docFile]) => !Object.hasOwn(sceneSubpackages, docFile),
+        ),
+      )
+    : allDocuments;
+  return {
+    platformOptions: {
+      subpackages,
+      dataFiles,
+      ...(codeLoaders ? { codeLoaders, codeSubpackages } : {}),
+    },
+    playDocuments,
+    ...(hasSceneSubpackages ? { scenesInSubpackages: sceneSubpackages } : {}),
+  };
+}
+
+/**
+ * Keeps any deferred subpackage scenes whose subpackages were already preloaded (e.g. during
+ * `Play Current Scene`) inside `playDocuments` and out of `scenesInSubpackages` so `withSceneData`
+ * never skips nested subpackage scenes loaded before `createGameApp`.
+ */
+export function withPreloadedSubpackages(
+  wiring: PlaySubpackageWiring,
+  allDocuments: Readonly<Record<string, SceneData>>,
+  preloadedSubpackages: ReadonlySet<string>,
+): PlaySubpackageWiring {
+  if (preloadedSubpackages.size === 0 || !wiring.scenesInSubpackages) return wiring;
+  const playDocuments: Record<string, SceneData> = { ...wiring.playDocuments };
+  const remainingScenes: Record<string, string> = {};
+  for (const [sceneFile, pkg] of Object.entries(wiring.scenesInSubpackages)) {
+    if (preloadedSubpackages.has(pkg)) {
+      if (Object.hasOwn(allDocuments, sceneFile)) {
+        playDocuments[sceneFile] = allDocuments[sceneFile]!;
+      }
+    } else {
+      remainingScenes[sceneFile] = pkg;
+    }
+  }
+  return {
+    platformOptions: wiring.platformOptions,
+    playDocuments,
+    ...(Object.keys(remainingScenes).length > 0 ? { scenesInSubpackages: remainingScenes } : {}),
+  };
+}
+
+/**
+ * Wraps `platform.loadSubpackage` and returns the Play `editor.files` plugin so compiled data files
+ * (such as `.skinset.json` in unloaded subpackages) defer until their subpackage loads, while loaded
+ * or root data files apply immediately at startup without triggering premature asset load failures.
+ */
+export function createPlaySubpackageDataFiles(
+  editor: EditorService,
+  basePlatform: PlatformApi,
+  assetSubpackages: Readonly<Record<string, string>>,
+): { readonly platform: PlatformApi; readonly plugin: Plugin } {
+  const loadedSubpackages = new Set<string>();
+  let dataFilesSync: AppDataFiles | null = null;
+  const platform: PlatformApi = Object.assign(Object.create(basePlatform) as PlatformApi, {
+    loadSubpackage: (name: string, onProgress?: Parameters<PlatformApi["loadSubpackage"]>[1]) =>
+      basePlatform.loadSubpackage(name, onProgress).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            loadedSubpackages.add(name);
+            dataFilesSync?.syncSubpackage(name);
+          }),
+        ),
+      ),
+  });
+  const plugin: Plugin = {
+    name: "editor.files",
+    build: (b) => {
+      b.startup((started) => {
+        dataFilesSync = new AppDataFiles(editor, started, false, {
+          subpackageOf: (assetPath) =>
+            Object.hasOwn(assetSubpackages, assetPath) ? assetSubpackages[assetPath] : undefined,
+          isSubpackageLoaded: (pkg) => loadedSubpackages.has(pkg),
+        });
+        dataFilesSync.sync();
+      });
+      b.layer(
+        Layer.effectDiscard(
+          Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              dataFilesSync = null;
+            }),
+          ),
+        ),
+      );
+    },
+  };
+  return { platform, plugin };
+}
+
+/** Browser Editor Play wrapper: binds `PlaySession` to the Viewport rAF loop and selection gizmos. */
+export class PlayRun {
+  readonly speedState = new Store<{ readonly speed: PlaySpeed }>({ speed: 1 });
+  readonly uiDebug: UiDebugController;
+  readonly uiPick: Store<UiPickState>;
+  private readonly session: PlaySession;
+  private readonly shapes: EntityShapes;
+  private entities: ReadonlyMap<string, EntityId> = new Map();
+  private lastClick: Vec2 | null = null;
+  private lastTickMs = nowMs();
+  private frameRequest = 0;
+  private readonly scenes = new Map<string, ResolvedDocument>();
+
+  private constructor(
+    private readonly editor: EditorService,
+    readonly app: App,
+    scope: Scope.Closeable,
+    timeline: Timeline,
+    private readonly log: ConsoleLog,
+    editsStore: PlayEdits,
+    private readonly file: string,
+    readonly from: string | null,
+    private readonly content: Content,
+    readonly snapshot: RunDataSnapshot,
+    sandbox: SandboxHandles,
+    onReconnectLive?: () => void,
+    onRestartLive?: () => void,
+    onReplayNetworkCall?: (record: NetworkCallRecord) => Promise<void> | void,
+    hasProjectServer?: boolean,
+    initialRunEnv?: EditorRunEnvState,
+    uiDebug?: UiDebugController,
+    uiPick?: Store<UiPickState>,
+  ) {
+    this.uiDebug = uiDebug ?? createUiDebug();
+    this.uiPick = uiPick ?? createUiPickStore();
+    const pixel = () => {
+      const render = this.app.tryGet(Render);
+      const [view] = render?.views ?? [];
+      return view ? 1 / Math.hypot(view.matrix.a, view.matrix.b) : 1;
+    };
+    const shown: ShownWorld = {
+      editor,
+      app,
+      get pixel() {
+        return pixel();
+      },
+      get selection() {
+        return editor.ui.state.selection;
+      },
+    };
+    this.shapes = new EntityShapes(
+      shown,
+      app,
+      () => ({ entities: this.entities }),
+      () => editor.running.state.resolved,
+      () => editor.extensions.state,
+    );
+
+    this.session = new PlaySession(
+      {
+        registry: editor.registry,
+        resolveAsset: assetResolver(editor.project, app),
+        ...(hasProjectServer !== undefined ? { hasProjectServer } : {}),
+        ...(initialRunEnv !== undefined ? { initialRunEnv } : {}),
+        sceneAtStart: (f) => this.sceneAtStart(f),
+        currentSceneFile: () => currentScene(this.app.world).file ?? this.file,
+        onLiveUpdated: (resolved, before, edits, entities) => {
+          this.entities = entities;
+          editor.running.set({ resolved, from, before, edits });
+        },
+        onRewindLog: (step) => log.rewinds(step),
+        onReportError: (error) => editor.report(toPlayRuntimeError(error)),
+        onDrawPaused: () => this.drawSelection(),
+        watchedEntities: () => this.editor.ui.state.selection,
+        ...(onReconnectLive ? { onReconnectLive } : {}),
+        ...(onRestartLive ? { onRestartLive } : {}),
+        ...(onReplayNetworkCall ? { onReplayNetworkCall } : {}),
+        closeScope: closeEditorScope,
+      },
+      app,
+      scope,
+      timeline,
+      editsStore,
+      sandbox,
+    );
+  }
+
+  get state(): Store<PlayState> {
+    return this.session.state;
+  }
+
+  get edits() {
+    return this.session.edits;
+  }
+
+  get timeline(): Timeline {
+    return this.session.timeline;
+  }
+
+  get sandboxStorage() {
+    return this.session.sandboxStorage;
+  }
+
+  get sandboxFileStore() {
+    return this.session.sandboxFileStore;
+  }
+
+  get sandboxClipboard() {
+    return this.session.sandboxClipboard;
+  }
+
+  get fakeServices() {
+    return this.session.fakeServices;
+  }
+
+  get saves() {
+    return this.session.saves;
+  }
+
+  get liveDevGuard() {
+    return this.session.liveDevGuard;
+  }
+
+  get dbBridge() {
+    return this.session.dbBridge;
+  }
+
+  get defaultSandboxBackend(): "schema-mock" | "inproc-fullstack" {
+    return this.session.defaultSandboxBackend;
+  }
+
+  get isDisposed(): boolean {
+    return this.session.isDisposed;
+  }
+
+  ghostTrajectory(): GhostTrajectorySnapshot | null {
+    return this.session.ghostTrajectory();
+  }
+
+  clearGhostTrajectory(): void {
+    this.session.clearGhostTrajectory();
+  }
+
+  pausedOverlaps(): PausedOverlapReport {
+    return this.session.pausedOverlaps();
+  }
+
+  pushOutOverlaps(): readonly MtvPushOutResult[] {
+    return this.session.pushOutOverlaps();
+  }
+
+  attachRemoteRoomObserver(observer: RemoteRoomReplayController | null): void {
+    this.session.attachRemoteRoomObserver(observer);
+  }
+
+  isRemoteReadOnly(): boolean {
+    return this.session.isRemoteReadOnly();
+  }
+
+  catchUpRemoteRoom(): boolean {
+    return this.session.catchUpRemoteRoom();
+  }
+
+  attachTwoPlayerSandbox(sandbox: TwoPlayerRollbackSandbox | null): void {
+    this.session.attachTwoPlayerSandbox(sandbox);
+  }
+
+  setTwoPlayerNetworkConditions(conditions: Partial<NetworkSliderConditions>): void {
+    this.session.setTwoPlayerNetworkConditions(conditions);
+  }
+
+  exportRepro(): {
+    readonly bundle: TaktenRepro;
+    readonly json: string;
+    readonly filename: string;
+  } {
+    const logs = this.log.state.state.entries
+      .filter((entry) => entry.place === "play")
+      .slice(-200)
+      .map((entry) => {
+        const step = stepOf(entry);
+        return {
+          level: entry.record.level,
+          ...(step !== null ? { step } : {}),
+          category: entry.record.category.join("."),
+          message: entry.record.message.map(String).join(""),
+        };
+      });
+    const result = this.session.exportRepro(logs);
+    if (result.bundle.masterInputs.truncated || result.bundle.diagnostics.truncated) {
+      this.editor.notices.add({
+        type: "warning",
+        title: t.play.reproTruncatedTitle,
+        description: t.play.reproTruncatedDetail(
+          result.bundle.firstStep,
+          result.bundle.diagnostics.truncated,
+        ),
+      });
+    }
+    return result;
+  }
+
+  /** Begins to play in `scene`, or without one like a player, in `startScene` of `takten.json`. */
+  static async open(
+    editor: EditorService,
+    container: HTMLElement,
+    scene: string | undefined,
+    log: ConsoleLog,
+    edits: PlayEdits,
+    options?: { readonly initialRunEnv?: EditorRunEnvState; readonly repro?: TaktenRepro },
+  ): Promise<PlayRun> {
+    const { project, registry, connection } = editor;
+    const { documents: set, data, assets } = connection.state;
+    const file = scene ?? project.startScene;
+    editor.validDocument(file);
+    updateProjectDocuments(editor, set);
+    const verifiedContent = editor.requireContent();
+    const frozen = freezeRunDataSnapshot(verifiedContent.snapshot);
+    try {
+      return await openScopedEditor((scope) =>
+        Effect.gen(function* () {
+          const wiring = buildPlaySubpackageWiring(frozen, documents, project.codeLoaders);
+          const basePlatform = yield* createPlatform(
+            container,
+            assets,
+            project.generatedFiles,
+            wiring.platformOptions,
+          );
+          const sandboxStorage = createSandboxStorage();
+          const sandboxFileStore = createSandboxFileStore();
+          const sandboxClipboard = createSandboxClipboard();
+          const hashes = yield* Effect.promise(() => runHashes(editor, scene, frozen));
+          const timeline = new Timeline({
+            inputs: project.game.inputs,
+            ...hashes,
+            registry,
+          });
+          const hasProjectServer = project.generatedFiles.some(
+            (f) => f === ".takten/migrations.gen.ts" || f.endsWith("server.ts"),
+          );
+
+          let appRef: App | null = null;
+          let runRef: PlayRun | null = null;
+          const liveDevGuard = createLiveDevGuard({
+            initialState: options?.initialRunEnv ?? defaultRunEnvState(hasProjectServer),
+            currentStep: () => timeline.step,
+            currentEpoch: () => appRef?.timelineEpoch ?? 0,
+            onRecord: () => runRef?.bumpRevision(),
+            onStateChange: () => runRef?.bumpRevision(),
+          });
+
+          const sandboxHttp = createSandboxHttpInterceptor({
+            getRunEnv: () => liveDevGuard.getState(),
+            getRules: () => runRef?.getNetworkRules() ?? [],
+            recordCall: (entry) => liveDevGuard.recordCall(entry),
+          });
+          const baseGuardedHttpSend = liveDevGuard.guardHttpSend(basePlatform.httpSend);
+          const guardedHttpSend: PlatformApi["httpSend"] = (request) =>
+            sandboxHttp.tryHttpSend(request) ?? baseGuardedHttpSend(request);
+          const guardedConnectSocket = liveDevGuard.guardConnectSocket(basePlatform.connectSocket);
+          const sandboxed = wrapPlatformWithSandbox(basePlatform, {
+            storage: sandboxStorage,
+            fileStore: sandboxFileStore,
+            clipboard: sandboxClipboard,
+            httpSend: guardedHttpSend,
+            connectSocket: guardedConnectSocket,
+          });
+          const dbBridge = createSandboxDbBridge({
+            postControl: (cmd, signal) =>
+              editor.service.post("/_sandbox/ctl", cmd, signal) as Promise<SandboxControlResult>,
+            onSnapshot: () => runRef?.bumpRevision(),
+          });
+          const { platform: playPlatform, plugin: dataFiles } = createPlaySubpackageDataFiles(
+            editor,
+            sandboxed.platform,
+            frozen.assetSubpackages,
+          );
+          const loaded = new Set<string>();
+          if (scene !== undefined) {
+            const visitedScenes = new Set<string>([file]);
+            const { subpackages: directPkgs, jsonAssets } = collectRequiredSubpackagesForScene(
+              file,
+              documents,
+              frozen,
+            );
+            const pendingPkgs = [...directPkgs];
+            const scannedJson = new Set<string>();
+            const pendingJson = [...jsonAssets];
+            while (pendingPkgs.length > 0 || pendingJson.length > 0) {
+              if (pendingPkgs.length > 0) {
+                const pkg = pendingPkgs.pop()!;
+                if (!loaded.has(pkg)) {
+                  loaded.add(pkg);
+                  yield* playPlatform.loadSubpackage(pkg).pipe(Effect.ignore);
+                }
+                continue;
+              }
+              const jsonPath = pendingJson.pop()!;
+              if (scannedJson.has(jsonPath)) continue;
+              scannedJson.add(jsonPath);
+              const text = yield* playPlatform
+                .fetchText(jsonPath)
+                .pipe(Effect.catch(() => Effect.succeed<string | null>(null)));
+              if (!text) continue;
+              try {
+                const parsed = JSON.parse(text) as unknown;
+                const strings = new Set<string>();
+                extractAssetStrings(parsed, strings);
+                for (const rawStr of strings) {
+                  const candidates = new Set([
+                    rawStr,
+                    normalizeAssetPath(rawStr),
+                    resolveRelativeJsonAsset(jsonPath, rawStr),
+                  ]);
+                  for (const s of candidates) {
+                    const pkg = Object.hasOwn(frozen.assetSubpackages, s)
+                      ? frozen.assetSubpackages[s]
+                      : Object.hasOwn(frozen.subpackages, s)
+                        ? frozen.subpackages[s]
+                        : Object.hasOwn(frozen.sceneSubpackages, s)
+                          ? frozen.sceneSubpackages[s]
+                          : undefined;
+                    if (pkg !== undefined && !loaded.has(pkg)) pendingPkgs.push(pkg);
+                    if (s.endsWith(".json") && !scannedJson.has(s)) pendingJson.push(s);
+                    if (
+                      s.endsWith(".scene") &&
+                      !visitedScenes.has(s) &&
+                      Object.hasOwn(documents, s)
+                    ) {
+                      visitedScenes.add(s);
+                      const nested = collectRequiredSubpackagesForScene(s, documents, frozen);
+                      for (const nestedPkg of nested.subpackages) {
+                        if (!loaded.has(nestedPkg)) pendingPkgs.push(nestedPkg);
+                      }
+                      for (const nestedJson of nested.jsonAssets) {
+                        if (!scannedJson.has(nestedJson)) pendingJson.push(nestedJson);
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // Ignore non-JSON payloads.
+              }
+            }
+          }
+          const effectiveWiring = withPreloadedSubpackages(wiring, documents, loaded);
+          const sandboxPlugin: Plugin = {
+            name: "editor.sandbox",
+            build(b) {
+              if (!b.hasService(FakeServicesControl)) {
+                const fake = fakeServices();
+                const overrideBuilder = Object.assign(Object.create(b), {
+                  provide: b.override.bind(b),
+                });
+                fake.build(overrideBuilder as Parameters<Plugin["build"]>[0]);
+              }
+              b.startup((started) => {
+                if (started.tryGet(Assets)) started.pinSceneAssets();
+              });
+              b.layer(
+                Layer.effectDiscard(
+                  Effect.gen(function* () {
+                    const regOpt = yield* Effect.serviceOption(SandboxRegistry);
+                    if (Option.isSome(regOpt)) {
+                      const reg = regOpt.value;
+                      const cleanups = [
+                        reg.register(sandboxStorage),
+                        reg.register(sandboxFileStore),
+                        reg.register(sandboxClipboard),
+                      ];
+                      yield* Effect.addFinalizer(() =>
+                        Effect.sync(() => {
+                          for (const unregister of cleanups) unregister();
+                        }),
+                      );
+                    }
+                    if (typeof globalThis.fetch === "function") {
+                      const restoreFetch = installSandboxFetchGuard(sandboxHttp, globalThis);
+                      yield* Effect.addFinalizer(() => Effect.sync(restoreFetch));
+                    }
+                  }),
+                ),
+              );
+            },
+          };
+
+          const uiDebug = createUiDebug();
+          const uiPick = createUiPickStore();
+          const game = yield* createGameApp(project.game, {
+            app: {
+              ...(options?.repro !== undefined ? { seed: options.repro.seed } : {}),
+              defaultPlugins: [savesPlugin({ sandbox: true })],
+            },
+            plugins: [
+              logPlugin,
+              dataFiles,
+              ...timeline.plugins,
+              editorDebugPlugin(playPlatform, { uiDebug }),
+              uiPickOverlayPlugin(uiDebug, uiPick),
+              sandboxPlugin,
+            ],
+            documents: effectiveWiring.playDocuments,
+            ...(effectiveWiring.scenesInSubpackages
+              ? { scenesInSubpackages: effectiveWiring.scenesInSubpackages }
+              : {}),
+            startScene: file,
+            asked: scene !== undefined,
+            names: registry.nameLists,
+            playedByCode: project.playedByCode,
+            ...(verifiedContent.meta.tables.length > 0 || Object.keys(frozen.mainTables).length > 0
+              ? { tablesData: frozen.mainTables }
+              : {}),
+            ...(frozen.sourceLocale !== null && frozen.sourceCatalog !== null
+              ? {
+                  i18nSourceCatalog: {
+                    locale: frozen.sourceLocale,
+                    catalog: frozen.sourceCatalog,
+                  },
+                }
+              : {}),
+          }).pipe(Effect.provideService(Platform, playPlatform));
+
+          log.configure();
+          appRef = game.app;
+          const appAssets = game.app.tryGet(Assets);
+          if (appAssets) {
+            yield* appAssets
+              .whenLoaded()
+              .pipe(
+                Effect.catch((error) =>
+                  Effect.sync(() => editor.report(toPlayRuntimeError(error))),
+                ),
+              );
+          }
+          const { file: from } = editor.ui.state;
+          const content = { documents: set, data };
+          const replayNetworkCall = async (record: NetworkCallRecord): Promise<void> => {
+            const headers: Record<string, string> = record.idempotencyKey
+              ? { "Idempotency-Key": record.idempotencyKey }
+              : {};
+            if (record.channel === "HttpApi") {
+              const url = record.tag.replace(/^(GET|POST|PUT|PATCH|DELETE)\s+/, "");
+              const method = record.method ?? "POST";
+              if (method === "PATCH") {
+                const body =
+                  typeof record.payload === "string"
+                    ? record.payload
+                    : JSON.stringify(record.payload ?? {});
+                await sandboxHttp.executeForFetch({ url, method, data: body });
+                return;
+              }
+              await runEditorPromise(
+                guardedHttpSend(
+                  method === "GET" || method === "DELETE"
+                    ? { url, method, header: headers }
+                    : {
+                        url,
+                        method,
+                        header: headers,
+                        data:
+                          typeof record.payload === "string"
+                            ? record.payload
+                            : JSON.stringify(record.payload ?? {}),
+                      },
+                ).pipe(Effect.ignore),
+              );
+              return;
+            }
+            if (record.channel === "RoomPacket") {
+              if (
+                !liveDevGuard.guardOutboundPacket({
+                  tag: record.tag,
+                  payload: record.payload,
+                })
+              ) {
+                return;
+              }
+              liveDevGuard.recordCall({
+                channel: "RoomPacket",
+                tag: record.tag,
+                payload: record.payload,
+                ok: false,
+                dryRun: false,
+                durationMs: 0,
+                errorTag: "ReplayUnsupported",
+                errorMessage: "WebSocket packet replay requires an active live socket.",
+              });
+              return;
+            }
+            const interceptExit = await runEditorPromise(
+              Effect.exit(
+                liveDevGuard.interceptRpcCall({
+                  tag: record.tag,
+                  payload: record.payload,
+                  ...(record.channel === "Stream" ? { channel: "Stream" } : { channel: "Unary" }),
+                  headers,
+                  ...(record.idempotencyKey ? { idempotencyKey: record.idempotencyKey } : {}),
+                }),
+              ),
+            );
+            if (Exit.isFailure(interceptExit)) return;
+            if (liveDevGuard.getState().mode === "live-dev") {
+              liveDevGuard.recordCall({
+                channel: record.channel,
+                tag: record.tag,
+                payload: record.payload,
+                ok: false,
+                dryRun: false,
+                durationMs: 0,
+                errorTag: "LiveDevReplayUnavailable",
+                errorMessage:
+                  "RPC replay targets the sandbox endpoint and is disabled in Live Dev mode.",
+                ...(record.idempotencyKey !== undefined && {
+                  idempotencyKey: record.idempotencyKey,
+                }),
+              });
+              return;
+            }
+            const rpcRes = (await editor.service
+              .post("/_sandbox/rpc", {
+                tag: record.tag,
+                payload: record.payload,
+                timelineEpoch: game.app.timelineEpoch,
+                headers,
+              })
+              .catch((err) => ({
+                ok: false,
+                durationMs: 0,
+                sqlDurationMs: 0,
+                errorTag: "ReplayError",
+                errorMessage: err instanceof Error ? err.message : String(err),
+              }))) as {
+              readonly ok: boolean;
+              readonly value?: unknown;
+              readonly durationMs?: number;
+              readonly sqlDurationMs?: number;
+              readonly errorTag?: string;
+              readonly errorMessage?: string;
+            };
+            liveDevGuard.recordCall({
+              channel: record.channel,
+              tag: record.tag,
+              payload: record.payload,
+              response: rpcRes.value,
+              ok: rpcRes.ok,
+              dryRun: false,
+              durationMs: rpcRes.durationMs ?? 0,
+              ...(rpcRes.sqlDurationMs !== undefined && { sqlDurationMs: rpcRes.sqlDurationMs }),
+              ...(rpcRes.errorTag !== undefined && { errorTag: rpcRes.errorTag }),
+              ...(rpcRes.errorMessage !== undefined && { errorMessage: rpcRes.errorMessage }),
+              ...(record.idempotencyKey !== undefined && { idempotencyKey: record.idempotencyKey }),
+            });
+          };
+
+          const run = new PlayRun(
+            editor,
+            game.app,
+            scope,
+            timeline,
+            log,
+            edits,
+            file,
+            from,
+            content,
+            frozen,
+            {
+              storage: sandboxStorage,
+              fileStore: sandboxFileStore,
+              clipboard: sandboxClipboard,
+              liveDevGuard,
+              dbBridge,
+            },
+            undefined,
+            undefined,
+            replayNetworkCall,
+            hasProjectServer,
+            options?.initialRunEnv,
+            uiDebug,
+            uiPick,
+          );
+          runRef = run;
+          if (options?.repro) {
+            const repro = options.repro;
+            if (repro.contentHash !== hashes.contentHash || repro.codeHash !== hashes.codeHash) {
+              editor.notices.add({
+                type: "warning",
+                title: t.play.reproMismatchTitle,
+                description: t.play.reproMismatchDetail(repro.sceneFile),
+              });
+            }
+            const recording = decodeTaktenReproRecording(repro);
+            run.session.importReproRecording(repro, recording);
+          } else {
+            run.registerSeekHook(async (ctx) => {
+              const restored = await dbBridge.restoreForSeek(
+                ctx.targetStep,
+                ctx.timelineEpoch,
+                ctx.signal,
+              );
+              // What the devtools show of it follows when it comes: the run does not wait for a view.
+              if (restored) {
+                void dbBridge.inspectStep(ctx.targetStep).catch((error) => {
+                  if (!run.isDisposed) editor.report(error);
+                });
+              }
+            });
+            void dbBridge
+              .resetRun(crypto.randomUUID(), 1, game.app.timelineEpoch)
+              .then(() => dbBridge.inspectStep(0))
+              .catch((error) => {
+                if (!run.isDisposed) {
+                  editor.report(error);
+                }
+              });
+          }
+          run.tick();
+          return run;
+        }),
+      );
+    } catch (error) {
+      throw toPlayRuntimeError(error);
+    }
+  }
+
+  registerSeekHook(hook: PrepareSeekHook): () => void {
+    return this.session.registerSeekHook(hook);
+  }
+
+  whenSeekReady(): Promise<void> {
+    return this.session.whenSeekReady();
+  }
+
+  setEditScope(mode: EditScopeMode): void {
+    this.session.setEditScope(mode);
+  }
+
+  switchToLiveDev(): void {
+    this.session.switchToLiveDev();
+  }
+
+  switchToSandbox(rpcBackend: "schema-mock" | "inproc-fullstack"): void {
+    this.session.switchToSandbox(rpcBackend);
+  }
+
+  reconnectLiveDev(): boolean {
+    return this.session.reconnectLiveDev();
+  }
+
+  restartLiveDev(): void {
+    this.session.restartLiveDev();
+  }
+
+  replayNetworkCall(record: NetworkCallRecord): Promise<void> {
+    return this.session.replayNetworkCall(record);
+  }
+
+  getNetworkRules(): readonly NetworkEndpointRule[] {
+    return this.session.getNetworkRules();
+  }
+
+  upsertNetworkRule(rule: NetworkEndpointRule): void {
+    this.session.upsertNetworkRule(rule);
+  }
+
+  removeNetworkRule(tag: string): void {
+    this.session.removeNetworkRule(tag);
+  }
+
+  captureDbCheckpoint(): Promise<void> {
+    return this.session.captureDbCheckpoint();
+  }
+
+  refreshDbInspect(): Promise<void> {
+    return this.session.refreshDbInspect();
+  }
+
+  getServicePresets(): Readonly<Partial<Record<PlatformContractId, ServiceOutcomePreset>>> {
+    return this.session.getServicePresets();
+  }
+
+  applyServicePreset(contractId: PlatformContractId, preset: ServiceOutcomePreset): void {
+    this.session.applyServicePreset(contractId, preset);
+  }
+
+  bumpRevision(): void {
+    this.session.bumpRevision();
+  }
+
+  clearStorageFaultsAndReset(): void {
+    this.session.clearStorageFaultsAndReset();
+  }
+
+  get speed(): PlaySpeed {
+    return this.speedState.state.speed;
+  }
+
+  setSpeed(speed: PlaySpeed): void {
+    if (this.speedState.state.speed === speed) return;
+    this.speedState.set({ speed });
+  }
+
+  pause(): void {
+    this.session.pause();
+  }
+
+  resume(): void {
+    this.lastTickMs = nowMs();
+    this.session.resume();
+  }
+
+  stepOnce(): StepFault | null {
+    return this.session.stepOnce();
+  }
+
+  /** Steps of a second of the game. */
+  get stepRate(): number {
+    return this.app.options.stepRate ?? 60;
+  }
+
+  canStepBackward(): boolean {
+    if (this.isRemoteReadOnly()) return false;
+    const { step, first, end } = this.timeline;
+    return end > first && step > first && step > 0;
+  }
+
+  /**
+   * `count` steps forward, or back with a negative one. One step forward is played so that it can be heard; more of
+   * them are jumped over as far as they are recorded, and played from there.
+   */
+  stepBy(count: number): StepFault | null {
+    const { step, first, end } = this.timeline;
+    if (count < 0) return this.canStepBackward() ? this.seek(Math.max(first, step + count)) : null;
+    const recorded = count > 1 ? Math.min(count, end - step) : 0;
+    if (recorded > 0) {
+      const fault = this.seek(step + recorded);
+      if (fault) return fault;
+    }
+    for (let played = recorded; played < count; played++) {
+      const fault = this.stepOnce();
+      if (fault) return fault;
+    }
+    return null;
+  }
+
+  stepFrame(dtSeconds?: number): void {
+    const now = nowMs();
+    const rawDt = dtSeconds ?? Math.min(0.25, Math.max(0, (now - this.lastTickMs) / 1000));
+    this.lastTickMs = now;
+    this.session.stepFrame(scalePlayFrameDt(rawDt, this.speedState.state.speed));
+  }
+
+  seek(step: number): StepFault | null {
+    return this.session.seek(step);
+  }
+
+  seekAsync(step: number): Promise<StepFault | null> {
+    return this.session.seekAsync(step);
+  }
+
+  requestSeek(step: number): void {
+    this.session.requestSeek(step);
+  }
+
+  beginScrub(): void {
+    this.session.beginScrub();
+  }
+
+  endScrub(): void {
+    this.session.endScrub();
+  }
+
+  select(x: number, y: number, click: { readonly add: boolean; readonly clicks: number }): void {
+    const { editor, shapes, lastClick, from } = this;
+    const render = this.app.tryGet(Render);
+    if (!render) return;
+    if (from !== null) editor.open(from, { recordHistory: false });
+    const isSamePlace =
+      lastClick !== null && Math.hypot(x - lastClick.x, y - lastClick.y) <= CLICK_RANGE;
+    this.lastClick = { x, y };
+    const at = render.screenToWorld(x, y);
+    selectAt({ editor, shapes }, { ...at, ...click, isSamePlace }, editor.ui.state.selection);
+    this.session.setGhostWatchedEntities(editor.ui.state.selection);
+  }
+
+  dispose(): void {
+    if (typeof cancelAnimationFrame === "function" && this.frameRequest !== 0) {
+      cancelAnimationFrame(this.frameRequest);
+    }
+    this.uiPick.set({ active: false, hoveredId: null, selectedId: null });
+    this.uiDebug.setTarget(undefined, undefined);
+    this.editor.running.set({ resolved: null, from: null, before: null, edits: null });
+    this.session.dispose();
+  }
+
+  private readonly tick = (): void => {
+    if (this.session.isDisposed) return;
+    this.frameRequest = requestAnimationFrame(this.tick);
+    this.stepFrame();
+  };
+
+  private drawSelection(): void {
+    const render = this.app.tryGet(Render);
+    if (!render) return;
+    this.session.setGhostWatchedEntities(this.editor.ui.state.selection);
+    const [view] = render.views;
+    const pixel = view ? 1 / Math.hypot(view.matrix.a, view.matrix.b) : 1;
+    drawGhostTrajectory(render.debug, this.session.ghostTrajectory(), pixel);
+    drawPhysicsOverlaps(render.debug, this.session.pausedOverlaps(), pixel);
+    const open = this.editor.document;
+    if (open.kind !== "ok" || !open.live) return;
+    for (const id of this.editor.selected.map((entity) => entity.id)) {
+      const corners = this.shapes.frame(id);
+      if (!corners) continue;
+      const points = corners.flatMap(({ x, y }) => [x, y]);
+      render.debug.path(points, true, { color: canvasColor.accent, width: 2 });
+    }
+  }
+
+  private sceneAtStart(file: string): ResolvedDocument {
+    let scene = this.scenes.get(file);
+    if (!scene) {
+      scene = resolveDocument(this.content.documents, this.editor.registry, file);
+      this.scenes.set(file, scene);
+    }
+    return scene;
+  }
+
+  isOutdated(now: Content): boolean {
+    const differs = <T>(a: ReadonlyMap<string, T>, b: ReadonlyMap<string, T>) =>
+      a !== b && (a.size !== b.size || [...a].some(([file, content]) => b.get(file) !== content));
+    return differs(this.content.documents, now.documents) || differs(this.content.data, now.data);
+  }
+}

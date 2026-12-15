@@ -1,0 +1,82 @@
+{
+  "entities": {
+    "camera": {
+      "Camera2D": {
+        "active": true
+      },
+      "Transform2D": {
+        "x": 320,
+        "y": 256
+      }
+    },
+    "floor": {
+      "TileLayer": {
+        "collision": false,
+        "index": 0,
+        "layer": "ground",
+        "map": "arena.tilemap.json"
+      },
+      "Transform2D": {}
+    },
+    "gem-1": {
+      "Gem": {
+        "value": 1
+      },
+      "Sprite": {
+        "layer": "actors",
+        "texture": "gem.png"
+      },
+      "Transform2D": {
+        "x": 320,
+        "y": 256
+      }
+    },
+    "gem-2": {
+      "Gem": {
+        "value": 1
+      },
+      "Sprite": {
+        "layer": "actors",
+        "texture": "gem.png"
+      },
+      "Transform2D": {
+        "x": 448,
+        "y": 256
+      }
+    },
+    "hero": {
+      "CharacterController2D": {
+        "upY": 0
+      },
+      "Collider2D": {
+        "layer": "hero",
+        "mask": "wall",
+        "radius": 20,
+        "shape": "circle"
+      },
+      "Hero": {},
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Sprite": {
+        "layer": "actors",
+        "texture": "hero.png"
+      },
+      "Transform2D": {
+        "x": 192,
+        "y": 256
+      },
+      "Velocity2D": {}
+    },
+    "walls": {
+      "TileLayer": {
+        "collision": true,
+        "index": 1,
+        "layer": "ground",
+        "map": "arena.tilemap.json",
+        "zIndex": 2
+      },
+      "Transform2D": {}
+    }
+  }
+}

@@ -1,0 +1,374 @@
+# @takten/editor
+
+The visual editor: a page in the browser and the local service behind it.
+
+```bash
+takten editor [dir] [--port 4310]
+```
+
+It prints a link. The part behind `#` is the right to change the project, new for every run.
+
+## How it fits together
+
+```text
+browser page                             local service (Bun, Effect)
+  EditorService (EditorServiceKey)         EditSession of @takten/commands
+  SessionClient  <----- WebSocket ----->   @takten/session: loads, saves, conflicts
+  edit view, play run: the game's App      @takten/editor: page, code, assets
+```
+
+- Every change is a command that runs in the service. The page has no other way to write, and never sees a file.
+- The page contains the project's own code: `registry` from `src/authoring.ts`, and `configure` and `inputs` from the entry module.
+- The edit view and the running game are made from the documents and thrown away. Neither is ever saved.
+- When code changes, the page reloads. If components changed and there are unsaved edits, that waits until they are saved, because they might not fit the new components. The undo steps are gone after that.
+
+The socket protocol is described in [../session/README.md](../session/README.md).
+
+| Folder                 | What                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `src/index.ts`         | The `takten editor` command. Loads the rest only when it runs.                                          |
+| `src/page.ts`          | Bundles the page, serves it, follows changes of code and assets.                                        |
+| `src/styles.ts`        | Compiles the StyleX styles for the page.                                                                |
+| `src/query.ts`         | The query language of the entity list: `Collider2D & !Sprite`, `Health.max > 40`.                       |
+| `src/client/editor.ts` | `EditorServiceKey`: what is open and selected, running commands, extension points.                      |
+| `src/client/api.ts`    | Everything that plugins may import.                                                                     |
+| `src/client/panels/`   | Entities, components, problems, history.                                                                |
+| `src/client/assets/`   | Kinds of files: their names, icons and pictures, new ones, and what they become where they are dropped. |
+| `src/client/layout/`   | Where panels are: presets, moving, splitting, windows of their own.                                     |
+| `src/client/console/`  | What the editor, the edit view and the game log.                                                        |
+| `src/client/viewport/` | The edit view and the types for its tools.                                                              |
+| `src/client/play/`     | Running, recording and scrubbing the game.                                                              |
+| `src/ui/`              | Every control, and the tokens for colours, sizes and motion.                                            |
+| `src/plugins/`         | One folder for each feature; `transform` has the move, rotate and scale tools.                          |
+
+## Extending it
+
+A built-in plugin is an Effect `ToolPlugin` (`definePlugin`) in its own folder in `src/plugins`, registered in `src/plugins/index.ts`. It imports only `../../client/api`, `effect`, the controls of `../../ui` and the tokens of `../../ui/tokens.stylex`. Whatever it adds is registered into the plugin's Effect `Scope` and disappears automatically when unloaded. The built-in panels and tools use the same calls; `src/plugins/transform` is a complete example.
+
+### Project-level editor plugins and custom inspectors
+
+Consuming projects can register custom panels, custom component inspectors, custom document/table/asset inspectors, and UI style writeback adapters by adding `plugins/editor.tsx` (or `plugins/editor.ts`, `plugins/editor/index.tsx`, `plugins/editor/index.ts`) inside the project root. Files in `plugins/` are covered by `.takten/tsconfig.plugins.json`, excluded from game builds, and automatically loaded into the browser editor when present.
+
+```tsx
+// plugins/editor.tsx
+import { Effect, Layer } from "effect";
+import {
+  definePlugin,
+  EditorServiceKey,
+  useEditor,
+  type ComponentCardProps,
+  type DocumentInspectorProps,
+} from "@takten/editor/api";
+import { Button, FieldList, FieldRow } from "@takten/editor/ui";
+
+function HealthCard({ entities, file, live }: ComponentCardProps) {
+  const editor = useEditor();
+  return (
+    <FieldList>
+      <FieldRow>
+        <span>{`${entities.length} selected in ${file}${live ? " (live)" : ""}`}</span>
+        {!live && (
+          <Button
+            onClick={() =>
+              void editor.run("component.set", {
+                file,
+                entity: entities[0]!,
+                component: "Health",
+                fields: { max: 100 },
+              })
+            }
+          >
+            Reset Max
+          </Button>
+        )}
+      </FieldRow>
+    </FieldList>
+  );
+}
+
+function BalanceTableInspector({ file }: DocumentInspectorProps) {
+  return <div>{`Custom summary for ${file}`}</div>;
+}
+
+export const editorPlugins = [
+  definePlugin({
+    name: "project-tools",
+    requires: [EditorServiceKey],
+    layer: () =>
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          const editor = yield* EditorServiceKey;
+          const owner = "project-tools";
+          yield* editor.panel(
+            {
+              id: "project.notes",
+              title: "Project Notes",
+              icon: "info",
+              area: "right",
+              render: () => <div>Project overview</div>,
+            },
+            owner,
+          );
+          yield* editor.componentCard({ component: "Health", render: HealthCard }, owner);
+          yield* editor.documentInspector(
+            {
+              id: "project.balance-table",
+              title: "Balance Summary",
+              target: "asset",
+              matches: (path) => path.endsWith(".csv"),
+              render: BalanceTableInspector,
+            },
+            owner,
+          );
+        }),
+      ),
+  }),
+];
+```
+
+Each project plugin loads in an isolated Effect `Scope`, and custom panel/inspector renderers are wrapped in `PluginErrorBoundary`. Invalid registrations, colliding IDs, load-time failures, and compile errors in `plugins/editor.*` report explicit diagnostics to `editor.pluginDiagnostics` (shown in the Problems panel and error notices) without crashing the rest of the editor.
+
+```tsx
+import { Effect, Layer } from "effect";
+
+import { definePlugin, EditorServiceKey, fieldHandles } from "../../client/api";
+
+export const lightPlugin = definePlugin({
+  name: "editor-light",
+  requires: [EditorServiceKey],
+  layer: () =>
+    Layer.effectDiscard(
+      Effect.gen(function* () {
+        const editor = yield* EditorServiceKey;
+        const owner = "editor-light";
+        // A dot at the edge of the light. Dragging it is one undo step, and the range can be typed beside it.
+        yield* editor.viewportHandles(
+          fieldHandles("PointLight2D", ({ viewport, id, number }) => {
+            const at = viewport.matrix(id);
+            if (!at) return [];
+            return [
+              {
+                at: { x: at.tx + number("range"), y: at.ty },
+                cursor: "ew-resize",
+                shows: { fields: ["range"] },
+                fieldsAt: ({ x, y }) => ({
+                  range: Math.round(Math.hypot(x - at.tx, y - at.ty)),
+                }),
+              },
+            ];
+          }),
+          owner,
+        );
+        yield* editor.action(
+          {
+            id: "light.off",
+            title: "Turn off selected light",
+            shortcut: "Mod+L",
+            menu: "entity",
+            run: () => editor.runAll("component.set", [/* commands */]),
+          },
+          owner,
+        );
+      }),
+    ),
+});
+```
+
+| Call                                                                      | Adds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `editor.panel({ id, title, icon, area, render })`                         | A tab that starts at the `left`, `right` or `bottom`; the user can move it. With `when` it is a tool: only there while that is true, e.g. while a tile layer is selected. `badge` shows something next to its title. While `empty` is true, an open place with nothing else folds to its tab. `ownScroll` is for a panel that scrolls its parts itself. A panel can be in a window of its own, so use `ownerDocument` instead of `document`.                                                                                                                                                             |
+| `editor.componentCard({ component, render })`                             | Replaces the generated fields of one component. `render` receives `{ component, entities, file, live }`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `editor.documentInspector({ id, title, target, order, matches, render })` | Registers a custom document, table, data-file, or asset inspector. `target: "asset"` (default) adds a section inside Assets Details; `"view"` overrides the center document view for matching files; `"both"` provides both.                                                                                                                                                                                                                                                                                                                                                                             |
+| `editor.uiWriteback({ id, title, order, canWriteBack, writeBack })`       | Registers a pluggable source-writeback adapter for active Play-mode UI Inspector style overrides.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `editor.action({ id, title, shortcut, menu, tool, blocked, run })`        | An entry of the command palette, with a shortcut. `menu: "entity"` also adds it to the context menu. With `tool` it only exists while that tool is active, and its shortcut wins over the same one elsewhere. `blocked` returns what is missing while it cannot be used, e.g. `Select an entity first`. With `deletes` the palette never offers it first, unless the search names the deletion.                                                                                                                                                                                                          |
+| `editor.viewportTool({ id, title, icon, create })`                        | A tool in the bar of the viewport. `when` names a component the selection must have, `options` renders its settings in the bar.                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `editor.viewportHandles({ component, create })`                           | Something to drag in the viewport while the selection has the component, with any tool. `fieldHandles(component, handlesOf)` makes it from fields of one selected entity, for the tool that selects; `src/plugins/handles` has those of the engine. `canvasHandles` is for what is not a field, see "The canvas". Several plugins can have handles for the same component.                                                                                                                                                                                                                               |
+| `editor.entityBounds({ component, rect, hit, background })`               | What is special about the size of entities with the component; the rest follows from what they draw. `hit` leaves out empty parts, `background` is for what fills the level.                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `editor.entityOutline({ component, outlines, always })`                   | Shows what the game does not draw: the frame of a camera, the range of a light.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `editor.entityIcon({ component, icon, when, always })`                    | What an entity with the component is, in lists and on the canvas if nothing else shows where it is. `when` limits it to some values, e.g. to colliders that are sensors. If several fit an entity, the one that was added last counts.                                                                                                                                                                                                                                                                                                                                                                   |
+| `editor.fileKind({ files, asset, title, icon, view, create, place })`     | Everything about one kind of file, see "Files" below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `editor.dataFiles({ suffix, compiled, apply, valueName })`                | Hands unsaved data files to the edit view and the running game; with `compiled` also saved ones, because the game only loads what is compiled from them. `valueName(path)` gives the title and unit of a value, for the history; `describe(commands)` says what commands of its own did, e.g. where somebody painted.                                                                                                                                                                                                                                                                                    |
+| `editor.fieldControl({ fits, render, locked })`                           | A small control at the end of the name of a field in the inspector, e.g. nine places to choose an anchor from. `fits(component, fields)` says for which lines; `render` gets the selected `entities` and `set(values)`, which changes all of them as one undo step, or the running game. Two fields in one line, such as `anchorX` and `anchorY`, come together. `locked(entity, component, field)` returns why a field can't be changed now, or null: the inspector shows it read only with the reason, and the canvas has no handle or tool that would change it (`editor.lockOf` asks every control). |
+| `editor.listItems({ component, field, names })`                           | Names for the numbers of a list that a system writes, e.g. the parameters of a state machine.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+
+To read: `editor.document` (the open document with its prefabs expanded, or the running game), `editor.selected` (the selected entities in it), `editor.ui` (file, selection), `editor.connection.state` (all documents, data files, history, status). In React use the hooks in `src/client/hooks.ts`.
+
+To change: `editor.run(name, input)` for one command, `editor.runAll(label, commands)` for several as one undo step, `editor.drag(label)` for something that goes through many values, finished with `editor.commit`, and `commandGesture` for a drag on the canvas. Each tells the user if the service refuses; throw a `UserError` for what cannot work in the first place. `editor.open(file)` and `editor.showPanel(id)` change what is shown; `editor.goTo(file, entities, focus)` leads to entities and one of their fields, e.g. from a problem.
+
+While a game runs, `editor.document` is `live` and has the values of the game. `editor.running.state.edits` sets them there, with undo steps of its own: `set` for one change, `drag` for one that goes through many values, `canSet` for what is possible. Commands still change the documents, which the running game does not see.
+
+Something that `save` cannot write yet, e.g. a row that is not filled in, belongs into `editor.unfinished` with what is missing: the file then counts as unsaved, and saving says why it was left out.
+
+Files of the assets folder have two names: `assets/maps/cave.tilemap.json` for commands, `data` and `open`, and `maps/cave.tilemap.json` in components and the game. `editor.assetPathOf(file)` and `editor.assetFileOf(path)` translate.
+
+## Files
+
+What the editor knows about a kind of file stands in one place, and fields, the canvas, the entity list, the palette and the list of documents follow it. `src/client/assets/kinds.ts` has those without tools of their own, such as images and sounds; the others are in their plugins.
+
+```tsx
+editor.fileKind({
+  files: ".particle.json", // how they end, or a pattern
+  asset: "particle", // what fields that name one call it
+  title: t.particles.title,
+  icon: "particles",
+  view: EffectView, // opens them in the place of the viewport
+  create: {
+    path: editor.assetFileOf("particles/effect"), // a number is added if it is taken
+    templates: [{ title: t.files.empty, document: NEW_EFFECT }],
+  },
+  place: (effect) => [{ preset: "particles/emitter", components: { ParticleEmitter: { effect } } }],
+});
+```
+
+- Each of the `templates` becomes a command of the palette and an entry of the fields that can name such a file. From a field, the file and the value are one undo step. `createFile(editor, kind, template)` makes one and opens it, or names it in a notice if its kind has no `view`. Files that need answers first have a `form` instead, which makes and opens the file itself.
+- `place` says what a file becomes in a scene or prefab. `placeFiles(editor, files, { at, parent })` puts several beside each other as one undo step, and `canPlace` says whether that works now. `createEntities` is the same for anything else that makes entities.
+- To drag files, call `dragFiles(event, ["assets/torch.png"])` in `onDragStart` of something `draggable`. The canvas, the rows of the entity list and the fields take them. `useFileDrop(accepts, onDrop)` is for another place that does: spread its `handlers`, and outline it while `isOver`. Files are named as in the project, `assets/torch.png` and not `torch.png`.
+- `AssetField` chooses a file, with pictures, new ones and drops. `assetNames(editor)` has every file of the assets folder, also what is not saved yet; `assetsOfKind(editor, "texture")` those of one kind.
+- `framesOf` cuts an image into columns and rows, `sheetOf` finds them again in a list of frames, and `SheetRows` are the two fields for that.
+
+## The canvas
+
+`Viewport` and the types of tools and handles are in `src/client/viewport/types.ts`. The world in `viewport.app` is made from the documents and never saved, and its entities can be replaced after each change, so ask for them by id every time. A tool may change how something looks there (dim the other layers): set it in `draw`, which runs every frame, and put it back in `dispose`. Anything else goes through a command.
+
+A tool or handle shows the values it changes beside it with `viewport.showValues`, or `showTransform` for position, rotation and scale. They are the fields of the inspector, and a digit typed on the canvas goes into the first one. `viewport.overlay` draws for as long as a drag lasts. `viewport.boxesBeside(ids)` is what a drag can line up with.
+
+Handles for something else than fields, e.g. the points of a data file, come from `canvasHandles`. Look, reach, dragging and undo are the same, but each says which commands it runs and what stands beside it:
+
+```tsx
+editor.viewportHandles(
+  canvasHandles("PathFollow", ({ viewport, value }) => {
+    const file = editor.assetFileOf(String(value("path")));
+    const matrix = /* from the space of the points to the world */;
+    return pointsOf(file).map((point, index) => ({
+      at: toWorld(matrix, point.x, point.y),
+      cursor: "move",
+      label: "data.set", // name of the undo step, as in `t.command`
+      tag: { content: tagOf(index) }, // a component with a `FieldRow alone="two"`, or fields like `fieldHandles`
+      commandsAt: (pointer) => {
+        const { x, y } = pointIn(viewport, matrix, pointer); // on the grid
+        const at = ["points", String(index)];
+        return [
+          { name: "data.set", input: { file, path: [...at, "x"], value: x } },
+          { name: "data.set", input: { file, path: [...at, "y"], value: y } },
+        ];
+      },
+      remove: () => [/* commands of a click with Alt */],
+    }));
+  }),
+);
+```
+
+- `adds: true` draws it fainter, for what a drag or a click makes. A click asks `commandsAt` with the place of the handle. `tether` draws a line to another point, e.g. from the handle of a curve to its point.
+- `commandsAt` is asked of the handle that was pressed, as it was then, with the place of the pointer now. So it starts from the old list each time and does not add a point for every move.
+- `content` reads the file again whenever it is drawn, and shows nothing if its point is gone. Keep the same component while the handle is dragged. A button in it that removes the point calls `viewport.showValues(null)` first, because the next point gets its index.
+- The session only has data files of the kinds in `dataKinds` of the project (`src/authoring.ts`). For paths that is `pathKind` of `@takten/path/authoring`, which no example has yet.
+
+## Poses
+
+A pose is what a scene or prefab shows instead of its document for a while, e.g. a moment of an animation:
+
+```ts
+editor.showPose({
+  file, // only while it is open, and no game runs
+  of: "hero hero-strike.clip.json", // what it is a moment of: the inspector draws a field again only if this or its value changes
+  apply: (app, entity) => showPose(app, entity("hero")!, "hero-strike.clip.json", 0.1),
+  rewrite: (commands) => commands.flatMap(toKeys), // clip.record for fields with a track, the others stay
+});
+editor.showPose(null); // the document again
+```
+
+- Pass a new object for every moment. `apply` gets the world as the document made it, so nothing stays of the moment before, and it runs again after every change of a document or data file. It must not need a step.
+- `editor.document`, `editor.selected` and `useDocument` then have the values of the pose, and with them the inspector, the tools, the handles and the values on the canvas. `editor.sourceDocument(file)` has those that are saved. `editor.activePose` is the one on the screen.
+- `editor.run`, `runAll` and `drag` pass their commands to `rewrite` once, as a whole. One `component.set` can have fields with and without a track: split it, and both are one undo step. A drag keeps the pose it began with. `sendAll` goes around it, for values that are not those on the screen.
+- If `apply` throws, the message is shown on the canvas with the document as it is.
+
+`src/client/pose.ts` has the type and how the values are laid over the document, `viewport/editView.ts` writes it into the world and takes it out again.
+
+All texts are in `src/client/messages.ts` and, for single features, in one file each of `src/client/messages/`, with the names of their commands and drags. A plugin reads them as `t.tilemap.title`. `src/client/issues.ts` turns the problems that the scene package reports into them; a message it does not know stays as it is, and `issues.test.ts` breaks scenes to find those.
+
+## Who changes what in step 6
+
+The editor workspaces use dedicated folders, text files and task registrations. See the [editor specification](../../../openspec/specs/module-editor-launcher/spec.md).
+
+| Package            | Changes                                                                                                                                                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A resources        | `src/plugins/assets/`, `src/client/assets/drag.ts` for files from outside the browser, `messages/assets.ts`, `scripts/tasks/assets.ts`; adding and deleting files in `@takten/session` and `@takten/commands`, and the texts of their errors in `messages.ts` |
+| B animation        | `src/plugins/animation/`, `src/ui/timeline*`, `messages/animation.ts`, `scripts/tasks/animation.ts`; `features/animation`                                                                                                                                     |
+| C performance, log | `src/plugins/performance/`, `src/client/console/`, `src/client/play/`, `messages/performance.ts`, `console.ts` and `play.ts`, `scripts/tasks/performance.ts`; `features/debug`                                                                                |
+| D paths, anchors   | `src/plugins/paths/`, `src/plugins/anchor/`, `messages/paths.ts` and `anchor.ts`, `scripts/tasks/paths.ts` and `anchor.ts`; `features/path`                                                                                                                   |
+| E tiles, particles | `src/plugins/tilemap/`, `src/plugins/particles/`, `messages/tilemap.ts` and `particles.ts`, `scripts/tasks/tilemap.ts` and `particles.ts`; the commands of `features/tilemap`                                                                                 |
+
+Everything else in this package belongs to its owner: say what is missing instead of adding it, above all in `editor.ts`, `app.tsx`, `fields.tsx`, `viewport/`, `layout/`, `api.ts`, `package.json` and the shared lists (`plugins/index.ts`, `messages.ts`). Controls that are missing in `src/ui` can be added there as files of their own.
+
+- Panels at the bottom are in the order problems, console, performance, history, tiles, generated tiles, animation. Every preset has them in `below` in `layout/presets.ts`.
+- Fields of files look like those of components: the unit stands muted beside the label and is the one the inspector has (`px`, `px/s`, `s`), X and Y or width and height are one line (`FieldPair`), and what means the same as a field of a component has the title of that (`fieldName`).
+- An icon that `src/ui/icon.tsx` doesn't have can be `{ path }`, as in `src/plugins/wfc`.
+- `PlayServiceKey` provides the running game for plugins that require it. `play.state.state.run` is null while nothing runs, otherwise `run.app` is the game, `run.state` has the steps, and `run.seek(step)` pauses there.
+- The menu for what is drawn over the running game goes to the top left of the canvas, where the tools are while editing. C writes it in `src/client/play/` and adds one line for it beside `<ToolBar>` in `viewport/plugin.tsx`.
+
+## Moving and going back
+
+The arrow keys move the selection by a pixel, with Shift by the size of the grid. Presses that follow each other closely are one undo step. The first of them waits until everything before it is done, e.g. an undo, because only then it is known what moves, and from where (`viewport/nudge.ts`). For the same reason the shortcuts of undo, redo and save are not blocked while an answer of the service is on its way (`follows` of an action).
+
+A click on an own step in the history goes to the state after it, by undoing or redoing the steps between. Steps of somebody else stay as they are; the menu of a step takes back only that one. Undo and redo say what they changed.
+
+A field that differs from the prefab has a pink mark with a menu: back to the value of the prefab, or into the prefab and all its instances. A new entity gets the layer above what is drawn in front at its place.
+
+## Playing
+
+`src/client/play/timeline.ts` moves the running game forward by playing and back and forth by replaying. A value that somebody sets belongs to the step it comes before: the step applies it after the recorder has looked at the state, and so does every replay of that step. While the game is paused it is only shown, and taken back before anything moves on. Setting a value at an earlier step drops what came after it. A drag while the game runs writes to the steps it runs through. If it is cancelled, they keep those values, because they did run with them; only the next step has the old one again.
+
+`edits.ts` keeps what was set apart from what the game did with it later. The list outlives a reload of the page, which comes with every change of the code. Stopping and starting again ask about it first (`offer.ts`, `writeBack.tsx`), and it is only emptied once it is written or given up. After a reload there is no run to go back to, so the question stays until it is answered. `keep.ts` compares it with what the documents have now, and writes it into the entity or its prefab as one undo step. Fields that are state, e.g. a velocity, are never chosen by themselves. Two instances cannot write different values into the same field of one prefab: the dialog says so, and one of them has to be given up first. A value can only refer to an entity that is there where the value goes: one that the game created or that was deleted since is not in the scene, and a prefab only knows its own. The row says so and cannot be ticked. Prefabs are written before everything that uses them, and then every instance gets what was ticked for it, so no order of the rows changes the result.
+
+Lists, texts, what systems write themselves and files that steps read cannot be set in a running game.
+
+## Layout
+
+`editor.workspace` keeps two things apart. The `Layout` is what the user arranged: regions with their size, groups of tabs, closed and pinned panels. `arrange` derives from it what is on the screen, given the selection and the size of the window, and nothing of that goes back into the layout. So a small window folds regions, and a larger one shows them again.
+
+- A region is `open`, `auto` (there while one of its tools fits the selection) or `edge` (folded to a strip).
+- From a strip at the side, a panel opens above the canvas. The bottom always docks. Until the user gives it a size, it is only as high as its panels need when they open.
+- Panels the user opened (`choices`) stay, whatever is selected. Others make room while they are `empty`.
+- Nothing moves while a pointer is down.
+- `src/client/layout/presets.ts` has the presets. Changed and named layouts are kept in the browser, for each project. Layout changes have their own undo, `Undo layout change` in the command palette.
+- Every move is in the menu of the panel and in the command palette, not only a drag.
+
+## Controls and styles
+
+`src/ui` is the only place that uses Base UI. The rest of the editor and its plugins take every button, field, list and popup from there, so that keyboard, focus and looks are the same everywhere. What is missing is added there, not next to the panel that needs it.
+
+Styles are written with StyleX and use only the tokens:
+
+```tsx
+import * as stylex from "@stylexjs/stylex";
+
+import { Button, FieldList } from "../../ui";
+import { color, space } from "../../ui/tokens.stylex";
+
+const styles = stylex.create({
+  form: { display: "grid", gap: space.l, padding: space.xl },
+  hint: { color: color.muted },
+});
+```
+
+- Light and dark are the two halves of `light-dark()` in a token. The density replaces the tokens of `size`. No component asks for either.
+- Tokens have to be in a file that ends with `.stylex.ts`, and are imported by that name. StyleX turns the path of the file into the names of the variables.
+- `src/styles.ts` compiles only files in `src` of this package. The engine and projects cannot use StyleX.
+- `src/ui/reset.css` is the only plain CSS.
+
+`bun run overview` shows every component in every state. The part behind `#` chooses the look, e.g. `#dark,roomy`; `PORT` sets the port.
+
+The page contains the production build of React (`src/react.ts`), although the game in it is a development build. The overview has React's own checks, so it is the place to look for its warnings.
+
+## Looking at the whole editor
+
+```bash
+bun run looks <folder> [--only 1440-light-compact]  # pictures of states and layouts, contrast, cut-off texts
+bun run tasks [folder] [--only 7,8,tilemap]         # tasks, with their clicks, drags and keys
+bun run handles [folder]                            # drags every kind of handle and compares what is saved
+bun run labels                                      # whether the inspector cuts off the name of any field
+```
+
+They need Chrome, and work in a copy of the checkout with a server of their own. `scripts/page.ts` uses the page like a person does; `scripts/editor.ts` opens the editor in it.
+
+`scripts/tasks/everyday.ts` has the tasks with numbers. Every other file there has those of one feature and goes by its name; a new file is found by itself. It exports `tasks(person)`, which returns a list of `{ title, run }`. What `person` does is counted, what `page` and `editor` do is not.

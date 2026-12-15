@@ -1,0 +1,39 @@
+{
+  "name": "@takten/example-device-check",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Runs the checks of the engine on a phone and shows the result as text.",
+  "dependencies": {
+    "@takten/ecs": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "@takten/audio-minigame": "workspace:*",
+    "@takten/audio-silent": "workspace:*",
+    "@takten/audio-webaudio": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/input": "workspace:*",
+    "@takten/light2d": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/particles": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/render-pixi": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/signals": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/ui": "workspace:*",
+    "@takten/ui-kit": "workspace:*"
+  },
+  "devDependencies": {
+    "@takten/build": "workspace:*"
+  }
+}

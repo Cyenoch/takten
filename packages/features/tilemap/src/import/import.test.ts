@@ -1,0 +1,328 @@
+import { expect, test } from "bun:test";
+
+import {
+  applyRules,
+  cellsIn,
+  createLayer,
+  createTileSet,
+  parseCell,
+  parseTilemap,
+  parseTileSet,
+} from "../index";
+import { importLdtk, importTiled, type ImportResult } from "./index";
+
+/** The documents as the game reads them. */
+function load({ documents }: ImportResult, map: string, tileset: string) {
+  const { layers } = parseTilemap(documents[map] as string, map);
+  return { layers, tiles: createTileSet(parseTileSet(documents[tileset] as string, tileset)) };
+}
+
+test("Tiled: tiles, flips, groups, tile properties, terrains and objects", async () => {
+  const result = await importTiled({
+    tileset: "maps/all.tileset.json",
+    files: {
+      "maps/cave.tmj": JSON.stringify({
+        type: "map",
+        orientation: "orthogonal",
+        renderorder: "right-down",
+        width: 3,
+        height: 2,
+        tilewidth: 16,
+        tileheight: 16,
+        infinite: false,
+        tilesets: [{ firstgid: 1, source: "../tiles/rock.tsj" }],
+        layers: [
+          {
+            type: "group",
+            name: "back",
+            offsetx: 4,
+            opacity: 0.5,
+            layers: [
+              {
+                type: "tilelayer",
+                name: "walls",
+                width: 3,
+                height: 2,
+                parallaxx: 0.5,
+                // The third is turned a quarter clockwise: flipped diagonally, then horizontally.
+                data: [1, 0, 0xa0000002, 0, 3, 0],
+              },
+            ],
+          },
+          {
+            type: "objectgroup",
+            name: "things",
+            opacity: 0.5,
+            objects: [
+              { id: 7, name: "exit", type: "door", x: 16, y: 8, width: 8, height: 4, rotation: 90 },
+              { id: 8, name: "", type: "", gid: 2, x: 0, y: 32, width: 16, height: 16 },
+            ],
+          },
+          { type: "imagelayer", name: "sky", image: "sky.png" },
+        ],
+      }),
+      "tiles/rock.tsj": JSON.stringify({
+        type: "tileset",
+        name: "rock",
+        image: "rock.png",
+        imagewidth: 37,
+        imageheight: 37,
+        tilewidth: 16,
+        tileheight: 16,
+        columns: 2,
+        tilecount: 4,
+        margin: 2,
+        spacing: 1,
+        tiles: [
+          {
+            id: 1,
+            properties: [{ name: "damage", type: "int", value: 2 }],
+            objectgroup: { objects: [{ id: 1, x: 0, y: 8, width: 16, height: 8 }] },
+            animation: [
+              { tileid: 1, duration: 100 },
+              { tileid: 3, duration: 250 },
+            ],
+          },
+        ],
+        wangsets: [
+          {
+            name: "ground",
+            type: "edge",
+            colors: [{ name: "grass", color: "#00ff00", probability: 1 }],
+            // Clockwise from the top: top and right.
+            wangtiles: [{ tileid: 2, wangid: [1, 0, 1, 0, 0, 0, 0, 0] }],
+          },
+        ],
+      }),
+    },
+  });
+  const { layers, tiles } = load(result, "maps/cave.tilemap.json", "maps/all.tileset.json");
+
+  const [walls] = layers;
+  expect(walls).toMatchObject({ name: "back/walls", offsetX: 4, tint: 0xffffff80 });
+  const cells = [0, 1].map((y) => [0, 1, 2].map((x) => walls?.get(x, y)));
+  expect(cells).toEqual([
+    [parseCell("1:0,0"), 0, parseCell("1:1,0tx")],
+    [0, parseCell("1:0,1"), 0],
+  ]);
+  const slab = tiles.tile(parseCell("1:1,0"));
+  expect(slab.source.texture).toBe("tiles/rock.png");
+  expect(slab.frame).toEqual({ x: 19, y: 2, width: 16, height: 16 });
+  expect(slab.data).toEqual({ damage: 2 });
+  expect(slab.animation?.ends).toEqual([0.1, 0.35]);
+  // The lower half of the tile, and its left half once the tile is turned.
+  expect(boundsOf(tiles.collidersOf(parseCell("1:1,0"))[0]?.polygon)).toEqual([-8, 0, 8, 8]);
+  expect(boundsOf(tiles.collidersOf(parseCell("1:1,0tx"))[0]?.polygon)).toEqual([-8, -8, 0, 8]);
+  expect(tiles.tile(parseCell("1:0,1")).terrain).toEqual({
+    set: "ground",
+    terrain: "grass",
+    sides: { top: "grass", right: "grass" },
+  });
+
+  const [exit, tile] = result.maps[0]?.objects ?? [];
+  // It turns around its top left corner, so a quarter turn puts the middle to the lower left of it.
+  expect(exit).toMatchObject({ name: "exit", type: "door", shape: "rectangle", layersBelow: 1 });
+  expect([exit?.x, exit?.y].map((v) => Math.round(v as number))).toEqual([14, 12]);
+  expect(tile).toMatchObject({ shape: "tile", tile: "1:1,0", x: 8, y: 24, tint: 0xffffff80 });
+  expect(result.issues.map((i) => i.where)).toEqual([
+    'cave layer "back/walls"',
+    'cave layer "sky"',
+  ]);
+});
+
+test("Tiled: a layer with missing tiles is an error that names the place", async () => {
+  const map = {
+    type: "map",
+    orientation: "orthogonal",
+    width: 2,
+    height: 2,
+    tilewidth: 16,
+    tileheight: 16,
+    layers: [
+      { type: "tilelayer", name: "a", width: 2, height: 2, encoding: "base64", data: "AQAAAAEA" },
+    ],
+  };
+  const files = { "a.tmj": JSON.stringify(map) };
+  await expect(importTiled({ files, tileset: "a.tileset.json" })).rejects.toThrow(
+    /"a\.tmj" layers\[0\]\.data/,
+  );
+});
+
+test("LDtk: stacked tiles, walls from an IntGrid, entities and the order of layers", () => {
+  const rule = (uid: number, size: number, pattern: number[], tileRectsIds: number[][]) => ({
+    uid,
+    active: true,
+    size,
+    pattern,
+    tileRectsIds,
+    tileMode: "Single",
+    chance: 1,
+    breakOnMatch: true,
+    flipX: false,
+    flipY: false,
+    xModulo: 1,
+    yModulo: 1,
+    checker: "None",
+  });
+  const tile = (x: number, y: number, t: number, f = 0) => ({
+    px: [x, y],
+    src: [0, 0],
+    f,
+    t,
+    a: 1,
+  });
+  const layer = (name: string, type: string, uid: number, rest: object) => ({
+    __identifier: name,
+    iid: name,
+    __type: type,
+    __cWid: 2,
+    __cHei: 2,
+    __gridSize: 8,
+    __opacity: 1,
+    __pxTotalOffsetX: 0,
+    __pxTotalOffsetY: 0,
+    __tilesetDefUid: 1,
+    layerDefUid: uid,
+    visible: true,
+    ...rest,
+  });
+  const result = importLdtk({
+    project: "world.ldtk",
+    tileset: "world.tileset.json",
+    solid: { Collisions: [2] },
+    files: {
+      "world.ldtk": JSON.stringify({
+        defs: {
+          tilesets: [
+            {
+              uid: 1,
+              identifier: "Rock",
+              relPath: "art/rock.png",
+              tileGridSize: 8,
+              __cWid: 4,
+              __cHei: 4,
+              padding: 0,
+              spacing: 0,
+              enumTags: [{ enumValueId: "Wet", tileIds: [5] }],
+              customData: [],
+            },
+          ],
+          layers: [
+            { uid: 10, identifier: "Things" },
+            {
+              uid: 11,
+              identifier: "Collisions",
+              intGridValues: [
+                { value: 1, identifier: "grass" },
+                { value: 2, identifier: null },
+              ],
+              tilesetDefUid: 1,
+              gridSize: 8,
+              autoRuleGroups: [
+                {
+                  name: "Ground",
+                  active: true,
+                  rules: [
+                    {
+                      ...rule(20, 3, [0, -1000001, 0, 0, 2, 0, 0, 0, 0], [[0, 4]]),
+                      tileMode: "Stamp",
+                      pivotY: 1,
+                      outOfBoundsValue: 0,
+                    },
+                    rule(21, 1, [1], [[1], [2]]),
+                    { ...rule(22, 1, [1], [[3]]), perlinActive: true },
+                    { ...rule(23, 1, [1], [[3]]), active: false },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        levels: [
+          {
+            identifier: "Start",
+            worldX: 64,
+            worldY: -32,
+            pxWid: 16,
+            pxHei: 16,
+            __bgColor: "#102030",
+            fieldInstances: [{ __identifier: "music", __value: "calm" }],
+            layerInstances: [
+              layer("Things", "Entities", 10, {
+                entityInstances: [
+                  {
+                    __identifier: "Chest",
+                    __pivot: [0.5, 1],
+                    iid: "a-1",
+                    px: [8, 16],
+                    width: 8,
+                    height: 6,
+                    fieldInstances: [{ __identifier: "gold", __value: 5 }],
+                  },
+                ],
+              }),
+              layer("Collisions", "IntGrid", 11, {
+                intGridCsv: [1, 0, 0, 2],
+                autoLayerTiles: [
+                  tile(0, 0, 5),
+                  { ...tile(0, 0, 6, 1), a: 0.5 },
+                  tile(8, 8, 1, 2),
+                  tile(3, 0, 1),
+                ],
+              }),
+            ],
+          },
+        ],
+      }),
+    },
+  });
+  const { layers, tiles } = load(result, "Start.tilemap.json", "world.tileset.json");
+
+  expect(layers.map((l) => l.name)).toEqual([
+    "Collisions",
+    "Collisions tiles",
+    "Collisions tiles 2",
+  ]);
+  const [values, lower, upper] = layers;
+  expect(tiles.tile(values?.get(0, 0) ?? 0).data).toMatchObject({
+    intGrid: 1,
+    intGridName: "grass",
+  });
+  expect(tiles.collidersOf(values?.get(0, 0) ?? 0)).toEqual([]);
+  expect(tiles.collidersOf(values?.get(1, 1) ?? 0)).toMatchObject([{ full: true }]);
+  expect(lower?.get(0, 0)).toBe(parseCell("2:1,1"));
+  expect(upper?.get(0, 0)).toBe(parseCell("2:2,1/1x"));
+  expect(tiles.tile(parseCell("2:2,1/1")).tint).toBe(0xffffff80);
+  expect(lower?.get(1, 1)).toBe(parseCell("2:1,0y"));
+  expect(tiles.tile(parseCell("2:1,1")).data).toMatchObject({ Wet: true });
+
+  expect(result.maps[0]).toMatchObject({ name: "Start", x: 64, y: -32, data: { music: "calm" } });
+  expect(result.maps[0]?.objects).toMatchObject([
+    { type: "", shape: "tile", tile: "2:1,0", x: 7, y: 4, layersBelow: 3 },
+    { type: "Chest", x: 8, y: 13, layersBelow: 3, data: { gold: 5 } },
+  ]);
+  expect(result.issues.map((i) => i.where)).toEqual([
+    'level "Start" layer "Collisions"',
+    'layer "Collisions" rule group "Ground" rule 22',
+  ]);
+  expect(tiles.def.rules?.Collisions).toMatchObject({
+    value: "intGrid",
+    rules: [
+      { pattern: [". !* .", ". 2 .", ". . ."], tiles: [{ at: [0, -1] }], outside: 0 },
+      { pattern: ["1"], tiles: ["2:1,0", "2:2,0"] },
+    ],
+  });
+  const made = createLayer("made", "set");
+  const paint = { tileset: tiles, rules: "Collisions", from: { get: values!.get, tileset: tiles } };
+  const room = { x: 0, y: 0, width: 2, height: 2 };
+  const changes = applyRules(made, cellsIn(room), { ...paint, seed: 1, bounds: room });
+  const tileAt = (x: number, y: number) => changes.find((c) => c.x === x && c.y === y)?.after;
+  expect([tileAt(1, 0), tileAt(1, 1)]).toEqual([parseCell("2:0,0"), parseCell("2:0,1")]);
+  expect([parseCell("2:1,0"), parseCell("2:2,0")]).toContain(tileAt(0, 0)!);
+});
+
+function boundsOf(points: readonly number[] = []): number[] {
+  const xs = points.filter((_, i) => i % 2 === 0);
+  const ys = points.filter((_, i) => i % 2 === 1);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}

@@ -1,0 +1,34 @@
+{
+  // What ships in games, with no more of the JavaScript library than the oldest clients have: see "Oldest clients" in
+  // packages/tools/cli/README.md. `tsconfig.json` checks everything else.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "ESNext.Disposable"],
+    "types": []
+  },
+  "include": [
+    "packages/tools/build/types/game.d.ts",
+    "packages/*/src/**/*.ts",
+    "packages/*/src/**/*.tsx",
+    "packages/features/*/src/**/*.ts",
+    "packages/features/*/src/**/*.tsx",
+    "packages/backends/*/src/**/*.ts",
+    "packages/backends/*/src/**/*.tsx",
+    "packages/tools/build/src/runtime/**/*.ts"
+  ],
+  "exclude": [
+    "**/node_modules/**",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/testing/**",
+    "**/testing.ts",
+    // Only for tools, server, and tests.
+    "packages/atlas/**",
+    "packages/commands/src/docs/**",
+    "packages/features/save/src/scenarios.ts",
+    "packages/net/src/arena.test-support.ts",
+    "packages/net/src/testReplay.ts",
+    "packages/server/src/**"
+  ]
+}

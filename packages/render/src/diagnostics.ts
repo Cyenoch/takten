@@ -1,0 +1,161 @@
+import type { GpuBackend } from "./contract";
+import type { QualityTier } from "./quality";
+import type { RenderStats } from "./stats";
+
+export type BatchBreakReason =
+  | "initial"
+  | "pipeline_switch"
+  | "shader_change"
+  | "blend_mode"
+  | "texture_limit"
+  | "non_opaque_additive"
+  | "material_over_16_floats"
+  | "fading_group_filter"
+  | "mask_switch"
+  | "render_target_switch";
+
+export interface RenderPassRecord {
+  readonly id: string;
+  readonly targetName: string;
+  readonly targetFormat: string;
+  readonly width: number;
+  readonly height: number;
+  readonly draws: number;
+  readonly vertices: number;
+  readonly cpuMs: number;
+  readonly gpuMs: number | undefined;
+  readonly aliasedFrom?: string;
+  readonly targetBytes?: number;
+}
+
+export interface BatchBreakRecord {
+  readonly passId: string;
+  readonly drawIndex: number;
+  readonly reason: BatchBreakReason;
+  readonly detail: string;
+}
+
+export interface UiFrameDiagnostic {
+  readonly sdfDraws: number;
+  readonly textDraws: number;
+  readonly stencilMasks: number;
+  readonly canvasGroups: number;
+  readonly backdropBlurs: number;
+  readonly backdropBlurPasses: number;
+  readonly placements: number;
+  readonly syncMs: number;
+}
+
+export interface RenderFrameDiagnostic {
+  readonly backend: GpuBackend | "none";
+  readonly tier: QualityTier;
+  readonly stats: RenderStats;
+  readonly passes: readonly RenderPassRecord[];
+  readonly batchBreaks: readonly BatchBreakRecord[];
+  readonly ui?: UiFrameDiagnostic;
+}
+
+export interface BatchBreakSummaryEntry {
+  readonly reason: BatchBreakReason;
+  readonly count: number;
+}
+
+export interface RenderDiagnosticSummary {
+  readonly backend: GpuBackend | "none";
+  readonly tier: QualityTier;
+  readonly draws: number;
+  readonly vertices: number;
+  readonly passes: number;
+  readonly totalCpuMs: number;
+  readonly totalGpuMs: number | undefined;
+  readonly topBatchBreaks: readonly BatchBreakSummaryEntry[];
+  readonly over16FloatFallbacks: readonly string[];
+  readonly totalTargetBytes: number;
+  readonly aliasedTargetBytes: number;
+}
+
+function estimateBytesPerPixel(format: string): number {
+  const [, channels = "rgba", bits = "8"] = /^(rgba|bgra|rg|r)(8|16|32)/.exec(format) ?? [];
+  return (channels.length * Number(bits)) / 8;
+}
+
+function finiteNonNegative(v: number): number {
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function passTargetBytes(pass: RenderPassRecord): number {
+  if (pass.targetBytes !== undefined) return finiteNonNegative(pass.targetBytes);
+  if (pass.targetName === "canvas" || pass.targetFormat === "none") return 0;
+  return (
+    finiteNonNegative(pass.width) *
+    finiteNonNegative(pass.height) *
+    estimateBytesPerPixel(pass.targetFormat)
+  );
+}
+
+/**
+ * Produces a compact, JSON-serializable diagnostic summary for editor UI and AI agent audits.
+ */
+export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDiagnosticSummary {
+  const breakCounts = new Map<BatchBreakReason, number>();
+  const over16FloatFallbacks = new Set<string>();
+
+  for (let i = 0; i < diag.batchBreaks.length; i++) {
+    const entry = diag.batchBreaks[i]!;
+    breakCounts.set(entry.reason, (breakCounts.get(entry.reason) ?? 0) + 1);
+    if (entry.reason === "material_over_16_floats") {
+      over16FloatFallbacks.add(entry.detail);
+    }
+  }
+
+  const topBatchBreaks: BatchBreakSummaryEntry[] = [];
+  for (const [reason, count] of breakCounts) {
+    topBatchBreaks.push({ reason, count });
+  }
+  topBatchBreaks.sort(
+    (a, b) => b.count - a.count || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0),
+  );
+
+  let totalCpuMs = 0;
+  let gpuSum = 0;
+  let hasGpu = false;
+  const targetStats = new Map<string, { bytes: number; aliased: boolean }>();
+
+  for (let i = 0; i < diag.passes.length; i++) {
+    const pass = diag.passes[i]!;
+    totalCpuMs += finiteNonNegative(pass.cpuMs);
+    if (pass.gpuMs !== undefined) {
+      gpuSum += finiteNonNegative(pass.gpuMs);
+      hasGpu = true;
+    }
+    const bytes = passTargetBytes(pass);
+    const existing = targetStats.get(pass.targetName);
+    if (!existing) {
+      targetStats.set(pass.targetName, { bytes, aliased: pass.aliasedFrom !== undefined });
+    } else {
+      if (bytes > existing.bytes) existing.bytes = bytes;
+      if (pass.aliasedFrom !== undefined) existing.aliased = true;
+    }
+  }
+
+  let totalTargetBytes = 0;
+  let aliasedTargetBytes = 0;
+  for (const entry of targetStats.values()) {
+    totalTargetBytes += entry.bytes;
+    if (entry.aliased) aliasedTargetBytes += entry.bytes;
+  }
+
+  return {
+    backend: diag.backend,
+    tier: diag.tier,
+    draws: finiteNonNegative(diag.stats.draws),
+    vertices: finiteNonNegative(diag.stats.vertices),
+    passes: diag.passes.length,
+    totalCpuMs,
+    totalGpuMs: hasGpu ? gpuSum : undefined,
+    topBatchBreaks,
+    over16FloatFallbacks: [...over16FloatFallbacks],
+    totalTargetBytes,
+    aliasedTargetBytes,
+  };
+}

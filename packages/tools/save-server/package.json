@@ -1,0 +1,29 @@
+{
+  "name": "@takten/save-server",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Reference server for the cloud saves of @takten/save: sign-in, one atomic conditional write, limits; and its client.",
+  "exports": {
+    ".": {
+      "types": "./src/server.ts",
+      "default": "./src/server.ts"
+    },
+    "./api": {
+      "types": "./src/api.ts",
+      "default": "./src/api.ts"
+    },
+    "./client": {
+      "types": "./src/client.ts",
+      "default": "./src/client.ts"
+    }
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "@takten/log": "workspace:*",
+    "@takten/save": "workspace:*",
+    "@takten/server": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

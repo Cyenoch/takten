@@ -1,0 +1,57 @@
+import {
+  createServerReadiness,
+  healthRoutesLayer,
+  maxBodySizeMiddleware,
+  NoStoreMiddleware,
+} from "@takten/server";
+import { Effect, Layer } from "effect";
+import { HttpRouter, HttpServer } from "effect/http";
+import { HttpApiBuilder } from "effect/http-api";
+
+import { GameApi, InvalidNameError, PlayerNotFoundError, type Profile } from "../shared/contract";
+
+/** Server-only identifier; must never appear in any client bundle. */
+export const SERVER_ONLY_BANNER = "takten-fullstack-rpc-server-runtime";
+
+/** Builds the Effect 4.2 `HttpApi` layer backed by an in-memory profile store. */
+export function makeGameApiLayer() {
+  const store = new Map<string, Profile>();
+
+  const HealthLive = HttpApiBuilder.group(GameApi, "health", (handlers) =>
+    handlers.handle("ping", () => Effect.succeed({ ok: true, service: "fullstack-rpc" })),
+  );
+
+  const ProfilesLive = HttpApiBuilder.group(GameApi, "profiles", (handlers) =>
+    handlers
+      .handle("save", ({ payload }) => {
+        const name = payload.name.trim();
+        if (name.length === 0) {
+          return Effect.fail(new InvalidNameError({ reason: "name cannot be empty" }));
+        }
+        const profile: Profile = { id: payload.id, name, score: payload.score };
+        store.set(profile.id, profile);
+        return Effect.succeed(profile);
+      })
+      .handle("get", ({ params }) => {
+        const found = store.get(params.playerId);
+        if (!found) {
+          return Effect.fail(new PlayerNotFoundError({ playerId: params.playerId }));
+        }
+        return Effect.succeed(found);
+      }),
+  );
+
+  return HttpApiBuilder.layer(GameApi).pipe(Layer.provide(HealthLive), Layer.provide(ProfilesLive));
+}
+
+/** Zero-port web handler with `NoStoreMiddleware`, streaming body limit, and `/healthz` + `/readyz`. */
+export function createApiWebHandler() {
+  const readiness = createServerReadiness();
+  const routes = Layer.mergeAll(
+    healthRoutesLayer(readiness),
+    NoStoreMiddleware,
+    maxBodySizeMiddleware(),
+    makeGameApiLayer(),
+  ).pipe(Layer.provideMerge(HttpServer.layerServices));
+  return HttpRouter.toWebHandler(routes);
+}

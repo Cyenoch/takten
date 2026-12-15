@@ -1,0 +1,112 @@
+{
+  "entities": {
+    "body": {
+      "AnimationPart": {
+        "id": "body"
+      },
+      "Sprite": {
+        "anchorY": 1,
+        "layer": "actors",
+        "texture": "hero-body.png"
+      },
+      "Transform2D": {
+        "y": 8
+      },
+      "parent": "squash"
+    },
+    "hero": {
+      "AnimationStateMachine": {
+        "machine": "hero.machine.json"
+      },
+      "AudioListener2D": {},
+      "CharacterController2D": {
+        "upY": 0
+      },
+      "Collider2D": {
+        "layer": "hero",
+        "mask": "prop wall",
+        "radius": 24,
+        "shape": "circle"
+      },
+      "Hero": {},
+      "PointLight2D": {
+        "castShadows": true,
+        "color": "#ffd6a0",
+        "falloff": 1.3,
+        "range": 500,
+        "shadowSoftness": 10
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "SortGroup": {},
+      "Squad": {
+        "interval": 35,
+        "melee": 2
+      },
+      "Transform2D": {},
+      "Velocity2D": {},
+      "Vital": {
+        "hp": 5,
+        "max": 5
+      }
+    },
+    "pole": {
+      "AnimationPart": {
+        "id": "pole"
+      },
+      "Sprite": {
+        "anchorY": 0.8,
+        "layer": "actors",
+        "texture": "hero-pole.png",
+        "zIndex": -1
+      },
+      "Transform2D": {
+        "rotation": 0.2,
+        "x": 36,
+        "y": -30
+      },
+      "parent": "squash"
+    },
+    "rig": {
+      "Rig": {},
+      "Transform2D": {},
+      "parent": "hero"
+    },
+    "shadow": {
+      "Sprite": {
+        "layer": "actors",
+        "texture": "shadow.png",
+        "zIndex": -2
+      },
+      "Transform2D": {},
+      "parent": "hero"
+    },
+    "slash": {
+      "AnimationPart": {
+        "id": "slash"
+      },
+      "Slash": {},
+      "Sprite": {
+        "alpha": 0,
+        "anchorX": 0.17,
+        "layer": "actors",
+        "texture": "slash.png",
+        "tint": "#ffdf9a",
+        "zIndex": 5
+      },
+      "Transform2D": {
+        "y": -34
+      },
+      "parent": "hero"
+    },
+    "squash": {
+      "AnimationPart": {
+        "id": "squash"
+      },
+      "Transform2D": {},
+      "parent": "rig"
+    }
+  },
+  "root": "hero"
+}
