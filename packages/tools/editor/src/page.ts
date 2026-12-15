@@ -264,9 +264,23 @@ import { startEditor } from ${JSON.stringify(CLIENT)};
 `;
 }
 
+const BUN_BANNER_COMMENT_RE = /^\/\/ (?:\.\.\/|\/)[^\n]*\n/gm;
+const BUN_SOURCEMAP_FOOTER_RE = /\n\/\/# debugId=[^\n]*(?:\n\/\/# sourceMappingURL=[^\n]*)?\s*$/;
+
+/**
+ * Hashes the semantic JS content of a bundled entry artifact while ignoring Bun's non-deterministic
+ * relative-vs-absolute module banner path comments (`// ../...` vs `// /...`) and inline sourcemap footers.
+ */
+export async function bundleScriptDigest(entry: Pick<Bun.BuildArtifact, "text">): Promise<string> {
+  const raw = await entry.text();
+  const normalized = raw.replace(BUN_SOURCEMAP_FOOTER_RE, "").replace(BUN_BANNER_COMMENT_RE, "");
+  return Bun.hash(normalized).toString(36);
+}
+
 interface Code {
   readonly buildId: string;
   readonly script: string;
+  readonly scriptDigest: string;
   readonly styles: string;
   /** JSON with the names of what the game loads from `code/`. */
   readonly files: string;
@@ -763,12 +777,13 @@ export const mountEditorPage = ({
         const css = await styles.css();
         const prev = shown;
         const script = nameOf(bundle.entry);
+        const scriptDigest = await bundleScriptDigest(bundle.entry);
         const stylesName = `styles-${Bun.hash(css).toString(36)}.css`;
         const filesJson = JSON.stringify([...Object.keys(generatedFiles), ...bundle.wasm.keys()]);
         const recoveredFromInitialFailure = prev === null && told !== null;
         const bundleChanged =
           prev !== null &&
-          (prev.script !== script ||
+          (prev.scriptDigest !== scriptDigest ||
             prev.styles !== stylesName ||
             prev.files !== filesJson ||
             bridgeChanged);
@@ -777,6 +792,7 @@ export const mountEditorPage = ({
         const now: Code = {
           buildId: prev !== null && !bundleChanged && !isOther ? prev.buildId : crypto.randomUUID(),
           script,
+          scriptDigest,
           styles: stylesName,
           files: filesJson,
         };

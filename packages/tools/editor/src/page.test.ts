@@ -12,7 +12,7 @@ import { refuseImport } from "../../media/tests/refusedImport";
 import type { PageAction } from "@takten/desktop/protocol";
 import { codeWsProtocols } from "./authGuard";
 import type { EditorContentStateResponse } from "./contentTypes";
-import { buildEditorCsp } from "./page";
+import { buildEditorCsp, bundleScriptDigest } from "./page";
 import { openEditor } from "./run";
 import { createEditorTestHost } from "./testing";
 import { OVERVIEW_HTML } from "./ui/overview/serve";
@@ -1699,4 +1699,36 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
     await opened.stop?.();
     await env.dispose();
   }
+});
+
+test("bundleScriptDigest ignores Bun module-banner path comments and inline sourcemap footers while catching code changes", async () => {
+  const baseline = await bundleScriptDigest({
+    text: async () =>
+      [
+        "// ../tmp/engine-cli-test/proj/src/components.ts",
+        'var Player = "ok";',
+        "//# debugId=1111111111111111",
+        "//# sourceMappingURL=data:application/json;base64,AAAA",
+      ].join("\n"),
+  });
+  const pathVariants = await bundleScriptDigest({
+    text: async () =>
+      [
+        "// /tmp/engine-cli-test/proj/src/components.ts",
+        'var Player = "ok";',
+        "//# debugId=2222222222222222",
+        "//# sourceMappingURL=data:application/json;base64,BBBB",
+      ].join("\n"),
+  });
+  const codeChanged = await bundleScriptDigest({
+    text: async () =>
+      [
+        "// /tmp/engine-cli-test/proj/src/components.ts",
+        'var Player = "changed";',
+        "//# debugId=2222222222222222",
+        "//# sourceMappingURL=data:application/json;base64,BBBB",
+      ].join("\n"),
+  });
+  expect(pathVariants).toBe(baseline);
+  expect(codeChanged).not.toBe(baseline);
 });

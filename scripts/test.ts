@@ -306,7 +306,10 @@ export function balanceWorkspaceShards(
       size,
     };
   });
-  ranked.sort((a, b) => a.tier - b.tier || b.size - a.size || a.file.localeCompare(b.file));
+  ranked.sort(
+    (a, b) =>
+      a.tier - b.tier || b.size - a.size || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0),
+  );
   for (let i = 0; i < ranked.length; i++) {
     const row = Math.floor(i / total);
     const col = i % total;
