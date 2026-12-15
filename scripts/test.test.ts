@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 
-import { runWithWatchdog } from "./test";
+import { runWithWatchdog, withCiDefaultTimeout } from "./test";
 
 function isAlive(pid: number): boolean {
   try {
@@ -130,4 +130,22 @@ test("scripts/test.ts rejects empty or missing flag values cleanly", () => {
     });
     expect(proc.exitCode).toBe(2);
   }
+});
+
+test("withCiDefaultTimeout adds --timeout=20000 only in CI when --timeout is omitted", () => {
+  expect(withCiDefaultTimeout(["--parallel=4"], [], true)).toEqual([
+    "--parallel=4",
+    "--timeout=20000",
+  ]);
+  expect(withCiDefaultTimeout(["--parallel=4"], ["--timeout=5000"], true)).toEqual([
+    "--parallel=4",
+  ]);
+  expect(withCiDefaultTimeout(["--parallel=4"], ["--timeout", "5000"], true)).toEqual([
+    "--parallel=4",
+  ]);
+  expect(withCiDefaultTimeout(["--parallel=4", "--timeout=9000"], [], true)).toEqual([
+    "--parallel=4",
+    "--timeout=9000",
+  ]);
+  expect(withCiDefaultTimeout(["--parallel=4"], [], false)).toEqual(["--parallel=4"]);
 });

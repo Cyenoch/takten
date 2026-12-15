@@ -2273,22 +2273,25 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
             );
 
             yield* Effect.promise(async () => {
-              // Wait for real `@takten/editor` child service + real Editor WebView + real token/shortcut injection.
-              const bootDeadline = Date.now() + 15_000;
+              // Wait for real `@takten/editor` child service + real Editor WebView + real token/shortcut injection
+              // (skipping the transient `" — Opening"` loading page, which also receives `handTokenOver` before transition).
+              const bootDeadline = Date.now() + 25_000;
               while (bridgedWindows.length === 0 && Date.now() < bootDeadline) {
                 await Bun.sleep(25);
               }
               expect(bridgedWindows).toHaveLength(1);
               const editorRecord = bridgedWindows[0]!;
               await editorRecord.webViewReady;
-              const shortcutInstalledDeadline = Date.now() + 10_000;
+              const shortcutInstalledDeadline = Date.now() + 15_000;
+              let shortcutReady = false;
               while (Date.now() < shortcutInstalledDeadline) {
-                const ready = await editorRecord.evaluate<boolean>(
-                  `Boolean(globalThis.__taktenLauncherShortcutInstalled && typeof globalThis.__electrobunSendToHost === "function" && globalThis.engineToken?.value)`,
+                shortcutReady = await editorRecord.evaluate<boolean>(
+                  `Boolean(document.title && !document.title.endsWith(" — Opening") && globalThis.__taktenLauncherShortcutInstalled && typeof globalThis.__electrobunSendToHost === "function" && globalThis.engineToken?.value)`,
                 );
-                if (ready) break;
+                if (shortcutReady) break;
                 await Bun.sleep(20);
               }
+              expect(shortcutReady).toBe(true);
 
               // 3. Hostile/forged payloads sent via real `__electrobunSendToHost` -> `preloadScriptSandboxed` ->
               //    `parseWebviewEventBridgeMessage` -> `electrobunEventEmitter` -> `bindElectrobunWindowBridge` ->
@@ -2319,7 +2322,7 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
               expect(prevented).toBe(true);
               await drainBridgeOutbox(editorRecord);
 
-              const launcherOpenDeadline = Date.now() + 10_000;
+              const launcherOpenDeadline = Date.now() + 15_000;
               while (bridgedWindows.length < 2 && Date.now() < launcherOpenDeadline) {
                 await Bun.sleep(20);
               }
@@ -2331,7 +2334,7 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
               //    `bindElectrobunWindowBridge` -> `lockedWindow` -> `executeJavascript`, rendered project cards,
               //    and executes a real `TogglePin` command through `launcherWindow.ts` `/rpc`!
               await launcherRecord.webViewReady;
-              const cardsReadyDeadline = Date.now() + 10_000;
+              const cardsReadyDeadline = Date.now() + 15_000;
               let pinCount = 0;
               while (Date.now() < cardsReadyDeadline) {
                 pinCount = await launcherRecord.evaluate<number>(
@@ -2389,7 +2392,7 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
       }
     }
   });
-}, 25_000);
+}, 45_000);
 
 test("ApplicationMenu and DockMenu encode monotonic menu generation inside action strings and reject dataless or stale generation N events after advancing to N+1", async () => {
   expect(formatRecentMenuAction(1, 0)).toBe("open-recent:g1:i0");

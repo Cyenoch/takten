@@ -959,6 +959,10 @@ test("a server on this machine does not answer for the name of a website that po
   );
 });
 
+const CHROME_HELPER_TEMP_FILTER_SRC = `const isChromeHelperTemp = (name: string) =>
+  process.platform === "linux" &&
+  /^(?:com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.chrome_chrome_url_fetcher_\\./.test(name);`;
+
 test("the browser and its profile are gone once the last view is closed, and a later view gets new ones", async () => {
   const TMPDIR = await mkdtemp(join(temp, "views-"));
   const file = join(temp, "views.ts");
@@ -967,9 +971,7 @@ test("the browser and its profile are gone once the last view is closed, and a l
     file,
     `import { readdirSync } from "node:fs";
 import { openWebView } from ${host};
-const isChromeHelperTemp = (name: string) =>
-  process.platform === "linux" &&
-  /^(?:com\\.google\\.Chrome|org\\.chromium\\.Chromium)\\.chrome_chrome_url_fetcher_\\./.test(name);
+${CHROME_HELPER_TEMP_FILTER_SRC}
 const left = () => readdirSync(process.env.TMPDIR).filter((name) => !isChromeHelperTemp(name)).length;
 const size = { width: 100, height: 100 };
 for (let i = 0; i < 2; i++) {
@@ -1016,12 +1018,13 @@ test("Chrome leaves no folder of its own once the last view is closed", async ()
       `import { readdirSync, readlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openWebView } from ${host};
+${CHROME_HELPER_TEMP_FILTER_SRC}
 const view = await openWebView({ width: 100, height: 100, chrome: true });
 await view.navigate("data:text/html,page");
 const profile = readdirSync(process.env.TMPDIR).find((n) => n.startsWith("engine-chrome-"))!;
 console.log(dirname(readlinkSync(join(process.env.TMPDIR, profile, "SingletonSocket"))));
 view.close();
-console.log(readdirSync(process.env.TMPDIR).length);`,
+console.log(readdirSync(process.env.TMPDIR).filter((name) => !isChromeHelperTemp(name)).length);`,
     );
     const child = Bun.spawn([process.execPath, file], {
       env: { ...process.env, TMPDIR, MAC_CHROMIUM_TMPDIR, NO_COLOR: "1", FORCE_COLOR: "0" },
@@ -1108,6 +1111,7 @@ import {
   openWebView,
   retryWebViewCleanup,
 } from ${webViewMod};
+${CHROME_HELPER_TEMP_FILTER_SRC}
 
 // 1. Fail \`chromeProfile()\` (\`engine-chrome-\`): nothing left in \`TMPDIR\`, \`MAC_CHROMIUM_TMPDIR\`, or snapshot!
 const origMkdtempSync = nodeFs.mkdtempSync;
@@ -1169,7 +1173,7 @@ console.log(JSON.stringify({
   profileGoneAfterRetry: !existsSync(profileDir),
   socketGoneAfterRetry: !existsSync(socketFolder),
   snapAfterRetry,
-  tmpLeft: readdirSync(process.env.TMPDIR),
+  tmpLeft: readdirSync(process.env.TMPDIR).filter((name) => !isChromeHelperTemp(name)),
 }));`,
     );
     const childA = Bun.spawn([process.execPath, retryScript], {
@@ -1288,7 +1292,7 @@ await Bun.sleep(60_000);`,
     childB.kill("SIGINT");
     expect(await childB.exited).toBe(130);
     // Retained `atExit` hook cleaned `profileDir` automatically — ZERO parent fallback needed!
-    expect(await readdir(TMPDIR)).toEqual([]);
+    expect(await remainingChromeTempEntries(TMPDIR)).toEqual([]);
     expect(existsSync(socketFolderB)).toBe(false);
     expect(await remainingChromeTempEntries(MAC_CHROMIUM_TMPDIR)).toEqual([]);
   } finally {

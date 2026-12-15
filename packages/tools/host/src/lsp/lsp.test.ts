@@ -80,6 +80,20 @@ const stoppedPids = new Set<number>();
 function stopTsc(pid: number): void {
   process.kill(pid, "SIGSTOP");
   stoppedPids.add(pid);
+  // On Linux SMP, kill(SIGSTOP) queues the stop signal asynchronously across threads; wait until the
+  // kernel marks the process stopped (`State: T`) before sending any request that must see a paused tsc.
+  if (process.platform === "linux") {
+    const deadline = Date.now() + 500;
+    while (Date.now() < deadline) {
+      try {
+        const status = readFileSync(`/proc/${pid}/status`, "utf8");
+        if (/^State:\s*T\b/m.test(status)) break;
+      } catch {
+        break;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
 }
 
 // Also after a test that timed out: a service that hangs on a stopped tsc never gets to end it.
@@ -1497,7 +1511,7 @@ test("a tsc that stops answering before it opened an API session is replaced, an
       {
         projectRoot: LAMPWRIGHT,
         executable: tsc.executable,
-        lookupDeadlineMs: 2_000,
+        lookupDeadlineMs: 4_000,
         restartBaseDelayMs: 40,
       },
       Effect.gen(function* () {

@@ -29,7 +29,10 @@ const editorParallel = Math.max(2, Math.min(4, Math.floor(cpuCount / 2)));
 const hasFlag = (flags: readonly string[], name: string) =>
   flags.some((flag) => flag === name || flag.startsWith(`${name}=`));
 const orphanFlags = process.platform === "darwin" ? ["--no-orphans"] : [];
-const isCi = Boolean(process.env["CI"]);
+const isTruthyEnv = (value: string | undefined): boolean =>
+  value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
+const isCi = isTruthyEnv(process.env["CI"]);
+const CI_DEFAULT_TEST_TIMEOUT_MS = 20_000;
 const DEFAULT_PARTITION_TIMEOUT_MS = isCi ? 12 * 60_000 : 0;
 const DEFAULT_IDLE_TIMEOUT_MS = isCi ? 3 * 60_000 : 0;
 const partitions: readonly Partition[] = [
@@ -225,6 +228,17 @@ function containsPath(dir: string, path: string): boolean {
   );
 }
 
+export function withCiDefaultTimeout(
+  args: readonly string[],
+  flags: readonly string[],
+  ci: boolean = isCi,
+): string[] {
+  if (!ci || hasFlag(flags, "--timeout") || hasFlag(args, "--timeout")) {
+    return [...args];
+  }
+  return [...args, `--timeout=${CI_DEFAULT_TEST_TIMEOUT_MS}`];
+}
+
 function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Partition[] {
   const selected = targets.map((target) => {
     const path = resolve(target);
@@ -248,7 +262,10 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
     return [
       {
         ...partition,
-        args: [...defaultArgs, ...flags, ...(matching.length > 0 ? ["--", ...matching] : [])],
+        args: [
+          ...withCiDefaultTimeout([...defaultArgs, ...flags], flags),
+          ...(matching.length > 0 ? ["--", ...matching] : []),
+        ],
       },
     ];
   });

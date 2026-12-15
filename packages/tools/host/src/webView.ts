@@ -288,7 +288,7 @@ function runningTrackedBrowserPids(): number[] {
   }
   let psOutput = "";
   try {
-    const res = Bun.spawnSync(["/bin/ps", "-eo", "pid=,ppid=,stat=,args="]);
+    const res = Bun.spawnSync(["/bin/ps", "-eww", "-o", "pid=,ppid=,stat=,args="]);
     if (res.exitCode !== 0) return [...roots];
     psOutput = res.stdout.toString();
   } catch {

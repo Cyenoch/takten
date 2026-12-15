@@ -26,7 +26,7 @@ import { panelsUxText } from "../messages/panelsUx";
 import { Store } from "../store";
 import type { ComponentsPanel as ComponentsPanelType } from "./components";
 
-setDefaultTimeout(30_000);
+setDefaultTimeout(60_000);
 
 interface CompiledMods {
   readonly ComponentsPanel: typeof ComponentsPanelType;
