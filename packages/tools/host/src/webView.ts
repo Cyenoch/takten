@@ -412,6 +412,7 @@ async function createBlank(options: WebViewOptions): Promise<Bun.WebView> {
       return view;
     } catch (error) {
       const sandboxRetry =
+        process.platform === "linux" &&
         chrome &&
         !noSandbox &&
         /closed the pipe|sandbox/i.test(error instanceof Error ? error.message : String(error));

@@ -1,0 +1,133 @@
+import { expect, test } from "bun:test";
+import { PassThrough } from "node:stream";
+
+import { runWithWatchdog } from "./test";
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntilDead(pid: number, timeoutMs = 1000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return true;
+    await Bun.sleep(10);
+  }
+  return !isAlive(pid);
+}
+
+test("runWithWatchdog does not hang when a grandchild keeps stdout open after child exit, and tears down the process group", async () => {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let captured = "";
+  stdout.on("data", (chunk: Buffer) => {
+    captured += chunk.toString("utf8");
+  });
+
+  const childScript = `
+    import { spawn } from "node:child_process";
+    const grand = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "inherit" });
+    console.log("GRAND_PID:" + grand.pid);
+    grand.unref();
+  `;
+
+  const result = await runWithWatchdog({
+    label: "grandchild-pipe",
+    command: process.execPath,
+    args: ["-e", childScript],
+    cwd: process.cwd(),
+    env: process.env,
+    drainGraceMs: 100,
+    stdout,
+    stderr,
+  });
+
+  const match = /GRAND_PID:(\d+)/.exec(captured);
+  expect(match).not.toBeNull();
+  const grandPid = Number(match![1]);
+  try {
+    expect(result.code).toBe(0);
+    expect(result.durationMs).toBeLessThan(3000);
+    expect(await waitUntilDead(grandPid)).toBe(true);
+  } finally {
+    try {
+      process.kill(grandPid, "SIGKILL");
+    } catch {
+      // Already terminated.
+    }
+  }
+});
+
+test("runWithWatchdog idle timeout kills silent child and grandchild process group cleanly", async () => {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let capturedOut = "";
+  let capturedErr = "";
+  stdout.on("data", (chunk: Buffer) => {
+    capturedOut += chunk.toString("utf8");
+  });
+  stderr.on("data", (chunk: Buffer) => {
+    capturedErr += chunk.toString("utf8");
+  });
+
+  const stalledScript = `
+    import { spawn } from "node:child_process";
+    const grand = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "inherit" });
+    console.log("STALL_GRAND:" + grand.pid);
+    setTimeout(() => {}, 30000);
+  `;
+
+  const result = await runWithWatchdog({
+    label: "idle-watchdog",
+    command: process.execPath,
+    args: ["-e", stalledScript],
+    cwd: process.cwd(),
+    env: process.env,
+    idleTimeoutMs: 150,
+    killGraceMs: 100,
+    drainGraceMs: 100,
+    stdout,
+    stderr,
+  });
+
+  const match = /STALL_GRAND:(\d+)/.exec(capturedOut);
+  expect(match).not.toBeNull();
+  const grandPid = Number(match![1]);
+  try {
+    expect(result.code).toBe(124);
+    expect(result.timedOutReason).toContain("idle output timeout exceeded");
+    expect(capturedErr).toContain("ABORTED: idle output timeout exceeded");
+    expect(result.durationMs).toBeLessThan(3000);
+    expect(await waitUntilDead(grandPid)).toBe(true);
+  } finally {
+    try {
+      process.kill(grandPid, "SIGKILL");
+    } catch {
+      // Already terminated.
+    }
+  }
+});
+
+test("scripts/test.ts rejects empty or missing flag values cleanly", () => {
+  const runner = `${import.meta.dir}/test.ts`;
+  for (const args of [
+    ["--partition="],
+    ["--partition=workspace,"],
+    ["--partition-timeout="],
+    ["--idle-timeout="],
+    ["--shard="],
+    ["--partition"],
+  ]) {
+    const proc = Bun.spawnSync([process.execPath, runner, ...args], {
+      cwd: process.cwd(),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(proc.exitCode).toBe(2);
+  }
+});

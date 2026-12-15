@@ -27,12 +27,18 @@ export async function steadyAddress(hostname: string) {
     sockets.add(client);
     client.pause();
     const controller = new AbortController();
+    const onPendingError = () => {
+      controller.abort();
+      client.destroy();
+    };
+    client.on("error", onPendingError);
     client.once("close", () => {
       sockets.delete(client);
       controller.abort();
     });
     void connectTcp({ host: hostname, port, signal: controller.signal }).then(
       (behind) => {
+        client.off("error", onPendingError);
         if (client.destroyed || target !== port) {
           behind.destroy();
           client.destroy();
@@ -42,7 +48,10 @@ export async function steadyAddress(hostname: string) {
         pass(behind, client);
         client.resume();
       },
-      () => client.destroy(),
+      () => {
+        client.off("error", onPendingError);
+        client.destroy();
+      },
     );
   });
   server.listen(0, hostname);

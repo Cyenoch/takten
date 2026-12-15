@@ -838,6 +838,44 @@ test("a port that another program listens on is refused", async () => {
   );
 });
 
+test("connectTcp and assertPortFreeEffect handle bracketed IPv6 literals and detach pre-connect error listeners", async () => {
+  const { connectTcp } = await import("./index");
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const hostScope = yield* Scope.make();
+      const host = yield* createHostEffect().pipe(Scope.provide(hostScope));
+      const listenScope = yield* Scope.make();
+      const server = yield* host.server
+        .listen({ hostname: "::1", port: 0 })
+        .pipe(Scope.provide(listenScope));
+      const bracketed = "[::1]";
+
+      const err = yield* Effect.flip(
+        assertPortFreeEffect({ hostname: bracketed, port: server.port }),
+      );
+      expect(err.message).toContain(`[::1]:${server.port}`);
+
+      const socket = yield* Effect.promise(() =>
+        connectTcp({ host: bracketed, port: server.port }),
+      );
+      expect(socket.listenerCount("error")).toBe(0);
+      const emitted = yield* Effect.promise(
+        () =>
+          new Promise<string>((resolve) => {
+            socket.once("error", (error) => resolve(error.message));
+            socket.emit("error", new Error("post-connect-failure"));
+          }),
+      );
+      expect(emitted).toBe("post-connect-failure");
+      socket.destroy();
+
+      yield* Scope.close(listenScope, Exit.void);
+      yield* assertPortFreeEffect({ hostname: bracketed, port: server.port });
+      yield* Scope.close(hostScope, Exit.void);
+    }),
+  );
+});
+
 test("a socket endpoint can refuse a connection, and closes its connections when unloaded", async () => {
   await Effect.runPromise(
     Effect.scoped(

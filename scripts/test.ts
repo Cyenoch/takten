@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
+import type { Readable } from "node:stream";
 
 interface Partition {
   readonly name: string;
@@ -100,8 +102,9 @@ interface ParsedArgs {
 }
 
 function parsePositiveMs(raw: string, flag: string): number {
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < 0) {
+  const trimmed = raw.trim();
+  const value = Number(trimmed);
+  if (trimmed === "" || !Number.isFinite(value) || value < 0) {
     console.error(
       `${flag} expects a non-negative millisecond duration, got ${JSON.stringify(raw)}.`,
     );
@@ -112,9 +115,11 @@ function parsePositiveMs(raw: string, flag: string): number {
 
 function envMs(name: string, fallback: number): number {
   const raw = process.env[name];
-  if (raw === undefined || raw === "") return fallback;
+  if (raw === undefined || raw.trim() === "") return fallback;
   return parsePositiveMs(raw, name);
 }
+
+const scriptValueFlags = new Set(["--partition", "--partition-timeout", "--idle-timeout"]);
 
 function parseArgs(args: readonly string[]): ParsedArgs {
   const flags: string[] = [];
@@ -140,19 +145,32 @@ function parseArgs(args: readonly string[]): ParsedArgs {
       console.error(`${flag} conflicts with partition settings. Run bun test directly to use it.`);
       process.exit(2);
     }
+    const requiresValue = scriptValueFlags.has(flag) || valueFlags.has(flag);
     let value = equals === -1 ? undefined : arg.slice(equals + 1);
-    if (
-      value === undefined &&
-      (flag === "--partition" ||
-        flag === "--partition-timeout" ||
-        flag === "--idle-timeout" ||
-        valueFlags.has(flag))
-    ) {
+    if (value === undefined && requiresValue) {
       value = args[++i];
-      if (value === undefined) throw new Error(`${flag} requires a value`);
+      if (value === undefined) {
+        console.error(`${flag} requires a value.`);
+        process.exit(2);
+      }
+    }
+    if (
+      value !== undefined &&
+      value.trim() === "" &&
+      (requiresValue || flag === "--bail" || flag === "--parallel")
+    ) {
+      console.error(`${flag} requires a non-empty value.`);
+      process.exit(2);
     }
     if (flag === "--partition") {
-      for (const name of (value ?? "").split(",").filter(Boolean)) {
+      const names = (value ?? "").split(",");
+      if (names.some((name) => name.trim() === "")) {
+        console.error(
+          `--partition requires non-empty partition name(s). Valid partitions: ${[...validPartitions].join(", ")}.`,
+        );
+        process.exit(2);
+      }
+      for (const name of names) {
         if (!validPartitions.has(name)) {
           console.error(
             `Unknown partition ${JSON.stringify(name)}. Valid partitions: ${[...validPartitions].join(", ")}.`,
@@ -259,47 +277,207 @@ function parseSummaryCounts(text: string): { pass: number; fail: number; skip: n
   };
 }
 
-async function streamAndCapture(
-  stream: ReadableStream<Uint8Array>,
-  target: NodeJS.WriteStream,
-  onChunk: () => void,
-): Promise<string> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let tail = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onChunk();
-    target.write(value);
-    tail += decoder.decode(value, { stream: true });
-    if (tail.length > 8192) tail = tail.slice(-4096);
-  }
-  tail += decoder.decode();
-  return tail;
+const DEFAULT_DRAIN_GRACE_MS = 250;
+const DEFAULT_KILL_GRACE_MS = 3000;
+
+interface StreamCapture {
+  readonly done: Promise<void>;
+  readonly abort: () => void;
+  readonly isSettled: () => boolean;
+  readonly getTail: () => string;
 }
 
-const activeChildren = new Set<Bun.Subprocess>();
+function captureStream(
+  stream: Readable,
+  target: { write(chunk: Uint8Array | string): unknown },
+  onChunk: () => void,
+): StreamCapture {
+  let tail = "";
+  let settled = false;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((resolveReady) => {
+    resolveDone = resolveReady;
+  });
+  const onData = (chunk: Buffer | string) => {
+    onChunk();
+    target.write(chunk);
+    tail += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (tail.length > 8192) tail = tail.slice(-4096);
+  };
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    stream.off("data", onData);
+    stream.off("end", finish);
+    stream.off("close", finish);
+    resolveDone();
+  };
+  stream.on("data", onData);
+  stream.once("end", finish);
+  stream.once("close", finish);
+  return {
+    done,
+    abort() {
+      if (!settled) stream.destroy();
+      finish();
+    },
+    isSettled: () => settled,
+    getTail: () => tail,
+  };
+}
 
-function cleanupChildren(signal: NodeJS.Signals): void {
-  for (const child of activeChildren) {
+const activePids = new Set<number>();
+
+function killProcessTree(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
+  if (process.platform !== "win32") {
     try {
-      child.kill(signal);
+      process.kill(-pid, signal);
+      return;
     } catch {
-      // Child already exited.
+      // Process group already exited or is not a group leader; fall back to direct pid.
     }
   }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Process already exited.
+  }
 }
 
-for (const [signal, code] of [
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
-  ["SIGHUP", 129],
-] as const) {
-  process.on(signal, () => {
-    cleanupChildren(signal);
-    process.exit(code);
+function cleanupChildren(signal: NodeJS.Signals): void {
+  for (const pid of activePids) {
+    killProcessTree(pid, signal);
+  }
+}
+
+export interface WatchdogRunOptions {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Record<string, string | undefined>;
+  readonly label: string;
+  readonly partitionTimeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly drainGraceMs?: number;
+  readonly killGraceMs?: number;
+  readonly stdout?: { write(chunk: Uint8Array | string): unknown };
+  readonly stderr?: { write(chunk: Uint8Array | string): unknown };
+}
+
+export interface WatchdogRunResult {
+  readonly code: number;
+  readonly durationMs: number;
+  readonly stdoutTail: string;
+  readonly stderrTail: string;
+  readonly timedOutReason: string | undefined;
+}
+
+/**
+ * Spawns a command in its own POSIX process group, watches for partition/idle hangs,
+ * tears down the entire process tree on abort or completion, and bounds stdio pipe drain
+ * so surviving grandchildren holding fds open cannot stall completion.
+ */
+export async function runWithWatchdog(options: WatchdogRunOptions): Promise<WatchdogRunResult> {
+  const start = performance.now();
+  const partitionTimeoutMs = options.partitionTimeoutMs ?? 0;
+  const idleTimeoutMs = options.idleTimeoutMs ?? 0;
+  const drainGraceMs = options.drainGraceMs ?? DEFAULT_DRAIN_GRACE_MS;
+  const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const out = options.stdout ?? process.stdout;
+  const err = options.stderr ?? process.stderr;
+
+  const child = spawn(options.command, [...options.args], {
+    cwd: options.cwd,
+    env: options.env,
+    stdio: ["inherit", "pipe", "pipe"],
+    detached: process.platform !== "win32",
   });
+  const childPid = child.pid;
+  if (childPid !== undefined) activePids.add(childPid);
+
+  let lastActivityAt = performance.now();
+  let lastHeartbeatAt = lastActivityAt;
+  let timedOutReason: string | undefined;
+  const markActivity = () => {
+    lastActivityAt = performance.now();
+  };
+
+  const stdoutCap = captureStream(child.stdout, out, markActivity);
+  const stderrCap = captureStream(child.stderr, err, markActivity);
+  let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const positiveLimits = [partitionTimeoutMs, idleTimeoutMs].filter((ms) => ms > 0);
+  const pollMs =
+    positiveLimits.length > 0
+      ? Math.max(25, Math.min(5000, Math.min(...positiveLimits) / 4))
+      : 5000;
+  const watchdog = setInterval(() => {
+    const now = performance.now();
+    const elapsedMs = now - start;
+    const idleMs = now - lastActivityAt;
+    if (isCi && now - lastHeartbeatAt >= 60_000) {
+      lastHeartbeatAt = now;
+      out.write(
+        `=== [${options.label}] still running (${(elapsedMs / 1000).toFixed(0)}s elapsed, ${(idleMs / 1000).toFixed(0)}s since last output) ===\n`,
+      );
+    }
+    if (partitionTimeoutMs > 0 && elapsedMs > partitionTimeoutMs) {
+      timedOutReason = `partition timeout exceeded (${Math.round(partitionTimeoutMs / 1000)}s)`;
+    } else if (idleTimeoutMs > 0 && idleMs > idleTimeoutMs) {
+      timedOutReason = `idle output timeout exceeded (${Math.round(idleTimeoutMs / 1000)}s without output)`;
+    } else {
+      return;
+    }
+    clearInterval(watchdog);
+    err.write(`\n=== [${options.label}] ABORTED: ${timedOutReason} ===\n`);
+    killProcessTree(childPid, "SIGTERM");
+    killEscalationTimer = setTimeout(() => killProcessTree(childPid, "SIGKILL"), killGraceMs);
+    killEscalationTimer.unref?.();
+  }, pollMs);
+  watchdog.unref?.();
+
+  const exited = new Promise<number>((resolveExit) => {
+    child.once("exit", (code, signal) => {
+      if (code !== null) resolveExit(code);
+      else resolveExit(signal === "SIGKILL" ? 137 : 143);
+    });
+    child.once("error", (spawnError) => {
+      err.write(`Failed to start ${options.command}: ${spawnError.message}\n`);
+      resolveExit(1);
+    });
+  });
+
+  let rawCode = 1;
+  try {
+    rawCode = await exited;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all([stdoutCap.done, stderrCap.done]),
+      new Promise<void>((resolveDrain) => {
+        drainTimer = setTimeout(resolveDrain, drainGraceMs);
+        drainTimer.unref?.();
+      }),
+    ]);
+    if (drainTimer !== undefined) clearTimeout(drainTimer);
+  } finally {
+    clearInterval(watchdog);
+    if (killEscalationTimer !== undefined) clearTimeout(killEscalationTimer);
+    if (!stdoutCap.isSettled() || !stderrCap.isSettled() || timedOutReason !== undefined) {
+      killProcessTree(childPid, "SIGKILL");
+    }
+    stdoutCap.abort();
+    stderrCap.abort();
+    if (childPid !== undefined) activePids.delete(childPid);
+  }
+
+  return {
+    code: timedOutReason ? 124 : rawCode,
+    durationMs: performance.now() - start,
+    stdoutTail: stdoutCap.getTail(),
+    stderrTail: stderrCap.getTail(),
+    timedOutReason,
+  };
 }
 
 async function runPartition(
@@ -307,93 +485,53 @@ async function runPartition(
   env: Record<string, string>,
   limits: { readonly partitionTimeoutMs: number; readonly idleTimeoutMs: number },
 ): Promise<PartitionResult> {
-  const start = performance.now();
-  const args = [process.execPath, "test", ...orphanFlags, ...partition.args];
   console.log(`\n=== [${partition.name}] running (${new Date().toISOString()}) ===`);
-  const child = Bun.spawn(args, {
+  const outcome = await runWithWatchdog({
+    label: partition.name,
+    command: process.execPath,
+    args: ["test", ...orphanFlags, ...partition.args],
     cwd: partition.cwd,
     env,
-    stdin: "inherit",
-    stdout: "pipe",
-    stderr: "pipe",
+    partitionTimeoutMs: limits.partitionTimeoutMs,
+    idleTimeoutMs: limits.idleTimeoutMs,
   });
-  activeChildren.add(child);
-  let lastActivityAt = performance.now();
-  let lastHeartbeatAt = lastActivityAt;
-  let timedOutReason: string | undefined;
-  const markActivity = () => {
-    lastActivityAt = performance.now();
-  };
-  const watchdog = setInterval(() => {
-    const now = performance.now();
-    const elapsedMs = now - start;
-    const idleMs = now - lastActivityAt;
-    if (isCi && now - lastHeartbeatAt >= 60_000) {
-      lastHeartbeatAt = now;
-      console.log(
-        `=== [${partition.name}] still running (${(elapsedMs / 1000).toFixed(0)}s elapsed, ${(idleMs / 1000).toFixed(0)}s since last output) ===`,
-      );
-    }
-    if (limits.partitionTimeoutMs > 0 && elapsedMs > limits.partitionTimeoutMs) {
-      timedOutReason = `partition timeout exceeded (${Math.round(limits.partitionTimeoutMs / 1000)}s)`;
-    } else if (limits.idleTimeoutMs > 0 && idleMs > limits.idleTimeoutMs) {
-      timedOutReason = `idle output timeout exceeded (${Math.round(limits.idleTimeoutMs / 1000)}s without output)`;
-    } else {
-      return;
-    }
-    clearInterval(watchdog);
-    console.error(`\n=== [${partition.name}] ABORTED: ${timedOutReason} ===`);
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Child already exited.
-    }
-    setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Child already exited.
-      }
-    }, 3000).unref();
-  }, 5000);
-  watchdog.unref();
-
-  let stdoutTail = "";
-  let stderrTail = "";
-  let code = 1;
-  try {
-    [stdoutTail, stderrTail, code] = await Promise.all([
-      streamAndCapture(child.stdout, process.stdout, markActivity),
-      streamAndCapture(child.stderr, process.stderr, markActivity),
-      child.exited,
-    ]);
-  } finally {
-    clearInterval(watchdog);
-    activeChildren.delete(child);
-  }
-
-  const durationMs = performance.now() - start;
-  const counts = parseSummaryCounts(`${stdoutTail}\n${stderrTail}`);
-  const finalCode = timedOutReason ? 124 : code;
+  const counts = parseSummaryCounts(`${outcome.stdoutTail}\n${outcome.stderrTail}`);
   console.log(
-    `\n=== [${partition.name}] finished in ${(durationMs / 1000).toFixed(2)}s [exit ${finalCode}] ===`,
+    `\n=== [${partition.name}] finished in ${(outcome.durationMs / 1000).toFixed(2)}s [exit ${outcome.code}] ===`,
   );
   const empty =
-    !timedOutReason &&
-    finalCode === 1 &&
+    outcome.timedOutReason === undefined &&
+    outcome.code === 1 &&
     counts.fail === 0 &&
-    (/^error: regex .* matched 0 tests\. Searched \d+ files? /m.test(stderrTail) ||
-      /^The following filters did not match any test files:$/m.test(stderrTail));
-  return { name: partition.name, code: finalCode, durationMs, ...counts, empty };
+    (/^error: regex .* matched 0 tests\. Searched \d+ files? /m.test(outcome.stderrTail) ||
+      /^The following filters did not match any test files:$/m.test(outcome.stderrTail));
+  return {
+    name: partition.name,
+    code: outcome.code,
+    durationMs: outcome.durationMs,
+    ...counts,
+    empty,
+  };
 }
 
-const extraArgs = process.argv.slice(2);
-const env = testEnv();
-const selection = parseArgs(extraArgs);
-const nameFiltered = selection.flags.some((flag) =>
-  /^(?:--test-name-pattern=|-t(?:=|[^-]))/.test(flag),
-);
-{
+if (import.meta.main) {
+  for (const [signal, code] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const) {
+    process.on(signal, () => {
+      cleanupChildren(signal);
+      process.exit(code);
+    });
+  }
+
+  const extraArgs = process.argv.slice(2);
+  const env = testEnv();
+  const selection = parseArgs(extraArgs);
+  const nameFiltered = selection.flags.some((flag) =>
+    /^(?:--test-name-pattern=|-t(?:=|[^-]))/.test(flag),
+  );
   const results: PartitionResult[] = [];
   const totalStart = performance.now();
   for (const partition of selectPartitions(selection)) {

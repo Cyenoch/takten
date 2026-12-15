@@ -427,10 +427,10 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
 
       // 1. EyeDropper absent -> button hidden cleanly (Chromium provides native EyeDropper, so clear it first)
       await view.evaluate(`(() => { delete window.EyeDropper; window.__rw.resetAll(); })()`);
-      const hasDropperInitially = await view.evaluate(
-        `Boolean(document.querySelector('#standalone-picker button[aria-label="Pick color from screen"]'))`,
+      await evalWait(
+        `!document.querySelector('#standalone-picker button[aria-label="Pick color from screen"]')`,
+        "EyeDropper button removed after resetAll",
       );
-      expect(hasDropperInitially).toBe(false);
 
       // 2. EyeDropper present -> sample color, preserve alpha (and keep 6-digit on opaque picker), handle AbortError silently, and surface real errors
       await view.evaluate(`(() => {

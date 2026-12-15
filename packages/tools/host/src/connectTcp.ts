@@ -1,20 +1,26 @@
 import { lookup } from "node:dns/promises";
 import { connect, isIP, type Socket } from "node:net";
 
+/** Strips brackets from bracketed IPv6 literals such as `[::1]`. */
+function normalizeHost(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
 /** Resolves `host` to distinct literal IP addresses (ensuring `localhost` includes both `::1` and `127.0.0.1`). */
 export async function resolveHostAddresses(host: string): Promise<readonly string[]> {
-  if (isIP(host) !== 0) return [host];
+  const normalized = normalizeHost(host);
+  if (isIP(normalized) !== 0) return [normalized];
   try {
-    const entries = await lookup(host, { all: true });
+    const entries = await lookup(normalized, { all: true });
     const addresses = entries.map((entry) => entry.address);
-    if (host.toLowerCase() === "localhost") {
+    if (normalized.toLowerCase() === "localhost") {
       for (const fallback of ["::1", "127.0.0.1"]) {
         if (!addresses.includes(fallback)) addresses.push(fallback);
       }
     }
-    return addresses.length > 0 ? [...new Set(addresses)] : [host];
+    return addresses.length > 0 ? [...new Set(addresses)] : [normalized];
   } catch {
-    return [host];
+    return [normalized];
   }
 }
 
@@ -34,21 +40,25 @@ function connectLiteralAddress(host: string, port: number, signal?: AbortSignal)
     };
     const cleanup = () => {
       signal?.removeEventListener("abort", onAbort);
+      socket.off("connect", onConnect);
+      socket.off("error", onError);
     };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    socket.once("connect", () => {
+    const onConnect = () => {
       if (settled) return;
       settled = true;
       cleanup();
       resolve(socket);
-    });
-    socket.once("error", (error) => {
+    };
+    const onError = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
       socket.destroy();
       reject(error);
-    });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    socket.on("connect", onConnect);
+    socket.on("error", onError);
   });
 }
 
