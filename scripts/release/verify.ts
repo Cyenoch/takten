@@ -221,7 +221,7 @@ async function verifyNodeAndTscConsumer(entriesByName: ReadonlyMap<string, Relea
           dependencies: deps,
           overrides,
           devDependencies: {
-            typescript: "7.1.1-rc",
+            typescript: "7.1.2",
           },
         },
         null,

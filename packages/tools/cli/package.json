@@ -51,7 +51,7 @@
     "@takten/tools-host": "workspace:*",
     "@takten/transform": "workspace:*",
     "effect": "4.2.0",
-    "typescript": "7.1.1-rc"
+    "typescript": "7.1.2"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
