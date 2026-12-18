@@ -399,6 +399,8 @@ export function ColorPicker({
   const latestDragged = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  // Tracks synchronous draft intent across rapid input -> Escape before React commits a re-render.
+  const hasPendingDraftRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -415,6 +417,7 @@ export function ColorPicker({
   }, [isPopoverOpen]);
 
   const clearDrafts = () => {
+    hasPendingDraftRef.current = false;
     setHexDraft(null);
     setRgbDraft(null);
     setInputError(null);
@@ -485,6 +488,7 @@ export function ColorPicker({
 
   const switchFormat = (next: "hex" | "rgb") => {
     if (next === format) return;
+    hasPendingDraftRef.current = false;
     setHexDraft(null);
     setRgbDraft(null);
     setInputError(null);
@@ -504,6 +508,7 @@ export function ColorPicker({
       setInputError(hasAlpha ? "Enter #rrggbb or #rrggbbaa" : "Enter #rrggbb");
       return;
     }
+    hasPendingDraftRef.current = false;
     setHexDraft(null);
     setInputError(null);
     if (parsed !== normalizedValue) commitColor(parsed);
@@ -538,6 +543,7 @@ export function ColorPicker({
       return false;
     }
     const next = hexFromChannels(r, g, b, a, hasAlpha);
+    hasPendingDraftRef.current = false;
     setRgbDraft(null);
     setInputError(null);
     if (next !== normalizedValue) commitColor(next);
@@ -550,9 +556,13 @@ export function ColorPicker({
     if (event.key === "Enter") {
       event.preventDefault();
       commitRgb();
-    } else if (event.key === "Escape" && (rgbDraft !== null || inputError !== null)) {
+    } else if (
+      event.key === "Escape" &&
+      (rgbDraft !== null || inputError !== null || hasPendingDraftRef.current)
+    ) {
       event.preventDefault();
       event.stopPropagation();
+      hasPendingDraftRef.current = false;
       setRgbDraft(null);
       setInputError(null);
     }
@@ -561,10 +571,12 @@ export function ColorPicker({
   const onRgbBlur = (event: FocusEvent<HTMLDivElement>) => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
     if (rgbDraft === null) {
+      hasPendingDraftRef.current = false;
       setInputError(null);
       return;
     }
     if (!commitRgb()) {
+      hasPendingDraftRef.current = false;
       setRgbDraft(null);
       setInputError(null);
     }
@@ -671,6 +683,7 @@ export function ColorPicker({
           style={[styles.hexInput, shared.number]}
           onFocus={(event) => event.currentTarget.select()}
           onChange={(next) => {
+            hasPendingDraftRef.current = true;
             setHexDraft(next);
             if (inputError !== null && parseHexInput(next, hasAlpha, end) !== null) {
               setInputError(null);
@@ -681,6 +694,7 @@ export function ColorPicker({
               const parsed = parseHexInput(hexDraft, hasAlpha, end);
               if (parsed !== null && parsed !== normalizedValue) commitColor(parsed);
             }
+            hasPendingDraftRef.current = false;
             setHexDraft(null);
             setInputError(null);
           }}
@@ -689,9 +703,13 @@ export function ColorPicker({
             if (event.key === "Enter") {
               event.preventDefault();
               commitHex();
-            } else if (event.key === "Escape" && (hexDraft !== null || inputError !== null)) {
+            } else if (
+              event.key === "Escape" &&
+              (hexDraft !== null || inputError !== null || hasPendingDraftRef.current)
+            ) {
               event.preventDefault();
               event.stopPropagation();
+              hasPendingDraftRef.current = false;
               setHexDraft(null);
               setInputError(null);
             }
@@ -711,6 +729,7 @@ export function ColorPicker({
               style={[styles.channelInput, shared.number]}
               onFocus={(event) => event.currentTarget.select()}
               onChange={(next) => {
+                hasPendingDraftRef.current = true;
                 setRgbDraft((prev) => ({ ...prev, r: next }));
                 setInputError(null);
               }}
@@ -727,6 +746,7 @@ export function ColorPicker({
               style={[styles.channelInput, shared.number]}
               onFocus={(event) => event.currentTarget.select()}
               onChange={(next) => {
+                hasPendingDraftRef.current = true;
                 setRgbDraft((prev) => ({ ...prev, g: next }));
                 setInputError(null);
               }}
@@ -743,6 +763,7 @@ export function ColorPicker({
               style={[styles.channelInput, shared.number]}
               onFocus={(event) => event.currentTarget.select()}
               onChange={(next) => {
+                hasPendingDraftRef.current = true;
                 setRgbDraft((prev) => ({ ...prev, b: next }));
                 setInputError(null);
               }}
@@ -760,6 +781,7 @@ export function ColorPicker({
                 style={[styles.channelInput, shared.number]}
                 onFocus={(event) => event.currentTarget.select()}
                 onChange={(next) => {
+                  hasPendingDraftRef.current = true;
                   setRgbDraft((prev) => ({ ...prev, a: next }));
                   setInputError(null);
                 }}

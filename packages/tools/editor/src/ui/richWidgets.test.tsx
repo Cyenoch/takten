@@ -510,17 +510,29 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
       await evalWait(`window.__rw.getState().color === "#ff440080"`, "old swatch restored");
 
       // 4. Hex <-> RGB mode toggle, validation, Enter commit, and Escape revert
-      const setInputAndKey = (selector: string, text: string, key: "Enter" | "Escape") =>
+      const setInputAndKey = (
+        selector: string,
+        text: string,
+        key: "Enter" | "Escape",
+        expectInvalid = false,
+      ) =>
         view.evaluate(`(async () => {
           const input = document.querySelector(${JSON.stringify(selector)});
           input.focus();
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
           setter.call(input, ${JSON.stringify(text)});
           input.dispatchEvent(new Event("input", { bubbles: true }));
-          await new Promise((r) => setTimeout(r, 20));
+          const deadline = Date.now() + 2000;
+          if (${JSON.stringify(expectInvalid)}) {
+            while (input.getAttribute("aria-invalid") !== "true" && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 5));
+            }
+          } else {
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          }
           const invalidBeforeKey = input.getAttribute("aria-invalid");
           input.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(key)}, bubbles: true }));
-          await new Promise((r) => setTimeout(r, 20));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           return { invalidBeforeKey, valueAfter: input.value, invalidAfterKey: input.getAttribute("aria-invalid") };
         })()`);
 
@@ -529,6 +541,7 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
         '#standalone-picker input[aria-label="Accent hex value"]',
         "#zzzzzz",
         "Enter",
+        true,
       )) as { invalidBeforeKey: string; invalidAfterKey: string };
       expect(badHex.invalidBeforeKey).toBe("true");
       expect(badHex.invalidAfterKey).toBe("true");
@@ -575,6 +588,7 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
         '#standalone-picker input[aria-label="Accent R"]',
         "300",
         "Enter",
+        true,
       )) as { invalidBeforeKey: string };
       expect(badR.invalidBeforeKey).toBe("true");
       expect(await view.evaluate(`window.__rw.getState().color`)).toBe("#3366ccff");
@@ -668,7 +682,13 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
       ).toBe(true);
 
       // First Escape in Hex mode reverts draft and keeps popover open cleanly past 120ms transition
-      await setInputAndKey('[role="dialog"] input[aria-label="Tint hex value"]', "#bad", "Escape");
+      const hexEsc = (await setInputAndKey(
+        '[role="dialog"] input[aria-label="Tint hex value"]',
+        "#bad",
+        "Escape",
+        true,
+      )) as { invalidBeforeKey: string };
+      expect(hexEsc.invalidBeforeKey).toBe("true");
       await Bun.sleep(160);
       expect(
         await view.evaluate(`(() => {
@@ -692,7 +712,13 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
         `Boolean(document.querySelector('[role="dialog"] input[aria-label="Tint R"]'))`,
         "ColorInput popover switched to RGB",
       );
-      await setInputAndKey('[role="dialog"] input[aria-label="Tint R"]', "300", "Escape");
+      const rgbEsc = (await setInputAndKey(
+        '[role="dialog"] input[aria-label="Tint R"]',
+        "300",
+        "Escape",
+        true,
+      )) as { invalidBeforeKey: string };
+      expect(rgbEsc.invalidBeforeKey).toBe("true");
       await Bun.sleep(160);
       expect(
         await view.evaluate(`(() => {

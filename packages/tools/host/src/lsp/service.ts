@@ -1433,11 +1433,10 @@ export class ProjectLsp extends Context.Service<ProjectLsp, ProjectLspService>()
                 Scope.provide(handshake),
                 Effect.mapError(failed),
                 Effect.timeoutOrElse({
-                  duration: Duration.millis(Math.min(responseDeadlineMs, lookupDeadlineMs)),
+                  duration: Duration.millis(lookupDeadlineMs),
                   orElse: () => {
-                    const handshakeDeadlineMs = Math.min(responseDeadlineMs, lookupDeadlineMs);
                     const error = new LspClosedError({
-                      reason: `opening a TS 7 API session timed out after ${handshakeDeadlineMs}ms`,
+                      reason: `opening a TS 7 API session timed out after ${lookupDeadlineMs}ms`,
                     });
                     // Also when whoever asked is gone: this tsc may yet open a session that nobody connects to.
                     transport.giveUp(error.reason);

@@ -107,11 +107,13 @@ test("selective release:pack rewrites workspace:* using each target dependency v
     expect(packedPkg.private).toBeUndefined();
     expect(packedPkg.dependencies["@takten/ecs"]).toBe(`^${ecsPkg.version}`);
 
-    // Run real bun publish --dry-run against isolated selective manifest.
+    // Run real npm publish --dry-run in an unauthenticated env (matching CI without ~/.npmrc).
     const pubProc = Bun.spawn(
       [
         "bun",
         "scripts/release/publish.ts",
+        "--client",
+        "npm",
         "--dry-run",
         "--allow-dirty",
         "--out-dir",
@@ -119,7 +121,18 @@ test("selective release:pack rewrites workspace:* using each target dependency v
         "--packages-json",
         '["packages/core"]',
       ],
-      { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+      {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          HOME: tmpWork,
+          NPM_CONFIG_USERCONFIG: join(tmpWork, "empty.npmrc"),
+          NPM_CONFIG_TOKEN: "",
+          NODE_AUTH_TOKEN: "",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
     );
     const [pubOut, pubErr, pubCode] = await Promise.all([
       new Response(pubProc.stdout).text(),

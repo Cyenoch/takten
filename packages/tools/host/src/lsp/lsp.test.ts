@@ -1773,8 +1773,7 @@ test("a lookup on a tsc that stays stopped (SIGSTOP) fails with a timeout, and t
   const outcome = await runWithLsp(
     {
       projectRoot: LAMPWRIGHT,
-      responseDeadlineMs: 2_000,
-      lookupDeadlineMs: 2_000,
+      lookupDeadlineMs: 4_000,
       restartBaseDelayMs: 40,
     },
     Effect.gen(function* () {
@@ -1814,12 +1813,12 @@ test("a lookup on a tsc that stays stopped (SIGSTOP) fails with a timeout, and t
   );
   expect(outcome.stopped._tag).toBe("Failure");
   if (outcome.stopped._tag === "Failure") {
-    expect(outcome.stopped.failure.message).toBe("[lsp] TS 7 API lookup timed out after 2000ms");
+    expect(outcome.stopped.failure.message).toBe("[lsp] TS 7 API lookup timed out after 4000ms");
   }
   expect(outcome.pidAfterTimeout).toBe(pid);
   expect(outcome.vital.definition).toMatchObject({ file: "src/components.ts", line: 27 });
   expect(outcome.reasons).toEqual([
-    "[lsp] language server closed: opening a TS 7 API session timed out after 2000ms",
+    "[lsp] language server closed: opening a TS 7 API session timed out after 4000ms",
   ]);
   expect(outcome.pidAfter).not.toBeNull();
   expect(outcome.pidAfter).not.toBe(pid);

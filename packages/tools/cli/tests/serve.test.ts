@@ -96,13 +96,20 @@ test("takten dev shows a restart instruction even while the page is loading", as
         await hold.promise;
         return new Response(null, { status: 404 });
       }
-      // The supervised child releases the port before the replacement binds it.
+      // The supervised child releases the port or resets active sockets during restart.
       const res = await fetch(new URL(pathname + search, target), { signal: req.signal }).catch(
         (error: unknown) => {
-          if (error instanceof Error && "code" in error && error.code === "ECONNREFUSED") {
-            return new Response("retry: 250\n\n", {
-              headers: { "Content-Type": "text/event-stream" },
-            });
+          const code =
+            error instanceof Error && "code" in error && typeof error.code === "string"
+              ? error.code
+              : undefined;
+          const isAbort = error instanceof Error && error.name === "AbortError";
+          if (code === "ECONNREFUSED" || code === "ECONNRESET" || isAbort) {
+            return pathname === "/_engine/events"
+              ? new Response("retry: 250\n\n", {
+                  headers: { "Content-Type": "text/event-stream" },
+                })
+              : new Response(null, { status: 503 });
           }
           throw error;
         },
