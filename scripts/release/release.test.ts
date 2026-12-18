@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ import {
   selectPublishablePackages,
   sortTopologically,
 } from "./packages";
+import { hasMatchingTrust, parseTrustListJson } from "./trust";
 
 test("release-please config, manifest, and publishable package.json versions are in sync", () => {
   const result = validateReleaseMetadataSync();
@@ -58,13 +59,17 @@ test("npmDistTagForVersion maps alpha, beta, rc, and stable versions", () => {
 
 test("selective release:pack rewrites workspace:* using each target dependency version", async () => {
   const tmpWork = mkdtempSync(join(tmpdir(), "takten-selective-pack-"));
+  const outDir = join(tmpWork, "release");
   try {
-    // Run selective pack on @takten/core only (which depends on @takten/ecs).
-    const packProc = Bun.spawn(["bun", "scripts/release/pack.ts", "--packages", "packages/core"], {
-      cwd: REPO_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    // Run selective pack on @takten/core only (which depends on @takten/ecs) into isolated outDir.
+    const packProc = Bun.spawn(
+      ["bun", "scripts/release/pack.ts", "--packages", "packages/core", "--out-dir", outDir],
+      {
+        cwd: REPO_ROOT,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
     const [packOut, packErr, packCode] = await Promise.all([
       new Response(packProc.stdout).text(),
       new Response(packProc.stderr).text(),
@@ -73,14 +78,12 @@ test("selective release:pack rewrites workspace:* using each target dependency v
     expect([packCode, packErr]).toEqual([0, ""]);
     expect(packOut).toContain("Packed 1 package(s)");
 
-    const manifest = JSON.parse(
-      readFileSync(join(REPO_ROOT, ".release/manifest.json"), "utf8"),
-    ) as {
+    const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as {
       packages: { name: string; tarball: string; version: string }[];
     };
     expect(manifest.packages.map((p) => p.name)).toEqual(["@takten/core"]);
 
-    const tarball = join(REPO_ROOT, manifest.packages[0]!.tarball);
+    const tarball = manifest.packages[0]!.tarball;
     expect(existsSync(tarball)).toBe(true);
 
     const extractDir = join(tmpWork, "unpacked");
@@ -104,13 +107,15 @@ test("selective release:pack rewrites workspace:* using each target dependency v
     expect(packedPkg.private).toBeUndefined();
     expect(packedPkg.dependencies["@takten/ecs"]).toBe(`^${ecsPkg.version}`);
 
-    // Also test publish --dry-run --allow-dirty against selective manifest.
+    // Run real bun publish --dry-run against isolated selective manifest.
     const pubProc = Bun.spawn(
       [
         "bun",
         "scripts/release/publish.ts",
         "--dry-run",
         "--allow-dirty",
+        "--out-dir",
+        outDir,
         "--packages-json",
         '["packages/core"]',
       ],
@@ -122,11 +127,8 @@ test("selective release:pack rewrites workspace:* using each target dependency v
       pubProc.exited,
     ]);
     expect([pubCode, pubErr]).toEqual([0, ""]);
-    expect(pubOut).toContain("[dry-run] (alpha)");
-    expect(pubOut).toContain("takten-core-");
-
-    // Verify independent version rewriting by checking staged manifest helper logic on a custom manifest.
-    writeFileSync(join(tmpWork, "ok"), "1");
+    expect(pubOut).toContain("[dry-run] publishing @takten/core@");
+    expect(pubOut).toContain("(--tag alpha)");
   } finally {
     rmSync(tmpWork, { recursive: true, force: true });
   }
@@ -153,4 +155,60 @@ test("rewriteDeps resolves independent workspace:* versions and preserves prerel
     effect: "^4.2.0",
     typescript: "7.1.1-rc",
   });
+});
+
+test("parseTrustListJson handles 0, 1, and 2+ concatenated JSON objects from npm trust list", () => {
+  expect(parseTrustListJson("")).toEqual([]);
+  expect(parseTrustListJson("   \n  ")).toEqual([]);
+
+  const single = JSON.stringify(
+    {
+      id: "trust-1",
+      type: "github",
+      file: "release.yml",
+      repository: "Cyenoch/takten",
+      permissions: ["createPackage"],
+    },
+    null,
+    2,
+  );
+  const oneParsed = parseTrustListJson(single);
+  expect(oneParsed).toHaveLength(1);
+  expect(hasMatchingTrust(oneParsed, { file: "release.yml", repo: "cyenoch/takten" })).toBe(true);
+
+  const multi = `${JSON.stringify(
+    {
+      id: "trust-other",
+      type: "github",
+      file: "stage.yml",
+      repository: "Cyenoch/takten",
+      permissions: ["createStagedPackage"],
+    },
+    null,
+    2,
+  )}\n${JSON.stringify(
+    {
+      id: "trust-prod",
+      type: "github",
+      file: "release.yml",
+      repository: "Cyenoch/takten",
+      environment: "npm-prod",
+      permissions: ["createPackage"],
+    },
+    null,
+    2,
+  )}`;
+  const multiParsed = parseTrustListJson(multi);
+  expect(multiParsed).toHaveLength(2);
+  expect(
+    hasMatchingTrust(multiParsed, {
+      file: "release.yml",
+      repo: "Cyenoch/takten",
+      environment: "npm-prod",
+    }),
+  ).toBe(true);
+  expect(hasMatchingTrust(multiParsed, { file: "release.yml", repo: "Cyenoch/takten" })).toBe(
+    false,
+  );
+  expect(hasMatchingTrust(multiParsed, { file: "stage.yml", repo: "Cyenoch/takten" })).toBe(false);
 });

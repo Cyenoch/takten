@@ -7,6 +7,31 @@ export const STAGE_DIR = join(RELEASE_DIR, "stage");
 export const TARBALLS_DIR = join(RELEASE_DIR, "tarballs");
 export const MANIFEST_PATH = join(RELEASE_DIR, "manifest.json");
 
+export interface ReleasePaths {
+  readonly releaseDir: string;
+  readonly stageDir: string;
+  readonly tarballsDir: string;
+  readonly manifestPath: string;
+}
+
+export function resolveReleasePaths(argv: readonly string[] = []): ReleasePaths {
+  let releaseDir = RELEASE_DIR;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--out-dir" && i + 1 < argv.length) {
+      releaseDir = resolve(argv[++i]!);
+    } else if (arg.startsWith("--out-dir=")) {
+      releaseDir = resolve(arg.slice("--out-dir=".length));
+    }
+  }
+  return {
+    releaseDir,
+    stageDir: join(releaseDir, "stage"),
+    tarballsDir: join(releaseDir, "tarballs"),
+    manifestPath: join(releaseDir, "manifest.json"),
+  };
+}
+
 export const REPO_GIT_URL = "git+https://github.com/Cyenoch/takten.git";
 export const REPO_HOMEPAGE = "https://github.com/Cyenoch/takten#readme";
 export const REPO_BUGS = "https://github.com/Cyenoch/takten/issues";
@@ -183,7 +208,6 @@ const BUN_TYPE_PACKAGES = new Set([
   "@takten/core",
   "@takten/platform",
   "@takten/net",
-  "@takten/features/physics2d",
   "@takten/physics2d",
   "@takten/physics2d-box2d",
   "@takten/audio-webaudio",
@@ -207,7 +231,7 @@ export function slugOf(name: string): string {
   return name.startsWith("@") ? name.slice(1).replaceAll("/", "-") : name;
 }
 
-export function discoverPublishablePackages(): readonly PublishablePackage[] {
+export function discoverPublishablePackages(stageDir = STAGE_DIR): readonly PublishablePackage[] {
   const glob = new Bun.Glob("packages/**/package.json");
   const list: PublishablePackage[] = [];
 
@@ -227,7 +251,7 @@ export function discoverPublishablePackages(): readonly PublishablePackage[] {
       dir,
       relDir,
       manifest,
-      stageDir: join(STAGE_DIR, slug),
+      stageDir: join(stageDir, slug),
       rootDir: PKG_ROOT_DIR_PACKAGES.has(manifest.name) ? "pkg" : "src",
       runtimeEnv: BUN_ENGINE_PACKAGES.has(manifest.name) ? "bun" : "universal",
       needsBunTypes: BUN_TYPE_PACKAGES.has(manifest.name),
@@ -330,4 +354,147 @@ export function readRootLicense(): string {
     throw new Error(`Missing root LICENSE at ${relative(REPO_ROOT, licensePath)}`);
   }
   return readFileSync(licensePath, "utf8");
+}
+
+/**
+ * Visits module specifiers (`import`/`export ... from "..."`, `import "..."`, `import("...")`,
+ * and `require("...")`) while skipping comments, shebang lines, and template/non-import strings.
+ */
+export function transformModuleSpecifiers(
+  text: string,
+  transform: (spec: string) => string | undefined,
+): string {
+  const out: string[] = [];
+  let lastFlush = 0;
+  let i = 0;
+  const n = text.length;
+
+  if (text.startsWith("#!")) {
+    while (i < n && text.charCodeAt(i) !== 10) i++;
+  }
+
+  let prevIdent = "";
+  let prevPunct = "";
+  let beforeLParenIdent = "";
+
+  while (i < n) {
+    const ch = text.charCodeAt(i);
+
+    if (ch === 47 && text.charCodeAt(i + 1) === 47) {
+      i += 2;
+      while (i < n && text.charCodeAt(i) !== 10) i++;
+      continue;
+    }
+    if (ch === 47 && text.charCodeAt(i + 1) === 42) {
+      i += 2;
+      while (i < n && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) i++;
+      i += 2;
+      continue;
+    }
+    if (ch === 96) {
+      i++;
+      while (i < n) {
+        const tc = text.charCodeAt(i);
+        if (tc === 92) {
+          i += 2;
+          continue;
+        }
+        if (tc === 96) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      prevIdent = "";
+      prevPunct = "";
+      continue;
+    }
+
+    if (ch === 34 || ch === 39) {
+      const quote = ch;
+      const strStart = i + 1;
+      i++;
+      while (i < n) {
+        const sc = text.charCodeAt(i);
+        if (sc === 92) {
+          i += 2;
+          continue;
+        }
+        if (sc === quote) break;
+        i++;
+      }
+      const strEnd = i;
+      i++;
+      const rawSpec = text.slice(strStart, strEnd);
+
+      const isModuleSpecifier =
+        prevIdent === "from" ||
+        prevIdent === "import" ||
+        (prevPunct === "(" && (beforeLParenIdent === "import" || beforeLParenIdent === "require"));
+
+      if (isModuleSpecifier) {
+        const nextSpec = transform(rawSpec);
+        if (nextSpec !== undefined && nextSpec !== rawSpec) {
+          out.push(text.slice(lastFlush, strStart), nextSpec);
+          lastFlush = strEnd;
+        }
+      }
+
+      prevIdent = "";
+      prevPunct = "";
+      beforeLParenIdent = "";
+      continue;
+    }
+
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      i++;
+      continue;
+    }
+
+    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 36) {
+      const start = i;
+      i++;
+      while (i < n) {
+        const ic = text.charCodeAt(i);
+        if (
+          (ic >= 65 && ic <= 90) ||
+          (ic >= 97 && ic <= 122) ||
+          (ic >= 48 && ic <= 57) ||
+          ic === 95 ||
+          ic === 36
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      prevIdent = text.slice(start, i);
+      prevPunct = "";
+      continue;
+    }
+
+    if (ch === 40) {
+      beforeLParenIdent = prevIdent;
+      prevPunct = "(";
+      prevIdent = "";
+    } else {
+      prevPunct = text[i] ?? "";
+      prevIdent = "";
+      beforeLParenIdent = "";
+    }
+    i++;
+  }
+
+  if (lastFlush === 0) return text;
+  out.push(text.slice(lastFlush));
+  return out.join("");
+}
+
+export function scanModuleSpecifiers(text: string): string[] {
+  const found: string[] = [];
+  transformModuleSpecifiers(text, (spec) => {
+    found.push(spec);
+    return undefined;
+  });
+  return found;
 }

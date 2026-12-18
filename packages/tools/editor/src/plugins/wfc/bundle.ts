@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-/** The code of the worker, put into the editor's bundle by `with { type: "macro" }`. */
+/** Builds the self-contained browser worker script, inlined during bundling by `wfcWorkerPlugin`. */
 export function workerCode(): string {
   const tsWorker = join(import.meta.dir, "work.ts");
   const entry = existsSync(tsWorker) ? tsWorker : join(import.meta.dir, "work.js");

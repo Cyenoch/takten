@@ -18,23 +18,23 @@ import {
   distPathForSource,
   dtsPathForSource,
   internalDepsOf,
-  MANIFEST_PATH,
   parsePackagesSelection,
   readRootLicense,
   REPO_BUGS,
   REPO_GIT_URL,
   REPO_HOMEPAGE,
   REPO_ROOT,
+  resolveReleasePaths,
   rewriteExternalVersion,
   selectPublishablePackages,
   sortTopologically,
-  STAGE_DIR,
-  TARBALLS_DIR,
+  transformModuleSpecifiers,
   transitiveClosure,
   type ExportValue,
   type PublishablePackage,
   type ReleaseManifest,
   type ReleaseManifestEntry,
+  type ReleasePaths,
 } from "./packages";
 
 const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
@@ -55,140 +55,10 @@ function resolveEmittedRelativeSpecifier(fileDir: string, spec: string): string 
   return spec;
 }
 
-/**
- * Rewrites relative module specifiers in emitted `.js` / `.d.ts` files without touching comments or
- * non-import strings (handles `import`/`export ... from "..."`, `export * from "..."`, `import "..."`,
- * `import("...")`, and `require("...")`).
- */
 function rewriteRelativeSpecifiersInText(text: string, fileDir: string): string {
-  const out: string[] = [];
-  let lastFlush = 0;
-  let i = 0;
-  const n = text.length;
-
-  // Tracks the last non-whitespace token preceding a string literal.
-  let prevIdent = "";
-  let prevPunct = "";
-  let beforeLParenIdent = "";
-
-  while (i < n) {
-    const ch = text.charCodeAt(i);
-
-    // Line comment
-    if (ch === 47 && text.charCodeAt(i + 1) === 47) {
-      i += 2;
-      while (i < n && text.charCodeAt(i) !== 10) i++;
-      continue;
-    }
-    // Block comment
-    if (ch === 47 && text.charCodeAt(i + 1) === 42) {
-      i += 2;
-      while (i < n && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) i++;
-      i += 2;
-      continue;
-    }
-    // Template literal (skip without rewriting)
-    if (ch === 96) {
-      i++;
-      while (i < n) {
-        const tc = text.charCodeAt(i);
-        if (tc === 92) {
-          i += 2;
-          continue;
-        }
-        if (tc === 96) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      prevIdent = "";
-      prevPunct = "";
-      continue;
-    }
-
-    // String literal (`'` or `"`)
-    if (ch === 34 || ch === 39) {
-      const quote = ch;
-      const strStart = i + 1;
-      i++;
-      while (i < n) {
-        const sc = text.charCodeAt(i);
-        if (sc === 92) {
-          i += 2;
-          continue;
-        }
-        if (sc === quote) break;
-        i++;
-      }
-      const strEnd = i;
-      i++; // past closing quote
-      const rawSpec = text.slice(strStart, strEnd);
-
-      const isModuleSpecifier =
-        prevIdent === "from" ||
-        prevIdent === "import" ||
-        (prevPunct === "(" && (beforeLParenIdent === "import" || beforeLParenIdent === "require"));
-
-      if (isModuleSpecifier && rawSpec.startsWith(".")) {
-        const nextSpec = resolveEmittedRelativeSpecifier(fileDir, rawSpec);
-        if (nextSpec !== rawSpec) {
-          out.push(text.slice(lastFlush, strStart), nextSpec);
-          lastFlush = strEnd;
-        }
-      }
-
-      prevIdent = "";
-      prevPunct = "";
-      beforeLParenIdent = "";
-      continue;
-    }
-
-    // Whitespace
-    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
-      i++;
-      continue;
-    }
-
-    // Identifier
-    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 36) {
-      const start = i;
-      i++;
-      while (i < n) {
-        const ic = text.charCodeAt(i);
-        if (
-          (ic >= 65 && ic <= 90) ||
-          (ic >= 97 && ic <= 122) ||
-          (ic >= 48 && ic <= 57) ||
-          ic === 95 ||
-          ic === 36
-        ) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      prevIdent = text.slice(start, i);
-      prevPunct = "";
-      continue;
-    }
-
-    // Punctuation
-    if (ch === 40) {
-      beforeLParenIdent = prevIdent;
-      prevPunct = "(";
-      prevIdent = "";
-    } else {
-      prevPunct = text[i] ?? "";
-      prevIdent = "";
-      beforeLParenIdent = "";
-    }
-    i++;
-  }
-
-  if (lastFlush === 0) return text;
-  out.push(text.slice(lastFlush));
-  return out.join("");
+  return transformModuleSpecifiers(text, (rawSpec) =>
+    rawSpec.startsWith(".") ? resolveEmittedRelativeSpecifier(fileDir, rawSpec) : undefined,
+  );
 }
 
 function rewriteAllEmittedSpecifiers(distDir: string): void {
@@ -234,6 +104,7 @@ interface CompileOptions {
   readonly pkg: PublishablePackage;
   readonly allPackages: readonly PublishablePackage[];
   readonly compiledSet: ReadonlySet<string>;
+  readonly stageDir: string;
   readonly includeFiles?: readonly string[];
   readonly excludePatterns?: readonly string[];
   readonly tag: string;
@@ -243,13 +114,14 @@ async function compilePackage({
   pkg,
   allPackages,
   compiledSet,
+  stageDir,
   includeFiles,
   excludePatterns = [],
   tag,
 }: CompileOptions): Promise<void> {
   const rootDir = pkg.rootDir === "src" ? join(pkg.dir, "src") : pkg.dir;
   const outDir = join(pkg.stageDir, "dist");
-  const tsconfigPath = join(STAGE_DIR, `.tsconfig.${pkg.slug}.${tag}.json`);
+  const tsconfigPath = join(stageDir, `.tsconfig.${pkg.slug}.${tag}.json`);
 
   const types: string[] = [];
   if (pkg.needsBunTypes) types.push("bun");
@@ -517,13 +389,16 @@ async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => P
   await Promise.all(workers);
 }
 
-async function packTarball(pkg: PublishablePackage): Promise<{
+async function packTarball(
+  pkg: PublishablePackage,
+  paths: ReleasePaths,
+): Promise<{
   readonly tarball: string;
   readonly sha256: string;
   readonly bytes: number;
   readonly unpackedFiles: number;
 }> {
-  const proc = Bun.spawn(["bun", "pm", "pack", "--destination", TARBALLS_DIR, "--quiet"], {
+  const proc = Bun.spawn(["bun", "pm", "pack", "--destination", paths.tarballsDir, "--quiet"], {
     cwd: pkg.stageDir,
     stdout: "pipe",
     stderr: "pipe",
@@ -554,9 +429,10 @@ async function packTarball(pkg: PublishablePackage): Promise<{
     throw new Error(`tar -tzf failed for ${absTarball}`);
   }
   const unpackedFiles = listOut.split("\n").filter((l) => l.length > 0).length;
+  const relTarball = relative(REPO_ROOT, absTarball).replaceAll("\\", "/");
 
   return {
-    tarball: relative(REPO_ROOT, absTarball).replaceAll("\\", "/"),
+    tarball: relTarball.startsWith("..") ? absTarball : relTarball,
     sha256,
     bytes: bytesBuffer.byteLength,
     unpackedFiles,
@@ -565,11 +441,13 @@ async function packTarball(pkg: PublishablePackage): Promise<{
 
 async function main() {
   const startMs = Date.now();
-  const allPackages = sortTopologically(discoverPublishablePackages());
+  const argv = Bun.argv.slice(2);
+  const paths = resolveReleasePaths(argv);
+  const allPackages = sortTopologically(discoverPublishablePackages(paths.stageDir));
   if (allPackages.length !== 57) {
     throw new Error(`Expected 57 publishable packages, found ${allPackages.length}`);
   }
-  const selection = parsePackagesSelection(Bun.argv.slice(2));
+  const selection = parsePackagesSelection(argv);
   const selectedPackages = selectPublishablePackages(allPackages, selection);
   if (selectedPackages.length === 0) {
     console.log("No packages selected to pack.");
@@ -580,10 +458,10 @@ async function main() {
   const licenseText = readRootLicense();
   const internalNames = new Set(allPackages.map((p) => p.name));
 
-  rmSync(STAGE_DIR, { recursive: true, force: true });
-  rmSync(TARBALLS_DIR, { recursive: true, force: true });
-  mkdirSync(STAGE_DIR, { recursive: true });
-  mkdirSync(TARBALLS_DIR, { recursive: true });
+  rmSync(paths.stageDir, { recursive: true, force: true });
+  rmSync(paths.tarballsDir, { recursive: true, force: true });
+  mkdirSync(paths.stageDir, { recursive: true });
+  mkdirSync(paths.tarballsDir, { recursive: true });
 
   const transformPkg = packagesToCompile.find((p) => p.name === "@takten/transform");
   const scenePkg = packagesToCompile.find((p) => p.name === "@takten/scene");
@@ -638,6 +516,7 @@ async function main() {
           pkg,
           allPackages,
           compiledSet,
+          stageDir: paths.stageDir,
           excludePatterns: [join(pkg.dir, "src/authoring.ts")],
           tag: "bootstrap",
         });
@@ -647,7 +526,13 @@ async function main() {
       }
 
       rmSync(join(pkg.stageDir, "dist"), { recursive: true, force: true });
-      await compilePackage({ pkg, allPackages, compiledSet, tag: "full" });
+      await compilePackage({
+        pkg,
+        allPackages,
+        compiledSet,
+        stageDir: paths.stageDir,
+        tag: "full",
+      });
       rewriteAllEmittedSpecifiers(join(pkg.stageDir, "dist"));
       const extraFiles = copyExtraAssets(pkg);
       const rewrittenBin = ensureExecutableBins(pkg);
@@ -688,7 +573,7 @@ async function main() {
     { tarball: string; sha256: string; bytes: number; unpackedFiles: number }
   >();
   await runPool(selectedPackages, CONCURRENCY, async (pkg) => {
-    packedResults.set(pkg.name, await packTarball(pkg));
+    packedResults.set(pkg.name, await packTarball(pkg, paths));
   });
 
   const entries: ReleaseManifestEntry[] = selectedPackages.map((pkg) => {
@@ -710,15 +595,16 @@ async function main() {
     generatedAt: new Date().toISOString(),
     packages: entries,
   };
-  writeFileSync(MANIFEST_PATH, `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(paths.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   const sums = entries.map((e) => `${e.sha256}  ${e.tarball.split("/").at(-1)}`).join("\n");
-  writeFileSync(join(TARBALLS_DIR, "SHA256SUMS.txt"), `${sums}\n`);
+  writeFileSync(join(paths.tarballsDir, "SHA256SUMS.txt"), `${sums}\n`);
 
   const totalBytes = entries.reduce((acc, e) => acc + e.bytes, 0);
   const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(2);
+  const displayOut = relative(REPO_ROOT, paths.tarballsDir);
   console.log(
-    `Packed ${entries.length} package(s) into ${relative(REPO_ROOT, TARBALLS_DIR)} ` +
+    `Packed ${entries.length} package(s) into ${displayOut.startsWith("..") ? paths.tarballsDir : displayOut} ` +
       `(${(totalBytes / (1024 * 1024)).toFixed(2)} MB total) in ${elapsedSec}s.`,
   );
 }

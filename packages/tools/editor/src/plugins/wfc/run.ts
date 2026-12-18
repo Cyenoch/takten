@@ -1,4 +1,4 @@
-import { workerCode } from "./bundle" with { type: "macro" };
+import { workerCode } from "./bundle";
 import type { Answer, Job, Question } from "./job";
 
 let address: string | undefined;

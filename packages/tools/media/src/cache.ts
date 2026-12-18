@@ -7,7 +7,11 @@ let version: Promise<string> | undefined;
 async function toolVersion(): Promise<string> {
   const root = join(import.meta.dir, "..");
   const hasher = new Bun.CryptoHasher("sha256");
-  for (const path of ["package.json", ...new Bun.Glob("src/**/*.ts").scanSync(root)].sort()) {
+  for (const path of [
+    "package.json",
+    ...new Bun.Glob("src/**/*.ts").scanSync(root),
+    ...new Bun.Glob("dist/**/*.js").scanSync(root),
+  ].sort()) {
     hasher.update(`${path}\0`).update(await Bun.file(join(root, path)).bytes());
   }
   return hasher.digest("hex");

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { publint } from "publint";
@@ -6,9 +7,10 @@ import { formatMessage } from "publint/utils";
 
 import {
   discoverPublishablePackages,
-  MANIFEST_PATH,
   parsePackagesSelection,
   REPO_ROOT,
+  resolveReleasePaths,
+  scanModuleSpecifiers,
   selectPublishablePackages,
   sortTopologically,
   type ReleaseManifest,
@@ -55,12 +57,65 @@ async function listTarEntries(absTarball: string): Promise<string[]> {
   return res.stdout.split("\n").filter((line) => line.length > 0);
 }
 
-async function readTarFile(absTarball: string, innerPath: string): Promise<string> {
-  const res = await runCmd(["tar", "-xOzf", absTarball, innerPath], REPO_ROOT);
-  if (res.code !== 0) {
-    throw new Error(`Failed reading ${innerPath} from ${absTarball}: ${res.stderr}`);
+const NODE_BUILTINS = new Set([
+  ...builtinModules,
+  ...builtinModules.map((m) => (m.startsWith("node:") ? m : `node:${m}`)),
+]);
+const JS_TRANSPILER = new Bun.Transpiler({ loader: "js" });
+
+function packageNameOfSpecifier(spec: string): string {
+  if (spec.startsWith("@")) return spec.split("/").slice(0, 2).join("/");
+  return spec.split("/")[0]!;
+}
+
+function isAllowedExternalOrBuiltin(spec: string, selfName: string): boolean {
+  if (spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("#")) return true;
+  if (spec === "bun" || spec.startsWith("bun:") || NODE_BUILTINS.has(spec)) return true;
+  return packageNameOfSpecifier(spec) === selfName;
+}
+
+function verifyStagedImportClosure(
+  pkgDir: string,
+  pkgName: string,
+  tarballRel: string,
+  declared: ReadonlySet<string>,
+): void {
+  const undeclared = new Set<string>();
+
+  for (const rel of new Bun.Glob("dist/**/*.js").scanSync({ cwd: pkgDir })) {
+    let text = readFileSync(join(pkgDir, rel), "utf8");
+    if (text.startsWith("#!")) {
+      const nl = text.indexOf("\n");
+      text = nl === -1 ? "" : text.slice(nl + 1);
+    }
+    for (const imp of JS_TRANSPILER.scanImports(text)) {
+      if (isAllowedExternalOrBuiltin(imp.path, pkgName)) continue;
+      const depPkg = packageNameOfSpecifier(imp.path);
+      if (!declared.has(depPkg)) {
+        undeclared.add(`${depPkg} (from ${imp.path} in ${rel})`);
+      }
+    }
   }
-  return res.stdout;
+
+  for (const rel of new Bun.Glob("dist/**/*.d.ts").scanSync({ cwd: pkgDir })) {
+    const text = readFileSync(join(pkgDir, rel), "utf8");
+    for (const spec of scanModuleSpecifiers(text)) {
+      if (isAllowedExternalOrBuiltin(spec, pkgName)) continue;
+      const depPkg = packageNameOfSpecifier(spec);
+      if (!declared.has(depPkg)) {
+        undeclared.add(`${depPkg} (from ${spec} in ${rel})`);
+      }
+    }
+  }
+
+  if (undeclared.size > 0) {
+    throw new Error(
+      `Tarball ${tarballRel} has undeclared bare imports:\n${[...undeclared]
+        .sort()
+        .map((u) => `  - ${u}`)
+        .join("\n")}`,
+    );
+  }
 }
 
 async function verifyTarball(entry: ReleaseManifestEntry): Promise<void> {
@@ -83,21 +138,42 @@ async function verifyTarball(entry: ReleaseManifestEntry): Promise<void> {
     throw new Error(`Tarball ${entry.tarball} is missing package/README.md`);
   }
 
-  const pkgJsonText = await readTarFile(absTarball, "package/package.json");
-  if (pkgJsonText.includes("workspace:")) {
-    throw new Error(`Tarball ${entry.tarball} still contains unrewritten "workspace:" dependency`);
-  }
-  const pkgJson = JSON.parse(pkgJsonText) as {
-    readonly private?: boolean;
-    readonly version?: string;
-  };
-  if (pkgJson.private === true) {
-    throw new Error(`Tarball ${entry.tarball} still has "private": true`);
-  }
-  if (pkgJson.version !== entry.version) {
-    throw new Error(
-      `Tarball ${entry.tarball} version mismatch: ${pkgJson.version} !== ${entry.version}`,
-    );
+  const unpackTemp = mkdtempSync(join(tmpdir(), "takten-verify-tar-"));
+  try {
+    const unpack = await runCmd(["tar", "-xzf", absTarball, "-C", unpackTemp], REPO_ROOT);
+    if (unpack.code !== 0) {
+      throw new Error(`Failed extracting ${entry.tarball}: ${unpack.stderr}`);
+    }
+    const pkgDir = join(unpackTemp, "package");
+    const pkgJsonText = readFileSync(join(pkgDir, "package.json"), "utf8");
+    if (pkgJsonText.includes("workspace:")) {
+      throw new Error(
+        `Tarball ${entry.tarball} still contains unrewritten "workspace:" dependency`,
+      );
+    }
+    const pkgJson = JSON.parse(pkgJsonText) as {
+      readonly name?: string;
+      readonly private?: boolean;
+      readonly version?: string;
+      readonly dependencies?: Readonly<Record<string, string>>;
+      readonly peerDependencies?: Readonly<Record<string, string>>;
+    };
+    if (pkgJson.private === true) {
+      throw new Error(`Tarball ${entry.tarball} still has "private": true`);
+    }
+    if (pkgJson.version !== entry.version) {
+      throw new Error(
+        `Tarball ${entry.tarball} version mismatch: ${pkgJson.version} !== ${entry.version}`,
+      );
+    }
+
+    const declared = new Set([
+      ...Object.keys(pkgJson.dependencies ?? {}),
+      ...Object.keys(pkgJson.peerDependencies ?? {}),
+    ]);
+    verifyStagedImportClosure(pkgDir, pkgJson.name ?? entry.name, entry.tarball, declared);
+  } finally {
+    rmSync(unpackTemp, { recursive: true, force: true });
   }
 
   const bytes = await Bun.file(absTarball).arrayBuffer();
@@ -235,6 +311,101 @@ export type MaybeChild = UiChild | null;
   }
 }
 
+async function verifyIsolatedEditorBundle(
+  taktenBin: string,
+  cliHostDir: string,
+  projectDir: string,
+): Promise<void> {
+  const proc = Bun.spawn([taktenBin, "editor", projectDir, "--port", "0"], {
+    cwd: cliHostDir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const decoder = new TextDecoder();
+  let stdoutText = "";
+  let stderrText = "";
+
+  const readStderr = (async () => {
+    for await (const chunk of proc.stderr) {
+      stderrText += decoder.decode(chunk, { stream: true });
+    }
+  })();
+
+  try {
+    const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timeout = setTimeout(() => {
+        rejectUrl(
+          new Error(
+            `Timed out waiting for isolated \`takten editor\` URL.\nstdout: ${stdoutText}\nstderr: ${stderrText}`,
+          ),
+        );
+      }, 30_000);
+
+      void (async () => {
+        try {
+          for await (const chunk of proc.stdout) {
+            stdoutText += decoder.decode(chunk, { stream: true });
+            const match = stdoutText.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+[^\s]*/);
+            if (match) {
+              clearTimeout(timeout);
+              resolveUrl(match[0]);
+              return;
+            }
+          }
+          clearTimeout(timeout);
+          rejectUrl(
+            new Error(
+              `Isolated \`takten editor\` exited before printing URL (code ${await proc.exited}).\nstdout: ${stdoutText}\nstderr: ${stderrText}`,
+            ),
+          );
+        } catch (err) {
+          clearTimeout(timeout);
+          rejectUrl(err);
+        }
+      })();
+    });
+
+    const baseUrl = url.split("#")[0]!;
+    const htmlRes = await fetch(baseUrl);
+    if (!htmlRes.ok) {
+      throw new Error(`Isolated editor GET / returned HTTP ${htmlRes.status}`);
+    }
+    const html = await htmlRes.text();
+    if (html.includes("<title>Build failed</title>")) {
+      throw new Error(`Isolated editor served failure page:\n${html}`);
+    }
+
+    const cssMatch = html.match(/<link\s+rel="stylesheet"\s+href="(\/code\/[^"]+)"/);
+    const jsMatch = html.match(/<script\s+type="module"\s+src="(\/code\/[^"]+)"/);
+    if (!cssMatch || !jsMatch) {
+      throw new Error(`Isolated editor HTML missing client CSS or JS links:\n${html}`);
+    }
+
+    const [cssRes, jsRes] = await Promise.all([
+      fetch(`${baseUrl}${cssMatch[1]}`),
+      fetch(`${baseUrl}${jsMatch[1]}`),
+    ]);
+    if (!cssRes.ok || !jsRes.ok) {
+      throw new Error(
+        `Isolated editor asset fetch failed (css=${cssRes.status}, js=${jsRes.status})`,
+      );
+    }
+    const [cssText, jsText] = await Promise.all([cssRes.text(), jsRes.text()]);
+    if (cssText.length < 1000 || jsText.length < 10_000) {
+      throw new Error(
+        `Isolated editor produced suspiciously small bundle (css=${cssText.length}, js=${jsText.length})`,
+      );
+    }
+  } finally {
+    proc.kill("SIGTERM");
+    const exitTimeout = setTimeout(() => proc.kill("SIGKILL"), 3000);
+    await proc.exited;
+    clearTimeout(exitTimeout);
+    await readStderr.catch(() => {});
+  }
+}
+
 async function verifyIsolatedCliTemplates(entries: readonly ReleaseManifestEntry[]) {
   const tempDir = mkdtempSync(join(tmpdir(), "takten-verify-cli-"));
   try {
@@ -307,6 +478,10 @@ async function verifyIsolatedCliTemplates(entries: readonly ReleaseManifestEntry
       if (!existsSync(join(projectDir, "dist/web/index.html"))) {
         throw new Error(`Missing dist/web/index.html after build for template ${template}`);
       }
+
+      if (template === "action-2d") {
+        await verifyIsolatedEditorBundle(taktenBin, cliHostDir, projectDir);
+      }
     }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
@@ -315,13 +490,15 @@ async function verifyIsolatedCliTemplates(entries: readonly ReleaseManifestEntry
 
 async function main() {
   const startMs = Date.now();
-  if (!existsSync(MANIFEST_PATH)) {
-    throw new Error("Missing .release/manifest.json. Run `bun run release:pack` first.");
+  const argv = Bun.argv.slice(2);
+  const paths = resolveReleasePaths(argv);
+  if (!existsSync(paths.manifestPath)) {
+    throw new Error(`Missing ${paths.manifestPath}. Run \`bun run release:pack\` first.`);
   }
 
-  const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as ReleaseManifest;
-  const allPackages = sortTopologically(discoverPublishablePackages());
-  const selection = parsePackagesSelection(Bun.argv.slice(2));
+  const manifest = JSON.parse(readFileSync(paths.manifestPath, "utf8")) as ReleaseManifest;
+  const allPackages = sortTopologically(discoverPublishablePackages(paths.stageDir));
+  const selection = parsePackagesSelection(argv);
   const selected = selectPublishablePackages(allPackages, selection);
   const selectedNames = new Set(selected.map((p) => p.name));
 
@@ -353,7 +530,7 @@ async function main() {
   if (manifest.packages.length === 57 && selection === undefined) {
     await verifyIsolatedCliTemplates(manifest.packages);
     console.log(
-      "Verified isolated /tmp takten CLI (new/types/check/build) across all 3 templates.",
+      "Verified isolated /tmp takten CLI (new/types/check/build across 3 templates + @takten/editor client/CSS server boot).",
     );
   }
 

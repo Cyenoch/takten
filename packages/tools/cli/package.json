@@ -19,6 +19,7 @@
     }
   },
   "dependencies": {
+    "@effect/platform-bun": "4.2.0",
     "@takten/ecs": "workspace:*",
     "@takten/api-client": "workspace:*",
     "@takten/assets": "workspace:*",

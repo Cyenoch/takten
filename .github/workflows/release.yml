@@ -15,11 +15,6 @@ on:
         default: false
         type: boolean
 
-permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
-
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -27,6 +22,9 @@ concurrency:
 jobs:
   release-please:
     if: github.event_name == 'push'
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -41,6 +39,9 @@ jobs:
 
   publish:
     needs: release-please
+    permissions:
+      contents: read
+      id-token: write
     if: >-
       always() && (
         (github.event_name == 'push' &&
@@ -68,7 +69,7 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: Ensure npm supports OIDC Trusted Publishing
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.21.3
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

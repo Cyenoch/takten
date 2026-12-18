@@ -779,6 +779,7 @@
         "@takten/math": "workspace:*",
         "@takten/platform": "workspace:*",
         "@takten/render": "workspace:*",
+        "@takten/signals": "workspace:*",
         "@takten/text": "workspace:*",
         "@takten/ui": "workspace:*",
       },
@@ -987,6 +988,7 @@
         "takten": "./src/main.ts",
       },
       "dependencies": {
+        "@effect/platform-bun": "4.2.0",
         "@takten/api-client": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/audio-minigame": "workspace:*",

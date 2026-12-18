@@ -68,6 +68,7 @@ import { mountLspRoutes, type LspController } from "./lspRoutes";
 import { externalMonacoPlugin, serveMonacoAsset } from "./monacoBundle";
 import { mountSandboxRoutes } from "./sandboxServer";
 import { mountSourceRoutes } from "./sources";
+import { workerCode as buildWfcWorkerCode } from "./plugins/wfc/bundle";
 import { SaveReceiptRegistry } from "./saveReceipts";
 import { editorStyles } from "./styles";
 import { transformTsxWithJsxDebugSource } from "./uiRoutes";
@@ -304,6 +305,25 @@ const pixiUnsafeEvalPlugin: Bun.BunPlugin = {
       contents: "export const unsafeEvalSupported = () => false;",
       loader: "js",
     }));
+  },
+};
+
+let cachedWfcWorkerCode: string | undefined;
+
+/**
+ * Inlines the compiled WFC web worker script during browser bundling without relying on Bun
+ * `with { type: "macro" }`, which Bun rejects inside `node_modules`.
+ */
+export const wfcWorkerPlugin: Bun.BunPlugin = {
+  name: "editor-wfc-worker",
+  setup(build) {
+    build.onLoad({ filter: /[/\\]plugins[/\\]wfc[/\\]bundle\.[jt]s$/ }, () => {
+      cachedWfcWorkerCode ??= buildWfcWorkerCode();
+      return {
+        contents: `export const workerCode = () => ${JSON.stringify(cachedWfcWorkerCode)};`,
+        loader: "js",
+      };
+    });
   },
 };
 
@@ -582,6 +602,7 @@ export async function buildEditorPageBundle(
     toolModules,
     strictModules: false,
     plugins: [
+      wfcWorkerPlugin,
       editorProjectReactPlugin(project),
       editorPlayJsxDebugSourcePlugin(project, bundleFiles),
       stylesPlugin,

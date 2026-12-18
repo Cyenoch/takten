@@ -6,21 +6,20 @@ import {
   sortTopologically,
 } from "./packages";
 
-interface TrustOptions {
+export interface TrustOptions {
   readonly dryRun: boolean;
   readonly file: string;
   readonly repo: string;
   readonly environment?: string;
 }
 
-interface TrustEntry {
+export interface TrustEntry {
   readonly id?: string;
   readonly type?: string;
-  readonly claims?: {
-    readonly repository?: string;
-    readonly workflow_ref?: string;
-    readonly environment?: string;
-  };
+  readonly file?: string;
+  readonly repository?: string;
+  readonly environment?: string | null;
+  readonly permissions?: readonly string[];
 }
 
 function parseTrustArgs(argv: readonly string[]): TrustOptions {
@@ -43,7 +42,7 @@ function parseTrustArgs(argv: readonly string[]): TrustOptions {
   return { dryRun, file, repo, environment };
 }
 
-async function runCmd(cmd: readonly string[]) {
+async function runCmdPiped(cmd: readonly string[]) {
   const proc = Bun.spawn([...cmd], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -53,17 +52,84 @@ async function runCmd(cmd: readonly string[]) {
   return { code, stdout, stderr };
 }
 
-function hasMatchingTrust(entries: readonly TrustEntry[], options: TrustOptions): boolean {
+async function runCmdInteractive(cmd: readonly string[]): Promise<number> {
+  const proc = Bun.spawn([...cmd], {
+    cwd: REPO_ROOT,
+    stdin: "inherit",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  return proc.exited;
+}
+
+/**
+ * Parses `npm trust list --json` output across npm 11 formats: empty stdout (0 entries),
+ * a single JSON object (1 entry), concatenated/newline-delimited JSON objects (2+ entries),
+ * or a JSON array.
+ */
+export function parseTrustListJson(raw: string): TrustEntry[] {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return [];
+  if (trimmed.startsWith("[")) {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error("Expected JSON array from npm trust list --json");
+    }
+    return parsed as TrustEntry[];
+  }
+
+  const entries: TrustEntry[] = [];
+  let depth = 0;
+  let objStart = -1;
+  let inString = false;
+  let escapeNext = false;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inString) {
+      if (escapeNext) escapeNext = false;
+      else if (ch === "\\") escapeNext = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0 && objStart !== -1) {
+        entries.push(JSON.parse(trimmed.slice(objStart, i + 1)) as TrustEntry);
+        objStart = -1;
+      }
+    }
+  }
+
+  if (depth !== 0 || objStart !== -1 || entries.length === 0) {
+    throw new Error("Malformed JSON output from npm trust list --json");
+  }
+  return entries;
+}
+
+export function hasMatchingTrust(
+  entries: readonly TrustEntry[],
+  options: Pick<TrustOptions, "file" | "repo" | "environment">,
+): boolean {
   return entries.some((entry) => {
-    const claims = entry.claims;
-    if (!claims) return false;
-    const repoMatch = claims.repository?.toLowerCase() === options.repo.toLowerCase();
-    const workflowMatch =
-      typeof claims.workflow_ref === "string" &&
-      claims.workflow_ref.includes(`.github/workflows/${options.file}`);
+    if (entry.type !== "github") return false;
+    const repoMatch = entry.repository?.toLowerCase() === options.repo.toLowerCase();
+    const fileMatch = entry.file === options.file;
     const envMatch =
-      options.environment === undefined || claims.environment === options.environment;
-    return repoMatch && workflowMatch && envMatch;
+      options.environment === undefined
+        ? entry.environment === undefined || entry.environment === null || entry.environment === ""
+        : entry.environment === options.environment;
+    const publishAllowed = Array.isArray(entry.permissions)
+      ? entry.permissions.includes("createPackage")
+      : false;
+    return repoMatch && fileMatch && envMatch && publishAllowed;
   });
 }
 
@@ -89,6 +155,7 @@ async function main() {
       options.file,
       "--repo",
       options.repo,
+      "--allow-publish",
       ...(options.environment ? ["--environment", options.environment] : []),
       "--yes",
     ];
@@ -99,17 +166,17 @@ async function main() {
       continue;
     }
 
-    const listRes = await runCmd(["npm", "trust", "list", pkg.name, "--json"]);
+    const listRes = await runCmdPiped(["npm", "trust", "list", pkg.name, "--json"]);
     if (listRes.code === 0) {
       try {
-        const parsed = JSON.parse(listRes.stdout) as TrustEntry[];
-        if (Array.isArray(parsed) && hasMatchingTrust(parsed, options)) {
+        const parsed = parseTrustListJson(listRes.stdout);
+        if (hasMatchingTrust(parsed, options)) {
           console.log(`[${i + 1}/${packages.length}] skip ${pkg.name} (trust already configured)`);
           skipped++;
           continue;
         }
       } catch {
-        // Proceed to configure trust if list JSON format differs.
+        // Proceed to configure trust if list JSON output cannot be parsed.
       }
     } else if (listRes.stderr.includes("E404") || listRes.stdout.includes("E404")) {
       console.warn(
@@ -120,9 +187,9 @@ async function main() {
     }
 
     console.log(`[${i + 1}/${packages.length}] configuring trust for ${pkg.name}...`);
-    const res = await runCmd(trustCmd);
-    if (res.code !== 0) {
-      throw new Error(`npm trust github failed for ${pkg.name}:\n${res.stdout}\n${res.stderr}`);
+    const exitCode = await runCmdInteractive(trustCmd);
+    if (exitCode !== 0) {
+      throw new Error(`npm trust github failed for ${pkg.name} (exit code ${exitCode})`);
     }
     configured++;
   }
@@ -132,4 +199,6 @@ async function main() {
   );
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}

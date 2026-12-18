@@ -3,10 +3,10 @@ import { resolve } from "node:path";
 
 import {
   discoverPublishablePackages,
-  MANIFEST_PATH,
   npmDistTagForVersion,
   parsePackagesSelection,
   REPO_ROOT,
+  resolveReleasePaths,
   selectPublishablePackages,
   sortTopologically,
   type ReleaseManifest,
@@ -78,6 +78,7 @@ async function isAlreadyPublished(entry: ReleaseManifestEntry): Promise<boolean>
 async function main() {
   const argv = Bun.argv.slice(2);
   const options = parsePublishArgs(argv);
+  const paths = resolveReleasePaths(argv);
 
   if (!options.dryRun && !options.allowDirty) {
     const git = await runCmd(["git", "status", "--porcelain"], REPO_ROOT);
@@ -86,11 +87,11 @@ async function main() {
     }
   }
 
-  if (!existsSync(MANIFEST_PATH)) {
-    throw new Error("Missing .release/manifest.json. Run `bun run release:pack` first.");
+  if (!existsSync(paths.manifestPath)) {
+    throw new Error(`Missing ${paths.manifestPath}. Run \`bun run release:pack\` first.`);
   }
 
-  const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as ReleaseManifest;
+  const manifest = JSON.parse(readFileSync(paths.manifestPath, "utf8")) as ReleaseManifest;
   const allPackages = sortTopologically(discoverPublishablePackages());
   const selection = parsePackagesSelection(argv);
   const selected = selectPublishablePackages(allPackages, selection);
@@ -144,27 +145,19 @@ async function main() {
             ...(options.otp ? ["--otp", options.otp] : []),
           ];
 
-    if (options.dryRun) {
-      // Also run real `npm publish --dry-run` / `bun publish --dry-run`?
-      // Note: `npm publish --dry-run` validates local tarball without hitting registry auth when publishing tarball,
-      // while `bun publish --dry-run` may check auth/registry. Execute `npm publish --dry-run` or print command cleanly.
-      console.log(`[${i + 1}/${entries.length}] [dry-run] (${tag}) ${cmd.join(" ")}`);
-      continue;
-    }
-
     console.log(
-      `[${i + 1}/${entries.length}] publishing ${entry.name}@${entry.version} (--tag ${tag})...`,
+      `[${i + 1}/${entries.length}] ${options.dryRun ? "[dry-run] " : ""}publishing ${entry.name}@${entry.version} (--tag ${tag})...`,
     );
     const res = await runCmd(cmd, REPO_ROOT);
     if (res.code !== 0) {
       throw new Error(
-        `Publish failed for ${entry.name}@${entry.version}:\n${res.stdout}\n${res.stderr}`,
+        `Publish${options.dryRun ? " (dry-run)" : ""} failed for ${entry.name}@${entry.version}:\n${res.stdout}\n${res.stderr}`,
       );
     }
   }
 
   console.log(
-    `${options.dryRun ? "[dry-run] Checked" : "Published"} ${entries.length} package(s) in topological order.`,
+    `${options.dryRun ? "[dry-run] Verified" : "Published"} ${entries.length} package(s) in topological order.`,
   );
 }
 
