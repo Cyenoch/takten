@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -15,6 +15,7 @@ import { Option, Schema } from "effect";
 import { bundleCode, MINI_GAME_GLOBALS, NO_BUILD_ID, type Bundle } from "./bundle";
 import type { Failure, FromRunner, Seen, ToRunner } from "./configureRunner";
 import type { ReadFile } from "./runtime/headless";
+import { resolveBuildSibling } from "./sibling";
 
 /** In the project's code. `file` as in a problem. Without a line it is the entry, because nothing tells more. */
 export interface CodePlace {
@@ -50,7 +51,7 @@ const OF_WINDOW = Object.fromEntries(
   ]),
 );
 
-const RUNNER = join(import.meta.dir, "configureRunner.ts");
+const RUNNER = resolveBuildSibling(import.meta.dir, "configureRunner.ts");
 const SEEN_MODULE = "configure-seen";
 
 /** Nothing can take `Bun` away from the process, so the game asks for this instead. */
@@ -90,16 +91,19 @@ function watchCalls(): Bun.BunPlugin {
     if (file === undefined) throw new Error(`[build] the engine has no package "${name}"`);
     return realpathSync(file);
   };
+  const renderDir = dirname(fileOf("@takten/render"));
+  const shaderTs = join(renderDir, "shader.ts");
+  const shaderFile = existsSync(shaderTs) ? shaderTs : join(renderDir, "shader.js");
   const watched = new Map<string, keyof Seen>([
     [fileOf("@takten/render-pixi"), "pixiRender"],
-    [join(dirname(fileOf("@takten/render")), "shader.ts"), "defineShader"],
+    [shaderFile, "defineShader"],
     [fileOf("@takten/platform-services/wechat"), "wechatServices"],
     [fileOf("@takten/platform-services/douyin"), "douyinServices"],
   ]);
   return {
     name: "configure-seen",
     setup(build) {
-      build.onLoad({ filter: /[/\\](?:index|shader|wechat|douyin)\.ts$/ }, async ({ path }) => {
+      build.onLoad({ filter: /[/\\](?:index|shader|wechat|douyin)\.[jt]s$/ }, async ({ path }) => {
         const name = watched.get(path);
         if (name === undefined) return undefined;
         const text = await Bun.file(path).text();
@@ -108,7 +112,7 @@ function watchCalls(): Bun.BunPlugin {
         const contents = `import { watch } from "@project/${SEEN_MODULE}"; ${text.replace(declared, `function ${name}`)}
 const watched = watch("${name}", ${name});
 export { watched as ${name} };`;
-        return { contents, loader: "ts" };
+        return { contents, loader: path.endsWith(".js") ? "js" : "ts" };
       });
     },
   };
@@ -248,7 +252,7 @@ export async function configureGame(
 ): Promise<ConfiguredGame> {
   signal?.throwIfAborted();
   const platform = platformOf(target);
-  const defaults = join(import.meta.dir, "runtime/runtimeDefaults.ts");
+  const defaults = resolveBuildSibling(import.meta.dir, "runtime/runtimeDefaults.ts");
   const tableData = project.config.tables === undefined ? "undefined" : "{}";
   const source = `${platform === "web" ? "" : MINI_GAME_GLOBALS}
 import { seen } from "@project/${SEEN_MODULE}";

@@ -1,6 +1,6 @@
 {
   "name": "@takten/cli",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -9,6 +9,10 @@
     "takten": "./src/main.ts"
   },
   "exports": {
+    "./bin": {
+      "types": "./src/main.ts",
+      "default": "./src/main.ts"
+    },
     "./templates": {
       "types": "./src/newProject.ts",
       "default": "./src/newProject.ts"
@@ -16,21 +20,31 @@
   },
   "dependencies": {
     "@takten/ecs": "workspace:*",
+    "@takten/api-client": "workspace:*",
     "@takten/assets": "workspace:*",
+    "@takten/audio-minigame": "workspace:*",
+    "@takten/audio-silent": "workspace:*",
+    "@takten/audio-webaudio": "workspace:*",
     "@takten/build": "workspace:*",
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/editor": "workspace:*",
     "@takten/input": "workspace:*",
     "@takten/log": "workspace:*",
+    "@takten/media": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/physics2d-rapier": "workspace:*",
     "@takten/platform": "workspace:*",
     "@takten/procgen": "workspace:*",
+    "@takten/relay": "workspace:*",
     "@takten/release": "workspace:*",
     "@takten/render": "workspace:*",
     "@takten/render-pixi": "workspace:*",
     "@takten/replay": "workspace:*",
     "@takten/report": "workspace:*",
+    "@takten/save-server": "workspace:*",
     "@takten/scene": "workspace:*",
+    "@takten/server": "workspace:*",
     "@takten/session": "workspace:*",
     "@takten/sprite": "workspace:*",
     "@takten/tools-host": "workspace:*",

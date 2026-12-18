@@ -1,0 +1,188 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "node",
+  "separate-pull-requests": false,
+  "include-component-in-tag": true,
+  "include-v-in-tag": false,
+  "include-v-in-release-name": false,
+  "tag-separator": "@",
+  "changelog-path": "CHANGELOG.md",
+  "versioning": "prerelease",
+  "prerelease-type": "alpha",
+  "prerelease": true,
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
+  "packages": {
+    "packages/api-client": {
+      "component": "@takten/api-client"
+    },
+    "packages/assets": {
+      "component": "@takten/assets"
+    },
+    "packages/atlas": {
+      "component": "@takten/atlas"
+    },
+    "packages/backends/audio-minigame": {
+      "component": "@takten/audio-minigame"
+    },
+    "packages/backends/audio-silent": {
+      "component": "@takten/audio-silent"
+    },
+    "packages/backends/audio-webaudio": {
+      "component": "@takten/audio-webaudio"
+    },
+    "packages/backends/physics2d-box2d": {
+      "component": "@takten/physics2d-box2d"
+    },
+    "packages/backends/physics2d-rapier": {
+      "component": "@takten/physics2d-rapier"
+    },
+    "packages/backends/render-pixi": {
+      "component": "@takten/render-pixi"
+    },
+    "packages/commands": {
+      "component": "@takten/commands"
+    },
+    "packages/core": {
+      "component": "@takten/core"
+    },
+    "packages/ecs": {
+      "component": "@takten/ecs"
+    },
+    "packages/features/ai": {
+      "component": "@takten/ai"
+    },
+    "packages/features/animation": {
+      "component": "@takten/animation"
+    },
+    "packages/features/audio": {
+      "component": "@takten/audio"
+    },
+    "packages/features/camera": {
+      "component": "@takten/camera"
+    },
+    "packages/features/debug": {
+      "component": "@takten/debug"
+    },
+    "packages/features/i18n": {
+      "component": "@takten/i18n"
+    },
+    "packages/features/light2d": {
+      "component": "@takten/light2d"
+    },
+    "packages/features/navigation": {
+      "component": "@takten/navigation"
+    },
+    "packages/features/particles": {
+      "component": "@takten/particles"
+    },
+    "packages/features/path": {
+      "component": "@takten/path"
+    },
+    "packages/features/physics2d": {
+      "component": "@takten/physics2d"
+    },
+    "packages/features/platform-services": {
+      "component": "@takten/platform-services"
+    },
+    "packages/features/procgen": {
+      "component": "@takten/procgen"
+    },
+    "packages/features/save": {
+      "component": "@takten/save"
+    },
+    "packages/features/shapes": {
+      "component": "@takten/shapes"
+    },
+    "packages/features/sprite": {
+      "component": "@takten/sprite"
+    },
+    "packages/features/tables": {
+      "component": "@takten/tables"
+    },
+    "packages/features/text": {
+      "component": "@takten/text"
+    },
+    "packages/features/tilemap": {
+      "component": "@takten/tilemap"
+    },
+    "packages/features/timer": {
+      "component": "@takten/timer"
+    },
+    "packages/features/transform": {
+      "component": "@takten/transform"
+    },
+    "packages/features/tween": {
+      "component": "@takten/tween"
+    },
+    "packages/features/ui-kit": {
+      "component": "@takten/ui-kit"
+    },
+    "packages/features/ui": {
+      "component": "@takten/ui"
+    },
+    "packages/input": {
+      "component": "@takten/input"
+    },
+    "packages/log": {
+      "component": "@takten/log"
+    },
+    "packages/math": {
+      "component": "@takten/math"
+    },
+    "packages/net": {
+      "component": "@takten/net"
+    },
+    "packages/platform": {
+      "component": "@takten/platform"
+    },
+    "packages/render": {
+      "component": "@takten/render"
+    },
+    "packages/replay": {
+      "component": "@takten/replay"
+    },
+    "packages/report": {
+      "component": "@takten/report"
+    },
+    "packages/scene": {
+      "component": "@takten/scene"
+    },
+    "packages/server": {
+      "component": "@takten/server"
+    },
+    "packages/signals": {
+      "component": "@takten/signals"
+    },
+    "packages/takten": {
+      "component": "takten"
+    },
+    "packages/tools/build": {
+      "component": "@takten/build"
+    },
+    "packages/tools/cli": {
+      "component": "@takten/cli"
+    },
+    "packages/tools/editor": {
+      "component": "@takten/editor"
+    },
+    "packages/tools/host": {
+      "component": "@takten/tools-host"
+    },
+    "packages/tools/media": {
+      "component": "@takten/media"
+    },
+    "packages/tools/relay": {
+      "component": "@takten/relay"
+    },
+    "packages/tools/release": {
+      "component": "@takten/release"
+    },
+    "packages/tools/save-server": {
+      "component": "@takten/save-server"
+    },
+    "packages/tools/session": {
+      "component": "@takten/session"
+    }
+  }
+}

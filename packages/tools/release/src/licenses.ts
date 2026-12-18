@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { scanAssets } from "@takten/build";
 import { configFile, ENGINE_ROOT, matchesAny, type Project } from "@takten/tools-host";
@@ -99,7 +100,9 @@ export const collectLicenses: (
     { concurrency: "unbounded" },
   );
   const { sections, uncovered } = yield* assetSections(project);
-  const noticePath = resolve(ENGINE_ROOT, "../THIRD_PARTY_NOTICES.md");
+  const bundledNotice = resolve(import.meta.dir, "../THIRD_PARTY_NOTICES.md");
+  const monorepoNotice = resolve(ENGINE_ROOT, "../THIRD_PARTY_NOTICES.md");
+  const noticePath = existsSync(bundledNotice) ? bundledNotice : monorepoNotice;
   const engine = yield* fs
     .readFileString(noticePath)
     .pipe(

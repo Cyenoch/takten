@@ -1,6 +1,6 @@
 {
   "name": "@takten/procgen",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "description": "Deterministic generation from a seed: noise, point sets, dungeons, caves, mazes, room graphs, templates, wave function collapse, endless chunks.",
   "license": "Apache-2.0",

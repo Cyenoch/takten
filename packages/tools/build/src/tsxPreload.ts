@@ -13,7 +13,12 @@ const JSX_FILE_RE = /\.jsx$/i;
 const SKIP_DIR_RE = /(?:^|[/\\])(?:node_modules|\.takten)[/\\]/;
 
 // Non-literal module URL so consuming-project `tsc` does not pull `@babel/*` or `@takten/tools-host`.
-const TRANSFORM_MODULE_URL = new URL("./tsxAutoReactiveTransform.ts", import.meta.url).href;
+const TRANSFORM_MODULE_URL = new URL(
+  existsSync(new URL("./tsxAutoReactiveTransform.ts", import.meta.url))
+    ? "./tsxAutoReactiveTransform.ts"
+    : "./tsxAutoReactiveTransform.js",
+  import.meta.url,
+).href;
 
 let cachedTransform: Promise<TsxAutoReactiveTransformFn> | undefined;
 

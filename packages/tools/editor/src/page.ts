@@ -43,7 +43,7 @@ import {
   type Project,
   type ProjectNotOpenError,
 } from "@takten/tools-host";
-import { PageAction } from "@takten/desktop/protocol";
+import { PageAction } from "@takten/session/desktop-protocol";
 import { Effect, Layer, Result, Schema, type Scope } from "effect";
 
 import {
@@ -72,8 +72,15 @@ import { SaveReceiptRegistry } from "./saveReceipts";
 import { editorStyles } from "./styles";
 import { transformTsxWithJsxDebugSource } from "./uiRoutes";
 
+const siblingFile = (rel: string): string => {
+  const ts = join(import.meta.dir, rel);
+  if (existsSync(ts)) return ts;
+  const js = ts.replace(/\.[cm]?tsx?$/, ".js");
+  return existsSync(js) ? js : ts;
+};
+
 const log = logger("editor");
-const CLIENT = join(import.meta.dir, "client/main.tsx");
+const CLIENT = siblingFile("client/main.tsx");
 const NO_STORE = { "Cache-Control": "no-store" };
 
 /** Relative to the project, as the session names files. */
@@ -200,7 +207,7 @@ function editorProjectReactPlugin(project: Project): Bun.BunPlugin {
 /** `@project/documents` with what is being edited; the file that other commands generate has what is on disk. */
 const documentsSource = () => `
 import { registry } from ${JSON.stringify(EDITOR_AUTHORING_SPEC)};
-export { documents, prefabFiles } from ${JSON.stringify(join(import.meta.dir, "client/projectDocuments.ts"))};
+export { documents, prefabFiles } from ${JSON.stringify(siblingFile("client/projectDocuments.ts"))};
 export const names = registry.nameLists;
 `;
 

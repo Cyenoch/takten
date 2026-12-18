@@ -1,6 +1,6 @@
 {
   "name": "@takten/build",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -87,9 +87,11 @@
     "@takten/scene": "workspace:*",
     "@takten/tables": "workspace:*",
     "@takten/tools-host": "workspace:*",
+    "@types/bun": "1.4.5",
     "effect": "4.2.0",
     "esbuild": "0.28.2",
     "fflate": "0.8.3",
+    "pixi.js": "8.23.0",
     "sharp": "0.35.6"
   },
   "devDependencies": {

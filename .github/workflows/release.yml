@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Comma-separated package paths or names to pack/verify/publish (empty = all)
+        required: false
+        type: string
+      dry_run:
+        description: Run npm publish in --dry-run mode
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      paths_released: ${{ steps.release.outputs.paths_released }}
+    steps:
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: >-
+      always() && (
+        (github.event_name == 'push' &&
+         needs.release-please.outputs.releases_created == 'true' &&
+         needs.release-please.outputs.paths_released != '' &&
+         needs.release-please.outputs.paths_released != '[]') ||
+        github.event_name == 'workflow_dispatch'
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+
+      - name: Ensure npm supports OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock', 'packages/ecs/effect-check/bun.lock') }}
+
+      - run: bun install --frozen-lockfile
+
+      - name: Verify release manifest sync
+        run: bun run release:check
+
+      - name: Stage and pack packages
+        env:
+          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            bun run release:pack -- --packages-json "$PATHS_RELEASED"
+          elif [ -n "$INPUT_PACKAGES" ]; then
+            bun run release:pack -- --packages "$INPUT_PACKAGES"
+          else
+            bun run release:pack
+          fi
+
+      - name: Verify packed tarballs and consumer compatibility
+        env:
+          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            bun run release:verify -- --packages-json "$PATHS_RELEASED"
+          elif [ -n "$INPUT_PACKAGES" ]; then
+            bun run release:verify -- --packages "$INPUT_PACKAGES"
+          else
+            bun run release:verify
+          fi
+
+      - name: Publish to npm via OIDC Trusted Publishing
+        env:
+          NODE_AUTH_TOKEN: ""
+          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "$DRY_RUN" = "true" ]; then
+            EXTRA_ARGS="--dry-run"
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            bun run release:publish -- --client npm --provenance --skip-existing $EXTRA_ARGS --packages-json "$PATHS_RELEASED"
+          elif [ -n "$INPUT_PACKAGES" ]; then
+            bun run release:publish -- --client npm --provenance --skip-existing $EXTRA_ARGS --packages "$INPUT_PACKAGES"
+          else
+            bun run release:publish -- --client npm --provenance --skip-existing $EXTRA_ARGS
+          fi

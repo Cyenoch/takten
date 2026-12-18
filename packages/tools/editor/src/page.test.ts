@@ -9,7 +9,7 @@ import { ENGINE_ROOT, openWebView, type Problem } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { refuseImport } from "../../media/tests/refusedImport";
-import type { PageAction } from "@takten/desktop/protocol";
+import type { PageAction } from "@takten/session/desktop-protocol";
 import { codeWsProtocols } from "./authGuard";
 import type { EditorContentStateResponse } from "./contentTypes";
 import { buildEditorCsp, bundleScriptDigest } from "./page";

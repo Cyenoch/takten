@@ -7,7 +7,7 @@ import {
   ServiceMessage,
   type PageAction,
   type ShellMessage,
-} from "@takten/desktop/protocol";
+} from "@takten/session/desktop-protocol";
 import { configureLogging, consoleSink, logger } from "@takten/log";
 import {
   openWebSocket,

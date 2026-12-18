@@ -5,6 +5,7 @@ import { sceneAssets, type AssetValue } from "@takten/scene/runtime";
 import {
   definePlugin,
   ENGINE_ROOT,
+  enginePackageDir,
   miniGameConfig,
   platformOf,
   pluginFile,
@@ -564,7 +565,7 @@ export function serverLeakCheck({
     }
     return hit;
   };
-  const serverPkgDir = realOf(join(ENGINE_ROOT, "server"));
+  const serverPkgDir = realOf(enginePackageDir("@takten/server") ?? join(ENGINE_ROOT, "server"));
   const targets = serverTargetsForProject(project);
   const results: CheckResult[] = [];
   const seen = new Set<string>();

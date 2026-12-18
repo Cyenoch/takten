@@ -6,7 +6,7 @@ import {
   decodeServiceMessage,
   type ServiceMessage,
   type ShellMessage,
-} from "@takten/desktop/protocol";
+} from "@takten/session/desktop-protocol";
 import { findSession } from "@takten/session";
 import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { Effect, Redacted, Result } from "effect";

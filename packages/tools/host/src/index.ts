@@ -242,8 +242,10 @@ export {
 export {
   ENGINE_FOLDERS,
   ENGINE_ROOT,
+  enginePackageDir,
   enginePackageFolders,
   enginePackages,
+  engineTypePackages,
   isEngineSource,
   toolPackageFolders,
 } from "./enginePackages";

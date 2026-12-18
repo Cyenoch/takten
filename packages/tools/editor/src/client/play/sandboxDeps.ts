@@ -9,14 +9,14 @@ export {
   type SaveDifference,
   type SaveKind,
   type SavesServiceApi,
-} from "../../../../../features/save/src/index";
+} from "@takten/save";
 
 export {
   FakeServicesControl,
   fakeServices,
   type FakeCall,
   type FakeServicesController,
-} from "../../../../../features/platform-services/src/fake";
+} from "@takten/platform-services/fake";
 
 export {
   AdBusyReason,
@@ -54,9 +54,9 @@ export {
   WechatPosterTopicError,
   WechatRecorderError,
   WechatServices,
-} from "../../../../../features/platform-services/src/index";
+} from "@takten/platform-services";
 
-export { defineGameRpcClient } from "../../../../../api-client/src/rpc/index";
+export { defineGameRpcClient } from "@takten/api-client/rpc";
 export {
   EditorVirtualRpcLayer,
   type EditorVirtualRpcOptions,
@@ -64,4 +64,4 @@ export {
   type VirtualRpcCallRecord,
   type VirtualRpcMockOverride,
   type VirtualRpcOverrides,
-} from "../../../../../api-client/src/rpc/virtual";
+} from "@takten/api-client/rpc/virtual";

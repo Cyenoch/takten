@@ -1,4 +1,4 @@
-import type { PageAction } from "@takten/desktop/protocol";
+import type { PageAction } from "@takten/session/desktop-protocol";
 
 import { desktopChannel, subscribeDesktopMenu } from "./codeChannel";
 import { readWindowChrome, triggerWindowControl, type WindowControlAction } from "./windowChrome";

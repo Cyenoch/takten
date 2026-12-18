@@ -8,6 +8,7 @@ import {
 } from "@takten/tools-host";
 
 import type { StartConfig } from "./runtime/start/start";
+import { resolveBuildSibling } from "./sibling";
 
 const RUNTIME = join(import.meta.dir, "runtime/start");
 
@@ -91,9 +92,10 @@ function startConfig({ config }: Project, target: PlatformTarget): StartConfig {
 /** Imports `startScreen`, and calls `open` with it and what it needs. */
 function opening(project: Project, target: PlatformTarget, screen: string, module: string): string {
   const { use } = project.config.startScreen;
-  const path = use === undefined ? join(RUNTIME, screen) : resolve(project.root, use);
+  const path =
+    use === undefined ? resolveBuildSibling(RUNTIME, screen) : resolve(project.root, use);
   return `import { startScreen } from ${JSON.stringify(path)};
-import { open } from ${JSON.stringify(join(RUNTIME, module))};
+import { open } from ${JSON.stringify(resolveBuildSibling(RUNTIME, module))};
 const config = ${JSON.stringify(startConfig(project, target))};`;
 }
 

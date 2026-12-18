@@ -1,6 +1,6 @@
 {
   "name": "@takten/render-pixi",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "description": "Render backend on PixiJS v8 (WebGL2 and WebGPU).",
   "license": "Apache-2.0",

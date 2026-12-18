@@ -1,12 +1,12 @@
 import { Database } from "bun:sqlite";
 
-import type { LeaderboardEntry, MemoryCacheSnapshot } from "../../../server/src/cache/index";
+import type { LeaderboardEntry, MemoryCacheSnapshot } from "@takten/server/cache";
 import {
   diffObjectStoreSnapshots,
   type MemoryObjectStoreSnapshot,
   type ObjectMetadata,
   type ObjectStoreSnapshotDiff,
-} from "../../../server/src/storage/index";
+} from "@takten/server/storage";
 
 export const DEFAULT_INSPECT_MAX_TABLES = 64;
 export const DEFAULT_INSPECT_MAX_ROWS_PER_TABLE = 500;

@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { machineTypes } from "@takten/animation/documents";
 import { wfcTypes } from "@takten/procgen/documents";
 import {
-  enginePackages,
+  engineTypePackages,
   generateProjectTaktenSchema,
   PLATFORM_TARGETS,
   writeIfChanged,
@@ -20,6 +20,7 @@ import { compileProjectMigrations } from "./migrations";
 import type { NamedAsset } from "./runtime/createGameApp";
 import type { CompiledDocuments } from "./sceneCompiler";
 import { compileProjectShaders, type CompiledProjectShaders } from "./shaders";
+import { resolveBuildTypeEntry } from "./sibling";
 import { resolveCodeSubpackages } from "./subpackages";
 
 /** Project input categories that generated `.takten/` outputs can depend on. */
@@ -307,8 +308,13 @@ export type PrefabShapes = any;
 `;
 
 /** Absolute, because a relative path out of a project behind a link leads somewhere else. */
-const importPaths = (files: Iterable<readonly [string, string]>) =>
-  Object.fromEntries([...files].map(([name, file]) => [name, [file.replaceAll("\\", "/")]]));
+const importPaths = (files: Iterable<readonly [string, string | readonly string[]]>) =>
+  Object.fromEntries(
+    [...files].map(([name, file]) => [
+      name,
+      (typeof file === "string" ? [file] : file).map((entry) => entry.replaceAll("\\", "/")),
+    ]),
+  );
 
 const OWN_MODULES = ["documents", "prefabs", "migrations.gen", "shaders.gen"];
 
@@ -611,11 +617,11 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
         ...BUN_TYPES,
         paths: {
           ...importPaths([
-            ...enginePackages("game"),
-            [BUILD_RUNTIME, join(import.meta.dir, "runtime/index.ts")],
-            [PLAY, join(import.meta.dir, "play.ts")],
-            [TESTING, join(import.meta.dir, "testing.ts")],
-            [TSX_PRELOAD, join(import.meta.dir, "tsxPreload.ts")],
+            ...engineTypePackages("game"),
+            [BUILD_RUNTIME, resolveBuildTypeEntry(import.meta.dir, "runtime/index.ts")],
+            [PLAY, resolveBuildTypeEntry(import.meta.dir, "play.ts")],
+            [TESTING, resolveBuildTypeEntry(import.meta.dir, "testing.ts")],
+            [TSX_PRELOAD, resolveBuildTypeEntry(import.meta.dir, "tsxPreload.ts")],
           ]),
           ...effectMapping,
           ...pixiMapping,
@@ -678,8 +684,8 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
           ...BUN_TYPES,
           paths: {
             ...importPaths([
-              ...enginePackages("game"),
-              [BUILD_RUNTIME, join(import.meta.dir, "runtime/index.ts")],
+              ...engineTypePackages("game"),
+              [BUILD_RUNTIME, resolveBuildTypeEntry(import.meta.dir, "runtime/index.ts")],
             ]),
             ...effectMapping,
             ...pixiMapping,
@@ -720,7 +726,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
         ...COMPILER_OPTIONS,
         ...BUN_TYPES,
         paths: {
-          ...importPaths(enginePackages("plugin")),
+          ...importPaths(engineTypePackages("plugin")),
           ...effectMapping,
           ...pixiMapping,
         },

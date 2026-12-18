@@ -2,6 +2,28 @@
 
 A 2D-first, deterministic TypeScript game engine and editor toolchain built on `@takten/ecs`.
 
+> **Pre-release (`0.1.0-alpha.1`)**: Public alpha release under active development. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+## Quickstart
+
+Create a new game project with [Bun](https://bun.sh) (`>=1.4.5`):
+
+```bash
+bunx takten@alpha new my-game
+cd my-game
+takten dev
+takten check
+takten build --target web
+```
+
+Or install standalone runtime packages (compiled ESM + `.d.ts`, compatible with Bun, Node.js, Vite, and TypeScript):
+
+```bash
+bun add @takten/ecs@alpha
+# or
+npm install @takten/ecs@alpha
+```
+
 - Engine specifications: [Takten specification catalog](docs/specs/README.md). Use OpenSpec to propose and validate feature and architecture changes.
 - Component and command reference index: [docs/llms.txt](docs/llms.txt)
 

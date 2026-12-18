@@ -2,6 +2,7 @@ node_modules
 dist
 .takten
 .takten-desktop*
+/.release/
 .DS_Store
 Thumbs.db
 __pycache__/

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
 import { Worker } from "node:worker_threads";
@@ -56,7 +56,10 @@ const [bundle, target, parent] = process.argv.slice(2) as [string, Target, strin
 const send = (message: FromRunner) => process.send?.(message);
 
 const guarded: Guarded = { parent: Number(parent), folder: dirname(bundle) };
-const guard = new Worker(new URL("./configureGuard.ts", import.meta.url), { workerData: guarded });
+const guardUrl = existsSync(new URL("./configureGuard.ts", import.meta.url))
+  ? new URL("./configureGuard.ts", import.meta.url)
+  : new URL("./configureGuard.js", import.meta.url);
+const guard = new Worker(guardUrl, { workerData: guarded });
 guard.unref();
 process.on("disconnect", () => guard.postMessage("end"));
 

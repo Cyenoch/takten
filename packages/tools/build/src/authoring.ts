@@ -24,6 +24,7 @@ import {
   type DiscoveredComponentRuntimeEntry,
 } from "./componentDiscovery";
 import { createMessagesDataKind } from "./i18n";
+import { resolveBuildSibling } from "./sibling";
 import { createTableDataKinds, loadTablesSchema } from "./tables";
 
 /** Exports `registry`, which describes the project's components to the tools. Never part of a game. */
@@ -167,7 +168,7 @@ const DOC_STUBS: { readonly documents: string; readonly prefabs: string } = {
   prefabs: `export const prefabFiles = {};`,
 };
 
-const REGISTER_DISCOVERED = join(import.meta.dir, "registerDiscovered.ts");
+const REGISTER_DISCOVERED = resolveBuildSibling(import.meta.dir, "registerDiscovered.ts");
 
 function buildAuthoringEntrySource(
   authoringPath: string | undefined,

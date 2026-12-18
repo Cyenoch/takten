@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { packAtlases, type PackAtlasesOptions, type PackAtlasesResult } from "./build";
@@ -32,7 +33,11 @@ function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const CLIENT_IMPORT = JSON.stringify(resolve(import.meta.dir, "./manifest.ts"));
+const CLIENT_IMPORT = JSON.stringify(
+  existsSync(resolve(import.meta.dir, "./manifest.ts"))
+    ? resolve(import.meta.dir, "./manifest.ts")
+    : resolve(import.meta.dir, "./manifest.js"),
+);
 
 function renderVirtualModuleSource(result: PackAtlasesResult): string {
   return [

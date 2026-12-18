@@ -15,4 +15,4 @@ export {
   type MemoryNetworkOptions,
   type NetworkConditions,
   type RoomFence,
-} from "../../../../../net/src/index";
+} from "@takten/net";

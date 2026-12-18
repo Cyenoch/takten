@@ -29,6 +29,7 @@
     "packages/features/save/src/scenarios.ts",
     "packages/net/src/arena.test-support.ts",
     "packages/net/src/testReplay.ts",
-    "packages/server/src/**"
+    "packages/server/src/**",
+    "packages/takten/**"
   ]
 }

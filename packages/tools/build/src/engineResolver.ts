@@ -2,6 +2,8 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { dirname, join, resolve } from "node:path";
 import { enginePackages, toolPackageFolders, type Project } from "@takten/tools-host";
 
+import { resolveBuildSibling } from "./sibling";
+
 /** What games import the compiled scenes and prefabs from. */
 export const DOCUMENTS = "@project/documents";
 
@@ -44,7 +46,7 @@ export interface EngineInputs {
 }
 
 const WASM_PATH = /\.wasm$/i;
-const TS_SOURCE_PATH = /\.[cm]?tsx?$/;
+const ENGINE_CODE_PATH = /\.[cm]?[jt]sx?$/;
 
 /**
  * The engine's source files and `.wasm` assets that `roots` reach, with `roots`; not those of `import type`.
@@ -69,7 +71,7 @@ export function engineInputs(roots: Iterable<string>): EngineInputs {
           ? Bun.resolveSync(imp.path, dirname(file))
           : undefined;
       if (resolved === undefined) continue;
-      if (TS_SOURCE_PATH.test(resolved)) {
+      if (ENGINE_CODE_PATH.test(resolved) && !/\.d\.[cm]?ts$/.test(resolved)) {
         const real = realpathSync(resolved);
         if (!seen.has(real)) queue.push(real);
       } else if (isWasm || WASM_PATH.test(resolved)) {
@@ -106,7 +108,7 @@ export function engineResolver(
     setup(build) {
       const game = enginePackages("game");
       const tools = enginePackages("plugin");
-      const runtimeEntry = realpathSync(join(import.meta.dir, "runtime/index.ts"));
+      const runtimeEntry = realpathSync(resolveBuildSibling(import.meta.dir, "runtime/index.ts"));
       const ofTools = new Set([
         generatedEntry(project),
         ...toolEntries,

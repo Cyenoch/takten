@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   AssetsServiceKey,
@@ -46,7 +47,12 @@ import {
 import { productionReact } from "./react";
 import { editorStyles } from "./styles";
 
-const REPAIR_CLIENT = join(import.meta.dir, "client/repairMain.tsx");
+const REPAIR_CLIENT = (() => {
+  const ts = join(import.meta.dir, "client/repairMain.tsx");
+  if (existsSync(ts)) return ts;
+  const js = join(import.meta.dir, "client/repairMain.js");
+  return existsSync(js) ? js : ts;
+})();
 
 export interface OpenEditor {
   /** Base loopback URL of the running editor (never includes `#token`). */

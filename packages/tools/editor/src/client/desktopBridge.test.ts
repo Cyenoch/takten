@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { PageAction } from "@takten/desktop/protocol";
+import type { PageAction } from "@takten/session/desktop-protocol";
 
 import { withPatchedGlobals } from "../testing";
 import {

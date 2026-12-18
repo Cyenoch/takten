@@ -21,12 +21,18 @@ async function compile(path: string): Promise<Compiled> {
   if (known?.text === text) return known;
   let result: Compiled = { text, code: text, rules: [] };
   if (text.includes("@stylexjs/stylex")) {
+    const parserPlugins: ("typescript" | "jsx")[] =
+      path.endsWith(".ts") || path.endsWith(".tsx")
+        ? ["typescript", "jsx"]
+        : path.endsWith(".jsx")
+          ? ["jsx"]
+          : [];
     const output = await transformAsync(text, {
       filename: path,
       babelrc: false,
       configFile: false,
       sourceMaps: "inline",
-      parserOpts: { plugins: ["typescript", "jsx"] },
+      parserOpts: { plugins: parserPlugins },
       plugins: [
         stylex.withOptions({
           dev: false,
@@ -52,12 +58,20 @@ export function editorStyles(): { readonly plugin: BunPlugin; css(): Promise<str
       name: "editor-styles",
       setup(build) {
         build.onStart(() => used.clear());
-        const inSrc = `^${SRC.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/.*\\.tsx?$`;
+        const inSrc = `^${SRC.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/.*\\.[jt]sx?$`;
         build.onLoad({ filter: new RegExp(inSrc) }, async ({ path }) => {
+          if (path.endsWith(".d.ts")) return undefined;
           used.add(path);
+          const loader = path.endsWith(".tsx")
+            ? "tsx"
+            : path.endsWith(".jsx")
+              ? "jsx"
+              : path.endsWith(".ts")
+                ? "ts"
+                : "js";
           return {
             contents: (await compile(path)).code,
-            loader: path.endsWith("x") ? "tsx" : "ts",
+            loader,
           };
         });
       },
@@ -65,7 +79,7 @@ export function editorStyles(): { readonly plugin: BunPlugin; css(): Promise<str
     /** Of everything in the last bundle. */
     async css() {
       // Their values end up in the styles, so the bundler drops these files before it loads them.
-      for (const path of new Glob("**/*.stylex.ts").scanSync({ cwd: SRC, absolute: true })) {
+      for (const path of new Glob("**/*.stylex.{ts,js}").scanSync({ cwd: SRC, absolute: true })) {
         used.add(path);
       }
       const files = await Promise.all([...used].sort().map(compile));

@@ -1,0 +1,20 @@
+{
+  "name": "takten",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Takten CLI entrypoint for creating, developing, checking, and building Takten 2D games.",
+  "bin": {
+    "takten": "./src/main.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/main.ts",
+      "default": "./src/main.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/cli": "workspace:*"
+  }
+}

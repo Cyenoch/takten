@@ -1,5 +1,5 @@
 {
-  "name": "takten",
+  "name": "takten-monorepo",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -24,7 +24,12 @@
     "test": "bun scripts/test.ts",
     "bench:engine": "bun scripts/bench-engine.ts",
     "workspace:check": "bun scripts/check-workspace-imports.ts",
-    "check": "bun run --parallel typecheck lint format:check docs:check workspace:check"
+    "check": "bun run --parallel typecheck lint format:check docs:check workspace:check release:check",
+    "release:check": "bun scripts/release/check-sync.ts",
+    "release:pack": "bun scripts/release/pack.ts",
+    "release:verify": "bun scripts/release/verify.ts",
+    "release:publish": "bun scripts/release/publish.ts",
+    "release:trust": "bun scripts/release/trust.ts"
   },
   "dependencies": {
     "pixi.js": "8.23.0"
@@ -36,6 +41,7 @@
     "effect": "4.2.0",
     "esbuild": "0.28.2",
     "oxlint": "1.95.0",
+    "publint": "0.3.25",
     "sharp": "0.35.6",
     "typescript": "7.1.1-rc"
   },

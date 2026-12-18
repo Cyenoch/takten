@@ -1,6 +1,6 @@
 {
   "name": "@takten/session",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -17,6 +17,10 @@
     "./loopback": {
       "types": "./src/loopback.ts",
       "default": "./src/loopback.ts"
+    },
+    "./desktop-protocol": {
+      "types": "./src/desktopProtocol.ts",
+      "default": "./src/desktopProtocol.ts"
     }
   },
   "dependencies": {

@@ -21,6 +21,7 @@ import {
 import { generatedEntry } from "./engineResolver";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
+import { resolveBuildSibling } from "./sibling";
 import { miniGameSubpackageEntry, resolveCodeSubpackages } from "./subpackages";
 import { mergeBundleImports, type PackagedCode } from "./web";
 import { preloadFields } from "./wechatPreload";
@@ -56,12 +57,12 @@ let cachedUtf8PreludePromise: Promise<string> | undefined;
 /** Compiles and caches the zero-DOM UTF-8 codec prelude banner injected at the top of `game.js`. */
 export function getMiniGameUtf8Prelude(): Promise<string> {
   if (cachedUtf8PreludePromise === undefined) {
-    const preludeFile = join(import.meta.dir, "utf8Prelude.ts");
+    const preludeFile = resolveBuildSibling(import.meta.dir, "utf8Prelude.ts");
     cachedUtf8PreludePromise = esbuildBuild({
       stdin: {
         contents: `import { ensureUtf8TextCodecGlobal } from ${JSON.stringify(preludeFile)};\nensureUtf8TextCodecGlobal();`,
         resolveDir: import.meta.dir,
-        loader: "ts",
+        loader: preludeFile.endsWith(".js") ? "js" : "ts",
       },
       bundle: true,
       write: false,

@@ -1,6 +1,6 @@
 {
   "name": "@takten/editor",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -40,6 +40,7 @@
     "@takten/ecs": "workspace:*",
     "@takten/ai": "workspace:*",
     "@takten/animation": "workspace:*",
+    "@takten/api-client": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/audio": "workspace:*",
     "@takten/build": "workspace:*",
@@ -47,13 +48,13 @@
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/debug": "workspace:*",
-    "@takten/desktop": "workspace:*",
     "@takten/i18n": "workspace:*",
     "@takten/input": "workspace:*",
     "@takten/light2d": "workspace:*",
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/navigation": "workspace:*",
+    "@takten/net": "workspace:*",
     "@takten/particles": "workspace:*",
     "@takten/path": "workspace:*",
     "@takten/physics2d": "workspace:*",
@@ -65,6 +66,7 @@
     "@takten/replay": "workspace:*",
     "@takten/save": "workspace:*",
     "@takten/scene": "workspace:*",
+    "@takten/server": "workspace:*",
     "@takten/session": "workspace:*",
     "@takten/shapes": "workspace:*",
     "@takten/signals": "workspace:*",
@@ -90,6 +92,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@takten/desktop": "workspace:*",
     "@types/babel__core": "7.20.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0"

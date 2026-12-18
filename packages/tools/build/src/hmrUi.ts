@@ -11,6 +11,7 @@ import {
 
 import type { Bundle, BundleOptions, EntryModuleSpec } from "./bundle";
 import { engineResolver, generatedEntry, generatedModule, toolsEffect } from "./engineResolver";
+import { resolveBuildSibling } from "./sibling";
 import { tsxAutoReactivePlugin } from "./tsxAutoReactiveTransform";
 import { inspectUiHotMountTargets } from "./uiHotMountTransform";
 
@@ -307,7 +308,7 @@ export function createHmrSharedDepsPlugin(
 ): Bun.BunPlugin {
   const gamePkgs = enginePackages("game");
   const toolsPkgs = enginePackages("plugin");
-  const runtimeEntry = safeRealpath(join(import.meta.dir, "runtime/index.ts"));
+  const runtimeEntry = safeRealpath(resolveBuildSibling(import.meta.dir, "runtime/index.ts"));
 
   const lookupShared = (
     resolvedPath: string,

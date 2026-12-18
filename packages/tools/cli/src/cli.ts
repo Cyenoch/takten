@@ -1,5 +1,6 @@
 import { Console as NodeConsole } from "node:console";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { configureLogging, consoleSink } from "@takten/log";
 import { cliExitCode, cliProblemsOf, configFile } from "@takten/tools-host";
@@ -18,6 +19,17 @@ configureLogging({
   ],
 });
 
+const cliVersion = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, "../package.json"), "utf8")) as {
+      readonly version?: unknown;
+    };
+    return typeof pkg.version === "string" ? pkg.version : "0.1.0-alpha.1";
+  } catch {
+    return "0.1.0-alpha.1";
+  }
+})();
+
 // Commands send the console of the game elsewhere via `reserveStdout()`.
 const { log: printStdout } = console;
 
@@ -33,7 +45,7 @@ const runCli = (args: readonly string[]) =>
         yield* host.project.open(".");
       }
       return yield* host.cli.run(args, {
-        version: "0.1.0",
+        version: cliVersion,
         colors: false,
         json: wantsJsonOutput(args),
         print: (line) => {

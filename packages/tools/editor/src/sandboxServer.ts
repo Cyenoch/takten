@@ -51,7 +51,7 @@ import {
   LeaderboardStore,
   type MemoryCacheHandle,
   type MemoryCacheSnapshot,
-} from "../../../server/src/cache/index";
+} from "@takten/server/cache";
 import {
   bunSqlClientLayer,
   type BunSqlDriverAdapter,
@@ -62,13 +62,13 @@ import {
   SqliteSnapshotController,
   type SqliteSnapshotControllerService,
   type TaktenDbMeta,
-} from "../../../server/src/db/index";
+} from "@takten/server/db";
 import {
   createMemoryObjectStore,
   type MemoryObjectStoreHandle,
   type MemoryObjectStoreSnapshot,
   ObjectStore,
-} from "../../../server/src/storage/index";
+} from "@takten/server/storage";
 
 export {
   DEFAULT_INSPECT_MAX_CELL_CHARS,

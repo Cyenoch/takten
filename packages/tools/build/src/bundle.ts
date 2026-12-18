@@ -29,6 +29,7 @@ import { withFiles } from "./generatedFiles";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import type { RunHashes } from "./runtime/runHashes";
 import { MINI_GAME_START, miniGameStart } from "./startScreen";
+import { resolveBuildSibling } from "./sibling";
 import { resolveCodeSubpackages } from "./subpackages";
 import { tsxAutoReactivePlugin } from "./tsxAutoReactiveTransform";
 import { wasmImports } from "./wasmImports";
@@ -36,16 +37,19 @@ import { wasmImports } from "./wasmImports";
 export type BundleTarget = Target | "web-dev" | "headless";
 
 /** The folder `runtime` is the only part of this package that games contain; `dev` and `headless` never ship. */
-const RUNTIME = join(import.meta.dir, "runtime/index.ts");
-const DEV = join(import.meta.dir, "runtime/dev.ts");
-const START_RUN = join(import.meta.dir, "runtime/start/run.ts");
-const MINI_GAME_RUN = join(import.meta.dir, "runtime/start/miniGame.ts");
-const HEADLESS = join(import.meta.dir, "runtime/start/headless.ts");
-const WEB_REPLAY = join(import.meta.dir, "runtime/start/webReplay.ts");
+const RUNTIME = resolveBuildSibling(import.meta.dir, "runtime/index.ts");
+const DEV = resolveBuildSibling(import.meta.dir, "runtime/dev.ts");
+const START_RUN = resolveBuildSibling(import.meta.dir, "runtime/start/run.ts");
+const MINI_GAME_RUN = resolveBuildSibling(import.meta.dir, "runtime/start/miniGame.ts");
+const HEADLESS = resolveBuildSibling(import.meta.dir, "runtime/start/headless.ts");
+const WEB_REPLAY = resolveBuildSibling(import.meta.dir, "runtime/start/webReplay.ts");
 
 /** The first imports of every entry for mini games: what libraries expect of a host while they load. */
 export const MINI_GAME_GLOBALS = ["prelude", "navigator"]
-  .map((name) => `import ${JSON.stringify(join(import.meta.dir, `runtime/${name}.ts`))};`)
+  .map(
+    (name) =>
+      `import ${JSON.stringify(resolveBuildSibling(import.meta.dir, `runtime/${name}.ts`))};`,
+  )
   .join("\n");
 
 /** How the tools start a game, which are the only ones to record and to start elsewhere. */
