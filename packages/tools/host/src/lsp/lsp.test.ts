@@ -32,6 +32,7 @@ import {
   type ProjectLspOptions,
   type ProjectLspService,
 } from "./index";
+import { safeWriteSink } from "./transport";
 import type { TsApiModules } from "./tsApi";
 
 setDefaultTimeout(30_000);
@@ -2989,4 +2990,55 @@ test("actively opened excluded TS file retains live diagnostics across refresh a
   expect(outcome.afterRefreshWhileOpen.some((d) => d.file === "scratch/unincluded.ts")).toBe(true);
   expect(outcome.afterProjectClose.some((d) => d.file === "src/realError.ts")).toBe(true);
   expect(outcome.afterExcludedClose.some((d) => d.file === "scratch/unincluded.ts")).toBe(false);
+});
+
+test("safeWriteSink routes synchronous throws and async write/flush rejections without unhandledRejection", async () => {
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => {
+    rejections.push(reason);
+  };
+  process.on("unhandledRejection", onRejection);
+  try {
+    const errors: string[] = [];
+    const epipe = Object.assign(new Error("EPIPE: broken pipe, write"), { code: "EPIPE" });
+
+    safeWriteSink(
+      {
+        write: () => {
+          throw epipe;
+        },
+        flush: () => undefined,
+      },
+      "frame-1",
+      (cause) => errors.push(`sync:${String(cause)}`),
+    );
+
+    safeWriteSink(
+      {
+        write: () => Promise.reject(epipe),
+        flush: () => undefined,
+      },
+      "frame-2",
+      (cause) => errors.push(`async-write:${String(cause)}`),
+    );
+
+    safeWriteSink(
+      {
+        write: () => 7,
+        flush: () => Promise.reject(epipe),
+      },
+      "frame-3",
+      (cause) => errors.push(`async-flush:${String(cause)}`),
+    );
+
+    await Bun.sleep(20);
+    expect(rejections).toEqual([]);
+    expect(errors).toEqual([
+      "sync:Error: EPIPE: broken pipe, write",
+      "async-write:Error: EPIPE: broken pipe, write",
+      "async-flush:Error: EPIPE: broken pipe, write",
+    ]);
+  } finally {
+    process.off("unhandledRejection", onRejection);
+  }
 });

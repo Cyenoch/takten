@@ -61,6 +61,36 @@ function tscTempBase(): string {
   return fits || process.platform === "win32" ? base : "/tmp";
 }
 
+interface WritableSink {
+  write(chunk: string): unknown;
+  flush(): unknown;
+}
+
+const catchSinkError = (result: unknown, onError: (cause: unknown) => void): void => {
+  if (
+    result !== null &&
+    (typeof result === "object" || typeof result === "function") &&
+    "then" in result &&
+    typeof result.then === "function"
+  ) {
+    Promise.resolve(result).catch(onError);
+  }
+};
+
+/** Writes and flushes a frame onto a Bun FileSink, routing both sync throws and async rejections to `onError`. */
+export function safeWriteSink(
+  sink: WritableSink,
+  frame: string,
+  onError: (cause: unknown) => void,
+): void {
+  try {
+    catchSinkError(sink.write(frame), onError);
+    catchSinkError(sink.flush(), onError);
+  } catch (cause) {
+    onError(cause);
+  }
+}
+
 /**
  * Spawns `tsc --lsp --stdio` and binds its lifetime to the enclosing Effect `Scope`.
  *
@@ -134,7 +164,11 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
           closed = true;
           writeFrame("request shutdown", { id: nextId++, method: "shutdown" });
           writeFrame("notification exit", { method: "exit" });
-          void child.stdin.end();
+          try {
+            catchSinkError(child.stdin.end(), () => undefined);
+          } catch {
+            // Pipe already closed during scope teardown.
+          }
           failPending("scope closed");
         }
         const finished = yield* Effect.promise(() => child.exited).pipe(
@@ -154,15 +188,9 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
   const writeFrame = (what: string, payload: object): void => {
     const body = JSON.stringify({ jsonrpc: "2.0", ...payload });
     const header = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n`;
-    const failed = (cause: unknown): void =>
-      giveUp(`writing ${what} to tsc failed: ${String(cause)}`);
-    try {
-      proc.stdin.write(header + body);
-      const flushed = proc.stdin.flush();
-      if (flushed instanceof Promise) flushed.catch(failed);
-    } catch (cause) {
-      failed(cause);
-    }
+    safeWriteSink(proc.stdin, header + body, (cause) =>
+      giveUp(`writing ${what} to tsc failed: ${String(cause)}`),
+    );
   };
 
   // Drain stderr into @takten/log so the pipe never fills up. The stream ends when the process does, so a read that

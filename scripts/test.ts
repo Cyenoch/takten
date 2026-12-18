@@ -253,6 +253,7 @@ const WORKSPACE_TEST_GLOB = new Bun.Glob("**/*{.test.,.spec.,_test.,_spec.}{ts,t
 const HEAVY_WORKSPACE_PREFIXES = [
   "packages/tools/cli/tests/",
   "packages/tools/host/src/lsp/",
+  "packages/tools/cli/src/",
   "packages/tools/desktop/",
   "packages/tools/host/src/",
   "packages/tools/media/tests/",
