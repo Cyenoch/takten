@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import {
   balanceWorkspaceShards,
   discoverWorkspaceTestFiles,
+  estimateWorkspaceTestWeightMs,
   parseShardFlag,
   runWithWatchdog,
   withCiDefaultTimeout,
@@ -177,6 +178,18 @@ test("balanceWorkspaceShards covers 100% of workspace test files with zero dupli
     (shard) => shard.filter((f) => f.startsWith("packages/tools/host/src/lsp/")).length,
   );
   expect(lspCounts).toEqual([1, 1, 1, 1]);
+
+  // Heavy runtime suites must be spread across shards rather than stacking on one shard.
+  const shardWeights = shards.map((shard) =>
+    shard.reduce((sum, file) => sum + estimateWorkspaceTestWeightMs(file), 0),
+  );
+  const minWeight = Math.min(...shardWeights);
+  const maxWeight = Math.max(...shardWeights);
+  expect(maxWeight - minWeight).toBeLessThan(minWeight * 0.15);
+
+  const slowestPerShard = shards.map((shard) => shard[0]!);
+  expect(slowestPerShard).not.toEqual([undefined, undefined, undefined, undefined]);
+  expect(shardWeights.every((w) => w > 0)).toBe(true);
   expect(parseShardFlag("2/4")).toEqual({ index: 2, total: 4 });
   expect(parseShardFlag("0/4")).toBeNull();
   expect(parseShardFlag("5/4")).toBeNull();

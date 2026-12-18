@@ -45,13 +45,13 @@ async function bunTest(project: string, source?: string) {
   return { output: stderr, code };
 }
 
-test.concurrent("bun test: the test of a new project passes and has types", async () => {
+test("bun test: the test of a new project passes and has types", async () => {
   const project = await newProjectByCommand("tested");
   expect(await bunTest(project)).toMatchObject({ code: 0 });
   expect(await typeErrors(join(project, "tsconfig.json"))).toEqual([]);
 });
 
-test.concurrent("takten new: .gitignore ignores generated .takten artifacts in git", async () => {
+test("takten new: .gitignore ignores generated .takten artifacts in git", async () => {
   const project = await newProjectByCommand("gitignore-takten");
   expect((await engine("types", project)).code).toBe(0);
   expect(await finish(Bun.spawn(["git", "init", "-q"], { cwd: project, ...PIPES }))).toMatchObject({
@@ -69,52 +69,46 @@ test.concurrent("takten new: .gitignore ignores generated .takten artifacts in g
   ).toMatchObject({ code: 1 });
 });
 
-test.concurrent(
-  "takten check: what ships only uses what old phones have, and tests use all of Bun",
-  async () => {
-    const project = await newProject("old-phones");
-    const code = (name: string) =>
-      `export const ${name} = [new Uint8Array(1).toHex(), Bun.version];`;
-    await Bun.write(join(project, "src/tool.ts"), code("tool"));
-    await Bun.write(join(project, "src/share.headless.ts"), code("share"));
-    await Bun.write(join(project, "types/host.d.ts"), `declare const host: { share(): void };`);
-    const own = { extends: "./.takten/tsconfig.json", include: ["src", "types", ".takten/*.d.ts"] };
-    await Bun.write(join(project, "tsconfig.json"), JSON.stringify(own));
-    await Bun.write(join(project, "src/share.ts"), `export const share = () => host.share();`);
-    // TypeScript that JavaScript imports ships as well.
-    await rename(join(project, "src/main.ts"), join(project, "src/game.ts"));
-    await Bun.write(
-      join(project, "src/main.js"),
-      `import { share } from "./share"; export * from "./game"; export * from "./last"; console.log(share);`,
-    );
-    await Bun.write(join(project, "src/last.ts"), `export const last = 1;`);
-    await configure(project, { entry: "src/main.js" });
-    expect((await engine("check", project)).code).toBe(0);
-    await Bun.write(join(project, "src/last.ts"), `export const last = [1].findLast(Boolean);`);
-    await Bun.write(join(project, "src/share.wechat.ts"), code("share"));
-    const { code: exit, stdout } = await engine("check", project);
-    expect(exit).toBe(1);
-    const errors = stdout.split("\n").filter((line) => line.startsWith("error [types] src/"));
-    expect(errors.sort()).toEqual([
-      expect.stringContaining("src/last.ts:1:25: Property 'findLast' does not exist"),
-      expect.stringContaining("src/share.wechat.ts:1:41: Property 'toHex' does not exist"),
-      expect.stringContaining("src/share.wechat.ts:1:50: Cannot find name 'Bun'"),
-    ]);
-  },
-);
+test("takten check: what ships only uses what old phones have, and tests use all of Bun", async () => {
+  const project = await newProject("old-phones");
+  const code = (name: string) => `export const ${name} = [new Uint8Array(1).toHex(), Bun.version];`;
+  await Bun.write(join(project, "src/tool.ts"), code("tool"));
+  await Bun.write(join(project, "src/share.headless.ts"), code("share"));
+  await Bun.write(join(project, "types/host.d.ts"), `declare const host: { share(): void };`);
+  const own = { extends: "./.takten/tsconfig.json", include: ["src", "types", ".takten/*.d.ts"] };
+  await Bun.write(join(project, "tsconfig.json"), JSON.stringify(own));
+  await Bun.write(join(project, "src/share.ts"), `export const share = () => host.share();`);
+  // TypeScript that JavaScript imports ships as well.
+  await rename(join(project, "src/main.ts"), join(project, "src/game.ts"));
+  await Bun.write(
+    join(project, "src/main.js"),
+    `import { share } from "./share"; export * from "./game"; export * from "./last"; console.log(share);`,
+  );
+  await Bun.write(join(project, "src/last.ts"), `export const last = 1;`);
+  await configure(project, { entry: "src/main.js" });
+  expect((await engine("check", project)).code).toBe(0);
+  await Bun.write(join(project, "src/last.ts"), `export const last = [1].findLast(Boolean);`);
+  await Bun.write(join(project, "src/share.wechat.ts"), code("share"));
+  const { code: exit, stdout } = await engine("check", project);
+  expect(exit).toBe(1);
+  const errors = stdout.split("\n").filter((line) => line.startsWith("error [types] src/"));
+  expect(errors.sort()).toEqual([
+    expect.stringContaining("src/last.ts:1:25: Property 'findLast' does not exist"),
+    expect.stringContaining("src/share.wechat.ts:1:41: Property 'toHex' does not exist"),
+    expect.stringContaining("src/share.wechat.ts:1:50: Cannot find name 'Bun'"),
+  ]);
+});
 
-test.concurrent(
-  "createTestGame: a project with a scene in a subpackage can test that scene and the others",
-  async () => {
-    const project = await newProject("test-subpackage");
-    const CAVE = "scenes/cave.scene";
-    await configure(project, { subpackages: { cave: { scenes: [CAVE] } } });
-    await Bun.write(
-      join(project, CAVE),
-      `{"entities":{"a":{"Transform2D":{}},"b":{"Transform2D":{}}}}`,
-    );
-    await succeed("check", project);
-    const source = `import { expect, test } from "bun:test";
+test("createTestGame: a project with a scene in a subpackage can test that scene and the others", async () => {
+  const project = await newProject("test-subpackage");
+  const CAVE = "scenes/cave.scene";
+  await configure(project, { subpackages: { cave: { scenes: [CAVE] } } });
+  await Bun.write(
+    join(project, CAVE),
+    `{"entities":{"a":{"Transform2D":{}},"b":{"Transform2D":{}}}}`,
+  );
+  await succeed("check", project);
+  const source = `import { expect, test } from "bun:test";
 import { With } from "@takten/ecs";
 import { createTestGame } from "@takten/build/testing";
 import { Transform2D } from "@takten/transform";
@@ -126,18 +120,15 @@ test("both", async () => {
   }
 });
 `;
-    expect(await bunTest(project, source)).toMatchObject({ code: 0 });
-  },
-);
+  expect(await bunTest(project, source)).toMatchObject({ code: 0 });
+});
 
-test.concurrent(
-  "createTestGame: goes back to a step with what was changed between steps, and the recording replays",
-  async () => {
-    const project = await newProject("rewound");
-    const recording = join(temp, "rewound.replay");
-    const { output, code } = await bunTest(
-      project,
-      `import { expect, test } from "bun:test";
+test("createTestGame: goes back to a step with what was changed between steps, and the recording replays", async () => {
+  const project = await newProject("rewound");
+  const recording = join(temp, "rewound.replay");
+  const { output, code } = await bunTest(
+    project,
+    `import { expect, test } from "bun:test";
 import { With } from "@takten/ecs";
 import { createTestGame } from "@takten/build/testing";
 import { Transform2D } from "@takten/transform";
@@ -182,21 +173,18 @@ test("rewind", async () => {
   game.close();
 });
 `,
-    );
-    expect([code, output]).toEqual([0, expect.any(String)]);
-    expect(await succeed("replay", recording, project)).toContain("no divergence in 420 of 420");
-  },
-);
+  );
+  expect([code, output]).toEqual([0, expect.any(String)]);
+  expect(await succeed("replay", recording, project)).toContain("no divergence in 420 of 420");
+});
 
-test.concurrent(
-  "createTestGame: a missing file fails by name, and WASM of the project's code loads",
-  async () => {
-    const project = await newProject("test-files");
-    await Bun.write(
-      join(project, "src/empty.wasm"),
-      new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]),
-    );
-    const open = (extra: string) => `import { expect, test } from "bun:test";
+test("createTestGame: a missing file fails by name, and WASM of the project's code loads", async () => {
+  const project = await newProject("test-files");
+  await Bun.write(
+    join(project, "src/empty.wasm"),
+    new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]),
+  );
+  const open = (extra: string) => `import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { Effect } from "effect";
 import file from "./empty.wasm";
@@ -206,62 +194,53 @@ test("open", async () => {
   game.close();${extra}
 });
 `;
-    expect(await bunTest(project, open(""))).toMatchObject({ code: 0 });
-    const scene = join(project, "scenes/main.scene");
-    await Bun.write(scene, (await Bun.file(scene).text()).replace("player.png", "gone.png"));
-    const { output, code } = await bunTest(project, open(""));
-    expect(code).toBe(1);
-    expect(output).toContain("gone.png");
-  },
-);
+  expect(await bunTest(project, open(""))).toMatchObject({ code: 0 });
+  const scene = join(project, "scenes/main.scene");
+  await Bun.write(scene, (await Bun.file(scene).text()).replace("player.png", "gone.png"));
+  const { output, code } = await bunTest(project, open(""));
+  expect(code).toBe(1);
+  expect(output).toContain("gone.png");
+});
 
-test.concurrent(
-  "takten replay: an unchanged project ends as recorded, a moved entity is reported",
-  async () => {
-    const project = await newProject("replay");
-    const recording = join(temp, "replay.replay");
-    await succeed("run", project, "--steps", "30", "--seed", "7", "--record", recording);
-    expect(await succeed("replay", recording, project)).toContain(
-      "no divergence in 30 of 30 steps",
-    );
-    await movePlayer(project, 5);
-    const { code, stdout } = await engine("replay", recording, project);
-    expect(code).toBe(1);
-    expect(stdout).toContain("diverged before the first step");
-    expect(stdout).toContain("the content changed");
-    expect(stdout).not.toContain("the code changed");
-  },
-);
+test("takten replay: an unchanged project ends as recorded, a moved entity is reported", async () => {
+  const project = await newProject("replay");
+  const recording = join(temp, "replay.replay");
+  await succeed("run", project, "--steps", "30", "--seed", "7", "--record", recording);
+  expect(await succeed("replay", recording, project)).toContain("no divergence in 30 of 30 steps");
+  await movePlayer(project, 5);
+  const { code, stdout } = await engine("replay", recording, project);
+  expect(code).toBe(1);
+  expect(stdout).toContain("diverged before the first step");
+  expect(stdout).toContain("the content changed");
+  expect(stdout).not.toContain("the code changed");
+});
 
-test.concurrent(
-  "a game begins in the scene it was asked for, also in startScene, and so does its replay",
-  async () => {
-    const project = await newProject("asked");
-    const main = join(project, "src/main.ts");
-    const code = await Bun.file(main).text();
-    await Bun.write(
-      main,
-      code
-        .replace("options: AppOptions)", "options: AppOptions, start: { readonly scene?: string })")
-        .replace(
-          "const platform = yield* Platform;",
-          'console.error("scene", start.scene);\n    const platform = yield* Platform;',
-        ),
-    );
-    const recording = join(temp, "asked.replay");
-    const run = async (...args: string[]) => {
-      const { stderr, code: exit } = await engine(...args);
-      return [exit, Bun.stripANSI(stderr).trim()];
-    };
-    const record = ["run", project, "--steps", "5", "--record", recording];
-    expect(await run(...record)).toEqual([0, "scene undefined"]);
-    expect(await run("replay", recording, project)).toEqual([0, "scene undefined"]);
-    expect(await run(...record, "--scene", SCENE)).toEqual([0, `scene ${SCENE}`]);
-    expect(await run("replay", recording, project)).toEqual([0, `scene ${SCENE}`]);
-    await movePlayer(project, 5);
-    expect(await run("replay", recording, project)).toEqual([1, `scene ${SCENE}`]);
-  },
-);
+test("a game begins in the scene it was asked for, also in startScene, and so does its replay", async () => {
+  const project = await newProject("asked");
+  const main = join(project, "src/main.ts");
+  const code = await Bun.file(main).text();
+  await Bun.write(
+    main,
+    code
+      .replace("options: AppOptions)", "options: AppOptions, start: { readonly scene?: string })")
+      .replace(
+        "const platform = yield* Platform;",
+        'console.error("scene", start.scene);\n    const platform = yield* Platform;',
+      ),
+  );
+  const recording = join(temp, "asked.replay");
+  const run = async (...args: string[]) => {
+    const { stderr, code: exit } = await engine(...args);
+    return [exit, Bun.stripANSI(stderr).trim()];
+  };
+  const record = ["run", project, "--steps", "5", "--record", recording];
+  expect(await run(...record)).toEqual([0, "scene undefined"]);
+  expect(await run("replay", recording, project)).toEqual([0, "scene undefined"]);
+  expect(await run(...record, "--scene", SCENE)).toEqual([0, `scene ${SCENE}`]);
+  expect(await run("replay", recording, project)).toEqual([0, `scene ${SCENE}`]);
+  await movePlayer(project, 5);
+  expect(await run("replay", recording, project)).toEqual([1, `scene ${SCENE}`]);
+});
 
 /** Puts code at the start of the template's only system. */
 async function changePlayerSystem(project: string, setup: string, perStep: string) {
@@ -272,88 +251,79 @@ async function changePlayerSystem(project: string, setup: string, perStep: strin
   await Bun.write(file, code.replace(start, `${setup}\n${start}\n${perStep}`));
 }
 
-test.concurrent(
-  "takten replay: a problem report shows its error again, and fails once the error is gone",
-  async () => {
-    const project = await newProject("report");
-    await changePlayerSystem(
-      project,
-      "",
-      'if (app.stepIndex === 20) throw new Error("the 21st step");',
-    );
-    const recorded = join(temp, "report.replay");
-    await succeed("run", project, "--steps", "20", "--record", recorded);
-    const recording = recordingFromBytes(await Bun.file(recorded).bytes());
-    const report = join(temp, "report.bin");
-    const bytes = reportToBytes({
-      buildId: "test",
-      device: {},
-      error: { name: "Error", message: "the 21st step", stack: "" },
-      log: [],
-      recording,
-      failingInput: new Uint8Array(
-        recording.inputs.reduce((sum, input) => sum + input.byteLength, 0),
-      ),
-    });
-    await Bun.write(report, bytes);
-    expect(await succeed("replay", report, project)).toContain("the error came back");
+test("takten replay: a problem report shows its error again, and fails once the error is gone", async () => {
+  const project = await newProject("report");
+  await changePlayerSystem(
+    project,
+    "",
+    'if (app.stepIndex === 20) throw new Error("the 21st step");',
+  );
+  const recorded = join(temp, "report.replay");
+  await succeed("run", project, "--steps", "20", "--record", recorded);
+  const recording = recordingFromBytes(await Bun.file(recorded).bytes());
+  const report = join(temp, "report.bin");
+  const bytes = reportToBytes({
+    buildId: "test",
+    device: {},
+    error: { name: "Error", message: "the 21st step", stack: "" },
+    log: [],
+    recording,
+    failingInput: new Uint8Array(
+      recording.inputs.reduce((sum, input) => sum + input.byteLength, 0),
+    ),
+  });
+  await Bun.write(report, bytes);
+  expect(await succeed("replay", report, project)).toContain("the error came back");
 
-    const main = join(project, "src/main.ts");
-    await Bun.write(main, (await Bun.file(main).text()).replace("=== 20", "=== 99"));
-    const { code, stdout } = await engine("replay", report, project);
-    expect(code).toBe(1);
-    expect(stdout).toContain("no error in 21 steps");
-  },
-);
+  const main = join(project, "src/main.ts");
+  await Bun.write(main, (await Bun.file(main).text()).replace("=== 20", "=== 99"));
+  const { code, stdout } = await engine("replay", report, project);
+  expect(code).toBe(1);
+  expect(stdout).toContain("no error in 21 steps");
+});
 
-test.concurrent(
-  "takten run --synctest: names the field that depends on state outside the World",
-  async () => {
-    const project = await newProject("synctest");
-    const plain = ["run", project, "--steps", "60"];
-    const args = [...plain, "--synctest", "4"];
-    expect(await succeed(...args)).toBe(await succeed(...plain));
-    await changePlayerSystem(
-      project,
-      "let calls = 0;",
-      "players.count(); players.seek(0); transform.x = calls++;",
-    );
-    const { code, stdout } = await engine(...args);
-    expect(code).toBe(1);
-    expect(stdout).toContain("Transform2D.x");
-    expect(stdout).toContain("computes something else when it runs again");
-  },
-);
+test("takten run --synctest: names the field that depends on state outside the World", async () => {
+  const project = await newProject("synctest");
+  const plain = ["run", project, "--steps", "60"];
+  const args = [...plain, "--synctest", "4"];
+  expect(await succeed(...args)).toBe(await succeed(...plain));
+  await changePlayerSystem(
+    project,
+    "let calls = 0;",
+    "players.count(); players.seek(0); transform.x = calls++;",
+  );
+  const { code, stdout } = await engine(...args);
+  expect(code).toBe(1);
+  expect(stdout).toContain("Transform2D.x");
+  expect(stdout).toContain("computes something else when it runs again");
+});
 
-test.concurrent(
-  "takten run --synctest supplies scripted input through the game's resource definitions",
-  async () => {
-    const project = await newProject("sync-input");
-    const main = join(project, "src/main.ts");
-    await Bun.write(
-      main,
-      (await Bun.file(main).text()).replace("const actions =", "export const actions ="),
-    );
-    await Bun.write(
-      join(project, "src/input.headless.ts"),
-      `
+test("takten run --synctest supplies scripted input through the game's resource definitions", async () => {
+  const project = await newProject("sync-input");
+  const main = join(project, "src/main.ts");
+  await Bun.write(
+    main,
+    (await Bun.file(main).text()).replace("const actions =", "export const actions ="),
+  );
+  await Bun.write(
+    join(project, "src/input.headless.ts"),
+    `
     import { actions } from "./main";
     export default (app, step) => {
       const bytes = app.world.rawResource(actions.resource);
       new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setInt16(0, step >= 5 ? 32767 : 0, true);
     };
   `,
-    );
-    const args = ["run", project, "--steps", "12", "--synctest", "4", "--json"];
-    const plain = JSON.parse(await succeed(...args));
-    const scripted = JSON.parse(await succeed(...args, "--input-script", "src/input.headless.ts"));
-    expect(scripted.problems).toEqual([]);
-    expect(scripted.result.steps).toBe(12);
-    expect(scripted.result.hash).not.toBe(plain.result.hash);
-  },
-);
+  );
+  const args = ["run", project, "--steps", "12", "--synctest", "4", "--json"];
+  const plain = JSON.parse(await succeed(...args));
+  const scripted = JSON.parse(await succeed(...args, "--input-script", "src/input.headless.ts"));
+  expect(scripted.problems).toEqual([]);
+  expect(scripted.result.steps).toBe(12);
+  expect(scripted.result.hash).not.toBe(plain.result.hash);
+});
 
-test.concurrent("takten screenshot: shows the entities of the scene where they are", async () => {
+test("takten screenshot: shows the entities of the scene where they are", async () => {
   const project = await newProject("screenshot");
   const out = join(temp, "shot.png");
   /** The player is yellow and everything else is black. */
@@ -424,31 +394,26 @@ describe("takten new templates and external single-instance consumption", () => 
   });
 
   for (const template of TEMPLATES) {
-    test.concurrent(
-      `template "${template}": passes types, check, tests, and web/wechat builds outside repo`,
-      async () => {
-        const project = join(temp, `tpl-${template}`);
-        await succeed("new", project, "--template", template, "--name", `demo-${template}`);
-        await succeed("types", project);
+    test(`template "${template}": passes types, check, tests, and web/wechat builds outside repo`, async () => {
+      const project = join(temp, `tpl-${template}`);
+      await succeed("new", project, "--template", template, "--name", `demo-${template}`);
+      await succeed("types", project);
 
-        const check = await engine("check", project);
-        expect([check.code, check.stdout, check.stderr]).toEqual([
-          0,
-          expect.any(String),
-          expect.any(String),
-        ]);
-        const [errors, testRes] = await Promise.all([
-          typeErrors(join(project, "tsconfig.json")),
-          bunTest(project),
-          succeed("build", project, "--target", "web"),
-          succeed("build", project, "--target", "wechat"),
-        ]);
-        expect(errors).toEqual([]);
-        expect(testRes).toMatchObject({ code: 0 });
-        expect(existsSync(join(project, "dist/web/index.html"))).toBe(true);
-        expect(existsSync(join(project, "dist/wechat/game.js"))).toBe(true);
-      },
-    );
+      const check = await engine("check", project);
+      expect([check.code, check.stdout, check.stderr]).toEqual([
+        0,
+        expect.any(String),
+        expect.any(String),
+      ]);
+      const errors = await typeErrors(join(project, "tsconfig.json"));
+      const testRes = await bunTest(project);
+      await succeed("build", project, "--target", "web");
+      await succeed("build", project, "--target", "wechat");
+      expect(errors).toEqual([]);
+      expect(testRes).toMatchObject({ code: 0 });
+      expect(existsSync(join(project, "dist/web/index.html"))).toBe(true);
+      expect(existsSync(join(project, "dist/wechat/game.js"))).toBe(true);
+    });
   }
 
   test("fullstack-rpc client bundles (web and wechat) leak zero server code", async () => {
@@ -591,13 +556,13 @@ describe("takten new templates and external single-instance consumption", () => 
       join(project, "src/server/boundaryCheck.ts"),
       `import process from "node:process";\nexport const pid: number = process.pid;\nexport const makeSrv = () => Bun.serve({ port: 0, fetch: () => new Response("ok") });\n`,
     );
-    expect(
-      await Promise.all([
-        typeErrors(join(project, "tsconfig.json")),
-        typeErrors(join(project, ".takten/tsconfig.server.json")),
-        typeErrors(join(project, ".takten/tsconfig.game.json")),
-      ]),
-    ).toEqual([[], [], []]);
+    for (const tsconfigPath of [
+      join(project, "tsconfig.json"),
+      join(project, ".takten/tsconfig.server.json"),
+      join(project, ".takten/tsconfig.game.json"),
+    ]) {
+      expect(await typeErrors(tsconfigPath)).toEqual([]);
+    }
 
     // Server `.d.ts` (in `src/server/` or `*.server.d.ts`) is invisible to `tsconfig.game.json`,
     // and client `.d.ts` is invisible to `tsconfig.server.json`.
@@ -671,12 +636,12 @@ describe("takten new templates and external single-instance consumption", () => 
       `declare const SAME_FOLDER_GAME_DTS: number;\n`,
     );
     await succeed("types", sameDirProj);
-    expect(
-      await Promise.all([
-        typeErrors(join(sameDirProj, ".takten/tsconfig.server.json")),
-        typeErrors(join(sameDirProj, ".takten/tsconfig.game.json")),
-      ]),
-    ).toEqual([[], []]);
+    for (const tsconfigPath of [
+      join(sameDirProj, ".takten/tsconfig.server.json"),
+      join(sameDirProj, ".takten/tsconfig.game.json"),
+    ]) {
+      expect(await typeErrors(tsconfigPath)).toEqual([]);
+    }
 
     const origSameMain = await Bun.file(join(sameDirProj, "src/main.ts")).text();
     await Bun.write(
@@ -761,13 +726,13 @@ describe("takten new templates and external single-instance consumption", () => 
       `export const serverPid: number = process.pid;\n`,
     );
     await succeed("types", gameFolderProj);
-    expect(
-      await Promise.all([
-        typeErrors(join(gameFolderProj, "tsconfig.json")),
-        typeErrors(join(gameFolderProj, ".takten/tsconfig.server.json")),
-        typeErrors(join(gameFolderProj, ".takten/tsconfig.game.json")),
-      ]),
-    ).toEqual([[], [], []]);
+    for (const tsconfigPath of [
+      join(gameFolderProj, "tsconfig.json"),
+      join(gameFolderProj, ".takten/tsconfig.server.json"),
+      join(gameFolderProj, ".takten/tsconfig.game.json"),
+    ]) {
+      expect(await typeErrors(tsconfigPath)).toEqual([]);
+    }
 
     await Bun.write(
       join(gameFolderProj, "src/game/unimportedClientCheck.ts"),
@@ -796,77 +761,73 @@ describe("takten new templates and external single-instance consumption", () => 
     expect(copiedEnvExampleResult.stderr).toContain("TICKET_SECRET");
     await rm(join(project, ".env"));
 
-    await Promise.all(
-      [
-        "",
-        "too-short-secret-12345",
-        "replace-with-at-least-32-random-hex-chars",
-        "change-me-change-me-change-me-change-me",
-        "dev-secret-dev-secret-dev-secret-9999",
-        "00000000000000000000000000000000",
-        "abcdefgh".repeat(4),
-        "12345678".repeat(4),
-        "abcdefghijklmnopqrstuvwxyz012345",
-      ].map(async (invalidSecret) => {
-        const badProc = Bun.spawn(
-          [process.execPath, "--no-install", join(project, "src/server/main.ts")],
-          {
-            cwd: project,
-            env: { ...envWithoutSecret, TICKET_SECRET: invalidSecret },
-            ...PIPES,
-          },
-        );
-        const badRes = await finish(badProc);
-        expect(badRes.code).not.toBe(0);
-        expect(badRes.stderr).toContain("TICKET_SECRET");
-      }),
-    );
+    for (const invalidSecret of [
+      "",
+      "too-short-secret-12345",
+      "replace-with-at-least-32-random-hex-chars",
+      "change-me-change-me-change-me-change-me",
+      "dev-secret-dev-secret-dev-secret-9999",
+      "00000000000000000000000000000000",
+      "abcdefgh".repeat(4),
+      "12345678".repeat(4),
+      "abcdefghijklmnopqrstuvwxyz012345",
+    ]) {
+      const badProc = Bun.spawn(
+        [process.execPath, "--no-install", join(project, "src/server/main.ts")],
+        {
+          cwd: project,
+          env: { ...envWithoutSecret, TICKET_SECRET: invalidSecret },
+          ...PIPES,
+        },
+      );
+      const badRes = await finish(badProc);
+      expect(badRes.code).not.toBe(0);
+      expect(badRes.stderr).toContain("TICKET_SECRET");
+    }
 
     const validHighEntropySecret =
       "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    await Promise.all(
-      (["SIGTERM", "SIGINT"] as const).map(async (signal) => {
-        const serverProc = Bun.spawn(
-          [process.execPath, "--no-install", join(project, "src/server/main.ts")],
-          {
-            cwd: project,
-            env: {
-              ...envWithoutSecret,
-              TICKET_SECRET: validHighEntropySecret,
-            },
-            stdin: "ignore",
-            stdout: "pipe",
-            stderr: "pipe",
+    for (const signal of ["SIGTERM", "SIGINT"] as const) {
+      const serverProc = Bun.spawn(
+        [process.execPath, "--no-install", join(project, "src/server/main.ts")],
+        {
+          cwd: project,
+          env: {
+            ...envWithoutSecret,
+            TICKET_SECRET: validHighEntropySecret,
           },
-        );
-        try {
-          const reader = serverProc.stdout.getReader();
-          const decoder = new TextDecoder();
-          let out = "";
-          let serverUrl: string | undefined;
-          while (!serverUrl) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            out += decoder.decode(value, { stream: true });
-            const match = /(http:\/\/127\.0\.0\.1:\d+)/.exec(out);
-            if (match?.[1]) serverUrl = match[1];
-          }
-          reader.releaseLock();
-          expect(serverUrl).toBeDefined();
-          const health = await fetch(`${serverUrl}/healthz`);
-          expect(health.status).toBe(200);
-
-          serverProc.kill(signal);
-          const exitCode = await serverProc.exited;
-          expect(exitCode).toBe(0);
-        } finally {
-          if (serverProc.exitCode === null) {
-            serverProc.kill("SIGKILL");
-            await serverProc.exited;
-          }
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        const reader = serverProc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let out = "";
+        let serverUrl: string | undefined;
+        while (!serverUrl) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          out += decoder.decode(value, { stream: true });
+          const match = /(http:\/\/127\.0\.0\.1:\d+)/.exec(out);
+          if (match?.[1]) serverUrl = match[1];
         }
-      }),
-    );
+        reader.releaseLock();
+        expect(serverUrl).toBeDefined();
+        const health = await fetch(`${serverUrl}/healthz`);
+        expect(health.status).toBe(200);
+
+        serverProc.kill(signal);
+        const exitCode = await serverProc.exited;
+        expect(exitCode).toBe(0);
+      } finally {
+        if (serverProc.exitCode === null) {
+          serverProc.kill("SIGKILL");
+          await serverProc.exited;
+        }
+      }
+    }
 
     // 4. Cold-clone `.takten/` wipe + `@project/documents` imported in `src/server/api.ts`:
     // `startDevServer` (`takten dev`) materializes `@project/*` before starting `server.entry` and proxies `/api` end-to-end.
@@ -1003,12 +964,12 @@ describe("takten new templates and external single-instance consumption", () => 
     );
 
     await succeed("types", project);
-    expect(
-      await Promise.all([
-        typeErrors(join(project, "tsconfig.json")),
-        typeErrors(join(project, ".takten/tsconfig.plugins.json")),
-      ]),
-    ).toEqual([[], []]);
+    for (const tsconfigPath of [
+      join(project, "tsconfig.json"),
+      join(project, ".takten/tsconfig.plugins.json"),
+    ]) {
+      expect(await typeErrors(tsconfigPath)).toEqual([]);
+    }
 
     // Unexported `effect` internal / barrel index / local-shadow subpaths must be deterministically rejected by tsc
     // without falling back to the project's local `node_modules/effect`.
@@ -1154,12 +1115,10 @@ test("single canonical effect and pixi.js (strict === across ESM, CJS, and @takt
 });
 `;
     await Bun.write(join(project, "src/main.test.ts"), singletonTest);
-    const [testRes, checkRes] = await Promise.all([
-      bunTest(project),
-      engine("check", project),
-      succeed("build", project, "--target", "web"),
-      succeed("build", project, "--target", "wechat"),
-    ]);
+    const testRes = await bunTest(project);
+    const checkRes = await engine("check", project);
+    await succeed("build", project, "--target", "web");
+    await succeed("build", project, "--target", "wechat");
     expect(testRes).toMatchObject({ code: 0 });
     expect(checkRes.code).toBe(0);
 

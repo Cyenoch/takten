@@ -31,6 +31,10 @@ const workspaceParallel = isCi
   ? Math.max(2, Math.min(4, Math.floor(cpuCount / 2)))
   : Math.max(3, Math.min(6, Math.floor(cpuCount / 2)));
 const editorParallel = Math.max(2, Math.min(4, Math.floor(cpuCount / 2)));
+// Keep per-worker intra-file test concurrency bounded so nested test.concurrent subprocesses
+// never oversubscribe 4-vCPU CI runners on top of --parallel file workers.
+const workspaceMaxConcurrency = isCi ? 1 : Math.max(2, Math.floor(cpuCount / workspaceParallel));
+const editorMaxConcurrency = isCi ? 2 : Math.max(2, Math.floor(cpuCount / editorParallel));
 const hasFlag = (flags: readonly string[], name: string) =>
   flags.some((flag) => flag === name || flag.startsWith(`${name}=`));
 const orphanFlags = process.platform === "darwin" ? ["--no-orphans"] : [];
@@ -43,6 +47,7 @@ const partitions: readonly Partition[] = [
     cwd: root,
     args: [
       `--parallel=${workspaceParallel}`,
+      `--max-concurrency=${workspaceMaxConcurrency}`,
       `--path-ignore-patterns=**/${editor}/**`,
       `--path-ignore-patterns=**/${effectCheck}/**`,
     ],
@@ -50,7 +55,11 @@ const partitions: readonly Partition[] = [
   {
     name: "editor",
     cwd: realpathSync(resolve(root, editor)),
-    args: ["--tsconfig-override=tsconfig.json", `--parallel=${editorParallel}`],
+    args: [
+      "--tsconfig-override=tsconfig.json",
+      `--parallel=${editorParallel}`,
+      `--max-concurrency=${editorMaxConcurrency}`,
+    ],
   },
   {
     name: "effect-check",
@@ -250,16 +259,66 @@ export function parseShardFlag(
 }
 
 const WORKSPACE_TEST_GLOB = new Bun.Glob("**/*{.test.,.spec.,_test.,_spec.}{ts,tsx,js,jsx}");
-const HEAVY_WORKSPACE_PREFIXES = [
-  "packages/tools/cli/tests/",
-  "packages/tools/host/src/lsp/",
-  "packages/tools/cli/src/",
-  "packages/tools/desktop/",
-  "packages/tools/host/src/",
-  "packages/tools/media/tests/",
-  "packages/tools/build/",
-  "examples/",
-] as const;
+const EVEN_SPREAD_GROUPS = ["packages/tools/cli/tests/", "packages/tools/host/src/lsp/"] as const;
+
+// Measured standalone runtimes (ms) for subprocess-heavy suites whose file size poorly predicts CPU cost.
+const KNOWN_WORKSPACE_TEST_DURATION_MS: Readonly<Record<string, number>> = {
+  "packages/tools/host/src/lsp/lsp.test.ts": 80_000,
+  "packages/tools/cli/tests/project.test.ts": 65_000,
+  "packages/tools/build/src/build.test.ts": 49_000,
+  "packages/tools/build/src/miniGameRpc.test.ts": 40_000,
+  "packages/tools/cli/tests/serve.test.ts": 38_000,
+  "packages/tools/desktop/src/toolchain/toolchain.test.ts": 35_000,
+  "packages/tools/cli/src/checkProject.test.ts": 33_000,
+  "packages/tools/cli/tests/game.test.ts": 31_000,
+  "packages/tools/cli/tests/mcp.test.ts": 27_000,
+  "packages/tools/cli/tests/build.test.ts": 23_000,
+  "packages/tools/cli/tests/apply.test.ts": 22_000,
+  "packages/tools/cli/tests/json.test.ts": 21_000,
+  "packages/tools/cli/tests/ax.test.ts": 19_000,
+  "packages/tools/build/src/devServer.test.ts": 19_000,
+  "packages/tools/cli/tests/mcpCatalog.test.ts": 19_000,
+  "packages/tools/cli/tests/bin.test.ts": 16_000,
+  "packages/tools/release/tests/release.test.ts": 16_000,
+  "packages/tools/cli/tests/screenshotScript.test.ts": 13_000,
+  "packages/tools/host/src/lsp/references.test.ts": 13_000,
+  "packages/tools/desktop/src/shell/launcher.test.ts": 11_000,
+  "packages/tools/cli/tests/renderAudit.test.ts": 10_000,
+  "packages/tools/build/src/i18nTables.test.ts": 9_000,
+  "packages/tools/cli/src/replayRepro.test.ts": 8_000,
+  "packages/tools/host/src/lsp/interactive.test.ts": 3_000,
+  "packages/tools/desktop/src/shell/main.test.ts": 600,
+  "packages/tools/host/src/lsp/documents.test.ts": 200,
+  "packages/tools/cli/src/newProject.test.ts": 50,
+};
+
+const WORKSPACE_PREFIX_BASE_DURATION_MS: readonly (readonly [string, number])[] = [
+  ["packages/tools/cli/tests/", 15_000],
+  ["packages/tools/host/src/lsp/", 10_000],
+  ["packages/tools/cli/src/", 8_000],
+  ["packages/tools/release/tests/", 5_000],
+  ["packages/tools/desktop/", 4_000],
+  ["packages/tools/build/", 3_000],
+  ["packages/tools/media/tests/", 3_000],
+  ["packages/tools/host/src/", 2_000],
+  ["scripts/release/", 3_000],
+  ["examples/", 1_000],
+];
+
+export function estimateWorkspaceTestWeightMs(file: string, workspaceRoot: string = root): number {
+  const known = KNOWN_WORKSPACE_TEST_DURATION_MS[file];
+  if (known !== undefined) return known;
+  let size = 0;
+  try {
+    size = statSync(resolve(workspaceRoot, file)).size;
+  } catch {
+    size = 0;
+  }
+  const prefix = WORKSPACE_PREFIX_BASE_DURATION_MS.find(([candidate]) =>
+    file.startsWith(candidate),
+  );
+  return (prefix?.[1] ?? 0) + Math.max(50, Math.round(size / 20));
+}
 
 export function discoverWorkspaceTestFiles(workspaceRoot: string = root): string[] {
   const files: string[] = [];
@@ -284,8 +343,9 @@ export function discoverWorkspaceTestFiles(workspaceRoot: string = root): string
 }
 
 /**
- * Distributes workspace test files across `total` shards cleanly and deterministically using
- * tier-grouped size-descending snake-draft ordering so heavy subprocess/browser/LSP suites never pile onto one shard.
+ * Distributes workspace test files across `total` shards deterministically using longest-processing-time
+ * (LPT) scheduling weighted by measured/estimated suite cost, while guaranteeing even shard counts
+ * for heavy subprocess/LSP directory groups and starting slowest suites first within each shard.
  */
 export function balanceWorkspaceShards(
   files: readonly string[],
@@ -293,31 +353,55 @@ export function balanceWorkspaceShards(
   workspaceRoot: string = root,
 ): string[][] {
   const shards: string[][] = Array.from({ length: total }, () => []);
-  const ranked = files.map((file) => {
-    const tier = HEAVY_WORKSPACE_PREFIXES.findIndex((prefix) => file.startsWith(prefix));
-    let size = 0;
-    try {
-      size = statSync(resolve(workspaceRoot, file)).size;
-    } catch {
-      size = 0;
-    }
-    return {
-      file,
-      tier: tier === -1 ? HEAVY_WORKSPACE_PREFIXES.length : tier,
-      size,
-    };
-  });
-  ranked.sort(
-    (a, b) =>
-      a.tier - b.tier || b.size - a.size || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0),
-  );
-  for (let i = 0; i < ranked.length; i++) {
-    const row = Math.floor(i / total);
-    const col = i % total;
-    const bucket = row % 2 === 0 ? col : total - 1 - col;
-    shards[bucket]!.push(ranked[i]!.file);
+  if (total <= 0) return shards;
+
+  const weights = new Map<string, number>();
+  for (const file of files) {
+    weights.set(file, estimateWorkspaceTestWeightMs(file, workspaceRoot));
   }
-  for (const shard of shards) shard.sort();
+  const weightOf = (file: string) => weights.get(file) ?? 0;
+  const byWeightDesc = (a: string, b: string) =>
+    weightOf(b) - weightOf(a) || (a < b ? -1 : a > b ? 1 : 0);
+
+  const shardWeights = Array.from({ length: total }, () => 0);
+  const assignGroup = (group: string[], enforceEvenCount: boolean) => {
+    group.sort(byWeightDesc);
+    const groupCounts = Array.from({ length: total }, () => 0);
+    for (const file of group) {
+      let best = 0;
+      for (let s = 1; s < total; s++) {
+        const countCmp = enforceEvenCount ? groupCounts[s]! - groupCounts[best]! : 0;
+        if (
+          countCmp < 0 ||
+          (countCmp === 0 &&
+            (shardWeights[s]! < shardWeights[best]! ||
+              (shardWeights[s] === shardWeights[best] && shards[s]!.length < shards[best]!.length)))
+        ) {
+          best = s;
+        }
+      }
+      shards[best]!.push(file);
+      shardWeights[best]! += weightOf(file);
+      groupCounts[best]! += 1;
+    }
+  };
+
+  const assigned = new Set<string>();
+  for (const prefix of EVEN_SPREAD_GROUPS) {
+    const group = files.filter((file) => {
+      if (assigned.has(file) || !file.startsWith(prefix)) return false;
+      assigned.add(file);
+      return true;
+    });
+    assignGroup(group, true);
+  }
+  assignGroup(
+    files.filter((file) => !assigned.has(file)),
+    false,
+  );
+
+  // Start the heaviest suites first inside each shard so --parallel workers avoid tail stragglers.
+  for (const shard of shards) shard.sort(byWeightDesc);
   return shards;
 }
 
@@ -340,6 +424,7 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
   const partitionPool =
     only.length > 0 ? partitions.filter((partition) => only.includes(partition.name)) : partitions;
   const userParallel = hasFlag(flags, "--parallel");
+  const userMaxConcurrency = hasFlag(flags, "--max-concurrency");
   const shardFlag = flags.find((flag) => flag.startsWith("--shard="));
   const parsedShard = shardFlag ? parseShardFlag(shardFlag.slice("--shard=".length)) : null;
   if (shardFlag && parsedShard === null) {
@@ -355,9 +440,16 @@ function selectPartitions({ flags, targets, partitions: only }: ParsedArgs): Par
       return containsPath(path, partition.cwd) ? [partition.cwd] : [];
     });
     if (selected.length > 0 && matching.length === 0) return [];
-    const defaultArgs = userParallel
-      ? partition.args.filter((arg) => !arg.startsWith("--parallel"))
-      : partition.args;
+    const defaultArgs = partition.args.filter((arg) => {
+      if (userParallel && (arg === "--parallel" || arg.startsWith("--parallel="))) return false;
+      if (
+        userMaxConcurrency &&
+        (arg === "--max-concurrency" || arg.startsWith("--max-concurrency="))
+      ) {
+        return false;
+      }
+      return true;
+    });
     if (partition.name === "workspace" && matching.length === 0 && parsedShard !== null) {
       const shardFiles =
         balanceWorkspaceShards(discoverWorkspaceTestFiles(root), parsedShard.total, root)[

@@ -130,7 +130,7 @@ describe("takten build, while the game is configured", () => {
     ["SIGHUP", 129],
     ["SIGKILL", 137],
   ] as const) {
-    test.concurrent(`leaves nothing behind after ${signal}, also in an endless loop`, async () => {
+    test(`leaves nothing behind after ${signal}, also in an endless loop`, async () => {
       const { child, configuring, gone } = await building(`signal-${signal}`, "for (;;);");
       await configuring();
       // The game needs a moment to get there.

@@ -33,83 +33,77 @@ describe("--json", () => {
     await Bun.write(file, text.replace(from, to));
   };
 
-  test.concurrent(
-    "check reports wrong types, scenes and sizes in one run, each with its place",
-    async () => {
-      const project = await newProject("check");
-      const scene = join(project, SCENE);
-      const main = join(project, "src/main.ts");
-      const good = await json("check", project);
-      expect(errors(good)).toEqual([]);
-      expect(good).toMatchObject({ ok: true, code: 0 });
+  test("check reports wrong types, scenes and sizes in one run, each with its place", async () => {
+    const project = await newProject("check");
+    const scene = join(project, SCENE);
+    const main = join(project, "src/main.ts");
+    const good = await json("check", project);
+    expect(errors(good)).toEqual([]);
+    expect(good).toMatchObject({ ok: true, code: 0 });
 
-      await replaceIn(
-        main,
-        "const SPEED = 240;",
-        "const SPEED = 240;\nexport const wrong: string = SPEED;",
-      );
-      const line =
-        (await Bun.file(main).text()).split("\n").findIndex((l) => l.includes("wrong")) + 1;
-      await replaceIn(scene, "player.png", "nope.png");
-      await Bun.write(
-        join(project, "assets/big.bin"),
-        crypto.getRandomValues(new Uint8Array(60_000)),
-      );
-      await configure(project, { targets: { wechat: { appid: "wx1", limits: { main: 50_000 } } } });
-      // As in a fresh clone.
-      await rm(join(project, ".takten"), { recursive: true });
-      const size = { code: "sizes", target: "wechat", file: "assets/big.bin" };
-      const type = { code: "types", file: "src/main.ts", line, column: 14 };
-      const bad = await json("check", project);
-      expect(bad).toMatchObject({ ok: false, code: 1 });
-      expect(errors(bad)).toMatchObject([
-        { code: "scene-assets", target: "web", file: SCENE, entity: "player" },
-        { code: "scene-assets", target: "wechat", file: SCENE, entity: "player" },
-        size,
-        type,
-      ]);
+    await replaceIn(
+      main,
+      "const SPEED = 240;",
+      "const SPEED = 240;\nexport const wrong: string = SPEED;",
+    );
+    const line =
+      (await Bun.file(main).text()).split("\n").findIndex((l) => l.includes("wrong")) + 1;
+    await replaceIn(scene, "player.png", "nope.png");
+    await Bun.write(
+      join(project, "assets/big.bin"),
+      crypto.getRandomValues(new Uint8Array(60_000)),
+    );
+    await configure(project, { targets: { wechat: { appid: "wx1", limits: { main: 50_000 } } } });
+    // As in a fresh clone.
+    await rm(join(project, ".takten"), { recursive: true });
+    const size = { code: "sizes", target: "wechat", file: "assets/big.bin" };
+    const type = { code: "types", file: "src/main.ts", line, column: 14 };
+    const bad = await json("check", project);
+    expect(bad).toMatchObject({ ok: false, code: 1 });
+    expect(errors(bad)).toMatchObject([
+      { code: "scene-assets", target: "web", file: SCENE, entity: "player" },
+      { code: "scene-assets", target: "wechat", file: SCENE, entity: "player" },
+      size,
+      type,
+    ]);
 
-      // One that cannot even be compiled does not hide the others.
-      await replaceIn(scene, `"Player"`, `"Playr"`);
-      await rm(join(project, ".takten"), { recursive: true });
-      expect(errors(await json("check", project))).toMatchObject([
-        { code: "document", file: SCENE, path: "/entities/player/Playr", entity: "player" },
-        size,
-        type,
-      ]);
-    },
-  );
+    // One that cannot even be compiled does not hide the others.
+    await replaceIn(scene, `"Player"`, `"Playr"`);
+    await rm(join(project, ".takten"), { recursive: true });
+    expect(errors(await json("check", project))).toMatchObject([
+      { code: "document", file: SCENE, path: "/entities/player/Playr", entity: "player" },
+      size,
+      type,
+    ]);
+  });
 
-  test.concurrent(
-    "check refuses a command whose format the project does not list, as the editor and agents do",
-    async () => {
-      const project = await newProject("check-commands");
-      const authoring = join(project, "src/authoring.ts");
-      await replaceIn(
-        authoring,
-        ".use(scene, transform, sprite, game)",
-        ".use(scene, transform, sprite, tilemap, game)",
-      );
-      await Bun.write(
-        authoring,
-        `import { authoring as tilemap, createMapCommand } from "@takten/tilemap/authoring";
+  test("check refuses a command whose format the project does not list, as the editor and agents do", async () => {
+    const project = await newProject("check-commands");
+    const authoring = join(project, "src/authoring.ts");
+    await replaceIn(
+      authoring,
+      ".use(scene, transform, sprite, game)",
+      ".use(scene, transform, sprite, tilemap, game)",
+    );
+    await Bun.write(
+      authoring,
+      `import { authoring as tilemap, createMapCommand } from "@takten/tilemap/authoring";
 ${await Bun.file(authoring).text()}
 export const commands = [createMapCommand];
 `,
-      );
-      const result = await json("check", project);
-      expect(result).toMatchObject({ ok: false, code: 1 });
-      expect(errors(result)).toContainEqual(
-        expect.objectContaining({
-          file: "src/authoring.ts",
-          message:
-            'tilemap.createMap needs the formats ".tilemap.json" in `dataKinds`; missing: ".tilemap.json"',
-        }),
-      );
-    },
-  );
+    );
+    const result = await json("check", project);
+    expect(result).toMatchObject({ ok: false, code: 1 });
+    expect(errors(result)).toContainEqual(
+      expect.objectContaining({
+        file: "src/authoring.ts",
+        message:
+          'tilemap.createMap needs the formats ".tilemap.json" in `dataKinds`; missing: ".tilemap.json"',
+      }),
+    );
+  });
 
-  test.concurrent("check plays the recordings of the project", async () => {
+  test("check plays the recordings of the project", async () => {
     const project = await newProject("check-recordings");
     const recording = join(project, "recordings/still.rec");
     const run = await json("run", project, "--steps", "20", "--seed", "3", "--record", recording);
@@ -131,37 +125,34 @@ export const commands = [createMapCommand];
     });
   });
 
-  test.concurrent(
-    "build says what it wrote, or what is wrong, and a wrong command line is told apart",
-    async () => {
-      const project = await newProject("json-build");
-      const built = await json("build", project, "--target", "wechat");
-      expect(built).toMatchObject({
-        ok: true,
-        code: 0,
-        problems: [
-          { severity: "warning", code: "appid", file: "takten.json", fix: expect.any(String) },
-        ],
-        result: { target: "wechat", dir: join(project, "dist/wechat") },
-      });
+  test("build says what it wrote, or what is wrong, and a wrong command line is told apart", async () => {
+    const project = await newProject("json-build");
+    const built = await json("build", project, "--target", "wechat");
+    expect(built).toMatchObject({
+      ok: true,
+      code: 0,
+      problems: [
+        { severity: "warning", code: "appid", file: "takten.json", fix: expect.any(String) },
+      ],
+      result: { target: "wechat", dir: join(project, "dist/wechat") },
+    });
 
-      await replaceIn(join(project, "src/main.ts"), "const SPEED = 240;", "const SPEED = ;");
-      expect(await json("build", project, "--target", "web")).toMatchObject({
-        ok: false,
-        code: 1,
-        problems: [{ code: "bundle", file: "src/main.ts", line: expect.any(Number) }],
-      });
-      await Bun.write(join(project, "takten.json"), `{"name":"x","orientation":"up"}`);
-      expect(await json("run", project, "--steps", "1")).toMatchObject({
-        code: 1,
-        problems: [{ code: "project", file: "takten.json", path: "/orientation" }],
-      });
-      expect(await json("run", project)).toMatchObject({ code: 2, problems: [{ code: "usage" }] });
-    },
-  );
+    await replaceIn(join(project, "src/main.ts"), "const SPEED = 240;", "const SPEED = ;");
+    expect(await json("build", project, "--target", "web")).toMatchObject({
+      ok: false,
+      code: 1,
+      problems: [{ code: "bundle", file: "src/main.ts", line: expect.any(Number) }],
+    });
+    await Bun.write(join(project, "takten.json"), `{"name":"x","orientation":"up"}`);
+    expect(await json("run", project, "--steps", "1")).toMatchObject({
+      code: 1,
+      problems: [{ code: "project", file: "takten.json", path: "/orientation" }],
+    });
+    expect(await json("run", project)).toMatchObject({ code: 2, problems: [{ code: "usage" }] });
+  });
 });
 
-test.concurrent("takten audit: reports only the assets nothing refers to", async () => {
+test("takten audit: reports only the assets nothing refers to", async () => {
   const project = await newProject("audit");
   await Bun.write(join(project, "assets/ui/icon.png"), "x");
   await Bun.write(join(project, "assets/unused.png"), "x");
