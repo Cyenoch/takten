@@ -1,3 +1,10 @@
 [fmt]
 printWidth = 100
-ignorePatterns = [".agents/**", ".claude/**", ".takten/**", "**/.takten/**", "skills-lock.json"]
+ignorePatterns = [
+  ".agents/**",
+  ".claude/**",
+  ".takten/**",
+  "**/.takten/**",
+  "packages/**/CHANGELOG.md",
+  "skills-lock.json",
+]
