@@ -11,7 +11,7 @@ import {
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { BuildServiceKey, buildTools } from "@takten/build";
 import { CliExitError, createHostEffect, definePlugin } from "@takten/tools-host";
 import {
@@ -966,37 +966,85 @@ test("archiveBuild rejects ..-prefixed directories inside outDir and symlinked a
   expect(createdTempDir.length).toBeGreaterThan(0);
   expect(existsSync(createdTempDir)).toBe(false);
 
-  // Spawn a subprocess holding a scoped `snapshotBuild` and terminate it with SIGTERM (like Ctrl-C).
+  // Spawn a subprocess holding a scoped `snapshotBuild`; POSIX ends it with SIGTERM, Windows closes stdin.
+  const childTemp = join(temp, "realpath-and-sigterm-child-tmp");
+  await mkdir(childTemp, { recursive: true });
+  const childEnv = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !["TMPDIR", "TEMP", "TMP"].includes(key.toUpperCase()),
+      ),
+    ),
+    TMPDIR: childTemp,
+    TEMP: childTemp,
+    TMP: childTemp,
+  };
   const script = `
     import { Effect } from "effect";
     import { releaseLayer, snapshotBuild } from ${JSON.stringify(join(import.meta.dir, "../src/index.ts"))};
+    const stdinClosed = new Promise((resolve) => process.stdin.once("end", resolve));
+    process.stdin.resume();
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const dir = yield* snapshotBuild(${JSON.stringify(report.outDir)}, "wechat");
           console.log(dir);
-          yield* Effect.never;
+          yield* Effect.raceFirst(Effect.never, Effect.promise(() => stdinClosed));
         }),
       ).pipe(Effect.provide(releaseLayer)),
     );
   `;
-  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
-  const reader = child.stdout.getReader();
-  const decoder = new TextDecoder();
-  let line = "";
-  while (!line.includes("\n")) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    line += decoder.decode(chunk.value, { stream: true });
-  }
-  reader.releaseLock();
-  const snapshotPath = line.trim();
-  expect(snapshotPath.length).toBeGreaterThan(0);
-  expect(existsSync(snapshotPath)).toBe(true);
+  let child: Bun.Subprocess | undefined;
+  try {
+    const spawned = Bun.spawn([process.execPath, "-e", script], {
+      env: childEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    child = spawned;
+    const reader = spawned.stdout.getReader();
+    const decoder = new TextDecoder();
+    let line = "";
+    while (!line.includes("\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      line += decoder.decode(chunk.value, { stream: true });
+    }
+    reader.releaseLock();
+    const snapshotPath = line.trim();
+    if (snapshotPath.length === 0) {
+      const [stderr, code] = await Promise.all([
+        new Response(spawned.stderr).text(),
+        spawned.exited,
+      ]);
+      throw new Error(`snapshot subprocess exited with ${code}: ${stderr}`);
+    }
+    expect(spawned.exitCode).toBeNull();
+    expect(existsSync(snapshotPath)).toBe(true);
+    expect(existsSync(join(snapshotPath, "game.js"))).toBe(true);
+    const snapshotRelative = relative(childTemp, snapshotPath);
+    expect(snapshotRelative.length).toBeGreaterThan(0);
+    expect(isAbsolute(snapshotRelative)).toBe(false);
+    expect(snapshotRelative === ".." || snapshotRelative.startsWith(`..${sep}`)).toBe(false);
 
-  child.kill("SIGTERM");
-  await child.exited;
-  expect(existsSync(snapshotPath)).toBe(false);
+    // POSIX SIGTERM runs atExit; Windows closes stdin so the scoped Effect ends normally.
+    if (process.platform === "win32") {
+      await spawned.stdin.end();
+      expect(await spawned.exited).toBe(0);
+      expect(existsSync(snapshotPath)).toBe(false);
+    } else {
+      spawned.kill("SIGTERM");
+      expect(await spawned.exited).toBe(143);
+      expect(existsSync(snapshotPath)).toBe(false);
+    }
+  } finally {
+    if (child && child.exitCode === null) {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+    await rm(childTemp, { recursive: true, force: true });
+  }
 });
 
 test("release, upload, and upload-remote consistently apply --appid and --remote-url overrides end-to-end", async () => {
