@@ -83,6 +83,8 @@ function createFakeWs(
   readonly ws: BunRpcSocketLike;
   readonly sentFrames: Array<string | Uint8Array>;
   readonly getClosed: () => { code: number; reason: string } | undefined;
+  readonly getPauseCount: () => number;
+  readonly getResumeCount: () => number;
 } {
   const acq = connBudget.acquireUpgradePermitSync({
     ip: `10.0.0.${clientId}`,
@@ -96,6 +98,8 @@ function createFakeWs(
   };
   const sentFrames: Array<string | Uint8Array> = [];
   let closed: { code: number; reason: string } | undefined;
+  let pauseCount = 0;
+  let resumeCount = 0;
 
   return {
     ws: {
@@ -106,9 +110,17 @@ function createFakeWs(
       close(code = 1000, reason = "") {
         closed = { code, reason };
       },
+      pause() {
+        pauseCount += 1;
+      },
+      resume() {
+        resumeCount += 1;
+      },
     },
     sentFrames,
     getClosed: () => closed,
+    getPauseCount: () => pauseCount,
+    getResumeCount: () => resumeCount,
   };
 }
 
@@ -857,6 +869,116 @@ describe("@takten/server/rpc", () => {
           trackedClients: 0,
         });
       }).pipe(Effect.provide(TestClock.layer())),
+    );
+  });
+
+  test("WebSocket inbound queue pauses at the backlog limit and resumes after draining", async () => {
+    const EchoRpc = Rpc.make("Echo", {
+      payload: { value: Schema.String },
+      success: Schema.String,
+    }).middleware(AdmissionRpc);
+    const EchoGroup = RpcGroup.make(EchoRpc);
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const rpcServer = yield* createTaktenRpcServer(
+            EchoGroup,
+            EchoGroup.toLayer({ Echo: ({ value }) => Effect.succeed(value) }),
+            { format: "json", maxInboundBacklog: 2 },
+          );
+          const conn = createFakeWs(1, rpcServer.connBudget);
+          rpcServer.wsHandlers.open(conn.ws);
+          const frame = (id: string) =>
+            JSON.stringify({
+              _tag: "Request",
+              id,
+              tag: "Echo",
+              payload: { value: id },
+              headers: [],
+            });
+
+          rpcServer.wsHandlers.message(conn.ws, frame("1"));
+          rpcServer.wsHandlers.message(conn.ws, frame("2"));
+          expect(conn.getPauseCount()).toBe(1);
+          expect(conn.getResumeCount()).toBe(0);
+
+          for (let i = 0; i < 50 && conn.sentFrames.length < 2; i++) {
+            yield* Effect.sleep("5 millis");
+          }
+          expect(conn.sentFrames).toHaveLength(2);
+          expect(conn.getResumeCount()).toBe(1);
+          const tags = conn.sentFrames.map((raw) => {
+            const parsed = JSON.parse(String(raw));
+            return (Array.isArray(parsed) ? parsed[0] : parsed)._tag;
+          });
+          expect(tags).toEqual(["Exit", "Exit"]);
+        }),
+      ),
+    );
+  });
+
+  test("WebSocket inbound batches honor the message backlog and reject oversized frames", async () => {
+    const EchoRpc = Rpc.make("Echo", {
+      payload: { value: Schema.String },
+      success: Schema.String,
+    }).middleware(AdmissionRpc);
+    const EchoGroup = RpcGroup.make(EchoRpc);
+    let handled = 0;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const rpcServer = yield* createTaktenRpcServer(
+            EchoGroup,
+            EchoGroup.toLayer({
+              Echo: ({ value }) =>
+                Effect.sync(() => {
+                  handled += 1;
+                  return value;
+                }),
+            }),
+            { format: "json", maxInboundBacklog: 4 },
+          );
+          const request = (id: string) =>
+            JSON.stringify({
+              _tag: "Request",
+              id,
+              tag: "Echo",
+              payload: { value: id },
+              headers: [],
+            });
+          const responseId = (raw: string | Uint8Array) => {
+            const parsed = JSON.parse(String(raw)) as
+              | { readonly requestId?: string | number }
+              | ReadonlyArray<{ readonly requestId?: string | number }>;
+            const message = Array.isArray(parsed) ? parsed[0] : parsed;
+            return message?.requestId;
+          };
+
+          const conn = createFakeWs(1, rpcServer.connBudget);
+          rpcServer.wsHandlers.open(conn.ws);
+          rpcServer.wsHandlers.message(conn.ws, `[${["1", "2", "3", "4"].map(request).join(",")}]`);
+          expect(conn.getPauseCount()).toBe(1);
+          for (let i = 0; i < 50 && conn.sentFrames.length < 4; i++) {
+            yield* Effect.sleep("5 millis");
+          }
+          expect(conn.sentFrames.map(responseId)).toEqual(["1", "2", "3", "4"]);
+          expect(conn.getResumeCount()).toBe(1);
+          expect(handled).toBe(4);
+
+          const oversized = createFakeWs(2, rpcServer.connBudget);
+          rpcServer.wsHandlers.open(oversized.ws);
+          rpcServer.wsHandlers.message(
+            oversized.ws,
+            `[${["5", "6", "7", "8", "9"].map(request).join(",")}]`,
+          );
+          expect(oversized.getClosed()?.code).toBe(1009);
+          expect(oversized.getClosed()?.reason).toContain("maxInboundBacklog");
+          expect(oversized.sentFrames).toHaveLength(0);
+          expect(handled).toBe(4);
+        }),
+      ),
     );
   });
 });

@@ -11,6 +11,7 @@ import {
   appidFlag,
   CliExitError,
   CliRegistryService,
+  CliUsageError,
   definePlugin,
   formatProblem,
   isServerTarget,
@@ -64,11 +65,22 @@ export const buildCommand = definePlugin({
             out: Flag.String("out").pipe(Flag.withDescription("Output directory"), Flag.optional),
             appid: appidFlag,
             remoteUrl: remoteUrlFlag,
+            aot: Flag.Boolean("aot").pipe(
+              Flag.withDescription(
+                "Compile the server target to a standalone executable for this platform with Bun AOT",
+              ),
+              Flag.withDefault(false),
+            ),
             json: jsonFlag,
           },
-          ({ dir, target, out, appid, remoteUrl, json }) =>
+          ({ dir, target, out, appid, remoteUrl, aot, json }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
+              if (aot && !isServerTarget(target)) {
+                return yield* new CliUsageError({
+                  message: "--aot is only valid for server, api, or game-server targets",
+                });
+              }
               const overrides = yield* resolveCliProjectOverrides({ target, appid, remoteUrl });
               yield* host.project.open(
                 Option.getOrElse(dir, () => "."),
@@ -76,7 +88,7 @@ export const buildCommand = definePlugin({
               );
               const outDirArg = Option.getOrUndefined(out);
               const serverReport = isServerTarget(target)
-                ? yield* build.runServer(target, outDirArg)
+                ? yield* build.runServer(target, outDirArg, aot ? { aot: true } : undefined)
                 : undefined;
               const clientReport = isServerTarget(target)
                 ? undefined
@@ -92,6 +104,7 @@ export const buildCommand = definePlugin({
                   bytes: totalBytes(files),
                   ...(serverReport !== undefined && {
                     migrations: serverReport.migrations.length,
+                    ...(serverReport.aot && { aot: true }),
                   }),
                 };
                 const projectDir = Option.getOrElse(dir, () => ".");
@@ -115,7 +128,7 @@ export const buildCommand = definePlugin({
               }
               if (serverReport !== undefined) {
                 print(
-                  `${target}: ${files.length} files (${formatBytes(totalBytes(files))}), ${serverReport.migrations.length} migrations in ${outDir}`,
+                  `${target}: ${files.length} files (${formatBytes(totalBytes(files))}), ${serverReport.migrations.length} migrations${serverReport.aot ? " (AOT)" : ""} in ${outDir}`,
                 );
                 return;
               }

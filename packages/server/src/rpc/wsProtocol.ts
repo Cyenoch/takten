@@ -9,6 +9,12 @@ import type { StreamLeaseRegistryService } from "./streamLease";
 export const DEFAULT_SERVER_MAX_INBOUND_FRAME_BYTES = 1_048_576;
 export const DEFAULT_MAX_HEADER_ENTRIES = 64;
 export const DEFAULT_MAX_HEADER_BYTES = 8_192;
+/**
+ * Soft high-water mark for queued inbound messages per connection before pausing the socket; a
+ * single frame carrying more messages than this is rejected with close code `1009` (default `128`).
+ * Frames already read by the transport may temporarily exceed this mark and are drained in order.
+ */
+export const DEFAULT_MAX_INBOUND_BACKLOG = 128;
 
 export function schemaBinaryBoundedLayer(
   maxFrameSize = DEFAULT_SERVER_MAX_INBOUND_FRAME_BYTES,
@@ -26,6 +32,8 @@ export interface BunRpcSocketLike {
   readonly data: BunRpcWsData;
   send(data: string | Uint8Array): unknown;
   close(code?: number, reason?: string): void;
+  pause?(): void;
+  resume?(): void;
 }
 
 export type EnvelopeValidationResult =
@@ -180,6 +188,11 @@ export interface MakeBunWsRpcProtocolOptions<Rpcs extends Rpc.Any> {
   readonly maxInboundFrameBytes?: number;
   /** When set (`"binary"` or `"json"`), enforces exact WebSocket frame opcode (`1003` on mismatch). */
   readonly strictFrameMode?: "binary" | "json";
+  /**
+   * Pause a socket once this many inbound messages are actually queued for it, and reject a single
+   * frame that decodes to more messages (default `128`). Already-read frames may exceed this mark.
+   */
+  readonly maxInboundBacklog?: number;
 }
 
 function makeReqIdSlotKey(id: string | number): string {
@@ -201,12 +214,19 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
     const clock = yield* Clock.Clock;
     const maxInboundFrameBytes =
       options.maxInboundFrameBytes ?? DEFAULT_SERVER_MAX_INBOUND_FRAME_BYTES;
+    const maxInboundBacklog = Math.max(
+      1,
+      Math.floor(options.maxInboundBacklog ?? DEFAULT_MAX_INBOUND_BACKLOG),
+    );
+    const resumeInboundBacklog = Math.max(1, Math.floor(maxInboundBacklog / 4));
 
     interface LiveWsConn {
       readonly clientId: number;
       readonly ws: BunRpcSocketLike;
       readonly parser: RpcSerialization.Parser;
       closed: boolean;
+      pendingInbound: number;
+      inboundPaused: boolean;
       readonly inFlightSlots: Map<string, ActiveRpcRequestInstance | "pending_dispatch">;
       readonly rpcTagsBySlot: Map<string, string>;
     }
@@ -290,6 +310,13 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
         // Ignore close error
       }
       finalizeDisconnect(conn.clientId, conn.ws.data.permit);
+    };
+
+    const pauseInbound = (conn: LiveWsConn) => {
+      if (conn.inboundPaused) return;
+      if (typeof conn.ws.pause !== "function" || typeof conn.ws.resume !== "function") return;
+      conn.inboundPaused = true;
+      conn.ws.pause();
     };
 
     const finalizeDisconnect = (clientId: number, permit: ConnPermit) => {
@@ -381,7 +408,7 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
       try {
         conn.ws.send(encoded);
       } catch {
-        finalizeDisconnect(conn.clientId, conn.ws.data.permit);
+        closeProtocolViolation(conn, 1011, "Failed to send RPC response", false);
       }
     };
 
@@ -445,6 +472,14 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
         yield* Effect.gen(function* () {
           while (true) {
             const item = yield* Queue.take(inboundQueue);
+            const conn = connections.get(item.clientId);
+            if (conn !== undefined && conn.pendingInbound > 0) {
+              conn.pendingInbound -= 1;
+              if (conn.inboundPaused && conn.pendingInbound <= resumeInboundBacklog) {
+                conn.inboundPaused = false;
+                conn.ws.resume?.();
+              }
+            }
             yield* Effect.provideService(
               writeRequest(item.clientId, item.message),
               CurrentDispatchClientId,
@@ -499,6 +534,8 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
           ws,
           parser: serialization.makeUnsafe(),
           closed: false,
+          pendingInbound: 0,
+          inboundPaused: false,
           inFlightSlots: new Map(),
           rpcTagsBySlot: new Map(),
         });
@@ -550,6 +587,18 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
           return;
         }
 
+        // A single frame can carry a JSON array or SchemaBinary batch. Bound the messages it may
+        // enqueue so one decoded frame cannot bypass the connection backlog limit.
+        if (decodedBatch.length > maxInboundBacklog) {
+          closeProtocolViolation(
+            conn,
+            1009,
+            `RPC frame exceeds maxInboundBacklog (${maxInboundBacklog} messages)`,
+            false,
+          );
+          return;
+        }
+
         for (const rawMsg of decodedBatch) {
           const checked = validateRawClientEnvelope(rawMsg);
           if (!checked.ok) {
@@ -570,7 +619,8 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
                 conn.ws.send(pong);
               }
             } catch {
-              finalizeDisconnect(conn.clientId, conn.ws.data.permit);
+              closeProtocolViolation(conn, 1011, "Failed to send RPC Pong", false);
+              return;
             }
             continue;
           }
@@ -592,10 +642,14 @@ export const makeBunWsRpcProtocol = <Rpcs extends Rpc.Any>(
             conn.rpcTagsBySlot.set(slotKey, envelope.tag);
           }
 
+          conn.pendingInbound += 1;
           Queue.offerUnsafe(inboundQueue, {
             clientId: conn.clientId,
             message: envelope,
           });
+          // Pause only after an item is queued so every paused socket has a queue wakeup that
+          // drains it and resumes; Ping-only frames never pause.
+          if (conn.pendingInbound >= maxInboundBacklog) pauseInbound(conn);
         }
       },
 

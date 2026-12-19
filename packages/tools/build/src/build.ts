@@ -38,6 +38,7 @@ import { packageSizes, type OutputFile, type PackageSize } from "./budget";
 import {
   bundleCodeEntries,
   bundleServer,
+  compileServerAot,
   gameEntry,
   type Bundle,
   type EntryModuleSpec,
@@ -192,6 +193,13 @@ export interface ServerBuildReport {
   readonly migrations: readonly MigrationManifestEntry[];
   readonly warnings: readonly Problem[];
   readonly remote: readonly RemoteFile[];
+  /** True when the target was compiled to a standalone current-platform executable with Bun AOT. */
+  readonly aot: boolean;
+}
+
+export interface ServerBuildOptions {
+  /** Compile the bundled server entry to a standalone executable for the current platform with Bun AOT. */
+  readonly aot?: boolean;
 }
 
 /** Gets what a refused import says, and the rest goes on with the files as they are. Without it, that is an error. */
@@ -401,6 +409,7 @@ export interface BuildServiceShape {
   readonly runServer: (
     target: ServerTarget,
     out?: string,
+    options?: ServerBuildOptions,
   ) => Effect.Effect<ServerBuildReport, unknown>;
 }
 
@@ -1375,7 +1384,7 @@ const createBuildService = (
             }),
           );
         }),
-      runServer: (target: ServerTarget, out?: string) =>
+      runServer: (target: ServerTarget, out?: string, options?: ServerBuildOptions) =>
         Effect.gen(function* () {
           const project = yield* currentProject();
           const serverCfg = project.config.server;
@@ -1504,12 +1513,30 @@ const createBuildService = (
                   const bundled = await bundleServer(project, target, absEntry, {
                     modules: modMap,
                     buildId,
+                    ...(options?.aot === true && { sourceMaps: true }),
                   });
-                  for (const file of bundled.files) {
-                    const relOut = file.path.replace(/^\.\//, "").replaceAll("\\", "/");
-                    await Bun.write(join(staging, relOut), file);
+                  let entryScript: string;
+                  let warnings: readonly Problem[] = [];
+                  if (options?.aot === true) {
+                    if (bundled.files.length !== 1) {
+                      throw new Error(
+                        `[build] AOT server builds require one bundled entry, got ${bundled.files.length}`,
+                      );
+                    }
+                    const executableName = process.platform === "win32" ? "server.exe" : "server";
+                    const compiled = await compileServerAot(project, target, bundled.entry, {
+                      outfile: join(staging, executableName),
+                      sourceMap: bundled.sourceMaps.get(bundled.entry.path),
+                    });
+                    entryScript = executableName;
+                    warnings = compiled.warnings;
+                  } else {
+                    for (const file of bundled.files) {
+                      const relOut = file.path.replace(/^\.\//, "").replaceAll("\\", "/");
+                      await Bun.write(join(staging, relOut), file);
+                    }
+                    entryScript = bundled.entry.path.replace(/^\.\//, "").replaceAll("\\", "/");
                   }
-                  const entryScript = bundled.entry.path.replace(/^\.\//, "").replaceAll("\\", "/");
                   await Bun.write(
                     join(staging, markedFile(target)),
                     `${JSON.stringify(
@@ -1518,6 +1545,10 @@ const createBuildService = (
                         target,
                         entry: relEntry,
                         script: entryScript,
+                        ...(options?.aot === true && {
+                          aot: true,
+                          platform: `${process.platform}-${process.arch}`,
+                        }),
                         buildId,
                         migrations: compiledMigrations.manifest,
                       },
@@ -1533,8 +1564,9 @@ const createBuildService = (
                     buildId,
                     files,
                     migrations: compiledMigrations.manifest,
-                    warnings: [],
+                    warnings,
                     remote: [],
+                    aot: options?.aot === true,
                   };
                 }),
               (cause) => cause,

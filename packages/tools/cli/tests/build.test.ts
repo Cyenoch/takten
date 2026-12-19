@@ -455,6 +455,119 @@ console.log(JSON.stringify({ migrations: migrations.map((m) => m.name) }));
   expect(JSON.parse(proc.stdout.toString().trim())).toEqual({ migrations: ["users"] });
 });
 
+test("takten build --aot emits standalone server/api/game-server executables, maps failures, and rejects non-server targets", async () => {
+  const project = await newProject("cli-server-aot");
+  const configPath = join(project, "takten.json");
+  const config = JSON.parse(await Bun.file(configPath).text());
+  config.server = {
+    entry: "src/server/main.ts",
+    apiEntry: "src/server/main.ts",
+    gameEntry: "src/server/main.ts",
+    migrationsDir: "db/migrations",
+  };
+  await Bun.write(configPath, JSON.stringify(config, null, 2));
+  await Bun.write(
+    join(project, "db/migrations/0001_users.sql"),
+    "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+  );
+  await Bun.write(join(project, ".env"), "TAKTEN_CLI_AOT_DOTENV=loaded\n");
+  await Bun.write(
+    join(project, "src/server/main.ts"),
+    `import { migrations } from "@project/migrations.gen";
+console.log(JSON.stringify({
+  standalone: Bun.isStandaloneExecutable,
+  dotenv: process.env.TAKTEN_CLI_AOT_DOTENV ?? null,
+  names: migrations.map((m) => m.name),
+}));
+`,
+  );
+  await rm(join(project, ".takten/migrations.gen.ts"), { force: true });
+
+  const executable = process.platform === "win32" ? "server.exe" : "server";
+  for (const target of ["server", "api", "game-server"] as const) {
+    const out = await succeed("build", project, "--target", target, "--aot", "--json");
+    const json = JSON.parse(out);
+    expect(json.result).toMatchObject({ target, migrations: 1, aot: true });
+    expect(await Bun.file(join(project, ".takten/migrations.gen.ts")).exists()).toBe(false);
+
+    expect((await readdir(join(project, "dist", target))).sort()).toEqual(
+      [executable, "server.json"].sort(),
+    );
+    const serverJson = JSON.parse(
+      await Bun.file(join(project, "dist", target, "server.json")).text(),
+    );
+    expect(serverJson).toMatchObject({
+      target,
+      script: executable,
+      aot: true,
+      platform: `${process.platform}-${process.arch}`,
+    });
+    expect(serverJson.migrations.map((migration: { name: string }) => migration.name)).toEqual([
+      "users",
+    ]);
+
+    const proc = Bun.spawnSync([join(project, "dist", target, executable)], {
+      cwd: project,
+      env: {},
+    });
+    expect(proc.exitCode).toBe(0);
+    expect(JSON.parse(proc.stdout.toString().trim())).toEqual({
+      standalone: true,
+      dotenv: "loaded",
+      names: ["users"],
+    });
+  }
+
+  await Bun.write(
+    join(project, "src/server/main.ts"),
+    `const before = 1;
+Array.prototype.push = function () {};
+console.log(before);
+`,
+  );
+  const failureOut = join(project, "dist/aot-failure");
+  const failure = await engine(
+    "build",
+    project,
+    "--target",
+    "server",
+    "--aot",
+    "--out",
+    failureOut,
+    "--json",
+  );
+  expect(failure.code).toBe(1);
+  const failureJson = JSON.parse(failure.stdout) as {
+    readonly ok?: boolean;
+    readonly problems?: ReadonlyArray<{
+      readonly severity?: string;
+      readonly code?: string;
+      readonly file?: string;
+      readonly line?: number;
+      readonly column?: number;
+      readonly message?: string;
+    }>;
+  };
+  expect(failureJson.ok).toBe(false);
+  expect(failureJson.problems).toEqual([
+    expect.objectContaining({
+      severity: "error",
+      code: "aot",
+      file: "src/server/main.ts",
+      line: 2,
+    }),
+  ]);
+  expect(failureJson.problems?.[0]?.column).toBeGreaterThan(0);
+  expect(failureJson.problems?.[0]?.message).toContain("built-in objects are read-only");
+  expect(failure.stdout).not.toContain(".takten-aot-server.js");
+  expect(failure.stderr).not.toContain(".takten-aot-server.js");
+  expect(await Bun.file(join(failureOut, executable)).exists()).toBe(false);
+
+  const badTarget = await engine("build", project, "--target", "web", "--aot");
+  expect(badTarget.code).toBe(2);
+  expect(badTarget.stderr).toContain("--aot is only valid for server, api, or game-server targets");
+});
+
 test("takten build and check respect CLI > env > takten.json overrides for --appid and --remote-url", async () => {
   const project = await newProject("cli-overrides");
   await Bun.write(join(project, "assets/extra.bin"), "remote-bytes");

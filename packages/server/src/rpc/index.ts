@@ -54,6 +54,7 @@ export {
   type ClientRequestTracker,
   DEFAULT_MAX_HEADER_BYTES,
   DEFAULT_MAX_HEADER_ENTRIES,
+  DEFAULT_MAX_INBOUND_BACKLOG,
   DEFAULT_SERVER_MAX_INBOUND_FRAME_BYTES,
   type EnvelopeValidationResult,
   type MakeBunWsRpcProtocolOptions,

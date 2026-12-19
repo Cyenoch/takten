@@ -19,7 +19,7 @@ Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "
 | `takten new <dir> [--template empty]`                                                                                                                             | Creates a project in a new or empty folder.                                                                                                                                             |
 | `takten dev [dir] [--port 3100] [--host localhost] [--scene file]`                                                                                                | Serves the game. After a change it [goes on where it was](#changes-while-the-game-runs). `--host 0.0.0.0` opens it to phones on the network; otherwise it only answers for `localhost`. |
 | `takten editor [dir] [--port 4310]`                                                                                                                               | Edits scenes and prefabs in the browser.                                                                                                                                                |
-| `takten build [dir] --target web\|wechat\|douyin [--out dir]`                                                                                                     | Writes a release build to `<dir>/dist/<target>`.                                                                                                                                        |
+| `takten build [dir] --target web\|wechat\|douyin\|server\|api\|game-server [--out dir] [--aot]`                                                                   | Writes a release build to `<dir>/dist/<target>`. `--aot` (server targets only) writes a standalone executable for the build platform.                                                   |
 | `takten run [dir] --steps N [--seed S] [--scene file] [--record file \| --synctest D]`                                                                            | Simulates N steps without a screen or input and prints `step N hash xxxxxxxx`. `--synctest` checks rollback, see below.                                                                 |
 | `takten replay <recording \| report> [dir] [--scene file]`                                                                                                        | Plays a recording and reports the first step whose state differs, or a problem report and its error.                                                                                    |
 | `takten screenshot [dir \| script.ts] [--script file.ts] [--project dir] [--out file.png] [--out-dir dir] [--step N] [--seed S] [--scene file] [--size 1280x720]` | A picture after `N` steps or after running a strongly-typed TypeScript screenshot scenario. Needs nothing on macOS, and an installed Chrome elsewhere.                                  |
@@ -76,11 +76,11 @@ Exit codes: 0 success, 1 the project or the build failed, 2 wrong usage. A repla
 
 All but the first three can be missing. The schema is `problemSchema` of `@takten/tools-host`. Some commands add a `result`:
 
-| Command  | `result`                                                |
-| -------- | ------------------------------------------------------- |
-| `build`  | `target`, `dir`, `buildId`, `files` (how many), `bytes` |
-| `run`    | `steps`, `hash`                                         |
-| `replay` | `diverged`, `summary`                                   |
+| Command  | `result`                                                                                                               |
+| -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `build`  | `target`, `dir`, `buildId`, `files` (how many), `bytes`; server builds also `migrations`, and `aot: true` with `--aot` |
+| `run`    | `steps`, `hash`                                                                                                        |
+| `replay` | `diverged`, `summary`                                                                                                  |
 
 `takten check` plays every file in the folder `recordings/` of the project, made with `takten run --record` or `recording()` in a test,
 and fails if one ends differently. Record them again when the game is meant to play differently.
@@ -127,6 +127,12 @@ my-game/
 
 Without an `appid` a build keeps the one in the `project.config.json` it replaces. Budgets are in bytes. `viewSize` is in logical pixels; only the editor reads it, for the frame it
 draws around what a camera sees. For `licenses` see `tools/release/README.md`.
+
+### Server builds
+
+`takten build --target server` (also `api` and `game-server`) bundles the configured server entry into `dist/<target>/server.js` with `server.json` next to it. The manifest records the target, entry, script, build id and SQL migrations.
+
+With `--aot`, the same build compiles the bundled server JavaScript into a standalone executable for the build machine (`server`, or `server.exe` on Windows) with Bun's ahead-of-time compiler instead of writing `server.js`. Bun currently marks AOT compilation experimental, so this is opt-in and the default build stays `server.js`. `server.json` then records `aot: true`, the platform and `script` pointing at the executable. The executable needs no Bun install on the target machine, loads `.env` from its working directory at runtime (while `process.env.NODE_ENV` stays fixed to `production` at build time), and does not read `bunfig.toml` by default; import any runtime setup from the server entry or keep using the default JavaScript build if you rely on a `bunfig.toml` preload. Because AOT compiles the bundled JavaScript, it neither type-checks nor uses TypeScript types for optimization; run `takten check` for types. Build on the platform and architecture you deploy to; runtime files read by path and dynamic imports that were not bundled are not embedded. AOT warnings and compilation failures are mapped back to source locations through the bundle source map.
 
 ### `src/main.ts`
 

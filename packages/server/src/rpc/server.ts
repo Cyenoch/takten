@@ -161,6 +161,11 @@ const makeRequestTrackingOnRequest =
 export interface TaktenRpcServerOptions {
   readonly format?: "binary" | "json";
   readonly maxInboundFrameBytes?: number;
+  /**
+   * Pause a socket once this many inbound messages are actually queued for it, and reject a single
+   * frame that decodes to more messages (default `128`). Already-read frames may exceed this mark.
+   */
+  readonly maxInboundBacklog?: number;
   readonly strictFrameMode?: boolean;
   readonly connBudget?: ConnBudgetService;
   readonly connBudgetOptions?: ConnBudgetOptions;
@@ -249,6 +254,9 @@ export const createTaktenRpcServer = <Rpcs extends Rpc.Any, RHandlers = never>(
       streamLeaseRegistry,
       ...(options.maxInboundFrameBytes !== undefined && {
         maxInboundFrameBytes: options.maxInboundFrameBytes,
+      }),
+      ...(options.maxInboundBacklog !== undefined && {
+        maxInboundBacklog: options.maxInboundBacklog,
       }),
       ...(options.strictFrameMode !== false && { strictFrameMode: format }),
     }).pipe(Effect.provide(wsSerializationLayer));

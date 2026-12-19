@@ -18,6 +18,7 @@ import {
   createHostEffect,
   ENGINE_ROOT,
   formatProblem,
+  ProblemError,
   toolPackageFolders,
   type ChangedPaths,
   type Problem,
@@ -45,6 +46,7 @@ import {
   type BuildOutput,
   type BuildReport,
   type BuildServiceShape,
+  type ServerBuildOptions,
   type ServerBuildReport,
   type StagedBuild,
   type StageOptions,
@@ -106,7 +108,11 @@ interface TestBuildHost {
       out?: string,
       options?: Pick<StageOptions, "release">,
     ) => Promise<BuildReport<T>>;
-    readonly runServer: (target: ServerTarget, out?: string) => Promise<ServerBuildReport>;
+    readonly runServer: (
+      target: ServerTarget,
+      out?: string,
+      options?: ServerBuildOptions,
+    ) => Promise<ServerBuildReport>;
     readonly generate: (
       ...args: Parameters<BuildServiceShape["generate"]>
     ) => Promise<Effect.Success<ReturnType<BuildServiceShape["generate"]>>>;
@@ -168,7 +174,8 @@ async function newProject(
     build: {
       stage: (target, dir, options) => Effect.runPromise(buildService.stage(target, dir, options)),
       run: (target, out, options) => Effect.runPromise(buildService.run(target, out, options)),
-      runServer: (target, out) => Effect.runPromise(buildService.runServer(target, out)),
+      runServer: (target, out, options) =>
+        Effect.runPromise(buildService.runServer(target, out, options)),
       generate: (...args) => Effect.runPromise(buildService.generate(...args)),
       ensureTypes: (...args) => Effect.runPromise(buildService.ensureTypes(...args)),
       typeTargetsFor: buildService.typeTargetsFor,
@@ -2170,6 +2177,156 @@ console.log(JSON.stringify({ kind: "api", count: migrations.length }));
     expect(existsSync(join(gameReport.outDir, "server.js"))).toBe(true);
     expect(existsSync(join(gameReport.outDir, "server.json"))).toBe(true);
     expect(existsSync(genPath)).toBe(false);
+  });
+
+  test("runServer with AOT compiles standalone executables for server, api, and game-server", async () => {
+    const entry = "src/server/main.ts";
+    const ctx = await newProject(
+      "server-aot",
+      [],
+      {},
+      {
+        server: {
+          entry,
+          apiEntry: entry,
+          gameEntry: entry,
+          migrationsDir: "db/migrations",
+        },
+      },
+      {
+        ".env": "TAKTEN_AOT_DOTENV=loaded\n",
+        "db/migrations/0001_init.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY);\n",
+        [entry]: `import { migrations } from "@project/migrations.gen";
+console.log(JSON.stringify({
+  standalone: Bun.isStandaloneExecutable,
+  buildId: import.meta.env.BUILD_ID,
+  env: process.env.NODE_ENV,
+  dotenv: process.env.TAKTEN_AOT_DOTENV ?? null,
+  names: migrations.map((m) => m.name),
+}));
+`,
+      },
+    );
+    const root = ctx.project.current.root;
+    const genPath = join(root, ".takten/migrations.gen.ts");
+    await rm(genPath, { force: true });
+
+    const executable = process.platform === "win32" ? "server.exe" : "server";
+    for (const target of ["server", "api", "game-server"] as const) {
+      const report = await ctx.build.runServer(target, undefined, { aot: true });
+      expect(report.aot).toBe(true);
+      expect(report.warnings).toEqual([]);
+      expect(report.files.map(({ path }) => path).sort()).toEqual(
+        [executable, "server.json"].sort(),
+      );
+      expect(existsSync(genPath)).toBe(false);
+
+      const manifest = JSON.parse(await Bun.file(join(report.outDir, "server.json")).text());
+      expect(manifest).toMatchObject({
+        target,
+        entry,
+        script: executable,
+        aot: true,
+        platform: `${process.platform}-${process.arch}`,
+        buildId: report.buildId,
+      });
+      expect(manifest.migrations).toEqual(report.migrations);
+
+      const run = Bun.spawnSync([join(report.outDir, executable)], { cwd: root });
+      expect(run.exitCode).toBe(0);
+      expect(JSON.parse(run.stdout.toString().trim())).toEqual({
+        standalone: true,
+        buildId: report.buildId,
+        env: "production",
+        dotenv: "loaded",
+        names: ["init"],
+      });
+    }
+  });
+
+  test("runServer AOT failure diagnostics map to project source and keep the previous output", async () => {
+    const entry = "src/server/main.ts";
+    const ctx = await newProject(
+      "server-aot-failure",
+      [],
+      {},
+      { server: { entry } },
+      {
+        [entry]: `const marker = 1;
+Array.prototype.push = function () {};
+console.log(marker);
+`,
+      },
+    );
+    const out = join(ctx.project.current.root, "dist/server");
+    await ctx.build.runServer("server");
+    expect(existsSync(join(out, "server.js"))).toBe(true);
+
+    let failure: unknown;
+    try {
+      await ctx.build.runServer("server", undefined, { aot: true });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(ProblemError);
+    const problemError = failure as ProblemError;
+    expect(problemError.problems).toEqual([
+      expect.objectContaining({
+        severity: "error",
+        code: "aot",
+        target: "server",
+        file: entry,
+        line: 2,
+      }),
+    ]);
+    expect(problemError.problems[0]!.column).toBeGreaterThan(0);
+    expect(problemError.problems[0]!.message).toContain("built-in objects are read-only");
+    expect(problemError.message).toContain(`${entry}:2:`);
+    expect(problemError.message).not.toContain(".takten-aot-server.js");
+
+    const executable = process.platform === "win32" ? "server.exe" : "server";
+    expect(existsSync(join(out, executable))).toBe(false);
+    expect(existsSync(join(out, "server.js"))).toBe(true);
+    const manifest = JSON.parse(await Bun.file(join(out, "server.json")).text());
+    expect(manifest.script).toBe("server.js");
+    expect(manifest.aot).toBeUndefined();
+  });
+
+  test("runServer AOT loads .env but does not autoload bunfig preloads", async () => {
+    const entry = "src/server/main.ts";
+    const ctx = await newProject(
+      "server-aot-bunfig",
+      [],
+      {},
+      { server: { entry } },
+      {
+        ".env": "TAKTEN_AOT_ENV=dotenv\n",
+        "bunfig.toml": `preload = ["./preload.ts"]\n`,
+        "preload.ts": `(globalThis as { __TAKTEN_PRELOADED?: string }).__TAKTEN_PRELOADED = "bunfig";\n`,
+        [entry]: `console.log(JSON.stringify({
+  env: process.env.TAKTEN_AOT_ENV ?? null,
+  preloaded: (globalThis as { __TAKTEN_PRELOADED?: string }).__TAKTEN_PRELOADED ?? null,
+}));
+`,
+      },
+    );
+    const root = ctx.project.current.root;
+    const jit = await ctx.build.runServer("server");
+    const jitRun = Bun.spawnSync([process.execPath, join(jit.outDir, "server.js")], { cwd: root });
+    expect(jitRun.exitCode).toBe(0);
+    expect(JSON.parse(jitRun.stdout.toString().trim())).toEqual({
+      env: "dotenv",
+      preloaded: "bunfig",
+    });
+
+    const aot = await ctx.build.runServer("server", undefined, { aot: true });
+    const executable = process.platform === "win32" ? "server.exe" : "server";
+    const aotRun = Bun.spawnSync([join(aot.outDir, executable)], { cwd: root });
+    expect(aotRun.exitCode).toBe(0);
+    expect(JSON.parse(aotRun.stdout.toString().trim())).toEqual({
+      env: "dotenv",
+      preloaded: null,
+    });
   });
 
   test("server targets spawn an authored prefab from a shared simulation step", async () => {

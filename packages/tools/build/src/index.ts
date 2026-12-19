@@ -69,6 +69,7 @@ export {
   type ImportStepOptions,
   type ModuleContext,
   type OwnedFileInfo,
+  type ServerBuildOptions,
   type ServerBuildReport,
   type StageOptions,
   type StagedBuild,

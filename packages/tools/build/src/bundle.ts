@@ -1,4 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
+import { SourceMap } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   buildLogProblem,
@@ -542,6 +543,148 @@ export interface ServerBundle {
   readonly entry: Bun.BuildArtifact;
   readonly files: readonly Bun.BuildArtifact[];
   readonly sourceMaps: ReadonlyMap<string, Bun.BuildArtifact>;
+}
+
+export interface ServerAotCompileOptions {
+  /** Absolute path of the standalone executable to write. */
+  readonly outfile: string;
+  /** Source map of the bundled JS entry, used to report AOT diagnostics at source locations. */
+  readonly sourceMap?: Blob | undefined;
+}
+
+interface AotDiagnostic {
+  readonly severity: "error" | "warning";
+  readonly message: string;
+  readonly file?: string;
+  readonly line?: number;
+  readonly column?: number;
+}
+
+async function parseAotSourceMap(sourceMap: Blob | undefined): Promise<SourceMap | undefined> {
+  if (sourceMap === undefined) return undefined;
+  try {
+    return new SourceMap(JSON.parse(await sourceMap.text()));
+  } catch {
+    return undefined;
+  }
+}
+
+function mapAotLog(
+  project: Project,
+  log: BuildMessage | ResolveMessage,
+  sourceMap: SourceMap | undefined,
+): AotDiagnostic {
+  const at = log.position;
+  let file: string | undefined;
+  let line: number | undefined;
+  let column: number | undefined;
+  if (at && at.line > 0) {
+    const found = sourceMap?.findEntry(at.line - 1, at.column - 1);
+    if (found && "originalSource" in found) {
+      file = problemFile(project, resolve(process.cwd(), found.originalSource));
+      line = found.originalLine + 1;
+      column = found.originalColumn + 1;
+    } else {
+      file = problemFile(project, resolve(at.file));
+      line = at.line;
+      column = at.column;
+    }
+  }
+  return {
+    severity: log.level === "error" ? "error" : "warning",
+    message: log.message,
+    ...(file !== undefined && { file }),
+    ...(line !== undefined && { line }),
+    ...(column !== undefined && { column }),
+  };
+}
+
+function formatAotDiagnostic(diagnostic: AotDiagnostic): string {
+  return diagnostic.file !== undefined &&
+    diagnostic.line !== undefined &&
+    diagnostic.column !== undefined
+    ? `${diagnostic.file}:${diagnostic.line}:${diagnostic.column}: ${diagnostic.message}`
+    : diagnostic.message;
+}
+
+function failAot(
+  project: Project,
+  target: ServerTarget,
+  logs: readonly (BuildMessage | ResolveMessage)[],
+  sourceMap: SourceMap | undefined,
+): never {
+  const diagnostics = logs.map((log) => mapAotLog(project, log, sourceMap));
+  const details = diagnostics.map(formatAotDiagnostic).join("\n");
+  throw new ProblemError(
+    `[build] AOT compiling ${project.root} for ${target} failed:\n${details}`,
+    diagnostics.map(({ severity, message, file, line, column }) => ({
+      severity,
+      code: "aot",
+      target,
+      message,
+      ...(file !== undefined && { file }),
+      ...(line !== undefined && { line }),
+      ...(column !== undefined && { column }),
+    })),
+  );
+}
+
+function aotProblems(
+  project: Project,
+  target: ServerTarget,
+  logs: readonly (BuildMessage | ResolveMessage)[],
+  sourceMap: SourceMap | undefined,
+): readonly Problem[] {
+  return logs
+    .filter(
+      (log) => log.level === "error" || log.level === "warning" || (log.level as string) === "warn",
+    )
+    .map((log) => {
+      const { severity, message, file, line, column } = mapAotLog(project, log, sourceMap);
+      return {
+        severity,
+        code: "aot",
+        target,
+        message,
+        ...(file !== undefined && { file }),
+        ...(line !== undefined && { line }),
+        ...(column !== undefined && { column }),
+      };
+    });
+}
+
+/**
+ * Compiles an already-bundled server entry into a standalone executable for the current
+ * platform with Bun's AOT compiler. It compiles the bundled JS so `@project/*` modules and
+ * project plugins keep resolving in memory without writing `.takten/` files. Because the
+ * input is already JavaScript, Bun compiles it without TypeScript type information or
+ * type-driven optimizations; `takten check` remains the type-checking gate.
+ */
+export async function compileServerAot(
+  project: Project,
+  target: ServerTarget,
+  entry: Blob,
+  options: ServerAotCompileOptions,
+): Promise<{ readonly warnings: readonly Problem[] }> {
+  const virtualEntry = join(dirname(options.outfile), ".takten-aot-server.js");
+  const code = new Uint8Array(await entry.arrayBuffer());
+  const result = await Bun.build({
+    entrypoints: [virtualEntry],
+    files: { [virtualEntry]: code },
+    target: "bun",
+    compile: {
+      aot: true,
+      outfile: options.outfile,
+      autoloadDotenv: true,
+    },
+    throw: false,
+  });
+  const sourceMap = await parseAotSourceMap(options.sourceMap);
+  if (!result.success) failAot(project, target, result.logs, sourceMap);
+  if (!existsSync(options.outfile)) {
+    throw new Error(`[build] Bun AOT compiler did not write ${options.outfile}`);
+  }
+  return { warnings: aotProblems(project, target, result.logs, sourceMap) };
 }
 
 /**
