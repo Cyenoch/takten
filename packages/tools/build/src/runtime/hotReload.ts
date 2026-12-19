@@ -786,6 +786,7 @@ async function applyHotSystemModules(
 }
 
 export function hotPage(app: App, recorder: Recorder): HotPage {
+  let pendingUiSwap: Promise<void> = Promise.resolve();
   return {
     keep: () => keepRun(recorder),
     showPictures(files) {
@@ -795,7 +796,12 @@ export function hotPage(app: App, recorder: Recorder): HotPage {
       return assets !== undefined && files.every((file) => assets.reload("texture", file));
     },
     swapUiModules(modules) {
-      return applyHotUiModules(modules);
+      const result = pendingUiSwap.then(() => applyHotUiModules(modules));
+      pendingUiSwap = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result;
     },
     swapSystemModules(modules) {
       return applyHotSystemModules(app, modules);
