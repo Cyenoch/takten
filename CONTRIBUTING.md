@@ -2,7 +2,7 @@
 
 ## Local setup
 
-Install Bun 1.4.5, the version pinned in `package.json`, then run `bun install` from the repository root.
+Install Bun 1.5.0, the version pinned in `package.json`, then run `bun install` from the repository root.
 
 ## OpenSpec workflow
 

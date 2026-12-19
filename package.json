@@ -17,8 +17,8 @@
     "editor:desktop:build": "bun --no-install packages/tools/desktop/scripts/editorDesktop.ts build",
     "docs": "bun packages/commands/scripts/docs.ts",
     "docs:check": "bun packages/commands/scripts/docs.ts --check",
-    "typecheck": "tsc --noEmit && bun run --cwd packages/atlas typecheck && bun run --cwd packages/ecs typecheck && tsc -p packages/ecs/effect-check/tsconfig.json --noEmit && tsc -p tsconfig.games.json --noEmit && tsc -p packages/tools/editor/tsconfig.json --noEmit && bun run --cwd packages/tools/desktop typecheck",
-    "lint": "oxlint --deny-warnings .",
+    "typecheck": "bun check --no-script && bun run --cwd packages/atlas typecheck && bun run --cwd packages/ecs typecheck && bun check --no-script -p packages/ecs/effect-check/tsconfig.json && bun check --no-script -p tsconfig.games.json && bun check --no-script -p packages/tools/editor/tsconfig.json && bun run --cwd packages/tools/desktop typecheck",
+    "lint": "bun lint --no-script --deny-warnings .",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "test": "bun scripts/test.ts",
@@ -37,15 +37,14 @@
   "devDependencies": {
     "@effect/platform-bun": "4.2.0",
     "@takten/cli": "workspace:*",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "effect": "4.2.0",
     "esbuild": "0.28.2",
-    "oxlint": "1.95.0",
     "publint": "0.3.25",
     "sharp": "0.35.6",
     "typescript": "7.1.2"
   },
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "trustedDependencies": [
     "esbuild"
   ],

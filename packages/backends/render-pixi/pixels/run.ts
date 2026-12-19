@@ -79,6 +79,9 @@ const { promise: report, resolve } = Promise.withResolvers<Report>();
 const built = await Bun.build({
   entrypoints: [join(import.meta.dir, "page.ts")],
   target: "browser",
+  define: {
+    "process.env.NODE_ENV": JSON.stringify("development"),
+  },
   sourcemap: "inline",
   // As in a release: the code of WebGPU runs after everything else.
   splitting: true,

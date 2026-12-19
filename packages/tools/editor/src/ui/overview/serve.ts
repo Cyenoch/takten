@@ -26,12 +26,16 @@ if (import.meta.main) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: Number(process.env["PORT"] ?? 0),
+    development: process.env.NODE_ENV !== "production",
     routes: {
       "/": () => new Response(OVERVIEW_HTML, { headers: { "Content-Type": "text/html" } }),
       "/code.js": async () => {
         const build = await Bun.build({
           entrypoints: [join(import.meta.dir, "main.tsx")],
           target: "browser",
+          define: {
+            "process.env.NODE_ENV": JSON.stringify("development"),
+          },
           sourcemap: "inline",
           plugins: [editorStyles().plugin],
         });

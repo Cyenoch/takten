@@ -46,7 +46,7 @@ test("readProjectTemplate returns pure deduplicated byte-identical files across 
     expect(planned.some((item) => item.relativePath.endsWith(".ts.txt"))).toBe(false);
     expect(byPath.has("src/main.test.ts")).toBe(true);
     expect(new TextDecoder().decode(byPath.get("bunfig.toml"))).toBe(
-      '[test]\npreload = ["@takten/build/tsx-preload"]\n',
+      '[fmt]\nprintWidth = 100\n\n[test]\npreload = ["@takten/build/tsx-preload"]\n',
     );
 
     const parsedConfig = JSON.parse(new TextDecoder().decode(byPath.get("takten.json"))) as Record<
@@ -65,6 +65,12 @@ test("readProjectTemplate returns pure deduplicated byte-identical files across 
 
     const createdDir = join(tempRoot, projectName);
     await createProject(createdDir, template);
+    const fmt = Bun.spawnSync([process.execPath, "fmt", "--check"], {
+      cwd: createdDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(fmt.exitCode).toBe(0);
     const diskTree = await readDiskTree(createdDir);
 
     expect(Array.from(byPath.keys()).sort()).toEqual(Array.from(diskTree.keys()).sort());

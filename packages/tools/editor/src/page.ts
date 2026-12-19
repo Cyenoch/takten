@@ -170,6 +170,9 @@ async function compileProjectEditorPluginModule(
     entrypoints: [entry.absPath],
     format: "esm",
     target: "browser",
+    define: {
+      "process.env.NODE_ENV": JSON.stringify("development"),
+    },
     jsx: { runtime: "automatic", importSource: "react", development: true },
     plugins: [prebundlePlugin],
     throw: false,

@@ -16,6 +16,7 @@ import {
   type ReleaseManifest,
   type ReleaseManifestEntry,
 } from "./packages";
+import { extractTarball, listTarballEntries } from "./tarball";
 
 const FORBIDDEN_TARBALL_PATTERNS = [
   /^package\/tsconfig(?:\.[^/]+)?\.json$/,
@@ -47,14 +48,6 @@ async function runCmd(
     proc.exited,
   ]);
   return { code, stdout, stderr };
-}
-
-async function listTarEntries(absTarball: string): Promise<string[]> {
-  const res = await runCmd(["tar", "-tzf", absTarball], REPO_ROOT);
-  if (res.code !== 0) {
-    throw new Error(`tar -tzf failed for ${absTarball}: ${res.stderr}`);
-  }
-  return res.stdout.split("\n").filter((line) => line.length > 0);
 }
 
 const NODE_BUILTINS = new Set([
@@ -124,7 +117,8 @@ async function verifyTarball(entry: ReleaseManifestEntry): Promise<void> {
     throw new Error(`Missing tarball for ${entry.name}: ${entry.tarball}`);
   }
 
-  const tarEntries = await listTarEntries(absTarball);
+  const tarballBytes = await Bun.file(absTarball).bytes();
+  const tarEntries = await listTarballEntries(tarballBytes, absTarball);
   const leaked = tarEntries.filter((path) =>
     FORBIDDEN_TARBALL_PATTERNS.some((pattern) => pattern.test(path)),
   );
@@ -140,10 +134,7 @@ async function verifyTarball(entry: ReleaseManifestEntry): Promise<void> {
 
   const unpackTemp = mkdtempSync(join(tmpdir(), "takten-verify-tar-"));
   try {
-    const unpack = await runCmd(["tar", "-xzf", absTarball, "-C", unpackTemp], REPO_ROOT);
-    if (unpack.code !== 0) {
-      throw new Error(`Failed extracting ${entry.tarball}: ${unpack.stderr}`);
-    }
+    await extractTarball(tarballBytes, absTarball, unpackTemp);
     const pkgDir = join(unpackTemp, "package");
     const pkgJsonText = readFileSync(join(pkgDir, "package.json"), "utf8");
     if (pkgJsonText.includes("workspace:")) {

@@ -53,9 +53,7 @@ async function downloadSources(directory: string): Promise<string> {
   if (hash !== TAR_SHA256) {
     throw new Error(`[box2d] ${url} has the SHA-256 ${hash}, expected ${TAR_SHA256}`);
   }
-  const file = join(directory, "box2d.tar");
-  await Bun.write(file, tar);
-  await run(["tar", "-xf", file, "-C", directory]);
+  await new Bun.Archive(tar).extract(directory);
   return join(directory, `box2d-${COMMIT}`);
 }
 

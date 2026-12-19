@@ -106,7 +106,8 @@ describe("takten build, while the game is configured", () => {
   test("ends with all processes that the game started", async () => {
     const { child, gone } = await building(
       "started",
-      `globalThis["Bun"].spawn(["sleep", "4242.5"]);`,
+      // Bun 1.5 rewrites literal globalThis["Bun"]; reach the real runtime through a computed key.
+      `globalThis["Bu" + "n"].spawn(["sleep", "4242.5"]);`,
     );
     const { code, stderr } = await finish(child);
     expect({ code, stderr }).toEqual({ code: 0, stderr: expect.any(String) });

@@ -520,7 +520,8 @@ describe("what configure() starts", () => {
 
   test("ends with it, also if the game closes the channel to the build", async () => {
     await using project = await newProject("disconnects");
-    const start = `globalThis["Bun"].spawn(["sleep", "4243.5"]);
+    const start = `// Bun 1.5 rewrites literal globalThis["Bun"]; reach the real runtime through a computed key.
+  globalThis["Bu" + "n"].spawn(["sleep", "4243.5"]);
   (yield* Effect.promise(() => import(["node", "process"].join(":")))).default.disconnect();
   yield* Effect.promise(() => new Promise((done) => setTimeout(done, 60_000)));`;
     const {
@@ -589,7 +590,8 @@ test("waits for async scope finalizers registered in configure() before reportin
   const body = `yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
       await new Promise((resolve) => setTimeout(resolve, 80));
-      await globalThis["Bun"].write(${JSON.stringify(marker)}, "cleaned");
+      // Bun 1.5 rewrites literal globalThis.Bun; reach the real runtime through a computed key.
+      await globalThis["Bu" + "n"].write(${JSON.stringify(marker)}, "cleaned");
     }),
   );
   ${DRAWN}`;

@@ -6,7 +6,7 @@ A 2D-first, deterministic TypeScript game engine and editor toolchain built on `
 
 ## Quickstart
 
-Create a new game project with [Bun](https://bun.sh) (`>=1.4.5`):
+Create a new game project with [Bun](https://bun.sh) (`>=1.5.0`):
 
 ```bash
 bunx takten@alpha new my-game
@@ -122,8 +122,8 @@ Each capability has exactly one owner. Use it; never write a private copy. If th
 - **2D physics** runs on Box2D 3.2 (`packages/backends/physics2d-box2d`) by default: `physics2dPlugin({ backend: box2dPhysics2d() })`. A game can switch to Rapier (`packages/backends/physics2d-rapier`), or for now to the builtin (`packages/backends/physics2d-builtin`), which gets no new features and is removed once Box2D has run on real phones and in the mini game hosts. The README of Box2D lists where its results were the same so far, and what it does differently.
 - **Determinism in simulation code** (anything in a `system`): no `Math.sin/cos/atan2/exp/log/pow/hypot` (use `@takten/math`), no wall clock, no `Math.random` (use `world.rng`), iteration order must not depend on object key or `Map` insertion order that differs between runs. State that must survive rollback lives in the Arena (components, binary/raw resources); anything else needs an `onRestore`.
 - **Presentation is separate.** Renderers, audio and UI read the simulation in `app.frame` callbacks; they never write simulation components.
-- **Effect for wiring, resources, I/O and tools; never in systems, per-step or per-frame code, or pure computation.** Where the line runs: [ECS Core & Determinism](openspec/specs/system-ecs-determinism/spec.md#requirement-scoped-backends-and-effect-boundaries). Enforced by `.oxlintrc.json`.
-- **No `cordis`, no `zod`.** Tool plugins (editor, dev server, CLI, build plugins) use `definePlugin` + `Context.Service` + `ScopedRegistry` from `@takten/tools-host` over Effect `Layer`/`Scope`; runtime and shared packages (`scene`, `commands`, `replay`) use `@takten/core` plugins. Validation uses Effect Schema. Enforced across the repository by `.oxlintrc.json`.
+- **Effect for wiring, resources, I/O and tools; never in systems, per-step or per-frame code, or pure computation.** Where the line runs: [ECS Core & Determinism](openspec/specs/system-ecs-determinism/spec.md#requirement-scoped-backends-and-effect-boundaries). Enforced by `bun lint` and `.oxlintrc.json`.
+- **No `cordis`, no `zod`.** Tool plugins (editor, dev server, CLI, build plugins) use `definePlugin` + `Context.Service` + `ScopedRegistry` from `@takten/tools-host` over Effect `Layer`/`Scope`; runtime and shared packages (`scene`, `commands`, `replay`) use `@takten/core` plugins. Validation uses Effect Schema. Enforced across the repository by `bun lint` and `.oxlintrc.json`.
 - **No Bun APIs at runtime.** Runtime packages run on web, WeChat and Douyin mini games. Bun is only for `packages/tools/`, `packages/server/`, tests and builds.
 - **Package or own code: whichever gives the better result and is easier to maintain.** Compare with stable, maintained packages before writing a module, and use one behind our contract if it wins. Own code is fine when it gives better results, is easier to maintain, or meets a need the packages do not (mini games, rollback, size). State the comparison in the package README.
 - **Errors are explicit.** Throw with context (which entity, component, file, field); never swallow.
@@ -206,7 +206,7 @@ The pages in [docs](docs/llms.txt) come from these entries and the doc comments 
 ## Commands
 
 ```bash
-bun run check                                            # typecheck + oxlint + format:check + docs:check
+bun run check                                            # typecheck + bun lint + format:check + docs:check
 bun run test                                             # all package and example tests
 bun run bench:engine                                     # engine workloads, including WebGL2 and WebGPU on macOS
 bun packages/tools/cli/src/main.ts dev examples/lampwright

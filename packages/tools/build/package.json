@@ -87,7 +87,7 @@
     "@takten/scene": "workspace:*",
     "@takten/tables": "workspace:*",
     "@takten/tools-host": "workspace:*",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "effect": "4.2.0",
     "esbuild": "0.28.2",
     "fflate": "0.8.3",

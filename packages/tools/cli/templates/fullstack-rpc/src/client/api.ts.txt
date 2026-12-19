@@ -60,10 +60,7 @@ function isValidHostSyntax(host: string): boolean {
   const labels = host.split(".");
   const lastLabel = labels[labels.length - 1] ?? "";
   // Per WHATWG URL "ends in a number" & RFC 1123, numeric-ending hosts must be valid 4-octet IPv4.
-  if (
-    labels.every((label) => /^\d+$/.test(label)) ||
-    /^(?:\d+|0x[0-9a-f]*)$/.test(lastLabel)
-  ) {
+  if (labels.every((label) => /^\d+$/.test(label)) || /^(?:\d+|0x[0-9a-f]*)$/.test(lastLabel)) {
     return isValidIpv4(host);
   }
   if (labels.length === 1 && !/^[a-z]/.test(lastLabel)) return false;

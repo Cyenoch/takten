@@ -296,6 +296,9 @@ export function bundleProjectModule(
           target: "bun",
           sourcemap: "inline",
           metafile: true,
+          define: {
+            "process.env.NODE_ENV": JSON.stringify(process.env.NODE_ENV ?? "development"),
+          },
           plugins: [externalPackagesPlugin(realProjectRoot)],
           throw: false,
         }),

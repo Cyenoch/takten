@@ -69,8 +69,16 @@ export function editorStyles(): { readonly plugin: BunPlugin; css(): Promise<str
               : path.endsWith(".ts")
                 ? "ts"
                 : "js";
+          const compiledFile = await compile(path);
+          // Bun.build's `jsx` option overrides per-file tsconfig in Bun 1.5; keep editor sources on
+          // React while game code in the same bundle continues to use @takten/ui's JSX runtime.
+          const hasPragma = /@jsxImportSource\s+\S+|@jsx\s+\S+/.test(compiledFile.text);
+          const contents =
+            (loader === "tsx" || loader === "jsx") && !hasPragma
+              ? `/** @jsxImportSource react */\n${compiledFile.code}`
+              : compiledFile.code;
           return {
-            contents: (await compile(path)).code,
+            contents,
             loader,
           };
         });

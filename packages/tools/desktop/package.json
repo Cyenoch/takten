@@ -15,7 +15,7 @@
     "hutch": "bun --no-install scripts/hutch.ts",
     "editor:build": "bun --no-install scripts/editorDesktop.ts build",
     "editor:launch": "bun --no-install scripts/editorDesktop.ts launch",
-    "typecheck": "bun --no-install scripts/devkit.ts && tsc -p tsconfig.json --noEmit"
+    "typecheck": "bun --no-install scripts/devkit.ts && bun check --no-script -p tsconfig.json"
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.0",

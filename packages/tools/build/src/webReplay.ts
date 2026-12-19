@@ -158,6 +158,7 @@ export function replayWeb(
         const server = Bun.serve({
           hostname: "127.0.0.1",
           port: 0,
+          development: process.env.NODE_ENV !== "production",
           async fetch(request) {
             const url = new URL(request.url);
             const path = url.pathname;

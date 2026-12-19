@@ -151,7 +151,7 @@ for (const [what, remove, removed, change, changed] of [
       await writeOutside(outside);
       expect(places()).toHaveLength(1);
       expect(mine()).toBe(before);
-      expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+      await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
       await choose("disk");
       await documents.save();
       expect(await onDisk()).toBe(outside);
@@ -203,7 +203,7 @@ test("an entity that became an instance on disk and was changed here is one deci
   expect(places()).toEqual([
     { path: ["entities", "a"], editor: mine.entities.a as JsonObject, disk: UNIT },
   ]);
-  expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+  await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
   await documents.save().catch(() => {});
   expect(await onDisk()).toBe(outside);
   await choose("disk");
@@ -224,7 +224,7 @@ test("what the other side removed from a part that was deleted here belongs to t
   const now = without("Health", "Transform2D");
   await writeOutside(now);
   const late = choose("disk", seen);
-  expect(late).rejects.toBeInstanceOf(OutdatedError);
+  await expect(late).rejects.toBeInstanceOf(OutdatedError);
   await late.catch(() => {});
   expect(valuesOf("unit/arm")).toBeUndefined();
   await choose("disk");
@@ -249,14 +249,14 @@ for (const [what, theirs] of [
     await Bun.write(join(root, ROOM), outside);
     await documents.filesChanged([UNIT_FILE, ROOM]);
     expect(places()).toHaveLength(1);
-    expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+    await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
     await documents.save().catch(() => {});
     expect(await onDisk()).toBe(outside);
     const [before, old] = [mine(), places()];
     // The same question with something else on disk.
     await writeOutside(unitWith({ overrides: { ...body, eye: { Transform2D: { x: 5 } } } }));
     const late = choose("disk", old);
-    expect(late).rejects.toBeInstanceOf(OutdatedError);
+    await expect(late).rejects.toBeInstanceOf(OutdatedError);
     await late.catch(() => {});
     await writeOutside(outside);
     const open = places();
@@ -321,7 +321,7 @@ for (const [what, layer, nested] of [
     await start();
     const old = places();
     await writeOutside(unit({ overrides: { "sub/body": { Health: { max: 78 } } } }));
-    expect(choose("disk", old)).rejects.toBeInstanceOf(OutdatedError);
+    await expect(choose("disk", old)).rejects.toBeInstanceOf(OutdatedError);
   });
 }
 
@@ -346,7 +346,7 @@ test("what cannot be merged into a valid file is a choice between both, and keep
   await documents.filesChanged([MAP, OTHER]);
   expect(documents.state.conflicts).toMatchObject([{ file: MAP, reason: "changed", places: [] }]);
   expect(documents.session.resolve(OTHER).entities.has("key")).toBe(true);
-  expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+  await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
   expect(await onDisk(MAP)).toBe(outside);
   await documents.resolveConflict(MAP, "disk", conflict(MAP)?.version ?? "", ME);
   expect(documents.state).toEqual({ unsaved: [], conflicts: [], diskProblems: [] });
@@ -362,7 +362,7 @@ test("a file with errors cannot be chosen, also if there are unsaved edits", asy
     issues: [{ path: "/entities/unit/prefab" }],
   });
   expect(valuesOf("a")).toMatchObject({ Transform2D: { x: 11 } });
-  expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+  await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
   await documents.save().catch(() => {});
   expect(await onDisk()).toBe(broken);
 });
@@ -409,7 +409,7 @@ test("a place whose value on disk would have no effect any more is about the who
   expect(seen).toHaveLength(1);
   run("entity.delete", { entity: "unit/arm" });
   expect(places()).toEqual([]);
-  expect(choose("disk", seen)).rejects.toBeInstanceOf(OutdatedError);
+  await expect(choose("disk", seen)).rejects.toBeInstanceOf(OutdatedError);
   await documents.resolveConflict(ROOM, "disk", conflict()?.version ?? "", ME);
   expect(documents.state).toEqual({ unsaved: [], conflicts: [], diskProblems: [] });
   expect(valuesOf("unit/hand")).toEqual({ Transform2D: { x: 99 } });
@@ -425,12 +425,12 @@ for (const reported of [true, false]) {
     if (reported) await documents.filesChanged([ROOM]);
     for (const keep of ["editor", "disk"] as const) {
       const choice = documents.resolveConflict(ROOM, keep, seen, ME);
-      expect(choice).rejects.toBeInstanceOf(OutdatedError);
+      await expect(choice).rejects.toBeInstanceOf(OutdatedError);
       await choice.catch(() => {});
     }
     expect(valuesOf("c")).toEqual({});
     expect(valuesOf("late")).toBeUndefined();
-    expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+    await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
     expect(await onDisk()).toBe(now);
   });
 }
@@ -446,7 +446,7 @@ test("an open place whose entity or component has been deleted is about that, an
   const old = places();
   run("component.remove", { entity: "a", component: "Health" });
   run("entity.delete", { entity: "b" });
-  expect(choose("disk", old)).rejects.toBeInstanceOf(OutdatedError);
+  await expect(choose("disk", old)).rejects.toBeInstanceOf(OutdatedError);
   expect(places()).toEqual([
     { path: ["entities", "a", "Health"], editor: undefined, disk: { max: 50 } },
     {
@@ -487,7 +487,7 @@ test("a choice for the disk that is undone has to be made again, also after more
   documents.session.undo(ME);
   expect(places()).toEqual([{ path: X, editor: 11, disk: 33 }]);
   set("a", { x: 12 });
-  expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+  await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
   await documents.save().catch(() => {});
   expect(await onDisk()).toBe(bothMoved);
 });
@@ -593,7 +593,7 @@ test("a whole file that was taken from the disk is in conflict again when that i
   documents.session.undo(ME);
   set("a", { x: 11 });
   expect(conflict()).toMatchObject({ reason: "changed", places: [] });
-  expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+  await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
   await documents.save().catch(() => {});
   expect(await onDisk()).toBe(outside);
 });
@@ -610,7 +610,7 @@ test("steps that a file from the disk would drop are counted until they are save
 const whole = (keep: "editor" | "disk", seen = conflict()?.version ?? "") =>
   documents.resolveConflict(ROOM, keep, seen, ME);
 const refuseSave = async (text: string | null) => {
-  expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
+  await expect(documents.save()).rejects.toBeInstanceOf(NotSavedError);
   await documents.save().catch(() => {});
   expect(await Bun.file(join(root, ROOM)).exists()).toBe(text !== null);
   if (text !== null) expect(await onDisk()).toBe(text);
@@ -644,7 +644,7 @@ test("an answer that comes too late changes nothing, also if there are no edits 
   const [mine, steps] = [documents.session.documents.get(ROOM), documents.session.history.length];
   for (const keep of ["editor", "disk"] as const) {
     const answer = whole(keep, seen);
-    expect(answer).rejects.toBeInstanceOf(OutdatedError);
+    await expect(answer).rejects.toBeInstanceOf(OutdatedError);
     await answer.catch(() => {});
   }
   expect(documents.session.documents.get(ROOM)).toBe(mine as SourceDocument);

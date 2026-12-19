@@ -64,8 +64,7 @@ export interface StartServerOptions {
 export function validateTicketSecret(
   raw: string | Redacted.Redacted<string> | undefined,
 ): Effect.Effect<Redacted.Redacted<string>, Error> {
-  const unwrapped =
-    raw === undefined ? "" : Redacted.isRedacted(raw) ? Redacted.value(raw) : raw;
+  const unwrapped = raw === undefined ? "" : Redacted.isRedacted(raw) ? Redacted.value(raw) : raw;
   const trimmed = unwrapped.trim();
   if (trimmed.length === 0 || Buffer.byteLength(trimmed, "utf8") < MIN_SECRET_BYTES) {
     return Effect.fail(

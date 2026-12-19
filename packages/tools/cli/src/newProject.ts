@@ -137,7 +137,10 @@ export async function readProjectTemplate(
     "tsconfig.json",
     encodeUtf8(`${JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2)}\n`),
   );
-  byPath.set("bunfig.toml", encodeUtf8('[test]\npreload = ["@takten/build/tsx-preload"]\n'));
+  byPath.set(
+    "bunfig.toml",
+    encodeUtf8('[fmt]\nprintWidth = 100\n\n[test]\npreload = ["@takten/build/tsx-preload"]\n'),
+  );
   byPath.set(
     ".gitignore",
     encodeUtf8("node_modules\ndist\n/releases/\n.takten\n.env\n.env.*\n!.env.example\n"),

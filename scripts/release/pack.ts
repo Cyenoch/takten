@@ -36,6 +36,7 @@ import {
   type ReleaseManifestEntry,
   type ReleasePaths,
 } from "./packages";
+import { listTarballEntries } from "./tarball";
 
 const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
 const GAME_ENV_DTS = join(REPO_ROOT, "packages/tools/build/types/game.d.ts");
@@ -365,7 +366,7 @@ function buildStagedManifest(
     },
     homepage: REPO_HOMEPAGE,
     bugs: { url: REPO_BUGS },
-    ...(pkg.runtimeEnv === "bun" && { engines: { bun: ">=1.4.5" } }),
+    ...(pkg.runtimeEnv === "bun" && { engines: { bun: ">=1.5.0" } }),
     ...(rewrittenBin && { bin: rewrittenBin }),
     ...(rootDefault && { main: rootDefault }),
     ...(rootTypes && { types: rootTypes }),
@@ -418,17 +419,7 @@ async function packTarball(
   const absTarball = resolve(pkg.stageDir, tgzName);
   const bytesBuffer = readFileSync(absTarball);
   const sha256 = createHash("sha256").update(bytesBuffer).digest("hex");
-
-  const listProc = Bun.spawn(["tar", "-tzf", absTarball], { stdout: "pipe", stderr: "pipe" });
-  const [listOut, , listCode] = await Promise.all([
-    new Response(listProc.stdout).text(),
-    new Response(listProc.stderr).text(),
-    listProc.exited,
-  ]);
-  if (listCode !== 0) {
-    throw new Error(`tar -tzf failed for ${absTarball}`);
-  }
-  const unpackedFiles = listOut.split("\n").filter((l) => l.length > 0).length;
+  const unpackedFiles = (await listTarballEntries(bytesBuffer, absTarball)).length;
   const relTarball = relative(REPO_ROOT, absTarball).replaceAll("\\", "/");
 
   return {

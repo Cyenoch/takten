@@ -4,11 +4,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../..");
-const OXLINT_BIN = join(REPO_ROOT, "node_modules", ".bin", "oxlint");
 const TSC_BIN = join(REPO_ROOT, "node_modules", ".bin", "tsc");
-const OXLINT_CONFIG = join(REPO_ROOT, ".oxlintrc.json");
+const LINT_CONFIG = join(REPO_ROOT, ".oxlintrc.json");
 
-interface OxlintDiagnostic {
+interface BunLintDiagnostic {
   readonly filename?: string;
   readonly message: string;
   readonly help?: string;
@@ -16,14 +15,19 @@ interface OxlintDiagnostic {
   readonly code?: string;
 }
 
-interface OxlintJsonOutput {
-  readonly diagnostics?: readonly OxlintDiagnostic[];
+interface BunLintJsonOutput {
+  readonly diagnostics?: readonly BunLintDiagnostic[];
 }
 
-function runOxlintProbe(
+interface LintProbeResult {
+  readonly diagnostics: ReadonlyMap<string, readonly BunLintDiagnostic[]>;
+  readonly exitCode: number;
+}
+
+function runLintProbe(
   sandboxDir: string,
   files: Readonly<Record<string, string>>,
-): Map<string, readonly OxlintDiagnostic[]> {
+): LintProbeResult {
   const paths: string[] = [];
   for (const [relPath, source] of Object.entries(files)) {
     const absPath = join(sandboxDir, relPath);
@@ -32,27 +36,31 @@ function runOxlintProbe(
     paths.push(relPath);
   }
 
-  const proc = Bun.spawnSync([OXLINT_BIN, "--deny-warnings", "--format", "json", ...paths], {
-    cwd: sandboxDir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const proc = Bun.spawnSync(
+    [process.execPath, "lint", "--no-script", "--deny-warnings", "--format", "json", ...paths],
+    {
+      cwd: sandboxDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
 
   const stdout = proc.stdout.toString("utf8").trim();
   const stderr = proc.stderr.toString("utf8").trim();
-  let parsed: OxlintJsonOutput;
+  const exitCode = proc.exitCode;
+  if (exitCode === null) {
+    throw new Error(`bun lint did not exit normally: ${stderr}`);
+  }
+  let parsed: BunLintJsonOutput;
   try {
-    parsed = stdout.length > 0 ? (JSON.parse(stdout) as OxlintJsonOutput) : { diagnostics: [] };
+    parsed = stdout.length > 0 ? (JSON.parse(stdout) as BunLintJsonOutput) : { diagnostics: [] };
   } catch (error) {
-    throw new Error(
-      `oxlint output was not valid JSON (exit ${proc.exitCode}): ${stdout}\n${stderr}`,
-      {
-        cause: error,
-      },
-    );
+    throw new Error(`bun lint output was not valid JSON (exit ${exitCode}): ${stdout}\n${stderr}`, {
+      cause: error,
+    });
   }
 
-  const byFile = new Map<string, OxlintDiagnostic[]>();
+  const byFile = new Map<string, BunLintDiagnostic[]>();
   for (const relPath of paths) {
     byFile.set(relPath, []);
   }
@@ -62,15 +70,16 @@ function runOxlintProbe(
     bucket.push(diag);
     byFile.set(filename, bucket);
   }
-  return byFile;
+  return { diagnostics: byFile, exitCode };
 }
 
 function expectEveryProbeBlocked(
-  results: ReadonlyMap<string, readonly OxlintDiagnostic[]>,
+  probe: LintProbeResult,
   expectations: Readonly<Record<string, readonly RegExp[]>>,
 ): void {
+  expect(probe.exitCode).not.toBe(0);
   for (const [relPath, patterns] of Object.entries(expectations)) {
-    const diagnostics = results.get(relPath) ?? [];
+    const diagnostics = probe.diagnostics.get(relPath) ?? [];
     expect(diagnostics.length).toBeGreaterThan(0);
     const messages = diagnostics.map((d) => `${d.message}\n${d.help ?? ""}`).join("\n");
     for (const pattern of patterns) {
@@ -79,12 +88,12 @@ function expectEveryProbeBlocked(
   }
 }
 
-describe("R-1 four-level .oxlintrc.json guardrails", () => {
+describe("R-1 four-level Bun lint guardrails", () => {
   let sandboxDir = "";
 
   beforeAll(() => {
-    sandboxDir = mkdtempSync(join(tmpdir(), "takten-oxlint-guardrails-"));
-    cpSync(OXLINT_CONFIG, join(sandboxDir, ".oxlintrc.json"));
+    sandboxDir = mkdtempSync(join(tmpdir(), "takten-bun-lint-guardrails-"));
+    cpSync(LINT_CONFIG, join(sandboxDir, ".oxlintrc.json"));
   });
 
   afterAll(() => {
@@ -103,15 +112,21 @@ describe("R-1 four-level .oxlintrc.json guardrails", () => {
       "src/g1-clean.ts": "export const add = (a: number, b: number) => a + b;\n",
     };
 
-    const results = runOxlintProbe(sandboxDir, probes);
-    expectEveryProbeBlocked(results, {
+    const probe = runLintProbe(sandboxDir, probes);
+    expectEveryProbeBlocked(probe, {
       "src/g1-localstorage.ts": [/localStorage/, /Context\.Service/],
       "src/g1-fetch.ts": [/fetch/, /Context\.Service/],
       "src/g1-wx.ts": [/wx/, /Context\.Service/],
       "src/g1-timeout.ts": [/setTimeout/, /Context\.Service/],
       "src/g1-bans.ts": [/zod/, /electrobun/],
     });
-    expect(results.get("src/g1-clean.ts")).toEqual([]);
+    expect(probe.diagnostics.get("src/g1-clean.ts")).toEqual([]);
+
+    const clean = runLintProbe(sandboxDir, {
+      "src/g1-clean.ts": probes["src/g1-clean.ts"],
+    });
+    expect(clean.diagnostics.get("src/g1-clean.ts")).toEqual([]);
+    expect(clean.exitCode).toBe(0);
   });
 
   it("G2 blocks Date.now, Math.random, effect imports, inherited G1 side effects, and zod/electrobun in sim/systems", () => {
@@ -125,8 +140,8 @@ describe("R-1 four-level .oxlintrc.json guardrails", () => {
       "src/sim/g2-bans.ts": "import 'zod';\nimport 'electrobun';\nexport const n = 0;\n",
     };
 
-    const results = runOxlintProbe(sandboxDir, probes);
-    expectEveryProbeBlocked(results, {
+    const probe = runLintProbe(sandboxDir, probes);
+    expectEveryProbeBlocked(probe, {
       "src/systems/g2-datenow.ts": [/Date\.now/],
       "src/sim/g2-random.ts": [/Math\.random/],
       "src/systems/g2-effect.ts": [/effect/],
@@ -146,8 +161,8 @@ describe("R-1 four-level .oxlintrc.json guardrails", () => {
         "import 'zod';\nimport 'electrobun';\nexport const handler = 1;\n",
     };
 
-    const results = runOxlintProbe(sandboxDir, probes);
-    expectEveryProbeBlocked(results, {
+    const probe = runLintProbe(sandboxDir, probes);
+    expectEveryProbeBlocked(probe, {
       "src/server/handlers/g3-db.ts": [/bun:sqlite/, /Context\.Service/],
       "src/server/handlers/g3-redis.ts": [/ioredis/, /Context\.Service/],
       "src/server/handlers/g3-globals.ts": [/Bun/, /Context\.Service/, /fetch/, /Date\.now/],
@@ -165,16 +180,16 @@ describe("R-1 four-level .oxlintrc.json guardrails", () => {
         "import 'zod';\nimport 'electrobun';\nexport const x = 1;\n",
     };
 
-    const results = runOxlintProbe(sandboxDir, probes);
-    expect(results.get("src/adapters/g4-ok.ts")).toEqual([]);
-    expect(results.get("src/server/main.ts")).toEqual([]);
-    expectEveryProbeBlocked(results, {
+    const probe = runLintProbe(sandboxDir, probes);
+    expect(probe.diagnostics.get("src/adapters/g4-ok.ts")).toEqual([]);
+    expect(probe.diagnostics.get("src/server/main.ts")).toEqual([]);
+    expectEveryProbeBlocked(probe, {
       "src/adapters/g4-bans.ts": [/zod/, /electrobun/],
       "src/server/g4-main-check/bans-proxy.ts": [/zod/, /electrobun/],
     });
 
     // Also verify src/server/main.ts itself still bans zod & electrobun when imported there.
-    const mainWithBans = runOxlintProbe(sandboxDir, {
+    const mainWithBans = runLintProbe(sandboxDir, {
       "src/server/main.ts": "import 'zod';\nimport 'electrobun';\nexport const main = 1;\n",
     });
     expectEveryProbeBlocked(mainWithBans, {
@@ -182,7 +197,7 @@ describe("R-1 four-level .oxlintrc.json guardrails", () => {
     });
 
     // Restore clean src/server/main.ts probe afterwards.
-    runOxlintProbe(sandboxDir, {
+    runLintProbe(sandboxDir, {
       "src/server/main.ts": "export const main = 1;\n",
     });
 

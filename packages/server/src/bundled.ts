@@ -226,6 +226,7 @@ export function createBundledServer<O extends BundledServerOptions>(
     const bunServer = Bun.serve<WsSocketData>({
       hostname,
       port,
+      development: process.env.NODE_ENV !== "production",
       fetch(request, server) {
         let pathname: string;
         try {

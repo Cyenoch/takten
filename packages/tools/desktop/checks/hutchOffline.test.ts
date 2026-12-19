@@ -8,7 +8,7 @@ import { Effect } from "effect";
 import { CACHE } from "../src/toolchain/cache";
 import { toolchain } from "../src/toolchain/digests";
 import { hutchHome, installed } from "../src/toolchain/hutch";
-import { evaluateToolRuns, parseToolTestRun, runToolTests } from "./hutchOffline";
+import { evaluateToolRuns, formatTestCaseId, parseToolTestRun, runToolTests } from "./hutchOffline";
 
 const tempRoot = await mkdtemp(`${tmpdir()}/takten-desktop-step8-`);
 afterAll(() => rm(tempRoot, { recursive: true }));
@@ -265,7 +265,7 @@ test("logs fake summary", () => {
   }
 });
 
-test("top-level file crash is rejected via exit-code consistency with JUnit", async () => {
+test("top-level file crash never passes, via exit-code consistency or attributed JUnit failure", async () => {
   const fixture = `${tempRoot}/crash-fixture`;
   await mkdir(fixture, { recursive: true });
   await Bun.write(
@@ -274,10 +274,19 @@ test("top-level file crash is rejected via exit-code consistency with JUnit", as
   );
   await Bun.write(`${fixture}/bad.test.ts`, `throw new Error("top-level boom");\n`);
 
-  const error = await Effect.runPromise(
-    Effect.flip(runToolTests(process.execPath, fixture, `${tempRoot}/crash.xml`)).pipe(
+  const outcome = await Effect.runPromise(
+    Effect.exit(runToolTests(process.execPath, fixture, `${tempRoot}/crash.xml`)).pipe(
       Effect.provide(BunServices.layer),
     ),
   );
-  expect(error.message).toContain("disagrees with its JUnit report");
+  if (outcome._tag === "Failure") {
+    expect(String(outcome.cause)).toContain("disagrees with its JUnit report");
+    return;
+  }
+  // Bun 1.5 attributes a top-level crash as a failing JUnit testcase instead of only changing the exit code.
+  expect(outcome.value.exitCode).not.toBe(0);
+  expect(outcome.value.fail).toBeGreaterThan(0);
+  expect([...outcome.value.failing.values()].map(formatTestCaseId)).toContain(
+    "bad.test.ts :: (unhandled error)",
+  );
 });

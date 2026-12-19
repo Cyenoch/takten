@@ -6,7 +6,7 @@ Delegates directly to `@takten/cli`.
 
 ## Usage
 
-Requires [Bun](https://bun.sh) (`>=1.4.5`):
+Requires [Bun](https://bun.sh) (`>=1.5.0`):
 
 ```bash
 bunx takten@alpha new my-game
