@@ -2301,8 +2301,12 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
                 window.__electrobunSendToHost({ _tag: "OpenLauncher", extra: 1 });
                 window.__electrobunSendToHost("OpenLauncher");
               })()`);
-              await drainBridgeOutbox(editorRecord);
-              await Bun.sleep(40);
+              // Preload posts from a timer, so keep draining through the settle window.
+              const forgedSettleDeadline = Date.now() + 40;
+              while (Date.now() < forgedSettleDeadline) {
+                await drainBridgeOutbox(editorRecord);
+                await Bun.sleep(10);
+              }
               expect(bridgedWindows).toHaveLength(1);
 
               // 4. Press `Ctrl+Shift+P` inside the REAL editor page DOM -> automatically traverses the real
@@ -2324,7 +2328,9 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
 
               const launcherOpenDeadline = Date.now() + 15_000;
               while (bridgedWindows.length < 2 && Date.now() < launcherOpenDeadline) {
-                await Bun.sleep(20);
+                // Preload delivers host messages from a timer, so keep draining while waiting.
+                await drainBridgeOutbox(editorRecord);
+                if (bridgedWindows.length < 2) await Bun.sleep(20);
               }
               expect(bridgedWindows).toHaveLength(2);
               const launcherRecord = bridgedWindows[1]!;
