@@ -11,6 +11,8 @@ import {
 import { join } from "node:path";
 import { logger } from "@takten/log";
 
+import { setWatchCatchUpPending } from "./watchDiagnostics";
+
 const log = logger("watch");
 
 const SETTLE_MS = 50;
@@ -50,12 +52,14 @@ function catchUpFrom(generation: number, step: number, sinceMs: number): void {
   catchUpTimer = setTimeout(() => {
     if (!isCurrent(generation)) return;
     catchUpTimer = undefined;
+    setWatchCatchUpPending(false);
     // Not those that a catch-up opens: they have just looked at the disk.
     for (const catchUp of Array.from(catchUps)) {
       if (catchUps.has(catchUp)) catchUp();
     }
     catchUpFrom(generation, step + 1, at);
   }, at - sinceMs);
+  setWatchCatchUpPending(true);
   // Nothing waits for it: a process that is done ends.
   catchUpTimer.unref();
 }
@@ -73,6 +77,7 @@ function watchersChanged(): void {
   catchUpGeneration += 1;
   clearTimeout(catchUpTimer);
   catchUpTimer = undefined;
+  setWatchCatchUpPending(false);
   catchUpFrom(catchUpGeneration, 0, 0);
 }
 
@@ -120,9 +125,6 @@ function listenTo(
     watchersChanged();
   };
 }
-
-/** How many catch-ups are scheduled: none, or the next one. For tests of the schedule. */
-export const pendingCatchUps = (): number => (catchUpTimer === undefined ? 0 : 1);
 
 const isIgnoredEntry = (
   parentRel: string,

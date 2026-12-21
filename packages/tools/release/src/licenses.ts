@@ -1,16 +1,15 @@
-import {
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { extname, resolve } from "node:path";
 import { scanAssets } from "@takten/build";
-import { configFile, ENGINE_ROOT, matchesAny, type Project } from "@takten/tools-host";
-import { Effect, FileSystem } from "effect";
+import {
+  configFile,
+  ENGINE_ROOT,
+  matchesAny,
+  readContainedFileUtf8,
+  resolveContainedFileResult,
+  type Project,
+} from "@takten/tools-host";
+import { Effect, FileSystem, Result } from "effect";
 
 import { dependenciesOf, type Dependency } from "./dependencies";
 import { errorMessage, LicensesError, type ReleaseError } from "./errors";
@@ -29,72 +28,45 @@ const FONTS = new Set([".ttf", ".otf", ".woff", ".woff2"]);
 const section = (title: string, texts: readonly string[]): string =>
   [title, "=".repeat(title.length), ...texts.map((text) => text.trim())].join("\n\n");
 
-const isInsideRoot = (root: string, candidate: string): boolean => {
-  const rel = relative(root, candidate);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-};
-
 const projectText = (project: Project, file: string) =>
   Effect.gen(function* () {
-    const normalized = file.replaceAll("\\", "/");
-    const full = resolve(project.root, normalized);
-    if (!isInsideRoot(project.root, full)) {
-      return yield* new LicensesError({
-        reason: `${configFile(project.root)} names the licence file ${file}, which resolves outside the project root`,
-      });
-    }
-    const info = yield* Effect.try({
-      try: () => lstatSync(full),
-      catch: (cause) => cause,
-    }).pipe(
-      Effect.catch((cause) =>
-        (cause as NodeJS.ErrnoException).code === "ENOENT"
-          ? Effect.succeed(undefined)
-          : Effect.fail(
-              new LicensesError({
-                reason: `cannot inspect ${full}: ${errorMessage(cause)}`,
-                cause,
-              }),
-            ),
-      ),
-    );
-    if (info === undefined) {
-      return yield* new LicensesError({
-        reason: `${configFile(project.root)} names the licence file ${file}, which is missing or empty`,
-      });
-    }
-    if (info.isSymbolicLink()) {
-      return yield* new LicensesError({
-        reason: `${configFile(project.root)} names the licence file ${file}, refusing symbolic link`,
-      });
-    }
-    if (!info.isFile()) {
-      return yield* new LicensesError({
-        reason: `${configFile(project.root)} names the licence file ${file}, which must be a regular file`,
-      });
-    }
-    const { rootReal, realFull } = yield* Effect.try({
-      try: () => ({ rootReal: realpathSync(project.root), realFull: realpathSync(full) }),
-      catch: (cause) =>
-        new LicensesError({ reason: `cannot inspect ${full}: ${errorMessage(cause)}`, cause }),
+    const resolved = resolveContainedFileResult(project.root, file, {
+      allowBackslash: true,
+      field: "licenses",
     });
-    const rel = relative(project.root, full);
-    if (realFull !== join(rootReal, rel) || !isInsideRoot(rootReal, realFull)) {
+    if (Result.isFailure(resolved)) {
+      const { reason, details } = resolved.failure;
+      if (reason === "not-found") {
+        return yield* new LicensesError({
+          reason: `${configFile(project.root)} names the licence file ${file}, which is missing or empty`,
+        });
+      }
+      if (reason === "symlink-path") {
+        return yield* new LicensesError({
+          reason: `${configFile(project.root)} names the licence file ${file}, refusing symbolic link`,
+        });
+      }
+      if (reason === "outside-root") {
+        return yield* new LicensesError({
+          reason: `${configFile(project.root)} names the licence file ${file}, which resolves outside the project root`,
+        });
+      }
+      if (reason === "not-a-file") {
+        return yield* new LicensesError({
+          reason: `${configFile(project.root)} names the licence file ${file}, which must be a regular file`,
+        });
+      }
       return yield* new LicensesError({
-        reason: `${configFile(project.root)} names the licence file ${file}, which resolves outside the project root or traverses a symbolic link`,
+        reason: `cannot inspect ${file}: ${details}`,
       });
     }
     const raw = yield* Effect.try({
-      try: () => {
-        const fd = openSync(realFull, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-        try {
-          return readFileSync(fd, "utf8");
-        } finally {
-          closeSync(fd);
-        }
-      },
+      try: () => readContainedFileUtf8(resolved.success.realPath),
       catch: (cause) =>
-        new LicensesError({ reason: `cannot read ${full}: ${errorMessage(cause)}`, cause }),
+        new LicensesError({
+          reason: `cannot read ${resolved.success.absPath}: ${errorMessage(cause)}`,
+          cause,
+        }),
     });
     const text = raw.trim();
     if (text !== "") return text;

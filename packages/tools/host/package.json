@@ -63,6 +63,7 @@
     "@babel/parser": "7.29.17",
     "@takten/i18n": "workspace:*",
     "@takten/log": "workspace:*",
+    "@takten/tables": "workspace:*",
     "effect": "4.2.0",
     "typescript": "7.1.2"
   },

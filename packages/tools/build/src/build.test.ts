@@ -1082,8 +1082,8 @@ ${GAME}`;
 });
 
 test("the code hash of a project is the same in every folder", async () => {
-  const hash = async (name: string) => {
-    const ctx = await newProject(name, [], {});
+  const hash = async (folder: string) => {
+    const ctx = await newProject(folder, [], {}, { name: "same-project" });
     await ctx.build.generate();
     return (await hashCode(ctx.project.current)).hash;
   };
@@ -2358,7 +2358,7 @@ import { Transform2D } from "@takten/transform";
 export const spawn = (app) => {
   const prefabs = loadPrefabs(prefabFiles, documents, { components: app.components, relations: app.relations, names, resolveAsset(kind, path) { if (kind !== "texture" || path !== "unit.png") throw new Error("unexpected asset"); return 7; } });
   return () => {
-    const { root } = spawnPrefab(app, prefabs.unit, undefined, undefined, { sceneMember: false });
+    const { root } = spawnPrefab(app, prefabs.unit, undefined, undefined, { ownership: "caller" });
     app.world.flush();
     console.log(app.world.getField(root, Transform2D, "x"), app.world.getField(root, Sprite, "texture"), documents["rooms/cave.scene"].entities[0].id);
   };

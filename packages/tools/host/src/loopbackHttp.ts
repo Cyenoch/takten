@@ -394,6 +394,7 @@ export function readBoundedBodyBytes(
           ),
         );
     }, timeoutMs);
+    timer.unref?.();
 
     const pump = (): void => {
       reader

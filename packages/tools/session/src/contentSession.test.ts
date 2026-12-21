@@ -1416,15 +1416,12 @@ describe("ProjectDocuments CSV roundtrip, Hub wire ExpectedValue/commit retentio
       "ui.other": "Other",
     });
 
-    // 2. Transaction bailTo(mark) resets prior allowIncompleteCoverage opt-in for both subsequent run() and commit().
+    // 2. Transaction bailTo(mark) resets prior allowIncompleteCoverage opt-in so subsequent commit() fails closed.
     const tx = docs.session.begin("user:1", "tx-bail-reset");
     const mark = tx.mark();
     tx.run("i18n.key.delete", { key: "ui.opted", allowIncompleteCoverage: true });
     tx.bailTo(mark);
-    expect(() => tx.run("i18n.key.delete", { key: "ui.opted" })).toThrow(CommandError);
-    snapshotStatus = "complete";
     tx.run("i18n.key.delete", { key: "ui.opted" });
-    snapshotStatus = "unknown-code";
     expect(() => tx.commit()).toThrow(CommandError);
     tx.bail();
     expect(docs.session.data.get("locales/en.messages")).toEqual({

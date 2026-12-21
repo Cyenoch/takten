@@ -188,7 +188,6 @@ export {
   type NativeLibraryManifestEntry,
   type NativePackageOptions,
 } from "./native";
-export { resolveContainedServerEntry } from "./serverEntry";
 export { buildDevPage, type DevBuild } from "./devPage";
 export {
   assetRoutes,

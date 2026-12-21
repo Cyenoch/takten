@@ -1,4 +1,5 @@
 import { extractParamContract, parseMessage } from "@takten/i18n/compiler";
+import { CsvParseError, parseCsvRecords } from "@takten/tables/schema";
 import { Predicate, Schema } from "effect";
 
 import {
@@ -160,106 +161,43 @@ interface CsvParseOutput {
 }
 
 /**
- * RFC-4180 CSV parser preserving exact UTF-16 code unit spans and significant whitespace in
- * unquoted fields so `SpanMapSegment` jumps accurately to row `id` cells even when rows contain
- * quoted commas, escaped `""`, leading/trailing spaces, or CRLF.
+ * RFC-4180 CSV parser delegating to `@takten/tables/schema`'s canonical `parseCsvRecords`,
+ * preserving exact UTF-16 code unit spans and significant whitespace in unquoted fields.
  */
 export function parseCsvWithSpans(content: string): CsvParseOutput {
-  const rows: CsvCell[][] = [];
-  let row: CsvCell[] = [];
-  let i = content.charCodeAt(0) === 0xfeff ? 1 : 0;
-  const len = content.length;
-
-  while (i < len) {
-    const ch = content[i]!;
-    if (ch === "\r" || ch === "\n") {
-      if (row.length > 0) {
-        rows.push(row);
-        row = [];
-      }
-      if (ch === "\r" && content[i + 1] === "\n") i += 2;
-      else i += 1;
-      continue;
-    }
-
-    if (ch === '"') {
-      const start = i;
-      i += 1;
-      let value = "";
-      let closed = false;
-      while (i < len) {
-        const cur = content[i]!;
-        if (cur === '"') {
-          if (content[i + 1] === '"') {
-            value += '"';
-            i += 2;
-            continue;
-          }
-          i += 1;
-          closed = true;
-          break;
-        }
-        value += cur;
-        i += 1;
-      }
-      if (!closed) {
-        return {
-          rows,
-          error: {
-            start,
-            length: Math.max(1, len - start),
-            code: MAPPER_DIAGNOSTIC_CODES.parseError,
-            messageText: "Unterminated quoted CSV field",
-          },
-        };
-      }
-      const end = i;
-      row.push({ value, start, length: end - start, quoted: true });
-      while (i < len && (content[i] === " " || content[i] === "\t")) i += 1;
-      if (i < len) {
-        if (content[i] === ",") {
-          i += 1;
-          if (i === len || content[i] === "\r" || content[i] === "\n") {
-            row.push({ value: "", start: i, length: 0, quoted: false });
-          }
-        } else if (content[i] !== "\r" && content[i] !== "\n") {
-          return {
-            rows,
-            error: {
-              start: i,
-              length: 1,
-              code: MAPPER_DIAGNOSTIC_CODES.parseError,
-              messageText: `Unexpected character "${content[i]}" after quoted CSV field`,
-            },
-          };
-        }
-      }
-      continue;
-    }
-
-    // RFC-4180 §2 rule 4: spaces in unquoted fields are significant and MUST NOT be trimmed.
-    const start = i;
-    while (i < len && content[i] !== "," && content[i] !== "\r" && content[i] !== "\n") {
-      i += 1;
-    }
-    const raw = content.slice(start, i);
-    row.push({
-      value: raw,
-      start,
-      length: raw.length,
-      quoted: false,
+  try {
+    const records = parseCsvRecords(content, "<csv>", {
+      skipBlankLines: true,
+      allowSpacesAfterQuote: true,
+      allowUnquotedQuotes: true,
     });
-    if (i < len && content[i] === ",") {
-      i += 1;
-      if (i === len || content[i] === "\r" || content[i] === "\n") {
-        row.push({ value: "", start: i, length: 0, quoted: false });
-      }
+    const rows: CsvCell[][] = records.map((record) =>
+      record.values.map((value, idx) => {
+        const span = record.spans[idx]!;
+        return {
+          value,
+          start: span.start,
+          length: span.length,
+          quoted: span.quoted,
+        };
+      }),
+    );
+    return { rows };
+  } catch (error) {
+    if (error instanceof CsvParseError) {
+      const issue = error.issues[0];
+      return {
+        rows: [],
+        error: {
+          start: issue?.start ?? 0,
+          length: issue?.length ?? 1,
+          code: MAPPER_DIAGNOSTIC_CODES.parseError,
+          messageText: issue?.message ?? error.message,
+        },
+      };
     }
+    throw error;
   }
-  if (row.length > 0) {
-    rows.push(row);
-  }
-  return { rows };
 }
 
 export interface JsonKeySpan {

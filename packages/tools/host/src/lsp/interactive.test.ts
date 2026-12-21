@@ -201,7 +201,10 @@ describe("ProjectLsp interactive document lifecycle and providers", () => {
           }
 
           // 4. Crash-restart replays dirty unsaved buffer and increments lspGeneration!
-          yield* lsp.killServerForTest();
+          const pidBeforeKill = yield* lsp.currentPid();
+          if (pidBeforeKill !== null) {
+            process.kill(pidBeforeKill, "SIGKILL");
+          }
           const deadline = Date.now() + 10_000;
           while ((yield* SubscriptionRef.get(lsp.lspGeneration)) <= gen1) {
             if (Date.now() > deadline) throw new Error("Timed out waiting for LSP restart");

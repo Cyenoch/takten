@@ -1,9 +1,18 @@
-import { constants as fsConstants, lstatSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { Effect, Result, Schema } from "effect";
 
 import { ProblemError } from "./problems";
+import type { Target } from "./project";
 import { hasControlChar } from "./pure";
 
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
@@ -169,7 +178,8 @@ export function resolveContainedFileResult(
 
   if (!allowSymlinks) {
     let cursor = rootReal;
-    for (const segment of segments) {
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i]!;
       cursor = join(cursor, segment);
       let info;
       try {
@@ -196,6 +206,16 @@ export function resolveContainedFileResult(
             "symlink-path",
             rawRelPath,
             `refusing symbolic link at "${cursor}"`,
+            field,
+          ),
+        );
+      }
+      if (i < segments.length - 1 && !info.isDirectory()) {
+        return Result.fail(
+          makeContainedError(
+            "not-a-directory",
+            rawRelPath,
+            `parent segment "${cursor}" is not a directory`,
             field,
           ),
         );
@@ -299,6 +319,31 @@ export function resolveContainedFile(
 }
 
 /**
+ * Reads a verified regular file via `openSync(path, O_RDONLY | O_NOFOLLOW)` so symlink swaps
+ * between containment validation and read fail closed with `ELOOP`.
+ */
+export function readContainedFileBytes(realPath: string): Buffer {
+  const fd = openSync(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Reads a verified UTF-8 regular file via `openSync(path, O_RDONLY | O_NOFOLLOW)`.
+ */
+export function readContainedFileUtf8(realPath: string): string {
+  const fd = openSync(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Resolves and validates a configured `server.<field>` entry (`entry`, `workerEntry`, etc.)
  * strictly inside `project.root` via canonical realpath containment and `isFile()` checks,
  * throwing a structured `ProblemError` matching `@takten/build` conventions on failure.
@@ -307,9 +352,12 @@ export function resolveContainedServerEntry(
   project: { readonly root: string },
   field: string,
   relEntry: string,
+  target?: Target,
 ): string {
+  const targetField = target !== undefined ? { target } : {};
   const res = resolveContainedFileResult(project.root, relEntry, {
     allowSymlinks: true,
+    allowBackslash: true,
     field: `server.${field}`,
   });
   if (Result.isSuccess(res)) {
@@ -321,6 +369,7 @@ export function resolveContainedServerEntry(
       {
         severity: "error",
         code: "project",
+        ...targetField,
         file: relEntry,
         message: `server entry does not exist: ${relEntry}`,
       },
@@ -331,6 +380,7 @@ export function resolveContainedServerEntry(
       {
         severity: "error",
         code: "project",
+        ...targetField,
         file: "takten.json",
         path: `/server/${field}`,
         message: `server.${field} resolves outside the project root`,
@@ -342,6 +392,7 @@ export function resolveContainedServerEntry(
       {
         severity: "error",
         code: "project",
+        ...targetField,
         file: relEntry,
         message: `server.${field} must point to a file`,
       },
@@ -351,6 +402,7 @@ export function resolveContainedServerEntry(
     {
       severity: "error",
       code: "project",
+      ...targetField,
       file: "takten.json",
       path: `/server/${field}`,
       message: `server.${field} is invalid: ${err.details}`,

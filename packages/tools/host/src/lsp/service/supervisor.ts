@@ -139,7 +139,6 @@ export interface LspSupervisor {
   readonly applyControlledConfig: () => Effect.Effect<AppliedControlledConfig, LspProtocolError>;
   readonly start: (hooks: SupervisorLifecycleHooks) => Effect.Effect<void, never, Scope.Scope>;
   readonly currentPid: () => Effect.Effect<number | null>;
-  readonly killServerForTest: () => Effect.Effect<void>;
 }
 
 const mapDiskError = (error: DiskSnapshotError | LspExecutableError) =>
@@ -943,11 +942,6 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
   const currentPid = () =>
     Ref.get(activeRef).pipe(Effect.map((active) => active?.transport.pid ?? null));
 
-  const killServerForTest = Effect.fn("ProjectLsp.killServerForTest")(function* () {
-    const current = yield* Ref.get(activeRef);
-    if (current) yield* current.transport.kill();
-  });
-
   return {
     state,
     contentMapperStatus,
@@ -970,6 +964,5 @@ export const createLspSupervisor = Effect.fnUntraced(function* (
     applyControlledConfig,
     start,
     currentPid,
-    killServerForTest,
   };
 });

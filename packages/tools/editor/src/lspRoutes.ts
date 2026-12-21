@@ -304,8 +304,8 @@ export interface LspController {
   readonly activeManagedBuffers: () => ReadonlyMap<string, string>;
   /** Shared server-minted save receipt registry for HTTP + WS saves. */
   readonly saveReceipts: SaveReceiptRegistry;
-  /** Forces the underlying `tsc --lsp` child to terminate (for crash-restart integration tests). */
-  readonly killServerForTest: () => Promise<void>;
+  /** Current language server child PID if running. */
+  readonly currentPid: () => Promise<number | null>;
 }
 
 export interface LspRoutesOptions {
@@ -521,9 +521,8 @@ export const mountLspRoutes = ({
       await runPromise(lsp.setReferenceScanContext(context), { signal: shutdown.signal });
     };
 
-    const killServerForTest = async (): Promise<void> => {
-      await runPromise(lsp.killServerForTest());
-    };
+    const currentPid = async (): Promise<number | null> =>
+      runPromise(lsp.currentPid(), { signal: shutdown.signal });
 
     const documentState = async (file: string): Promise<LspDocState> =>
       runPromise(lsp.documentState(file), { signal: shutdown.signal });
@@ -577,7 +576,7 @@ export const mountLspRoutes = ({
       dirtyManagedBuffers: () => lsp.dirtyManagedBuffers(),
       activeManagedBuffers,
       saveReceipts,
-      killServerForTest,
+      currentPid,
     };
     onReady?.(controller);
 

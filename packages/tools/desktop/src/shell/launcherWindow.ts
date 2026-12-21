@@ -1,4 +1,12 @@
-import { timingSafeEqual } from "node:crypto";
+import {
+  DEFAULT_LOOPBACK_BODY_MAX_BYTES,
+  DEFAULT_LOOPBACK_BODY_TIMEOUT_MS,
+  hasValidLoopbackBearerToken,
+  LOOPBACK_SECURITY_HEADERS,
+  readBoundedBodyText,
+  refuseLoopbackOrigin,
+  refuseNonLoopbackHost,
+} from "@takten/tools-host/loopbackHttp";
 import { Cause, Effect, Exit, Option, Queue, Redacted, Result, Scope } from "effect";
 
 import { decodeLauncherRequest, type LauncherRequest } from "../launcherProtocol";
@@ -10,10 +18,11 @@ import { isValidNormalFrame, UsedPorts } from "./serviceWindow";
 import { lockedWindow, trafficLightOffsetForBarHeight } from "./windows";
 
 export const LAUNCHER_WINDOW_TITLE = "Takten — Project Launcher";
-export const MAX_LAUNCHER_RPC_BYTES = 64 * 1024;
+export const MAX_LAUNCHER_RPC_BYTES = DEFAULT_LOOPBACK_BODY_MAX_BYTES;
 export const MAX_PENDING_LAUNCHER_RPCS = 32;
 export const DEFAULT_LAUNCHER_IDLE_TIMEOUT_SECONDS = 10;
-export const DEFAULT_LAUNCHER_BODY_TIMEOUT_MS = 5_000;
+export const DEFAULT_LAUNCHER_BODY_TIMEOUT_MS = DEFAULT_LOOPBACK_BODY_TIMEOUT_MS;
+const LAUNCHER_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,200}$/;
 const PORT_ATTEMPTS = 10;
 
 export interface LauncherWindowHandle {
@@ -27,139 +36,13 @@ interface PendingRpcCall {
   readonly resolve: (response: Response) => void;
 }
 
-type BodyReadResult =
-  | { readonly ok: true; readonly text: string }
-  | { readonly ok: false; readonly reason: "invalid_header" | "too_large" | "timeout" | "failed" };
-
-const SECURITY_HEADERS: Record<string, string> = {
-  "Cache-Control": "no-store",
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-};
-
 function jsonResponse(status: number, payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
-      ...SECURITY_HEADERS,
+      ...LOOPBACK_SECURITY_HEADERS,
       "Content-Type": "application/json; charset=utf-8",
     },
-  });
-}
-
-function isSingleCleanHeaderValue(value: string | null): value is string {
-  if (value === null || value.length === 0 || value.includes(",")) return false;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
-}
-
-function hasMatchingBearerToken(authHeader: string | null, expectedToken: string): boolean {
-  if (!isSingleCleanHeaderValue(authHeader)) return false;
-  if (!/^Bearer [A-Za-z0-9_-]{16,200}$/.test(authHeader)) return false;
-  const supplied = authHeader.slice("Bearer ".length);
-  const a = Buffer.from(supplied, "utf8");
-  const b = Buffer.from(expectedToken, "utf8");
-  if (a.byteLength !== b.byteLength) return false;
-  return timingSafeEqual(a, b);
-}
-
-function readBoundedUtf8(
-  request: Request,
-  maxBytes: number,
-  timeoutMs: number,
-): Promise<BodyReadResult> {
-  const declaredLength = request.headers.get("content-length");
-  const transferEncoding = request.headers.get("transfer-encoding");
-  if (declaredLength !== null && transferEncoding !== null) {
-    return Promise.resolve({ ok: false, reason: "invalid_header" });
-  }
-  if (transferEncoding !== null) {
-    if (
-      !isSingleCleanHeaderValue(transferEncoding) ||
-      transferEncoding.trim().toLowerCase() !== "chunked"
-    ) {
-      return Promise.resolve({ ok: false, reason: "invalid_header" });
-    }
-  }
-  if (declaredLength !== null) {
-    if (!/^\d+$/.test(declaredLength)) {
-      return Promise.resolve({ ok: false, reason: "invalid_header" });
-    }
-    const parsedLen = Number(declaredLength);
-    if (!Number.isSafeInteger(parsedLen) || parsedLen < 0) {
-      return Promise.resolve({ ok: false, reason: "invalid_header" });
-    }
-    if (parsedLen > maxBytes) {
-      return Promise.resolve({ ok: false, reason: "too_large" });
-    }
-  }
-  if (request.body === null) return Promise.resolve({ ok: true, text: "" });
-
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let timedOut = false;
-
-  return new Promise<BodyReadResult>((resolve) => {
-    let settled = false;
-    const finish = (result: BodyReadResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        reader.releaseLock();
-      } catch {
-        // Reader may still be cancelling; ignore lock release race.
-      }
-      resolve(result);
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      reader
-        .cancel()
-        .catch(() => {})
-        .finally(() => finish({ ok: false, reason: "timeout" }));
-    }, timeoutMs);
-
-    const pump = (): void => {
-      reader
-        .read()
-        .then(({ done, value }) => {
-          if (timedOut || settled) return;
-          if (done) {
-            const merged = new Uint8Array(total);
-            let offset = 0;
-            for (const chunk of chunks) {
-              merged.set(chunk, offset);
-              offset += chunk.byteLength;
-            }
-            finish({
-              ok: true,
-              text: new TextDecoder("utf-8", { fatal: false }).decode(merged),
-            });
-            return;
-          }
-          total += value.byteLength;
-          if (total > maxBytes) {
-            reader
-              .cancel()
-              .catch(() => {})
-              .finally(() => finish({ ok: false, reason: "too_large" }));
-            return;
-          }
-          chunks.push(value);
-          pump();
-        })
-        .catch(() => {
-          finish({ ok: false, reason: timedOut ? "timeout" : "failed" });
-        });
-    };
-
-    pump();
   });
 }
 
@@ -228,12 +111,7 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
                 });
               }
 
-              const hostHeader = request.headers.get("host");
-              if (
-                !isSingleCleanHeaderValue(hostHeader) ||
-                hostHeader !== expectedHost ||
-                url.host !== expectedHost
-              ) {
+              if (refuseNonLoopbackHost(request, expectedOrigin) !== null) {
                 return jsonResponse(403, {
                   ok: false,
                   error: { code: "ForbiddenHost", message: "Non-local host access denied" },
@@ -244,7 +122,7 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
                 return new Response(LAUNCHER_HTML, {
                   status: 200,
                   headers: {
-                    ...SECURITY_HEADERS,
+                    ...LOOPBACK_SECURITY_HEADERS,
                     "Content-Security-Policy": LAUNCHER_CSP,
                     "Content-Type": "text/html; charset=utf-8",
                   },
@@ -255,21 +133,24 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
                 return new Response(LAUNCHER_SCRIPT, {
                   status: 200,
                   headers: {
-                    ...SECURITY_HEADERS,
+                    ...LOOPBACK_SECURITY_HEADERS,
                     "Content-Type": "text/javascript; charset=utf-8",
                   },
                 });
               }
 
               if (request.method === "POST" && url.pathname === "/rpc") {
-                const originHeader = request.headers.get("origin");
-                if (!isSingleCleanHeaderValue(originHeader) || originHeader !== expectedOrigin) {
+                if (refuseLoopbackOrigin(request, expectedOrigin) !== null) {
                   return jsonResponse(403, {
                     ok: false,
                     error: { code: "ForbiddenOrigin", message: "Forbidden request origin" },
                   });
                 }
-                if (!hasMatchingBearerToken(request.headers.get("authorization"), rawSecret)) {
+                if (
+                  !hasValidLoopbackBearerToken(request, rawSecret, {
+                    tokenPattern: LAUNCHER_TOKEN_PATTERN,
+                  })
+                ) {
                   return jsonResponse(401, {
                     ok: false,
                     error: { code: "Unauthorized", message: "Unauthorized request" },
@@ -288,13 +169,12 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
 
                 activeRpcCount++;
                 try {
-                  const bodyRead = await readBoundedUtf8(
-                    request,
-                    MAX_LAUNCHER_RPC_BYTES,
-                    bodyReadTimeoutMs,
-                  );
-                  if (!bodyRead.ok) {
-                    if (bodyRead.reason === "too_large") {
+                  const bodyRead = await readBoundedBodyText(request, {
+                    maxBytes: MAX_LAUNCHER_RPC_BYTES,
+                    timeoutMs: bodyReadTimeoutMs,
+                  });
+                  if (Result.isFailure(bodyRead)) {
+                    if (bodyRead.failure.reason === "too_large") {
                       return jsonResponse(413, {
                         ok: false,
                         error: {
@@ -303,7 +183,7 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
                         },
                       });
                     }
-                    if (bodyRead.reason === "timeout") {
+                    if (bodyRead.failure.reason === "timeout") {
                       return jsonResponse(408, {
                         ok: false,
                         error: {
@@ -320,7 +200,7 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
 
                   let parsedJson: unknown;
                   try {
-                    parsedJson = JSON.parse(bodyRead.text);
+                    parsedJson = JSON.parse(bodyRead.success);
                   } catch {
                     return jsonResponse(400, {
                       ok: false,

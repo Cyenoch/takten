@@ -17,6 +17,7 @@ import {
   minimalToolEnv,
   ProjectServiceKey,
   readServicesEnv,
+  resolveContainedServerEntry,
   ServerServiceKey,
   ServiceProber,
   servicesUp,
@@ -49,7 +50,6 @@ import { bundleIncrementalUiModules, type DevUiHmrPlan } from "./hmrUi";
 import { runCancellablePromise } from "./output";
 import { RESUME, type HotSystemModuleChange, type HotUiModuleChange } from "./runtime/hotReload";
 import { resolveDevServerServices, type DevServerServices } from "./services";
-import { resolveContainedServerEntry } from "./serverEntry";
 import { bundleIncrementalSystemModules, type DevSystemHmrPlan } from "./systemHmr";
 import { upgradeUpstreamWebSocket, type WsUpstreamBridge } from "./wsProxy";
 

@@ -259,11 +259,6 @@ export class ProjectFiles {
     expected: string | null,
     options?: {
       readonly beforeSwap?: () => Promise<void> | void;
-      readonly renameAtomicAtImpl?: Parameters<
-        typeof writeProjectRegularFileAtomicAsync
-      >[3] extends { readonly renameAtomicAtImpl?: infer F } | undefined
-        ? F
-        : never;
     },
   ): Promise<void> {
     assertProjectPath(path);
@@ -277,10 +272,12 @@ export class ProjectFiles {
         if (this.bytes(path) !== null) throw new FileChangedError(path);
         return;
       }
-      await deleteProjectRegularFileAtomicAsync(this.root, path, there, {
-        ...(options?.beforeSwap ? { beforeSwap: options.beforeSwap } : {}),
-        ...(options?.renameAtomicAtImpl ? { renameAtomicAtImpl: options.renameAtomicAtImpl } : {}),
-      });
+      await deleteProjectRegularFileAtomicAsync(
+        this.root,
+        path,
+        there,
+        options?.beforeSwap ? { beforeSwap: options.beforeSwap } : undefined,
+      );
       return;
     }
 
@@ -294,7 +291,6 @@ export class ProjectFiles {
       maxBytes: MAX_CODE_FILE_BYTES * 16,
       requireWritable: true,
       ...(options?.beforeSwap ? { beforeSwap: options.beforeSwap } : {}),
-      ...(options?.renameAtomicAtImpl ? { renameAtomicAtImpl: options.renameAtomicAtImpl } : {}),
     });
     if (outcome.kind === "conflict") {
       throw new FileChangedError(path);

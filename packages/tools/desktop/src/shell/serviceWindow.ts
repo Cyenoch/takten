@@ -1,4 +1,5 @@
 import { logger } from "@takten/log";
+import { LOOPBACK_SECURITY_HEADERS, refuseNonLoopbackHost } from "@takten/tools-host/loopbackHttp";
 import { Context, Deferred, Duration, Effect, Exit, Option, Queue, Redacted, Scope } from "effect";
 
 import type { NativeAction } from "../protocol";
@@ -154,12 +155,6 @@ const sessionKeyOf = (ownerKey: string, token: Redacted.Redacted<string>): strin
 const LOADING_CSP =
   "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-const SECURITY_HEADERS: Record<string, string> = {
-  "Cache-Control": "no-store",
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-};
-
 function escapeHtml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
@@ -167,15 +162,6 @@ function escapeHtml(text: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
-}
-
-function isSingleCleanHeaderValue(value: string | null): value is string {
-  if (value === null || value.length === 0 || value.includes(",")) return false;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
 }
 
 /** Builds the Catppuccin Mocha (`#11111b` / `#1e1e2e`) cold-start loading page HTML (strict CSP, zero inline JS). */
@@ -507,7 +493,7 @@ const startLoadingServer = Effect.fnUntraced(function* (projectTitle: string) {
     const attemptScope = yield* Scope.fork(parent);
     const started = yield* Effect.acquireRelease(
       Effect.sync(() => {
-        let expectedHost = "";
+        let expectedOrigin = "";
         const instance = Bun.serve({
           hostname: "localhost",
           port: 0,
@@ -518,21 +504,20 @@ const startLoadingServer = Effect.fnUntraced(function* (projectTitle: string) {
             try {
               url = new URL(request.url);
             } catch {
-              return new Response("Bad Request", { status: 400, headers: SECURITY_HEADERS });
+              return new Response("Bad Request", {
+                status: 400,
+                headers: LOOPBACK_SECURITY_HEADERS,
+              });
             }
-            const hostHeader = request.headers.get("host");
-            if (
-              !isSingleCleanHeaderValue(hostHeader) ||
-              hostHeader !== expectedHost ||
-              url.host !== expectedHost
-            ) {
-              return new Response("Forbidden", { status: 403, headers: SECURITY_HEADERS });
+            const hostRefusal = refuseNonLoopbackHost(request, expectedOrigin);
+            if (hostRefusal !== null) {
+              return hostRefusal;
             }
             if (request.method === "GET" && url.pathname === "/") {
               return new Response(html, {
                 status: 200,
                 headers: {
-                  ...SECURITY_HEADERS,
+                  ...LOOPBACK_SECURITY_HEADERS,
                   "Content-Security-Policy": LOADING_CSP,
                   "Content-Type": "text/html; charset=utf-8",
                 },
@@ -542,17 +527,17 @@ const startLoadingServer = Effect.fnUntraced(function* (projectTitle: string) {
               return new Response(LOADING_SCRIPT, {
                 status: 200,
                 headers: {
-                  ...SECURITY_HEADERS,
+                  ...LOOPBACK_SECURITY_HEADERS,
                   "Content-Type": "text/javascript; charset=utf-8",
                 },
               });
             }
-            return new Response("Not Found", { status: 404, headers: SECURITY_HEADERS });
+            return new Response("Not Found", { status: 404, headers: LOOPBACK_SECURITY_HEADERS });
           },
         });
-        expectedHost = `localhost:${instance.port}`;
+        expectedOrigin = `http://localhost:${instance.port}`;
         return {
-          origin: `http://${expectedHost}`,
+          origin: expectedOrigin,
           port: String(instance.port),
           instance,
         };

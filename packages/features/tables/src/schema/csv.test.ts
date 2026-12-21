@@ -147,6 +147,8 @@ describe("RFC 4180 CSV parser and serializer", () => {
         {
           line: 4,
           columnOffset: 13,
+          start: 61,
+          length: 1,
           row: 1,
           message: 'Illegal character "t" after closing quote',
         },

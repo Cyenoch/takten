@@ -324,7 +324,12 @@ test("restarts the language server automatically after an unexpected crash", asy
       const lsp = yield* ProjectLsp;
       yield* lsp.ready;
       const pidBefore = yield* lsp.currentPid();
-      yield* lsp.killServerForTest();
+      if (pidBefore !== null) {
+        process.kill(pidBefore, "SIGKILL");
+        for (let i = 0; i < 400 && (yield* lsp.currentPid()) === pidBefore; i++) {
+          yield* Effect.promise(() => Bun.sleep(10));
+        }
+      }
       // Wait briefly for the supervisor to respawn tsc --lsp and handle a request.
       const symbols = yield* lsp.workspaceSymbols("Vital");
       const pidAfter = yield* lsp.currentPid();
@@ -856,7 +861,12 @@ test("component lookup shares the running LSP lifetime and recovers after killin
       const lsp = yield* ProjectLsp;
       const before = yield* lsp.findComponent("Vital");
       const pidBefore = yield* lsp.currentPid();
-      yield* lsp.killServerForTest();
+      if (pidBefore !== null) {
+        process.kill(pidBefore, "SIGKILL");
+        for (let i = 0; i < 400 && (yield* lsp.currentPid()) === pidBefore; i++) {
+          yield* Effect.promise(() => Bun.sleep(10));
+        }
+      }
       // Component lookup must reconnect its API session to the restarted LSP automatically.
       const after = yield* lsp.findComponent("Vital");
       const pidAfter = yield* lsp.currentPid();
@@ -2111,17 +2121,25 @@ test("restarts count within a sliding window of elapsed time: a tsc that ends af
         return yield* Effect.gen(function* () {
           const lsp = yield* ProjectLsp;
           yield* lsp.ready;
-          yield* lsp.killServerForTest();
+          const killRunningChild = Effect.gen(function* () {
+            const pid = yield* lsp.currentPid();
+            if (pid === null) return;
+            process.kill(pid, "SIGKILL");
+            for (let i = 0; i < 400 && (yield* lsp.currentPid()) === pid; i++) {
+              yield* Effect.promise(() => Bun.sleep(10));
+            }
+          });
+          yield* killRunningChild;
           // The successor serves: one restart within the window.
           yield* lsp.workspaceSymbols("Vital");
           // A whole window passes, and the wall clock is set back by an hour.
           shift.monotonicMs += 60_000;
           shift.wallMs -= 3_600_000;
-          yield* lsp.killServerForTest();
+          yield* killRunningChild;
           const afterWindow = yield* Effect.result(lsp.workspaceSymbols("Vital"));
           const stateAfterWindow = yield* SubscriptionRef.get(lsp.state);
           // A second end within the window is one too many.
-          yield* lsp.killServerForTest();
+          yield* killRunningChild;
           const withinWindow = yield* Effect.result(lsp.workspaceSymbols("Vital"));
           return {
             afterWindow,

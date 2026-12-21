@@ -10,6 +10,7 @@ import {
   ProblemError,
   problemsOf,
   ProjectServiceKey,
+  resolveContainedServerEntry,
   ScopedRegistry,
   writeIfChanged,
   type DuplicateRegistrationError,
@@ -78,7 +79,6 @@ import { playedByCode } from "./references";
 import { renderChoice, type RenderChoice } from "./renderChoice";
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
-import { resolveContainedServerEntry } from "./serverEntry";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
 import { miniGameSubpackageEntry, resolveCodeSubpackages } from "./subpackages";
 import {

@@ -1,12 +1,5 @@
-import {
-  closeSync,
-  constants as fsConstants,
-  lstatSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
-import { join, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { join } from "node:path";
 import { BuildServiceKey, loadAuthoring, withOneAuthoringEffect } from "@takten/build";
 import {
   applyMoves,
@@ -33,13 +26,15 @@ import {
 import { RequestError, type SessionClient } from "@takten/session/client";
 import {
   acquireLeaseScoped,
-  ensureEngineDirSafe,
+  ensureSafeEngineDirEffect,
   formatProblem,
-  writeEngineFileAtomic,
+  readContainedFileUtf8,
+  resolveContainedFileResult,
+  writeEngineFileAtomicEffect,
   type Problem,
   type ToolHost,
 } from "@takten/tools-host";
-import { Effect, JsonSchema, Option, Schema } from "effect";
+import { Effect, JsonSchema, Option, Result, Schema } from "effect";
 
 /** They cannot be taken back together with others when one of those fails. */
 const isAlone = (name: string) => FILE_COMMANDS.has(name);
@@ -156,56 +151,18 @@ function normalizeLedgerKey(key: string | undefined): string | undefined {
   return key;
 }
 
-function resolveLedgerPathForRead(root: string): string | undefined {
-  const rootReal = realpathSync(root);
-  const engineDir = join(rootReal, ".takten");
-  let dirInfo: ReturnType<typeof lstatSync>;
-  try {
-    dirInfo = lstatSync(engineDir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
-    throw new Error(
-      `[edit] INVALID_IDEMPOTENCY_LEDGER: refusing unsafe ".takten" directory at ${engineDir}`,
-    );
-  }
-  const realEngineDir = realpathSync(engineDir);
-  if (!realEngineDir.startsWith(`${rootReal}${sep}`)) {
-    throw new Error(`[edit] INVALID_IDEMPOTENCY_LEDGER: ".takten" resolves outside project root`);
-  }
-  const ledgerPath = join(realEngineDir, IDEMPOTENCY_FILE);
-  let fileInfo: ReturnType<typeof lstatSync>;
-  try {
-    fileInfo = lstatSync(ledgerPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
-    throw new Error(
-      `[edit] INVALID_IDEMPOTENCY_LEDGER: refusing unsafe ledger file at ${ledgerPath}`,
-    );
-  }
-  const realLedgerPath = realpathSync(ledgerPath);
-  if (realLedgerPath !== ledgerPath || !realLedgerPath.startsWith(`${realEngineDir}${sep}`)) {
-    throw new Error(`[edit] INVALID_IDEMPOTENCY_LEDGER: ledger resolves outside ".takten"`);
-  }
-  return realLedgerPath;
-}
-
 function readLedger(root: string): LedgerEntry[] {
-  const path = resolveLedgerPathForRead(root);
-  if (path === undefined) return [];
+  const resolved = resolveContainedFileResult(root, `.takten/${IDEMPOTENCY_FILE}`, {
+    field: "idempotency ledger",
+  });
+  if (Result.isFailure(resolved)) {
+    if (resolved.failure.reason === "not-found") return [];
+    throw new Error(`[edit] INVALID_IDEMPOTENCY_LEDGER: ${resolved.failure.details}`);
+  }
+  const path = resolved.success.realPath;
   let raw: string;
   try {
-    const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    try {
-      raw = readFileSync(fd, "utf8");
-    } finally {
-      closeSync(fd);
-    }
+    raw = readContainedFileUtf8(path);
   } catch (cause) {
     throw new Error(
       `[edit] INVALID_IDEMPOTENCY_LEDGER: cannot read ledger file at ${path}: ${(cause as Error).message}`,
@@ -250,11 +207,11 @@ function writeLedgerEffect(
   projectRealPath: string,
   entries: readonly LedgerEntry[],
 ): Effect.Effect<string, unknown> {
-  return writeEngineFileAtomic(
+  return writeEngineFileAtomicEffect(
     projectRealPath,
     IDEMPOTENCY_FILE,
     JSON.stringify({ entries: entries.slice(-MAX_LEDGER_ENTRIES) }),
-    0o600,
+    { mode: 0o600 },
   );
 }
 
@@ -484,7 +441,7 @@ export function applyEdit(host: ToolHost, edit: Edit): Effect.Effect<EditResult,
           try: () => realpathSync(project.root),
           catch: (cause) => cause,
         });
-        const engineDir = yield* ensureEngineDirSafe(projectRealPath);
+        const engineDir = yield* ensureSafeEngineDirEffect(projectRealPath);
         yield* acquireLeaseScoped(join(engineDir, IDEMPOTENCY_LOCK));
 
         const ledger = yield* Effect.try({

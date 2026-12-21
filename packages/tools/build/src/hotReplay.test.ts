@@ -188,7 +188,7 @@ test("dev snapshot resume notifies listeners once at the final step", async () =
 describe("R-15 hotReplay allowLayoutChange", () => {
   test("unchanged layout keeps fast snapshot and checkpoint recovery path", () => {
     const { recording, finalHash, finalPos } = recordSession(20);
-    const checkpoints = new ReplayCheckpoints({ interval: 5, capacity: 10 });
+    const checkpoints = new ReplayCheckpoints({ now: () => 0 });
 
     // First pass populates checkpoints; second pass with same layout should jump from checkpoint without re-running step 0.
     const { app: firstApp } = createHarness();
@@ -222,8 +222,8 @@ describe("R-15 hotReplay allowLayoutChange", () => {
     expect(second.kind).toBe("snapshot-replay");
     expect(second.step).toBe(12);
     expect(second.end).toBe(20);
-    // Restored from checkpoint at step 10, so only steps 10 and 11 executed (never replayed from step 0).
-    expect(executedSteps).toEqual([10, 11]);
+    // Restored directly from L0 hot checkpoint at step 12, so 0 steps re-executed (never replayed from step 0).
+    expect(executedSteps).toEqual([]);
     expect(second.masterInputs.steps).toHaveLength(20);
     expect(secondApp.world.get(entity, Position)).toEqual({ x: 12, y: 24 });
 
@@ -357,7 +357,7 @@ describe("R-15 hotReplay allowLayoutChange", () => {
     const cases = [
       {
         steps: 20,
-        createCheckpoints: () => new ReplayCheckpoints({ interval: 5, capacity: 10 }),
+        createCheckpoints: () => new ReplayCheckpoints({ now: () => 0 }),
         expectArchived: false,
       },
       {
@@ -431,7 +431,7 @@ describe("R-15 hotReplay allowLayoutChange", () => {
 
     // Even if a step throws mid-loop during cross-layout input-only replay, stale checkpoints are already cleared.
     const { recording: shortL1 } = recordSession(10);
-    const throwingCheckpoints = new ReplayCheckpoints({ interval: 5, capacity: 10 });
+    const throwingCheckpoints = new ReplayCheckpoints({ now: () => 0 });
     const { app: popApp } = createHarness();
     hotReplay(shortL1, popApp, {
       inputs: [Input],

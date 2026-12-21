@@ -891,10 +891,13 @@ export class Simulation {
   private throwLost(slot: number): never {
     const { poses, slots } = this;
     const at = POSE * slot;
-    const [dx, dy] = [poses[at]! - slots.pose[at]!, poses[at + 1]! - slots.pose[at + 1]!];
-    const speed = Math.hypot(poses[at + 3]!, poses[at + 4]!);
+    const dx = poses[at]! - slots.pose[at]!;
+    const dy = poses[at + 1]! - slots.pose[at + 1]!;
+    const vx = poses[at + 3]!;
+    const vy = poses[at + 4]!;
+    const speed = Math.sqrt(vx * vx + vy * vy);
     throw new Error(
-      `[physics2d-rapier] entity ${slots.bodyEntity[slot]} moved ${Math.hypot(dx, dy)} units in one step, at ${speed} units per second`,
+      `[physics2d-rapier] entity ${slots.bodyEntity[slot]} moved ${Math.sqrt(dx * dx + dy * dy)} units in one step, at ${speed} units per second`,
     );
   }
 

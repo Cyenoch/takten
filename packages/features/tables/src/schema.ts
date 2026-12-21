@@ -35,13 +35,17 @@ export {
   CsvParseError,
   escapeCsvCell,
   getCsvRowCellPositions,
+  parseCsvRecords,
   parseCsvTable,
   parseListCell,
   serializeCsvTable,
   serializeListCell,
   type CsvCellPosition,
+  type CsvCellSpan,
   type CsvIssue,
+  type CsvRecord,
   type CsvRowRecord,
+  type ParseCsvRecordsOptions,
 } from "./schema/csv";
 export {
   buildDatabaseMainSnapshot,

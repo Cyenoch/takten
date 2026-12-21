@@ -329,10 +329,8 @@ export interface ProjectLspService {
     docVersion: number,
     lspGeneration: number,
   ): Effect.Effect<LspVersionedOutcome<LspWorkspaceEdit | null>, LspError>;
-  /** Returns the current child PID if the language server is running (primarily for tests/observability). */
+  /** Returns the current child PID if the language server is running (for observability). */
   currentPid(): Effect.Effect<number | null>;
-  /** Forces the current language server child to terminate so supervision/restart can be verified. */
-  killServerForTest(): Effect.Effect<void>;
 }
 
 /**
@@ -518,7 +516,6 @@ export class ProjectLsp extends Context.Service<ProjectLsp, ProjectLspService>()
           prepareRename: providers.prepareRename,
           rename: providers.rename,
           currentPid: supervisor.currentPid,
-          killServerForTest: supervisor.killServerForTest,
         });
       }),
     );

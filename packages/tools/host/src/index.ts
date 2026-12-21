@@ -434,6 +434,8 @@ export {
   ContainedPathReason,
   ensureSafeEngineDir,
   ensureSafeEngineDirEffect,
+  readContainedFileBytes,
+  readContainedFileUtf8,
   resolveContainedFile,
   resolveContainedFileResult,
   resolveContainedServerEntry,

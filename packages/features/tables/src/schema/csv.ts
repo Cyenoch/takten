@@ -3,6 +3,10 @@ export interface CsvIssue {
   readonly column?: string;
   /** 1-based physical character column on `line`. */
   readonly columnOffset?: number;
+  /** 0-based UTF-16 code unit offset in the source text when available. */
+  readonly start?: number;
+  /** UTF-16 code unit length in the source text when available. */
+  readonly length?: number;
   /** 0-based data row index when the issue occurs on a non-header data record. */
   readonly row?: number;
   readonly message: string;
@@ -45,41 +49,88 @@ export function getCsvRowCellPositions(
   return cellPositionsByRecord.get(record);
 }
 
-interface RawCsvRecord {
-  readonly line: number;
-  readonly values: readonly string[];
-  readonly positions: readonly CsvCellPosition[];
+export interface CsvCellSpan extends CsvCellPosition {
+  /** 0-based UTF-16 code unit offset in the original CSV string. */
+  readonly start: number;
+  /** UTF-16 code unit length in the original CSV string (including surrounding quotes if quoted). */
+  readonly length: number;
+  /** Whether the cell was enclosed in RFC-4180 double quotes. */
+  readonly quoted: boolean;
 }
 
-function parseRawRecords(text: string, file: string): RawCsvRecord[] {
-  const input = text.startsWith("\uFEFF") ? text.slice(1) : text;
-  if (input === "" || input === "\n" || input === "\r\n" || input === "\r") {
-    throw new CsvParseError(file, [{ line: 1, columnOffset: 1, message: "Missing header row" }]);
+export interface CsvRecord {
+  readonly line: number;
+  readonly values: readonly string[];
+  readonly spans: readonly CsvCellSpan[];
+}
+
+export interface ParseCsvRecordsOptions {
+  /** When `true`, skips blank lines and returns `[]` for empty input. Default `false`. */
+  readonly skipBlankLines?: boolean;
+  /** When `true`, tolerates spaces/tabs between a closing quote and `,`/EOL. Default `false`. */
+  readonly allowSpacesAfterQuote?: boolean;
+  /** When `true`, treats `"` inside unquoted cells as literal characters. Default `false`. */
+  readonly allowUnquotedQuotes?: boolean;
+}
+
+/**
+ * Canonical RFC-4180 CSV record parser preserving exact 1-based line/column positions and
+ * UTF-16 code-unit spans (including BOM offset) without requiring a table schema.
+ */
+export function parseCsvRecords(
+  text: string,
+  file = "<csv>",
+  options: ParseCsvRecordsOptions = {},
+): readonly CsvRecord[] {
+  const {
+    skipBlankLines = false,
+    allowSpacesAfterQuote = false,
+    allowUnquotedQuotes = false,
+  } = options;
+  const bomOffset = text.startsWith("\uFEFF") ? 1 : 0;
+  const len = text.length;
+  const body = bomOffset > 0 ? text.slice(1) : text;
+  if (body === "" || body === "\n" || body === "\r\n" || body === "\r") {
+    if (skipBlankLines) return [];
+    throw new CsvParseError(file, [
+      { line: 1, columnOffset: 1, start: bomOffset, length: 0, message: "Missing header row" },
+    ]);
   }
 
-  const records: RawCsvRecord[] = [];
-  const len = input.length;
-  let pos = 0;
+  const records: CsvRecord[] = [];
+  let pos = bomOffset;
   let line = 1;
   let col = 1;
 
   while (pos < len) {
+    if (skipBlankLines && (text[pos] === "\r" || text[pos] === "\n")) {
+      if (text[pos] === "\r") {
+        pos += pos + 1 < len && text[pos + 1] === "\n" ? 2 : 1;
+      } else {
+        pos++;
+      }
+      line++;
+      col = 1;
+      continue;
+    }
+
     const recordLine = line;
     const values: string[] = [];
-    const positions: CsvCellPosition[] = [];
+    const spans: CsvCellSpan[] = [];
 
     for (;;) {
       const cellStartLine = line;
       const cellStartCol = col;
-      if (pos < len && input[pos] === '"') {
+      const cellStart = pos;
+      if (pos < len && text[pos] === '"') {
         pos++;
         col++;
         let field = "";
         let closed = false;
         while (pos < len) {
-          const ch = input[pos]!;
+          const ch = text[pos]!;
           if (ch === '"') {
-            if (pos + 1 < len && input[pos + 1] === '"') {
+            if (pos + 1 < len && text[pos + 1] === '"') {
               field += '"';
               pos += 2;
               col += 2;
@@ -92,7 +143,7 @@ function parseRawRecords(text: string, file: string): RawCsvRecord[] {
           }
           // Preserve exact CR / CRLF / LF bytes inside quoted fields while tracking line and column numbers.
           if (ch === "\r") {
-            if (pos + 1 < len && input[pos + 1] === "\n") {
+            if (pos + 1 < len && text[pos + 1] === "\n") {
               field += "\r\n";
               pos += 2;
             } else {
@@ -119,31 +170,49 @@ function parseRawRecords(text: string, file: string): RawCsvRecord[] {
             {
               line: cellStartLine,
               columnOffset: cellStartCol,
+              start: cellStart,
+              length: Math.max(1, len - cellStart),
               ...(records.length > 0 && { row: records.length - 1 }),
               message: "Unclosed quote",
             },
           ]);
         }
-        if (pos < len && input[pos] !== "," && input[pos] !== "\n" && input[pos] !== "\r") {
+        const cellEnd = pos;
+        if (allowSpacesAfterQuote) {
+          while (pos < len && (text[pos] === " " || text[pos] === "\t")) {
+            pos++;
+            col++;
+          }
+        }
+        if (pos < len && text[pos] !== "," && text[pos] !== "\n" && text[pos] !== "\r") {
           throw new CsvParseError(file, [
             {
               line,
               columnOffset: col,
+              start: pos,
+              length: 1,
               ...(records.length > 0 && { row: records.length - 1 }),
-              message: `Illegal character "${input[pos]}" after closing quote`,
+              message: `Illegal character "${text[pos]}" after closing quote`,
             },
           ]);
         }
         values.push(field);
-        positions.push({ line: cellStartLine, columnOffset: cellStartCol });
+        spans.push({
+          line: cellStartLine,
+          columnOffset: cellStartCol,
+          start: cellStart,
+          length: cellEnd - cellStart,
+          quoted: true,
+        });
       } else {
-        const start = pos;
-        while (pos < len && input[pos] !== "," && input[pos] !== "\n" && input[pos] !== "\r") {
-          if (input[pos] === '"') {
+        while (pos < len && text[pos] !== "," && text[pos] !== "\n" && text[pos] !== "\r") {
+          if (!allowUnquotedQuotes && text[pos] === '"') {
             throw new CsvParseError(file, [
               {
                 line,
                 columnOffset: col,
+                start: pos,
+                length: 1,
                 ...(records.length > 0 && { row: records.length - 1 }),
                 message: "Double quote inside unquoted cell",
               },
@@ -152,20 +221,26 @@ function parseRawRecords(text: string, file: string): RawCsvRecord[] {
           pos++;
           col++;
         }
-        values.push(input.slice(start, pos));
-        positions.push({ line: cellStartLine, columnOffset: cellStartCol });
+        values.push(text.slice(cellStart, pos));
+        spans.push({
+          line: cellStartLine,
+          columnOffset: cellStartCol,
+          start: cellStart,
+          length: pos - cellStart,
+          quoted: false,
+        });
       }
 
-      if (pos < len && input[pos] === ",") {
+      if (pos < len && text[pos] === ",") {
         pos++;
         col++;
         continue;
       }
-      if (pos < len && input[pos] === "\r") {
-        pos += pos + 1 < len && input[pos + 1] === "\n" ? 2 : 1;
+      if (pos < len && text[pos] === "\r") {
+        pos += pos + 1 < len && text[pos + 1] === "\n" ? 2 : 1;
         line++;
         col = 1;
-      } else if (pos < len && input[pos] === "\n") {
+      } else if (pos < len && text[pos] === "\n") {
         pos++;
         line++;
         col = 1;
@@ -173,7 +248,7 @@ function parseRawRecords(text: string, file: string): RawCsvRecord[] {
       break;
     }
 
-    records.push({ line: recordLine, values, positions });
+    records.push({ line: recordLine, values, spans });
     if (pos === len) break;
   }
 
@@ -189,7 +264,7 @@ export function parseCsvTable(
   file: string,
   expectedColumns: readonly string[],
 ): readonly CsvRowRecord[] {
-  const records = parseRawRecords(text, file);
+  const records = parseCsvRecords(text, file);
   const headerRecord = records[0];
   if (!headerRecord || headerRecord.values.every((v) => v === "")) {
     throw new CsvParseError(file, [{ line: 1, columnOffset: 1, message: "Missing header row" }]);
@@ -202,7 +277,7 @@ export function parseCsvTable(
 
   for (let hIdx = 0; hIdx < header.length; hIdx++) {
     const name = header[hIdx]!;
-    const hPos = headerRecord.positions[hIdx];
+    const hPos = headerRecord.spans[hIdx];
     const hLine = hPos?.line ?? headerRecord.line;
     const colOffset = hPos?.columnOffset ?? 1;
     if (name === "") {
@@ -245,8 +320,8 @@ export function parseCsvTable(
     if (rec.values.length !== header.length) {
       const overflowPos =
         rec.values.length > header.length
-          ? rec.positions[header.length]
-          : rec.positions[rec.positions.length - 1];
+          ? rec.spans[header.length]
+          : rec.spans[rec.spans.length - 1];
       issues.push({
         line: overflowPos?.line ?? rec.line,
         columnOffset: overflowPos?.columnOffset ?? 1,
@@ -268,7 +343,8 @@ export function parseCsvTable(
     for (let c = 0; c < header.length; c++) {
       const colName = header[c]!;
       cells[colName] = rec.values[c]!;
-      cellPositions[colName] = rec.positions[c]!;
+      const span = rec.spans[c]!;
+      cellPositions[colName] = { line: span.line, columnOffset: span.columnOffset };
     }
     const record: CsvRowRecord = Object.freeze({ line: rec.line, cells: Object.freeze(cells) });
     cellPositionsByRecord.set(record, Object.freeze(cellPositions));

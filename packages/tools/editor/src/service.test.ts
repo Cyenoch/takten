@@ -301,6 +301,7 @@ test("cold-start data-repair recovery waits for committed recovery (never switch
     const firstRes = await fetch(`${repairOrigin}/api/repair/save`, {
       method: "POST",
       headers: {
+        Origin: repairOrigin,
         Authorization: `Bearer ${repairToken}`,
         "Content-Type": "application/json",
       },
@@ -327,6 +328,7 @@ test("cold-start data-repair recovery waits for committed recovery (never switch
     const retryRes = await fetch(`${repairOrigin}/api/repair/save`, {
       method: "POST",
       headers: {
+        Origin: repairOrigin,
         Authorization: `Bearer ${repairToken}`,
         "Content-Type": "application/json",
       },

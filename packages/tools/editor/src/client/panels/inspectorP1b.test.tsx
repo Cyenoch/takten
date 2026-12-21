@@ -880,6 +880,16 @@ describe("Inspector multi-select notice, scale link, label reset, and Entities f
 
     // Escape closes popover; Enter/ArrowDown in search selects matching leaf `caption` (skipping context ancestor `group`) and focuses tree
     await view.evaluate(`(() => {
+        const pop = document.querySelector('[data-component-filter-popover]');
+        (pop ?? document.activeElement ?? document.body).dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+      })()`);
+    await waitFor(
+      `!document.querySelector('[data-component-filter-popover]')`,
+      "filter popover closed",
+    );
+    await view.evaluate(`(() => {
         const search = document.querySelector('#entities-wrap #entity-search');
         search.focus();
         search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));

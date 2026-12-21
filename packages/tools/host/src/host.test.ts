@@ -25,7 +25,7 @@ import {
   type FileChange,
   type WatchProblem,
 } from "./index";
-import { pendingCatchUps } from "./watch";
+import { pendingWatchCatchUps } from "./watchDiagnostics";
 
 setDefaultTimeout(30_000);
 
@@ -302,7 +302,7 @@ test("watchFolder schedules no catch-up after a catch-up closed the last watcher
   }
   await Bun.sleep(0);
   expect(calls).toBe(1);
-  expect(pendingCatchUps()).toBe(0);
+  expect(pendingWatchCatchUps()).toBe(0);
 });
 
 test("two watchers of one folder both see a change, and closing one leaves the other watching", async () => {
@@ -340,17 +340,17 @@ test.if(process.platform === "darwin")(
       // The catch-ups that follow opening end on their own.
       for (
         const deadline = Date.now() + 10_000;
-        pendingCatchUps() !== 0 && Date.now() < deadline;
+        pendingWatchCatchUps() !== 0 && Date.now() < deadline;
       ) {
         await Bun.sleep(50);
       }
-      expect(pendingCatchUps()).toBe(0);
+      expect(pendingWatchCatchUps()).toBe(0);
       for (let i = 0; i < 20; i++) {
         await Bun.write(join(root, "node_modules/pkg", `f${i}.js`), String(i));
         await Bun.write(join(root, ".git", "index"), String(i));
         await Bun.sleep(50);
       }
-      expect(pendingCatchUps()).toBe(0);
+      expect(pendingWatchCatchUps()).toBe(0);
     } finally {
       stop();
     }

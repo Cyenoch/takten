@@ -566,9 +566,11 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         ),
       );
 
-      // 4. Crash-restart (`killServerForTest`) increments `lspGeneration` and replays dirty `src/main.ts`!
+      // 4. Crash-restart (SIGKILL on real child PID) increments `lspGeneration` and replays dirty `src/main.ts`!
       expect(lspCtrl).toBeDefined();
-      await lspCtrl!.killServerForTest();
+      const pidBeforeKill = await lspCtrl!.currentPid();
+      expect(pidBeforeKill).not.toBeNull();
+      process.kill(pidBeforeKill!, "SIGKILL");
       await waitUntil(() => ws2.lspGeneration > gen1, 12_000);
       const gen2 = ws2.lspGeneration;
       const replayedHover = await ws2.send<{ status: string; result?: { contents: string } }>({

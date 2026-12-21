@@ -940,7 +940,13 @@ export const readFork = (app: App) => app.get(Tables).byId(weapons).fork.damage;
         const orphanScope = yield* Scope.make();
         const orphaned = yield* lsp.acquireSyncBatch().pipe(Scope.provide(orphanScope));
         const staleBeforeKill = yield* SubscriptionRef.get(lsp.codeReferences);
-        yield* lsp.killServerForTest();
+        const pidBeforeKill = yield* lsp.currentPid();
+        if (pidBeforeKill !== null) {
+          process.kill(pidBeforeKill, "SIGKILL");
+          for (let i = 0; i < 400 && (yield* lsp.currentPid()) === pidBeforeKill; i++) {
+            yield* Effect.promise(() => Bun.sleep(10));
+          }
+        }
 
         // Wait for successor LSP to come up and complete its automatic rescan
         const afterRestart = yield* waitForSnapshot(

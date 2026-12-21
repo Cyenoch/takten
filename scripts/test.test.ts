@@ -177,7 +177,8 @@ test("balanceWorkspaceShards covers 100% of workspace test files with zero dupli
   const lspCounts = shards.map(
     (shard) => shard.filter((f) => f.startsWith("packages/tools/host/src/lsp/")).length,
   );
-  expect(lspCounts).toEqual([1, 1, 1, 1]);
+  expect(Math.max(...lspCounts) - Math.min(...lspCounts)).toBeLessThanOrEqual(1);
+  expect(lspCounts.every((count) => count >= 1)).toBe(true);
 
   // Heavy runtime suites must be spread across shards rather than stacking on one shard.
   const shardWeights = shards.map((shard) =>

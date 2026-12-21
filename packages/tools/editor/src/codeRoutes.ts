@@ -254,7 +254,6 @@ export interface CodeRoutesOptions {
   readonly saveReceipts?: SaveReceiptRegistry;
   readonly onTreeDelta?: (delta: CodeTreeDelta) => void;
   readonly renameAtomicImpl?: typeof renameAtomic;
-  readonly onBeforeSaveCommitForTest?: (file: string) => void;
 }
 
 function errorResponseFromMutation(error: unknown): Response {
@@ -285,7 +284,6 @@ export const mountCodeRoutes = ({
   saveReceipts: explicitSaveReceipts,
   onTreeDelta,
   renameAtomicImpl = renameAtomic,
-  onBeforeSaveCommitForTest,
 }: CodeRoutesOptions): Effect.Effect<
   void,
   ProjectNotOpenError | DuplicateRegistrationError,
@@ -706,9 +704,6 @@ export const mountCodeRoutes = ({
                   expectedHash: baseHash,
                   preserveBom: effectiveHasBom,
                   maxBytes: MAX_CODE_FILE_BYTES,
-                  ...(onBeforeSaveCommitForTest
-                    ? { onBeforeCommitForTest: () => onBeforeSaveCommitForTest(canonicalFile) }
-                    : {}),
                 },
               ),
             );

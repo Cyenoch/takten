@@ -26,9 +26,9 @@ import {
   TAKTEN_READONLY_ALLOWLIST,
   validateProjectPath,
   validateSubtreeForWrite,
-  writeProjectRegularFileAtomic,
   writeProjectRegularFileAtomicAsync,
 } from "./pathPolicy";
+import { withRenameAtomicAtOverride } from "./pathPolicyRenameHook";
 import { renameAtomicAt } from "./renames";
 import { FileChangedError, isRecoveryBackupFileName, UnverifiedRollbackError } from "./writeFile";
 import { hasWsAuthToken, timingSafeTokenEqual, wsAuthProtocols } from "./wsAuth";
@@ -415,13 +415,13 @@ describe("pathPolicy", () => {
       expect(mismatchedInodeRead.failure.reason).toBe("identity-changed");
     }
 
-    // 4. `writeProjectRegularFileAtomic` catches & rolls back a mid-write TOCTOU symlink swap (`onBeforeCommitForTest`)!
+    // 4. `writeProjectRegularFileAtomic` catches & rolls back a mid-write TOCTOU symlink swap (`beforeSwap`)!
     const swapTarget = join(projectRoot, "src/toctou-target.ts");
     const initialContent = "export const safe = 1;\n";
     writeFileSync(swapTarget, initialContent);
     const outsideVictim = join(outsideDir, "secret.txt");
     try {
-      const swappedOutcome = await writeProjectRegularFileAtomic(
+      const swappedOutcome = await writeProjectRegularFileAtomicAsync(
         projectRoot,
         "src/toctou-target.ts",
         "export const pwned = 2;\n",
@@ -429,7 +429,7 @@ describe("pathPolicy", () => {
           expectedHash: hashSha256(initialContent),
           hashText: hashSha256,
           maxBytes: MAX_CODE_FILE_BYTES,
-          onBeforeCommitForTest: () => {
+          beforeSwap: () => {
             rmSync(swapTarget, { force: true });
             symlinkSync(outsideVictim, swapTarget);
           },
@@ -460,7 +460,7 @@ describe("pathPolicy", () => {
           expectedHash: hashSha256(movingOrig),
           hashText: hashSha256,
           maxBytes: MAX_CODE_FILE_BYTES,
-          onBeforeCommitForTest: () => {
+          beforeSwap: () => {
             renameSync(movingParent, movedOutsideParent);
           },
         },
@@ -488,25 +488,28 @@ describe("pathPolicy", () => {
       let swapCalls = 0;
       let rbErr: unknown;
       try {
-        await writeProjectRegularFileAtomicAsync(
-          projectRoot,
-          "src/rb-target.ts",
-          'export const v = "ours";\n',
-          {
-            expectedHash: hashSha256(rbOrig),
-            hashText: hashSha256,
-            maxBytes: MAX_CODE_FILE_BYTES,
-            onBeforeCommitForTest: () => {
-              writeFileSync(rbTarget, rbConcurrent);
-            },
-            renameAtomicAtImpl: (fromFd, fromName, toFd, toName, mode, reportPath) => {
-              swapCalls += 1;
-              if (swapCalls === 1) {
-                return renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
-              }
-              return { status: "refused", errno: 13, path: reportPath ?? toName };
-            },
+        await withRenameAtomicAtOverride(
+          (fromFd, fromName, toFd, toName, mode, reportPath) => {
+            swapCalls += 1;
+            if (swapCalls === 1) {
+              return renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
+            }
+            return { status: "refused", errno: 13, path: reportPath ?? toName };
           },
+          () =>
+            writeProjectRegularFileAtomicAsync(
+              projectRoot,
+              "src/rb-target.ts",
+              'export const v = "ours";\n',
+              {
+                expectedHash: hashSha256(rbOrig),
+                hashText: hashSha256,
+                maxBytes: MAX_CODE_FILE_BYTES,
+                beforeSwap: () => {
+                  writeFileSync(rbTarget, rbConcurrent);
+                },
+              },
+            ),
         );
       } catch (error) {
         rbErr = error;
@@ -636,22 +639,25 @@ describe("pathPolicy", () => {
     let collideErr: unknown;
     let preservedCollideAbs: string | null = null;
     try {
-      await deleteProjectRegularFileAtomicAsync(
-        projectRoot,
-        collideRel,
-        Buffer.from(delInitial, "utf8"),
-        {
-          beforeSwap: () => {
-            writeFileSync(collideAbs, delConcurrent);
-          },
-          renameAtomicAtImpl: (fromFd, fromName, toFd, toName, mode, reportPath) => {
-            const res = renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
-            if (isRecoveryBackupFileName(toName) && res.status === "done") {
-              writeFileSync(collideAbs, delCollider);
-            }
-            return res;
-          },
+      await withRenameAtomicAtOverride(
+        (fromFd, fromName, toFd, toName, mode, reportPath) => {
+          const res = renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
+          if (isRecoveryBackupFileName(toName) && res.status === "done") {
+            writeFileSync(collideAbs, delCollider);
+          }
+          return res;
         },
+        () =>
+          deleteProjectRegularFileAtomicAsync(
+            projectRoot,
+            collideRel,
+            Buffer.from(delInitial, "utf8"),
+            {
+              beforeSwap: () => {
+                writeFileSync(collideAbs, delConcurrent);
+              },
+            },
+          ),
       );
     } catch (err) {
       collideErr = err;
@@ -677,21 +683,24 @@ describe("pathPolicy", () => {
     let hardErr: unknown;
     let preservedHardAbs: string | null = null;
     try {
-      await deleteProjectRegularFileAtomicAsync(
-        projectRoot,
-        hardRel,
-        Buffer.from(delInitial, "utf8"),
-        {
-          beforeSwap: () => {
-            writeFileSync(hardAbs, delConcurrent);
-          },
-          renameAtomicAtImpl: (fromFd, fromName, toFd, toName, mode, reportPath) => {
-            if (isRecoveryBackupFileName(fromName)) {
-              return { status: "refused", errno: 13, path: reportPath ?? toName };
-            }
-            return renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
-          },
+      await withRenameAtomicAtOverride(
+        (fromFd, fromName, toFd, toName, mode, reportPath) => {
+          if (isRecoveryBackupFileName(fromName)) {
+            return { status: "refused", errno: 13, path: reportPath ?? toName };
+          }
+          return renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
         },
+        () =>
+          deleteProjectRegularFileAtomicAsync(
+            projectRoot,
+            hardRel,
+            Buffer.from(delInitial, "utf8"),
+            {
+              beforeSwap: () => {
+                writeFileSync(hardAbs, delConcurrent);
+              },
+            },
+          ),
       );
     } catch (err) {
       hardErr = err;
@@ -723,12 +732,8 @@ describe("pathPolicy", () => {
       let raceErr: unknown;
       let preservedRaceAbs: string | null = null;
       try {
-        await writeProjectRegularFileAtomicAsync(projectRoot, raceRel, "export const v = 9;\n", {
-          expectedHash: hashSha256(v0),
-          onBeforeCommitForTest: () => {
-            writeFileSync(raceAbs, v1);
-          },
-          renameAtomicAtImpl: (fromFd, fromName, toFd, toName, mode, reportPath) => {
+        await withRenameAtomicAtOverride(
+          (fromFd, fromName, toFd, toName, mode, reportPath) => {
             const res = renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
             swapCount += 1;
             if (swapCount === 1 && res.status === "done") {
@@ -737,7 +742,14 @@ describe("pathPolicy", () => {
             }
             return res;
           },
-        });
+          () =>
+            writeProjectRegularFileAtomicAsync(projectRoot, raceRel, "export const v = 9;\n", {
+              expectedHash: hashSha256(v0),
+              beforeSwap: () => {
+                writeFileSync(raceAbs, v1);
+              },
+            }),
+        );
       } catch (err) {
         raceErr = err;
       } finally {
@@ -766,12 +778,8 @@ describe("pathPolicy", () => {
       let reuseErr: unknown;
       let preservedReuseAbs: string | null = null;
       try {
-        await writeProjectRegularFileAtomicAsync(projectRoot, reuseRel, "export const v = 9;\n", {
-          expectedHash: hashSha256(v0),
-          onBeforeCommitForTest: () => {
-            writeFileSync(reuseAbs, v1);
-          },
-          renameAtomicAtImpl: (fromFd, fromName, toFd, toName, mode, reportPath) => {
+        await withRenameAtomicAtOverride(
+          (fromFd, fromName, toFd, toName, mode, reportPath) => {
             const res = renameAtomicAt(fromFd, fromName, toFd, toName, mode, reportPath);
             reuseSwapCount += 1;
             if (reuseSwapCount === 1 && res.status === "done") {
@@ -780,7 +788,14 @@ describe("pathPolicy", () => {
             }
             return res;
           },
-        });
+          () =>
+            writeProjectRegularFileAtomicAsync(projectRoot, reuseRel, "export const v = 9;\n", {
+              expectedHash: hashSha256(v0),
+              beforeSwap: () => {
+                writeFileSync(reuseAbs, v1);
+              },
+            }),
+        );
       } catch (err) {
         reuseErr = err;
       } finally {

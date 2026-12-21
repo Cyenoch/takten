@@ -24,6 +24,7 @@ import { constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Effect, Result, Schema } from "effect";
 
+import { getRenameAtomicAtOverride } from "./pathPolicyRenameHook";
 import { getPosixOps } from "./publishDir";
 import { AT_FDCWD, renameAtomic, renameAtomicAt } from "./renames";
 import {
@@ -1337,8 +1338,6 @@ export interface WriteProjectRegularFileOptions {
   readonly maxBytes?: number;
   readonly requireWritable?: boolean;
   readonly beforeSwap?: () => Promise<void> | void;
-  readonly onBeforeCommitForTest?: () => void;
-  readonly renameAtomicAtImpl?: typeof renameAtomicAt;
 }
 
 function verifyPosixDirectoryChainFromRoot(
@@ -1936,7 +1935,7 @@ export async function writeProjectRegularFileAtomicAsync(
 ): Promise<AtomicProjectWriteOutcome> {
   const maxBytes = options.maxBytes ?? MAX_CODE_FILE_BYTES;
   const preserveBom = Boolean(options.preserveBom);
-  const renameImpl = options.renameAtomicAtImpl ?? renameAtomicAt;
+  const renameImpl = getRenameAtomicAtOverride() ?? renameAtomicAt;
   const contentBytes = encodeUtf8WithBom(text, preserveBom);
   if (contentBytes.byteLength > maxBytes) {
     return invalidTarget(413, "too-large", `File exceeds ${maxBytes} bytes limit`);
@@ -2076,7 +2075,6 @@ export async function writeProjectRegularFileAtomicAsync(
 
     try {
       if (options.beforeSwap) await options.beforeSwap();
-      options.onBeforeCommitForTest?.();
     } catch (hookError) {
       unlinkStagingTemp(ctx, tempName);
       ctx.rollbackCreatedDirs();
@@ -2372,10 +2370,9 @@ export async function deleteProjectRegularFileAtomicAsync(
   expectedBytes: Uint8Array,
   options?: {
     readonly beforeSwap?: () => Promise<void> | void;
-    readonly renameAtomicAtImpl?: typeof renameAtomicAt;
   },
 ): Promise<void> {
-  const renameImpl = options?.renameAtomicAtImpl ?? renameAtomicAt;
+  const renameImpl = getRenameAtomicAtOverride() ?? renameAtomicAt;
   const openedCtx = openPinnedTargetContext(realRoot, canonicalRelPath, false);
   if (!openedCtx.ok) {
     if (openedCtx.reason === "parent-missing") {

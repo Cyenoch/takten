@@ -1,25 +1,18 @@
-import {
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  realpathSync,
-  type Stats,
-} from "node:fs";
-import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { extname, isAbsolute, join, relative } from "node:path";
 import {
   configFile,
   DEFAULT_START_SCREEN_COLORS,
   ProblemError,
   problemFile,
+  readContainedFileBytes,
+  resolveContainedFileResult,
   START_LANGUAGES,
   type MiniGameTarget,
   type PlatformTarget,
   type Project,
   type StartTexts,
 } from "@takten/tools-host";
+import { Result } from "effect";
 
 import type { StartConfig } from "./runtime/start/start";
 import { TAKTEN_FAVICON_DATA_URI } from "./runtime/start/taktenBrand";
@@ -50,30 +43,7 @@ export interface ResolvedStartScreenFile {
   readonly bytes: Buffer;
 }
 
-const isInsideRoot = (root: string, candidate: string): boolean => {
-  const rel = relative(root, candidate);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-};
-
 const START_SCREEN_MODULE_EXTS = [".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"] as const;
-
-function tryLstat(path: string): Stats | undefined {
-  try {
-    return lstatSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
-function readRegularFileNoFollow(path: string): Buffer {
-  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  try {
-    return readFileSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
 
 /**
  * Resolves a `startScreen` image path (`logo`, `favicon`, or `backgroundImage`) relative to the
@@ -97,44 +67,38 @@ export function resolveStartScreenFile(
   if (mime === undefined) {
     fail(`startScreen.${field} "${relPath}" must use .svg, .png, .webp, .jpg, .jpeg, or .ico`);
   }
-  const normalized = relPath.replaceAll("\\", "/");
-  const rootReal = realpathSync(project.root);
-  const assetsReal = existsSync(project.assetsDir) ? realpathSync(project.assetsDir) : undefined;
-  const candidates: Array<{
-    readonly base: string;
-    readonly baseReal: string | undefined;
-    readonly candidate: string;
-  }> = [
-    { base: project.root, baseReal: rootReal, candidate: resolve(project.root, normalized) },
-    {
-      base: project.assetsDir,
-      baseReal: assetsReal,
-      candidate: resolve(project.assetsDir, normalized),
-    },
+
+  const assetsRel = relative(project.root, project.assetsDir).replaceAll("\\", "/");
+  const assetsInsideProject =
+    assetsRel !== "" && assetsRel !== "." && !assetsRel.startsWith("..") && !isAbsolute(assetsRel);
+  const normalizedRel = relPath.replaceAll("\\", "/");
+  const candidateRels = [
+    normalizedRel,
+    ...(assetsInsideProject && !normalizedRel.startsWith("/")
+      ? [`${assetsRel}/${normalizedRel}`]
+      : []),
   ];
-  for (const { base, baseReal, candidate } of candidates) {
-    if (
-      baseReal === undefined ||
-      !isInsideRoot(base, candidate) ||
-      !isInsideRoot(project.root, candidate)
-    ) {
-      continue;
+
+  for (const candidateRel of candidateRels) {
+    const resolved = resolveContainedFileResult(project.root, candidateRel, {
+      allowBackslash: true,
+      field: `startScreen.${field}`,
+    });
+    if (Result.isSuccess(resolved)) {
+      const bytes = readContainedFileBytes(resolved.success.realPath);
+      return { absPath: join(project.root, resolved.success.relPath), mime: mime!, bytes };
     }
-    const info = tryLstat(candidate);
-    if (info === undefined) continue;
-    if (info.isSymbolicLink()) {
+    const { reason } = resolved.failure;
+    if (reason === "symlink-path") {
       fail(`startScreen.${field} "${relPath}" must not be a symbolic link`);
     }
-    if (!info.isFile()) continue;
-    const inside = relative(base, candidate);
-    const realFile = realpathSync(candidate);
-    if (realFile !== join(baseReal, inside) || !isInsideRoot(rootReal, realFile)) {
-      fail(
-        `startScreen.${field} "${relPath}" resolves outside the project root or traverses a symbolic link`,
-      );
+    if (reason === "outside-root") {
+      fail(`startScreen.${field} "${relPath}" resolves outside the project root`);
     }
-    const bytes = readRegularFileNoFollow(realFile);
-    return { absPath: candidate, mime: mime!, bytes };
+    if (reason === "not-found" || reason === "not-a-file" || reason === "not-a-directory") {
+      continue;
+    }
+    fail(resolved.failure.message);
   }
   return fail(
     `startScreen.${field} "${relPath}" was not found under the project root or assets folder`,
@@ -153,33 +117,33 @@ export function resolveStartScreenModule(project: Project, use: string): string 
     ]);
   };
   const normalized = use.replaceAll("\\", "/");
-  const baseCandidate = resolve(project.root, normalized);
-  if (!isInsideRoot(project.root, baseCandidate)) {
-    fail(`startScreen.use "${use}" resolves outside the project root`);
-  }
   const candidates =
-    extname(baseCandidate) !== ""
-      ? [baseCandidate]
-      : [baseCandidate, ...START_SCREEN_MODULE_EXTS.map((ext) => `${baseCandidate}${ext}`)];
-  const rootReal = realpathSync(project.root);
+    extname(normalized) !== ""
+      ? [normalized]
+      : [normalized, ...START_SCREEN_MODULE_EXTS.map((ext) => `${normalized}${ext}`)];
+
   for (const candidate of candidates) {
-    if (!isInsideRoot(project.root, candidate)) continue;
-    const info = tryLstat(candidate);
-    if (info === undefined) continue;
-    if (info.isSymbolicLink()) {
+    const resolved = resolveContainedFileResult(project.root, candidate, {
+      allowBackslash: true,
+      field: "startScreen.use",
+    });
+    if (Result.isSuccess(resolved)) {
+      return join(project.root, resolved.success.relPath);
+    }
+    const { reason } = resolved.failure;
+    if (reason === "symlink-path") {
       fail(`startScreen.use "${use}" must not be a symbolic link`);
     }
-    if (!info.isFile()) {
+    if (reason === "outside-root") {
+      fail(`startScreen.use "${use}" resolves outside the project root`);
+    }
+    if (reason === "not-a-file") {
       fail(`startScreen.use "${use}" must point to a regular file`);
     }
-    const inside = relative(project.root, candidate);
-    const realFile = realpathSync(candidate);
-    if (realFile !== join(rootReal, inside) || !isInsideRoot(rootReal, realFile)) {
-      fail(
-        `startScreen.use "${use}" resolves outside the project root or traverses a symbolic link`,
-      );
+    if (reason === "not-found") {
+      continue;
     }
-    return candidate;
+    fail(resolved.failure.message);
   }
   return fail(`startScreen.use "${use}" was not found inside the project root`);
 }

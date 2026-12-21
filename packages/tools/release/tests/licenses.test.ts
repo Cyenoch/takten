@@ -211,7 +211,9 @@ test("licenses rejects symlinked or out-of-root package and asset license files"
       { ...npmPackage("used") },
       { packages: { used: "../outside.txt" } },
     );
-    await expect(escapePkg.release("web")).rejects.toThrow(/outside the project root/i);
+    await expect(escapePkg.release("web")).rejects.toThrow(
+      /outside the project root|must stay inside the project folder/i,
+    );
 
     const symAsset = await newProject(
       "sym-asset",

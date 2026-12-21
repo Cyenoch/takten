@@ -279,9 +279,22 @@ test("no-arg cold start opens sandboxed Launcher window with strict CSP, and App
     label: "Project Launcher...",
     action: "launcher:open",
   });
-  expect(
-    launcherItem && "accelerator" in launcherItem ? launcherItem.accelerator : undefined,
-  ).toBeUndefined();
+  expect(launcherItem && "accelerator" in launcherItem ? launcherItem.accelerator : undefined).toBe(
+    "CmdOrCtrl+Shift+O",
+  );
+  const allAccelerators: string[] = [];
+  const collectAccelerators = (items: ReturnType<typeof buildApplicationMenu>): void => {
+    for (const item of items) {
+      if ("accelerator" in item && typeof item.accelerator === "string") {
+        allAccelerators.push(item.accelerator);
+      }
+      if ("submenu" in item && Array.isArray(item.submenu)) {
+        collectAccelerators(item.submenu);
+      }
+    }
+  };
+  collectAccelerators(menu);
+  expect(new Set(allAccelerators).size).toBe(allAccelerators.length);
 
   const stateFile = join(tmpRoot, "state-cold-launcher.json");
   await withRunningShell({ platform: "darwin" }, { stateFile }, async ({ shell, services }) => {
@@ -1988,12 +2001,8 @@ async function withIsolatedDevkitApiDir<A>(
   }
 }
 
-test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews traverse Electrobun's real eventBridge/preload/events/bindElectrobunWindowBridge chain end-to-end", async () => {
-  // 1. Verify GlobalShortcut was completely removed from electrobun.ts (zero global X11 grabs).
-  const electrobunSource = readFileSync(join(import.meta.dir, "electrobun.ts"), "utf8");
-  expect(electrobunSource).not.toContain("GlobalShortcut");
-
-  // 2. Load the SHA-256-verified unpacked Electrobun 2.0.8 SDK modules (`preloadScriptSandboxed`,
+test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/preload/events/bindElectrobunWindowBridge chain end-to-end", async () => {
+  // Load the SHA-256-verified unpacked Electrobun 2.0.8 SDK modules (`preloadScriptSandboxed`,
   //    `parseWebviewEventBridgeMessage`, and `electrobunEventEmitter` = `electrobun/main/events`).
   //    Note: This test exercises the real Electrobun SDK JS chain across two real WebKit `Bun.WebView`s,
   //    using loopback HTTP in place of native `libNativeWrapper` `WKScriptMessageHandler` / `BrowserWindow`

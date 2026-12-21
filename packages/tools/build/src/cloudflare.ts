@@ -1,13 +1,18 @@
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { ProblemError, problemFile, type Problem, type Project } from "@takten/tools-host";
+import {
+  ProblemError,
+  problemFile,
+  resolveContainedServerEntry,
+  type Problem,
+  type Project,
+} from "@takten/tools-host";
 
 import { failBundle, NO_BUILD_ID } from "./bundle";
 import { engineResolver, generatedModule, toolsEffect } from "./engineResolver";
 import { buildMark } from "./output";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
 import type { PublishedAssets } from "./runtime/assetPaths";
-import { resolveContainedServerEntry } from "./serverEntry";
 import { packageWeb, type PackagedCode } from "./web";
 
 /** Resolved deployment mode for a `cloudflare` target build. */
