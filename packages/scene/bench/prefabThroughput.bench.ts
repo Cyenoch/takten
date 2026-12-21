@@ -37,7 +37,7 @@ const prefab = compilePrefab(file, {
 
 const world = createWorld({ maxEntities: 256, components });
 const app = { world };
-const options = { sceneMember: false };
+const options = { ownership: "caller" as const };
 const ids = new Uint32Array(60);
 const overrides = {
   effect: {

@@ -1,4 +1,5 @@
 import { EcsError, MAX_CAPACITY, NULL_ENTITY, type EntityId } from "./types";
+import { utf8ByteLength } from "./utf8";
 import type { World } from "./world";
 
 export type ScalarFieldKind =
@@ -416,31 +417,7 @@ export function eid(
   );
 }
 
-/** Deterministic pure-TS UTF-8 byte length (no reliance on host TextEncoder globals). */
-export function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 < text.length) {
-        const next = text.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          bytes += 4;
-          i++;
-          continue;
-        }
-      }
-      bytes += 3;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
+export { utf8ByteLength } from "./utf8";
 
 /**
  * Closed set of string symbols stored as a compact integer index (`u8` or `u16`) inside the Arena.

@@ -8,6 +8,28 @@ import {
 
 const formatText = getTextFormatter({ timestamp: "time", value: "bare" });
 
+function safeStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    const ancestors: object[] = [];
+    try {
+      return (
+        JSON.stringify(value, function (this: unknown, _key, current: unknown) {
+          if (typeof current === "bigint") return `${current}n`;
+          if (typeof current !== "object" || current === null) return current;
+          while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
+          if (ancestors.includes(current)) return "[Circular]";
+          ancestors.push(current);
+          return current;
+        }) ?? String(value)
+      );
+    } catch {
+      return String(value);
+    }
+  }
+}
+
 /** The stack with its causes as text, because consoles on phones print error objects as `{}`. */
 function describeError(error: Error, depth = 0): string {
   const { name, message, stack = "", cause } = error;
@@ -16,7 +38,7 @@ function describeError(error: Error, depth = 0): string {
   const errors = "errors" in error && Array.isArray(error.errors) ? error.errors : [];
   for (const inner of cause === undefined ? errors : [cause, ...errors]) {
     if (depth >= 5) break;
-    const text = inner instanceof Error ? describeError(inner, depth + 1) : JSON.stringify(inner);
+    const text = inner instanceof Error ? describeError(inner, depth + 1) : safeStringify(inner);
     lines.push(`Caused by: ${text}`);
   }
   return lines.join("\n").trimEnd();
@@ -31,6 +53,7 @@ function formatForConsole(record: LogRecord): readonly unknown[] {
     ...record,
     message: record.message.map((part) => (part instanceof Error ? String(part) : part)),
   });
+  const rawMessage = typeof record.rawMessage === "string" ? record.rawMessage : "";
   const rest: Record<string, unknown> = {};
   const errors: string[] = [];
   for (const [key, value] of Object.entries(record.properties)) {
@@ -39,9 +62,9 @@ function formatForConsole(record: LogRecord): readonly unknown[] {
       // Such as the `code` of a system error.
       const own = Object.entries(value).filter(([name]) => name !== "errors");
       if (own.length > 0) rest[key] = Object.fromEntries(own);
-    } else if (!record.rawMessage.includes(`{${key}}`)) rest[key] = value;
+    } else if (!rawMessage.includes(`{${key}}`)) rest[key] = value;
   }
-  const shown = record.rawMessage === "{*}" || Object.keys(rest).length === 0;
+  const shown = rawMessage === "{*}" || Object.keys(rest).length === 0;
   return [text.trimEnd(), ...(shown ? [] : [rest]), ...errors];
 }
 

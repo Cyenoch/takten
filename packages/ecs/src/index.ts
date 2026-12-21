@@ -36,7 +36,6 @@ export {
   u16,
   u32,
   u8,
-  utf8ByteLength,
   type AnyComponentDef,
   type AnyDataComponentDef,
   type AnyResourceDef,
@@ -74,6 +73,8 @@ export {
   type TagDef,
   type TypedArrayInstance,
 } from "./schema";
+
+export { decodeUtf8, encodeUtf8, encodeUtf8Into, utf8ByteLength } from "./utf8";
 
 export { DeterministicRng, xxHash32Words } from "./arena";
 

@@ -25,6 +25,7 @@ import { Effect } from "effect";
 import { ComponentRegistry, buildScene, parseDocument } from "./index";
 import {
   KeepOnSceneSwitch,
+  SceneInput,
   SceneMember,
   currentScene,
   enterScene,
@@ -32,6 +33,7 @@ import {
   provideScenes,
   providedScene,
   requestScene,
+  requestSceneChange,
   sceneEntity,
   sceneIdOf,
   sceneAssets,
@@ -186,7 +188,7 @@ test("a game-owned prefab matches incremental spawn in a deterministic step", ()
                 { z: { Score: { points: 30 } } },
                 undefined,
                 {
-                  sceneMember: mode === "scene-owned",
+                  ownership: mode === "scene-owned" ? "scene" : "caller",
                 },
               );
               parts = [entities.get("a")!, root];
@@ -403,4 +405,32 @@ test("the asset list of two rooms is what they load when they run", async () => 
       ]);
     }),
   );
+});
+
+test("ReplayPlayer auto-disables scenes.sample so live requestSceneChange() cannot corrupt non-scrub replay", () => {
+  const inputs = [Input, SceneInput];
+  const makeApp = (recorder?: Recorder) => {
+    const app = game(recorder);
+    provideScenes(app, [built(HALL), built(CAVE)], { resolveAsset: () => 0 });
+    enterScene(app.world, HALL);
+    return app;
+  };
+
+  const recorder = createRecorder({ inputs, contentHash: "c", codeHash: "k" });
+  const recorded = makeApp(recorder);
+  recorded.stepN(4);
+  expect(currentScene(recorded.world).file).toBe(HALL);
+
+  const replayed = makeApp();
+  const player = new ReplayPlayer(replayed, recorder.recording(), {
+    inputs,
+    contentHash: "c",
+    codeHash: "k",
+  });
+
+  // Trigger a live host/UI transition during non-scrub replay: scenes.sample is disabled so it must not overwrite SceneInput.
+  requestSceneChange(replayed.world, CAVE);
+  expect(player.run({ stopAtDivergence: true })).toBeNull();
+  expect(currentScene(replayed.world).file).toBe(HALL);
+  expect(replayed.world.stateHash()).toBe(recorded.world.stateHash());
 });

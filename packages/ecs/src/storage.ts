@@ -1,22 +1,22 @@
 import type { ArenaBuffer, ArenaLayout, ArenaRange, RowTable } from "./arena";
-import {
-  utf8ByteLength,
-  type ColumnMap,
-  type ComponentInit,
-  type ComponentSchema,
-  type ComponentSnapshot,
-  type Cursor,
-  type DenseComponentDef,
-  type FieldDef,
-  type FixedArrayView,
-  type ReadonlyCursor,
-  type ReadonlyFixedArrayView,
-  type ScalarFieldKind,
-  type ScalarLogicalValue,
-  type SparseComponentDef,
-  type TypedArrayInstance,
+import type {
+  ColumnMap,
+  ComponentInit,
+  ComponentSchema,
+  ComponentSnapshot,
+  Cursor,
+  DenseComponentDef,
+  FieldDef,
+  FixedArrayView,
+  ReadonlyCursor,
+  ReadonlyFixedArrayView,
+  ScalarFieldKind,
+  ScalarLogicalValue,
+  SparseComponentDef,
+  TypedArrayInstance,
 } from "./schema";
 import { EcsError, type EntityId } from "./types";
+import { decodeUtf8, encodeUtf8Into as writeUtf8Into, utf8ByteLength } from "./utf8";
 
 export interface FieldRuntime {
   readonly name: string;
@@ -73,68 +73,15 @@ function encodeUtf8Into(
   fieldName: string,
 ): void {
   const len = validateStringBytes(value, maxBytes, fieldName);
-  const str = value as string;
   col[offset] = len;
-  let pos = offset + 1;
-  for (let i = 0; i < str.length; i++) {
-    let cp = str.charCodeAt(i);
-    if (cp < 0x80) {
-      col[pos++] = cp;
-    } else if (cp < 0x800) {
-      col[pos++] = 0xc0 | (cp >> 6);
-      col[pos++] = 0x80 | (cp & 0x3f);
-    } else if (cp >= 0xd800 && cp <= 0xdbff) {
-      const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = 0x10000 + (((cp - 0xd800) << 10) | (next - 0xdc00));
-        col[pos++] = 0xf0 | (cp >> 18);
-        col[pos++] = 0x80 | ((cp >> 12) & 0x3f);
-        col[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-        col[pos++] = 0x80 | (cp & 0x3f);
-        i++;
-      } else {
-        col[pos++] = 0xef;
-        col[pos++] = 0xbf;
-        col[pos++] = 0xbd;
-      }
-    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-      col[pos++] = 0xef;
-      col[pos++] = 0xbf;
-      col[pos++] = 0xbd;
-    } else {
-      col[pos++] = 0xe0 | (cp >> 12);
-      col[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-      col[pos++] = 0x80 | (cp & 0x3f);
-    }
-  }
-  col.fill(0, pos, offset + 1 + maxBytes);
+  const written = writeUtf8Into(value as string, col, offset + 1);
+  col.fill(0, offset + 1 + written, offset + 1 + maxBytes);
 }
 
 function decodeUtf8From(col: Uint8Array, offset: number): string {
   const len = col[offset] as number;
   if (len === 0) return "";
-  let out = "";
-  const end = offset + 1 + len;
-  for (let pos = offset + 1; pos < end;) {
-    const b0 = col[pos++] as number;
-    if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
-    } else if ((b0 & 0xe0) === 0xc0) {
-      const b1 = col[pos++] as number;
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
-    } else if ((b0 & 0xf0) === 0xe0) {
-      const b1 = col[pos++] as number;
-      const b2 = col[pos++] as number;
-      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
-    } else {
-      const b1 = col[pos++] as number;
-      const b2 = col[pos++] as number;
-      const b3 = col[pos++] as number;
-      const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
-      out += String.fromCodePoint(cp);
-    }
-  }
-  return out;
+  return decodeUtf8(col, offset + 1, offset + 1 + len);
 }
 
 function validateFieldElement(f: FieldRuntime, value: unknown): void {

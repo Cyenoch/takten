@@ -625,10 +625,47 @@ function updated(
   }
   // Paths are "/entities/<id>" and deeper.
   const kept = problems.filter((d) => !Object.hasOwn(changed, d.path.split("/")[2] ?? ""));
+  const sources = new Map(memo.sources);
+  for (const [k, v] of resolver.sources) sources.set(k, v);
+  sources.set(file, doc);
+
+  const uses = new Map(memo.uses);
+  for (const [k, v] of resolver.uses) {
+    if (k !== file) uses.set(k, v);
+  }
+  const directUses = prefabsUsedBy(doc);
+  if (directUses.length > 0) uses.set(file, directUses);
+  else uses.delete(file);
+
+  const prefabs = new Map(memo.prefabs);
+  for (const [k, v] of resolver.prefabs) prefabs.set(k, v);
+
+  const reachable = new Set<string>([file]);
+  const queue = [...directUses];
+  while (queue.length > 0) {
+    const dep = queue.pop()!;
+    if (reachable.has(dep)) continue;
+    reachable.add(dep);
+    for (const nested of uses.get(dep) ?? []) {
+      if (!reachable.has(nested)) queue.push(nested);
+    }
+  }
+
+  const nextProblems = new Map<string, readonly Diagnostic[]>();
+  for (const [k, v] of memo.problems) {
+    if (k !== file && reachable.has(k)) nextProblems.set(k, v);
+  }
+  for (const [k, v] of resolver.problems) {
+    if (k !== file && reachable.has(k)) nextProblems.set(k, v);
+  }
+  nextProblems.set(file, [...kept, ...(resolver.problems.get(file) ?? [])]);
+
   const next: Memo = {
     ...memo,
-    sources: new Map(memo.sources).set(file, doc),
-    problems: new Map(memo.problems).set(file, [...kept, ...(resolver.problems.get(file) ?? [])]),
+    sources,
+    uses,
+    prefabs,
+    problems: nextProblems,
   };
   const { instances, root, ui } = previous;
   return finish(next, { file, entities, instances, root, ...(ui && { ui }) });

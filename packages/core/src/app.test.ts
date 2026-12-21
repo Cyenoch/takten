@@ -3,6 +3,7 @@ import {
   EcsError,
   defineComponent,
   defineEvent,
+  defineRelation,
   defineRuntimeResource,
   entityGeneration,
   entitySlot,
@@ -1304,5 +1305,138 @@ describe("App system snapshot HMR", () => {
     );
     expect(skipped.swapped).toBe(true);
     if (skipped.swapped) expect(skipped.swappedSystems).toEqual([]);
+  });
+
+  test("hotSwapPlugin supports AppBuilder introspection methods (hasService/serviceBackend/override/hasComponent/hasRelation)", () => {
+    class SvcA extends Context.Service<SvcA, { readonly tag: string }>()("hmr/SvcA") {}
+    class SvcB extends Context.Service<SvcB, { readonly tag: string }>()("hmr/SvcB") {}
+    const BaseComp = defineComponent("HmrIntroBase", { v: f32(0) });
+    const OwnComp = defineComponent("HmrIntroOwn", { v: f32(1) });
+    const OwnRel = defineRelation("HmrIntroRel");
+
+    const basePlugin: Plugin = {
+      name: "base",
+      build(b) {
+        b.component(BaseComp).provide(SvcA, {
+          backend: "base-a",
+          capabilities: { deterministic: true, rollback: true },
+          layer: Layer.succeed(SvcA, { tag: "base-a" }),
+        });
+      },
+    };
+
+    const makeConsumer = (delta: number, overrideBackend = "override-a"): Plugin => ({
+      name: "consumer",
+      build(b) {
+        if (b.serviceBackend(SvcA) === "base-a") {
+          b.override(SvcA, {
+            backend: overrideBackend,
+            capabilities: { deterministic: true, rollback: true },
+            layer: Layer.succeed(SvcA, { tag: overrideBackend }),
+          });
+        }
+        if (!b.hasService(SvcB)) {
+          b.provide(SvcB, {
+            backend: "own-b",
+            capabilities: { deterministic: true, rollback: true },
+            layer: Layer.succeed(SvcB, { tag: "own-b" }),
+          });
+        }
+        if (!b.hasComponent(BaseComp.name)) b.component(BaseComp);
+        if (!b.hasComponent(OwnComp.name)) b.component(OwnComp);
+        if (!b.hasRelation(OwnRel.name)) b.relation(OwnRel);
+        b.system("update", "consumer.tick", (a) => {
+          const q = a.world.query(OwnComp);
+          const [c] = q.cursors;
+          return () => {
+            for (let i = 0, n = q.count(); i < n; i++) {
+              q.seek(i);
+              c.v += delta;
+            }
+          };
+        });
+      },
+    });
+
+    const app = buildTestApp(createApp({ maxEntities: 16 }).use(basePlugin).use(makeConsumer(1)));
+    expect(app.get(SvcA).tag).toBe("override-a");
+    expect(app.get(SvcB).tag).toBe("own-b");
+
+    const eid = app.world.spawn();
+    app.world.add(eid, OwnComp, { v: 10 });
+    app.step();
+    expect(app.world.get(eid, OwnComp).v).toBe(11);
+
+    // Hot-swap with identical builder introspection/registrations succeeds cleanly.
+    const ok = app.hotSwapPlugin(makeConsumer(5));
+    expect(ok.swapped).toBe(true);
+    app.step();
+    expect(app.world.get(eid, OwnComp).v).toBe(16);
+
+    // Changing the override backend is detected as a non-system-change (via HMR baseline).
+    const changedOverride = app.hotSwapPlugin(makeConsumer(5, "override-a-v2"));
+    expect(changedOverride.swapped).toBe(false);
+    if (!changedOverride.swapped) expect(changedOverride.reason).toBe("non-system-change");
+  });
+
+  test("AppBuilder.override() reconciles with deferred defaultPlugins without breaking name-based replacement, and materializeDefaults() preserves observer order", () => {
+    class AudioSvc extends Context.Service<AudioSvc, { readonly impl: string }>()("def/Audio") {}
+    class RenderSvc extends Context.Service<RenderSvc, { readonly impl: string }>()("def/Render") {}
+    const Tag = defineComponent("DefObsTag", { v: f32(0) });
+    const observerOrder: string[] = [];
+
+    const defaultAudio: Plugin = {
+      name: "audio",
+      build(b) {
+        b.component(Tag)
+          .onAdd(Tag, () => void observerOrder.push("default-audio"))
+          .provide(AudioSvc, {
+            backend: "default-audio",
+            capabilities: { deterministic: true, rollback: true },
+            layer: Layer.succeed(AudioSvc, { impl: "default-audio" }),
+          });
+      },
+    };
+    const defaultRender: Plugin = {
+      name: "render",
+      build(b) {
+        b.provide(RenderSvc, {
+          backend: "default-render",
+          capabilities: { deterministic: true, rollback: true },
+          layer: Layer.succeed(RenderSvc, { impl: "default-render" }),
+        });
+      },
+    };
+    const customRender: Plugin = {
+      name: "render",
+      build(b) {
+        b.provide(RenderSvc, {
+          backend: "custom-render",
+          capabilities: { deterministic: true, rollback: true },
+          layer: Layer.succeed(RenderSvc, { impl: "custom-render" }),
+        });
+      },
+    };
+
+    // Call override(AudioSvc) BEFORE name-based use(customRender) and user onAdd(Tag).
+    const app = buildTestApp(
+      createApp({ defaultPlugins: [defaultAudio, defaultRender] })
+        .component(Tag)
+        .onAdd(Tag, () => void observerOrder.push("user-app"))
+        .override(AudioSvc, {
+          backend: "override-audio",
+          capabilities: { deterministic: true, rollback: true },
+          layer: Layer.succeed(AudioSvc, { impl: "override-audio" }),
+        })
+        .use(customRender),
+    );
+
+    expect(app.get(AudioSvc).impl).toBe("override-audio");
+    expect(app.get(RenderSvc).impl).toBe("custom-render");
+
+    const eid = app.world.spawn();
+    app.world.add(eid, Tag, { v: 1 });
+    // Default plugin observer must run before user observer.
+    expect(observerOrder).toEqual(["default-audio", "user-app"]);
   });
 });

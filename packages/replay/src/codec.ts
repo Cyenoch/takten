@@ -1,3 +1,5 @@
+import { decodeUtf8 } from "@takten/ecs";
+
 import {
   FORMAT_VERSION,
   ReplayError,
@@ -192,58 +194,6 @@ export function base64ToBytes(encoded: string): Uint8Array {
   return out;
 }
 
-function decodeUtf8(bytes: Uint8Array): string {
-  const chunks: string[] = [];
-  let i = 0;
-  let ascii = "";
-  while (i < bytes.length) {
-    const b0 = bytes[i++]!;
-    if (b0 < 0x80) {
-      ascii += String.fromCharCode(b0);
-      if (ascii.length >= 4096) {
-        chunks.push(ascii);
-        ascii = "";
-      }
-      continue;
-    }
-    if (ascii.length > 0) {
-      chunks.push(ascii);
-      ascii = "";
-    }
-    let cp: number;
-    if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
-      const b1 = bytes[i++]!;
-      if ((b1 & 0xc0) !== 0x80) throw bad("invalid utf-8 byte sequence");
-      cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-      if (cp < 0x80) throw bad("overlong utf-8 byte sequence");
-    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
-      const b1 = bytes[i++]!;
-      const b2 = bytes[i++]!;
-      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) {
-        throw bad("invalid utf-8 byte sequence");
-      }
-      cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-      if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) {
-        throw bad("invalid utf-8 code point");
-      }
-    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
-      const b1 = bytes[i++]!;
-      const b2 = bytes[i++]!;
-      const b3 = bytes[i++]!;
-      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
-        throw bad("invalid utf-8 byte sequence");
-      }
-      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
-      if (cp < 0x10000 || cp > 0x10ffff) throw bad("invalid utf-8 code point");
-    } else {
-      throw bad("this is not a recording");
-    }
-    chunks.push(String.fromCodePoint(cp));
-  }
-  if (ascii.length > 0) chunks.push(ascii);
-  return chunks.join("");
-}
-
 interface SparseDeltaRun {
   readonly offset: number;
   readonly length: number;
@@ -416,7 +366,13 @@ export function recordingFromBytes(bytes: Uint8Array): Recording {
     }
   }
   if (startsWithJsonObject(bytes)) {
-    return recordingFromJson(decodeUtf8(bytes));
+    let text: string;
+    try {
+      text = decodeUtf8(bytes);
+    } catch (error) {
+      throw bad(error instanceof Error ? error.message : String(error));
+    }
+    return recordingFromJson(text);
   }
   throw bad("this is not a recording");
 }

@@ -266,7 +266,7 @@ test("a recording from another component layout is refused before the first step
 
 test("checkpoints of one recording do not hide the divergence from another with the same input", () => {
   const { recording } = record();
-  const checkpoints = new ReplayCheckpoints({ interval: 50, capacity: 8 });
+  const checkpoints = new ReplayCheckpoints({ now: () => 0 });
   const first = new ReplayPlayer(game(), recording, { ...same, checkpoints });
   first.run();
   const steps = recording.steps.map((s, i) => (i === 30 ? { ...s, hash: s.hash ^ 1 } : s));
@@ -280,7 +280,7 @@ test("checkpoints of one recording do not hide the divergence from another with 
 
 test("seeking backwards and forwards reaches the recorded state, with and without checkpoints", () => {
   const { recording, hashes } = record();
-  for (const checkpoints of [undefined, new ReplayCheckpoints({ interval: 16, capacity: 4 })]) {
+  for (const checkpoints of [undefined, new ReplayCheckpoints({ now: () => 0 })]) {
     const app = game();
     const player = new ReplayPlayer(app, recording, {
       ...same,
@@ -297,7 +297,7 @@ test("seeking backwards and forwards reaches the recorded state, with and withou
 
 test("a checkpoint is reused for the same content but never brings an old door back", () => {
   const { recording } = record();
-  const checkpoints = new ReplayCheckpoints({ interval: 50, capacity: 8 });
+  const checkpoints = new ReplayCheckpoints({ now: () => 0 });
   new ReplayPlayer(game(), recording, { ...same, checkpoints }).run();
 
   const countSteps = (app: App) => {
@@ -308,7 +308,7 @@ test("a checkpoint is reused for the same content but never brings an old door b
   const again = game();
   const againSteps = countSteps(again);
   new ReplayPlayer(again, recording, { ...same, checkpoints }).seek(160);
-  expect(againSteps()).toBe(10);
+  expect(againSteps()).toBe(40);
 
   // Same layout, so the World itself would accept the old snapshot.
   const moved = game({ door: 20 });
@@ -496,7 +496,7 @@ test("ReplayCheckpoints strictly enforces maxBytes across L0 hot entries on larg
 
 test("seekWithin arrives where seek does, however small the budget, and replays only what the target needs", () => {
   const { recording, hashes } = record();
-  const checkpoints = new ReplayCheckpoints({ interval: 25, capacity: 16 });
+  const checkpoints = new ReplayCheckpoints({ hotCapacity: 0, now: () => 0 });
   const app = game();
   const player = new ReplayPlayer(app, recording, { ...same, checkpoints });
   let stepCalls = 0;
@@ -521,9 +521,9 @@ test("seekWithin arrives where seek does, however small the budget, and replays 
 
   // Back and forth: from the checkpoint before the target, not from the beginning.
   for (const [target, from] of [
-    [60, 50],
+    [75, 60],
     [12, 0],
-    [88, 75],
+    [88, 60],
   ] as const) {
     stepCalls = 0;
     expect(player.seekWithin(target, Infinity)).toBe(true);
@@ -536,7 +536,7 @@ test("seekWithin arrives where seek does, however small the budget, and replays 
 test("#47: defineRecordedCommand captures one-shot commands in first phase, clears in last, and round-trips deterministically", () => {
   expect(REPLAY_CAPTURE_PHASE).toBe("first");
   expect(REPLAY_CLEAR_PHASE).toBe("last");
-  expect(DEFAULT_INPUT_HOOKS).toEqual(["input.sample"]);
+  expect(DEFAULT_INPUT_HOOKS).toEqual(["input.sample", "scenes.sample"]);
 
   const Command = defineRecordedCommand("OneShotCommand", { byteLength: 8 });
   const Wrapped = defineRecordedCommand(defineRawResource("WrappedCommand", 4));
@@ -893,4 +893,54 @@ test("codec rejects embedded base64 padding and invalid UTF-8 sequences with str
     expect(caught).toBeInstanceOf(ReplayError);
     expect((caught as ReplayError).code).toBe("BAD_FORMAT");
   }
+});
+
+test("ReplayPlayer auto-disables scenes.sample alongside input.sample during non-scrub playback", () => {
+  const SceneInputStub = defineRawResource("SceneInputStub", 4);
+  const makeApp = (liveSceneCode: () => number, recorder?: Recorder) => {
+    const b = createApp({ maxEntities: 8, seed: 5 })
+      .component(Position)
+      .resource(Input)
+      .resource(SceneInputStub)
+      .use(replayPlugin);
+    if (recorder) b.use(recorder.plugin);
+    b.beforeStep("input.sample", () => () => {});
+    b.beforeStep("scenes.sample", ({ world }) => () => {
+      const code = liveSceneCode();
+      if (code !== 0) world.rawResource(SceneInputStub)[0] = code;
+    });
+    b.system("update", "apply-scene-input", ({ world }) => () => {
+      const code = world.rawResource(SceneInputStub)[0] ?? 0;
+      world.query(Position).each((_, p) => {
+        p.x += code;
+      });
+      world.rawResource(SceneInputStub)[0] = 0;
+    });
+    const app = buildTestApp(b);
+    app.world.add(app.world.spawn(), Position, { x: 0 });
+    return app;
+  };
+
+  let srcCode = 0;
+  const recorder = createRecorder({
+    inputs: [Input, SceneInputStub],
+    contentHash: CONTENT,
+    codeHash: CODE,
+  });
+  const srcApp = makeApp(() => srcCode, recorder);
+  for (let i = 0; i < 6; i++) {
+    srcCode = i === 2 ? 7 : 0;
+    srcApp.step();
+  }
+  const recording = recorder.recording();
+
+  // During non-scrub replay, live scenes.sample attempts to inject 99 on every step; ReplayPlayer must disable it.
+  const replayApp = makeApp(() => 99);
+  const player = new ReplayPlayer(replayApp, recording, {
+    inputs: [Input, SceneInputStub],
+    contentHash: CONTENT,
+    codeHash: CODE,
+  });
+  expect(player.run({ stopAtDivergence: true })).toBeNull();
+  expect(replayApp.world.stateHash()).toBe(srcApp.world.stateHash());
 });

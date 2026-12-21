@@ -288,6 +288,42 @@ describe("sinks", () => {
       warn.mockRestore();
     }
   });
+
+  test("the console safely formats cyclic non-Error causes, bigint causes, and array rawMessage records", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const sink = consoleSink();
+      configureLogging({ sinks: [sink] });
+
+      const cyclic: Record<string, unknown> = { label: "loop" };
+      cyclic.self = cyclic;
+      const errWithCyclic = new Error("boom", { cause: cyclic });
+      logger("assets").warn("failed", { error: errWithCyclic });
+
+      const firstCall = warn.mock.calls[0] ?? [];
+      const errText = String(firstCall.at(-1));
+      expect(errText).toContain("Caused by:");
+      expect(errText).toContain("[Circular]");
+
+      // Direct sink call with bigint cause and readonly string[] rawMessage (template literal record).
+      const errWithBigInt = new Error("big", { cause: { id: 42n } });
+      sink({
+        category: ["engine", "test"],
+        level: "warning",
+        timestamp: Date.now(),
+        message: ["hello ", "world"],
+        rawMessage: Object.assign(["hello ", "{foo}"], {
+          raw: ["hello ", "{foo}"],
+        }) as TemplateStringsArray,
+        properties: { foo: 123, error: errWithBigInt },
+      });
+      const secondCall = warn.mock.calls[1] ?? [];
+      expect(secondCall[1]).toEqual({ foo: 123 });
+      expect(String(secondCall[2])).toContain("42n");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 test("a WeChat build that never configures logging starts on a bare host and prints warnings", async () => {

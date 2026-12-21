@@ -1,4 +1,4 @@
-import { SnapshotRing, xxHash32Words, type RawResourceDef } from "@takten/ecs";
+import { xxHash32Words, type RawResourceDef } from "@takten/ecs";
 import type { App, SandboxSnapshot } from "@takten/core";
 import { logStepsFrom } from "@takten/log";
 
@@ -25,7 +25,7 @@ export interface Divergence {
 }
 
 /** Default live-input step hooks auto-detected and disabled by `ReplayPlayer` when `inputHooks` is omitted. */
-export const DEFAULT_INPUT_HOOKS = ["input.sample"] as const;
+export const DEFAULT_INPUT_HOOKS = ["input.sample", "scenes.sample"] as const;
 
 export interface ReplayOptions {
   /** The same raw resources the recording was made with, in the same order. */
@@ -35,8 +35,9 @@ export interface ReplayOptions {
   readonly codeHash: string;
   /**
    * Step hooks that write live input, turned off for good.
-   * When omitted, defaults to `DEFAULT_INPUT_HOOKS` (`["input.sample"]`) and disables each default hook only if
-   * registered on the App; passing an explicit list disables those exact hooks and throws if any named hook is missing.
+   * When omitted, defaults to `DEFAULT_INPUT_HOOKS` (`["input.sample", "scenes.sample"]`) and disables each default
+   * hook only if registered on the App; passing an explicit list disables those exact hooks and throws if any named
+   * hook is missing.
    */
   readonly inputHooks?: readonly string[];
   /**
@@ -69,11 +70,7 @@ const DEFAULT_ARCHIVE_INTERVAL_STEPS = 300; // 5s at 60Hz
 const COARSE_ANCHOR_STEPS = 1_800; // 30s coarse anchors kept longest under pressure
 
 export interface ReplayCheckpointsOptions {
-  /** Fixed step spacing (legacy / explicit mode). Omit for adaptive EMA spacing in `[5, 60]`. */
-  readonly interval?: number;
-  /** Fixed L1 slot capacity. Omit to size dynamically within `recentWindowSteps` and `maxBytes`. */
-  readonly capacity?: number;
-  /** L0 cursor micro-ring capacity (step spacing = 1). Defaults to `16` in adaptive mode (`0` in fixed mode unless set). */
+  /** L0 cursor micro-ring capacity (step spacing = 1). Defaults to `16`. */
   readonly hotCapacity?: number;
   /** Recent dense L1 window in steps (default `1800` = 30s at 60Hz). */
   readonly recentWindowSteps?: number;
@@ -81,7 +78,7 @@ export interface ReplayCheckpointsOptions {
   readonly archiveIntervalSteps?: number;
   /** Hard total memory ceiling in bytes across L0 + L1 + L2 (default `128 MiB`). */
   readonly maxBytes?: number;
-  /** Monotonic millisecond clock used to measure step cost EMA in adaptive mode. */
+  /** Monotonic millisecond clock used to measure step cost EMA. */
   readonly now?: () => number;
   /**
    * Every recording that is replayed with these begins like the one before; only steps after the last checkpoint
@@ -121,23 +118,18 @@ function captureSandbox(app: App): SandboxSnapshot | undefined {
 /**
  * Three-tier adaptive Checkpoint pyramid (`L0` 16-step cursor hot ring + `L1` recent EMA dense ring +
  * `L2` `packState` compressed sparse archive) bounded by `maxBytes` (`128 MiB` default).
- * Also supports legacy fixed `{ interval, capacity }` mode.
  */
 export class ReplayCheckpoints {
-  readonly isFixedInterval: boolean;
-  readonly capacity: number;
   readonly hotCapacity: number;
   readonly maxBytes: number;
   readonly recentWindowSteps: number;
   readonly archiveIntervalSteps: number;
   private readonly sameBeginning: boolean;
-  private _interval: number;
+  private _interval = 60;
   private emaStepMs = 0.15;
   private readonly clockNow: () => number;
 
   private key = "";
-  private fixedRing: SnapshotRing | null = null;
-  private readonly fixedInfo = new Map<number, CheckpointMeta>();
 
   private readonly hot = new Map<number, DenseEntry>();
   private hotBytes = 0;
@@ -152,10 +144,7 @@ export class ReplayCheckpoints {
   private anchorFirstStep: number | undefined;
 
   constructor(options: ReplayCheckpointsOptions = {}) {
-    this.isFixedInterval = options.interval !== undefined;
-    this._interval = options.interval ?? 60;
-    this.capacity = options.capacity ?? 60;
-    this.hotCapacity = options.hotCapacity ?? (this.isFixedInterval ? 0 : DEFAULT_HOT_CAPACITY);
+    this.hotCapacity = options.hotCapacity ?? DEFAULT_HOT_CAPACITY;
     this.recentWindowSteps = options.recentWindowSteps ?? DEFAULT_RECENT_WINDOW_STEPS;
     this.archiveIntervalSteps = options.archiveIntervalSteps ?? DEFAULT_ARCHIVE_INTERVAL_STEPS;
     this.maxBytes = options.maxBytes ?? DEFAULT_CHECKPOINT_MAX_BYTES;
@@ -184,8 +173,6 @@ export class ReplayCheckpoints {
 
   /** Drops every checkpoint after `step`: the steps from there on are recorded anew. */
   dropAfter(step: number): void {
-    for (const at of this.fixedInfo.keys()) if (at > step) this.fixedInfo.delete(at);
-    if (this.fixedInfo.size === 0) this.fixedRing = null;
     for (const [at, entry] of this.hot) {
       if (at <= step) continue;
       this.hot.delete(at);
@@ -211,12 +198,12 @@ export class ReplayCheckpoints {
 
   /** Total resident bytes across L0, L1, and L2 compressed archive. */
   get byteLength(): number {
-    return (this.fixedRing?.byteLength ?? 0) + this.hotBytes + this.denseBytes + this.archiveBytes;
+    return this.hotBytes + this.denseBytes + this.archiveBytes;
   }
 
   /** @internal Number of pre-target steps to warm into L0 during `seek`, bounded by `maxBytes`. */
   effectiveHotWindow(arenaByteLength: number): number {
-    if (this.isFixedInterval || this.hotCapacity <= 0) return 0;
+    if (this.hotCapacity <= 0) return 0;
     const maxSlotsByBudget = Math.floor(this.maxBytes / Math.max(1, arenaByteLength));
     return Math.max(0, Math.min(this.hotCapacity, maxSlotsByBudget) - 1);
   }
@@ -233,7 +220,7 @@ export class ReplayCheckpoints {
 
   /** @internal Updates adaptive L1 interval from observed single-step execution cost. */
   observeStepMs(stepMs: number): void {
-    if (this.isFixedInterval || !Number.isFinite(stepMs) || stepMs < 0) return;
+    if (!Number.isFinite(stepMs) || stepMs < 0) return;
     const clamped = Math.max(0.01, Math.min(50, stepMs));
     this.emaStepMs = this.emaStepMs * 0.9 + clamped * 0.1;
     const raw = Math.floor(8.0 / Math.max(this.emaStepMs, 0.1)) - Math.max(0, this.hotCapacity - 1);
@@ -244,8 +231,6 @@ export class ReplayCheckpoints {
   claim(key: string): void {
     if (this.owns(key)) return;
     this.key = key;
-    this.fixedRing = null;
-    this.fixedInfo.clear();
     this.hot.clear();
     this.hotBytes = 0;
     this.dense.clear();
@@ -316,17 +301,6 @@ export class ReplayCheckpoints {
       this.captureHot(key, app, divergence);
     }
 
-    if (this.isFixedInterval) {
-      if (stepIndex % this._interval !== 0 || this.fixedInfo.has(stepIndex)) return;
-      this.fixedRing ??= new SnapshotRing(world, this.capacity);
-      this.fixedRing.capture(world);
-      this.fixedInfo.set(stepIndex, { divergence, sandbox: captureSandbox(app) });
-      for (const s of this.fixedInfo.keys()) {
-        if (!this.fixedRing.has(s)) this.fixedInfo.delete(s);
-      }
-      return;
-    }
-
     const due =
       !this.dense.has(stepIndex) &&
       !this.archive.has(stepIndex) &&
@@ -378,7 +352,6 @@ export class ReplayCheckpoints {
   private evictAgedDense(currentStep: number): void {
     const cutoff = currentStep - this.recentWindowSteps;
     for (const [step, entry] of this.dense) {
-      if (step >= cutoff && this.dense.size <= this.capacity) break;
       if (step >= cutoff) continue;
       this.dense.delete(step);
       this.denseBytes -= entry.bytes.byteLength;
@@ -428,26 +401,6 @@ export class ReplayCheckpoints {
   /** @internal The latest checkpoint across L0, L1, and L2 at or before `step`. */
   latest(key: string, step: number): RestoredCheckpoint | null {
     if (!this.owns(key)) return null;
-
-    if (this.isFixedInterval) {
-      let best = -1;
-      for (const at of this.fixedInfo.keys()) if (at <= step && at > best) best = at;
-      for (const at of this.hot.keys()) if (at <= step && at > best) best = at;
-      const hotEntry = this.hot.get(best);
-      if (hotEntry) {
-        return {
-          step: best,
-          bytes: hotEntry.bytes,
-          divergence: hotEntry.divergence,
-          sandbox: hotEntry.sandbox,
-        };
-      }
-      const bytes = this.fixedRing?.getBuffer(best);
-      const meta = this.fixedInfo.get(best);
-      return bytes
-        ? { step: best, bytes, divergence: meta?.divergence ?? null, sandbox: meta?.sandbox }
-        : null;
-    }
 
     let bestStep = -1;
     let bestTier: "hot" | "dense" | "archive" | null = null;
@@ -666,9 +619,9 @@ export class ReplayPlayer {
     if (!recorded) return false;
     const checkpoints = this.options.checkpoints;
     checkpoints?.capture(this.checkpointKey, this.app, this.firstDivergence, { captureHot });
-    const t0 = checkpoints && !checkpoints.isFixedInterval ? checkpoints.nowMs() : 0;
+    const t0 = checkpoints ? checkpoints.nowMs() : 0;
     this.advance(this.app, recorded.input);
-    if (checkpoints && !checkpoints.isFixedInterval) {
+    if (checkpoints) {
       checkpoints.observeStepMs(checkpoints.nowMs() - t0);
     }
     if (this.options.reference && this.referenceActive) {

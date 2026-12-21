@@ -81,6 +81,9 @@ export interface PluginBuildBaseline {
   readonly frames: Set<string>;
   readonly stepHooks: Set<string>;
   readonly provides: Set<string>;
+  readonly priorComponents: Set<string>;
+  readonly priorRelations: Set<string>;
+  readonly priorServices: Map<string, string>;
   observerCount: number;
   startupCount: number;
 }
@@ -105,6 +108,9 @@ export function createEmptyPluginBaseline(): PluginBuildBaseline {
     frames: new Set(),
     stepHooks: new Set(),
     provides: new Set(),
+    priorComponents: new Set(),
+    priorRelations: new Set(),
+    priorServices: new Map(),
     observerCount: 0,
     startupCount: 0,
   };
@@ -362,22 +368,51 @@ export function attachAppSystemHmr(
     const knownPhases = new Set(app.phases);
     let nonSystemChange = false;
 
-    const collector = {
+    const knownComponents = new Set(baseline.priorComponents);
+    const knownRelations = new Set(baseline.priorRelations);
+    const knownServices = new Map(baseline.priorServices);
+
+    type PublicAppBuilder = Omit<AnyAppBuilder, "checkCapabilities" | "instantiateShell">;
+    type BuilderCollector = {
+      readonly [K in keyof PublicAppBuilder]: PublicAppBuilder[K] extends (
+        ...args: infer A
+      ) => infer R
+        ? (...args: A) => R extends AnyAppBuilder ? BuilderCollector : R
+        : PublicAppBuilder[K];
+    };
+
+    const collector: BuilderCollector = {
       options,
       use() {
         nonSystemChange = true;
         return collector;
       },
       has: (name: string) => app.plugins.includes(name),
+      hasService: (service: Context.Key<any, any>) => knownServices.has(service.key),
+      serviceBackend: (service: Context.Key<any, any>) => knownServices.get(service.key),
+      override(service: Context.Key<any, any>, spec: { readonly backend: string }) {
+        if (!knownServices.has(service.key)) {
+          return collector.provide(service, spec as never);
+        }
+        knownServices.set(service.key, spec.backend);
+        collected.provides.add(`override:${service.key}:${spec.backend}`);
+        return collector;
+      },
+      hasComponent: (name: string) => knownComponents.has(name),
+      hasRelation: (name: string) => knownRelations.has(name),
       component(...defs: AnyComponentDef[]) {
         for (const def of defs) {
+          knownComponents.add(def.name);
           pushUniqueName(collected.components, def.name);
           if (!components.includes(def)) components.push(def);
         }
         return collector;
       },
       presentationComponent(...defs: AnyComponentDef[]) {
-        for (const def of defs) pushUniqueName(collected.presentationComponents, def.name);
+        for (const def of defs) {
+          knownComponents.add(def.name);
+          pushUniqueName(collected.presentationComponents, def.name);
+        }
         return collector;
       },
       includePresentationComponentsInPreview() {
@@ -386,6 +421,7 @@ export function attachAppSystemHmr(
       },
       relation(...defs: AnyRelationDef[]) {
         for (const def of defs) {
+          knownRelations.add(def.name);
           pushUniqueName(collected.relations, def.name);
           if (!relations.includes(def)) relations.push(def);
         }
@@ -453,6 +489,7 @@ export function attachAppSystemHmr(
         return collector;
       },
       provide(service: Context.Key<any, unknown>, spec: { readonly backend: string }) {
+        knownServices.set(service.key, spec.backend);
         collected.provides.add(`service:${service.key}:${spec.backend}`);
         return collector;
       },

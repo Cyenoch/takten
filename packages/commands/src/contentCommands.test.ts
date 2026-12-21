@@ -10,6 +10,7 @@ import {
   isDataObject,
   orderedRowIds,
   parseData,
+  replayLog,
   type ContentRef,
   type ContentTargetGuard,
   type DataKind,
@@ -760,5 +761,66 @@ describe("table.* and i18n.* commands and EditSession guards", () => {
     session.undo("user:1");
     expect((session.data.get("tables/weapons.csv") as DataObject).temp).toBeUndefined();
     expect(checks.at(-1)?.onDiskRemoved).toEqual([]);
+  });
+
+  test("transaction.run() defers target-removal validation to commit() so multi-step transactions and replayLog() can remove a target before clearing its references", () => {
+    const registry = createTestRegistry();
+    const weaponsKind = createTableKind(
+      "weapons",
+      "tables/weapons.csv",
+      ["id", "name_key", "damage"],
+      { messageCols: ["name_key"] },
+    );
+    const messagesKind = createMessagesKind("locales/en.messages");
+
+    const makeSession = () => {
+      const data = new Map<string, DataRoot>([
+        [
+          "tables/weapons.csv",
+          parseData(weaponsKind, "id,name_key,damage\nfork,weapon.fork,38\n", "tables/weapons.csv"),
+        ],
+        [
+          "locales/en.messages",
+          parseData(messagesKind, '{"weapon.fork":"Fork"}\n', "locales/en.messages"),
+        ],
+      ]);
+      return new EditSession({
+        registry,
+        documents: new Map(),
+        data,
+        kinds: [weaponsKind, messagesKind],
+      });
+    };
+
+    // 1. Multi-step begin().run() deletes message key first, then deletes referencing row, then commits cleanly.
+    const txSession = makeSession();
+    const tx = txSession.begin("user:1", "remove-fork-and-key");
+    tx.run("i18n.key.delete", { key: "weapon.fork" });
+    // Before clearing the referencing row, commit() still refuses and leaves the transaction open.
+    expect(() => tx.commit()).toThrow(CommandError);
+    expect(tx.open).toBe(true);
+    tx.run("table.row.delete", { file: "tables/weapons.csv", id: "fork" });
+    const committed = tx.commit();
+    expect(committed).not.toBeNull();
+    expect(tx.open).toBe(false);
+    expect(
+      (txSession.data.get("locales/en.messages") as DataObject)["weapon.fork"],
+    ).toBeUndefined();
+    expect((txSession.data.get("tables/weapons.csv") as DataObject).fork).toBeUndefined();
+
+    // 2. Equivalent runBatch() recorded in the log replays cleanly via replayLog().
+    const batchSession = makeSession();
+    batchSession.runBatch(
+      [
+        { name: "i18n.key.delete", input: { key: "weapon.fork" } },
+        { name: "table.row.delete", input: { file: "tables/weapons.csv", id: "fork" } },
+      ],
+      "user:1",
+      { label: "batch-remove-fork" },
+    );
+    const replayed = makeSession();
+    replayLog(replayed, batchSession.log);
+    expect((replayed.data.get("locales/en.messages") as DataObject)["weapon.fork"]).toBeUndefined();
+    expect((replayed.data.get("tables/weapons.csv") as DataObject).fork).toBeUndefined();
   });
 });

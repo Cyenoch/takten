@@ -23,23 +23,28 @@ export interface ReconcileOptions {
 
 type Raw = Record<PropertyKey, unknown>;
 
+interface StoreDomain {
+  readonly nodes: WeakMap<object, StoreNode>;
+}
+
 interface StoreNode {
   readonly raw: Raw;
   readonly proxy: Raw;
   /** Where the node was first reached, for errors. */
   readonly path: string;
-  /** The raw root of the store it belongs to; only that store's setter may change it. */
-  readonly root: object;
+  /** The store domain this node belongs to; only that store's setter may change it. */
+  readonly domain: StoreDomain;
   /** Lazily made per property, and only when read by a binding. */
   sources: Map<PropertyKey, Signal<number>> | undefined;
   /** Keys added or removed (`Object.keys`, `in`). */
   shape: Signal<number> | undefined;
 }
 
-const nodes = new WeakMap<object, StoreNode>();
-const raws = new WeakMap<object, Raw>();
-/** Roots of the stores whose setter is running. */
-const writable = new Set<object>();
+const proxyInfo = new WeakMap<object, { readonly raw: Raw; readonly domain: StoreDomain }>();
+/** Tracks which store domain owns each raw wrappable object so raw objects are never aliased across stores. */
+const owners = new WeakMap<object, StoreDomain>();
+/** Store domains whose setter is currently running. */
+const writable = new Set<StoreDomain>();
 
 const isWrappable = (value: unknown): value is Raw => {
   if (value === null || typeof value !== "object") return false;
@@ -49,18 +54,30 @@ const isWrappable = (value: unknown): value is Raw => {
 };
 
 const unwrap = (value: unknown): unknown =>
-  value !== null && typeof value === "object" ? (raws.get(value) ?? value) : value;
+  value !== null && typeof value === "object" ? (proxyInfo.get(value)?.raw ?? value) : value;
 
-/** Takes a value into a store: proxies inside new plain data are replaced by what they stand for. */
-function adopt(value: unknown): unknown {
-  const raw = unwrap(value);
-  if (raw !== value || !isWrappable(raw)) return raw;
-  for (const key of Object.keys(raw)) {
-    const inner = raw[key];
-    const adopted = adopt(inner);
-    if (adopted !== inner) raw[key] = adopted;
+/**
+ * Takes a value into `domain`: proxies from the same store unwrap to keep identity; proxies or raw objects
+ * owned by another store are deep-cloned so raw objects are never aliased across stores.
+ */
+function adopt(value: unknown, domain: StoreDomain): unknown {
+  if (value !== null && typeof value === "object") {
+    const info = proxyInfo.get(value);
+    if (info) {
+      return info.domain === domain ? info.raw : copy(info.raw, domain);
+    }
   }
-  return raw;
+  if (!isWrappable(value)) return value;
+  const owner = owners.get(value);
+  if (owner === domain) return value;
+  if (owner !== undefined) return copy(value, domain);
+  owners.set(value, domain);
+  for (const key of Object.keys(value)) {
+    const inner = value[key];
+    const adopted = adopt(inner, domain);
+    if (adopted !== inner) value[key] = adopted;
+  }
+  return value;
 }
 
 const join = (path: string, key: PropertyKey): string =>
@@ -91,13 +108,13 @@ function rejectWrite(node: StoreNode, key: PropertyKey): never {
   );
 }
 
-function wrap(raw: Raw, path: string, root: object): Raw {
-  const existing = nodes.get(raw);
+function wrap(raw: Raw, path: string, domain: StoreDomain): Raw {
+  const existing = domain.nodes.get(raw);
   if (existing) return existing.proxy;
   const node: StoreNode = {
     raw,
     path,
-    root,
+    domain,
     sources: undefined,
     shape: undefined,
     proxy: new Proxy(raw, {
@@ -108,7 +125,7 @@ function wrap(raw: Raw, path: string, root: object): Raw {
           return value;
         }
         trackKey(node, key);
-        return isWrappable(value) ? wrap(value, join(path, key), root) : value;
+        return isWrappable(value) ? wrap(value, join(path, key), domain) : value;
       },
       has(target, key) {
         if (typeof key !== "symbol") trackKey(node, key);
@@ -120,19 +137,19 @@ function wrap(raw: Raw, path: string, root: object): Raw {
         return Reflect.ownKeys(target);
       },
       set(_target, key, value) {
-        if (!writable.has(root)) rejectWrite(node, key);
-        write(node, key, adopt(value));
+        if (!writable.has(domain)) rejectWrite(node, key);
+        write(node, key, adopt(value, domain));
         return true;
       },
       deleteProperty(_target, key) {
-        if (!writable.has(root)) rejectWrite(node, key);
+        if (!writable.has(domain)) rejectWrite(node, key);
         remove(node, key);
         return true;
       },
     }) as Raw,
   };
-  nodes.set(raw, node);
-  raws.set(node.proxy, raw);
+  domain.nodes.set(raw, node);
+  proxyInfo.set(node.proxy, { raw, domain });
   return node.proxy;
 }
 
@@ -186,36 +203,42 @@ export function createStore<T extends object>(initial: T): [Store<T>, SetStore<T
   if (!isWrappable(initial)) {
     throw new Error("[signals] createStore needs a plain object or an array");
   }
-  const root = adopt(initial) as Raw;
-  const state = wrap(root, "", root);
+  const domain: StoreDomain = { nodes: new WeakMap() };
+  const root = adopt(initial, domain) as Raw;
+  const state = wrap(root, "", domain);
   const set: SetStore<T> = (change) =>
     batch(() =>
       untrack(() => {
-        const nested = writable.has(root);
-        writable.add(root);
+        const nested = writable.has(domain);
+        writable.add(domain);
         try {
           change(state as T);
         } finally {
-          if (!nested) writable.delete(root);
+          if (!nested) writable.delete(domain);
         }
       }),
     );
   return [state as Store<T>, set];
 }
 
-/** A deep copy of plain data, so a store never holds an object that someone else may change. */
-function copy(value: unknown): unknown {
+/** A deep copy of plain data owned by `domain`, so a store never holds an object that someone else may change. */
+function copy(value: unknown, domain: StoreDomain): unknown {
   const raw = unwrap(value);
   if (!isWrappable(raw)) return raw;
-  if (Array.isArray(raw)) return raw.map(copy);
+  if (Array.isArray(raw)) {
+    const out = raw.map((item) => copy(item, domain));
+    owners.set(out, domain);
+    return out;
+  }
   const out: Raw = {};
-  for (const key of Object.keys(raw)) out[key] = copy(raw[key]);
+  owners.set(out, domain);
+  for (const key of Object.keys(raw)) out[key] = copy(raw[key], domain);
   return out;
 }
 
-function nodeOf(raw: Raw, path: string, root: object): StoreNode {
-  wrap(raw, path, root);
-  return nodes.get(raw) as StoreNode;
+function nodeOf(raw: Raw, path: string, domain: StoreDomain): StoreNode {
+  wrap(raw, path, domain);
+  return domain.nodes.get(raw) as StoreNode;
 }
 
 function keyOf(item: unknown, key: string | undefined): unknown {
@@ -248,10 +271,10 @@ function mergeArray(node: StoreNode, next: readonly unknown[], key: string | und
           : undefined;
     if (match !== undefined && !used.has(match) && sameKind(match, incoming)) {
       used.add(match);
-      merge(nodeOf(match, join(node.path, i), node.root), incoming as Raw, key);
+      merge(nodeOf(match, join(node.path, i), node.domain), incoming as Raw, key);
       write(node, String(i), match);
     } else {
-      write(node, String(i), copy(incoming));
+      write(node, String(i), copy(incoming, node.domain));
     }
   }
   write(node, "length", next.length);
@@ -270,8 +293,8 @@ function merge(node: StoreNode, next: Raw, key: string | undefined): void {
     const incoming = unwrap(next[k]);
     const current = raw[k];
     if (sameKind(current, incoming))
-      merge(nodeOf(current as Raw, join(node.path, k), node.root), incoming as Raw, key);
-    else write(node, k, copy(incoming));
+      merge(nodeOf(current as Raw, join(node.path, k), node.domain), incoming as Raw, key);
+    else write(node, k, copy(incoming, node.domain));
   }
   for (const k of Object.keys(raw)) if (!Object.hasOwn(next, k)) remove(node, k);
 }
@@ -286,15 +309,16 @@ export function reconcile<T extends object>(
   options: ReconcileOptions = {},
 ): (draft: T) => void {
   return (draft) => {
-    const raw = raws.get(draft);
-    if (!raw)
+    const info = proxyInfo.get(draft);
+    if (!info)
       throw new Error("[signals] reconcile works on the draft that a store's setter passes");
+    const { raw, domain } = info;
     const incoming = unwrap(next);
     if (!sameKind(raw, incoming)) {
       throw new Error(
         "[signals] reconcile needs data of the same shape as the store: both arrays or both objects",
       );
     }
-    merge(nodes.get(raw) as StoreNode, incoming as Raw, options.key);
+    merge(domain.nodes.get(raw) as StoreNode, incoming as Raw, options.key);
   };
 }

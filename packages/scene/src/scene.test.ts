@@ -425,3 +425,72 @@ test("a renamed field is migrated in full components and in overrides, once", ()
   const newer = text.replace(`"Life": 2`, `"Life": 3`);
   expect(() => parseDocument(newer, file, renamed)).toThrow(/versions\/Life: written by a newer/);
 });
+
+test("incremental resolveDocument updates memo.uses when nested added.*.prefab refs change", () => {
+  const reg = new ComponentRegistry().register(Transform2D);
+  const basePrefab = parseDocument(
+    JSON.stringify({ root: "body", entities: { body: { Transform2D: {} } } }),
+    "base.prefab",
+    reg,
+  );
+  const sceneV1 = parseDocument(
+    JSON.stringify({
+      entities: {
+        hero: {
+          prefab: "base",
+          added: {
+            hat: { parent: "body", prefab: "missing-a" },
+          },
+        },
+      },
+    }),
+    "room.scene",
+    reg,
+  );
+  const sceneV2 = parseDocument(
+    JSON.stringify({
+      entities: {
+        hero: {
+          prefab: "base",
+          added: {
+            hat: { parent: "body", prefab: "missing-b" },
+          },
+        },
+      },
+    }),
+    "room.scene",
+    reg,
+  );
+
+  const docs1 = new Map([
+    ["base.prefab", basePrefab],
+    ["room.scene", sceneV1],
+  ]);
+  const res1 = resolveDocument(docs1, reg, "room.scene");
+  expect(res1.diagnostics.map((d) => d.code)).toEqual(["missing-prefab"]);
+  expect(res1.diagnostics[0]?.message).toContain("missing-a");
+
+  // Incremental edit swaps nested added.hat.prefab from "missing-a" to "missing-b".
+  const docs2 = new Map([
+    ["base.prefab", basePrefab],
+    ["room.scene", sceneV2],
+  ]);
+  const res2 = resolveDocument(docs2, reg, "room.scene", res1);
+  expect(res2.diagnostics.map((d) => d.code)).toEqual(["missing-prefab"]);
+  expect(res2.diagnostics[0]?.message).toContain("missing-b");
+
+  // Now create "missing-b.prefab": memo.uses MUST track it so incremental resolve clears the diagnostic!
+  const missingBPrefab = parseDocument(
+    JSON.stringify({ root: "cap", entities: { cap: { Transform2D: { y: 4 } } } }),
+    "missing-b.prefab",
+    reg,
+  );
+  const docs3 = new Map([
+    ["base.prefab", basePrefab],
+    ["missing-b.prefab", missingBPrefab],
+    ["room.scene", sceneV2],
+  ]);
+  const res3 = resolveDocument(docs3, reg, "room.scene", res2);
+  expect(res3.diagnostics).toEqual([]);
+  expect(res3.entities.has("hero/hat/cap")).toBe(true);
+});

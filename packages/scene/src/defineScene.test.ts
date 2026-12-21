@@ -16,7 +16,7 @@ import { ChildOf, Transform2D, addTransform, transformPlugin } from "@takten/tra
 import { Effect, Exit, Layer, Scope } from "effect";
 
 import { ComponentRegistry, buildScene, compilePrefab, compileScene, parseDocument } from "./index";
-import { encodeSceneParams, writeSceneParamsBuffer } from "./defineScene";
+import { decodeSceneParams, encodeSceneParams, writeSceneParamsBuffer } from "./defineScene";
 import { hashOf } from "./library";
 import { MAX_SCENE_PARAM_BYTES } from "./members";
 import {
@@ -767,5 +767,10 @@ test("regressions: re-entrant enterScene in onEnter, same-(hash, switches) param
   expect(HeadlessScreenScene.hash).toBe(hashOf(HeadlessScreenScene.id));
   expect(headless.world.getResource(Library).definitions.get(hashOf(HeadlessScreenScene.id))).toBe(
     HeadlessScreenScene,
+  );
+
+  // 7. Truncated UTF-8 bytes in scene params are rejected cleanly by decodeSceneParams.
+  expect(() => decodeSceneParams("bad", new Uint8Array([0x22, 0xe2, 0x82]))).toThrow(
+    /failed to decode scene params/,
   );
 });

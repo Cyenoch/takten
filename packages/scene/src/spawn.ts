@@ -62,8 +62,9 @@ function getQueuedOwnership(
     const clear = (_w: World, eid: EntityId) => {
       map.delete(eid);
     };
-    world.observe(SceneScoped, { onAdd: clear }, { cleanupOnUnsubscribe: false });
-    world.observe(Persistent, { onAdd: clear }, { cleanupOnUnsubscribe: false });
+    world.onAdd(SceneScoped, clear);
+    world.onAdd(Persistent, clear);
+    world.onDestroy(clear);
   }
   if (state.restoreCount !== world.restoreCount || world.commands.pendingCount === 0) {
     state.map.clear();
@@ -75,11 +76,6 @@ function getQueuedOwnership(
 function recordQueuedOwnership(world: World, eid: EntityId, ownership: SceneOwnership): void {
   if (ownership === "caller") return;
   const state = getQueuedOwnership(world, true)!;
-  if (state.map.size > 0) {
-    for (const key of state.map.keys()) {
-      if (!world.isAlive(key)) state.map.delete(key);
-    }
-  }
   state.map.set(eid, ownership);
 }
 
@@ -360,15 +356,12 @@ type EntityOverrides<T> = { readonly [C in keyof T]?: { readonly [F in keyof T[C
 type FieldInits = Readonly<Record<string, ComponentInit<ComponentSchema>>>;
 
 export interface SpawnPrefabOptions {
-  /** Set to false to skip the implicit SceneMember tag (caller-owned; survives scene switches). */
-  readonly sceneMember?: boolean;
-  /** Explicit ownership policy (takes precedence over `sceneMember`). */
+  /** Explicit ownership policy (`"scene"` by default). */
   readonly ownership?: SceneOwnership;
 }
 
 function resolveOwnership(options?: SpawnPrefabOptions): SceneOwnership {
-  if (options?.ownership !== undefined) return options.ownership;
-  return options?.sceneMember === false ? "caller" : "scene";
+  return options?.ownership ?? "scene";
 }
 
 /** Throws on any name the prefab does not have, before anything is spawned. */
@@ -473,13 +466,20 @@ export function preparePrefabSpawn<TShape>(
     }
   }
   const ownership = resolveOwnership(options);
-  const blueprint =
-    marksMembers(world) && ownership !== "caller"
-      ? extendBlueprint(entity.blueprint.name, entity.blueprint, [
-          tagEntry(ownership === "persistent" ? Persistent : SceneScoped),
-        ])
-      : entity.blueprint;
-  const spawn = world.commands.prepareBlueprintSpawn(blueprint, edits);
+  const trackOwnership = marksMembers(world) && ownership !== "caller";
+  const blueprint = trackOwnership
+    ? extendBlueprint(entity.blueprint.name, entity.blueprint, [
+        tagEntry(ownership === "persistent" ? Persistent : SceneScoped),
+      ])
+    : entity.blueprint;
+  const rawSpawn = world.commands.prepareBlueprintSpawn(blueprint, edits);
+  const spawn = trackOwnership
+    ? () => {
+        const eid = rawSpawn();
+        recordQueuedOwnership(world, eid, ownership);
+        return eid;
+      }
+    : rawSpawn;
   if (process.env.NODE_ENV !== "production") {
     const checkLayout = overrides && watchOverrideLayout(prefab.file, overrides);
     if (checkLayout || prefab.assetHandles) {
@@ -673,7 +673,7 @@ export function spawnPrefab<TShape>(
 
 /**
  * Spawns a named sub-entity (part) branch of a compiled prefab onto an existing parent entity or as a root.
- * When `options.ownership` / `options.sceneMember` is omitted and `parent` is provided, scene ownership is
+ * When `options.ownership` is omitted and `parent` is provided, scene ownership is
  * inherited from `parent`. Supports clean replacement of an existing part via `options.replace`.
  */
 export function spawnPrefabPart<TShape>(
@@ -700,13 +700,9 @@ export function spawnPrefabPart<TShape>(
   if (overrides !== undefined) checkOverrides(branch, given, "spawnPrefabPart");
   if (process.env.NODE_ENV !== "production") checkAssets(world, branch);
 
-  const hasExplicitOwnership =
-    options?.ownership !== undefined || options?.sceneMember !== undefined;
-  const ownership = hasExplicitOwnership
-    ? resolveOwnership(options)
-    : parent !== undefined && !isNullEntity(parent)
-      ? parentOwnership(world, parent)
-      : "scene";
+  const ownership =
+    options?.ownership ??
+    (parent !== undefined && !isNullEntity(parent) ? parentOwnership(world, parent) : "scene");
 
   if (options?.replace) despawnInstance(options.replace);
   return spawnCompiledPrefab(app, branch, given, parent, ownership);

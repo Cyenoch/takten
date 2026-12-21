@@ -1,5 +1,5 @@
 import type { RawResourceDef } from "@takten/ecs";
-import type { App, Plugin } from "@takten/core";
+import type { Plugin } from "@takten/core";
 import { jsonLinesFormatter, type RingSink } from "@takten/log";
 import { createRecorder } from "@takten/replay";
 
@@ -44,11 +44,19 @@ export function createReporter(options: ReporterOptions): Reporter {
     name: "report",
     build(b) {
       b.use(recorder.plugin);
-      b.system(
-        "first",
-        "report.captureInput",
-        (app) => () => void (running = inputOf(app, inputs)),
-      );
+      b.system("first", "report.captureInput", ({ world }) => {
+        const activeInputs = inputs.filter((def) => world.hasResource(def));
+        const totalBytes = activeInputs.reduce((sum, def) => sum + def.byteLength, 0);
+        const scratch = new Uint8Array(totalBytes);
+        return () => {
+          let at = 0;
+          for (const def of activeInputs) {
+            scratch.set(world.rawResource(def), at);
+            at += def.byteLength;
+          }
+          running = scratch;
+        };
+      });
       b.startup((app) => {
         app.onAfterStep(() => void (running = null));
       });
@@ -64,7 +72,7 @@ export function createReporter(options: ReporterOptions): Reporter {
         error: error === undefined ? null : describeError(error),
         log: recent.records().slice(-records).map(jsonLinesFormatter),
         recording: recorder.recording(),
-        failingInput: running,
+        failingInput: running ? running.slice() : null,
       };
     },
   };
@@ -74,14 +82,4 @@ function describeError(error: unknown): NonNullable<ProblemReport["error"]> {
   if (!(error instanceof Error)) return { name: typeof error, message: String(error), stack: "" };
   const { name, message, stack = "" } = error;
   return { name, message, stack };
-}
-
-function inputOf({ world }: App, inputs: readonly RawResourceDef[]): Uint8Array {
-  const out = new Uint8Array(inputs.reduce((sum, def) => sum + def.byteLength, 0));
-  let at = 0;
-  for (const def of inputs) {
-    out.set(world.rawResource(def), at);
-    at += def.byteLength;
-  }
-  return out;
 }

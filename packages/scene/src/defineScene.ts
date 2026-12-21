@@ -1,5 +1,5 @@
 import type { BlueprintDef, BlueprintEntry, EntityId, World } from "@takten/ecs";
-import { utf8ByteLength } from "@takten/ecs";
+import { decodeUtf8, encodeUtf8, utf8ByteLength } from "@takten/ecs";
 import type { App } from "@takten/core";
 import { hashString } from "@takten/math";
 import { Context } from "effect";
@@ -190,68 +190,6 @@ function canonicalParamJson(sceneId: string, value: unknown, seen: Set<object>):
   }
 }
 
-function encodeUtf8(text: string, byteLength: number): Uint8Array {
-  const out = new Uint8Array(byteLength);
-  let pos = 0;
-  for (let i = 0; i < text.length; i++) {
-    let cp = text.charCodeAt(i);
-    if (cp < 0x80) {
-      out[pos++] = cp;
-    } else if (cp < 0x800) {
-      out[pos++] = 0xc0 | (cp >> 6);
-      out[pos++] = 0x80 | (cp & 0x3f);
-    } else if (cp >= 0xd800 && cp <= 0xdbff) {
-      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = 0x10000 + (((cp - 0xd800) << 10) | (next - 0xdc00));
-        out[pos++] = 0xf0 | (cp >> 18);
-        out[pos++] = 0x80 | ((cp >> 12) & 0x3f);
-        out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-        out[pos++] = 0x80 | (cp & 0x3f);
-        i++;
-      } else {
-        out[pos++] = 0xef;
-        out[pos++] = 0xbf;
-        out[pos++] = 0xbd;
-      }
-    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-      out[pos++] = 0xef;
-      out[pos++] = 0xbf;
-      out[pos++] = 0xbd;
-    } else {
-      out[pos++] = 0xe0 | (cp >> 12);
-      out[pos++] = 0x80 | ((cp >> 6) & 0x3f);
-      out[pos++] = 0x80 | (cp & 0x3f);
-    }
-  }
-  return out;
-}
-
-function decodeUtf8(bytes: Uint8Array): string {
-  let out = "";
-  let i = 0;
-  while (i < bytes.length) {
-    const b0 = bytes[i++]!;
-    if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
-    } else if ((b0 & 0xe0) === 0xc0) {
-      const b1 = bytes[i++]! & 0x3f;
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | b1);
-    } else if ((b0 & 0xf0) === 0xe0) {
-      const b1 = bytes[i++]! & 0x3f;
-      const b2 = bytes[i++]! & 0x3f;
-      out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2);
-    } else {
-      const b1 = bytes[i++]! & 0x3f;
-      const b2 = bytes[i++]! & 0x3f;
-      const b3 = bytes[i++]! & 0x3f;
-      const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000;
-      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-    }
-  }
-  return out;
-}
-
 /** @internal Encodes optional typed scene parameters into canonical UTF-8 JSON bytes for Arena storage. */
 export function encodeSceneParams(sceneId: string, params: unknown): Uint8Array {
   if (params === undefined) return EMPTY_PARAM_BYTES;
@@ -262,7 +200,7 @@ export function encodeSceneParams(sceneId: string, params: unknown): Uint8Array 
       `[scene] "${sceneId}": serialized scene params are ${len} UTF-8 bytes, exceeding limit ${MAX_SCENE_PARAM_BYTES}`,
     );
   }
-  return encodeUtf8(json, len);
+  return encodeUtf8(json);
 }
 
 /** @internal Decodes UTF-8 JSON scene parameter bytes back to a typed value (empty -> `undefined`). */

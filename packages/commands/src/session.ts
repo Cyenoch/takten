@@ -743,10 +743,12 @@ export class EditSession {
       },
       run: (name, input) => {
         assertOpen();
-        const { call, moves, diskMoves, ops, files, allowedIncompleteTargets } = this.evaluate(
+        const { call, moves, diskMoves, ops, files, allowedIncompleteTargets } = this.evaluateOn(
+          this.current,
           name,
           input,
           source,
+          false,
         );
         if (moves.length > 0 || diskMoves.length > 0) {
           const message = `${name} moves files on disk, so it has to be a step of its own`;

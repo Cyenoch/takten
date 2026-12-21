@@ -243,6 +243,8 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
   private readonly plugins = new Map<string, AnyPlugin>();
   private readonly pendingDefaults = new Map<string, AnyPlugin>();
   private readonly overriddenDefaults = new Set<string>();
+  private readonly overriddenServices = new Set<string>();
+  private materializeUserProvideCount: number | undefined;
   private readonly phases: string[] = [...DEFAULT_PHASES];
   private readonly components: AnyComponentDef[] = [];
   private readonly presentationOnly: AnyComponentDef[] = [];
@@ -296,6 +298,17 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
   private runPluginBuild(plugin: AnyPlugin): void {
     const outer = this.currentPlugin;
     this.currentPlugin = plugin.name;
+    if (process.env.NODE_ENV !== "production") {
+      const base = this.baselineOf()!;
+      for (const def of this.components) base.priorComponents.add(def.name);
+      for (const def of this.presentationOnly) base.priorComponents.add(def.name);
+      for (const def of this.relations) base.priorRelations.add(def.name);
+      for (const p of this.provides) {
+        if (p.service && p.backend !== undefined) {
+          base.priorServices.set(p.service.key, p.backend);
+        }
+      }
+    }
     try {
       plugin.build(this);
     } finally {
@@ -309,9 +322,10 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     this.pendingDefaults.clear();
 
     const userPlugins = [...this.plugins.entries()];
-    const userProvideCount = this.provides.length;
+    this.materializeUserProvideCount = this.provides.length;
     const userSystemCount = this.systems.length;
     const userStepHookCount = this.stepHooks.length;
+    const userObserverCount = this.observers.length;
     const userFrameCount = this.frames.length;
     const userStartupCount = this.startups.length;
 
@@ -321,14 +335,21 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
       }
     };
 
-    for (const plugin of defaults) {
-      this.plugins.set(plugin.name, plugin);
-      this.runPluginBuild(plugin);
+    let userProvideCount: number;
+    try {
+      for (const plugin of defaults) {
+        this.plugins.set(plugin.name, plugin);
+        this.runPluginBuild(plugin);
+      }
+      userProvideCount = this.materializeUserProvideCount;
+    } finally {
+      this.materializeUserProvideCount = undefined;
     }
 
     rotateTailToFront(this.provides, userProvideCount);
     rotateTailToFront(this.systems, userSystemCount);
     rotateTailToFront(this.stepHooks, userStepHookCount);
+    rotateTailToFront(this.observers, userObserverCount);
     rotateTailToFront(this.frames, userFrameCount);
     rotateTailToFront(this.startups, userStartupCount);
 
@@ -477,6 +498,7 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     service: Context.Key<Id, TApi>,
     spec: ProvideSpec<Id, L>,
   ): this {
+    this.overriddenServices.add(service.key);
     const idx = this.provides.findIndex((p) => p.service?.key === service.key);
     if (idx < 0) return this.provide(service, spec) as unknown as this;
     this.provides[idx] = {
@@ -486,6 +508,9 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
       capabilities: spec.capabilities,
       layer: spec.layer as unknown as Layer.Layer<any, any, any>,
     };
+    if (process.env.NODE_ENV !== "production") {
+      this.baselineOf()!.provides.add(`override:${service.key}:${spec.backend}`);
+    }
     return this;
   }
 
@@ -757,8 +782,26 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     Exclude<R | Layer.Services<L>, Out | Id | Layer.Success<L>>,
     Out | Id | Layer.Success<L>
   > {
-    const clash = this.provides.find((p) => p.service?.key === service.key);
-    if (clash) {
+    const clashIdx = this.provides.findIndex((p) => p.service?.key === service.key);
+    if (clashIdx >= 0) {
+      if (
+        this.materializeUserProvideCount !== undefined &&
+        clashIdx < this.materializeUserProvideCount &&
+        this.overriddenServices.has(service.key)
+      ) {
+        const [overridden] = this.provides.splice(clashIdx, 1);
+        this.materializeUserProvideCount -= 1;
+        this.provides.push(overridden!);
+        if (process.env.NODE_ENV !== "production") {
+          this.baselineOf()!.provides.add(`service:${service.key}:${spec.backend}`);
+        }
+        return this as unknown as AppBuilder<
+          E | Layer.Error<L>,
+          Exclude<R | Layer.Services<L>, Out | Id | Layer.Success<L>>,
+          Out | Id | Layer.Success<L>
+        >;
+      }
+      const clash = this.provides[clashIdx]!;
       throw new Error(
         `[app] service "${service.key}" already has backend "${clash.backend}"; cannot also use "${spec.backend}"`,
       );

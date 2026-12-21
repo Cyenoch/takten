@@ -156,6 +156,7 @@ export class PlayerInput {
   private pointer: Vec = ZERO;
   private pointerSeen = false;
   private pointerId: number | undefined;
+  private pointerDevice: "mouse" | "touch" | undefined;
   private pointerButtons = 0;
   private lastStep = -1;
   private readonly wheel = new WheelNotches();
@@ -242,7 +243,8 @@ export class PlayerInput {
     for (const [control, on] of this.down) {
       for (const device of on) if (!this.has(device)) this.setControl(device, control, false);
     }
-    if (!this.has("touch") || !this.has("mouse")) this.releasePointers();
+    if (!this.has("mouse")) this.releasePointers("mouse");
+    if (!this.has("touch")) this.releasePointers("touch");
   }
 
   blur(): void {
@@ -358,16 +360,22 @@ export class PlayerInput {
     }
     if (on) return;
 
+    const device: "mouse" | "touch" = e.pointerType === "touch" ? "touch" : "mouse";
     // One pointer at a time: the first finger down, or the mouse. Others are ignored until it lets go.
     if (e.id !== this.pointerId) {
       const starts = e.type === "pointerdown" || (e.type === "pointermove" && e.buttons === 0);
       if (this.pointerButtons !== 0 || !starts) return;
       this.pointerId = e.id;
+      this.pointerDevice = device;
     }
     // A cancelled touch reports no meaningful position.
     if (e.type !== "pointercancel") this.pointer = { x: e.x, y: e.y };
     this.pointerSeen = true;
-    this.setPointerButtons(e.buttons, e.pointerType === "touch" ? "touch" : "mouse");
+    this.setPointerButtons(e.buttons, device);
+    if (e.type === "pointercancel" || (e.type === "pointerup" && e.buttons === 0)) {
+      this.pointerId = undefined;
+      this.pointerDevice = undefined;
+    }
   }
 
   /** Writes the input of step `step` into the player's block, which still holds the previous step's input. */
@@ -593,16 +601,35 @@ export class PlayerInput {
     });
   }
 
-  private releasePointers(): void {
-    this.setPointerButtons(0, "mouse");
-    this.setPointerButtons(0, "touch");
-    this.pointerId = undefined;
-    for (const { fingers, target } of this.buttons) {
-      if (fingers.size > 0) this.hold(target, -1);
-      fingers.clear();
+  private releasePointers(device?: "mouse" | "touch"): void {
+    if (device === undefined) {
+      this.setPointerButtons(0, "mouse");
+      this.setPointerButtons(0, "touch");
+      this.pointerId = undefined;
+      this.pointerDevice = undefined;
+      for (const { fingers, target } of this.buttons) {
+        if (fingers.size > 0) this.hold(target, -1);
+        fingers.clear();
+      }
+      for (const stick of this.sticks.values()) stick.release();
+      for (const gesture of this.gestures.values()) gesture.cancel();
+      return;
     }
-    for (const stick of this.sticks.values()) stick.release();
-    for (const gesture of this.gestures.values()) gesture.cancel();
+    if (this.pointerDevice === device) {
+      this.setPointerButtons(0, device);
+      this.pointerId = undefined;
+      this.pointerDevice = undefined;
+    } else {
+      POINTER_BUTTONS.forEach((name) => this.setControl(device, `pointer:${name}`, false));
+    }
+    if (device === "touch") {
+      for (const { fingers, target } of this.buttons) {
+        if (fingers.size > 0) this.hold(target, -1);
+        fingers.clear();
+      }
+      for (const stick of this.sticks.values()) stick.release();
+    }
+    for (const gesture of this.gestures.values()) gesture.cancelDevice(device);
   }
 
   /** 0 to 1. Keys and chords are on or off; a gamepad button says how far it is pressed. */

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { defineComponent, f64, i32 } from "@takten/ecs";
+import { defineComponent, defineRawResource, f64, i32 } from "@takten/ecs";
 import { createApp, type Plugin } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { button, defineActions, inputPlugin, inputResource, readInput } from "@takten/input";
@@ -132,4 +132,50 @@ test("a damaged file is refused with an error, whatever is wrong with it", () =>
       expect((error as Error).message).toMatch(/^\[(report|replay)/);
     }
   }
+});
+
+test("createReporter skips unregistered inputs matching createRecorder and copies failingInput so later steps cannot mutate earlier reports", () => {
+  const UnregisteredInput = defineRawResource("ReportUnregisteredInput", 16);
+  const sharedInputs = [inputResource(actions), UnregisteredInput];
+  const recent = ringSink();
+  configureLogging({ level: "debug", sinks: [recent], repeatsPerSecond: 1e6 });
+
+  const reporter = createReporter({
+    buildId: "build-8",
+    inputs: sharedInputs,
+    recent,
+  });
+
+  let capturedMidStep: ReturnType<typeof reporter.report> | null = null;
+  const probePlugin: Plugin = {
+    name: "probe",
+    build(b) {
+      b.use(reporter.plugin);
+      b.system("update", "probe.capture", (app) => () => {
+        if (app.stepIndex === 0) {
+          capturedMidStep = reporter.report(new Error("mid-step snapshot"));
+        }
+      });
+    },
+  };
+
+  const { app, press } = machine(probePlugin, 42);
+  press("keydown");
+  app.step();
+
+  expect(capturedMidStep).not.toBeNull();
+  const firstReport = capturedMidStep!;
+  const failingBytesBefore = firstReport.failingInput!.slice();
+  const recordedByteLen = firstReport.recording.inputs.reduce((sum, r) => sum + r.byteLength, 0);
+  expect(firstReport.failingInput!.byteLength).toBe(recordedByteLen);
+
+  // Release input and advance more steps: scratch reuse must NOT mutate the already-returned report.
+  press("keyup");
+  app.step();
+  app.step();
+  expect(firstReport.failingInput).toEqual(failingBytesBefore);
+
+  // Serialized report round-trips cleanly with matching failingInput length.
+  const roundTripped = reportFromBytes(reportToBytes(firstReport));
+  expect(roundTripped).toEqual(firstReport);
 });

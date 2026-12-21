@@ -102,13 +102,13 @@ When `strictInputs` is omitted or `false`, `createRecorder` and `ReplayPlayer` S
 
 ### Requirement: Auto-detection of default live-input hooks in ReplayPlayer
 
-When `ReplayOptions.inputHooks` is omitted, `ReplayPlayer` SHALL disable each hook in `DEFAULT_INPUT_HOOKS` (`["input.sample"]`) only if that hook is registered on the App (and `reference` if provided). When `inputHooks` is explicitly supplied, `ReplayPlayer` SHALL disable those exact hooks and throw if any named hook is not registered.
+When `ReplayOptions.inputHooks` is omitted, `ReplayPlayer` SHALL disable each hook in `DEFAULT_INPUT_HOOKS` (`["input.sample", "scenes.sample"]`) only if that hook is registered on the App (and `reference` if provided). When `inputHooks` is explicitly supplied, `ReplayPlayer` SHALL disable those exact hooks and throw if any named hook is not registered.
 
-#### Scenario: Minimal App without input.sample replays without manual inputHooks
+#### Scenario: Minimal App without default hooks replays without manual inputHooks and live scene transitions do not corrupt replay
 
-- **GIVEN** a minimal App that has no `input.sample` step hook and a standard App that registers `input.sample`
-- **WHEN** `ReplayPlayer` is constructed without `inputHooks` on each App
-- **THEN** the minimal App constructs and replays cleanly without `inputHooks: []`, the standard App has `input.sample` disabled during replay, and passing an unregistered explicit hook in `inputHooks` throws an error.
+- **GIVEN** a minimal App that registers neither `input.sample` nor `scenes.sample`, and a standard App that registers `input.sample` and `scenes.sample`
+- **WHEN** `ReplayPlayer` is constructed without `inputHooks` on each App and advances in non-scrub playback (`step()` / `run()`)
+- **THEN** the minimal App constructs and replays cleanly without `inputHooks: []`, the standard App has both `input.sample` and `scenes.sample` disabled so pending live scene transitions cannot overwrite recorded `SceneInput` bytes, and passing an unregistered explicit hook in `inputHooks` throws an error.
 
 ### Requirement: Scrubbing a paused run
 

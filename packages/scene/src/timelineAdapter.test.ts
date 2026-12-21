@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { assetsPlugin } from "@takten/assets";
+import { Assets, assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { defineComponent, enumField, f64, i32, shortString, u32, u8 } from "@takten/ecs";
 import { GlobalTransform2D, Transform2D, transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
 
 import {
   ComponentRegistry,
@@ -186,5 +187,77 @@ describe("@takten/scene createEntityTimelineAdapter", () => {
         valueType: "discrete",
       }),
     ).toThrow(/exceeding 6/);
+  });
+
+  test("resolves asset paths using concrete fieldAssetKinds matching real @takten/assets handles", () => {
+    const Art = defineComponent("TimelineArt", {
+      texture: u32(0),
+      sound: u32(0),
+    });
+    const app = buildTestApp(createApp().use(assetsPlugin).component(Art));
+    const assets = app.get(Assets);
+    assets.setLoader("texture", { load: (path) => Effect.succeed(path), unload() {} });
+    assets.setLoader("sound", { load: (path) => Effect.succeed(path), unload() {} });
+
+    const entity = app.world.spawn();
+    app.world.add(entity, Art);
+    app.world.flush();
+
+    const expectedTex = assets.byPath("texture", "sprites/hero.png");
+    const expectedSfx = assets.byPath("sound", "sfx/hit.wav");
+    const resolveAsset = (kind: string, path: string) => assets.byPath(kind, path);
+
+    const adapter = createEntityTimelineAdapter({
+      app,
+      targets: { hero: entity },
+      fieldAssetKinds: {
+        "TimelineArt.texture": "texture",
+        "TimelineArt.sound": "sound",
+      },
+      resolveAsset,
+    });
+
+    const ctx = {
+      timeline: "art.timeline.json",
+      time: 0,
+      scrub: true,
+      valueType: "discrete" as const,
+    };
+
+    adapter.beginApply();
+    adapter.apply(
+      { kind: "entity", id: "hero", property: "TimelineArt.texture" },
+      "sprites/hero.png",
+      ctx,
+    );
+    adapter.apply(
+      { kind: "entity", id: "hero", property: "TimelineArt.sound" },
+      "sfx/hit.wav",
+      ctx,
+    );
+    adapter.endApply(ctx);
+
+    expect(app.world.get(entity, Art).texture).toBe(expectedTex);
+    expect(app.world.get(entity, Art).sound).toBe(expectedSfx);
+    // Ensure handle was NOT computed with hardcoded "asset" kind.
+    expect(expectedTex).not.toBe(assets.byPath("asset", "sprites/hero.png"));
+
+    // Empty string clears asset handle to 0.
+    adapter.apply({ kind: "entity", id: "hero", property: "TimelineArt.texture" }, "", ctx);
+    expect(app.world.get(entity, Art).texture).toBe(0);
+
+    // Missing fieldAssetKinds fails explicitly instead of hashing hardcoded "asset".
+    const missingKindAdapter = createEntityTimelineAdapter({
+      app,
+      targets: { hero: entity },
+      resolveAsset,
+    });
+    expect(() =>
+      missingKindAdapter.apply(
+        { kind: "entity", id: "hero", property: "TimelineArt.texture" },
+        "sprites/hero.png",
+        ctx,
+      ),
+    ).toThrow(/fieldAssetKinds/);
   });
 });

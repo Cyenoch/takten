@@ -95,6 +95,7 @@ export interface GestureSample {
 }
 
 interface Finger {
+  readonly device: "mouse" | "touch";
   readonly startX: number;
   readonly startY: number;
   x: number;
@@ -113,6 +114,7 @@ export class GestureRecognizer {
   private moved = false;
   private taps = 0;
   private lastTap = { step: 0, x: 0, y: 0 };
+  private lastTapDevice: "mouse" | "touch" | undefined;
   private progress = 0;
   /** Distance and angle between the first two fingers. */
   private span = 0;
@@ -149,7 +151,8 @@ export class GestureRecognizer {
         this.moved = false;
         this.progress = 0;
       }
-      this.fingers.set(e.id, { startX: e.x, startY: e.y, x: e.x, y: e.y });
+      const device = e.pointerType === "touch" ? "touch" : "mouse";
+      this.fingers.set(e.id, { device, startX: e.x, startY: e.y, x: e.x, y: e.y });
       this.mostFingers = Math.max(this.mostFingers, this.fingers.size);
       this.measure(true);
       return;
@@ -186,7 +189,34 @@ export class GestureRecognizer {
   cancel(): void {
     this.fingers.clear();
     this.taps = 0;
+    this.lastTapDevice = undefined;
     if (this.held) this.end();
+  }
+
+  /** Releases active pointers and pending gesture state belonging to `device` without disturbing other devices. */
+  cancelDevice(device: "mouse" | "touch"): void {
+    let removed = false;
+    for (const [id, finger] of this.fingers) {
+      if (finger.device !== device) continue;
+      this.fingers.delete(id);
+      removed = true;
+    }
+    if (this.lastTapDevice === device) {
+      this.taps = 0;
+      this.lastTapDevice = undefined;
+    }
+    if (removed) {
+      this.moved = true;
+      this.measure(true);
+    }
+    if (device === "mouse" && this.zooming > 0) {
+      this.zooming = 0;
+      if (this.held && this.fingers.size === 0) this.end();
+      return;
+    }
+    if (this.held && this.zooming === 0 && this.fingers.size < (this.twoFingers ? 2 : 1)) {
+      this.end();
+    }
   }
 
   /** Forgets what no step has seen yet. A gesture that is still held goes on. */
@@ -280,8 +310,12 @@ export class GestureRecognizer {
       }
       const { lastTap } = this;
       const near = detHypot(finger.x - lastTap.x, finger.y - lastTap.y) <= def.slop * 2;
-      this.taps = near && step - lastTap.step <= def.interval ? this.taps + 1 : 1;
+      this.taps =
+        near && this.lastTapDevice === finger.device && step - lastTap.step <= def.interval
+          ? this.taps + 1
+          : 1;
       this.lastTap = { step, x: finger.x, y: finger.y };
+      this.lastTapDevice = finger.device;
       if (this.taps < def.count) return;
       this.taps = 0;
       this.fire(finger.x, finger.y);

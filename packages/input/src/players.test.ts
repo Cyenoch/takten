@@ -577,3 +577,61 @@ test("the pointer's point in the world is what the player saw there, in either h
   new DataView(block.buffer, block.byteOffset).setFloat32(aim.layout.worldPointer, NaN, true);
   expect(isValidInput(aim, block)).toBe(false);
 });
+
+test("assignDevices releases only pointers, virtual controls, and gestures whose owning device was removed", () => {
+  // 1. Touch-only seat retains active touch button, virtual stick, primary pointer, and touch gesture across assign(["touch"]).
+  const touchSetup = setup(solo);
+  const touchInput = readInput(touchSetup.app, solo);
+  touchSetup.live.assignDevices(0, ["touch"]);
+
+  // Press virtual jump button (id 1), push virtual stick (id 2), and start longPress gesture + touch pointer (id 3).
+  touchSetup.touch("down", 1, 745, 355);
+  touchSetup.touch("down", 2, 130, 300);
+  touchSetup.touch("down", 3, 400, 200);
+  touchSetup.app.step();
+  touchSetup.app.step();
+  expect(touchInput.pressed("jump")).toBe(true);
+  expect(touchInput.vector("move").x).toBeGreaterThan(0.5);
+  expect(touchInput.pointer.pressed("primary")).toBe(true);
+
+  // Re-assigning ["touch"] (no mouse) must NOT cancel active touch controls, pointer, or gesture progress.
+  touchSetup.live.assignDevices(0, ["touch"]);
+  touchSetup.app.step();
+  touchSetup.app.step();
+  expect(touchInput.pressed("jump")).toBe(true);
+  expect(touchInput.vector("move").x).toBeGreaterThan(0.5);
+  expect(touchInput.pointer.pressed("primary")).toBe(true);
+  expect(touchInput.pressed("grab")).toBe(true);
+
+  // Removing "touch" (e.g. switching to ["keyboard"]) DOES release touch pointer, virtual controls, and gesture.
+  touchSetup.live.assignDevices(0, ["keyboard"]);
+  touchSetup.app.step();
+  expect(touchInput.pressed("jump")).toBe(false);
+  expect(touchInput.vector("move")).toEqual({ x: 0, y: 0 });
+  expect(touchInput.pointer.pressed("primary")).toBe(false);
+  expect(touchInput.pressed("grab")).toBe(false);
+
+  // 2. Mouse+keyboard seat keeps active mouse hold across assign(["mouse", "keyboard"]) while narrowing from "all" releases only lost device.
+  const mouseSetup = setup(solo);
+  const mouseInput = readInput(mouseSetup.app, solo);
+  mouseSetup.live.assignDevices(0, ["mouse", "keyboard"]);
+  mouseSetup.platform.input.emit({
+    type: "pointerdown",
+    id: 10,
+    x: 300,
+    y: 150,
+    pointerType: "mouse",
+    buttons: 1,
+  });
+  mouseSetup.app.step();
+  expect(mouseInput.pointer.pressed("primary")).toBe(true);
+
+  mouseSetup.live.assignDevices(0, ["mouse", "keyboard"]);
+  mouseSetup.app.step();
+  expect(mouseInput.pointer.pressed("primary")).toBe(true);
+
+  // Narrowing to ["touch"] releases the mouse hold.
+  mouseSetup.live.assignDevices(0, ["touch"]);
+  mouseSetup.app.step();
+  expect(mouseInput.pointer.pressed("primary")).toBe(false);
+});

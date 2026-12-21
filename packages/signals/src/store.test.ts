@@ -188,4 +188,54 @@ describe("stores", () => {
       expect(state.slots.map((s) => s.count)).toEqual([2, 3]);
     }
   });
+
+  test("copying objects between stores isolates nodes and raw state with zero aliasing", () => {
+    const [a, setA] = createStore<{ item: { x: number }; wrap?: { inner: { x: number } } }>({
+      item: { x: 1 },
+    });
+    const [b, setB] = createStore<{ item: { x: number } }>({ item: { x: 10 } });
+
+    const seenA: number[] = [];
+    const seenB: number[] = [];
+    watch(() => void seenA.push(a.item.x));
+    watch(() => void seenB.push(b.item.x));
+
+    // Copy sub-object from store B into store A (both directly and nested inside a new plain object).
+    setA((draft) => {
+      draft.item = b.item as { x: number };
+      draft.wrap = { inner: b.item as { x: number } };
+    });
+    expect(a.item.x).toBe(10);
+    expect(a.wrap?.inner.x).toBe(10);
+
+    // Mutating through setA succeeds and wakes A without mutating B.
+    setA((draft) => {
+      draft.item.x = 20;
+      draft.wrap!.inner.x = 25;
+    });
+    expect(a.item.x).toBe(20);
+    expect(a.wrap?.inner.x).toBe(25);
+    expect(b.item.x).toBe(10);
+
+    // Mutating through setB wakes B without mutating A.
+    setB((draft) => {
+      draft.item.x = 99;
+    });
+    expect(b.item.x).toBe(99);
+    expect(a.item.x).toBe(20);
+    expect(a.wrap?.inner.x).toBe(25);
+    expect(seenA).toEqual([1, 10, 20]);
+    expect(seenB).toEqual([10, 99]);
+
+    // Initializing two stores from the same raw object also isolates them completely.
+    const shared = { nested: { count: 1 } };
+    const [s1, set1] = createStore(shared);
+    const [s2, set2] = createStore(shared);
+    set1((d) => void (d.nested.count = 5));
+    expect(s1.nested.count).toBe(5);
+    expect(s2.nested.count).toBe(1);
+    set2((d) => void (d.nested.count = 9));
+    expect(s1.nested.count).toBe(5);
+    expect(s2.nested.count).toBe(9);
+  });
 });

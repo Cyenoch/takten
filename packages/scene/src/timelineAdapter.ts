@@ -48,6 +48,8 @@ export interface EntityTimelineAdapterOptions {
   readonly names?: Readonly<Record<string, NameList>>;
   /** Optional `"Component.field" -> listName` map for resolving un-encoded enum/flag strings at runtime. */
   readonly fieldNames?: Readonly<Record<string, string>>;
+  /** Optional `"Component.field" -> assetKind` map (e.g. `{ "Sprite.texture": "texture" }`) for resolving asset paths at runtime. */
+  readonly fieldAssetKinds?: Readonly<Record<string, string>>;
   readonly flagFields?: ReadonlySet<string> | readonly string[];
   readonly resolveAsset?: ResolveAsset;
   readonly missingTarget?: "error" | "ignore";
@@ -207,6 +209,7 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
         writeVal = value;
       } else if (typeof value === "string") {
         const listName = options.fieldNames?.[target.property];
+        const assetKind = options.fieldAssetKinds?.[target.property];
         if (listName !== undefined) {
           const list = options.names?.[listName];
           if (!list) return fail(`missing names list "${listName}"`);
@@ -225,10 +228,19 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
             if (idx === undefined) return fail(`unknown ${listName} "${value}"`);
             writeVal = idx;
           }
-        } else if (options.resolveAsset) {
-          writeVal = value === "" ? 0 : options.resolveAsset("asset", value);
+        } else if (assetKind !== undefined) {
+          if (!options.resolveAsset) {
+            return fail(
+              `asset field of kind "${assetKind}" requires resolveAsset on createEntityTimelineAdapter`,
+            );
+          }
+          writeVal = value === "" ? 0 : options.resolveAsset(assetKind, value);
         } else {
-          return fail(`un-encoded string value ${JSON.stringify(value)} for numeric field`);
+          return fail(
+            options.resolveAsset
+              ? `missing asset kind for "${target.property}"; pass fieldAssetKinds to createEntityTimelineAdapter`
+              : `un-encoded string value ${JSON.stringify(value)} for numeric field`,
+          );
         }
       } else if (typeof value === "number" && isIntegerStorageKind(fieldDef.kind)) {
         writeVal = Math.round(value);
