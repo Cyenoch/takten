@@ -114,6 +114,24 @@ const isAlreadyPublished = Effect.fn("release.publish.isAlreadyPublished")(funct
   return res.code === 0 && res.stdout.trim() === entry.version;
 });
 
+const DEBUG_LOG_PATTERN = /A complete log of this run can be found in:\s*(.+)/;
+
+function extractOidcDiagnostics(stderr: string): string {
+  const match = DEBUG_LOG_PATTERN.exec(stderr);
+  if (!match) return "";
+  const logPath = match[1]!.trim();
+  if (!existsSync(logPath)) return "";
+  try {
+    const lines = readFileSync(logPath, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => /\b(oidc|token\/exchange)\b/i.test(line))
+      .slice(-20);
+    return lines.length > 0 ? `\n--- npm oidc debug log ---\n${lines.join("\n")}` : "";
+  } catch {
+    return "";
+  }
+}
+
 const publishEntry = Effect.fn("release.publish.entry")(function* (
   entry: ReleaseManifestEntry,
   index: number,
@@ -159,11 +177,12 @@ const publishEntry = Effect.fn("release.publish.entry")(function* (
   yield* Effect.gen(function* () {
     const res = yield* runCommandCapture(cmd);
     if (res.code !== 0) {
+      const oidcDiag = options.client === "npm" ? extractOidcDiagnostics(res.stderr) : "";
       return yield* new ReleaseCommandError({
         command: cmd.join(" "),
         exitCode: res.code,
         stdout: res.stdout,
-        stderr: res.stderr,
+        stderr: `${res.stderr}${oidcDiag}`,
         detail: `Publish${options.dryRun ? " (dry-run)" : ""} failed for ${entry.name}@${entry.version}`,
       });
     }
