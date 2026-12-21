@@ -16,7 +16,7 @@ import {
   type OpaqueBoundsManifest,
 } from "@takten/atlas/plugin";
 import type { SceneData } from "@takten/scene";
-import { definePlugin, matchesAny, type Project } from "@takten/tools-host";
+import { definePlugin, matchesAny, platformOf, type Project } from "@takten/tools-host";
 import { Effect, Layer, Schema } from "effect";
 import sharp, { type Metadata } from "sharp";
 
@@ -108,6 +108,7 @@ export const Config = Schema.Struct({
     web: webPage.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
     wechat: miniGamePage.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
     douyin: miniGamePage.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
+    native: webPage.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   }).pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
 });
 
@@ -739,11 +740,11 @@ export const atlasPlugin = definePlugin({
           {
             inputs: anyOpaqueBounds ? ["code", "assetPaths", "assetContent"] : ["code"],
             async source(project, context) {
-              const manifest = await computeProjectOpaqueBounds(
-                project,
-                context?.target ?? "dev",
-                config,
-              );
+              const assetTarget =
+                context?.target === undefined || context.target === "dev"
+                  ? "dev"
+                  : platformOf(context.target);
+              const manifest = await computeProjectOpaqueBounds(project, assetTarget, config);
               return generateAtlasModule(manifest);
             },
           },

@@ -13,7 +13,7 @@ import { type RpcMessage, RpcSchema } from "effect/rpc";
 import { SqlClient } from "effect/sql";
 
 import { CurrentPlayer, SessionAuthority, Unauthorized } from "../auth";
-import { condemnActiveTransactionConnection } from "../db/bunSqlClient";
+import { condemnActiveTransactionConnection } from "../db/meta";
 import { type ActiveRpcRequestInstance, CurrentRpcRequestInstance } from "./services";
 
 export type StreamLeaseState =

@@ -18,6 +18,7 @@ import {
   createHostEffect,
   ENGINE_ROOT,
   formatProblem,
+  platformOf,
   ProblemError,
   toolPackageFolders,
   type ChangedPaths,
@@ -184,7 +185,9 @@ async function newProject(
 }
 
 const publish = (ctx: TestBuildHost, target: Target, out: string) =>
-  ctx.assets.publish(ctx.project.current, target, join(temp, out), { hashNames: false });
+  ctx.assets.publish(ctx.project.current, platformOf(target), join(temp, out), {
+    hashNames: false,
+  });
 
 async function files(dir: string): Promise<string[]> {
   return (await readdir(join(temp, dir), { recursive: true, withFileTypes: true }))
@@ -2253,7 +2256,7 @@ console.log(JSON.stringify({
       { server: { entry } },
       {
         [entry]: `const marker = 1;
-Array.prototype.push = function () {};
+Array.prototype.push = function () { return 0; };
 console.log(marker);
 `,
       },

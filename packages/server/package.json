@@ -18,6 +18,10 @@
       "types": "./src/cache/index.ts",
       "default": "./src/cache/index.ts"
     },
+    "./cloudflare": {
+      "types": "./src/cloudflare/index.ts",
+      "default": "./src/cloudflare/index.ts"
+    },
     "./db": {
       "types": "./src/db/index.ts",
       "default": "./src/db/index.ts"

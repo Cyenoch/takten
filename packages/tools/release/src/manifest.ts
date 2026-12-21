@@ -17,7 +17,7 @@ export const ReceiptSchema = Schema.Struct({
 export const ManifestSchema = Schema.Struct({
   formatVersion: Schema.Literal(ARCHIVE_FORMAT_VERSION),
   project: Schema.String,
-  target: Schema.Literals(["web", "wechat", "douyin"]),
+  target: Schema.Literals(["web", "native", "cloudflare", "wechat", "douyin"]),
   /** What the game knows itself as; crash reports contain it. */
   buildId: Schema.String.check(Schema.isMinLength(1)),
   /** Null outside of a Git repository. `dirty`: the sources had changes that the commit does not contain. */

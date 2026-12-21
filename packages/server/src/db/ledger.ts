@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { TaktenDbMeta, selectDbNowMs } from "./bunSqlClient";
+import { TaktenDbMeta, selectDbNowMs } from "./meta";
 import { isUniqueViolation } from "./classifyError";
 import {
   MAX_PG_BIGINT,

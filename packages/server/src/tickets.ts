@@ -1,6 +1,14 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { Redacted } from "effect";
 
+import {
+  constantTimeEqual,
+  decodeUtf8Strict,
+  fromBase64Url,
+  hmacSha256Bytes,
+  randomUUID,
+  toBase64Url,
+  verifyHmacSha256WebCrypto,
+} from "./crypto";
 import { TicketError } from "./errors";
 import { decodePositiveUint64String, encodePositiveUint64String } from "./u64Codec";
 
@@ -109,17 +117,150 @@ export interface TicketAuthority {
   readonly consumedCount: number;
 }
 
-function toBase64Url(input: Buffer | string): string {
-  return Buffer.from(input).toString("base64url");
+function decodeTicketPayloadSegment(
+  payloadB64: string,
+):
+  | { readonly ok: true; readonly payload: JoinTicketPayload }
+  | { readonly ok: false; readonly error: TicketError } {
+  const decodedBuf = fromBase64Url(payloadB64);
+  if (!decodedBuf) {
+    return {
+      ok: false,
+      error: new TicketError({ reason: "malformed", detail: "invalid base64url payload" }),
+    };
+  }
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(decodeUtf8Strict(decodedBuf));
+  } catch {
+    return {
+      ok: false,
+      error: new TicketError({ reason: "malformed", detail: "invalid ticket JSON" }),
+    };
+  }
+  const parsed = decodeWirePayload(rawJson);
+  if (!parsed) {
+    return {
+      ok: false,
+      error: new TicketError({
+        reason: "malformed",
+        detail: "missing or non-canonical ticket fields",
+      }),
+    };
+  }
+  return { ok: true, payload: parsed };
 }
 
-function fromBase64Url(input: string): Buffer | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(input)) return undefined;
-  try {
-    return Buffer.from(input, "base64url");
-  } catch {
-    return undefined;
+/**
+ * Verifies a signed room join ticket asynchronously using standard Web Crypto (`crypto.subtle`)
+ * without consuming a `jti` (callers enforce single-use replay tracking at their boundary).
+ */
+export async function verifyRoomTicket(options: {
+  readonly token: string;
+  readonly secret: string | Redacted.Redacted<string>;
+  readonly expectedRoomId: string;
+  readonly expectedRoomInstanceId?: string;
+  readonly expectedFence?: ExpectedTicketFence;
+  readonly nowMs?: number;
+}): Promise<TicketConsumeResult> {
+  const secretKey = Redacted.isRedacted(options.secret)
+    ? Redacted.value(options.secret)
+    : options.secret;
+  if (!secretKey) {
+    return {
+      ok: false,
+      error: new TicketError({
+        reason: "invalid_signature",
+        detail: "missing ticket signing secret",
+      }),
+    };
   }
+  const nowMs = options.nowMs ?? Date.now();
+  const dot = options.token.indexOf(".");
+  if (dot <= 0 || dot !== options.token.lastIndexOf(".") || dot === options.token.length - 1) {
+    return {
+      ok: false,
+      error: new TicketError({ reason: "malformed", detail: "malformed join ticket" }),
+    };
+  }
+  const payloadB64 = options.token.slice(0, dot);
+  const sigB64 = options.token.slice(dot + 1);
+  const providedSig = fromBase64Url(sigB64);
+  if (!providedSig || providedSig.byteLength !== 32) {
+    return {
+      ok: false,
+      error: new TicketError({
+        reason: "invalid_signature",
+        detail: "invalid join ticket signature",
+      }),
+    };
+  }
+
+  const sigValid = await verifyHmacSha256WebCrypto(secretKey, payloadB64, providedSig);
+  if (!sigValid) {
+    return {
+      ok: false,
+      error: new TicketError({
+        reason: "invalid_signature",
+        detail: "invalid join ticket signature",
+      }),
+    };
+  }
+
+  const decoded = decodeTicketPayloadSegment(payloadB64);
+  if (!decoded.ok) return decoded;
+  const parsed = decoded.payload;
+
+  if (parsed.exp <= nowMs) {
+    return {
+      ok: false,
+      error: new TicketError({ reason: "expired", detail: "join ticket expired" }),
+    };
+  }
+  if (parsed.roomId !== options.expectedRoomId) {
+    return {
+      ok: false,
+      error: new TicketError({
+        reason: "wrong_room",
+        detail: "join ticket is not valid for this room",
+      }),
+    };
+  }
+  if (
+    options.expectedRoomInstanceId !== undefined &&
+    parsed.roomInstanceId !== options.expectedRoomInstanceId
+  ) {
+    return {
+      ok: false,
+      error: new TicketError({
+        reason: "wrong_instance",
+        detail: "join ticket belongs to a different room instance",
+      }),
+    };
+  }
+  if (options.expectedFence !== undefined) {
+    const enforceEpoch =
+      options.expectedFence.fenceEpoch !== undefined &&
+      !(options.expectedFence.allowUnboundV1Ticket === true && parsed.fenceBound === false);
+    if (
+      (options.expectedFence.roomIncarnation !== undefined &&
+        parsed.roomIncarnation !== options.expectedFence.roomIncarnation) ||
+      (enforceEpoch && parsed.fenceEpoch !== options.expectedFence.fenceEpoch) ||
+      (options.expectedFence.ownerServerId !== undefined &&
+        parsed.ownerServerId !== options.expectedFence.ownerServerId) ||
+      (options.expectedFence.ownerGen !== undefined &&
+        parsed.ownerGen !== options.expectedFence.ownerGen)
+    ) {
+      return {
+        ok: false,
+        error: new TicketError({
+          reason: "wrong_instance",
+          detail: "join ticket 5-tuple fence mismatch",
+        }),
+      };
+    }
+  }
+  return { ok: true, payload: parsed };
 }
 
 function decodeWirePayload(value: unknown): JoinTicketPayload | undefined {
@@ -199,8 +340,7 @@ export function createTicketAuthority(options: TicketAuthorityOptions): TicketAu
   /** Maps consumed `jti` -> expiration timestamp (ms) for bounded memory pruning. */
   const consumed = new Map<string, number>();
 
-  const sign = (payloadB64: string): Buffer =>
-    createHmac("sha256", secretKey).update(payloadB64).digest();
+  const sign = (payloadB64: string): Uint8Array => hmacSha256Bytes(secretKey, payloadB64);
 
   const pruneExpired = (nowMs: number) => {
     for (const [jti, exp] of consumed) {
@@ -282,7 +422,7 @@ export function createTicketAuthority(options: TicketAuthorityOptions): TicketAu
       if (
         !providedSig ||
         providedSig.byteLength !== expectedSig.byteLength ||
-        !timingSafeEqual(providedSig, expectedSig)
+        !constantTimeEqual(providedSig, expectedSig)
       ) {
         return {
           ok: false,
@@ -293,32 +433,9 @@ export function createTicketAuthority(options: TicketAuthorityOptions): TicketAu
         };
       }
 
-      const decodedBuf = fromBase64Url(payloadB64);
-      if (!decodedBuf) {
-        return {
-          ok: false,
-          error: new TicketError({ reason: "malformed", detail: "invalid base64url payload" }),
-        };
-      }
-      let rawJson: unknown;
-      try {
-        rawJson = JSON.parse(decodedBuf.toString("utf8"));
-      } catch {
-        return {
-          ok: false,
-          error: new TicketError({ reason: "malformed", detail: "invalid ticket JSON" }),
-        };
-      }
-      const parsed = decodeWirePayload(rawJson);
-      if (!parsed) {
-        return {
-          ok: false,
-          error: new TicketError({
-            reason: "malformed",
-            detail: "missing or non-canonical ticket fields",
-          }),
-        };
-      }
+      const decoded = decodeTicketPayloadSegment(payloadB64);
+      if (!decoded.ok) return decoded;
+      const parsed = decoded.payload;
       if (parsed.exp <= nowMs) {
         return {
           ok: false,

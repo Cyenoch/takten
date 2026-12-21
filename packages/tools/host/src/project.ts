@@ -8,10 +8,10 @@ import { jsonPointer, ProblemError } from "./problems";
 
 /** Mini-game targets with their own platform files (`*.wechat.ts`, `*.douyin.ts`). */
 export const MINI_GAME_TARGETS = ["wechat", "douyin"] as const;
-/** Targets with their own platform files (`*.web.ts`, `*.wechat.ts`, `*.douyin.ts`) and `import.meta.env.PLATFORM` values. */
-export const PLATFORM_TARGETS = ["web", ...MINI_GAME_TARGETS] as const;
+/** Targets with their own platform files (`*.web.ts`, `*.wechat.ts`, `*.douyin.ts`, `*.native.ts`) and `import.meta.env.PLATFORM` values. */
+export const PLATFORM_TARGETS = ["web", ...MINI_GAME_TARGETS, "native"] as const;
 /** Targets that can be built. */
-export const TARGETS = [...PLATFORM_TARGETS] as const;
+export const TARGETS = [...PLATFORM_TARGETS, "cloudflare"] as const;
 /** Server targets built separately from client bundles. */
 export const SERVER_TARGETS = ["server", "api", "game-server"] as const;
 
@@ -90,7 +90,8 @@ export const isServerTarget = (target: string): target is ServerTarget =>
   (SERVER_TARGETS as readonly string[]).includes(target);
 
 /** Maps a build target to its runtime platform target (used for `*.<platform>.ts` and `import.meta.env.PLATFORM`). */
-export const platformOf = (target: Target): PlatformTarget => target;
+export const platformOf = (target: Target): PlatformTarget =>
+  target === "cloudflare" ? "web" : target;
 
 const DEFAULT_ASSETS = "assets";
 
@@ -243,6 +244,7 @@ const i18nConfig = Schema.Struct({
       web: Schema.optionalKey(Schema.Record(localeTag, managedRelPath)),
       wechat: Schema.optionalKey(Schema.Record(localeTag, managedRelPath)),
       douyin: Schema.optionalKey(Schema.Record(localeTag, managedRelPath)),
+      native: Schema.optionalKey(Schema.Record(localeTag, managedRelPath)),
     }),
   ),
   /** Optional runtime module that calls `defineI18n`, relative to the project (e.g. `"src/messages.ts"`). */
@@ -707,12 +709,98 @@ const routePrefixesConflict = (a: string, b: string): boolean => {
   return b.startsWith(`${a}/`) || a.startsWith(`${b}/`);
 };
 
+const DEFAULT_CLOUDFLARE_COMPATIBILITY_DATE = "2026-01-01";
+const CLOUDFLARE_SECRET_VAR_PATTERN =
+  /(?:^|_)(?:secret|token|password|passwd|private_?key|api_?key|credential)(?:$|_)/i;
+
+const cloudflareBindingName = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/, {
+    message: "use a valid JavaScript identifier for binding names",
+  }),
+);
+
+const cloudflareDurableObjectBinding = Schema.Struct({
+  binding: cloudflareBindingName,
+  className: cloudflareBindingName,
+  scriptName: Schema.optionalKey(nonEmpty),
+});
+
+const cloudflareD1Binding = Schema.Struct({
+  binding: cloudflareBindingName,
+  databaseName: nonEmpty,
+  databaseId: Schema.optionalKey(nonEmpty),
+});
+
+const cloudflareR2Binding = Schema.Struct({
+  binding: cloudflareBindingName,
+  bucketName: nonEmpty,
+});
+
+const cloudflareKvBinding = Schema.Struct({
+  binding: cloudflareBindingName,
+  id: Schema.optionalKey(nonEmpty),
+});
+
+const cloudflareBindings = Schema.Struct({
+  durableObjects: Schema.Array(cloudflareDurableObjectBinding).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  d1: Schema.Array(cloudflareD1Binding).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  r2: Schema.Array(cloudflareR2Binding).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  kv: Schema.Array(cloudflareKvBinding).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  vars: Schema.Record(cloudflareBindingName, Schema.String).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed({})),
+  ),
+}).check(
+  Schema.makeFilter((bindings) => {
+    const issues: Schema.FilterIssue[] = [];
+    for (const key of Object.keys(bindings.vars)) {
+      if (CLOUDFLARE_SECRET_VAR_PATTERN.test(key)) {
+        issues.push({
+          path: ["vars", key],
+          issue:
+            "secrets must not be configured in takten.json bindings.vars; use Cloudflare runtime secrets (`wrangler secret put`)",
+        });
+      }
+    }
+    return issues;
+  }),
+);
+
+const cloudflareTarget = Schema.Struct({
+  name: Schema.optionalKey(
+    Schema.String.check(
+      Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/, {
+        message: "use lowercase letters, digits, and hyphens (1-63 chars)",
+      }),
+    ),
+  ),
+  compatibilityDate: Schema.String.check(
+    Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/, { message: 'use "YYYY-MM-DD" date format' }),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_CLOUDFLARE_COMPATIBILITY_DATE))),
+  compatibilityFlags: Schema.Array(nonEmpty).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  mode: Schema.Literals(["auto", "static", "fullstack", "worker"]).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("auto" as const)),
+  ),
+  plan: Schema.Literals(["free", "paid"]).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("free" as const)),
+  ),
+  notFoundHandling: Schema.Literals(["none", "single-page-application", "404-page"]).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("single-page-application" as const)),
+  ),
+  coopCoep: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  bindings: cloudflareBindings.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
+});
+
 const DEFAULT_SERVER_WATCH_DIRS = ["src/server", "src/api", "src/shared"] as const;
 
 const serverConfig = Schema.Struct({
   entry: projectRelPath.pipe(Schema.withDecodingDefaultKey(Effect.succeed("src/server/main.ts"))),
   apiEntry: Schema.optionalKey(projectRelPath),
   gameEntry: Schema.optionalKey(projectRelPath),
+  workerEntry: Schema.optionalKey(projectRelPath),
   migrationsDir: projectRelPath.pipe(
     Schema.withDecodingDefaultKey(Effect.succeed("db/migrations")),
   ),
@@ -800,6 +888,8 @@ const configSchema = Schema.Struct({
     web: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),
     wechat: Schema.optionalKey(wechat),
     douyin: Schema.optionalKey(miniGame),
+    native: Schema.optionalKey(Schema.Record(Schema.String, Schema.Never)),
+    cloudflare: Schema.optionalKey(cloudflareTarget),
   }).pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   licenses: licenses.pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   i18n: Schema.optionalKey(i18nConfig),

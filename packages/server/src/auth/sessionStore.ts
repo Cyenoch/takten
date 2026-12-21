@@ -1,9 +1,8 @@
-import { CryptoHasher } from "bun";
-import { randomBytes, timingSafeEqual } from "node:crypto";
 import { Clock, Context, Effect } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { TaktenDbMeta, selectDbNowMs } from "../db/bunSqlClient";
+import { constantTimeEqualStrings, randomBytes, sha256HexWebCrypto, toBase64Url } from "../crypto";
+import { TaktenDbMeta, selectDbNowMs } from "../db/meta";
 import { decodePgPositiveBigInt, decodePgPositiveSafeIntMs } from "../db/int8";
 import type { MigrationDefinition } from "../db/migrator";
 import { assertPositivePgBigInt } from "../u64Codec";
@@ -100,24 +99,11 @@ export class SessionAuthority extends Context.Service<SessionAuthority, SessionA
   "@takten/server/auth/SessionAuthority",
 ) {}
 
-function sha256Hex(input: string): string {
-  const hasher = new CryptoHasher("sha256");
-  hasher.update(input);
-  return hasher.digest("hex");
-}
-
-function constantTimeEqualStrings(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.byteLength !== bufB.byteLength) {
-    timingSafeEqual(bufA, bufA);
-    return false;
-  }
-  return timingSafeEqual(bufA, bufB);
-}
+const sha256HexEffect = (input: string): Effect.Effect<string> =>
+  Effect.promise(() => sha256HexWebCrypto(input));
 
 function generateRefreshToken(sessionId: string): string {
-  const secretPart = randomBytes(32).toString("base64url");
+  const secretPart = toBase64Url(randomBytes(32));
   return `${sessionId}.${secretPart}`;
 }
 
@@ -170,9 +156,9 @@ export const makeDbSessionAuthority = (
       sql.withTransaction(
         Effect.gen(function* () {
           const nowMs = yield* selectDbNowMs(sql, meta);
-          const sessionId = `ses_${randomBytes(16).toString("base64url")}`;
+          const sessionId = `ses_${toBase64Url(randomBytes(16))}`;
           const refreshToken = generateRefreshToken(sessionId);
-          const refreshHash = sha256Hex(refreshToken);
+          const refreshHash = yield* sha256HexEffect(refreshToken);
           const refreshExpiresAtMs = nowMs + refreshTtlMs;
           const initialEpoch = 1n;
 
@@ -216,7 +202,7 @@ export const makeDbSessionAuthority = (
         if (parsed === undefined) {
           return yield* new Unauthorized({ reason: "malformed" });
         }
-        const presentedHash = sha256Hex(rawRefreshToken);
+        const presentedHash = yield* sha256HexEffect(rawRefreshToken);
 
         type TxDecision =
           | { readonly _tag: "issued"; readonly bundle: IssuedSessionBundle }
@@ -266,7 +252,7 @@ export const makeDbSessionAuthority = (
             if (constantTimeEqualStrings(presentedHash, session.current_refresh_hash)) {
               const nextEpoch = assertPositivePgBigInt(currentEpoch + 1n, "session_epoch");
               const nextRefreshToken = generateRefreshToken(session.session_id);
-              const nextRefreshHash = sha256Hex(nextRefreshToken);
+              const nextRefreshHash = yield* sha256HexEffect(nextRefreshToken);
               const nextRefreshExpiresAtMs = dbNowMs + refreshTtlMs;
 
               yield* sql`
@@ -341,7 +327,7 @@ export const makeDbSessionAuthority = (
             if (dbNowMs <= graceUntilMs && rotatedFromEpoch + 1n === currentEpoch) {
               const nextEpoch = assertPositivePgBigInt(currentEpoch + 1n, "session_epoch");
               const nextRefreshToken = generateRefreshToken(session.session_id);
-              const nextRefreshHash = sha256Hex(nextRefreshToken);
+              const nextRefreshHash = yield* sha256HexEffect(nextRefreshToken);
               const nextRefreshExpiresAtMs = dbNowMs + refreshTtlMs;
 
               // Expire the grace token immediately so a 2nd replay triggers revocation

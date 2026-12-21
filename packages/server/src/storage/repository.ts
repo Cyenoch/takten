@@ -1,8 +1,8 @@
-import { randomBytes } from "node:crypto";
 import { Effect, Exit, Stream } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { TaktenDbMeta, selectDbNowMs } from "../db/bunSqlClient";
+import { bytesToHex, randomBytes } from "../crypto";
+import { TaktenDbMeta, selectDbNowMs } from "../db/meta";
 import {
   decodePgNonNegSafeIntMs,
   decodePgPositiveBigInt,
@@ -15,7 +15,7 @@ import {
   type S3MultipartUploadPart,
   StorageError,
   buildImmutableAttemptObjectKey,
-} from "./s3Driver";
+} from "./s3Contract";
 
 export const storageMigration: MigrationDefinition = {
   version: 1,
@@ -112,11 +112,11 @@ export interface CommittedObjectMetadata {
 }
 
 function makeAttemptId(): string {
-  return `att_${randomBytes(12).toString("hex")}`;
+  return `att_${bytesToHex(randomBytes(12))}`;
 }
 
 function makeIntentId(): string {
-  return `mpi_${randomBytes(12).toString("hex")}`;
+  return `mpi_${bytesToHex(randomBytes(12))}`;
 }
 
 /**

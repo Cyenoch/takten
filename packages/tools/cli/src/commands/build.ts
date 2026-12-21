@@ -67,7 +67,7 @@ export const buildCommand = definePlugin({
             remoteUrl: remoteUrlFlag,
             aot: Flag.Boolean("aot").pipe(
               Flag.withDescription(
-                "Compile the server target to a standalone executable for this platform with Bun AOT",
+                "Compile a server or native target to a standalone executable for this platform with Bun AOT",
               ),
               Flag.withDefault(false),
             ),
@@ -76,9 +76,9 @@ export const buildCommand = definePlugin({
           ({ dir, target, out, appid, remoteUrl, aot, json }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
-              if (aot && !isServerTarget(target)) {
+              if (aot && !isServerTarget(target) && target !== "native") {
                 return yield* new CliUsageError({
-                  message: "--aot is only valid for server, api, or game-server targets",
+                  message: "--aot is only valid for server, api, game-server, or native targets",
                 });
               }
               const overrides = yield* resolveCliProjectOverrides({ target, appid, remoteUrl });
@@ -106,6 +106,7 @@ export const buildCommand = definePlugin({
                     migrations: serverReport.migrations.length,
                     ...(serverReport.aot && { aot: true }),
                   }),
+                  ...(clientReport?.target === "native" && { aot: true }),
                 };
                 const projectDir = Option.getOrElse(dir, () => ".");
                 const next_actions = warnings.some((w) => w.severity === "error")
@@ -133,7 +134,10 @@ export const buildCommand = definePlugin({
                 return;
               }
               for (const line of sizeReport(clientReport!.assetChanges)) print(line);
-              print(`${target}: ${files.length} files, ${formatPackages(files)} in ${outDir}`);
+              const suffix = clientReport!.target === "native" ? " (AOT)" : "";
+              print(
+                `${target}: ${files.length} files, ${formatPackages(files)}${suffix} in ${outDir}`,
+              );
               const remote = formatRemote(clientReport!);
               if (remote !== undefined) print(remote);
             }),

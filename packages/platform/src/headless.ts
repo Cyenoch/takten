@@ -1,4 +1,3 @@
-import type { FrameClock } from "@takten/core";
 import { Context, Effect, Layer, SubscriptionRef } from "effect";
 
 import { DownloadError } from "./downloadError";
@@ -8,7 +7,15 @@ import { createFetchHttpSend } from "./fetchHttp";
 import { checkFrameRate } from "./frameLimit";
 import { WebGL2Error } from "./graphics";
 import { setSubscriptionRefUnsafe } from "./retries";
-import { connectedFromSnapshots, createCapabilityTracker, createTextInput } from "./shared";
+import {
+  connectedFromSnapshots,
+  createCapabilityTracker,
+  createManualClock,
+  createTextInput,
+  instantiateWasmModule,
+  resolvePrecompiledWasm,
+  type ManualClock,
+} from "./shared";
 import { createSocket, createSocketSet, type SocketSink } from "./socket";
 import {
   Platform,
@@ -33,14 +40,7 @@ import {
   type Viewport,
 } from "./types";
 
-/** A clock that only moves when told to. */
-export interface ManualClock extends FrameClock {
-  /**
-   * Moves time forward by `ms`, then runs the frames that were already requested: one display frame.
-   * Frames requested while it runs wait for the next call.
-   */
-  advance(ms: number): void;
-}
+export type { ManualClock };
 
 export interface HeadlessInput extends PlatformInput {
   /** Delivers an event as if the player had produced it. */
@@ -103,6 +103,11 @@ export interface HeadlessPlatform extends PlatformApi {
   goOnline(): void;
   /** Warns the app as a phone short of memory does. */
   pressMemory(level: MemoryPressure): void;
+  /** Accepts either a logical path (resolved via `wasmModules`, `loadWasm`, or `readFile`) or a precompiled module. */
+  loadWasm(
+    source: string | WebAssembly.Module,
+    imports?: WebAssembly.Imports,
+  ): Effect.Effect<WebAssembly.Instance, DownloadError | WasmError>;
 }
 
 export class Headless extends Context.Service<Headless, HeadlessPlatform>()(
@@ -136,33 +141,14 @@ export interface HeadlessOptions {
   ) => Promise<string>;
   /** Backs `httpSend`; defaults to standard `fetch` + `AbortController`. */
   readonly httpSend?: PlatformHttpSend;
-}
-
-function createManualClock(): ManualClock {
-  let time = 0;
-  let nextHandle = 1;
-  const pending = new Map<number, () => void>();
-  return {
-    now: () => time,
-    requestFrame(cb) {
-      const handle = nextHandle++;
-      pending.set(handle, cb);
-      return handle;
-    },
-    cancelFrame(handle) {
-      pending.delete(handle);
-    },
-    advance(ms) {
-      if (!(ms >= 0)) throw new Error(`[platform/headless] clock.advance needs ms >= 0, got ${ms}`);
-      time += ms;
-      const firstNew = nextHandle;
-      for (const [handle, cb] of pending) {
-        if (handle >= firstNew) break;
-        pending.delete(handle);
-        cb();
-      }
-    },
-  };
+  /**
+   * Precompiled `WebAssembly.Module` instances keyed by logical path (e.g. `"wasm/box2d.wasm"`) or
+   * basename (e.g. `"box2d.wasm"`). Matched modules are instantiated via `WebAssembly.instantiate(module, imports)`
+   * without dynamic byte compilation.
+   */
+  readonly wasmModules?: Readonly<Record<string, WebAssembly.Module>>;
+  /** Custom WASM loader invoked when `source` is not matched in `wasmModules`. */
+  readonly loadWasm?: PlatformApi["loadWasm"];
 }
 
 const mapReadFailure = (cause: unknown): DownloadError | PlatformError =>
@@ -515,12 +501,35 @@ export function headlessPlatform(options: HeadlessOptions = {}): Layer.Layer<Pla
           return new TextDecoder().decode(bytes);
         }),
         httpSend: options.httpSend ?? createFetchHttpSend("[platform/headless]"),
-        loadWasm: Effect.fn("Platform.loadWasm")(function* (path, imports) {
-          const bytes = yield* fetchBytes(path).pipe(
+        loadWasm: Effect.fn("Platform.loadWasm")(function* (
+          source: string | WebAssembly.Module,
+          imports?: WebAssembly.Imports,
+        ) {
+          if (typeof source !== "string") {
+            return yield* instantiateWasmModule(
+              "[platform/headless]",
+              "<precompiled>",
+              source,
+              imports,
+            );
+          }
+          const precompiled = resolvePrecompiledWasm(options.wasmModules, source);
+          if (precompiled) {
+            return yield* instantiateWasmModule(
+              "[platform/headless]",
+              source,
+              precompiled,
+              imports,
+            );
+          }
+          if (options.loadWasm) {
+            return yield* options.loadWasm(source, imports);
+          }
+          const bytes = yield* fetchBytes(source).pipe(
             Effect.mapError((cause) =>
               cause instanceof DownloadError
                 ? cause
-                : new WasmError({ path, detail: cause.message, cause }),
+                : new WasmError({ path: source, detail: cause.message, cause }),
             ),
           );
           return yield* Effect.tryPromise({
@@ -530,8 +539,8 @@ export function headlessPlatform(options: HeadlessOptions = {}): Layer.Layer<Pla
             },
             catch: (cause) =>
               new WasmError({
-                path,
-                detail: `[platform/headless] cannot instantiate "${path}": ${String(cause)}`,
+                path: source,
+                detail: `[platform/headless] cannot instantiate "${source}": ${String(cause)}`,
                 cause,
               }),
           });

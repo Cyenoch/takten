@@ -3,6 +3,7 @@ import {
   configFile,
   definePlugin,
   matchesAny,
+  platformOf,
   type Project,
   type Target,
 } from "@takten/tools-host";
@@ -76,6 +77,7 @@ export const Config = Schema.Struct({
   targets: Schema.optionalKey(
     Schema.Struct({
       web: Schema.optionalKey(targetAudioOverride),
+      native: Schema.optionalKey(targetAudioOverride),
       wechat: Schema.optionalKey(targetAudioOverride),
       douyin: Schema.optionalKey(targetAudioOverride),
     }),
@@ -84,7 +86,7 @@ export const Config = Schema.Struct({
 type AudioConfig = Schema.Schema.Type<typeof Config>;
 
 function resolveTargetAudio(config: AudioConfig, target: Target) {
-  const override = config.targets?.[target];
+  const override = config.targets?.[platformOf(target)];
   return {
     reencodeMp3: override?.reencodeMp3 ?? config.reencodeMp3,
     quality: {

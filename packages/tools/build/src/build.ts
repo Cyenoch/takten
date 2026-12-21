@@ -5,6 +5,7 @@ import {
   definePlugin,
   documentProblem,
   formatProblem,
+  isMiniGameTarget,
   mergeFileChanges,
   platformOf,
   ProblemError,
@@ -50,6 +51,13 @@ import { looseFiles } from "./headless";
 import { compileProjectI18n, managedLocaleFiles, type CompiledProjectI18n } from "./i18n";
 import { compileProjectMigrations, type MigrationManifestEntry } from "./migrations";
 import { packageMiniGame, parseMiniGameAppid } from "./miniGame";
+import {
+  checkCloudflareLimits,
+  packageCloudflare,
+  resolveCloudflareMode,
+  type CloudflareMode,
+} from "./cloudflare";
+import { packageNative } from "./native";
 import { buildMark, markedFile, replaceOutput, runCancellablePromise } from "./output";
 import {
   ALL_GENERATOR_INPUTS,
@@ -168,15 +176,26 @@ interface StagedBuildBase extends Omit<BuildOutput, "target">, PackagedCode {
 
 export type StagedBuild<T extends Target = Target> = T extends "web"
   ? StagedBuildBase & { readonly target: "web" }
-  : T extends MiniGameTarget
+  : T extends "cloudflare"
     ? StagedBuildBase & {
-        readonly target: T;
-        /** Final staged bytes of `project.config.json`, captured when `files` was hashed. */
-        readonly hostConfig: Uint8Array;
-        /** Main, per-subpackage, and total byte budgets/limits for this mini-game build. */
-        readonly packageSizes: readonly PackageSize[];
+        readonly target: "cloudflare";
+        readonly mode: CloudflareMode;
       }
-    : never;
+    : T extends "native"
+      ? StagedBuildBase & {
+          readonly target: "native";
+          readonly aot: true;
+          readonly platform: string;
+        }
+      : T extends MiniGameTarget
+        ? StagedBuildBase & {
+            readonly target: T;
+            /** Final staged bytes of `project.config.json`, captured when `files` was hashed. */
+            readonly hostConfig: Uint8Array;
+            /** Main, per-subpackage, and total byte budgets/limits for this mini-game build. */
+            readonly packageSizes: readonly PackageSize[];
+          }
+        : never;
 
 type BuildReportFor<T extends Target> = Omit<StagedBuild<T>, "dir" | "problems"> & {
   readonly outDir: string;
@@ -950,6 +969,8 @@ const createBuildService = (
           render,
           assets,
           code,
+          cfMode,
+          cfWorkerArtifacts,
           inputs,
           imports: bundleImports,
         } = yield* runCancellablePromise(
@@ -958,6 +979,8 @@ const createBuildService = (
               abortSignal.throwIfAborted();
               let scenesData: BuildOutput["scenes"] = {};
               let named: BuildOutput["namedByData"] = [];
+              const cfMode = target === "cloudflare" ? resolveCloudflareMode(project) : undefined;
+              const isWorkerOnly = cfMode === "worker";
               const {
                 i18n: compiledI18n,
                 tables,
@@ -971,7 +994,7 @@ const createBuildService = (
                 ...(tables !== undefined && { tables: tables.runtimeTables }),
                 ...(compiledI18n !== undefined && { messages: compiledI18n.runtimeMessages }),
               };
-              try {
+              const compileProjectDocuments = async () => {
                 const documents: GeneratedDocuments = {
                   ...(await compileScenes(project, extraContent, batchModMap)),
                   playedByCode: playedByCode(project),
@@ -1006,15 +1029,131 @@ const createBuildService = (
                 warnings.push(
                   ...documents.warnings.map((issue) => documentProblem(issue, "warning")),
                 );
-              } catch (error) {
-                const found = problemsOf(error);
-                // The rest of the build says nothing without the project's own code.
-                if (found.some(({ code: problemCode }) => problemCode !== "document")) throw error;
-                problems.push(...found);
-                batchModMap.set("prefabs", NO_PREFABS);
-                batchModMap.set("documents", NO_DOCUMENTS);
+              };
+              if (!isWorkerOnly) {
+                try {
+                  await compileProjectDocuments();
+                } catch (error) {
+                  const found = problemsOf(error);
+                  // The rest of the build says nothing without the project's own code.
+                  if (found.some(({ code: problemCode }) => problemCode !== "document"))
+                    throw error;
+                  problems.push(...found);
+                  batchModMap.set("prefabs", NO_PREFABS);
+                  batchModMap.set("documents", NO_DOCUMENTS);
+                }
               }
               abortSignal.throwIfAborted();
+              if (target === "cloudflare") {
+                const workerModMap = new Map<string, string>(batchModMap);
+                if (cfMode === "fullstack" || cfMode === "worker") {
+                  const compiledMigrations = compileProjectMigrations(project);
+                  workerModMap.set("migrations.gen", compiledMigrations.code);
+                }
+                if (isWorkerOnly) {
+                  const cfCode = await packageCloudflare(project, dir, {
+                    mode: "worker",
+                    webGPU: false,
+                    workerModules: workerModMap,
+                    provideDocuments: async () => {
+                      await compileProjectDocuments();
+                      const docsMod = batchModMap.get("documents");
+                      const prefabsMod = batchModMap.get("prefabs");
+                      if (docsMod !== undefined) workerModMap.set("documents", docsMod);
+                      if (prefabsMod !== undefined) workerModMap.set("prefabs", prefabsMod);
+                    },
+                  });
+                  return {
+                    data: scenesData,
+                    namedByData: named,
+                    batchI18n: compiledI18n,
+                    batchModules: workerModMap,
+                    configured: {
+                      pixiRender: [],
+                      defineShader: [],
+                      wechatServices: [],
+                      douyinServices: [],
+                    },
+                    render: { webGPU: undefined, unused: undefined, withoutWgsl: [] },
+                    assets: {
+                      published: { files: {}, regions: {} },
+                      changes: [],
+                      remote: [],
+                      origins: new Map<string, string>(),
+                    },
+                    code: cfCode,
+                    cfMode: "worker" as CloudflareMode,
+                    cfWorkerArtifacts: cfCode.workerArtifacts,
+                    inputs: [...cfCode.inputs],
+                    imports: cfCode.imports,
+                  };
+                }
+                const codeEntries = resolveCodeSubpackages(project).entries;
+                const noAssets = { files: {}, regions: {} };
+                const prePassSpecs: EntryModuleSpec[] = [
+                  {
+                    key: "main",
+                    path: generatedEntry(project),
+                    source: gameEntry(project, target, noAssets),
+                  },
+                ];
+                const {
+                  wasm,
+                  inputs: entryInputs,
+                  imports: entryImports,
+                } = await bundleCodeEntries(project, target, prePassSpecs, {
+                  modules: batchModMap,
+                });
+                abortSignal.throwIfAborted();
+                const configuredResult = await configureGame(
+                  project,
+                  target,
+                  (bundle) => looseFiles({ assets: assetsService }, project, bundle, batchCompiled),
+                  batchModMap,
+                  abortSignal,
+                );
+                abortSignal.throwIfAborted();
+                const renderResult = await renderChoice(
+                  project,
+                  target,
+                  entryInputs,
+                  configuredResult,
+                );
+                abortSignal.throwIfAborted();
+                const publicDir = join(dir, "public");
+                const assetsResult = await assetsService.publish(project, "web", publicDir, {
+                  hashNames: true,
+                  scenes: scenesData,
+                  wasm,
+                  compiled: batchCompiled,
+                  signal: abortSignal,
+                  ...(compiledI18n !== undefined && { i18n: compiledI18n }),
+                });
+                abortSignal.throwIfAborted();
+                const published = files.publish(assetsResult.published, (path) => path);
+                const cfCode = await packageCloudflare(project, dir, {
+                  mode: cfMode!,
+                  webAssets: published,
+                  webGPU: renderResult.webGPU !== undefined,
+                  batchModules: batchModMap,
+                  workerModules: workerModMap,
+                });
+                void codeEntries;
+                return {
+                  data: scenesData,
+                  namedByData: named,
+                  batchI18n: compiledI18n,
+                  batchModules: batchModMap,
+                  configured: configuredResult,
+                  render: renderResult,
+                  assets: assetsResult,
+                  code: cfCode,
+                  cfMode: cfMode!,
+                  cfWorkerArtifacts: cfCode.workerArtifacts,
+                  inputs: [...new Set([...entryInputs, ...cfCode.inputs])],
+                  imports: mergeBundleImports(entryImports, cfCode.imports),
+                };
+              }
               const codeEntries = resolveCodeSubpackages(project).entries;
               const noAssets = { files: {}, regions: {} };
               const prePassSpecs: EntryModuleSpec[] = [
@@ -1023,7 +1162,7 @@ const createBuildService = (
                   path: generatedEntry(project),
                   source: gameEntry(project, target, noAssets),
                 },
-                ...(platformOf(target) === "web"
+                ...(!isMiniGameTarget(target)
                   ? []
                   : Object.entries(codeEntries).map(([subName, absPath]) => ({
                       key: `subpkg:${subName}`,
@@ -1032,6 +1171,7 @@ const createBuildService = (
                     }))),
               ];
               const {
+                entries: prePassEntries,
                 wasm,
                 inputs: entryInputs,
                 imports: entryImports,
@@ -1065,6 +1205,14 @@ const createBuildService = (
               });
               abortSignal.throwIfAborted();
               const published = files.publish(assetsResult.published, (path) => path);
+              const nativeBuildId =
+                platform === "native"
+                  ? new Bun.CryptoHasher("sha256")
+                      .update(target)
+                      .update(new Uint8Array(await prePassEntries.get("main")!.arrayBuffer()))
+                      .digest("hex")
+                      .slice(0, 16)
+                  : undefined;
               const codeResult =
                 platform === "web"
                   ? await packageWeb(
@@ -1074,10 +1222,15 @@ const createBuildService = (
                       renderResult.webGPU !== undefined,
                       batchModMap,
                     )
-                  : await packageMiniGame(project, platform, dir, published, {
-                      previousAppid,
-                      modules: batchModMap,
-                    });
+                  : platform === "native"
+                    ? await packageNative(project, dir, published, {
+                        batchModules: batchModMap,
+                        ...(nativeBuildId !== undefined && { buildId: nativeBuildId }),
+                      })
+                    : await packageMiniGame(project, platform, dir, published, {
+                        previousAppid,
+                        modules: batchModMap,
+                      });
               return {
                 data: scenesData,
                 namedByData: named,
@@ -1087,6 +1240,8 @@ const createBuildService = (
                 render: renderResult,
                 assets: assetsResult,
                 code: codeResult,
+                cfMode: undefined,
+                cfWorkerArtifacts: undefined,
                 inputs: [...new Set([...entryInputs, ...codeResult.inputs])],
                 imports: mergeBundleImports(entryImports, codeResult.imports),
               };
@@ -1097,13 +1252,15 @@ const createBuildService = (
         const { modules: bundledModules, sourceMaps } = code;
         // Generated files (e.g. baked navigation meshes) may invoke `generate()` headlessly after bundling completes.
         const generatedFiles = Object.fromEntries(
-          yield* files.contents({ project, target, modules: bundledModules }),
+          yield* files.contents({ project, target: platformOf(target), modules: bundledModules }),
         );
+        const generatedOutRoot =
+          target === "cloudflare" && cfMode !== "worker" ? join(dir, "public") : dir;
         for (const [path, text] of Object.entries(generatedFiles)) {
           yield* runCancellablePromise(
             async (abortSignal) => {
               abortSignal.throwIfAborted();
-              await Bun.write(join(dir, path), text);
+              await Bun.write(join(generatedOutRoot, path), text);
             },
             (cause) => cause,
             signal,
@@ -1114,13 +1271,14 @@ const createBuildService = (
           catch: (cause) => cause,
         });
         const platform = platformOf(target);
-        if (platform !== "web" && hostConfig === undefined) {
+        if (isMiniGameTarget(platform) && hostConfig === undefined) {
           return yield* Effect.fail(
             new Error(`[build] staged ${target} build in ${dir} has no ${HOST_CONFIG}`),
           );
         }
-        const computedPackageSizes =
-          platform === "web" ? undefined : packageSizes(project, platform, outputFiles);
+        const computedPackageSizes = isMiniGameTarget(platform)
+          ? packageSizes(project, platform, outputFiles)
+          : undefined;
         const output: BuildOutput = {
           project,
           target,
@@ -1142,7 +1300,22 @@ const createBuildService = (
           remote: assets.remote,
         };
         warnings.push(...code.warnings);
+        if (target === "cloudflare") {
+          const cfPlan = project.config.targets.cloudflare?.plan ?? "free";
+          const staticFiles = outputFiles
+            .filter((f) => f.path.startsWith("public/"))
+            .map((f) => ({ path: f.path, bytes: f.bytes }));
+          const limitCheck = checkCloudflareLimits({
+            plan: cfPlan,
+            staticFiles,
+            ...(cfWorkerArtifacts !== undefined && { workerArtifacts: cfWorkerArtifacts }),
+          });
+          problems.push(...limitCheck.problems);
+        }
         for (const [name, check] of checks.entries()) {
+          if (target === "cloudflare" && cfMode === "worker") {
+            continue;
+          }
           for (const result of yield* runCheck(check, output)) {
             const found =
               typeof result === "string"
@@ -1164,9 +1337,18 @@ const createBuildService = (
           problems,
         };
         return (
-          platform === "web"
-            ? { ...base, target }
-            : { ...base, target, hostConfig: hostConfig!, packageSizes: computedPackageSizes! }
+          target === "cloudflare"
+            ? { ...base, target, mode: cfMode! }
+            : platform === "web"
+              ? { ...base, target }
+              : platform === "native"
+                ? {
+                    ...base,
+                    target,
+                    aot: true as const,
+                    platform: `${process.platform}-${process.arch}`,
+                  }
+                : { ...base, target, hostConfig: hostConfig!, packageSizes: computedPackageSizes! }
         ) as StagedBuild<T>;
       });
 
@@ -1340,13 +1522,12 @@ const createBuildService = (
           const outDir = out === undefined ? join(root, "dist", target) : resolve(out);
           return yield* replaceOutput(outDir, target, (staging, signal) =>
             Effect.gen(function* () {
-              const previousAppid =
-                platformOf(target) === "web"
-                  ? undefined
-                  : yield* Effect.tryPromise({
-                      try: () => readAppid(outDir),
-                      catch: (cause) => cause,
-                    });
+              const previousAppid = !isMiniGameTarget(target)
+                ? undefined
+                : yield* Effect.tryPromise({
+                    try: () => readAppid(outDir),
+                    catch: (cause) => cause,
+                  });
               const {
                 dir: stagedDir,
                 problems,
@@ -1510,27 +1691,22 @@ const createBuildService = (
                   const buildId = hasher.digest("hex").slice(0, 16);
 
                   abortSignal.throwIfAborted();
-                  const bundled = await bundleServer(project, target, absEntry, {
-                    modules: modMap,
-                    buildId,
-                    ...(options?.aot === true && { sourceMaps: true }),
-                  });
                   let entryScript: string;
                   let warnings: readonly Problem[] = [];
                   if (options?.aot === true) {
-                    if (bundled.files.length !== 1) {
-                      throw new Error(
-                        `[build] AOT server builds require one bundled entry, got ${bundled.files.length}`,
-                      );
-                    }
                     const executableName = process.platform === "win32" ? "server.exe" : "server";
-                    const compiled = await compileServerAot(project, target, bundled.entry, {
+                    const compiled = await compileServerAot(project, target, absEntry, {
                       outfile: join(staging, executableName),
-                      sourceMap: bundled.sourceMaps.get(bundled.entry.path),
+                      buildId,
+                      modules: modMap,
                     });
                     entryScript = executableName;
                     warnings = compiled.warnings;
                   } else {
+                    const bundled = await bundleServer(project, target, absEntry, {
+                      modules: modMap,
+                      buildId,
+                    });
                     for (const file of bundled.files) {
                       const relOut = file.path.replace(/^\.\//, "").replaceAll("\\", "/");
                       await Bun.write(join(staging, relOut), file);

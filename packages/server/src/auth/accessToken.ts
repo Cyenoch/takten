@@ -1,12 +1,16 @@
-import { CryptoHasher } from "bun";
-import { timingSafeEqual } from "node:crypto";
 import { Redacted } from "effect";
 
+import {
+  constantTimeEqual,
+  decodeUtf8Strict,
+  fromBase64Url as decodeBase64Url,
+  hmacSha256Bytes,
+  toBase64Url,
+} from "../crypto";
 import { decodePositivePgBigIntString, encodePositivePgBigIntString } from "../u64Codec";
 import type { AuthFailureReason, AuthProviderKind, AuthenticatedPrincipal } from "./errors";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export interface SigningKeySpec {
   readonly kid: string;
@@ -47,19 +51,8 @@ export interface AccessTokenAuthority {
   ) => VerifyAccessTokenResult;
 }
 
-function toBase64Url(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("base64url");
-}
-
 function fromBase64Url(str: string): Uint8Array | undefined {
-  if (str.length === 0 || !/^[A-Za-z0-9_-]+$/.test(str)) {
-    return undefined;
-  }
-  const buf = Buffer.from(str, "base64url");
-  if (buf.toString("base64url") !== str) {
-    return undefined;
-  }
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  return decodeBase64Url(str, true);
 }
 
 function unwrapKeyBytes(secret: SigningKeySpec["secret"]): Uint8Array {
@@ -72,9 +65,7 @@ function unwrapKeyBytes(secret: SigningKeySpec["secret"]): Uint8Array {
 }
 
 function hmacSha256(key: Uint8Array, message: string): Uint8Array {
-  const hasher = new CryptoHasher("sha256", key);
-  hasher.update(message);
-  return new Uint8Array(hasher.digest());
+  return hmacSha256Bytes(key, message);
 }
 
 const KID_RE = /^[A-Za-z0-9_-]{1,32}$/;
@@ -162,7 +153,7 @@ export function createAccessTokenAuthority(
         return { ok: false, reason: "malformed" };
       }
       const expectedSig = hmacSha256(key, `v1.${kid}.${payloadSegment}`);
-      if (!timingSafeEqual(actualSig, expectedSig)) {
+      if (!constantTimeEqual(actualSig, expectedSig)) {
         return { ok: false, reason: "malformed" };
       }
 
@@ -173,7 +164,7 @@ export function createAccessTokenAuthority(
 
       let parsed: unknown;
       try {
-        parsed = JSON.parse(decoder.decode(payloadBytes));
+        parsed = JSON.parse(decodeUtf8Strict(payloadBytes));
       } catch {
         return { ok: false, reason: "malformed" };
       }

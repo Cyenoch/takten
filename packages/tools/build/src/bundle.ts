@@ -1,8 +1,8 @@
-import { existsSync, realpathSync } from "node:fs";
-import { SourceMap } from "node:module";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   buildLogProblem,
+  ENGINE_ROOT,
   formatBuildLog,
   platformOf,
   ProblemError,
@@ -41,6 +41,7 @@ export type BundleTarget = Target | "web-dev" | "headless";
 const RUNTIME = resolveBuildSibling(import.meta.dir, "runtime/index.ts");
 const DEV = resolveBuildSibling(import.meta.dir, "runtime/dev.ts");
 const START_RUN = resolveBuildSibling(import.meta.dir, "runtime/start/run.ts");
+const NATIVE_RUN = resolveBuildSibling(import.meta.dir, "runtime/start/native.ts");
 const MINI_GAME_RUN = resolveBuildSibling(import.meta.dir, "runtime/start/miniGame.ts");
 const HEADLESS = resolveBuildSibling(import.meta.dir, "runtime/start/headless.ts");
 const WEB_REPLAY = resolveBuildSibling(import.meta.dir, "runtime/start/webReplay.ts");
@@ -78,13 +79,16 @@ function entryPrelude(
     : "";
   const wrappers = [
     "withAssetPaths as withPaths",
+    "type PublishedAssets",
     ...(compressed ? ["withCompressedTextures"] : []),
     ...(remote ? ["withRemoteFiles"] : []),
   ];
-  const paths = `withPaths(${remote ? "...withRemoteFiles(platform, remote, assets, scope)" : "platform, assets"}${hasCodeLoaders ? ", codeLoaders" : ""})`;
-  const runtime = `import { startGame, ${wrappers.join(", ")} } from ${JSON.stringify(RUNTIME)};${codeLoadersDecl}
-const withAssetPaths = (platform, { compressed, remote, ...assets }${remote ? ", scope" : ""}) =>
-  ${compressed ? `withCompressedTextures(${paths}, compressed)` : paths};`;
+  const paths = `withPaths(${remote ? "...withRemoteFiles(platform, remote!, assets, scope)" : "platform, assets"}${hasCodeLoaders ? ", codeLoaders" : ""})`;
+  const scopeTypeImport = remote ? `\nimport type { Scope } from "effect";` : "";
+  const runtime = `import type { PlatformApi } from "@takten/platform";${scopeTypeImport}
+import { startGame, ${wrappers.join(", ")} } from ${JSON.stringify(RUNTIME)};${codeLoadersDecl}
+const withAssetPaths = <P extends PlatformApi>(platform: P, { compressed, remote, ...assets }: PublishedAssets${remote ? ", scope: Scope.Scope" : ""}): P =>
+  ${compressed ? `withCompressedTextures(${paths}, compressed ?? [])` : paths};`;
   const later = scenesInSubpackages(project);
   const scenes =
     Object.keys(later).length > 0 ? `, scenesInSubpackages: ${JSON.stringify(later)}` : "";
@@ -98,7 +102,7 @@ const withAssetPaths = (platform, { compressed, remote, ...assets }${remote ? ",
 import * as game from ${JSON.stringify(project.entry)};
 import { documents, names, playedByCode } from ${JSON.stringify(DOCUMENTS)};${tablesImport}
 ${runtime}
-const published = ${JSON.stringify(assetPaths)};
+const published: PublishedAssets = ${JSON.stringify(assetPaths)};
 const start = ${start};`;
   return { imports, wrapScope: remote ? ", scope" : "" };
 }
@@ -143,6 +147,7 @@ export function gameEntry(
   const { imports, wrapScope } = entryPrelude(project, target, assetPaths, scene);
   switch (target) {
     case "web":
+    case "cloudflare":
       return `
 import { webPlatform } from "@takten/platform/web";
 import { runWeb } from ${JSON.stringify(START_RUN)};${imports}
@@ -172,6 +177,20 @@ import { runMiniGame } from ${JSON.stringify(MINI_GAME_RUN)};${imports}
 const platform = withAssetPaths(boot.host, published${assetPaths.remote ? ", boot.scope" : ""});
 runMiniGame(boot, platform, startGame(game, start, boot.start));
 `;
+    case "native":
+      return `
+import { nativePlatform } from "@takten/platform/native";
+import { nativeStart, runNative } from ${JSON.stringify(NATIVE_RUN)};${imports}
+await runNative(
+  nativePlatform({
+    title: ${JSON.stringify(project.config.name)},
+    width: ${JSON.stringify(project.config.viewSize.width)},
+    height: ${JSON.stringify(project.config.viewSize.height)},
+  }),
+  (platform${wrapScope}) => withAssetPaths(platform, published${wrapScope}),
+  startGame(game, start, nativeStart()),
+);
+`;
     case "headless":
       return `
 import { headlessPlatform } from "@takten/platform/headless";${imports}
@@ -193,14 +212,170 @@ export const { run, syncTest, replay, bakeNavigation } = openHeadless(
 function buildOptions(target: BundleTarget, externalEngine = false): Partial<Bun.BuildConfig> {
   switch (target) {
     case "web":
+    case "cloudflare":
       return { target: "browser", minify: true, splitting: true, plugins: [toolsEffect()] };
     case "web-dev":
       return { target: "browser", sourcemap: "inline", plugins: [toolsEffect()] };
     case "headless":
       return { target: "bun", sourcemap: "inline", plugins: [toolsEffect(externalEngine)] };
+    case "native":
+      return { target: "bun", plugins: [toolsEffect(false, { allowPixi: false })] };
     case "wechat":
     case "douyin":
       return { target: "browser", minify: true, plugins: [toolsEffect(), pixiStaticCode()] };
+  }
+}
+
+/** Package specifiers forbidden in `native` desktop builds (browser/DOM/mini-game-only modules). */
+const FORBIDDEN_NATIVE_SPECIFIERS =
+  /^(?:pixi\.js(?:\/.*)?|@takten\/render-pixi(?:\/.*)?|@takten\/audio-webaudio(?:\/.*)?|@takten\/audio-minigame(?:\/.*)?|@takten\/platform\/(?:web|wechat|douyin)|@takten\/platform-services\/(?:wechat|douyin))$/;
+
+const FORBIDDEN_NATIVE_PATH_FRAGMENTS = [
+  "/node_modules/pixi.js/",
+  "/packages/backends/render-pixi/",
+  "/packages/backends/audio-webaudio/",
+  "/packages/backends/audio-minigame/",
+  "/packages/platform/src/web.ts",
+  "/packages/platform/src/wechat.ts",
+  "/packages/platform/src/douyin.ts",
+  "/packages/features/platform-services/src/wechat.ts",
+  "/packages/features/platform-services/src/douyin.ts",
+] as const;
+
+const FORBIDDEN_NATIVE_ROOTS = [
+  join(ENGINE_ROOT, "packages/backends/render-pixi"),
+  join(ENGINE_ROOT, "packages/backends/audio-webaudio"),
+  join(ENGINE_ROOT, "packages/backends/audio-minigame"),
+  join(ENGINE_ROOT, "packages/platform/src/web.ts"),
+  join(ENGINE_ROOT, "packages/platform/src/wechat.ts"),
+  join(ENGINE_ROOT, "packages/platform/src/douyin.ts"),
+  join(ENGINE_ROOT, "packages/features/platform-services/src/wechat.ts"),
+  join(ENGINE_ROOT, "packages/features/platform-services/src/douyin.ts"),
+].map((path) => (existsSync(path) ? realpathSync(path) : path));
+
+function isForbiddenNativeResolvedPath(path: string): boolean {
+  const normalized = path.replaceAll("\\", "/");
+  if (FORBIDDEN_NATIVE_PATH_FRAGMENTS.some((frag) => normalized.includes(frag))) return true;
+  if (!existsSync(path)) return false;
+  const real = realpathSync(path);
+  return FORBIDDEN_NATIVE_ROOTS.some((root) => real === root || real.startsWith(`${root}/`));
+}
+
+function readSourceTextForDiagnostic(
+  importer: string,
+  given?: Readonly<Record<string, string | Uint8Array>>,
+): string | undefined {
+  const inMemory = given?.[importer];
+  if (typeof inMemory === "string") return inMemory;
+  if (inMemory instanceof Uint8Array) return new TextDecoder().decode(inMemory);
+  if (importer && existsSync(importer)) {
+    try {
+      return readFileSync(importer, "utf8");
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function findImportSourceContext(
+  importer: string,
+  specifier: string,
+  given?: Readonly<Record<string, string | Uint8Array>>,
+): { readonly line?: number; readonly column?: number; readonly snippet?: string } {
+  const text = readSourceTextForDiagnostic(importer, given);
+  if (text === undefined) return {};
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i]!;
+    const idx = lineText.indexOf(specifier);
+    if (idx !== -1) {
+      return { line: i + 1, column: idx + 1, snippet: lineText };
+    }
+  }
+  return {};
+}
+
+function buildForbiddenNativeProblem(
+  project: Project,
+  importer: string,
+  specifier: string,
+  given?: Readonly<Record<string, string | Uint8Array>>,
+): Problem {
+  const relImporter = importer ? problemFile(project, resolve(importer)) : "<entry>";
+  const { line, column, snippet } = findImportSourceContext(importer, specifier, given);
+  const location =
+    line !== undefined && column !== undefined ? `${relImporter}:${line}:${column}` : relImporter;
+  const baseMessage = `native target forbids browser/DOM-only module "${specifier}" imported by ${location}`;
+  const message =
+    snippet !== undefined && line !== undefined
+      ? `${baseMessage}\n  ${line} | ${snippet}`
+      : baseMessage;
+  return {
+    severity: "error",
+    code: "native-forbidden-module",
+    target: "native",
+    file: relImporter,
+    ...(line !== undefined && { line }),
+    ...(column !== undefined && { column }),
+    message,
+  };
+}
+
+/**
+ * Rejects `pixi.js` and browser/DOM/mini-game-only backends from `native` desktop dependency graphs,
+ * recording exact importing module path and source line context.
+ */
+export function forbidBrowserModulesPlugin(
+  project: Project,
+  problems: Problem[],
+  given?: Readonly<Record<string, string | Uint8Array>>,
+): Bun.BunPlugin {
+  return {
+    name: "forbid-browser-modules",
+    setup(build) {
+      build.onResolve({ filter: FORBIDDEN_NATIVE_SPECIFIERS }, ({ path, importer }) => {
+        const problem = buildForbiddenNativeProblem(project, importer, path, given);
+        problems.push(problem);
+        throw new Error(problem.message);
+      });
+    },
+  };
+}
+
+function checkForbiddenNativeMetafile(
+  project: Project,
+  metafile: NonNullable<Bun.BuildOutput["metafile"]>,
+  given?: Readonly<Record<string, string | Uint8Array>>,
+): void {
+  const problems: Problem[] = [];
+  for (const [importerPath, input] of Object.entries(metafile.inputs)) {
+    if (
+      importerPath === "bun" ||
+      importerPath.startsWith("bun:") ||
+      importerPath.startsWith("node:")
+    ) {
+      continue;
+    }
+    const absImporter = resolve(importerPath);
+    for (const { original, path: targetPath, external } of input.imports) {
+      if (external && !isAbsolute(targetPath)) continue;
+      const absTarget = resolve(targetPath);
+      if (
+        (original !== undefined && FORBIDDEN_NATIVE_SPECIFIERS.test(original)) ||
+        isForbiddenNativeResolvedPath(absTarget)
+      ) {
+        problems.push(
+          buildForbiddenNativeProblem(project, absImporter, original ?? targetPath, given),
+        );
+      }
+    }
+  }
+  if (problems.length > 0) {
+    throw new ProblemError(
+      `[build] native target bundling ${project.root} failed:\n${problems.map((p) => p.message).join("\n")}`,
+      problems,
+    );
   }
 }
 
@@ -343,6 +518,7 @@ export async function bundleCodeEntries(
   };
   const read = new Map<string, Uint8Array>();
   const warnings: Problem[] = [];
+  const forbiddenNative: Problem[] = [];
   const result = await Bun.build({
     entrypoints: entrySpecs.map((spec) => spec.path),
     files: given,
@@ -371,6 +547,7 @@ export async function bundleCodeEntries(
     ...(options.minify === undefined ? {} : { minify: options.minify }),
     plugins: [
       ...(options.plugins ?? []),
+      ...(target === "native" ? [forbidBrowserModulesPlugin(project, forbiddenNative, given)] : []),
       engineResolver(project, generated, {
         external: externalEngine,
         resolvedEngine,
@@ -394,8 +571,15 @@ export async function bundleCodeEntries(
     ],
     throw: false,
   });
+  if (forbiddenNative.length > 0) {
+    throw new ProblemError(
+      `[build] bundling ${project.root} for ${target} failed:\n${forbiddenNative.map((p) => p.message).join("\n")}`,
+      forbiddenNative,
+    );
+  }
   if (!result.success) failBundle(project, target, result.logs);
   if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
+  if (target === "native") checkForbiddenNativeMetafile(project, result.metafile, given);
   const normOut = (p: string): string => p.replace(/^\.\//, "");
   const entryOutputs = result.outputs.filter((output) => output.kind === "entry-point");
   if (entryOutputs.length === 0) throw new Error("[build] Bun.build produced no entry point");
@@ -517,7 +701,7 @@ export async function bundleCodeEntries(
   };
 }
 
-function failBundle(
+export function failBundle(
   project: Project,
   target: BundleTarget | ServerTarget,
   logs: readonly (BuildMessage | ResolveMessage)[],
@@ -548,8 +732,8 @@ export interface ServerBundle {
 export interface ServerAotCompileOptions {
   /** Absolute path of the standalone executable to write. */
   readonly outfile: string;
-  /** Source map of the bundled JS entry, used to report AOT diagnostics at source locations. */
-  readonly sourceMap?: Blob | undefined;
+  readonly buildId?: string;
+  readonly modules?: ReadonlyMap<string, string>;
 }
 
 interface AotDiagnostic {
@@ -560,35 +744,15 @@ interface AotDiagnostic {
   readonly column?: number;
 }
 
-async function parseAotSourceMap(sourceMap: Blob | undefined): Promise<SourceMap | undefined> {
-  if (sourceMap === undefined) return undefined;
-  try {
-    return new SourceMap(JSON.parse(await sourceMap.text()));
-  } catch {
-    return undefined;
-  }
-}
-
-function mapAotLog(
-  project: Project,
-  log: BuildMessage | ResolveMessage,
-  sourceMap: SourceMap | undefined,
-): AotDiagnostic {
+function mapAotLog(project: Project, log: BuildMessage | ResolveMessage): AotDiagnostic {
   const at = log.position;
   let file: string | undefined;
   let line: number | undefined;
   let column: number | undefined;
   if (at && at.line > 0) {
-    const found = sourceMap?.findEntry(at.line - 1, at.column - 1);
-    if (found && "originalSource" in found) {
-      file = problemFile(project, resolve(process.cwd(), found.originalSource));
-      line = found.originalLine + 1;
-      column = found.originalColumn + 1;
-    } else {
-      file = problemFile(project, resolve(at.file));
-      line = at.line;
-      column = at.column;
-    }
+    file = problemFile(project, resolve(at.file));
+    line = at.line;
+    column = at.column;
   }
   return {
     severity: log.level === "error" ? "error" : "warning",
@@ -609,11 +773,10 @@ function formatAotDiagnostic(diagnostic: AotDiagnostic): string {
 
 function failAot(
   project: Project,
-  target: ServerTarget,
+  target: ServerTarget | "native",
   logs: readonly (BuildMessage | ResolveMessage)[],
-  sourceMap: SourceMap | undefined,
 ): never {
-  const diagnostics = logs.map((log) => mapAotLog(project, log, sourceMap));
+  const diagnostics = logs.map((log) => mapAotLog(project, log));
   const details = diagnostics.map(formatAotDiagnostic).join("\n");
   throw new ProblemError(
     `[build] AOT compiling ${project.root} for ${target} failed:\n${details}`,
@@ -631,16 +794,15 @@ function failAot(
 
 function aotProblems(
   project: Project,
-  target: ServerTarget,
+  target: ServerTarget | "native",
   logs: readonly (BuildMessage | ResolveMessage)[],
-  sourceMap: SourceMap | undefined,
 ): readonly Problem[] {
   return logs
     .filter(
       (log) => log.level === "error" || log.level === "warning" || (log.level as string) === "warn",
     )
     .map((log) => {
-      const { severity, message, file, line, column } = mapAotLog(project, log, sourceMap);
+      const { severity, message, file, line, column } = mapAotLog(project, log);
       return {
         severity,
         code: "aot",
@@ -653,25 +815,47 @@ function aotProblems(
     });
 }
 
+function projectTsconfig(project: Project): string | undefined {
+  const path = join(project.root, "tsconfig.json");
+  return existsSync(path) ? path : undefined;
+}
+
 /**
- * Compiles an already-bundled server entry into a standalone executable for the current
- * platform with Bun's AOT compiler. It compiles the bundled JS so `@project/*` modules and
- * project plugins keep resolving in memory without writing `.takten/` files. Because the
- * input is already JavaScript, Bun compiles it without TypeScript type information or
- * type-driven optimizations; `takten check` remains the type-checking gate.
+ * Compiles a TypeScript server entry directly into a standalone executable for the current
+ * platform with Bun's AOT compiler, preserving TypeScript type information for type-driven
+ * AOT optimizations while resolving `@project/*` modules strictly in memory without writing
+ * `.takten/` files.
  */
 export async function compileServerAot(
   project: Project,
   target: ServerTarget,
-  entry: Blob,
+  entryPath: string,
   options: ServerAotCompileOptions,
 ): Promise<{ readonly warnings: readonly Problem[] }> {
-  const virtualEntry = join(dirname(options.outfile), ".takten-aot-server.js");
-  const code = new Uint8Array(await entry.arrayBuffer());
+  const { buildId = NO_BUILD_ID } = options;
+  const generated = new Map(options.modules);
+  const files: Record<string, string | Uint8Array> = Object.fromEntries(
+    [...generated].map(([name, text]) => [generatedModule(project, name), text]),
+  );
+  const tsconfig = projectTsconfig(project);
   const result = await Bun.build({
-    entrypoints: [virtualEntry],
-    files: { [virtualEntry]: code },
+    entrypoints: [entryPath],
+    ...(Object.keys(files).length > 0 ? { files } : {}),
+    ...(tsconfig !== undefined && { tsconfig }),
     target: "bun",
+    format: "esm",
+    splitting: false,
+    define: {
+      "process.env.NODE_ENV": JSON.stringify("production"),
+      "import.meta.env.BUILD_ID": JSON.stringify(buildId),
+    },
+    plugins: [
+      engineResolver(project, generated, {
+        strictModules: options.modules !== undefined,
+        allowServer: true,
+      }),
+      toolsEffect(),
+    ],
     compile: {
       aot: true,
       outfile: options.outfile,
@@ -679,12 +863,148 @@ export async function compileServerAot(
     },
     throw: false,
   });
-  const sourceMap = await parseAotSourceMap(options.sourceMap);
-  if (!result.success) failAot(project, target, result.logs, sourceMap);
+  if (!result.success) failAot(project, target, result.logs);
   if (!existsSync(options.outfile)) {
     throw new Error(`[build] Bun AOT compiler did not write ${options.outfile}`);
   }
-  return { warnings: aotProblems(project, target, result.logs, sourceMap) };
+  return { warnings: aotProblems(project, target, result.logs) };
+}
+
+export interface NativeAotCompileOptions {
+  /** Absolute path of the standalone executable to write. */
+  readonly outfile: string;
+  readonly buildId?: string;
+  readonly modules?: ReadonlyMap<string, string>;
+  readonly toolModules?: ReadonlySet<string>;
+  readonly files?: ReadonlyMap<string, Uint8Array>;
+  readonly imports?: Bundle["imports"];
+  /** In-memory TypeScript entry source (defaults to reading `entryPath` from disk). */
+  readonly entrySource?: string;
+}
+
+export interface NativeAotCompileResult {
+  readonly warnings: readonly Problem[];
+  readonly modules: readonly string[];
+  readonly inputs: readonly string[];
+  readonly imports: Bundle["imports"];
+}
+
+/**
+ * Compiles a TypeScript native desktop game entry directly into a standalone executable with
+ * Bun 1.5 AOT (`compile: { aot: true, trim: true, functionSource: false }`), rejecting
+ * `pixi.js` and browser/DOM-only modules anywhere in the dependency graph.
+ */
+export async function compileNativeAot(
+  project: Project,
+  entryPath: string,
+  options: NativeAotCompileOptions,
+): Promise<NativeAotCompileResult> {
+  const { buildId = NO_BUILD_ID } = options;
+  const generated = new Map(options.modules);
+  const toolModules = new Set(options.toolModules);
+  const toolEntries = new Set([resolve(entryPath)]);
+  const wasm = wasmImports();
+  const given: Record<string, string | Uint8Array> = {
+    ...Object.fromEntries(options.files ?? []),
+    ...Object.fromEntries(
+      [...generated].map(([name, text]) => [generatedModule(project, name), text]),
+    ),
+    ...(options.entrySource !== undefined ? { [entryPath]: options.entrySource } : {}),
+  };
+  const forbiddenNative: Problem[] = [];
+  const warnings: Problem[] = [];
+  const tsconfig = projectTsconfig(project);
+  const result = await Bun.build({
+    entrypoints: [entryPath],
+    ...(Object.keys(given).length > 0 ? { files: given } : {}),
+    ...(tsconfig !== undefined && { tsconfig }),
+    target: "bun",
+    format: "esm",
+    jsx: { runtime: "automatic", importSource: "@takten/ui", development: false },
+    splitting: false,
+    metafile: true,
+    define: {
+      "process.env.NODE_ENV": JSON.stringify("production"),
+      "import.meta.env.PLATFORM": JSON.stringify("native"),
+      "import.meta.env.BUILD_ID": JSON.stringify(buildId),
+    },
+    plugins: [
+      forbidBrowserModulesPlugin(project, forbiddenNative, given),
+      engineResolver(project, generated, {
+        strictModules: options.modules !== undefined,
+        toolModules,
+        toolEntries,
+        allowServer: false,
+      }),
+      platformFiles(dirname(project.entry), "native", options.imports),
+      wasm.plugin,
+      toolsEffect(false, { allowPixi: false }),
+      tsxAutoReactivePlugin({
+        project,
+        hotMountMode: "production",
+        platform: "native",
+        given,
+        warnings,
+        transpileJsxForAot: true,
+      }),
+    ],
+    compile: {
+      aot: true,
+      outfile: options.outfile,
+      trim: true,
+      functionSource: false,
+    } as unknown as Bun.BuildConfig["compile"],
+    throw: false,
+  });
+  if (forbiddenNative.length > 0) {
+    throw new ProblemError(
+      `[build] AOT compiling ${project.root} for native failed:\n${forbiddenNative.map((p) => p.message).join("\n")}`,
+      forbiddenNative,
+    );
+  }
+  if (!result.success) failAot(project, "native", result.logs);
+  if (!existsSync(options.outfile)) {
+    throw new Error(`[build] Bun AOT compiler did not write ${options.outfile}`);
+  }
+  const isBuiltinModuleId = (p: string): boolean =>
+    p === "bun" || p.startsWith("bun:") || p.startsWith("node:");
+  const normalizeModulePath = (p: string): string => (isBuiltinModuleId(p) ? p : resolve(p));
+  let modules: string[] = [];
+  let inputs: string[] = [];
+  let imports: Bundle["imports"] = new Map();
+  if (result.metafile) {
+    checkForbiddenNativeMetafile(project, result.metafile, given);
+    modules = [
+      ...new Set(
+        Object.values(result.metafile.outputs).flatMap((output) =>
+          Object.entries(output.inputs)
+            .filter(([, input]) => input.bytesInOutput > 0)
+            .map(([file]) => normalizeModulePath(file)),
+        ),
+      ),
+    ];
+    inputs = [...new Set(Object.keys(result.metafile.inputs).map(normalizeModulePath))];
+    imports = new Map(
+      Object.entries(result.metafile.inputs).map(([path, input]) => [
+        normalizeModulePath(path),
+        new Map(
+          input.imports.flatMap(({ original, path: file, external }) =>
+            external || isBuiltinModuleId(file)
+              ? [[original ?? file, file]]
+              : original === undefined
+                ? []
+                : [[original, resolve(file)]],
+          ),
+        ),
+      ]),
+    );
+  }
+  return {
+    warnings: [...warnings, ...aotProblems(project, "native", result.logs)],
+    modules,
+    inputs,
+    imports,
+  };
 }
 
 /**

@@ -282,7 +282,7 @@ export const archiveBuild: (
             }),
         ),
       );
-      if (report.target !== "web") {
+      if (report.target !== "web" && report.target !== "native" && report.target !== "cloudflare") {
         yield* fs.writeFile(join(staging, HOST_CONFIG), report.hostConfig).pipe(
           Effect.mapError(
             (cause) =>

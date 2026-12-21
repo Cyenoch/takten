@@ -33,6 +33,14 @@
     "./testing": {
       "types": "./src/testing.ts",
       "default": "./src/testing.ts"
+    },
+    "./native": {
+      "types": "./src/native.ts",
+      "default": "./src/native.ts"
+    },
+    "./workers": {
+      "types": "./src/workers.ts",
+      "default": "./src/workers.ts"
     }
   },
   "dependencies": {

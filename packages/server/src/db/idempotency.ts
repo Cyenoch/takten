@@ -1,8 +1,8 @@
-import { CryptoHasher } from "bun";
 import { Effect, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { TaktenDbMeta, selectDbNowMs } from "./bunSqlClient";
+import { sha256Hex } from "../crypto";
+import { TaktenDbMeta, selectDbNowMs } from "./meta";
 import { isUniqueViolation } from "./classifyError";
 import { decodePgPositiveBigInt, decodePgPositiveSafeIntMs } from "./int8";
 import type { MigrationDefinition } from "./migrator";
@@ -140,9 +140,9 @@ export function hashIdempotencyPayload(
   principal: string,
   payloadCanonical: string,
 ): string {
-  const hasher = new CryptoHasher("sha256");
-  hasher.update(`${scope.length}:${scope}\n${principal.length}:${principal}\n${payloadCanonical}`);
-  return hasher.digest("hex");
+  return sha256Hex(
+    `${scope.length}:${scope}\n${principal.length}:${principal}\n${payloadCanonical}`,
+  );
 }
 
 export type ExecuteIdempotentInput<A, E, R> =

@@ -25,7 +25,11 @@ export const buildMark = (target: Target | ServerTarget): string =>
 /** The file that carries `buildMark`. */
 export function markedFile(target: Target | ServerTarget): string {
   if (isServerTarget(target)) return "server.json";
-  return platformOf(target) === "web" ? "index.html" : "project.config.json";
+  if (target === "cloudflare") return "cloudflare.json";
+  const platform = platformOf(target);
+  if (platform === "web") return "index.html";
+  if (platform === "native") return "native.json";
+  return "project.config.json";
 }
 
 const ownershipFor = (target: Target | ServerTarget): OwnershipMark => ({

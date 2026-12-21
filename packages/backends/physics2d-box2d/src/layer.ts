@@ -1,6 +1,6 @@
 import { DEFAULT_MAX_ENTITIES, type App } from "@takten/core";
 import type { Physics2DBackend, Physics2DDevice } from "@takten/physics2d";
-import { Platform, type DownloadError, type WasmError } from "@takten/platform";
+import { Platform, WasmError, type DownloadError } from "@takten/platform";
 import { Effect } from "effect";
 
 import { Box2DPhysics2D } from "./device";
@@ -30,7 +30,7 @@ export function makeSyncBox2dBackend(
 }
 
 export function makePlatformBox2dBackend(
-  wasmUrl: string,
+  wasm: string | WebAssembly.Module,
   imageBytes?: number,
 ): Physics2DBackend<DownloadError | WasmError, Platform> {
   let image: ReturnType<typeof Image.define>;
@@ -44,8 +44,27 @@ export function makePlatformBox2dBackend(
     },
     create: (app: App) =>
       Effect.gen(function* () {
-        const platform = yield* Platform;
-        const instance = yield* platform.loadWasm(wasmUrl, IMPORTS);
+        let instance: WebAssembly.Instance;
+        if (typeof wasm === "string") {
+          const platform = yield* Platform;
+          instance = yield* platform.loadWasm(wasm, IMPORTS);
+        } else if (wasm instanceof WebAssembly.Module) {
+          instance = yield* Effect.tryPromise({
+            try: () => WebAssembly.instantiate(wasm, IMPORTS),
+            catch: (cause) =>
+              new WasmError({
+                path: "box2d.wasm",
+                detail: `[physics2d-box2d] cannot instantiate precompiled box2d.wasm: ${String(cause)}`,
+                cause,
+              }),
+          });
+        } else {
+          return yield* new WasmError({
+            path: "box2d.wasm",
+            detail:
+              "[physics2d-box2d] expected a WASM asset path string or precompiled WebAssembly.Module",
+          });
+        }
         const native = new Native(instance, app.world.maxEntities + 1);
         return new Box2DPhysics2D(app, native, new Image(app.world, image, native));
       }),

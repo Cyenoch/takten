@@ -1,8 +1,8 @@
-import { CryptoHasher } from "bun";
 import { Effect, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { TaktenDbMeta, dbNowMsFragment } from "./bunSqlClient";
+import { sha256Hex } from "../crypto";
+import { TaktenDbMeta, dbNowMsFragment } from "./meta";
 import type { DbDialect } from "./classifyError";
 import { decodePgPositiveSafeIntMs } from "./int8";
 import {
@@ -102,18 +102,11 @@ export function composeMigrations(
 }
 
 export function computeMigrationChecksum(migration: MigrationDefinition): string {
-  const hasher = new CryptoHasher("sha256");
-  hasher.update(`v${migration.version}:${migration.name}\n`);
-  if (typeof migration.sql === "string") {
-    hasher.update("portable:\n");
-    hasher.update(normalizeLineEndings(migration.sql));
-  } else {
-    hasher.update("pg:\n");
-    hasher.update(normalizeLineEndings(migration.sql.pg));
-    hasher.update("\n---\nsqlite:\n");
-    hasher.update(normalizeLineEndings(migration.sql.sqlite));
-  }
-  return hasher.digest("hex");
+  const body =
+    typeof migration.sql === "string"
+      ? `portable:\n${normalizeLineEndings(migration.sql)}`
+      : `pg:\n${normalizeLineEndings(migration.sql.pg)}\n---\nsqlite:\n${normalizeLineEndings(migration.sql.sqlite)}`;
+  return sha256Hex(`v${migration.version}:${migration.name}\n${body}`);
 }
 
 interface PreparedMigration {

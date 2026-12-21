@@ -1,15 +1,11 @@
 import { type Duration, Effect, Exit, Schedule, type Scope, Stream } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import {
-  TaktenDbMeta,
-  condemnActiveTransactionConnection,
-  selectDbNowMs,
-} from "../db/bunSqlClient";
+import { TaktenDbMeta, condemnActiveTransactionConnection, selectDbNowMs } from "../db/meta";
 import { isLockTimeoutOrDeadlock } from "../db/classifyError";
 import { decodePgPositiveBigInt } from "../db/int8";
 import { assertPositivePgBigInt } from "../u64Codec";
-import { S3StorageDriver, StorageError } from "./s3Driver";
+import { S3StorageDriver, StorageError } from "./s3Contract";
 
 /**
  * Wraps a sweeper SQL transaction with PostgreSQL local lock & statement timeouts (`1000ms` / `5000ms`),

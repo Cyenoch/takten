@@ -1,7 +1,7 @@
-import { CryptoHasher } from "bun";
 import { Clock, Context, Effect, Layer } from "effect";
 
-import { StorageError } from "./s3Driver";
+import { sha256Hex } from "../crypto";
+import { StorageError } from "./s3Contract";
 
 export interface ObjectMetadata {
   readonly key: string;
@@ -100,12 +100,6 @@ function validateObjectKey(key: string, operation: string): Effect.Effect<string
     }
   }
   return Effect.succeed(key);
-}
-
-function sha256Hex(bytes: Uint8Array): string {
-  const hasher = new CryptoHasher("sha256");
-  hasher.update(bytes);
-  return hasher.digest("hex");
 }
 
 /**

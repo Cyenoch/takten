@@ -21,7 +21,13 @@ import {
   type RawMessages,
 } from "@takten/i18n/compiler";
 import { DocumentError, isObject, type SceneData } from "@takten/scene";
-import { ProblemError, type Project, type ProjectConfig, type Target } from "@takten/tools-host";
+import {
+  platformOf,
+  ProblemError,
+  type Project,
+  type ProjectConfig,
+  type Target,
+} from "@takten/tools-host";
 
 import type { CheckResult } from "./build";
 
@@ -260,7 +266,7 @@ export async function compileProjectI18n(
   let targetOverlay: Record<string, Readonly<Record<string, unknown>>> | undefined;
   let targetOverlayFiles: Record<string, string> | undefined;
   if (target !== "dev") {
-    const overlays = i18n.targetOverlays?.[target];
+    const overlays = i18n.targetOverlays?.[platformOf(target)];
     if (overlays && Object.keys(overlays).length > 0) {
       targetOverlay = Object.create(null) as Record<string, Readonly<Record<string, unknown>>>;
       targetOverlayFiles = {};

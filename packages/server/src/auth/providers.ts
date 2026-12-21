@@ -1,9 +1,8 @@
-import { CryptoHasher } from "bun";
-import { randomBytes } from "node:crypto";
 import { Effect, Layer, Redacted } from "effect";
 import { HttpApiMiddleware, HttpApiSecurity } from "effect/http-api";
 import type { SqlError } from "effect/sql";
 
+import { randomBytes, sha256HexWebCrypto, toBase64Url } from "../crypto";
 import { AuthProviderError, CurrentPlayer, GuestLoginDisabledError, Unauthorized } from "./errors";
 import { type IssuedSessionBundle, SessionAuthority } from "./sessionStore";
 
@@ -71,11 +70,11 @@ function assertAllowedHttpsEndpoint(
   return parsed;
 }
 
-function derivePlayerId(provider: "wechat" | "douyin", openid: string): string {
-  const hasher = new CryptoHasher("sha256");
-  hasher.update(`${provider}:${openid}`);
-  return `plr_${provider}_${hasher.digest("hex").slice(0, 24)}`;
-}
+const derivePlayerId = (provider: "wechat" | "douyin", openid: string): Effect.Effect<string> =>
+  Effect.promise(async () => {
+    const digest = await sha256HexWebCrypto(`${provider}:${openid}`);
+    return `plr_${provider}_${digest.slice(0, 24)}`;
+  });
 
 export interface WechatAuthConfig {
   readonly appId: string;
@@ -211,8 +210,9 @@ export const loginWithWechatCode = (
 
     // Explicitly discard `parsed.session_key` — never persist, return, or log it!
     const authority = yield* SessionAuthority;
+    const playerId = yield* derivePlayerId("wechat", openid);
     return yield* authority.issueSession({
-      playerId: derivePlayerId("wechat", openid),
+      playerId,
       provider: "wechat",
       providerSubject: openid,
     });
@@ -339,8 +339,9 @@ export const loginWithDouyinCode = (
 
     // Explicitly discard `session_key` — never persist, return, or log it!
     const authority = yield* SessionAuthority;
+    const playerId = yield* derivePlayerId("douyin", openid);
     return yield* authority.issueSession({
-      playerId: derivePlayerId("douyin", openid),
+      playerId,
       provider: "douyin",
       providerSubject: openid,
     });
@@ -362,7 +363,7 @@ export const issueGuestSession = (
         detail: "Guest login is disabled by server configuration",
       });
     }
-    const guestSubject = randomBytes(16).toString("base64url");
+    const guestSubject = toBase64Url(randomBytes(16));
     const authority = yield* SessionAuthority;
     return yield* authority.issueSession({
       playerId: `plr_guest_${guestSubject}`,

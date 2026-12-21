@@ -2,6 +2,7 @@ import type { FrameClock } from "@takten/core";
 import { Effect, SubscriptionRef } from "effect";
 
 import { Emitter, type Unsubscribe } from "./emitter";
+import { WasmError } from "./errors";
 import { setSubscriptionRefUnsafe } from "./retries";
 import type {
   ConnectedGamepad,
@@ -329,4 +330,101 @@ export function createContextWatcher(clock: FrameClock): ContextWatcher {
       for (const stop of stops) stop();
     },
   };
+}
+
+/** A clock that only moves when told to. */
+export interface ManualClock extends FrameClock {
+  /**
+   * Moves time forward by `ms`, then runs the frames that were already requested: one display frame.
+   * Frames requested while it runs wait for the next call.
+   */
+  advance(ms: number): void;
+}
+
+export function createManualClock(tag = "[platform/headless]"): ManualClock {
+  let time = 0;
+  let nextHandle = 1;
+  const pending = new Map<number, () => void>();
+  return {
+    now: () => time,
+    requestFrame(cb) {
+      const handle = nextHandle++;
+      pending.set(handle, cb);
+      return handle;
+    },
+    cancelFrame(handle) {
+      pending.delete(handle);
+    },
+    advance(ms) {
+      if (!(ms >= 0)) throw new Error(`${tag} clock.advance needs ms >= 0, got ${ms}`);
+      time += ms;
+      const firstNew = nextHandle;
+      for (const [handle, cb] of pending) {
+        if (handle >= firstNew) break;
+        pending.delete(handle);
+        cb();
+      }
+    },
+  };
+}
+
+function normalizeWasmPath(path: string): string {
+  return path.replaceAll("\\", "/").replace(/^(?:\.\/|\/)+/, "");
+}
+
+function wasmBasename(normalizedPath: string): string {
+  const slash = normalizedPath.lastIndexOf("/");
+  return slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
+}
+
+/**
+ * Resolves a precompiled `WebAssembly.Module` from a registry keyed by logical path
+ * (e.g. `"wasm/box2d.wasm"`) or basename (e.g. `"box2d.wasm"`). Falls back to an unambiguous
+ * basename match when callers pass full paths or different prefixes.
+ */
+export function resolvePrecompiledWasm(
+  modules: Readonly<Record<string, WebAssembly.Module>> | undefined,
+  path: string,
+): WebAssembly.Module | undefined {
+  if (!modules) return undefined;
+  const exact = modules[path];
+  if (exact !== undefined) return exact;
+  const normalized = normalizeWasmPath(path);
+  const byNormalized = modules[normalized];
+  if (byNormalized !== undefined) return byNormalized;
+  const base = wasmBasename(normalized);
+  const byBase = modules[base];
+  if (byBase !== undefined) return byBase;
+  let candidate: WebAssembly.Module | undefined;
+  let matchCount = 0;
+  for (const [key, mod] of Object.entries(modules)) {
+    const keyNorm = normalizeWasmPath(key);
+    if (keyNorm === normalized) return mod;
+    if (wasmBasename(keyNorm) === base) {
+      candidate = mod;
+      matchCount += 1;
+    }
+  }
+  return matchCount === 1 ? candidate : undefined;
+}
+
+/** Instantiates a precompiled `WebAssembly.Module` without dynamic byte compilation. */
+export function instantiateWasmModule(
+  tag: string,
+  label: string,
+  module: WebAssembly.Module,
+  imports?: WebAssembly.Imports,
+): Effect.Effect<WebAssembly.Instance, WasmError> {
+  return Effect.tryPromise({
+    try: () =>
+      imports === undefined
+        ? WebAssembly.instantiate(module)
+        : WebAssembly.instantiate(module, imports),
+    catch: (cause) =>
+      new WasmError({
+        path: label,
+        detail: `${tag} cannot instantiate "${label}": ${String(cause)}`,
+        cause,
+      }),
+  });
 }

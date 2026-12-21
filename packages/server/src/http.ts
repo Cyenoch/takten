@@ -8,7 +8,7 @@ import {
   type HttpServerRequest,
 } from "effect/http";
 
-import type { DbPoolHealthService } from "./db/bunSqlClient";
+import type { DbPoolHealthService } from "./db/meta";
 import { BadRequestError, PayloadTooLargeError } from "./errors";
 
 /** Default maximum HTTP request body size (256 KiB). */

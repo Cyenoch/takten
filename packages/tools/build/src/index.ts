@@ -82,6 +82,26 @@ export {
   serverLeakCheck,
 } from "./checks";
 export {
+  bundleCloudflareWorker,
+  checkCloudflareLimits,
+  CLOUDFLARE_MAX_STATIC_FILE_BYTES,
+  CLOUDFLARE_STATIC_FILE_COUNT_LIMITS,
+  CLOUDFLARE_WORKER_COMPRESSED_LIMITS,
+  cloudflareHeaders,
+  cloudflareWranglerConfig,
+  packageCloudflare,
+  resolveCloudflareMode,
+  sanitizeWorkerName,
+  workerWasmImports,
+  type BundledCloudflareWorker,
+  type CloudflareLimitCheckInput,
+  type CloudflareManifest,
+  type CloudflareMode,
+  type CloudflarePlan,
+  type PackageCloudflareOptions,
+  type PackagedCloudflare,
+} from "./cloudflare";
+export {
   ensureUtf8TextCodecGlobal,
   prependUtf8Prelude,
   PureUtf8TextDecoder,
@@ -140,11 +160,31 @@ export { runContentHash, type RunContent } from "./content";
 export { toolsEffect } from "./engineResolver";
 export {
   bundleCode,
+  compileNativeAot,
+  forbidBrowserModulesPlugin,
   gameEntry,
   type Bundle,
   type BundleOptions,
   type BundleTarget,
+  type NativeAotCompileOptions,
+  type NativeAotCompileResult,
 } from "./bundle";
+export {
+  adHocSignMacApp,
+  macosInfoPlist,
+  NATIVE_HOST_LIB_ENV,
+  NATIVE_SDL3_LIB_ENV,
+  nativeExecutableName,
+  nativeHostLibraryName,
+  packageNative,
+  resolveNativeHostLibrary,
+  resolveSdl3RuntimeLibrary,
+  sanitizeNativeName,
+  sdl3LibraryName,
+  type NativeBuildManifest,
+  type NativeLibraryManifestEntry,
+  type NativePackageOptions,
+} from "./native";
 export { buildDevPage, type DevBuild } from "./devPage";
 export {
   assetRoutes,

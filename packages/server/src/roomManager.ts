@@ -1,4 +1,3 @@
-import { randomBytes, randomUUID } from "node:crypto";
 import { buildApp, startLoop, type App, type AppBuildError, type AppBuilder } from "@takten/core";
 import { logger } from "@takten/log";
 import {
@@ -26,6 +25,8 @@ import {
   Redacted,
   Scope,
 } from "effect";
+
+import { bytesToHex, randomBytes, randomUUID } from "./crypto";
 
 import {
   InvalidRoomTransitionError,
@@ -332,7 +333,7 @@ export function createRoomManager(
     const tickets =
       options.tickets ??
       createTicketAuthority({
-        secret: options.ticketSecret ?? randomBytes(32).toString("hex"),
+        secret: options.ticketSecret ?? bytesToHex(randomBytes(32)),
       });
 
     const runBg = yield* FiberSet.makeRuntime();
@@ -688,7 +689,13 @@ export function createRoomManager(
                 };
               }
 
-              const seed = input.seed ?? (randomBytes(4).readUInt32BE(0) || 1);
+              const seedBytes = randomBytes(4);
+              const randomSeed = new DataView(
+                seedBytes.buffer,
+                seedBytes.byteOffset,
+                seedBytes.byteLength,
+              ).getUint32(0, false);
+              const seed = input.seed ?? (randomSeed || 1);
               const maxPlayers = input.maxPlayers ?? defaultMaxPlayers;
               const maxSpectators = input.maxSpectators ?? defaultMaxSpectators;
               const policy: RoomPolicy = {

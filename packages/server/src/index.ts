@@ -92,6 +92,7 @@ export {
   DEFAULT_TICKET_TTL_MS,
   extractTicketFromUpgrade,
   redactTicketFromUrl,
+  verifyRoomTicket,
   type ExpectedTicketFence,
   type IssuedTicket,
   type IssueTicketInput,
