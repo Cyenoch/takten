@@ -1,0 +1,18 @@
+# Changelog
+
+## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.1...@takten/physics2d-box2d@0.1.0-alpha.2) (2026-12-21)
+
+
+### Features
+
+* **cloudflare:** add Cloudflare Workers target, precompiled WASM, and portable server runtime ([ca7376c](https://github.com/Cyenoch/takten/commit/ca7376c8bc82e64c130f83da6aebc9e5ee4b23da))
+
+
+### Bug Fixes
+
+* **deps:** upgrade Bun to 1.5.0 and migrate toolchain ([684e4e6](https://github.com/Cyenoch/takten/commit/684e4e6cf4c8227888e13a83f86ecd2df9888973))
+
+
+### Performance Improvements
+
+* **aot:** optimize ECS, feature systems, and Box2D hot paths for Bun AOT ([943788e](https://github.com/Cyenoch/takten/commit/943788e297773547fad275c944e217fd010f01ac))

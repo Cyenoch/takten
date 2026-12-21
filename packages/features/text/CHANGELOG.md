@@ -1,0 +1,8 @@
+# Changelog
+
+## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/text@0.1.0-alpha.1...@takten/text@0.1.0-alpha.2) (2026-12-21)
+
+
+### Features
+
+* **native:** add pure-Rust sdl3+wgpu native host, render/audio backends, and native desktop target ([898d188](https://github.com/Cyenoch/takten/commit/898d1880a85b15a569f13cbb00c788222f993177))
