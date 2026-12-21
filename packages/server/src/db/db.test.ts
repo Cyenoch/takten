@@ -11,8 +11,8 @@ import {
   decodePositiveUint64String,
   encodePositiveUint64String,
 } from "../u64Codec";
+import { type BunSqlReservedDriverHandle, bunSqlClientLayer } from "./bun";
 import {
-  type BunSqlReservedDriverHandle,
   CasConflictError,
   CasInvalidInputError,
   DbPoolHealth,
@@ -28,7 +28,6 @@ import {
   MigrationTamperedError,
   PgInt8DecodeError,
   SignedEnvelopeExpiredError,
-  bunSqlClientLayer,
   casIncrementVersion,
   casRevisionToken,
   condemnActiveTransactionConnection,

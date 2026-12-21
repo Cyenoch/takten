@@ -10,8 +10,8 @@ import {
   LeaderboardStore,
   LockBusyError,
   createMemoryCache,
-  redisCacheLayer,
 } from "./index";
+import { redisCacheLayer } from "./redis";
 
 describe("@takten/server/cache", () => {
   test("Memory KeyValueStore handles get/set/del/incr/ttl with TestClock deterministic expiration and boundary validation", async () => {

@@ -334,7 +334,12 @@ export function createWorkerHandler<Env = CfWorkerEnv>(
     return HttpRouter.toWebHandler(fullLayer, { disableLogger });
   };
 
-  let cachedStaticApi: ReturnType<typeof buildApiWebHandler> | undefined;
+  let cachedStaticApi: ReturnType<typeof buildApiWebHandler> | undefined =
+    options.apiLayer !== undefined &&
+    typeof options.apiLayer !== "function" &&
+    options.perRequestScope !== true
+      ? buildApiWebHandler(options.apiLayer)
+      : undefined;
 
   const dispose = async (): Promise<void> => {
     if (cachedStaticApi !== undefined) {

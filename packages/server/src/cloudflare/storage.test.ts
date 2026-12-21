@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { Deferred, Effect, Exit, Layer, Stream } from "effect";
+import { Deferred, Effect, Exit, Fiber, Layer, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 
 import { CacheError, KeyValueStore } from "../cache/contracts";
@@ -43,8 +43,9 @@ function createMockD1Database(options?: {
     if (
       trimmed.startsWith("BEGIN") ||
       trimmed === "COMMIT" ||
-      trimmed === "ROLLBACK" ||
-      trimmed.startsWith("SAVEPOINT")
+      trimmed.startsWith("ROLLBACK") ||
+      trimmed.startsWith("SAVEPOINT") ||
+      trimmed.startsWith("RELEASE")
     ) {
       throw new Error(`D1_ERROR: Do not use interactive transaction statement "${trimmed}" in D1`);
     }
@@ -595,5 +596,97 @@ describe("@takten/server/cloudflare D1, R2, and KV storage adapters", () => {
         expect(yield* store.get("config:motd")).toBeNull();
       }).pipe(Effect.provide(layer)),
     );
+  });
+
+  test("D1 forbids SAVEPOINT in nested sql.withTransaction and serializes concurrent non-tx queries via txSemaphore", async () => {
+    const queryOrder: Array<string> = [];
+    let pauseFirstTxQuery: (() => Promise<void>) | undefined;
+    let firstTxQueryStarted: (() => void) | undefined;
+
+    const { db, close } = createMockD1Database({
+      beforeQueryHook: async (sqlText) => {
+        if (sqlText.includes("/* tx-q1 */")) {
+          queryOrder.push("tx-q1");
+          firstTxQueryStarted?.();
+          if (pauseFirstTxQuery) {
+            await pauseFirstTxQuery();
+          }
+        } else if (sqlText.includes("/* tx-nested */")) {
+          queryOrder.push("tx-nested");
+        } else if (sqlText.includes("/* tx-q2 */")) {
+          queryOrder.push("tx-q2");
+        } else if (sqlText.includes("/* non-tx */")) {
+          queryOrder.push("non-tx");
+        }
+      },
+    });
+
+    try {
+      const layer = d1SqlClientLayer(db, { testDbNowMs: () => 1_700_000_000_000 });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`CREATE TABLE tx_test (id INTEGER PRIMARY KEY, label TEXT NOT NULL)`;
+
+          // 1. Nested sql.withTransaction (succeeding & failing inner) never emits BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE
+          const nestedVal = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* sql`INSERT INTO tx_test (id, label) VALUES (1, 'outer')`;
+              const inner = yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  yield* sql`INSERT INTO tx_test (id, label) VALUES (2, 'inner')`;
+                  return "nested-ok";
+                }),
+              );
+              const failedInner = yield* Effect.exit(
+                sql.withTransaction(Effect.fail("inner-boom" as const)),
+              );
+              expect(Exit.isFailure(failedInner)).toBe(true);
+              return inner;
+            }),
+          );
+          expect(nestedVal).toBe("nested-ok");
+
+          const rows = yield* sql<{ readonly id: number }>`SELECT id FROM tx_test ORDER BY id ASC`;
+          expect(rows.map((r) => r.id)).toEqual([1, 2]);
+
+          // 2. Non-tx query started while a transaction is active waits until the transaction completes
+          let releasePause!: () => void;
+          const pausePromise = new Promise<void>((resolve) => {
+            releasePause = resolve;
+          });
+          let resolveStarted!: () => void;
+          const startedPromise = new Promise<void>((resolve) => {
+            resolveStarted = resolve;
+          });
+          pauseFirstTxQuery = () => pausePromise;
+          firstTxQueryStarted = resolveStarted;
+
+          const txFiber = yield* Effect.forkChild(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                yield* sql`SELECT /* tx-q1 */ 1 AS v`;
+                yield* sql.withTransaction(sql`SELECT /* tx-nested */ 2 AS v`);
+                yield* sql`SELECT /* tx-q2 */ 3 AS v`;
+              }),
+            ),
+          );
+
+          // Wait until txFiber holds txSemaphore inside tx-q1
+          yield* Effect.promise(() => startedPromise);
+
+          const nonTxFiber = yield* Effect.forkChild(sql`SELECT /* non-tx */ 4 AS v`);
+          // Yield a microtask turn so nonTxFiber queues on txSemaphore before we release tx-q1
+          yield* Effect.promise(() => Promise.resolve());
+          releasePause();
+
+          yield* Effect.all([Fiber.join(txFiber), Fiber.join(nonTxFiber)]);
+          expect(queryOrder).toEqual(["tx-q1", "tx-nested", "tx-q2", "non-tx"]);
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      close();
+    }
   });
 });

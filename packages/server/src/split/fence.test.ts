@@ -4,14 +4,16 @@ import { Redis } from "effect/persistence";
 import { SqlClient } from "effect/sql";
 
 import {
-  type BunSqlDriverAdapter,
-  type BunSqlReservedDriverHandle,
   DbPoolHealth,
-  bunSqlClientLayer,
   isConnMarkedDestroyed,
   runMigrations,
   scheduleDestroyDirtyReservedConnection,
 } from "../db";
+import {
+  type BunSqlDriverAdapter,
+  type BunSqlReservedDriverHandle,
+  bunSqlClientLayer,
+} from "../db/bun";
 import { ledgerMigration, createLedgerAccount } from "../db/ledger";
 import { composeMigrations } from "../db/migrator";
 import { executeInMemoryRedisCommand, inMemoryRedisLayer } from "../redis";

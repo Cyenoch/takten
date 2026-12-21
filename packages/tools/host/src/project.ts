@@ -723,6 +723,8 @@ const cloudflareDurableObjectBinding = Schema.Struct({
   binding: cloudflareBindingName,
   className: cloudflareBindingName,
   scriptName: Schema.optionalKey(nonEmpty),
+  storage: Schema.optionalKey(Schema.Literals(["sqlite", "legacy"])),
+  migrationTag: Schema.optionalKey(nonEmpty),
 });
 
 const cloudflareD1Binding = Schema.Struct({

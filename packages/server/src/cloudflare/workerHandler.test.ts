@@ -286,16 +286,22 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
     expect(noAssetRes.headers.get("cache-control")).toBe("no-store");
   });
 
-  test("static apiLayer disposes its lazy Effect Scope cleanly via worker.dispose()", async () => {
+  test("static apiLayer builds eagerly at handler creation and disposes its Effect Scope cleanly via worker.dispose()", async () => {
+    let acquired = 0;
     let released = 0;
     class StaticRes extends Context.Service<StaticRes, string>()("@test/CfStaticRes") {}
 
     const staticResourceLayer = Layer.effect(
       StaticRes,
-      Effect.acquireRelease(Effect.succeed("static-ok"), () =>
+      Effect.acquireRelease(
         Effect.sync(() => {
-          released += 1;
+          acquired += 1;
+          return "static-ok";
         }),
+        () =>
+          Effect.sync(() => {
+            released += 1;
+          }),
       ),
     );
 
@@ -324,6 +330,7 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
     const res = await worker.fetch(new Request("https://game.example.com/api/info"), {}, ctx);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "static-ok" });
+    expect(acquired).toBe(1);
     expect(released).toBe(0);
 
     await worker.dispose();

@@ -38,9 +38,8 @@ export {
   type S3StorageDriverService,
   StorageError,
   buildImmutableAttemptObjectKey,
-  createBunS3StorageDriver,
   createInMemoryS3StorageDriver,
-} from "./s3Driver";
+} from "./s3Contract";
 export {
   type MultipartSweepStats,
   type ObjectOrphanSweepStats,

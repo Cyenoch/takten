@@ -166,27 +166,37 @@ export const createD1SqlClient = (
     };
 
     const txSemaphore = Semaphore.makeUnsafe(1);
-    const acquirer: SqlConnection.Acquirer = Effect.succeed(connection);
-    const transactionAcquirer: SqlConnection.Acquirer = Effect.uninterruptibleMask((restore) =>
+    const lease: SqlConnection.Acquirer = Effect.uninterruptibleMask((restore) =>
       Effect.andThen(restore(txSemaphore.takeScoped(1)), Effect.succeed(connection)),
     );
 
     const sql = yield* SqlClient.make({
-      acquirer,
-      transactionAcquirer,
-      borrower: (f) => f(connection),
+      acquirer: lease,
+      transactionAcquirer: lease,
+      borrower: (f) => txSemaphore.withPermit(f(connection)),
       compiler: Statement.makeCompilerSqlite(options.transformQueryNames),
       driver: "cloudflare-d1",
       spanAttributes: [
         ["db.system.name", "sqlite"],
         ["db.cloudflare.d1", true],
       ],
-      // D1 forbids interactive BEGIN / COMMIT / ROLLBACK SQL statements over prepare().all().
+      // D1 forbids interactive BEGIN / COMMIT / ROLLBACK / SAVEPOINT SQL statements over prepare().all().
       begin: () => Effect.void,
       commit: () => Effect.void,
       isTransaction: () => false,
       transformRows,
     });
+
+    // D1 forbids SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT: reuse the outer
+    // transaction context directly when sql.withTransaction is nested.
+    const baseWithTransaction = sql.withTransaction;
+    const withTransaction: SqlClient.SqlClient["withTransaction"] = (self) =>
+      Effect.flatMap(Effect.serviceOption(sql.transactionService), (activeTx) =>
+        activeTx._tag === "Some"
+          ? Effect.andThen(SqlClient.activeTransactionConnection(activeTx.value), self)
+          : baseWithTransaction(self),
+      );
+    Object.assign(sql, { withTransaction });
 
     const meta: TaktenDbMetaService = {
       dialect: "sqlite",

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Exit, Layer, Redacted, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { bunSqlClientLayer, runMigrations } from "../db";
+import { runMigrations } from "../db";
+import { bunSqlClientLayer } from "../db/bun";
 import { MAX_PG_BIGINT } from "../u64Codec";
 import {
   AuthProviderError,

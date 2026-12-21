@@ -8,7 +8,9 @@ import {
   type Transport,
   type TransportEvent,
 } from "@takten/net";
+import { Platform } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
+import { workersPlatform } from "@takten/platform/workers";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
 import { createTicketAuthority } from "../tickets";
@@ -509,5 +511,351 @@ describe("@takten/server/cloudflare createRoomDurableObject", () => {
 
     await roomDo.closeRoom("test_done");
     expect(roomDo.isActive()).toBe(false);
+  });
+
+  test("provides Platform (including precompiled wasmModules and custom workersPlatform) to buildApp(builder)", async () => {
+    const ticketSecret = "cf-do-platform-secret-0123456789abcdef";
+    const tickets = createTicketAuthority({ secret: ticketSecret, ttlMs: 60_000 });
+
+    // Minimal valid WASM binary exporting `answer() -> i32 { 42 }`
+    const answerWasmBytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+      0x03, 0x02, 0x01, 0x00, 0x07, 0x0a, 0x01, 0x06, 0x61, 0x6e, 0x73, 0x77, 0x65, 0x72, 0x00,
+      0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+    ]);
+    const wasmModule = new WebAssembly.Module(answerWasmBytes);
+
+    class PlatformProbe extends Context.Service<
+      PlatformProbe,
+      { readonly platformName: string; readonly answer: number }
+    >()("@test/CfDoPlatformProbe") {}
+
+    const makeProbeApp = (seed: number, stepRate: number, maxPlayers: number) =>
+      makeTestGameApp({ seed, stepRate, maxPlayers }).provide(PlatformProbe, {
+        backend: "platform-probe",
+        capabilities: { deterministic: true, rollback: true },
+        layer: Layer.effect(
+          PlatformProbe,
+          Effect.gen(function* () {
+            const platform = yield* Platform;
+            const instance = yield* platform.loadWasm("probe.wasm");
+            const answer = (instance.exports.answer as () => number)();
+            return { platformName: platform.name, answer };
+          }),
+        ),
+      });
+
+    // 1. Default headlessPlatform with platformOptions.wasmModules
+    const { state: state1 } = createMockDurableObjectState("match-wasm-headless");
+    const HeadlessDO = createRoomDurableObject({
+      ticketSecret,
+      stepRate: 30,
+      maxPlayers: 2,
+      enableIntervalTimer: false,
+      platformOptions: { wasmModules: { "probe.wasm": wasmModule } },
+      buildApp: ({ seed, stepRate, maxPlayers }) => makeProbeApp(seed, stepRate, maxPlayers),
+      webSocketPairFactory: () => createMockWebSocketPair(),
+      createUpgradeResponse: () => new Response(null, { status: 200 }),
+    });
+    const do1 = new HeadlessDO(state1, {});
+    const t1 = tickets.issue({
+      roomId: "match-wasm-headless",
+      roomInstanceId: "match-wasm-headless",
+      playerId: "alice",
+      role: "player",
+    });
+    const res1 = await do1.fetch(
+      new Request("https://game.example.com/rooms/match-wasm-headless", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `ticket.${t1.token}` },
+      }),
+    );
+    expect(res1.status).toBe(200);
+    expect(do1.getApp()!.get(PlatformProbe)).toEqual({ platformName: "headless", answer: 42 });
+    await do1.closeRoom("done");
+
+    // 2. Custom workersPlatform({ wasmModules }) via platformLayer
+    const { state: state2 } = createMockDurableObjectState("match-wasm-workers");
+    const WorkersDO = createRoomDurableObject({
+      ticketSecret,
+      stepRate: 30,
+      maxPlayers: 2,
+      enableIntervalTimer: false,
+      platformLayer: workersPlatform({ wasmModules: { "probe.wasm": wasmModule } }),
+      buildApp: ({ seed, stepRate, maxPlayers }) => makeProbeApp(seed, stepRate, maxPlayers),
+      webSocketPairFactory: () => createMockWebSocketPair(),
+      createUpgradeResponse: () => new Response(null, { status: 200 }),
+    });
+    const do2 = new WorkersDO(state2, {});
+    const t2 = tickets.issue({
+      roomId: "match-wasm-workers",
+      roomInstanceId: "match-wasm-workers",
+      playerId: "alice",
+      role: "player",
+    });
+    const res2 = await do2.fetch(
+      new Request("https://game.example.com/rooms/match-wasm-workers", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `ticket.${t2.token}` },
+      }),
+    );
+    expect(res2.status).toBe(200);
+    expect(do2.getApp()!.get(PlatformProbe)).toEqual({ platformName: "workers", answer: 42 });
+    await do2.closeRoom("done");
+  });
+
+  test("cold-start rejection releases empty room cleanly (spectator maxSpectators=0 & out-of-range seat) and spectator reconnect #2 succeeds", async () => {
+    const ticketSecret = "cf-do-admission-secret-0123456789abcdef";
+    const tickets = createTicketAuthority({ secret: ticketSecret, ttlMs: 60_000 });
+
+    // 1. Cold-start rejected spectator when maxSpectators = 0
+    {
+      const { state } = createMockDurableObjectState("match-no-spec");
+      let releasedCount = 0;
+      let scopeFinalizers = 0;
+      const NoSpecDO = createRoomDurableObject({
+        ticketSecret,
+        stepRate: 30,
+        maxPlayers: 2,
+        maxSpectators: 0,
+        enableIntervalTimer: false,
+        buildApp: ({ seed, stepRate, maxPlayers }) =>
+          makeTestGameApp({
+            seed,
+            stepRate,
+            maxPlayers,
+            onScopeReleased: () => {
+              scopeFinalizers += 1;
+            },
+          }),
+        webSocketPairFactory: () => createMockWebSocketPair(),
+        createUpgradeResponse: () => new Response(null, { status: 200 }),
+        onRoomReleased: () => {
+          releasedCount += 1;
+        },
+      });
+      const roomDo = new NoSpecDO(state, {});
+      const specTicket = tickets.issue({
+        roomId: "match-no-spec",
+        roomInstanceId: "match-no-spec",
+        playerId: "spec-1",
+        role: "spectator",
+      });
+      const res = await roomDo.fetch(
+        new Request("https://game.example.com/rooms/match-no-spec", {
+          headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `ticket.${specTicket.token}` },
+        }),
+      );
+      expect(res.status).toBe(409);
+      expect(roomDo.isActive()).toBe(false);
+      expect(roomDo.connectedSocketCount()).toBe(0);
+      expect(releasedCount).toBe(1);
+      expect(scopeFinalizers).toBe(1);
+    }
+
+    // 2. Cold-start player with out-of-range seat: 99 -> 409, releases empty room cleanly
+    {
+      const { state } = createMockDurableObjectState("match-bad-seat");
+      let releasedCount = 0;
+      let scopeFinalizers = 0;
+      const BadSeatDO = createRoomDurableObject({
+        ticketSecret,
+        stepRate: 30,
+        maxPlayers: 2,
+        enableIntervalTimer: false,
+        buildApp: ({ seed, stepRate, maxPlayers }) =>
+          makeTestGameApp({
+            seed,
+            stepRate,
+            maxPlayers,
+            onScopeReleased: () => {
+              scopeFinalizers += 1;
+            },
+          }),
+        webSocketPairFactory: () => createMockWebSocketPair(),
+        createUpgradeResponse: () => new Response(null, { status: 200 }),
+        onRoomReleased: () => {
+          releasedCount += 1;
+        },
+      });
+      const roomDo = new BadSeatDO(state, {});
+      const badSeatTicket = tickets.issue({
+        roomId: "match-bad-seat",
+        roomInstanceId: "match-bad-seat",
+        playerId: "alice",
+        role: "player",
+        seat: 99,
+      });
+      const res = await roomDo.fetch(
+        new Request("https://game.example.com/rooms/match-bad-seat", {
+          headers: {
+            Upgrade: "websocket",
+            "Sec-WebSocket-Protocol": `ticket.${badSeatTicket.token}`,
+          },
+        }),
+      );
+      expect(res.status).toBe(409);
+      expect(roomDo.isActive()).toBe(false);
+      expect(roomDo.connectedSocketCount()).toBe(0);
+      expect(releasedCount).toBe(1);
+      expect(scopeFinalizers).toBe(1);
+    }
+
+    // 3. Spectator reconnect #1 and #2 (same playerId, connectionGen=1) both succeed
+    {
+      const { state } = createMockDurableObjectState("match-spec-reconn");
+      const serverSockets: Array<MockCfSocket> = [];
+      const SpecDO = createRoomDurableObject({
+        ticketSecret,
+        stepRate: 30,
+        maxPlayers: 2,
+        maxSpectators: 2,
+        enableIntervalTimer: false,
+        buildApp: ({ seed, stepRate, maxPlayers }) =>
+          makeTestGameApp({ seed, stepRate, maxPlayers }),
+        webSocketPairFactory: () => {
+          const pair = createMockWebSocketPair();
+          serverSockets.push(pair[1]);
+          return pair;
+        },
+        createUpgradeResponse: () => new Response(null, { status: 200 }),
+      });
+      const roomDo = new SpecDO(state, {});
+
+      // Anchor room with player Alice so it stays active across spectator reconnects
+      const aliceTicket = tickets.issue({
+        roomId: "match-spec-reconn",
+        roomInstanceId: "match-spec-reconn",
+        playerId: "alice",
+        role: "player",
+      });
+      expect(
+        (
+          await roomDo.fetch(
+            new Request("https://game.example.com/rooms/match-spec-reconn", {
+              headers: {
+                Upgrade: "websocket",
+                "Sec-WebSocket-Protocol": `ticket.${aliceTicket.token}`,
+              },
+            }),
+          )
+        ).status,
+      ).toBe(200);
+
+      const joinSpec = async () => {
+        const t = tickets.issue({
+          roomId: "match-spec-reconn",
+          roomInstanceId: "match-spec-reconn",
+          playerId: "viewer-1",
+          role: "spectator",
+          connectionGen: 1,
+        });
+        return roomDo.fetch(
+          new Request("https://game.example.com/rooms/match-spec-reconn", {
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": `ticket.${t.token}`,
+            },
+          }),
+        );
+      };
+
+      // Initial spectator join (effective gen = 1)
+      expect((await joinSpec()).status).toBe(200);
+      const specWs1 = serverSockets.at(-1)!;
+      await roomDo.webSocketClose(specWs1, 1000, "drop 1", true);
+
+      // Reconnect #1 after disconnect (ticket gen = 1 -> effective gen = 2)
+      expect((await joinSpec()).status).toBe(200);
+      const specWs2 = serverSockets.at(-1)!;
+      expect(specWs2.deserializeAttachment?.()).toMatchObject({
+        playerId: "viewer-1",
+        role: "spectator",
+        connectionGen: 2,
+      });
+
+      // Reconnect #2 while prior socket still open (supersede) with ticket gen = 1 -> effective gen = 3
+      expect((await joinSpec()).status).toBe(200);
+      const specWs3 = serverSockets.at(-1)!;
+      expect(specWs3.deserializeAttachment?.()).toMatchObject({
+        playerId: "viewer-1",
+        role: "spectator",
+        connectionGen: 3,
+      });
+      expect(specWs2.closedState.closed).toBe(true);
+
+      // Reconnect #3 after disconnect with ticket gen = 1 -> effective gen = 4
+      await roomDo.webSocketClose(specWs3, 1000, "drop 3", true);
+      expect((await joinSpec()).status).toBe(200);
+      expect(serverSockets.at(-1)!.deserializeAttachment?.()).toMatchObject({
+        playerId: "viewer-1",
+        role: "spectator",
+        connectionGen: 4,
+      });
+
+      await roomDo.closeRoom("done");
+    }
+  });
+
+  test("hibernation wakeup closes stale sockets when room is evicted or roomInstanceId mismatches", async () => {
+    const ticketSecret = "cf-do-hibernate-secret-0123456789abcdef";
+    const tickets = createTicketAuthority({ secret: ticketSecret, ttlMs: 60_000 });
+    const { state } = createMockDurableObjectState("match-hibernate");
+
+    const HibDO = createRoomDurableObject({
+      ticketSecret,
+      stepRate: 30,
+      maxPlayers: 2,
+      enableIntervalTimer: false,
+      buildApp: ({ seed, stepRate, maxPlayers }) => makeTestGameApp({ seed, stepRate, maxPlayers }),
+      webSocketPairFactory: () => createMockWebSocketPair(),
+      createUpgradeResponse: () => new Response(null, { status: 200 }),
+    });
+    const roomDo = new HibDO(state, {});
+
+    // 1. Socket wakes up when activeRoom is undefined (evicted) -> closed with 1012
+    const [, staleEvictedWs] = createMockWebSocketPair();
+    staleEvictedWs.serializeAttachment?.({
+      roomId: "match-hibernate",
+      roomInstanceId: "old-instance-id",
+      playerId: "alice",
+      role: "player",
+      seat: 0,
+      connectionGen: 1,
+    });
+    roomDo.webSocketMessage(staleEvictedWs, new Uint8Array([1, 2, 3]).buffer);
+    expect(staleEvictedWs.closedState.closed).toBe(true);
+    expect(staleEvictedWs.closedState.code).toBe(1012);
+    expect(staleEvictedWs.closedState.reason).toContain("evicted");
+
+    // 2. Boot a fresh room instance, then deliver a message from a hibernated socket with mismatched roomInstanceId -> closed with 1012
+    const t = tickets.issue({
+      roomId: "match-hibernate",
+      roomInstanceId: "match-hibernate",
+      playerId: "alice",
+      role: "player",
+    });
+    const res = await roomDo.fetch(
+      new Request("https://game.example.com/rooms/match-hibernate", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `ticket.${t.token}` },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(roomDo.connectedSocketCount()).toBe(1);
+
+    const [, mismatchedWs] = createMockWebSocketPair();
+    mismatchedWs.serializeAttachment?.({
+      roomId: "match-hibernate",
+      roomInstanceId: "stale-instance-id",
+      playerId: "bob",
+      role: "player",
+      seat: 1,
+      connectionGen: 1,
+    });
+    roomDo.webSocketMessage(mismatchedWs, new Uint8Array([4, 5, 6]).buffer);
+    expect(mismatchedWs.closedState.closed).toBe(true);
+    expect(mismatchedWs.closedState.code).toBe(1012);
+    expect(mismatchedWs.closedState.reason).toContain("instance changed");
+    expect(roomDo.connectedSocketCount()).toBe(1);
+
+    await roomDo.closeRoom("done");
   });
 });

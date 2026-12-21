@@ -19,9 +19,3 @@ export {
   createMemoryCache,
   memoryCacheLayer,
 } from "./memory";
-export {
-  redisCacheLayer,
-  redisDistributedLockLayer,
-  redisKeyValueStoreLayer,
-  redisLeaderboardStoreLayer,
-} from "./redis";

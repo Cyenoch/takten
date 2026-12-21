@@ -1,9 +1,4 @@
 export {
-  type BunSqlBundle,
-  type BunSqlClientConfig,
-  type BunSqlDriverAdapter,
-  type BunSqlQueryLike,
-  type BunSqlReservedDriverHandle,
   type CondemnableWrapper,
   DbPoolHealth,
   type DbPoolHealthService,
@@ -11,16 +6,14 @@ export {
   type PoolReleaseDefectEntry,
   TaktenDbMeta,
   type TaktenDbMetaService,
-  bunSqlClientLayer,
   condemnActiveTransactionConnection,
-  createBunSqlClient,
   dbNowMsFragment,
   isConnCondemned,
   isConnMarkedDestroyed,
   markConnCondemnedSync,
   scheduleDestroyDirtyReservedConnection,
   selectDbNowMs,
-} from "./bunSqlClient";
+} from "./meta";
 export {
   CasConflictError,
   type CasIncrementVersionInput,
@@ -104,14 +97,6 @@ export {
   runMigrations,
 } from "./migrator";
 export { makeCompilerPg } from "./pgCompiler";
-export {
-  type MemorySqliteControllerHandle,
-  type SqliteMemorySnapshotConfig,
-  SqliteSnapshotController,
-  type SqliteSnapshotControllerService,
-  createMemorySqliteSnapshotController,
-  sqliteMemorySnapshotLayer,
-} from "./sqliteSnapshot";
 export {
   type MigrationDialect,
   MigrationSyntaxError,

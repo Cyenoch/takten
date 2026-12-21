@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Exit } from "effect";
 import { SqlClient } from "effect/sql";
 
-import { bunSqlClientLayer, runMigrations } from "../db";
+import { runMigrations } from "../db";
+import { bunSqlClientLayer } from "../db/bun";
 import {
   SplitRoomLeaseError,
   acquireSnapshotPin,

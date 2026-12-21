@@ -10,6 +10,7 @@ export {
   type RoomDurableObjectConstructor,
   type RoomDurableObjectInstance,
   type RoomDurableObjectOptions,
+  type RoomDurableObjectPlatform,
 } from "./roomDurableObject";
 export {
   createD1SqlClient,

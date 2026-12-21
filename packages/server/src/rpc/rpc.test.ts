@@ -33,7 +33,8 @@ import {
   createAccessTokenAuthority,
   makeDbSessionAuthority,
 } from "../auth";
-import { bunSqlClientLayer, runMigrations } from "../db";
+import { runMigrations } from "../db";
+import { bunSqlClientLayer } from "../db/bun";
 import {
   AdmissionRpc,
   AuthRpc,

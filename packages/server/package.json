@@ -18,6 +18,10 @@
       "types": "./src/cache/index.ts",
       "default": "./src/cache/index.ts"
     },
+    "./cache/redis": {
+      "types": "./src/cache/redis.ts",
+      "default": "./src/cache/redis.ts"
+    },
     "./cloudflare": {
       "types": "./src/cloudflare/index.ts",
       "default": "./src/cloudflare/index.ts"
@@ -25,6 +29,10 @@
     "./db": {
       "types": "./src/db/index.ts",
       "default": "./src/db/index.ts"
+    },
+    "./db/bun": {
+      "types": "./src/db/bun.ts",
+      "default": "./src/db/bun.ts"
     },
     "./redis": {
       "types": "./src/redis/index.ts",
@@ -41,6 +49,10 @@
     "./storage": {
       "types": "./src/storage/index.ts",
       "default": "./src/storage/index.ts"
+    },
+    "./storage/bun": {
+      "types": "./src/storage/bun.ts",
+      "default": "./src/storage/bun.ts"
     },
     "./testing": {
       "types": "./src/testing.ts",

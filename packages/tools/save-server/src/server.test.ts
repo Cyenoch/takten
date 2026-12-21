@@ -7,10 +7,9 @@ import {
   MigrationGapError,
   MigrationTamperedError,
   TaktenDbMeta,
-  bunSqlClientLayer,
-  createBunSqlClient,
   runMigrations,
 } from "@takten/server/db";
+import { bunSqlClientLayer, createBunSqlClient } from "@takten/server/db/bun";
 import { Effect, Exit, Layer, Schema, Scope } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 import { Reactivity } from "effect/reactivity";

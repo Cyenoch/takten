@@ -764,7 +764,10 @@ export function createRoomManager(
               maxPlayers,
               platform,
             });
-            const app = yield* buildApp(builder).pipe(Scope.provide(roomScope));
+            const app = yield* buildApp(builder).pipe(
+              Effect.provide(platformCtx),
+              Scope.provide(roomScope),
+            );
             app.setProfiler(() => performance.now());
 
             if (entry.abortedByDrain || draining) {

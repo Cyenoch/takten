@@ -214,6 +214,31 @@ export function cloudflareWranglerConfig(
           ...(d.scriptName !== undefined && { script_name: d.scriptName }),
         })),
       };
+      const migrationsByTag = new Map<
+        string,
+        { readonly sqlite: string[]; readonly legacy: string[] }
+      >();
+      for (const d of bindings.durableObjects) {
+        if (d.scriptName !== undefined) continue;
+        const tag = d.migrationTag ?? "v1";
+        let bucket = migrationsByTag.get(tag);
+        if (!bucket) {
+          bucket = { sqlite: [], legacy: [] };
+          migrationsByTag.set(tag, bucket);
+        }
+        if (d.storage === "legacy") {
+          if (!bucket.legacy.includes(d.className)) bucket.legacy.push(d.className);
+        } else {
+          if (!bucket.sqlite.includes(d.className)) bucket.sqlite.push(d.className);
+        }
+      }
+      if (migrationsByTag.size > 0) {
+        doc.migrations = [...migrationsByTag.entries()].map(([tag, { sqlite, legacy }]) => ({
+          tag,
+          ...(sqlite.length > 0 && { new_sqlite_classes: sqlite }),
+          ...(legacy.length > 0 && { new_classes: legacy }),
+        }));
+      }
     }
     if (bindings.d1.length > 0) {
       doc.d1_databases = bindings.d1.map((d) => ({
@@ -278,7 +303,11 @@ export function workerWasmImports() {
 }
 
 function isForbiddenWorkerSpecifier(specifier: string): string | undefined {
-  if (FORBIDDEN_WORKER_EXACT.has(specifier) || specifier.startsWith("bun:")) {
+  if (
+    FORBIDDEN_WORKER_EXACT.has(specifier) ||
+    specifier.startsWith("bun:") ||
+    specifier.startsWith("@effect/platform-bun/")
+  ) {
     return `Bun-only module "${specifier}" is not supported on Cloudflare Workers (workerd)`;
   }
   if (UNSUPPORTED_NODE_BUILTINS.has(specifier)) {

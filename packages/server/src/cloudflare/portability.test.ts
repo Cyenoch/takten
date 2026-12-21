@@ -111,40 +111,43 @@ function collectRuntimeForbiddenImports(entryRelativePaths: ReadonlyArray<string
 }
 
 describe("@takten/server runtime portability & Web Crypto parity", () => {
-  test("portable server modules and @takten/server/cloudflare have ZERO transitive bun, bun:*, @effect/platform-bun, or node:* runtime imports", () => {
+  test("public @takten/server/{cloudflare,auth,cache,db,rpc,storage} entrypoints and portable modules have ZERO transitive bun, bun:*, @effect/platform-bun, or node:* runtime imports", () => {
     const portableEntries = [
       "cloudflare/index.ts",
       "auth/index.ts",
+      "cache/index.ts",
+      "db/index.ts",
       "rpc/index.ts",
+      "storage/index.ts",
       "http.ts",
       "tickets.ts",
       "wsTransport.ts",
       "roomState.ts",
       "roomManager.ts",
       "crypto.ts",
-      "db/meta.ts",
-      "db/cas.ts",
-      "db/idempotency.ts",
-      "db/migrator.ts",
-      "db/ledger.ts",
-      "cache/contracts.ts",
-      "cache/memory.ts",
-      "storage/s3Contract.ts",
-      "storage/objectStore.ts",
-      "storage/repository.ts",
-      "storage/sweepers.ts",
     ];
 
     const violations = collectRuntimeForbiddenImports(portableEntries);
     expect(violations).toEqual([]);
   });
 
-  test("Bun.build targeting browser bundles @takten/server/cloudflare with zero bun/node runtime imports", async () => {
+  test("Bun.build targeting browser bundles all public @takten/server/{auth,cache,db,rpc,storage,cloudflare} entrypoints with zero bun/node runtime imports", async () => {
+    const virtualEntry = path.resolve(SERVER_SRC_DIR, "__portability_entry__.ts");
     const result = await Bun.build({
-      entrypoints: [path.resolve(SERVER_SRC_DIR, "cloudflare/index.ts")],
+      entrypoints: [virtualEntry],
+      files: {
+        [virtualEntry]: `
+          export * as auth from "@takten/server/auth";
+          export * as cache from "@takten/server/cache";
+          export * as db from "@takten/server/db";
+          export * as rpc from "@takten/server/rpc";
+          export * as storage from "@takten/server/storage";
+          export * as cloudflare from "@takten/server/cloudflare";
+        `,
+      },
       target: "browser",
       format: "esm",
-      external: ["bun", "bun:*", "@effect/platform-bun", "node:*"],
+      external: ["bun", "bun:*", "@effect/platform-bun", "@effect/platform-bun/*", "node:*"],
     });
     expect(result.success).toBe(true);
     expect(result.outputs.length).toBeGreaterThan(0);

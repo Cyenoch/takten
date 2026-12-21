@@ -2,14 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { Deferred, Effect, Exit, Fiber, Layer, Redacted, Stream } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { bunSqlClientLayer, composeMigrations, isConnCondemned, runMigrations } from "../db";
+import { composeMigrations, isConnCondemned, runMigrations } from "../db";
+import { bunSqlClientLayer } from "../db/bun";
+import { createBunS3StorageDriver } from "./bun";
 import {
   S3StorageDriver,
   StorageError,
   buildImmutableAttemptObjectKey,
   commitUpload,
   commitUploadWithBusinessPointerInTx,
-  createBunS3StorageDriver,
   createInMemoryS3StorageDriver,
   deleteLogicalObject,
   issueUpload,

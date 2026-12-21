@@ -2,14 +2,13 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { logger } from "@takten/log";
 import { NoStoreMiddleware, readLimitedText } from "@takten/server";
 import {
-  bunSqlClientLayer,
   casRevisionToken,
   decodePgNonNegSafeIntMs,
   PgInt8DecodeError,
   runMigrations,
   TaktenDbMeta,
-  type BunSqlClientConfig,
 } from "@takten/server/db";
+import { bunSqlClientLayer, type BunSqlClientConfig } from "@takten/server/db/bun";
 import { Clock, Effect, Layer, Redacted } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 import { HttpApiBuilder } from "effect/http-api";

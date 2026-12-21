@@ -1,7 +1,7 @@
 import { parseArgs } from "node:util";
 import { BunHttpServer, BunRuntime } from "@effect/platform-bun";
 import { configureLogging, logger } from "@takten/log";
-import { bunSqlClientLayer } from "@takten/server/db";
+import { bunSqlClientLayer } from "@takten/server/db/bun";
 import { Effect, Layer } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 import { SqlClient } from "effect/sql";

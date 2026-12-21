@@ -340,6 +340,7 @@ export default {
     expect(wranglerJson.durable_objects).toEqual({
       bindings: [{ name: "GAME_ROOMS", class_name: "GameRoom" }],
     });
+    expect(wranglerJson.migrations).toEqual([{ tag: "v1", new_sqlite_classes: ["GameRoom"] }]);
   });
 
   test("bundles worker-only mode without emitting public/ directory or assets block", async () => {
@@ -444,19 +445,17 @@ export default { fetch() { return new Response("ok"); } };
     ).toBe(true);
   });
 
-  test("Task 5.2 E2E: fullstack & worker modes bundle @takten/server/cloudflare + workersPlatform + box2dPhysics2d with zero Bun imports", async () => {
+  test("Task 5.2 E2E: fullstack & worker modes bundle @takten/server/cloudflare + workersPlatform + physics2dPlugin(box2dPhysics2d) and all portable @takten/server/* entrypoints with zero Bun imports", async () => {
     const workerSrc = `import { createApp } from "@takten/core";
+import { physics2dPlugin } from "@takten/physics2d";
 import { box2dPhysics2d } from "@takten/physics2d-box2d";
 import { workersPlatform } from "@takten/platform/workers";
 import { createRoomDurableObject, createWorkerHandler } from "@takten/server/cloudflare";
-import { Effect } from "effect";
 
 export const GameRoomDO = createRoomDurableObject({
   ticketSecret: "edge-test-secret",
-  buildApp: () =>
-    Effect.succeed(
-      createApp().use(box2dPhysics2d()),
-    ),
+  buildApp: ({ seed, stepRate }) =>
+    createApp({ seed, stepRate }).use(physics2dPlugin({ backend: box2dPhysics2d() })),
 });
 
 export const createPlatform = () => workersPlatform();
@@ -465,6 +464,21 @@ export default createWorkerHandler({
   roomBinding: "GAME_ROOMS",
   wsPrefix: "/rooms",
 });
+`;
+    const allPortableWorkerSrc = `${workerSrc}
+import * as serverAuth from "@takten/server/auth";
+import * as serverCache from "@takten/server/cache";
+import * as serverDb from "@takten/server/db";
+import * as serverRpc from "@takten/server/rpc";
+import * as serverStorage from "@takten/server/storage";
+
+export const portableSurface = {
+  auth: Boolean(serverAuth.createAccessTokenAuthority),
+  cache: Boolean(serverCache.createMemoryCache),
+  db: Boolean(serverDb.runMigrations),
+  rpc: Boolean(serverRpc.createTaktenRpcServer),
+  storage: Boolean(serverStorage.createMemoryObjectStore),
+};
 `;
     const fullstackDir = await createFixtureProject(
       "cf-e2e-fullstack",
@@ -516,7 +530,7 @@ export default createWorkerHandler({
           },
         },
       },
-      { "src/server/worker.ts": workerSrc },
+      { "src/server/worker.ts": allPortableWorkerSrc },
     );
     const workerOut = join(workerDir, "dist", "cloudflare");
     const workerReport = await runCloudflareBuild(workerDir, workerOut);
@@ -524,15 +538,92 @@ export default createWorkerHandler({
     expect(existsSync(join(workerOut, "worker.js"))).toBe(true);
     expect(existsSync(join(workerOut, "wasm", "box2d.wasm"))).toBe(true);
     expect(existsSync(join(workerOut, "public"))).toBe(false);
+    const portableWorkerJs = await Bun.file(join(workerOut, "worker.js")).text();
+    expect(portableWorkerJs).not.toContain('from "bun"');
+    expect(portableWorkerJs).not.toContain("bun:sqlite");
+    expect(portableWorkerJs).not.toContain("@effect/platform-bun");
   });
 
-  test("cloudflareWranglerConfig emits valid JSONC without secrets", async () => {
+  test("cloudflareWranglerConfig emits valid JSONC without secrets and groups local DO migrations by tag/storage", async () => {
     const dir = await createFixtureProject("cf-wrangler-helper", {
       targets: { cloudflare: { mode: "static" } },
     });
     const project = await loadProject(dir);
     const jsonc = cloudflareWranglerConfig(project, "static", []);
     expect(jsonc.startsWith("// Built with @takten/build for cloudflare")).toBe(true);
+
+    const doDir = await createFixtureProject("cf-wrangler-migrations", {
+      server: {
+        entry: "src/server/main.ts",
+        workerEntry: "src/server/worker.ts",
+      },
+      targets: {
+        cloudflare: {
+          mode: "worker",
+          bindings: {
+            durableObjects: [
+              { binding: "ROOMS", className: "GameRoomDO" },
+              { binding: "LOBBIES", className: "LobbyDO", storage: "sqlite", migrationTag: "v1" },
+              { binding: "LEGACY_MATCH", className: "LegacyDO", storage: "legacy" },
+              {
+                binding: "MATCHMAKER",
+                className: "MatchmakerDO",
+                storage: "sqlite",
+                migrationTag: "v2",
+              },
+              {
+                binding: "EXTERNAL_DO",
+                className: "RemoteDO",
+                scriptName: "other-worker",
+              },
+            ],
+          },
+        },
+      },
+    });
+    const doProject = await loadProject(doDir);
+    const doJsonc = cloudflareWranglerConfig(doProject, "worker", []);
+    const parsed = JSON.parse(doJsonc.replace(/^\/\/.*\n/, "")) as Record<string, unknown>;
+    expect(parsed.migrations).toEqual([
+      {
+        tag: "v1",
+        new_sqlite_classes: ["GameRoomDO", "LobbyDO"],
+        new_classes: ["LegacyDO"],
+      },
+      {
+        tag: "v2",
+        new_sqlite_classes: ["MatchmakerDO"],
+      },
+    ]);
+  });
+
+  test("rejects @effect/platform-bun/* subpath imports in worker bundles", async () => {
+    const dir = await createFixtureProject(
+      "cf-forbidden-platform-bun-subpath",
+      {
+        server: {
+          entry: "src/server/main.ts",
+          workerEntry: "src/server/worker.ts",
+        },
+        targets: { cloudflare: { mode: "worker" } },
+      },
+      {
+        "src/server/worker.ts": `import * as BunHttpServer from "@effect/platform-bun/BunHttpServer";
+export default { fetch() { return new Response(String(Boolean(BunHttpServer))); } };
+`,
+      },
+    );
+    const outDir = join(dir, "dist", "cloudflare");
+    let caught: unknown;
+    try {
+      await runCloudflareBuild(dir, outDir);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ProblemError);
+    const pe = caught as ProblemError;
+    expect(pe.problems.some((p) => /@effect\/platform-bun\//.test(p.message))).toBe(true);
+    expect(existsSync(outDir)).toBe(false);
   });
 });
 

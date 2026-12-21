@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { Deferred, Effect, Exit, Fiber, Layer, Redacted, Scope } from "effect";
 import { SqlClient } from "effect/sql";
 
-import { bunSqlClientLayer, runMigrations } from "../db";
+import { runMigrations } from "../db";
+import { bunSqlClientLayer } from "../db/bun";
 import { createLedgerAccount, ledgerMigration } from "../db/ledger";
 import { composeMigrations } from "../db/migrator";
 import { taktenBunRedisLayer } from "../redis";
