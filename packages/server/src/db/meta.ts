@@ -114,6 +114,11 @@ export class DbPoolHealth extends Context.Service<DbPoolHealth, DbPoolHealthServ
 
 export interface TaktenDbMetaService {
   readonly dialect: DbDialect;
+  /**
+   * Whether the underlying SQL driver supports real interactive ACID `BEGIN`/`COMMIT`/`ROLLBACK`
+   * transactions across multiple round-trips (`true` for PostgreSQL and Bun SQLite, `false` for Cloudflare D1).
+   */
+  readonly supportsInteractiveTransactions: boolean;
   readonly testDbNowMs?: (() => number) | undefined;
 }
 

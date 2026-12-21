@@ -1411,4 +1411,142 @@ describe("authoritative claim ordering & kill attribution", () => {
     expect(hostApp.world.isAlive(eid2)).toBe(false);
     expect(settled).toEqual([{ target: targetId2, killer: 1 }]);
   });
+
+  test("joinClaims resets seenOrders and nextSeq on live ClientWorld.switchTransport failover so post-failover settlements are never dropped", () => {
+    const netA = new MemoryNetwork({ latency: 10, lossy: false });
+    const netB = new MemoryNetwork({ latency: 10, lossy: false });
+    const clockA = { now: () => netA.now };
+    const clockB = { now: () => netB.now };
+
+    const hostAppA = buildAppInstance();
+    const hostAppB = buildAppInstance();
+    const clientApp = buildAppInstance();
+
+    const hostA = hostWorld(hostAppA, {
+      transport: netA.host(),
+      clock: clockA,
+      fenceEpoch: 1n,
+      roomIncarnation: "inc-a",
+    });
+    const hostB = hostWorld(hostAppB, {
+      transport: netB.host(),
+      clock: clockB,
+      fenceEpoch: 2n,
+      roomIncarnation: "inc-b",
+    });
+    const client = joinWorld(clientApp, {
+      transport: netA.join(),
+      clock: clockA,
+      roomId: "room-failover",
+    });
+
+    const settleKill =
+      (host: ReturnType<typeof hostWorld>, app: ReturnType<typeof buildAppInstance>) =>
+      (claim: { readonly target: number }) => {
+        const eid = host.entity(claim.target);
+        if (eid === undefined) {
+          return host.wasShared(claim.target)
+            ? { status: "noop" as const }
+            : { status: "pending" as const };
+        }
+        app.world.destroyImmediate(eid);
+        return {
+          status: "settled" as const,
+          result: { target: claim.target, overkill: 0, origin: 0, originRev: 0, proc: 0 },
+        };
+      };
+
+    const hostClaimsA = hostClaims(hostA, HitClaim, {
+      targetOf: (c) => c.target,
+      settle: settleKill(hostA, hostAppA),
+    });
+    const hostClaimsB = hostClaims(hostB, HitClaim, {
+      targetOf: (c) => c.target,
+      settle: settleKill(hostB, hostAppB),
+    });
+
+    const clientSettled: { order: number; target: number }[] = [];
+    const clientClaims = joinClaims(client, HitClaim, {
+      onResult: (s) => clientSettled.push({ order: s.order, target: s.result.target }),
+    });
+
+    const runAll = (frames: number) => {
+      for (let i = 0; i < frames; i++) {
+        netA.advance(1000 / 60);
+        netB.advance(1000 / 60);
+        hostAppA.frame(1 / 60);
+        hostAppB.frame(1 / 60);
+        clientApp.frame(1 / 60);
+      }
+    };
+
+    runAll(15);
+    expect(client.status).toBe("playing");
+
+    // Settle 3 claims on Host A -> orders 1, 2, 3 recorded in client's seenOrders
+    for (let i = 0; i < 3; i++) {
+      const eid = hostAppA.world.spawn();
+      hostAppA.world.add(eid, Health, { hp: 10, maxHp: 10 });
+      const netId = hostA.share(eid, { kind: ENEMY_KIND });
+      hostClaimsA.submit({
+        target: netId,
+        damage: 10,
+        step: i + 1,
+        cause: 0,
+        origin: 0,
+        originRev: 0,
+        proc: 0,
+      });
+    }
+    runAll(15);
+    expect(clientSettled.map((s) => s.order)).toEqual([1, 2, 3]);
+
+    // Live failover to Host B (higher fenceEpoch = 2n, fresh ClaimLedger starting nextOrder = 1)
+    // WITHOUT emitting "lost"!
+    let sawLost = false;
+    client.onEvent((ev) => {
+      if (ev.type === "lost") sawLost = true;
+    });
+    client.switchTransport(netB.join(), { roomId: "room-failover" });
+    runAll(15);
+    expect(sawLost).toBe(false);
+    expect(client.activeRoomFence?.fenceEpoch).toBe(2n);
+
+    // Host B settles new claims with orders 1 and 2, AND client submits a claim on Host B (starting from seq 1)
+    const eidB1 = hostAppB.world.spawn();
+    hostAppB.world.add(eidB1, Health, { hp: 10, maxHp: 10 });
+    const netIdB1 = hostB.share(eidB1, { kind: ENEMY_KIND });
+    hostClaimsB.submit({
+      target: netIdB1,
+      damage: 10,
+      step: 1,
+      cause: 0,
+      origin: 0,
+      originRev: 0,
+      proc: 0,
+    });
+
+    const eidB2 = hostAppB.world.spawn();
+    hostAppB.world.add(eidB2, Health, { hp: 10, maxHp: 10 });
+    const netIdB2 = hostB.share(eidB2, { kind: ENEMY_KIND });
+    const seqAfterFailover = clientClaims.submit({
+      target: netIdB2,
+      damage: 10,
+      step: 2,
+      cause: 0,
+      origin: 1,
+      originRev: 0,
+      proc: 0,
+    });
+    expect(seqAfterFailover).toBe(1);
+
+    runAll(15);
+    expect(clientSettled).toEqual([
+      { order: 1, target: 1 },
+      { order: 2, target: 2 },
+      { order: 3, target: 3 },
+      { order: 1, target: netIdB1 },
+      { order: 2, target: netIdB2 },
+    ]);
+  });
 });

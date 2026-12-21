@@ -137,21 +137,42 @@ interface Room {
   lastPeer: number;
 }
 
-/** Allows each address something `limit` times within a minute. */
+const MAX_TRACKED_ADDRESSES = 4096;
+
+/** Allows each address something `limit` times within a minute, pruning only the queried address in O(1) with bounded LRU capacity. */
 function perMinute(limit: number) {
   const byAddress = new Map<string, number[]>();
+  const pruneAddress = (address: string, now: number): number[] | undefined => {
+    const times = byAddress.get(address);
+    if (!times) return undefined;
+    const minuteAgo = now - 60_000;
+    const recent = times.filter((time) => time > minuteAgo);
+    if (recent.length > 0) {
+      byAddress.set(address, recent);
+      return recent;
+    }
+    byAddress.delete(address);
+    return undefined;
+  };
   return {
     isUsedUp(address: string, now: number): boolean {
-      const minuteAgo = now - 60_000;
-      for (const [key, times] of byAddress) {
-        const recent = times.filter((time) => time > minuteAgo);
-        if (recent.length > 0) byAddress.set(key, recent);
-        else byAddress.delete(key);
-      }
-      return (byAddress.get(address)?.length ?? 0) >= limit;
+      const recent = pruneAddress(address, now);
+      return (recent?.length ?? 0) >= limit;
     },
     count(address: string, now: number): void {
-      byAddress.set(address, [...(byAddress.get(address) ?? []), now]);
+      const recent = pruneAddress(address, now);
+      if (recent) {
+        // Refresh insertion order for LRU eviction.
+        byAddress.delete(address);
+        recent.push(now);
+        byAddress.set(address, recent);
+        return;
+      }
+      if (byAddress.size >= MAX_TRACKED_ADDRESSES) {
+        const oldest = byAddress.keys().next().value;
+        if (oldest !== undefined) byAddress.delete(oldest);
+      }
+      byAddress.set(address, [now]);
     },
   };
 }
@@ -338,23 +359,21 @@ export const startRelay = Effect.fn("Relay.start")(function* (
       }
     });
 
+  const releaseConnection = (address: string): void => {
+    const left = (connections.get(address) ?? 1) - 1;
+    if (left > 0) connections.set(address, left);
+    else connections.delete(address);
+  };
+
   const runConnection = (
     socket: Socket.Socket,
     address: string,
     join: string | undefined,
+    onSlotOwned: () => void,
+    releaseSlot: () => void,
   ): Effect.Effect<void> =>
     Effect.gen(function* () {
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          connections.set(address, (connections.get(address) ?? 0) + 1);
-        }),
-        () =>
-          Effect.sync(() => {
-            const left = (connections.get(address) ?? 1) - 1;
-            if (left > 0) connections.set(address, left);
-            else connections.delete(address);
-          }),
-      );
+      yield* Effect.acquireRelease(Effect.sync(onSlotOwned), () => Effect.sync(releaseSlot));
 
       const socketWriter = yield* socket.writer;
       const reader = yield* socket.reader;
@@ -441,16 +460,43 @@ export const startRelay = Effect.fn("Relay.start")(function* (
         });
       }
       const address = Option.getOrElse(request.remoteAddress, () => "unknown");
-      if ((connections.get(address) ?? 0) >= limits.connectionsPerAddress) {
+      const currentConnections = connections.get(address) ?? 0;
+      if (currentConnections >= limits.connectionsPerAddress) {
         return HttpServerResponse.text("Too many connections", { status: 429 });
       }
-      const upgraded = yield* Effect.result(request.upgrade);
-      if (upgraded._tag === "Failure") {
-        return HttpServerResponse.text("Expected a WebSocket", { status: 426 });
-      }
-      const join = query.success.role === "client" ? query.success.join : undefined;
-      yield* runConnection(upgraded.success, address, join).pipe(Effect.forkIn(serverScope));
-      return HttpServerResponse.empty({ status: 101 });
+      // Reserve synchronously before upgrade/fork so concurrent upgrade bursts cannot bypass connectionsPerAddress.
+      connections.set(address, currentConnections + 1);
+      let released = false;
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        releaseConnection(address);
+      };
+      let slotOwnedByFiber = false;
+      return yield* Effect.ensuring(
+        Effect.gen(function* () {
+          const upgraded = yield* Effect.result(request.upgrade);
+          if (upgraded._tag === "Failure") {
+            return HttpServerResponse.text("Expected a WebSocket", { status: 426 });
+          }
+          const join = query.success.role === "client" ? query.success.join : undefined;
+          yield* runConnection(
+            upgraded.success,
+            address,
+            join,
+            () => {
+              slotOwnedByFiber = true;
+            },
+            releaseSlot,
+          ).pipe(Effect.forkIn(serverScope, { startImmediately: true }));
+          return HttpServerResponse.empty({ status: 101 });
+        }),
+        Effect.sync(() => {
+          if (!slotOwnedByFiber) {
+            releaseSlot();
+          }
+        }),
+      );
     }),
   );
 

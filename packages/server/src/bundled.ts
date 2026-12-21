@@ -14,6 +14,7 @@ import {
   type ServerReadinessApi,
 } from "./http";
 import { createRoomManager, type RoomManagerApi, type RoomManagerOptions } from "./roomManager";
+import { matchRoomRoutePath } from "./roomRuntime";
 import type { SettleReason } from "./roomState";
 import type { BunRpcSocketLike, BunRpcWsData, TaktenRpcServerHandle } from "./rpc";
 import { createStaticAssetHandler, type StaticRootInvalidError } from "./static";
@@ -97,19 +98,6 @@ type WsSocketData =
 
 function isRoomManagerApi(value: RoomManagerOptions | RoomManagerApi): value is RoomManagerApi {
   return "acceptWsUpgrade" in value && typeof value.acceptWsUpgrade === "function";
-}
-
-function matchRoomWsPath(pathname: string, prefix: string): string | undefined {
-  const normalizedPrefix = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
-  const start = `${normalizedPrefix}/`;
-  if (!pathname.startsWith(start) || !pathname.endsWith("/ws")) return undefined;
-  const encodedId = pathname.slice(start.length, -3);
-  if (encodedId.length === 0 || encodedId.includes("/")) return undefined;
-  try {
-    return decodeURIComponent(encodedId);
-  } catch {
-    return undefined;
-  }
 }
 
 function isApiPlanePath(pathname: string, prefixes: readonly string[]): boolean {
@@ -245,8 +233,8 @@ export function createBundledServer<O extends BundledServerOptions>(
           return options.rpcServer.upgradeWebSocket(request, server, ip);
         }
 
-        // 2. Authoritative rollback room WebSocket upgrade (`/rooms/:roomId/ws`)
-        const roomId = matchRoomWsPath(pathname, wsPathPrefix);
+        // 2. Authoritative room WebSocket upgrade (`/rooms/:roomId` or `/rooms/:roomId/ws`)
+        const roomId = matchRoomRoutePath(pathname, wsPathPrefix);
         if (roomId !== undefined) {
           const { ticket, acceptedProtocol } = extractTicketFromUpgrade(request);
           if (!ticket) {

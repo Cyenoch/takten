@@ -467,6 +467,13 @@ export const postTransfer = Effect.fn("TaktenLedger.postTransfer")(function* (
   const sql = yield* SqlClient.SqlClient;
   const meta = yield* TaktenDbMeta;
 
+  if (!meta.supportsInteractiveTransactions) {
+    return yield* new LedgerValidationError({
+      detail:
+        "postTransfer requires interactive SQL transactions for multi-account atomicity (not supported on Cloudflare D1)",
+    });
+  }
+
   return yield* sql.withTransaction(
     Effect.gen(function* () {
       const existing = yield* loadExistingTransferReceipt(sql, input);
@@ -643,6 +650,14 @@ export const settleMatch = Effect.fn("TaktenLedger.settleMatch")(function* (
   }
   const sql = yield* SqlClient.SqlClient;
   const meta = yield* TaktenDbMeta;
+
+  if (!meta.supportsInteractiveTransactions) {
+    return yield* new LedgerValidationError({
+      detail:
+        "settleMatch requires interactive SQL transactions for atomic match settlement (not supported on Cloudflare D1)",
+    });
+  }
+
   const idempotencyKey = `match_settlement:${input.matchId}`;
 
   return yield* sql.withTransaction(

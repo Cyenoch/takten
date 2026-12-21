@@ -454,6 +454,7 @@ export const createBunSqlClient = (
 
     const meta: TaktenDbMetaService = {
       dialect,
+      supportsInteractiveTransactions: true,
       ...(config.testDbNowMs !== undefined && { testDbNowMs: config.testDbNowMs }),
     };
 

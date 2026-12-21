@@ -336,4 +336,121 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
     await worker.dispose();
     expect(released).toBe(1);
   });
+
+  test("hoists isolate-level RPC budgets across factory requests, ignores spoofable x-forwarded-for by default, and enforces outbound WS caps", async () => {
+    function makeMockWsPair() {
+      const serverListeners = new Map<string, Array<(ev: any) => void>>();
+      const sentByServer: Array<string | ArrayBuffer | ArrayBufferView> = [];
+      let serverClosed: { code?: number; reason?: string } | undefined;
+
+      const emit = (type: string, ev: any) => {
+        for (const fn of serverListeners.get(type) ?? []) {
+          fn(ev);
+        }
+      };
+
+      const srvWs = {
+        accept() {},
+        send(data: string | ArrayBuffer | ArrayBufferView) {
+          sentByServer.push(data);
+        },
+        close(code?: number, reason?: string) {
+          serverClosed = {
+            ...(code !== undefined && { code }),
+            ...(reason !== undefined && { reason }),
+          };
+          emit("close", { code, reason });
+        },
+        addEventListener(type: string, fn: (ev: any) => void) {
+          const list = serverListeners.get(type) ?? [];
+          list.push(fn);
+          serverListeners.set(type, list);
+        },
+      };
+      const clientWs = {
+        send(data: string | ArrayBuffer | ArrayBufferView) {
+          emit("message", { data });
+        },
+        close(code?: number, reason?: string) {
+          emit("close", { code, reason });
+        },
+      };
+      return {
+        pair: [clientWs, srvWs] as const,
+        sentByServer,
+        getServerClosed: () => serverClosed,
+      };
+    }
+
+    const pairs: Array<ReturnType<typeof makeMockWsPair>> = [];
+    const worker = createWorkerHandler({
+      rpcConnBudgetOptions: { maxConnectionsPerIp: 1, maxConnections: 10 },
+      maxRpcWsOutboundFrameBytes: 64,
+      rpcServer: () =>
+        createTaktenRpcServer(
+          DemoRpcGroup,
+          DemoRpcGroup.toLayer({
+            ping: ({ msg }) => Effect.succeed({ reply: `echo:${msg}` }),
+          }),
+          { format: "json" },
+        ),
+      webSocketPairFactory: () => {
+        const p = makeMockWsPair();
+        pairs.push(p);
+        return p.pair;
+      },
+      createUpgradeResponse: () => new Response(null, { status: 200 }),
+    });
+
+    const { ctx, pending } = makeCtx();
+
+    // 1. Two WS upgrades with DIFFERENT spoofed x-forwarded-for (no cf-connecting-ip) share the same "unknown" IP bucket
+    //    and share the hoisted isolate-level connBudget across factory invocations -> 2nd upgrade rejected with 429!
+    const ws1 = await worker.fetch(
+      new Request("https://game.example.com/rpc", {
+        headers: { Upgrade: "websocket", "x-forwarded-for": "1.1.1.1" },
+      }),
+      {},
+      ctx,
+    );
+    expect(ws1.status).toBe(200);
+
+    const ws2 = await worker.fetch(
+      new Request("https://game.example.com/rpc", {
+        headers: { Upgrade: "websocket", "x-forwarded-for": "2.2.2.2" },
+      }),
+      {},
+      ctx,
+    );
+    expect(ws2.status).toBe(429);
+    const body2 = (await ws2.json()) as { readonly dimension?: string };
+    expect(body2.dimension).toBe("ip_connections");
+
+    // 2. Distinct cf-connecting-ip IS accepted, and sending a response exceeding maxRpcWsOutboundFrameBytes (64B) closes with 1009!
+    const ws3 = await worker.fetch(
+      new Request("https://game.example.com/rpc", {
+        headers: { Upgrade: "websocket", "cf-connecting-ip": "198.51.100.7" },
+      }),
+      {},
+      ctx,
+    );
+    expect(ws3.status).toBe(200);
+    const pair3 = pairs[1]!;
+    pair3.pair[0].send(
+      JSON.stringify({
+        _tag: "Request",
+        id: "big-reply",
+        tag: "ping",
+        payload: { msg: "x".repeat(120) },
+        headers: [],
+      }),
+    );
+    await Bun.sleep(20);
+    expect(pair3.getServerClosed()?.code).toBe(1009);
+    expect(pair3.sentByServer).toHaveLength(0);
+
+    // Close first socket and flush waitUntil disposals
+    pairs[0]!.pair[0].close(1000, "done");
+    await Promise.all(pending);
+  });
 });

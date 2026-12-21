@@ -1,12 +1,31 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { Deferred, Effect, Exit, Fiber, Layer, Stream } from "effect";
+import { Deferred, Effect, Exit, Fiber, Layer, Redacted, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 
+import {
+  Unauthorized,
+  authSessionsMigration,
+  createAccessTokenAuthority,
+  makeDbSessionAuthority,
+} from "../auth";
 import { CacheError, KeyValueStore } from "../cache/contracts";
 import { sha256Hex } from "../crypto";
 import { CasConflictError, casIncrementVersion, casRevisionToken } from "../db/cas";
-import { executeIdempotent, idempotencyMigration } from "../db/idempotency";
+import {
+  IdempotencyInFlightError,
+  executeIdempotent,
+  hashIdempotencyPayload,
+  idempotencyMigration,
+} from "../db/idempotency";
+import {
+  LedgerValidationError,
+  createLedgerAccount,
+  ledgerMigration,
+  postTransfer,
+  settleMatch,
+} from "../db/ledger";
+import { TaktenDbMeta } from "../db/meta";
 import { type MigrationDefinition, runMigrations } from "../db/migrator";
 import { putStream, storageMigration } from "../storage/repository";
 import { S3StorageDriver, StorageError } from "../storage/s3Contract";
@@ -684,6 +703,206 @@ describe("@takten/server/cloudflare D1, R2, and KV storage adapters", () => {
           yield* Effect.all([Fiber.join(txFiber), Fiber.join(nonTxFiber)]);
           expect(queryOrder).toEqual(["tx-q1", "tx-nested", "tx-q2", "non-tx"]);
         }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      close();
+    }
+  });
+
+  test("D1 exposes supportsInteractiveTransactions=false, runs migrations atomically via batch, fails closed on ledger, and guards cross-isolate idempotency & session rotation with CAS", async () => {
+    let nowMs = 1_700_000_000_000;
+    let idempSelectWaiters = 0;
+    let releaseIdempBarrier: (() => void) | undefined;
+    const idempBarrier = new Promise<void>((resolve) => {
+      releaseIdempBarrier = resolve;
+    });
+    let sessionSelectWaiters = 0;
+    let releaseSessionBarrier: (() => void) | undefined;
+    const sessionBarrier = new Promise<void>((resolve) => {
+      releaseSessionBarrier = resolve;
+    });
+    let enableStealBarrier = false;
+    let enableRefreshBarrier = false;
+
+    const { db, close } = createMockD1Database({
+      beforeQueryHook: async (sqlText) => {
+        // Force both independent Worker isolates to observe the stale row concurrently before either writes!
+        if (enableStealBarrier && sqlText.includes("FROM takten_idempotency")) {
+          idempSelectWaiters += 1;
+          if (idempSelectWaiters === 2) {
+            releaseIdempBarrier?.();
+          }
+          await idempBarrier;
+        }
+        if (enableRefreshBarrier && sqlText.includes("FROM auth_sessions")) {
+          sessionSelectWaiters += 1;
+          if (sessionSelectWaiters === 2) {
+            releaseSessionBarrier?.();
+          }
+          await sessionBarrier;
+        }
+      },
+    });
+
+    try {
+      const isolateA = d1SqlClientLayer(db, { testDbNowMs: () => nowMs });
+      const isolateB = d1SqlClientLayer(db, { testDbNowMs: () => nowMs });
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const meta = yield* TaktenDbMeta;
+          expect(meta.dialect).toBe("sqlite");
+          expect(meta.supportsInteractiveTransactions).toBe(false);
+
+          // 1. Mid-migration failure rolls back completely via D1 db.batch([...]) (zero half-applied DDL!)
+          const badMigration: MigrationDefinition = {
+            version: 1,
+            name: "broken_ddl",
+            sql: `
+              CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY);
+              INSERT INTO nonexistent_table_causes_abort VALUES (1);
+            `,
+          };
+          const badMigExit = yield* Effect.exit(runMigrations([badMigration]));
+          expect(Exit.isFailure(badMigExit)).toBe(true);
+
+          const sql = yield* SqlClient.SqlClient;
+          const leakedTables = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_roll_back'
+          `;
+          expect(leakedTables).toHaveLength(0);
+
+          // Now run real migrations cleanly
+          yield* runMigrations([
+            { ...idempotencyMigration, version: 1 },
+            { ...ledgerMigration, version: 2 },
+            { ...authSessionsMigration, version: 3 },
+          ]);
+
+          // 2. postTransfer and settleMatch fail closed on D1 (supportsInteractiveTransactions = false)
+          yield* createLedgerAccount({ accountId: "a1", currency: "gold", initialBalance: 100n });
+          yield* createLedgerAccount({ accountId: "a2", currency: "gold", initialBalance: 0n });
+
+          const transferExit = yield* Effect.exit(
+            postTransfer({
+              idempotencyKey: "d1-tx-1",
+              currency: "gold",
+              kind: "trade",
+              legs: [
+                { accountId: "a1", amount: -10n },
+                { accountId: "a2", amount: 10n },
+              ],
+            }),
+          );
+          expect(
+            Exit.isFailure(transferExit) &&
+              transferExit.cause.reasons[0]?._tag === "Fail" &&
+              transferExit.cause.reasons[0].error instanceof LedgerValidationError,
+          ).toBe(true);
+
+          const settleExit = yield* Effect.exit(
+            settleMatch({
+              matchId: "m-d1-1",
+              currency: "gold",
+              legs: [
+                { accountId: "a1", amount: -10n },
+                { accountId: "a2", amount: 10n },
+              ],
+            }),
+          );
+          expect(
+            Exit.isFailure(settleExit) &&
+              settleExit.cause.reasons[0]?._tag === "Fail" &&
+              settleExit.cause.reasons[0].error instanceof LedgerValidationError,
+          ).toBe(true);
+
+          // 3. Cross-isolate expired pending lease steal: RETURNING check ensures ONLY ONE isolate runs effect!
+          yield* sql`
+            INSERT INTO takten_idempotency (
+              scope, idem_key, mode, state, request_hash, lease_epoch, owner_id,
+              pending_expires_at_ms, retention_until_ms, response_json, created_at_ms, updated_at_ms
+            ) VALUES (
+              'shop', 'steal-race', 'permanent_key', 'pending',
+              ${hashIdempotencyPayload("shop", "plr_1", '{"item":1}')},
+              1, 'dead-worker', ${nowMs - 1000}, NULL, NULL, ${nowMs - 5000}, ${nowMs - 5000}
+            )
+          `;
+        }).pipe(Effect.provide(isolateA)),
+      );
+
+      // Simulate two distinct Worker isolates racing to steal the expired pending lease simultaneously!
+      enableStealBarrier = true;
+      let sideEffectExecutions = 0;
+      const runSteal = (ownerId: string) =>
+        executeIdempotent({
+          mode: "permanent_key",
+          scope: "shop",
+          key: "steal-race",
+          principal: "plr_1",
+          payloadCanonical: '{"item":1}',
+          ownerId,
+          encodeResult: (v: { readonly winner: string }) => JSON.stringify(v),
+          decodeResult: (s) => JSON.parse(s) as { readonly winner: string },
+          effect: Effect.sync(() => {
+            sideEffectExecutions += 1;
+            return { winner: ownerId };
+          }),
+        });
+
+      const [stealA, stealB] = await Effect.runPromise(
+        Effect.all(
+          [
+            Effect.exit(runSteal("isolate-A").pipe(Effect.provide(isolateA))),
+            Effect.exit(runSteal("isolate-B").pipe(Effect.provide(isolateB))),
+          ],
+          { concurrency: "unbounded" },
+        ),
+      );
+
+      const stealSuccesses = [stealA, stealB].filter(Exit.isSuccess);
+      const stealFailures = [stealA, stealB].filter(Exit.isFailure);
+      expect(stealSuccesses).toHaveLength(1);
+      expect(stealFailures).toHaveLength(1);
+      expect(sideEffectExecutions).toBe(1);
+      const loserReason = stealFailures[0]!.cause.reasons[0];
+      expect(
+        loserReason?._tag === "Fail" && loserReason.error instanceof IdempotencyInFlightError,
+      ).toBe(true);
+
+      // 4. Cross-isolate refreshSession rotation on D1: session_epoch CAS + atomic batch allows ONLY ONE rotation!
+      const tokenAuth = createAccessTokenAuthority({
+        signingKeys: [{ kid: "k1", secret: Redacted.make("0123456789abcdef0123456789abcdef") }],
+      });
+      const issued = await Effect.runPromise(
+        Effect.gen(function* () {
+          const auth = yield* makeDbSessionAuthority({ accessTokenAuthority: tokenAuth });
+          return yield* auth.issueSession({
+            playerId: "plr_cf_auth",
+            provider: "guest",
+            providerSubject: "g_1",
+          });
+        }).pipe(Effect.provide(isolateA)),
+      );
+
+      const doRefresh = (layer: typeof isolateA) =>
+        Effect.gen(function* () {
+          const auth = yield* makeDbSessionAuthority({ accessTokenAuthority: tokenAuth });
+          return yield* auth.refreshSession(issued.refreshToken);
+        }).pipe(Effect.provide(layer));
+
+      enableRefreshBarrier = true;
+      const [refA, refB] = await Effect.runPromise(
+        Effect.all([Effect.exit(doRefresh(isolateA)), Effect.exit(doRefresh(isolateB))], {
+          concurrency: "unbounded",
+        }),
+      );
+      const refSuccesses = [refA, refB].filter(Exit.isSuccess);
+      const refFailures = [refA, refB].filter(Exit.isFailure);
+      expect(refSuccesses).toHaveLength(1);
+      expect(refFailures).toHaveLength(1);
+      const refFailReason = refFailures[0]!.cause.reasons[0];
+      expect(refFailReason?._tag === "Fail" && refFailReason.error instanceof Unauthorized).toBe(
+        true,
       );
     } finally {
       close();

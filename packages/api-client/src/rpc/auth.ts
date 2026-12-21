@@ -1,8 +1,17 @@
-import { Clock, Deferred, Effect, Exit, Layer } from "effect";
+import { Clock, Context, Deferred, Effect, Exit, Layer } from "effect";
 import { Headers } from "effect/http";
 import { type Rpc, type RpcGroup, RpcMiddleware, RpcSchema } from "effect/rpc";
 
 export const DEFAULT_ACCESS_REFRESH_LEEWAY_MS = 30_000;
+
+interface AttemptTokenBox {
+  token: string | undefined;
+}
+
+const AttemptTokenCapture = Context.Reference<AttemptTokenBox | undefined>(
+  "@takten/api-client/rpc/AttemptTokenCapture",
+  { defaultValue: () => undefined },
+);
 
 export interface SessionTokenPair {
   readonly accessToken: string;
@@ -94,6 +103,15 @@ export function createSingleFlightTokenManager<E = never>(
       }),
     );
 
+  const recordAttemptToken = (token: string | undefined): Effect.Effect<string | undefined> =>
+    Effect.gen(function* () {
+      const capture = yield* AttemptTokenCapture;
+      if (capture !== undefined) {
+        capture.token = token;
+      }
+      return token;
+    });
+
   const getValidAccessToken = (
     forceRefreshFromToken?: string,
   ): Effect.Effect<string | undefined, E> =>
@@ -105,15 +123,15 @@ export function createSingleFlightTokenManager<E = never>(
 
       const current = yield* controller.getTokens;
       if (current === undefined) {
-        return undefined;
+        return yield* recordAttemptToken(undefined);
       }
       const nowMs = yield* Clock.currentTimeMillis;
       if (nowMs + leewayMs >= current.accessExpiresAtMs) {
         const refreshed = yield* runSingleFlightRefresh(current.accessToken);
-        return refreshed?.accessToken;
+        return yield* recordAttemptToken(refreshed?.accessToken);
       }
       lastAccessToken = current.accessToken;
-      return current.accessToken;
+      return yield* recordAttemptToken(current.accessToken);
     });
 
   return {
@@ -154,6 +172,10 @@ export function layerSplitTokenAuthClientMiddleware<Id extends RpcMiddleware.Any
   return RpcMiddleware.layerClient(tag, ({ request, next }) =>
     Effect.gen(function* () {
       const token = yield* manager.getValidAccessToken();
+      const capture = yield* AttemptTokenCapture;
+      if (capture !== undefined) {
+        capture.token = token;
+      }
       const nextHeaders =
         token !== undefined && token.length > 0
           ? Headers.set(request.headers, "authorization", `Bearer ${token}`)
@@ -192,7 +214,10 @@ export function wrapClientWithReactiveRefresh<
     wrapped[tag] = (payload: unknown, options?: unknown) =>
       Effect.gen(function* () {
         const beforeToken = manager.getLastIssuedAccessToken();
-        const firstExit = yield* Effect.exit(fn(payload, options));
+        const capture: AttemptTokenBox = { token: undefined };
+        const firstExit = yield* Effect.exit(
+          Effect.provideService(fn(payload, options), AttemptTokenCapture, capture),
+        );
         if (Exit.isSuccess(firstExit)) {
           return firstExit.value;
         }
@@ -200,8 +225,10 @@ export function wrapClientWithReactiveRefresh<
         if (errOpt._tag === "None" || !isExpiredUnauthorizedError(errOpt.value)) {
           return yield* Exit.failCause(firstExit.cause);
         }
-        // Single-flight refresh keyed on the stale token that failed, then retry unary call once
-        const refreshed = yield* manager.getValidAccessToken(beforeToken ?? "__force_refresh__");
+        // Single-flight refresh keyed on the exact access token actually attached to this attempt
+        // (avoids cold-start clock-skew skip and concurrent double-refresh races), then retry once.
+        const staleToken = capture.token ?? beforeToken ?? manager.getLastIssuedAccessToken();
+        const refreshed = yield* manager.getValidAccessToken(staleToken ?? "__force_refresh__");
         if (refreshed === undefined) {
           return yield* Exit.failCause(firstExit.cause);
         }

@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { Effect, Exit, Schema } from "effect";
 
-import { inMemoryRedisLayer } from "./redis";
+import {
+  evaluateSplitRoomLuaInMemory,
+  executeInMemoryRedisCommand,
+  inMemoryRedisLayer,
+} from "./testing";
 import {
   SplitTicketUnavailableError,
   CLAIM_ROOM_LEASE_LUA,
-  evaluateSplitRoomLuaInMemory,
   issueSplitRoomJoinTicket,
 } from "./split";
 import { createTicketAuthority } from "./tickets";
@@ -225,7 +228,6 @@ describe("@takten/server u64 codecs, 5-tuple tickets, and electing 503 gate", ()
         }
 
         // 2. Claim -> state = "electing" -> 503 MUST forbid ticket issuance!
-        const { executeInMemoryRedisCommand } = yield* Effect.promise(() => import("./redis"));
         const luaRes = evaluateSplitRoomLuaInMemory(
           CLAIM_ROOM_LEASE_LUA,
           state,

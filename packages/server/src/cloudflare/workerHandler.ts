@@ -2,7 +2,21 @@ import { Context, Effect, Layer, type Scope } from "effect";
 import { HttpEffect, HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 
 import { DEFAULT_MAX_BODY_BYTES, NoStoreMiddleware, maxBodySizeMiddleware } from "../http";
-import type { BunRpcSocketLike, TaktenRpcServerHandle } from "../rpc";
+import { matchRoomRoutePath } from "../roomRuntime";
+import {
+  type BunRpcSocketLike,
+  type ConnBudgetOptions,
+  type ConnBudgetService,
+  DEFAULT_SERVER_MAX_INBOUND_FRAME_BYTES,
+  type SharedRpcBudgetSlot,
+  SharedRpcBudgets,
+  type StreamLeaseRegistryService,
+  type TaktenRpcServerHandle,
+  type WorkBudgetOptions,
+  type WorkBudgetService,
+  createConnBudget,
+  createWorkBudget,
+} from "../rpc";
 import type {
   CfDurableObjectNamespace,
   CfExecutionContext,
@@ -34,6 +48,11 @@ export type WorkerRpcServerInput<Env> =
       ctx: CfExecutionContext,
     ) => Effect.Effect<TaktenRpcServerHandle, unknown, Scope.Scope>);
 
+export const DEFAULT_WORKER_RPC_WS_MAX_OUTBOUND_FRAME_BYTES =
+  DEFAULT_SERVER_MAX_INBOUND_FRAME_BYTES;
+export const DEFAULT_WORKER_RPC_WS_MAX_OUTBOUND_BYTES = 4 * 1_048_576;
+export const DEFAULT_WORKER_RPC_WS_MAX_OUTBOUND_FRAMES = 512;
+
 export interface WorkerHandlerOptions<Env = CfWorkerEnv> {
   /** Health probe route path (default `"/healthz"`). Always returns `Cache-Control: no-store`. */
   readonly healthPath?: string;
@@ -60,6 +79,29 @@ export interface WorkerHandlerOptions<Env = CfWorkerEnv> {
   readonly rpcPrefix?: string;
   /** Effect `TaktenRpcServerHandle` (static or scoped factory) mounted at `rpcPrefix`. */
   readonly rpcServer?: WorkerRpcServerInput<Env>;
+  /** Shared isolate-level RPC connection budget for factory `rpcServer` deployments. */
+  readonly rpcConnBudget?: ConnBudgetService;
+  /** Options for the shared isolate-level RPC connection budget. */
+  readonly rpcConnBudgetOptions?: ConnBudgetOptions;
+  /** Shared isolate-level RPC work budget for factory `rpcServer` deployments. */
+  readonly rpcWorkBudget?: WorkBudgetService;
+  /** Options for the shared isolate-level RPC work budget. */
+  readonly rpcWorkBudgetOptions?: WorkBudgetOptions;
+  /** Shared isolate-level RPC stream lease registry for factory `rpcServer` deployments. */
+  readonly rpcStreamLeaseRegistry?: StreamLeaseRegistryService;
+  /** Maximum single outbound WebSocket RPC frame size in bytes (default `1 MiB`). */
+  readonly maxRpcWsOutboundFrameBytes?: number;
+  /** Maximum cumulative outbound WebSocket RPC bytes per flush window before closing slow peers (default `4 MiB`). */
+  readonly maxRpcWsOutboundBytes?: number;
+  /** Maximum outbound WebSocket RPC frames per flush window before closing slow peers (default `512`). */
+  readonly maxRpcWsOutboundFrames?: number;
+  /**
+   * Whether to fall back to the first `x-forwarded-for` entry when `cf-connecting-ip` is absent.
+   * Disabled (`false`) by default because `x-forwarded-for` is client-spoofable unless behind a trusted proxy.
+   */
+  readonly trustForwardedFor?: boolean;
+  /** Optional custom client IP resolver (takes precedence over `cf-connecting-ip`). */
+  readonly resolveClientIp?: (request: Request) => string;
   /** Custom async RPC handler escape hatch if not using `rpcServer`. */
   readonly rpcHandler?: (request: Request, env: Env, ctx: CfExecutionContext) => Promise<Response>;
   /** Path prefix for authoritative room WebSocket upgrades forwarded to Durable Objects (default `"/rooms"`). */
@@ -106,26 +148,7 @@ function matchesPrefix(pathname: string, prefix: string): boolean {
   return pathname === prefix || pathname.startsWith(`${prefix}/`);
 }
 
-/**
- * Extracts a room ID from either `<wsPrefix>/:roomId` or `<wsPrefix>/:roomId/ws`.
- * Returns `undefined` if the path does not match or contains nested/empty segments.
- */
-export function matchRoomRoutePath(pathname: string, wsPrefix: string): string | undefined {
-  const norm = normalizePrefix(wsPrefix);
-  const start = norm === "/" ? "/" : `${norm}/`;
-  if (!pathname.startsWith(start)) return undefined;
-  let rest = pathname.slice(start.length);
-  if (rest.endsWith("/ws")) {
-    rest = rest.slice(0, -3);
-  }
-  if (rest.length === 0 || rest.includes("/")) return undefined;
-  try {
-    const decoded = decodeURIComponent(rest);
-    return decoded.length > 0 && !decoded.includes("/") ? decoded : undefined;
-  } catch {
-    return undefined;
-  }
-}
+export { matchRoomRoutePath };
 
 function createDefaultWebSocketPair(): readonly [CfWebSocket, CfWebSocket] {
   const Ctor = (globalThis as { readonly WebSocketPair?: new () => CfWebSocketPair }).WebSocketPair;
@@ -177,9 +200,13 @@ class ScopedRpcHolder extends Context.Service<ScopedRpcHolder, TaktenRpcServerHa
  */
 async function acquireScopedRpcServer(
   effect: Effect.Effect<TaktenRpcServerHandle, unknown, Scope.Scope>,
+  sharedBudgets: SharedRpcBudgetSlot,
 ): Promise<{ readonly handle: TaktenRpcServerHandle; readonly dispose: () => Promise<void> }> {
   let captured: TaktenRpcServerHandle | undefined;
-  const layer = Layer.effect(ScopedRpcHolder, effect);
+  const layer = Layer.effect(
+    ScopedRpcHolder,
+    Effect.provideService(effect, SharedRpcBudgets, sharedBudgets),
+  );
   const web = HttpEffect.toWebHandlerLayerWith(layer, {
     toHandler: (ctx) => {
       captured = Context.get(ctx, ScopedRpcHolder);
@@ -198,19 +225,43 @@ async function acquireScopedRpcServer(
   };
 }
 
+const utf8Encoder = new TextEncoder();
+
+function resolveRpcClientIp(
+  request: Request,
+  options: {
+    readonly trustForwardedFor: boolean;
+    readonly resolveClientIp?: (request: Request) => string;
+  },
+): string {
+  if (options.resolveClientIp !== undefined) {
+    const custom = options.resolveClientIp(request).trim();
+    if (custom.length > 0) return custom;
+  }
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp && cfIp.length > 0) return cfIp;
+  if (options.trustForwardedFor) {
+    const xff = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    if (xff && xff.length > 0) return xff;
+  }
+  return "unknown";
+}
+
 function handleRpcWebSocketUpgrade(
   request: Request,
   rpcServer: TaktenRpcServerHandle,
   options: {
     readonly webSocketPairFactory: () => readonly [CfWebSocket, CfWebSocket];
     readonly createUpgradeResponse: (clientSocket: CfWebSocket, headers: Headers) => Response;
+    readonly trustForwardedFor: boolean;
+    readonly resolveClientIp?: (request: Request) => string;
+    readonly maxOutboundFrameBytes: number;
+    readonly maxOutboundBytes: number;
+    readonly maxOutboundFrames: number;
     readonly onClosed?: () => void;
   },
 ): Response {
-  const clientIp =
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "127.0.0.1";
+  const clientIp = resolveRpcClientIp(request, options);
 
   let serverSocket: CfWebSocket | undefined;
   const acq = rpcServer.connBudget.acquireUpgradePermitSync({
@@ -248,6 +299,28 @@ function handleRpcWebSocketUpgrade(
   serverSocket = srvSocket;
   srvSocket.accept?.();
 
+  let closed = false;
+  let outboundBytesInWindow = 0;
+  let outboundFramesInWindow = 0;
+  let resetTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearResetTimer = () => {
+    if (resetTimer !== undefined) {
+      clearTimeout(resetTimer);
+      resetTimer = undefined;
+    }
+  };
+
+  const scheduleWindowReset = () => {
+    if (resetTimer !== undefined || closed) return;
+    resetTimer = setTimeout(() => {
+      resetTimer = undefined;
+      outboundBytesInWindow = 0;
+      outboundFramesInWindow = 0;
+    }, 0);
+    (resetTimer as { unref?: () => void }).unref?.();
+  };
+
   const bunLikeSocket: BunRpcSocketLike = {
     data: {
       kind: "takten-rpc-ws",
@@ -255,6 +328,37 @@ function handleRpcWebSocketUpgrade(
       permit: acq.permit,
     },
     send(data) {
+      if (closed) return;
+      const frameBytes =
+        typeof data === "string" ? utf8Encoder.encode(data).byteLength : data.byteLength;
+      if (frameBytes > options.maxOutboundFrameBytes) {
+        try {
+          srvSocket.close(1009, "Outbound RPC frame exceeds limit");
+        } catch {
+          // Ignore already-closed socket
+        }
+        finalizeClose(1009, "Outbound RPC frame exceeds limit");
+        return;
+      }
+      const buffered = (srvSocket as { readonly bufferedAmount?: number }).bufferedAmount;
+      const effectiveBuffered =
+        typeof buffered === "number" && Number.isFinite(buffered) ? buffered : 0;
+      if (
+        outboundFramesInWindow + 1 > options.maxOutboundFrames ||
+        outboundBytesInWindow + frameBytes > options.maxOutboundBytes ||
+        effectiveBuffered + frameBytes > options.maxOutboundBytes
+      ) {
+        try {
+          srvSocket.close(1008, "Outbound RPC backpressure limit exceeded");
+        } catch {
+          // Ignore already-closed socket
+        }
+        finalizeClose(1008, "Outbound RPC backpressure limit exceeded");
+        return;
+      }
+      outboundFramesInWindow += 1;
+      outboundBytesInWindow += frameBytes;
+      scheduleWindowReset();
       srvSocket.send(data);
     },
     close(code, reason) {
@@ -262,10 +366,10 @@ function handleRpcWebSocketUpgrade(
     },
   };
 
-  let closed = false;
   const finalizeClose = (code?: number, reason?: string) => {
     if (closed) return;
     closed = true;
+    clearResetTimer();
     rpcServer.wsHandlers.close(bunLikeSocket, code, reason);
     options.onClosed?.();
   };
@@ -290,7 +394,12 @@ function handleRpcWebSocketUpgrade(
     },
   );
   srvSocket.addEventListener?.("error", () => {
-    finalizeClose(1006, "websocket error");
+    try {
+      srvSocket.close(1011, "websocket error");
+    } catch {
+      // Ignore already-closed socket
+    }
+    finalizeClose(1011, "websocket error");
   });
 
   rpcServer.wsHandlers.open(bunLikeSocket);
@@ -321,6 +430,30 @@ export function createWorkerHandler<Env = CfWorkerEnv>(
   const disableLogger = options.disableLogger ?? true;
   const webSocketPairFactory = options.webSocketPairFactory ?? createDefaultWebSocketPair;
   const createUpgradeResponse = options.createUpgradeResponse ?? createDefaultUpgradeResponse;
+  const trustForwardedFor = options.trustForwardedFor ?? false;
+  const maxRpcWsOutboundFrameBytes =
+    options.maxRpcWsOutboundFrameBytes ?? DEFAULT_WORKER_RPC_WS_MAX_OUTBOUND_FRAME_BYTES;
+  const maxRpcWsOutboundBytes =
+    options.maxRpcWsOutboundBytes ?? DEFAULT_WORKER_RPC_WS_MAX_OUTBOUND_BYTES;
+  const maxRpcWsOutboundFrames =
+    options.maxRpcWsOutboundFrames ?? DEFAULT_WORKER_RPC_WS_MAX_OUTBOUND_FRAMES;
+
+  // Hoisted isolate-level RPC budgets so factory-constructed per-request RPC servers share DoS caps.
+  const isolateRpcBudgets: SharedRpcBudgetSlot = {
+    ...(options.rpcConnBudget !== undefined
+      ? { connBudget: options.rpcConnBudget }
+      : options.rpcConnBudgetOptions !== undefined
+        ? { connBudget: createConnBudget(options.rpcConnBudgetOptions) }
+        : {}),
+    ...(options.rpcWorkBudget !== undefined
+      ? { workBudget: options.rpcWorkBudget }
+      : options.rpcWorkBudgetOptions !== undefined
+        ? { workBudget: createWorkBudget(options.rpcWorkBudgetOptions) }
+        : {}),
+    ...(options.rpcStreamLeaseRegistry !== undefined
+      ? { streamLeaseRegistry: options.rpcStreamLeaseRegistry }
+      : {}),
+  };
 
   const baseMiddlewareLayer = Layer.mergeAll(
     NoStoreMiddleware,
@@ -394,12 +527,25 @@ export function createWorkerHandler<Env = CfWorkerEnv>(
       }
       if (options.rpcServer !== undefined) {
         const isWsUpgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+        const wsUpgradeOpts = {
+          webSocketPairFactory,
+          createUpgradeResponse,
+          trustForwardedFor,
+          ...(options.resolveClientIp !== undefined && {
+            resolveClientIp: options.resolveClientIp,
+          }),
+          maxOutboundFrameBytes: maxRpcWsOutboundFrameBytes,
+          maxOutboundBytes: maxRpcWsOutboundBytes,
+          maxOutboundFrames: maxRpcWsOutboundFrames,
+        };
         if (typeof options.rpcServer === "function") {
-          const acquired = await acquireScopedRpcServer(options.rpcServer(env, ctx));
+          const acquired = await acquireScopedRpcServer(
+            options.rpcServer(env, ctx),
+            isolateRpcBudgets,
+          );
           if (isWsUpgrade) {
             return handleRpcWebSocketUpgrade(request, acquired.handle, {
-              webSocketPairFactory,
-              createUpgradeResponse,
+              ...wsUpgradeOpts,
               onClosed: () => {
                 ctx.waitUntil(acquired.dispose());
               },
@@ -412,10 +558,7 @@ export function createWorkerHandler<Env = CfWorkerEnv>(
           }
         }
         if (isWsUpgrade) {
-          return handleRpcWebSocketUpgrade(request, options.rpcServer, {
-            webSocketPairFactory,
-            createUpgradeResponse,
-          });
+          return handleRpcWebSocketUpgrade(request, options.rpcServer, wsUpgradeOpts);
         }
         return await options.rpcServer.handleHttpRpcRequest(request);
       }

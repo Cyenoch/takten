@@ -278,7 +278,7 @@ export const executeIdempotent = <A, E, R>(
           ) {
             const nextEpoch = existingEpoch + 1n;
             const nextRetention = nowMs + input.policy.idempotencyTtlMs;
-            yield* sql`
+            const reclaimed = yield* sql<{ readonly lease_epoch: unknown }>`
               UPDATE takten_idempotency
               SET state = 'pending',
                   request_hash = ${requestHash},
@@ -288,8 +288,18 @@ export const executeIdempotent = <A, E, R>(
                   retention_until_ms = ${nextRetention},
                   response_json = NULL,
                   updated_at_ms = ${nowMs}
-              WHERE scope = ${input.scope} AND idem_key = ${input.key}
+              WHERE scope = ${input.scope}
+                AND idem_key = ${input.key}
+                AND lease_epoch = ${existingEpoch}
+              RETURNING lease_epoch
             `;
+            if (reclaimed.length === 0) {
+              return yield* new IdempotencyInFlightError({
+                scope: input.scope,
+                key: input.key,
+                retryAfterMs: 50,
+              });
+            }
             return { _tag: "claimed", leaseEpoch: nextEpoch } as const;
           }
 
@@ -339,9 +349,9 @@ export const executeIdempotent = <A, E, R>(
             });
           }
 
-          // Expired pending lease -> steal with bumped lease_epoch
+          // Expired pending lease -> steal with atomic CAS + RETURNING verification so concurrent isolates cannot double-steal
           const nextEpoch = existingEpoch + 1n;
-          yield* sql`
+          const stolen = yield* sql<{ readonly lease_epoch: unknown }>`
             UPDATE takten_idempotency
             SET lease_epoch = ${nextEpoch},
                 owner_id = ${input.ownerId},
@@ -351,7 +361,15 @@ export const executeIdempotent = <A, E, R>(
               AND idem_key = ${input.key}
               AND state = 'pending'
               AND lease_epoch = ${existingEpoch}
+            RETURNING lease_epoch
           `;
+          if (stolen.length === 0) {
+            return yield* new IdempotencyInFlightError({
+              scope: input.scope,
+              key: input.key,
+              retryAfterMs: 50,
+            });
+          }
           return { _tag: "claimed", leaseEpoch: nextEpoch } as const;
         }
 

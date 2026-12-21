@@ -96,6 +96,7 @@ export {
   computeMigrationChecksum,
   runMigrations,
 } from "./migrator";
+export { runNonBlockingDeadline, runPgBudgetedConn } from "./pgBudgetedConn";
 export { makeCompilerPg } from "./pgCompiler";
 export {
   type MigrationDialect,

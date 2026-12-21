@@ -1,3 +1,32 @@
+export { claimAndPromoteSplitRoom, issueSplitRoomJoinTicket } from "./coordinator";
+export {
+  type SplitFencePrecheckResult,
+  type SplitFenceStore,
+  createSplitFenceStore,
+} from "./fenceStore";
+export {
+  CLAIM_ROOM_LEASE_LUA,
+  ISSUE_SPLIT_TICKET_BY_ROOM_LUA,
+  ISSUE_SPLIT_TICKET_CHECK_LUA,
+  LUA_U64_HELPERS,
+  MAX_PG_BIGINT_STR,
+  MAX_SAFE_INT_MS_STR,
+  PROMOTE_ELECTING_TO_ACTIVE_LUA,
+  RELEASE_ROOM_LEASE_LUA,
+  RENEW_ROOM_LEASE_LUA,
+  claimRoomLeaseScript,
+  issueSplitTicketByRoomScript,
+  issueSplitTicketCheckScript,
+  promoteElectingToActiveScript,
+  releaseRoomLeaseScript,
+  renewRoomLeaseScript,
+} from "./luaScripts";
+export { splitRoomMigration } from "./migrations";
+export {
+  type SnapshotPinHandle,
+  acquireSnapshotPin,
+  markUnpinnedSupersededSnapshotsForGc,
+} from "./snapshotPins";
 export {
   type ActiveSplitRoomHandle,
   type ClaimAndPromoteRoomOptions,
@@ -14,34 +43,10 @@ export {
   DEFAULT_RENEW_INTERVAL_MS,
   DEFAULT_SNAPSHOT_GC_GRACE_MS,
   type PromotingMountContext,
-  type SnapshotPinHandle,
   SplitRoomLeaseError,
   type SplitRoomLeaseTuple,
   type SplitRoomPhase,
   SplitTicketUnavailableError,
   type StagedHello,
   WS_CLOSE_SERVICE_RESTART,
-  acquireSnapshotPin,
-  claimAndPromoteSplitRoom,
-  issueSplitRoomJoinTicket,
-  markUnpinnedSupersededSnapshotsForGc,
-  splitRoomMigration,
-} from "./coordinator";
-export {
-  CLAIM_ROOM_LEASE_LUA,
-  ISSUE_SPLIT_TICKET_BY_ROOM_LUA,
-  ISSUE_SPLIT_TICKET_CHECK_LUA,
-  LUA_U64_HELPERS,
-  MAX_PG_BIGINT_STR,
-  MAX_SAFE_INT_MS_STR,
-  PROMOTE_ELECTING_TO_ACTIVE_LUA,
-  RELEASE_ROOM_LEASE_LUA,
-  RENEW_ROOM_LEASE_LUA,
-  claimRoomLeaseScript,
-  evaluateSplitRoomLuaInMemory,
-  issueSplitTicketByRoomScript,
-  issueSplitTicketCheckScript,
-  promoteElectingToActiveScript,
-  releaseRoomLeaseScript,
-  renewRoomLeaseScript,
-} from "./luaScripts";
+} from "./types";

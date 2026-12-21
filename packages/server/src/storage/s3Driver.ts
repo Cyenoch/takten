@@ -1,4 +1,4 @@
-import { CryptoHasher, S3Client } from "bun";
+import { CryptoHasher, S3Client, XML } from "bun";
 import { Effect, Redacted } from "effect";
 
 import {
@@ -90,42 +90,134 @@ function escapeXml(str: string): string {
     .replaceAll("'", "&apos;");
 }
 
-function unescapeXml(str: string): string {
-  return str.replace(
-    /&(quot|apos|lt|gt|amp|#x[0-9a-fA-F]{1,6}|#[0-9]{1,7});/g,
-    (full, ent: string) => {
-      switch (ent) {
-        case "quot":
-          return '"';
-        case "apos":
-          return "'";
-        case "lt":
-          return "<";
-        case "gt":
-          return ">";
-        case "amp":
-          return "&";
-        default: {
-          const cp = ent.startsWith("#x")
-            ? Number.parseInt(ent.slice(2), 16)
-            : Number.parseInt(ent.slice(1), 10);
-          return Number.isInteger(cp) &&
-            cp >= 0x09 &&
-            cp <= 0x10ffff &&
-            (cp < 0xd800 || cp > 0xdfff)
-            ? String.fromCodePoint(cp)
-            : full;
-        }
-      }
-    },
-  );
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
 }
 
-function extractXmlTag(xml: string, tag: string): string | undefined {
-  const re = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`);
-  const m = re.exec(xml);
-  const raw = m?.[1]?.trim();
-  return raw !== undefined ? unescapeXml(raw) : undefined;
+function hasDisallowedHeaderValueChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function xmlText(node: unknown): string | undefined {
+  if (typeof node === "string") {
+    const trimmed = node.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (typeof node === "number" || typeof node === "boolean") {
+    return String(node);
+  }
+  if (isRecord(node) && typeof node["#text"] === "string") {
+    const trimmed = node["#text"].trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  return undefined;
+}
+
+function parseS3Xml(xml: string, operation: string): Record<string, unknown> {
+  const trimmed = xml.trim();
+  if (trimmed.length === 0) {
+    throw new StorageError({
+      operation,
+      reason: "MULTIPART_XML_ERROR",
+      detail: "Empty S3 XML response",
+    });
+  }
+  try {
+    const parsed: unknown = XML.parse(trimmed);
+    if (!isRecord(parsed)) {
+      throw new StorageError({
+        operation,
+        reason: "MULTIPART_XML_ERROR",
+        detail: "Unexpected S3 XML root structure",
+      });
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof StorageError) throw err;
+    throw new StorageError({
+      operation,
+      reason: "MULTIPART_XML_ERROR",
+      detail: `Failed to parse S3 XML response: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
+
+function tryParseS3Xml(xml: string): Record<string, unknown> | undefined {
+  const trimmed = xml.trim();
+  if (trimmed.length === 0) return undefined;
+  try {
+    const parsed: unknown = XML.parse(trimmed);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractS3ErrorCode(parsed: Record<string, unknown> | undefined): string | undefined {
+  if (parsed === undefined) return undefined;
+  const errNode = parsed.Error;
+  if (!isRecord(errNode)) return undefined;
+  return xmlText(errNode.Code);
+}
+
+function assertValidSigV4Config(input: {
+  readonly region: string;
+  readonly accessKeyId: string;
+  readonly host: string;
+  readonly sessionToken: string | undefined;
+}): void {
+  if (input.host.length === 0 || hasControlOrSpace(input.host)) {
+    throw new StorageError({
+      operation: "createBunS3StorageDriver",
+      reason: "INVALID_KEY",
+      detail:
+        "Invalid S3 endpoint host: must be non-empty without whitespace or control characters",
+    });
+  }
+  if (input.region.length === 0 || input.region.includes("/") || hasControlOrSpace(input.region)) {
+    throw new StorageError({
+      operation: "createBunS3StorageDriver",
+      reason: "INVALID_KEY",
+      detail:
+        "Invalid S3 region: must be non-empty without slashes, whitespace, or control characters",
+    });
+  }
+  if (
+    input.accessKeyId.length === 0 ||
+    input.accessKeyId.includes("/") ||
+    hasControlOrSpace(input.accessKeyId)
+  ) {
+    throw new StorageError({
+      operation: "createBunS3StorageDriver",
+      reason: "INVALID_KEY",
+      detail:
+        "Invalid S3 accessKeyId: must be non-empty without slashes, whitespace, or control characters",
+    });
+  }
+  if (input.sessionToken !== undefined) {
+    if (
+      input.sessionToken.trim().length === 0 ||
+      hasDisallowedHeaderValueChar(input.sessionToken)
+    ) {
+      throw new StorageError({
+        operation: "createBunS3StorageDriver",
+        reason: "INVALID_KEY",
+        detail: "Invalid S3 sessionToken: must be non-empty without CR/LF or control characters",
+      });
+    }
+  }
 }
 
 const VALID_S3_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -191,10 +283,17 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
   const secretAccessKey = Redacted.isRedacted(config.secretAccessKey)
     ? Redacted.value(config.secretAccessKey)
     : config.secretAccessKey;
-  const sessionToken =
+  const rawSessionToken =
     config.sessionToken !== undefined ? Redacted.value(config.sessionToken) : undefined;
   const region = config.region ?? "us-east-1";
   const endpointBase = new URL(config.endpoint);
+  assertValidSigV4Config({
+    region,
+    accessKeyId,
+    host: endpointBase.host,
+    sessionToken: rawSessionToken,
+  });
+  const sessionToken = rawSessionToken?.trim();
   const fetchFn = config.fetchOverride ?? fetch;
 
   const s3 = new S3Client({
@@ -251,14 +350,26 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
       ["x-amz-date", isoBasic],
     ];
     if (input.contentType !== undefined) {
-      headerPairs.push(["content-type", input.contentType]);
+      if (
+        input.contentType.trim().length === 0 ||
+        hasDisallowedHeaderValueChar(input.contentType)
+      ) {
+        throw new StorageError({
+          operation: input.operation,
+          reason: "INVALID_KEY",
+          detail: "Invalid S3 contentType: must be non-empty without CR/LF or control characters",
+        });
+      }
+      headerPairs.push(["content-type", input.contentType.trim().replace(/[ \t]+/g, " ")]);
     }
     if (sessionToken !== undefined) {
-      headerPairs.push(["x-amz-security-token", sessionToken]);
+      headerPairs.push(["x-amz-security-token", sessionToken.replace(/[ \t]+/g, " ")]);
     }
     headerPairs.sort((a, b) => (a[0] < b[0] ? -1 : 1));
 
-    const canonicalHeaders = headerPairs.map(([k, v]) => `${k}:${v.trim()}\n`).join("");
+    const canonicalHeaders = headerPairs
+      .map(([k, v]) => `${k}:${v.trim().replace(/[ \t]+/g, " ")}\n`)
+      .join("");
     const signedHeaders = headerPairs.map(([k]) => k).join(";");
 
     const canonicalRequest = [
@@ -418,14 +529,26 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
             contentType,
           });
           const xml = await readBoundedXmlText(res, "createMultipartUpload");
-          if (res.status < 200 || res.status >= 300 || xml.includes("<Error>")) {
+          if (res.status < 200 || res.status >= 300) {
             throw new StorageError({
               operation: "createMultipartUpload",
               reason: "MULTIPART_XML_ERROR",
               detail: `CreateMultipartUpload failed (HTTP ${res.status})`,
             });
           }
-          const uploadId = extractXmlTag(xml, "UploadId");
+          const parsed = parseS3Xml(xml, "createMultipartUpload");
+          if (parsed.Error !== undefined) {
+            const code = extractS3ErrorCode(parsed) ?? `HTTP_${res.status}`;
+            throw new StorageError({
+              operation: "createMultipartUpload",
+              reason: "MULTIPART_XML_ERROR",
+              detail: `CreateMultipartUpload failed (${code})`,
+            });
+          }
+          const resultNode = isRecord(parsed.InitiateMultipartUploadResult)
+            ? parsed.InitiateMultipartUploadResult
+            : parsed;
+          const uploadId = xmlText(resultNode.UploadId);
           if (!uploadId) {
             throw new StorageError({
               operation: "createMultipartUpload",
@@ -509,15 +632,22 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
           });
           // Critical S3/RustFS contract: CompleteMultipartUpload can return HTTP 200 OK with `<Error>` in XML body!
           const xml = await readBoundedXmlText(res, "completeMultipartUpload");
-          if (res.status < 200 || res.status >= 300 || xml.includes("<Error>")) {
-            const code = extractXmlTag(xml, "Code") ?? `HTTP_${res.status}`;
+          const parsed =
+            res.status >= 200 && res.status < 300
+              ? parseS3Xml(xml, "completeMultipartUpload")
+              : tryParseS3Xml(xml);
+          if (res.status < 200 || res.status >= 300 || parsed?.Error !== undefined) {
+            const code = extractS3ErrorCode(parsed) ?? `HTTP_${res.status}`;
             throw new StorageError({
               operation: "completeMultipartUpload",
               reason: "MULTIPART_XML_ERROR",
               detail: `CompleteMultipartUpload failed (${code})`,
             });
           }
-          const etag = extractXmlTag(xml, "ETag");
+          const resultNode = isRecord(parsed?.CompleteMultipartUploadResult)
+            ? parsed.CompleteMultipartUploadResult
+            : parsed;
+          const etag = resultNode !== undefined ? xmlText(resultNode.ETag) : undefined;
           if (!etag) {
             throw new StorageError({
               operation: "completeMultipartUpload",
@@ -551,7 +681,8 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
             return;
           }
           const xml = await readBoundedXmlText(res, "abortMultipartUpload");
-          if (xml.includes("NoSuchUpload")) {
+          const parsed = tryParseS3Xml(xml);
+          if (extractS3ErrorCode(parsed) === "NoSuchUpload") {
             return;
           }
           throw new StorageError({
@@ -589,22 +720,39 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
             query,
           });
           const xml = await readBoundedXmlText(res, "listMultipartUploads");
-          if (res.status < 200 || res.status >= 300 || xml.includes("<Error>")) {
+          if (res.status < 200 || res.status >= 300) {
             throw new StorageError({
               operation: "listMultipartUploads",
               reason: "UPSTREAM_ERROR",
               detail: `ListMultipartUploads returned HTTP ${res.status}`,
             });
           }
+          const parsed = parseS3Xml(xml, "listMultipartUploads");
+          if (parsed.Error !== undefined) {
+            const code = extractS3ErrorCode(parsed) ?? `HTTP_${res.status}`;
+            throw new StorageError({
+              operation: "listMultipartUploads",
+              reason: "UPSTREAM_ERROR",
+              detail: `ListMultipartUploads failed (${code})`,
+            });
+          }
+
+          const resultNode = isRecord(parsed.ListMultipartUploadsResult)
+            ? parsed.ListMultipartUploadsResult
+            : parsed;
+          const rawUploads = resultNode.Upload;
+          const uploadNodes = Array.isArray(rawUploads)
+            ? rawUploads
+            : rawUploads !== undefined
+              ? [rawUploads]
+              : [];
 
           const uploads: Array<S3ListedMultipartUpload> = [];
-          const uploadBlockRe = /<Upload>([\s\S]*?)<\/Upload>/g;
-          let match: RegExpExecArray | null;
-          while ((match = uploadBlockRe.exec(xml)) !== null) {
-            const block = match[1]!;
-            const key = extractXmlTag(block, "Key");
-            const uploadId = extractXmlTag(block, "UploadId");
-            const initiatedStr = extractXmlTag(block, "Initiated");
+          for (const node of uploadNodes) {
+            if (!isRecord(node)) continue;
+            const key = xmlText(node.Key);
+            const uploadId = xmlText(node.UploadId);
+            const initiatedStr = xmlText(node.Initiated);
             if (key && uploadId) {
               const parsedTs = initiatedStr ? Date.parse(initiatedStr) : Date.now();
               uploads.push({
@@ -615,9 +763,9 @@ export function createBunS3StorageDriver(config: S3StorageConfig): S3StorageDriv
             }
           }
 
-          const isTruncated = extractXmlTag(xml, "IsTruncated")?.toLowerCase() === "true";
-          const nextKeyMarker = extractXmlTag(xml, "NextKeyMarker");
-          const nextUploadIdMarker = extractXmlTag(xml, "NextUploadIdMarker");
+          const isTruncated = xmlText(resultNode.IsTruncated)?.toLowerCase() === "true";
+          const nextKeyMarker = xmlText(resultNode.NextKeyMarker);
+          const nextUploadIdMarker = xmlText(resultNode.NextUploadIdMarker);
 
           return {
             uploads,

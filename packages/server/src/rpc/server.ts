@@ -1,4 +1,4 @@
-import { Deferred, Effect, Exit, Fiber, FiberSet, Layer, Queue, Scope } from "effect";
+import { Context, Deferred, Effect, Exit, Fiber, FiberSet, Layer, Queue, Scope } from "effect";
 import {
   type Rpc,
   type RpcGroup,
@@ -158,6 +158,22 @@ const makeRequestTrackingOnRequest =
     });
   };
 
+export interface SharedRpcBudgetSlot {
+  connBudget?: ConnBudgetService;
+  workBudget?: WorkBudgetService;
+  streamLeaseRegistry?: StreamLeaseRegistryService;
+}
+
+/**
+ * Optional ambient isolate-level budget slot populated by multi-request hosts (such as Cloudflare Workers)
+ * so per-request `createTaktenRpcServer` factories share `ConnBudget`, `WorkBudget`, and `StreamLeaseRegistry`
+ * across requests instead of resetting DoS caps on every request.
+ */
+export const SharedRpcBudgets = Context.Reference<SharedRpcBudgetSlot | undefined>(
+  "@takten/server/rpc/SharedRpcBudgets",
+  { defaultValue: () => undefined },
+);
+
 export interface TaktenRpcServerOptions {
   readonly format?: "binary" | "json";
   readonly maxInboundFrameBytes?: number;
@@ -238,9 +254,22 @@ export const createTaktenRpcServer = <Rpcs extends Rpc.Any, RHandlers = never>(
     });
 
     const serverScope = yield* Scope.Scope;
-    const connBudget = options.connBudget ?? createConnBudget(options.connBudgetOptions);
-    const workBudget = options.workBudget ?? createWorkBudget(options.workBudgetOptions);
-    const streamLeaseRegistry = options.streamLeaseRegistry ?? createStreamLeaseRegistry();
+    const sharedBudgets = yield* SharedRpcBudgets;
+    const connBudget =
+      options.connBudget ??
+      (sharedBudgets !== undefined
+        ? (sharedBudgets.connBudget ??= createConnBudget(options.connBudgetOptions))
+        : createConnBudget(options.connBudgetOptions));
+    const workBudget =
+      options.workBudget ??
+      (sharedBudgets !== undefined
+        ? (sharedBudgets.workBudget ??= createWorkBudget(options.workBudgetOptions))
+        : createWorkBudget(options.workBudgetOptions));
+    const streamLeaseRegistry =
+      options.streamLeaseRegistry ??
+      (sharedBudgets !== undefined
+        ? (sharedBudgets.streamLeaseRegistry ??= createStreamLeaseRegistry())
+        : createStreamLeaseRegistry());
 
     const format = options.format ?? "binary";
     const wsSerializationLayer =
@@ -400,6 +429,13 @@ export const createTaktenRpcServer = <Rpcs extends Rpc.Any, RHandlers = never>(
         });
       }
 
+      if (req.signal?.aborted) {
+        return new Response(JSON.stringify({ error: "Client aborted request" }), {
+          status: 499,
+          headers: jsonHeaders,
+        });
+      }
+
       const contentLengthHeader = req.headers.get("content-length");
       if (contentLengthHeader !== null) {
         const parsedLen = Number(contentLengthHeader);
@@ -549,7 +585,28 @@ export const createTaktenRpcServer = <Rpcs extends Rpc.Any, RHandlers = never>(
           done,
         });
 
+        let aborted = false;
+        const abortSignal = req.signal;
+        const onAbort = () => {
+          aborted = true;
+          if (pendingHttpExchanges.delete(httpClientId)) {
+            Queue.offerUnsafe(httpExchangeDisconnects, httpClientId);
+          }
+          Deferred.doneUnsafe(done, Exit.succeed([]));
+        };
+
         try {
+          if (abortSignal !== undefined) {
+            if (abortSignal.aborted) {
+              onAbort();
+              return new Response(JSON.stringify({ error: "Client aborted request" }), {
+                status: 499,
+                headers: jsonHeaders,
+              });
+            }
+            abortSignal.addEventListener("abort", onAbort, { once: true });
+          }
+
           for (const r of validatedRequests) {
             Queue.offerUnsafe(httpExchangeInbound, {
               clientId: httpClientId,
@@ -558,12 +615,19 @@ export const createTaktenRpcServer = <Rpcs extends Rpc.Any, RHandlers = never>(
           }
 
           const responses = await runHttpEffect(Deferred.await(done));
+          if (aborted || abortSignal?.aborted) {
+            return new Response(JSON.stringify({ error: "Client aborted request" }), {
+              status: 499,
+              headers: jsonHeaders,
+            });
+          }
           const encodedOut = parser.encode(responses);
           return new Response(
             typeof encodedOut === "string" ? encodedOut : JSON.stringify(responses),
             { status: 200, headers: jsonHeaders },
           );
         } finally {
+          abortSignal?.removeEventListener("abort", onAbort);
           if (pendingHttpExchanges.delete(httpClientId)) {
             Queue.offerUnsafe(httpExchangeDisconnects, httpClientId);
           }
@@ -635,6 +699,15 @@ export const createTaktenRpcServer = <Rpcs extends Rpc.Any, RHandlers = never>(
       upgradeWebSocket: wrappedUpgradeWebSocket,
       wsHandlers: {
         open(ws: BunRpcSocketLike) {
+          if (ws.data.permit.isTimedOut()) {
+            try {
+              ws.close(4401, "Authentication timeout");
+            } catch {
+              // Ignore already-closed socket
+            }
+            wsProtocolHandle.onClose(ws, 4401, "Authentication timeout");
+            return;
+          }
           openSocketsByClient.set(ws.data.clientId, ws);
           wsProtocolHandle.onOpen(ws);
         },

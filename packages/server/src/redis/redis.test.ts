@@ -2,11 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { Deferred, Effect, Exit, Schema } from "effect";
 import { Redis } from "effect/persistence";
 
+import { inMemoryRedisLayer } from "../testing";
 import {
   RedisLockNotAcquiredError,
   acquireRedisLock,
   checkRedisRateLimit,
-  inMemoryRedisLayer,
   leaderboardPlayerStanding,
   leaderboardSubmitScore,
   leaderboardTopN,

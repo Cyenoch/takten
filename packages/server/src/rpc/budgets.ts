@@ -14,6 +14,7 @@ export interface ConnPermit {
   readonly ip: string;
   readonly markAuthenticated: (playerId: string) => void;
   readonly isAuthenticated: () => boolean;
+  readonly isTimedOut: () => boolean;
   readonly release: () => void;
 }
 
@@ -89,9 +90,11 @@ export function createConnBudget(options: ConnBudgetOptions = {}): ConnBudgetSer
 
       let authenticated = false;
       let released = false;
+      let timedOut = false;
 
       const timer = setTimeout(() => {
         if (released || authenticated) return;
+        timedOut = true;
         input.onUnauthedTimeout();
       }, unauthedTimeoutMs);
       (timer as { unref?: () => void }).unref?.();
@@ -100,12 +103,13 @@ export function createConnBudget(options: ConnBudgetOptions = {}): ConnBudgetSer
         clientId,
         ip: normalizedIp,
         markAuthenticated(_playerId) {
-          if (released || authenticated) return;
+          if (released || authenticated || timedOut) return;
           authenticated = true;
           unauthedConnections = Math.max(0, unauthedConnections - 1);
           clearTimeout(timer);
         },
         isAuthenticated: () => authenticated,
+        isTimedOut: () => timedOut,
         release() {
           if (released) return;
           released = true;

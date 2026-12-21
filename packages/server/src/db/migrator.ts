@@ -276,16 +276,38 @@ export const runMigrations = Effect.fn("TaktenDb.runMigrations")(function* (
       }
 
       const appliedVersions: Array<number> = [];
-      for (let i = existingRows.length; i < prepared.length; i += 1) {
-        const m = prepared[i]!;
-        for (const stmtText of m.statements) {
-          yield* sql.unsafe(stmtText);
+      if (!meta.supportsInteractiveTransactions) {
+        if (existingRows.length < prepared.length) {
+          const batchStatements: Array<ReturnType<typeof sql.unsafe>> = [];
+          for (let i = existingRows.length; i < prepared.length; i += 1) {
+            const m = prepared[i]!;
+            for (const stmtText of m.statements) {
+              batchStatements.push(sql.unsafe(stmtText));
+            }
+            batchStatements.push(
+              sql`
+                INSERT INTO takten_migration_checksums (version, name, checksum, applied_at_ms)
+                VALUES (${m.version}, ${m.name}, ${m.checksum}, ${dbNowMsFragment(sql, meta)})
+              `,
+            );
+            appliedVersions.push(m.version);
+          }
+          // Execute all pending DDL + checksum inserts in one atomic D1 db.batch([...]) transaction
+          // so any mid-migration failure rolls back completely instead of leaving half-applied DDL.
+          yield* sql.batch(batchStatements);
         }
-        yield* sql`
-          INSERT INTO takten_migration_checksums (version, name, checksum, applied_at_ms)
-          VALUES (${m.version}, ${m.name}, ${m.checksum}, ${dbNowMsFragment(sql, meta)})
-        `;
-        appliedVersions.push(m.version);
+      } else {
+        for (let i = existingRows.length; i < prepared.length; i += 1) {
+          const m = prepared[i]!;
+          for (const stmtText of m.statements) {
+            yield* sql.unsafe(stmtText);
+          }
+          yield* sql`
+            INSERT INTO takten_migration_checksums (version, name, checksum, applied_at_ms)
+            VALUES (${m.version}, ${m.name}, ${m.checksum}, ${dbNowMsFragment(sql, meta)})
+          `;
+          appliedVersions.push(m.version);
+        }
       }
 
       // Post-check alignment before COMMIT

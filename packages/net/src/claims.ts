@@ -2,7 +2,7 @@ import { i16, u32, u8, type ComponentSchema, type ComponentSnapshot } from "@tak
 
 import { MalformedMessage } from "./bytes";
 import { checkedInteger } from "./plugin";
-import type { WorldClient, WorldHost } from "./replication";
+import type { RoomFence, WorldClient, WorldHost } from "./replication";
 import { defineNetMessage, type NetMessage } from "./replicationPlugin";
 import type { Values } from "./schemaCodec";
 import { log } from "./session";
@@ -814,6 +814,22 @@ export function joinClaims<C extends ComponentSchema, R extends ComponentSchema>
   const joiningOutbox: Values[] = [];
   let nextSeq = 1;
   let closed = false;
+  let hasConnected = client.status === "playing" || client.status === "spectating";
+  let lastFence: RoomFence | undefined = hasConnected ? client.activeRoomFence : undefined;
+
+  const sameFence = (a: RoomFence | undefined, b: RoomFence | undefined): boolean =>
+    a === b ||
+    (a !== undefined &&
+      b !== undefined &&
+      a.roomId === b.roomId &&
+      a.fenceEpoch === b.fenceEpoch &&
+      a.roomIncarnation === b.roomIncarnation);
+
+  const resetClaimState = () => {
+    joiningOutbox.length = 0;
+    nextSeq = 1;
+    seenOrders.reset();
+  };
 
   const encodeClaimWire = (seq: number, claim: ClaimValues): Values => {
     const wire: Record<string, unknown> = { __seq: seq };
@@ -861,12 +877,20 @@ export function joinClaims<C extends ComponentSchema, R extends ComponentSchema>
   });
 
   const unsubEvents = client.onEvent((event) => {
-    if (event.type === "start") {
-      flushJoining();
+    if (event.type === "start" || event.type === "spectating") {
+      const currentFence = client.activeRoomFence;
+      if (hasConnected || (lastFence !== undefined && !sameFence(lastFence, currentFence))) {
+        resetClaimState();
+      }
+      hasConnected = true;
+      lastFence = currentFence;
+      if (event.type === "start") {
+        flushJoining();
+      }
     } else if (event.type === "lost") {
-      joiningOutbox.length = 0;
-      nextSeq = 1;
-      seenOrders.reset();
+      resetClaimState();
+      hasConnected = false;
+      lastFence = undefined;
     }
   });
 

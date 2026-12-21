@@ -158,6 +158,31 @@ test("enforces inbound websocket highWaterMark per connection", async () => {
   await until(() => started.rooms === 0, "room closes after inbound overflow");
 });
 
+test("enforces connectionsPerAddress synchronously across concurrent upgrade bursts", async () => {
+  const started = await start({ connectionsPerAddress: 2 });
+  const sockets: WebSocket[] = [];
+  const outcomes = await Promise.all(
+    Array.from({ length: 6 }, () => {
+      const ws = new WebSocket(`${started.url}?host`);
+      sockets.push(ws);
+      return new Promise<"open" | "error">((resolve) => {
+        ws.addEventListener("open", () => resolve("open"), { once: true });
+        ws.addEventListener("error", () => resolve("error"), { once: true });
+        ws.addEventListener("close", () => resolve("error"), { once: true });
+      });
+    }),
+  );
+
+  const openedCount = outcomes.filter((o) => o === "open").length;
+  expect(openedCount).toBeLessThanOrEqual(2);
+  expect(openedCount).toBe(2);
+
+  for (const ws of sockets) {
+    ws.close();
+  }
+  await until(() => started.rooms === 0, "rooms close after sockets disconnect");
+});
+
 test("a game runs over the relay with equal states on both machines", async () => {
   const { url } = await start();
   const scope = activeScope as Scope.Closeable;

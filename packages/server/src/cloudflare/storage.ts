@@ -200,6 +200,7 @@ export const createD1SqlClient = (
 
     const meta: TaktenDbMetaService = {
       dialect: "sqlite",
+      supportsInteractiveTransactions: false,
       ...(options.testDbNowMs !== undefined && { testDbNowMs: options.testDbNowMs }),
     };
 

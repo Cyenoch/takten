@@ -1597,4 +1597,43 @@ describe("@takten/server replicationPlugin + hostWorld rooms (RoomManager & Bund
       ).pipe(Effect.provide(TestClock.layer())),
     );
   });
+
+  test("createBundledServer accepts both /rooms/:roomId and /rooms/:roomId/ws upgrades aligned with workerHandler", async () => {
+    const scope = Scope.makeUnsafe();
+    try {
+      const server = await Effect.runPromise(
+        createBundledServer({
+          port: 0,
+          rooms: {
+            buildApp: ({ seed, stepRate, maxPlayers }) =>
+              makeTestRoomApp({ seed, stepRate, maxPlayers }),
+            stepRate: 20,
+            ticketSecret: "route-parity-secret",
+          },
+        }).pipe(Scope.provide(scope)),
+      );
+
+      await Effect.runPromise(server.rooms.createRoom({ ownerId: "alice", roomId: "parity-room" }));
+      const t1 = await Effect.runPromise(
+        server.rooms.issueJoinTicket({ roomId: "parity-room", playerId: "alice" }),
+      );
+      const t2 = await Effect.runPromise(
+        server.rooms.issueJoinTicket({ roomId: "parity-room", playerId: "bob" }),
+      );
+
+      const openWs = (url: string, token: string) =>
+        new Promise<WebSocket>((resolve, reject) => {
+          const ws = new WebSocket(url, [`ticket.${token}`, "takten.v1"]);
+          ws.onopen = () => resolve(ws);
+          ws.onerror = () => reject(new Error(`failed to connect ${url}`));
+        });
+
+      const wsRoot = await openWs(server.wsUrl("parity-room").replace(/\/ws$/, ""), t1.token);
+      const wsSub = await openWs(server.wsUrl("parity-room"), t2.token);
+      wsRoot.close();
+      wsSub.close();
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
 });

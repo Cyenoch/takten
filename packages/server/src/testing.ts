@@ -10,6 +10,16 @@ import { Effect } from "effect";
 
 import type { ServerRoomTransport } from "./wsTransport";
 
+export {
+  type InMemoryLuaEvaluator,
+  type InMemoryRedisOptions,
+  type InMemoryRedisState,
+  createInMemoryRedisState,
+  executeInMemoryRedisCommand,
+  inMemoryRedisLayer,
+} from "./testing/inMemoryRedis";
+export { evaluateSplitRoomLuaInMemory } from "./testing/inMemorySplitLua";
+
 /**
  * Adapts an Effect `HttpRouter.toWebHandler` directly to `@takten/platform`'s `PlatformHttpSend`
  * for zero-port in-memory `@takten/api-client` integration tests.

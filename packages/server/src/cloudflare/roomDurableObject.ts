@@ -1,38 +1,30 @@
-import { buildApp, startLoop, type App, type AppBuilder } from "@takten/core";
+import type { App, AppBuilder } from "@takten/core";
 import { logger } from "@takten/log";
-import {
-  hostGame,
-  hostWorld,
-  NetSessionError,
-  type HostOptions,
-  type HostSession,
-  type PeerAuth,
-  type PeerId,
-  type WorldHost,
-  type WorldHostOptions,
-} from "@takten/net";
+import type { HostSession, PeerId, WorldHost } from "@takten/net";
 import type { Platform } from "@takten/platform";
-import {
-  Headless,
-  headlessPlatform,
-  type HeadlessOptions,
-  type HeadlessPlatform,
-} from "@takten/platform/headless";
-import { Workers, type WorkersPlatform } from "@takten/platform/workers";
-import { Context, Effect, Layer, Redacted, Scope } from "effect";
+import { type Headless, headlessPlatform, type HeadlessOptions } from "@takten/platform/headless";
+import type { Workers } from "@takten/platform/workers";
+import { Context, Effect, Layer, Redacted } from "effect";
 import { HttpEffect, HttpServerResponse } from "effect/http";
 
-import { randomBytes, randomUUID } from "../crypto";
+import { randomBytes } from "../crypto";
+import {
+  bootRoomHost,
+  createRoomAdmissionController,
+  matchRoomRoutePath,
+  type RoomAdmissionController,
+  type RoomHostOptions,
+  type RoomRuntimePlatform,
+  type RoomWorldOptions,
+} from "../roomRuntime";
 import {
   applyRoomTransition,
-  countConnectedPlayers,
   createInitialRoomState,
-  findPlayerSeat,
   mayRoomStep,
   type RoomPolicy,
   type RoomState,
 } from "../roomState";
-import { extractTicketFromUpgrade, verifyRoomTicket } from "../tickets";
+import { extractTicketFromUpgrade, type JoinTicketPayload, verifyRoomTicket } from "../tickets";
 import {
   ServerWsTransport,
   WS_CLOSE_GOING_AWAY,
@@ -47,7 +39,6 @@ import type {
   CfWebSocketPair,
   CfWorkerEnv,
 } from "./types";
-import { matchRoomRoutePath } from "./workerHandler";
 
 const log = logger("server");
 
@@ -57,7 +48,11 @@ export const DEFAULT_DO_MAX_SPECTATORS = 4;
 export const DEFAULT_DO_GRACE_PERIOD_MS = 30_000;
 export const DEFAULT_DO_MAX_OUTBOUND_BYTES = 256 * 1024;
 
-export type RoomDurableObjectPlatform = HeadlessPlatform | WorkersPlatform;
+const CONSUMED_TICKETS_STORAGE_KEY = "takten:consumed_tickets";
+const WS_CLOSE_INTERNAL_ERROR = 1011;
+const WS_CLOSE_SERVICE_RESTART = 1012;
+
+export type RoomDurableObjectPlatform = RoomRuntimePlatform;
 
 export interface RoomDurableObjectBuildContext {
   readonly roomId: string;
@@ -87,10 +82,12 @@ export interface RoomDurableObjectOptions<Env = CfWorkerEnv> {
   readonly stepMs?: number;
   /** Simulation steps per second (default `30`). */
   readonly stepRate?: number;
-  /** Maximum player seats per room (default `4`). */
+  /** Maximum player seats per room (default `4`; in `"replication"` mode `1..63` since `HOST = 0` reserves seat `0`). */
   readonly maxPlayers?: number;
   /** Maximum spectator slots per room (default `4`). */
   readonly maxSpectators?: number;
+  /** Optional live `RoomPolicy` overrides enforced on every upgrade (`ownerId`, `visibility`, `allowedPlayers`, `allowSpectators`). */
+  readonly policy?: Partial<RoomPolicy>;
   /** Disconnected seat grace reservation window in ms (default `30_000`). */
   readonly gracePeriodMs?: number;
   /** Inbound rate-limit burst / queue cap per peer (applied to `ServerWsTransport`). */
@@ -102,28 +99,9 @@ export interface RoomDurableObjectOptions<Env = CfWorkerEnv> {
   /** Authoritative host mode (`"rollback"` default, or `"replication"`). */
   readonly mode?: "rollback" | "replication";
   /** Optional `hostGame` session overrides for `"rollback"` mode. */
-  readonly hostOptions?: Omit<
-    HostOptions,
-    | "transport"
-    | "clock"
-    | "plays"
-    | "minPlayers"
-    | "maxSpectators"
-    | "resolvePeerAuth"
-    | "canStart"
-  >;
+  readonly hostOptions?: RoomHostOptions;
   /** Optional `hostWorld` session overrides for `"replication"` mode. */
-  readonly worldOptions?: Omit<
-    WorldHostOptions,
-    | "transport"
-    | "clock"
-    | "maxPlayers"
-    | "maxSpectators"
-    | "resolvePeerAuth"
-    | "fenceEpoch"
-    | "roomIncarnation"
-    | "gracePeriodMs"
-  >;
+  readonly worldOptions?: RoomWorldOptions;
   /** Options forwarded to `headlessPlatform(...)` (including precompiled `wasmModules` / `loadWasm`). */
   readonly platformOptions?: HeadlessOptions;
   /**
@@ -161,21 +139,21 @@ export interface RoomDurableObjectOptions<Env = CfWorkerEnv> {
 }
 
 export interface RoomDurableObjectInstance extends CfDurableObject {
-  readonly fetch: (request: Request) => Promise<Response>;
-  readonly webSocketMessage: (ws: CfWebSocket, message: string | ArrayBuffer) => void;
-  readonly webSocketClose: (
-    ws: CfWebSocket,
-    code: number,
-    reason: string,
-    wasClean: boolean,
-  ) => Promise<void>;
-  readonly webSocketError: (ws: CfWebSocket, error: unknown) => Promise<void>;
-  readonly alarm: () => Promise<void>;
+  webSocketMessage(ws: CfWebSocket, message: string | ArrayBuffer): void;
+  webSocketClose(ws: CfWebSocket, code: number, reason: string, wasClean: boolean): Promise<void>;
+  webSocketError(ws: CfWebSocket, error: unknown): Promise<void>;
+  alarm(): Promise<void>;
+  /** Current room state machine snapshot, or `undefined` when no room is active. */
   readonly getState: () => RoomState | undefined;
+  /** Active headless Takten `App`, or `undefined` when released. */
   readonly getApp: () => App | undefined;
+  /** Active `ServerWsTransport`, or `undefined` when released. */
   readonly getTransport: () => ServerWsTransport | undefined;
+  /** Returns `true` while a room `App` and its Effect `Scope` are live. */
   readonly isActive: () => boolean;
+  /** Returns `true` while the fixed-step interval timer is running. */
   readonly isTimerRunning: () => boolean;
+  /** Number of currently attached client WebSockets. */
   readonly connectedSocketCount: () => number;
   /** Advances one deterministic fixed simulation step when the room is running/draining. */
   readonly stepOnce: () => boolean;
@@ -203,12 +181,10 @@ interface ActiveDoRoom {
   readonly platform: RoomDurableObjectPlatform;
   readonly transport: ServerWsTransport;
   readonly host: HostSession | WorldHost;
+  readonly admission: RoomAdmissionController;
   readonly dispose: () => Promise<void>;
   readonly adaptersByWs: Map<CfWebSocket, CfSocketAdapter>;
   readonly wsByPlayerId: Map<string, CfWebSocket>;
-  readonly lastConnectionGenByPlayer: Map<string, number>;
-  state: RoomState;
-  lastKnownNowMs: number;
 }
 
 class DoRoomBootHolder extends Context.Service<
@@ -307,14 +283,17 @@ function createCfSocketAdapter(
  * per Durable Object instance (`idFromName(roomId)`):
  *
  * - Authenticates signed room tickets via Web Crypto HMAC-SHA256 BEFORE accepting the WebSocket
- *   or lazily booting the room `App`;
- * - Bridges Cloudflare `WebSocketPair` & WebSocket Hibernation (`acceptWebSocket`,
- *   `serializeAttachment`/`deserializeAttachment`, `webSocketMessage`, `webSocketClose`,
- *   `webSocketError`) to `@takten/server`'s `ServerWsTransport` (`ServerSocketLike`) with
- *   explicit per-peer bounded outbound byte tracking;
- * - Steps the deterministic `App` at the fixed step rate while seats are connected;
- * - Recovers the exact authorized seat on reconnect without duplicating seats;
- * - Stops the step timer and closes the room's Effect `Scope` cleanly when all seats disconnect.
+ *   or lazily booting the room `App`, adopting and pinning the creating ticket's `roomInstanceId`
+ *   and 5-tuple fence for all subsequent joins and reconnects;
+ * - Persists consumed ticket `jti` TTL records in `state.storage` when available (bounded by TTL
+ *   cleanup in `alarm()`) so single-use tickets cannot be replayed across DO eviction;
+ * - Shares `bootRoomHost` and `RoomAdmissionController` with `RoomManager` for identical policy,
+ *   seat capacity, `maxPlayers` (`1..63` in replication mode), and grace-expiry generation invalidation;
+ * - Bridges Cloudflare `WebSocketPair` sockets (`acceptWebSocket`, `webSocketMessage`,
+ *   `webSocketClose`, `webSocketError`) to `ServerWsTransport` with per-peer bounded outbound byte
+ *   tracking; DO eviction closes stale sockets with `1012` so clients reconnect cleanly;
+ * - Steps the deterministic `App` at the fixed step rate while seats are connected and stops timers
+ *   and closes the room's Effect `Scope` cleanly when all seats disconnect.
  */
 export function createRoomDurableObject<Env = CfWorkerEnv>(
   options: RoomDurableObjectOptions<Env>,
@@ -337,6 +316,14 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
   const webSocketPairFactory = options.webSocketPairFactory ?? createDefaultWebSocketPair;
   const createUpgradeResponse = options.createUpgradeResponse ?? createDefaultUpgradeResponse;
   const mode = options.mode ?? "rollback";
+  if (
+    mode === "replication" &&
+    (!Number.isInteger(maxPlayers) || maxPlayers < 1 || maxPlayers > 63)
+  ) {
+    throw new RangeError(
+      `[server/cloudflare] replication room maxPlayers must be an integer in 1..63 (reserving seat 0 for HOST), got ${maxPlayers}`,
+    );
+  }
   const firstSeat = mode === "replication" ? 1 : 0;
 
   return class TaktenRoomDurableObject implements RoomDurableObjectInstance {
@@ -346,8 +333,9 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
     private bootPromise: Promise<ActiveDoRoom> | undefined;
     private stepTimer: ReturnType<typeof setInterval> | undefined;
     private idleReleaseTimer: ReturnType<typeof setTimeout> | undefined;
-    /** Tracks consumed ticket `jti` -> expiration ms for single-use replay prevention. */
+    /** Tracks consumed ticket `jti` -> expiration ms for single-use replay prevention (backed by `state.storage` when present). */
     private readonly consumedTickets = new Map<string, number>();
+    private consumedLoadedPromise: Promise<void> | undefined;
 
     constructor(state: CfDurableObjectState, env: Env) {
       this.state = state;
@@ -374,9 +362,54 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       return this.state.id.name ?? this.state.id.toString();
     }
 
-    private pruneConsumedTickets(nowMs: number): void {
+    private async ensureConsumedTicketsLoaded(nowMs: number): Promise<void> {
+      if (this.consumedLoadedPromise === undefined) {
+        this.consumedLoadedPromise = (async () => {
+          const storage = this.state.storage;
+          if (!storage) return;
+          const stored = await storage.get<Record<string, number>>(CONSUMED_TICKETS_STORAGE_KEY);
+          if (typeof stored !== "object" || stored === null) return;
+          for (const [jti, exp] of Object.entries(stored)) {
+            if (typeof exp === "number" && Number.isFinite(exp) && exp > nowMs) {
+              this.consumedTickets.set(jti, exp);
+            }
+          }
+        })();
+      }
+      await this.consumedLoadedPromise;
+    }
+
+    private pruneConsumedTickets(nowMs: number): boolean {
+      let pruned = false;
       for (const [jti, exp] of this.consumedTickets) {
-        if (exp <= nowMs) this.consumedTickets.delete(jti);
+        if (exp <= nowMs) {
+          this.consumedTickets.delete(jti);
+          pruned = true;
+        }
+      }
+      return pruned;
+    }
+
+    private async persistConsumedTickets(nowMs: number): Promise<void> {
+      const storage = this.state.storage;
+      if (!storage) return;
+      this.pruneConsumedTickets(nowMs);
+      if (this.consumedTickets.size === 0) {
+        await storage.delete(CONSUMED_TICKETS_STORAGE_KEY);
+        return;
+      }
+      const record: Record<string, number> = {};
+      let earliestExp = Number.POSITIVE_INFINITY;
+      for (const [jti, exp] of this.consumedTickets) {
+        record[jti] = exp;
+        if (exp < earliestExp) earliestExp = exp;
+      }
+      await storage.put(CONSUMED_TICKETS_STORAGE_KEY, record);
+      if (storage.setAlarm !== undefined && Number.isFinite(earliestExp)) {
+        const existingAlarm = storage.getAlarm !== undefined ? await storage.getAlarm() : null;
+        if (existingAlarm === null || earliestExp < existingAlarm) {
+          await storage.setAlarm(earliestExp);
+        }
       }
     }
 
@@ -396,14 +429,17 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
     private ensureStepTimer(): void {
       if (!enableIntervalTimer || this.stepTimer !== undefined) return;
-      if (!this.activeRoom || !mayRoomStep(this.activeRoom.state)) return;
+      if (!this.activeRoom || !mayRoomStep(this.activeRoom.admission.state)) return;
       this.stepTimer = setInterval(() => {
         this.stepOnce();
       }, stepMs);
       (this.stepTimer as { unref?: () => void }).unref?.();
     }
 
-    private async bootRoom(roomId: string, ownerId: string): Promise<ActiveDoRoom> {
+    private async bootRoom(
+      roomId: string,
+      creatingTicket: JoinTicketPayload,
+    ): Promise<ActiveDoRoom> {
       if (this.activeRoom !== undefined) {
         return this.activeRoom;
       }
@@ -417,11 +453,24 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           typeof options.seed === "function"
             ? options.seed(roomId)
             : (options.seed ?? randomNonZeroUint32());
-        const roomInstanceId = randomUUID();
+        // Adopt and pin the creating ticket's roomInstanceId & 5-tuple fence so subsequent
+        // 2nd-player joins and reconnects issued for this room incarnation match cleanly while
+        // tickets minted for other room incarnations are rejected.
+        const roomInstanceId = creatingTicket.roomInstanceId;
+        const roomIncarnation = creatingTicket.roomIncarnation;
+        const fenceEpoch = creatingTicket.fenceEpoch;
+        const ownerServerId = creatingTicket.ownerServerId;
+        const ownerGen = creatingTicket.ownerGen;
+
+        const visibility = options.policy?.visibility ?? "public";
         const policy: RoomPolicy = {
-          ownerId,
-          visibility: "public",
-          allowSpectators: maxSpectators > 0,
+          ownerId:
+            options.policy?.ownerId ?? (visibility === "public" ? creatingTicket.playerId : ""),
+          visibility,
+          ...(options.policy?.allowedPlayers !== undefined && {
+            allowedPlayers: options.policy.allowedPlayers,
+          }),
+          allowSpectators: options.policy?.allowSpectators ?? true,
         };
         const initialState = createInitialRoomState({
           roomId,
@@ -451,79 +500,33 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         const roomLayer = Layer.effect(
           DoRoomBootHolder,
           Effect.gen(function* () {
-            const roomScope = yield* Scope.Scope;
             const selectedPlatformLayer: Layer.Layer<Platform> =
               options.platformLayer ?? headlessPlatform(options.platformOptions);
-            const platformCtx = yield* Layer.buildWithScope(selectedPlatformLayer, roomScope);
-            const platform: RoomDurableObjectPlatform | undefined =
-              Context.getOrUndefined(platformCtx, Headless) ??
-              Context.getOrUndefined(platformCtx, Workers);
-            if (!platform) {
-              return yield* Effect.die(
-                new Error(
-                  "[server/cloudflare] platformLayer must provide Headless or Workers platform",
-                ),
-              );
-            }
-
-            const builder = options.buildApp({
+            const result = yield* bootRoomHost<RoomDurableObjectPlatform>({
               roomId,
+              roomIncarnation,
+              fenceEpoch,
               seed,
               stepRate,
               maxPlayers,
-              platform,
+              maxSpectators,
+              gracePeriodMs,
+              mode,
+              ...(options.hostOptions !== undefined && { hostOptions: options.hostOptions }),
+              ...(options.worldOptions !== undefined && { worldOptions: options.worldOptions }),
+              platformLayer: selectedPlatformLayer,
+              buildApp: options.buildApp,
+              transport,
+              canStart: () =>
+                roomRef.current ? mayRoomStep(roomRef.current.admission.state) : false,
+              closeReason: "durable object room closed",
             });
-            const app = yield* buildApp(builder).pipe(
-              Effect.provide(platformCtx),
-              Scope.provide(roomScope),
-            );
-            app.setProfiler(() => performance.now());
-
-            const host: HostSession | WorldHost =
-              mode === "replication"
-                ? yield* Effect.acquireRelease(
-                    Effect.try({
-                      try: () =>
-                        hostWorld(app, {
-                          ...options.worldOptions,
-                          transport,
-                          clock: platform.clock,
-                          maxPlayers: maxPlayers + 1,
-                          maxSpectators,
-                          resolvePeerAuth: (peer) => transport.resolvePeerAuth(peer),
-                          fenceEpoch: 1n,
-                          roomIncarnation: roomInstanceId,
-                          gracePeriodMs,
-                        }),
-                      catch: (cause) =>
-                        new NetSessionError({
-                          operation: "host",
-                          detail: cause instanceof Error ? cause.message : String(cause),
-                        }),
-                    }),
-                    (session) => Effect.sync(() => session.close("durable object room closed")),
-                  ).pipe(Scope.provide(roomScope))
-                : yield* hostGame(app, {
-                    ...options.hostOptions,
-                    transport,
-                    clock: platform.clock,
-                    plays: false,
-                    minPlayers: 0,
-                    maxSpectators,
-                    resolvePeerAuth: (peer) => transport.resolvePeerAuth(peer),
-                    canStart: () => (roomRef.current ? mayRoomStep(roomRef.current.state) : false),
-                  }).pipe(Scope.provide(roomScope));
-
-            const stopLoop = startLoop(app, platform.clock);
-            yield* Scope.addFinalizer(
-              roomScope,
-              Effect.sync(() => {
-                stopLoop();
-                transport.close("durable object room scope closed");
-              }),
-            );
-
-            return { app, platform, transport, host };
+            return {
+              app: result.app,
+              platform: result.platform,
+              transport,
+              host: result.host,
+            };
           }),
         );
 
@@ -541,14 +544,29 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           throw err;
         }
 
+        const readyNowMs = now();
         const readyState = applyRoomTransition(initialState, {
           type: "ready",
-          nowMs: now(),
+          nowMs: readyNowMs,
         });
         if (!readyState.ok) {
           await lifecycle.dispose();
           throw readyState.error;
         }
+
+        const admission = createRoomAdmissionController({
+          roomId,
+          fence: {
+            roomInstanceId,
+            roomIncarnation,
+            fenceEpoch,
+            ownerServerId,
+            ownerGen,
+            allowUnboundV1Ticket: true,
+          },
+          initialState: readyState.state,
+          initialNowMs: readyNowMs,
+        });
 
         const room: ActiveDoRoom = {
           roomId,
@@ -558,70 +576,17 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
           platform: booted!.platform,
           transport: booted!.transport,
           host: booted!.host,
+          admission,
           dispose: lifecycle.dispose,
           adaptersByWs: new Map(),
           wsByPlayerId: new Map(),
-          lastConnectionGenByPlayer: new Map(),
-          state: readyState.state,
-          lastKnownNowMs: now(),
         };
         roomRef.current = room;
 
-        transport.onEvent((event) => {
-          if (event.type === "connect") {
-            const auth = transport.resolvePeerAuth(event.peer);
-            if (!auth) {
-              transport.disconnect(event.peer, "unauthorized");
-              return;
-            }
-            const joined = applyRoomTransition(
-              room.state,
-              auth.role === "player"
-                ? {
-                    type: "player_joined",
-                    playerId: auth.playerId,
-                    peer: event.peer,
-                    connectionGen: auth.connectionGen,
-                    ...(auth.seat !== undefined && { requiredSeat: auth.seat }),
-                    nowMs: now(),
-                  }
-                : {
-                    type: "spectator_joined",
-                    playerId: auth.playerId,
-                    peer: event.peer,
-                    connectionGen: auth.connectionGen,
-                    nowMs: now(),
-                  },
-            );
-            if (!joined.ok) {
-              transport.disconnect(event.peer, joined.error.message);
-              return;
-            }
-            room.state = joined.state;
-            if (
-              autoStart &&
-              room.state.phase === "waiting" &&
-              countConnectedPlayers(room.state) >= minPlayersToStart
-            ) {
-              const started = applyRoomTransition(room.state, {
-                type: "start",
-                nowMs: now(),
-              });
-              if (started.ok) {
-                room.state = started.state;
-              }
-            }
-          } else if (event.type === "disconnect") {
-            const updated = applyRoomTransition(room.state, {
-              type: "peer_disconnected",
-              peer: event.peer,
-              graceMs: gracePeriodMs,
-              nowMs: now(),
-            });
-            if (updated.ok) {
-              room.state = updated.state;
-            }
-          }
+        admission.bindTransportEvents(transport, {
+          gracePeriodMs,
+          ...(autoStart && { autoStartAtPlayers: minPlayersToStart }),
+          getNowMs: now,
         });
 
         this.activeRoom = room;
@@ -663,52 +628,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       options.onRoomReleased?.({ roomId: room.roomId, reason });
     }
 
-    private ensureHibernatedAdapter(ws: CfWebSocket): CfSocketAdapter | undefined {
-      const room = this.activeRoom;
-      if (!room) return undefined;
-      const existing = room.adaptersByWs.get(ws);
-      if (existing) return existing;
-
-      // Rehydrate socket adapter after Cloudflare WebSocket Hibernation wakeup
-      const rawAtt = ws.deserializeAttachment?.();
-      if (typeof rawAtt !== "object" || rawAtt === null) {
-        return undefined;
-      }
-      const att = rawAtt as Partial<RoomDurableObjectAttachment>;
-      if (
-        typeof att.playerId !== "string" ||
-        (att.role !== "player" && att.role !== "spectator") ||
-        typeof att.connectionGen !== "number"
-      ) {
-        return undefined;
-      }
-      if (att.roomInstanceId !== room.roomInstanceId) {
-        try {
-          ws.close(1012, "room instance changed; reconnect");
-        } catch {
-          // Ignore already-closed socket
-        }
-        return undefined;
-      }
-      const adapter = createCfSocketAdapter(ws, maxOutboundBytes, () => {
-        void this.webSocketClose(ws, WS_CLOSE_POLICY_VIOLATION, "outbound backpressure", false);
-      });
-      const auth: PeerAuth = {
-        playerId: att.playerId,
-        role: att.role,
-        ...(att.seat !== undefined && { seat: att.seat }),
-        connectionGen: att.connectionGen,
-      };
-      const peer = room.transport.attachSocket(adapter, auth);
-      if (peer === undefined || adapter.isClosed()) {
-        adapter.close(WS_CLOSE_GOING_AWAY, "room rejected hibernated socket");
-        return undefined;
-      }
-      room.adaptersByWs.set(ws, adapter);
-      room.wsByPlayerId.set(att.playerId, ws);
-      return adapter;
-    }
-
     async fetch(request: Request): Promise<Response> {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return jsonError(426, {
@@ -719,6 +638,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
 
       const roomId = this.resolveRoomId(request);
       const nowMs = now();
+      await this.ensureConsumedTicketsLoaded(nowMs);
       this.pruneConsumedTickets(nowMs);
 
       // 1. Authenticate ticket BEFORE booting the room or accepting the WebSocket
@@ -731,10 +651,15 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         });
       }
 
+      const existingRoom = this.activeRoom;
       const verified = await verifyRoomTicket({
         token: ticket,
         secret: this.resolveTicketSecret(),
         expectedRoomId: roomId,
+        ...(existingRoom !== undefined && {
+          expectedRoomInstanceId: existingRoom.admission.fence.roomInstanceId,
+          expectedFence: existingRoom.admission.getExpectedTicketFence(),
+        }),
         nowMs,
       });
       if (!verified.ok) {
@@ -758,112 +683,28 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         });
       }
 
-      const computeEffectiveConnectionGen = (targetRoom: ActiveDoRoom | undefined): number => {
-        if (targetRoom === undefined) {
-          return payload.connectionGen;
-        }
-        const prevGen = targetRoom.lastConnectionGenByPlayer.get(payload.playerId) ?? 0;
-        return Math.max(payload.connectionGen, prevGen + 1);
-      };
-
-      const validateAdmission = (
-        targetRoom: ActiveDoRoom,
-        effectiveGen: number,
-        checkNowMs: number,
-      ):
-        | { readonly ok: true; readonly assignedSeat: number | undefined }
-        | { readonly ok: false; readonly response: Response } => {
-        if (payload.role === "player") {
-          const existingSeat = findPlayerSeat(targetRoom.state, payload.playerId);
-          if (existingSeat !== undefined) {
-            if (payload.seat !== undefined && payload.seat !== existingSeat.seat) {
-              return {
-                ok: false,
-                response: jsonError(403, {
-                  _tag: "RoomPolicyError",
-                  detail: `ticket seat ${payload.seat} does not match player's assigned seat ${existingSeat.seat}`,
-                }),
-              };
-            }
-            const reclaimPreview = applyRoomTransition(targetRoom.state, {
-              type: "player_joined",
-              playerId: payload.playerId,
-              peer: 0,
-              connectionGen: effectiveGen,
-              requiredSeat: existingSeat.seat,
-              nowMs: checkNowMs,
-            });
-            if (!reclaimPreview.ok) {
-              return {
-                ok: false,
-                response: jsonError(409, {
-                  _tag: reclaimPreview.error._tag,
-                  detail: reclaimPreview.error.message,
-                }),
-              };
-            }
-            return { ok: true, assignedSeat: existingSeat.seat };
-          }
-
-          const seatCheck = applyRoomTransition(targetRoom.state, {
-            type: "player_joined",
-            playerId: payload.playerId,
-            peer: 0,
-            connectionGen: effectiveGen,
-            ...(payload.seat !== undefined && { requiredSeat: payload.seat }),
-            nowMs: checkNowMs,
-          });
-          if (!seatCheck.ok) {
-            return {
-              ok: false,
-              response: jsonError(409, {
-                _tag: seatCheck.error._tag,
-                detail: seatCheck.error.message,
-              }),
-            };
-          }
-          return {
-            ok: true,
-            assignedSeat: findPlayerSeat(seatCheck.state, payload.playerId)?.seat,
-          };
-        }
-
-        const specPreview = applyRoomTransition(targetRoom.state, {
-          type: "spectator_joined",
-          playerId: payload.playerId,
-          peer: 0,
-          connectionGen: effectiveGen,
-          nowMs: checkNowMs,
-        });
-        if (!specPreview.ok) {
-          return {
-            ok: false,
-            response: jsonError(409, {
-              _tag: specPreview.error._tag,
-              detail: specPreview.error.message,
-            }),
-          };
-        }
-        return { ok: true, assignedSeat: undefined };
-      };
-
-      // 2. Validate capacity / seat authorization against existing room (if already running) BEFORE mutating or accepting
+      // 2. Preview policy & capacity against existing room (if already running) BEFORE consuming jti
       if (this.activeRoom !== undefined) {
-        const preGen = computeEffectiveConnectionGen(this.activeRoom);
-        const preCheck = validateAdmission(this.activeRoom, preGen, nowMs);
+        const preCheck = this.activeRoom.admission.previewAdmission(payload, nowMs, {
+          honorTicketConnectionGen: true,
+        });
         if (!preCheck.ok) {
-          return preCheck.response;
+          return jsonError(preCheck.status, {
+            _tag: preCheck.error._tag,
+            detail: preCheck.error.message,
+          });
         }
       }
 
-      // Mark ticket consumed now that auth & pre-boot capacity passed
+      // Mark ticket consumed (and persist TTL record in DO storage when present) now that auth & pre-boot checks passed
       this.consumedTickets.set(payload.jti, payload.exp);
+      await this.persistConsumedTickets(nowMs);
       this.clearIdleReleaseTimer();
 
-      // 3. Lazily boot the headless room App inside its Effect Scope
+      // 3. Lazily boot the headless room App inside its Effect Scope (adopting creating ticket's roomInstanceId & fence)
       let room: ActiveDoRoom;
       try {
-        room = await this.bootRoom(roomId, payload.playerId);
+        room = await this.bootRoom(roomId, payload);
       } catch (err) {
         log.error("failed to boot durable object room", {
           roomId,
@@ -875,16 +716,33 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         });
       }
 
-      // Validate BOTH player and spectator admission after bootRoom (handles cold-start & concurrent races)
-      const effectiveConnectionGen = computeEffectiveConnectionGen(room);
-      const postCheck = validateAdmission(room, effectiveConnectionGen, now());
-      if (!postCheck.ok) {
+      // Re-verify roomInstanceId & 5-tuple fence after bootRoom (guards concurrent cold-start races)
+      const postFenceError = room.admission.verifyTicketFence(payload);
+      if (postFenceError !== undefined) {
         if (room.adaptersByWs.size === 0) {
           await this.releaseRoom("boot_rejected");
         }
-        return postCheck.response;
+        return jsonError(403, {
+          _tag: "TicketError",
+          reason: postFenceError.reason,
+          detail: postFenceError.detail,
+        });
       }
-      const assignedSeat = postCheck.assignedSeat;
+
+      // Validate BOTH player and spectator admission after bootRoom (handles cold-start & concurrent races)
+      const admitted = room.admission.admitTicketPayload(payload, now(), {
+        honorTicketConnectionGen: true,
+        reservePendingSeat: false,
+      });
+      if (!admitted.ok) {
+        if (room.adaptersByWs.size === 0) {
+          await this.releaseRoom("boot_rejected");
+        }
+        return jsonError(admitted.status, {
+          _tag: admitted.error._tag,
+          detail: admitted.error.message,
+        });
+      }
 
       // If this player already has an open stale WebSocket, detach & close it cleanly first
       const previousWs = room.wsByPlayerId.get(payload.playerId);
@@ -898,7 +756,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         }
       }
 
-      // 4. Create WebSocketPair and accept via Cloudflare WebSocket Hibernation API
+      // 4. Create WebSocketPair and accept via Cloudflare Durable Object WebSocket API
       const [clientSocket, serverSocket] = webSocketPairFactory();
       this.state.acceptWebSocket(serverSocket, [roomId, payload.playerId]);
 
@@ -911,14 +769,7 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         );
       });
 
-      const auth: PeerAuth = {
-        playerId: payload.playerId,
-        role: payload.role,
-        ...(assignedSeat !== undefined && { seat: assignedSeat }),
-        connectionGen: effectiveConnectionGen,
-      };
-
-      const peer = room.transport.attachSocket(adapter, auth);
+      const peer = room.transport.attachSocket(adapter, admitted.auth);
       if (peer === undefined || adapter.isClosed()) {
         adapter.close(WS_CLOSE_GOING_AWAY, "room rejected attachment");
         if (room.adaptersByWs.size === 0) {
@@ -935,7 +786,6 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
             });
       }
 
-      room.lastConnectionGenByPlayer.set(payload.playerId, effectiveConnectionGen);
       room.adaptersByWs.set(serverSocket, adapter);
       room.wsByPlayerId.set(payload.playerId, serverSocket);
 
@@ -944,14 +794,14 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         roomInstanceId: room.roomInstanceId,
         playerId: payload.playerId,
         role: payload.role,
-        ...(assignedSeat !== undefined && { seat: assignedSeat }),
-        connectionGen: effectiveConnectionGen,
+        ...(admitted.assignedSeat !== undefined && { seat: admitted.assignedSeat }),
+        connectionGen: admitted.connectionGen,
         peerId: peer,
       };
       serverSocket.serializeAttachment?.(attachment);
 
       // Start fixed-step timer if match is active
-      if (mayRoomStep(room.state)) {
+      if (mayRoomStep(room.admission.state)) {
         this.ensureStepTimer();
       }
 
@@ -963,17 +813,25 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
     }
 
     webSocketMessage(ws: CfWebSocket, message: string | ArrayBuffer): void {
-      if (this.activeRoom === undefined) {
+      const room = this.activeRoom;
+      if (room === undefined) {
         try {
-          ws.close(1012, "room evicted; reconnect");
+          ws.close(WS_CLOSE_SERVICE_RESTART, "room evicted; reconnect");
         } catch {
           // Ignore already-closed socket
         }
         return;
       }
-      const adapter = this.ensureHibernatedAdapter(ws);
-      if (!adapter || !this.activeRoom) return;
-      this.activeRoom.transport.handleMessage(adapter, message);
+      const adapter = room.adaptersByWs.get(ws);
+      if (!adapter) {
+        try {
+          ws.close(WS_CLOSE_SERVICE_RESTART, "room instance changed; reconnect");
+        } catch {
+          // Ignore already-closed socket
+        }
+        return;
+      }
+      room.transport.handleMessage(adapter, message);
     }
 
     async webSocketClose(
@@ -1019,21 +877,26 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
         error: error instanceof Error ? error.message : String(error),
       });
       try {
-        ws.close(1006, "websocket error");
+        ws.close(WS_CLOSE_INTERNAL_ERROR, "websocket error");
       } catch {
         // Ignore already-closed socket
       }
-      await this.webSocketClose(ws, 1006, "websocket error", false);
+      await this.webSocketClose(ws, WS_CLOSE_INTERNAL_ERROR, "websocket error", false);
     }
 
     async alarm(): Promise<void> {
+      const nowMs = now();
+      await this.ensureConsumedTicketsLoaded(nowMs);
+      if (this.pruneConsumedTickets(nowMs)) {
+        await this.persistConsumedTickets(nowMs);
+      }
       if (this.activeRoom && this.activeRoom.adaptersByWs.size === 0) {
         await this.releaseRoom("idle_timeout");
       }
     }
 
     getState(): RoomState | undefined {
-      return this.activeRoom?.state;
+      return this.activeRoom?.admission.state;
     }
 
     getApp(): App | undefined {
@@ -1061,26 +924,12 @@ export function createRoomDurableObject<Env = CfWorkerEnv>(
       if (!room) return false;
 
       const nowMs = now();
-      room.lastKnownNowMs = nowMs;
+      room.admission.lastKnownNowMs = nowMs;
 
-      // Release expired disconnected grace seats
-      if (room.state.phase !== "closed") {
-        for (const seat of room.state.seats.values()) {
-          if (seat.status === "disconnected" && nowMs >= seat.graceUntilMs) {
-            const released = applyRoomTransition(room.state, {
-              type: "seat_released",
-              seat: seat.seat,
-              nowMs,
-            });
-            if (released.ok) {
-              room.state = released.state;
-            }
-            room.host.releaseSeat(seat.seat);
-          }
-        }
-      }
+      // Release expired disconnected grace seats and invalidate stale connection generations
+      room.admission.releaseExpiredGraceSeats(nowMs, room.host);
 
-      if (!mayRoomStep(room.state)) {
+      if (!mayRoomStep(room.admission.state)) {
         return false;
       }
 

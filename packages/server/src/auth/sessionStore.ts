@@ -1,4 +1,4 @@
-import { Clock, Context, Effect } from "effect";
+import { Clock, Context, Effect, Exit } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
 import { constantTimeEqualStrings, randomBytes, sha256HexWebCrypto, toBase64Url } from "../crypto";
@@ -123,6 +123,11 @@ function parseRefreshToken(
     return undefined;
   }
   return { sessionId, secretPart };
+}
+
+function isSqlConstraintConflict(err: unknown): boolean {
+  if (!(err instanceof SqlError.SqlError)) return false;
+  return err.reason._tag === "UniqueViolation" || err.reason._tag === "ConstraintError";
 }
 
 interface AuthSessionRow {
@@ -255,23 +260,70 @@ export const makeDbSessionAuthority = (
               const nextRefreshHash = yield* sha256HexEffect(nextRefreshToken);
               const nextRefreshExpiresAtMs = dbNowMs + refreshTtlMs;
 
-              yield* sql`
-                INSERT INTO auth_rotated_refresh_tokens (
-                  refresh_hash, session_id, rotated_from_epoch, grace_until_ms, rotated_at_ms
-                ) VALUES (
-                  ${session.current_refresh_hash}, ${session.session_id}, ${currentEpoch},
-                  ${dbNowMs + rotationGraceMs}, ${dbNowMs}
-                )
-              `;
+              if (!meta.supportsInteractiveTransactions) {
+                // Execute session rotation atomically via D1 db.batch([...]); the NOT NULL subquery on
+                // `nextRefreshHash` aborts and rolls back the entire batch if the session_epoch CAS lost a race.
+                const batchExit = yield* Effect.exit(
+                  sql.batch([
+                    sql`
+                      UPDATE auth_sessions
+                      SET session_epoch = ${nextEpoch},
+                          current_refresh_hash = ${nextRefreshHash},
+                          refresh_expires_at_ms = ${nextRefreshExpiresAtMs},
+                          updated_at_ms = ${dbNowMs}
+                      WHERE session_id = ${session.session_id}
+                        AND session_epoch = ${currentEpoch}
+                        AND revoked_at_ms IS NULL
+                    `,
+                    sql`
+                      INSERT INTO auth_rotated_refresh_tokens (
+                        refresh_hash, session_id, rotated_from_epoch, grace_until_ms, rotated_at_ms
+                      ) VALUES (
+                        ${session.current_refresh_hash},
+                        (SELECT session_id FROM auth_sessions
+                         WHERE session_id = ${session.session_id}
+                           AND session_epoch = ${nextEpoch}
+                           AND current_refresh_hash = ${nextRefreshHash}
+                           AND revoked_at_ms IS NULL),
+                        ${currentEpoch},
+                        ${dbNowMs + rotationGraceMs},
+                        ${dbNowMs}
+                      )
+                    `,
+                  ]),
+                );
+                if (Exit.isFailure(batchExit)) {
+                  const errOpt = Exit.findErrorOption(batchExit);
+                  if (errOpt._tag === "Some" && isSqlConstraintConflict(errOpt.value)) {
+                    return { _tag: "rejected", reason: "revoked" } as const;
+                  }
+                  return yield* Exit.failCause(batchExit.cause);
+                }
+              } else {
+                const updated = yield* sql<{ readonly session_epoch: unknown }>`
+                  UPDATE auth_sessions
+                  SET session_epoch = ${nextEpoch},
+                      current_refresh_hash = ${nextRefreshHash},
+                      refresh_expires_at_ms = ${nextRefreshExpiresAtMs},
+                      updated_at_ms = ${dbNowMs}
+                  WHERE session_id = ${session.session_id}
+                    AND session_epoch = ${currentEpoch}
+                    AND revoked_at_ms IS NULL
+                  RETURNING session_epoch
+                `;
+                if (updated.length === 0) {
+                  return { _tag: "rejected", reason: "revoked" } as const;
+                }
 
-              yield* sql`
-                UPDATE auth_sessions
-                SET session_epoch = ${nextEpoch},
-                    current_refresh_hash = ${nextRefreshHash},
-                    refresh_expires_at_ms = ${nextRefreshExpiresAtMs},
-                    updated_at_ms = ${dbNowMs}
-                WHERE session_id = ${session.session_id}
-              `;
+                yield* sql`
+                  INSERT INTO auth_rotated_refresh_tokens (
+                    refresh_hash, session_id, rotated_from_epoch, grace_until_ms, rotated_at_ms
+                  ) VALUES (
+                    ${session.current_refresh_hash}, ${session.session_id}, ${currentEpoch},
+                    ${dbNowMs + rotationGraceMs}, ${dbNowMs}
+                  )
+                `;
+              }
 
               const signed = options.accessTokenAuthority.signAccessToken({
                 sessionId: session.session_id,
@@ -330,30 +382,81 @@ export const makeDbSessionAuthority = (
               const nextRefreshHash = yield* sha256HexEffect(nextRefreshToken);
               const nextRefreshExpiresAtMs = dbNowMs + refreshTtlMs;
 
-              // Expire the grace token immediately so a 2nd replay triggers revocation
-              yield* sql`
-                UPDATE auth_rotated_refresh_tokens
-                SET grace_until_ms = ${dbNowMs - 1}
-                WHERE refresh_hash = ${presentedHash}
-              `;
+              if (!meta.supportsInteractiveTransactions) {
+                const batchExit = yield* Effect.exit(
+                  sql.batch([
+                    sql`
+                      UPDATE auth_sessions
+                      SET session_epoch = ${nextEpoch},
+                          current_refresh_hash = ${nextRefreshHash},
+                          refresh_expires_at_ms = ${nextRefreshExpiresAtMs},
+                          updated_at_ms = ${dbNowMs}
+                      WHERE session_id = ${session.session_id}
+                        AND session_epoch = ${currentEpoch}
+                        AND revoked_at_ms IS NULL
+                    `,
+                    sql`
+                      INSERT INTO auth_rotated_refresh_tokens (
+                        refresh_hash, session_id, rotated_from_epoch, grace_until_ms, rotated_at_ms
+                      ) VALUES (
+                        ${session.current_refresh_hash},
+                        (SELECT session_id FROM auth_sessions
+                         WHERE session_id = ${session.session_id}
+                           AND session_epoch = ${nextEpoch}
+                           AND current_refresh_hash = ${nextRefreshHash}
+                           AND revoked_at_ms IS NULL),
+                        ${currentEpoch},
+                        ${dbNowMs - 1},
+                        ${dbNowMs}
+                      )
+                    `,
+                    // Expire the grace token immediately so a 2nd replay triggers revocation
+                    sql`
+                      UPDATE auth_rotated_refresh_tokens
+                      SET grace_until_ms = ${dbNowMs - 1}
+                      WHERE refresh_hash = ${presentedHash}
+                    `,
+                  ]),
+                );
+                if (Exit.isFailure(batchExit)) {
+                  const errOpt = Exit.findErrorOption(batchExit);
+                  if (errOpt._tag === "Some" && isSqlConstraintConflict(errOpt.value)) {
+                    return { _tag: "rejected", reason: "revoked" } as const;
+                  }
+                  return yield* Exit.failCause(batchExit.cause);
+                }
+              } else {
+                const updated = yield* sql<{ readonly session_epoch: unknown }>`
+                  UPDATE auth_sessions
+                  SET session_epoch = ${nextEpoch},
+                      current_refresh_hash = ${nextRefreshHash},
+                      refresh_expires_at_ms = ${nextRefreshExpiresAtMs},
+                      updated_at_ms = ${dbNowMs}
+                  WHERE session_id = ${session.session_id}
+                    AND session_epoch = ${currentEpoch}
+                    AND revoked_at_ms IS NULL
+                  RETURNING session_epoch
+                `;
+                if (updated.length === 0) {
+                  return { _tag: "rejected", reason: "revoked" } as const;
+                }
 
-              yield* sql`
-                INSERT INTO auth_rotated_refresh_tokens (
-                  refresh_hash, session_id, rotated_from_epoch, grace_until_ms, rotated_at_ms
-                ) VALUES (
-                  ${session.current_refresh_hash}, ${session.session_id}, ${currentEpoch},
-                  ${dbNowMs - 1}, ${dbNowMs}
-                )
-              `;
+                // Expire the grace token immediately so a 2nd replay triggers revocation
+                yield* sql`
+                  UPDATE auth_rotated_refresh_tokens
+                  SET grace_until_ms = ${dbNowMs - 1}
+                  WHERE refresh_hash = ${presentedHash}
+                `;
 
-              yield* sql`
-                UPDATE auth_sessions
-                SET session_epoch = ${nextEpoch},
-                    current_refresh_hash = ${nextRefreshHash},
-                    refresh_expires_at_ms = ${nextRefreshExpiresAtMs},
-                    updated_at_ms = ${dbNowMs}
-                WHERE session_id = ${session.session_id}
-              `;
+                yield* sql`
+                  INSERT INTO auth_rotated_refresh_tokens (
+                    refresh_hash, session_id, rotated_from_epoch, grace_until_ms, rotated_at_ms
+                  ) VALUES (
+                    ${session.current_refresh_hash}, ${session.session_id}, ${currentEpoch},
+                    ${dbNowMs - 1}, ${dbNowMs}
+                  )
+                `;
+              }
 
               const signed = options.accessTokenAuthority.signAccessToken({
                 sessionId: session.session_id,

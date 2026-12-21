@@ -15,6 +15,8 @@ export {
 export {
   AdmissionRpcLive,
   type BunUpgradeTarget,
+  type SharedRpcBudgetSlot,
+  SharedRpcBudgets,
   type TaktenRpcServerHandle,
   type TaktenRpcServerOptions,
   assertOutermostAdmissionMiddleware,

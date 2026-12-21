@@ -81,11 +81,19 @@ export function layerPlatformRpcSocketProtocol(
 
 export type ManagedTransportMode = "ws" | "switching" | "http_fallback";
 
+interface WsSessionMeta {
+  everOpened: boolean;
+  degradeTriggered: boolean;
+  readonly settledSignal: Deferred.Deferred<void>;
+  readonly degradeSignal: Deferred.Deferred<void>;
+}
+
 type TransportState<Client> =
   | {
       readonly _tag: "ws";
       readonly wsScope: Scope.Closeable;
       readonly client: Client;
+      readonly meta: WsSessionMeta;
     }
   | {
       readonly _tag: "switching";
@@ -137,9 +145,16 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
 
     type RawClient = RpcClient.RpcClient<Rpcs, RpcClientError.RpcClientError>;
     let state: TransportState<RawClient> = { _tag: "switching" };
-    let pendingDegradeTrigger = false;
-    let wsEverOpened = false;
-    let wsSettledSignal = Deferred.makeUnsafe<void>();
+    let transitionDeferred: Deferred.Deferred<void> | undefined;
+    let closed = false;
+
+    const readState = (): TransportState<RawClient> => state;
+
+    const awaitSettledState: Effect.Effect<void> = Effect.gen(function* () {
+      while (state._tag === "switching" && transitionDeferred !== undefined && !closed) {
+        yield* Deferred.await(transitionDeferred);
+      }
+    });
 
     const buildHttpFallbackState = Effect.gen(function* () {
       const httpScope = yield* Scope.make();
@@ -169,36 +184,75 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
 
     const degradeToHttpNow: Effect.Effect<void> = Effect.uninterruptible(
       Effect.gen(function* () {
-        if (state._tag === "http_fallback" || state._tag === "switching") {
+        yield* awaitSettledState;
+        if (closed || state._tag !== "ws") {
           return;
         }
         const prevWsScope = state.wsScope;
+        const nextTransition = Deferred.makeUnsafe<void>();
+        transitionDeferred = nextTransition;
         state = { _tag: "switching" };
-        // Close WebSocket Scope FIRST so runaway reconnect loops and dangling readers stop immediately!
-        yield* Scope.close(prevWsScope, Exit.void);
-        state = yield* buildHttpFallbackState;
+        yield* Effect.ensuring(
+          Effect.gen(function* () {
+            // Close WebSocket Scope FIRST so runaway reconnect loops and dangling readers stop immediately!
+            yield* Scope.close(prevWsScope, Exit.void);
+            if (closed) {
+              return;
+            }
+            const nextHttpState = yield* buildHttpFallbackState;
+            if (closed) {
+              yield* Scope.close(nextHttpState.httpScope, Exit.void);
+              return;
+            }
+            state = nextHttpState;
+          }),
+          Effect.sync(() => {
+            if (transitionDeferred === nextTransition) {
+              transitionDeferred = undefined;
+            }
+            Deferred.doneUnsafe(nextTransition, Exit.void);
+          }),
+        );
       }),
     );
 
     const buildWsState = Effect.gen(function* () {
       const wsScope = yield* Scope.make();
-      pendingDegradeTrigger = false;
-      wsEverOpened = false;
-      wsSettledSignal = Deferred.makeUnsafe<void>();
+      const meta: WsSessionMeta = {
+        everOpened: false,
+        degradeTriggered: false,
+        settledSignal: Deferred.makeUnsafe<void>(),
+        degradeSignal: Deferred.makeUnsafe<void>(),
+      };
+
+      // Wake any waiters and exit the idle degrade watcher cleanly when this WS scope closes.
+      yield* Scope.addFinalizer(
+        wsScope,
+        Effect.sync(() => {
+          Deferred.doneUnsafe(meta.settledSignal, Exit.void);
+          Deferred.doneUnsafe(meta.degradeSignal, Exit.void);
+        }),
+      );
 
       const wsProtocolLayer = layerPlatformRpcSocketProtocol({
         url: options.wsUrl,
         ...options.wsOptions,
         onOpenSuccess: (gen) => {
-          wsEverOpened = true;
-          Deferred.doneUnsafe(wsSettledSignal, Exit.void);
+          meta.everOpened = true;
+          Deferred.doneUnsafe(meta.settledSignal, Exit.void);
           options.wsOptions?.onOpenSuccess?.(gen);
         },
         onOpenFailure: (count, err) => {
           options.wsOptions?.onOpenFailure?.(count, err);
-          if (count >= threshold && state._tag === "ws") {
-            pendingDegradeTrigger = true;
-            Deferred.doneUnsafe(wsSettledSignal, Exit.void);
+          if (
+            count >= threshold &&
+            !meta.degradeTriggered &&
+            state._tag === "ws" &&
+            state.meta === meta
+          ) {
+            meta.degradeTriggered = true;
+            Deferred.doneUnsafe(meta.settledSignal, Exit.void);
+            Deferred.doneUnsafe(meta.degradeSignal, Exit.void);
             options.onDegradeToHttp?.(count);
           }
         },
@@ -216,22 +270,52 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
           ? wrapClientWithReactiveRefresh(group, rawWsClient as any, options.tokenManager)
           : rawWsClient;
 
+      // Execute degradation promptly even when idle so WS reconnect loops terminate immediately.
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(meta.degradeSignal);
+        if (!closed && meta.degradeTriggered && state._tag === "ws" && state.meta === meta) {
+          yield* degradeToHttpNow;
+        }
+      }).pipe(Effect.forkIn(outerScope, { startImmediately: true }));
+
       return {
         _tag: "ws" as const,
         wsScope,
         client: client as RawClient,
+        meta,
       };
     });
 
     const recoverWebSocket: Effect.Effect<void> = Effect.uninterruptible(
       Effect.gen(function* () {
-        if (state._tag === "ws" || state._tag === "switching") {
+        yield* awaitSettledState;
+        if (closed || state._tag !== "http_fallback") {
           return;
         }
         const prevHttpScope = state.httpScope;
+        const nextTransition = Deferred.makeUnsafe<void>();
+        transitionDeferred = nextTransition;
         state = { _tag: "switching" };
-        yield* Scope.close(prevHttpScope, Exit.void);
-        state = yield* buildWsState;
+        yield* Effect.ensuring(
+          Effect.gen(function* () {
+            yield* Scope.close(prevHttpScope, Exit.void);
+            if (closed) {
+              return;
+            }
+            const nextWsState = yield* buildWsState;
+            if (closed) {
+              yield* Scope.close(nextWsState.wsScope, Exit.void);
+              return;
+            }
+            state = nextWsState;
+          }),
+          Effect.sync(() => {
+            if (transitionDeferred === nextTransition) {
+              transitionDeferred = undefined;
+            }
+            Deferred.doneUnsafe(nextTransition, Exit.void);
+          }),
+        );
       }),
     );
 
@@ -239,24 +323,28 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
 
     yield* Scope.addFinalizer(
       outerScope,
-      Effect.suspend(() => {
+      Effect.gen(function* () {
+        closed = true;
+        yield* awaitSettledState;
         const cur = state;
         state = { _tag: "switching" };
         if (cur._tag === "ws") {
-          return Scope.close(cur.wsScope, Exit.void);
+          yield* Scope.close(cur.wsScope, Exit.void);
+        } else if (cur._tag === "http_fallback") {
+          yield* Scope.close(cur.httpScope, Exit.void);
         }
-        if (cur._tag === "http_fallback") {
-          return Scope.close(cur.httpScope, Exit.void);
-        }
-        return Effect.void;
       }),
     );
 
-    const checkPendingDegrade: Effect.Effect<void> = Effect.suspend(() =>
-      pendingDegradeTrigger && state._tag === "ws" ? degradeToHttpNow : Effect.void,
-    );
+    const settleTransport: Effect.Effect<void> = Effect.gen(function* () {
+      yield* awaitSettledState;
+      const cur = readState();
+      if (cur._tag === "ws" && cur.meta.degradeTriggered) {
+        yield* degradeToHttpNow;
+        yield* awaitSettledState;
+      }
+    });
 
-    const readState = (): TransportState<RawClient> => state;
     const proxyClient: Record<string, unknown> = {};
     for (const [tag, rpc] of group.requests.entries()) {
       const isStream = RpcSchema.isStreamSchema((rpc as unknown as Rpc.AnyWithProps).successSchema);
@@ -264,13 +352,15 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
         proxyClient[tag] = (payload: unknown, callOpts?: unknown) =>
           Stream.unwrap(
             Effect.gen(function* () {
-              yield* checkPendingDegrade;
+              yield* settleTransport;
               const cur = readState();
               if (cur._tag !== "ws") {
                 return Stream.fail(
                   new RpcClientError.RpcClientError({
                     reason: new RpcClientError.RpcClientDefect({
-                      message: "Streaming RPC is unavailable while degraded to HTTP unary fallback",
+                      message: closed
+                        ? "RPC client is closed"
+                        : "Streaming RPC is unavailable while degraded to HTTP unary fallback",
                       cause: undefined,
                     }),
                   }),
@@ -287,10 +377,11 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
       } else {
         proxyClient[tag] = (payload: unknown, callOpts?: unknown) =>
           Effect.gen(function* () {
-            yield* checkPendingDegrade;
+            yield* settleTransport;
             const cur = readState();
             if (cur._tag === "ws") {
-              const wasEverOpenedBeforeCall = wsEverOpened;
+              const wsMeta = cur.meta;
+              const wasEverOpenedBeforeCall = wsMeta.everOpened;
               const wsExit = yield* Effect.exit(
                 (
                   cur.client as unknown as Record<
@@ -302,17 +393,18 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
               if (Exit.isSuccess(wsExit)) {
                 return wsExit.value;
               }
-              if (!wsEverOpened && !pendingDegradeTrigger) {
+              if (!wsMeta.everOpened && !wsMeta.degradeTriggered) {
                 yield* Effect.ignore(
-                  Effect.timeoutOption(Deferred.await(wsSettledSignal), "10 seconds"),
+                  Effect.timeoutOption(Deferred.await(wsMeta.settledSignal), "10 seconds"),
                 );
               }
-              if (pendingDegradeTrigger && readState()._tag === "ws") {
+              if (wsMeta.degradeTriggered) {
                 yield* degradeToHttpNow;
-                // ONLY auto-replay over HTTP when WS never opened (`!wsEverOpened`):
+                yield* awaitSettledState;
+                // ONLY auto-replay over HTTP when WS never opened (`!wsMeta.everOpened`):
                 // once a WS connection has ever opened, an in-flight unary call may already have
                 // transmitted a mutating write before disconnecting, so degrade without replaying!
-                if (!wasEverOpenedBeforeCall && !wsEverOpened) {
+                if (!wasEverOpenedBeforeCall && !wsMeta.everOpened) {
                   const afterDegrade = readState();
                   if (afterDegrade._tag === "http_fallback") {
                     return yield* (
@@ -337,7 +429,7 @@ export const createManagedRpcClient = <Rpcs extends Rpc.Any, ERefresh = never>(
             return yield* Effect.fail(
               new RpcClientError.RpcClientError({
                 reason: new RpcClientError.RpcClientDefect({
-                  message: "RPC transport is currently switching modes",
+                  message: closed ? "RPC client is closed" : "RPC transport is unavailable",
                   cause: undefined,
                 }),
               }),

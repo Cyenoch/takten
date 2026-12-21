@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Exit, Layer } from "effect";
 import { TestClock } from "effect/testing";
 
-import { inMemoryRedisLayer } from "../redis";
+import { inMemoryRedisLayer } from "../testing";
 import {
   CacheError,
   DistributedLock,

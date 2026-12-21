@@ -883,4 +883,227 @@ describe("@takten/api-client/rpc", () => {
       expect(code).not.toContain("@takten/server/src");
     }
   });
+
+  test("wrapClientWithReactiveRefresh refreshes on cold-start clock-skew Unauthorized(expired) without double-refreshing concurrent cold callers", async () => {
+    let validServerToken = "tok-v2";
+    let refreshCalls = 0;
+
+    const wsHarness = createInMemoryRpcWsHarness({
+      format: "binary",
+      acceptToken: (bearer) => {
+        if (!bearer) return Effect.fail(new TestUnauthorized({ reason: "missing" }));
+        if (bearer !== validServerToken) {
+          return Effect.fail(new TestUnauthorized({ reason: "expired" }));
+        }
+        return Effect.succeed("player-cold");
+      },
+    });
+
+    // Persisted cold tokens: client clock thinks tok-v1 is fresh (+5m), server already expired it.
+    let storedTokens: SessionTokenPair = {
+      accessToken: "tok-v1",
+      refreshToken: "ref-v1",
+      accessExpiresAtMs: Date.now() + 300_000,
+    };
+
+    const refreshGate = Deferred.makeUnsafe<void>();
+    const tokenManager = createSingleFlightTokenManager({
+      getTokens: Effect.sync(() => storedTokens),
+      setTokens: (next) =>
+        Effect.sync(() => {
+          storedTokens = next;
+        }),
+      refreshLeewayMs: 30_000,
+      refreshSession: () =>
+        Effect.gen(function* () {
+          refreshCalls += 1;
+          yield* Deferred.await(refreshGate);
+          return {
+            accessToken: "tok-v2",
+            refreshToken: "ref-v2",
+            accessExpiresAtMs: Date.now() + 300_000,
+          };
+        }),
+    });
+
+    const clientLayer = Layer.merge(
+      layerPlatformRpcSocketProtocol({
+        url: "wss://game.test/rpc",
+        format: "binary",
+        pingInterval: "60 seconds",
+      }),
+      layerSplitTokenAuthClientMiddleware(TestAuthRpc, tokenManager),
+    ).pipe(Layer.provide(testPlatformLayer({ connectSocket: wsHarness.connectSocket })));
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          // Brand-new cold tokenManager: getLastIssuedAccessToken() is undefined!
+          expect(tokenManager.getLastIssuedAccessToken()).toBeUndefined();
+          const rawClient = yield* RpcClient.make(TestRpcGroup);
+          const client = wrapClientWithReactiveRefresh(TestRpcGroup, rawClient, tokenManager);
+
+          // 6 concurrent cold callers all send tok-v1, all fail Unauthorized("expired") on first attempt,
+          // and must coalesce onto EXACTLY ONE refreshSession call (never skipping and never double-refreshing).
+          const fiber = yield* Effect.forkChild(
+            Effect.forEach([1, 2, 3, 4, 5, 6], (n) => client.Echo({ message: `cold-${n}` }), {
+              concurrency: "unbounded",
+            }),
+          );
+          yield* Effect.sleep("20 millis");
+          yield* Deferred.succeed(refreshGate, undefined);
+          const results = yield* Fiber.join(fiber);
+
+          expect(results).toHaveLength(6);
+          expect(results[0]).toEqual({ echoed: "cold-1", player: "player-cold" });
+          expect(refreshCalls).toBe(1);
+        }).pipe(Effect.provide(clientLayer)),
+      ),
+    );
+  });
+
+  test("createManagedRpcClient awaits mode switching, replays co-failing pre-open unary calls, and promptly degrades idle WS reconnect loops", async () => {
+    let connectAttempts = 0;
+    const failingConnectSocket = (): Effect.Effect<PlatformSocket, never, Scope.Scope> =>
+      Effect.sync(() => {
+        connectAttempts += 1;
+        const events = new Emitter<SocketEvent>();
+        let state: "connecting" | "open" | "closed" = "connecting";
+        setTimeout(() => {
+          if (state === "closed") return;
+          state = "closed";
+          events.emit({ type: "close", code: 1006, reason: "refused" });
+        }, 2);
+        return {
+          get state() {
+            return state;
+          },
+          bufferedAmount: 0,
+          send() {
+            throw new Error("not open");
+          },
+          close() {
+            state = "closed";
+          },
+          onEvent: (cb) => events.on(cb),
+        };
+      });
+
+    let httpCount = 0;
+    const httpSend: PlatformHttpSend = (req) =>
+      Effect.sync(() => {
+        httpCount += 1;
+        const parsedReq = JSON.parse(req.data!);
+        return {
+          statusCode: 200,
+          data: JSON.stringify([
+            {
+              _tag: "Exit",
+              requestId: parsedReq.id,
+              exit: {
+                _tag: "Success",
+                value: { echoed: `http:${parsedReq.payload.message}`, player: "p-managed" },
+              },
+            },
+          ]),
+          header: { "content-type": "application/json" },
+        };
+      });
+
+    const tokenManager = createSingleFlightTokenManager({
+      getTokens: Effect.succeed({
+        accessToken: "acc-ok",
+        refreshToken: "ref-ok",
+        accessExpiresAtMs: Date.now() + 300_000,
+      }),
+      setTokens: () => Effect.void,
+      refreshSession: () => Effect.die("unexpected refresh"),
+    });
+    const authLayer = layerSplitTokenAuthClientMiddleware(TestAuthRpc, tokenManager);
+
+    // 1. Idle WS degrade stops reconnect loop promptly without needing an RPC call
+    let idleDegraded = 0;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const managed = yield* createManagedRpcClient(TestRpcGroup, {
+            wsUrl: "wss://game.test/rpc",
+            httpUrl: "https://game.test/rpc",
+            maxConsecutiveOpenFailures: 3,
+            tokenManager,
+            wsOptions: {
+              retryTransientErrors: true,
+              retryPolicy: Schedule.spaced("2 millis"),
+            },
+            onDegradeToHttp: (n) => {
+              idleDegraded = n;
+            },
+          });
+
+          // Stay completely idle while WS fails 3 handshakes
+          yield* Effect.sleep("60 millis");
+          expect(idleDegraded).toBe(3);
+          expect(managed.getMode()).toBe("http_fallback");
+          const attemptsAfterDegrade = connectAttempts;
+          yield* Effect.sleep("40 millis");
+          // WS scope was closed -> zero runaway reconnect attempts while idle!
+          expect(connectAttempts).toBe(attemptsAfterDegrade);
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              testPlatformLayer({ connectSocket: failingConnectSocket, httpSend }),
+              authLayer,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    // 2. Two co-failing pre-open unary calls BOTH replay over HTTP fallback, and calls racing mode switches await instead of failing with switching defect
+    httpCount = 0;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const managed = yield* createManagedRpcClient(TestRpcGroup, {
+            wsUrl: "wss://game.test/rpc",
+            httpUrl: "https://game.test/rpc",
+            maxConsecutiveOpenFailures: 3,
+            tokenManager,
+            wsOptions: {
+              retryTransientErrors: true,
+              retryPolicy: Schedule.recurs(2),
+            },
+          });
+
+          // Launch 4 concurrent pre-open unary calls while WS is failing
+          const results = yield* Effect.forEach(
+            ["a", "b", "c", "d"],
+            (m) => managed.client.Echo({ message: m }),
+            { concurrency: "unbounded" },
+          );
+          expect(results.map((r) => r.echoed)).toEqual(["http:a", "http:b", "http:c", "http:d"]);
+          expect(managed.getMode()).toBe("http_fallback");
+          expect(httpCount).toBe(4);
+
+          // Concurrent call racing explicit degradeToHttpNow / recoverWebSocket awaits transition instead of failing with "switching modes"
+          const [switchRes, callRes] = yield* Effect.all(
+            [
+              managed.recoverWebSocket.pipe(Effect.andThen(managed.degradeToHttpNow)),
+              managed.client.Echo({ message: "during-switch" }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          expect(switchRes).toBeUndefined();
+          expect(callRes.echoed).toBe("http:during-switch");
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              testPlatformLayer({ connectSocket: failingConnectSocket, httpSend }),
+              authLayer,
+            ),
+          ),
+        ),
+      ),
+    );
+  });
 });

@@ -16,18 +16,22 @@ import {
 } from "../db/bun";
 import { ledgerMigration, createLedgerAccount } from "../db/ledger";
 import { composeMigrations } from "../db/migrator";
-import { executeInMemoryRedisCommand, inMemoryRedisLayer } from "../redis";
+import {
+  evaluateSplitRoomLuaInMemory,
+  executeInMemoryRedisCommand,
+  inMemoryRedisLayer,
+} from "../testing";
 import { createTicketAuthority } from "../tickets";
 import { MAX_PG_BIGINT } from "../u64Codec";
 import { ServerWsTransport, type ServerSocketLike } from "../wsTransport";
 import {
   CLAIM_ROOM_LEASE_LUA,
   PROMOTE_ELECTING_TO_ACTIVE_LUA,
+  RENEW_ROOM_LEASE_LUA,
   SplitRoomLeaseError,
   SplitTicketUnavailableError,
   claimAndPromoteSplitRoom,
   claimRoomLeaseScript,
-  evaluateSplitRoomLuaInMemory,
   issueSplitRoomJoinTicket,
   splitRoomMigration,
 } from "./index";
@@ -1467,5 +1471,54 @@ describe("@takten/server V2 Split Lua, Coordinator, MountController, Renewal & P
         ).toBe(true);
       }).pipe(Effect.provide(envLayer)),
     );
+  });
+
+  test("RENEW_ROOM_LEASE_LUA validates KEYS[2] (HWM) before mutating KEYS[1] so corrupt HWM never extends lease TTL", () => {
+    const nowMs = 1_700_000_000_000;
+    const { state } = inMemoryRedisLayer({
+      nowMs: () => nowMs,
+      customLuaEvaluator: evaluateSplitRoomLuaInMemory,
+    });
+
+    const leaseKey = "takten:room:lease:corrupt-renew";
+    const hwmKey = "takten:room:hwm:corrupt-renew";
+    executeInMemoryRedisCommand(state, "HSET", [
+      leaseKey,
+      "state",
+      "active",
+      "fence_epoch",
+      "5",
+      "owner_server_id",
+      "gs-1",
+      "owner_gen",
+      "1",
+      "room_incarnation",
+      "inc-5",
+      "lease_expires_at_ms",
+      String(nowMs + 2_000),
+    ]);
+    executeInMemoryRedisCommand(state, "PEXPIRE", [leaseKey, "2000"]);
+    executeInMemoryRedisCommand(state, "SET", [hwmKey, "not-a-valid-u64"]);
+
+    const reply = evaluateSplitRoomLuaInMemory(
+      RENEW_ROOM_LEASE_LUA,
+      state,
+      [leaseKey, hwmKey],
+      ["5", "gs-1", "1", "inc-5", "10000", String(nowMs)],
+    );
+    expect(reply).toEqual(["ERR_CORRUPT_FENCE_STATE"]);
+    // KEYS[1] MUST remain untouched (neither lease_expires_at_ms nor PTTL extended to 10000ms)
+    expect(executeInMemoryRedisCommand(state, "HGET", [leaseKey, "lease_expires_at_ms"])).toBe(
+      String(nowMs + 2_000),
+    );
+    expect(executeInMemoryRedisCommand(state, "PTTL", [leaseKey])).toBe(2000);
+
+    // Also verify the actual Lua source performs GET KEYS[2] validation BEFORE HSET/PEXPIRE on KEYS[1]
+    const hwmIdx = RENEW_ROOM_LEASE_LUA.indexOf('redis.call("GET", KEYS[2])');
+    const hsetIdx = RENEW_ROOM_LEASE_LUA.indexOf('redis.call("HSET", KEYS[1]');
+    const pexpireIdx = RENEW_ROOM_LEASE_LUA.indexOf('redis.call("PEXPIRE", KEYS[1]');
+    expect(hwmIdx).toBeGreaterThan(-1);
+    expect(hsetIdx).toBeGreaterThan(hwmIdx);
+    expect(pexpireIdx).toBeGreaterThan(hwmIdx);
   });
 });

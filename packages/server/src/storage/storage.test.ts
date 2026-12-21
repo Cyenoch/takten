@@ -517,4 +517,110 @@ describe("@takten/server/storage", () => {
       ),
     );
   });
+
+  test("createBunS3StorageDriver rejects CR/LF and control characters in SigV4 inputs and parses S3 XML via Bun.XML.parse", async () => {
+    const baseCfg = {
+      endpoint: "http://127.0.0.1:9000",
+      bucket: "takten-test-bucket",
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "secret-key",
+    };
+
+    expect(() =>
+      createBunS3StorageDriver({ ...baseCfg, region: "us-east-1\r\nx-injected: 1" }),
+    ).toThrow(StorageError);
+    expect(() => createBunS3StorageDriver({ ...baseCfg, region: "us-east-1/evil" })).toThrow(
+      StorageError,
+    );
+    expect(() =>
+      createBunS3StorageDriver({
+        ...baseCfg,
+        sessionToken: Redacted.make("tok\r\ninjected: 1"),
+      }),
+    ).toThrow(StorageError);
+    expect(() =>
+      createBunS3StorageDriver({
+        ...baseCfg,
+        accessKeyId: "AKIA\nEVIL",
+      }),
+    ).toThrow(StorageError);
+
+    let callIdx = 0;
+    const driver = createBunS3StorageDriver({
+      ...baseCfg,
+      region: "us-east-1",
+      fetchOverride: (async (_url, _init) => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          // Leading keep-alive whitespace + XML declaration + XML entity decoding
+          return new Response(
+            '   \n<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><UploadId>up-123&amp;4</UploadId></InitiateMultipartUploadResult>',
+            { status: 200 },
+          );
+        }
+        if (callIdx === 2) {
+          // HTTP 200 OK with <Error> XML body
+          return new Response(
+            '<?xml version="1.0"?><Error><Code>InternalError</Code><Message>fail</Message></Error>',
+            { status: 200 },
+          );
+        }
+        return new Response(
+          "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>k-next</NextKeyMarker><Upload><Key>a&amp;b</Key><UploadId>u1</UploadId><Initiated>2026-01-01T00:00:00Z</Initiated></Upload></ListMultipartUploadsResult>",
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+
+    // Reject CR/LF in contentType
+    const badCtExit = await Effect.runPromise(
+      Effect.exit(
+        driver.createMultipartUpload({
+          key: "objects/u/a/1",
+          contentType: "application/octet-stream\r\nx-evil: 1",
+        }),
+      ),
+    );
+    expect(
+      Exit.isFailure(badCtExit) &&
+        badCtExit.cause.reasons[0]?._tag === "Fail" &&
+        badCtExit.cause.reasons[0].error instanceof StorageError &&
+        badCtExit.cause.reasons[0].error.reason === "INVALID_KEY",
+    ).toBe(true);
+
+    // Valid InitiateMultipartUploadResult XML with leading whitespace + entity
+    const created = await Effect.runPromise(
+      driver.createMultipartUpload({
+        key: "objects/u/a/1",
+        contentType: "application/octet-stream",
+      }),
+    );
+    expect(created.uploadId).toBe("up-123&4");
+
+    // HTTP 200 <Error> on CompleteMultipartUpload
+    const completeExit = await Effect.runPromise(
+      Effect.exit(
+        driver.completeMultipartUpload({
+          key: "objects/u/a/1",
+          uploadId: "up-123&4",
+          parts: [{ partNumber: 1, etag: '"e1"' }],
+        }),
+      ),
+    );
+    expect(
+      Exit.isFailure(completeExit) &&
+        completeExit.cause.reasons[0]?._tag === "Fail" &&
+        completeExit.cause.reasons[0].error instanceof StorageError &&
+        completeExit.cause.reasons[0].error.reason === "MULTIPART_XML_ERROR" &&
+        completeExit.cause.reasons[0].error.detail.includes("InternalError"),
+    ).toBe(true);
+
+    // Single-item ListMultipartUploadsResult via Bun.XML.parse
+    const listed = await Effect.runPromise(driver.listMultipartUploads());
+    expect(listed.isTruncated).toBe(true);
+    expect(listed.nextKeyMarker).toBe("k-next");
+    expect(listed.uploads).toHaveLength(1);
+    expect(listed.uploads[0]!.key).toBe("a&b");
+    expect(listed.uploads[0]!.uploadId).toBe("u1");
+  });
 });

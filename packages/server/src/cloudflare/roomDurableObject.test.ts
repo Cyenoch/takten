@@ -858,4 +858,222 @@ describe("@takten/server/cloudflare createRoomDurableObject", () => {
 
     await roomDo.closeRoom("done");
   });
+
+  test("pins creating ticket 5-tuple fence, persists consumedTickets across eviction with alarm cleanup, enforces policy & replication maxPlayers, and closes webSocketError with 1011", async () => {
+    const ticketSecret = "cf-do-hardening-secret-0123456789abcdef";
+    let nowMs = 1_700_000_000_000;
+    const tickets = createTicketAuthority({
+      secret: ticketSecret,
+      ttlMs: 30_000,
+      now: () => nowMs,
+    });
+
+    // 1. Replication mode enforces maxPlayers in 1..63 upfront
+    expect(() =>
+      createRoomDurableObject({
+        ticketSecret,
+        mode: "replication",
+        maxPlayers: 64,
+        buildApp: ({ seed, stepRate, maxPlayers }) =>
+          makeTestGameApp({ seed, stepRate, maxPlayers }),
+      }),
+    ).toThrow(RangeError);
+
+    // 2. Mock CfDurableObjectStorage for consumedTickets persistence + alarm cleanup
+    const storageMap = new Map<string, unknown>();
+    let scheduledAlarm: number | null = null;
+    const makeStateWithStorage = (roomName: string) => {
+      const { state, acceptedSockets } = createMockDurableObjectState(roomName);
+      const fullState: CfDurableObjectState = {
+        ...state,
+        storage: {
+          async get<T = unknown>(key: string): Promise<T | undefined> {
+            return storageMap.get(key) as T | undefined;
+          },
+          async put<T = unknown>(key: string, value: T): Promise<void> {
+            storageMap.set(key, structuredClone(value));
+          },
+          async delete(key: string): Promise<boolean> {
+            return storageMap.delete(key);
+          },
+          async getAlarm(): Promise<number | null> {
+            return scheduledAlarm;
+          },
+          async setAlarm(scheduledTime: number | Date): Promise<void> {
+            scheduledAlarm =
+              typeof scheduledTime === "number" ? scheduledTime : scheduledTime.getTime();
+          },
+        },
+      };
+      return { state: fullState, acceptedSockets };
+    };
+
+    const serverSockets: Array<MockCfSocket> = [];
+    const makeDoClass = () =>
+      createRoomDurableObject({
+        ticketSecret,
+        stepRate: 30,
+        maxPlayers: 2,
+        gracePeriodMs: 1_000,
+        enableIntervalTimer: false,
+        now: () => nowMs,
+        policy: {
+          visibility: "private",
+          allowedPlayers: new Set(["alice", "bob"]),
+        },
+        buildApp: ({ seed, stepRate, maxPlayers }) =>
+          makeTestGameApp({ seed, stepRate, maxPlayers }),
+        webSocketPairFactory: () => {
+          const pair = createMockWebSocketPair();
+          serverSockets.push(pair[1]);
+          return pair;
+        },
+        createUpgradeResponse: () => new Response(null, { status: 200 }),
+      });
+
+    const HardenedDO = makeDoClass();
+    const { state: state1 } = makeStateWithStorage("match-fence");
+    const do1 = new HardenedDO(state1, {});
+
+    // 3. Uninvited stranger on cold DO with private policy is rejected 403 and does NOT become owner
+    const strangerTicket = tickets.issue({
+      roomId: "match-fence",
+      roomInstanceId: "inst-alpha",
+      roomIncarnation: "inc-1",
+      fenceEpoch: 5n,
+      ownerServerId: "srv-a",
+      ownerGen: 2n,
+      playerId: "mallory",
+      role: "player",
+    });
+    const strangerRes = await do1.fetch(
+      new Request("https://game.example.com/rooms/match-fence", {
+        headers: {
+          Upgrade: "websocket",
+          "Sec-WebSocket-Protocol": `ticket.${strangerTicket.token}`,
+        },
+      }),
+    );
+    expect(strangerRes.status).toBe(403);
+    expect(do1.isActive()).toBe(false);
+
+    // 4. Alice boots room -> pins roomInstanceId + 5-tuple fence
+    const aliceTicket = tickets.issue({
+      roomId: "match-fence",
+      roomInstanceId: "inst-alpha",
+      roomIncarnation: "inc-1",
+      fenceEpoch: 5n,
+      ownerServerId: "srv-a",
+      ownerGen: 2n,
+      playerId: "alice",
+      role: "player",
+    });
+    const aliceRes = await do1.fetch(
+      new Request("https://game.example.com/rooms/match-fence", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `ticket.${aliceTicket.token}` },
+      }),
+    );
+    expect(aliceRes.status).toBe(200);
+    expect(scheduledAlarm).toBeGreaterThan(nowMs);
+
+    // 5. Wrong roomInstanceId or wrong fenceEpoch is rejected with 403
+    const wrongInstanceTicket = tickets.issue({
+      roomId: "match-fence",
+      roomInstanceId: "inst-other",
+      roomIncarnation: "inc-1",
+      fenceEpoch: 5n,
+      ownerServerId: "srv-a",
+      ownerGen: 2n,
+      playerId: "bob",
+      role: "player",
+    });
+    expect(
+      (
+        await do1.fetch(
+          new Request("https://game.example.com/rooms/match-fence", {
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": `ticket.${wrongInstanceTicket.token}`,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(403);
+
+    const wrongEpochTicket = tickets.issue({
+      roomId: "match-fence",
+      roomInstanceId: "inst-alpha",
+      roomIncarnation: "inc-1",
+      fenceEpoch: 6n,
+      ownerServerId: "srv-a",
+      ownerGen: 2n,
+      playerId: "bob",
+      role: "player",
+    });
+    expect(
+      (
+        await do1.fetch(
+          new Request("https://game.example.com/rooms/match-fence", {
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": `ticket.${wrongEpochTicket.token}`,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(403);
+
+    // 6. Bob with matching pinned 5-tuple succeeds
+    const bobTicket = tickets.issue({
+      roomId: "match-fence",
+      roomInstanceId: "inst-alpha",
+      roomIncarnation: "inc-1",
+      fenceEpoch: 5n,
+      ownerServerId: "srv-a",
+      ownerGen: 2n,
+      playerId: "bob",
+      role: "player",
+    });
+    expect(
+      (
+        await do1.fetch(
+          new Request("https://game.example.com/rooms/match-fence", {
+            headers: {
+              Upgrade: "websocket",
+              "Sec-WebSocket-Protocol": `ticket.${bobTicket.token}`,
+            },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    const bobServerWs = serverSockets.at(-1)!;
+
+    // 7. webSocketError closes socket with valid RFC 6455 code 1011 (never forbidden 1006)
+    await do1.webSocketError?.(bobServerWs, new Error("socket boom"));
+    expect(bobServerWs.closedState.closed).toBe(true);
+    expect(bobServerWs.closedState.code).toBe(1011);
+
+    // 8. Grace expiry releases Bob's seat and bumps generation floor
+    nowMs += 2_000;
+    do1.stepOnce();
+    const stateAfterGrace = do1.getState()!;
+    expect(stateAfterGrace.phase !== "closed" && stateAfterGrace.seats.size).toBe(1);
+
+    // 9. Evict DO #1 and construct fresh DO #2 sharing the same storage: replaying Alice's unexpired ticket MUST fail 403!
+    await do1.closeRoom("evicted");
+    const { state: state2 } = makeStateWithStorage("match-fence");
+    const do2 = new HardenedDO(state2, {});
+    const replayAfterEvict = await do2.fetch(
+      new Request("https://game.example.com/rooms/match-fence", {
+        headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `ticket.${aliceTicket.token}` },
+      }),
+    );
+    expect(replayAfterEvict.status).toBe(403);
+    expect(do2.isActive()).toBe(false);
+
+    // 10. Advance clock past ticket TTL and run alarm() -> clears expired persisted jti storage
+    nowMs += 60_000;
+    await do2.alarm?.();
+    expect(storageMap.size).toBe(0);
+  });
 });

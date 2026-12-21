@@ -982,4 +982,95 @@ describe("@takten/server/rpc", () => {
       ),
     );
   });
+
+  test("HTTP RPC honors req.signal abort (freeing httpPermit & interrupting handler) and WS unauthedTimeoutMs closes sockets whose open() fires late", async () => {
+    const HangRpc = Rpc.make("Hang", {
+      payload: {},
+      success: Schema.String,
+    }).middleware(AdmissionRpc);
+    const HangGroup = RpcGroup.make(HangRpc);
+
+    let handlerInterrupted = false;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const rpcServer = yield* createTaktenRpcServer(
+            HangGroup,
+            HangGroup.toLayer({
+              Hang: () =>
+                Effect.never.pipe(
+                  Effect.onInterrupt(() =>
+                    Effect.sync(() => {
+                      handlerInterrupted = true;
+                    }),
+                  ),
+                ),
+            }),
+            {
+              format: "json",
+              connBudgetOptions: { unauthedTimeoutMs: 15 },
+              workBudgetOptions: { maxHttpConcurrentRequests: 1 },
+            },
+          );
+
+          // 1. Aborting req.signal releases maxHttpConcurrentRequests immediately and interrupts the handler fiber!
+          const ac = new AbortController();
+          const req = new Request("http://127.0.0.1/rpc", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify([
+              { _tag: "Request", id: "h1", tag: "Hang", payload: {}, headers: [] },
+            ]),
+            signal: ac.signal,
+          });
+          const pendingResponse = rpcServer.handleHttpRpcRequest(req);
+          yield* Effect.sleep("15 millis");
+          expect(rpcServer.workBudget.snapshot().activeHttpExchanges).toBe(1);
+
+          ac.abort("client disconnected");
+          const res = yield* Effect.promise(() => pendingResponse);
+          expect(res.status).toBe(499);
+          expect(rpcServer.workBudget.snapshot().activeHttpExchanges).toBe(0);
+          yield* Effect.sleep("15 millis");
+          expect(handlerInterrupted).toBe(true);
+
+          // 2. WS unauthedTimeoutMs fires BEFORE wsHandlers.open(ws) runs -> late open() closes immediately with 4401 and releases permit!
+          let capturedWsData: BunRpcWsData | undefined;
+          const upgradeRes = rpcServer.upgradeWebSocket(
+            new Request("http://127.0.0.1/rpc", { headers: { upgrade: "websocket" } }),
+            {
+              upgrade(_req, opts) {
+                capturedWsData = opts.data;
+                return true;
+              },
+            },
+            "203.0.113.5",
+          );
+          expect(upgradeRes).toBeUndefined();
+          expect(capturedWsData).toBeDefined();
+          expect(rpcServer.connBudget.snapshot().unauthedConnections).toBe(1);
+
+          // Wait past unauthedTimeoutMs (15ms) BEFORE calling open()
+          yield* Effect.sleep("30 millis");
+          expect(capturedWsData!.permit.isTimedOut()).toBe(true);
+
+          let closedInfo: { code?: number; reason?: string } | undefined;
+          const lateSocket: BunRpcSocketLike = {
+            data: capturedWsData!,
+            send() {},
+            close(code, reason) {
+              closedInfo = {
+                ...(code !== undefined && { code }),
+                ...(reason !== undefined && { reason }),
+              };
+            },
+          };
+          rpcServer.wsHandlers.open(lateSocket);
+          expect(closedInfo?.code).toBe(4401);
+          expect(rpcServer.connBudget.snapshot().activeConnections).toBe(0);
+          expect(rpcServer.connBudget.snapshot().unauthedConnections).toBe(0);
+        }),
+      ),
+    );
+  });
 });
