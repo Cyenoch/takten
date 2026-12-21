@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.3...@takten/platform@0.1.0-alpha.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **core-sim:** resolve all 12 core & simulation audit findings ([#18](https://github.com/Cyenoch/takten/issues/18)-1..[#18](https://github.com/Cyenoch/takten/issues/18)-12) ([e3b353a](https://github.com/Cyenoch/takten/commit/e3b353afb125561f9ecb034a2c892c40f84b2240))
+* **render,audio,native-host:** remediate rendering, audio, and FFI audit findings ([016de38](https://github.com/Cyenoch/takten/commit/016de38c8c95740ebe5149f1b0b043040d17dff8))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.2...@takten/platform@0.1.0-alpha.3) (2026-12-21)
 
 
