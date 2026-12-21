@@ -17,6 +17,7 @@
     "@takten/math": "workspace:*",
     "@takten/platform": "workspace:*",
     "@takten/render": "workspace:*",
+    "@takten/signals": "workspace:*",
     "@takten/text": "workspace:*",
     "@takten/ui": "workspace:*"
   },
