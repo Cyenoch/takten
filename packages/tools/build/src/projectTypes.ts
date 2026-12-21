@@ -535,7 +535,10 @@ function shippedModules(project: Project): string[] {
   const { root, entry, config } = project;
   const { openDataContext, startScreen } = config;
   const own = [openDataContext, startScreen.use].filter((path) => path?.startsWith("./"));
-  const platform = new Bun.Glob(`**/*.{${PLATFORM_TARGETS.join()}}.{ts,tsx}`);
+  // `.native.{ts,tsx}` modules target Bun AOT desktop executables (checked by root tsconfig with Bun types),
+  // not the `types: []` portable browser/mini-game `tsconfig.game.json`.
+  const portablePlatforms = PLATFORM_TARGETS.filter((target) => target !== "native");
+  const platform = new Bun.Glob(`**/*.{${portablePlatforms.join()}}.{ts,tsx}`);
   const source = dirname(entry);
   const serverFolders = dedicatedServerFolders(project);
   const serverEntries = new Set(configuredServerEntries(project));
