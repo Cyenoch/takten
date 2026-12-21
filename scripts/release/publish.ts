@@ -132,6 +132,9 @@ function extractOidcDiagnostics(stderr: string): string {
   }
 }
 
+const ALREADY_PUBLISHED_CONFLICT_PATTERN =
+  /Cannot publish over (?:the )?previously (?:published|staged) version|EPUBLISHCONFLICT/i;
+
 const publishEntry = Effect.fn("release.publish.entry")(function* (
   entry: ReleaseManifestEntry,
   index: number,
@@ -177,6 +180,16 @@ const publishEntry = Effect.fn("release.publish.entry")(function* (
   yield* Effect.gen(function* () {
     const res = yield* runCommandCapture(cmd);
     if (res.code !== 0) {
+      if (
+        options.skipExisting &&
+        !options.dryRun &&
+        ALREADY_PUBLISHED_CONFLICT_PATTERN.test(`${res.stdout}\n${res.stderr}`)
+      ) {
+        console.log(
+          `[${index + 1}/${total}] skip ${entry.name}@${entry.version} (already published/staged on npm)`,
+        );
+        return;
+      }
       const oidcDiag = options.client === "npm" ? extractOidcDiagnostics(res.stderr) : "";
       return yield* new ReleaseCommandError({
         command: cmd.join(" "),
