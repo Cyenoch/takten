@@ -8,16 +8,17 @@ import { Effect } from "effect";
 
 import { launchNativePlaytest, NativePlaytestError, resolveNativePlaytest } from "./nativePlaytest";
 
-const ZERO_HASH = "0".repeat(64);
+const sha256 = (data: string) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
 
-test("resolveNativePlaytest validates contained executable and libraries and rejects traversal or symlinks", async () => {
+test("resolveNativePlaytest validates contained executable and library digests and rejects tampering, traversal, or symlinks", async () => {
   const dir = await mkdtemp(join(tmpdir(), "takten-native-playtest-"));
   try {
     const binDir = join(dir, "Game.app/Contents/MacOS");
     await mkdir(binDir, { recursive: true });
     await Bun.write(join(binDir, "game"), "#!/bin/sh\nexit 0\n");
     await chmod(join(binDir, "game"), 0o755);
-    await Bun.write(join(binDir, "libtakten_native.dylib"), "fake-lib");
+    const libContent = "fake-lib";
+    await Bun.write(join(binDir, "libtakten_native.dylib"), libContent);
 
     await Bun.write(
       join(dir, "native.json"),
@@ -28,13 +29,22 @@ test("resolveNativePlaytest validates contained executable and libraries and rej
         buildId: "abc123",
         executable: "Game.app/Contents/MacOS/game",
         bundle: "Game.app",
-        libraries: [{ path: "Game.app/Contents/MacOS/libtakten_native.dylib", sha256: ZERO_HASH }],
+        libraries: [
+          { path: "Game.app/Contents/MacOS/libtakten_native.dylib", sha256: sha256(libContent) },
+        ],
       }),
     );
 
     const resolved = await Effect.runPromise(resolveNativePlaytest(dir));
     expect(resolved.manifest.target).toBe("native");
     expect(resolved.executable.endsWith("/Game.app/Contents/MacOS/game")).toBe(true);
+
+    // Tampered library bytes are rejected with a SHA-256 mismatch error.
+    await Bun.write(join(binDir, "libtakten_native.dylib"), "tampered-lib");
+    const tamperErr = await Effect.runPromise(Effect.flip(resolveNativePlaytest(dir)));
+    expect(tamperErr).toBeInstanceOf(NativePlaytestError);
+    expect(tamperErr.reason).toContain("SHA-256 mismatch");
+    await Bun.write(join(binDir, "libtakten_native.dylib"), libContent);
 
     // Path traversal is rejected.
     await Bun.write(

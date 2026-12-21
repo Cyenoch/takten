@@ -143,12 +143,12 @@ function createWorldTilemapContributor(
 
                   const uSpan = tex.u1 - tex.u0;
                   const vSpan = tex.v1 - tex.v0;
-                  const halfU = 0.5 / tex.width;
-                  const halfV = 0.5 / tex.height;
-                  const uMin = tex.u0 + ((fx + halfU) / tex.width) * uSpan;
-                  const vMin = tex.v0 + ((fy + halfV) / tex.height) * vSpan;
-                  const uMax = tex.u0 + ((fx + frame.width - halfU) / tex.width) * uSpan;
-                  const vMax = tex.v0 + ((fy + frame.height - halfV) / tex.height) * vSpan;
+                  const halfX = Math.min(0.5, frame.width * 0.5);
+                  const halfY = Math.min(0.5, frame.height * 0.5);
+                  const uMin = tex.u0 + ((fx + halfX) / tex.width) * uSpan;
+                  const vMin = tex.v0 + ((fy + halfY) / tex.height) * vSpan;
+                  const uMax = tex.u0 + ((fx + frame.width - halfX) / tex.width) * uSpan;
+                  const vMax = tex.v0 + ((fy + frame.height - halfY) / tex.height) * vSpan;
 
                   const uA = flipX ? uMax : uMin;
                   const uB = flipX ? uMin : uMax;

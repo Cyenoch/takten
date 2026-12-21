@@ -44,8 +44,20 @@ export interface NativePackageOptions {
   /** Override TypeScript entry path/source (for unit tests). */
   readonly entryPath?: string;
   readonly entrySource?: string;
+  /** Optional hook invoked after staging resources and before macOS codesign / manifest hashing. */
+  readonly writeGeneratedFiles?: (
+    resourcesDir: string,
+    modules: readonly string[],
+  ) => Promise<void>;
   /** Skip `codesign` on macOS (false by default; never use outside synthetic tests on non-macOS). */
   readonly skipCodesign?: boolean;
+}
+
+export interface StagedNativePackage extends PackagedCode {
+  /** Directory where runtime resources and generated files belong (`.app/Contents/Resources` on macOS). */
+  readonly resourcesDir: string;
+  /** Signs the macOS `.app` bundle (if applicable), hashes final libraries, and writes `native.json`. */
+  readonly finalize: () => Promise<NativeBuildManifest>;
 }
 
 export function nativeHostLibraryName(platform: NodeJS.Platform = process.platform): string {
@@ -229,7 +241,7 @@ function relinkMacDylibs(libraryPaths: readonly string[]): void {
     const lines = otool.stdout.toString().split("\n").slice(1);
     for (const line of lines) {
       const dep = line.trim().split(/\s+/)[0];
-      if (!dep || dep.startsWith("@")) continue;
+      if (!dep || dep.startsWith("@loader_path/")) continue;
       const depName = basename(dep);
       if (!bundledNames.has(depName) || depName === selfName) continue;
       const ch = Bun.spawnSync(
@@ -260,17 +272,16 @@ export function adHocSignMacApp(
 }
 
 /**
- * Compiles and packages a `native` desktop game executable directly from TypeScript using
- * Bun 1.5 AOT (`compile: { aot: true, trim: true, functionSource: false }`), copies
- * `libtakten_native.{dylib,so,dll}` and runtime libraries (e.g. `libSDL3`), assembles an
- * ad-hoc signed `.app` bundle on macOS, and writes `native.json`.
+ * Compiles and stages a `native` desktop game executable, shared libraries, relocated assets,
+ * and `Info.plist`, returning `resourcesDir` and a `finalize()` callback that runs macOS
+ * ad-hoc codesigning, computes final library SHA-256 digests, and writes `native.json`.
  */
-export async function packageNative(
+export async function stageNativePackage(
   project: Project,
   dir: string,
   assets: PublishedAssets,
   options: NativePackageOptions = {},
-): Promise<PackagedCode & { readonly manifest: NativeBuildManifest }> {
+): Promise<StagedNativePackage> {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   const platformId = `${platform}-${arch}`;
@@ -324,7 +335,7 @@ export async function packageNative(
   }
 
   // On macOS, relocate published assets and subpackages into `Contents/Resources/`
-  // and emit `Contents/Info.plist`, then relink `@loader_path` and ad-hoc sign the `.app` bundle.
+  // and emit `Contents/Info.plist`. Signing happens in `finalize()` after generated files are written.
   if (bundleDir !== undefined && bundleRel !== undefined) {
     for (const folder of ["assets", "subpackages"] as const) {
       const srcDir = join(dir, folder);
@@ -336,36 +347,45 @@ export async function packageNative(
       join(bundleDir, "Contents", "Info.plist"),
       macosInfoPlist({ appName, executableName: execName }),
     );
-    if (platform === "darwin" && process.platform === "darwin" && !options.skipCodesign) {
+  }
+
+  const finalize = async (): Promise<NativeBuildManifest> => {
+    if (
+      bundleDir !== undefined &&
+      platform === "darwin" &&
+      process.platform === "darwin" &&
+      !options.skipCodesign
+    ) {
       adHocSignMacApp(
         bundleDir,
         executableOut,
         copiedLibs.map((l) => l.dest),
       );
     }
-  }
 
-  const manifestLibraries: NativeLibraryManifestEntry[] = [];
-  for (const lib of copiedLibs) {
-    manifestLibraries.push({
-      path: lib.relPath,
-      sha256: await sha256File(lib.dest),
-    });
-  }
+    const manifestLibraries: NativeLibraryManifestEntry[] = [];
+    for (const lib of copiedLibs) {
+      manifestLibraries.push({
+        path: lib.relPath,
+        sha256: await sha256File(lib.dest),
+      });
+    }
 
-  const executableRel =
-    bundleRel !== undefined ? `${bundleRel}/Contents/MacOS/${execName}` : execName;
-  const manifest: NativeBuildManifest = {
-    description: buildMark("native"),
-    target: "native",
-    aot: true,
-    platform: platformId,
-    buildId,
-    executable: executableRel,
-    ...(bundleRel !== undefined && { bundle: bundleRel }),
-    libraries: manifestLibraries,
+    const executableRel =
+      bundleRel !== undefined ? `${bundleRel}/Contents/MacOS/${execName}` : execName;
+    const manifest: NativeBuildManifest = {
+      description: buildMark("native"),
+      target: "native",
+      aot: true,
+      platform: platformId,
+      buildId,
+      executable: executableRel,
+      ...(bundleRel !== undefined && { bundle: bundleRel }),
+      libraries: manifestLibraries,
+    };
+    await Bun.write(join(dir, markedFile("native")), `${JSON.stringify(manifest, null, 2)}\n`);
+    return manifest;
   };
-  await Bun.write(join(dir, markedFile("native")), `${JSON.stringify(manifest, null, 2)}\n`);
 
   return {
     modules: compiled.modules,
@@ -374,6 +394,35 @@ export async function packageNative(
     warnings: compiled.warnings,
     buildId,
     sourceMaps: {},
+    resourcesDir,
+    finalize,
+  };
+}
+
+/**
+ * Compiles and packages a `native` desktop game executable directly from TypeScript using
+ * Bun 1.5 AOT (`compile: { aot: true, trim: true, functionSource: false }`), copies
+ * `libtakten_native.{dylib,so,dll}` and runtime libraries (e.g. `libSDL3`), assembles an
+ * ad-hoc signed `.app` bundle on macOS, and writes `native.json`.
+ */
+export async function packageNative(
+  project: Project,
+  dir: string,
+  assets: PublishedAssets,
+  options: NativePackageOptions = {},
+): Promise<PackagedCode & { readonly manifest: NativeBuildManifest }> {
+  const staged = await stageNativePackage(project, dir, assets, options);
+  if (options.writeGeneratedFiles !== undefined) {
+    await options.writeGeneratedFiles(staged.resourcesDir, staged.modules);
+  }
+  const manifest = await staged.finalize();
+  return {
+    modules: staged.modules,
+    inputs: staged.inputs,
+    imports: staged.imports,
+    warnings: staged.warnings,
+    buildId: staged.buildId,
+    sourceMaps: staged.sourceMaps,
     manifest,
   };
 }

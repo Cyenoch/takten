@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Assets, type AssetLoader } from "@takten/assets";
 import { DEFAULT_BUSES, type VoiceId } from "@takten/audio";
+import { PlatformError } from "@takten/platform";
 import { Effect, Layer, Scope } from "effect";
 
 import {
@@ -239,5 +240,83 @@ describe("nativeAudio", () => {
     await Effect.runPromise(Scope.close(scope, Effect.void as any));
     expect(assets.loaders.has("sound")).toBe(false);
     expect(fake.calls).toContainEqual(["unload", soundId]);
+  });
+
+  test("openMusic unloads already-loaded layers when a subsequent layer fails", async () => {
+    const fake = makeFakeAudioBindings(0);
+    const assets = makeFakeAssets();
+    const backend = nativeAudio({
+      bindings: fake.bindings,
+      hostPtr: 1,
+      loadBytes: (path) =>
+        path.includes("bad")
+          ? Effect.fail(new PlatformError({ detail: "missing layer" }))
+          : Effect.succeed(new Uint8Array(32) as Uint8Array<ArrayBuffer>),
+    });
+
+    const scope = Effect.runSync(Scope.make());
+    const device = await Effect.runPromise(
+      backend
+        .create({ busParents: [DEFAULT_BUSES.master], levels: {}, voiceEnded() {} })
+        .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
+    );
+
+    await expect(device.openMusic(["music/layer0.ogg", "music/bad.ogg"])).rejects.toThrow(
+      /cannot load music/,
+    );
+    const loadedCalls = fake.calls.filter((c) => c[0] === "load");
+    const unloadedCalls = fake.calls.filter((c) => c[0] === "unload");
+    expect(loadedCalls.length).toBe(1);
+    expect(unloadedCalls).toEqual([["unload", loadedCalls[0]![1]]]);
+
+    await Effect.runPromise(Scope.close(scope, Effect.void as any));
+  });
+
+  test("music track fires onEnded after pause/resume and reschedules after seek", async () => {
+    const fake = makeFakeAudioBindings(0);
+    const assets = makeFakeAssets();
+    const backend = nativeAudio({
+      bindings: fake.bindings,
+      hostPtr: 1,
+      loadBytes: () => Effect.succeed(new Uint8Array(32) as Uint8Array<ArrayBuffer>),
+    });
+
+    const scope = Effect.runSync(Scope.make());
+    const device = await Effect.runPromise(
+      backend
+        .create({
+          busParents: [DEFAULT_BUSES.master, DEFAULT_BUSES.master],
+          levels: { "music/short.ogg": { gain: 1, duration: 0.08, delay: 0 } },
+          voiceEnded() {},
+        })
+        .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
+    );
+
+    const track = await device.openMusic(["music/short.ogg"]);
+    let endedCount = 0;
+    const ended = new Promise<void>((resolve) => {
+      track.start({
+        delay: 0,
+        volumes: [1],
+        fadeIn: 0,
+        loop: false,
+        loopStart: 0,
+        loopEnd: undefined,
+        onEnded: () => {
+          endedCount += 1;
+          resolve();
+        },
+      });
+    });
+
+    fake.setVoicePos(0.05);
+    track.pause?.();
+    // Seeking while playing should also reschedule; test pause -> resume -> seek close to end.
+    track.resume?.();
+    track.seek?.(0.07);
+    await ended;
+    expect(endedCount).toBe(1);
+
+    await Effect.runPromise(Scope.close(scope, Effect.void as any));
   });
 });

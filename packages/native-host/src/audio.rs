@@ -103,7 +103,7 @@ impl Default for BusState {
 
 #[derive(Clone, Debug)]
 struct Voice {
-    sound_id: u32,
+    sound: SoundBuffer,
     bus_id: usize,
     frame_pos: f64,
     volume: Ramp,
@@ -121,6 +121,7 @@ pub struct Mixer {
     sounds: HashMap<u32, SoundBuffer>,
     voices: HashMap<u32, Voice>,
     buses: Vec<BusState>,
+    finished_scratch: Vec<u32>,
 }
 
 impl Mixer {
@@ -132,6 +133,7 @@ impl Mixer {
             sounds: HashMap::new(),
             voices: HashMap::new(),
             buses: vec![BusState::default(); MAX_BUSES],
+            finished_scratch: Vec::with_capacity(64),
         }
     }
 
@@ -145,7 +147,6 @@ impl Mixer {
 
     pub fn remove_sound(&mut self, sound_id: u32) {
         self.sounds.remove(&sound_id);
-        self.voices.retain(|_, v| v.sound_id != sound_id);
     }
 
     pub fn play(
@@ -159,9 +160,9 @@ impl Mixer {
         looping: bool,
         fade_sec: f32,
     ) -> Result<(), String> {
-        if !self.sounds.contains_key(&sound_id) {
+        let Some(sound) = self.sounds.get(&sound_id).cloned() else {
             return Err(format!("sound id {sound_id} is not loaded"));
-        }
+        };
         let bus = (bus_id as usize).min(MAX_BUSES - 1);
         let init_fade = if fade_sec > 0.0 { 0.0 } else { 1.0 };
         let mut fade = Ramp::new(init_fade);
@@ -171,7 +172,7 @@ impl Mixer {
         self.voices.insert(
             voice_id,
             Voice {
-                sound_id,
+                sound,
                 bus_id: bus,
                 frame_pos: 0.0,
                 volume: Ramp::new(volume.max(0.0)),
@@ -209,15 +210,13 @@ impl Mixer {
     }
 
     pub fn seek_voice(&mut self, voice_id: u32, seconds: f32) {
-        if let Some(voice) = self.voices.get_mut(&voice_id)
-            && let Some(sound) = self.sounds.get(&voice.sound_id)
-        {
-            let frames = sound.frame_count();
+        if let Some(voice) = self.voices.get_mut(&voice_id) {
+            let frames = voice.sound.frame_count();
             if frames == 0 {
                 voice.frame_pos = 0.0;
                 return;
             }
-            let target = (seconds.max(0.0) as f64) * sound.sample_rate as f64;
+            let target = (seconds.max(0.0) as f64) * voice.sound.sample_rate as f64;
             voice.frame_pos = if voice.looping {
                 target % frames as f64
             } else {
@@ -230,13 +229,10 @@ impl Mixer {
         let Some(voice) = self.voices.get(&voice_id) else {
             return 0.0;
         };
-        let Some(sound) = self.sounds.get(&voice.sound_id) else {
-            return 0.0;
-        };
-        if sound.sample_rate == 0 {
+        if voice.sound.sample_rate == 0 {
             return 0.0;
         }
-        (voice.frame_pos / sound.sample_rate as f64) as f32
+        (voice.frame_pos / voice.sound.sample_rate as f64) as f32
     }
 
     pub fn set_bus_gain(&mut self, bus_id: u32, gain: f32, seconds: f32) {
@@ -263,7 +259,7 @@ impl Mixer {
         let frames = out.len() / channels;
         let out_sr = self.sample_rate as f64;
 
-        let mut finished = Vec::new();
+        self.finished_scratch.clear();
         for f in 0..frames {
             let master_gain = self.buses[0].gain.next();
             let mut bus_gains = [1.0f32; MAX_BUSES];
@@ -275,13 +271,9 @@ impl Mixer {
             let mut mix_l = 0.0f32;
             let mut mix_r = 0.0f32;
             for (&voice_id, voice) in self.voices.iter_mut() {
-                let Some(sound) = self.sounds.get(&voice.sound_id) else {
-                    finished.push(voice_id);
-                    continue;
-                };
-                let frame_count = sound.frame_count();
+                let frame_count = voice.sound.frame_count();
                 if frame_count == 0 {
-                    finished.push(voice_id);
+                    self.finished_scratch.push(voice_id);
                     continue;
                 }
 
@@ -291,14 +283,14 @@ impl Mixer {
                 let fade = voice.fade.next();
 
                 if voice.stopping && voice.fade.remaining == 0 && fade <= 0.0001 {
-                    finished.push(voice_id);
+                    self.finished_scratch.push(voice_id);
                     continue;
                 }
 
                 let pos = voice.frame_pos;
                 let idx0 = pos.floor() as usize;
                 if idx0 >= frame_count {
-                    finished.push(voice_id);
+                    self.finished_scratch.push(voice_id);
                     continue;
                 }
                 let frac = (pos - idx0 as f64) as f32;
@@ -310,10 +302,10 @@ impl Mixer {
                     idx0
                 };
 
-                let s0_l = sound.samples[idx0 * 2];
-                let s0_r = sound.samples[idx0 * 2 + 1];
-                let s1_l = sound.samples[idx1 * 2];
-                let s1_r = sound.samples[idx1 * 2 + 1];
+                let s0_l = voice.sound.samples[idx0 * 2];
+                let s0_r = voice.sound.samples[idx0 * 2 + 1];
+                let s1_l = voice.sound.samples[idx1 * 2];
+                let s1_r = voice.sound.samples[idx1 * 2 + 1];
                 let sample_l = s0_l + (s1_l - s0_l) * frac;
                 let sample_r = s0_r + (s1_r - s0_r) * frac;
 
@@ -326,19 +318,19 @@ impl Mixer {
                 mix_l += sample_l * gain_l * total;
                 mix_r += sample_r * gain_r * total;
 
-                let step = (sound.sample_rate as f64 / out_sr) * pitch as f64;
+                let step = (voice.sound.sample_rate as f64 / out_sr) * pitch as f64;
                 voice.frame_pos += step;
                 if voice.frame_pos >= frame_count as f64 {
                     if voice.looping {
                         voice.frame_pos %= frame_count as f64;
                     } else {
-                        finished.push(voice_id);
+                        self.finished_scratch.push(voice_id);
                     }
                 }
             }
 
-            if !finished.is_empty() {
-                for id in finished.drain(..) {
+            if !self.finished_scratch.is_empty() {
+                for id in self.finished_scratch.drain(..) {
                     self.voices.remove(&id);
                 }
             }
@@ -481,7 +473,7 @@ impl AudioEngine {
             SampleFormat::F32 => device.build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
-                    if let Ok(mut m) = mixer_cb.lock() {
+                    if let Ok(mut m) = mixer_cb.try_lock() {
                         m.render(data, channels);
                     } else {
                         data.fill(0.0);
@@ -490,34 +482,50 @@ impl AudioEngine {
                 err_fn,
                 None,
             ),
-            SampleFormat::I16 => device.build_output_stream(
-                config,
-                move |data: &mut [i16], _| {
-                    let mut tmp = vec![0.0f32; data.len()];
-                    if let Ok(mut m) = mixer_cb.lock() {
-                        m.render(&mut tmp, channels);
-                    }
-                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
-                        *dst = (src * i16::MAX as f32) as i16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            SampleFormat::U16 => device.build_output_stream(
-                config,
-                move |data: &mut [u16], _| {
-                    let mut tmp = vec![0.0f32; data.len()];
-                    if let Ok(mut m) = mixer_cb.lock() {
-                        m.render(&mut tmp, channels);
-                    }
-                    for (dst, &src) in data.iter_mut().zip(tmp.iter()) {
-                        *dst = ((src * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                    }
-                },
-                err_fn,
-                None,
-            ),
+            SampleFormat::I16 => {
+                let mut tmp = Vec::<f32>::with_capacity(4096);
+                device.build_output_stream(
+                    config,
+                    move |data: &mut [i16], _| {
+                        if tmp.len() < data.len() {
+                            tmp.resize(data.len(), 0.0);
+                        }
+                        let buf = &mut tmp[..data.len()];
+                        if let Ok(mut m) = mixer_cb.try_lock() {
+                            m.render(buf, channels);
+                            for (dst, &src) in data.iter_mut().zip(buf.iter()) {
+                                *dst = (src * i16::MAX as f32) as i16;
+                            }
+                        } else {
+                            data.fill(0);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::U16 => {
+                let mut tmp = Vec::<f32>::with_capacity(4096);
+                device.build_output_stream(
+                    config,
+                    move |data: &mut [u16], _| {
+                        if tmp.len() < data.len() {
+                            tmp.resize(data.len(), 0.0);
+                        }
+                        let buf = &mut tmp[..data.len()];
+                        if let Ok(mut m) = mixer_cb.try_lock() {
+                            m.render(buf, channels);
+                            for (dst, &src) in data.iter_mut().zip(buf.iter()) {
+                                *dst = ((src * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            }
+                        } else {
+                            data.fill((0.5 * u16::MAX as f32) as u16);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
             _ => {
                 return Ok(Self {
                     mixer,
@@ -666,6 +674,22 @@ mod tests {
         mixer.render(&mut out, 2);
         assert_eq!(mixer.active_voice_count(), 0);
         assert!(out[0] > 0.7);
+        assert_eq!(out[398], 0.0);
+    }
+
+    #[test]
+    fn mixer_fade_out_continues_after_remove_sound() {
+        let mut mixer = Mixer::new(10_000);
+        mixer.insert_sound(1, constant_sound(10_000, 10_000, 0.8));
+        mixer.play(1, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
+        mixer.stop_voice(1, 0.01); // 100 frames
+        mixer.remove_sound(1);
+
+        let mut out = vec![0.0f32; 400]; // 200 stereo frames
+        mixer.render(&mut out, 2);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert!(out[0] > 0.7, "expected non-zero fading start sample, got {}", out[0]);
+        assert!(out[100] > 0.2, "expected non-zero mid-fade sample, got {}", out[100]);
         assert_eq!(out[398], 0.0);
     }
 

@@ -57,7 +57,7 @@ import {
   resolveCloudflareMode,
   type CloudflareMode,
 } from "./cloudflare";
-import { packageNative } from "./native";
+import { stageNativePackage, type StagedNativePackage } from "./native";
 import { buildMark, markedFile, replaceOutput, runCancellablePromise } from "./output";
 import {
   ALL_GENERATOR_INPUTS,
@@ -969,6 +969,7 @@ const createBuildService = (
           render,
           assets,
           code,
+          nativeStage,
           cfMode,
           cfWorkerArtifacts,
           inputs,
@@ -1082,6 +1083,7 @@ const createBuildService = (
                       origins: new Map<string, string>(),
                     },
                     code: cfCode,
+                    nativeStage: undefined as StagedNativePackage | undefined,
                     cfMode: "worker" as CloudflareMode,
                     cfWorkerArtifacts: cfCode.workerArtifacts,
                     inputs: [...cfCode.inputs],
@@ -1148,6 +1150,7 @@ const createBuildService = (
                   render: renderResult,
                   assets: assetsResult,
                   code: cfCode,
+                  nativeStage: undefined as StagedNativePackage | undefined,
                   cfMode: cfMode!,
                   cfWorkerArtifacts: cfCode.workerArtifacts,
                   inputs: [...new Set([...entryInputs, ...cfCode.inputs])],
@@ -1213,6 +1216,13 @@ const createBuildService = (
                       .digest("hex")
                       .slice(0, 16)
                   : undefined;
+              const nativeStaged =
+                platform === "native"
+                  ? await stageNativePackage(project, dir, published, {
+                      batchModules: batchModMap,
+                      ...(nativeBuildId !== undefined && { buildId: nativeBuildId }),
+                    })
+                  : undefined;
               const codeResult =
                 platform === "web"
                   ? await packageWeb(
@@ -1223,10 +1233,14 @@ const createBuildService = (
                       batchModMap,
                     )
                   : platform === "native"
-                    ? await packageNative(project, dir, published, {
-                        batchModules: batchModMap,
-                        ...(nativeBuildId !== undefined && { buildId: nativeBuildId }),
-                      })
+                    ? {
+                        modules: nativeStaged!.modules,
+                        inputs: nativeStaged!.inputs,
+                        imports: nativeStaged!.imports,
+                        warnings: nativeStaged!.warnings,
+                        buildId: nativeStaged!.buildId,
+                        sourceMaps: nativeStaged!.sourceMaps,
+                      }
                     : await packageMiniGame(project, platform, dir, published, {
                         previousAppid,
                         modules: batchModMap,
@@ -1240,6 +1254,7 @@ const createBuildService = (
                 render: renderResult,
                 assets: assetsResult,
                 code: codeResult,
+                nativeStage: nativeStaged,
                 cfMode: undefined,
                 cfWorkerArtifacts: undefined,
                 inputs: [...new Set([...entryInputs, ...codeResult.inputs])],
@@ -1255,12 +1270,26 @@ const createBuildService = (
           yield* files.contents({ project, target: platformOf(target), modules: bundledModules }),
         );
         const generatedOutRoot =
-          target === "cloudflare" && cfMode !== "worker" ? join(dir, "public") : dir;
+          nativeStage !== undefined
+            ? nativeStage.resourcesDir
+            : target === "cloudflare" && cfMode !== "worker"
+              ? join(dir, "public")
+              : dir;
         for (const [path, text] of Object.entries(generatedFiles)) {
           yield* runCancellablePromise(
             async (abortSignal) => {
               abortSignal.throwIfAborted();
               await Bun.write(join(generatedOutRoot, path), text);
+            },
+            (cause) => cause,
+            signal,
+          );
+        }
+        if (nativeStage !== undefined) {
+          yield* runCancellablePromise(
+            async (abortSignal) => {
+              abortSignal.throwIfAborted();
+              await nativeStage.finalize();
             },
             (cause) => cause,
             signal,
@@ -1312,11 +1341,15 @@ const createBuildService = (
           });
           problems.push(...limitCheck.problems);
         }
+        const checkOutput: BuildOutput =
+          target === "cloudflare"
+            ? { ...output, files: output.files.filter((f) => f.path.startsWith("public/")) }
+            : output;
         for (const [name, check] of checks.entries()) {
           if (target === "cloudflare" && cfMode === "worker") {
             continue;
           }
-          for (const result of yield* runCheck(check, output)) {
+          for (const result of yield* runCheck(check, checkOutput)) {
             const found =
               typeof result === "string"
                 ? ({ severity: "error", message: result } as const)

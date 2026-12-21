@@ -117,7 +117,7 @@ export const resolveNativePlaytest = Effect.fn("resolveNativePlaytest")(function
       }),
   });
   for (const lib of manifest.libraries) {
-    yield* Effect.tryPromise({
+    const libFile = yield* Effect.tryPromise({
       try: () => resolveContainedFile(absDir, lib.path),
       catch: (cause) =>
         new NativePlaytestError({
@@ -125,6 +125,21 @@ export const resolveNativePlaytest = Effect.fn("resolveNativePlaytest")(function
           reason: cause instanceof Error ? cause.message : String(cause),
         }),
     });
+    const actualSha256 = yield* Effect.tryPromise({
+      try: async () =>
+        new Bun.CryptoHasher("sha256").update(await Bun.file(libFile).bytes()).digest("hex"),
+      catch: (cause) =>
+        new NativePlaytestError({
+          path: libFile,
+          reason: `cannot hash library: ${cause instanceof Error ? cause.message : String(cause)}`,
+        }),
+    });
+    if (actualSha256 !== lib.sha256) {
+      return yield* new NativePlaytestError({
+        path: libFile,
+        reason: `library SHA-256 mismatch: expected ${lib.sha256}, got ${actualSha256}`,
+      });
+    }
   }
   return { buildDir: absDir, manifest, executable };
 });

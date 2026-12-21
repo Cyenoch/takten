@@ -509,28 +509,26 @@ impl GpuState {
             .textures
             .get(&GLYPH_ATLAS_TEX_ID)
             .ok_or_else(|| "glyph atlas texture not initialized".to_string())?;
-        let zero_row = vec![0u8; (GLYPH_ATLAS_SIZE * 4) as usize];
-        for y in 0..GLYPH_ATLAS_SIZE {
-            self.queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &entry.texture,
-                    mip_level: 0,
-                    origin: Origin3d { x: 0, y, z: 0 },
-                    aspect: TextureAspect::All,
-                },
-                &zero_row,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(GLYPH_ATLAS_SIZE * 4),
-                    rows_per_image: Some(1),
-                },
-                Extent3d {
-                    width: GLYPH_ATLAS_SIZE,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        let zeros = vec![0u8; (GLYPH_ATLAS_SIZE * GLYPH_ATLAS_SIZE * 4) as usize];
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &entry.texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &zeros,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(GLYPH_ATLAS_SIZE * 4),
+                rows_per_image: Some(GLYPH_ATLAS_SIZE),
+            },
+            Extent3d {
+                width: GLYPH_ATLAS_SIZE,
+                height: GLYPH_ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
         Ok(())
     }
 
@@ -1203,8 +1201,9 @@ impl GpuState {
         let frame = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(tex) => tex,
             CurrentSurfaceTexture::Suboptimal(tex) => {
+                drop(tex);
                 self.reconfigure(pixel_w, pixel_h);
-                tex
+                return Ok(());
             }
             CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
                 self.reconfigure(pixel_w, pixel_h);
@@ -1216,6 +1215,8 @@ impl GpuState {
             }
         };
 
+        let frame_w = frame.texture.width();
+        let frame_h = frame.texture.height();
         let view = frame.texture.create_view(&TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -1225,8 +1226,8 @@ impl GpuState {
         self.encode_commands(
             &mut encoder,
             &view,
-            self.config.width,
-            self.config.height,
+            frame_w,
+            frame_h,
             self.last_clear,
             &self.last_cmds,
             self.last_vtx_len,

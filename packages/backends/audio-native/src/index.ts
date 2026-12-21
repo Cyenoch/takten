@@ -16,7 +16,7 @@ import {
 import { logger } from "@takten/log";
 import { Platform, PlatformError, type DownloadError } from "@takten/platform";
 import { NativeHost, type NativeHostBindings, type NativeHostPtr } from "@takten/platform/native";
-import { Effect, FiberSet, Option } from "effect";
+import { Effect, Exit, FiberSet, Option } from "effect";
 
 const log = logger("audio-native");
 
@@ -296,43 +296,46 @@ class NativeAudioDevice implements AudioDevice {
     const host = this.host;
     const allocStreamSoundId = this.allocStreamSoundId;
     const allocStreamVoiceId = this.allocStreamVoiceId;
+    const loaded: { path: string; soundId: number; voiceId: number; duration: number }[] = [];
     return this.runMusic(
       Effect.gen(function* () {
-        const loaded: { path: string; soundId: number; voiceId: number; duration: number }[] = [];
-        try {
-          for (const path of paths) {
-            const bytes = yield* loadBytes(path).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new Error(`[audio-native] cannot load music "${path}": ${cause.message}`, {
-                    cause,
-                  }),
-              ),
+        for (const path of paths) {
+          const bytes = yield* loadBytes(path).pipe(
+            Effect.mapError(
+              (cause) =>
+                new Error(`[audio-native] cannot load music "${path}": ${cause.message}`, {
+                  cause,
+                }),
+            ),
+          );
+          const soundId = allocStreamSoundId();
+          const rc = bindings.audioLoadBytes(hostPtr, soundId, bytes, true);
+          if (rc < 0) {
+            return yield* Effect.fail(
+              new Error(`[audio-native] cannot open music stream "${path}" (code ${rc})`),
             );
-            const soundId = allocStreamSoundId();
-            const rc = bindings.audioLoadBytes(hostPtr, soundId, bytes, true);
-            if (rc < 0) {
-              return yield* Effect.fail(
-                new Error(`[audio-native] cannot open music stream "${path}" (code ${rc})`),
-              );
-            }
-            const duration = host.levels[path]?.duration ?? Infinity;
-            loaded.push({
-              path,
-              soundId,
-              voiceId: allocStreamVoiceId(),
-              duration,
-            });
           }
-        } catch (err) {
-          for (const item of loaded) {
-            bindings.audioUnload(hostPtr, item.soundId);
-          }
-          throw err;
+          const duration = host.levels[path]?.duration ?? Infinity;
+          loaded.push({
+            path,
+            soundId,
+            voiceId: allocStreamVoiceId(),
+            duration,
+          });
         }
         return loaded;
-      }),
-    ).then((loaded) => this.createMusicTrack(loaded));
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.void
+            : Effect.sync(() => {
+                for (const item of loaded) {
+                  bindings.audioUnload(hostPtr, item.soundId);
+                }
+              }),
+        ),
+      ),
+    ).then((items) => this.createMusicTrack(items));
   }
 
   private createMusicTrack(
@@ -346,15 +349,35 @@ class NativeAudioDevice implements AudioDevice {
     let pausedPos = 0;
     let lastVolumes = loaded.map(() => 1);
     let lastLoop = false;
+    let lastOnEnded: (() => void) | undefined;
     let endedTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const cleanup = () => {
-      if (stopped) return;
-      stopped = true;
+    const clearEndedTimer = () => {
       if (endedTimer !== undefined) {
         clearTimeout(endedTimer);
         endedTimer = undefined;
       }
+    };
+
+    const scheduleEndedTimer = (fromSeconds: number) => {
+      clearEndedTimer();
+      if (!lastLoop && lastOnEnded && Number.isFinite(totalDuration) && totalDuration > 0) {
+        const onEnded = lastOnEnded;
+        const remaining = Math.max(0, totalDuration - fromSeconds);
+        endedTimer = setTimeout(
+          () => {
+            endedTimer = undefined;
+            if (!stopped && !paused) onEnded();
+          },
+          Math.ceil(remaining * 1000),
+        );
+      }
+    };
+
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      clearEndedTimer();
       activeMusicStops.delete(cleanup);
       for (const item of loaded) {
         bindings.audioStopVoice(hostPtr, item.voiceId, 0);
@@ -363,7 +386,7 @@ class NativeAudioDevice implements AudioDevice {
     };
     activeMusicStops.add(cleanup);
 
-    const startVoices = (fromSeconds: number, fadeIn: number, onEnded?: () => void) => {
+    const startVoices = (fromSeconds: number, fadeIn: number) => {
       for (let i = 0; i < loaded.length; i++) {
         const item = loaded[i]!;
         const vol = clampVolume(lastVolumes[i] ?? 1);
@@ -382,16 +405,7 @@ class NativeAudioDevice implements AudioDevice {
           bindings.audioSeekVoice(hostPtr, item.voiceId, clampSeconds(fromSeconds));
         }
       }
-      if (!lastLoop && onEnded && Number.isFinite(totalDuration) && totalDuration > 0) {
-        const remaining = Math.max(0, totalDuration - fromSeconds);
-        endedTimer = setTimeout(
-          () => {
-            endedTimer = undefined;
-            if (!stopped && !paused) onEnded();
-          },
-          Math.ceil(remaining * 1000),
-        );
-      }
+      scheduleEndedTimer(fromSeconds);
     };
 
     return {
@@ -408,8 +422,9 @@ class NativeAudioDevice implements AudioDevice {
         started = true;
         paused = false;
         lastLoop = options.loop;
+        lastOnEnded = options.onEnded;
         lastVolumes = loaded.map((_, i) => options.volumes[i] ?? 1);
-        startVoices(0, options.fadeIn, options.onEnded);
+        startVoices(0, options.fadeIn);
       },
       setVolume(file, volume, seconds) {
         if (stopped) return;
@@ -424,10 +439,7 @@ class NativeAudioDevice implements AudioDevice {
       stop(fadeSeconds) {
         if (stopped) return;
         stopped = true;
-        if (endedTimer !== undefined) {
-          clearTimeout(endedTimer);
-          endedTimer = undefined;
-        }
+        clearEndedTimer();
         activeMusicStops.delete(cleanup);
         const fade = clampSeconds(fadeSeconds);
         for (const item of loaded) {
@@ -440,10 +452,7 @@ class NativeAudioDevice implements AudioDevice {
         const primary = loaded[0];
         pausedPos = primary ? Math.max(0, bindings.audioVoicePos(hostPtr, primary.voiceId)) : 0;
         paused = true;
-        if (endedTimer !== undefined) {
-          clearTimeout(endedTimer);
-          endedTimer = undefined;
-        }
+        clearEndedTimer();
         for (const item of loaded) {
           bindings.audioStopVoice(hostPtr, item.voiceId, 0);
         }
@@ -462,6 +471,9 @@ class NativeAudioDevice implements AudioDevice {
         }
         for (const item of loaded) {
           bindings.audioSeekVoice(hostPtr, item.voiceId, target);
+        }
+        if (started) {
+          scheduleEndedTimer(target);
         }
       },
     };

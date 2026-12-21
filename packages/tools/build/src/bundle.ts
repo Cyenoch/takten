@@ -243,14 +243,14 @@ const FORBIDDEN_NATIVE_PATH_FRAGMENTS = [
 ] as const;
 
 const FORBIDDEN_NATIVE_ROOTS = [
-  join(ENGINE_ROOT, "packages/backends/render-pixi"),
-  join(ENGINE_ROOT, "packages/backends/audio-webaudio"),
-  join(ENGINE_ROOT, "packages/backends/audio-minigame"),
-  join(ENGINE_ROOT, "packages/platform/src/web.ts"),
-  join(ENGINE_ROOT, "packages/platform/src/wechat.ts"),
-  join(ENGINE_ROOT, "packages/platform/src/douyin.ts"),
-  join(ENGINE_ROOT, "packages/features/platform-services/src/wechat.ts"),
-  join(ENGINE_ROOT, "packages/features/platform-services/src/douyin.ts"),
+  join(ENGINE_ROOT, "backends/render-pixi"),
+  join(ENGINE_ROOT, "backends/audio-webaudio"),
+  join(ENGINE_ROOT, "backends/audio-minigame"),
+  join(ENGINE_ROOT, "platform/src/web.ts"),
+  join(ENGINE_ROOT, "platform/src/wechat.ts"),
+  join(ENGINE_ROOT, "platform/src/douyin.ts"),
+  join(ENGINE_ROOT, "features/platform-services/src/wechat.ts"),
+  join(ENGINE_ROOT, "features/platform-services/src/douyin.ts"),
 ].map((path) => (existsSync(path) ? realpathSync(path) : path));
 
 function isForbiddenNativeResolvedPath(path: string): boolean {

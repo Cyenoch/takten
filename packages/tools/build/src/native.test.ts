@@ -188,7 +188,12 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
   expect(manifest.libraries.length).toBe(2);
   for (const lib of manifest.libraries) {
     expect(lib.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(existsSync(join(outDir, lib.path))).toBe(true);
+    const libFile = join(outDir, lib.path);
+    expect(existsSync(libFile)).toBe(true);
+    const actualSha = new Bun.CryptoHasher("sha256")
+      .update(await Bun.file(libFile).bytes())
+      .digest("hex");
+    expect(lib.sha256).toBe(actualSha);
   }
   expect(packaged.manifest).toEqual(manifest);
   expect(existsSync(join(outDir, manifest.executable))).toBe(true);
@@ -199,6 +204,76 @@ test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle"
     expect(existsSync(join(outDir, "NativeTestApp.app/Contents/Resources/assets/hello.txt"))).toBe(
       true,
     );
+    const verify = Bun.spawnSync(
+      ["codesign", "--verify", "--deep", "--strict", join(outDir, "NativeTestApp.app")],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(verify.exitCode).toBe(0);
+  }
+});
+
+test("packageNative writes generated files into Resources before macOS codesign and hashes final signed dylibs", async () => {
+  const project = await createMinimalProject({
+    "src/main.ts": `console.log("ok");\n`,
+  });
+  const outDir = await makeTempDir("takten-native-gen-");
+  const darwinSdl3 = "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib";
+  const builtHostDylib = join(
+    import.meta.dir,
+    "../../../native-host/target/release",
+    nativeHostLibraryName(),
+  );
+  const useRealDarwinLibs = process.platform === "darwin" && existsSync(darwinSdl3);
+  const libDir = await makeTempDir("takten-native-gen-libs-");
+  const hostLibPath =
+    useRealDarwinLibs && existsSync(builtHostDylib)
+      ? builtHostDylib
+      : useRealDarwinLibs
+        ? darwinSdl3
+        : join(libDir, nativeHostLibraryName());
+  if (!existsSync(hostLibPath)) {
+    await writeFile(hostLibPath, "fake-native-host-lib");
+  }
+  const runtimeLibPath = useRealDarwinLibs ? darwinSdl3 : join(libDir, sdl3LibraryName());
+  if (!existsSync(runtimeLibPath)) {
+    await writeFile(runtimeLibPath, "fake-sdl3-lib");
+  }
+
+  let capturedResourcesDir = "";
+  const packaged = await packageNative(
+    project,
+    outDir,
+    { files: {}, regions: {} },
+    {
+      buildId: "0011223344556677",
+      hostLibPath,
+      runtimeLibPaths: [runtimeLibPath],
+      entryPath: project.entry,
+      writeGeneratedFiles: async (resourcesDir) => {
+        capturedResourcesDir = resourcesDir;
+        await Bun.write(join(resourcesDir, "generated/navmesh.json"), '{"polygons":[]}');
+      },
+    },
+  );
+
+  const expectedGenFile =
+    process.platform === "darwin"
+      ? join(outDir, "NativeTestApp.app/Contents/Resources/generated/navmesh.json")
+      : join(outDir, "generated/navmesh.json");
+  expect(capturedResourcesDir).toBe(
+    process.platform === "darwin" ? join(outDir, "NativeTestApp.app/Contents/Resources") : outDir,
+  );
+  expect(existsSync(expectedGenFile)).toBe(true);
+  expect(await Bun.file(expectedGenFile).text()).toBe('{"polygons":[]}');
+
+  for (const lib of packaged.manifest.libraries) {
+    const actualSha = new Bun.CryptoHasher("sha256")
+      .update(await Bun.file(join(outDir, lib.path)).bytes())
+      .digest("hex");
+    expect(lib.sha256).toBe(actualSha);
+  }
+
+  if (process.platform === "darwin") {
     const verify = Bun.spawnSync(
       ["codesign", "--verify", "--deep", "--strict", join(outDir, "NativeTestApp.app")],
       { stdout: "pipe", stderr: "pipe" },

@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import type { App } from "@takten/core";
+import { Assets } from "@takten/assets";
+import { CurrentApp, Time, type App } from "@takten/core";
 import { World } from "@takten/ecs";
-import type { NativeHostBindings } from "@takten/platform/native";
-import { BlendMode, DEFAULT_LAYERS, defineShader, Material, SortOrigin } from "@takten/render";
-import { Flash2D, NineSlice, Sprite, TilingSprite } from "@takten/sprite";
+import type { NativeHostBindings, NativeHostHandle } from "@takten/platform/native";
+import {
+  BlendMode,
+  DEFAULT_LAYERS,
+  defineShader,
+  Material,
+  Render,
+  SortOrigin,
+} from "@takten/render";
+import { Flash2D, NineSlice, SliceFill, Sprite, TilingSprite } from "@takten/sprite";
+import { CHUNK_SIZE, TileLayer, Tilemaps, type LiveLayer } from "@takten/tilemap";
 import {
   addTransform,
   ChildOf,
@@ -13,9 +22,10 @@ import {
   PrevGlobalTransform2D,
   Transform2D,
 } from "@takten/transform";
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
 
 import { NativeRender } from "./backend";
+import { nativeTilemap } from "./tilemap";
 import {
   BUILTIN_SHADER_ADDITIVE,
   BUILTIN_SHADER_BATCH,
@@ -54,6 +64,7 @@ function makeFakeRenderBindings() {
     clear: [number, number, number, number];
     uboBytes: number;
     vtxBytes: number;
+    vtxF32: Float32Array;
     idxBytes: number;
     cmds: Uint32Array;
     cmdCount: number;
@@ -82,10 +93,12 @@ function makeFakeRenderBindings() {
       textures.delete(texId);
     },
     submitFrame(_host, clearR, clearG, clearB, clearA, ubo, vtx, idx, cmds, cmdCount) {
+      const vtxCopy = vtx.slice();
       submits.push({
         clear: [clearR, clearG, clearB, clearA],
         uboBytes: ubo.byteLength,
         vtxBytes: vtx.byteLength,
+        vtxF32: new Float32Array(vtxCopy.buffer, vtxCopy.byteOffset, vtxCopy.byteLength / 4),
         idxBytes: idx.byteLength,
         cmds: cmds.slice(0, cmdCount * CMD_STRIDE_WORDS),
         cmdCount,
@@ -554,5 +567,256 @@ vec4 effect(vec2 uv) {
     expect(customShaderFlagsForBlend(BlendMode.Screen)).toBe(
       SHADER_FLAG_CUSTOM_GLSL | SHADER_FLAG_BLEND_SCREEN,
     );
+  });
+
+  test("re-emits frame once cleanly when glyph atlas generation increments mid-frame", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false } as unknown as App;
+    let atlasGen = 1;
+    const fakeHost = {
+      atlasGeneration: () => atlasGen,
+      lastError: () => "",
+    } as unknown as NativeHostHandle;
+
+    const render = new NativeRender(
+      fakeApp,
+      fake.bindings,
+      1,
+      { layers: DEFAULT_LAYERS },
+      fakeHost,
+    );
+    render.resize(800, 600, 1);
+
+    let emitCalls = 0;
+    render.addContributor({
+      collect(_alpha, _dt, emit) {
+        emit({
+          layer: 0,
+          zIndex: 0,
+          ySort: 0,
+          tie: 1,
+          emit(batch) {
+            emitCalls += 1;
+            const u0 = emitCalls === 1 ? 0.125 : 0.75;
+            if (emitCalls === 1) {
+              atlasGen += 1;
+            }
+            batch.pushQuad(
+              0,
+              0,
+              10,
+              0,
+              10,
+              10,
+              0,
+              10,
+              u0,
+              0,
+              1,
+              0,
+              1,
+              1,
+              u0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              BUILTIN_SHADER_BATCH,
+              1,
+            );
+          },
+        });
+      },
+    });
+
+    render.frame(1, 1 / 60);
+    expect(emitCalls).toBe(2);
+    expect(fake.submits.length).toBe(1);
+    const sub = fake.submits[0]!;
+    // Only the post-wrap quad (4 vertices) is submitted, never stale + retried quads combined.
+    expect(sub.vtxBytes).toBe(4 * VERTEX_STRIDE_BYTES);
+    expect(sub.vtxF32[2]).toBe(0.75);
+    render.dispose();
+  });
+
+  test("honors NineSlice scale, fillX, fillY, and drawCenter when generating meshes", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+    render.uploadTexture(2, new Uint8Array(32 * 32 * 4), 32, 32, true);
+
+    const e = world.spawn();
+    addTransform(world, e, { x: 0, y: 0 });
+    world.add(e, Sprite, { texture: 2, anchorX: 0, anchorY: 0, layer: 0 });
+    world.add(e, NineSlice, {
+      width: 100,
+      height: 100,
+      left: 8,
+      right: 8,
+      top: 8,
+      bottom: 8,
+      scale: 2,
+      fillX: SliceFill.Stretch,
+      fillY: SliceFill.Stretch,
+      drawCenter: false,
+    });
+
+    render.frame(1, 1 / 60);
+    expect(fake.submits.length).toBe(1);
+    const sub = fake.submits[0]!;
+    // drawCenter=false omits the center quad: 8 quads * 6 indices * 4 bytes = 192 bytes.
+    expect(sub.idxBytes).toBe(8 * 6 * 4);
+    // With scale=2 and left=8, the left border ends at x = 16 (vertex 1 of top-left corner quad).
+    expect(sub.vtxF32[VERTEX_STRIDE_WORDS]).toBe(16);
+
+    // Switching to SliceFill.Tile on X repeats middle tiles rather than stretching one quad.
+    world.set(e, NineSlice, {
+      width: 100,
+      height: 100,
+      left: 8,
+      right: 8,
+      top: 8,
+      bottom: 8,
+      scale: 1,
+      fillX: SliceFill.Tile,
+      fillY: SliceFill.Stretch,
+      drawCenter: true,
+    });
+    render.frame(1, 1 / 60);
+    expect(fake.submits[1]!.idxBytes).toBeGreaterThan(9 * 6 * 4);
+    render.dispose();
+  });
+
+  test("tilemap contributor applies a genuine 0.5-pixel UV inset without double division", async () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+        TileLayer,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets, Time],
+    });
+    const tileEntity = world.spawn();
+    addTransform(world, tileEntity, { x: 0, y: 0 });
+    world.add(tileEntity, TileLayer, {
+      visible: true,
+      alpha: 1,
+      layer: 0,
+      zIndex: 0,
+      tint: 0xffffff,
+    });
+
+    const fakeApp = { world, hasPresentation: false } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+    render.uploadTexture(2, new Uint8Array(256 * 128 * 4), 256, 128, true);
+
+    const cells = new Uint32Array(CHUNK_SIZE * CHUNK_SIZE);
+    cells[0] = 1;
+    const fakeLayer = {
+      tileset: {
+        grid: {
+          cellToLocal(out: { x: number; y: number }, col: number, row: number) {
+            out.x = col * 16;
+            out.y = row * 16;
+          },
+        },
+        tile: () => ({
+          source: { texture: "tiles.png" },
+          frame: { x: 16, y: 32, width: 16, height: 16 },
+          offsetX: 0,
+          offsetY: 0,
+          transform: 0,
+          tint: 0xffffffff,
+        }),
+      },
+      chunksIn: () => [{ cx: 0, cy: 0, cells }],
+    } as unknown as LiveLayer;
+
+    let pluginLayer: Layer.Layer<never, never, Assets | CurrentApp | Render | Tilemaps> | undefined;
+    nativeTilemap().build({
+      layer(l: Layer.Layer<never, never, Assets | CurrentApp | Render | Tilemaps>) {
+        pluginLayer = l;
+      },
+    } as any);
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* Layer.build(
+            pluginLayer!.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(CurrentApp, fakeApp),
+                  Layer.succeed(Render, render),
+                  Layer.succeed(Tilemaps, {
+                    tryLayer: (e: unknown) => (e === tileEntity ? fakeLayer : undefined),
+                    tryPresentationLayer: () => undefined,
+                  } as any),
+                  Layer.succeed(Assets, {
+                    byPath: () => 2,
+                  } as any),
+                ),
+              ),
+            ),
+          );
+          render.frame(1, 1 / 60);
+        }),
+      ),
+    );
+
+    expect(fake.submits.length).toBe(1);
+    const vtx = fake.submits[0]!.vtxF32;
+    // Top-left vertex UV = ((16 + 0.5) / 256, (32 + 0.5) / 128)
+    expect(vtx[2]).toBeCloseTo(16.5 / 256, 6);
+    expect(vtx[3]).toBeCloseTo(32.5 / 128, 6);
+    // Bottom-right vertex (vertex 2) UV = ((16 + 16 - 0.5) / 256, (32 + 16 - 0.5) / 128)
+    expect(vtx[2 * VERTEX_STRIDE_WORDS + 2]).toBeCloseTo(31.5 / 256, 6);
+    expect(vtx[2 * VERTEX_STRIDE_WORDS + 3]).toBeCloseTo(47.5 / 128, 6);
+    render.dispose();
   });
 });

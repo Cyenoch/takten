@@ -154,6 +154,10 @@ interface SpriteRecord {
   nineSliceBottom: number;
   nineSliceW: number;
   nineSliceH: number;
+  nineSliceScale: number;
+  nineSliceFillX: number;
+  nineSliceFillY: number;
+  nineSliceDrawCenter: boolean;
   hasNineSlice: boolean;
 }
 
@@ -979,6 +983,10 @@ export class NativeRender extends RenderBase {
           nineSliceBottom: 0,
           nineSliceW: 0,
           nineSliceH: 0,
+          nineSliceScale: 1,
+          nineSliceFillX: 0,
+          nineSliceFillY: 0,
+          nineSliceDrawCenter: true,
           hasNineSlice: false,
         };
         pool.push(rec);
@@ -1024,6 +1032,10 @@ export class NativeRender extends RenderBase {
         rec.nineSliceBottom = ns.bottom;
         rec.nineSliceW = ns.width;
         rec.nineSliceH = ns.height;
+        rec.nineSliceScale = ns.scale;
+        rec.nineSliceFillX = ns.fillX;
+        rec.nineSliceFillY = ns.fillY;
+        rec.nineSliceDrawCenter = ns.drawCenter;
       } else {
         rec.hasNineSlice = false;
       }
@@ -1070,21 +1082,11 @@ export class NativeRender extends RenderBase {
 
     const { width, height, pixelRatio } = this.size;
     const batch = this.batch;
-    batch.reset();
-
-    // Allocate dynamic UBO slots: slot 0..views-1 for world views, last slot for screen-space layers.
-    this.viewUboOffsets.length = 0;
-    for (let i = 0; i < views.length; i++) {
-      const v = views[i]!;
-      this.viewUboOffsets.push(batch.pushGlobals(v.viewport.width, v.viewport.height, v.matrix));
-    }
-    const screenUbo = batch.pushGlobals(width, height);
 
     const worldItems = this.frameWorldItems;
     const screenItems = this.frameScreenItems;
     worldItems.length = 0;
     screenItems.length = 0;
-    this.drawnPartsCache.length = 0;
 
     const routeItem = (item: NativeDrawItem) => {
       const def = this.layers.defs[item.layer];
@@ -1126,37 +1128,57 @@ export class NativeRender extends RenderBase {
     const fullPxH = Math.max(1, Math.round(height * pixelRatio));
     const multiView = views.length > 1;
 
-    // 1. World views (camera space)
-    for (let vi = 0; vi < views.length; vi++) {
-      const view = views[vi]!;
-      batch.setGlobals(this.viewUboOffsets[vi]!);
-      if (multiView) {
-        const vx = Math.round(view.viewport.x * pixelRatio);
-        const vy = Math.round(view.viewport.y * pixelRatio);
-        const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
-        const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
-        batch.setViewport(vx, vy, vw, vh);
-        batch.pushScissor(vx, vy, vw, vh);
-      }
-      for (let i = 0; i < worldItems.length; i++) {
-        const item = worldItems[i]!;
-        if (!showsLayer(view, item.layer)) continue;
-        item.emit(batch, this, view);
-      }
-      if (multiView) {
-        batch.clearScissor();
-      }
-    }
+    const emitPass = () => {
+      batch.reset();
+      this.drawnPartsCache.length = 0;
 
-    // 2. Screen-space layers (UI, screen overlays)
-    if (screenItems.length > 0) {
-      if (multiView) {
-        batch.setViewport(0, 0, fullPxW, fullPxH);
+      // Allocate dynamic UBO slots: slot 0..views-1 for world views, last slot for screen-space layers.
+      this.viewUboOffsets.length = 0;
+      for (let i = 0; i < views.length; i++) {
+        const v = views[i]!;
+        this.viewUboOffsets.push(batch.pushGlobals(v.viewport.width, v.viewport.height, v.matrix));
       }
-      batch.setGlobals(screenUbo);
-      for (let i = 0; i < screenItems.length; i++) {
-        screenItems[i]!.emit(batch, this, undefined);
+      const screenUbo = batch.pushGlobals(width, height);
+
+      // 1. World views (camera space)
+      for (let vi = 0; vi < views.length; vi++) {
+        const view = views[vi]!;
+        batch.setGlobals(this.viewUboOffsets[vi]!);
+        if (multiView) {
+          const vx = Math.round(view.viewport.x * pixelRatio);
+          const vy = Math.round(view.viewport.y * pixelRatio);
+          const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
+          const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+          batch.setViewport(vx, vy, vw, vh);
+          batch.pushScissor(vx, vy, vw, vh);
+        }
+        for (let i = 0; i < worldItems.length; i++) {
+          const item = worldItems[i]!;
+          if (!showsLayer(view, item.layer)) continue;
+          item.emit(batch, this, view);
+        }
+        if (multiView) {
+          batch.clearScissor();
+        }
       }
+
+      // 2. Screen-space layers (UI, screen overlays)
+      if (screenItems.length > 0) {
+        if (multiView) {
+          batch.setViewport(0, 0, fullPxW, fullPxH);
+        }
+        batch.setGlobals(screenUbo);
+        for (let i = 0; i < screenItems.length; i++) {
+          screenItems[i]!.emit(batch, this, undefined);
+        }
+      }
+    };
+
+    const genBefore = this.host?.atlasGeneration();
+    emitPass();
+    // If the glyph atlas wrapped mid-frame, reset and re-emit once so every text quad uses post-wrap UVs.
+    if (genBefore !== undefined && this.host && this.host.atlasGeneration() !== genBefore) {
+      emitPass();
     }
 
     const clear = views[0]!.clearColor;
@@ -1246,10 +1268,10 @@ function emitSpriteRecord(
         right: e.nineSliceRight,
         top: e.nineSliceTop,
         bottom: e.nineSliceBottom,
-        scale: 1,
-        fillX: 0,
-        fillY: 0,
-        drawCenter: true,
+        scale: e.nineSliceScale,
+        fillX: e.nineSliceFillX,
+        fillY: e.nineSliceFillY,
+        drawCenter: e.nineSliceDrawCenter,
       },
       { width: e.width, height: e.height },
       e.anchorX,
