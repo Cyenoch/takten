@@ -2,7 +2,7 @@
 interface ImportMeta {
   readonly env: {
     /** Replaced by a literal in every build, so branches for other platforms are dropped. */
-    readonly PLATFORM: "web" | "wechat" | "douyin" | "headless";
+    readonly PLATFORM: "web" | "native" | "wechat" | "douyin" | "headless";
     /** Different for every release with other code or content; "dev" if this is not a release. */
     readonly BUILD_ID: string;
   };

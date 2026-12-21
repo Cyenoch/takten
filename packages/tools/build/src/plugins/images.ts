@@ -32,6 +32,7 @@ export const Config = Schema.Struct({
   web: Schema.Array(rule).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
   wechat: miniGame,
   douyin: miniGame,
+  native: Schema.Array(rule).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 });
 
 const formatOf = (path: string): string =>

@@ -81,7 +81,10 @@ function startConfig({ config }: Project, target: PlatformTarget): StartConfig {
   const { background, foreground, texts } = config.startScreen;
   const languages = Object.entries(texts).map(([language, own]) => {
     const builtIn = isBuiltIn(language)
-      ? { ...TEXTS[language], ...(target === "web" ? {} : MINI_GAME_TEXTS[target][language]) }
+      ? {
+          ...TEXTS[language],
+          ...(target === "web" || target === "native" ? {} : MINI_GAME_TEXTS[target][language]),
+        }
       : {};
     // `takten.json` was checked: other languages have every text.
     return [language, { ...builtIn, ...own } as StartTexts];

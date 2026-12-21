@@ -1,0 +1,1413 @@
+//! wgpu 31.0.1 rendering subsystem for Takten native host.
+//!
+//! Field drop order in `GpuState` ensures `surface` drops before the owning SDL3 `Window`
+//! in `Host`.
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+
+use sdl3::video::Window;
+use wgpu::rwh::HasDisplayHandle;
+use wgpu::{
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
+    BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
+    BlendOperation, BlendState, Buffer, BufferBinding, BufferBindingType, BufferDescriptor,
+    BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
+    CurrentSurfaceTexture, Device, DeviceDescriptor, ErrorFilter, Extent3d, FilterMode,
+    FragmentState, FrontFace, IndexFormat, Instance, InstanceDescriptor, LoadOp, MultisampleState,
+    Operations, Origin3d, PipelineLayoutDescriptor, PolygonMode, PresentMode, PrimitiveState,
+    PrimitiveTopology, Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, RequestAdapterOptions, Sampler, SamplerBindingType,
+    SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
+    Surface,
+    SurfaceCapabilities, SurfaceConfiguration, SurfaceColorSpace, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexFormat, VertexState,
+    VertexStepMode,
+};
+
+use crate::media::{CropRect, decode_image_rgba, encode_png_rgba};
+
+pub const WHITE_TEX_ID: u32 = 0;
+pub const GLYPH_ATLAS_TEX_ID: u32 = 1;
+pub const GLYPH_ATLAS_SIZE: u32 = 2048;
+
+pub const SHADER_FLAG_FLASHING: u32 = 1 << 0;
+pub const SHADER_FLAG_ADDITIVE: u32 = 1 << 1;
+pub const SHADER_FLAG_UI_SDF: u32 = 1 << 2;
+pub const SHADER_FLAG_CUSTOM_GLSL: u32 = 1 << 3;
+pub const SHADER_FLAG_BLEND_MULTIPLY: u32 = 1 << 4;
+pub const SHADER_FLAG_BLEND_SCREEN: u32 = 1 << 5;
+
+pub const CMD_DRAW_INDEXED: u32 = 0;
+pub const CMD_SCISSOR: u32 = 1;
+pub const CMD_CLEAR_SCISSOR: u32 = 2;
+pub const CMD_SET_GLOBALS: u32 = 3;
+pub const CMD_SET_VIEWPORT: u32 = 4;
+pub const CMD_SET_CUSTOM: u32 = 5;
+
+const VERTEX_STRIDE_STD: u64 = 48;
+const VERTEX_STRIDE_FLASH: u64 = 64;
+const VERTEX_STRIDE_UI_SDF: u64 = 120;
+const DEFAULT_GLOBALS_BYTES: u64 = 128;
+/// Custom material UBO size: 9 header vec4s (144 B) + 64 param vec4s (1024 B) = 1168 B.
+/// Aligned stride in the shared UBO buffer is 1280 B (5 * 256 B).
+pub const CUSTOM_UBO_BYTES: u64 = 1168;
+pub const GLOBALS_ALIGN_BYTES: u32 = 256;
+
+const CUSTOM_VS_WGSL: &str = r#"
+struct GlobalUniforms {
+  uProjectionMatrix: mat3x3<f32>,
+  uWorldTransformMatrix: mat3x3<f32>,
+  uWorldColorAlpha: vec4<f32>,
+  uResolution: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globalUniforms: GlobalUniforms;
+struct CustomOut {
+  @builtin(position) position: vec4<f32>,
+  @location(0) vUv: vec2<f32>,
+  @location(1) vColor: vec4<f32>,
+  @location(2) screenUv: vec2<f32>,
+  @location(3) custom: vec4<f32>,
+};
+@vertex fn mainVertex(
+  @location(0) aPosition: vec2<f32>,
+  @location(1) aUV: vec2<f32>,
+  @location(2) aColor: vec4<f32>,
+  @location(3) aTags: vec4<u32>,
+) -> CustomOut {
+  var out: CustomOut;
+  out.vUv = aUV;
+  out.vColor = vec4<f32>(aColor.rgb * aColor.a, aColor.a) * globalUniforms.uWorldColorAlpha;
+  let proj = globalUniforms.uProjectionMatrix;
+  let p = (proj * globalUniforms.uWorldTransformMatrix * vec3<f32>(aPosition, 1.0)).xy;
+  out.screenUv = vec2<f32>(p.x, p.y * sign(proj[1][1])) * 0.5 + 0.5;
+  out.custom = vec4<f32>(0.0);
+  out.position = vec4<f32>(p, 0.0, 1.0);
+  return out;
+}
+"#;
+
+/// Decoded 6-word frame command from `tn_submit_frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawCmd {
+    DrawIndexed {
+        shader_id: u32,
+        tex_id: u32,
+        first_index: u32,
+        index_count: u32,
+        vertex_offset: i32,
+    },
+    Scissor {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    },
+    ClearScissor,
+    SetGlobals {
+        byte_offset: u32,
+    },
+    SetViewport {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    },
+    SetCustom {
+        byte_offset: u32,
+        map_tex_id: u32,
+    },
+}
+
+pub fn decode_cmd(words: [u32; 6]) -> Result<DrawCmd, String> {
+    match words[0] {
+        CMD_DRAW_INDEXED => Ok(DrawCmd::DrawIndexed {
+            shader_id: words[1],
+            tex_id: words[2],
+            first_index: words[3],
+            index_count: words[4],
+            vertex_offset: words[5] as i32,
+        }),
+        CMD_SCISSOR => Ok(DrawCmd::Scissor {
+            x: words[1],
+            y: words[2],
+            w: words[3],
+            h: words[4],
+        }),
+        CMD_CLEAR_SCISSOR => Ok(DrawCmd::ClearScissor),
+        CMD_SET_GLOBALS => Ok(DrawCmd::SetGlobals {
+            byte_offset: words[1],
+        }),
+        CMD_SET_VIEWPORT => Ok(DrawCmd::SetViewport {
+            x: words[1],
+            y: words[2],
+            w: words[3],
+            h: words[4],
+        }),
+        CMD_SET_CUSTOM => Ok(DrawCmd::SetCustom {
+            byte_offset: words[1],
+            map_tex_id: words[2],
+        }),
+        other => Err(format!("unknown frame command kind: {other}")),
+    }
+}
+
+/// Clamps a scissor rectangle to the render target dimensions `(target_w, target_h)`.
+/// Returns `None` if the clamped rectangle has zero area.
+pub fn clamp_scissor(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if x >= target_w || y >= target_h || w == 0 || h == 0 {
+        return None;
+    }
+    let cw = w.min(target_w - x);
+    let ch = h.min(target_h - y);
+    if cw == 0 || ch == 0 {
+        None
+    } else {
+        Some((x, y, cw, ch))
+    }
+}
+
+struct OwnedDisplay(wgpu::rwh::RawDisplayHandle);
+
+impl std::fmt::Debug for OwnedDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OwnedDisplay").field(&self.0).finish()
+    }
+}
+
+unsafe impl Send for OwnedDisplay {}
+unsafe impl Sync for OwnedDisplay {}
+
+impl HasDisplayHandle for OwnedDisplay {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        Ok(unsafe { wgpu::rwh::DisplayHandle::borrow_raw(self.0) })
+    }
+}
+
+struct TextureEntry {
+    texture: Texture,
+    bind_group: BindGroup,
+    width: u32,
+    height: u32,
+    linear: bool,
+}
+
+fn select_present_mode(caps: &SurfaceCapabilities, requested: u32) -> PresentMode {
+    match requested {
+        1 if caps.present_modes.contains(&PresentMode::Immediate) => PresentMode::Immediate,
+        1 => PresentMode::AutoNoVsync,
+        2 if caps.present_modes.contains(&PresentMode::Mailbox) => PresentMode::Mailbox,
+        _ => PresentMode::Fifo,
+    }
+}
+
+struct PipelineEntry {
+    pipeline: RenderPipeline,
+    is_sdf: bool,
+    is_custom: bool,
+}
+
+pub struct GpuState {
+    textures: HashMap<u32, TextureEntry>,
+    pipelines: HashMap<u32, PipelineEntry>,
+    linear_sampler: Sampler,
+    nearest_sampler: Sampler,
+    globals_bgl: BindGroupLayout,
+    custom_bgl: BindGroupLayout,
+    tex_bgl: BindGroupLayout,
+    custom_vs_module: ShaderModule,
+    globals_buf: Buffer,
+    globals_bg: BindGroup,
+    custom_bg: BindGroup,
+    globals_cap_bytes: u64,
+    vtx_buf: Buffer,
+    vtx_cap_bytes: u64,
+    idx_buf: Buffer,
+    idx_cap_bytes: u64,
+    last_clear: Color,
+    last_cmds: Vec<DrawCmd>,
+    last_vtx_len: u64,
+    last_idx_len: u64,
+    has_last_frame: bool,
+    surface_caps: SurfaceCapabilities,
+    surface: Surface<'static>,
+    config: SurfaceConfiguration,
+    device: Device,
+    queue: Queue,
+}
+
+impl GpuState {
+    pub fn init(window: &Window, present_mode: u32) -> Result<Self, String> {
+        let raw_display = window
+            .display_handle()
+            .map_err(|e| format!("failed to obtain window display handle: {e}"))?
+            .as_raw();
+        let instance = Instance::new(InstanceDescriptor::new_with_display_handle(Box::new(
+            OwnedDisplay(raw_display),
+        )));
+
+        // SAFETY: `Host` stores `gpu: GpuState` before `window: Window` so `surface` drops first.
+        let surface_target = unsafe {
+            wgpu::SurfaceTargetUnsafe::from_window(window)
+                .map_err(|e| format!("failed to build wgpu surface target from SDL3 window: {e}"))?
+        };
+        let surface = unsafe {
+            instance
+                .create_surface_unsafe(surface_target)
+                .map_err(|e| format!("failed to create wgpu surface: {e}"))?
+        };
+
+        let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| {
+            format!(
+                "no compatible GPU adapter found (verify Metal/Vulkan/DX12 drivers are installed): {e}"
+            )
+        })?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            label: Some("takten_native_device"),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("failed to request GPU device from adapter '{}': {e}", adapter.get_info().name))?;
+
+        let surface_caps = surface.get_capabilities(&adapter);
+        if surface_caps.formats.is_empty() {
+            return Err(format!(
+                "surface reports no supported pixel formats on backend {:?}",
+                adapter.get_info().backend
+            ));
+        }
+        let format = surface_caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| *f == TextureFormat::Bgra8Unorm || *f == TextureFormat::Rgba8Unorm)
+            .unwrap_or(surface_caps.formats[0]);
+        let chosen_present = select_present_mode(&surface_caps, present_mode);
+        let (pw, ph) = window.size_in_pixels();
+
+        let config = SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: SurfaceColorSpace::Srgb,
+            width: pw.max(1),
+            height: ph.max(1),
+            present_mode: chosen_present,
+            alpha_mode: surface_caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let init_globals_cap = 4096u64;
+        let globals_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("takten_globals"),
+            size: init_globals_cap,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("takten_globals_bgl"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(DEFAULT_GLOBALS_BYTES),
+                },
+                count: None,
+            }],
+        });
+        let globals_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("takten_globals_bg"),
+            layout: &globals_bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &globals_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(DEFAULT_GLOBALS_BYTES),
+                }),
+            }],
+        });
+        let custom_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("takten_custom_bgl"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(CUSTOM_UBO_BYTES),
+                },
+                count: None,
+            }],
+        });
+        let custom_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("takten_custom_bg"),
+            layout: &custom_bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &globals_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(CUSTOM_UBO_BYTES),
+                }),
+            }],
+        });
+        let custom_vs_module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("takten_custom_vs"),
+            source: ShaderSource::Wgsl(CUSTOM_VS_WGSL.into()),
+        });
+
+        let tex_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("takten_tex_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let linear_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("takten_sampler_linear"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let nearest_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("takten_sampler_nearest"),
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let init_vtx_cap = 1024 * 4 * VERTEX_STRIDE_STD;
+        let init_idx_cap = 1024 * 6 * 4;
+        let vtx_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("takten_vtx"),
+            size: init_vtx_cap,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let idx_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("takten_idx"),
+            size: init_idx_cap,
+            usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut state = Self {
+            textures: HashMap::new(),
+            pipelines: HashMap::new(),
+            linear_sampler,
+            nearest_sampler,
+            globals_bgl,
+            custom_bgl,
+            tex_bgl,
+            custom_vs_module,
+            globals_buf,
+            globals_bg,
+            custom_bg,
+            globals_cap_bytes: init_globals_cap,
+            vtx_buf,
+            vtx_cap_bytes: init_vtx_cap,
+            idx_buf,
+            idx_cap_bytes: init_idx_cap,
+            last_clear: Color::BLACK,
+            last_cmds: Vec::new(),
+            last_vtx_len: 0,
+            last_idx_len: 0,
+            has_last_frame: false,
+            surface_caps,
+            surface,
+            config,
+            device,
+            queue,
+        };
+        // Reserved tex_id = 0: 1x1 opaque white for solid shapes, lines, and untextured quads.
+        state.upload_texture(WHITE_TEX_ID, &[255, 255, 255, 255], 1, 1, false)?;
+        // Reserved tex_id = 1: 2048x2048 dynamic glyph atlas (premultiplied RGBA8).
+        state.init_glyph_atlas()?;
+        Ok(state)
+    }
+
+    fn init_glyph_atlas(&mut self) -> Result<(), String> {
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: Some("takten_glyph_atlas"),
+            size: Extent3d {
+                width: GLYPH_ATLAS_SIZE,
+                height: GLYPH_ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("takten_glyph_atlas_bg"),
+            layout: &self.tex_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        self.textures.insert(
+            GLYPH_ATLAS_TEX_ID,
+            TextureEntry {
+                texture,
+                bind_group,
+                width: GLYPH_ATLAS_SIZE,
+                height: GLYPH_ATLAS_SIZE,
+                linear: true,
+            },
+        );
+        self.clear_glyph_atlas()
+    }
+
+    pub fn clear_glyph_atlas(&mut self) -> Result<(), String> {
+        let entry = self
+            .textures
+            .get(&GLYPH_ATLAS_TEX_ID)
+            .ok_or_else(|| "glyph atlas texture not initialized".to_string())?;
+        let zero_row = vec![0u8; (GLYPH_ATLAS_SIZE * 4) as usize];
+        for y in 0..GLYPH_ATLAS_SIZE {
+            self.queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &entry.texture,
+                    mip_level: 0,
+                    origin: Origin3d { x: 0, y, z: 0 },
+                    aspect: TextureAspect::All,
+                },
+                &zero_row,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(GLYPH_ATLAS_SIZE * 4),
+                    rows_per_image: Some(1),
+                },
+                Extent3d {
+                    width: GLYPH_ATLAS_SIZE,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn reconfigure(&mut self, pixel_w: u32, pixel_h: u32) {
+        if pixel_w == 0 || pixel_h == 0 {
+            return;
+        }
+        self.config.width = pixel_w;
+        self.config.height = pixel_h;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    pub fn set_present_mode(&mut self, present_mode: u32) {
+        let next = select_present_mode(&self.surface_caps, present_mode);
+        if self.config.present_mode != next {
+            self.config.present_mode = next;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    fn ensure_globals_cap(&mut self, bytes: u64) {
+        let required = bytes.max(CUSTOM_UBO_BYTES);
+        if required <= self.globals_cap_bytes {
+            return;
+        }
+        let next = required.next_power_of_two().max(4096);
+        self.globals_buf = self.device.create_buffer(&BufferDescriptor {
+            label: Some("takten_globals"),
+            size: next,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.globals_bg = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("takten_globals_bg"),
+            layout: &self.globals_bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &self.globals_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(DEFAULT_GLOBALS_BYTES),
+                }),
+            }],
+        });
+        self.custom_bg = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("takten_custom_bg"),
+            layout: &self.custom_bgl,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &self.globals_buf,
+                    offset: 0,
+                    size: NonZeroU64::new(CUSTOM_UBO_BYTES),
+                }),
+            }],
+        });
+        self.globals_cap_bytes = next;
+    }
+
+    fn ensure_vtx_cap(&mut self, bytes: u64) {
+        if bytes <= self.vtx_cap_bytes {
+            return;
+        }
+        let next = bytes.next_power_of_two().max(64 * 1024);
+        self.vtx_buf = self.device.create_buffer(&BufferDescriptor {
+            label: Some("takten_vtx"),
+            size: next,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.vtx_cap_bytes = next;
+    }
+
+    fn ensure_idx_cap(&mut self, bytes: u64) {
+        if bytes <= self.idx_cap_bytes {
+            return;
+        }
+        let next = bytes.next_power_of_two().max(32 * 1024);
+        self.idx_buf = self.device.create_buffer(&BufferDescriptor {
+            label: Some("takten_idx"),
+            size: next,
+            usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.idx_cap_bytes = next;
+    }
+
+    pub fn register_shader(&mut self, id: u32, wgsl: &str, flags: u32) -> Result<(), String> {
+        let flashing = (flags & SHADER_FLAG_FLASHING) != 0;
+        let additive = (flags & SHADER_FLAG_ADDITIVE) != 0;
+        let is_sdf = (flags & SHADER_FLAG_UI_SDF) != 0;
+        let is_custom_glsl = (flags & SHADER_FLAG_CUSTOM_GLSL) != 0;
+        let blend_multiply = (flags & SHADER_FLAG_BLEND_MULTIPLY) != 0;
+        let blend_screen = (flags & SHADER_FLAG_BLEND_SCREEN) != 0;
+
+        let error_scope = self.device.push_error_scope(ErrorFilter::Validation);
+        let shader = if is_custom_glsl {
+            self.device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("takten_custom_glsl"),
+                source: ShaderSource::Glsl {
+                    shader: wgsl.into(),
+                    stage: wgpu::naga::ShaderStage::Fragment,
+                    defines: &[],
+                },
+            })
+        } else {
+            self.device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("takten_shader"),
+                source: ShaderSource::Wgsl(wgsl.into()),
+            })
+        };
+
+        let bgls_sdf = [Some(&self.globals_bgl)];
+        let bgls_tex = [Some(&self.globals_bgl), Some(&self.tex_bgl)];
+        let bgls_custom = [
+            Some(&self.globals_bgl),
+            Some(&self.tex_bgl),
+            Some(&self.custom_bgl),
+            Some(&self.tex_bgl),
+        ];
+        let layout = self
+            .device
+            .create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("takten_pipeline_layout"),
+                bind_group_layouts: if is_custom_glsl {
+                    &bgls_custom
+                } else if is_sdf {
+                    &bgls_sdf
+                } else {
+                    &bgls_tex
+                },
+                immediate_size: 0,
+            });
+
+        let std_attrs: [VertexAttribute; 4] = [
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x2,
+                offset: 8,
+                shader_location: 1,
+            },
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 2,
+            },
+            VertexAttribute {
+                format: VertexFormat::Uint32x4,
+                offset: 32,
+                shader_location: 3,
+            },
+        ];
+        let flash_attrs: [VertexAttribute; 5] = [
+            std_attrs[0],
+            std_attrs[1],
+            std_attrs[2],
+            std_attrs[3],
+            VertexAttribute {
+                format: VertexFormat::Float32x4,
+                offset: 48,
+                shader_location: 4,
+            },
+        ];
+        let sdf_attrs: [VertexAttribute; 9] = [
+            VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+            VertexAttribute { format: VertexFormat::Float32x2, offset: 8, shader_location: 1 },
+            VertexAttribute { format: VertexFormat::Float32x2, offset: 16, shader_location: 2 },
+            VertexAttribute { format: VertexFormat::Float32x4, offset: 24, shader_location: 3 },
+            VertexAttribute { format: VertexFormat::Float32x4, offset: 40, shader_location: 4 },
+            VertexAttribute { format: VertexFormat::Float32x4, offset: 56, shader_location: 5 },
+            VertexAttribute { format: VertexFormat::Float32x4, offset: 72, shader_location: 6 },
+            VertexAttribute { format: VertexFormat::Float32x4, offset: 88, shader_location: 7 },
+            VertexAttribute { format: VertexFormat::Float32x4, offset: 104, shader_location: 8 },
+        ];
+        let (stride, attributes): (u64, &[VertexAttribute]) = if is_sdf {
+            (VERTEX_STRIDE_UI_SDF, &sdf_attrs)
+        } else if flashing {
+            (VERTEX_STRIDE_FLASH, &flash_attrs)
+        } else {
+            (VERTEX_STRIDE_STD, &std_attrs)
+        };
+
+        let blend = if additive {
+            BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::Add,
+                },
+            }
+        } else if blend_multiply {
+            BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::Dst,
+                    dst_factor: BlendFactor::OneMinusSrcAlpha,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::OneMinusSrcAlpha,
+                    operation: BlendOperation::Add,
+                },
+            }
+        } else if blend_screen {
+            BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::OneMinusSrc,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::OneMinusSrcAlpha,
+                    operation: BlendOperation::Add,
+                },
+            }
+        } else {
+            BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::OneMinusSrcAlpha,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::OneMinusSrcAlpha,
+                    operation: BlendOperation::Add,
+                },
+            }
+        };
+
+        let vs_module = if is_custom_glsl {
+            &self.custom_vs_module
+        } else {
+            &shader
+        };
+        let frag_entry = if is_custom_glsl {
+            "main"
+        } else {
+            "mainFragment"
+        };
+
+        let pipeline = self
+            .device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("takten_pipeline"),
+                layout: Some(&layout),
+                vertex: VertexState {
+                    module: vs_module,
+                    entry_point: Some("mainVertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(VertexBufferLayout {
+                        array_stride: stride,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes,
+                    })],
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some(frag_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: self.config.format,
+                        blend: Some(blend),
+                        write_mask: ColorWrites::ALL,
+                    })],
+                }),
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: PolygonMode::Fill,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        if let Some(err) = pollster::block_on(error_scope.pop()) {
+            return Err(format!("shader {id} validation failed: {err}"));
+        }
+
+        self.pipelines.insert(
+            id,
+            PipelineEntry {
+                pipeline,
+                is_sdf,
+                is_custom: is_custom_glsl,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn upload_texture(
+        &mut self,
+        tex_id: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        linear: bool,
+    ) -> Result<(), String> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| format!("texture {tex_id} dimensions overflow: {width}x{height}"))?;
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return Err(format!(
+                "texture {tex_id} invalid upload: {width}x{height}, {} bytes (need {expected})",
+                rgba.len()
+            ));
+        }
+
+        let reuse = self
+            .textures
+            .get(&tex_id)
+            .is_some_and(|e| e.width == width && e.height == height && e.linear == linear);
+
+        if !reuse {
+            let texture = self.device.create_texture(&TextureDescriptor {
+                label: Some("takten_tex"),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = texture.create_view(&TextureViewDescriptor::default());
+            let sampler = if linear {
+                &self.linear_sampler
+            } else {
+                &self.nearest_sampler
+            };
+            let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("takten_tex_bg"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            self.textures.insert(
+                tex_id,
+                TextureEntry {
+                    texture,
+                    bind_group,
+                    width,
+                    height,
+                    linear,
+                },
+            );
+        }
+
+        let entry = self.textures.get(&tex_id).expect("texture entry inserted");
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &entry.texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &rgba[..expected],
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn update_texture_region(
+        &mut self,
+        tex_id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let entry = self
+            .textures
+            .get(&tex_id)
+            .ok_or_else(|| format!("texture {tex_id} not found for region update"))?;
+        if width == 0 || height == 0 || x + width > entry.width || y + height > entry.height {
+            return Err(format!(
+                "region ({x},{y},{width},{height}) out of bounds for texture {tex_id} ({}x{})",
+                entry.width, entry.height
+            ));
+        }
+        let expected = (width as usize) * (height as usize) * 4;
+        if rgba.len() < expected {
+            return Err(format!(
+                "region update buffer too small: {} (need {expected})",
+                rgba.len()
+            ));
+        }
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &entry.texture,
+                mip_level: 0,
+                origin: Origin3d { x, y, z: 0 },
+                aspect: TextureAspect::All,
+            },
+            &rgba[..expected],
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn upload_image_bytes(
+        &mut self,
+        tex_id: u32,
+        bytes: &[u8],
+        linear: bool,
+        crop: Option<CropRect>,
+    ) -> Result<(u32, u32), String> {
+        let (rgba, w, h) = decode_image_rgba(bytes, crop, true)?;
+        self.upload_texture(tex_id, &rgba, w, h, linear)?;
+        Ok((w, h))
+    }
+
+    pub fn destroy_texture(&mut self, tex_id: u32) {
+        if tex_id == WHITE_TEX_ID || tex_id == GLYPH_ATLAS_TEX_ID {
+            return;
+        }
+        self.textures.remove(&tex_id);
+    }
+
+    fn encode_commands(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        clear: Color,
+        cmds: &[DrawCmd],
+        vtx_len: u64,
+        idx_len: u64,
+    ) {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("takten_frame_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(clear),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+
+        let mut empty_scissor = false;
+        let mut bound_shader: Option<u32> = None;
+        let mut bound_tex: Option<u32> = None;
+        let mut bound_vtx_offset: u64 = u64::MAX;
+        let mut globals_offset: u32 = 0;
+        let mut custom_offset: u32 = 0;
+        let mut custom_map_tex: u32 = WHITE_TEX_ID;
+        let mut bound_custom_offset: Option<u32> = None;
+        let mut bound_custom_map: Option<u32> = None;
+
+        if vtx_len > 0 && idx_len > 0 {
+            pass.set_bind_group(0, &self.globals_bg, &[0]);
+            pass.set_vertex_buffer(0, self.vtx_buf.slice(0..vtx_len));
+            bound_vtx_offset = 0;
+            pass.set_index_buffer(self.idx_buf.slice(0..idx_len), IndexFormat::Uint32);
+        }
+
+        for cmd in cmds {
+            match *cmd {
+                DrawCmd::ClearScissor => {
+                    empty_scissor = false;
+                    pass.set_scissor_rect(0, 0, target_w, target_h);
+                }
+                DrawCmd::Scissor { x, y, w, h } => match clamp_scissor(x, y, w, h, target_w, target_h) {
+                    Some((cx, cy, cw, ch)) => {
+                        empty_scissor = false;
+                        pass.set_scissor_rect(cx, cy, cw, ch);
+                    }
+                    None => {
+                        empty_scissor = true;
+                    }
+                },
+                DrawCmd::SetGlobals { byte_offset } => {
+                    if byte_offset as u64 + DEFAULT_GLOBALS_BYTES <= self.globals_cap_bytes
+                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                    {
+                        globals_offset = byte_offset;
+                        if vtx_len > 0 && idx_len > 0 {
+                            pass.set_bind_group(0, &self.globals_bg, &[globals_offset]);
+                        }
+                    }
+                }
+                DrawCmd::SetViewport { x, y, w, h } => {
+                    if w > 0 && h > 0 {
+                        let vx = x.min(target_w.saturating_sub(1)) as f32;
+                        let vy = y.min(target_h.saturating_sub(1)) as f32;
+                        let vw = (w as f32).min((target_w as f32) - vx).max(1.0);
+                        let vh = (h as f32).min((target_h as f32) - vy).max(1.0);
+                        pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                    }
+                }
+                DrawCmd::SetCustom {
+                    byte_offset,
+                    map_tex_id,
+                } => {
+                    if byte_offset as u64 + CUSTOM_UBO_BYTES <= self.globals_cap_bytes
+                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                    {
+                        custom_offset = byte_offset;
+                    }
+                    custom_map_tex = map_tex_id;
+                }
+                DrawCmd::DrawIndexed {
+                    shader_id,
+                    tex_id,
+                    first_index,
+                    index_count,
+                    vertex_offset,
+                } => {
+                    if empty_scissor || index_count == 0 || vtx_len == 0 || idx_len == 0 {
+                        continue;
+                    }
+                    let Some(entry) = self.pipelines.get(&shader_id) else {
+                        continue;
+                    };
+                    if bound_shader != Some(shader_id) {
+                        pass.set_pipeline(&entry.pipeline);
+                        bound_shader = Some(shader_id);
+                        bound_tex = None;
+                        bound_custom_offset = None;
+                        bound_custom_map = None;
+                    }
+                    if entry.is_sdf {
+                        let vtx_byte_off = (vertex_offset.max(0)) as u64;
+                        if vtx_byte_off >= vtx_len {
+                            continue;
+                        }
+                        if bound_vtx_offset != vtx_byte_off {
+                            pass.set_vertex_buffer(0, self.vtx_buf.slice(vtx_byte_off..vtx_len));
+                            bound_vtx_offset = vtx_byte_off;
+                        }
+                        pass.draw_indexed(first_index..first_index + index_count, 0, 0..1);
+                    } else {
+                        let Some(tex) = self.textures.get(&tex_id) else {
+                            continue;
+                        };
+                        if bound_vtx_offset != 0 {
+                            pass.set_vertex_buffer(0, self.vtx_buf.slice(0..vtx_len));
+                            bound_vtx_offset = 0;
+                        }
+                        if bound_tex != Some(tex_id) {
+                            pass.set_bind_group(1, &tex.bind_group, &[]);
+                            bound_tex = Some(tex_id);
+                        }
+                        if entry.is_custom {
+                            if bound_custom_offset != Some(custom_offset) {
+                                pass.set_bind_group(2, &self.custom_bg, &[custom_offset]);
+                                bound_custom_offset = Some(custom_offset);
+                            }
+                            let map_entry = self
+                                .textures
+                                .get(&custom_map_tex)
+                                .or_else(|| self.textures.get(&WHITE_TEX_ID));
+                            if let Some(mtex) = map_entry {
+                                if bound_custom_map != Some(custom_map_tex) {
+                                    pass.set_bind_group(3, &mtex.bind_group, &[]);
+                                    bound_custom_map = Some(custom_map_tex);
+                                }
+                            }
+                        }
+                        pass.draw_indexed(first_index..first_index + index_count, vertex_offset, 0..1);
+                    }
+                }
+            }
+        }
+        let _ = globals_offset;
+    }
+
+    pub fn submit_frame(
+        &mut self,
+        clear: Color,
+        ubo: &[u8],
+        vtx: &[u8],
+        idx: &[u8],
+        raw_cmds: &[u32],
+        cmd_count: u32,
+        pixel_w: u32,
+        pixel_h: u32,
+    ) -> Result<(), String> {
+        let mut cmds = Vec::with_capacity(cmd_count as usize);
+        for i in 0..cmd_count as usize {
+            let base = i * 6;
+            if base + 6 > raw_cmds.len() {
+                return Err(format!("command buffer truncated at cmd {i}"));
+            }
+            let cmd = decode_cmd([
+                raw_cmds[base],
+                raw_cmds[base + 1],
+                raw_cmds[base + 2],
+                raw_cmds[base + 3],
+                raw_cmds[base + 4],
+                raw_cmds[base + 5],
+            ])?;
+            cmds.push(cmd);
+        }
+
+        if !ubo.is_empty() {
+            self.ensure_globals_cap(ubo.len() as u64);
+            self.queue.write_buffer(&self.globals_buf, 0, ubo);
+        }
+        if !vtx.is_empty() {
+            self.ensure_vtx_cap(vtx.len() as u64);
+            self.queue.write_buffer(&self.vtx_buf, 0, vtx);
+        }
+        if !idx.is_empty() {
+            self.ensure_idx_cap(idx.len() as u64);
+            self.queue.write_buffer(&self.idx_buf, 0, idx);
+        }
+
+        self.last_clear = clear;
+        self.last_vtx_len = vtx.len() as u64;
+        self.last_idx_len = idx.len() as u64;
+        self.last_cmds = cmds;
+        self.has_last_frame = true;
+
+        let frame = match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(tex) => tex,
+            CurrentSurfaceTexture::Suboptimal(tex) => {
+                self.reconfigure(pixel_w, pixel_h);
+                tex
+            }
+            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
+                self.reconfigure(pixel_w, pixel_h);
+                return Ok(());
+            }
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
+            CurrentSurfaceTexture::Validation => {
+                return Err("surface acquisition failed with validation error".to_string());
+            }
+        };
+
+        let view = frame.texture.create_view(&TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("takten_frame_encoder"),
+            });
+        self.encode_commands(
+            &mut encoder,
+            &view,
+            self.config.width,
+            self.config.height,
+            self.last_clear,
+            &self.last_cmds,
+            self.last_vtx_len,
+            self.last_idx_len,
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(frame);
+        Ok(())
+    }
+
+    pub fn readback_rgba(&self, out: &mut [u8]) -> Result<(u32, u32), String> {
+        if !self.has_last_frame {
+            return Err("no frame has been submitted yet".to_string());
+        }
+        let w = self.config.width.max(1);
+        let h = self.config.height.max(1);
+        let unpadded_bpr = w * 4;
+        let needed = (unpadded_bpr as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| "readback size overflow".to_string())?;
+        if out.len() < needed {
+            return Err(format!(
+                "readback buffer too small: {} bytes (need {needed} for {w}x{h})",
+                out.len()
+            ));
+        }
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+
+        let target = self.device.create_texture(&TextureDescriptor {
+            label: Some("takten_readback_target"),
+            size: Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: self.config.format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&TextureViewDescriptor::default());
+        let staging = self.device.create_buffer(&BufferDescriptor {
+            label: Some("takten_readback_staging"),
+            size: padded_bpr as u64 * h as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("takten_readback_encoder"),
+            });
+        self.encode_commands(
+            &mut encoder,
+            &view,
+            w,
+            h,
+            self.last_clear,
+            &self.last_cmds,
+            self.last_vtx_len,
+            self.last_idx_len,
+        );
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| format!("device poll failed during readback: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("readback map channel failed: {e}"))?
+            .map_err(|e| format!("readback buffer map failed: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("readback get_mapped_range failed: {e}"))?;
+        let is_bgra = matches!(
+            self.config.format,
+            TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
+        );
+        for row in 0..h as usize {
+            let src = &mapped[row * padded_bpr as usize..row * padded_bpr as usize + unpadded_bpr as usize];
+            let dst = &mut out[row * unpadded_bpr as usize..(row + 1) * unpadded_bpr as usize];
+            if is_bgra {
+                for px in 0..w as usize {
+                    let i = px * 4;
+                    dst[i] = src[i + 2];
+                    dst[i + 1] = src[i + 1];
+                    dst[i + 2] = src[i];
+                    dst[i + 3] = src[i + 3];
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok((w, h))
+    }
+
+    pub fn readback_png(&self) -> Result<Vec<u8>, String> {
+        let w = self.config.width.max(1);
+        let h = self.config.height.max(1);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let (rw, rh) = self.readback_rgba(&mut rgba)?;
+        encode_png_rgba(&rgba, rw, rh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_draw_scissor_and_clear_commands() {
+        assert_eq!(
+            decode_cmd([CMD_DRAW_INDEXED, 2, 7, 12, 6, 4]).unwrap(),
+            DrawCmd::DrawIndexed {
+                shader_id: 2,
+                tex_id: 7,
+                first_index: 12,
+                index_count: 6,
+                vertex_offset: 4,
+            }
+        );
+        assert_eq!(
+            decode_cmd([CMD_SCISSOR, 10, 20, 300, 400, 0]).unwrap(),
+            DrawCmd::Scissor {
+                x: 10,
+                y: 20,
+                w: 300,
+                h: 400,
+            }
+        );
+        assert_eq!(
+            decode_cmd([CMD_CLEAR_SCISSOR, 0, 0, 0, 0, 0]).unwrap(),
+            DrawCmd::ClearScissor
+        );
+        assert_eq!(
+            decode_cmd([CMD_SET_CUSTOM, 1280, 9, 0, 0, 0]).unwrap(),
+            DrawCmd::SetCustom {
+                byte_offset: 1280,
+                map_tex_id: 9,
+            }
+        );
+        assert!(decode_cmd([99, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn clamps_scissor_to_target_bounds() {
+        assert_eq!(clamp_scissor(10, 20, 500, 500, 400, 300), Some((10, 20, 390, 280)));
+        assert_eq!(clamp_scissor(400, 0, 10, 10, 400, 300), None);
+        assert_eq!(clamp_scissor(0, 0, 0, 10, 400, 300), None);
+    }
+}

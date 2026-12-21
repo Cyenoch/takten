@@ -223,15 +223,26 @@ function canonicalPixiPrefix(): string {
   return cachedCanonicalPixiPrefix;
 }
 
-export function toolsEffect(external = false): Bun.BunPlugin {
+export interface ToolsEffectOptions {
+  /** Whether `pixi.js` may be resolved (false for `native` desktop builds). Defaults to true. */
+  readonly allowPixi?: boolean;
+}
+
+export function toolsEffect(
+  external = false,
+  { allowPixi = true }: ToolsEffectOptions = {},
+): Bun.BunPlugin {
   return {
     name: "tools-effect",
     setup(build) {
-      build.onResolve({ filter: ENGINE_SINGLETONS }, ({ path }) => ({
-        path: realpathSync(Bun.resolveSync(path, import.meta.dir)),
-        ...(external && { external: true }),
-      }));
-      if (!external) {
+      build.onResolve(
+        { filter: allowPixi ? ENGINE_SINGLETONS : /^effect(?:\/.*)?$/ },
+        ({ path }) => ({
+          path: realpathSync(Bun.resolveSync(path, import.meta.dir)),
+          ...(external && { external: true }),
+        }),
+      );
+      if (!external && allowPixi) {
         const pixiPrefix = canonicalPixiPrefix();
         // `pixi.js/<subpath>` (`init.mjs`) can also be reached via relative imports inside `pixi.js` (e.g. `browserAll.mjs`);
         // routing `init.mjs` uniformly through `onResolve` keeps Bun's module header path deterministic across rebuilds.

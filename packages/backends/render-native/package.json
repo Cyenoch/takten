@@ -1,0 +1,31 @@
+{
+  "name": "@takten/render-native",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "description": "Native wgpu render backend over libtakten_native (zero pixi.js, zero DOM).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/particles": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/shapes": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/tilemap": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/ui": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

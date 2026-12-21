@@ -933,7 +933,20 @@ export interface ProjectUiSourceTransformPluginOptions {
   readonly keepRead?: Map<string, Uint8Array>;
   readonly warnings?: Problem[];
   readonly assumeTaktenJsxRuntime?: boolean;
+  /**
+   * When true (used by Bun 1.5 TS-direct AOT builds), lowers auto-reactive `.tsx`/`.jsx` output
+   * (which introduces synthetic `__takten_get_*` props and reactive arrow wrappers) to ESM JS so
+   * AOT's TypeScript checker does not reject lowered JSX while keeping `.ts` simulation files typed.
+   */
+  readonly transpileJsxForAot?: boolean;
 }
+
+const AOT_TSX_TSCONFIG = JSON.stringify({
+  compilerOptions: {
+    jsx: "react-jsx",
+    jsxImportSource: "@takten/ui",
+  },
+});
 
 /**
  * Bun build plugin that applies `transformUiHotMountSource` (when `hotMountMode` is set) and
@@ -990,6 +1003,7 @@ export function tsxAutoReactivePlugin(
         }
 
         let changed = false;
+        let tsxChanged = false;
 
         if (needsHotMount && options.hotMountMode !== undefined) {
           const hotResult = transformUiHotMountSource({
@@ -1016,6 +1030,7 @@ export function tsxAutoReactivePlugin(
           if (tsxResult.changed) {
             sourceText = tsxResult.code;
             changed = true;
+            tsxChanged = true;
           }
         }
 
@@ -1024,6 +1039,14 @@ export function tsxAutoReactivePlugin(
         }
         if (options.keepRead && rawBytes !== undefined) {
           options.keepRead.set(path, rawBytes);
+        }
+        if (tsxChanged && options.transpileJsxForAot) {
+          const transpiler = new Bun.Transpiler({
+            loader: loader === "jsx" ? "jsx" : "tsx",
+            autoImportJSX: true,
+            tsconfig: AOT_TSX_TSCONFIG,
+          });
+          return { contents: transpiler.transformSync(sourceText), loader: "js" };
         }
         return { contents: sourceText, loader };
       });

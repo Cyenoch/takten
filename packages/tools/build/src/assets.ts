@@ -11,6 +11,7 @@ import type { SceneData } from "@takten/scene";
 import {
   configFile,
   definePlugin,
+  isMiniGameTarget,
   matchesAny,
   ScopedRegistry,
   type DuplicateRegistrationError,
@@ -540,7 +541,7 @@ function createAssetsService(): AssetsServiceShape {
       const origins = new Map<string, string>();
       const remote: RemoteFile[] = [];
       const isRemote = (subpackage: string | null): subpackage is string =>
-        target !== "web" &&
+        isMiniGameTarget(target) &&
         subpackage !== null &&
         project.config.subpackages[subpackage]?.remote === true;
       /** Many file systems ignore case. */

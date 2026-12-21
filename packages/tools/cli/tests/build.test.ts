@@ -521,7 +521,7 @@ console.log(JSON.stringify({
   await Bun.write(
     join(project, "src/server/main.ts"),
     `const before = 1;
-Array.prototype.push = function () {};
+Array.prototype.push = function () { return 0; };
 console.log(before);
 `,
   );
@@ -565,7 +565,9 @@ console.log(before);
 
   const badTarget = await engine("build", project, "--target", "web", "--aot");
   expect(badTarget.code).toBe(2);
-  expect(badTarget.stderr).toContain("--aot is only valid for server, api, or game-server targets");
+  expect(badTarget.stderr).toContain(
+    "--aot is only valid for server, api, game-server, or native targets",
+  );
 });
 
 test("takten build and check respect CLI > env > takten.json overrides for --appid and --remote-url", async () => {

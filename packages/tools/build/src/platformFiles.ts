@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
-const PLATFORMS = ["web", "wechat", "douyin", "headless"] as const;
+const PLATFORMS = ["web", "wechat", "douyin", "native", "headless"] as const;
 
 /** What game code compares `import.meta.env.PLATFORM` with. */
 export type BuildPlatform = (typeof PLATFORMS)[number];

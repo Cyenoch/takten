@@ -62,6 +62,7 @@
         "@takten/assets": "workspace:*",
         "@takten/audio": "workspace:*",
         "@takten/audio-minigame": "workspace:*",
+        "@takten/audio-native": "workspace:*",
         "@takten/audio-silent": "workspace:*",
         "@takten/audio-webaudio": "workspace:*",
         "@takten/camera": "workspace:*",
@@ -78,6 +79,7 @@
         "@takten/physics2d-box2d": "workspace:*",
         "@takten/platform": "workspace:*",
         "@takten/render": "workspace:*",
+        "@takten/render-native": "workspace:*",
         "@takten/render-pixi": "workspace:*",
         "@takten/save": "workspace:*",
         "@takten/scene": "workspace:*",
@@ -205,6 +207,17 @@
         "@takten/transform": "workspace:*",
       },
     },
+    "packages/backends/audio-native": {
+      "name": "@takten/audio-native",
+      "version": "0.1.0-alpha.1",
+      "dependencies": {
+        "@takten/assets": "workspace:*",
+        "@takten/audio": "workspace:*",
+        "@takten/log": "workspace:*",
+        "@takten/platform": "workspace:*",
+        "effect": "4.2.0",
+      },
+    },
     "packages/backends/audio-silent": {
       "name": "@takten/audio-silent",
       "version": "0.1.0-alpha.1",
@@ -280,6 +293,27 @@
         "@takten/physics2d-box2d": "workspace:*",
         "@takten/tilemap": "workspace:*",
         "@takten/tools-host": "workspace:*",
+      },
+    },
+    "packages/backends/render-native": {
+      "name": "@takten/render-native",
+      "version": "0.1.0-alpha.1",
+      "dependencies": {
+        "@takten/assets": "workspace:*",
+        "@takten/core": "workspace:*",
+        "@takten/ecs": "workspace:*",
+        "@takten/log": "workspace:*",
+        "@takten/math": "workspace:*",
+        "@takten/particles": "workspace:*",
+        "@takten/platform": "workspace:*",
+        "@takten/render": "workspace:*",
+        "@takten/shapes": "workspace:*",
+        "@takten/sprite": "workspace:*",
+        "@takten/text": "workspace:*",
+        "@takten/tilemap": "workspace:*",
+        "@takten/transform": "workspace:*",
+        "@takten/ui": "workspace:*",
+        "effect": "4.2.0",
       },
     },
     "packages/backends/render-pixi": {
@@ -1427,6 +1461,8 @@
 
     "@takten/audio-minigame": ["@takten/audio-minigame@workspace:packages/backends/audio-minigame"],
 
+    "@takten/audio-native": ["@takten/audio-native@workspace:packages/backends/audio-native"],
+
     "@takten/audio-silent": ["@takten/audio-silent@workspace:packages/backends/audio-silent"],
 
     "@takten/audio-webaudio": ["@takten/audio-webaudio@workspace:packages/backends/audio-webaudio"],
@@ -1496,6 +1532,8 @@
     "@takten/release": ["@takten/release@workspace:packages/tools/release"],
 
     "@takten/render": ["@takten/render@workspace:packages/render"],
+
+    "@takten/render-native": ["@takten/render-native@workspace:packages/backends/render-native"],
 
     "@takten/render-pixi": ["@takten/render-pixi@workspace:packages/backends/render-pixi"],
 

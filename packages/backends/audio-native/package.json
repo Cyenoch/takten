@@ -1,0 +1,21 @@
+{
+  "name": "@takten/audio-native",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Native pure-Rust audio backend for @takten/audio over libtakten_native.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/audio": "workspace:*",
+    "@takten/log": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

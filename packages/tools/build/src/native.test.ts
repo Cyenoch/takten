@@ -1,0 +1,279 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadProject, ProblemError } from "@takten/tools-host";
+
+import { bundleCode, compileNativeAot } from "./bundle";
+import {
+  macosInfoPlist,
+  nativeExecutableName,
+  nativeHostLibraryName,
+  packageNative,
+  sdl3LibraryName,
+  type NativeBuildManifest,
+} from "./native";
+import { markedFile } from "./output";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createMinimalProject(
+  files: Readonly<Record<string, string>>,
+  config: Readonly<Record<string, unknown>> = {},
+) {
+  const root = await makeTempDir("takten-native-test-");
+  await writeFile(
+    join(root, "takten.json"),
+    JSON.stringify({ name: "NativeTestApp", entry: "src/main.ts", ...config }, null, 2),
+  );
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel);
+    await mkdir(join(abs, ".."), { recursive: true });
+    await writeFile(abs, content);
+  }
+  return loadProject(root);
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("native build rejects pixi.js imported transitively with importing module path and source context", async () => {
+  const project = await createMinimalProject({
+    "src/main.ts": `import { helper } from "./helper";\nconsole.log(helper());\n`,
+    "src/helper.ts": `export { deep as helper } from "./deep";\n`,
+    "src/deep.ts": `import { Application } from "pixi.js";\nexport const deep = () => typeof Application;\n`,
+  });
+  const outDir = await makeTempDir("takten-native-pixi-");
+  const outfile = join(outDir, "game");
+
+  let caught: unknown;
+  try {
+    await compileNativeAot(project, project.entry, { outfile });
+  } catch (error) {
+    caught = error;
+  }
+
+  expect(caught).toBeInstanceOf(ProblemError);
+  const problemError = caught as ProblemError;
+  expect(problemError.message).toContain("pixi.js");
+  expect(problemError.message).toContain("src/deep.ts");
+  expect(problemError.message).toContain('import { Application } from "pixi.js";');
+  expect(problemError.problems[0]).toMatchObject({
+    severity: "error",
+    code: "native-forbidden-module",
+    target: "native",
+    file: "src/deep.ts",
+    line: 1,
+  });
+  expect(existsSync(outfile)).toBe(false);
+});
+
+test("native build rejects DOM-only backends with accurate importer path", async () => {
+  for (const specifier of [
+    "@takten/render-pixi",
+    "@takten/platform/web",
+    "@takten/audio-webaudio",
+  ]) {
+    const project = await createMinimalProject({
+      "src/main.ts": `import "./bad";\n`,
+      "src/bad.ts": `import * as mod from ${JSON.stringify(specifier)};\nconsole.log(mod);\n`,
+    });
+    let caught: unknown;
+    try {
+      await bundleCode(project, "native", `import ${JSON.stringify(project.entry)};\n`);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProblemError);
+    const err = caught as ProblemError;
+    expect(err.message).toContain(specifier);
+    expect(err.message).toContain("src/bad.ts");
+    expect(err.problems[0]).toMatchObject({
+      severity: "error",
+      code: "native-forbidden-module",
+      file: "src/bad.ts",
+      line: 1,
+    });
+  }
+});
+
+test("compileNativeAot compiles TypeScript directly with trim and stripped function sources", async () => {
+  const project = await createMinimalProject({
+    "src/main.ts": `export function secretMath(a: number, b: number): number { return a * 10 + b; }\nconsole.log(JSON.stringify({ platform: import.meta.env.PLATFORM, val: secretMath(4, 2), src: secretMath.toString(), standalone: Bun.isStandaloneExecutable }));\n`,
+  });
+  const outDir = await makeTempDir("takten-native-aot-");
+  const outfile = join(outDir, nativeExecutableName("NativeTestApp"));
+
+  const compiled = await compileNativeAot(project, project.entry, {
+    outfile,
+    buildId: "0123456789abcdef",
+  });
+  expect(compiled.warnings.filter((w) => w.severity === "error")).toEqual([]);
+  expect(existsSync(outfile)).toBe(true);
+
+  const proc = Bun.spawnSync([outfile], { stdout: "pipe", stderr: "pipe" });
+  expect(proc.exitCode).toBe(0);
+  expect(JSON.parse(proc.stdout.toString().trim())).toEqual({
+    platform: "native",
+    val: 42,
+    src: "function secretMath() { [native code] }",
+    standalone: true,
+  });
+});
+
+test("packageNative emits manifest, assets, and ad-hoc signed macOS .app bundle", async () => {
+  const project = await createMinimalProject({
+    "src/main.ts": `console.log(JSON.stringify({ ok: true, platform: import.meta.env.PLATFORM }));\n`,
+  });
+  const outDir = await makeTempDir("takten-native-pkg-");
+  await mkdir(join(outDir, "assets"), { recursive: true });
+  await writeFile(join(outDir, "assets/hello.txt"), "hello-native");
+
+  // On macOS, use genuine Mach-O libraries so `codesign --verify --deep --strict` validates end-to-end.
+  const darwinSdl3 = "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib";
+  const builtHostDylib = join(
+    import.meta.dir,
+    "../../../native-host/target/release",
+    nativeHostLibraryName(),
+  );
+  const useRealDarwinLibs = process.platform === "darwin" && existsSync(darwinSdl3);
+  const libDir = await makeTempDir("takten-native-libs-");
+  const hostLibPath =
+    useRealDarwinLibs && existsSync(builtHostDylib)
+      ? builtHostDylib
+      : useRealDarwinLibs
+        ? darwinSdl3
+        : join(libDir, nativeHostLibraryName());
+  if (!existsSync(hostLibPath)) {
+    await writeFile(hostLibPath, "fake-native-host-lib");
+  }
+  const runtimeLibPath = useRealDarwinLibs ? darwinSdl3 : join(libDir, sdl3LibraryName());
+  if (!existsSync(runtimeLibPath)) {
+    await writeFile(runtimeLibPath, "fake-sdl3-lib");
+  }
+
+  const packaged = await packageNative(
+    project,
+    outDir,
+    { files: { "hello.txt": "assets/hello.txt" }, regions: {} },
+    {
+      buildId: "fedcba9876543210",
+      hostLibPath,
+      runtimeLibPaths: [runtimeLibPath],
+      entryPath: project.entry,
+    },
+  );
+
+  const manifestPath = join(outDir, markedFile("native"));
+  expect(existsSync(manifestPath)).toBe(true);
+  const manifest = JSON.parse(await Bun.file(manifestPath).text()) as NativeBuildManifest;
+  expect(manifest).toMatchObject({
+    description: "Built with @takten/build for native",
+    target: "native",
+    aot: true,
+    platform: `${process.platform}-${process.arch}`,
+    buildId: "fedcba9876543210",
+  });
+  expect(manifest.libraries.length).toBe(2);
+  for (const lib of manifest.libraries) {
+    expect(lib.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(existsSync(join(outDir, lib.path))).toBe(true);
+  }
+  expect(packaged.manifest).toEqual(manifest);
+  expect(existsSync(join(outDir, manifest.executable))).toBe(true);
+
+  if (process.platform === "darwin") {
+    expect(manifest.bundle).toBe("NativeTestApp.app");
+    expect(existsSync(join(outDir, "NativeTestApp.app/Contents/Info.plist"))).toBe(true);
+    expect(existsSync(join(outDir, "NativeTestApp.app/Contents/Resources/assets/hello.txt"))).toBe(
+      true,
+    );
+    const verify = Bun.spawnSync(
+      ["codesign", "--verify", "--deep", "--strict", join(outDir, "NativeTestApp.app")],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(verify.exitCode).toBe(0);
+  }
+});
+
+test("macosInfoPlist escapes XML and sets high-DPI metadata", () => {
+  const plist = macosInfoPlist({ appName: "A & B <Game>", executableName: "a-b-game" });
+  expect(plist).toContain("<string>A &amp; B &lt;Game&gt;</string>");
+  expect(plist).toContain("<string>a-b-game</string>");
+  expect(plist).toContain("<key>NSHighResolutionCapable</key>");
+  expect(plist).toContain("<true/>");
+});
+
+test("CLI rejects --aot for web/wechat/douyin and accepts --aot for native", async () => {
+  const cliMain = join(import.meta.dir, "../../cli/src/main.ts");
+  const project = await createMinimalProject({
+    "src/main.ts": `export function configure() {}\n`,
+  });
+
+  for (const target of ["web", "wechat", "douyin"] as const) {
+    const proc = Bun.spawnSync(
+      [process.execPath, cliMain, "build", project.root, "--target", target, "--aot"],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect(proc.exitCode).toBe(2);
+    expect(proc.stderr.toString()).toContain(
+      "--aot is only valid for server, api, game-server, or native targets",
+    );
+  }
+
+  // On `--target native --aot`, the CLI must NOT emit the `--aot` usage error.
+  const nativeProc = Bun.spawnSync(
+    [process.execPath, cliMain, "build", project.root, "--target", "native", "--aot"],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const nativeStderr = nativeProc.stderr.toString();
+  expect(nativeStderr).not.toContain("--aot is only valid");
+});
+
+test("packageNative supports non-macOS flat layout for Linux and Windows manifests", async () => {
+  const project = await createMinimalProject({
+    "src/main.ts": `console.log("ok");\n`,
+  });
+  const libDir = await makeTempDir("takten-native-flat-libs-");
+  const fakeLinuxHost = join(libDir, nativeHostLibraryName("linux"));
+  const fakeLinuxSdl = join(libDir, sdl3LibraryName("linux"));
+  await writeFile(fakeLinuxHost, "so");
+  await writeFile(fakeLinuxSdl, "sdl");
+
+  const outDir = await makeTempDir("takten-native-linux-out-");
+  const res = await packageNative(
+    project,
+    outDir,
+    { files: {}, regions: {} },
+    {
+      platform: "linux",
+      arch: "x64",
+      hostLibPath: fakeLinuxHost,
+      runtimeLibPaths: [fakeLinuxSdl],
+      entryPath: project.entry,
+      buildId: "1111222233334444",
+    },
+  );
+  expect(res.manifest.bundle).toBeUndefined();
+  expect(res.manifest.platform).toBe("linux-x64");
+  expect(res.manifest.executable).toBe("NativeTestApp");
+  expect(res.manifest.libraries.map((l) => l.path)).toEqual([
+    "libtakten_native.so",
+    "libSDL3.so.0",
+  ]);
+  expect(existsSync(join(outDir, "native.json"))).toBe(true);
+});

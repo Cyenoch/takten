@@ -1,0 +1,1375 @@
+import { parseTexturePath, type AssetsApi, type LoaderBinding } from "@takten/assets";
+import type { App } from "@takten/core";
+import { Time } from "@takten/core";
+import { entitySlot, Read, type EntityId, type World } from "@takten/ecs";
+import { logger } from "@takten/log";
+import { mat2d } from "@takten/math";
+import { PlatformError, type PlatformApi } from "@takten/platform";
+import type { NativeHostBindings, NativeHostHandle, NativeHostPtr } from "@takten/platform/native";
+import {
+  BlendMode,
+  DEFAULT_LAYERS,
+  loadShader,
+  Material,
+  readShaderParamsInto,
+  RenderBase,
+  shaderParamSize,
+  showsLayer,
+  SortOrigin,
+  TextureWrap,
+  type CanvasHandle,
+  type CanvasTexture,
+  type CanvasTextureOptions,
+  type DrawnPart,
+  type GpuBackend,
+  type Layers,
+  type ShaderDef,
+  type TextureSize,
+  type View,
+} from "@takten/render";
+import {
+  createFlashOf,
+  Flash2D,
+  NineSlice,
+  nineSliceMesh,
+  shownRect,
+  Sprite,
+  tilingMesh,
+  TilingSprite,
+} from "@takten/sprite";
+import { DrawnTransforms, GlobalTransform2D, PrevGlobalTransform2D } from "@takten/transform";
+import { Effect } from "effect";
+
+import {
+  BUILTIN_SHADER_ADDITIVE,
+  BUILTIN_SHADER_BATCH,
+  BUILTIN_SHADER_MATERIAL_ADD,
+  BUILTIN_SHADER_MATERIAL_MULTIPLY,
+  BUILTIN_SHADER_MATERIAL_NORMAL,
+  BUILTIN_SHADER_MATERIAL_SCREEN,
+  BUILTIN_SHADER_UI_SDF,
+  FIRST_CUSTOM_SHADER_ID,
+  NativeBatchBuffer,
+  SHADER_FLAG_ADDITIVE,
+  SHADER_FLAG_BLEND_MULTIPLY,
+  SHADER_FLAG_BLEND_SCREEN,
+  SHADER_FLAG_CUSTOM_GLSL,
+  SHADER_FLAG_UI_SDF,
+  WHITE_TEX_ID,
+} from "./batch";
+import { batchWgsl } from "./batcher.wgsl";
+import { buildCustomFragmentGlsl, customShaderFlagsForBlend } from "./customShader";
+import { UI_SDF_WGSL } from "./uiSdf.wgsl";
+
+const log = logger("render-native");
+const utf8 = new TextEncoder();
+
+export interface NativeRenderOptions {
+  readonly layers?: Layers;
+  /** Maximum logical pixel ratio cap. Default: 2. */
+  readonly maxPixelRatio?: number;
+  /** Called when the native host signals window close / quit on `submitFrame`. */
+  readonly onQuit?: () => void;
+}
+
+/** Resolved GPU texture + normalized UV sub-rectangle (atlas-friendly, single GPU texture per page). */
+export interface NativeTextureEntry {
+  readonly texId: number;
+  /** Logical (untrimmed) sprite width in pixels. */
+  readonly width: number;
+  /** Logical (untrimmed) sprite height in pixels. */
+  readonly height: number;
+  /** Trimmed pixel rect width inside the atlas page (equals `width` when untrimmed). */
+  readonly frameWidth: number;
+  /** Trimmed pixel rect height inside the atlas page (equals `height` when untrimmed). */
+  readonly frameHeight: number;
+  /** Trimmed offset from original top-left corner in pixels (0 when untrimmed). */
+  readonly trimX: number;
+  readonly trimY: number;
+  readonly u0: number;
+  readonly v0: number;
+  readonly u1: number;
+  readonly v1: number;
+  /** Physical atlas page dimensions in pixels (used for 0.5-texel UV clamping). */
+  readonly pageWidth: number;
+  readonly pageHeight: number;
+  /** Non-zero when this texture was loaded from an atlas page; reference-counted on page unload. */
+  readonly pageKey?: string;
+}
+
+interface PageEntry {
+  readonly texId: number;
+  readonly width: number;
+  readonly height: number;
+  refs: number;
+}
+
+export interface NativeDrawItem {
+  layer: number;
+  zIndex: number;
+  ySort: number;
+  tie: number;
+  emit: (batch: NativeBatchBuffer, render: NativeRender, view: View | undefined) => void;
+}
+
+export interface NativeContributor {
+  collect(alpha: number, realDt: number, emit: (item: NativeDrawItem) => void): void;
+  dispose?(): void;
+}
+
+interface SpriteRecord {
+  entity: EntityId;
+  slot: number;
+  layer: number;
+  zIndex: number;
+  ySort: number;
+  texId: number;
+  u0: number;
+  v0: number;
+  u1: number;
+  v1: number;
+  tint: number;
+  alpha: number;
+  anchorX: number;
+  anchorY: number;
+  flipX: boolean;
+  flipY: boolean;
+  blend: number;
+  flash: number;
+  mA: number;
+  mB: number;
+  mC: number;
+  mD: number;
+  mTx: number;
+  mTy: number;
+  width: number;
+  height: number;
+  frameWidth: number;
+  frameHeight: number;
+  trimX: number;
+  trimY: number;
+  nineSliceLeft: number;
+  nineSliceRight: number;
+  nineSliceTop: number;
+  nineSliceBottom: number;
+  nineSliceW: number;
+  nineSliceH: number;
+  hasNineSlice: boolean;
+}
+
+/**
+ * Pure-wgpu native desktop `RenderApi` implementation driven by `libtakten_native`.
+ * Zero `pixi.js` and zero DOM dependencies. Renders both `app.world` and `app.presentation`,
+ * supports world camera views + screen-space layers, atlas page deduplication, analytical
+ * SDF UI boxes, and contributor plugins (`nativeShapes`, `nativeParticles`, `nativeTilemap`,
+ * `nativeText`, `nativeUi`) — all submitted in a single `tn_submit_frame` FFI call per frame.
+ */
+export class NativeRender extends RenderBase {
+  override readonly backend: GpuBackend | "none" = "webgpu";
+  override get pending(): boolean {
+    return false;
+  }
+
+  readonly app: App;
+  readonly host: NativeHostHandle | undefined;
+  readonly bindings: NativeHostBindings;
+  readonly hostPtr: NativeHostPtr;
+
+  private readonly world: World;
+  private readonly batch = new NativeBatchBuffer(1024, 128);
+  private readonly textures = new Map<number, NativeTextureEntry>();
+  private readonly pages = new Map<string, PageEntry>();
+  private readonly pageInflight = new Map<string, Promise<PageEntry>>();
+  private readonly drawnPartsCache: DrawnPart[] = [];
+  private readonly contributors: NativeContributor[] = [];
+  private readonly frameWorldItems: NativeDrawItem[] = [];
+  private readonly frameScreenItems: NativeDrawItem[] = [];
+  private readonly viewUboOffsets: number[] = [];
+
+  private readonly worldSpritePool: SpriteRecord[] = [];
+  private readonly presSpritePool: SpriteRecord[] = [];
+  private readonly worldDrawn: DrawnTransforms;
+  private readonly presDrawn: DrawnTransforms | undefined;
+  private readonly scratchMat = mat2d.identity();
+
+  private readonly whBuf = new Uint32Array(2);
+  private readonly readbackWH = new Uint32Array(2);
+  private readbackBuf = new Uint8Array(0);
+  private pngReadbackBuf = new Uint8Array(256 * 1024);
+
+  private textureAssets: LoaderBinding<NativeTextureEntry> | undefined;
+  private shaderAssets: LoaderBinding<ShaderDef> | undefined;
+  private readonly customShaderIds = new Map<string, number>();
+  private readonly failedShaders = new Set<string>();
+  private nextCustomShaderId = FIRST_CUSTOM_SHADER_ID;
+  private paramScratch = new Float32Array(256);
+  private nextTexId = 2; // 0 = white 1x1, 1 = glyph atlas 2048x2048
+  private shadersRegistered = false;
+  private disposed = false;
+  private sortCount = 0;
+
+  constructor(
+    app: App,
+    bindings: NativeHostBindings,
+    hostPtr: NativeHostPtr,
+    private readonly options: NativeRenderOptions = {},
+    host?: NativeHostHandle,
+  ) {
+    super(options.layers ?? DEFAULT_LAYERS, { width: 1280, height: 720, pixelRatio: 1 });
+    if (options.maxPixelRatio !== undefined) this.setMaxPixelRatio(options.maxPixelRatio);
+    this.app = app;
+    this.world = app.world;
+    this.host = host;
+    this.bindings = bindings;
+    this.hostPtr = hostPtr;
+    this.worldDrawn = new DrawnTransforms(app.world);
+    this.presDrawn = app.hasPresentation ? new DrawnTransforms(app.presentation) : undefined;
+    // Register reserved 1x1 white texture metadata.
+    this.textures.set(WHITE_TEX_ID, {
+      texId: WHITE_TEX_ID,
+      width: 1,
+      height: 1,
+      frameWidth: 1,
+      frameHeight: 1,
+      trimX: 0,
+      trimY: 0,
+      u0: 0,
+      v0: 0,
+      u1: 1,
+      v1: 1,
+      pageWidth: 1,
+      pageHeight: 1,
+    });
+  }
+
+  /** Registers a feature render contributor (shapes, particles, tilemap, text, UI). */
+  addContributor(contributor: NativeContributor): () => void {
+    this.contributors.push(contributor);
+    return () => {
+      const idx = this.contributors.indexOf(contributor);
+      if (idx >= 0) this.contributors.splice(idx, 1);
+    };
+  }
+
+  /** Registers built-in WGSL sprite/mesh/additive/UI-SDF pipelines with `libtakten_native`. */
+  registerBuiltinShaders(): void {
+    if (this.shadersRegistered) return;
+    const batchSrc = utf8.encode(batchWgsl(1, false, false));
+    const rc1 = this.bindings.registerShader(this.hostPtr, BUILTIN_SHADER_BATCH, batchSrc, 0);
+    if (rc1 < 0) {
+      throw new Error(`[render-native] failed to register batch shader (code ${rc1})`);
+    }
+    const addSrc = utf8.encode(batchWgsl(1, false, true));
+    const rc2 = this.bindings.registerShader(
+      this.hostPtr,
+      BUILTIN_SHADER_ADDITIVE,
+      addSrc,
+      SHADER_FLAG_ADDITIVE,
+    );
+    if (rc2 < 0) {
+      throw new Error(`[render-native] failed to register additive shader (code ${rc2})`);
+    }
+    const sdfSrc = utf8.encode(UI_SDF_WGSL);
+    const rc3 = this.bindings.registerShader(
+      this.hostPtr,
+      BUILTIN_SHADER_UI_SDF,
+      sdfSrc,
+      SHADER_FLAG_UI_SDF,
+    );
+    if (rc3 < 0) {
+      throw new Error(`[render-native] failed to register UI SDF shader (code ${rc3})`);
+    }
+    const matGlsl = utf8.encode(buildCustomFragmentGlsl(undefined));
+    const matVariants: readonly (readonly [number, number])[] = [
+      [BUILTIN_SHADER_MATERIAL_NORMAL, SHADER_FLAG_CUSTOM_GLSL],
+      [BUILTIN_SHADER_MATERIAL_ADD, SHADER_FLAG_CUSTOM_GLSL | SHADER_FLAG_ADDITIVE],
+      [BUILTIN_SHADER_MATERIAL_MULTIPLY, SHADER_FLAG_CUSTOM_GLSL | SHADER_FLAG_BLEND_MULTIPLY],
+      [BUILTIN_SHADER_MATERIAL_SCREEN, SHADER_FLAG_CUSTOM_GLSL | SHADER_FLAG_BLEND_SCREEN],
+    ];
+    for (const [id, flags] of matVariants) {
+      const rc = this.bindings.registerShader(this.hostPtr, id, matGlsl, flags);
+      if (rc < 0) {
+        throw new Error(
+          `[render-native] failed to register material shader ${id} (code ${rc}): ${this.host?.lastError() ?? ""}`,
+        );
+      }
+    }
+    this.shadersRegistered = true;
+  }
+
+  /** Returns the built-in material shader ID for the given `BlendMode`. */
+  builtinMaterialShader(blend: number): number {
+    switch (blend) {
+      case BlendMode.Add:
+        return BUILTIN_SHADER_MATERIAL_ADD;
+      case BlendMode.Multiply:
+        return BUILTIN_SHADER_MATERIAL_MULTIPLY;
+      case BlendMode.Screen:
+        return BUILTIN_SHADER_MATERIAL_SCREEN;
+      default:
+        return BUILTIN_SHADER_MATERIAL_NORMAL;
+    }
+  }
+
+  /** Resolves a `Material.shader` asset handle to its `ShaderDef`. */
+  resolveShader(handle: number): ShaderDef | undefined {
+    if (handle === 0) return undefined;
+    return this.shaderAssets?.get(handle);
+  }
+
+  /** Lazily compiles and caches a `ShaderDef` + `BlendMode` pipeline in `libtakten_native`. */
+  compileCustomShader(def: ShaderDef, blend: number): number {
+    const key = `${def.name}:${blend}:${def.fragment.length}`;
+    const existing = this.customShaderIds.get(key);
+    if (existing !== undefined) return existing;
+    if (this.failedShaders.has(key)) return 0;
+
+    if (!this.shadersRegistered) this.registerBuiltinShaders();
+    const id = this.nextCustomShaderId++;
+    const glsl = buildCustomFragmentGlsl(def);
+    const flags = customShaderFlagsForBlend(blend);
+    const rc = this.bindings.registerShader(this.hostPtr, id, utf8.encode(glsl), flags);
+    if (rc < 0) {
+      this.failedShaders.add(key);
+      log.error("custom shader compilation failed", {
+        shader: def.name,
+        blend,
+        code: rc,
+        error: this.host?.lastError() ?? "",
+      });
+      return 0;
+    }
+    this.customShaderIds.set(key, id);
+    return id;
+  }
+
+  /** Pushes `CustomValues` uniform block and binds it for a custom-shader or material draw. */
+  bindCustomMaterial(
+    batch: NativeBatchBuffer,
+    tex: NativeTextureEntry | undefined,
+    mapTex: NativeTextureEntry | undefined,
+    wrapX: number,
+    wrapY: number,
+    flashRgba: number,
+    sizeW: number,
+    sizeH: number,
+    time: number,
+    params?: Float32Array,
+    paramCount = 0,
+  ): void {
+    const t = tex ?? this.textures.get(WHITE_TEX_ID)!;
+    const m = mapTex ?? this.textures.get(WHITE_TEX_ID)!;
+    const tHalfU = t.pageWidth > 1 ? 0.5 / t.pageWidth : 0;
+    const tHalfV = t.pageHeight > 1 ? 0.5 / t.pageHeight : 0;
+    const mHalfU = m.pageWidth > 1 ? 0.5 / m.pageWidth : 0;
+    const mHalfV = m.pageHeight > 1 ? 0.5 / m.pageHeight : 0;
+    const trimU0 = t.width > 0 ? t.trimX / t.width : 0;
+    const trimV0 = t.height > 0 ? t.trimY / t.height : 0;
+    const trimU1 = t.width > 0 ? (t.trimX + t.frameWidth) / t.width : 1;
+    const trimV1 = t.height > 0 ? (t.trimY + t.frameHeight) / t.height : 1;
+    const flashR = ((flashRgba >>> 24) & 0xff) / 255;
+    const flashG = ((flashRgba >>> 16) & 0xff) / 255;
+    const flashB = ((flashRgba >>> 8) & 0xff) / 255;
+    const flashA = (flashRgba & 0xff) / 255;
+
+    const uboOffset = batch.pushCustomUniforms(
+      t.u0,
+      t.v0,
+      t.u1,
+      t.v1,
+      Math.min(t.u1, t.u0 + tHalfU),
+      Math.min(t.v1, t.v0 + tHalfV),
+      Math.max(t.u0, t.u1 - tHalfU),
+      Math.max(t.v0, t.v1 - tHalfV),
+      m.u0,
+      m.v0,
+      m.u1,
+      m.v1,
+      Math.min(m.u1, m.u0 + mHalfU),
+      Math.min(m.v1, m.v0 + mHalfV),
+      Math.max(m.u0, m.u1 - mHalfU),
+      Math.max(m.v0, m.v1 - mHalfV),
+      trimU0,
+      trimV0,
+      trimU1,
+      trimV1,
+      flashR,
+      flashG,
+      flashB,
+      flashA,
+      sizeW,
+      sizeH,
+      time,
+      wrapX,
+      wrapY,
+      params,
+      paramCount,
+    );
+    batch.setCustom(uboOffset, m.texId);
+  }
+
+  /** Uploads a raw premultiplied RGBA8 texture under `handle` (id >= 2). */
+  uploadTexture(
+    handle: number,
+    rgba: Uint8Array,
+    width: number,
+    height: number,
+    linear = true,
+  ): void {
+    const rc = this.bindings.uploadTexture(this.hostPtr, handle, rgba, width, height, linear);
+    if (rc < 0) {
+      throw new Error(
+        `[render-native] uploadTexture(${handle}, ${width}x${height}) failed (code ${rc})`,
+      );
+    }
+    this.textures.set(handle, {
+      texId: handle,
+      width,
+      height,
+      frameWidth: width,
+      frameHeight: height,
+      trimX: 0,
+      trimY: 0,
+      u0: 0,
+      v0: 0,
+      u1: 1,
+      v1: 1,
+      pageWidth: width,
+      pageHeight: height,
+    });
+  }
+
+  /** Allocates a new GPU texture handle from raw straight RGBA8 pixels (premultiplies before upload). */
+  uploadStraightRgba(rgba: Uint8Array, width: number, height: number, linear = true): number {
+    const premul = new Uint8Array(rgba.byteLength);
+    for (let i = 0; i < rgba.byteLength; i += 4) {
+      const a = rgba[i + 3]!;
+      if (a === 255) {
+        premul[i] = rgba[i]!;
+        premul[i + 1] = rgba[i + 1]!;
+        premul[i + 2] = rgba[i + 2]!;
+        premul[i + 3] = 255;
+      } else if (a > 0) {
+        premul[i] = ((rgba[i]! * a + 127) / 255) | 0;
+        premul[i + 1] = ((rgba[i + 1]! * a + 127) / 255) | 0;
+        premul[i + 2] = ((rgba[i + 2]! * a + 127) / 255) | 0;
+        premul[i + 3] = a;
+      }
+    }
+    const id = this.nextTexId++;
+    this.uploadTexture(id, premul, width, height, linear);
+    return id;
+  }
+
+  destroyTexture(handle: number): void {
+    if (!this.textures.delete(handle)) return;
+    if (handle >= 2) {
+      this.bindings.destroyTexture(this.hostPtr, handle);
+    }
+  }
+
+  /** Resolves an asset handle or direct texture ID to its GPU texture + UV sub-rectangle. */
+  resolveTexture(handle: number): NativeTextureEntry | undefined {
+    if (handle === 0) return undefined;
+    const fromAssets = this.textureAssets?.get(handle);
+    if (fromAssets !== undefined) return fromAssets;
+    return this.textures.get(handle);
+  }
+
+  /**
+   * Binds the `"texture"` asset loader so `Assets` handles decode PNG/WebP/JPEG directly
+   * in Rust (`tn_upload_image_bytes`), deduplicating shared atlas pages into single GPU
+   * textures with normalized UV sub-rectangles for optimal draw-call batching.
+   */
+  bindAssets(
+    assets: AssetsApi,
+    platform: Pick<PlatformApi, "loadImage" | "texturePath" | "fetchText">,
+  ): void {
+    this.shaderAssets = assets.setLoader<ShaderDef, unknown>("shader", {
+      load: (path) => loadShader(path, (url) => platform.fetchText(url)),
+      unload: () => {},
+    });
+    const loadPage = (
+      file: string,
+      linear: boolean,
+      bytesPromise: () => Promise<Uint8Array>,
+    ): Promise<PageEntry> => {
+      const pageKey = `${linear ? "L" : "N"}:${file}`;
+      const existing = this.pages.get(pageKey);
+      if (existing) {
+        existing.refs += 1;
+        return Promise.resolve(existing);
+      }
+      const inflight = this.pageInflight.get(pageKey);
+      if (inflight) {
+        return inflight.then((entry) => {
+          entry.refs += 1;
+          return entry;
+        });
+      }
+      const pending = bytesPromise()
+        .then((bytes) => {
+          const texId = this.nextTexId++;
+          if (this.bindings.uploadImageBytes) {
+            const rc = this.bindings.uploadImageBytes(
+              this.hostPtr,
+              texId,
+              bytes,
+              linear,
+              0,
+              0,
+              0,
+              0,
+              this.whBuf,
+            );
+            if (rc < 0) {
+              throw new PlatformError({
+                detail: `[render-native] failed to decode/upload "${file}": ${this.host?.lastError() || `code ${rc}`}`,
+              });
+            }
+            const width = this.whBuf[0]!;
+            const height = this.whBuf[1]!;
+            const entry: PageEntry = { texId, width, height, refs: 1 };
+            this.textures.set(texId, {
+              texId,
+              width,
+              height,
+              frameWidth: width,
+              frameHeight: height,
+              trimX: 0,
+              trimY: 0,
+              u0: 0,
+              v0: 0,
+              u1: 1,
+              v1: 1,
+              pageWidth: width,
+              pageHeight: height,
+            });
+            this.pages.set(pageKey, entry);
+            return entry;
+          }
+          throw new PlatformError({
+            detail: `[render-native] native bindings do not export uploadImageBytes for "${file}"`,
+          });
+        })
+        .finally(() => {
+          this.pageInflight.delete(pageKey);
+        });
+      this.pageInflight.set(pageKey, pending);
+      return pending;
+    };
+
+    const releasePage = (pageKey: string) => {
+      const page = this.pages.get(pageKey);
+      if (!page) return;
+      page.refs -= 1;
+      if (page.refs <= 0) {
+        this.pages.delete(pageKey);
+        this.destroyTexture(page.texId);
+      }
+    };
+
+    this.textureAssets = assets.setLoader<NativeTextureEntry, unknown>("texture", {
+      load: (path) =>
+        Effect.gen(function* () {
+          const parsed = parseTexturePath(path);
+          const resolved = platform.texturePath ? platform.texturePath(path) : path;
+          const fromResolved = parseTexturePath(resolved);
+          const file = fromResolved.url;
+          const rect = fromResolved.region ?? parsed.region;
+          const linear = true;
+          const loaded = yield* platform.loadImage(file);
+          const bytes = loaded.source as unknown as Uint8Array;
+          if (!(bytes instanceof Uint8Array)) {
+            throw new PlatformError({
+              detail: `[render-native] expected Uint8Array bytes from loadImage("${file}")`,
+            });
+          }
+          const pageKey = `${linear ? "L" : "N"}:${file}`;
+          const page = yield* Effect.tryPromise({
+            try: () => loadPage(file, linear, () => Promise.resolve(bytes)),
+            catch: (cause) =>
+              cause instanceof PlatformError
+                ? cause
+                : new PlatformError({
+                    detail: `[render-native] upload "${file}" failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+                    cause,
+                  }),
+          });
+          if (!rect) {
+            return {
+              texId: page.texId,
+              width: page.width,
+              height: page.height,
+              frameWidth: page.width,
+              frameHeight: page.height,
+              trimX: 0,
+              trimY: 0,
+              u0: 0,
+              v0: 0,
+              u1: 1,
+              v1: 1,
+              pageWidth: page.width,
+              pageHeight: page.height,
+              pageKey,
+            };
+          }
+          const fw = Math.min(rect.width, Math.max(0, page.width - rect.x));
+          const fh = Math.min(rect.height, Math.max(0, page.height - rect.y));
+          const origW = rect.origWidth ?? fw;
+          const origH = rect.origHeight ?? fh;
+          const trimX = rect.trimX ?? 0;
+          const trimY = rect.trimY ?? 0;
+          return {
+            texId: page.texId,
+            width: origW,
+            height: origH,
+            frameWidth: fw,
+            frameHeight: fh,
+            trimX,
+            trimY,
+            u0: rect.x / page.width,
+            v0: rect.y / page.height,
+            u1: (rect.x + fw) / page.width,
+            v1: (rect.y + fh) / page.height,
+            pageWidth: page.width,
+            pageHeight: page.height,
+            pageKey,
+          };
+        }),
+      unload: (entry) => {
+        if (entry.pageKey) {
+          releasePage(entry.pageKey);
+        } else {
+          this.destroyTexture(entry.texId);
+        }
+      },
+    });
+  }
+
+  override textureSize(handle: number): TextureSize | undefined {
+    const tex = this.resolveTexture(handle);
+    return tex ? { width: tex.width, height: tex.height } : undefined;
+  }
+
+  override createCanvasTexture(
+    _canvas: CanvasHandle,
+    _options?: CanvasTextureOptions,
+  ): CanvasTexture {
+    throw new Error(
+      "[render-native] createCanvasTexture is not supported on the native backend (no browser Canvas2D)",
+    );
+  }
+
+  override prepare(onProgress?: (fraction: number) => void): Effect.Effect<void> {
+    return Effect.sync(() => {
+      this.registerBuiltinShaders();
+      onProgress?.(1);
+    });
+  }
+
+  override drawnParts(): readonly DrawnPart[] {
+    return this.drawnPartsCache;
+  }
+
+  override drawnPartsOf(entity: EntityId): readonly DrawnPart[] {
+    return this.drawnPartsCache.filter((part) => part.entity === entity);
+  }
+
+  override screenshot(): Effect.Effect<string, PlatformError> {
+    return Effect.try({
+      try: () => {
+        if (this.bindings.readbackPng) {
+          let rc = this.bindings.readbackPng(this.hostPtr, this.pngReadbackBuf);
+          if (rc < -1) {
+            const needed = -rc;
+            this.pngReadbackBuf = new Uint8Array(needed + 1024);
+            rc = this.bindings.readbackPng(this.hostPtr, this.pngReadbackBuf);
+          }
+          if (rc < 0) {
+            throw new Error(`tn_readback_png failed: ${this.host?.lastError() || `code ${rc}`}`);
+          }
+          const pngBytes = this.pngReadbackBuf.subarray(0, rc);
+          return `data:image/png;base64,${encodeBase64(pngBytes)}`;
+        }
+        const w = Math.max(1, Math.round(this.size.width * this.size.pixelRatio));
+        const h = Math.max(1, Math.round(this.size.height * this.size.pixelRatio));
+        const needed = w * h * 4;
+        if (this.readbackBuf.byteLength < needed) {
+          this.readbackBuf = new Uint8Array(needed);
+        }
+        const rc = this.bindings.readbackRgba(this.hostPtr, this.readbackBuf, this.readbackWH);
+        if (rc < 0) {
+          throw new Error(`tn_readback_rgba failed with code ${rc}`);
+        }
+        const outW = this.readbackWH[0] ?? w;
+        const outH = this.readbackWH[1] ?? h;
+        const bytes = this.readbackBuf.subarray(0, outW * outH * 4);
+        return `data:application/octet-stream;base64,${encodeBase64(bytes)}`;
+      },
+      catch: (cause) =>
+        new PlatformError({
+          detail: `[render-native] screenshot failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+          cause,
+        }),
+    });
+  }
+
+  /** Collects visible `Sprite`, `NineSlice`, `TilingSprite`, and shaded-sprite entities from one World. */
+  private collectSprites(
+    world: World,
+    drawn: DrawnTransforms,
+    pool: SpriteRecord[],
+    isPresentation: boolean,
+    alpha: number,
+    emit: (item: NativeDrawItem) => void,
+  ): number {
+    const q = world.query(Read(Sprite), Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
+    const [s, global, prev] = q.cursors;
+    const materials = world.query(Read(Material));
+    const hasMaterials = materials.count() > 0;
+    const blendField = hasMaterials ? world.field(Material, "blend") : undefined;
+    const shaderField = hasMaterials ? world.field(Material, "shader") : undefined;
+    const mapField = hasMaterials ? world.field(Material, "map") : undefined;
+    const nineSliceQ = world.query(Read(NineSlice));
+    const hasNineSlice = nineSliceQ.count() > 0;
+    const tilingQ = world.query(Read(TilingSprite));
+    const hasTiling = tilingQ.count() > 0;
+    const flashQ = world.query(Read(Flash2D));
+    const flashOf = flashQ.count() > 0 ? createFlashOf(world) : undefined;
+    const sortOriginQ = world.query(Read(SortOrigin));
+    const hasSortOrigin = sortOriginQ.count() > 0;
+    const sortOriginY = hasSortOrigin ? world.field(SortOrigin, "offsetY") : undefined;
+    const elapsedTime = world.hasResource(Time)
+      ? world.resource(Time).elapsed + alpha * this.app.stepDt
+      : 0;
+    const m = this.scratchMat;
+    const visKind = isPresentation ? ("presentation" as const) : undefined;
+    const parts = this.drawnPartsCache;
+    let count = 0;
+
+    for (let i = 0, n = q.count(); i < n; i++) {
+      const entity = q.seek(i);
+      if (!this.isEntityVisible(entity, visKind)) continue;
+      if (!s.visible || s.alpha <= 0) continue;
+
+      const tex = this.resolveTexture(s.texture);
+      if (!tex || tex.width <= 0 || tex.height <= 0) continue;
+
+      drawn.between(m, entity, prev, global, alpha);
+
+      const blend = blendField?.has(entity) === true ? blendField.get(entity) : BlendMode.Normal;
+      const customShaderHandle = shaderField?.has(entity) === true ? shaderField.get(entity) : 0;
+      const flashRgba = flashOf ? flashOf(entity) : 0;
+      const layerDef = this.layers.defs[s.layer];
+      let ySort = 0;
+      if (layerDef?.sort === "y") {
+        const oy = sortOriginY?.has(entity) ? sortOriginY.get(entity) : 0;
+        ySort = m.ty + oy * Math.hypot(m.c, m.d);
+      }
+      const tie = entitySlot(entity) + (isPresentation ? 0x100000 : 0);
+
+      // TilingSprite path (repeats texture inside atlas sub-rect or standalone texture).
+      if (hasTiling && world.has(entity, TilingSprite)) {
+        const ts = world.get(entity, TilingSprite);
+        if (ts.scaleX > 0 && ts.scaleY > 0 && ts.width >= 0 && ts.height >= 0) {
+          const shown =
+            ts.width === 0 || ts.height === 0
+              ? shownRect(this.views, m)
+              : {
+                  x: -s.anchorX * ts.width,
+                  y: -s.anchorY * ts.height,
+                  width: ts.width,
+                  height: ts.height,
+                };
+          const mesh = tilingMesh(
+            ts,
+            { width: tex.width, height: tex.height },
+            s.anchorX,
+            s.anchorY,
+            shown,
+          );
+          const mA = m.a;
+          const mB = m.b;
+          const mC = m.c;
+          const mD = m.d;
+          const mTx = m.tx;
+          const mTy = m.ty;
+          const tint = s.tint;
+          const a = s.alpha;
+          const wrapX = ts.mirrorX ? TextureWrap.Mirror : TextureWrap.Repeat;
+          const wrapY = ts.mirrorY ? TextureWrap.Mirror : TextureWrap.Repeat;
+          const shaderId = this.builtinMaterialShader(blend);
+          const capturedTex = tex;
+          emit({
+            layer: s.layer,
+            zIndex: s.zIndex,
+            ySort,
+            tie,
+            emit: (batch) => {
+              this.bindCustomMaterial(
+                batch,
+                capturedTex,
+                undefined,
+                wrapX,
+                wrapY,
+                flashRgba,
+                capturedTex.width,
+                capturedTex.height,
+                elapsedTime,
+              );
+              batch.pushMesh(
+                mesh.positions,
+                mesh.uvs,
+                mesh.indices,
+                mA,
+                mB,
+                mC,
+                mD,
+                mTx,
+                mTy,
+                ((tint >>> 16) & 0xff) / 255,
+                ((tint >>> 8) & 0xff) / 255,
+                (tint & 0xff) / 255,
+                a,
+                shaderId,
+                capturedTex.texId,
+                mesh.colors,
+                0,
+              );
+            },
+          });
+          count++;
+        }
+        continue;
+      }
+
+      // Custom Material.shader path on Sprite.
+      if (customShaderHandle !== 0) {
+        const def = this.resolveShader(customShaderHandle);
+        if (def) {
+          const shaderId = this.compileCustomShader(def, blend);
+          if (shaderId !== 0) {
+            const needed = shaderParamSize(def);
+            if (needed > this.paramScratch.length) {
+              this.paramScratch = new Float32Array(Math.max(needed, this.paramScratch.length * 2));
+            }
+            const paramCount = readShaderParamsInto(
+              world,
+              entity,
+              Material,
+              def,
+              this.paramScratch,
+            );
+            const paramsCopy = paramCount > 0 ? this.paramScratch.slice(0, paramCount) : undefined;
+            const mapHandle = mapField?.has(entity) === true ? mapField.get(entity) : 0;
+            const mapTex = mapHandle !== 0 ? this.resolveTexture(mapHandle) : undefined;
+            const mA = m.a;
+            const mB = m.b;
+            const mC = m.c;
+            const mD = m.d;
+            const mTx = m.tx;
+            const mTy = m.ty;
+            const tint = s.tint;
+            const a = s.alpha;
+            const ax = s.anchorX;
+            const ay = s.anchorY;
+            const fx = s.flipX;
+            const fy = s.flipY;
+            const capturedTex = tex;
+            emit({
+              layer: s.layer,
+              zIndex: s.zIndex,
+              ySort,
+              tie,
+              emit: (batch) => {
+                this.bindCustomMaterial(
+                  batch,
+                  capturedTex,
+                  mapTex,
+                  TextureWrap.Clamp,
+                  TextureWrap.Clamp,
+                  flashRgba,
+                  capturedTex.width,
+                  capturedTex.height,
+                  elapsedTime,
+                  paramsCopy,
+                  paramCount,
+                );
+                const w = capturedTex.width;
+                const h = capturedTex.height;
+                const lx0 = -ax * w;
+                const ly0 = -ay * h;
+                const lx1 = lx0 + w;
+                const ly1 = ly0 + h;
+                const u0 = fx ? 1 : 0;
+                const u1 = fx ? 0 : 1;
+                const v0 = fy ? 1 : 0;
+                const v1 = fy ? 0 : 1;
+                batch.pushQuad(
+                  mA * lx0 + mC * ly0 + mTx,
+                  mB * lx0 + mD * ly0 + mTy,
+                  mA * lx1 + mC * ly0 + mTx,
+                  mB * lx1 + mD * ly0 + mTy,
+                  mA * lx1 + mC * ly1 + mTx,
+                  mB * lx1 + mD * ly1 + mTy,
+                  mA * lx0 + mC * ly1 + mTx,
+                  mB * lx0 + mD * ly1 + mTy,
+                  u0,
+                  v0,
+                  u1,
+                  v0,
+                  u1,
+                  v1,
+                  u0,
+                  v1,
+                  ((tint >>> 16) & 0xff) / 255,
+                  ((tint >>> 8) & 0xff) / 255,
+                  (tint & 0xff) / 255,
+                  a,
+                  shaderId,
+                  capturedTex.texId,
+                  0,
+                  0,
+                );
+              },
+            });
+            count++;
+          }
+        }
+        continue;
+      }
+
+      let rec = pool[count];
+      if (!rec) {
+        rec = {
+          entity,
+          slot: 0,
+          layer: 0,
+          zIndex: 0,
+          ySort: 0,
+          texId: 0,
+          u0: 0,
+          v0: 0,
+          u1: 1,
+          v1: 1,
+          tint: 0xffffff,
+          alpha: 1,
+          anchorX: 0.5,
+          anchorY: 0.5,
+          flipX: false,
+          flipY: false,
+          blend: BlendMode.Normal,
+          flash: 0,
+          mA: 1,
+          mB: 0,
+          mC: 0,
+          mD: 1,
+          mTx: 0,
+          mTy: 0,
+          width: 0,
+          height: 0,
+          frameWidth: 0,
+          frameHeight: 0,
+          trimX: 0,
+          trimY: 0,
+          nineSliceLeft: 0,
+          nineSliceRight: 0,
+          nineSliceTop: 0,
+          nineSliceBottom: 0,
+          nineSliceW: 0,
+          nineSliceH: 0,
+          hasNineSlice: false,
+        };
+        pool.push(rec);
+      }
+
+      rec.entity = entity;
+      rec.slot = tie;
+      rec.layer = s.layer;
+      rec.zIndex = s.zIndex;
+      rec.ySort = ySort;
+      rec.texId = tex.texId;
+      rec.u0 = tex.u0;
+      rec.v0 = tex.v0;
+      rec.u1 = tex.u1;
+      rec.v1 = tex.v1;
+      rec.tint = s.tint;
+      rec.alpha = s.alpha;
+      rec.anchorX = s.anchorX;
+      rec.anchorY = s.anchorY;
+      rec.flipX = s.flipX;
+      rec.flipY = s.flipY;
+      rec.blend = blend;
+      rec.flash = flashRgba;
+      rec.mA = m.a;
+      rec.mB = m.b;
+      rec.mC = m.c;
+      rec.mD = m.d;
+      rec.mTx = m.tx;
+      rec.mTy = m.ty;
+      rec.width = tex.width;
+      rec.height = tex.height;
+      rec.frameWidth = tex.frameWidth;
+      rec.frameHeight = tex.frameHeight;
+      rec.trimX = tex.trimX;
+      rec.trimY = tex.trimY;
+
+      if (hasNineSlice && world.has(entity, NineSlice)) {
+        const ns = world.get(entity, NineSlice);
+        rec.hasNineSlice = true;
+        rec.nineSliceLeft = ns.left;
+        rec.nineSliceRight = ns.right;
+        rec.nineSliceTop = ns.top;
+        rec.nineSliceBottom = ns.bottom;
+        rec.nineSliceW = ns.width;
+        rec.nineSliceH = ns.height;
+      } else {
+        rec.hasNineSlice = false;
+      }
+
+      const itemRec = rec;
+      const capturedTex = tex;
+      const trackPart = !isPresentation;
+      emit({
+        layer: rec.layer,
+        zIndex: rec.zIndex,
+        ySort: rec.ySort,
+        tie: rec.slot,
+        emit: (batch) => {
+          emitSpriteRecord(batch, this, itemRec, capturedTex, elapsedTime);
+          if (trackPart) {
+            const w = itemRec.hasNineSlice ? itemRec.nineSliceW : itemRec.width;
+            const h = itemRec.hasNineSlice ? itemRec.nineSliceH : itemRec.height;
+            parts.push({
+              entity: itemRec.entity,
+              layer: itemRec.layer,
+              matrix: {
+                a: itemRec.mA,
+                b: itemRec.mB,
+                c: itemRec.mC,
+                d: itemRec.mD,
+                tx: itemRec.mTx,
+                ty: itemRec.mTy,
+              },
+              bounds: { x: -itemRec.anchorX * w, y: -itemRec.anchorY * h, width: w, height: h },
+            });
+          }
+        },
+      });
+      count++;
+    }
+    return count;
+  }
+
+  frame(alpha: number, realDt: number): void {
+    if (this.disposed) return;
+
+    const views = this.views;
+    if (views.length === 0) return;
+
+    const { width, height, pixelRatio } = this.size;
+    const batch = this.batch;
+    batch.reset();
+
+    // Allocate dynamic UBO slots: slot 0..views-1 for world views, last slot for screen-space layers.
+    this.viewUboOffsets.length = 0;
+    for (let i = 0; i < views.length; i++) {
+      const v = views[i]!;
+      this.viewUboOffsets.push(batch.pushGlobals(v.viewport.width, v.viewport.height, v.matrix));
+    }
+    const screenUbo = batch.pushGlobals(width, height);
+
+    const worldItems = this.frameWorldItems;
+    const screenItems = this.frameScreenItems;
+    worldItems.length = 0;
+    screenItems.length = 0;
+    this.drawnPartsCache.length = 0;
+
+    const routeItem = (item: NativeDrawItem) => {
+      const def = this.layers.defs[item.layer];
+      if (def?.space === "screen") {
+        if (!this.screenLayersHidden) screenItems.push(item);
+      } else {
+        worldItems.push(item);
+      }
+    };
+
+    let drawnCount = this.collectSprites(
+      this.world,
+      this.worldDrawn,
+      this.worldSpritePool,
+      false,
+      alpha,
+      routeItem,
+    );
+    if (this.app.hasPresentation && this.presDrawn) {
+      drawnCount += this.collectSprites(
+        this.app.presentation,
+        this.presDrawn,
+        this.presSpritePool,
+        true,
+        alpha,
+        routeItem,
+      );
+    }
+
+    for (let i = 0; i < this.contributors.length; i++) {
+      this.contributors[i]!.collect(alpha, realDt, routeItem);
+    }
+
+    if (worldItems.length > 1) sortDrawItems(worldItems);
+    if (screenItems.length > 1) sortDrawItems(screenItems);
+    this.sortCount = drawnCount;
+
+    const fullPxW = Math.max(1, Math.round(width * pixelRatio));
+    const fullPxH = Math.max(1, Math.round(height * pixelRatio));
+    const multiView = views.length > 1;
+
+    // 1. World views (camera space)
+    for (let vi = 0; vi < views.length; vi++) {
+      const view = views[vi]!;
+      batch.setGlobals(this.viewUboOffsets[vi]!);
+      if (multiView) {
+        const vx = Math.round(view.viewport.x * pixelRatio);
+        const vy = Math.round(view.viewport.y * pixelRatio);
+        const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
+        const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+        batch.setViewport(vx, vy, vw, vh);
+        batch.pushScissor(vx, vy, vw, vh);
+      }
+      for (let i = 0; i < worldItems.length; i++) {
+        const item = worldItems[i]!;
+        if (!showsLayer(view, item.layer)) continue;
+        item.emit(batch, this, view);
+      }
+      if (multiView) {
+        batch.clearScissor();
+      }
+    }
+
+    // 2. Screen-space layers (UI, screen overlays)
+    if (screenItems.length > 0) {
+      if (multiView) {
+        batch.setViewport(0, 0, fullPxW, fullPxH);
+      }
+      batch.setGlobals(screenUbo);
+      for (let i = 0; i < screenItems.length; i++) {
+        screenItems[i]!.emit(batch, this, undefined);
+      }
+    }
+
+    const clear = views[0]!.clearColor;
+    const clearR = ((clear >>> 16) & 0xff) / 255;
+    const clearG = ((clear >>> 8) & 0xff) / 255;
+    const clearB = (clear & 0xff) / 255;
+
+    const rc = batch.submitTo(this.bindings, this.hostPtr, clearR, clearG, clearB, 1);
+    if (rc === 1) {
+      this.options.onQuit?.();
+    } else if (rc < 0) {
+      log.error("tn_submit_frame failed", { code: rc, error: this.host?.lastError() });
+    }
+
+    if (this.collecting) {
+      this.stats.draws = batch.drawCalls;
+      this.stats.vertices = batch.indexCount;
+      this.stats.passes = 1;
+      this.stats.uploadBytes = batch.activeUboBytes + batch.vertexBytes + batch.indexBytes;
+      this.stats.drawn = drawnCount + screenItems.length;
+    }
+  }
+
+  get lastSortedCount(): number {
+    return this.sortCount;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const c of this.contributors) c.dispose?.();
+    this.contributors.length = 0;
+    for (const texId of this.textures.keys()) {
+      if (texId >= 2) this.bindings.destroyTexture(this.hostPtr, texId);
+    }
+    this.textures.clear();
+    this.pages.clear();
+    this.pageInflight.clear();
+    this.worldSpritePool.length = 0;
+    this.presSpritePool.length = 0;
+    this.frameWorldItems.length = 0;
+    this.frameScreenItems.length = 0;
+    this.drawnPartsCache.length = 0;
+  }
+}
+
+function emitSpriteRecord(
+  batch: NativeBatchBuffer,
+  render: NativeRender,
+  e: SpriteRecord,
+  tex: NativeTextureEntry,
+  time: number,
+): void {
+  const r = ((e.tint >>> 16) & 0xff) / 255;
+  const g = ((e.tint >>> 8) & 0xff) / 255;
+  const b = (e.tint & 0xff) / 255;
+  const a = e.alpha;
+  const needsMaterial =
+    e.flash !== 0 || e.blend === BlendMode.Multiply || e.blend === BlendMode.Screen;
+  const shaderId = needsMaterial
+    ? render.builtinMaterialShader(e.blend)
+    : e.blend === BlendMode.Add
+      ? BUILTIN_SHADER_ADDITIVE
+      : BUILTIN_SHADER_BATCH;
+  const addTag = !needsMaterial && e.blend === BlendMode.Add ? 1 : 0;
+
+  if (needsMaterial) {
+    render.bindCustomMaterial(
+      batch,
+      tex,
+      undefined,
+      TextureWrap.Clamp,
+      TextureWrap.Clamp,
+      e.flash,
+      tex.width,
+      tex.height,
+      time,
+    );
+  }
+
+  if (e.hasNineSlice) {
+    const mesh = nineSliceMesh(
+      {
+        width: e.nineSliceW,
+        height: e.nineSliceH,
+        left: e.nineSliceLeft,
+        right: e.nineSliceRight,
+        top: e.nineSliceTop,
+        bottom: e.nineSliceBottom,
+        scale: 1,
+        fillX: 0,
+        fillY: 0,
+        drawCenter: true,
+      },
+      { width: e.width, height: e.height },
+      e.anchorX,
+      e.anchorY,
+    );
+    const mappedUvs = new Float32Array(mesh.uvs.length);
+    if (needsMaterial) {
+      for (let i = 0; i < mesh.uvs.length; i += 2) {
+        mappedUvs[i] = e.flipX ? 1 - mesh.uvs[i]! : mesh.uvs[i]!;
+        mappedUvs[i + 1] = e.flipY ? 1 - mesh.uvs[i + 1]! : mesh.uvs[i + 1]!;
+      }
+    } else {
+      const uSpan = e.u1 - e.u0;
+      const vSpan = e.v1 - e.v0;
+      for (let i = 0; i < mesh.uvs.length; i += 2) {
+        const lu = e.flipX ? 1 - mesh.uvs[i]! : mesh.uvs[i]!;
+        const lv = e.flipY ? 1 - mesh.uvs[i + 1]! : mesh.uvs[i + 1]!;
+        mappedUvs[i] = e.u0 + lu * uSpan;
+        mappedUvs[i + 1] = e.v0 + lv * vSpan;
+      }
+    }
+    batch.pushMesh(
+      mesh.positions,
+      mappedUvs,
+      mesh.indices,
+      e.mA,
+      e.mB,
+      e.mC,
+      e.mD,
+      e.mTx,
+      e.mTy,
+      r,
+      g,
+      b,
+      a,
+      shaderId,
+      e.texId,
+      mesh.colors,
+      addTag,
+    );
+    return;
+  }
+
+  const w = e.width;
+  const h = e.height;
+  const fw = e.frameWidth;
+  const fh = e.frameHeight;
+  const txOff = e.flipX ? w - e.trimX - fw : e.trimX;
+  const tyOff = e.flipY ? h - e.trimY - fh : e.trimY;
+  const lx0 = needsMaterial ? -e.anchorX * w : -e.anchorX * w + txOff;
+  const ly0 = needsMaterial ? -e.anchorY * h : -e.anchorY * h + tyOff;
+  const lx1 = needsMaterial ? lx0 + w : lx0 + fw;
+  const ly1 = needsMaterial ? ly0 + h : ly0 + fh;
+
+  const u0 = needsMaterial ? (e.flipX ? 1 : 0) : e.flipX ? e.u1 : e.u0;
+  const u1 = needsMaterial ? (e.flipX ? 0 : 1) : e.flipX ? e.u0 : e.u1;
+  const v0 = needsMaterial ? (e.flipY ? 1 : 0) : e.flipY ? e.v1 : e.v0;
+  const v1 = needsMaterial ? (e.flipY ? 0 : 1) : e.flipY ? e.v0 : e.v1;
+
+  const { mA, mB, mC, mD, mTx, mTy } = e;
+  batch.pushQuad(
+    mA * lx0 + mC * ly0 + mTx,
+    mB * lx0 + mD * ly0 + mTy,
+    mA * lx1 + mC * ly0 + mTx,
+    mB * lx1 + mD * ly0 + mTy,
+    mA * lx1 + mC * ly1 + mTx,
+    mB * lx1 + mD * ly1 + mTy,
+    mA * lx0 + mC * ly1 + mTx,
+    mB * lx0 + mD * ly1 + mTy,
+    u0,
+    v0,
+    u1,
+    v0,
+    u1,
+    v1,
+    u0,
+    v1,
+    r,
+    g,
+    b,
+    a,
+    shaderId,
+    e.texId,
+    0,
+    addTag,
+  );
+}
+
+function compareItems(a: NativeDrawItem, b: NativeDrawItem): number {
+  if (a.layer !== b.layer) return a.layer - b.layer;
+  if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
+  if (a.ySort !== b.ySort) return a.ySort - b.ySort;
+  return a.tie - b.tie;
+}
+
+function sortDrawItems(arr: NativeDrawItem[]): void {
+  const len = arr.length;
+  let gap = 1;
+  while (gap < len / 3) gap = gap * 3 + 1;
+  while (gap >= 1) {
+    for (let i = gap; i < len; i++) {
+      const item = arr[i]!;
+      let j = i;
+      while (j >= gap && compareItems(arr[j - gap]!, item) > 0) {
+        arr[j] = arr[j - gap]!;
+        j -= gap;
+      }
+      arr[j] = item;
+    }
+    gap = Math.floor(gap / 3);
+  }
+}
+
+function encodeBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}

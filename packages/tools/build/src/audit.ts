@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   definePlugin,
+  isMiniGameTarget,
   matchesAny,
   PLATFORM_TARGETS,
   platformOf,
@@ -104,10 +105,9 @@ const overridesAudit: AuditCheck = async ({ project, assets }) =>
 const sizes: AuditCheck = async ({ project, builds }) =>
   builds.map(({ target, files }) => {
     const platform = platformOf(target);
-    const packages =
-      platform === "web"
-        ? []
-        : packageSizes(project, platform, files).map((size) => formatPackageSize(size, platform));
+    const packages = isMiniGameTarget(platform)
+      ? packageSizes(project, platform, files).map((size) => formatPackageSize(size, platform))
+      : [];
     return {
       severity: "info" as const,
       target,

@@ -54,6 +54,7 @@ export const OverridesConfigSchema = Schema.Struct({
   web: Schema.optionalKey(targetOverrideSchema),
   wechat: Schema.optionalKey(targetOverrideSchema),
   douyin: Schema.optionalKey(targetOverrideSchema),
+  native: Schema.optionalKey(targetOverrideSchema),
 });
 
 export type OverridesConfig = Schema.Schema.Type<typeof OverridesConfigSchema>;

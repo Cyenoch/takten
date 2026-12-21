@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   atExit,
   enginePackages,
+  isMiniGameTarget,
   platformOf,
   problemFile,
   temporaryFolder,
@@ -254,7 +255,7 @@ export async function configureGame(
   const platform = platformOf(target);
   const defaults = resolveBuildSibling(import.meta.dir, "runtime/runtimeDefaults.ts");
   const tableData = project.config.tables === undefined ? "undefined" : "{}";
-  const source = `${platform === "web" ? "" : MINI_GAME_GLOBALS}
+  const source = `${isMiniGameTarget(platform) ? MINI_GAME_GLOBALS : ""}
 import { seen } from "@project/${SEEN_MODULE}";
 import { runtimeDefaults } from ${JSON.stringify(defaults)};
 import * as game from ${JSON.stringify(project.entry)};

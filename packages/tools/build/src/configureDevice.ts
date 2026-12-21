@@ -16,6 +16,7 @@ const LACKING: Readonly<Record<PlatformTarget, ReadonlySet<string>>> = {
   web: BROWSER_GLOBALS,
   wechat: names(`${MINI_GAME} WXWebAssembly`),
   douyin: names(`${MINI_GAME} TTWebAssembly`),
+  native: names(""),
 };
 
 const fromNetwork = new WeakSet<object>();
@@ -130,9 +131,11 @@ function canWork(
 /** Makes the globals of this process those of `target`, as far as it can. */
 export function becomeDevice(target: Target): void {
   const platform = platformOf(target);
-  // Those of Node, which no device has, and those that work differently here.
-  for (const name of ["process", "Buffer", "global", "setImmediate", "clearImmediate"])
-    Reflect.deleteProperty(globalThis, name);
+  // Those of Node, which browser/mini-game devices lack, and those that work differently here.
+  if (platform !== "native") {
+    for (const name of ["process", "Buffer", "global", "setImmediate", "clearImmediate"])
+      Reflect.deleteProperty(globalThis, name);
+  }
   for (const name of ["navigator", "Worker", "alert", "confirm", "prompt"])
     Reflect.deleteProperty(globalThis, name);
   const { fetch } = globalThis;

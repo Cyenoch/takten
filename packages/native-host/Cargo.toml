@@ -1,0 +1,48 @@
+[package]
+name = "takten_native"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust native desktop host for Takten games (SDL3 + wgpu + cpal/symphonia)"
+license = "MIT"
+
+[lib]
+name = "takten_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sdl3 = { version = "0.23.0", features = ["raw-window-handle", "use-pkg-config"] }
+wgpu = { version = "31.0.1", default-features = false, features = [
+  "std",
+  "metal",
+  "vulkan",
+  "dx12",
+  "wgsl",
+  "glsl",
+] }
+pollster = "1.0.3"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "webp", "jpeg"] }
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+wuff = "0.2.10"
+cpal = "0.18.2"
+symphonia = { version = "0.6.1", default-features = false, features = [
+  "opt-simd",
+  "wav",
+  "pcm",
+  "ogg",
+  "vorbis",
+  "mp3",
+  "id3v2",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cosmic-text = { version = "0.19.0", default-features = false, features = [
+  "std",
+  "swash",
+  "fontconfig",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

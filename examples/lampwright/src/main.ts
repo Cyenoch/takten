@@ -15,7 +15,6 @@ import { physics2dPlugin } from "@takten/physics2d";
 import { box2dPhysics2d } from "@takten/physics2d-box2d";
 import { Platform } from "@takten/platform";
 import { headlessRender } from "@takten/render";
-import { pixiParticles, pixiRender, pixiText, pixiTilemap, pixiUi } from "@takten/render-pixi";
 import { scenesPlugin } from "@takten/scene/runtime";
 import { Sprite, spritePlugin } from "@takten/sprite";
 import { textPlugin } from "@takten/text";
@@ -36,6 +35,7 @@ import { brains, foesPlugin } from "./foes";
 import { heroPlugin } from "./hero";
 import { Texts } from "./messages";
 import { preloadPlugin } from "./preload";
+import { attachRendererFeatures, createRenderer } from "./renderer";
 import { roomsPlugin } from "./rooms";
 import { openGameSaves, savesPlugin } from "./saves";
 import { actions, DANGER, DANGER_COST, layers, names } from "./setup";
@@ -69,7 +69,7 @@ export const configure = Effect.fn("Lampwright.configure")(function* (
     .use(assetsPlugin)
     .use(spritePlugin)
     .use(light2dPlugin)
-    .use(headless ? headlessRender({ platform, layers }) : pixiRender({ layers }))
+    .use(headless ? headlessRender({ platform, layers }) : createRenderer(layers))
     .use(
       i18nPlugin(Texts, { files: platform, languages: language ? [language] : platform.languages }),
     )
@@ -111,7 +111,7 @@ export const configure = Effect.fn("Lampwright.configure")(function* (
     .use(uiViews(platform, saves))
     .use(preloadPlugin(platform, saves, allRooms));
   if (!headless) {
-    app.use(pixiTilemap()).use(pixiParticles()).use(pixiText()).use(pixiUi());
+    attachRendererFeatures(app);
   }
   return app;
 });

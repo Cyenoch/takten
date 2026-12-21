@@ -1,0 +1,385 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { Effect, Layer, Scope } from "effect";
+
+import {
+  createNativeInputDecodeState,
+  decodeNativeEvents,
+  NATIVE_EVENT,
+  NATIVE_PRESENT_MODE,
+  NativeHost,
+  nativePlatform,
+  sdlScancodeToCode,
+  snapshotNativeGamepads,
+  type NativeEventHandlers,
+  type NativeHostBindings,
+} from "./native";
+import { Platform, type RawInputEvent } from "./types";
+
+function makeFakeBindings(overrides: Partial<NativeHostBindings> = {}) {
+  const calls: string[] = [];
+  let queuedEvents: Int32Array = new Int32Array(0);
+  let queuedText: Uint8Array = new Uint8Array(0);
+  let winInfo: [number, number, number, number, number] = [2560, 1440, 1280, 720, 120];
+  let clipboard = "initial";
+  let freed = false;
+
+  const bindings: NativeHostBindings = {
+    init(width, height, title, presentMode) {
+      calls.push(`init:${width}x${height}:${title}:${presentMode}`);
+      return 12345;
+    },
+    lastError(_host, outBuf) {
+      const bytes = new TextEncoder().encode("fake error");
+      outBuf.set(bytes);
+      return bytes.byteLength;
+    },
+    windowInfo(_host, outF32) {
+      outF32.set(winInfo);
+    },
+    setTitle(_host, title) {
+      calls.push(`setTitle:${title}`);
+    },
+    setFullscreen(_host, fullscreen) {
+      calls.push(`setFullscreen:${fullscreen}`);
+    },
+    setPresentMode(_host, presentMode) {
+      calls.push(`setPresentMode:${presentMode}`);
+    },
+    pollEvents(_host, outI32, maxEvents, textBuf) {
+      const count = Math.min(maxEvents, Math.floor(queuedEvents.length / 4));
+      if (count > 0) outI32.set(queuedEvents.subarray(0, count * 4));
+      if (queuedText.byteLength > 0) textBuf.set(queuedText.subarray(0, textBuf.byteLength));
+      queuedEvents = new Int32Array(0);
+      queuedText = new Uint8Array(0);
+      return count;
+    },
+    setTextInput(_host, active, x, y, w, h) {
+      calls.push(`setTextInput:${active}:${x},${y},${w},${h}`);
+    },
+    clipboardGet(_host, outBuf) {
+      const bytes = new TextEncoder().encode(clipboard);
+      outBuf.set(bytes);
+      return bytes.byteLength;
+    },
+    clipboardSet(_host, text) {
+      clipboard = text;
+      calls.push(`clipboardSet:${text}`);
+    },
+    registerShader: () => 0,
+    uploadTexture: () => 0,
+    destroyTexture() {},
+    submitFrame: () => 0,
+    readbackRgba: () => 0,
+    free() {
+      freed = true;
+      calls.push("free");
+    },
+    audioInit: () => 0,
+    audioLoadBytes: () => 0,
+    audioUnload() {},
+    audioPlay: () => 0,
+    audioSetVoice() {},
+    audioStopVoice() {},
+    audioSeekVoice() {},
+    audioVoicePos: () => 0,
+    audioSetBusGain() {},
+    audioSetSuspended() {},
+    ...overrides,
+  };
+
+  return {
+    bindings,
+    calls,
+    get freed() {
+      return freed;
+    },
+    setWindowInfo(next: [number, number, number, number, number]) {
+      winInfo = next;
+    },
+    queueEvents(words: number[], text = "") {
+      queuedEvents = new Int32Array(words);
+      queuedText = new TextEncoder().encode(text);
+    },
+  };
+}
+
+describe("sdlScancodeToCode", () => {
+  test("maps common keyboard, arrow, function, and modifier scancodes", () => {
+    expect(sdlScancodeToCode(4)).toBe("KeyA");
+    expect(sdlScancodeToCode(26)).toBe("KeyW");
+    expect(sdlScancodeToCode(29)).toBe("KeyZ");
+    expect(sdlScancodeToCode(30)).toBe("Digit1");
+    expect(sdlScancodeToCode(39)).toBe("Digit0");
+    expect(sdlScancodeToCode(40)).toBe("Enter");
+    expect(sdlScancodeToCode(41)).toBe("Escape");
+    expect(sdlScancodeToCode(44)).toBe("Space");
+    expect(sdlScancodeToCode(79)).toBe("ArrowRight");
+    expect(sdlScancodeToCode(80)).toBe("ArrowLeft");
+    expect(sdlScancodeToCode(81)).toBe("ArrowDown");
+    expect(sdlScancodeToCode(82)).toBe("ArrowUp");
+    expect(sdlScancodeToCode(58)).toBe("F1");
+    expect(sdlScancodeToCode(69)).toBe("F12");
+    expect(sdlScancodeToCode(224)).toBe("ControlLeft");
+    expect(sdlScancodeToCode(225)).toBe("ShiftLeft");
+    expect(sdlScancodeToCode(227)).toBe("MetaLeft");
+    expect(sdlScancodeToCode(9999)).toBeUndefined();
+  });
+});
+
+describe("decodeNativeEvents", () => {
+  test("decodes keyboard (filtering repeat), pointer motion/buttons, wheel, focus, resize, quit, and IME text", () => {
+    const state = createNativeInputDecodeState();
+    const emitted: RawInputEvent[] = [];
+    const textChunks: string[] = [];
+    const resizes: [number, number][] = [];
+    const focuses: boolean[] = [];
+    let quits = 0;
+
+    const handlers: NativeEventHandlers = {
+      onQuit: () => void quits++,
+      onResize: (w, h) => void resizes.push([w, h]),
+      onFocus: (focused) => void focuses.push(focused),
+      onTextInput: (t) => void textChunks.push(t),
+      onGamepadsChanged() {},
+    };
+
+    const textBytes = new TextEncoder().encode("你好");
+    const buf = new Int32Array([
+      NATIVE_EVENT.KeyDown,
+      26,
+      0,
+      0, // KeyW down
+      NATIVE_EVENT.KeyDown,
+      26,
+      1,
+      0, // KeyW repeat (dropped)
+      NATIVE_EVENT.KeyUp,
+      26,
+      0,
+      0, // KeyW up
+      NATIVE_EVENT.MouseMotion,
+      12550,
+      24025,
+      0, // (125.5, 240.25)
+      NATIVE_EVENT.MouseButton,
+      1,
+      1,
+      1, // primary down -> mask 1
+      NATIVE_EVENT.MouseMotion,
+      13050,
+      25025,
+      0, // dx=5, dy=10, buttons=1
+      NATIVE_EVENT.MouseButton,
+      3,
+      1,
+      1, // secondary down -> mask 3
+      NATIVE_EVENT.MouseButton,
+      1,
+      0,
+      1, // primary up -> mask 2
+      NATIVE_EVENT.MouseWheel,
+      -150,
+      325,
+      0, // (-1.5, 3.25)
+      NATIVE_EVENT.Resized,
+      1920,
+      1080,
+      0,
+      NATIVE_EVENT.Focus,
+      0,
+      0,
+      0,
+      NATIVE_EVENT.TextInput,
+      0,
+      textBytes.byteLength,
+      0,
+      NATIVE_EVENT.Quit,
+      0,
+      0,
+      0,
+    ]);
+
+    decodeNativeEvents(buf, buf.length / 4, textBytes, state, (e) => emitted.push(e), handlers);
+
+    expect(emitted).toEqual([
+      { type: "keydown", code: "KeyW" },
+      { type: "keyup", code: "KeyW" },
+      {
+        type: "pointermove",
+        id: 0,
+        pointerType: "mouse",
+        x: 125.5,
+        y: 240.25,
+        buttons: 0,
+        dx: 0,
+        dy: 0,
+      },
+      { type: "pointerdown", id: 0, pointerType: "mouse", x: 125.5, y: 240.25, buttons: 1 },
+      {
+        type: "pointermove",
+        id: 0,
+        pointerType: "mouse",
+        x: 130.5,
+        y: 250.25,
+        buttons: 1,
+        dx: 5,
+        dy: 10,
+      },
+      { type: "pointerdown", id: 0, pointerType: "mouse", x: 130.5, y: 250.25, buttons: 3 },
+      { type: "pointerup", id: 0, pointerType: "mouse", x: 130.5, y: 250.25, buttons: 2 },
+      { type: "wheel", x: 130.5, y: 250.25, dx: -1.5, dy: 3.25 },
+    ]);
+    expect(resizes).toEqual([[1920, 1080]]);
+    expect(focuses).toEqual([false]);
+    expect(textChunks).toEqual(["你好"]);
+    expect(quits).toBe(1);
+  });
+
+  test("tracks gamepad connect, normalized axis values, buttons, and disconnect", () => {
+    const state = createNativeInputDecodeState();
+    let padChanges = 0;
+    const handlers: NativeEventHandlers = {
+      onQuit() {},
+      onResize() {},
+      onFocus() {},
+      onTextInput() {},
+      onGamepadsChanged: () => void padChanges++,
+    };
+
+    const connectAndMove = new Int32Array([
+      NATIVE_EVENT.GamepadConnected,
+      2,
+      1,
+      0,
+      NATIVE_EVENT.GamepadAxis,
+      2,
+      0,
+      16384,
+      NATIVE_EVENT.GamepadAxis,
+      2,
+      1,
+      -32768,
+      NATIVE_EVENT.GamepadButton,
+      2,
+      0,
+      1,
+    ]);
+    decodeNativeEvents(connectAndMove, 4, new Uint8Array(0), state, () => {}, handlers);
+    expect(padChanges).toBe(1);
+
+    const pads = snapshotNativeGamepads(state.gamepads);
+    expect(pads.length).toBe(1);
+    expect(pads[0]!.index).toBe(2);
+    expect(pads[0]!.axes[0]).toBeCloseTo(16384 / 32767, 4);
+    expect(pads[0]!.axes[1]).toBe(-1);
+    expect(pads[0]!.buttons[0]).toEqual({ pressed: true, value: 1 });
+
+    const disconnect = new Int32Array([NATIVE_EVENT.GamepadConnected, 2, 0, 0]);
+    decodeNativeEvents(disconnect, 1, new Uint8Array(0), state, () => {}, handlers);
+    expect(padChanges).toBe(2);
+    expect(snapshotNativeGamepads(state.gamepads)).toEqual([]);
+  });
+});
+
+describe("nativePlatform", () => {
+  test("fails explicitly with host diagnostic when tn_init returns null", async () => {
+    const fake = makeFakeBindings({
+      init(_w, _h, _t, _pm, errBuf) {
+        errBuf.set(new TextEncoder().encode("Vulkan driver not found"));
+        return null;
+      },
+    });
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(Layer.build(nativePlatform({ bindings: fake.bindings }))),
+    );
+    expect(exit._tag).toBe("Failure");
+    expect(String(exit)).toContain("Vulkan driver not found");
+    expect(fake.freed).toBe(false);
+  });
+
+  test("wires window info, events, clipboard, storage, text input, and frees host on scope close", async () => {
+    const fake = makeFakeBindings();
+    const dir = await mkdtemp(join(tmpdir(), "takten-native-storage-"));
+    try {
+      const scope = Effect.runSync(Scope.make());
+      const ctx = await Effect.runPromise(
+        Layer.buildWithScope(
+          nativePlatform({
+            bindings: fake.bindings,
+            width: 1280,
+            height: 720,
+            title: "Demo",
+            presentMode: "fifo",
+            storageDir: dir,
+          }),
+          scope,
+        ),
+      );
+      const platform = ctx.mapUnsafe.get(Platform.key) as Platform["Service"];
+      const nativeHost = ctx.mapUnsafe.get(NativeHost.key) as NativeHost["Service"];
+
+      expect(platform.name).toBe("native");
+      expect(fake.calls).toContain(`init:1280x720:Demo:${NATIVE_PRESENT_MODE.fifo}`);
+      expect(platform.getViewport()).toMatchObject({
+        width: 1280,
+        height: 720,
+        devicePixelRatio: 2,
+      });
+
+      const received: RawInputEvent[] = [];
+      platform.input.onEvent((e) => received.push(e));
+      let quitFired = false;
+      nativeHost.onQuit(() => {
+        quitFired = true;
+      });
+      fake.queueEvents([NATIVE_EVENT.KeyDown, 44, 0, 0, NATIVE_EVENT.Quit, 0, 0, 0]);
+      nativeHost.pollEvents();
+      expect(received).toEqual([{ type: "keydown", code: "Space" }]);
+      expect(quitFired).toBe(true);
+      expect(nativeHost.quitRequested).toBe(true);
+
+      // Clipboard round-trip
+      expect(await Effect.runPromise(platform.clipboard!.readText())).toBe("initial");
+      await Effect.runPromise(platform.clipboard!.writeText("copied"));
+      expect(await Effect.runPromise(platform.clipboard!.readText())).toBe("copied");
+
+      // Storage round-trip including key sanitization
+      await Effect.runPromise(platform.storage.set("../save:1", "hello"));
+      expect(await Effect.runPromise(platform.storage.get("../save:1"))).toBe("hello");
+      await Effect.runPromise(platform.storage.remove("../save:1"));
+      expect(await Effect.runPromise(platform.storage.get("../save:1"))).toBeNull();
+
+      // IME text input
+      const textEvents: string[] = [];
+      const session = platform.textInput.open(
+        { rect: { x: 10, y: 20, width: 200, height: 32 } },
+        (e) => {
+          if (e.type === "value") textEvents.push(e.value);
+        },
+      );
+      fake.queueEvents([NATIVE_EVENT.TextInput, 0, 2, 0], "hi");
+      nativeHost.pollEvents();
+      expect(textEvents).toEqual(["hi"]);
+      session.close();
+      expect(fake.calls).toContain("setTextInput:true:10,20,200,32");
+      expect(fake.calls).toContain("setTextInput:false:0,0,0,0");
+
+      // Uncapped clock accepts valid frame rate cap and rejects out-of-range values
+      expect(() => platform.setFrameRate(60)).not.toThrow();
+      expect(() => platform.setFrameRate(120)).toThrow();
+
+      // Browser-only APIs fail explicitly
+      expect(() => platform.getCanvas()).toThrow(/native/i);
+      expect(() => platform.createCanvas(64, 64)).toThrow(/Canvas2D/i);
+
+      await Effect.runPromise(Scope.close(scope, Effect.void as any));
+      expect(fake.freed).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

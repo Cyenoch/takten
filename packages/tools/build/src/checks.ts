@@ -6,6 +6,7 @@ import {
   definePlugin,
   ENGINE_ROOT,
   enginePackageDir,
+  isMiniGameTarget,
   miniGameConfig,
   platformOf,
   pluginFile,
@@ -71,7 +72,7 @@ const DYNAMIC_CODE = new RegExp(`${EVAL}|${FUNCTION}(?:\\?\\.)?\\(`);
 /** Files that are dropped or rejected on upload, and scripts the hosts would run without our checks. */
 function rejectedAssets({ project, target, files }: BuildOutput): string[] {
   const platform = platformOf(target);
-  if (platform === "web") return [];
+  if (!isMiniGameTarget(platform)) return [];
   const rejected = files.filter(({ path, asset }) => {
     if (asset === undefined) return false;
     const type = extname(path).toLowerCase();
@@ -86,7 +87,7 @@ function rejectedAssets({ project, target, files }: BuildOutput): string[] {
 
 /** Targets that forbid `eval` and `new Function` (mini games and strict-CSP builds). */
 async function dynamicCode({ target, dir, files }: BuildOutput): Promise<string[]> {
-  if (target === "web") return [];
+  if (!isMiniGameTarget(target)) return [];
   const problems: string[] = [];
   for (const { path } of files.filter((file) => file.path.endsWith(".js"))) {
     const source = await Bun.file(join(dir, path)).text();
@@ -104,7 +105,7 @@ async function dynamicCode({ target, dir, files }: BuildOutput): Promise<string[
 
 function sizes({ project, target, files }: BuildOutput) {
   const platform = platformOf(target);
-  return platform === "web" ? [] : sizeProblems(project, platform, files);
+  return isMiniGameTarget(platform) ? sizeProblems(project, platform, files) : [];
 }
 
 /**
@@ -287,7 +288,7 @@ function sceneAssetsThere(
 function secureRemoteUrl({ project, release, target }: BuildOutput): CheckResult[] {
   const { remoteUrl, subpackages } = project.config;
   const used =
-    platformOf(target) !== "web" && Object.values(subpackages).some(({ remote }) => remote);
+    isMiniGameTarget(platformOf(target)) && Object.values(subpackages).some(({ remote }) => remote);
   if (!release || !used || remoteUrl?.startsWith("https://")) return [];
   return [
     {
@@ -379,7 +380,7 @@ function targetOverridesCheck({ project, target }: BuildOutput): CheckResult[] {
 /** Rejects whitespace-only `appid` and any case/whitespace variant of Mini Program `"touristappid"` on mini-game targets. */
 function miniGameAppidCheck({ project, target }: BuildOutput): CheckResult[] {
   const platform = platformOf(target);
-  if (platform === "web") return [];
+  if (!isMiniGameTarget(platform)) return [];
   const parsed = parseMiniGameAppid(miniGameConfig(project, platform).appid, platform);
   if (parsed.kind !== "invalid") return [];
   return [
@@ -583,9 +584,37 @@ export function serverLeakCheck({
     });
   };
 
+  const nativePlatformFile = realOf(join(ENGINE_ROOT, "platform", "src", "native.ts"));
+  const allowedNativeBuiltins = new Set([
+    "bun:ffi",
+    "bun:wrap",
+    "node:fs",
+    "node:fs/promises",
+    "node:os",
+    "node:path",
+    "node:util",
+    "node:zlib",
+  ]);
+  const isAllowedNativeBuiltinEdge = (importer: string | undefined, spec: string): boolean => {
+    if (target !== "native") return false;
+    if (spec === "bun:wrap") return true;
+    if (!allowedNativeBuiltins.has(spec)) return false;
+    if (importer === undefined) return false;
+    const realImporter = realOf(importer);
+    if (realImporter === nativePlatformFile) return true;
+    // Bun's `target: "bun"` selects conditional "node"/"bun" exports inside third-party packages.
+    return spec.startsWith("node:") && /(?:^|[/\\])node_modules(?:[/\\]|$)/.test(realImporter);
+  };
+
   const reportedTargets = new Set<string>();
+  const allowedVirtualTargets = new Set<string>();
   for (const [importer, specs] of imports) {
     for (const [spec, resolved] of specs) {
+      if (isAllowedNativeBuiltinEdge(importer, spec)) {
+        allowedVirtualTargets.add(spec);
+        if (resolved) allowedVirtualTargets.add(resolved);
+        continue;
+      }
       const reason = classifyServerLeakTarget(spec, resolved, serverPkgDir, targets, realOf);
       if (reason === undefined) continue;
       reportedTargets.add(spec);
@@ -599,7 +628,12 @@ export function serverLeakCheck({
     if (reason === undefined) continue;
     const isVirtualBuiltin =
       filePath === "bun" || filePath.startsWith("bun:") || filePath.startsWith("node:");
-    if (isVirtualBuiltin && reportedTargets.has(filePath)) continue;
+    if (
+      isVirtualBuiltin &&
+      (reportedTargets.has(filePath) || allowedVirtualTargets.has(filePath))
+    ) {
+      continue;
+    }
     pushViolation(
       isVirtualBuiltin ? undefined : filePath,
       isVirtualBuiltin ? filePath : problemFile(project, filePath),

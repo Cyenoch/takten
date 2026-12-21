@@ -26,6 +26,9 @@
     "packages/backends/audio-minigame": {
       "component": "@takten/audio-minigame"
     },
+    "packages/backends/audio-native": {
+      "component": "@takten/audio-native"
+    },
     "packages/backends/audio-silent": {
       "component": "@takten/audio-silent"
     },
@@ -37,6 +40,9 @@
     },
     "packages/backends/physics2d-rapier": {
       "component": "@takten/physics2d-rapier"
+    },
+    "packages/backends/render-native": {
+      "component": "@takten/render-native"
     },
     "packages/backends/render-pixi": {
       "component": "@takten/render-pixi"

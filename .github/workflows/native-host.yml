@@ -1,0 +1,170 @@
+name: Native Host
+
+on:
+  pull_request:
+    paths:
+      - "packages/native-host/**"
+      - ".github/workflows/native-host.yml"
+  push:
+    branches: [main]
+    paths:
+      - "packages/native-host/**"
+      - ".github/workflows/native-host.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-native-host:
+    name: Build (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            lib_name: libtakten_native.dylib
+            sdl3_lib: libSDL3.0.dylib
+          - id: darwin-x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            lib_name: libtakten_native.dylib
+            sdl3_lib: libSDL3.0.dylib
+          - id: linux-x64
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            lib_name: libtakten_native.so
+            sdl3_lib: libSDL3.so.0
+          - id: win32-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            lib_name: takten_native.dll
+            sdl3_lib: SDL3.dll
+
+    env:
+      SDL3_VERSION: "3.4.22"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            packages/native-host/target/
+          key: native-host-${{ matrix.id }}-${{ hashFiles('packages/native-host/Cargo.lock', 'packages/native-host/Cargo.toml') }}
+
+      - name: Install SDL3 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install sdl3 pkgconf
+          pkg-config --modversion sdl3
+
+      - name: Install SDL3 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libasound2-dev libwayland-dev libxkbcommon-dev \
+            libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
+            libvulkan-dev mesa-vulkan-drivers
+          if ! pkg-config --exists sdl3; then
+            curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz" -o /tmp/sdl3.tar.gz
+            tar -xzf /tmp/sdl3.tar.gz -C /tmp
+            cmake -S "/tmp/SDL3-${SDL3_VERSION}" -B /tmp/sdl3-build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DSDL_TEST_LIBRARY=OFF \
+              -DSDL_TESTS=OFF
+            cmake --build /tmp/sdl3-build
+            sudo cmake --install /tmp/sdl3-build
+            sudo ldconfig
+          fi
+          pkg-config --modversion sdl3
+
+      - name: Install SDL3 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/libsdl-org/SDL/releases/download/release-$env:SDL3_VERSION/SDL3-devel-$env:SDL3_VERSION-VC.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\sdl3.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\sdl3.zip" -DestinationPath "$env:RUNNER_TEMP\sdl3"
+          $prefix = "$env:RUNNER_TEMP\sdl3\SDL3-$env:SDL3_VERSION"
+          "SDL3_DIR=$prefix\cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CMAKE_PREFIX_PATH=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIB=$prefix\lib\x64;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SDL3_RUNTIME_DLL=$prefix\lib\x64\SDL3.dll" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build takten_native (release)
+        run: cargo build --release --locked --manifest-path packages/native-host/Cargo.toml --target ${{ matrix.rust_target }}
+
+      - name: Stage artifacts and compute SHA-256 checksums (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          OUT="dist/native-host/${{ matrix.id }}"
+          mkdir -p "$OUT"
+          cp "packages/native-host/target/${{ matrix.rust_target }}/release/${{ matrix.lib_name }}" "$OUT/${{ matrix.lib_name }}"
+          SDL_LIBDIR="$(pkg-config --variable=libdir sdl3)"
+          SDL_SRC="$SDL_LIBDIR/${{ matrix.sdl3_lib }}"
+          if [ -f "$SDL_SRC" ]; then
+            cp -L "$SDL_SRC" "$OUT/${{ matrix.sdl3_lib }}"
+          else
+            echo "error: expected SDL3 runtime library not found at $SDL_SRC" >&2
+            exit 1
+          fi
+          (
+            cd "$OUT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${{ matrix.lib_name }}" "${{ matrix.sdl3_lib }}" > SHA256SUMS
+            else
+              shasum -a 256 "${{ matrix.lib_name }}" "${{ matrix.sdl3_lib }}" > SHA256SUMS
+            fi
+          )
+          cat "$OUT/SHA256SUMS"
+
+      - name: Stage artifacts and compute SHA-256 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = "dist/native-host/${{ matrix.id }}"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "packages/native-host/target/${{ matrix.rust_target }}/release/${{ matrix.lib_name }}" "$out\${{ matrix.lib_name }}"
+          Copy-Item "$env:SDL3_RUNTIME_DLL" "$out\${{ matrix.sdl3_lib }}"
+          $lines = @(
+            "${{ matrix.lib_name }}",
+            "${{ matrix.sdl3_lib }}"
+          ) | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 "$out\$_").Hash.ToLowerInvariant()
+            "$hash  $_"
+          }
+          $lines | Set-Content -Path "$out\SHA256SUMS" -Encoding ascii
+          Get-Content "$out\SHA256SUMS"
+
+      - name: Upload native host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: takten-native-${{ matrix.id }}
+          path: dist/native-host/${{ matrix.id }}
+          if-no-files-found: error
+          retention-days: 30

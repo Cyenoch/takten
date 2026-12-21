@@ -29,6 +29,10 @@
     "packages/features/save/src/scenarios.ts",
     "packages/net/src/arena.test-support.ts",
     "packages/net/src/testReplay.ts",
+    "packages/platform/src/native.ts",
+    "packages/backends/render-native/**",
+    "packages/backends/audio-native/**",
+    "packages/tools/build/src/runtime/start/native.ts",
     "packages/server/src/**",
     "packages/takten/**"
   ]
