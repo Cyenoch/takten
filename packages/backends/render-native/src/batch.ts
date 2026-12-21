@@ -35,6 +35,7 @@ export const CMD_KIND_CLEAR_SCISSOR = 2;
 export const CMD_KIND_SET_GLOBALS = 3;
 export const CMD_KIND_SET_VIEWPORT = 4;
 export const CMD_KIND_SET_CUSTOM = 5;
+export const CMD_KIND_SET_RENDER_TARGET = 6;
 
 export const SHADER_FLAG_FLASHING = 1;
 export const SHADER_FLAG_ADDITIVE = 2;
@@ -55,6 +56,17 @@ export const FIRST_CUSTOM_SHADER_ID = 16;
 /** CustomValues UBO size: 9 header vec4s + 64 param vec4s = 1168 B, aligned to 5 * 256 B = 1280 B. */
 export const CUSTOM_UBO_SLOTS = 5;
 export const CUSTOM_UBO_MAX_FLOATS = 256;
+
+/** Packs a `0xRRGGBB` color and `0..1` alpha into a `0xRRGGBBAA` uint32 (premultiplied by default). */
+export function packRgbaU32(rgb: number, alpha = 1, premultiply = true): number {
+  const a = Math.max(0, Math.min(1, alpha));
+  const scale = premultiply ? a : 1;
+  const r = Math.round(((rgb >>> 16) & 0xff) * scale) & 0xff;
+  const g = Math.round(((rgb >>> 8) & 0xff) * scale) & 0xff;
+  const b = Math.round((rgb & 0xff) * scale) & 0xff;
+  const a8 = Math.round(a * 255) & 0xff;
+  return ((r << 24) | (g << 16) | (b << 8) | a8) >>> 0;
+}
 
 /**
  * Writes `GlobalUniforms` in WGSL uniform-buffer layout into `out` starting at `offset` (floats).
@@ -428,6 +440,7 @@ export class NativeBatchBuffer {
     wrapY: number,
     params?: Float32Array,
     paramCount = 0,
+    clampEdge = false,
   ): number {
     const slot = this._uboSlots;
     this._uboSlots += CUSTOM_UBO_SLOTS;
@@ -477,7 +490,7 @@ export class NativeBatchBuffer {
 
     out[base + 32] = wrapX;
     out[base + 33] = wrapY;
-    out[base + 34] = 0;
+    out[base + 34] = clampEdge ? 1 : 0;
     out[base + 35] = 0;
 
     const count = params ? Math.min(paramCount, params.length, CUSTOM_UBO_MAX_FLOATS) : 0;
@@ -499,6 +512,24 @@ export class NativeBatchBuffer {
     c[off + 1] = byteOffset >>> 0;
     c[off + 2] = mapTexId >>> 0;
     c[off + 3] = 0;
+    c[off + 4] = 0;
+    c[off + 5] = 0;
+    this._cmdCount += 1;
+    this.breakBatch();
+  }
+
+  /**
+   * Switches the active `wgpu::RenderPass` color attachment (`0` = main swapchain surface,
+   * non-zero = offscreen `RenderTarget` texture ID). Breaks batch coalescing.
+   */
+  setRenderTarget(targetTexId: number, clearRgba = 0, shouldClear = true): void {
+    this.ensureCmdCap(this._cmdCount + 1);
+    const off = this._cmdCount * CMD_STRIDE_WORDS;
+    const c = this.cmdData;
+    c[off] = CMD_KIND_SET_RENDER_TARGET;
+    c[off + 1] = targetTexId >>> 0;
+    c[off + 2] = clearRgba >>> 0;
+    c[off + 3] = shouldClear ? 1 : 0;
     c[off + 4] = 0;
     c[off + 5] = 0;
     this._cmdCount += 1;

@@ -1,16 +1,21 @@
 import { describe, expect, test } from "bun:test";
-import { Assets } from "@takten/assets";
+import { AssetLoadError, Assets, type AssetStatus } from "@takten/assets";
 import { CurrentApp, Time, type App } from "@takten/core";
-import { World } from "@takten/ecs";
+import { defineBlueprint, entry, World } from "@takten/ecs";
 import type { NativeHostBindings, NativeHostHandle } from "@takten/platform/native";
 import {
   BlendMode,
   DEFAULT_LAYERS,
   defineShader,
   Material,
+  PostShader,
   Render,
+  setUniforms,
+  ShaderParamData,
   SortOrigin,
+  view2D,
 } from "@takten/render";
+import type { CompiledPrefab } from "@takten/scene/runtime";
 import { Flash2D, NineSlice, SliceFill, Sprite, TilingSprite } from "@takten/sprite";
 import { CHUNK_SIZE, TileLayer, Tilemaps, type LiveLayer } from "@takten/tilemap";
 import {
@@ -39,12 +44,14 @@ import {
   CMD_KIND_SCISSOR,
   CMD_KIND_SET_CUSTOM,
   CMD_KIND_SET_GLOBALS,
+  CMD_KIND_SET_RENDER_TARGET,
   CMD_STRIDE_WORDS,
   CUSTOM_UBO_SLOTS,
   GLOBALS_ALIGN_BYTES,
   GLOBALS_UBO_BYTES,
   GLOBALS_UBO_FLOATS,
   NativeBatchBuffer,
+  packRgbaU32,
   SDF_VERTEX_STRIDE_BYTES,
   SHADER_FLAG_ADDITIVE,
   SHADER_FLAG_BLEND_MULTIPLY,
@@ -56,13 +63,20 @@ import {
 } from "./batch";
 import { batchWgsl } from "./batcher.wgsl";
 import { buildCustomFragmentGlsl, customShaderFlagsForBlend } from "./customShader";
+import {
+  createPrefabPortraitSource,
+  isPortraitTextureHandle,
+  NativePrefabPortraitCache,
+} from "./prefabPortrait";
 
 function makeFakeRenderBindings() {
   const shaders: { id: number; wgsl: string; flags: number }[] = [];
-  const textures = new Map<number, { w: number; h: number; linear: boolean }>();
+  const textures = new Map<number, { w: number; h: number; linear: boolean; isRt?: boolean }>();
+  const renderTargetCreates: { texId: number; w: number; h: number }[] = [];
   const submits: {
     clear: [number, number, number, number];
     uboBytes: number;
+    uboF32: Float32Array;
     vtxBytes: number;
     vtxF32: Float32Array;
     idxBytes: number;
@@ -86,17 +100,24 @@ function makeFakeRenderBindings() {
       return 0;
     },
     uploadTexture(_host, texId, _rgba, width, height, linear) {
-      textures.set(texId, { w: width, h: height, linear });
+      textures.set(texId, { w: width, h: height, linear, isRt: false });
+      return 0;
+    },
+    createRenderTarget(_host, texId, width, height) {
+      renderTargetCreates.push({ texId, w: width, h: height });
+      textures.set(texId, { w: width, h: height, linear: true, isRt: true });
       return 0;
     },
     destroyTexture(_host, texId) {
       textures.delete(texId);
     },
     submitFrame(_host, clearR, clearG, clearB, clearA, ubo, vtx, idx, cmds, cmdCount) {
+      const uboCopy = ubo.slice();
       const vtxCopy = vtx.slice();
       submits.push({
         clear: [clearR, clearG, clearB, clearA],
         uboBytes: ubo.byteLength,
+        uboF32: new Float32Array(uboCopy.buffer, uboCopy.byteOffset, uboCopy.byteLength / 4),
         vtxBytes: vtx.byteLength,
         vtxF32: new Float32Array(vtxCopy.buffer, vtxCopy.byteOffset, vtxCopy.byteLength / 4),
         idxBytes: idx.byteLength,
@@ -124,7 +145,7 @@ function makeFakeRenderBindings() {
     audioSetSuspended() {},
   };
 
-  return { bindings, shaders, textures, submits };
+  return { bindings, shaders, textures, renderTargetCreates, submits };
 }
 
 describe("batcher.wgsl", () => {
@@ -738,7 +759,7 @@ vec4 effect(vec2 uv) {
         TileLayer,
       ],
       relations: [ChildOf],
-      resources: [DrawnOffsets, Time],
+      resources: [DrawnOffsets, Time, ShaderParamData],
     });
     const tileEntity = world.spawn();
     addTransform(world, tileEntity, { x: 0, y: 0 });
@@ -818,5 +839,476 @@ vec4 effect(vec2 uv) {
     expect(vtx[2 * VERTEX_STRIDE_WORDS + 2]).toBeCloseTo(31.5 / 256, 6);
     expect(vtx[2 * VERTEX_STRIDE_WORDS + 3]).toBeCloseTo(47.5 / 128, 6);
     render.dispose();
+  });
+
+  test("encodes CMD_KIND_SET_RENDER_TARGET and breaks draw batch coalescing across targets", () => {
+    const batch = new NativeBatchBuffer(8, 8);
+    const clear = packRgbaU32(0x102030, 1);
+    expect(clear).toBe(0x102030ff);
+    expect(packRgbaU32(0xff8040, 0.5)).toBe(0x80402080);
+
+    batch.setRenderTarget(9, clear, true);
+    batch.pushQuad(0, 0, 10, 0, 10, 10, 0, 10, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 2);
+    batch.setRenderTarget(0, 0, false);
+    batch.pushQuad(0, 0, 10, 0, 10, 10, 0, 10, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 2);
+
+    expect(batch.commandCount).toBe(4);
+    expect(batch.drawCalls).toBe(2);
+    expect(Array.from(batch.commandsU32.subarray(0, 6))).toEqual([
+      CMD_KIND_SET_RENDER_TARGET,
+      9,
+      clear,
+      1,
+      0,
+      0,
+    ]);
+    expect(Array.from(batch.commandsU32.subarray(12, 18))).toEqual([
+      CMD_KIND_SET_RENDER_TARGET,
+      0,
+      0,
+      0,
+      0,
+      0,
+    ]);
+  });
+
+  test("renders fullscreen PostShader via offscreen RenderTarget while keeping screen UI un-distorted", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+        PostShader,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets, Time, ShaderParamData],
+    });
+    const postDef = defineShader({
+      name: "test-post-shock",
+      uniforms: {
+        uScreen: "vec2",
+        uHurt: "float",
+        uPad: "float",
+        uShocks: { type: "vec4[]", length: 4 },
+      },
+      fragment: `
+vec4 effect(vec2 uv) {
+  vec4 c = source(uv);
+  return vec4(c.rgb + vec3(uHurt * 0.2) + uShocks[3].rgb * 0.01, c.a);
+}
+`,
+    });
+
+    const cam = world.spawn();
+    world.add(cam, PostShader, { enabled: false, shader: 101, map: 5 });
+    const hero = world.spawn();
+    addTransform(world, hero, { x: 100, y: 100 });
+    world.add(hero, Sprite, { texture: 4, layer: 0 });
+
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 2);
+    render.registerBuiltinShaders();
+    render.uploadTexture(4, new Uint8Array(16 * 16 * 4), 16, 16, true);
+    render.uploadTexture(5, new Uint8Array(8 * 8 * 4), 8, 8, true);
+
+    // Expose shader 101 through resolveShader cleanly.
+    const origResolveShader = render.resolveShader.bind(render);
+    render.resolveShader = (h) => (h === 101 ? postDef : origResolveShader(h));
+
+    // Add a screen-space UI contributor item to verify UI draws AFTER PostShader on target 0.
+    const uiLayerIndex = DEFAULT_LAYERS.index("ui");
+    render.addContributor({
+      collect(_alpha, _dt, emit) {
+        emit({
+          layer: uiLayerIndex,
+          zIndex: 10,
+          ySort: 0,
+          tie: 1,
+          emit(batch) {
+            batch.pushQuad(
+              0,
+              0,
+              40,
+              0,
+              40,
+              20,
+              0,
+              20,
+              0,
+              0,
+              1,
+              0,
+              1,
+              1,
+              0,
+              1,
+              1,
+              1,
+              1,
+              1,
+              BUILTIN_SHADER_BATCH,
+              4,
+            );
+          },
+        });
+      },
+    });
+
+    render.setViews([
+      view2D({
+        x: 0,
+        y: 0,
+        zoom: 1,
+        rotation: 0,
+        viewport: { x: 0, y: 0, width: 800, height: 600 },
+        clearColor: 0x203040,
+        camera: cam,
+      }),
+    ]);
+
+    // 1. Disabled PostShader: zero offscreen RT allocation, zero CMD_KIND_SET_RENDER_TARGET.
+    render.frame(1, 1 / 60);
+    expect(fake.renderTargetCreates.length).toBe(0);
+    const cmdsDisabled: number[] = [];
+    for (let i = 0; i < fake.submits[0]!.cmdCount; i++) {
+      cmdsDisabled.push(fake.submits[0]!.cmds[i * CMD_STRIDE_WORDS]!);
+    }
+    expect(cmdsDisabled).not.toContain(CMD_KIND_SET_RENDER_TARGET);
+
+    // 2. Enable PostShader with >16 extended uniform floats (vec4[4] array) + secondary map.
+    world.mutate(cam, PostShader, (p) => {
+      p.enabled = true;
+    });
+    const shocks = new Float32Array(16);
+    shocks[12] = 0.25;
+    shocks[13] = 0.5;
+    shocks[14] = 0.75;
+    shocks[15] = 1.0;
+    setUniforms(world, cam, PostShader, postDef, {
+      uScreen: [800, 600],
+      uHurt: 0.9,
+      uPad: 0,
+      uShocks: shocks,
+    });
+
+    const stopStats = render.collectStats();
+    render.frame(1, 1 / 60);
+    expect(render.stats.passes).toBe(2);
+    stopStats();
+
+    // Offscreen RT created at physical pixel resolution (800*2 x 600*2 = 1600x1200).
+    expect(fake.renderTargetCreates.length).toBe(1);
+    const postRtId = fake.renderTargetCreates[0]!.texId;
+    expect(fake.renderTargetCreates[0]).toEqual({ texId: postRtId, w: 1600, h: 1200 });
+
+    const sub = fake.submits[1]!;
+    const decoded: number[][] = [];
+    for (let i = 0; i < sub.cmdCount; i++) {
+      decoded.push(Array.from(sub.cmds.subarray(i * CMD_STRIDE_WORDS, (i + 1) * CMD_STRIDE_WORDS)));
+    }
+    // Pass 1: SetRenderTarget(postRtId, 0x203040ff, 1) -> world sprite draw(tex=4)
+    expect(decoded[0]).toEqual([CMD_KIND_SET_RENDER_TARGET, postRtId, 0x203040ff, 1, 0, 0]);
+    const worldDrawIdx = decoded.findIndex((c) => c[0] === CMD_KIND_DRAW_INDEXED && c[2] === 4);
+    const backToSurfaceIdx = decoded.findIndex(
+      (c) => c[0] === CMD_KIND_SET_RENDER_TARGET && c[1] === 0,
+    );
+    const setCustomIdx = decoded.findIndex((c) => c[0] === CMD_KIND_SET_CUSTOM);
+    const postDrawIdx = decoded.findIndex(
+      (c) => c[0] === CMD_KIND_DRAW_INDEXED && c[2] === postRtId,
+    );
+    const uiDrawIdx = decoded.findIndex(
+      (c, idx) => idx > postDrawIdx && c[0] === CMD_KIND_DRAW_INDEXED && c[2] === 4,
+    );
+
+    expect(worldDrawIdx).toBeGreaterThan(0);
+    expect(backToSurfaceIdx).toBeGreaterThan(worldDrawIdx);
+    expect(setCustomIdx).toBeGreaterThan(backToSurfaceIdx);
+    // Secondary map texture (5) bound in SetCustom.
+    expect(decoded[setCustomIdx]![2]).toBe(5);
+    expect(postDrawIdx).toBeGreaterThan(setCustomIdx);
+    // Screen-space UI drawn AFTER PostShader on main surface.
+    expect(uiDrawIdx).toBeGreaterThan(postDrawIdx);
+
+    // Verify PostShader extended uniforms packed into CustomValues UBO (offset = c[1] bytes).
+    const customFloatBase = decoded[setCustomIdx]![1]! / 4;
+    // uMeta (sizeW, sizeH) at +28, +29; uWrap.z (clampEdge = 1) at +34; uParams start at +36.
+    expect(sub.uboF32[customFloatBase + 28]).toBe(800);
+    expect(sub.uboF32[customFloatBase + 29]).toBe(600);
+    expect(sub.uboF32[customFloatBase + 34]).toBe(1);
+    expect(sub.uboF32[customFloatBase + 36]).toBe(800); // uScreen.x
+    expect(sub.uboF32[customFloatBase + 37]).toBe(600); // uScreen.y
+    expect(sub.uboF32[customFloatBase + 38]).toBeCloseTo(0.9, 5); // uHurt
+    expect(sub.uboF32[customFloatBase + 36 + 16]).toBeCloseTo(0.25, 5); // uShocks[3].x
+    expect(sub.uboF32[customFloatBase + 36 + 19]).toBeCloseTo(1.0, 5); // uShocks[3].w
+
+    // 3. Resizing viewport recreates the same RT ID at new physical dimensions; steady frames reuse it.
+    render.frame(1, 1 / 60);
+    expect(fake.renderTargetCreates.length).toBe(1);
+    render.resize(640, 360, 1);
+    render.setViews([
+      view2D({
+        x: 0,
+        y: 0,
+        zoom: 1,
+        rotation: 0,
+        viewport: { x: 0, y: 0, width: 640, height: 360 },
+        clearColor: 0x203040,
+        camera: cam,
+      }),
+    ]);
+    render.frame(1, 1 / 60);
+    expect(fake.renderTargetCreates.length).toBe(2);
+    expect(fake.renderTargetCreates[1]).toEqual({ texId: postRtId, w: 640, h: 360 });
+
+    render.dispose();
+    expect(fake.textures.has(postRtId)).toBe(false);
+  });
+
+  test("bakes offscreen PrefabPortraits with loading/error states, overrides, outlines, caching, and cleanup", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+
+    const heroPrefab: CompiledPrefab = {
+      file: "hero.prefab.json",
+      root: 0,
+      partIds: [],
+      entities: [
+        {
+          id: "root",
+          parent: -1,
+          blueprint: defineBlueprint("hero.root", [
+            entry(Transform2D, { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1 }),
+          ]),
+          references: [],
+          relations: [],
+        },
+        {
+          id: "body",
+          parent: 0,
+          blueprint: defineBlueprint("hero.body", [
+            entry(Transform2D, { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1 }),
+            entry(Sprite, {
+              texture: 10,
+              anchorX: 0.5,
+              anchorY: 0.5,
+              tint: 0xffffff,
+              alpha: 1,
+              visible: true,
+            }),
+          ]),
+          references: [],
+          relations: [],
+        },
+        {
+          id: "hat",
+          parent: 0,
+          blueprint: defineBlueprint("hero.hat", [
+            entry(Transform2D, { x: 0, y: -20, rotation: 0, scaleX: 1, scaleY: 1 }),
+            entry(Sprite, {
+              texture: 11,
+              anchorX: 0.5,
+              anchorY: 0.5,
+              tint: 0xff0000,
+              alpha: 1,
+              visible: true,
+              zIndex: 2,
+            }),
+          ]),
+          references: [],
+          relations: [],
+        },
+      ],
+    };
+
+    const statuses = new Map<number, AssetStatus>([
+      [10, { state: "pending" }],
+      [11, { state: "pending" }],
+    ]);
+    const assetsStub = {
+      status: (h: number): AssetStatus => statuses.get(h) ?? { state: "released" },
+    };
+
+    const source = createPrefabPortraitSource(render, assetsStub);
+
+    // 1. Pending asset returns `{ status: "loading" }` without allocating any RT.
+    expect(source.resolve({ prefab: heroPrefab, width: 64, height: 64 })).toEqual({
+      status: "loading",
+    });
+    expect(fake.renderTargetCreates.length).toBe(0);
+
+    // 2. Failed asset returns `{ status: "error" }`.
+    const loadErr = new AssetLoadError({
+      kind: "texture",
+      path: "hero_body.png",
+      failures: [
+        { handle: 10, kind: "texture", path: "hero_body.png", reason: "missing texture 10" },
+      ],
+    });
+    statuses.set(10, { state: "failed", error: loadErr });
+    const failedSnap = source.resolve({ prefab: heroPrefab, width: 64, height: 64 });
+    expect(failedSnap.status).toBe("error");
+    if (failedSnap.status === "error") expect(failedSnap.error).toBe(loadErr);
+
+    // 3. Once loaded, resolve returns `{ status: "ready" }` with negative handle and queues one-shot bake.
+    render.uploadTexture(10, new Uint8Array(32 * 32 * 4), 32, 32, true);
+    render.uploadTexture(11, new Uint8Array(16 * 16 * 4), 16, 16, true);
+    statuses.set(10, { state: "loaded" });
+    statuses.set(11, { state: "loaded" });
+
+    const snap1 = source.resolve({
+      prefab: heroPrefab,
+      width: 64,
+      height: 64,
+      pixelRatio: 2,
+      padding: 4,
+      background: 0x112233,
+      backgroundAlpha: 1,
+    });
+    expect(snap1.status).toBe("ready");
+    if (snap1.status !== "ready") throw new Error("expected ready");
+
+    const { portrait } = snap1;
+    expect(isPortraitTextureHandle(portrait.textureHandle)).toBe(true);
+    expect(portrait.width).toBe(64);
+    expect(portrait.height).toBe(64);
+    expect(render.textureSize(portrait.textureHandle)).toEqual({ width: 64, height: 64 });
+    const resolvedEntry = render.resolveTexture(portrait.textureHandle);
+    expect(resolvedEntry).toBeDefined();
+    expect(resolvedEntry!.pageWidth).toBe(128);
+    expect(resolvedEntry!.pageHeight).toBe(128);
+
+    // Cache hit returns the exact same negative textureHandle without allocating a second RT.
+    const snapHit = source.resolve({
+      prefab: heroPrefab,
+      width: 64,
+      height: 64,
+      pixelRatio: 2,
+      padding: 4,
+      background: 0x112233,
+      backgroundAlpha: 1,
+    });
+    expect(snapHit.status).toBe("ready");
+    if (snapHit.status === "ready") {
+      expect(snapHit.portrait.textureHandle).toBe(portrait.textureHandle);
+      snapHit.portrait.release();
+    }
+    expect(fake.renderTargetCreates.length).toBe(1);
+
+    // First frame executes the queued offscreen bake pass before switching to main surface 0.
+    render.frame(1, 1 / 60);
+    const frame1Cmds: number[][] = [];
+    for (let i = 0; i < fake.submits[0]!.cmdCount; i++) {
+      frame1Cmds.push(
+        Array.from(
+          fake.submits[0]!.cmds.subarray(i * CMD_STRIDE_WORDS, (i + 1) * CMD_STRIDE_WORDS),
+        ),
+      );
+    }
+    expect(frame1Cmds[0]).toEqual([
+      CMD_KIND_SET_RENDER_TARGET,
+      resolvedEntry!.texId,
+      0x112233ff,
+      1,
+      0,
+      0,
+    ]);
+    // Both body (10) and hat (11) drawn into the portrait RT before returning to surface 0.
+    const surfaceSwitch = frame1Cmds.findIndex(
+      (c) => c[0] === CMD_KIND_SET_RENDER_TARGET && c[1] === 0,
+    );
+    expect(surfaceSwitch).toBeGreaterThan(2);
+    const portraitDraws = frame1Cmds
+      .slice(1, surfaceSwitch)
+      .filter((c) => c[0] === CMD_KIND_DRAW_INDEXED)
+      .map((c) => c[2]);
+    expect(portraitDraws).toEqual([10, 11]);
+
+    // Second frame does NOT re-bake the already-baked portrait!
+    render.frame(1, 1 / 60);
+    const frame2Kinds: number[] = [];
+    for (let i = 0; i < fake.submits[1]!.cmdCount; i++) {
+      frame2Kinds.push(fake.submits[1]!.cmds[i * CMD_STRIDE_WORDS]!);
+    }
+    expect(frame2Kinds).not.toContain(CMD_KIND_SET_RENDER_TARGET);
+
+    // 4. Overrides (hiding hat) + portrait outline creates a distinct cache entry and runs 2 bake passes.
+    const snapOutlined = source.resolve({
+      prefab: heroPrefab,
+      width: 64,
+      height: 64,
+      overrides: { hat: { Sprite: { visible: false } } },
+      outline: { color: 0x000000, width: 2, alpha: 1 },
+    });
+    expect(snapOutlined.status).toBe("ready");
+    if (snapOutlined.status !== "ready") throw new Error("expected outlined ready");
+    expect(snapOutlined.portrait.textureHandle).not.toBe(portrait.textureHandle);
+    const outlinedTex = render.resolveTexture(snapOutlined.portrait.textureHandle)!;
+
+    render.frame(1, 1 / 60);
+    const frame3RtCmds: number[][] = [];
+    for (let i = 0; i < fake.submits[2]!.cmdCount; i++) {
+      const cmd = Array.from(
+        fake.submits[2]!.cmds.subarray(i * CMD_STRIDE_WORDS, (i + 1) * CMD_STRIDE_WORDS),
+      );
+      if (cmd[0] === CMD_KIND_SET_RENDER_TARGET) frame3RtCmds.push(cmd);
+    }
+    // Pass 1: scratch RT (transparent), Pass 2: outlinedTex.texId, Pass 3: main surface 0.
+    expect(frame3RtCmds.length).toBe(3);
+    expect(frame3RtCmds[1]![1]).toBe(outlinedTex.texId);
+    expect(frame3RtCmds[2]![1]).toBe(0);
+
+    // 5. Invalid override reports clean error snapshot.
+    const badSnap = source.resolve({
+      prefab: heroPrefab,
+      width: 64,
+      height: 64,
+      overrides: { nonexistent: { Sprite: { visible: false } } },
+    });
+    expect(badSnap.status).toBe("error");
+
+    // 6. Bounded LRU eviction destroys oldest unreferenced RT when cache exceeds maxUnusedEntries.
+    const tinyCache = new NativePrefabPortraitCache(render, { maxUnusedEntries: 1 });
+    const hA = tinyCache.acquire({ prefab: heroPrefab, width: 32, height: 32 });
+    const hB = tinyCache.acquire({ prefab: heroPrefab, width: 48, height: 48 });
+    hA.release();
+    expect(fake.textures.has(hA.texId)).toBe(true); // kept in LRU (1 unused)
+    hB.release();
+    expect(fake.textures.has(hA.texId)).toBe(false); // evicted from LRU!
+    expect(fake.textures.has(hB.texId)).toBe(true);
+    tinyCache.dispose();
+    expect(fake.textures.has(hB.texId)).toBe(false);
+
+    // 7. Disposing NativeRender cleans up all cached portrait RTs and scratch outline RTs.
+    portrait.release();
+    snapOutlined.portrait.release();
+    render.dispose();
+    expect(fake.textures.size).toBe(0);
   });
 });

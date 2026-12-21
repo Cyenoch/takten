@@ -26,6 +26,7 @@ export {
   CMD_KIND_SCISSOR,
   CMD_KIND_SET_CUSTOM,
   CMD_KIND_SET_GLOBALS,
+  CMD_KIND_SET_RENDER_TARGET,
   CMD_KIND_SET_VIEWPORT,
   CMD_STRIDE_WORDS,
   CUSTOM_UBO_MAX_FLOATS,
@@ -36,6 +37,7 @@ export {
   GLOBALS_UBO_BYTES,
   GLOBALS_UBO_FLOATS,
   NativeBatchBuffer,
+  packRgbaU32,
   SDF_VERTEX_STRIDE_BYTES,
   SDF_VERTEX_STRIDE_FLOATS,
   SHADER_FLAG_ADDITIVE,
@@ -54,9 +56,27 @@ export {
   NativeRender,
   type NativeContributor,
   type NativeDrawItem,
+  type NativeOffscreenPass,
   type NativeRenderOptions,
   type NativeTextureEntry,
 } from "./backend";
+export {
+  createPrefabPortraitSource,
+  isPortraitTextureHandle,
+  NativePrefabPortraitCache,
+  PrefabPortraitNotReadyError,
+  type NativePrefabPortraitCacheOptions,
+  type NativePrefabPortraitHandle,
+  type PortraitFit,
+  type PortraitOutline,
+  type PortraitPadding,
+  type PrefabPortraitCacheStats,
+  type PrefabPortraitOpaqueBounds,
+  type PrefabPortraitOptions,
+  type PrefabPortraitSourceLike,
+  type PrefabPortraitSourceResult,
+  type PrefabPortraitSourceSnapshot,
+} from "./prefabPortrait";
 export { batchWgsl, GLOBALS } from "./batcher.wgsl";
 export { UI_SDF_WGSL } from "./uiSdf.wgsl";
 export { nativeParticles } from "./particles";

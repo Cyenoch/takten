@@ -321,6 +321,29 @@ pub extern "C" fn tn_upload_texture(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tn_create_render_target(
+    host: *mut Host,
+    tex_id: u32,
+    width: u32,
+    height: u32,
+) -> i32 {
+    if host.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let host = unsafe { &mut *host };
+    match host.gpu.create_render_target(tex_id, width, height) {
+        Ok(()) => {
+            host.clear_error();
+            0
+        }
+        Err(e) => {
+            host.set_error(e);
+            -2
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tn_destroy_texture(host: *mut Host, tex_id: u32) {
     if host.is_null() {
         return;

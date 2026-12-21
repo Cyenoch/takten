@@ -135,7 +135,9 @@ ${WRAP_GLSL}
 vec4 source(vec2 p) {
   vec2 mapped = uSourceRect.xy + p * uSourceRect.zw;
   vec2 w = _taktenWrapped(mapped);
-  if (any(lessThan(w, uTrimBounds.xy)) || any(greaterThan(w, uTrimBounds.zw))) {
+  if (uWrap.z > 0.5) {
+    w = clamp(w, uTrimBounds.xy, uTrimBounds.zw);
+  } else if (any(lessThan(w, uTrimBounds.xy)) || any(greaterThan(w, uTrimBounds.zw))) {
     return vec4(0.0);
   }
   vec2 trimSpan = max(uTrimBounds.zw - uTrimBounds.xy, vec2(1e-6));

@@ -1,7 +1,12 @@
-import { parseTexturePath, type AssetsApi, type LoaderBinding } from "@takten/assets";
+import {
+  parseTexturePath,
+  type AssetsApi,
+  type AssetStatus,
+  type LoaderBinding,
+} from "@takten/assets";
 import type { App } from "@takten/core";
 import { Time } from "@takten/core";
-import { entitySlot, Read, type EntityId, type World } from "@takten/ecs";
+import { entitySlot, isNullEntity, Read, type EntityId, type World } from "@takten/ecs";
 import { logger } from "@takten/log";
 import { mat2d } from "@takten/math";
 import { PlatformError, type PlatformApi } from "@takten/platform";
@@ -11,12 +16,15 @@ import {
   DEFAULT_LAYERS,
   loadShader,
   Material,
+  PostShader,
+  qualityLevel,
   readShaderParamsInto,
   RenderBase,
   shaderParamSize,
   showsLayer,
   SortOrigin,
   TextureWrap,
+  worldOfCamera,
   type CanvasHandle,
   type CanvasTexture,
   type CanvasTextureOptions,
@@ -27,6 +35,7 @@ import {
   type TextureSize,
   type View,
 } from "@takten/render";
+import type { CompiledPrefab, PrefabShape } from "@takten/scene/runtime";
 import {
   createFlashOf,
   Flash2D,
@@ -50,6 +59,7 @@ import {
   BUILTIN_SHADER_UI_SDF,
   FIRST_CUSTOM_SHADER_ID,
   NativeBatchBuffer,
+  packRgbaU32,
   SHADER_FLAG_ADDITIVE,
   SHADER_FLAG_BLEND_MULTIPLY,
   SHADER_FLAG_BLEND_SCREEN,
@@ -59,6 +69,11 @@ import {
 } from "./batch";
 import { batchWgsl } from "./batcher.wgsl";
 import { buildCustomFragmentGlsl, customShaderFlagsForBlend } from "./customShader";
+import {
+  NativePrefabPortraitCache,
+  type NativePrefabPortraitHandle,
+  type PrefabPortraitOptions,
+} from "./prefabPortrait";
 import { UI_SDF_WGSL } from "./uiSdf.wgsl";
 
 const log = logger("render-native");
@@ -115,6 +130,27 @@ export interface NativeDrawItem {
 export interface NativeContributor {
   collect(alpha: number, realDt: number, emit: (item: NativeDrawItem) => void): void;
   dispose?(): void;
+}
+
+export interface NativeOffscreenPass {
+  /** Emits one or more offscreen render passes into `batch`; returns number of GPU passes emitted. */
+  emit(batch: NativeBatchBuffer, render: NativeRender): number;
+}
+
+interface PostTargetSlot {
+  readonly texId: number;
+  width: number;
+  height: number;
+  entry: NativeTextureEntry;
+}
+
+interface ActiveViewPost {
+  readonly camWorld: World;
+  readonly camera: EntityId;
+  readonly shaderDef: ShaderDef;
+  readonly shaderId: number;
+  readonly mapHandle: number;
+  readonly target: NativeTextureEntry;
 }
 
 interface SpriteRecord {
@@ -182,13 +218,19 @@ export class NativeRender extends RenderBase {
   private readonly world: World;
   private readonly batch = new NativeBatchBuffer(1024, 128);
   private readonly textures = new Map<number, NativeTextureEntry>();
+  private readonly portraitTextures = new Map<number, NativeTextureEntry>();
   private readonly pages = new Map<string, PageEntry>();
   private readonly pageInflight = new Map<string, Promise<PageEntry>>();
   private readonly drawnPartsCache: DrawnPart[] = [];
   private readonly contributors: NativeContributor[] = [];
+  private readonly pendingOffscreenPasses: NativeOffscreenPass[] = [];
+  private readonly postTargets: (PostTargetSlot | undefined)[] = [];
   private readonly frameWorldItems: NativeDrawItem[] = [];
   private readonly frameScreenItems: NativeDrawItem[] = [];
   private readonly viewUboOffsets: number[] = [];
+  private readonly postRtUboOffsets: number[] = [];
+  private readonly postQuadUboOffsets: number[] = [];
+  private readonly viewPosts: (ActiveViewPost | undefined)[] = [];
 
   private readonly worldSpritePool: SpriteRecord[] = [];
   private readonly presSpritePool: SpriteRecord[] = [];
@@ -201,8 +243,10 @@ export class NativeRender extends RenderBase {
   private readbackBuf = new Uint8Array(0);
   private pngReadbackBuf = new Uint8Array(256 * 1024);
 
+  private assetsApi: Pick<AssetsApi, "status"> | undefined;
   private textureAssets: LoaderBinding<NativeTextureEntry> | undefined;
   private shaderAssets: LoaderBinding<ShaderDef> | undefined;
+  private _prefabPortraits: NativePrefabPortraitCache | undefined;
   private readonly customShaderIds = new Map<string, number>();
   private readonly failedShaders = new Set<string>();
   private nextCustomShaderId = FIRST_CUSTOM_SHADER_ID;
@@ -253,6 +297,108 @@ export class NativeRender extends RenderBase {
       const idx = this.contributors.indexOf(contributor);
       if (idx >= 0) this.contributors.splice(idx, 1);
     };
+  }
+
+  /** Enqueues a one-shot offscreen bake pass to run at the start of the next `frame()`. */
+  enqueueOffscreenPass(pass: NativeOffscreenPass): void {
+    this.pendingOffscreenPasses.push(pass);
+  }
+
+  /** Allocates a fresh offscreen GPU render-target texture (`texId >= 2`). */
+  createRenderTarget(
+    pixelWidth: number,
+    pixelHeight: number,
+    logicalWidth = pixelWidth,
+    logicalHeight = pixelHeight,
+  ): number {
+    const texId = this.nextTexId++;
+    this.ensureRenderTarget(texId, pixelWidth, pixelHeight, logicalWidth, logicalHeight);
+    return texId;
+  }
+
+  /** Creates or resizes an offscreen GPU render-target texture under `texId` (`>= 2`). */
+  ensureRenderTarget(
+    texId: number,
+    pixelWidth: number,
+    pixelHeight: number,
+    logicalWidth = pixelWidth,
+    logicalHeight = pixelHeight,
+  ): NativeTextureEntry {
+    if (!this.bindings.createRenderTarget) {
+      throw new Error(
+        "[render-native] native bindings do not export tn_create_render_target for offscreen RenderTarget",
+      );
+    }
+    const pw = Math.max(1, Math.round(pixelWidth));
+    const ph = Math.max(1, Math.round(pixelHeight));
+    const rc = this.bindings.createRenderTarget(this.hostPtr, texId, pw, ph);
+    if (rc < 0) {
+      throw new Error(
+        `[render-native] createRenderTarget(${texId}, ${pw}x${ph}) failed (code ${rc}): ${this.host?.lastError() ?? ""}`,
+      );
+    }
+    const entry: NativeTextureEntry = {
+      texId,
+      width: logicalWidth,
+      height: logicalHeight,
+      frameWidth: logicalWidth,
+      frameHeight: logicalHeight,
+      trimX: 0,
+      trimY: 0,
+      u0: 0,
+      v0: 0,
+      u1: 1,
+      v1: 1,
+      pageWidth: pw,
+      pageHeight: ph,
+    };
+    this.textures.set(texId, entry);
+    return entry;
+  }
+
+  /** Registers a negative portrait texture handle so UI `Image` and `Sprite` resolve it cleanly. */
+  registerPortraitTexture(handle: number, entry: NativeTextureEntry): void {
+    this.portraitTextures.set(handle, entry);
+  }
+
+  /** Unregisters a negative portrait texture handle on cache eviction or disposal. */
+  unregisterPortraitTexture(handle: number): void {
+    this.portraitTextures.delete(handle);
+  }
+
+  /** Returns the asset loading status from the bound `AssetsApi`, if any. */
+  getAssetStatus(handle: number): AssetStatus | undefined {
+    return this.assetsApi?.status(handle);
+  }
+
+  get prefabPortraitCache(): NativePrefabPortraitCache {
+    this._prefabPortraits ??= new NativePrefabPortraitCache(this);
+    return this._prefabPortraits;
+  }
+
+  /** Renders or acquires a ref-counted offscreen portrait texture for a compiled prefab. */
+  acquirePrefabPortrait<TShape = PrefabShape>(
+    options: PrefabPortraitOptions<TShape>,
+  ): NativePrefabPortraitHandle {
+    return this.prefabPortraitCache.acquire(options);
+  }
+
+  /** Convenience alias for `acquirePrefabPortrait`. */
+  renderPrefabPortrait<TShape = PrefabShape>(
+    options: PrefabPortraitOptions<TShape>,
+  ): NativePrefabPortraitHandle {
+    return this.prefabPortraitCache.acquire(options);
+  }
+
+  invalidatePrefabPortrait(keyOrHandle: string | number): boolean {
+    if (!this._prefabPortraits) return false;
+    return typeof keyOrHandle === "number"
+      ? this._prefabPortraits.invalidateHandle(keyOrHandle)
+      : this._prefabPortraits.invalidate(keyOrHandle);
+  }
+
+  invalidatePrefabPortraitsFor(prefabOrFile: string | CompiledPrefab): number {
+    return this._prefabPortraits?.invalidateByPrefab(prefabOrFile) ?? 0;
   }
 
   /** Registers built-in WGSL sprite/mesh/additive/UI-SDF pipelines with `libtakten_native`. */
@@ -360,6 +506,7 @@ export class NativeRender extends RenderBase {
     time: number,
     params?: Float32Array,
     paramCount = 0,
+    clampEdge = false,
   ): void {
     const t = tex ?? this.textures.get(WHITE_TEX_ID)!;
     const m = mapTex ?? this.textures.get(WHITE_TEX_ID)!;
@@ -408,6 +555,7 @@ export class NativeRender extends RenderBase {
       wrapY,
       params,
       paramCount,
+      clampEdge,
     );
     batch.setCustom(uboOffset, m.texId);
   }
@@ -472,9 +620,10 @@ export class NativeRender extends RenderBase {
     }
   }
 
-  /** Resolves an asset handle or direct texture ID to its GPU texture + UV sub-rectangle. */
+  /** Resolves an asset handle, negative portrait handle, or direct texture ID to its GPU texture. */
   resolveTexture(handle: number): NativeTextureEntry | undefined {
     if (handle === 0) return undefined;
+    if (handle < 0) return this.portraitTextures.get(handle);
     const fromAssets = this.textureAssets?.get(handle);
     if (fromAssets !== undefined) return fromAssets;
     return this.textures.get(handle);
@@ -489,6 +638,7 @@ export class NativeRender extends RenderBase {
     assets: AssetsApi,
     platform: Pick<PlatformApi, "loadImage" | "texturePath" | "fetchText">,
   ): void {
+    this.assetsApi = assets;
     this.shaderAssets = assets.setLoader<ShaderDef, unknown>("shader", {
       load: (path) => loadShader(path, (url) => platform.fetchText(url)),
       unload: () => {},
@@ -1074,6 +1224,36 @@ export class NativeRender extends RenderBase {
     return count;
   }
 
+  private ensurePostTarget(
+    viewIndex: number,
+    pixelW: number,
+    pixelH: number,
+    logicalW: number,
+    logicalH: number,
+  ): NativeTextureEntry {
+    const pw = Math.max(1, Math.round(pixelW));
+    const ph = Math.max(1, Math.round(pixelH));
+    let slot = this.postTargets[viewIndex];
+    if (!slot) {
+      const texId = this.nextTexId++;
+      const entry = this.ensureRenderTarget(texId, pw, ph, logicalW, logicalH);
+      slot = { texId, width: pw, height: ph, entry };
+      this.postTargets[viewIndex] = slot;
+      return entry;
+    }
+    if (
+      slot.width !== pw ||
+      slot.height !== ph ||
+      slot.entry.width !== logicalW ||
+      slot.entry.height !== logicalH
+    ) {
+      slot.entry = this.ensureRenderTarget(slot.texId, pw, ph, logicalW, logicalH);
+      slot.width = pw;
+      slot.height = ph;
+    }
+    return slot.entry;
+  }
+
   frame(alpha: number, realDt: number): void {
     if (this.disposed) return;
 
@@ -1082,6 +1262,9 @@ export class NativeRender extends RenderBase {
 
     const { width, height, pixelRatio } = this.size;
     const batch = this.batch;
+    const elapsedTime = this.world.hasResource(Time)
+      ? this.world.resource(Time).elapsed + alpha * this.app.stepDt
+      : 0;
 
     const worldItems = this.frameWorldItems;
     const screenItems = this.frameScreenItems;
@@ -1128,42 +1311,218 @@ export class NativeRender extends RenderBase {
     const fullPxH = Math.max(1, Math.round(height * pixelRatio));
     const multiView = views.length > 1;
 
-    const emitPass = () => {
+    // Resolve active per-camera PostShader effects (zero RT allocation when absent or disabled).
+    const viewPosts = this.viewPosts;
+    viewPosts.length = 0;
+    let anyPost = false;
+    if (this.bindings.createRenderTarget !== undefined) {
+      const tierLevel = qualityLevel(this.quality);
+      for (let vi = 0; vi < views.length; vi++) {
+        viewPosts.push(undefined);
+        const view = views[vi]!;
+        const cam = view.camera;
+        if (isNullEntity(cam)) continue;
+        const camWorld = worldOfCamera(view, this.world);
+        if (!camWorld.isAlive(cam) || !camWorld.has(cam, PostShader)) continue;
+        let shaderHandle = 0;
+        let mapHandle = 0;
+        camWorld.read(cam, PostShader, (p) => {
+          if (p.enabled && p.shader > 0 && tierLevel >= p.minQuality) {
+            shaderHandle = p.shader;
+            mapHandle = p.map;
+          }
+        });
+        if (shaderHandle === 0) continue;
+        const def = this.resolveShader(shaderHandle);
+        if (!def) continue;
+        const shaderId = this.compileCustomShader(def, BlendMode.Normal);
+        if (shaderId === 0) continue;
+        const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
+        const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+        const target = this.ensurePostTarget(vi, vw, vh, view.viewport.width, view.viewport.height);
+        viewPosts[vi] = {
+          camWorld,
+          camera: cam,
+          shaderDef: def,
+          shaderId,
+          mapHandle,
+          target,
+        };
+        anyPost = true;
+      }
+    }
+
+    const mainClearRgba = packRgbaU32(views[0]!.clearColor, 1);
+
+    const emitPass = (): number => {
+      let passCount = 0;
       batch.reset();
       this.drawnPartsCache.length = 0;
 
-      // Allocate dynamic UBO slots: slot 0..views-1 for world views, last slot for screen-space layers.
+      const hasOffscreenBakes = this.pendingOffscreenPasses.length > 0;
+
+      // Allocate dynamic UBO slots: world views (and post-RT/fullscreen quads) + screen-space UI.
       this.viewUboOffsets.length = 0;
+      this.postRtUboOffsets.length = 0;
+      this.postQuadUboOffsets.length = 0;
       for (let i = 0; i < views.length; i++) {
         const v = views[i]!;
-        this.viewUboOffsets.push(batch.pushGlobals(v.viewport.width, v.viewport.height, v.matrix));
+        if (viewPosts[i]) {
+          const rtMatrix =
+            v.viewport.x !== 0 || v.viewport.y !== 0
+              ? {
+                  a: v.matrix.a,
+                  b: v.matrix.b,
+                  c: v.matrix.c,
+                  d: v.matrix.d,
+                  tx: v.matrix.tx - v.viewport.x,
+                  ty: v.matrix.ty - v.viewport.y,
+                }
+              : v.matrix;
+          this.viewUboOffsets.push(0);
+          this.postRtUboOffsets.push(
+            batch.pushGlobals(v.viewport.width, v.viewport.height, rtMatrix),
+          );
+          this.postQuadUboOffsets.push(batch.pushGlobals(v.viewport.width, v.viewport.height));
+        } else {
+          this.viewUboOffsets.push(
+            batch.pushGlobals(v.viewport.width, v.viewport.height, v.matrix),
+          );
+          this.postRtUboOffsets.push(0);
+          this.postQuadUboOffsets.push(0);
+        }
       }
       const screenUbo = batch.pushGlobals(width, height);
+
+      // 0. Queued one-shot offscreen bake passes (e.g., PrefabPortrait) before world & UI.
+      for (let i = 0; i < this.pendingOffscreenPasses.length; i++) {
+        passCount += this.pendingOffscreenPasses[i]!.emit(batch, this);
+      }
+
+      let onSurface = !hasOffscreenBakes && !anyPost;
+      let surfaceCleared = onSurface;
+      if (onSurface) {
+        passCount += 1;
+      }
+
+      const switchToSurface = () => {
+        if (onSurface) return;
+        batch.setRenderTarget(0, surfaceCleared ? 0 : mainClearRgba, !surfaceCleared);
+        onSurface = true;
+        surfaceCleared = true;
+        passCount += 1;
+      };
 
       // 1. World views (camera space)
       for (let vi = 0; vi < views.length; vi++) {
         const view = views[vi]!;
-        batch.setGlobals(this.viewUboOffsets[vi]!);
-        if (multiView) {
-          const vx = Math.round(view.viewport.x * pixelRatio);
-          const vy = Math.round(view.viewport.y * pixelRatio);
-          const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
-          const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
-          batch.setViewport(vx, vy, vw, vh);
-          batch.pushScissor(vx, vy, vw, vh);
-        }
-        for (let i = 0; i < worldItems.length; i++) {
-          const item = worldItems[i]!;
-          if (!showsLayer(view, item.layer)) continue;
-          item.emit(batch, this, view);
-        }
-        if (multiView) {
-          batch.clearScissor();
+        const post = viewPosts[vi];
+        if (post) {
+          // 1a. Render world items into offscreen scene RenderTarget.
+          batch.setRenderTarget(post.target.texId, packRgbaU32(view.clearColor, 1), true);
+          onSurface = false;
+          passCount += 1;
+          batch.setGlobals(this.postRtUboOffsets[vi]!);
+          for (let i = 0; i < worldItems.length; i++) {
+            const item = worldItems[i]!;
+            if (!showsLayer(view, item.layer)) continue;
+            item.emit(batch, this, view);
+          }
+
+          // 1b. Composite scene RenderTarget onto main swapchain surface through PostShader.
+          switchToSurface();
+          if (multiView) {
+            const vx = Math.round(view.viewport.x * pixelRatio);
+            const vy = Math.round(view.viewport.y * pixelRatio);
+            const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
+            const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+            batch.setViewport(vx, vy, vw, vh);
+            batch.pushScissor(vx, vy, vw, vh);
+          }
+          batch.setGlobals(this.postQuadUboOffsets[vi]!);
+
+          const needed = shaderParamSize(post.shaderDef);
+          if (needed > this.paramScratch.length) {
+            this.paramScratch = new Float32Array(Math.max(needed, this.paramScratch.length * 2));
+          }
+          const paramCount = readShaderParamsInto(
+            post.camWorld,
+            post.camera,
+            PostShader,
+            post.shaderDef,
+            this.paramScratch,
+          );
+          const mapTex = post.mapHandle !== 0 ? this.resolveTexture(post.mapHandle) : undefined;
+          this.bindCustomMaterial(
+            batch,
+            post.target,
+            mapTex,
+            TextureWrap.Clamp,
+            TextureWrap.Clamp,
+            0,
+            view.viewport.width,
+            view.viewport.height,
+            elapsedTime,
+            this.paramScratch,
+            paramCount,
+            true,
+          );
+          const qw = view.viewport.width;
+          const qh = view.viewport.height;
+          batch.pushQuad(
+            0,
+            0,
+            qw,
+            0,
+            qw,
+            qh,
+            0,
+            qh,
+            0,
+            0,
+            1,
+            0,
+            1,
+            1,
+            0,
+            1,
+            1,
+            1,
+            1,
+            1,
+            post.shaderId,
+            post.target.texId,
+            0,
+            0,
+          );
+          if (multiView) {
+            batch.clearScissor();
+          }
+        } else {
+          switchToSurface();
+          batch.setGlobals(this.viewUboOffsets[vi]!);
+          if (multiView) {
+            const vx = Math.round(view.viewport.x * pixelRatio);
+            const vy = Math.round(view.viewport.y * pixelRatio);
+            const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
+            const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+            batch.setViewport(vx, vy, vw, vh);
+            batch.pushScissor(vx, vy, vw, vh);
+          }
+          for (let i = 0; i < worldItems.length; i++) {
+            const item = worldItems[i]!;
+            if (!showsLayer(view, item.layer)) continue;
+            item.emit(batch, this, view);
+          }
+          if (multiView) {
+            batch.clearScissor();
+          }
         }
       }
 
-      // 2. Screen-space layers (UI, screen overlays)
+      // 2. Screen-space layers (UI, screen overlays) rendered on surface above PostShader.
       if (screenItems.length > 0) {
+        switchToSurface();
         if (multiView) {
           batch.setViewport(0, 0, fullPxW, fullPxH);
         }
@@ -1172,14 +1531,16 @@ export class NativeRender extends RenderBase {
           screenItems[i]!.emit(batch, this, undefined);
         }
       }
+      return passCount;
     };
 
     const genBefore = this.host?.atlasGeneration();
-    emitPass();
+    let passCount = emitPass();
     // If the glyph atlas wrapped mid-frame, reset and re-emit once so every text quad uses post-wrap UVs.
     if (genBefore !== undefined && this.host && this.host.atlasGeneration() !== genBefore) {
-      emitPass();
+      passCount = emitPass();
     }
+    this.pendingOffscreenPasses.length = 0;
 
     const clear = views[0]!.clearColor;
     const clearR = ((clear >>> 16) & 0xff) / 255;
@@ -1196,7 +1557,7 @@ export class NativeRender extends RenderBase {
     if (this.collecting) {
       this.stats.draws = batch.drawCalls;
       this.stats.vertices = batch.indexCount;
-      this.stats.passes = 1;
+      this.stats.passes = passCount;
       this.stats.uploadBytes = batch.activeUboBytes + batch.vertexBytes + batch.indexBytes;
       this.stats.drawn = drawnCount + screenItems.length;
     }
@@ -1209,8 +1570,14 @@ export class NativeRender extends RenderBase {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this._prefabPortraits?.dispose();
+    this._prefabPortraits = undefined;
     for (const c of this.contributors) c.dispose?.();
     this.contributors.length = 0;
+    this.pendingOffscreenPasses.length = 0;
+    this.postTargets.length = 0;
+    this.viewPosts.length = 0;
+    this.portraitTextures.clear();
     for (const texId of this.textures.keys()) {
       if (texId >= 2) this.bindings.destroyTexture(this.hostPtr, texId);
     }

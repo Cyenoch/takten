@@ -46,6 +46,7 @@ pub const CMD_CLEAR_SCISSOR: u32 = 2;
 pub const CMD_SET_GLOBALS: u32 = 3;
 pub const CMD_SET_VIEWPORT: u32 = 4;
 pub const CMD_SET_CUSTOM: u32 = 5;
+pub const CMD_SET_RENDER_TARGET: u32 = 6;
 
 const VERTEX_STRIDE_STD: u64 = 48;
 const VERTEX_STRIDE_FLASH: u64 = 64;
@@ -119,6 +120,11 @@ pub enum DrawCmd {
         byte_offset: u32,
         map_tex_id: u32,
     },
+    SetRenderTarget {
+        tex_id: u32,
+        clear_rgba: u32,
+        should_clear: bool,
+    },
 }
 
 pub fn decode_cmd(words: [u32; 6]) -> Result<DrawCmd, String> {
@@ -150,8 +156,118 @@ pub fn decode_cmd(words: [u32; 6]) -> Result<DrawCmd, String> {
             byte_offset: words[1],
             map_tex_id: words[2],
         }),
+        CMD_SET_RENDER_TARGET => Ok(DrawCmd::SetRenderTarget {
+            tex_id: words[1],
+            clear_rgba: words[2],
+            should_clear: words[3] != 0,
+        }),
         other => Err(format!("unknown frame command kind: {other}")),
     }
+}
+
+/// Unpacks a `0xRRGGBBAA` integer into a `wgpu::Color`.
+pub fn color_from_rgba_u32(rgba: u32) -> Color {
+    Color {
+        r: ((rgba >> 24) & 0xff) as f64 / 255.0,
+        g: ((rgba >> 16) & 0xff) as f64 / 255.0,
+        b: ((rgba >> 8) & 0xff) as f64 / 255.0,
+        a: (rgba & 0xff) as f64 / 255.0,
+    }
+}
+
+/// Clamps a viewport rectangle to the active render target dimensions `(target_w, target_h)`.
+/// Returns `None` if the viewport or target has zero extent.
+pub fn clamp_viewport(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    if w == 0 || h == 0 || target_w == 0 || target_h == 0 {
+        return None;
+    }
+    let vx = x.min(target_w.saturating_sub(1)) as f32;
+    let vy = y.min(target_h.saturating_sub(1)) as f32;
+    let vw = (w as f32).min((target_w as f32) - vx).max(1.0);
+    let vh = (h as f32).min((target_h as f32) - vy).max(1.0);
+    Some((vx, vy, vw, vh))
+}
+
+/// One sequential `wgpu::RenderPass` planned from a frame command stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PassSpec {
+    /// `0` targets the main swapchain surface; non-zero targets an offscreen `RenderTarget`.
+    pub target_tex_id: u32,
+    /// `Some(color)` uses `LoadOp::Clear(color)`; `None` uses `LoadOp::Load`.
+    pub clear: Option<Color>,
+    pub cmd_start: usize,
+    pub cmd_end: usize,
+}
+
+/// Partitions a flat command stream into sequential render passes split at `SetRenderTarget`.
+///
+/// If the stream does not begin with `SetRenderTarget`, an initial pass targeting the main
+/// surface (`0`) cleared with `default_clear` is opened. If no pass in the stream targets
+/// the main surface (`0`), a final clear pass on `0` is appended so the swapchain is never
+/// left undefined.
+pub fn plan_render_passes(cmds: &[DrawCmd], default_clear: Color) -> Vec<PassSpec> {
+    if cmds.is_empty() {
+        return vec![PassSpec {
+            target_tex_id: 0,
+            clear: Some(default_clear),
+            cmd_start: 0,
+            cmd_end: 0,
+        }];
+    }
+
+    let mut passes = Vec::new();
+    let mut current: Option<PassSpec> = match cmds[0] {
+        DrawCmd::SetRenderTarget { .. } => None,
+        _ => Some(PassSpec {
+            target_tex_id: 0,
+            clear: Some(default_clear),
+            cmd_start: 0,
+            cmd_end: 0,
+        }),
+    };
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        if let DrawCmd::SetRenderTarget {
+            tex_id,
+            clear_rgba,
+            should_clear,
+        } = *cmd
+        {
+            if let Some(mut prev) = current.take() {
+                prev.cmd_end = i;
+                passes.push(prev);
+            }
+            current = Some(PassSpec {
+                target_tex_id: tex_id,
+                clear: should_clear.then(|| color_from_rgba_u32(clear_rgba)),
+                cmd_start: i + 1,
+                cmd_end: cmds.len(),
+            });
+        }
+    }
+
+    if let Some(mut last) = current {
+        last.cmd_end = cmds.len();
+        passes.push(last);
+    }
+
+    if !passes.iter().any(|p| p.target_tex_id == 0) {
+        passes.push(PassSpec {
+            target_tex_id: 0,
+            clear: Some(default_clear),
+            cmd_start: cmds.len(),
+            cmd_end: cmds.len(),
+        });
+    }
+
+    passes
 }
 
 /// Clamps a scissor rectangle to the render target dimensions `(target_w, target_h)`.
@@ -195,10 +311,12 @@ impl HasDisplayHandle for OwnedDisplay {
 
 struct TextureEntry {
     texture: Texture,
+    view: wgpu::TextureView,
     bind_group: BindGroup,
     width: u32,
     height: u32,
     linear: bool,
+    is_render_target: bool,
 }
 
 fn select_present_mode(caps: &SurfaceCapabilities, requested: u32) -> PresentMode {
@@ -495,10 +613,12 @@ impl GpuState {
             GLYPH_ATLAS_TEX_ID,
             TextureEntry {
                 texture,
+                view,
                 bind_group,
                 width: GLYPH_ATLAS_SIZE,
                 height: GLYPH_ATLAS_SIZE,
                 linear: true,
+                is_render_target: false,
             },
         );
         self.clear_glyph_atlas()
@@ -855,7 +975,9 @@ impl GpuState {
         let reuse = self
             .textures
             .get(&tex_id)
-            .is_some_and(|e| e.width == width && e.height == height && e.linear == linear);
+            .is_some_and(|e| {
+                !e.is_render_target && e.width == width && e.height == height && e.linear == linear
+            });
 
         if !reuse {
             let texture = self.device.create_texture(&TextureDescriptor {
@@ -897,10 +1019,12 @@ impl GpuState {
                 tex_id,
                 TextureEntry {
                     texture,
+                    view,
                     bind_group,
                     width,
                     height,
                     linear,
+                    is_render_target: false,
                 },
             );
         }
@@ -988,6 +1112,87 @@ impl GpuState {
         Ok((w, h))
     }
 
+    /// Allocates or resizes an offscreen render-target texture matching the swapchain format
+    /// so every existing pipeline renders into it directly, and registers its bind group so
+    /// subsequent passes can sample it via `tex_id` just like a regular texture.
+    pub fn create_render_target(
+        &mut self,
+        tex_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if tex_id == WHITE_TEX_ID || tex_id == GLYPH_ATLAS_TEX_ID {
+            return Err(format!(
+                "render target cannot overwrite reserved texture id {tex_id}"
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "render target {tex_id} dimensions must be > 0 (got {width}x{height})"
+            ));
+        }
+        let reuse = self
+            .textures
+            .get(&tex_id)
+            .is_some_and(|e| e.is_render_target && e.width == width && e.height == height);
+        if reuse {
+            return Ok(());
+        }
+
+        let error_scope = self.device.push_error_scope(ErrorFilter::Validation);
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: Some("takten_render_target"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: self.config.format,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("takten_render_target_bg"),
+            layout: &self.tex_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        if let Some(err) = pollster::block_on(error_scope.pop()) {
+            return Err(format!(
+                "render target {tex_id} ({width}x{height}) creation failed: {err}"
+            ));
+        }
+
+        self.textures.insert(
+            tex_id,
+            TextureEntry {
+                texture,
+                view,
+                bind_group,
+                width,
+                height,
+                linear: true,
+                is_render_target: true,
+            },
+        );
+        Ok(())
+    }
+
     pub fn destroy_texture(&mut self, tex_id: u32) {
         if tex_id == WHITE_TEX_ID || tex_id == GLYPH_ATLAS_TEX_ID {
             return;
@@ -998,157 +1203,227 @@ impl GpuState {
     fn encode_commands(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        target_view: &wgpu::TextureView,
-        target_w: u32,
-        target_h: u32,
+        surface_view: &wgpu::TextureView,
+        surface_w: u32,
+        surface_h: u32,
         clear: Color,
         cmds: &[DrawCmd],
         vtx_len: u64,
         idx_len: u64,
     ) {
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("takten_frame_pass"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(clear),
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
-        });
-
-        let mut empty_scissor = false;
-        let mut bound_shader: Option<u32> = None;
-        let mut bound_tex: Option<u32> = None;
-        let mut bound_vtx_offset: u64 = u64::MAX;
+        let passes = plan_render_passes(cmds, clear);
         let mut globals_offset: u32 = 0;
         let mut custom_offset: u32 = 0;
         let mut custom_map_tex: u32 = WHITE_TEX_ID;
-        let mut bound_custom_offset: Option<u32> = None;
-        let mut bound_custom_map: Option<u32> = None;
 
-        if vtx_len > 0 && idx_len > 0 {
-            pass.set_bind_group(0, &self.globals_bg, &[0]);
-            pass.set_vertex_buffer(0, self.vtx_buf.slice(0..vtx_len));
-            bound_vtx_offset = 0;
-            pass.set_index_buffer(self.idx_buf.slice(0..idx_len), IndexFormat::Uint32);
-        }
-
-        for cmd in cmds {
-            match *cmd {
-                DrawCmd::ClearScissor => {
-                    empty_scissor = false;
-                    pass.set_scissor_rect(0, 0, target_w, target_h);
+        for spec in passes {
+            let pass_cmds = &cmds[spec.cmd_start..spec.cmd_end];
+            let (pass_view, current_target_w, current_target_h) = if spec.target_tex_id == 0 {
+                (surface_view, surface_w, surface_h)
+            } else {
+                match self.textures.get(&spec.target_tex_id) {
+                    Some(entry) if entry.is_render_target => {
+                        (&entry.view, entry.width, entry.height)
+                    }
+                    _ => {
+                        // Missing or non-render-target texture: preserve state commands and skip draw.
+                        for cmd in pass_cmds {
+                            match *cmd {
+                                DrawCmd::SetGlobals { byte_offset } => {
+                                    if byte_offset as u64 + DEFAULT_GLOBALS_BYTES
+                                        <= self.globals_cap_bytes
+                                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                                    {
+                                        globals_offset = byte_offset;
+                                    }
+                                }
+                                DrawCmd::SetCustom {
+                                    byte_offset,
+                                    map_tex_id,
+                                } => {
+                                    if byte_offset as u64 + CUSTOM_UBO_BYTES
+                                        <= self.globals_cap_bytes
+                                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                                    {
+                                        custom_offset = byte_offset;
+                                    }
+                                    custom_map_tex = map_tex_id;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
                 }
-                DrawCmd::Scissor { x, y, w, h } => match clamp_scissor(x, y, w, h, target_w, target_h) {
-                    Some((cx, cy, cw, ch)) => {
+            };
+
+            let load = match spec.clear {
+                Some(color) => LoadOp::Clear(color),
+                None => LoadOp::Load,
+            };
+
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some(if spec.target_tex_id == 0 {
+                    "takten_frame_pass"
+                } else {
+                    "takten_offscreen_pass"
+                }),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: pass_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load,
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+
+            let mut empty_scissor = false;
+            let mut bound_shader: Option<u32> = None;
+            let mut bound_tex: Option<u32> = None;
+            let mut bound_vtx_offset: u64 = u64::MAX;
+            let mut bound_custom_offset: Option<u32> = None;
+            let mut bound_custom_map: Option<u32> = None;
+
+            if vtx_len > 0 && idx_len > 0 {
+                pass.set_bind_group(0, &self.globals_bg, &[globals_offset]);
+                pass.set_vertex_buffer(0, self.vtx_buf.slice(0..vtx_len));
+                bound_vtx_offset = 0;
+                pass.set_index_buffer(self.idx_buf.slice(0..idx_len), IndexFormat::Uint32);
+            }
+
+            for cmd in pass_cmds {
+                match *cmd {
+                    DrawCmd::SetRenderTarget { .. } => {}
+                    DrawCmd::ClearScissor => {
                         empty_scissor = false;
-                        pass.set_scissor_rect(cx, cy, cw, ch);
+                        pass.set_scissor_rect(0, 0, current_target_w, current_target_h);
                     }
-                    None => {
-                        empty_scissor = true;
-                    }
-                },
-                DrawCmd::SetGlobals { byte_offset } => {
-                    if byte_offset as u64 + DEFAULT_GLOBALS_BYTES <= self.globals_cap_bytes
-                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
-                    {
-                        globals_offset = byte_offset;
-                        if vtx_len > 0 && idx_len > 0 {
-                            pass.set_bind_group(0, &self.globals_bg, &[globals_offset]);
+                    DrawCmd::Scissor { x, y, w, h } => {
+                        match clamp_scissor(x, y, w, h, current_target_w, current_target_h) {
+                            Some((cx, cy, cw, ch)) => {
+                                empty_scissor = false;
+                                pass.set_scissor_rect(cx, cy, cw, ch);
+                            }
+                            None => {
+                                empty_scissor = true;
+                            }
                         }
                     }
-                }
-                DrawCmd::SetViewport { x, y, w, h } => {
-                    if w > 0 && h > 0 {
-                        let vx = x.min(target_w.saturating_sub(1)) as f32;
-                        let vy = y.min(target_h.saturating_sub(1)) as f32;
-                        let vw = (w as f32).min((target_w as f32) - vx).max(1.0);
-                        let vh = (h as f32).min((target_h as f32) - vy).max(1.0);
-                        pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                    DrawCmd::SetGlobals { byte_offset } => {
+                        if byte_offset as u64 + DEFAULT_GLOBALS_BYTES <= self.globals_cap_bytes
+                            && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                        {
+                            globals_offset = byte_offset;
+                            if vtx_len > 0 && idx_len > 0 {
+                                pass.set_bind_group(0, &self.globals_bg, &[globals_offset]);
+                            }
+                        }
                     }
-                }
-                DrawCmd::SetCustom {
-                    byte_offset,
-                    map_tex_id,
-                } => {
-                    if byte_offset as u64 + CUSTOM_UBO_BYTES <= self.globals_cap_bytes
-                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
-                    {
-                        custom_offset = byte_offset;
+                    DrawCmd::SetViewport { x, y, w, h } => {
+                        if let Some((vx, vy, vw, vh)) =
+                            clamp_viewport(x, y, w, h, current_target_w, current_target_h)
+                        {
+                            pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                        }
                     }
-                    custom_map_tex = map_tex_id;
-                }
-                DrawCmd::DrawIndexed {
-                    shader_id,
-                    tex_id,
-                    first_index,
-                    index_count,
-                    vertex_offset,
-                } => {
-                    if empty_scissor || index_count == 0 || vtx_len == 0 || idx_len == 0 {
-                        continue;
+                    DrawCmd::SetCustom {
+                        byte_offset,
+                        map_tex_id,
+                    } => {
+                        if byte_offset as u64 + CUSTOM_UBO_BYTES <= self.globals_cap_bytes
+                            && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                        {
+                            custom_offset = byte_offset;
+                        }
+                        custom_map_tex = map_tex_id;
                     }
-                    let Some(entry) = self.pipelines.get(&shader_id) else {
-                        continue;
-                    };
-                    if bound_shader != Some(shader_id) {
-                        pass.set_pipeline(&entry.pipeline);
-                        bound_shader = Some(shader_id);
-                        bound_tex = None;
-                        bound_custom_offset = None;
-                        bound_custom_map = None;
-                    }
-                    if entry.is_sdf {
-                        let vtx_byte_off = (vertex_offset.max(0)) as u64;
-                        if vtx_byte_off >= vtx_len {
+                    DrawCmd::DrawIndexed {
+                        shader_id,
+                        tex_id,
+                        first_index,
+                        index_count,
+                        vertex_offset,
+                    } => {
+                        if empty_scissor || index_count == 0 || vtx_len == 0 || idx_len == 0 {
                             continue;
                         }
-                        if bound_vtx_offset != vtx_byte_off {
-                            pass.set_vertex_buffer(0, self.vtx_buf.slice(vtx_byte_off..vtx_len));
-                            bound_vtx_offset = vtx_byte_off;
-                        }
-                        pass.draw_indexed(first_index..first_index + index_count, 0, 0..1);
-                    } else {
-                        let Some(tex) = self.textures.get(&tex_id) else {
+                        let Some(entry) = self.pipelines.get(&shader_id) else {
                             continue;
                         };
-                        if bound_vtx_offset != 0 {
-                            pass.set_vertex_buffer(0, self.vtx_buf.slice(0..vtx_len));
-                            bound_vtx_offset = 0;
+                        if bound_shader != Some(shader_id) {
+                            pass.set_pipeline(&entry.pipeline);
+                            bound_shader = Some(shader_id);
+                            bound_tex = None;
+                            bound_custom_offset = None;
+                            bound_custom_map = None;
                         }
-                        if bound_tex != Some(tex_id) {
-                            pass.set_bind_group(1, &tex.bind_group, &[]);
-                            bound_tex = Some(tex_id);
-                        }
-                        if entry.is_custom {
-                            if bound_custom_offset != Some(custom_offset) {
-                                pass.set_bind_group(2, &self.custom_bg, &[custom_offset]);
-                                bound_custom_offset = Some(custom_offset);
+                        if entry.is_sdf {
+                            let vtx_byte_off = (vertex_offset.max(0)) as u64;
+                            if vtx_byte_off >= vtx_len {
+                                continue;
                             }
-                            let map_entry = self
-                                .textures
-                                .get(&custom_map_tex)
-                                .or_else(|| self.textures.get(&WHITE_TEX_ID));
-                            if let Some(mtex) = map_entry {
-                                if bound_custom_map != Some(custom_map_tex) {
-                                    pass.set_bind_group(3, &mtex.bind_group, &[]);
-                                    bound_custom_map = Some(custom_map_tex);
+                            if bound_vtx_offset != vtx_byte_off {
+                                pass.set_vertex_buffer(
+                                    0,
+                                    self.vtx_buf.slice(vtx_byte_off..vtx_len),
+                                );
+                                bound_vtx_offset = vtx_byte_off;
+                            }
+                            pass.draw_indexed(first_index..first_index + index_count, 0, 0..1);
+                        } else {
+                            if spec.target_tex_id != 0 && tex_id == spec.target_tex_id {
+                                continue;
+                            }
+                            let Some(tex) = self.textures.get(&tex_id) else {
+                                continue;
+                            };
+                            if bound_vtx_offset != 0 {
+                                pass.set_vertex_buffer(0, self.vtx_buf.slice(0..vtx_len));
+                                bound_vtx_offset = 0;
+                            }
+                            if bound_tex != Some(tex_id) {
+                                pass.set_bind_group(1, &tex.bind_group, &[]);
+                                bound_tex = Some(tex_id);
+                            }
+                            if entry.is_custom {
+                                if bound_custom_offset != Some(custom_offset) {
+                                    pass.set_bind_group(2, &self.custom_bg, &[custom_offset]);
+                                    bound_custom_offset = Some(custom_offset);
+                                }
+                                let safe_map_id = if spec.target_tex_id != 0
+                                    && custom_map_tex == spec.target_tex_id
+                                {
+                                    WHITE_TEX_ID
+                                } else {
+                                    custom_map_tex
+                                };
+                                let map_entry = self
+                                    .textures
+                                    .get(&safe_map_id)
+                                    .or_else(|| self.textures.get(&WHITE_TEX_ID));
+                                if let Some(mtex) = map_entry {
+                                    if bound_custom_map != Some(safe_map_id) {
+                                        pass.set_bind_group(3, &mtex.bind_group, &[]);
+                                        bound_custom_map = Some(safe_map_id);
+                                    }
                                 }
                             }
+                            pass.draw_indexed(
+                                first_index..first_index + index_count,
+                                vertex_offset,
+                                0..1,
+                            );
                         }
-                        pass.draw_indexed(first_index..first_index + index_count, vertex_offset, 0..1);
                     }
                 }
             }
         }
-        let _ = globals_offset;
     }
 
     pub fn submit_frame(
@@ -1402,13 +1677,116 @@ mod tests {
                 map_tex_id: 9,
             }
         );
+        assert_eq!(
+            decode_cmd([CMD_SET_RENDER_TARGET, 42, 0x112233ff, 1, 0, 0]).unwrap(),
+            DrawCmd::SetRenderTarget {
+                tex_id: 42,
+                clear_rgba: 0x112233ff,
+                should_clear: true,
+            }
+        );
+        assert_eq!(
+            decode_cmd([CMD_SET_RENDER_TARGET, 0, 0, 0, 0, 0]).unwrap(),
+            DrawCmd::SetRenderTarget {
+                tex_id: 0,
+                clear_rgba: 0,
+                should_clear: false,
+            }
+        );
         assert!(decode_cmd([99, 0, 0, 0, 0, 0]).is_err());
     }
 
     #[test]
-    fn clamps_scissor_to_target_bounds() {
+    fn clamps_scissor_and_viewport_to_target_bounds() {
         assert_eq!(clamp_scissor(10, 20, 500, 500, 400, 300), Some((10, 20, 390, 280)));
         assert_eq!(clamp_scissor(400, 0, 10, 10, 400, 300), None);
         assert_eq!(clamp_scissor(0, 0, 0, 10, 400, 300), None);
+
+        // Offscreen render target viewport clamping (e.g. 64x64 portrait RT)
+        assert_eq!(
+            clamp_viewport(0, 0, 1280, 720, 64, 64),
+            Some((0.0, 0.0, 64.0, 64.0))
+        );
+        assert_eq!(
+            clamp_viewport(16, 32, 100, 100, 64, 64),
+            Some((16.0, 32.0, 48.0, 32.0))
+        );
+        assert_eq!(clamp_viewport(0, 0, 0, 64, 64, 64), None);
+        assert_eq!(clamp_viewport(0, 0, 64, 64, 0, 64), None);
+    }
+
+    #[test]
+    fn unpacks_rgba_u32_and_plans_sequential_render_passes() {
+        let c = color_from_rgba_u32(0xff804000);
+        assert!((c.r - 1.0).abs() < 1e-6);
+        assert!((c.g - (128.0 / 255.0)).abs() < 1e-6);
+        assert!((c.b - (64.0 / 255.0)).abs() < 1e-6);
+        assert!((c.a - 0.0).abs() < 1e-6);
+
+        let default_clear = Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        };
+
+        // Empty command stream produces single surface clear pass.
+        let empty = plan_render_passes(&[], default_clear);
+        assert_eq!(
+            empty,
+            vec![PassSpec {
+                target_tex_id: 0,
+                clear: Some(default_clear),
+                cmd_start: 0,
+                cmd_end: 0,
+            }]
+        );
+
+        // Leading SetRenderTarget starts directly on offscreen target (no wasted surface pass),
+        // then switches back to main surface (0) for PostShader + UI.
+        let draw = DrawCmd::DrawIndexed {
+            shader_id: 1,
+            tex_id: 2,
+            first_index: 0,
+            index_count: 6,
+            vertex_offset: 0,
+        };
+        let post_cmds = [
+            DrawCmd::SetRenderTarget {
+                tex_id: 10,
+                clear_rgba: 0x000000ff,
+                should_clear: true,
+            },
+            draw,
+            DrawCmd::SetRenderTarget {
+                tex_id: 0,
+                clear_rgba: 0x00000000,
+                should_clear: false,
+            },
+            draw,
+        ];
+        let passes = plan_render_passes(&post_cmds, default_clear);
+        assert_eq!(passes.len(), 2);
+        assert_eq!(passes[0].target_tex_id, 10);
+        assert!(passes[0].clear.is_some());
+        assert_eq!((passes[0].cmd_start, passes[0].cmd_end), (1, 2));
+        assert_eq!(passes[1].target_tex_id, 0);
+        assert_eq!(passes[1].clear, None);
+        assert_eq!((passes[1].cmd_start, passes[1].cmd_end), (3, 4));
+
+        // Offscreen-only stream appends a default clear pass on surface 0 so swapchain is valid.
+        let offscreen_only = [
+            DrawCmd::SetRenderTarget {
+                tex_id: 11,
+                clear_rgba: 0,
+                should_clear: true,
+            },
+            draw,
+        ];
+        let passes_off = plan_render_passes(&offscreen_only, default_clear);
+        assert_eq!(passes_off.len(), 2);
+        assert_eq!(passes_off[0].target_tex_id, 11);
+        assert_eq!(passes_off[1].target_tex_id, 0);
+        assert_eq!(passes_off[1].clear, Some(default_clear));
     }
 }

@@ -56,6 +56,9 @@ export const NATIVE_PRESENT_MODE = {
   mailbox: 2,
 } as const;
 
+/** Frame command kind for switching the active wgpu render pass target (`0` = swapchain surface). */
+export const CMD_SET_RENDER_TARGET = 6;
+
 export type NativePresentMode = keyof typeof NATIVE_PRESENT_MODE;
 
 export type NativeHostPtr = Pointer | number | bigint;
@@ -113,6 +116,7 @@ export interface NativeHostBindings {
     cropH: number,
     outWH: Uint32Array,
   ): number;
+  createRenderTarget?(host: NativeHostPtr, texId: number, width: number, height: number): number;
   destroyTexture(host: NativeHostPtr, texId: number): void;
   submitFrame(
     host: NativeHostPtr,
@@ -223,6 +227,8 @@ export interface NativeHostHandle {
   ): boolean;
   /** Monotonic generation of the GPU glyph atlas (increments if repacked). */
   atlasGeneration(): number;
+  /** Allocates or resizes an offscreen GPU render-target texture (`texId >= 2`). */
+  createRenderTarget(texId: number, width: number, height: number): boolean;
 }
 
 export class NativeHost extends Context.Service<NativeHost, NativeHostHandle>()(
@@ -321,6 +327,10 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     },
     tn_upload_texture: {
       args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32],
+      returns: FFIType.i32,
+    },
+    tn_create_render_target: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32],
       returns: FFIType.i32,
     },
     tn_destroy_texture: {
@@ -522,6 +532,8 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         height >>> 0,
         linear ? 1 : 0,
       ),
+    createRenderTarget: (host, texId, width, height) =>
+      s.tn_create_render_target(host as Pointer, texId >>> 0, width >>> 0, height >>> 0),
     destroyTexture: (host, texId) => {
       s.tn_destroy_texture(host as Pointer, texId >>> 0);
     },
@@ -1437,6 +1449,9 @@ export function nativePlatform(
           );
         },
         atlasGeneration: () => bindings.textAtlasGeneration?.(hostPtr) ?? 1,
+        createRenderTarget: (texId, width, height) =>
+          bindings.createRenderTarget !== undefined &&
+          bindings.createRenderTarget(hostPtr, texId, width, height) === 0,
       };
 
       const platform: PlatformApi = {
