@@ -174,50 +174,6 @@ const connectSessionClient = (origin: string, token: string) =>
     return client;
   });
 
-export interface CommittedRepairTarget {
-  readonly url: typeof LoopbackUrl.Type;
-  readonly token: string;
-}
-
-/**
- * Queries the repair server for an explicit committed recovery signal.
- * Strictly requires HTTP 200 `{ active: false, alreadyRecovered: true, redirectUrl }`;
- * HTTP 503, non-200 statuses, and network failures are NEVER treated as committed recovery.
- */
-export const probeRepairCommit = (
-  repairOrigin: string,
-  repairToken: string,
-): Effect.Effect<CommittedRepairTarget | null> =>
-  Effect.tryPromise({
-    try: async () => {
-      const response = await fetch(`${repairOrigin}/api/repair/state`, {
-        headers: { Authorization: `Bearer ${repairToken}` },
-      });
-      if (response.status !== 200) return null;
-      const state = (await response.json()) as {
-        readonly active?: unknown;
-        readonly alreadyRecovered?: unknown;
-        readonly redirectUrl?: unknown;
-      };
-      if (
-        state.alreadyRecovered !== true ||
-        state.active !== false ||
-        typeof state.redirectUrl !== "string"
-      ) {
-        return null;
-      }
-      const hashIndex = state.redirectUrl.indexOf("#");
-      if (hashIndex <= 0) return null;
-      const rawUrl = state.redirectUrl.slice(0, hashIndex);
-      const token = state.redirectUrl.slice(hashIndex + 1);
-      if (token.length === 0) return null;
-      const decodedUrl = Schema.decodeUnknownResult(LoopbackUrl)(rawUrl);
-      if (Result.isFailure(decodedUrl)) return null;
-      return { url: decodedUrl.success, token } satisfies CommittedRepairTarget;
-    },
-    catch: () => null,
-  }).pipe(Effect.catch(() => Effect.succeed(null)));
-
 /**
  * Runs the desktop editor child-process service for `projectDir` until IPC disconnects,
  * the external session is lost, or the fiber is interrupted.

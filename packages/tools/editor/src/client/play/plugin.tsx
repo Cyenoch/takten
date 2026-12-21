@@ -72,6 +72,7 @@ export class PlayService {
   /** Counts starts and stops: a game that was stopped while it opened is not shown any more. */
   private turn = 0;
   private opening: Promise<void> = Promise.resolve();
+  private disposing: Promise<void> = Promise.resolve();
   /** What was selected when it started. */
   private selection: readonly string[] = [];
   private where: "open" | "first" = "open";
@@ -131,7 +132,7 @@ export class PlayService {
     this.where = where;
     const turn = ++this.turn;
     this.state.set({ starting: true });
-    await this.opening;
+    await Promise.all([this.opening, this.disposing]);
     if (turn !== this.turn) return;
     this.log.playing = true;
     this.log.restarts("play");
@@ -153,7 +154,10 @@ export class PlayService {
       if (turn === this.turn) {
         this.state.set({ run, starting: false });
         this.log.playing = run !== null;
-      } else run?.dispose();
+      } else if (run) {
+        const closing = run.dispose();
+        this.disposing = this.disposing.then(() => closing);
+      }
     }
   }
 
@@ -219,7 +223,10 @@ export class PlayService {
     const { run } = this.state.state;
     this.turn++;
     this.state.set({ run: null, starting: false });
-    run?.dispose();
+    if (run) {
+      const closing = run.dispose();
+      this.disposing = this.disposing.then(() => closing);
+    }
     this.log.playing = false;
     // What was selected in another scene, or spawned by the game, is gone now.
     const { editor } = this;

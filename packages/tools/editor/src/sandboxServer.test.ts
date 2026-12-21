@@ -987,4 +987,163 @@ describe("Sandbox server: epoch-first rollback, lazy checkpoints & InspectStep",
       await Effect.runPromise(Scope.close(scope, Effect.void as never));
     }
   });
+
+  test("openEditor wires project migrations and src/server/sandbox.ts RPC handlers into /_sandbox/rpc and InspectStep", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "takten-editor-sandbox-wired-"));
+    try {
+      await Bun.write(
+        join(tmp, "takten.json"),
+        JSON.stringify({
+          name: "sandbox-wired",
+          server: { migrationsDir: "db/migrations" },
+        }),
+      );
+      await Bun.write(
+        join(tmp, "src/main.ts"),
+        `import { createApp } from "@takten/core";\nimport { Effect } from "effect";\nexport const inputs = [];\nexport const configure = (o) => Effect.succeed(createApp(o));\n`,
+      );
+      await Bun.write(
+        join(tmp, "src/authoring.ts"),
+        `import { ComponentRegistry } from "@takten/scene";\nexport const registry = new ComponentRegistry();\n`,
+      );
+      await Bun.write(join(tmp, "scenes/main.scene"), `{"entities":{}}\n`);
+      await Bun.write(
+        join(tmp, "db/migrations/0001_items.sql"),
+        `CREATE TABLE items (id TEXT PRIMARY KEY, qty INTEGER NOT NULL);\n`,
+      );
+      await Bun.write(
+        join(tmp, "src/server/sandbox.ts"),
+        `import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
+export const handlers = {
+  AddItem: (payload: { id: string; qty: number }) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql\`INSERT INTO items (id, qty) VALUES (\${payload.id}, \${payload.qty})\`;
+      return { added: payload.id };
+    }),
+};
+`,
+      );
+
+      const env = await createEditorTestHost(tmp);
+      const { url, token, stop } = await openEditor(env.host, 0);
+      const { origin } = new URL(url);
+      const headers = {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+      try {
+        const rpcRes = await fetch(`${origin}/_sandbox/rpc`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            tag: "AddItem",
+            payload: { id: "potion", qty: 3 },
+            timelineEpoch: 0,
+          }),
+        });
+        expect(rpcRes.status).toBe(200);
+        const rpcBody = (await rpcRes.json()) as { ok: boolean; value: { added: string } };
+        expect(rpcBody.ok).toBe(true);
+        expect(rpcBody.value).toEqual({ added: "potion" });
+
+        const capRes = await fetch(`${origin}/_sandbox/ctl`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ _tag: "CaptureCheckpoint", step: 1, epoch: 0 }),
+        });
+        expect(capRes.status).toBe(200);
+        const capBody = (await capRes.json()) as { dbCheckpointId: number };
+
+        const inspectRes = await fetch(`${origin}/_sandbox/ctl`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ _tag: "InspectStep", dbCheckpointId: capBody.dbCheckpointId }),
+        });
+        expect(inspectRes.status).toBe(200);
+        const inspectBody = (await inspectRes.json()) as {
+          _tag: string;
+          sqlite: {
+            tables: readonly {
+              name: string;
+              rows: readonly { key: string; values: Record<string, unknown> }[];
+            }[];
+          };
+        };
+        const itemsTable = inspectBody.sqlite.tables.find((t) => t.name === "items");
+        expect(itemsTable).toBeDefined();
+        expect(itemsTable?.rows.map((r) => r.values)).toEqual([{ id: "potion", qty: 3 }]);
+      } finally {
+        await stop?.();
+        await env.dispose();
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("sandboxServer.control() validates and mutates currentEpoch strictly inside controlSem (interrupted/invalid queued control never corrupts epoch)", async () => {
+    const scope = Effect.runSync(Scope.make());
+    const slowEntered = Effect.runSync(Deferred.make<void>());
+    const releaseSlow = Effect.runSync(Deferred.make<void>());
+
+    const server = await Effect.runPromise(
+      createSandboxServer({
+        handlers: {
+          Slow: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(slowEntered, undefined);
+              yield* Effect.never;
+            }).pipe(Effect.onInterrupt(() => Deferred.await(releaseSlow))),
+        },
+      }).pipe(Scope.provide(scope)),
+    );
+
+    try {
+      const baseCap = await Effect.runPromise(
+        server.control({ _tag: "CaptureCheckpoint", step: 0, epoch: 0 }),
+      );
+      const baseId = baseCap._tag === "CaptureCheckpoint" ? baseCap.dbCheckpointId : -1;
+
+      // Start an epoch-0 RPC whose finalizer blocks so RestoreCheckpoint(epoch=1) holds controlSem.
+      const slowFiber = Effect.runFork(
+        server.dispatchRpc({ tag: "Slow", payload: {}, timelineEpoch: 0 }),
+      );
+      await Effect.runPromise(Deferred.await(slowEntered));
+
+      const firstRestore = Effect.runFork(
+        server.control({ _tag: "RestoreCheckpoint", dbCheckpointId: baseId, nextEpoch: 1 }),
+      );
+      await Bun.sleep(15);
+      expect(server.currentEpoch()).toBe(1);
+
+      // Queue an invalid RestoreCheckpoint(epoch=5, unknown checkpoint) AND an interrupted RestoreCheckpoint(epoch=6) behind controlSem.
+      const badRestore = Effect.runFork(
+        server.control({ _tag: "RestoreCheckpoint", dbCheckpointId: 9999, nextEpoch: 5 }),
+      );
+      const interruptedRestore = Effect.runFork(
+        server.control({ _tag: "RestoreCheckpoint", dbCheckpointId: baseId, nextEpoch: 6 }),
+      );
+      await Bun.sleep(15);
+      // Neither queued call may advance currentEpoch before acquiring controlSem!
+      expect(server.currentEpoch()).toBe(1);
+
+      // Interrupt the queued restore before releasing controlSem.
+      await Effect.runPromise(Fiber.interrupt(interruptedRestore));
+      expect(server.currentEpoch()).toBe(1);
+
+      // Release the first restore's finalizer; badRestore fails with UnknownCheckpointError leaving epoch=1 intact.
+      await Effect.runPromise(Deferred.succeed(releaseSlow, undefined));
+      await Effect.runPromise(Fiber.await(slowFiber));
+      const firstExit = await Effect.runPromise(Fiber.await(firstRestore));
+      expect(Exit.isSuccess(firstExit)).toBe(true);
+      const badExit = await Effect.runPromise(Fiber.await(badRestore));
+      expect(Exit.isFailure(badExit)).toBe(true);
+      expect(server.currentEpoch()).toBe(1);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Effect.void as never));
+    }
+  });
 });

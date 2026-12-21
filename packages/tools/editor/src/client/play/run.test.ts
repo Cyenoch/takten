@@ -1928,6 +1928,38 @@ describe("PlayRun runtime contracts", () => {
     } finally {
       restoreFetchGuard();
     }
+
+    // Out-of-order disposal (Run #1 disposes AFTER Run #2 installs) must NOT clobber Run #2
+    // or leak Run #1 onto target.fetch after Run #2 disposes.
+    const originalFetch = targetObj.fetch;
+    const guard2 = createLiveDevGuard({
+      initialState: { mode: "sandbox", rpcBackend: "schema-mock" },
+      currentStep: () => 1,
+      currentEpoch: () => 1,
+    });
+    const interceptor2 = createSandboxHttpInterceptor({
+      getRunEnv: () => guard2.getState(),
+      getRules: () => [
+        {
+          tag: "GET /api/second",
+          mode: "value",
+          valueJson: '{"run":2}',
+        },
+      ],
+      recordCall: (rec) => guard2.recordCall(rec),
+    });
+
+    const restoreRun1 = installSandboxFetchGuard(interceptor, targetObj);
+    const restoreRun2 = installSandboxFetchGuard(interceptor2, targetObj);
+    // Run #1 disposes while Run #2 is active.
+    restoreRun1();
+    restoreRun1(); // idempotent
+    const run2Res = await targetObj.fetch("/api/second");
+    expect(run2Res.status).toBe(200);
+    expect(await run2Res.json()).toEqual({ run: 2 });
+    // Run #2 disposes -> targetObj.fetch returns to the exact originalFetch with zero leaked wrapper.
+    restoreRun2();
+    expect(targetObj.fetch).toBe(originalFetch);
   });
 
   test("Neon #1 & #5: truncated .takten-repro imports cleanly, clears stale prior edits, and preserves multi-scene startScene", async () => {

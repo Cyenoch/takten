@@ -1,12 +1,11 @@
 import type { LiveSession } from "@takten/session";
 import {
-  definePlugin,
   ProjectServiceKey,
   ServerServiceKey,
   type DuplicateRegistrationError,
   type ProjectNotOpenError,
 } from "@takten/tools-host";
-import { Effect, Layer, Result, Schema, type Scope } from "effect";
+import { Effect, Result, Schema, type Scope } from "effect";
 
 import { decodeStrictJsonBody, refusePostRequest } from "./authGuard";
 import { getGitStatus, showGitDiff } from "./git";
@@ -81,11 +80,4 @@ export const mountGitRoutes = ({
       }
       return Response.json(outcome, { headers: NO_STORE });
     });
-  });
-
-export const gitRoutes = (options: GitRoutesOptions) =>
-  definePlugin({
-    name: "git-routes",
-    requires: [ProjectServiceKey, ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountGitRoutes(options)),
   });

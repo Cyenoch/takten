@@ -45,7 +45,7 @@ import type {
   EditorContentSnapshot,
   EditorContentStateResponse,
 } from "./contentTypes";
-import { lspRoutes, lspWsProtocols, type LspController, type LspMessage } from "./lspRoutes";
+import { mountLspRoutes, lspWsProtocols, type LspController, type LspMessage } from "./lspRoutes";
 import type { CodeMessage } from "./page";
 import { openEditor } from "./run";
 import { createEditorTestHost } from "./testing";
@@ -727,8 +727,8 @@ test("lspRoutes exposes awaitable notify, scoped acquireSyncBatch/withSyncBatch,
   const server = await env.listen(0, "localhost");
   const origin = new URL(server.url).origin;
   let controller: LspController | null = null;
-  await env.load(
-    lspRoutes({
+  await env.mount(
+    mountLspRoutes({
       token,
       origin,
       onReady: (ctrl) => {

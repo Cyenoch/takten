@@ -9,7 +9,7 @@ import { ProjectFiles, serveSession, type LiveSession } from "@takten/session";
 import { connectTcp } from "@takten/tools-host";
 import { Effect, Scope } from "effect";
 
-import { fileRoutes, clearStaged, type FileUses, type Upload } from "./fileRoutes";
+import { mountFileRoutes, clearStaged, type FileUses, type Upload } from "./fileRoutes";
 import { createEditorTestHost, type EditorTestHost } from "./testing";
 
 const LIMIT = 1000;
@@ -48,7 +48,7 @@ afterEach(async () => {
   await rm(temp, { recursive: true, force: true });
 });
 
-const start = () => env.load(fileRoutes({ session, limit: LIMIT }));
+const start = () => env.mount(mountFileRoutes({ session, limit: LIMIT }));
 const origin = () => new URL(session.url).origin;
 
 function upload(
@@ -283,4 +283,50 @@ test("the uses of a file are those of documents and those of code, and imports s
     (await post("/_editor/owners", { files: Array.from({ length: 10_001 }, () => "a.png") }))
       .status,
   ).toBe(400);
+});
+
+test("concurrent uploads with identical names reserve distinct destination paths and reject invalid Content-Length", async () => {
+  await start();
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, (_, idx) => upload({ name: "hero.png" }, `payload-${idx}`)),
+  );
+  for (const res of responses) expect(res.status).toBe(200);
+  const uploads = (await Promise.all(responses.map((res) => res.json()))) as Upload[];
+  const destinations = new Set(uploads.map((u) => u.to));
+  expect(destinations.size).toBe(8);
+
+  // Removing staged files lets pruned entries recycle cleanly without leaking stale promised reservations.
+  for (const u of uploads) {
+    await rm(join(root, u.from), { force: true });
+  }
+  const reused = await upload({ name: "hero.png" }, "reused");
+  expect(reused.status).toBe(200);
+  expect(((await reused.json()) as Upload).to).toBe("assets/hero.png");
+
+  // Negative / NaN Content-Length is rejected with 400 (raw TCP so fetch doesn't overwrite header).
+  const url = new URL("/_editor/upload?name=bad.png", session.url);
+  const conn = await connectTcp({ host: url.hostname, port: Number(url.port) });
+  const rawHead = await new Promise<string>((resolveHead, rejectHead) => {
+    let data = "";
+    conn.on("data", (chunk: Buffer) => {
+      data += chunk.toString("utf8");
+      if (data.includes("\r\n\r\n")) {
+        conn.destroy();
+        resolveHead(data.slice(0, data.indexOf("\r\n\r\n")));
+      }
+    });
+    conn.on("error", rejectHead);
+    conn.write(
+      [
+        `POST ${url.pathname}${url.search} HTTP/1.1`,
+        `Host: ${url.host}`,
+        `Origin: ${origin()}`,
+        `Authorization: Bearer ${session.token}`,
+        `Content-Length: -5`,
+        ``,
+        ``,
+      ].join("\r\n"),
+    );
+  });
+  expect(rawHead.split("\r\n")[0]).toContain("400");
 });

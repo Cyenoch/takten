@@ -1,5 +1,4 @@
 import {
-  definePlugin,
   ServerServiceKey,
   type DuplicateRegistrationError,
   type EffectSocket,
@@ -751,6 +750,13 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
         } satisfies SandboxRpcResponse;
       });
 
+    const withAdmissionBarrier = <A, E, R>(body: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.acquireUseRelease(
+        Effect.sync(closeBarrier),
+        () => body,
+        () => Effect.sync(openBarrier),
+      );
+
     const control: SandboxServerHandle["control"] = (command) =>
       Effect.suspend<
         SandboxControlResult,
@@ -758,37 +764,24 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
         never
       >(() => {
         if (command._tag === "RestoreCheckpoint") {
-          if (command.nextEpoch <= currentEpoch) {
-            return Effect.fail(
-              new StaleTimelineEpochError({
-                requestEpoch: command.nextEpoch,
-                currentEpoch,
-              }),
-            );
-          }
-          // Validate checkpoint existence before advancing currentEpoch or disrupting active requests.
-          if (barrierCount === 0 && !checkpoints.has(command.dbCheckpointId)) {
-            return Effect.fail(
-              new UnknownCheckpointError({
-                dbCheckpointId: command.dbCheckpointId,
-              }),
-            );
-          }
-          closeBarrier();
-          const prevEpoch = currentEpoch;
-          currentEpoch = command.nextEpoch;
-          return controlSem
-            .withPermit(
+          return withAdmissionBarrier(
+            controlSem.withPermit(
               Effect.gen(function* () {
+                if (command.nextEpoch <= currentEpoch) {
+                  return yield* new StaleTimelineEpochError({
+                    requestEpoch: command.nextEpoch,
+                    currentEpoch,
+                  });
+                }
                 const target = checkpoints.get(command.dbCheckpointId);
                 if (!target) {
-                  if (currentEpoch === command.nextEpoch) {
-                    currentEpoch = prevEpoch;
-                  }
                   return yield* new UnknownCheckpointError({
                     dbCheckpointId: command.dbCheckpointId,
                   });
                 }
+                // Advance epoch strictly inside `controlSem` after validation so queued/invalid/interrupted
+                // callers never mutate `currentEpoch` prematurely or roll it back over a newer epoch.
+                currentEpoch = command.nextEpoch;
                 // Step 1: Interrupt all `< nextEpoch` in-flight fibers & await Scope finalizers FIRST.
                 const interruptedCount = yield* interruptAndDrainEpochs(
                   (epoch) => epoch < command.nextEpoch,
@@ -807,16 +800,15 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
                   interruptedCount,
                 } satisfies SandboxControlResult;
               }),
-            )
-            .pipe(Effect.ensuring(Effect.sync(openBarrier)));
+            ),
+          );
         }
 
         if (command._tag === "ResetRun") {
-          closeBarrier();
-          currentEpoch = command.epoch;
-          return controlSem
-            .withPermit(
+          return withAdmissionBarrier(
+            controlSem.withPermit(
               Effect.gen(function* () {
+                currentEpoch = command.epoch;
                 yield* interruptAndDrainEpochs(() => true);
                 checkpoints.clear();
                 baselineCheckpointId = undefined;
@@ -849,16 +841,7 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
                   dbCheckpointId: checkpoint.id,
                 } satisfies SandboxControlResult;
               }),
-            )
-            .pipe(Effect.ensuring(Effect.sync(openBarrier)));
-        }
-
-        if (command._tag === "CaptureCheckpoint" && command.epoch < currentEpoch) {
-          return Effect.fail(
-            new StaleTimelineEpochError({
-              requestEpoch: command.epoch,
-              currentEpoch,
-            }),
+            ),
           );
         }
 
@@ -1139,13 +1122,4 @@ export const mountSandboxRoutes = <Rpcs extends Rpc.Any = never, E = never, R = 
     );
 
     return sandbox;
-  });
-
-export const sandboxRoutes = <Rpcs extends Rpc.Any = never, E = never, R = never>(
-  options: SandboxRoutesOptions<Rpcs, E, R>,
-) =>
-  definePlugin({
-    name: "sandbox-routes",
-    requires: [ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountSandboxRoutes(options)),
   });

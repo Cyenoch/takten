@@ -6,6 +6,7 @@ import {
   AssetsServiceKey,
   BuildServiceKey,
   bundleCode,
+  compileProjectMigrations,
   editorAuthoringSource,
   hashCode,
   loadAuthoring,
@@ -25,10 +26,10 @@ import { UnsavedError, type LiveSession } from "@takten/session";
 import {
   classifyTreePath,
   catchUpAfterActivity,
-  definePlugin,
   ENGINE_FOLDERS,
   enginePackageFolders,
   hasConfiguredServices,
+  importCode,
   isEngineSource,
   listConfiguredServiceNames,
   mergeFileChanges,
@@ -44,13 +45,15 @@ import {
   type ProjectNotOpenError,
 } from "@takten/tools-host";
 import { PageAction } from "@takten/session/desktop-protocol";
-import { Effect, Layer, Result, Schema, type Scope } from "effect";
+import { Effect, Result, Schema, type Scope } from "effect";
 
 import {
+  ASSET_SECURITY_HEADERS,
   CODE_WS_PROTOCOL,
   decodeStrictJsonBody,
   refuseBearerRequest,
   refuseEditorWsUpgrade,
+  refuseNonLoopbackHost,
   refusePostRequest,
 } from "./authGuard";
 import { mountCodeRoutes, type CodeTreeDelta } from "./codeRoutes";
@@ -66,7 +69,7 @@ import { mountFileRoutes } from "./fileRoutes";
 import { mountGitRoutes } from "./gitRoutes";
 import { mountLspRoutes, type LspController } from "./lspRoutes";
 import { externalMonacoPlugin, serveMonacoAsset } from "./monacoBundle";
-import { mountSandboxRoutes } from "./sandboxServer";
+import { mountSandboxRoutes, type CreateSandboxServerOptions } from "./sandboxServer";
 import { mountSourceRoutes } from "./sources";
 import { workerCode as buildWfcWorkerCode } from "./plugins/wfc/bundle";
 import { SaveReceiptRegistry } from "./saveReceipts";
@@ -96,6 +99,92 @@ const PROJECT_EDITOR_ENTRIES = [
   "plugins/editor/index.tsx",
   "plugins/editor/index.ts",
 ] as const;
+
+const PROJECT_SANDBOX_ENTRIES = ["src/server/sandbox.ts", "src/server/sandbox.js"] as const;
+
+/** Keep at least the last 2 build generations so an open page mid-reload still resolves its hashed assets. */
+const MAX_CODE_GENERATIONS = 2;
+
+function findProjectSandboxEntry(project: Project): string | null {
+  const realRoot = realpathSync(project.root);
+  for (const relPath of PROJECT_SANDBOX_ENTRIES) {
+    const candidate = join(project.root, relPath);
+    if (!existsSync(candidate)) continue;
+    const stat = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!stat || stat.isDirectory()) continue;
+    const realCandidate = realpathSync(candidate);
+    const rel = relative(realRoot, realCandidate);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
+    return realCandidate;
+  }
+  return null;
+}
+
+async function resolveProjectSandboxOptions(
+  project: Project,
+  override?: CreateSandboxServerOptions<any, any, any>,
+): Promise<CreateSandboxServerOptions<any, any, any> | undefined> {
+  let discoveredMigrations = override?.migrations;
+  if (discoveredMigrations === undefined && project.config.server !== undefined) {
+    try {
+      const compiled = compileProjectMigrations(project);
+      if (compiled.entries.length > 0) {
+        discoveredMigrations = compiled.entries;
+      }
+    } catch (error) {
+      log.warn("failed to compile project migrations for editor sandbox: {error}", {
+        error: messageOf(error),
+      });
+    }
+  }
+
+  let moduleOptions: CreateSandboxServerOptions<any, any, any> | undefined;
+  const sandboxEntry = findProjectSandboxEntry(project);
+  if (sandboxEntry !== null) {
+    try {
+      const bundled = await bundleCode(
+        project,
+        "headless",
+        `import * as __sandbox from ${JSON.stringify(sandboxEntry)};\nexport default __sandbox;\n`,
+        { strictModules: false },
+      );
+      const imported = await importCode<{ readonly default?: Record<string, unknown> }>(
+        bundled.entry,
+      );
+      const loaded = imported.default ?? {};
+      const candidate =
+        (loaded.sandbox as CreateSandboxServerOptions<any, any, any> | undefined) ??
+        (loaded.default as CreateSandboxServerOptions<any, any, any> | undefined) ??
+        (loaded as CreateSandboxServerOptions<any, any, any>);
+      if (candidate && typeof candidate === "object") {
+        moduleOptions = {
+          ...(candidate.migrations ? { migrations: candidate.migrations } : {}),
+          ...(candidate.seed ? { seed: candidate.seed } : {}),
+          ...(candidate.group ? { group: candidate.group } : {}),
+          ...(candidate.handlersLayer ? { handlersLayer: candidate.handlersLayer } : {}),
+          ...(candidate.handlers ? { handlers: candidate.handlers } : {}),
+          ...(candidate.inspectLimits ? { inspectLimits: candidate.inspectLimits } : {}),
+          ...(candidate.maxCheckpoints !== undefined
+            ? { maxCheckpoints: candidate.maxCheckpoints }
+            : {}),
+        };
+      }
+    } catch (error) {
+      log.warn("failed to load project sandbox module {entry}: {error}", {
+        entry: sandboxEntry,
+        error: messageOf(error),
+      });
+    }
+  }
+
+  const migrations = override?.migrations ?? moduleOptions?.migrations ?? discoveredMigrations;
+  const merged: CreateSandboxServerOptions<any, any, any> = {
+    ...moduleOptions,
+    ...override,
+    ...(migrations !== undefined ? { migrations } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
 
 export interface ProjectEditorEntry {
   readonly relPath: string;
@@ -645,6 +734,7 @@ export interface EditorPageOptions {
     result: { readonly ok: true } | { readonly ok: false; readonly error: string },
   ) => void;
   readonly desktopBridge?: EditorDesktopBridge;
+  readonly sandboxServer?: CreateSandboxServerOptions<any, any, any>;
 }
 
 /** Mounts the editor page routes, watchers, and LSP inside the caller's `Scope`. */
@@ -653,6 +743,7 @@ export const mountEditorPage = ({
   onLspReady,
   onInitialBuild,
   desktopBridge,
+  sandboxServer,
 }: EditorPageOptions): Effect.Effect<
   void,
   ProjectNotOpenError | DuplicateRegistrationError | Error,
@@ -667,13 +758,16 @@ export const mountEditorPage = ({
     const runPromise = Effect.runPromiseWith(services);
     const currentProject = () => runPromise(projectService.current);
     const owner = "editor-page";
+    const sessionOrigin = new URL(session.url).origin;
 
     yield* server.route(
       "/assets/*",
-      async (_request, path) => {
+      async (request, path) => {
+        const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
+        if (hostRefusal) return hostRefusal;
         const content = await assetsService.read(session.project, path);
         if (!content) return new Response(`Not found: ${path}`, { status: 404 });
-        return new Response(content, { headers: NO_STORE });
+        return new Response(content, { headers: ASSET_SECURITY_HEADERS });
       },
       owner,
     );
@@ -686,8 +780,9 @@ export const mountEditorPage = ({
      * unsaved edits, which may not fit it, are saved.
      */
     let told: { readonly error: string | null } | null = null;
-    /** Kept by name, so that a page that is being replaced still finds its files. */
+    /** Kept by name across the last `MAX_CODE_GENERATIONS` builds so reloading pages still find their files. */
     const code = new Map<string, Blob>();
+    const codeGenerations: Set<string>[] = [];
     let queue: Promise<void> = Promise.resolve();
     let closed = false;
 
@@ -847,10 +942,24 @@ export const mountEditorPage = ({
             .join("\n");
           followSaves();
         }
-        for (const file of bundle.files) code.set(nameOf(file), file);
-        for (const [path, text] of texts) code.set(path, new Blob([text]));
-        for (const [path, file] of bundle.wasm) code.set(path, Bun.file(file));
-        code.set(now.styles, new Blob([css], { type: "text/css" }));
+        const generation = new Set<string>();
+        const putCode = (name: string, blob: Blob) => {
+          code.set(name, blob);
+          generation.add(name);
+        };
+        for (const file of bundle.files) putCode(nameOf(file), file);
+        for (const [path, text] of texts) putCode(path, new Blob([text]));
+        for (const [path, file] of bundle.wasm) putCode(path, Bun.file(file));
+        putCode(now.styles, new Blob([css], { type: "text/css" }));
+        codeGenerations.push(generation);
+        while (codeGenerations.length > MAX_CODE_GENERATIONS) {
+          const expired = codeGenerations.shift()!;
+          for (const key of expired) {
+            if (!codeGenerations.some((gen) => gen.has(key))) {
+              code.delete(key);
+            }
+          }
+        }
         const prevContent = contentState;
         shown = now;
         told = null;
@@ -1073,33 +1182,56 @@ export const mountEditorPage = ({
       }
     };
 
-    const sessionOrigin = new URL(session.url).origin;
     const auth = { origin: sessionOrigin, token: session.token };
     const csp = buildEditorCsp(sessionOrigin);
     const saveReceipts = new SaveReceiptRegistry();
 
     yield* server.route(
       "/_editor/failure.css",
-      () =>
-        new Response(FAILURE_CSS, {
-          headers: { ...NO_STORE, "Content-Type": "text/css; charset=utf-8" },
-        }),
+      (request) => {
+        const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
+        if (hostRefusal) return hostRefusal;
+        return new Response(FAILURE_CSS, {
+          headers: {
+            ...NO_STORE,
+            "Content-Type": "text/css; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+          },
+        });
+      },
       owner,
     );
     yield* server.route(
       "/_editor/failure.js",
-      () =>
-        new Response(FAILURE_JS, {
-          headers: { ...NO_STORE, "Content-Type": "text/javascript; charset=utf-8" },
-        }),
+      (request) => {
+        const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
+        if (hostRefusal) return hostRefusal;
+        return new Response(FAILURE_JS, {
+          headers: {
+            ...NO_STORE,
+            "Content-Type": "text/javascript; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+          },
+        });
+      },
       owner,
     );
     yield* server.route(
       "/_editor/popout.js",
-      () =>
-        new Response(POPOUT_JS, {
-          headers: { ...NO_STORE, "Content-Type": "text/javascript; charset=utf-8" },
-        }),
+      (request) => {
+        const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
+        if (hostRefusal) return hostRefusal;
+        return new Response(POPOUT_JS, {
+          headers: {
+            ...NO_STORE,
+            "Content-Type": "text/javascript; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+          },
+        });
+      },
       owner,
     );
 
@@ -1234,11 +1366,15 @@ export const mountEditorPage = ({
     }
     yield* server.route(
       "/",
-      async () => {
+      async (request) => {
+        const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
+        if (hostRefusal) return hostRefusal;
         const headers = {
           ...NO_STORE,
           "Content-Type": "text/html; charset=utf-8",
           "Content-Security-Policy": csp.header,
+          "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Resource-Policy": "same-origin",
         };
         if (shown === null) {
           return new Response(failurePage(told?.error ?? "", csp.meta), { status: 500, headers });
@@ -1256,7 +1392,13 @@ export const mountEditorPage = ({
       onTreeDelta: (treeChanges) => send({ treeChanges }),
     });
     yield* mountGitRoutes({ session });
-    yield* mountSandboxRoutes({ session });
+    const resolvedSandboxOptions = yield* Effect.promise(() =>
+      resolveProjectSandboxOptions(initialProject, sandboxServer),
+    );
+    yield* mountSandboxRoutes({
+      session,
+      ...(resolvedSandboxOptions !== undefined ? { serverOptions: resolvedSandboxOptions } : {}),
+    });
     if (hasConfiguredServices(initialProject.config.services)) {
       const { mountServicesRoutes } = yield* Effect.promise(() => import("./servicesRoutes"));
       yield* mountServicesRoutes({ session });
@@ -1268,13 +1410,21 @@ export const mountEditorPage = ({
     });
     yield* server.route(
       "/code/*",
-      (_request, name) => {
+      (request, name) => {
+        const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
+        if (hostRefusal) return hostRefusal;
         if (name.startsWith("monaco/")) {
           return serveMonacoAsset(name.slice("monaco/".length));
         }
         const file = code.get(name);
         return file
-          ? new Response(file, { headers: NO_STORE })
+          ? new Response(file, {
+              headers: {
+                ...NO_STORE,
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+              },
+            })
           : new Response(`Not found: ${name}`, { status: 404 });
       },
       owner,
@@ -1398,12 +1548,4 @@ export const mountEditorPage = ({
         await queue;
       }),
     );
-  });
-
-/** Serves the frontend together with the project's code, and follows changes of that code and of the assets. */
-export const editorPage = (options: EditorPageOptions) =>
-  definePlugin({
-    name: "editor-page",
-    requires: [AssetsServiceKey, BuildServiceKey, ProjectServiceKey, ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountEditorPage(options)),
   });

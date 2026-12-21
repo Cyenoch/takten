@@ -1,24 +1,10 @@
 import type { ManagedEditOwner } from "@takten/session";
-import type {
-  CodeDiagnostic,
-  CodeSpan,
-  CodeTextEdit,
-  LspCompletionItem,
-  LspCompletionResult,
-  LspDocumentSymbol,
-  LspHoverResult,
-  LspLocationResult,
-  LspPrepareRenameResult,
-  LspResolvedCompletion,
-  LspSignatureHelp,
-  LspVersionedOutcome,
-  LspWorkspaceEdit,
-} from "@takten/tools-host/lsp";
+import type { CodeSpan, LspDocumentSymbol, LspVersionedOutcome } from "@takten/tools-host/lsp";
 import type * as MonacoApi from "monaco-editor";
 
 import { previewMediaMime } from "../../codeMedia";
 import type { CodeReadResponse, CodeTreeEntry } from "../../codeRoutes";
-import type { GitDiffMode, GitRepoState, GitShowOutcome } from "../../git";
+import type { GitDiffMode } from "../../git";
 import type { LspMessage, LspWsServerMessage } from "../../lspRoutes";
 import type { SaveReceipt } from "../../saveReceipts";
 import {
@@ -29,14 +15,33 @@ import {
   lspWebSocketUrl,
 } from "../codeIntel";
 import type { EditorService } from "../editor";
-import type { LoadedMonaco } from "./monacoLoader";
-import { registerEngineLinks } from "./engineLinks";
 import {
   ReverseNavigationController,
   type ReverseJumpOutcome,
   type ReverseNavigationState,
 } from "./engineLinksModel";
-import { mergeDirtyBufferSearchResults, type CodeSearchResponse } from "./searchModel";
+import { CodeGitClient } from "./lspGitClient";
+import {
+  applyClientRangeChanges,
+  CODE_MODEL_SCHEME,
+  fileFromModelUri,
+  isValidReceiptFor,
+  modelUriForFile,
+  type ActiveRenameForwardSession,
+  type CodeLspBridgeOptions,
+  type CodeNavigationHooks,
+  type DraftTransferOutcome,
+  type LoadDiskConflictResult,
+  type LspManagedSavePayload,
+  type LspOpenDocumentPayload,
+  type ModelTextReplaceOptions,
+  type PendingRpc,
+  type PendingTabCloseRelease,
+  type SessionAuthCredentials,
+} from "./lspHelpers";
+import { registerLspMonacoProviders, syncMonacoMarkers } from "./lspMonacoProviders";
+import type { LoadedMonaco } from "./monacoLoader";
+import type { CodeSearchResponse } from "./searchModel";
 import {
   inferLanguageId,
   isTabTextDirty,
@@ -46,297 +51,16 @@ import {
   type CodeWorkspaceStore,
 } from "./store";
 
-export const CODE_MODEL_SCHEME = "takten-code";
-
-export function modelUriForFile(monaco: LoadedMonaco, file: string): MonacoApi.Uri {
-  const normalized = file.startsWith("/") ? file : `/${file}`;
-  return monaco.Uri.from({ scheme: CODE_MODEL_SCHEME, path: normalized });
-}
-
-export function fileFromModelUri(uri: MonacoApi.Uri): string {
-  return uri.path.replace(/^\/+/, "");
-}
-
-function computeClientLineStarts(text: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    if (ch === 10) {
-      starts.push(i + 1);
-    } else if (ch === 13) {
-      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
-        i++;
-      }
-      starts.push(i + 1);
-    }
-  }
-  return starts;
-}
-
-function clientOffsetOfPosition(
-  text: string,
-  lineStarts: readonly number[],
-  line1Based: number,
-  column1Based: number,
-): number {
-  if (line1Based <= 1) {
-    return Math.max(0, Math.min(text.length, column1Based - 1));
-  }
-  if (line1Based > lineStarts.length) {
-    return text.length;
-  }
-  const start = lineStarts[line1Based - 1]!;
-  return Math.max(start, Math.min(text.length, start + (column1Based - 1)));
-}
-
-function applyClientRangeChanges(
-  initialText: string,
-  changes: readonly { readonly range?: CodeSpan; readonly text: string }[],
-): string {
-  let current = initialText;
-  for (const change of changes) {
-    if (change.range === undefined) {
-      current = change.text;
-      continue;
-    }
-    const lineStarts = computeClientLineStarts(current);
-    const startOffset = clientOffsetOfPosition(
-      current,
-      lineStarts,
-      change.range.startLine,
-      change.range.startColumn,
-    );
-    const endOffset = clientOffsetOfPosition(
-      current,
-      lineStarts,
-      change.range.endLine,
-      change.range.endColumn,
-    );
-    const lo = Math.min(startOffset, endOffset);
-    const hi = Math.max(startOffset, endOffset);
-    current = current.slice(0, lo) + change.text + current.slice(hi);
-  }
-  return current;
-}
-
-function spanToRange(span: CodeSpan): MonacoApi.IRange {
-  return {
-    startLineNumber: span.startLine,
-    startColumn: span.startColumn,
-    endLineNumber: span.endLine,
-    endColumn: span.endColumn,
-  };
-}
-
-function mapLspCompletionKind(
-  monaco: LoadedMonaco,
-  lspKind: number,
-): MonacoApi.languages.CompletionItemKind {
-  const K = monaco.languages.CompletionItemKind;
-  switch (lspKind) {
-    case 2:
-      return K.Method;
-    case 3:
-      return K.Function;
-    case 4:
-      return K.Constructor;
-    case 5:
-      return K.Field;
-    case 6:
-      return K.Variable;
-    case 7:
-      return K.Class;
-    case 8:
-      return K.Interface;
-    case 9:
-      return K.Module;
-    case 10:
-      return K.Property;
-    case 12:
-      return K.Value;
-    case 13:
-      return K.Enum;
-    case 14:
-      return K.Keyword;
-    case 15:
-      return K.Snippet;
-    case 17:
-      return K.File;
-    case 19:
-      return K.Folder;
-    case 20:
-      return K.EnumMember;
-    case 21:
-      return K.Constant;
-    case 22:
-      return K.Struct;
-    case 23:
-      return K.Event;
-    case 24:
-      return K.Operator;
-    case 25:
-      return K.TypeParameter;
-    default:
-      return K.Text;
-  }
-}
-
-function mapLspSymbolKind(monaco: LoadedMonaco, lspKind: number): MonacoApi.languages.SymbolKind {
-  const S = monaco.languages.SymbolKind;
-  switch (lspKind) {
-    case 1:
-      return S.File;
-    case 2:
-      return S.Module;
-    case 3:
-      return S.Namespace;
-    case 5:
-      return S.Class;
-    case 6:
-      return S.Method;
-    case 7:
-      return S.Property;
-    case 8:
-      return S.Field;
-    case 9:
-      return S.Constructor;
-    case 10:
-      return S.Enum;
-    case 11:
-      return S.Interface;
-    case 12:
-      return S.Function;
-    case 13:
-      return S.Variable;
-    case 14:
-      return S.Constant;
-    case 22:
-      return S.EnumMember;
-    case 23:
-      return S.Struct;
-    case 26:
-      return S.TypeParameter;
-    default:
-      return S.Variable;
-  }
-}
-
-interface PendingRpc {
-  readonly resolve: (value: unknown) => void;
-  readonly reject: (error: Error & { readonly details?: Record<string, unknown> }) => void;
-}
-
-interface LspOpenDocumentPayload {
-  readonly file: string;
-  readonly serverVersion: number;
-  readonly lspGeneration: number;
-  readonly text: string;
-  readonly baseHash: string;
-  readonly hasBom?: boolean;
-  readonly dirty: boolean;
-  readonly access: "rw" | "ro";
-  readonly ownerSessionId: string;
-  readonly managed?: boolean;
-  readonly managedOwner?: ManagedEditOwner;
-}
-
-interface LspManagedSavePayload {
-  readonly ok?: boolean;
-  readonly file: string;
-  readonly superseded: boolean;
-  readonly serverVersion: number;
-  readonly savedVersion: number;
-  readonly saveRevision?: number;
-  readonly baseHash: string;
-  readonly hasBom?: boolean;
-  readonly text: string;
-  readonly dirty: boolean;
-  readonly normalizedText?: string;
-  readonly managedOwner?: ManagedEditOwner;
-  readonly saveReceipt?: SaveReceipt;
-}
-
-export interface CodeLspBridgeOptions {
-  /** Custom confirmation callback invoked before discarding a dirty tab without `force: true`; defaults to `false` (UI callers use built-in `<Dialog>` and pass `{ force: true }`). */
-  readonly confirmDiscard?: (file: string) => boolean | Promise<boolean>;
-  /** Optional explicit WebSocket URL override for headless integration tests. */
-  readonly wsUrl?: string;
-  /** Optional base HTTP origin override (e.g. `http://127.0.0.1:PORT`) for headless integration tests. */
-  readonly baseOrigin?: string;
-  /** Optional WebSocket factory override (e.g. injecting `Origin` header in Bun WebSocket tests). */
-  readonly createWebSocket?: (url: string, protocols: readonly string[]) => WebSocket;
-  /** Initial reconnect delay in milliseconds (defaults to `400`). */
-  readonly reconnectInitialDelayMs?: number;
-  /** Initial background retry delay in milliseconds for transient lock release / draft sync failures (defaults to `150`). */
-  readonly retrySyncDelayMs?: number;
-}
-
-function isValidReceiptFor(
-  receipt: SaveReceipt | undefined,
-  file: string,
-  expectedVersion?: number,
-): receipt is SaveReceipt {
-  return (
-    receipt !== undefined &&
-    typeof receipt.receipt === "string" &&
-    receipt.receipt.length > 0 &&
-    typeof receipt.docId === "string" &&
-    receipt.docId.length > 0 &&
-    (receipt.file === file || receipt.file.toLowerCase() === file.toLowerCase()) &&
-    Number.isInteger(receipt.version) &&
-    receipt.version >= 1 &&
-    (expectedVersion === undefined || receipt.version === expectedVersion) &&
-    Number.isInteger(receipt.saveRevision) &&
-    receipt.saveRevision > 0 &&
-    typeof receipt.baseHash === "string"
-  );
-}
-
-export type DraftTransferOutcome =
-  | { readonly status: "transferred" }
-  | {
-      readonly status: "blocked_readonly" | "target_dirty_conflict" | "failed";
-      readonly reason: string;
-    };
-
-interface SessionAuthCredentials {
-  readonly sessionId: string;
-  readonly secret: string;
-}
-
-interface PendingTabCloseRelease {
-  readonly phase: "pending_release";
-  readonly retries: number;
-}
-
-interface ActiveRenameForwardSession {
-  readonly oldFile: string;
-  readonly nextFile: string;
-  lastSourceText: string;
-  lastForwardedTargetText: string | null;
-  blockedReason: string | null;
-}
-
-export interface CodeNavigationHooks {
-  captureBeforeNavigation(): void;
-  captureCodeOrigin(file: string, line: number, column: number): void;
-  onCodeFileOpened(
-    file: string,
-    options?: { readonly line?: number; readonly column?: number },
-  ): void;
-  onCodeDiffOpened(file: string, diffMode: GitDiffMode): void;
-  onPathsRenamed(from: string, to: string): void;
-  onPathsDeleted(path: string): void;
-}
-
-export interface LoadDiskConflictResult {
-  readonly status: "applied" | "stale" | "failed" | "noop";
-  readonly error?: string;
-}
-
-export interface ModelTextReplaceOptions {
-  readonly preserveUndo?: boolean;
-}
+export {
+  CODE_MODEL_SCHEME,
+  fileFromModelUri,
+  modelUriForFile,
+  type CodeLspBridgeOptions,
+  type CodeNavigationHooks,
+  type DraftTransferOutcome,
+  type LoadDiskConflictResult,
+  type ModelTextReplaceOptions,
+} from "./lspHelpers";
 
 const MAX_RECOVERABLE_CANDIDATES = 8;
 
@@ -371,10 +95,7 @@ export class CodeLspBridge {
   private providerDisposables: MonacoApi.IDisposable[] = [];
   private loadedMonaco: LoadedMonaco | null = null;
   private diagUnsub: (() => void) | null = null;
-  private gitStatusEpoch = 0;
-  private gitStatusAbort: AbortController | null = null;
-  private gitDiffEpoch = 0;
-  private gitDiffAbort: AbortController | null = null;
+  private readonly gitClient: CodeGitClient;
   private altKeyHeld = false;
   private navHooks: CodeNavigationHooks | null = null;
   readonly reverseNav: ReverseNavigationController;
@@ -386,6 +107,13 @@ export class CodeLspBridge {
     private readonly options?: CodeLspBridgeOptions,
   ) {
     this.delayMs = options?.reconnectInitialDelayMs ?? 400;
+    this.gitClient = new CodeGitClient({
+      editor: this.editor,
+      store: this.store,
+      isClosed: () => this.closed,
+      readCurrentTabDraft: (file, fallbackText) => this.readCurrentTabDraft(file, fallbackText),
+      getNavHooks: () => this.navHooks,
+    });
     this.reverseNav = new ReverseNavigationController({
       visualNav: this.editor,
       getOpenDocuments: () => {
@@ -447,12 +175,7 @@ export class CodeLspBridge {
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
-    this.gitStatusEpoch += 1;
-    this.gitStatusAbort?.abort();
-    this.gitStatusAbort = null;
-    this.gitDiffEpoch += 1;
-    this.gitDiffAbort?.abort();
-    this.gitDiffAbort = null;
+    this.gitClient.dispose();
     this.reverseNav.dispose();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -1707,7 +1430,7 @@ export class CodeLspBridge {
     this.emitModelTextReplaced(file, text);
   }
 
-  async searchCode(
+  searchCode(
     params: {
       readonly query: string;
       readonly caseSensitive: boolean;
@@ -1717,82 +1440,14 @@ export class CodeLspBridge {
     },
     signal?: AbortSignal,
   ): Promise<CodeSearchResponse> {
-    const serverRes = (await this.editor.service.post(
-      "/_editor/code/search",
-      {
-        query: params.query,
-        caseSensitive: params.caseSensitive,
-        wholeWord: params.wholeWord,
-        ...(params.maxResults !== undefined ? { maxResults: params.maxResults } : {}),
-        ...(params.maxFiles !== undefined ? { maxFiles: params.maxFiles } : {}),
-      },
-      signal,
-    )) as CodeSearchResponse;
-    const dirtyTabs = this.store.state.tabs
-      .filter((t) => t.dirty && !t.binary && !t.file.startsWith("engine/"))
-      .map((t) => ({ file: t.file, text: this.readCurrentTabDraft(t.file, t.text) }));
-    return mergeDirtyBufferSearchResults(serverRes, dirtyTabs, {
-      query: params.query,
-      caseSensitive: params.caseSensitive,
-      wholeWord: params.wholeWord,
-      maxResults: params.maxResults ?? 500,
-      maxFiles: params.maxFiles ?? 100,
-    });
+    return this.gitClient.searchCode(params, signal);
   }
 
-  async refreshGitStatus(): Promise<void> {
-    this.gitStatusAbort?.abort();
-    const epoch = ++this.gitStatusEpoch;
-    const ac = new AbortController();
-    this.gitStatusAbort = ac;
-
-    const current = this.store.state.gitStatus;
-    const previous =
-      current.kind === "ready"
-        ? current.repo
-        : current.kind === "loading" || current.kind === "error"
-          ? current.previous
-          : undefined;
-    this.store.set({
-      gitStatus: {
-        kind: "loading",
-        ...(previous !== undefined ? { previous } : {}),
-      },
-    });
-
-    try {
-      const repo = (await this.editor.service.post(
-        "/_editor/git/status",
-        {},
-        ac.signal,
-      )) as GitRepoState;
-      if (epoch !== this.gitStatusEpoch || ac.signal.aborted || this.closed) return;
-      this.gitStatusAbort = null;
-      if (repo.kind === "error") {
-        this.store.set({
-          gitStatus: {
-            kind: "error",
-            message: repo.message,
-            ...(previous !== undefined ? { previous } : {}),
-          },
-        });
-        return;
-      }
-      this.store.set({ gitStatus: { kind: "ready", repo } });
-    } catch (error) {
-      if (epoch !== this.gitStatusEpoch || ac.signal.aborted || this.closed) return;
-      this.gitStatusAbort = null;
-      this.store.set({
-        gitStatus: {
-          kind: "error",
-          message: error instanceof Error ? error.message : String(error),
-          ...(previous !== undefined ? { previous } : {}),
-        },
-      });
-    }
+  refreshGitStatus(): Promise<void> {
+    return this.gitClient.refreshGitStatus();
   }
 
-  async openGitDiff(
+  openGitDiff(
     file: string,
     mode: GitDiffMode = "working-vs-staged",
     options?: {
@@ -1800,74 +1455,11 @@ export class CodeLspBridge {
       readonly signal?: AbortSignal;
     },
   ): Promise<void> {
-    if (options?.signal?.aborted) return;
-    if (options?.recordHistory !== false) {
-      this.navHooks?.captureBeforeNavigation();
-    }
-    this.gitDiffAbort?.abort();
-    const epoch = ++this.gitDiffEpoch;
-    const ac = new AbortController();
-    this.gitDiffAbort = ac;
-    const onOuterAbort = () => ac.abort();
-    options?.signal?.addEventListener("abort", onOuterAbort, { once: true });
-
-    try {
-      const res = (await this.editor.service.post(
-        "/_editor/git/show",
-        { file, mode },
-        ac.signal,
-      )) as GitShowOutcome;
-      if (
-        epoch !== this.gitDiffEpoch ||
-        ac.signal.aborted ||
-        options?.signal?.aborted ||
-        this.closed
-      ) {
-        return;
-      }
-      this.gitDiffAbort = null;
-      if (!res.ok) {
-        throw new Error(res.message);
-      }
-      this.store.set({
-        mode: "code",
-        activeDiff: {
-          file: res.file,
-          mode: res.mode,
-          languageId: inferLanguageId(res.file),
-          originalLabel: res.originalLabel,
-          modifiedLabel: res.modifiedLabel,
-          originalText: res.originalText,
-          modifiedText: res.modifiedText,
-          originalBinary: res.originalBinary,
-          modifiedBinary: res.modifiedBinary,
-          truncated: res.truncated,
-        },
-      });
-      if (options?.recordHistory !== false) {
-        this.navHooks?.onCodeDiffOpened(res.file, res.mode);
-      }
-    } catch (error) {
-      if (
-        epoch !== this.gitDiffEpoch ||
-        ac.signal.aborted ||
-        options?.signal?.aborted ||
-        this.closed
-      ) {
-        return;
-      }
-      this.gitDiffAbort = null;
-      throw error;
-    } finally {
-      options?.signal?.removeEventListener("abort", onOuterAbort);
-    }
+    return this.gitClient.openGitDiff(file, mode, options);
   }
 
   closeGitDiff(): void {
-    this.gitDiffEpoch += 1;
-    this.gitDiffAbort?.abort();
-    this.gitDiffAbort = null;
-    this.store.setActiveDiff(null);
+    this.gitClient.closeGitDiff();
   }
 
   async requestDocumentSymbols(file: string): Promise<readonly LspDocumentSymbol[]> {
@@ -3448,499 +3040,21 @@ export class CodeLspBridge {
     this.providersRegistered = true;
 
     this.providerDisposables.push(
-      registerEngineLinks(monaco, this.editor, this.store, () => this.handoffCleanManagedTabs()),
-    );
-
-    const langs = ["typescript", "javascript", "json", "csv", "plaintext"];
-
-    const currentContextFor = (model: MonacoApi.editor.ITextModel) => {
-      const file = fileFromModelUri(model.uri);
-      const tab = this.store.tabOf(file);
-      return {
-        file,
-        docVersion: tab?.version ?? 1,
-        lspGeneration: this.store.state.lspGeneration,
-      };
-    };
-
-    const mapEdits = (edits: readonly CodeTextEdit[]): MonacoApi.editor.ISingleEditOperation[] =>
-      edits.map((e) => ({ range: spanToRange(e.range), text: e.newText }));
-
-    const mapLocations = (locs: readonly LspLocationResult[]): MonacoApi.languages.LocationLink[] =>
-      locs.map((loc) => ({
-        uri: modelUriForFile(monaco, loc.file),
-        range: spanToRange(loc.range),
-        targetSelectionRange: spanToRange(loc.selectionRange ?? loc.range),
-        ...(loc.originSelectionRange
-          ? { originSelectionRange: spanToRange(loc.originSelectionRange) }
-          : {}),
-      }));
-
-    const mapSymbols = (
-      symbols: readonly LspDocumentSymbol[],
-    ): MonacoApi.languages.DocumentSymbol[] =>
-      symbols.map((s) => ({
-        name: s.name,
-        detail: s.detail ?? "",
-        kind: mapLspSymbolKind(monaco, s.kind),
-        tags: [],
-        range: spanToRange(s.range),
-        selectionRange: spanToRange(s.selectionRange),
-        ...(s.children ? { children: mapSymbols(s.children) } : {}),
-      }));
-
-    // Completion + resolveCompletionItem (auto-imports)
-    type TaggedCompletion = MonacoApi.languages.CompletionItem & {
-      _taktenRaw?: unknown;
-      _taktenFile?: string;
-      _taktenVersion?: number;
-      _taktenGen?: number;
-    };
-
-    for (const lang of langs) {
-      this.providerDisposables.push(
-        monaco.languages.registerCompletionItemProvider(lang, {
-          triggerCharacters: [".", '"', "'", "/", "@", "<"],
-          provideCompletionItems: async (model, position, context, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<LspCompletionResult>(
-              {
-                method: "completion",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-                context: {
-                  triggerKind: context.triggerKind === 1 ? 2 : context.triggerKind === 2 ? 3 : 1,
-                  ...(context.triggerCharacter
-                    ? { triggerCharacter: context.triggerCharacter }
-                    : {}),
-                },
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok") return { suggestions: [] };
-            const word = model.getWordUntilPosition(position);
-            const defaultRange: MonacoApi.IRange = {
-              startLineNumber: position.lineNumber,
-              endLineNumber: position.lineNumber,
-              startColumn: word.startColumn,
-              endColumn: word.endColumn,
-            };
-            const suggestions: TaggedCompletion[] = outcome.result.items.map(
-              (item: LspCompletionItem) => ({
-                label:
-                  item.labelDetail || item.labelDescription
-                    ? {
-                        label: item.label,
-                        ...(item.labelDetail ? { detail: item.labelDetail } : {}),
-                        ...(item.labelDescription ? { description: item.labelDescription } : {}),
-                      }
-                    : item.label,
-                kind: mapLspCompletionKind(monaco, item.kind),
-                insertText: item.textEdit?.newText ?? item.insertText ?? item.label,
-                ...(item.insertTextFormat === 2
-                  ? {
-                      insertTextRules:
-                        monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-                    }
-                  : {}),
-                range: item.textEdit
-                  ? {
-                      insert: spanToRange(item.textEdit.insert),
-                      replace: spanToRange(item.textEdit.replace),
-                    }
-                  : defaultRange,
-                ...(item.detail ? { detail: item.detail } : {}),
-                ...(item.documentation ? { documentation: { value: item.documentation } } : {}),
-                ...(item.sortText ? { sortText: item.sortText } : {}),
-                ...(item.filterText ? { filterText: item.filterText } : {}),
-                ...(item.preselect ? { preselect: true } : {}),
-                ...(item.deprecated
-                  ? { tags: [monaco.languages.CompletionItemTag.Deprecated] }
-                  : {}),
-                ...(item.commitCharacters ? { commitCharacters: [...item.commitCharacters] } : {}),
-                ...(item.additionalTextEdits
-                  ? { additionalTextEdits: mapEdits(item.additionalTextEdits) }
-                  : {}),
-                _taktenRaw: item.raw,
-                _taktenFile: ctx.file,
-                _taktenVersion: ctx.docVersion,
-                _taktenGen: ctx.lspGeneration,
-              }),
-            );
-            return {
-              incomplete: outcome.result.isIncomplete,
-              suggestions,
-            };
-          },
-          resolveCompletionItem: async (item, token) => {
-            const tagged = item as TaggedCompletion;
-            if (!tagged._taktenRaw) return item;
-            const outcome = await this.sendVersionedLspRequest<LspResolvedCompletion>(
-              {
-                method: "completionResolve",
-                file: tagged._taktenFile,
-                docVersion: tagged._taktenVersion ?? 1,
-                lspGeneration: tagged._taktenGen ?? this.store.state.lspGeneration,
-                rawItem: tagged._taktenRaw,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok") return item;
-            return {
-              ...item,
-              ...(outcome.result.detail ? { detail: outcome.result.detail } : {}),
-              ...(outcome.result.documentation
-                ? { documentation: { value: outcome.result.documentation } }
-                : {}),
-              ...(outcome.result.additionalTextEdits
-                ? { additionalTextEdits: mapEdits(outcome.result.additionalTextEdits) }
-                : {}),
-            };
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerSignatureHelpProvider(lang, {
-          signatureHelpTriggerCharacters: ["(", ",", "<"],
-          signatureHelpRetriggerCharacters: [","],
-          provideSignatureHelp: async (model, position, token, context) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<LspSignatureHelp | null>(
-              {
-                method: "signatureHelp",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-                context: {
-                  triggerKind: context.triggerKind,
-                  ...(context.triggerCharacter
-                    ? { triggerCharacter: context.triggerCharacter }
-                    : {}),
-                  isRetrigger: context.isRetrigger,
-                },
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok" || !outcome.result) return null;
-            return {
-              value: {
-                signatures: outcome.result.signatures.map((sig) => ({
-                  label: sig.label,
-                  ...(sig.documentation ? { documentation: { value: sig.documentation } } : {}),
-                  parameters: sig.parameters.map((p) => ({
-                    label: Array.isArray(p.label)
-                      ? ([p.label[0], p.label[1]] as [number, number])
-                      : (p.label as string),
-                    ...(p.documentation ? { documentation: { value: p.documentation } } : {}),
-                  })),
-                  ...(sig.activeParameter !== undefined
-                    ? { activeParameter: sig.activeParameter }
-                    : {}),
-                })),
-                activeSignature: outcome.result.activeSignature,
-                activeParameter: outcome.result.activeParameter,
-              },
-              dispose: () => {},
-            };
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerHoverProvider(lang, {
-          provideHover: async (model, position, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<LspHoverResult | null>(
-              {
-                method: "hover",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok" || !outcome.result) return null;
-            return {
-              contents: [{ value: outcome.result.contents }],
-              ...(outcome.result.range ? { range: spanToRange(outcome.result.range) } : {}),
-            };
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerDefinitionProvider(lang, {
-          provideDefinition: async (model, position, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<readonly LspLocationResult[]>(
-              {
-                method: "definition",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok") return [];
-            return mapLocations(outcome.result);
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerTypeDefinitionProvider(lang, {
-          provideTypeDefinition: async (model, position, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<readonly LspLocationResult[]>(
-              {
-                method: "typeDefinition",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok") return [];
-            return mapLocations(outcome.result);
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerReferenceProvider(lang, {
-          provideReferences: async (model, position, _context, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<readonly LspLocationResult[]>(
-              {
-                method: "references",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok") return [];
-            return outcome.result.map((loc) => ({
-              uri: modelUriForFile(monaco, loc.file),
-              range: spanToRange(loc.range),
-            }));
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerDocumentSymbolProvider(lang, {
-          provideDocumentSymbols: async (model, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<readonly LspDocumentSymbol[]>(
-              {
-                method: "documentSymbol",
-                file: ctx.file,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok") return [];
-            return mapSymbols(outcome.result);
-          },
-        }),
-      );
-
-      this.providerDisposables.push(
-        monaco.languages.registerRenameProvider(lang, {
-          resolveRenameLocation: async (model, position, token) => {
-            const ctx = currentContextFor(model);
-            const tab = this.store.tabOf(ctx.file);
-            if (!tab || tab.readOnly || tab.managed) {
-              return {
-                range: new monaco.Range(
-                  position.lineNumber,
-                  position.column,
-                  position.lineNumber,
-                  position.column,
-                ),
-                text: "",
-                rejectReason: "Rename is not supported in this file",
-              };
-            }
-            const outcome = await this.sendVersionedLspRequest<LspPrepareRenameResult | null>(
-              {
-                method: "prepareRename",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok" || !outcome.result) {
-              return {
-                range: new monaco.Range(
-                  position.lineNumber,
-                  position.column,
-                  position.lineNumber,
-                  position.column,
-                ),
-                text: "",
-                rejectReason: "This symbol cannot be renamed",
-              };
-            }
-            return {
-              range: spanToRange(outcome.result.range),
-              text:
-                outcome.result.placeholder ||
-                model.getValueInRange(spanToRange(outcome.result.range)),
-            };
-          },
-          provideRenameEdits: async (model, position, newName, token) => {
-            const ctx = currentContextFor(model);
-            const outcome = await this.sendVersionedLspRequest<LspWorkspaceEdit | null>(
-              {
-                method: "rename",
-                file: ctx.file,
-                line: position.lineNumber,
-                column: position.column,
-                newName,
-                docVersion: ctx.docVersion,
-                lspGeneration: ctx.lspGeneration,
-              },
-              token,
-            );
-            if (!outcome || outcome.status !== "ok" || !outcome.result) {
-              return { edits: [], rejectReason: "Could not compute rename edits" };
-            }
-            // First edition scope guard (§4.3): only apply edits targeting currently open,
-            // writable normal code buffers; refuse cross-unopened / read-only / managed edits!
-            for (const fileEdit of outcome.result.files) {
-              const openTab = this.store.tabOf(fileEdit.file);
-              if (fileEdit.externalOrProtected || !openTab || openTab.readOnly || openTab.managed) {
-                const reason =
-                  "Rename is currently supported only within open regular code files; unopened, read-only, or managed files are excluded";
-                this.editor.notices.add({ title: "Unsupported rename scope", description: reason });
-                return { edits: [], rejectReason: reason };
-              }
-            }
-            const edits: MonacoApi.languages.IWorkspaceTextEdit[] = [];
-            for (const fileEdit of outcome.result.files) {
-              const resource = modelUriForFile(monaco, fileEdit.file);
-              for (const edit of fileEdit.edits) {
-                edits.push({
-                  resource,
-                  versionId: undefined,
-                  textEdit: {
-                    range: spanToRange(edit.range),
-                    text: edit.newText,
-                  },
-                });
-              }
-            }
-            return { edits };
-          },
-        }),
-      );
-    }
-
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-      const syncAlt = (e: { readonly altKey?: boolean }) => {
-        this.altKeyHeld = Boolean(e.altKey);
-      };
-      const resetAlt = () => {
-        this.altKeyHeld = false;
-      };
-      window.addEventListener("keydown", syncAlt, true);
-      window.addEventListener("keyup", syncAlt, true);
-      window.addEventListener("pointerdown", syncAlt, true);
-      window.addEventListener("mousedown", syncAlt, true);
-      window.addEventListener("blur", resetAlt);
-      this.providerDisposables.push({
-        dispose: () => {
-          window.removeEventListener("keydown", syncAlt, true);
-          window.removeEventListener("keyup", syncAlt, true);
-          window.removeEventListener("pointerdown", syncAlt, true);
-          window.removeEventListener("mousedown", syncAlt, true);
-          window.removeEventListener("blur", resetAlt);
-          this.altKeyHeld = false;
+      ...registerLspMonacoProviders(monaco, {
+        editor: this.editor,
+        store: this.store,
+        sendVersionedLspRequest: (payload, token) => this.sendVersionedLspRequest(payload, token),
+        handoffCleanManagedTabs: () => this.handoffCleanManagedTabs(),
+        setAltKeyHeld: (held) => {
+          this.altKeyHeld = held;
         },
-      });
-    }
-
-    // Intercept cross-file Go to Definition clicks inside Monaco!
-    // Content extensions (.csv/.messages/.scene/.prefab) default to Visual view (Alt -> source line).
-    this.providerDisposables.push(
-      monaco.editor.registerEditorOpener({
-        openCodeEditor: async (_source, resource, selectionOrPosition) => {
-          const sourceModel = _source.getModel();
-          const sourcePos = _source.getPosition();
-          if (sourceModel && sourcePos) {
-            const sourceFile = fileFromModelUri(sourceModel.uri);
-            if (sourceFile) {
-              this.navHooks?.captureCodeOrigin(sourceFile, sourcePos.lineNumber, sourcePos.column);
-            }
-          }
-          const file = fileFromModelUri(resource);
-          let line: number | undefined;
-          let column: number | undefined;
-          if (selectionOrPosition) {
-            if ("startLineNumber" in selectionOrPosition) {
-              line = selectionOrPosition.startLineNumber;
-              column = selectionOrPosition.startColumn;
-            } else if ("lineNumber" in selectionOrPosition) {
-              line = selectionOrPosition.lineNumber;
-              column = selectionOrPosition.column;
-            }
-          }
-          await this.jumpToDefinitionTarget({
-            file,
-            ...(line !== undefined ? { line } : {}),
-            ...(column !== undefined ? { column } : {}),
-          });
-          return true;
-        },
+        getNavHooks: () => this.navHooks,
+        jumpToDefinitionTarget: (target) => this.jumpToDefinitionTarget(target),
       }),
     );
   }
 
   private syncMarkers(): void {
-    const monaco = this.loadedMonaco;
-    if (!monaco) return;
-    const all = codeDiagnostics.state.diagnostics;
-    const byFile = new Map<string, CodeDiagnostic[]>();
-    for (const d of all) {
-      const list = byFile.get(d.file);
-      if (list) list.push(d);
-      else byFile.set(d.file, [d]);
-    }
-    for (const model of monaco.editor.getModels()) {
-      const file = fileFromModelUri(model.uri);
-      const list = byFile.get(file) ?? [];
-      const markers: MonacoApi.editor.IMarkerData[] = list.map((d) => ({
-        startLineNumber: d.line,
-        startColumn: d.column,
-        endLineNumber: d.endLine,
-        endColumn: d.endColumn,
-        severity:
-          d.severity === "warning" ? monaco.MarkerSeverity.Warning : monaco.MarkerSeverity.Error,
-        message: d.message,
-        ...(d.code ? { code: d.code } : {}),
-        source: d.source ?? "ts",
-      }));
-      monaco.editor.setModelMarkers(model, "takten-ts", markers);
-    }
+    syncMonacoMarkers(this.loadedMonaco);
   }
 }

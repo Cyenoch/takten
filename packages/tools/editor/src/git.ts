@@ -140,6 +140,49 @@ function hasNulByte(buf: Uint8Array, limit: number): boolean {
   return false;
 }
 
+const MAX_GIT_STDERR_BYTES = 64 * 1024;
+
+/** Drains stderr concurrently with stdout while capping retained stderr memory to `maxBytes`. */
+async function drainBoundedStderr(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number = MAX_GIT_STDERR_BYTES,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let kept = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (kept < maxBytes) {
+        const remaining = maxBytes - kept;
+        if (value.byteLength <= remaining) {
+          chunks.push(value);
+          kept += value.byteLength;
+        } else {
+          chunks.push(value.subarray(0, remaining));
+          kept = maxBytes;
+          truncated = true;
+        }
+      } else {
+        truncated = true;
+      }
+    }
+  } catch {
+    // Subprocess killed/aborted while draining stderr.
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released.
+    }
+  }
+  const text = Buffer.concat(chunks, kept).toString("utf8");
+  return truncated ? `${text}\n… [stderr truncated]` : text;
+}
+
 async function runGitStreaming(
   realRoot: string,
   args: readonly string[],
@@ -182,6 +225,8 @@ async function runGitStreaming(
   let truncated = false;
   let isBinary = false;
 
+  // Drain stderr concurrently BEFORE reading stdout so verbose stderr (>64 KiB pipe buffer) never deadlocks git.
+  const stderrPromise = drainBoundedStderr(proc.stderr);
   const reader = proc.stdout.getReader();
   try {
     while (true) {
@@ -222,10 +267,7 @@ async function runGitStreaming(
       chunks.push(Buffer.from(value));
     }
 
-    const [stderrText, exitCode] = await Promise.all([
-      new Response(proc.stderr).text().catch(() => ""),
-      proc.exited.catch(() => 1),
-    ]);
+    const [stderrText, exitCode] = await Promise.all([stderrPromise, proc.exited.catch(() => 1)]);
 
     if (aborted || options.signal?.aborted) {
       return { kind: "aborted" };
@@ -242,6 +284,7 @@ async function runGitStreaming(
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
+    void stderrPromise;
   }
 }
 

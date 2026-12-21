@@ -24,7 +24,6 @@ import {
   createProjectEntryAtomic,
   createTrackedParentDirs,
   decodeUtf8LogicalText,
-  definePlugin,
   ENGINE_ROOT,
   hashLogicalTextAsDiskBytes,
   hasUtf8Bom,
@@ -44,7 +43,7 @@ import {
   type RenameResult,
   type ResolvedProjectPath,
 } from "@takten/tools-host";
-import { Effect, Layer, Option, Result, Schema, Semaphore, type Scope } from "effect";
+import { Effect, Option, Result, Schema, Semaphore, type Scope } from "effect";
 
 import {
   decodeStrictJsonBody,
@@ -1319,11 +1318,4 @@ export const mountCodeRoutes = ({
       getLsp,
       onTreeDelta,
     });
-  });
-
-export const codeRoutes = (options: CodeRoutesOptions) =>
-  definePlugin({
-    name: "code-routes",
-    requires: [ProjectServiceKey, ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountCodeRoutes(options)),
   });

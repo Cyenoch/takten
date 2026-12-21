@@ -197,9 +197,18 @@ export const mountSourceRoutes = ({
       const place = await placeOf(body);
       if (place === null) return new Response("There is no such source file", { status: 404 });
       const failed = await new Promise<string | null>((resolve) => {
-        launchEditor(place, (_file, reason) => resolve(reason ?? "unknown"));
-        // It only says when something went wrong, and starting a program fails at once if it does.
-        setTimeout(resolve, 300, null);
+        let settled = false;
+        const finish = (error: string | null) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(error);
+        };
+        // `launch-editor` detects running IDEs and honors `LAUNCH_EDITOR`, but only reports errors via callback.
+        // Immediate spawn failures (`ENOENT` / sync errors) fire well within 80ms; unref avoids pinning the loop.
+        const timer = setTimeout(() => finish(null), 80);
+        timer.unref?.();
+        launchEditor(place, (_file, reason) => finish(reason ?? "unknown"));
       });
       if (failed === null) return new Response(null, { status: 204 });
       return new Response(`Set LAUNCH_EDITOR to a code editor: ${failed}`, { status: 500 });

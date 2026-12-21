@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -176,39 +176,134 @@ async function runShellSession(
   return { shell, services };
 }
 
-test("main.ts registers cold-launch open-url as its very first executable statement with zero top-level await", () => {
-  const mainSource = readFileSync(join(import.meta.dir, "main.ts"), "utf8");
-  expect(mainSource).toContain('from "electrobun/main/events"');
+test("main.ts registers cold-launch open-url synchronously before startApp and before any microtask tick", async () => {
+  const mainEntry = join(import.meta.dir, "main.ts");
+  const appModule = join(import.meta.dir, "app.ts");
+  const harness = `
+    const order = [];
+    let microtaskFiredBeforeOpenUrl = false;
+    let openUrlRegistered = false;
+    let firstImportTickScheduled = false;
+    let capturedColdUrl = null;
+    let capturedPendingUrls = null;
 
-  // Strip comments and static import statements; the very first remaining statement must be events.on("open-url", ...).
-  const withoutComments = mainSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-  const withoutImports = withoutComments.replace(
-    /^\s*import\s+(?:[\s\S]*?\s+from\s+)?["'][^"']+["'];?\s*/gm,
-    "",
-  );
-  expect(withoutImports.trimStart().startsWith('events.on("open-url",')).toBe(true);
+    const scheduleMicrotaskProbe = () => {
+      if (firstImportTickScheduled) return;
+      firstImportTickScheduled = true;
+      queueMicrotask(() => {
+        if (!openUrlRegistered) microtaskFiredBeforeOpenUrl = true;
+      });
+    };
 
-  // Neither main.ts nor its static shell imports may have top-level await.
-  for (const file of [
-    "main.ts",
-    "app.ts",
-    "electrobun.ts",
-    "editorShell.ts",
-    "launcherService.ts",
-    "launcherState.ts",
-    "launcherUi.ts",
-    "launcherWindow.ts",
-    "native.ts",
-    "pinnedDir.ts",
-    "projectScanner.ts",
-    "service.ts",
-    "serviceWindow.ts",
-    "state.ts",
-    "windows.ts",
-  ]) {
-    const text = readFileSync(join(import.meta.dir, file), "utf8");
-    expect(text).not.toMatch(/^\s*await\s+/m);
-  }
+    Bun.plugin({
+      name: "cold-launch-probe",
+      setup(build) {
+        build.onResolve({ filter: /^electrobun\\// }, (args) => ({
+          path: args.path,
+          namespace: "eb-cold-stub",
+        }));
+        build.onLoad({ filter: /.*/, namespace: "eb-cold-stub" }, (args) => {
+          if (args.path === "electrobun/main/events") {
+            return {
+              loader: "js",
+              contents: \`
+                globalThis.__probeSchedule();
+                export default {
+                  on(name, listener) {
+                    globalThis.__probeEventOn(name, listener);
+                  },
+                  off() {},
+                };
+              \`,
+            };
+          }
+          return {
+            loader: "js",
+            contents: \`
+              globalThis.__probeSchedule();
+              export default {};
+              export const setApplicationMenu = () => {};
+              export class BrowserWindow {}
+              export const isSupported = () => false;
+              export const on = () => {};
+              export const setMenu = () => {};
+              export const setProgress = () => {};
+              export const Screen = { getAllDisplays: () => [], getPrimaryDisplay: () => null };
+              export const openFileDialog = async () => [];
+              export const paths = { config: "/tmp" };
+              export const quit = () => {};
+              export const showItemInFolder = () => {};
+              export const showMessageBox = async () => ({ response: 0 });
+            \`,
+          };
+        });
+        build.onLoad({ filter: /\\/app\\.ts$/ }, (args) => {
+          if (args.path !== ${JSON.stringify(appModule)}) return undefined;
+          return {
+            loader: "js",
+            contents: \`
+              import { Context } from "effect";
+              export class QuitChecks extends Context.Reference("@takten/desktop/QuitChecks", {
+                defaultValue: () => new Set(),
+              }) {}
+              export function startApp(_native, _shell) {
+                globalThis.__probeStartApp();
+              }
+            \`,
+          };
+        });
+      },
+    });
+
+    globalThis.__probeSchedule = scheduleMicrotaskProbe;
+    globalThis.__probeEventOn = (name, listener) => {
+      order.push("events.on:" + name);
+      if (name === "open-url") {
+        openUrlRegistered = true;
+        listener({ data: { url: "file:///tmp/cold-launch-project" } });
+        capturedColdUrl = "file:///tmp/cold-launch-project";
+      }
+    };
+    globalThis.__probeStartApp = () => {
+      order.push("startApp");
+    };
+
+    await import(${JSON.stringify(mainEntry)});
+    const state = await import(${JSON.stringify(join(import.meta.dir, "state.ts"))});
+    capturedPendingUrls = [...state.coldLaunchOpenUrls];
+
+    console.log(JSON.stringify({
+      order,
+      openUrlRegistered,
+      microtaskFiredBeforeOpenUrl,
+      capturedColdUrl,
+      capturedPendingUrls,
+    }));
+  `;
+
+  const proc = Bun.spawn([process.execPath, "-e", harness], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+
+  const result = JSON.parse(stdout.trim()) as {
+    readonly order: readonly string[];
+    readonly openUrlRegistered: boolean;
+    readonly microtaskFiredBeforeOpenUrl: boolean;
+    readonly capturedColdUrl: string | null;
+    readonly capturedPendingUrls: readonly string[];
+  };
+  expect(result.openUrlRegistered).toBe(true);
+  expect(result.microtaskFiredBeforeOpenUrl).toBe(false);
+  expect(result.order).toEqual(["events.on:open-url", "startApp"]);
+  expect(result.capturedPendingUrls).toEqual(["file:///tmp/cold-launch-project"]);
 });
 
 test("trust gate blocks untrusted projects without reading inside them and remembers approved realpaths (including symlinks)", async () => {
@@ -962,9 +1057,13 @@ test("menus, macOS Dock menu, SetMenu, page zoom, Cmd+W/Shift+W, reopen -> Launc
     accelerator: "CmdOrCtrl+Shift+W",
     enabled: true,
   });
+  expect(findMenuItemByAction(editorMenuMac, ACTION_OPEN_LAUNCHER)).toMatchObject({
+    label: "Project Launcher...",
+    accelerator: "CmdOrCtrl+Shift+O",
+  });
   expect(findMenuItemByAction(editorMenuMac, formatCommandMenuAction("palette"))).toMatchObject({
     label: "Command Palette...",
-    accelerator: "CmdOrCtrl+Shift+P",
+    accelerator: "CmdOrCtrl+K",
     enabled: true,
   });
   expect(findMenuItemByAction(editorMenuMac, ACTION_VIEW_ZOOM_IN)).toMatchObject({

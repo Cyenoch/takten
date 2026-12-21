@@ -14,15 +14,19 @@ import { logger } from "@takten/log";
 import { documentKind } from "@takten/scene";
 import { OutsideProjectError, ProjectFiles, type LiveSession } from "@takten/session";
 import {
-  definePlugin,
   ProjectServiceKey,
   ServerServiceKey,
   type DuplicateRegistrationError,
   type ProjectNotOpenError,
 } from "@takten/tools-host";
-import { Effect, Layer, Result, Schema, type Scope } from "effect";
+import { Effect, Result, Schema, Semaphore, type Scope } from "effect";
 
-import { decodeStrictJsonBody, MAX_CODE_JSON_BODY_BYTES, refusePostRequest } from "./authGuard";
+import {
+  decodeStrictJsonBody,
+  MAX_CODE_JSON_BODY_BYTES,
+  readBoundedBytes,
+  refusePostRequest,
+} from "./authGuard";
 import { UPLOAD_LIMIT } from "./plugins/assets/model";
 
 const log = logger("editor");
@@ -82,20 +86,6 @@ export async function clearStaged(root: string): Promise<void> {
   await rm(join(root, STAGED_FILES), { recursive: true, force: true });
 }
 
-/** Reads at most `limit` bytes; null if there are more. */
-async function readLimited(request: Request, limit: number): Promise<Uint8Array | null> {
-  if (Number(request.headers.get("content-length") ?? 0) > limit) return null;
-  if (!request.body) return new Uint8Array();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of request.body) {
-    size += chunk.byteLength;
-    if (size > limit) return null;
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
-
 /** Where upper and lower case are the same, and both ways to write `é`, two such names are one file. */
 const sameOnDisk = (path: string) => path.normalize("NFC").toLowerCase();
 
@@ -125,9 +115,22 @@ export const mountFileRoutes = ({
     yield* Effect.promise(() => clearStaged(root));
     const files = yield* Effect.promise(() => ProjectFiles.open(root));
     const origin = new URL(session.url).origin;
+    const services = yield* Effect.context<never>();
+    const runPromise = Effect.runPromiseWith(services);
     /** The places that waiting files were promised, by where they wait. */
     const promised = new Map<string, string>();
-    const isWaiting = ([from]: readonly [string, string]) => existsSync(join(root, from));
+    const uploadLock = yield* Semaphore.make(1);
+    const prunePromised = (): string[] => {
+      const waits: string[] = [];
+      for (const [from, to] of promised) {
+        if (existsSync(join(root, from))) {
+          waits.push(to);
+        } else {
+          promised.delete(from);
+        }
+      }
+      return waits;
+    };
     const assetsFolder = () => relative(root, session.project.assetsDir).replaceAll("\\", "/");
     const owner = "file-routes";
 
@@ -210,35 +213,39 @@ export const mountFileRoutes = ({
           if (!(error instanceof OutsideProjectError)) throw error;
           return fail(403, error.message);
         }
-        const bytes = await readLimited(request, limit);
-        if (!bytes) return fail(413, `Larger than ${limit} bytes`);
+        const bytesResult = await readBoundedBytes(request, limit);
+        if (Result.isFailure(bytesResult)) return bytesResult.failure;
+        const bytes = bytesResult.success;
 
-        const existing = await readdir(target).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return [];
-          throw error;
-        });
-        const waits = [...promised].filter(isWaiting).map(([, to]) => to);
-        const taken = new Set(
-          [...existing.map((entry) => `${folder}/${entry}`), ...waits].map(sameOnDisk),
+        const upload = await runPromise(
+          uploadLock.withPermit(
+            Effect.tryPromise({
+              try: async () => {
+                const existing = await readdir(target).catch((error: NodeJS.ErrnoException) => {
+                  if (error.code === "ENOENT") return [];
+                  throw error;
+                });
+                const waits = prunePromised();
+                const taken = new Set(
+                  [...existing.map((entry) => `${folder}/${entry}`), ...waits].map(sameOnDisk),
+                );
+                const dot = name.lastIndexOf(".");
+                const [stem, ending] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+                const free =
+                  freeName(stem, (each) => taken.has(sameOnDisk(`${folder}/${each}${ending}`))) +
+                  ending;
+                const reserved: Upload = { from: `${waiting}/${free}`, to: `${folder}/${free}` };
+                await mkdir(staged, { recursive: true });
+                await writeFile(join(staged, free), bytes, { flag: "wx" });
+                promised.set(reserved.from, reserved.to);
+                return reserved;
+              },
+              catch: (error) => error,
+            }),
+          ),
         );
-        const dot = name.lastIndexOf(".");
-        const [stem, ending] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-        const free =
-          freeName(stem, (each) => taken.has(sameOnDisk(`${folder}/${each}${ending}`))) + ending;
-        const upload: Upload = { from: `${waiting}/${free}`, to: `${folder}/${free}` };
-        await mkdir(staged, { recursive: true });
-        await writeFile(join(staged, free), bytes, { flag: "wx" });
-        promised.set(upload.from, upload.to);
         return Response.json(upload);
       },
       owner,
     );
-  });
-
-/** Routes of the resources panel. They answer only the editor's own page, with the token of this run. */
-export const fileRoutes = (options: FileRoutesOptions) =>
-  definePlugin({
-    name: "file-routes",
-    requires: [BuildServiceKey, ProjectServiceKey, ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountFileRoutes(options)),
   });

@@ -2,6 +2,8 @@ import { BuildServiceKey, buildTools, type BuildServiceShape } from "@takten/bui
 import { openSession, type AgentSession, type OpenSessionOptions } from "@takten/session";
 import {
   createHostEffect,
+  ProjectServiceKey,
+  ServerServiceKey,
   type AnyToolPlugin,
   type ListeningServer,
   type Project,
@@ -16,6 +18,13 @@ export interface EditorTestHost {
   readonly currentProject: () => Promise<Project>;
   readonly build: () => Promise<BuildServiceShape>;
   readonly load: (plugin: AnyToolPlugin) => Promise<void>;
+  readonly mount: <A, E>(
+    effect: Effect.Effect<
+      A,
+      E,
+      Scope.Scope | BuildServiceKey | ProjectServiceKey | ServerServiceKey
+    >,
+  ) => Promise<A>;
   readonly listen: (port?: number, hostname?: string) => Promise<ListeningServer>;
   readonly openSession: (options?: OpenSessionOptions) => Promise<AgentSession>;
   readonly dispose: () => Promise<void>;
@@ -44,6 +53,20 @@ export async function createEditorTestHost(dir?: string): Promise<EditorTestHost
       currentProject: () => Effect.runPromise(host.project.current),
       build: () => Effect.runPromise(host.service(BuildServiceKey)),
       load: (plugin) => Effect.runPromise(host.host.load({ plugin })),
+      mount: (effect) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const build = yield* host.service(BuildServiceKey);
+            const project = yield* host.service(ProjectServiceKey);
+            const server = yield* host.service(ServerServiceKey);
+            return yield* effect.pipe(
+              Effect.provideService(BuildServiceKey, build),
+              Effect.provideService(ProjectServiceKey, project),
+              Effect.provideService(ServerServiceKey, server),
+              Scope.provide(scope),
+            );
+          }),
+        ),
       listen: (port = 0, hostname = "127.0.0.1") =>
         Effect.runPromise(host.server.listen({ port, hostname }).pipe(Scope.provide(scope))),
       openSession: (options) => Effect.runPromise(openSession(host, options)),

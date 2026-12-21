@@ -16,6 +16,10 @@ export function closeEditorScope(scope: Scope.Closeable): void {
   editorRuntime.runFork(Scope.close(scope, Exit.void));
 }
 
+export function closeEditorScopeAsync(scope: Scope.Closeable): Promise<void> {
+  return editorRuntime.runPromise(Scope.close(scope, Exit.void)).catch(() => {});
+}
+
 export function closeEditorScopeSync(scope: Scope.Closeable): void {
   editorRuntime.runSync(Scope.close(scope, Exit.void));
 }

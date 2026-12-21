@@ -128,6 +128,7 @@ export function buildApplicationMenu(
     {
       label: "Project Launcher...",
       action: ACTION_OPEN_LAUNCHER,
+      accelerator: "CmdOrCtrl+Shift+O",
     },
     { label: "Open Project...", action: ACTION_OPEN_PROJECT, accelerator: "CmdOrCtrl+O" },
     { label: "Open Recent", submenu: recentSubmenu },
@@ -223,7 +224,7 @@ export function buildApplicationMenu(
     {
       label: "Command Palette...",
       action: formatCommandMenuAction("palette"),
-      accelerator: "CmdOrCtrl+Shift+P",
+      accelerator: "CmdOrCtrl+K",
       enabled: isEditor,
     },
   ];
@@ -492,6 +493,23 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
   };
 
   const openWindows = new Map<string, ProjectWindowSlot>();
+  const activeDockProgress = new Map<string, number>();
+  const setOwnedDockProgress = (owner: string, progress: number | null) => {
+    if (progress === null) {
+      if (!activeDockProgress.has(owner)) {
+        if (activeDockProgress.size === 0) native.setDockProgress(null);
+        return;
+      }
+      activeDockProgress.delete(owner);
+      let latest: number | null = null;
+      for (const value of activeDockProgress.values()) latest = value;
+      native.setDockProgress(latest);
+      return;
+    }
+    activeDockProgress.delete(owner);
+    activeDockProgress.set(owner, progress);
+    native.setDockProgress(progress);
+  };
   const trustCheckSignals = yield* Queue.sliding<void>(1);
 
   let state: ShellState = yield* readLauncherState(stateFile, stateStorageOptions);
@@ -973,6 +991,7 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
                     },
                     onFrameSave: (finalFrame) =>
                       persistStateDelta((disk) => withWindowFrame(disk, canonicalDir, finalFrame)),
+                    setDockProgress: (progress) => setOwnedDockProgress(canonicalDir, progress),
                     onAction: (action) => {
                       if (action._tag === "OpenLauncher") {
                         Queue.offerUnsafe(events, { _tag: "OpenLauncher" });
@@ -1213,6 +1232,7 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
           entry.focusedAt = ++focusCounter;
           syncApplicationMenu();
         },
+        setDockProgress: (progress) => setOwnedDockProgress("launcher", progress),
         onFrameSave: (finalFrame) =>
           persistStateDelta((disk) => withLauncherFrame(disk, finalFrame)),
       }).pipe(

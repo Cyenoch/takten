@@ -716,3 +716,105 @@ test("SwitchSession is ignored while confirmClose is saving unsaved changes", as
     Layer.succeed(Native, shell.native),
   );
 });
+
+test("SwitchSession failure leaves original window intact instead of stranding an unloaded about:blank window", async () => {
+  const shell = fakeNative();
+  const baseCreateWindow = shell.native.createWindow;
+  let createCount = 0;
+  const flakyNative = Native.of({
+    ...shell.native,
+    createWindow: (opts) => {
+      createCount += 1;
+      if (createCount === 2) {
+        throw new Error("simulated window creation failure");
+      }
+      return baseCreateWindow(opts);
+    },
+  });
+
+  const usedPorts = new Map<string, string>();
+  await runTest(
+    Effect.gen(function* () {
+      const reports = yield* Queue.unbounded<ServiceReport>();
+      const fiber = yield* Effect.forkScoped(
+        serviceWindow({
+          title: "SwitchFailure",
+          frame,
+          start: Effect.succeed({
+            session: { origin: "http://localhost:5321", token: Redacted.make("token-5321") },
+            reports,
+            send: () => {},
+            onStopped: () => {},
+          } satisfies Service),
+        }),
+      );
+      yield* settled;
+
+      expect(shell.windows).toHaveLength(1);
+      const originalWindow = shell.windows[0]!;
+      expect(originalWindow.isOpen).toBe(true);
+
+      Queue.offerUnsafe(reports, {
+        _tag: "SwitchSession",
+        url: Schema.decodeUnknownSync(LoopbackUrl)("http://localhost:5322/"),
+        token: Redacted.make("token-5322"),
+      });
+      yield* settled;
+
+      // Mount failed before unloading originalWindow: original window stays loaded and never stranded at about:blank.
+      expect(originalWindow.isOpen).toBe(true);
+      expect(originalWindow.calls).not.toContain("load about:blank");
+
+      originalWindow.close();
+      yield* Fiber.join(fiber);
+    }).pipe(Effect.provideService(UsedPorts, usedPorts)),
+    Layer.succeed(Native, flakyNative),
+  );
+});
+
+test("coordinated setDockProgress prevents a failing/closing boot window from clobbering another active window's progress", async () => {
+  const shell = fakeNative({ platform: "darwin" });
+  const activeProgress = new Map<string, number>();
+  const setOwnedProgress = (owner: string, progress: number | null) => {
+    if (progress === null) {
+      if (!activeProgress.has(owner)) {
+        if (activeProgress.size === 0) shell.native.setDockProgress(null);
+        return;
+      }
+      activeProgress.delete(owner);
+      let latest: number | null = null;
+      for (const value of activeProgress.values()) latest = value;
+      shell.native.setDockProgress(latest);
+      return;
+    }
+    activeProgress.delete(owner);
+    activeProgress.set(owner, progress);
+    shell.native.setDockProgress(progress);
+  };
+
+  await runTest(
+    Effect.gen(function* () {
+      // Window A owns active dock progress 0.65.
+      setOwnedProgress("project-a", 0.65);
+      expect(shell.dockProgresses).toEqual([0.65]);
+
+      // Window B fails during boot: its teardown MUST NOT clear Window A's 0.65 progress.
+      const exit = yield* Effect.exit(
+        serviceWindow({
+          title: "BootFailB",
+          frame,
+          projectKey: "project-b",
+          setDockProgress: (p) => setOwnedProgress("project-b", p),
+          start: Effect.fail(new ServiceError({ problem: "boom" })),
+        }),
+      );
+      expect(exit._tag).toBe("Failure");
+      expect(shell.dockProgresses).toEqual([0.65]);
+
+      // Clearing Window A resets OS dock progress to null.
+      setOwnedProgress("project-a", null);
+      expect(shell.dockProgresses).toEqual([0.65, null]);
+    }).pipe(Effect.provideService(UsedPorts, new Map())),
+    Layer.succeed(Native, shell.native),
+  );
+});

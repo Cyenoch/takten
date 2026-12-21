@@ -8,7 +8,6 @@ import {
   type ManagedEditOwner,
 } from "@takten/session";
 import {
-  definePlugin,
   MAX_CODE_FILE_BYTES,
   ProjectServiceKey,
   readRegularFileWithMeta,
@@ -1656,16 +1655,4 @@ export const mountLspRoutes = ({
       lsp.hover(file, line, column).pipe(Effect.map((hover) => ({ hover }))),
     );
     return controller;
-  });
-
-/**
- * Hosts one `ProjectLsp` instance for the open game project and bridges it to the editor frontend over
- * authenticated HTTP routes and `/_editor/lsp` WebSocket push. Shared by both the Electrobun desktop shell and
- * browser-mode `takten editor`.
- */
-export const lspRoutes = (options: LspRoutesOptions) =>
-  definePlugin({
-    name: "lsp-routes",
-    requires: [ProjectServiceKey, ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountLspRoutes(options)),
   });

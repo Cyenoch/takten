@@ -9,6 +9,7 @@ import {
   CODE_WS_PROTOCOL,
   codeWsProtocols,
   decodeStrictJsonBody,
+  readBoundedBytes,
   refuseBearerRequest,
   refuseEditorWsUpgrade,
   refusePostRequest,
@@ -162,7 +163,49 @@ describe("authGuard unit boundaries", () => {
       128,
     );
     expect(Result.isFailure(excess)).toBe(true);
-    if (Result.isFailure(excess)) expect(excess.failure.status).toBe(400);
+    if (Result.isFailure(excess)) {
+      expect(excess.failure.status).toBe(400);
+      expect(excess.failure.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(excess.failure.headers.get("x-frame-options")).toBe("DENY");
+    }
+
+    // Request smuggling (Content-Length + Transfer-Encoding) and invalid Content-Length -> 400.
+    const smuggled = await readBoundedBytes(
+      new Request(`${origin}/_editor/code/read`, {
+        method: "POST",
+        headers: { "Content-Length": "10", "Transfer-Encoding": "chunked" },
+        body: "0123456789",
+      }),
+      128,
+    );
+    expect(Result.isFailure(smuggled)).toBe(true);
+    if (Result.isFailure(smuggled)) expect(smuggled.failure.status).toBe(400);
+
+    for (const badLen of ["-1", "NaN", "12.5", "10, 20"]) {
+      const bad = await readBoundedBytes(
+        new Request(`${origin}/_editor/code/read`, {
+          method: "POST",
+          headers: { "Content-Length": badLen },
+        }),
+        128,
+      );
+      expect(Result.isFailure(bad)).toBe(true);
+      if (Result.isFailure(bad)) expect(bad.failure.status).toBe(400);
+    }
+
+    // Slowloris streaming body read timeout -> 408.
+    const slowBody = new ReadableStream<Uint8Array>({
+      start() {
+        // Intentionally never enqueue or close.
+      },
+    });
+    const timedOut = await readBoundedBytes(
+      new Request(`${origin}/_editor/code/read`, { method: "POST", body: slowBody }),
+      128,
+      30,
+    );
+    expect(Result.isFailure(timedOut)).toBe(true);
+    if (Result.isFailure(timedOut)) expect(timedOut.failure.status).toBe(408);
   });
 
   test("refuseBearerRequest and refuseEditorWsUpgrade enforce Host + Origin + Bearer subprotocol", () => {
@@ -273,6 +316,78 @@ describe("authGuard unit boundaries", () => {
         const ok = await tryConnect(codeWsProtocols(liveToken));
         expect(ok.opened).toBe(true);
         expect(ok.protocol).toBe(CODE_WS_PROTOCOL);
+
+        // /assets/* serves uploaded SVG/HTML with CSP sandbox, nosniff, and same-origin CORP.
+        mkdirSync(join(tmp, "assets"), { recursive: true });
+        writeFileSync(
+          join(tmp, "assets/x.svg"),
+          '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        );
+        writeFileSync(
+          join(tmp, "assets/x.html"),
+          "<!doctype html><script>alert(sessionStorage.length)</script>",
+        );
+        for (const assetPath of ["/assets/x.svg", "/assets/x.html"]) {
+          const assetRes = await fetch(`${liveOrigin}${assetPath}`);
+          expect(assetRes.status).toBe(200);
+          expect(assetRes.headers.get("content-security-policy")).toBe("sandbox");
+          expect(assetRes.headers.get("x-content-type-options")).toBe("nosniff");
+          expect(assetRes.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+          expect(assetRes.headers.get("cache-control")).toBe("no-store");
+        }
+      } finally {
+        await stop?.();
+        await env.dispose();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("data-repair POST /api/repair/save rejects missing Origin header even with valid Bearer token", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "takten-repair-origin-"));
+    try {
+      mkdirSync(join(tmp, "src"), { recursive: true });
+      mkdirSync(join(tmp, "locales"), { recursive: true });
+      writeFileSync(
+        join(tmp, "takten.json"),
+        JSON.stringify({
+          name: "repair-origin",
+          i18n: { dir: "locales", source: "en", locales: [] },
+        }),
+      );
+      writeFileSync(
+        join(tmp, "src/main.ts"),
+        `import { createApp } from "@takten/core";\nimport { Effect } from "effect";\nexport const inputs = [];\nexport const configure = (o) => Effect.succeed(createApp(o));\n`,
+      );
+      writeFileSync(
+        join(tmp, "src/authoring.ts"),
+        `import { ComponentRegistry } from "@takten/scene";\nexport const registry = new ComponentRegistry();\n`,
+      );
+      // Malformed JSON locale catalog forces cold-start data-repair mode.
+      writeFileSync(join(tmp, "locales/en.messages"), "{ invalid json\n");
+
+      const env = await createEditorTestHost(tmp);
+      const { url, token: repairToken, stop } = await openEditor(env.host, 0);
+      const { origin: repairOrigin } = new URL(url);
+      try {
+        const stateRes = await fetch(`${repairOrigin}/api/repair/state`, {
+          headers: { Authorization: `Bearer ${repairToken}` },
+        });
+        expect(stateRes.status).toBe(200);
+        const stateJson = (await stateRes.json()) as { readonly active: boolean };
+        expect(stateJson.active).toBe(true);
+
+        // Missing Origin header on POST /api/repair/save MUST be rejected (403).
+        const noOriginRes = await fetch(`${repairOrigin}/api/repair/save`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${repairToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ files: [] }),
+        });
+        expect(noOriginRes.status).toBe(403);
       } finally {
         await stop?.();
         await env.dispose();

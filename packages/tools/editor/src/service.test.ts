@@ -9,11 +9,10 @@ import {
 } from "@takten/session/desktop-protocol";
 import { findSession } from "@takten/session";
 import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
-import { Effect, Redacted, Result } from "effect";
+import { Redacted, Result } from "effect";
 
 import { codeWsProtocols } from "./authGuard";
 import { openEditor } from "./run";
-import { probeRepairCommit } from "./service";
 import { createEditorTestHost } from "./testing";
 
 setDefaultTimeout(60_000);
@@ -384,53 +383,6 @@ test("cold-start data-repair recovery waits for committed recovery (never switch
       await proc.child.exited;
     }
   }
-});
-
-test("probeRepairCommit never treats HTTP 503, non-200, active repair, or network errors as committed recovery", async () => {
-  const token = "token-repair-probe-0123456789";
-  let mode: "503" | "500" | "403" | "active" | "recovered" = "503";
-  const server = Bun.serve({
-    hostname: "localhost",
-    port: 0,
-    fetch(req) {
-      if (req.headers.get("authorization") !== `Bearer ${token}`) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      if (mode === "503") return new Response("Stopped", { status: 503 });
-      if (mode === "500") return new Response("Error", { status: 500 });
-      if (mode === "403") return new Response("Expired", { status: 403 });
-      if (mode === "active") {
-        return Response.json({ active: true, reason: "broken", files: [] });
-      }
-      return Response.json({
-        active: false,
-        alreadyRecovered: true,
-        redirectUrl: "http://localhost:4399/#token-workbench-abcdef0123456789",
-        reason: "",
-        files: [],
-      });
-    },
-  });
-
-  const origin = new URL(server.url.href).origin;
-  try {
-    for (const nextMode of ["503", "500", "403", "active"] as const) {
-      mode = nextMode;
-      expect(await Effect.runPromise(probeRepairCommit(origin, token))).toBeNull();
-    }
-
-    mode = "recovered";
-    const committed = await Effect.runPromise(probeRepairCommit(origin, token));
-    expect(committed).toEqual({
-      url: "http://localhost:4399/" as never,
-      token: "token-workbench-abcdef0123456789",
-    });
-  } finally {
-    await server.stop(true);
-  }
-
-  // Network error after server closed must also return null (never treated as committed).
-  expect(await Effect.runPromise(probeRepairCommit(origin, token))).toBeNull();
 });
 
 test("forwards ShellMessage.MenuClicked to /_editor/code WS and relays POST /_editor/desktop/action over IPC", async () => {

@@ -1,15 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { BunServices } from "@effect/platform-bun";
 import { logger } from "@takten/log";
 import type { LiveSession } from "@takten/session";
 import {
   acceptSocketUpgrade,
-  definePlugin,
+  DevServicesLive,
   DockerRunner,
   hasConfiguredServices,
-  installGuidanceForPlatform,
   listConfiguredServiceNames,
-  minimalToolEnv,
   ProjectServiceKey,
   ServerServiceKey,
   ServiceProber,
@@ -19,10 +17,7 @@ import {
   servicesStatus,
   servicesUp,
   sha256Hex,
-  startDaemonGuidance,
-  DockerUnavailableError,
   type DevServicesError,
-  type DockerRunnerShape,
   type DuplicateRegistrationError,
   type EffectSocket,
   type Project,
@@ -65,8 +60,6 @@ export const DEFAULT_LOGS_TAIL = 100;
 export const MAX_LOGS_TAIL = 10_000;
 export const DEFAULT_RESET_TOKEN_TTL_MS = 30_000;
 const MAX_PENDING_RESET_TOKENS = 64;
-const DEFAULT_DOCKER_TIMEOUT_MS = 30_000;
-const DEFAULT_FORCE_KILL_AFTER_MS = 500;
 export const MAX_LOG_LINE_BYTES = 16 * 1024;
 export const MAX_CONCURRENT_LOG_STREAMS = 8;
 const LOG_TRUNCATED_SUFFIX = "… [truncated]";
@@ -74,316 +67,9 @@ const LOG_TRUNCATED_SUFFIX_BYTES = Buffer.byteLength(LOG_TRUNCATED_SUFFIX, "utf8
 const WS_LOG_MAX_QUEUED_MESSAGES = 1024;
 const WS_LOG_MAX_QUEUED_BYTES = 4 * 1024 * 1024;
 
-export interface BunDockerRunnerOptions {
-  readonly dockerBinary?: string;
-  readonly forceKillAfterMs?: number;
-}
-
-function isSpawnEnoent(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const candidate = error as {
-    readonly code?: unknown;
-    readonly errno?: unknown;
-    readonly message?: unknown;
-  };
-  return (
-    candidate.code === "ENOENT" ||
-    candidate.errno === -2 ||
-    (typeof candidate.message === "string" && candidate.message.includes("ENOENT"))
-  );
-}
-
-function classifySpawnError(error: unknown, endpoint: string | undefined): DockerUnavailableError {
-  if (isSpawnEnoent(error)) {
-    const guidance = installGuidanceForPlatform();
-    return new DockerUnavailableError({
-      reason: "not-installed",
-      ...(endpoint !== undefined ? { endpoint } : {}),
-      guidance,
-      message: `[services] "docker" CLI was not found in PATH.\n${guidance}`,
-    });
-  }
-  const msg = error instanceof Error ? error.message : String(error);
-  const lower = msg.toLowerCase();
-  if (lower.includes("permission denied") || lower.includes("eacces")) {
-    return new DockerUnavailableError({
-      reason: "permission-denied",
-      ...(endpoint !== undefined ? { endpoint } : {}),
-      guidance: `Check permissions on ${endpoint ?? "Docker socket"} and retry.`,
-      stderr: msg,
-      message: `[services] Docker permission denied: ${msg}`,
-    });
-  }
-  return new DockerUnavailableError({
-    reason: "command-failed",
-    ...(endpoint !== undefined ? { endpoint } : {}),
-    guidance: startDaemonGuidance("default"),
-    stderr: msg,
-    message: `[services] Docker command failed: ${msg}`,
-  });
-}
-
-async function terminateProcessWithEscalation(
-  proc: Bun.Subprocess<"ignore", "pipe", "pipe">,
-  forceKillAfterMs: number,
-): Promise<void> {
-  if (proc.exitCode !== null) return;
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    return;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const exited = await Promise.race([
-    proc.exited.then(() => true).catch(() => true),
-    new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), Math.max(10, forceKillAfterMs));
-      timer.unref?.();
-    }),
-  ]);
-  if (timer !== undefined) clearTimeout(timer);
-  if (!exited && proc.exitCode === null) {
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // Process exited concurrently.
-    }
-    await proc.exited.catch(() => {});
-  }
-}
-
-async function readStreamLines(
-  stream: ReadableStream<Uint8Array>,
-  isStopped: () => boolean,
-  onLine: (line: string) => void,
-  maxLineBytes: number = MAX_LOG_LINE_BYTES,
-  cancelCallbacks?: Set<() => void>,
-): Promise<void> {
-  const reader = stream.getReader();
-  const cancelReader = () => {
-    void reader.cancel().catch(() => {});
-  };
-  cancelCallbacks?.add(cancelReader);
-  const decoder = new TextDecoder("utf-8", { fatal: false });
-  const lineBuf = new Uint8Array(maxLineBytes);
-  let lineLen = 0;
-  let discardingUntilNewline = false;
-
-  const emitLine = (truncated: boolean) => {
-    if (isStopped()) return;
-    let end = lineLen;
-    if (!truncated && end > 0 && lineBuf[end - 1] === 13) {
-      end -= 1;
-    }
-    const text = decoder.decode(lineBuf.subarray(0, end));
-    onLine(truncated ? `${text}${LOG_TRUNCATED_SUFFIX}` : text);
-  };
-
-  try {
-    while (!isStopped()) {
-      const { done, value } = await reader.read();
-      if (done || isStopped()) break;
-      let offset = 0;
-      while (offset < value.length && !isStopped()) {
-        const nl = value.indexOf(10, offset);
-        if (discardingUntilNewline) {
-          if (nl === -1) {
-            offset = value.length;
-          } else {
-            emitLine(true);
-            lineLen = 0;
-            discardingUntilNewline = false;
-            offset = nl + 1;
-          }
-          continue;
-        }
-
-        const segEnd = nl === -1 ? value.length : nl;
-        const segLen = segEnd - offset;
-        const avail = maxLineBytes - lineLen;
-        if (segLen <= avail) {
-          lineBuf.set(value.subarray(offset, segEnd), lineLen);
-          lineLen += segLen;
-          if (nl !== -1) {
-            emitLine(false);
-            lineLen = 0;
-            offset = nl + 1;
-          } else {
-            offset = value.length;
-          }
-        } else {
-          if (avail > 0) {
-            lineBuf.set(value.subarray(offset, offset + avail), lineLen);
-            lineLen = maxLineBytes;
-          }
-          if (nl !== -1) {
-            emitLine(true);
-            lineLen = 0;
-            offset = nl + 1;
-          } else {
-            discardingUntilNewline = true;
-            offset = value.length;
-          }
-        }
-      }
-    }
-    if (!isStopped() && (discardingUntilNewline || lineLen > 0)) {
-      emitLine(discardingUntilNewline);
-    }
-  } finally {
-    cancelCallbacks?.delete(cancelReader);
-    await reader.cancel().catch(() => {});
-    try {
-      reader.releaseLock();
-    } catch {
-      // Already released.
-    }
-  }
-}
-
-/**
- * Bun.spawn-backed `DockerRunner` implementation with strict argv execution (no shell)
- * and deterministic `SIGTERM` + `SIGKILL` escalation cleanup on interruption or `Scope` close.
- */
-export function createBunDockerRunnerLayer(
-  options: BunDockerRunnerOptions = {},
-): Layer.Layer<DockerRunner> {
-  const dockerBinary = options.dockerBinary ?? "docker";
-  const forceKillAfterMs = options.forceKillAfterMs ?? DEFAULT_FORCE_KILL_AFTER_MS;
-
-  const spawnDocker = (
-    args: readonly string[],
-    env: Record<string, string>,
-    endpoint?: string,
-  ): Effect.Effect<Bun.Subprocess<"ignore", "pipe", "pipe">, DockerUnavailableError, Scope.Scope> =>
-    Effect.acquireRelease(
-      Effect.try({
-        try: () =>
-          Bun.spawn([dockerBinary, ...args], {
-            env,
-            stdin: "ignore",
-            stdout: "pipe",
-            stderr: "pipe",
-          }),
-        catch: (error) => classifySpawnError(error, endpoint),
-      }),
-      (proc) => Effect.promise(() => terminateProcessWithEscalation(proc, forceKillAfterMs)),
-    );
-
-  const runner: DockerRunnerShape = {
-    exec: (args, execOptions) => {
-      const timeoutMs = execOptions?.timeoutMs ?? DEFAULT_DOCKER_TIMEOUT_MS;
-      const env = minimalToolEnv(process.env, execOptions?.extraEnv);
-      return Effect.scoped(
-        Effect.gen(function* () {
-          const proc = yield* spawnDocker(args, env);
-          const [stdout, stderr, exitCode] = yield* Effect.tryPromise({
-            try: () =>
-              Promise.all([
-                new Response(proc.stdout).text(),
-                new Response(proc.stderr).text(),
-                proc.exited,
-              ]),
-            catch: (cause) => classifySpawnError(cause, undefined),
-          });
-          return { exitCode, stdout, stderr };
-        }),
-      ).pipe(
-        Effect.timeoutOption(`${timeoutMs} millis`),
-        Effect.flatMap((result) =>
-          Option.isSome(result)
-            ? Effect.succeed(result.value)
-            : Effect.fail(
-                new DockerUnavailableError({
-                  reason: "daemon-unreachable",
-                  guidance: startDaemonGuidance("default"),
-                  message: `[services] docker ${args[0] ?? ""} timed out after ${timeoutMs}ms.\n${startDaemonGuidance("default")}`,
-                }),
-              ),
-        ),
-      );
-    },
-
-    streamLogs: (approvedEndpoint, containerName, streamOptions) => {
-      const args = [
-        "--host",
-        approvedEndpoint,
-        "logs",
-        "--tail",
-        String(streamOptions.tail),
-        ...(streamOptions.follow ? ["-f"] : []),
-        containerName,
-      ];
-      const env = minimalToolEnv(process.env);
-      return Effect.scoped(
-        Effect.gen(function* () {
-          const proc = yield* spawnDocker(args, env, approvedEndpoint);
-          let stopped = false;
-          const cancelReaders = new Set<() => void>();
-          // Registered AFTER spawnDocker so LIFO scope exit stops & cancels readers before SIGTERM/SIGKILL wait.
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => {
-              stopped = true;
-              for (const cancel of cancelReaders) {
-                cancel();
-              }
-            }),
-          );
-          const [, , exitCode] = yield* Effect.tryPromise({
-            try: () =>
-              Promise.all([
-                readStreamLines(
-                  proc.stdout,
-                  () => stopped,
-                  streamOptions.onLine,
-                  MAX_LOG_LINE_BYTES,
-                  cancelReaders,
-                ),
-                readStreamLines(
-                  proc.stderr,
-                  () => stopped,
-                  streamOptions.onLine,
-                  MAX_LOG_LINE_BYTES,
-                  cancelReaders,
-                ),
-                proc.exited,
-              ]),
-            catch: (cause) => classifySpawnError(cause, approvedEndpoint),
-          });
-          if (!stopped && exitCode !== 0) {
-            return yield* classifySpawnError(
-              new Error(`docker logs exited with code ${exitCode}`),
-              approvedEndpoint,
-            );
-          }
-        }),
-      );
-    },
-
-    hostDockerEnv: () =>
-      Effect.sync(() => ({
-        dockerHost: process.env.DOCKER_HOST,
-        dockerContext: process.env.DOCKER_CONTEXT,
-      })),
-
-    realSocketPath: (socketPath) =>
-      Effect.sync(() => {
-        try {
-          return realpathSync(socketPath);
-        } catch {
-          return socketPath;
-        }
-      }),
-  };
-
-  return Layer.succeed(DockerRunner, runner);
-}
-
-/** Default live layer combining `createBunDockerRunnerLayer()` with `ServiceProber.live`. */
-export const createDefaultServicesLayer = (
-  options?: BunDockerRunnerOptions,
-): Layer.Layer<DockerRunner | ServiceProber> =>
-  Layer.mergeAll(createBunDockerRunnerLayer(options), ServiceProber.live);
+/** Default live layer providing `@takten/tools-host`'s `DockerRunner` + `ServiceProber` over Bun's `ChildProcessSpawner`. */
+export const createDefaultServicesLayer = (): Layer.Layer<DockerRunner | ServiceProber> =>
+  DevServicesLive.pipe(Layer.provide(BunServices.layer));
 
 const ServiceNameSchema = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
 
@@ -1111,11 +797,4 @@ export const mountServicesRoutes = ({
       },
       owner,
     );
-  });
-
-export const servicesRoutes = (options: ServicesRoutesOptions) =>
-  definePlugin({
-    name: "services-routes",
-    requires: [ProjectServiceKey, ServerServiceKey],
-    layer: () => Layer.effectDiscard(mountServicesRoutes(options)),
   });

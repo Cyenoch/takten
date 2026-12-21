@@ -28,7 +28,7 @@ import { Effect } from "effect";
 
 import { codeWsProtocols } from "./authGuard";
 import { lspWebSocketProtocols, lspWebSocketUrl } from "./client/codeIntel";
-import { LSP_WS_PROTOCOL, lspRoutes, lspWsProtocols, type LspMessage } from "./lspRoutes";
+import { LSP_WS_PROTOCOL, mountLspRoutes, lspWsProtocols, type LspMessage } from "./lspRoutes";
 import { openEditor } from "./run";
 import { createEditorTestHost } from "./testing";
 
@@ -201,7 +201,7 @@ test.concurrent(
       const token = "lsp-secret-token";
       const listening = await env.listen(0, "127.0.0.1");
       const origin = new URL(listening.url).origin;
-      await env.load(lspRoutes({ token, origin }));
+      await env.mount(mountLspRoutes({ token, origin }));
 
       const wsUrl = (query = "") => `${origin.replace("http", "ws")}/_editor/lsp${query}`;
       const connectWs = (
@@ -341,8 +341,8 @@ test.concurrent(
       const origin = new URL(listening.url).origin;
 
       const t0 = performance.now();
-      await env.load(
-        lspRoutes({
+      await env.mount(
+        mountLspRoutes({
           token,
           origin,
           lspOptions: {
@@ -1191,7 +1191,7 @@ test.concurrent(
       const token = "abandoned-request-token";
       const listening = await env.listen(0, "127.0.0.1");
       const origin = new URL(listening.url).origin;
-      await env.load(lspRoutes({ token, origin, lspOptions: { loadTsApi } }));
+      await env.mount(mountLspRoutes({ token, origin, lspOptions: { loadTsApi } }));
       const lookup = (signal?: AbortSignal) =>
         fetch(`${origin}/_editor/lsp/component`, {
           method: "POST",
@@ -1246,7 +1246,7 @@ test.concurrent(
       const token = "resync-token";
       const listening = await env.listen(0, "127.0.0.1");
       const origin = new URL(listening.url).origin;
-      await env.load(lspRoutes({ token, origin }));
+      await env.mount(mountLspRoutes({ token, origin }));
 
       try {
         // Rejects unauthenticated or wrong-method requests
@@ -1324,8 +1324,8 @@ test.concurrent(
       const brokenEnv = await createEditorTestHost(project);
       const brokenListening = await brokenEnv.listen(0, "127.0.0.1");
       const brokenOrigin = new URL(brokenListening.url).origin;
-      await brokenEnv.load(
-        lspRoutes({
+      await brokenEnv.mount(
+        mountLspRoutes({
           token,
           origin: brokenOrigin,
           lspOptions: { executable: join(tempDir, "missing-tsc-binary"), maxRestarts: 0 },

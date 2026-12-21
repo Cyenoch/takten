@@ -29,6 +29,7 @@ import {
   hasValidBearerToken,
   MAX_CODE_JSON_BODY_BYTES,
   refuseNonLoopbackHost,
+  refusePostRequest,
 } from "./authGuard";
 import {
   collectDataRepairState,
@@ -44,6 +45,7 @@ import {
   mountEditorPage,
   type EditorDesktopBridge,
 } from "./page";
+import type { CreateSandboxServerOptions } from "./sandboxServer";
 import { productionReact } from "./react";
 import { editorStyles } from "./styles";
 
@@ -70,6 +72,8 @@ export interface OpenEditorOptions {
   readonly onLspReady?: (controller: LspController) => void;
   /** Desktop bridge supplied by the Electron/Electrobun editor service; omitted in Web mode. */
   readonly desktopBridge?: EditorDesktopBridge;
+  /** Optional sandbox server options (migrations, seed, RPC group/handlers) merged into `/_sandbox/*`. */
+  readonly sandboxServer?: CreateSandboxServerOptions<any, any, any>;
 }
 
 // What follows "#" never leaves the browser (used only for browser-side repair redirect URLs).
@@ -111,6 +115,7 @@ function startWorkbenchEffect(
     readonly requireInitialBuild?: boolean;
     readonly onLspReady?: (controller: LspController) => void;
     readonly desktopBridge?: EditorDesktopBridge;
+    readonly sandboxServer?: CreateSandboxServerOptions<any, any, any>;
   } = {},
 ): Effect.Effect<StartedWorkbench, unknown> {
   return Effect.gen(function* () {
@@ -156,6 +161,7 @@ function startWorkbenchEffect(
           initialBuild.result = result;
         },
         ...(options.desktopBridge ? { desktopBridge: options.desktopBridge } : {}),
+        ...(options.sandboxServer ? { sandboxServer: options.sandboxServer } : {}),
       }).pipe(
         Scope.provide(workbenchScope),
         Effect.provideService(ProjectServiceKey, projectService),
@@ -310,6 +316,8 @@ startRepairMode({
               ...NO_STORE,
               "Content-Type": "text/html; charset=utf-8",
               "Content-Security-Policy": repairCsp.header,
+              "X-Content-Type-Options": "nosniff",
+              "Cross-Origin-Resource-Policy": "same-origin",
             },
           });
         }
@@ -318,15 +326,20 @@ startRepairMode({
           const asset = pathname.slice("/code/".length);
           const file = repairCode.get(asset);
           return file
-            ? new Response(file, { headers: NO_STORE })
+            ? new Response(file, {
+                headers: {
+                  ...NO_STORE,
+                  "X-Content-Type-Options": "nosniff",
+                  "Cross-Origin-Resource-Policy": "same-origin",
+                },
+              })
             : new Response(`Not found: ${asset}`, { status: 404 });
         }
 
-        if (!hasValidBearerToken(request, token)) {
-          return new Response("The link of the editor has expired", { status: 403 });
-        }
-
         if (pathname === "/api/repair/state") {
+          if (!hasValidBearerToken(request, token)) {
+            return new Response("The link of the editor has expired", { status: 403 });
+          }
           if (request.method !== "GET") return new Response("Use GET", { status: 405 });
           if (lifecycle.phase === "recovered") {
             return Response.json(
@@ -350,11 +363,8 @@ startRepairMode({
         }
 
         if (pathname === "/api/repair/save") {
-          if (request.method !== "POST") return new Response("Use POST", { status: 405 });
-          const reqOrigin = request.headers.get("origin");
-          if (reqOrigin !== null && reqOrigin !== origin) {
-            return new Response("This origin may not use the editor", { status: 403 });
-          }
+          const refused = refusePostRequest(request, { origin, token });
+          if (refused) return refused;
           // Acquire save exclusivity synchronously BEFORE any await via explicit lifecycle transition.
           if (lifecycle.phase === "stopped" || stopRequested) {
             return new Response("Repair server stopped", { status: 503 });
@@ -474,6 +484,7 @@ startRepairMode({
                   requireInitialBuild: true,
                   ...(options?.onLspReady ? { onLspReady: options.onLspReady } : {}),
                   ...(options?.desktopBridge ? { desktopBridge: options.desktopBridge } : {}),
+                  ...(options?.sandboxServer ? { sandboxServer: options.sandboxServer } : {}),
                 }),
               );
             } catch (error) {
@@ -593,6 +604,7 @@ export function openEditorEffect(
     const workbench = yield* startWorkbenchEffect(host, port, authoringExit.value, {
       ...(options?.onLspReady ? { onLspReady: options.onLspReady } : {}),
       ...(options?.desktopBridge ? { desktopBridge: options.desktopBridge } : {}),
+      ...(options?.sandboxServer ? { sandboxServer: options.sandboxServer } : {}),
     });
     return {
       url: workbench.session.url,

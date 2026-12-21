@@ -2309,12 +2309,29 @@ test("Linux uses zero global X11 grabs, and real editor + Launcher WebViews trav
               }
               expect(bridgedWindows).toHaveLength(1);
 
-              // 4. Press `Ctrl+Shift+P` inside the REAL editor page DOM -> automatically traverses the real
-              //    Electrobun bridge chain and mounts a SECOND real WebKit `Bun.WebView` for the Launcher!
-              const prevented = await editorRecord.evaluate<boolean>(`(() => {
+              // 4a. `Ctrl+Shift+P` must NOT hijack Command Palette / open the Launcher.
+              const shiftPPrevented = await editorRecord.evaluate<boolean>(`(() => {
                 const ev = new KeyboardEvent("keydown", {
                   key: "P",
                   code: "KeyP",
+                  ctrlKey: true,
+                  shiftKey: true,
+                  bubbles: true,
+                  cancelable: true,
+                });
+                window.dispatchEvent(ev);
+                return ev.defaultPrevented;
+              })()`);
+              expect(shiftPPrevented).toBe(false);
+              await drainBridgeOutbox(editorRecord);
+              expect(bridgedWindows).toHaveLength(1);
+
+              // 4b. Press `Ctrl+Shift+O` inside the REAL editor page DOM -> automatically traverses the real
+              //     Electrobun bridge chain and mounts a SECOND real WebKit `Bun.WebView` for the Launcher!
+              const prevented = await editorRecord.evaluate<boolean>(`(() => {
+                const ev = new KeyboardEvent("keydown", {
+                  key: "O",
+                  code: "KeyO",
                   ctrlKey: true,
                   shiftKey: true,
                   bubbles: true,

@@ -424,5 +424,28 @@ describe("read-only ProjectGit & gitRoutes security + behavior", () => {
       gitBinary: fakeBigCfgGit,
     });
     expect(failClosedDiff.ok).toBe(false);
+
+    // 6. Verbose stderr (>128 KiB written before stdout) drains concurrently without pipe deadlock and stays bounded.
+    const fakeLoudStderrGit = join(tempRoot, "fake-loud-stderr-git.sh");
+    writeFileSync(
+      fakeLoudStderrGit,
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        `  *"rev-parse --show-toplevel"*) printf '%s\\n' ${JSON.stringify(repo)} ;;`,
+        '  *"config --includes"*) exit 1 ;;',
+        '  *"status --porcelain=v2"*)',
+        `    ${JSON.stringify(process.execPath)} -e ${JSON.stringify('process.stderr.write("w".repeat(196608)); process.stdout.write("# branch.head main\\0");')}`,
+        "    ;;",
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const loudStatus = await getGitStatus(repo, { gitBinary: fakeLoudStderrGit });
+    expect(loudStatus.kind).toBe("ready");
+    if (loudStatus.kind === "ready") {
+      expect(loudStatus.branch).toBe("main");
+    }
   });
 });

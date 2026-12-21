@@ -640,6 +640,8 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
   readonly onFrameSave?: (frame: Frame) => void | Effect.Effect<void>;
   readonly onMenuChange?: (menuStates: Readonly<Record<string, boolean>>) => void;
   readonly onAction?: (action: NativeAction) => void;
+  /** Optional coordinated dock-progress reporter (used by `editorShell` so windows never clobber each other). */
+  readonly setDockProgress?: (progress: number | null) => void;
 }) {
   const native = yield* Native;
   const used = yield* UsedPorts;
@@ -826,10 +828,14 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
       activeWindow = yield* mountLockedWindow(lastNormalFrame, loadingServer.session);
       refreshNormalFrame();
 
+      const applyDockProgress = (value: number | null) => {
+        (options.setDockProgress ?? native.setDockProgress)(value);
+      };
+
       const clearWindowProgress = () => {
         if (activeDockProgress) {
           activeDockProgress = false;
-          native.setDockProgress(null);
+          applyDockProgress(null);
         }
       };
 
@@ -873,13 +879,15 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
       ).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
-            native.setDockProgress(null);
+            activeDockProgress = false;
+            applyDockProgress(null);
           }),
         ),
       );
 
       if (bootOutcome._tag === "closed" || isTerminalPhase()) {
-        native.setDockProgress(null);
+        activeDockProgress = false;
+        applyDockProgress(null);
         yield* Scope.close(loadingScope, Exit.void);
         return null;
       }
@@ -1011,16 +1019,27 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
                 const oldWindow = activeWindow;
                 const oldScope = oldWindow.scope;
                 stepPhase({ _tag: "BeginSwitch" });
-                try {
-                  oldWindow.unload();
-                  activeWindow = yield* mountLockedWindow(switchFrame, {
+                let switched = false;
+                yield* Effect.gen(function* () {
+                  // Mount replacement window BEFORE unloading oldWindow so mount failure/interruption
+                  // never strands an orphaned `about:blank` window or leaks `oldScope`.
+                  const nextWindow = yield* mountLockedWindow(switchFrame, {
                     origin: nextOrigin,
                     token: report.token,
                   });
-                } finally {
-                  stepPhase({ _tag: "EndSwitch" });
-                }
-                yield* Scope.close(oldScope, Exit.void);
+                  activeWindow = nextWindow;
+                  switched = true;
+                }).pipe(
+                  Effect.ensuring(
+                    Effect.gen(function* () {
+                      if (switched) {
+                        oldWindow.unload();
+                        yield* Scope.close(oldScope, Exit.void);
+                      }
+                      stepPhase({ _tag: "EndSwitch" });
+                    }),
+                  ),
+                );
                 break;
               }
               case "Action":
@@ -1065,7 +1084,7 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
                   }
                   case "SetProgress":
                     activeDockProgress = report.action.value !== null;
-                    native.setDockProgress(report.action.value);
+                    applyDockProgress(report.action.value);
                     break;
                   default:
                     options.onAction?.(report.action);

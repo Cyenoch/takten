@@ -37,6 +37,7 @@
   "dependencies": {
     "@babel/core": "7.29.16",
     "@base-ui/react": "1.9.0",
+    "@effect/platform-bun": "4.2.0",
     "@takten/ecs": "workspace:*",
     "@takten/ai": "workspace:*",
     "@takten/animation": "workspace:*",

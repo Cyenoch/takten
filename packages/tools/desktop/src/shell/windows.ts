@@ -193,7 +193,7 @@ function buildChromeBootstrapSnippet(chrome?: WindowChromeState): string {
 export const rulesFor = (origin: string): string[] => ["^*", origin, `${origin}/*`];
 
 /**
- * Gives the page its token and installs the narrow in-page `CmdOrCtrl+Shift+P` -> `{ _tag: "OpenLauncher" }`
+ * Gives the page its token and optionally installs the narrow in-page `CmdOrCtrl+Shift+O` -> `{ _tag: "OpenLauncher" }`
  * shortcut bridge (and optional `WindowChromeState` / drag / window control seams) after each load. Events can be
  * forged and may come late, so it is the check inside the script that keeps the token from a page of another origin.
  * The result stops it for good and forgets the token.
@@ -202,16 +202,16 @@ export function handTokenOver(
   window: NativeWindow,
   session: Session,
   getChromeState?: () => WindowChromeState,
+  options?: { readonly enableLauncherShortcut?: boolean },
 ): () => void {
+  const enableLauncherShortcut = options?.enableLauncherShortcut !== false;
   let current: Session | undefined = session;
   const remove = window.onNavigated(() => {
     if (!current) return;
     const { origin, token } = current;
     const chromeSnippet = buildChromeBootstrapSnippet(getChromeState?.());
-    window.runScript(`if (location.origin === ${JSON.stringify(origin)}) {
-  const slot = (globalThis.engineToken ??= {});
-  slot.value = ${JSON.stringify(Redacted.value(token))};
-  slot.arrived?.(slot.value);
+    const launcherShortcutSnippet = enableLauncherShortcut
+      ? `
   if (typeof globalThis.addEventListener === "function" && !globalThis.__taktenLauncherShortcutInstalled) {
     Object.defineProperty(globalThis, "__taktenLauncherShortcutInstalled", { value: true, configurable: true });
     globalThis.addEventListener("keydown", (event) => {
@@ -220,7 +220,7 @@ export function handTokenOver(
         event.shiftKey &&
         !event.altKey &&
         !event.repeat &&
-        (event.code === "KeyP" || String(event.key ?? "").toLowerCase() === "p")
+        (event.code === "KeyO" || String(event.key ?? "").toLowerCase() === "o")
       ) {
         event.preventDefault();
         if (typeof globalThis.__electrobunSendToHost === "function") {
@@ -228,7 +228,12 @@ export function handTokenOver(
         }
       }
     }, true);
-  }${chromeSnippet}
+  }`
+      : "";
+    window.runScript(`if (location.origin === ${JSON.stringify(origin)}) {
+  const slot = (globalThis.engineToken ??= {});
+  slot.value = ${JSON.stringify(Redacted.value(token))};
+  slot.arrived?.(slot.value);${launcherShortcutSnippet}${chromeSnippet}
 }`);
   });
   return () => {
@@ -258,6 +263,7 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
   readonly session: Session;
   readonly titleBarStyle?: TitleBarStyle;
   readonly trafficLightOffset?: TrafficLightOffset;
+  readonly enableLauncherShortcut?: boolean;
   readonly onPageHostMessage?: (message: LockedPageHostMessage) => void;
 }) {
   const { title, frame } = options;
@@ -302,17 +308,22 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
   };
 
   const attachTokenHandoff = (session: Session) =>
-    handTokenOver(window, session, () => {
-      hasNavigated = true;
-      chromeState = resolveWindowChromeState({
-        platform,
-        titleBarStyle: window.titleBarStyle,
-        focused,
-        fullScreen: window.isFullScreen(),
-        maximized: window.isMaximized(),
-      });
-      return chromeState;
-    });
+    handTokenOver(
+      window,
+      session,
+      () => {
+        hasNavigated = true;
+        chromeState = resolveWindowChromeState({
+          platform,
+          titleBarStyle: window.titleBarStyle,
+          focused,
+          fullScreen: window.isFullScreen(),
+          maximized: window.isMaximized(),
+        });
+        return chromeState;
+      },
+      { enableLauncherShortcut: options.enableLauncherShortcut !== false },
+    );
 
   let stopToken = attachTokenHandoff(options.session);
 

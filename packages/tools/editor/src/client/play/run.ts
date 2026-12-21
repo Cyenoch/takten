@@ -42,7 +42,7 @@ import type { EditorService } from "../editor";
 import { t } from "../messages";
 import { createPlatform, type EditorPlatformOptions } from "../platform";
 import { documents, updateProjectDocuments } from "../projectDocuments";
-import { closeEditorScope, openScopedEditor, runEditorPromise } from "../runtime";
+import { closeEditorScopeAsync, openScopedEditor, runEditorPromise } from "../runtime";
 import { Store } from "../store";
 import { PlayRuntimeError, UserError } from "../userError";
 import { canvasColor } from "../viewport/colors";
@@ -338,48 +338,95 @@ export function createSandboxHttpInterceptor(options: {
   };
 }
 
+interface SandboxFetchEntry {
+  readonly id: number;
+  readonly interceptor: ReturnType<typeof createSandboxHttpInterceptor>;
+}
+
+interface SandboxFetchDispatcher {
+  readonly origFetch: typeof globalThis.fetch;
+  readonly wrapper: typeof globalThis.fetch;
+  readonly stack: SandboxFetchEntry[];
+}
+
+const activeFetchDispatchers = new WeakMap<
+  { fetch: typeof globalThis.fetch },
+  SandboxFetchDispatcher
+>();
+let nextFetchGuardId = 1;
+
 /**
- * Guards `target.fetch` in `Sandbox` mode while invoking bypassed calls via `origFetch.call(target, ...)`
- * so WebIDL hosts (`window.fetch` in Chromium/WebKit) never throw `TypeError: Illegal invocation`.
+ * Guards `target.fetch` in `Sandbox` mode using a single per-target delegating dispatcher so
+ * overlapping or out-of-order `PlayRun` disposals can never clobber an active run's interceptor or
+ * permanently leak a disposed wrapper onto `target.fetch`. Invokes bypassed calls via
+ * `origFetch.call(target, ...)` so WebIDL hosts (`window.fetch`) never throw `Illegal invocation`.
  */
 export function installSandboxFetchGuard(
   sandboxHttp: ReturnType<typeof createSandboxHttpInterceptor>,
   target: { fetch: typeof globalThis.fetch } = globalThis,
 ): () => void {
-  const origFetch = target.fetch;
-  target.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const reqUrl =
-      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const method = (
-      init?.method ?? (input instanceof Request ? input.method : "GET")
-    ).toUpperCase();
-    if (sandboxHttp.shouldInterceptUrl(reqUrl, method)) {
-      let bodyData: string | undefined;
-      if (typeof init?.body === "string") bodyData = init.body;
-      else if (init?.body instanceof URLSearchParams) bodyData = init.body.toString();
-      else if (init?.body !== undefined && typeof init.body !== "object")
-        bodyData = String(init.body);
-      else if (input instanceof Request) {
-        bodyData = await input
-          .clone()
-          .text()
-          .catch(() => undefined);
+  let dispatcher = activeFetchDispatchers.get(target);
+  if (!dispatcher) {
+    const origFetch = target.fetch;
+    const stack: SandboxFetchEntry[] = [];
+    const wrapper = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const current = stack[stack.length - 1]?.interceptor;
+      if (current) {
+        const reqUrl =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+        if (current.shouldInterceptUrl(reqUrl, method)) {
+          let bodyData: string | undefined;
+          if (typeof init?.body === "string") bodyData = init.body;
+          else if (init?.body instanceof URLSearchParams) bodyData = init.body.toString();
+          else if (init?.body !== undefined && typeof init.body !== "object")
+            bodyData = String(init.body);
+          else if (input instanceof Request) {
+            bodyData = await input
+              .clone()
+              .text()
+              .catch(() => undefined);
+          }
+          const platformReq: InterceptedHttpRequest =
+            method === "POST" || method === "PUT" || method === "PATCH"
+              ? {
+                  url: reqUrl,
+                  method,
+                  ...(bodyData !== undefined ? { data: bodyData } : {}),
+                }
+              : { url: reqUrl, method: method === "DELETE" ? "DELETE" : "GET" };
+          const mocked = await current.executeForFetch(platformReq);
+          if (mocked) return mocked;
+        }
       }
-      const platformReq: InterceptedHttpRequest =
-        method === "POST" || method === "PUT" || method === "PATCH"
-          ? {
-              url: reqUrl,
-              method,
-              ...(bodyData !== undefined ? { data: bodyData } : {}),
-            }
-          : { url: reqUrl, method: method === "DELETE" ? "DELETE" : "GET" };
-      const mocked = await sandboxHttp.executeForFetch(platformReq);
-      if (mocked) return mocked;
-    }
-    return origFetch.call(target, input, init);
-  }) as typeof globalThis.fetch;
+      return origFetch.call(target, input, init);
+    }) as typeof globalThis.fetch;
+    dispatcher = { origFetch, wrapper, stack };
+    activeFetchDispatchers.set(target, dispatcher);
+    target.fetch = wrapper;
+  }
+
+  const id = nextFetchGuardId++;
+  dispatcher.stack.push({ id, interceptor: sandboxHttp });
+  let restored = false;
+
   return () => {
-    target.fetch = origFetch;
+    if (restored) return;
+    restored = true;
+    const currentDispatcher = activeFetchDispatchers.get(target);
+    if (!currentDispatcher) return;
+    const index = currentDispatcher.stack.findIndex((entry) => entry.id === id);
+    if (index !== -1) {
+      currentDispatcher.stack.splice(index, 1);
+    }
+    if (currentDispatcher.stack.length === 0) {
+      activeFetchDispatchers.delete(target);
+      if (target.fetch === currentDispatcher.wrapper) {
+        target.fetch = currentDispatcher.origFetch;
+      }
+    }
   };
 }
 
@@ -614,6 +661,8 @@ export class PlayRun {
   readonly uiDebug: UiDebugController;
   readonly uiPick: Store<UiPickState>;
   private readonly session: PlaySession;
+  private readonly scope: Scope.Closeable;
+  private disposedPromise: Promise<void> | null = null;
   private readonly shapes: EntityShapes;
   private entities: ReadonlyMap<string, EntityId> = new Map();
   private lastClick: Vec2 | null = null;
@@ -666,6 +715,7 @@ export class PlayRun {
       () => editor.extensions.state,
     );
 
+    this.scope = scope;
     this.session = new PlaySession(
       {
         registry: editor.registry,
@@ -685,7 +735,11 @@ export class PlayRun {
         ...(onReconnectLive ? { onReconnectLive } : {}),
         ...(onRestartLive ? { onRestartLive } : {}),
         ...(onReplayNetworkCall ? { onReplayNetworkCall } : {}),
-        closeScope: closeEditorScope,
+        closeScope: (s) => {
+          if (this.disposedPromise === null) {
+            this.disposedPromise = closeEditorScopeAsync(s);
+          }
+        },
       },
       app,
       scope,
@@ -1392,7 +1446,7 @@ export class PlayRun {
     this.session.setGhostWatchedEntities(editor.ui.state.selection);
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
     if (typeof cancelAnimationFrame === "function" && this.frameRequest !== 0) {
       cancelAnimationFrame(this.frameRequest);
     }
@@ -1400,6 +1454,8 @@ export class PlayRun {
     this.uiDebug.setTarget(undefined, undefined);
     this.editor.running.set({ resolved: null, from: null, before: null, edits: null });
     this.session.dispose();
+    this.disposedPromise ??= closeEditorScopeAsync(this.scope);
+    return this.disposedPromise;
   }
 
   private readonly tick = (): void => {

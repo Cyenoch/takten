@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { Container, Sprite as PixiSprite, Texture } from "pixi.js";
 
 import { DrawList, Part } from "../../../../../backends/render-pixi/src/drawList";
-import { codeRoutes, type CodeTreeEntry } from "../../codeRoutes";
+import { mountCodeRoutes, type CodeTreeEntry } from "../../codeRoutes";
 import { editorStyles } from "../../styles";
 import { createEditorTestHost } from "../../testing";
 import { compileEditorTestModule } from "../../ui/testBundle";
@@ -963,7 +963,7 @@ describe("Hierarchy, inspector, and content browser behavior", () => {
       serveSession(env.host, { port: 0, authoring: { registry } }),
     );
     try {
-      await env.load(codeRoutes({ session }));
+      await env.mount(mountCodeRoutes({ session }));
       const origin = new URL(session.url).origin;
       const post = (path: string, body: unknown) =>
         fetch(`${origin}${path}`, {

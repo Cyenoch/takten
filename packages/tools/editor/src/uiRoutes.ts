@@ -25,6 +25,7 @@ import {
   decodeStrictJsonBody,
   MAX_CODE_JSON_BODY_BYTES,
   refuseBearerRequest,
+  refuseNonLoopbackHost,
   refusePostRequest,
   type EditorAuthContext,
 } from "./authGuard";
@@ -1101,7 +1102,9 @@ export const mountUiRoutes = ({
 
     yield* server.route(
       "/_editor/ui/preview/shared/*",
-      async (_request, name) => {
+      async (request, name) => {
+        const hostRefusal = refuseNonLoopbackHost(request, auth.origin);
+        if (hostRefusal) return hostRefusal;
         const specifier = SHARED_ROUTE_TO_SPECIFIER.get(name);
         if (!specifier) {
           return Response.json(
@@ -1115,6 +1118,8 @@ export const mountUiRoutes = ({
             headers: {
               "Content-Type": "text/javascript; charset=utf-8",
               "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+              "Cross-Origin-Resource-Policy": "same-origin",
             },
           });
         } catch (error) {
@@ -1132,7 +1137,9 @@ export const mountUiRoutes = ({
 
     yield* server.route(
       "/_editor/ui/preview/mod/*",
-      (_request, tail) => {
+      (request, tail) => {
+        const hostRefusal = refuseNonLoopbackHost(request, auth.origin);
+        if (hostRefusal) return hostRefusal;
         const token = tail.endsWith(".js") ? tail.slice(0, -3) : tail;
         const code = compiledModules.get(token);
         if (!code) {
@@ -1142,6 +1149,8 @@ export const mountUiRoutes = ({
           headers: {
             "Content-Type": "text/javascript; charset=utf-8",
             "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
           },
         });
       },

@@ -115,6 +115,11 @@ test("/_editor/open rejects symlinks escaping project root, directories, and out
             const expectedAt = `${realpathSync(join(project, "src/ok.ts"))}:1:1`;
             expect((await postOpen({ at: "/code/ok.js?v=1#hash:1:1" })).status).toBe(204);
             expect(await waitOpened(expectedAt)).toBe(expectedAt);
+
+            // Missing editor executable returns HTTP 500 promptly instead of hanging.
+            process.env["LAUNCH_EDITOR"] = join(root, "does-not-exist-editor-bin");
+            const missingRes = await postOpen({ file: "src/ok.ts", line: 1 });
+            expect(missingRes.status).toBe(500);
           });
         }),
       ),

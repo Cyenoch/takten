@@ -176,6 +176,7 @@ export const openLauncherWindow = Effect.fn("openLauncherWindow")(function* (opt
   readonly onOpened?: (handle: LauncherWindowHandle) => void;
   readonly onFocused?: () => void;
   readonly onFrameSave?: (frame: Frame) => void | Effect.Effect<void>;
+  readonly setDockProgress?: (progress: number | null) => void;
 }) {
   const launcher = yield* LauncherService;
   const native = yield* Native;
@@ -432,10 +433,14 @@ if (typeof globalThis.CustomEvent === "function" && typeof globalThis.dispatchEv
         );
       };
 
+      const applyDockProgress = (value: number | null) => {
+        (options.setDockProgress ?? native.setDockProgress)(value);
+      };
+
       let activeDockOpenings = 0;
       const beginOpenFeedback = (path?: string) => {
         activeDockOpenings++;
-        native.setDockProgress(0.35);
+        applyDockProgress(0.35);
         if (path !== undefined) {
           pushOpenState({ status: "opening", path });
         }
@@ -447,7 +452,7 @@ if (typeof globalThis.CustomEvent === "function" && typeof globalThis.dispatchEv
       ) => {
         activeDockOpenings = Math.max(0, activeDockOpenings - 1);
         if (activeDockOpenings === 0) {
-          native.setDockProgress(null);
+          applyDockProgress(null);
         }
         if (outcome.ok) {
           pushOpenState({
@@ -562,6 +567,7 @@ if (typeof globalThis.CustomEvent === "function" && typeof globalThis.dispatchEv
         session: { origin: server.origin, token },
         titleBarStyle: native.platform === "linux" ? "default" : "hiddenInset",
         trafficLightOffset: launcherTrafficLightOffset,
+        enableLauncherShortcut: false,
       });
       mountedWindow = mounted;
 
@@ -602,7 +608,7 @@ if (typeof globalThis.CustomEvent === "function" && typeof globalThis.dispatchEv
           removeResize();
           if (activeDockOpenings > 0) {
             activeDockOpenings = 0;
-            native.setDockProgress(null);
+            applyDockProgress(null);
           }
         }),
       );
