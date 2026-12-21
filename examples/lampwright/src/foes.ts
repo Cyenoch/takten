@@ -1,4 +1,4 @@
-import { NULL_ENTITY, Read, With, type EntityId, type World } from "@takten/ecs";
+import { NULL_ENTITY, Read, With, type EntityId, type SlotIndex, type World } from "@takten/ecs";
 import {
   defineBrain,
   knownTarget,
@@ -14,6 +14,7 @@ import { Animations, machineParameters } from "@takten/animation";
 import { Assets } from "@takten/assets";
 import { emitSound } from "@takten/audio";
 import type { App, Plugin } from "@takten/core";
+import { detHypot } from "@takten/math";
 import { emitEffect } from "@takten/particles";
 import { NavAgent, NavObstacle } from "@takten/navigation";
 import { Transform2D } from "@takten/transform";
@@ -125,85 +126,130 @@ export const foesPlugin: Plugin = {
       const foes = world.query(Read(Foe), Read(Vital));
       const heroes = world.query(With(Hero));
       const animations = app.get(Animations);
-      const motions = (["moth.machine.json", "snuffer.machine.json"] as const).map((file) =>
-        machineParameters(app, animations.machine(file)),
-      );
+      const mothMotion = machineParameters(app, animations.machine("moth.machine.json"));
+      const snufferMotion = machineParameters(app, animations.machine("snuffer.machine.json"));
       const puff = shot(app, "smoke");
+      const actorsLayer = layers.index("actors");
+
+      const fc = world.columns(Foe);
+      const fKind = fc.kind;
+      const fPhase = fc.phase;
+      const fLeft = fc.left;
+      const fAimX = fc.aimX;
+      const fAimY = fc.aimY;
+      const vc = world.columns(Vital);
+      const vHp = vc.hp;
+      const tc = world.columns(Transform2D);
+      const tx = tc.x;
+      const ty = tc.y;
+      const sc = world.columns(Senses);
+      const sKnown = sc.known;
+      const sLastX = sc.lastX;
+      const sLastY = sc.lastY;
+      const sLookX = sc.lookX;
+      const sLookY = sc.lookY;
+      const nc = world.columns(NavAgent);
+      const nVx = nc.vx;
+      const nVy = nc.vy;
 
       return () => {
         const hero = heroes.first();
-        const run = world.resource(Run);
         if (hero === NULL_ENTITY) return;
-        const target = world.get(hero, Transform2D);
-        const goal = { x: target.x, y: target.y };
-        for (const e of entities(foes)) {
-          const foe = { ...world.get(e, Foe) };
-          const { hp } = world.get(e, Vital);
-          const { x, y } = world.get(e, Transform2D);
-          const way = towards(x, y, goal.x, goal.y);
-          const isMoth = foe.kind === FoeKind.moth;
+        const run = world.resource(Run);
+        const heroSlot = world.slotOf(hero);
+        const goalX = tx[heroSlot]!;
+        const goalY = ty[heroSlot]!;
+        const activeStage = run.stage !== Stage.title;
+
+        const slots = foes.slots();
+        for (let i = 0, n = slots.length; i < n; i++) {
+          const slot = slots[i]!;
+          const e = world.entityAtSlot(slot as SlotIndex);
+          const kind = fKind[slot]!;
+          let phase = fPhase[slot]!;
+          let left = fLeft[slot]!;
+          let aimX = fAimX[slot]!;
+          let aimY = fAimY[slot]!;
+          const hp = vHp[slot]!;
+          const x = tx[slot]!;
+          const y = ty[slot]!;
+          const toGoalX = goalX - x;
+          const toGoalY = goalY - y;
+          const wayLen = detHypot(toGoalX, toGoalY);
+          const wayInv = wayLen > 0 ? 1 / wayLen : 0;
+          const wayX = toGoalX * wayInv;
+          const wayY = toGoalY * wayInv;
+          const isMoth = kind === FoeKind.moth;
+          const sRow = world.indexOf(e, Senses);
           let vx = 0;
           let vy = 0;
 
-          if (foe.phase === FoePhase.free) {
-            if (run.stage !== Stage.title && hp > 0) {
-              vx = world.getField(e, NavAgent, "vx");
-              vy = world.getField(e, NavAgent, "vy");
+          if (phase === FoePhase.free) {
+            if (activeStage && hp > 0) {
+              const navRow = world.indexOf(e, NavAgent);
+              vx = nVx[navRow]!;
+              vy = nVy[navRow]!;
             }
-            const { known, lastX, lastY } = world.get(e, Senses);
-            const look = known ? towards(x, y, lastX, lastY) : towards(0, 0, vx, vy);
-            if (look.x !== 0 || look.y !== 0) {
-              foe.aimX = look.x;
-              foe.aimY = look.y;
+            const lookDx = sKnown[sRow] !== 0 ? sLastX[sRow]! - x : vx;
+            const lookDy = sKnown[sRow] !== 0 ? sLastY[sRow]! - y : vy;
+            const lookLen = detHypot(lookDx, lookDy);
+            if (lookLen > 0) {
+              const lookInv = 1 / lookLen;
+              aimX = lookDx * lookInv;
+              aimY = lookDy * lookInv;
             }
           } else {
-            foe.left--;
-            if (foe.phase === FoePhase.windup) {
-              if (foe.left > COMMITTED) {
-                foe.aimX = way.x;
-                foe.aimY = way.y;
+            left--;
+            if (phase === FoePhase.windup) {
+              if (left > COMMITTED) {
+                aimX = wayX;
+                aimY = wayY;
               }
               if (isMoth) {
-                vx = -foe.aimX * DIVE.back;
-                vy = -foe.aimY * DIVE.back;
+                vx = -aimX * DIVE.back;
+                vy = -aimY * DIVE.back;
               }
-              if (foe.left <= 0) {
-                foe.phase = FoePhase.attack;
-                foe.left = isMoth ? DIVE.attack : SLAM.attack;
+              if (left <= 0) {
+                phase = FoePhase.attack;
+                left = isMoth ? DIVE.attack : SLAM.attack;
                 if (!isMoth) slam(app, e, x, y);
               }
-            } else if (foe.phase === FoePhase.attack) {
+            } else if (phase === FoePhase.attack) {
               if (isMoth) {
-                vx = foe.aimX * DIVE.speed;
-                vy = foe.aimY * DIVE.speed;
-                if (way.length < DIVE.reach) hurtHero(app, hero, foe.aimX, foe.aimY, DIVE.power);
+                vx = aimX * DIVE.speed;
+                vy = aimY * DIVE.speed;
+                if (wayLen < DIVE.reach) hurtHero(app, hero, aimX, aimY, DIVE.power);
               }
-              if (foe.left <= 0) {
-                foe.phase = FoePhase.rest;
-                foe.left = isMoth ? DIVE.rest : SLAM.rest;
+              if (left <= 0) {
+                phase = FoePhase.rest;
+                left = isMoth ? DIVE.rest : SLAM.rest;
               }
-            } else if (foe.left <= 0) {
-              foe.phase = FoePhase.free;
+            } else if (left <= 0) {
+              phase = FoePhase.free;
               if (hp === 0) {
-                emitEffect(world, puff, { x, y: y - 46, layer: layers.index("actors"), key: e });
+                emitEffect(world, puff, { x, y: y - 46, layer: actorsLayer, key: e });
                 world.commands.destroy(e);
                 continue;
               }
               if (world.has(e, AiAgent)) wake(world, e);
             }
           }
-          world.set(e, Foe, foe);
+          fPhase[slot] = phase;
+          fLeft[slot] = left;
+          fAimX[slot] = aimX;
+          fAimY[slot] = aimY;
           // Moths keep out of a slam that is coming, unless there is no other way.
-          const warns = !isMoth && foe.phase === FoePhase.windup;
+          const warns = !isMoth && phase === FoePhase.windup;
           if (warns !== world.has(e, NavObstacle)) {
             if (warns) world.commands.add(e, NavObstacle, WARNING);
             else world.commands.remove(e, NavObstacle);
           }
-          world.set(e, Senses, { lookX: foe.aimX, lookY: foe.aimY });
+          sLookX[sRow] = aimX;
+          sLookY[sRow] = aimY;
           moveBody(app, e, vx, vy);
-          const motion = motions[foe.kind];
-          motion?.set(e, "phase", foe.phase);
-          motion?.set(e, "speed", towards(0, 0, vx, vy).length > 20 ? 1 : 0);
+          const motion = isMoth ? mothMotion : snufferMotion;
+          motion.set(e, "phase", phase);
+          motion.set(e, "speed", detHypot(vx, vy) > 20 ? 1 : 0);
         }
       };
     });
@@ -235,9 +281,4 @@ function slam(app: App, e: EntityId, x: number, y: number): void {
   const at = world.get(hero, Transform2D);
   const way = towards(x, y, at.x, at.y);
   if (way.length < SLAM.reach) hurtHero(app, hero, way.x, way.y, SLAM.power);
-}
-
-/** The entities of a query, so that the loop may read other components of them. */
-function* entities(query: { count(): number; seek(i: number): EntityId }): Generator<EntityId> {
-  for (let i = 0, n = query.count(); i < n; i++) yield query.seek(i);
 }

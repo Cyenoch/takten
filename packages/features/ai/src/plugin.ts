@@ -1,4 +1,4 @@
-import { entitySlot, type EntityId } from "@takten/ecs";
+import type { EntityId, SlotIndex } from "@takten/ecs";
 import { DataReader, type AssetsApi } from "@takten/assets";
 import type { App, Plugin } from "@takten/core";
 
@@ -174,32 +174,38 @@ export function aiPlugin(options: AiOptions): Plugin {
         const library = app.get(Ai) as Library;
         const { executor } = library;
         const agents = world.query(AiAgent);
-        const [agent] = agents.cursors;
-        const field = {
-          tree: world.field(AiAgent, "tree"),
-          running: world.field(AiAgent, "running"),
-          wake: world.field(AiAgent, "wake"),
-        };
+        const ac = world.columns(AiAgent);
+        const aTree = ac.tree;
+        const aRunning = ac.running;
+        const aWake = ac.wake;
+        const aEvery = ac.every;
         const due: EntityId[] = [];
         return () => {
           due.length = 0;
-          for (let i = 0, n = agents.count(); i < n; i++) {
-            const entity = agents.seek(i);
-            const every = Math.max(1, agent.every);
-            const changed = agent.tree !== agent.running;
-            if (changed || agent.wake || (app.stepIndex + entitySlot(entity)) % every === 0)
-              due.push(entity);
+          const stepIndex = app.stepIndex;
+          const slots = agents.slots();
+          for (let i = 0, n = slots.length; i < n; i++) {
+            const slot = slots[i]!;
+            const entity = world.entityAtSlot(slot as SlotIndex);
+            const row = world.indexOf(entity, AiAgent);
+            const rawEvery = aEvery[row]!;
+            const every = rawEvery > 1 ? rawEvery : 1;
+            const changed = aTree[row] !== aRunning[row];
+            if (changed || aWake[row] !== 0 || (stepIndex + slot) % every === 0) due.push(entity);
           }
-          due.sort(bySlot);
-          for (const entity of due) {
-            if (!world.isActive(entity) || !field.tree.has(entity)) continue;
-            field.wake.set(entity, false);
-            const handle = field.tree.get(entity);
-            const before = field.running.get(entity);
+          if (due.length === 0) return;
+          if (due.length > 1) due.sort(bySlot);
+          for (let i = 0, n = due.length; i < n; i++) {
+            const entity = due[i]!;
+            const row = world.indexOf(entity, AiAgent);
+            if (row < 0) continue;
+            aWake[row] = 0;
+            const handle = aTree[row]!;
+            const before = aRunning[row]!;
             if (handle !== before) {
               if (before !== 0) executor.halt(entity, library.treeOf(before));
               if (handle !== 0) executor.start(entity, library.treeOf(handle));
-              field.running.set(entity, handle);
+              aRunning[row] = handle;
             }
             if (handle !== 0) library.think(entity, library.treeOf(handle));
           }

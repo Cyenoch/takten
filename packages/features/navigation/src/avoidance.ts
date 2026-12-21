@@ -1,4 +1,4 @@
-import { isNullEntity, type EntityId, type Query, type World } from "@takten/ecs";
+import { isNullEntity, type EntityId, type Query, type SlotIndex, type World } from "@takten/ecs";
 import { closestOnSegment, detHypot, v2, type Vec2 } from "@takten/math";
 import { Transform2D } from "@takten/transform";
 
@@ -58,7 +58,52 @@ interface AgentBody extends Body {
 
 interface ObstacleBody extends Body {
   /** Empty for a circle; else (x, y) is its closest point to the agent at hand. */
-  readonly outline: readonly number[];
+  outline: readonly number[];
+}
+
+const EMPTY_OUTLINE: readonly number[] = [];
+
+function newAgentBody(): AgentBody {
+  return {
+    entity: 0 as EntityId,
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    radius: 0,
+    layers: 0,
+    priority: 0,
+    walking: false,
+    jammed: false,
+    arrived: false,
+    goalDistance: 0,
+    idle: false,
+    yields: false,
+    mask: 0,
+    distance: 0,
+    horizon: 0,
+    maxNeighbors: 0,
+  };
+}
+
+function newObstacleBody(): ObstacleBody {
+  return {
+    entity: 0 as EntityId,
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    radius: 0,
+    layers: 0,
+    priority: 0,
+    walking: false,
+    jammed: false,
+    arrived: false,
+    goalDistance: 0,
+    idle: false,
+    yields: false,
+    outline: EMPTY_OUTLINE,
+  };
 }
 
 /**
@@ -100,7 +145,7 @@ export class Avoidance {
   };
 
   constructor(
-    world: World,
+    private readonly world: World,
     private readonly surroundings: NavSurroundings,
   ) {
     this.agents = world.query(NavAgent, NavAvoidance, Transform2D);
@@ -109,36 +154,66 @@ export class Avoidance {
 
   /** Takes in where everyone is. Call it before anything moves. */
   begin(): void {
-    const { agents, bodies, byEntity, head, next } = this;
-    const [a, v, t] = agents.cursors;
-    const count = agents.count();
+    const { world, agents, bodies, byEntity, head, next } = this;
+    const ac = world.columns(NavAgent);
+    const aVx = ac.vx;
+    const aVy = ac.vy;
+    const aRadius = ac.radius;
+    const aStatus = ac.status;
+    const aLink = ac.link;
+    const aGoalX = ac.goalX;
+    const aGoalY = ac.goalY;
+    const aSpeed = ac.speed;
+    const vc = world.columns(NavAvoidance);
+    const vLayers = vc.layers;
+    const vPriority = vc.priority;
+    const vMask = vc.mask;
+    const vDistance = vc.distance;
+    const vHorizon = vc.horizon;
+    const vMaxNeighbors = vc.maxNeighbors;
+    const tc = world.columns(Transform2D);
+    const tX = tc.x;
+    const tY = tc.y;
+    const slots = agents.slots();
+    const count = slots.length;
     byEntity.clear();
     this.size = 1;
     for (let i = 0; i < count; i++) {
-      const entity = agents.seek(i);
-      const body = (bodies[i] ??= { ...NOBODY });
+      const slot = slots[i]!;
+      const entity = world.entityAtSlot(slot as SlotIndex);
+      const aRow = world.indexOf(entity, NavAgent);
+      const vRow = world.indexOf(entity, NavAvoidance);
+      const body = (bodies[i] ??= newAgentBody());
+      const x = tX[slot]!;
+      const y = tY[slot]!;
+      const vx = aVx[aRow]!;
+      const vy = aVy[aRow]!;
+      const status = aStatus[aRow]!;
+      const link = aLink[aRow]! as EntityId;
+      const hasNoLink = isNullEntity(link);
+      const distance = vDistance[vRow]!;
+      const maxNeighbors = vMaxNeighbors[vRow]!;
       body.entity = entity;
-      body.x = t.x;
-      body.y = t.y;
-      body.vx = a.vx;
-      body.vy = a.vy;
-      body.radius = a.radius;
-      body.layers = v.layers;
-      body.priority = v.priority;
+      body.x = x;
+      body.y = y;
+      body.vx = vx;
+      body.vy = vy;
+      body.radius = aRadius[aRow]!;
+      body.layers = vLayers[vRow]!;
+      body.priority = vPriority[vRow]!;
       body.walking =
-        a.status === NAV_MOVING || a.status === NAV_ARRIVED || a.vx !== 0 || a.vy !== 0;
-      if (!isNullEntity(a.link)) body.walking = false;
-      body.goalDistance = detHypot(a.goalX - t.x, a.goalY - t.y);
-      body.arrived = a.status === NAV_ARRIVED;
-      body.jammed = a.status === NAV_MOVING && detHypot(a.vx, a.vy) < JAM * a.speed;
-      body.idle = a.status === NAV_IDLE && isNullEntity(a.link);
+        hasNoLink && (status === NAV_MOVING || status === NAV_ARRIVED || vx !== 0 || vy !== 0);
+      body.goalDistance = detHypot(aGoalX[aRow]! - x, aGoalY[aRow]! - y);
+      body.arrived = status === NAV_ARRIVED;
+      body.jammed = status === NAV_MOVING && detHypot(vx, vy) < JAM * aSpeed[aRow]!;
+      body.idle = status === NAV_IDLE && hasNoLink;
       body.yields = false;
-      body.mask = v.mask;
-      body.distance = v.distance;
-      body.horizon = v.horizon;
-      body.maxNeighbors = Math.min(v.maxNeighbors, MAX_LINES);
+      body.mask = vMask[vRow]!;
+      body.distance = distance;
+      body.horizon = vHorizon[vRow]!;
+      body.maxNeighbors = maxNeighbors < MAX_LINES ? maxNeighbors : MAX_LINES;
       byEntity.set(entity, body);
-      this.size = Math.max(this.size, v.distance);
+      if (distance > this.size) this.size = distance;
     }
     head.clear();
     for (let i = count - 1; i >= 0; i--) {
@@ -161,17 +236,35 @@ export class Avoidance {
       });
     }
 
-    this.obstacles = [];
-    const [o] = this.obstacleQuery.cursors;
-    for (let i = 0, n = this.obstacleQuery.count(); i < n; i++) {
-      const entity = this.obstacleQuery.seek(i);
-      if (!o.avoid) continue;
-      const { vx, vy, layers } = o;
-      const round = o.pointCount === 0;
-      const radius = round ? o.radius : 0;
-      const outline = round ? [] : this.surroundings.outline(entity);
-      const { x, y } = this.surroundings.center(entity);
-      this.obstacles.push({ ...NOBODY, entity, x, y, vx, vy, radius, layers, outline });
+    this.obstacles.length = 0;
+    const obsSlots = this.obstacleQuery.slots();
+    if (obsSlots.length > 0) {
+      const oc = world.columns(NavObstacle);
+      const oAvoid = oc.avoid;
+      const oVx = oc.vx;
+      const oVy = oc.vy;
+      const oLayers = oc.layers;
+      const oPointCount = oc.pointCount;
+      const oRadius = oc.radius;
+      for (let i = 0, n = obsSlots.length; i < n; i++) {
+        const entity = world.entityAtSlot(obsSlots[i]! as SlotIndex);
+        const oRow = world.indexOf(entity, NavObstacle);
+        if (oAvoid[oRow] === 0) continue;
+        const round = oPointCount[oRow] === 0;
+        const radius = round ? oRadius[oRow]! : 0;
+        const outline = round ? EMPTY_OUTLINE : this.surroundings.outline(entity);
+        const center = this.surroundings.center(entity);
+        const obs = newObstacleBody();
+        obs.entity = entity;
+        obs.x = center.x;
+        obs.y = center.y;
+        obs.vx = oVx[oRow]!;
+        obs.vy = oVy[oRow]!;
+        obs.radius = radius;
+        obs.layers = oLayers[oRow]!;
+        obs.outline = outline;
+        this.obstacles.push(obs);
+      }
     }
   }
 
@@ -487,30 +580,12 @@ export class Avoidance {
       }
       depth = ax * (iy - out.y) - ay * (ix - out.x);
     }
-    for (const k of ["px", "py", "dx", "dy"] as const) this[k].set(line[k]);
+    this.px.set(line.px);
+    this.py.set(line.py);
+    this.dx.set(line.dx);
+    this.dy.set(line.dy);
   }
 }
-
-const NOBODY: AgentBody = {
-  entity: 0 as EntityId,
-  x: 0,
-  y: 0,
-  vx: 0,
-  vy: 0,
-  radius: 0,
-  layers: 0,
-  priority: 0,
-  walking: false,
-  jammed: false,
-  arrived: false,
-  goalDistance: 0,
-  idle: false,
-  yields: false,
-  mask: 0,
-  distance: 0,
-  horizon: 0,
-  maxNeighbors: 0,
-};
 
 /** How much of the way around each other is up to `self`. */
 function shareOf(self: Body, other: Body): number {

@@ -83,12 +83,14 @@ function jpegSize(view: DataView): ImageSize {
   }
 }
 
+const SVG_TAG_RE = /<svg\b[^>]*>/;
+const SVG_WIDTH_RE = /\swidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/;
+const SVG_HEIGHT_RE = /\sheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/;
+
 function svgSize(text: string): ImageSize | undefined {
-  const tag = /<svg\b[^>]*>/.exec(text)?.[0];
+  const tag = SVG_TAG_RE.exec(text)?.[0];
   if (tag === undefined) return NONE;
-  const pixels = (name: string) =>
-    Number(new RegExp(`\\s${name}\\s*=\\s*["']\\s*([\\d.]+)(?:px)?\\s*["']`).exec(tag)?.[1]);
-  const width = pixels("width");
-  const height = pixels("height");
+  const width = Number(SVG_WIDTH_RE.exec(tag)?.[1]);
+  const height = Number(SVG_HEIGHT_RE.exec(tag)?.[1]);
   return width > 0 && height > 0 ? { width, height } : undefined;
 }

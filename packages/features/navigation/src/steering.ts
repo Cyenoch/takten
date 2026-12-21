@@ -507,33 +507,47 @@ export function createSteering(
     point.y = vy;
   };
 
+  let steerX = 0;
+  let steerY = 0;
+  let steerLeft = 0;
+  let steerDt = 0;
+  const drift = (vx: number, vy: number) => {
+    device.slide(steerX, steerY, vx * steerDt, vy * steerDt, a.layers, a.radius, point);
+    steerX = point.x;
+    steerY = point.y;
+  };
+  const meetsWall = (vx: number, vy: number, hit: TraceHit): boolean =>
+    device.legCost(
+      steerX,
+      steerY,
+      steerX + vx * steerDt,
+      steerY + vy * steerDt,
+      a.layers,
+      a.radius,
+      hit,
+    ) === Infinity;
+  /** Walks straight towards a point; whether it gets there. */
+  const walkTo = (tx: number, ty: number): boolean => {
+    const d = detHypot(tx - steerX, ty - steerY);
+    if (d <= steerLeft) {
+      steerX = tx;
+      steerY = ty;
+      steerLeft -= d;
+      return true;
+    }
+    steerX += ((tx - steerX) / d) * steerLeft;
+    steerY += ((ty - steerY) / d) * steerLeft;
+    steerLeft = 0;
+    return false;
+  };
+
   const steer = (e: EntityId, dt: number) => {
-    let { x, y } = t;
-    let left = a.speed * dt;
+    steerX = t.x;
+    steerY = t.y;
+    steerLeft = a.speed * dt;
+    steerDt = dt;
     let status = NAV_MOVING;
     const eases = a.acceleration > 0 || a.turnRate > 0 || a.slowRadius > 0;
-    /** Moves with a velocity for the whole step, along walls. */
-    const drift = (vx: number, vy: number) => {
-      device.slide(x, y, vx * dt, vy * dt, a.layers, a.radius, point);
-      x = point.x;
-      y = point.y;
-    };
-    const meetsWall = (vx: number, vy: number, hit: TraceHit): boolean =>
-      device.legCost(x, y, x + vx * dt, y + vy * dt, a.layers, a.radius, hit) === Infinity;
-    /** Walks straight towards a point; whether it gets there. */
-    const walkTo = (tx: number, ty: number): boolean => {
-      const d = detHypot(tx - x, ty - y);
-      if (d <= left) {
-        x = tx;
-        y = ty;
-        left -= d;
-        return true;
-      }
-      x += ((tx - x) / d) * left;
-      y += ((ty - y) / d) * left;
-      left = 0;
-      return false;
-    };
 
     if (!isNullEntity(a.link) && isGone(a.link)) {
       a.link = NULL_ENTITY;
@@ -547,8 +561,8 @@ export function createSteering(
       }
       status = NAV_MOVING;
       const stop = a.status === NAV_ARRIVED ? a.stopDistance * RESUME : a.stopDistance;
-      const near = detHypot(a.goalX - x, a.goalY - y) <= stop;
-      if (near && seesGoal(x, y)) {
+      const near = detHypot(a.goalX - steerX, a.goalY - steerY) <= stop;
+      if (near && seesGoal(steerX, steerY)) {
         status = NAV_ARRIVED;
         a.searchAt = 0;
         // It stands still, but lets others through.
@@ -562,17 +576,17 @@ export function createSteering(
         }
         break;
       }
-      const region = device.regionAt(x, y, a.layers, a.radius);
+      const region = device.regionAt(steerX, steerY, a.layers, a.radius);
       if (region < 0) {
         // Off the map: back to it the shortest way.
-        if (!device.closest(x, y, a.layers, a.radius, point)) {
+        if (!device.closest(steerX, steerY, a.layers, a.radius, point)) {
           status = NAV_UNREACHABLE;
           break;
         }
-        if (left <= 0 || !walkTo(point.x, point.y)) break;
+        if (steerLeft <= 0 || !walkTo(point.x, point.y)) break;
         continue;
       }
-      if (!aimAtGoal(e, x, y, region)) {
+      if (!aimAtGoal(e, steerX, steerY, region)) {
         // While it waits, what it knew last counts.
         if (!waits || (a.pathNone && a.status === NAV_UNREACHABLE)) status = NAV_UNREACHABLE;
         if (waits && !isDue()) waiting++;
@@ -587,7 +601,7 @@ export function createSteering(
           break;
         }
       }
-      if (x === aim.x && y === aim.y) {
+      if (steerX === aim.x && steerY === aim.y) {
         if (aim.link !== 0) {
           // It waits for a search that knows about it.
           if (isGone(aim.link as EntityId)) break;
@@ -595,35 +609,35 @@ export function createSteering(
         } else if (aim.partial && onLastLeg(a)) break;
         continue;
       }
-      if (left <= 0) break;
+      if (steerLeft <= 0) break;
       if (eases) {
-        const dx = aim.x - x;
-        const dy = aim.y - y;
+        const dx = aim.x - steerX;
+        const dy = aim.y - steerY;
         const atGoal = aim.x === a.goalX && aim.y === a.goalY;
         ease(dx, dy, aim.link !== 0, atGoal || (aim.partial && onLastLeg(a)), dt);
         const { x: vx, y: vy } = point;
         const pushed = avoidance.solve(e, vx, vy, a.speed, dt, meetsWall, point);
         if (!pushed && detHypot(vx * dt - dx, vy * dt - dy) < 1e-9 * (1 + detHypot(dx, dy))) {
-          x = aim.x;
-          y = aim.y;
+          steerX = aim.x;
+          steerY = aim.y;
         } else {
-          const wantedX = x + point.x * dt;
-          const wantedY = y + point.y * dt;
+          const wantedX = steerX + point.x * dt;
+          const wantedY = steerY + point.y * dt;
           drift(point.x, point.y);
           // A wall it walks along the wrong way keeps it from turning round. It stops, and then turns where it stands.
-          const blocked = detHypot(x - wantedX, y - wantedY) > 1e-6;
-          if (!pushed && blocked && (x - t.x) * dx + (y - t.y) * dy < 0) {
-            x = t.x;
-            y = t.y;
+          const blocked = detHypot(steerX - wantedX, steerY - wantedY) > 1e-6;
+          if (!pushed && blocked && (steerX - t.x) * dx + (steerY - t.y) * dy < 0) {
+            steerX = t.x;
+            steerY = t.y;
           }
         }
         break;
       }
       if (leg === 0) {
-        const d = detHypot(aim.x - x, aim.y - y);
+        const d = detHypot(aim.x - steerX, aim.y - steerY);
         const pace = Math.min(a.speed, d / dt) / d;
-        const vx = (aim.x - x) * pace;
-        const vy = (aim.y - y) * pace;
+        const vx = (aim.x - steerX) * pace;
+        const vy = (aim.y - steerY) * pace;
         if (avoidance.solve(e, vx, vy, a.speed, dt, meetsWall, point)) {
           drift(point.x, point.y);
           break;
@@ -631,11 +645,11 @@ export function createSteering(
       }
       if (!walkTo(aim.x, aim.y)) break;
     }
-    a.vx = (x - t.x) / dt;
-    a.vy = (y - t.y) / dt;
-    if (a.moveTransform && (x !== t.x || y !== t.y)) {
-      t.x = x;
-      t.y = y;
+    a.vx = (steerX - t.x) / dt;
+    a.vy = (steerY - t.y) / dt;
+    if (a.moveTransform && (steerX !== t.x || steerY !== t.y)) {
+      t.x = steerX;
+      t.y = steerY;
     }
     if (a.status === status) return;
     a.status = status;
@@ -646,26 +660,25 @@ export function createSteering(
 
   /** An idle agent steps aside for one that is jammed next to it, and stands again when it is not. */
   const giveWay = (e: EntityId, dt: number) => {
-    let x = t.x;
-    let y = t.y;
+    steerX = t.x;
+    steerY = t.y;
+    steerDt = dt;
     if (avoidance.yields(e)) {
-      const meetsWall = (vx: number, vy: number, hit: TraceHit): boolean =>
-        device.legCost(x, y, x + vx * dt, y + vy * dt, a.layers, a.radius, hit) === Infinity;
       if (avoidance.solve(e, 0, 0, a.speed, dt, meetsWall, point)) {
-        device.slide(x, y, point.x * dt, point.y * dt, a.layers, a.radius, point);
-        x = point.x;
-        y = point.y;
+        device.slide(steerX, steerY, point.x * dt, point.y * dt, a.layers, a.radius, point);
+        steerX = point.x;
+        steerY = point.y;
       }
     }
-    const vx = (x - t.x) / dt;
-    const vy = (y - t.y) / dt;
+    const vx = (steerX - t.x) / dt;
+    const vy = (steerY - t.y) / dt;
     if (a.vx !== vx || a.vy !== vy) {
       a.vx = vx;
       a.vy = vy;
     }
-    if (a.moveTransform && (x !== t.x || y !== t.y)) {
-      t.x = x;
-      t.y = y;
+    if (a.moveTransform && (steerX !== t.x || steerY !== t.y)) {
+      t.x = steerX;
+      t.y = steerY;
     }
   };
 

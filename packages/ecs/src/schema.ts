@@ -639,7 +639,10 @@ export function defineComponent<const TName extends string, const TSchema extend
   }
   const authoring = validateAndFreezeComponentAuthoring(name, options?.authoring);
   let normalizedSchema: Record<string, FieldDef> | undefined;
-  for (const [fieldName, fieldDef] of Object.entries(schema)) {
+  const schemaKeys = Object.keys(schema);
+  for (let i = 0; i < schemaKeys.length; i++) {
+    const fieldName = schemaKeys[i]!;
+    const fieldDef = schema[fieldName]!;
     if (fieldDef.authoring === undefined) continue;
     const frozenFieldAuthoring = validateAndFreezeFieldAuthoring(
       fieldDef.authoring,

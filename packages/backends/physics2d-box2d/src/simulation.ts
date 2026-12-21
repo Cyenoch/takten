@@ -20,6 +20,7 @@ export class Simulation {
   private readonly jointSync;
   private readonly sensors;
   private readonly groundSync;
+  private syncedLoadCount = 0;
 
   constructor(
     private readonly world: World,
@@ -78,7 +79,9 @@ export class Simulation {
     do {
       // Nothing is written to the components before the step counts: a repeated one needs the same input.
       image.loadIfRestored();
-      this.sync(dt);
+      const restored = image.loadCount !== this.syncedLoadCount;
+      this.syncedLoadCount = image.loadCount;
+      this.sync(dt, restored);
       result = native.call.step(substeps);
       if (result === -1) image.discard();
     } while (result === -1);
@@ -93,24 +96,27 @@ export class Simulation {
         `[physics2d-box2d] entity ${native.ioWords[0]} got out of all bounds in this step: its velocity is not a number, or it turned too far. Joints with anchors far from their bodies do that (see Joint2D), and friction or restitution far above 1`,
       );
     }
-    const [moved, events, joints] = native.ioWords;
+    const ioWords = native.ioWords;
+    const moved = ioWords[0]!;
+    const events = ioWords[1]!;
+    const joints = ioWords[2]!;
     const pairs = sensors.exchange(native);
     image.save();
 
     const output = native.call.output_ptr() / 4;
-    bodySync.writeBack(native.words.subarray(output, output + moved!));
-    const firstJoint = output + moved! + EVENT_WORDS * events!;
-    jointSync.finish(firstJoint, joints!);
-    this.emitContacts(output + moved!, events!);
+    bodySync.writeBack(native.words.subarray(output, output + moved));
+    const firstJoint = output + moved + EVENT_WORDS * events;
+    jointSync.finish(firstJoint, joints);
+    this.emitContacts(output + moved, events);
     sensors.emit(pairs);
   }
 
-  private sync(dt: number): void {
+  private sync(dt: number, restored: boolean): void {
     const { bodySync, colliderSync, jointSync, native, sensors, settings } = this;
     const { gravityX, gravityY, sleepTime, unitsPerMeter } = settings;
-    jointSync.removeOld();
-    colliderSync.removeOld();
-    bodySync.removeOld();
+    jointSync.removeOld(restored);
+    colliderSync.removeOld(restored);
+    bodySync.removeOld(restored);
     if (native.call.set_units(unitsPerMeter) === 0) {
       throw new Error(
         "[physics2d-box2d] Physics2DSettings.unitsPerMeter cannot change while there are bodies",

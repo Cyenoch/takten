@@ -17,24 +17,6 @@ export * from "./components";
 export { DrawnOffsets, DrawnTransforms, type DrawnOffset } from "./drawn";
 export { inheritedMatrix, parentSeenBy, type Inheritance } from "./inherit";
 
-type MatrixCursor = {
-  a: number;
-  b: number;
-  c: number;
-  d: number;
-  tx: number;
-  ty: number;
-};
-
-function copyMatrix(out: MatrixCursor, m: Readonly<Mat2d>): void {
-  out.a = m.a;
-  out.b = m.b;
-  out.c = m.c;
-  out.d = m.d;
-  out.tx = m.tx;
-  out.ty = m.ty;
-}
-
 /**
  * Adds a transform with its derived components. Use this (or a prefab that lists all three)
  * rather than adding `Transform2D` alone.
@@ -210,18 +192,33 @@ export const transformPlugin: Plugin = {
 
     b.system("first", "transform.savePrevious", (app) => {
       const q = app.world.query(GlobalTransform2D, PrevGlobalTransform2D);
-      const [g, p] = q.cursors;
+      const gc = app.world.columns(GlobalTransform2D);
+      const pc = app.world.columns(PrevGlobalTransform2D);
+      const ga = gc.a;
+      const gb = gc.b;
+      const gcCol = gc.c;
+      const gd = gc.d;
+      const gtx = gc.tx;
+      const gty = gc.ty;
+      const pa = pc.a;
+      const pb = pc.b;
+      const pcCol = pc.c;
+      const pd = pc.d;
+      const ptx = pc.tx;
+      const pty = pc.ty;
+      const pvalid = pc.valid;
       return () => {
-        for (let i = 0, n = q.count(); i < n; i++) {
-          q.seek(i);
+        const slots = q.slots();
+        for (let i = 0, n = slots.length; i < n; i++) {
+          const slot = slots[i]!;
           // Not propagated yet: its global may still be a local matrix.
-          if (!p.valid) continue;
-          p.a = g.a;
-          p.b = g.b;
-          p.c = g.c;
-          p.d = g.d;
-          p.tx = g.tx;
-          p.ty = g.ty;
+          if (pvalid[slot] === 0) continue;
+          pa[slot] = ga[slot]!;
+          pb[slot] = gb[slot]!;
+          pcCol[slot] = gcCol[slot]!;
+          pd[slot] = gd[slot]!;
+          ptx[slot] = gtx[slot]!;
+          pty[slot] = gty[slot]!;
         }
       };
     });
@@ -239,20 +236,35 @@ export const transformPlugin: Plugin = {
       const copy = copyTransforms(world);
       const propagate = propagateTransforms(world);
       const q = world.query(GlobalTransform2D, PrevGlobalTransform2D);
-      const [g, p] = q.cursors;
+      const gc = world.columns(GlobalTransform2D);
+      const pc = world.columns(PrevGlobalTransform2D);
+      const ga = gc.a;
+      const gb = gc.b;
+      const gcCol = gc.c;
+      const gd = gc.d;
+      const gtx = gc.tx;
+      const gty = gc.ty;
+      const pa = pc.a;
+      const pb = pc.b;
+      const pcCol = pc.c;
+      const pd = pc.d;
+      const ptx = pc.tx;
+      const pty = pc.ty;
+      const pvalid = pc.valid;
       return () => {
         world.flush();
         copy();
         propagate();
-        for (let i = 0, n = q.count(); i < n; i++) {
-          q.seek(i);
-          p.a = g.a;
-          p.b = g.b;
-          p.c = g.c;
-          p.d = g.d;
-          p.tx = g.tx;
-          p.ty = g.ty;
-          p.valid = true;
+        const slots = q.slots();
+        for (let i = 0, n = slots.length; i < n; i++) {
+          const slot = slots[i]!;
+          pa[slot] = ga[slot]!;
+          pb[slot] = gb[slot]!;
+          pcCol[slot] = gcCol[slot]!;
+          pd[slot] = gd[slot]!;
+          ptx[slot] = gtx[slot]!;
+          pty[slot] = gty[slot]!;
+          pvalid[slot] = 1;
         }
       };
     };
@@ -264,6 +276,28 @@ export const transformPlugin: Plugin = {
 /** Recomputes the globals of `world`, parents before children. */
 function propagateTransforms(world: World): () => void {
   const all = world.query(Transform2D, GlobalTransform2D);
+  const tc = world.columns(Transform2D);
+  const gc = world.columns(GlobalTransform2D);
+  const pc = world.columns(PrevGlobalTransform2D);
+  const txCol = tc.x;
+  const tyCol = tc.y;
+  const trot = tc.rotation;
+  const tsx = tc.scaleX;
+  const tsy = tc.scaleY;
+  const ga = gc.a;
+  const gb = gc.b;
+  const gcCol = gc.c;
+  const gd = gc.d;
+  const gtx = gc.tx;
+  const gty = gc.ty;
+  const pa = pc.a;
+  const pb = pc.b;
+  const pcCol = pc.c;
+  const pd = pc.d;
+  const ptx = pc.tx;
+  const pty = pc.ty;
+  const pvalid = pc.valid;
+
   const local = mat2d.identity();
   const parentM = mat2d.identity();
   const seen = mat2d.identity();
@@ -276,19 +310,35 @@ function propagateTransforms(world: World): () => void {
     return world.has(p, GlobalTransform2D) ? p : null;
   };
   const computeOne = (e: EntityId, parent: EntityId | null) => {
-    world.read(e, Transform2D, (t) =>
-      mat2d.fromTRS(local, t.x, t.y, t.rotation, t.scaleX, t.scaleY),
-    );
+    const slot = world.slotOf(e);
+    mat2d.fromTRS(local, txCol[slot]!, tyCol[slot]!, trot[slot]!, tsx[slot]!, tsy[slot]!);
     if (parent !== null) {
-      world.read(parent, GlobalTransform2D, (g) => copyMatrix(parentM, g));
-      mat2d.multiply(local, parentSeenBy(world, e, parentM, globalOf, seen), local);
+      const pSlot = world.slotOf(parent);
+      parentM.a = ga[pSlot]!;
+      parentM.b = gb[pSlot]!;
+      parentM.c = gcCol[pSlot]!;
+      parentM.d = gd[pSlot]!;
+      parentM.tx = gtx[pSlot]!;
+      parentM.ty = gty[pSlot]!;
+      const effectiveParent = world.has(e, Inherit2D)
+        ? parentSeenBy(world, e, parentM, globalOf, seen)
+        : parentM;
+      mat2d.multiply(local, effectiveParent, local);
     }
-    world.mutate(e, GlobalTransform2D, (g) => copyMatrix(g, local));
-    if (world.has(e, PrevGlobalTransform2D) && !world.getField(e, PrevGlobalTransform2D, "valid")) {
-      world.mutate(e, PrevGlobalTransform2D, (p) => {
-        copyMatrix(p, local);
-        p.valid = true;
-      });
+    ga[slot] = local.a;
+    gb[slot] = local.b;
+    gcCol[slot] = local.c;
+    gd[slot] = local.d;
+    gtx[slot] = local.tx;
+    gty[slot] = local.ty;
+    if (pvalid[slot] === 0 && world.has(e, PrevGlobalTransform2D)) {
+      pa[slot] = local.a;
+      pb[slot] = local.b;
+      pcCol[slot] = local.c;
+      pd[slot] = local.d;
+      ptx[slot] = local.tx;
+      pty[slot] = local.ty;
+      pvalid[slot] = 1;
     }
   };
   return () => {

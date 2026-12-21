@@ -164,7 +164,8 @@ export class Sensors {
     if ((c.layer[other]! & c.mask[sensor]!) === 0 || (c.layer[sensor]! & c.mask[other]!) === 0) {
       return false;
     }
-    const [a, b] = [colliderSync.owner[sensor]!, colliderSync.owner[other]!];
+    const a = colliderSync.owner[sensor]!;
+    const b = colliderSync.owner[other]!;
     const moves = bodySync.kinds[a]! > 1 || bodySync.kinds[b]! > 1;
     return a !== b && moves && !this.jointSync.keepsApart(a, b);
   }
@@ -318,10 +319,11 @@ export class Sensors {
 
 /** Of the pairs at `i` of `p` and at `k` of `q`: by the slots, then by the entities that had them one after another, then by the tags. */
 function compare(p: Uint32Array, i: number, q: Uint32Array, k: number): number {
-  for (const side of [0, 1]) {
-    const a = p[i + side] as EntityId;
-    const b = q[k + side] as EntityId;
-    if (a !== b) return entitySlot(a) - entitySlot(b) || a - b;
-  }
+  const a0 = p[i] as EntityId;
+  const b0 = q[k] as EntityId;
+  if (a0 !== b0) return entitySlot(a0) - entitySlot(b0) || a0 - b0;
+  const a1 = p[i + 1] as EntityId;
+  const b1 = q[k + 1] as EntityId;
+  if (a1 !== b1) return entitySlot(a1) - entitySlot(b1) || a1 - b1;
   return p[i + 2]! - q[k + 2]!;
 }

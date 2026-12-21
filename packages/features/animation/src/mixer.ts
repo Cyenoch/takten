@@ -6,10 +6,10 @@ import type { Channel, Clip } from "./clip";
 
 type TargetOf = (channel: Channel, output: NonNullable<Channel["output"]>) => EntityId | undefined;
 
-const BYTES = [0, 1, 2, 3] as const;
 const byteOf = (color: number, i: number): number => (color >>> (8 * i)) & 0xff;
 
 class Slot {
+  stamp = 0;
   weight = 0;
   value = 0;
   /** First angle added; the others are averaged as turns from it. */
@@ -20,11 +20,15 @@ class Slot {
 
   constructor(readonly channel: Channel) {}
 
-  clear(): void {
+  clear(stamp: number): void {
+    this.stamp = stamp;
     this.weight = 0;
     this.value = 0;
     this.best = 0;
-    this.bytes.fill(0);
+    this.bytes[0] = 0;
+    this.bytes[1] = 0;
+    this.bytes[2] = 0;
+    this.bytes[3] = 0;
   }
 
   add(v: number, weight: number): void {
@@ -35,7 +39,10 @@ class Slot {
       if (this.weight === 0) this.reference = v;
       this.value += weight * angleDelta(this.reference, v);
     } else if (blend === "color") {
-      for (const i of BYTES) this.bytes[i] = (this.bytes[i] as number) + weight * byteOf(v, i);
+      this.bytes[0] = this.bytes[0]! + weight * byteOf(v, 0);
+      this.bytes[1] = this.bytes[1]! + weight * byteOf(v, 1);
+      this.bytes[2] = this.bytes[2]! + weight * byteOf(v, 2);
+      this.bytes[3] = this.bytes[3]! + weight * byteOf(v, 3);
     } else if (weight >= this.best) {
       this.best = weight;
       this.value = v;
@@ -50,8 +57,9 @@ class Slot {
     else if (blend === "angle") this.value = this.reference + this.value / this.weight;
     else if (blend === "color") {
       let color = 0;
-      for (const i of BYTES) {
-        const byte = Math.floor((this.bytes[i] as number) / this.weight + 0.5);
+      const inv = 1 / this.weight;
+      for (let i = 0; i < 4; i++) {
+        const byte = Math.floor(this.bytes[i]! * inv + 0.5);
         color |= v2.clamp(byte, 0, 0xff) << (8 * i);
       }
       this.value = color >>> 0;
@@ -78,74 +86,102 @@ export class Mixer {
 
   private readonly slots = new Map<Channel, Slot>();
   private readonly used: Slot[] = [];
-  private readonly inUse = new Set<Channel>();
+  private stamp = 0;
 
   begin(): void {
     this.used.length = 0;
-    this.inUse.clear();
+    this.stamp++;
   }
 
   add(clip: Clip, time: number, weight: number): void {
     if (weight <= 0) return;
-    for (const track of clip.tracks) this.use(track.channel).add(track.sample(time), weight);
+    const tracks = clip.tracks;
+    for (let i = 0, n = tracks.length; i < n; i++) {
+      const track = tracks[i]!;
+      this.use(track.channel).add(track.sample(time), weight);
+    }
   }
 
   /** A field that only some of the clips animate rests at its value in `reset`, or follows those clips alone. */
   settle(reset: Clip | undefined): void {
-    for (const track of reset?.tracks ?? []) {
-      const slot = this.use(track.channel);
-      const missing = 1 - slot.weight;
-      if (missing > 1e-9) slot.add(track.sample(0), missing);
+    if (reset !== undefined) {
+      const tracks = reset.tracks;
+      for (let i = 0, n = tracks.length; i < n; i++) {
+        const track = tracks[i]!;
+        const slot = this.use(track.channel);
+        const missing = 1 - slot.weight;
+        if (missing > 1e-9) slot.add(track.sample(0), missing);
+      }
     }
-    for (const slot of this.used) slot.settle();
+    const used = this.used;
+    for (let i = 0, n = used.length; i < n; i++) used[i]!.settle();
   }
 
   /** Replaces the mixed values, as far as `weight` goes, where `clip` has a track. */
   cover(clip: Clip, time: number, weight: number): void {
     if (weight <= 0) return;
-    for (const track of clip.tracks) {
-      const below = this.inUse.has(track.channel);
+    const tracks = clip.tracks;
+    const stamp = this.stamp;
+    for (let i = 0, n = tracks.length; i < n; i++) {
+      const track = tracks[i]!;
+      const slot = this.slots.get(track.channel);
+      const below = slot !== undefined && slot.stamp === stamp;
       this.use(track.channel).cover(track.sample(time), below ? weight : 1);
     }
   }
 
   /** Adds how much `clip` differs from its own first frame. Only numbers and angles can be added. */
   addDelta(clip: Clip, time: number, weight: number): void {
-    for (const track of clip.tracks) {
+    const tracks = clip.tracks;
+    const stamp = this.stamp;
+    for (let i = 0, n = tracks.length; i < n; i++) {
+      const track = tracks[i]!;
       const { channel } = track;
       if (channel.blend !== "number" && channel.blend !== "angle") continue;
-      if (!this.inUse.has(channel)) {
+      const slot = this.slots.get(channel);
+      if (slot === undefined || slot.stamp !== stamp) {
         throw new Error(
           `[animation] "${clip.name}" is added to ${channel.path}, which nothing else animates; give it a value in the reset clip`,
         );
       }
-      this.use(channel).value += weight * (track.sample(time) - track.sample(0));
+      slot.value += weight * (track.sample(time) - track.sample(0));
     }
   }
 
   /** Writes the values where `targetOf` finds an entity, and tells `written` about each. */
   write(targetOf: TargetOf, written?: (target: EntityId, channel: Channel) => void): void {
-    for (const { channel, value } of this.used) {
-      const output = this.output(channel);
+    const used = this.used;
+    const getOutput = this.output;
+    for (let i = 0, n = used.length; i < n; i++) {
+      const slot = used[i]!;
+      const channel = slot.channel;
+      const output = getOutput(channel);
       if (!output) continue;
       const target = targetOf(channel, output);
       if (target === undefined) continue;
-      output.set(target, value);
-      written?.(target, channel);
+      output.set(target, slot.value);
+      if (written !== undefined) written(target, channel);
     }
   }
 
   /** Every mixed value, written or not. */
   forEach(fn: (channel: Channel, value: number) => void): void {
-    for (const { channel, value } of this.used) fn(channel, value);
+    const used = this.used;
+    for (let i = 0, n = used.length; i < n; i++) {
+      const slot = used[i]!;
+      fn(slot.channel, slot.value);
+    }
   }
 
   /** Stores what the fields hold now. */
   capture(targetOf: TargetOf, store: (channel: Channel, value: number) => void): void {
-    for (const { channel } of this.used) {
+    const used = this.used;
+    const getOutput = this.output;
+    for (let i = 0, n = used.length; i < n; i++) {
+      const channel = used[i]!.channel;
       // What cannot be mixed switches at once.
       if (channel.blend === "discrete") continue;
-      const output = this.output(channel);
+      const output = getOutput(channel);
       if (!output) continue;
       const target = targetOf(channel, output);
       if (target !== undefined) store(channel, output.get(target));
@@ -154,18 +190,23 @@ export class Mixer {
 
   /** Mixes stored values in, where there are any. */
   fadeFrom(stored: ReadonlyMap<number, number>, share: number): void {
-    for (const slot of this.used) {
+    const used = this.used;
+    const weight = 1 - share;
+    for (let i = 0, n = used.length; i < n; i++) {
+      const slot = used[i]!;
       const value = stored.get(slot.channel.key);
-      if (value !== undefined) slot.cover(value, 1 - share);
+      if (value !== undefined) slot.cover(value, weight);
     }
   }
 
   private use(channel: Channel): Slot {
     let slot = this.slots.get(channel);
-    if (!slot) this.slots.set(channel, (slot = new Slot(channel)));
-    if (!this.inUse.has(channel)) {
-      this.inUse.add(channel);
-      slot.clear();
+    if (slot === undefined) {
+      slot = new Slot(channel);
+      this.slots.set(channel, slot);
+    }
+    if (slot.stamp !== this.stamp) {
+      slot.clear(this.stamp);
       this.used.push(slot);
     }
     return slot;

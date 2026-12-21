@@ -140,6 +140,19 @@ export class Animator {
   /** Pre-advance playback ticks of entities with root motion, matching `advanced`. */
   private readonly advancedTime = new Map<EntityId, number>();
   private readonly posed = new Set<EntityId>();
+  private readonly idleOneShots: EntityId[] = [];
+  private readonly poseDeltas: { clip: Clip; time: number; weight: number }[] = [];
+  private evalSteps = 0;
+  private evalAtEnd = false;
+  private evalHop: Transition | undefined;
+  private evalParams: MachineCursor["parameters"] | undefined;
+  private readonly evalApplies = (t: Transition): boolean =>
+    (!t.atEnd || this.evalAtEnd) &&
+    this.evalSteps >= t.afterSteps &&
+    // On the way somewhere only what is more important than the next hop can interfere.
+    (t === this.evalHop ||
+      ((!this.evalHop || t.priority > this.evalHop.priority) &&
+        (t.when === undefined || t.when(this.evalParams!))));
   private readonly cues: {
     readonly entity: EntityId;
     readonly cue: Cue;
@@ -272,7 +285,8 @@ export class Animator {
       else posed.delete(e);
     }
     // Removed at once and not by a command: what the game starts later in this step would go with it.
-    const idle: EntityId[] = [];
+    const idle = this.idleOneShots;
+    idle.length = 0;
     const [o] = oneShots.cursors;
     for (let i = 0, n = oneShots.count(); i < n; i++) {
       const e = oneShots.seek(i);
@@ -281,7 +295,7 @@ export class Animator {
       if (oneShotCount(o) === 0) idle.push(e);
       posed.add(e);
     }
-    for (const e of idle) world.remove(e, AnimationOneShot);
+    for (let i = 0, n = idle.length; i < n; i++) world.remove(idle[i]!, AnimationOneShot);
     // After everyone has advanced, so it does not matter whether a part or its owner came first. Grows as it runs.
     for (let i = 0; i < starts.length; i++) {
       if (this.presentation) {
@@ -549,9 +563,11 @@ export class Animator {
     evalTicks?: number,
   ): void {
     this.takeTransition(e, m, machine, steps, atEnd, evalTicks);
-    machine.parameterNames.forEach((name, i) => {
-      if (machine.parameters[name] === "trigger") m.parameters.set(i, 0);
-    });
+    const paramNames = machine.parameterNames;
+    const parameters = machine.parameters;
+    for (let i = 0, n = paramNames.length; i < n; i++) {
+      if (parameters[paramNames[i]!] === "trigger") m.parameters.set(i, 0);
+    }
   }
 
   private takeTransition(
@@ -567,12 +583,10 @@ export class Animator {
     const { destination } = m;
     const hop =
       destination === 0 ? undefined : this.hopTo(machine, m.source.get(top), destination - 1);
-    const applies = (t: Transition) =>
-      (!t.atEnd || atEnd) &&
-      steps >= t.afterSteps &&
-      // On the way somewhere only what is more important than the next hop can interfere.
-      (t === hop ||
-        ((!hop || t.priority > hop.priority) && (t.when === undefined || t.when(m.parameters))));
+    this.evalSteps = steps;
+    this.evalAtEnd = atEnd;
+    this.evalHop = hop;
+    this.evalParams = m.parameters;
     let taken: Transition | undefined;
     if (machine.beginEval) {
       const stateLength = this.lengthOf(from);
@@ -582,12 +596,12 @@ export class Animator {
         stateLength > 0 ? (atEnd && loop === "none" ? 1 : clipTime / stateLength) : atEnd ? 1 : 0;
       machine.beginEval(m.parameters, steps * this.stepDt, normalizedTime, atEnd, from.name);
       try {
-        taken = chooseTransition(machine, from, applies);
+        taken = chooseTransition(machine, from, this.evalApplies);
       } finally {
         machine.endEval?.();
       }
     } else {
-      taken = chooseTransition(machine, from, applies);
+      taken = chooseTransition(machine, from, this.evalApplies);
     }
     if (!taken) return;
     const to = machine.states[taken.to] as State;
@@ -1152,16 +1166,17 @@ export class Animator {
   private pose(e: EntityId): void {
     const { world, mixer } = this;
     mixer.begin();
-    const deltas: { clip: Clip; time: number; weight: number }[] = [];
+    const deltas = this.poseDeltas;
+    deltas.length = 0;
     let reset = 0;
     let share = 1;
     if (world.has(e, AnimationPlayer)) {
       reset = world.read(e, AnimationPlayer, (p) => {
         const weights = layerWeights(p, this.weights);
-        weights.forEach((weight, i) => {
+        for (let i = 0, n = weights.length; i < n; i++) {
           const clip = this.library.clipOf(p.source.get(i));
-          mixer.add(clip, clipTimeAt(p.time.get(i), clip.length, clip.loop), weight);
-        });
+          mixer.add(clip, clipTimeAt(p.time.get(i), clip.length, clip.loop), weights[i]!);
+        }
         share = captureShare(p);
         return p.reset;
       });
@@ -1170,25 +1185,31 @@ export class Animator {
         if (m.running === 0) return 0;
         const machine = this.library.machineOf(m.running);
         const weights = layerWeights(m, this.weights);
-        weights.forEach((weight, i) => {
+        for (let i = 0, n = weights.length; i < n; i++) {
+          const weight = weights[i]!;
           const state = machine.states[m.source.get(i)] as State;
           const length = this.lengthOf(state);
           const time = clipTimeAt(m.time.get(i), length, this.loopOf(state, machine));
           const leaves = this.leaves.collect(state.motion, m.parameters, m.fading);
-          leaves.clips.forEach((clip, k) => {
+          const clips = leaves.clips;
+          for (let k = 0, cn = clips.length; k < cn; k++) {
+            const clip = clips[k]!;
             const fixed = leaves.fixed[k] as number;
             const at = fixed >= 0 ? fixed : (time * clip.length) / length;
             const w = weight * (leaves.weights[k] as number);
             if (leaves.additive[k]) deltas.push({ clip, time: at, weight: w });
             else mixer.add(clip, at, w);
-          });
-        });
+          }
+        }
         share = captureShare(m);
         return m.reset;
       });
     }
     mixer.settle(reset === 0 ? undefined : this.library.clipOf(reset));
-    for (const { clip, time, weight } of deltas) mixer.addDelta(clip, time, weight);
+    for (let i = 0, n = deltas.length; i < n; i++) {
+      const d = deltas[i]!;
+      mixer.addDelta(d.clip, d.time, d.weight);
+    }
     if (world.has(e, AnimationOneShot)) {
       world.read(e, AnimationOneShot, (o) => {
         for (let i = 0, n = oneShotCount(o); i < n; i++) {

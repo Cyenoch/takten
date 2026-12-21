@@ -7,7 +7,7 @@ import {
   type SlotIndex,
   type World,
 } from "@takten/ecs";
-import { detCos, detSin } from "@takten/math";
+import { detCos, detSin, xxHash32Words } from "@takten/math";
 import {
   BodyType,
   Joint2D,
@@ -23,7 +23,7 @@ import { Transform2D } from "@takten/transform";
 
 import type { BodySync } from "./bodySync";
 import { Field, SLOT_WORDS, type Native } from "./native";
-import { printer, requireFinite } from "./prints";
+import { ActiveSlots, printer, requireFinite } from "./prints";
 
 /** Radians. Box2D counts the angle of a joint to half a turn, so wider limits are set anew in each step. */
 const WIDEST_LIMIT = 3;
@@ -56,6 +56,7 @@ export class JointSync {
   private readonly joints: Joint[] = [];
   /** By slot, 0 for a joint that holds nothing dynamic. */
   private readonly kindPrints: Uint32Array;
+  private readonly active: ActiveSlots;
   /** Pairs of owners that ignore each other. */
   private readonly apart = new Set<number>();
   private readonly query;
@@ -70,7 +71,9 @@ export class JointSync {
     private readonly colliders: Colliders,
     private readonly bodySync: BodySync,
   ) {
-    this.kindPrints = new Uint32Array(world.maxEntities + 1);
+    const size = world.maxEntities + 1;
+    this.kindPrints = new Uint32Array(size);
+    this.active = new ActiveSlots(size);
     this.query = world.query(With(Joint2D));
     this.j = world.columns(Joint2D);
   }
@@ -116,13 +119,13 @@ export class JointSync {
       joint.bodyB = kinds[b.owner] === 0 ? 0 : b.owner;
       // The body of the world also carries all tiles.
       joint.collides = !isApart || joint.bodyA === 0 || joint.bodyB === 0;
-      const { floats: f, print } = this.kindPrinter;
+      const { floats: f, words: w } = this.kindPrinter;
       f[0] = entity;
       f[1] = j.kind[at]!;
       f[2] = joint.bodyA === 0 ? 0 : world.entityAtSlot(joint.bodyA as SlotIndex);
       f[3] = joint.bodyB === 0 ? 0 : world.entityAtSlot(joint.bodyB as SlotIndex);
       f[4] = joint.collides ? 1 : 0;
-      kindPrints[slot] = print();
+      kindPrints[slot] = xxHash32Words(w) || 1;
       this.count++;
     }
   }
@@ -153,45 +156,80 @@ export class JointSync {
     return this.apart.size > 0 && this.apart.has(pairKey(a, b));
   }
 
-  removeOld(): void {
-    const { kindPrints, native } = this;
-    for (let slot = 1; slot < native.slots; slot++) {
-      const print = native.slotWords[slot * SLOT_WORDS + Field.jointKindPrint]!;
-      if (print !== 0 && print !== kindPrints[slot]) native.call.remove_joint(slot);
+  removeOld(fullScan = false): void {
+    const { active, kindPrints, native } = this;
+    let { slotWords } = native;
+    if (fullScan) {
+      active.reset();
+      const totalSlots = native.slots;
+      for (let slot = 1; slot < totalSlots; slot++) {
+        const print = slotWords[slot * SLOT_WORDS + Field.jointKindPrint]!;
+        if (print === 0) continue;
+        if (print !== kindPrints[slot]) {
+          native.call.remove_joint(slot);
+          slotWords = native.slotWords;
+        } else {
+          active.append(slot);
+        }
+      }
+      return;
     }
+    const list = active.slots;
+    const n = active.count;
+    let write = 0;
+    for (let i = 0; i < n; i++) {
+      const slot = list[i]!;
+      const print = slotWords[slot * SLOT_WORDS + Field.jointKindPrint]!;
+      if (print === 0) {
+        active.clear(slot);
+      } else if (print !== kindPrints[slot]) {
+        native.call.remove_joint(slot);
+        slotWords = native.slotWords;
+        active.clear(slot);
+      } else {
+        list[write++] = slot;
+      }
+    }
+    active.count = write;
   }
 
   /** When all bodies are there. */
   addAndUpdate(): void {
-    const { j, native, world } = this;
-    for (let k = 0; k < this.count; k++) {
+    const { active, j, native, world } = this;
+    const count = this.count;
+    if (count === 0) return;
+    let { slotWords } = native;
+    for (let k = 0; k < count; k++) {
       const joint = this.joints[k]!;
       const { entity, slot } = joint;
       const at = world.indexOf(entity, Joint2D);
       const kind = j.kind[at]!;
       const limited = j.limited[at] === 1;
       const has = slot * SLOT_WORDS;
-      if (native.slotWords[has + Field.joint] === 0) {
+      if (slotWords[has + Field.joint] === 0) {
         const { bodyA, bodyB, collides } = joint;
         const kindPrint = this.kindPrints[slot]!;
         native.call.add_joint(entity, kindPrint, kind, bodyA, bodyB, collides ? 1 : 0);
+        slotWords = native.slotWords;
+        active.add(slot);
       }
       const print = this.printOf(joint, at);
       const isWide =
         kind === JointKind.Revolute &&
         limited &&
         (j.lower[at]! < -WIDEST_LIMIT || j.upper[at]! > WIDEST_LIMIT);
-      const isNew = native.slotWords[has + Field.jointPrint] !== print;
+      const isNew = slotWords[has + Field.jointPrint] !== print;
       if (!isNew && !isWide) continue;
       this.writeInput(joint, at, isWide ? this.angleOf(joint, at) : 0);
       if (isNew) native.call.set_joint(slot, print, kind);
       else native.call.turn_joint(slot);
+      slotWords = native.slotWords;
     }
   }
 
   private printOf({ a, b }: Joint, at: number): number {
     const { j } = this;
-    const { floats: f, print } = this.settingsPrinter;
+    const { floats: f, words: w } = this.settingsPrinter;
     f[0] = a.x;
     f[1] = a.y;
     f[2] = a.rotation;
@@ -211,7 +249,7 @@ export class JointSync {
     f[16] = j.limited[at] === 1 ? j.upper[at]! : Infinity;
     f[17] = j.motorSpeed[at]!;
     f[18] = j.motorMax[at]!;
-    return print();
+    return xxHash32Words(w) || 1;
   }
 
   /** Of `b` relative to `a` without `restAngle`, with all its turns. */
@@ -254,13 +292,15 @@ export class JointSync {
 
   /** `from`: where `output_ptr` has the forces of `count` joints. Breaks what had to hold too much. */
   finish(from: number, count: number): void {
+    if (count === 0) return;
     const { j, native, world } = this;
-    const broken: number[] = [];
+    const { floats, words } = native;
+    let broken: number[] | null = null;
     for (let k = 0; k < count; k++) {
-      const slot = native.words[from + 3 * k]!;
+      const slot = words[from + 3 * k]!;
       const at = world.indexOf(world.entityAtSlot(slot as SlotIndex), Joint2D);
-      const force = native.floats[from + 3 * k + 1]!;
-      const torque = native.floats[from + 3 * k + 2]!;
+      const force = floats[from + 3 * k + 1]!;
+      const torque = floats[from + 3 * k + 2]!;
       j.force[at] = force;
       j.torque[at] = torque;
       const { breakForce, breakTorque } = j;
@@ -268,9 +308,10 @@ export class JointSync {
         (breakForce[at]! > 0 && force > breakForce[at]!) ||
         (breakTorque[at]! > 0 && torque > breakTorque[at]!)
       ) {
-        broken.push(slot);
+        (broken ??= []).push(slot);
       }
     }
+    if (broken === null) return;
     for (const slot of broken.sort((p, q) => p - q)) {
       this.break(world.entityAtSlot(slot as SlotIndex));
     }

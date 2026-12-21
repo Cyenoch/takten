@@ -41,11 +41,18 @@ export function towards(fromX: number, fromY: number, toX: number, toY: number) 
 /** Moves a body by its own velocity and what is left of the last push. */
 export function moveBody(app: App, e: EntityId, vx: number, vy: number): void {
   const { world } = app;
-  const { pushX, pushY } = world.get(e, Vital);
-  world.set(e, CharacterController2D, { vx: vx + pushX, vy: vy + pushY });
+  const vitalRow = world.indexOf(e, Vital);
+  const ctrlRow = world.indexOf(e, CharacterController2D);
+  const vital = world.columns(Vital);
+  const ctrl = world.columns(CharacterController2D);
+  const pushX = vital.pushX[vitalRow]!;
+  const pushY = vital.pushY[vitalRow]!;
+  ctrl.vx[ctrlRow] = vx + pushX;
+  ctrl.vy[ctrlRow] = vy + pushY;
   moveAndSlide(app, e);
   const keep = Math.max(0, 1 - PUSH_LOST * app.stepDt);
-  world.set(e, Vital, { pushX: pushX * keep, pushY: pushY * keep });
+  vital.pushX[vitalRow] = pushX * keep;
+  vital.pushY[vitalRow] = pushY * keep;
 }
 
 /** The squash, sparks and sound of a hit at chest height, away from who struck. */

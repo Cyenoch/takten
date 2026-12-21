@@ -3,7 +3,13 @@ import type { App } from "@takten/core";
 import { easeId, type EaseName } from "@takten/tween";
 
 import type { AnimationMarker, MachineCursor } from "./animator";
-import { AnimationOneShot, AnimationPlayer, AnimationStateMachine, MAX_QUEUE } from "./components";
+import {
+  AnimationOneShot,
+  AnimationPlayer,
+  AnimationStateMachine,
+  MAX_PARAMETERS,
+  MAX_QUEUE,
+} from "./components";
 import type { ParameterDocs } from "./condition";
 import { AnimatorContract } from "./layer";
 import { Animations, type MachineHandle } from "./library";
@@ -274,11 +280,47 @@ export function machineParameters<P extends MachineParamsSchema>(
   machine: MachineHandle<P>,
 ): MachineParameters<P> {
   const animator = animatorOf(app);
+  const { world } = app;
+  const cols = world.columns(AnimationStateMachine);
+  const mMachine = cols.machine;
+  const mRunning = cols.running;
+  const mParams = cols.parameters;
+  let cachedRevision = -1;
+  let cachedMachine: Machine | undefined;
+  let paramIndices = new Map<string, number>();
+
+  const currentMachine = (): Machine => {
+    const library = libraryOf(app);
+    if (cachedMachine !== undefined && cachedRevision === library.revision) return cachedMachine;
+    const resolved = library.machineOf(machine);
+    const indices = new Map<string, number>();
+    for (let i = 0; i < resolved.parameterNames.length; i++) {
+      indices.set(resolved.parameterNames[i]!, i);
+    }
+    cachedMachine = resolved;
+    paramIndices = indices;
+    cachedRevision = library.revision;
+    return resolved;
+  };
+
   /** Returns the value the parameter had, after storing `value` if there is one. */
   const access = (e: EntityId, name: string, value?: number): number => {
-    const index = libraryOf(app).machineOf(machine).parameterNames.indexOf(name);
+    currentMachine();
+    const index = paramIndices.get(name) ?? -1;
     if (index < 0) throw new Error(`[animation] the state machine has no parameter "${name}"`);
-    return app.world.mutate(e, AnimationStateMachine, (m) => {
+    const row = world.indexOf(e, AnimationStateMachine);
+    if (row >= 0) {
+      if (mMachine[row] !== machine) {
+        throw new Error(`[animation] entity ${e} runs another state machine`);
+      }
+      if (mRunning[row] === machine) {
+        const at = row * MAX_PARAMETERS + index;
+        const before = mParams[at]!;
+        if (value !== undefined) mParams[at] = value;
+        return before;
+      }
+    }
+    return world.mutate(e, AnimationStateMachine, (m) => {
       if (m.machine !== machine) {
         throw new Error(`[animation] entity ${e} runs another state machine`);
       }
@@ -290,7 +332,7 @@ export function machineParameters<P extends MachineParamsSchema>(
   };
   return {
     set: (e, name, value) => {
-      const { parameters, enumIndices } = libraryOf(app).machineOf(machine);
+      const { parameters, enumIndices } = currentMachine();
       const def = parameters[name];
       if (def === undefined) {
         throw new Error(`[animation] the state machine has no parameter "${name}"`);
@@ -305,16 +347,17 @@ export function machineParameters<P extends MachineParamsSchema>(
         access(e, name, idx);
         return;
       }
-      if (!Number.isFinite(Number(value))) {
+      const num = Number(value);
+      if (!Number.isFinite(num)) {
         throw new Error(
           `[animation] parameter "${name}" of entity ${e} cannot be ${String(value)}`,
         );
       }
-      access(e, name, Number(value));
+      access(e, name, num);
     },
     get: (e, name) => {
       const value = access(e, name);
-      const { parameters } = libraryOf(app).machineOf(machine);
+      const { parameters } = currentMachine();
       const def = parameters[name];
       if (typeof def === "object" && def !== null && "enum" in def) {
         return (def.enum[value] ?? def.enum[0]) as never;

@@ -5,6 +5,7 @@ import {
   type DenseComponentDef,
   type EntityId,
   type ExclusiveRelationDef,
+  type SlotIndex,
   type World,
 } from "@takten/ecs";
 import type { App } from "@takten/core";
@@ -12,7 +13,6 @@ import { Transform2D, worldPositionNow } from "@takten/transform";
 
 import { DirtyChunks, TileLayer, TileLayerState } from "./components";
 import {
-  grownRange,
   isInRange,
   type ChunkContent,
   type ChunkRange,
@@ -43,15 +43,29 @@ export const CHUNK_SCHEMA = { cx: i16(0), cy: i16(0) };
 /** Returns the chunks around every `TileFocus`, in the cells of a layer. */
 export function focusReader(world: World): (layer: LiveLayer) => ChunkRange[] {
   const focuses = world.query(TileFocus, Transform2D);
-  return (layer) =>
-    Array.from({ length: focuses.count() }, (_, i) => {
-      const entity = focuses.seek(i);
-      const at = worldPositionNow(world, entity, { x: 0, y: 0 });
-      const cell = layer.worldToCell(at.x, at.y);
-      const [x, y] = [Math.floor(cell.x / CHUNK_SIZE), Math.floor(cell.y / CHUNK_SIZE)];
-      const reach = world.getField(entity, TileFocus, "chunks");
-      return grownRange({ minX: x, minY: y, maxX: x, maxY: y }, reach);
-    });
+  const fChunks = world.columns(TileFocus).chunks;
+  const pos = { x: 0, y: 0 };
+  const ranges: ChunkRange[] = [];
+  return (layer) => {
+    const slots = focuses.slots();
+    const n = slots.length;
+    ranges.length = n;
+    for (let i = 0; i < n; i++) {
+      const entity = world.entityAtSlot(slots[i]! as SlotIndex);
+      worldPositionNow(world, entity, pos);
+      const cell = layer.worldToCell(pos.x, pos.y);
+      const x = Math.floor(cell.x / CHUNK_SIZE);
+      const y = Math.floor(cell.y / CHUNK_SIZE);
+      const reach = fChunks[world.indexOf(entity, TileFocus)]!;
+      ranges[i] = {
+        minX: x - reach,
+        minY: y - reach,
+        maxX: x + reach,
+        maxY: y + reach,
+      };
+    }
+    return ranges;
+  };
 }
 
 /** Whether a chunk of a layer is near enough to a `TileFocus` to have parts, if that matters. */
@@ -149,52 +163,70 @@ export function chunkSystem<P>(
   const tilemaps = app.get(Tilemaps);
   const dirty = world.resource(DirtyChunks);
   const layers = world.query(TileLayer, TileLayerState);
+  const tMap = world.columns(TileLayer).map;
   const focusRanges = focusReader(world);
+  const existing = new Set<number>();
+  const gone = new Set<number>();
+  const changed = new Set<number>();
+  const near = new Map<number, TileChunk>();
+  const missing: (readonly [LiveLayer, TileChunk, readonly P[]])[] = [];
+  const addExisting = (cx: number, cy: number) => existing.add(chunkKey(cx, cy));
+  const sortChunkByKey = (a: TileChunk, b: TileChunk) => a.key - b.key;
 
   /** Chunks in the ranges; those that have parts already may be one further away. */
   const chunksNear = (
     layer: LiveLayer,
     ranges: readonly ChunkRange[],
-    existing: ReadonlySet<number>,
+    known: ReadonlySet<number>,
   ): TileChunk[] => {
-    const near = new Map<number, TileChunk>();
-    for (const range of ranges) {
-      const outer = grownRange(range, 1);
-      for (let cy = outer.minY; cy <= outer.maxY; cy++) {
-        for (let cx = outer.minX; cx <= outer.maxX; cx++) {
+    near.clear();
+    for (let r = 0, rn = ranges.length; r < rn; r++) {
+      const range = ranges[r]!;
+      const outerMinX = range.minX - 1;
+      const outerMinY = range.minY - 1;
+      const outerMaxX = range.maxX + 1;
+      const outerMaxY = range.maxY + 1;
+      for (let cy = outerMinY; cy <= outerMaxY; cy++) {
+        for (let cx = outerMinX; cx <= outerMaxX; cx++) {
           const key = chunkKey(cx, cy);
-          if (near.has(key) || !(isInRange(range, cx, cy) || existing.has(key))) continue;
+          if (near.has(key) || !(isInRange(range, cx, cy) || known.has(key))) continue;
           const chunk = layer.chunk(cx, cy);
           if (chunk) near.set(key, chunk);
         }
       }
     }
-    return [...near.values()].sort((a, b) => a.key - b.key);
+    const list: TileChunk[] = [];
+    for (const chunk of near.values()) list.push(chunk);
+    if (list.length > 1) list.sort(sortChunkByKey);
+    return list;
   };
 
-  const wantedChunks = (layer: LiveLayer, existing: ReadonlySet<number>) => {
-    if (layer.endless) return chunksNear(layer, (rangesOf ?? focusRanges)(layer), existing);
+  const wantedChunks = (layer: LiveLayer, known: ReadonlySet<number>) => {
+    if (layer.endless) return chunksNear(layer, (rangesOf ?? focusRanges)(layer), known);
     const ranges = focusRanges(layer);
-    return ranges.length > 0 ? chunksNear(layer, ranges, existing) : layer.chunks();
+    return ranges.length > 0 ? chunksNear(layer, ranges, known) : layer.chunks();
   };
 
-  /** Removes what should not be there. Returns what is missing. */
-  const clear = (entity: EntityId): (readonly [LiveLayer, TileChunk, readonly P[]])[] => {
-    const map = world.getField(entity, TileLayer, "map");
+  /** Removes what should not be there. Appends what is missing. */
+  const clear = (entity: EntityId): void => {
+    const tRow = world.indexOf(entity, TileLayer);
+    const map = tMap[tRow]!;
     const shows = map !== 0 && !tilemaps.isRemoved(map);
     const layer = shows ? tilemaps.layer(entity) : undefined;
     // First: it may remove parts.
     const isWanted = layer !== undefined && prepare(layer);
-    const existing = new Set<number>();
-    store.eachBuilt(entity, (cx, cy) => existing.add(chunkKey(cx, cy)));
-    const gone = new Set(existing);
-    const changed = new Set<number>();
+    existing.clear();
+    store.eachBuilt(entity, addExisting);
+    gone.clear();
+    for (const key of existing) gone.add(key);
+    changed.clear();
     for (let i = 0; i < dirty.count; i++) {
       if (dirty.layer.get(i) === entity) changed.add(chunkKey(dirty.cx.get(i), dirty.cy.get(i)));
     }
-    const missing: (readonly [LiveLayer, TileChunk, readonly P[]])[] = [];
     if (isWanted) {
-      for (const chunk of wantedChunks(layer, existing)) {
+      const wanted = wantedChunks(layer, existing);
+      for (let i = 0, n = wanted.length; i < n; i++) {
+        const chunk = wanted[i]!;
         if (existing.has(chunk.key) && !dirty.all && !changed.has(chunk.key)) {
           gone.delete(chunk.key);
           continue;
@@ -207,7 +239,6 @@ export function chunkSystem<P>(
       }
     }
     for (const key of gone) store.remove(entity, chunkX(key), chunkY(key));
-    return missing;
   };
 
   world.onRemove(TileLayer, (_world, layer) => removeAll(store, layer));
@@ -215,12 +246,18 @@ export function chunkSystem<P>(
   const ids: EntityId[] = [];
   return () => {
     ids.length = 0;
-    for (let i = 0, n = layers.count(); i < n; i++) ids.push(layers.seek(i));
+    const slots = layers.slots();
+    for (let i = 0, n = slots.length; i < n; i++)
+      ids.push(world.entityAtSlot(slots[i]! as SlotIndex));
     // New entities get the next free slots, so the order must not depend on the query.
-    ids.sort((a, b) => a - b);
+    if (ids.length > 1) ids.sort((a, b) => a - b);
     // Of all layers first: what goes makes room for what comes.
-    const missing = ids.flatMap(clear);
-    for (const [layer, chunk, parts] of missing) store.put(layer, chunk, parts);
+    missing.length = 0;
+    for (let i = 0, n = ids.length; i < n; i++) clear(ids[i]!);
+    for (let i = 0, n = missing.length; i < n; i++) {
+      const [layer, chunk, parts] = missing[i]!;
+      store.put(layer, chunk, parts);
+    }
   };
 }
 

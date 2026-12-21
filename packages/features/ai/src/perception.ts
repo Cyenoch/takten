@@ -3,13 +3,13 @@ import {
   defineComponent,
   defineEvent,
   eid,
-  entitySlot,
   f64,
   NULL_ENTITY,
   Read,
   u16,
   u32,
   type EntityId,
+  type SlotIndex,
   type World,
 } from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
@@ -113,45 +113,82 @@ export const perceptionPlugin: Plugin = {
       const physics = app.get(Physics2D);
       const wake = createWake(app);
       const query = world.query(Senses, Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
-      const [senses, at, previous] = query.cursors;
-      const place = {
-        x: world.field(GlobalTransform2D, "tx"),
-        y: world.field(GlobalTransform2D, "ty"),
-      };
+      const sc = world.columns(Senses);
+      const sSightRange = sc.sightRange;
+      const sSightAngle = sc.sightAngle;
+      const sLookX = sc.lookX;
+      const sLookY = sc.lookY;
+      const sTargets = sc.targets;
+      const sBlockers = sc.blockers;
+      const sMemory = sc.memory;
+      const sEvery = sc.every;
+      const sKnown = sc.known;
+      const sTarget = sc.target;
+      const sVisible = sc.visible;
+      const sLastX = sc.lastX;
+      const sLastY = sc.lastY;
+      const sLastStep = sc.lastStep;
+      const gc = world.columns(GlobalTransform2D);
+      const gA = gc.a;
+      const gB = gc.b;
+      const gTx = gc.tx;
+      const gTy = gc.ty;
+      const pValid = world.columns(PrevGlobalTransform2D).valid;
 
-      const sees = (self: EntityId, other: EntityId): boolean => {
-        if (!place.x.has(other)) return false;
-        const dx = place.x.get(other) - at.tx;
-        const dy = place.y.get(other) - at.ty;
-        const distance = detHypot(dx, dy);
-        if (distance > senses.sightRange) return false;
-        if (senses.sightAngle < Math.PI) {
-          const turned = senses.lookX !== 0 || senses.lookY !== 0;
-          const x = turned ? senses.lookX : at.a;
-          const y = turned ? senses.lookY : at.b;
+      const seesKnown = (
+        self: EntityId,
+        sRow: number,
+        sSlot: number,
+        other: EntityId,
+        dx: number,
+        dy: number,
+        distance: number,
+      ): boolean => {
+        if (distance > sSightRange[sRow]!) return false;
+        const sightAngle = sSightAngle[sRow]!;
+        if (sightAngle < Math.PI) {
+          const lx = sLookX[sRow]!;
+          const ly = sLookY[sRow]!;
+          const turned = lx !== 0 || ly !== 0;
+          const x = turned ? lx : gA[sSlot]!;
+          const y = turned ? ly : gB[sSlot]!;
           const ahead = (dx * x + dy * y) / detHypot(x, y);
-          if (ahead < distance * detCos(senses.sightAngle)) return false;
+          if (ahead < distance * detCos(sightAngle)) return false;
         }
-        const hit = physics.raycast(at.tx, at.ty, at.tx + dx, at.ty + dy, {
-          layers: senses.blockers,
+        const tx = gTx[sSlot]!;
+        const ty = gTy[sSlot]!;
+        const hit = physics.raycast(tx, ty, tx + dx, ty + dy, {
+          layers: sBlockers[sRow]!,
           exclude: self,
         });
         return hit === null || hit.entity === other || hit.body === other;
       };
       /** Keeps the target it has while it sees it, or else takes the closest. */
-      const look = (self: EntityId): EntityId => {
-        if (senses.target !== NULL_ENTITY && sees(self, senses.target)) return senses.target;
-        const layers = senses.targets;
+      const look = (self: EntityId, sRow: number, sSlot: number): EntityId => {
+        const tx = gTx[sSlot]!;
+        const ty = gTy[sSlot]!;
+        const curTarget = sTarget[sRow]! as EntityId;
+        if (curTarget !== NULL_ENTITY && world.has(curTarget, GlobalTransform2D)) {
+          const tSlot = world.slotOf(curTarget);
+          const dx = gTx[tSlot]! - tx;
+          const dy = gTy[tSlot]! - ty;
+          if (seesKnown(self, sRow, sSlot, curTarget, dx, dy, detHypot(dx, dy))) return curTarget;
+        }
         let best = NULL_ENTITY;
         let closest = Infinity;
-        const near = physics.overlapCircle(at.tx, at.ty, senses.sightRange, {
-          layers,
+        const near = physics.overlapCircle(tx, ty, sSightRange[sRow]!, {
+          layers: sTargets[sRow]!,
           exclude: self,
         });
-        for (const other of near) {
-          if (!place.x.has(other)) continue;
-          const distance = detHypot(place.x.get(other) - at.tx, place.y.get(other) - at.ty);
-          if (distance >= closest || !sees(self, other)) continue;
+        for (let j = 0, m = near.length; j < m; j++) {
+          const other = near[j]!;
+          if (!world.has(other, GlobalTransform2D)) continue;
+          const oSlot = world.slotOf(other);
+          const dx = gTx[oSlot]! - tx;
+          const dy = gTy[oSlot]! - ty;
+          const distance = detHypot(dx, dy);
+          if (distance >= closest || !seesKnown(self, sRow, sSlot, other, dx, dy, distance))
+            continue;
           best = other;
           closest = distance;
         }
@@ -160,26 +197,35 @@ export const perceptionPlugin: Plugin = {
       return () => {
         const step = app.stepIndex;
         physics.batch(() => {
-          for (let i = 0, n = query.count(); i < n; i++) {
-            const self = query.seek(i);
+          const slots = query.slots();
+          for (let i = 0, n = slots.length; i < n; i++) {
+            const sSlot = slots[i]!;
             // Before its first propagation an entity has no place in the world yet.
-            if (!previous.valid || (step + entitySlot(self)) % Math.max(1, senses.every) !== 0)
-              continue;
-            if (senses.target !== NULL_ENTITY && !world.isActive(senses.target)) {
-              senses.target = NULL_ENTITY;
+            if (pValid[sSlot] === 0) continue;
+            const self = world.entityAtSlot(sSlot as SlotIndex);
+            const sRow = world.indexOf(self, Senses);
+            const every = sEvery[sRow]!;
+            if ((step + sSlot) % (every > 1 ? every : 1) !== 0) continue;
+            const target = sTarget[sRow]! as EntityId;
+            if (target !== NULL_ENTITY && !world.isActive(target)) {
+              sTarget[sRow] = NULL_ENTITY;
             }
-            const found = look(self);
-            senses.visible = found !== NULL_ENTITY;
-            if (senses.visible) {
-              if (!senses.known || senses.target !== found) wake(self);
-              senses.known = true;
-              senses.target = found;
-              senses.lastX = place.x.get(found);
-              senses.lastY = place.y.get(found);
-              senses.lastStep = step;
-            } else if (senses.known && step - senses.lastStep > senses.memory) {
-              senses.known = false;
-              senses.target = NULL_ENTITY;
+            const found = look(self, sRow, sSlot);
+            if (found !== NULL_ENTITY) {
+              sVisible[sRow] = 1;
+              if (sKnown[sRow] === 0 || sTarget[sRow] !== found) wake(self);
+              const fSlot = world.slotOf(found);
+              sKnown[sRow] = 1;
+              sTarget[sRow] = found;
+              sLastX[sRow] = gTx[fSlot]!;
+              sLastY[sRow] = gTy[fSlot]!;
+              sLastStep[sRow] = step;
+            } else {
+              sVisible[sRow] = 0;
+              if (sKnown[sRow] !== 0 && step - sLastStep[sRow]! > sMemory[sRow]!) {
+                sKnown[sRow] = 0;
+                sTarget[sRow] = NULL_ENTITY;
+              }
             }
           }
         });

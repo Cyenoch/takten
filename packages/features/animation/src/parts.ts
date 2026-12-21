@@ -30,9 +30,9 @@ export class PartFinder {
     private readonly world: World,
     private readonly isAnimated: (e: EntityId) => boolean,
   ) {
-    this.part = world.field(AnimationPart, "id");
+    this.partIds = world.columns(AnimationPart).id;
   }
-  private readonly part;
+  private readonly partIds;
   private readonly push = (e: EntityId) => void this.stack.push(e);
 
   /** Forgets the parts of the previous entity. */
@@ -55,15 +55,16 @@ export class PartFinder {
   }
 
   private search(): void {
-    const { world, found, stack, part } = this;
+    const { world, found, stack, partIds } = this;
     this.searched = true;
     found.clear();
     stack.length = 0;
     world.eachSource(this.root, ChildOf, this.push);
     while (stack.length > 0) {
       const e = stack.pop() as EntityId;
-      if (part.has(e)) {
-        const id = part.get(e);
+      const row = world.indexOf(e, AnimationPart);
+      if (row >= 0) {
+        const id = partIds[row]!;
         const other = found.get(id);
         if (other !== undefined) {
           throw new Error(

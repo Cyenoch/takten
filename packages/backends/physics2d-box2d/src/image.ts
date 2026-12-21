@@ -21,6 +21,8 @@ export class Image {
   }
 
   private readonly restored: { yes: boolean };
+  /** Incremented whenever `loadIfRestored()` replaces the WASM instance state. */
+  loadCount = 0;
 
   constructor(
     private readonly world: World,
@@ -64,6 +66,7 @@ export class Image {
     const { native, restored } = this;
     if (!restored.yes) return;
     restored.yes = false;
+    this.loadCount++;
     const bytes = this.world.rawResource(this.def.bytes);
     if (bytes.length === 0) {
       native.call.reset_world();

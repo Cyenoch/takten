@@ -1,5 +1,5 @@
 import { Read, With, entitySlot, type EntityId, type SlotIndex, type World } from "@takten/ecs";
-import { detCos, detSin } from "@takten/math";
+import { detCos, detSin, xxHash32Words } from "@takten/math";
 import {
   Collider2D,
   RigidBody2D,
@@ -12,7 +12,7 @@ import { partCount, type Colliders } from "@takten/physics2d/queries";
 import { Transform2D } from "@takten/transform";
 
 import { Field, SLOT_WORDS, type Native } from "./native";
-import { printer, requireFinite } from "./prints";
+import { ActiveSlots, printer, requireFinite } from "./prints";
 import { shapePoints } from "./shapePoints";
 
 const VERTICES = Collider2D.schema.vertices.length;
@@ -28,12 +28,16 @@ export class ColliderSync {
   /** By slot, 0 without a solid collider. */
   private readonly prints: Uint32Array;
   private readonly surfacePrints: Uint32Array;
+  private readonly shapeCache: Int32Array;
+  private readonly shapeCacheHash: Uint32Array;
+  private readonly active: ActiveSlots;
   private readonly query;
   private readonly surfaceQuery;
   private readonly c;
   private readonly place = frame();
   private readonly shape = printer(16 + VERTICES);
   private readonly surface = printer(9);
+  private shapeVertsDirty = true;
 
   constructor(
     private readonly world: World,
@@ -45,6 +49,10 @@ export class ColliderSync {
     this.sums = new Uint32Array(size);
     this.prints = new Uint32Array(size);
     this.surfacePrints = new Uint32Array(size);
+    // Bit-exact memo for fixed-field colliders (used === 0); 32 i32 words cover f[0..15].
+    this.shapeCache = new Int32Array(size * 32);
+    this.shapeCacheHash = new Uint32Array(size);
+    this.active = new ActiveSlots(size);
     this.query = world.query(Read(Collider2D), With(Transform2D));
     this.surfaceQuery = world.query(With(SurfaceVelocity2D));
     this.c = world.columns(Collider2D);
@@ -52,54 +60,106 @@ export class ColliderSync {
 
   gather(): void {
     const { c, owner, prints, sums, surfacePrints, world } = this;
+    const isSensorCol = c.isSensor;
+    const oneWayCol = c.oneWay;
+    const radiusCol = c.radius;
+    const halfWidthCol = c.halfWidth;
+    const halfHeightCol = c.halfHeight;
+    const offsetXCol = c.offsetX;
+    const offsetYCol = c.offsetY;
+    const frictionCol = c.friction;
+    const restitutionCol = c.restitution;
+    const densityCol = c.density;
+    const layerCol = c.layer;
+    const maskCol = c.mask;
+    const shapeCol = c.shape;
+    const vertexCountCol = c.vertexCount;
+    const verticesCol = c.vertices;
+    const f = this.shape.floats;
+    const w = this.shape.words;
+    const shapeCache = this.shapeCache;
+    const shapeCacheHash = this.shapeCacheHash;
     const hasSurfaces = this.surfaceQuery.count() > 0;
     prints.fill(0);
     sums.fill(0);
     surfacePrints.fill(0);
-    this.slots = this.query.slots();
-    for (let i = 0; i < this.slots.length; i++) {
-      const slot = this.slots[i]!;
+    const slots = (this.slots = this.query.slots());
+    const n = slots.length;
+    const place = this.place;
+    const frames = this.colliders.frames;
+    let vertsDirty = this.shapeVertsDirty;
+    for (let i = 0; i < n; i++) {
+      const slot = slots[i]!;
       const entity = world.entityAtSlot(slot as SlotIndex);
       const body = world.has(entity, RigidBody2D) ? entity : bodyOf(world, entity);
       const bodySlot = entitySlot(body);
       owner[slot] = bodySlot;
-      if (c.isSensor[slot] === 1) continue;
+      if (isSensorCol[slot] === 1) continue;
       if (body === entity) {
-        this.place.x = 0;
-        this.place.y = 0;
-        this.place.rotation = 0;
+        place.x = 0;
+        place.y = 0;
+        place.rotation = 0;
       } else {
-        this.colliders.frames.relative(body, entity, this.place);
+        frames.relative(body, entity, place);
       }
-      prints[slot] = this.printOf(slot, entity, body);
-      surfacePrints[slot] = this.printSurface(slot, entity, hasSurfaces);
-      sums[bodySlot] = sums[bodySlot]! + prints[slot]!;
+      f[0] = entity;
+      f[1] = body;
+      f[2] = place.x;
+      f[3] = place.y;
+      f[4] = place.rotation;
+      f[5] = radiusCol[slot]!;
+      f[6] = halfWidthCol[slot]!;
+      f[7] = halfHeightCol[slot]!;
+      f[8] = offsetXCol[slot]!;
+      f[9] = offsetYCol[slot]!;
+      f[10] = frictionCol[slot]!;
+      f[11] = restitutionCol[slot]!;
+      f[12] = densityCol[slot]!;
+      f[13] = layerCol[slot]!;
+      f[14] = maskCol[slot]!;
+      const shapeKind = shapeCol[slot]!;
+      const vertexCount = vertexCountCol[slot]!;
+      f[15] = shapeKind + 256 * vertexCount;
+      const used = shapeKind >= ShapeKind.Polygon ? 2 * vertexCount : 0;
+      let p: number;
+      if (used === 0) {
+        const base = slot << 5;
+        const cached = shapeCacheHash[slot]!;
+        let same = cached !== 0;
+        if (same) {
+          for (let k = 0; k < 32; k++) {
+            if (shapeCache[base + k] !== w[k]) {
+              same = false;
+              break;
+            }
+          }
+        }
+        if (same) {
+          p = cached;
+        } else {
+          if (vertsDirty) {
+            f.fill(0, 16);
+            vertsDirty = false;
+          }
+          for (let k = 0; k < 32; k++) shapeCache[base + k] = w[k]!;
+          p = xxHash32Words(w) || 1;
+          shapeCacheHash[slot] = p;
+        }
+      } else {
+        shapeCacheHash[slot] = 0;
+        const first = slot * VERTICES;
+        for (let k = 0; k < used; k++) f[16 + k] = verticesCol[first + k]!;
+        if (used < VERTICES) f.fill(0, 16 + used);
+        vertsDirty = true;
+        p = xxHash32Words(w) || 1;
+      }
+      prints[slot] = p;
+      if (hasSurfaces || oneWayCol[slot] !== 0) {
+        surfacePrints[slot] = this.printSurface(slot, entity, hasSurfaces);
+      }
+      sums[bodySlot] = sums[bodySlot]! + p;
     }
-  }
-
-  private printOf(slot: number, entity: EntityId, body: EntityId): number {
-    const { c, place } = this;
-    const { floats: f, print } = this.shape;
-    f[0] = entity;
-    f[1] = body;
-    f[2] = place.x;
-    f[3] = place.y;
-    f[4] = place.rotation;
-    f[5] = c.radius[slot]!;
-    f[6] = c.halfWidth[slot]!;
-    f[7] = c.halfHeight[slot]!;
-    f[8] = c.offsetX[slot]!;
-    f[9] = c.offsetY[slot]!;
-    f[10] = c.friction[slot]!;
-    f[11] = c.restitution[slot]!;
-    f[12] = c.density[slot]!;
-    f[13] = c.layer[slot]!;
-    f[14] = c.mask[slot]!;
-    f[15] = c.shape[slot]! + 256 * c.vertexCount[slot]!;
-    const first = slot * VERTICES;
-    const used = c.shape[slot]! >= ShapeKind.Polygon ? 2 * c.vertexCount[slot]! : 0;
-    for (let k = 0; k < VERTICES; k++) f[16 + k] = k < used ? c.vertices[first + k]! : 0;
-    return print();
+    this.shapeVertsDirty = vertsDirty;
   }
 
   private printSurface(slot: number, entity: EntityId, hasSurfaces: boolean): number {
@@ -110,7 +170,7 @@ export class ColliderSync {
         : null;
     const moves = belt !== null && (belt.vx !== 0 || belt.vy !== 0 || belt.angular !== 0);
     if (c.oneWay[slot] === 0 && !moves) return 0;
-    const { floats: f, print } = this.surface;
+    const { floats: f, words } = this.surface;
     f[0] = c.oneWay[slot]!;
     f[1] = c.oneWayMargin[slot]!;
     f[2] = moves ? belt.vx : 0;
@@ -119,36 +179,70 @@ export class ColliderSync {
     f[5] = place.x;
     f[6] = place.y;
     f[7] = place.rotation;
-    return print();
+    return xxHash32Words(words) || 1;
   }
 
   /** Whether the instance still has shapes of a collider that is gone or changed. */
-  removeOld(): void {
-    const { native, prints } = this;
+  removeOld(fullScan = false): void {
+    const { active, native, prints } = this;
     let { slotWords } = native;
-    for (let slot = 1; slot < native.slots; slot++) {
+    if (fullScan) {
+      active.reset();
+      const totalSlots = native.slots;
+      for (let slot = 1; slot < totalSlots; slot++) {
+        const print = slotWords[slot * SLOT_WORDS + Field.colliderPrint]!;
+        if (print === 0) continue;
+        if (print !== prints[slot]) {
+          native.call.remove_collider(slot);
+          slotWords = native.slotWords;
+        } else {
+          active.append(slot);
+        }
+      }
+      return;
+    }
+    const list = active.slots;
+    const n = active.count;
+    let write = 0;
+    for (let i = 0; i < n; i++) {
+      const slot = list[i]!;
       const print = slotWords[slot * SLOT_WORDS + Field.colliderPrint]!;
-      if (print !== 0 && print !== prints[slot]) {
+      if (print === 0) {
+        active.clear(slot);
+      } else if (print !== prints[slot]) {
         native.call.remove_collider(slot);
         slotWords = native.slotWords;
+        active.clear(slot);
+      } else {
+        list[write++] = slot;
       }
     }
+    active.count = write;
   }
 
   /** When all bodies are there. */
   add(): void {
     const { c, native, surfacePrints, world } = this;
-    for (const slot of this.slots) {
-      if (c.isSensor[slot] === 1) continue;
+    const isSensorCol = c.isSensor;
+    const slots = this.slots;
+    const n = slots.length;
+    let { slotWords } = native;
+    for (let i = 0; i < n; i++) {
+      const slot = slots[i]!;
+      if (isSensorCol[slot] === 1) continue;
       const at = slot * SLOT_WORDS;
-      const isNew = native.slotWords[at + Field.collider] === 0;
-      if (!isNew && native.slotWords[at + Field.surfacePrint] === surfacePrints[slot]) continue;
+      const isNew = slotWords[at + Field.collider] === 0;
+      if (!isNew && slotWords[at + Field.surfacePrint] === surfacePrints[slot]) continue;
       const entity = world.entityAtSlot(slot as SlotIndex);
       const body = world.entityAtSlot(this.owner[slot] as SlotIndex);
       this.colliders.frames.relative(body, entity, this.place);
-      if (isNew) this.addShape(slot, entity);
-      if (native.slotWords[at + Field.surfacePrint] !== surfacePrints[slot]) {
+      if (isNew) {
+        this.addShape(slot, entity);
+        slotWords = native.slotWords;
+      }
+      if (slotWords[at + Field.surfacePrint] !== surfacePrints[slot]) {
         this.setSurface(slot, entity);
+        slotWords = native.slotWords;
       }
     }
   }
@@ -187,6 +281,7 @@ export class ColliderSync {
         `[physics2d-box2d] the collider of entity ${entity} is too small, too flat or too large`,
       );
     }
+    this.active.add(slot);
   }
 
   private setSurface(slot: number, entity: EntityId): void {

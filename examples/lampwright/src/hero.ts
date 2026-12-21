@@ -1,11 +1,11 @@
-import { NULL_ENTITY, Read, With, type EntityId } from "@takten/ecs";
+import { NULL_ENTITY, Read, With, type EntityId, type SlotIndex } from "@takten/ecs";
 import { AnimationStateChanged } from "@takten/animation";
 import { Assets } from "@takten/assets";
 import { emitSound } from "@takten/audio";
 import type { App, Plugin } from "@takten/core";
 import { readInput, type PointerReader } from "@takten/input";
 import { PointLight2D } from "@takten/light2d";
-import { detAtan2, detSin } from "@takten/math";
+import { detAtan2, detHypot, detSin } from "@takten/math";
 import { emitEffect } from "@takten/particles";
 import { CharacterController2D, Physics2D } from "@takten/physics2d";
 import { ChildOf, Transform2D } from "@takten/transform";
@@ -63,94 +63,127 @@ export const heroPlugin: Plugin = {
       const dust = shot(app, "dust");
       const move = { x: 0, y: 0 };
 
+      const tc = world.columns(Transform2D);
+      const tx = tc.x;
+      const ty = tc.y;
+      const hc = world.columns(Hero);
+      const hFaceX = hc.faceX;
+      const hFaceY = hc.faceY;
+      const hStrike = hc.strike;
+      const hDash = hc.dash;
+      const hDashWait = hc.dashWait;
+      const vc = world.columns(Vital);
+      const vSafe = vc.safe;
+      const vPushX = vc.pushX;
+      const vPushY = vc.pushY;
+      const cc = world.columns(CharacterController2D);
+      const cVx = cc.vx;
+      const cVy = cc.vy;
+      const actorsLayer = layers.index("actors");
+
       return (_world, dt) => {
         const hero = heroes.first();
         if (hero === NULL_ENTITY) return;
         const run = world.resource(Run);
-        const { x, y } = world.get(hero, Transform2D);
-        const h = { ...world.get(hero, Hero) };
+        const slot = world.slotOf(hero);
+        const x = tx[slot]!;
+        const y = ty[slot]!;
+        let faceX = hFaceX[slot]!;
+        let faceY = hFaceY[slot]!;
+        let strikePhase = hStrike[slot]!;
+        let dash = hDash[slot]!;
+        let dashWait = hDashWait[slot]!;
         const playing = run.stage === Stage.playing;
 
         input.vector("move", move);
         if (!playing) move.x = move.y = 0;
         const walking = move.x !== 0 || move.y !== 0;
-        if (h.dashWait > 0) h.dashWait--;
+        if (dashWait > 0) dashWait--;
 
-        if (playing && h.dash === 0 && h.dashWait === 0 && input.buffered("dash", BUFFER)) {
+        if (playing && dash === 0 && dashWait === 0 && input.buffered("dash", BUFFER)) {
           input.consume("dash");
-          const way = walking ? towards(0, 0, move.x, move.y) : { x: h.faceX, y: h.faceY };
-          h.faceX = way.x;
-          h.faceY = way.y;
-          h.dash = 1;
-          h.strike = StrikePhase.none;
-          h.dashWait = DASH_WAIT;
-          world.setField(
-            hero,
-            Vital,
-            "safe",
-            Math.max(DASH_SAFE, world.getField(hero, Vital, "safe")),
-          );
+          if (walking) {
+            const len = detHypot(move.x, move.y);
+            const k = len > 0 ? 1 / len : 0;
+            faceX = move.x * k;
+            faceY = move.y * k;
+          }
+          dash = 1;
+          strikePhase = StrikePhase.none;
+          dashWait = DASH_WAIT;
+          const safeNow = vSafe[slot]!;
+          if (DASH_SAFE > safeNow) vSafe[slot] = DASH_SAFE;
           motion.trigger(hero, "dash");
           emitSound(world, sounds.dash, { at: { x, y } });
           emitEffect(world, dust, {
             x,
             y,
-            rotation: detAtan2(-way.y, -way.x),
-            layer: layers.index("actors"),
+            rotation: detAtan2(-faceY, -faceX),
+            layer: actorsLayer,
             key: hero,
           });
         }
 
         if (
           playing &&
-          h.dash === 0 &&
-          h.strike === StrikePhase.none &&
+          dash === 0 &&
+          strikePhase === StrikePhase.none &&
           input.buffered("strike", BUFFER)
         ) {
           input.consume("strike");
           const aim = input.pointer.pressed() ? aimAtPointer(input.pointer, x, y) : undefined;
-          const way = aim ?? (walking ? towards(0, 0, move.x, move.y) : { x: h.faceX, y: h.faceY });
-          h.faceX = way.x;
-          h.faceY = way.y;
-          h.strike = StrikePhase.swing;
+          if (aim !== undefined) {
+            faceX = aim.x;
+            faceY = aim.y;
+          } else if (walking) {
+            const len = detHypot(move.x, move.y);
+            const k = len > 0 ? 1 / len : 0;
+            faceX = move.x * k;
+            faceY = move.y * k;
+          }
+          strikePhase = StrikePhase.swing;
           run.strikes++;
           motion.trigger(hero, "strike");
           world.eachSource(hero, ChildOf, (child) => {
             if (world.has(child, Slash)) {
-              world.setField(child, Transform2D, "rotation", detAtan2(way.y, way.x));
+              world.setField(child, Transform2D, "rotation", detAtan2(faceY, faceX));
             }
           });
           emitSound(world, sounds.strike, { at: { x, y } });
         }
 
         // Velocity: a dash goes straight, a strike steps forward, and otherwise it follows the stick.
-        const body = world.get(hero, CharacterController2D);
-        const { pushX, pushY } = world.get(hero, Vital);
-        let vx = body.vx - pushX;
-        let vy = body.vy - pushY;
-        if (h.dash > 0) {
-          vx = h.faceX * DASH_SPEED;
-          vy = h.faceY * DASH_SPEED;
-          h.dash = h.dash >= DASH_STEPS ? 0 : h.dash + 1;
+        const bodyRow = world.indexOf(hero, CharacterController2D);
+        let vx = cVx[bodyRow]! - vPushX[slot]!;
+        let vy = cVy[bodyRow]! - vPushY[slot]!;
+        if (dash > 0) {
+          vx = faceX * DASH_SPEED;
+          vy = faceY * DASH_SPEED;
+          dash = dash >= DASH_STEPS ? 0 : dash + 1;
         } else {
-          const free = h.strike === StrikePhase.none;
-          const lunge = free || h.strike === StrikePhase.recover ? 0 : STRIKE_LUNGE;
+          const free = strikePhase === StrikePhase.none;
+          const lunge = free || strikePhase === StrikePhase.recover ? 0 : STRIKE_LUNGE;
           const speed = free ? SPEED : SPEED * 0.3;
           const k = Math.min(1, RESPONSE * dt);
-          vx += (move.x * speed + h.faceX * lunge - vx) * k;
-          vy += (move.y * speed + h.faceY * lunge - vy) * k;
+          vx += (move.x * speed + faceX * lunge - vx) * k;
+          vy += (move.y * speed + faceY * lunge - vy) * k;
           if (walking && free) {
-            const way = towards(0, 0, move.x, move.y);
-            h.faceX = way.x;
-            h.faceY = way.y;
+            const len = detHypot(move.x, move.y);
+            const inv = len > 0 ? 1 / len : 0;
+            faceX = move.x * inv;
+            faceY = move.y * inv;
           }
         }
-        world.set(hero, Hero, h);
+        hFaceX[slot] = faceX;
+        hFaceY[slot] = faceY;
+        hStrike[slot] = strikePhase;
+        hDash[slot] = dash;
+        hDashWait[slot] = dashWait;
         moveBody(app, hero, vx, vy);
 
-        const safe = world.getField(hero, Vital, "safe");
-        if (safe > 0) world.setField(hero, Vital, "safe", safe - 1);
-        motion.set(hero, "speed", Math.min(1, towards(0, 0, vx, vy).length / SPEED));
+        const safe = vSafe[slot]!;
+        if (safe > 0) vSafe[slot] = safe - 1;
+        motion.set(hero, "speed", Math.min(1, detHypot(vx, vy) / SPEED));
         motion.set(hero, "fallen", run.stage === Stage.fallen);
       };
     });
@@ -181,25 +214,36 @@ export const heroPlugin: Plugin = {
       const { world } = app;
       const rigs = world.query(Transform2D, With(Rig));
       const lights = world.query(PointLight2D, With(Hero));
-      const [rig] = rigs.cursors;
-      const [light] = lights.cursors;
+      const tScaleX = world.columns(Transform2D).scaleX;
+      const hFaceX = world.columns(Hero).faceX;
+      const fAimX = world.columns(Foe).aimX;
+      const vHp = world.columns(Vital).hp;
+      const vSafe = world.columns(Vital).safe;
+      const lRange = world.columns(PointLight2D).range;
+      const lEnergy = world.columns(PointLight2D).energy;
       return () => {
-        for (let i = 0, n = rigs.count(); i < n; i++) {
-          const owner = world.getTarget(rigs.seek(i), ChildOf);
+        const rigSlots = rigs.slots();
+        for (let i = 0, n = rigSlots.length; i < n; i++) {
+          const slot = rigSlots[i]!;
+          const owner = world.getTarget(world.entityAtSlot(slot as SlotIndex), ChildOf);
           if (owner === undefined) continue;
-          const face = world.has(owner, Hero)
-            ? world.getField(owner, Hero, "faceX")
-            : world.getField(owner, Foe, "aimX");
-          if (Math.abs(face) > 0.15) rig.scaleX = face < 0 ? -1 : 1;
+          const oSlot = world.slotOf(owner);
+          const face = world.has(owner, Hero) ? hFaceX[oSlot]! : fAimX[oSlot]!;
+          if (Math.abs(face) > 0.15) tScaleX[slot] = face < 0 ? -1 : 1;
         }
-        for (let i = 0, n = lights.count(); i < n; i++) {
-          const hero = lights.seek(i);
-          const { hp, safe } = world.get(hero, Vital);
-          const flicker = detSin(app.stepIndex * 0.21) * 5 + detSin(app.stepIndex * 0.083) * 7;
+        const lightSlots = lights.slots();
+        if (lightSlots.length === 0) return;
+        const stepIndex = app.stepIndex;
+        const flicker = detSin(stepIndex * 0.21) * 5 + detSin(stepIndex * 0.083) * 7;
+        const dim = 1 - 0.8 * dawnOf(world);
+        for (let i = 0, n = lightSlots.length; i < n; i++) {
+          const slot = lightSlots[i]!;
+          const hp = vHp[slot]!;
+          const safe = vSafe[slot]!;
           const goal = hp === 0 ? 90 : LIGHT_LOW + hp * LIGHT_PER_FLAME + flicker;
-          light.range += (goal - light.range) * 0.12;
-          light.energy =
-            (safe > DASH_SAFE && app.stepIndex % 8 < 4 ? 0.4 : 0.66) * (1 - 0.8 * dawnOf(world));
+          const lRow = world.indexOf(world.entityAtSlot(slot as SlotIndex), PointLight2D);
+          lRange[lRow] = lRange[lRow]! + (goal - lRange[lRow]!) * 0.12;
+          lEnergy[lRow] = (safe > DASH_SAFE && stepIndex % 8 < 4 ? 0.4 : 0.66) * dim;
         }
       };
     });
