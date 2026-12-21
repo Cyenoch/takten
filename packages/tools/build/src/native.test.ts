@@ -274,6 +274,13 @@ test("packageNative writes generated files into Resources before macOS codesign 
   }
 
   if (process.platform === "darwin") {
+    const icnsPath = join(outDir, "NativeTestApp.app/Contents/Resources/AppIcon.icns");
+    expect(existsSync(icnsPath)).toBe(true);
+    expect((await Bun.file(icnsPath).bytes()).byteLength).toBeGreaterThan(1024);
+    const plistText = await Bun.file(join(outDir, "NativeTestApp.app/Contents/Info.plist")).text();
+    expect(plistText).toContain("<key>CFBundleIconFile</key>");
+    expect(plistText).toContain("<string>AppIcon</string>");
+
     const verify = Bun.spawnSync(
       ["codesign", "--verify", "--deep", "--strict", join(outDir, "NativeTestApp.app")],
       { stdout: "pipe", stderr: "pipe" },
@@ -282,12 +289,21 @@ test("packageNative writes generated files into Resources before macOS codesign 
   }
 });
 
-test("macosInfoPlist escapes XML and sets high-DPI metadata", () => {
+test("macosInfoPlist escapes XML, sets high-DPI metadata, and optionally emits CFBundleIconFile", () => {
   const plist = macosInfoPlist({ appName: "A & B <Game>", executableName: "a-b-game" });
   expect(plist).toContain("<string>A &amp; B &lt;Game&gt;</string>");
   expect(plist).toContain("<string>a-b-game</string>");
   expect(plist).toContain("<key>NSHighResolutionCapable</key>");
   expect(plist).toContain("<true/>");
+  expect(plist).not.toContain("CFBundleIconFile");
+
+  const withIcon = macosInfoPlist({
+    appName: "Iconic",
+    executableName: "iconic",
+    iconFile: "AppIcon",
+  });
+  expect(withIcon).toContain("<key>CFBundleIconFile</key>");
+  expect(withIcon).toContain("<string>AppIcon</string>");
 });
 
 test("CLI rejects --aot for web/wechat/douyin and accepts --aot for native", async () => {

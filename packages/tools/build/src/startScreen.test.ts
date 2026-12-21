@@ -1,0 +1,355 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DEFAULT_START_SCREEN_COLORS,
+  loadProject,
+  openWebView,
+  ProblemError,
+} from "@takten/tools-host";
+
+import { TAKTEN_FAVICON_DATA_URI } from "./runtime/start/taktenBrand";
+import { contrastInk } from "./runtime/start/webScreen";
+import {
+  MAX_START_SCREEN_IMAGE_BYTES,
+  miniGameStart,
+  resolveWebFaviconHref,
+  startScreenAssetInputs,
+  webStart,
+} from "./startScreen";
+import { bundleStart, webPage } from "./web";
+
+const TINY_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#f5b82e"/></svg>`;
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function makeProject(
+  config: Record<string, unknown> = {},
+  files: Record<string, string | Uint8Array> = {},
+) {
+  const root = await mkdtemp(join(tmpdir(), "takten-start-screen-"));
+  tempDirs.push(root);
+  await mkdir(join(root, "src"), { recursive: true });
+  await mkdir(join(root, "assets"), { recursive: true });
+  await writeFile(
+    join(root, "takten.json"),
+    JSON.stringify(
+      {
+        name: "Starfall",
+        entry: "src/main.ts",
+        startScene: "scenes/main.scene",
+        ...config,
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(join(root, "src/main.ts"), "export const configure = () => {};\n");
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel);
+    await mkdir(join(abs, ".."), { recursive: true });
+    await writeFile(abs, content);
+  }
+  return root;
+}
+
+test("takten.json startScreen defaults to Takten brand palette and rejects invalid paths/timings", async () => {
+  const root = await makeProject();
+  const project = await loadProject(root);
+  expect(project.config.startScreen).toMatchObject({
+    background: DEFAULT_START_SCREEN_COLORS.background,
+    foreground: DEFAULT_START_SCREEN_COLORS.foreground,
+    engineBadge: true,
+    showProgressText: true,
+    appearDelayMs: 200,
+    minDisplayMs: 0,
+  });
+
+  for (const bad of [
+    { logo: "../escape.png" },
+    { favicon: "/etc/passwd.png" },
+    { backgroundImage: "assets/bg.txt" },
+    { appearDelayMs: 9999 },
+    { minDisplayMs: -1 },
+  ]) {
+    const badRoot = await makeProject({ startScreen: bad });
+    await expect(loadProject(badRoot)).rejects.toThrow(ProblemError);
+  }
+});
+
+test("webPage emits Takten default SVG favicon, theme-color, and custom favicon/logo precedence", async () => {
+  const defaultRoot = await makeProject();
+  const defaultProject = await loadProject(defaultRoot);
+  expect(resolveWebFaviconHref(defaultProject)).toBe(TAKTEN_FAVICON_DATA_URI);
+
+  const defaultBundle = await bundleStart(defaultProject);
+  const defaultHtml = await webPage(defaultProject, "./code/main.js", defaultBundle);
+  expect(defaultHtml).toContain(`<link rel="icon" href="${TAKTEN_FAVICON_DATA_URI}" />`);
+  expect(defaultHtml).toContain(
+    `<meta name="theme-color" content="${DEFAULT_START_SCREEN_COLORS.background}" />`,
+  );
+
+  // Logo resolved from assetsDir acts as favicon fallback when favicon is unset
+  const logoRoot = await makeProject(
+    {
+      startScreen: {
+        background: "#14100d",
+        foreground: "#f5e6c8",
+        accent: "#f5b82e",
+        title: "",
+        subtitle: "CAVERN EDITION",
+        logo: "ui/logo.svg",
+        engineBadge: false,
+        showProgressText: false,
+        appearDelayMs: 0,
+        minDisplayMs: 150,
+      },
+    },
+    {
+      "assets/ui/logo.svg": TINY_SVG,
+      "assets/ui/fav.png": TINY_PNG,
+    },
+  );
+  const logoProject = await loadProject(logoRoot);
+  expect(resolveWebFaviconHref(logoProject)).toStartWith("data:image/svg+xml;base64,");
+  expect(startScreenAssetInputs(logoProject)).toEqual([join(logoRoot, "assets/ui/logo.svg")]);
+
+  const webScript = webStart(logoProject);
+  expect(webScript).toContain('"title":""');
+  expect(webScript).toContain('"subtitle":"CAVERN EDITION"');
+  expect(webScript).toContain('"accent":"#f5b82e"');
+  expect(webScript).toContain('"engineBadge":false');
+  expect(webScript).toContain('"showProgressText":false');
+  expect(webScript).toContain('"minDisplayMs":150');
+  expect(webScript).toContain("data:image/svg+xml;base64,");
+
+  // Mini-game default screen avoids bloating JS bundle with inline web images
+  const miniScript = miniGameStart(logoProject, "wechat");
+  expect(miniScript).not.toContain("data:image/svg+xml;base64,");
+
+  // Explicit favicon overrides logo fallback
+  const favRoot = await makeProject(
+    {
+      startScreen: {
+        logo: "assets/ui/logo.svg",
+        favicon: "assets/ui/fav.png",
+      },
+    },
+    {
+      "assets/ui/logo.svg": TINY_SVG,
+      "assets/ui/fav.png": TINY_PNG,
+    },
+  );
+  const favProject = await loadProject(favRoot);
+  expect(resolveWebFaviconHref(favProject)).toStartWith("data:image/png;base64,");
+  expect(startScreenAssetInputs(favProject)).toEqual([
+    join(favRoot, "assets/ui/logo.svg"),
+    join(favRoot, "assets/ui/fav.png"),
+  ]);
+});
+
+test("missing or oversized startScreen images fail with contextual ProblemError", async () => {
+  const missingRoot = await makeProject({ startScreen: { logo: "ui/missing.png" } });
+  const missingProject = await loadProject(missingRoot);
+  try {
+    webStart(missingProject);
+    expect.unreachable("should throw ProblemError for missing logo");
+  } catch (error) {
+    expect(error).toBeInstanceOf(ProblemError);
+    const problem = (error as ProblemError).problems[0]!;
+    expect(problem.file).toBe("takten.json");
+    expect(problem.path).toBe("/startScreen/logo");
+    expect(problem.message).toContain("ui/missing.png");
+  }
+
+  const huge = new Uint8Array(MAX_START_SCREEN_IMAGE_BYTES + 1024);
+  const bigRoot = await makeProject(
+    { startScreen: { backgroundImage: "assets/bg.png" } },
+    { "assets/bg.png": huge },
+  );
+  const bigProject = await loadProject(bigRoot);
+  try {
+    webStart(bigProject);
+    expect.unreachable("should throw ProblemError for oversized backgroundImage");
+  } catch (error) {
+    expect(error).toBeInstanceOf(ProblemError);
+    const problem = (error as ProblemError).problems[0]!;
+    expect(problem.file).toBe("takten.json");
+    expect(problem.path).toBe("/startScreen/backgroundImage");
+    expect(problem.message).toContain("at most 512 KiB");
+  }
+});
+
+test("contrastInk picks accessible dark or light button ink for any accent hex", () => {
+  expect(contrastInk("#22b8cf")).toBe("#090d14");
+  expect(contrastInk("#f5b82e")).toBe("#090d14");
+  expect(contrastInk("#ffffff")).toBe("#090d14");
+  expect(contrastInk("#1d4ed8")).toBe("#f8fafc");
+  expect(contrastInk("#111827")).toBe("#f8fafc");
+});
+
+test("default webStart renders Takten emblem, custom options, minDisplayMs, and alertdialog recovery", async () => {
+  const defaultRoot = await makeProject();
+  const defaultProject = await loadProject(defaultRoot);
+  const defaultBundle = await bundleStart(defaultProject);
+  const defaultHtml = await webPage(defaultProject, "./code/noop.js", defaultBundle);
+
+  const customRoot = await makeProject(
+    {
+      startScreen: {
+        background: "#14100d",
+        foreground: "#f5e6c8",
+        accent: "#f5b82e",
+        title: "",
+        subtitle: "CAVERN EDITION",
+        logo: "ui/logo.svg",
+        engineBadge: false,
+        showProgressText: false,
+        appearDelayMs: 0,
+        minDisplayMs: 140,
+      },
+    },
+    { "assets/ui/logo.svg": TINY_SVG },
+  );
+  const customProject = await loadProject(customRoot);
+  const customBundle = await bundleStart(customProject);
+  const customHtml = await webPage(customProject, "./code/noop.js", customBundle);
+
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === "/default") {
+        return new Response(defaultHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (path === "/custom") {
+        return new Response(customHtml, {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response("export {};", {
+        headers: { "content-type": "application/javascript; charset=utf-8" },
+      });
+    },
+  });
+
+  try {
+    await using view = await openWebView({ width: 640, height: 480 });
+
+    // 1. Default zero-config splash + progress + error recovery
+    await view.navigate(`${server.url}default`);
+    const defaultCheck = (await view.evaluate(`(() => {
+      const s = globalThis.engineStart;
+      s.show({ status: "loading", progress: 0.42 });
+      const loading = {
+        hasEmblem: !!document.querySelector(".engine-start .tk-emblem svg"),
+        title: document.querySelector(".engine-start .tk-title")?.textContent ?? "",
+        meta: document.querySelector(".engine-start .tk-meta")?.textContent ?? "",
+        hasBadge: !!document.querySelector(".engine-start .tk-badge"),
+        favicon: document.querySelector('link[rel="icon"]')?.getAttribute("href") ?? "",
+      };
+      let retried = 0;
+      let played = 0;
+      s.show({
+        status: "failed",
+        problem: { reason: "brokenFile", text: "Missing sprite", detail: "hero.png: 404" },
+        retry: () => { retried++; },
+        playAnyway: () => { played++; },
+      });
+      const buttons = [...document.querySelectorAll('[role="alertdialog"] button')];
+      buttons[0]?.click();
+      buttons[1]?.click();
+      return {
+        loading,
+        alertText: document.querySelector('[role="alertdialog"] p')?.textContent ?? "",
+        detailText: document.querySelector('[role="alertdialog"] small')?.textContent ?? "",
+        retried,
+        played,
+      };
+    })()`)) as {
+      loading: {
+        hasEmblem: boolean;
+        title: string;
+        meta: string;
+        hasBadge: boolean;
+        favicon: string;
+      };
+      alertText: string;
+      detailText: string;
+      retried: number;
+      played: number;
+    };
+
+    expect(defaultCheck.loading.hasEmblem).toBe(true);
+    expect(defaultCheck.loading.title).toBe("Starfall");
+    expect(defaultCheck.loading.meta).toBe("Loading · 42%");
+    expect(defaultCheck.loading.hasBadge).toBe(true);
+    expect(defaultCheck.loading.favicon).toBe(TAKTEN_FAVICON_DATA_URI);
+    expect(defaultCheck.alertText).toBe("Missing sprite");
+    expect(defaultCheck.detailText).toBe("hero.png: 404");
+    expect(defaultCheck.retried).toBe(1);
+    expect(defaultCheck.played).toBe(1);
+
+    // 2. Custom splash options + minDisplayMs hold before fade/removal
+    await view.navigate(`${server.url}custom`);
+    const customBefore = (await view.evaluate(`(() => {
+      const s = globalThis.engineStart;
+      s.show({ status: "loading", progress: 0.65 });
+      const info = {
+        logoSrc: document.querySelector(".engine-start img.tk-logo")?.getAttribute("src") ?? "",
+        hasEmblem: !!document.querySelector(".engine-start .tk-emblem"),
+        hasTitle: !!document.querySelector(".engine-start .tk-title"),
+        subtitle: document.querySelector(".engine-start .tk-sub")?.textContent ?? "",
+        hasBadge: !!document.querySelector(".engine-start .tk-badge"),
+        metaHidden: document.querySelector(".engine-start .tk-meta")?.hasAttribute("hidden") ?? false,
+      };
+      s.show({ status: "started" });
+      return {
+        ...info,
+        stillMountedImmediately: !!document.querySelector(".engine-start"),
+        leavingImmediately:
+          document.querySelector(".engine-start")?.classList.contains("tk-leaving") ?? false,
+      };
+    })()`)) as {
+      logoSrc: string;
+      hasEmblem: boolean;
+      hasTitle: boolean;
+      subtitle: string;
+      hasBadge: boolean;
+      metaHidden: boolean;
+      stillMountedImmediately: boolean;
+      leavingImmediately: boolean;
+    };
+
+    expect(customBefore.logoSrc).toStartWith("data:image/svg+xml;base64,");
+    expect(customBefore.hasEmblem).toBe(false);
+    expect(customBefore.hasTitle).toBe(false);
+    expect(customBefore.subtitle).toBe("CAVERN EDITION");
+    expect(customBefore.hasBadge).toBe(false);
+    expect(customBefore.metaHidden).toBe(true);
+    expect(customBefore.stillMountedImmediately).toBe(true);
+    expect(customBefore.leavingImmediately).toBe(false);
+
+    // Wait for minDisplayMs (140ms) + fade-out (240ms) + small buffer
+    await Bun.sleep(460);
+    const stillThere = (await view.evaluate(
+      `!!document.querySelector(".engine-start")`,
+    )) as boolean;
+    expect(stillThere).toBe(false);
+  } finally {
+    server.stop(true);
+  }
+});

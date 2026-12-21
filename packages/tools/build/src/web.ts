@@ -6,7 +6,7 @@ import { buildIdOf, bundleCode, gameEntry, type Bundle, type BundleOptions } fro
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import { GAME_SCRIPT } from "./runtime/start/web";
-import { webStart } from "./startScreen";
+import { resolveWebFaviconHref, startScreenAssetInputs, webStart } from "./startScreen";
 
 const START_SCRIPT = `<script type="module">\n`;
 
@@ -30,12 +30,15 @@ export async function webPage(
 ): Promise<string> {
   // The only way for a script to end early.
   const startCode = (await start.entry.text()).replaceAll(/<\/(?=script)/gi, "<\\/");
+  const faviconHref = resolveWebFaviconHref(project);
   return `<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="${project.config.startScreen.background}" />
     <meta name="generator" content="${buildMark("web")}" />
+    <link rel="icon" href="${faviconHref}" />
     <title>${Bun.escapeHTML(project.config.name)}</title>
     <style>
       html, body, #game { width: 100%; height: 100%; margin: 0; overflow: hidden; background: ${project.config.startScreen.background}; }
@@ -145,7 +148,7 @@ export async function packageWeb(
   sourceMaps["index.html"] = await pageMap(page, start);
   return {
     modules: [...new Set([...modules, ...start.modules])],
-    inputs: [...new Set([...inputs, ...start.inputs])],
+    inputs: [...new Set([...inputs, ...start.inputs, ...startScreenAssetInputs(project)])],
     imports: mergeBundleImports(imports, start.imports),
     warnings: [...warnings, ...start.warnings],
     buildId,

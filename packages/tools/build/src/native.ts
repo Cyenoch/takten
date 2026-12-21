@@ -1,12 +1,16 @@
 import { existsSync } from "node:fs";
-import { chmod, copyFile, mkdir, rename } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { ENGINE_ROOT, type Project } from "@takten/tools-host";
+import sharp from "sharp";
 
 import { compileNativeAot, gameEntry, NO_BUILD_ID } from "./bundle";
 import { generatedEntry } from "./engineResolver";
 import { buildMark, markedFile } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
+import { TAKTEN_APP_ICON_SVG } from "./runtime/start/taktenBrand";
+import { resolveStartScreenFile } from "./startScreen";
 import type { PackagedCode } from "./web";
 
 /** Environment variable overriding the path to `libtakten_native.{dylib,so,dll}`. */
@@ -112,10 +116,15 @@ export function macosInfoPlist(options: {
   readonly executableName: string;
   readonly bundleId?: string;
   readonly version?: string;
+  readonly iconFile?: string;
 }): string {
   const bundleId =
     options.bundleId ?? `com.takten.${sanitizeNativeName(options.appName).toLowerCase()}`;
   const version = options.version ?? "1.0.0";
+  const iconEntry =
+    options.iconFile !== undefined
+      ? `  <key>CFBundleIconFile</key>\n  <string>${escapeXml(options.iconFile)}</string>\n`
+      : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -126,7 +135,7 @@ export function macosInfoPlist(options: {
   <string>${escapeXml(options.appName)}</string>
   <key>CFBundleExecutable</key>
   <string>${escapeXml(options.executableName)}</string>
-  <key>CFBundleIdentifier</key>
+${iconEntry}  <key>CFBundleIdentifier</key>
   <string>${escapeXml(bundleId)}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
@@ -143,6 +152,95 @@ export function macosInfoPlist(options: {
 </dict>
 </plist>
 `;
+}
+
+const MAC_ICONSET_ENTRIES: ReadonlyArray<readonly [string, number]> = [
+  ["icon_16x16.png", 16],
+  ["icon_16x16@2x.png", 32],
+  ["icon_32x32.png", 32],
+  ["icon_32x32@2x.png", 64],
+  ["icon_128x128.png", 128],
+  ["icon_128x128@2x.png", 256],
+  ["icon_256x256.png", 256],
+  ["icon_256x256@2x.png", 512],
+  ["icon_512x512.png", 512],
+  ["icon_512x512@2x.png", 1024],
+];
+
+function resolveNativeIconSource(project: Project): {
+  readonly bytes: Buffer;
+  readonly custom: boolean;
+} {
+  const { favicon, logo } = project.config.startScreen;
+  if (favicon !== undefined) {
+    const resolved = resolveStartScreenFile(project, favicon, "favicon");
+    if (resolved.mime !== "image/x-icon") return { bytes: resolved.bytes, custom: true };
+  }
+  if (logo !== undefined) {
+    const resolved = resolveStartScreenFile(project, logo, "logo");
+    if (resolved.mime !== "image/x-icon") return { bytes: resolved.bytes, custom: true };
+  }
+  return { bytes: Buffer.from(TAKTEN_APP_ICON_SVG, "utf8"), custom: false };
+}
+
+/**
+ * Generates `AppIcon.icns` in `resourcesDir` on macOS hosts using `sharp` + `iconutil`
+ * from `startScreen.favicon`, `startScreen.logo`, or the built-in Takten SVG icon.
+ * Returns `"AppIcon"` on success, or `undefined` when not running on macOS.
+ */
+async function generateMacAppIcon(
+  project: Project,
+  resourcesDir: string,
+): Promise<string | undefined> {
+  if (process.platform !== "darwin") return undefined;
+  const source = resolveNativeIconSource(project);
+  const workDir = await mkdtemp(join(tmpdir(), "takten-icns-"));
+  const iconsetDir = join(workDir, "AppIcon.iconset");
+  try {
+    await mkdir(iconsetDir, { recursive: true });
+    await Promise.all(
+      MAC_ICONSET_ENTRIES.map(async ([fileName, size]) => {
+        const pipeline = sharp(source.bytes, { density: 288 });
+        if (source.custom) {
+          const inset = Math.max(1, Math.round(size * 0.82));
+          const pad = Math.floor((size - inset) / 2);
+          const padRight = size - inset - pad;
+          const fitted = await pipeline
+            .resize(inset, inset, {
+              fit: "contain",
+              background: { r: 0, g: 0, b: 0, alpha: 0 },
+            })
+            .png()
+            .toBuffer();
+          await sharp(fitted)
+            .extend({
+              top: pad,
+              bottom: padRight,
+              left: pad,
+              right: padRight,
+              background: { r: 0, g: 0, b: 0, alpha: 0 },
+            })
+            .png()
+            .toFile(join(iconsetDir, fileName));
+        } else {
+          await pipeline.resize(size, size).png().toFile(join(iconsetDir, fileName));
+        }
+      }),
+    );
+    const outPath = join(resourcesDir, "AppIcon.icns");
+    const proc = Bun.spawnSync(["iconutil", "-c", "icns", iconsetDir, "-o", outPath], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw new Error(
+        `[build] iconutil failed to create AppIcon.icns (exit ${proc.exitCode}): ${proc.stderr.toString().trim()}`,
+      );
+    }
+    return "AppIcon";
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 }
 
 function pkgConfigSdl3LibDir(): string | undefined {
@@ -334,8 +432,9 @@ export async function stageNativePackage(
     copiedLibs.push({ dest, relPath });
   }
 
-  // On macOS, relocate published assets and subpackages into `Contents/Resources/`
-  // and emit `Contents/Info.plist`. Signing happens in `finalize()` after generated files are written.
+  // On macOS, relocate published assets and subpackages into `Contents/Resources/`,
+  // generate `AppIcon.icns`, and emit `Contents/Info.plist`. Signing happens in `finalize()`
+  // after generated files are written.
   if (bundleDir !== undefined && bundleRel !== undefined) {
     for (const folder of ["assets", "subpackages"] as const) {
       const srcDir = join(dir, folder);
@@ -343,9 +442,14 @@ export async function stageNativePackage(
         await rename(srcDir, join(resourcesDir, folder));
       }
     }
+    const iconFile = await generateMacAppIcon(project, resourcesDir);
     await Bun.write(
       join(bundleDir, "Contents", "Info.plist"),
-      macosInfoPlist({ appName, executableName: execName }),
+      macosInfoPlist({
+        appName,
+        executableName: execName,
+        ...(iconFile !== undefined && { iconFile }),
+      }),
     );
   }
 

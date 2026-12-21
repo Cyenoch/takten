@@ -369,10 +369,63 @@ const color = Schema.String.check(
   Schema.isPattern(/^#[\da-f]{6}$/i, { message: 'use a color like "#1a2b3c"' }),
 );
 
+const START_SCREEN_IMAGE_EXT = /\.(?:svg|png|webp|jpe?g|ico)$/i;
+
+const startScreenAssetPath = nonEmpty.check(
+  Schema.makeFilter((value) => {
+    const normalized = value.replaceAll("\\", "/");
+    if (normalized.startsWith("/") || /^[a-zA-Z]:/.test(normalized)) {
+      return "must be a project-relative file path";
+    }
+    if (normalized.split("/").includes("..")) {
+      return 'must not contain ".." path segments';
+    }
+    if (!START_SCREEN_IMAGE_EXT.test(normalized)) {
+      return "must be an image file (.svg, .png, .webp, .jpg, .jpeg, or .ico)";
+    }
+    return true;
+  }),
+);
+
+/** Default Takten start-screen palette (matches the official Takten brand mark). */
+export const DEFAULT_START_SCREEN_COLORS = {
+  background: "#0c1118",
+  foreground: "#f1f5f9",
+  accent: "#22b8cf",
+} as const;
+
 /** What players see until the first picture of the game. */
 const startScreen = Schema.Struct({
-  background: color.pipe(Schema.withDecodingDefaultKey(Effect.succeed("#000000"))),
-  foreground: color.pipe(Schema.withDecodingDefaultKey(Effect.succeed("#ffffff"))),
+  background: color.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_START_SCREEN_COLORS.background)),
+  ),
+  foreground: color.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_START_SCREEN_COLORS.foreground)),
+  ),
+  /** Accent color (`#rrggbb`) for progress indicator, primary actions, and focus rings. */
+  accent: Schema.optionalKey(color),
+  /** Display title on the start screen. Omit to use `name`, or set `""` to hide the title. */
+  title: Schema.optionalKey(Schema.String),
+  /** Optional subtitle or studio line shown beneath the title. */
+  subtitle: Schema.optionalKey(nonEmpty),
+  /** Project-relative or assets-relative path to a splash logo image. */
+  logo: Schema.optionalKey(startScreenAssetPath),
+  /** Project-relative or assets-relative path to a browser favicon / desktop app icon override. */
+  favicon: Schema.optionalKey(startScreenAssetPath),
+  /** Project-relative or assets-relative path to a full-bleed splash background image. */
+  backgroundImage: Schema.optionalKey(startScreenAssetPath),
+  /** Show the subtle Takten engine badge at the bottom of the default start screen. */
+  engineBadge: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+  /** Show the localized loading status label and percentage under the progress bar. */
+  showProgressText: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(true))),
+  /** Delay in ms before revealing the loading UI so fast local starts do not flash. */
+  appearDelayMs: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 5000 })).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(200)),
+  ),
+  /** Minimum display duration in ms before fading out once the first frame renders. */
+  minDisplayMs: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10000 })).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(0)),
+  ),
   /**
    * The languages of the game, the one first that is for everybody else, with the texts that differ from those of the
    * build. A language the build does not have needs all of them.

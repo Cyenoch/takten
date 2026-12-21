@@ -1,5 +1,10 @@
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  configFile,
+  DEFAULT_START_SCREEN_COLORS,
+  ProblemError,
+  problemFile,
   START_LANGUAGES,
   type MiniGameTarget,
   type PlatformTarget,
@@ -8,12 +13,123 @@ import {
 } from "@takten/tools-host";
 
 import type { StartConfig } from "./runtime/start/start";
+import { TAKTEN_FAVICON_DATA_URI } from "./runtime/start/taktenBrand";
 import { resolveBuildSibling } from "./sibling";
 
 const RUNTIME = join(import.meta.dir, "runtime/start");
 
+/** Maximum inline byte size for a single start-screen image (`logo`, `favicon`, `backgroundImage`). */
+export const MAX_START_SCREEN_IMAGE_BYTES = 512 * 1024;
+
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".ico": "image/x-icon",
+};
+
 /** What a mini game gets its platform and its start screen from, as `@project/<name>`. */
 export const MINI_GAME_START = "start-screen";
+
+export type StartScreenImageField = "logo" | "favicon" | "backgroundImage";
+
+export interface ResolvedStartScreenFile {
+  readonly absPath: string;
+  readonly mime: string;
+  readonly bytes: Buffer;
+}
+
+const isInsideRoot = (root: string, candidate: string): boolean => {
+  const rel = relative(root, candidate);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+};
+
+/**
+ * Resolves a `startScreen` image path (`logo`, `favicon`, or `backgroundImage`) relative to the
+ * project root (or `project.assetsDir` if not found at the root), rejecting path traversal,
+ * missing files, and unsupported formats with a contextual `ProblemError`.
+ */
+export function resolveStartScreenFile(
+  project: Project,
+  relPath: string,
+  field: StartScreenImageField,
+): ResolvedStartScreenFile {
+  const file = problemFile(project, configFile(project.root));
+  const path = `/startScreen/${field}`;
+  const ext = extname(relPath).toLowerCase();
+  const mime = IMAGE_MIME_BY_EXT[ext];
+  if (mime === undefined) {
+    const message = `startScreen.${field} "${relPath}" must use .svg, .png, .webp, .jpg, .jpeg, or .ico`;
+    throw new ProblemError(message, [
+      { severity: "error", code: "start-screen-asset", message, file, path },
+    ]);
+  }
+  const normalized = relPath.replaceAll("\\", "/");
+  const candidates = [resolve(project.root, normalized), resolve(project.assetsDir, normalized)];
+  const absPath = candidates.find((candidate) => {
+    if (!isInsideRoot(project.root, candidate)) return false;
+    if (!existsSync(candidate)) return false;
+    return statSync(candidate).isFile();
+  });
+  if (absPath === undefined) {
+    const message = `startScreen.${field} "${relPath}" was not found under the project root or assets folder`;
+    throw new ProblemError(message, [
+      { severity: "error", code: "start-screen-asset", message, file, path },
+    ]);
+  }
+  const bytes = readFileSync(absPath);
+  return { absPath, mime, bytes };
+}
+
+function inlineStartScreenImage(
+  project: Project,
+  relPath: string,
+  field: StartScreenImageField,
+): string {
+  const { mime, bytes } = resolveStartScreenFile(project, relPath, field);
+  if (bytes.byteLength > MAX_START_SCREEN_IMAGE_BYTES) {
+    const kib = Math.ceil(bytes.byteLength / 1024);
+    const maxKib = Math.floor(MAX_START_SCREEN_IMAGE_BYTES / 1024);
+    const message = `startScreen.${field} "${relPath}" is ${kib} KiB; inline start screen images must be at most ${maxKib} KiB`;
+    throw new ProblemError(message, [
+      {
+        severity: "error",
+        code: "start-screen-asset",
+        message,
+        file: problemFile(project, configFile(project.root)),
+        path: `/startScreen/${field}`,
+      },
+    ]);
+  }
+  return `data:${mime};base64,${bytes.toString("base64")}`;
+}
+
+/**
+ * Resolves the `<link rel="icon">` href for a web page:
+ * `startScreen.favicon` -> `startScreen.logo` -> built-in Takten SVG favicon.
+ */
+export function resolveWebFaviconHref(project: Project): string {
+  const { favicon, logo } = project.config.startScreen;
+  if (favicon !== undefined) return inlineStartScreenImage(project, favicon, "favicon");
+  if (logo !== undefined) return inlineStartScreenImage(project, logo, "logo");
+  return TAKTEN_FAVICON_DATA_URI;
+}
+
+/** Absolute paths of configured start-screen image files for watch/rebuild invalidation. */
+export function startScreenAssetInputs(project: Project): readonly string[] {
+  const { logo, favicon, backgroundImage } = project.config.startScreen;
+  const paths: string[] = [];
+  if (logo !== undefined) paths.push(resolveStartScreenFile(project, logo, "logo").absPath);
+  if (favicon !== undefined) {
+    paths.push(resolveStartScreenFile(project, favicon, "favicon").absPath);
+  }
+  if (backgroundImage !== undefined) {
+    paths.push(resolveStartScreenFile(project, backgroundImage, "backgroundImage").absPath);
+  }
+  return [...new Set(paths)];
+}
 
 type Language = (typeof START_LANGUAGES)[number];
 
@@ -77,8 +193,23 @@ const MINI_GAME_TEXTS: Readonly<
 
 const isBuiltIn = (language: string): language is Language => Object.hasOwn(TEXTS, language);
 
-function startConfig({ config }: Project, target: PlatformTarget): StartConfig {
-  const { background, foreground, texts } = config.startScreen;
+function startConfig(project: Project, target: PlatformTarget): StartConfig {
+  const { config } = project;
+  const {
+    background,
+    foreground,
+    accent,
+    title,
+    subtitle,
+    logo,
+    backgroundImage,
+    engineBadge,
+    showProgressText,
+    appearDelayMs,
+    minDisplayMs,
+    texts,
+    use,
+  } = config.startScreen;
   const languages = Object.entries(texts).map(([language, own]) => {
     const builtIn = isBuiltIn(language)
       ? {
@@ -89,7 +220,27 @@ function startConfig({ config }: Project, target: PlatformTarget): StartConfig {
     // `takten.json` was checked: other languages have every text.
     return [language, { ...builtIn, ...own } as StartTexts];
   });
-  return { background, foreground, languages: Object.fromEntries(languages) };
+  const includeImages = target === "web" || use !== undefined;
+  const logoUrl =
+    includeImages && logo !== undefined ? inlineStartScreenImage(project, logo, "logo") : undefined;
+  const backgroundImageUrl =
+    includeImages && backgroundImage !== undefined
+      ? inlineStartScreenImage(project, backgroundImage, "backgroundImage")
+      : undefined;
+  return {
+    background,
+    foreground,
+    accent: accent ?? DEFAULT_START_SCREEN_COLORS.accent,
+    title: title ?? config.name,
+    ...(subtitle !== undefined && { subtitle }),
+    ...(logoUrl !== undefined && { logoUrl }),
+    ...(backgroundImageUrl !== undefined && { backgroundImageUrl }),
+    engineBadge,
+    showProgressText,
+    appearDelayMs,
+    minDisplayMs,
+    languages: Object.fromEntries(languages),
+  };
 }
 
 /** Imports `startScreen`, and calls `open` with it and what it needs. */

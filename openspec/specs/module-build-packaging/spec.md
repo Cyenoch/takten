@@ -300,3 +300,21 @@ Server, API, and game-server targets SHALL support an opt-in ahead-of-time build
 - **WHEN** `takten build --target cloudflare` runs
 - **THEN** the build fails with an actionable Cloudflare limit diagnostic naming the offending asset or bundle size and the applicable limit
 - **AND** does not overwrite the previous `dist/cloudflare` directory
+
+### Requirement: Customizable start screen and engine brand assets
+
+`takten.json`'s `startScreen` config and `@takten/platform`'s `StartScreenOptions` SHALL support declarative branding and timing options (`background`, `foreground`, `accent`, `title`, `subtitle`, `logo`, `favicon`, `backgroundImage`, `engineBadge`, `showProgressText`, `appearDelayMs`, `minDisplayMs`, `texts`, `use`). `@takten/build` SHALL validate and inline web images, emit built-in Takten splash/favicon defaults, and generate signed macOS `AppIcon.icns` with `CFBundleIconFile`.
+
+#### Scenario: Zero-config web and macOS native builds ship Takten brand defaults
+
+- **GIVEN** a project without custom `startScreen.logo` or `startScreen.favicon`
+- **WHEN** the project builds for `web` and macOS `native`
+- **THEN** `dist/web/index.html` includes the built-in Takten SVG `<link rel="icon">`, `<meta name="theme-color">`, and default splash screen rendering the Takten emblem, game title, accent progress bar, percentage readout, and bottom engine badge
+- **AND** the macOS `.app` bundle includes `Contents/Resources/AppIcon.icns`, declares `CFBundleIconFile` in `Contents/Info.plist`, and passes `codesign --verify --deep --strict`
+
+#### Scenario: Declarative start screen customization and validation
+
+- **GIVEN** a project configuring `startScreen` with custom `logo`, `favicon`, `accent`, `subtitle`, `title: ""`, `engineBadge: false`, and `minDisplayMs`
+- **WHEN** `takten build --target web` runs
+- **THEN** the web page inlines the custom `logo` and `favicon`, respects `title: ""`, `engineBadge: false`, and `minDisplayMs`, and preserves `[role="alertdialog"]` recovery actions
+- **AND** a missing, traversing, unsupported, or oversized (> 512 KiB) `startScreen` image fails explicitly with a `ProblemError` pointing to `/startScreen/<field>`

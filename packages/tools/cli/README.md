@@ -116,8 +116,13 @@ my-game/
     "douyin": { "appid": "tt...", "budgets": { "main": 4000000, "total": 20000000 } }
   },
   "startScreen": {
-    "background": "#000000",
-    "foreground": "#ffffff",
+    "background": "#0c1118",
+    "foreground": "#f1f5f9",
+    "accent": "#22b8cf",
+    "engineBadge": true,
+    "showProgressText": true,
+    "appearDelayMs": 200,
+    "minDisplayMs": 0,
     "texts": { "en": {}, "zh-CN": {} }
   },
   "licenses": { "packages": {}, "assets": [] },
@@ -185,22 +190,28 @@ A game whose scenes use asset kinds that a plugin resolves also exports `resolve
 Every release and `takten dev` show something from the start until the first picture of the game, without code of the game:
 the progress, what is wrong while files do not come, and a button to try again. It fades when the first picture is drawn.
 
-| What happens                               | What the player sees                                                                                       |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| Files come                                 | How far it is; on the web nothing but the background in the first 0.3 seconds                              |
-| The network or the server does not answer  | Why, and that it is tried again: for a minute, and at once when the player is back or online               |
-| That minute is over, or the device is full | Why, and "Try again". The start then goes on where it was; it does not begin again                         |
-| A file is missing or damaged               | Its name, "Try again", and "Play anyway" unless steps of the start scene read it, like a tile map          |
-| The game throws before its first picture   | That it could not start, and the message. "Try again" loads the page again; a mini game has no such button |
-| There is no WebGL2 or WebGPU               | What helps, if anything does                                                                               |
+| What happens                               | What the player sees                                                                                                                                                          |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Files come                                 | The Takten emblem (or your `logo`), title, accent progress bar, and percentage readout; hidden during the first `appearDelayMs` (default `200` ms) so fast boots do not flash |
+| The network or the server does not answer  | Why, and that it is tried again: for a minute, and at once when the player is back or online                                                                                  |
+| That minute is over, or the device is full | Why, and "Try again". The start then goes on where it was; it does not begin again                                                                                            |
+| A file is missing or damaged               | Its name, "Try again", and "Play anyway" unless steps of the start scene read it, like a tile map                                                                             |
+| The game throws before its first picture   | That it could not start, and the message. "Try again" loads the page again; a mini game has no such button                                                                    |
+| There is no WebGL2 or WebGPU               | What helps, if anything does                                                                                                                                                  |
 
 - It counts everything the game loads through `Platform` while starting. So a file that `configure` or a plugin layer awaits holds up the start, also if the game would catch the error. Load what the game can do without later via `app.fork(...)`.
 - Every error is in the log as well.
-- `background` and `foreground` are for the web. Mini games have the colours of the host.
+- Declarative web & desktop branding options in `startScreen`:
+  - `background` / `foreground` / `accent`: `#rrggbb` colors (default Takten slate `#0c1118`, `#f1f5f9`, cyan `#22b8cf`). Button text ink automatically adapts for WCAG contrast.
+  - `title` / `subtitle`: display title (defaults to `name`; set `""` to hide when your `logo` is a wordmark) and optional subtitle.
+  - `logo` / `backgroundImage` / `favicon`: project-relative or `assets`-relative `.svg`/`.png`/`.webp`/`.jpg`/`.ico` files (inlined as data URIs, up to 512 KiB each). When omitted, web builds automatically use the built-in Takten splash emblem and SVG `<link rel="icon">`, and macOS `native` `.app` bundles generate `AppIcon.icns` from `favicon` → `logo` → built-in Takten app icon.
+  - `engineBadge`: show/hide the quiet bottom `Takten` attribution mark (default `true`).
+  - `showProgressText`: show/hide the status + percentage readout under the progress bar (default `true`).
+  - `appearDelayMs` (`0..5000`, default `200`) and `minDisplayMs` (`0..10000`, default `0`): control fast-start flash suppression and minimum splash hold before fade-out.
 - `texts` has the languages of the game, and each can change texts: `"en": { "retry": "Again" }`. The player gets the best match, like with `i18nPlugin`, and the first one if none fits. The engine has English and Chinese; another language needs all texts, which `StartText` of `@takten/platform` lists. A language that the player chose in the game is not known yet.
-- The web page contains the script of the screen (about 4 KB compressed), because it has to run before the game has arrived. A server with a `Content-Security-Policy` has to allow it, by its hash or with `'unsafe-inline'`.
+- The web page contains the script of the screen, because it has to run before the game has arrived. A server with a `Content-Security-Policy` has to allow it, by its hash or with `'unsafe-inline'`.
 
-**Your own:** `"use": "./src/startScreen.ts"` replaces it on all targets. The default is made the same way.
+**Your own:** `"use": "./src/startScreen.ts"` replaces it on all targets and receives all resolved `StartScreenOptions` (`background`, `foreground`, `accent`, `title`, `subtitle`, `logoUrl`, `backgroundImageUrl`, `engineBadge`, `showProgressText`, `appearDelayMs`, `minDisplayMs`, `language`, `texts`). The default is made the same way.
 
 ```ts
 import type { StartScreen } from "@takten/platform";

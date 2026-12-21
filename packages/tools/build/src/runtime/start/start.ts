@@ -10,8 +10,8 @@ import { matchLocale } from "@takten/i18n/locales";
 
 import type { StartFiles } from "./startFiles";
 
-/** `startScreen` of `takten.json`, with every text. The first language is for players who read none of them. */
-export type StartConfig = Pick<StartScreenOptions, "background" | "foreground"> & {
+/** `startScreen` of `takten.json`, with every text and resolved display option. The first language is for players who read none of them. */
+export type StartConfig = Omit<StartScreenOptions, "language" | "texts"> & {
   readonly languages: Readonly<Record<string, StartScreenOptions["texts"]>>;
 };
 

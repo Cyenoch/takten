@@ -58,6 +58,24 @@ export interface StartScreenOptions {
   /** `startScreen.background` and `startScreen.foreground` of `takten.json`, as `#rrggbb`. */
   readonly background: string;
   readonly foreground: string;
+  /** Accent color (`#rrggbb`) for progress indicators, primary actions, and focus rings. */
+  readonly accent?: string;
+  /** Display title on the start screen. Empty string hides the title. */
+  readonly title?: string;
+  /** Optional subtitle or studio line shown beneath the title. */
+  readonly subtitle?: string;
+  /** Resolved logo image URL or inline data URI when `startScreen.logo` is configured. */
+  readonly logoUrl?: string;
+  /** Resolved background image URL or inline data URI when `startScreen.backgroundImage` is configured. */
+  readonly backgroundImageUrl?: string;
+  /** Whether to show the subtle Takten engine badge at the bottom (default: true). */
+  readonly engineBadge?: boolean;
+  /** Whether to show the loading status label and percentage readout (default: true). */
+  readonly showProgressText?: boolean;
+  /** Delay in milliseconds before revealing the loading UI so fast boots stay clean (default: 200). */
+  readonly appearDelayMs?: number;
+  /** Minimum display duration in milliseconds before fading out on `started` (default: 0). */
+  readonly minDisplayMs?: number;
   /** Of the texts. */
   readonly language: string;
   readonly texts: Readonly<Record<StartText, string>>;

@@ -8,6 +8,7 @@ import { hashCode } from "./codeHash";
 import { withFiles } from "./generatedFiles";
 import { buildDevUiHmrPlan, prepareHotDevEntries, type DevUiHmrPlan } from "./hmrUi";
 import { resolveBuildServices, type BuildServices } from "./services";
+import { startScreenAssetInputs } from "./startScreen";
 import { buildDevSystemHmrPlan, mergeDevHmrSharedDeps, type DevSystemHmrPlan } from "./systemHmr";
 import { bundleStart, webPage, withUrls } from "./web";
 
@@ -123,7 +124,13 @@ export function buildDevPage(
     });
     const modules = [...new Set([...bundleModules, ...start.modules])];
     const inputs = [
-      ...new Set([...code.files.keys(), ...baseBundle.inputs, ...hotInputs, ...start.inputs]),
+      ...new Set([
+        ...code.files.keys(),
+        ...baseBundle.inputs,
+        ...hotInputs,
+        ...start.inputs,
+        ...startScreenAssetInputs(project),
+      ]),
     ];
     const texts = yield* build.files.contents({ project, target: "dev", modules });
     const html = yield* Effect.tryPromise({

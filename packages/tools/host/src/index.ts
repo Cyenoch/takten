@@ -328,6 +328,7 @@ export {
 } from "./problems";
 export {
   configFile,
+  DEFAULT_START_SCREEN_COLORS,
   DOUYIN_APPID_ENV,
   isMiniGameTarget,
   isServerTarget,
