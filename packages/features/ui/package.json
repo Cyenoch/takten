@@ -1,6 +1,6 @@
 {
   "name": "@takten/ui",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "private": true,
   "description": "Canvas UI base: plain functions with fine-grained signals, Flexbox and Grid, themes, transitions, focus navigation per seat, scrolling and world anchors.",
   "license": "Apache-2.0",

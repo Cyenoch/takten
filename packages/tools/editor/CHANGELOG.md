@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.3...@takten/editor@0.1.0-alpha.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **editor,desktop:** Wave 1 security, reliability, and mega-file splits ([0b53ee9](https://github.com/Cyenoch/takten/commit/0b53ee9e9189813f199da49d13884cd7b34643e5))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.2...@takten/editor@0.1.0-alpha.3) (2026-12-21)
 
 
