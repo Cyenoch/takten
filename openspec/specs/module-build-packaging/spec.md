@@ -227,31 +227,76 @@ In development builds, `@takten/core` SHALL expose `App.hotSwapSystems(...)` (an
 
 ### Requirement: Ahead-of-time server executables
 
-Server, API, and game-server targets SHALL support an opt-in ahead-of-time build (`takten build --aot`) that compiles the bundled server entry into a standalone executable for the build platform. The default server build SHALL remain the JavaScript bundle and manifest.
+Server, API, and game-server targets SHALL support an opt-in ahead-of-time build (`takten build --aot`) that compiles the TypeScript server entry directly into a standalone executable for the build platform while preserving TypeScript type information for AOT optimization and resolving in-memory `@project/*` modules. The default server build SHALL remain the JavaScript bundle and manifest.
 
 #### Scenario: Build and run a standalone server executable
 
-- **GIVEN** a project with a server target and a `.env` file in its working directory
-- **WHEN** the project is built with `takten build --target server --aot`
-- **THEN** the output directory contains the platform executable (`server`, or `server.exe` on Windows)
-- **AND** `server.json` names it in `script`, records `aot: true`, and records `platform` as the build platform and architecture
-- **AND** running the executable starts the server, answers its HTTP routes, and loads values from `.env`
+- **WHEN** a project with a server target and a `.env` file in its working directory is built with `takten build --target server --aot`
+- **THEN** the output directory contains the platform executable (`server`, or `server.exe` on Windows), `server.json` names it in `script` with `aot: true` and `platform`, and running the executable answers its HTTP routes while loading `.env`.
+
+#### Scenario: Preserve TypeScript type information during AOT compilation
+
+- **WHEN** `takten build --target server --aot` compiles a TypeScript server entry importing in-memory `@project/*` modules
+- **THEN** Bun AOT compiles directly from the TypeScript entrypoint without an intermediate JS-only bundle step and without writing generated `.takten/` files to disk.
 
 #### Scenario: Default server build stays a JavaScript bundle
 
-- **GIVEN** a project with a server target
-- **WHEN** the project is built without `--aot`
-- **THEN** the output directory contains `server.js` and a `server.json` without an `aot` field, and no native executable is emitted
+- **WHEN** a project with a server target is built without `--aot`
+- **THEN** the output directory contains `server.js` and a `server.json` without an `aot` field, and no native executable is emitted.
 
 #### Scenario: Reject AOT for a client target
 
-- **GIVEN** a project with a web target
 - **WHEN** `takten build --target web --aot` runs
-- **THEN** the command exits with the CLI usage exit code and reports that `--aot` is only valid for server, API, or game-server targets
+- **THEN** the command exits with the CLI usage exit code and reports that `--aot` is only valid for server, api, game-server, or native targets.
 
 #### Scenario: AOT compilation failure leaves no partial artifact
 
-- **GIVEN** a server entry that the AOT compiler rejects
-- **WHEN** `takten build --target server --aot` runs
-- **THEN** the build fails with diagnostics mapped to the project source file, line, and column rather than a deleted staging path
-- **AND** it does not replace the previous output with a partial executable or manifest
+- **WHEN** `takten build --target server --aot` compiles an entry rejected by the AOT compiler
+- **THEN** the build fails with diagnostics mapped to the project source file, line, and column and does not replace the previous output with a partial executable or manifest.
+
+### Requirement: Native desktop game target
+
+`@takten/build` and `@takten/cli` SHALL support a `native` client target (`takten build --target native`) that compiles the game entry directly from TypeScript with Bun AOT (`compile: { aot: true }`, trimming, and stripped function sources), rejects `pixi.js` and browser/DOM-only modules from the shipping graph, and packages the executable with the verified native host library, platform runtime libraries, and compiled game assets.
+
+#### Scenario: Build a native desktop game package
+
+- **WHEN** a project is built with `takten build --target native`
+- **THEN** the output directory contains the standalone AOT executable, `libtakten_native.{dylib,so,dll}`, required platform shared libraries (such as `libSDL3`), compiled assets, and a build manifest recording `target: "native"`, `aot: true`, and `platform`.
+
+#### Scenario: Reject browser renderer in native build
+
+- **WHEN** a `native` target build graph transitively imports `pixi.js` or a DOM-only backend
+- **THEN** the build fails explicitly with the importing module path and source context.
+
+#### Scenario: Package macOS native bundle with ad-hoc signature
+
+- **WHEN** `takten build --target native` packages a macOS app bundle
+- **THEN** the complete `.app` bundle receives an ad-hoc signature (`codesign --force --sign -`) with no signing certificates required and verifies with `codesign --verify --deep --strict`.
+
+### Requirement: Cloudflare Workers target bundling
+
+`@takten/tools-host`, `@takten/build`, and `@takten/cli` SHALL support `"cloudflare"` mapped to the `"web"` platform (`platformOf("cloudflare") === "web"`). For `fullstack` and `worker` modes, `@takten/build` SHALL bundle `server.workerEntry` for `workerd` ESM with in-memory `@project/*` modules, emit static ES `.wasm` imports to sibling files, and reject Bun-only (`bun`, `bun:*`, `@effect/platform-bun`) or unsupported Node-only imports. `takten build --target cloudflare --aot` MUST be rejected.
+
+#### Scenario: Worker bundle preserves static `.wasm` imports and rejects Bun-only modules
+
+- **GIVEN** a project with `server.workerEntry` importing `@takten/physics2d-box2d` and `@project/tables.data`
+- **WHEN** `takten build --target cloudflare` runs
+- **THEN** `dist/cloudflare/worker.js` resolves `@project/tables.data` in memory and contains a static ES import to `./wasm/box2d.wasm` with `dist/cloudflare/wasm/box2d.wasm` emitted alongside it
+- **AND** if `server.workerEntry` transitively imports `bun`, `bun:sqlite`, or `@effect/platform-bun`, the build fails with source file diagnostics and preserves any prior output
+
+#### Scenario: Reject `--aot` flag for the `cloudflare` target
+
+- **GIVEN** any Takten project
+- **WHEN** `takten build --target cloudflare --aot` runs
+- **THEN** the CLI exits with usage error status and reports that `--aot` is not supported for `cloudflare`
+
+### Requirement: Cloudflare Workers host-limit checks
+
+`@takten/build` SHALL enforce Cloudflare Workers limits during `cloudflare` builds: 25 MiB per static asset file, plan-tier static file counts (20,000 Free / 100,000 Paid), and plan-tier compressed Worker plus WASM bundle sizes (3 MiB Free / 10 MiB Paid). Exceeding a limit MUST fail the build with file and size diagnostics without replacing prior output.
+
+#### Scenario: Oversized static asset or Worker bundle fails Cloudflare host-limit checks
+
+- **GIVEN** a project configured with `targets.cloudflare.plan: "free"` containing either a static asset exceeding 25 MiB or a compressed Worker + WASM bundle exceeding 3 MiB
+- **WHEN** `takten build --target cloudflare` runs
+- **THEN** the build fails with an actionable Cloudflare limit diagnostic naming the offending asset or bundle size and the applicable limit
+- **AND** does not overwrite the previous `dist/cloudflare` directory
