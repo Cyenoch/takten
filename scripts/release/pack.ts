@@ -435,8 +435,8 @@ async function main() {
   const argv = Bun.argv.slice(2);
   const paths = resolveReleasePaths(argv);
   const allPackages = sortTopologically(discoverPublishablePackages(paths.stageDir));
-  if (allPackages.length !== 57) {
-    throw new Error(`Expected 57 publishable packages, found ${allPackages.length}`);
+  if (allPackages.length !== 59) {
+    throw new Error(`Expected 59 publishable packages, found ${allPackages.length}`);
   }
   const selection = parsePackagesSelection(argv);
   const selectedPackages = selectPublishablePackages(allPackages, selection);

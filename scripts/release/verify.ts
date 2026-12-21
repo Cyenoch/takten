@@ -518,7 +518,7 @@ async function main() {
     console.log("Verified Node.js ESM execution and tsc (NodeNext + Bundler) consumer builds.");
   }
 
-  if (manifest.packages.length === 57 && selection === undefined) {
+  if (manifest.packages.length === 59 && selection === undefined) {
     await verifyIsolatedCliTemplates(manifest.packages);
     console.log(
       "Verified isolated /tmp takten CLI (new/types/check/build across 3 templates + @takten/editor client/CSS server boot).",

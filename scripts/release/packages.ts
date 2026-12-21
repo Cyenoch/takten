@@ -211,6 +211,8 @@ const BUN_TYPE_PACKAGES = new Set([
   "@takten/physics2d",
   "@takten/physics2d-box2d",
   "@takten/audio-webaudio",
+  "@takten/audio-native",
+  "@takten/render-native",
   "@takten/save",
   "@takten/server",
   "@takten/build",

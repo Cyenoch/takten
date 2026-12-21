@@ -19,12 +19,12 @@ test("release-please config, manifest, and publishable package.json versions are
   const result = validateReleaseMetadataSync();
   expect(result.errors).toEqual([]);
   expect(result.ok).toBe(true);
-  expect(result.packageCount).toBe(57);
+  expect(result.packageCount).toBe(59);
 });
 
 test("topological ordering places dependencies before dependents and takten last", () => {
   const ordered = sortTopologically(discoverPublishablePackages());
-  expect(ordered).toHaveLength(57);
+  expect(ordered).toHaveLength(59);
   const indexOf = new Map(ordered.map((p, i) => [p.name, i]));
   expect(indexOf.get("@takten/ecs")!).toBeLessThan(indexOf.get("@takten/core")!);
   expect(indexOf.get("@takten/core")!).toBeLessThan(indexOf.get("@takten/cli")!);

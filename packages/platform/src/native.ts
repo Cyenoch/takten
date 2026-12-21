@@ -3,6 +3,13 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import nodeProcess from "node:process";
+
+const hostProcess = nodeProcess as unknown as {
+  readonly platform: string;
+  readonly execPath: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+};
 
 import type { FrameClock } from "@takten/core";
 import { logger } from "@takten/log";
@@ -255,7 +262,7 @@ function ptrOrNull(bytes: Uint8Array): Pointer | null {
 }
 
 function nativeLibFilename(): string {
-  switch (process.platform) {
+  switch (hostProcess.platform) {
     case "darwin":
       return "libtakten_native.dylib";
     case "win32":
@@ -267,10 +274,10 @@ function nativeLibFilename(): string {
 
 export function resolveNativeLibraryPath(override?: string): string {
   if (override) return override;
-  const fromEnv = process.env["TAKTEN_NATIVE_LIB"];
+  const fromEnv = hostProcess.env["TAKTEN_NATIVE_LIB"];
   if (fromEnv) return fromEnv;
   const libName = nativeLibFilename();
-  return join(dirname(process.execPath), libName);
+  return join(dirname(hostProcess.execPath), libName);
 }
 
 /**
@@ -984,13 +991,13 @@ export function snapshotNativeGamepads(
 
 function defaultStorageDir(appId: string): string {
   const safeId = appId.replace(/[^a-zA-Z0-9._-]/g, "_") || "takten-game";
-  switch (process.platform) {
+  switch (hostProcess.platform) {
     case "darwin":
       return join(homedir(), "Library", "Application Support", safeId);
     case "win32":
-      return join(process.env["APPDATA"] ?? join(homedir(), "AppData", "Roaming"), safeId);
+      return join(hostProcess.env["APPDATA"] ?? join(homedir(), "AppData", "Roaming"), safeId);
     default:
-      return join(process.env["XDG_DATA_HOME"] ?? join(homedir(), ".local", "share"), safeId);
+      return join(hostProcess.env["XDG_DATA_HOME"] ?? join(homedir(), ".local", "share"), safeId);
   }
 }
 
@@ -999,8 +1006,11 @@ function sanitizeStorageKey(key: string): string {
 }
 
 function defaultAssetRoot(): string {
-  const exeDir = dirname(process.execPath);
-  if (process.platform === "darwin" && exeDir.replaceAll("\\", "/").endsWith("/Contents/MacOS")) {
+  const exeDir = dirname(hostProcess.execPath);
+  if (
+    hostProcess.platform === "darwin" &&
+    exeDir.replaceAll("\\", "/").endsWith("/Contents/MacOS")
+  ) {
     const resources = resolve(exeDir, "../Resources");
     if (existsSync(resources)) return resources;
   }
@@ -1025,7 +1035,7 @@ function resolveAssetPath(assetRoot: string, url: string): string | null {
 }
 
 function detectSystemLanguages(): readonly string[] {
-  const env = process.env["LC_ALL"] ?? process.env["LANG"];
+  const env = hostProcess.env["LC_ALL"] ?? hostProcess.env["LANG"];
   if (env) {
     const tag = env.split(".")[0]?.replace(/_/g, "-");
     if (tag && tag !== "C" && tag !== "POSIX") return [tag];
