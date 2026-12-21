@@ -15,6 +15,7 @@ import {
   Velocity2D,
   bodyOf,
   frame,
+  validatePhysics2DSettings,
 } from "@takten/physics2d";
 import type { BodyMass, Colliders, StaticGround } from "@takten/physics2d/queries";
 import { Transform2D } from "@takten/transform";
@@ -145,12 +146,7 @@ export class Simulation {
 
   step(dt: number): void {
     const { settings, slots } = this;
-    const { substeps, unitsPerMeter } = settings;
-    if (substeps < 1 || !(unitsPerMeter > 0)) {
-      throw new Error(
-        `[physics2d] Physics2DSettings needs substeps >= 1 and unitsPerMeter > 0, got ${substeps} and ${unitsPerMeter}`,
-      );
-    }
+    validatePhysics2DSettings(settings);
     this.before.set(slots.bytes);
     const rewind = () => {
       slots.bytes.set(this.before);
@@ -229,6 +225,16 @@ export class Simulation {
     this.wakeForSettings();
     this.joints.removeGone();
     this.removeGone();
+    const { parameters } = engine;
+    const units = Math.fround(unitsPerMeter);
+    if (parameters.lengthUnit !== units) {
+      if (this.hasLiveBodies()) {
+        throw new Error(
+          "[physics2d-rapier] Physics2DSettings.unitsPerMeter cannot change while there are bodies",
+        );
+      }
+      parameters.lengthUnit = units;
+    }
     this.updateHolders();
     this.updateBodies();
     this.updateColliders();
@@ -248,8 +254,6 @@ export class Simulation {
     this.joints.begin();
     // What a joint held can only be read after a step, and a hit that breaks one is over after a substep.
     const steps = this.joints.canBreak() ? substeps : 1;
-    const { parameters } = engine;
-    parameters.lengthUnit = unitsPerMeter;
     parameters.dt = dt / steps;
     parameters.numSolverIterations = substeps / steps;
     for (let i = 0; i < steps; i++) {
@@ -258,6 +262,14 @@ export class Simulation {
       this.joints.measure();
     }
     this.readPoses();
+  }
+
+  private hasLiveBodies(): boolean {
+    const { colliderEntity, count, has } = this.slots;
+    for (let slot = 1; slot < count; slot++) {
+      if ((has[slot]! & Has.Body) !== 0 || colliderEntity[slot] !== 0) return true;
+    }
+    return false;
   }
 
   private wakeForSettings(): void {

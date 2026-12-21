@@ -234,6 +234,18 @@ function isOwnedBy(node: UiNode, mountOwner: Owner | undefined): boolean {
   return false;
 }
 
+function findOwnedViewNode(
+  content: UiNode | undefined,
+  mountOwner: Owner | undefined,
+): UiNode | undefined {
+  if (!content || !mountOwner) return undefined;
+  for (let i = content.children.length - 1; i >= 0; i--) {
+    const child = content.children[i]!;
+    if (isOwnedBy(child, mountOwner)) return child;
+  }
+  return undefined;
+}
+
 function collectMountScrollNodes(
   ui: Ui,
   mountOwner: Owner | undefined,
@@ -251,7 +263,7 @@ function collectMountScrollNodes(
       }
     }
   }
-  if (!matchedContent && fallbackViewNode) {
+  if (!matchedContent && fallbackViewNode && isOwnedBy(fallbackViewNode, mountOwner)) {
     collectScrollNodes(fallbackViewNode, out);
   }
   const overlays = ui.root.children[1];
@@ -486,7 +498,18 @@ function suppressExitTree(node: UiNode): void {
 }
 
 function suppressOwnedExit(entry: HotMountEntry): void {
-  if (entry.viewNode) suppressExitTree(entry.viewNode);
+  if (entry.viewNode && isOwnedBy(entry.viewNode, entry.mountOwner)) {
+    suppressExitTree(entry.viewNode);
+  }
+  const content = entry.ui.root.children[0];
+  if (content && entry.mountOwner) {
+    for (let i = 0; i < content.children.length; i++) {
+      const child = content.children[i]!;
+      if (child !== entry.viewNode && isOwnedBy(child, entry.mountOwner)) {
+        suppressExitTree(child);
+      }
+    }
+  }
   const overlays = entry.ui.root.children[1];
   if (!overlays || !entry.mountOwner) return;
   for (let i = 0; i < overlays.children.length; i++) {
@@ -548,7 +571,7 @@ export function createHotUiRegistry(): HotUiRegistry {
         return result;
       }, entry.options);
       const content = entry.ui.root.children[0];
-      viewNode = content?.children.at(-1);
+      viewNode = findOwnedViewNode(content, mountOwner);
       return {
         mountOwner,
         viewNode,

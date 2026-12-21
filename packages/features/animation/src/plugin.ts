@@ -1,4 +1,4 @@
-import type { EntityId } from "@takten/ecs";
+import { entitySlot, type EntityId } from "@takten/ecs";
 import { FRAME_ORDER, withCapacity, type Plugin } from "@takten/core";
 import { Tweens } from "@takten/tween";
 
@@ -126,7 +126,7 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
             const tip = chains.seek(i);
             found.push({ tip, order: ik.order });
           }
-          found.sort((a, b) => a.order - b.order);
+          found.sort((a, b) => a.order - b.order || entitySlot(a.tip) - entitySlot(b.tip));
           for (const { tip } of found) solveChain(world, tip);
         };
       });

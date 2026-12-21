@@ -153,3 +153,45 @@ test("a falling bone with `follow` turns back to its animated angle, a limp one 
   expect(Math.abs(settle(0))).toBeGreaterThan(0.3);
   expect(Math.abs(settle(1))).toBeLessThan(0.01);
 });
+
+test("equal-depth unbuilt physical bones build bodies and joints in deterministic entitySlot order regardless of sparse swap-remove history", () => {
+  const runScenario = (swapFirst: boolean) => {
+    const app = buildTestApp(
+      createApp({ stepRate: 60, rollback: true, deterministic: true, maxEntities: 64 })
+        .use(transformPlugin)
+        .use(assetsPlugin)
+        .use(physics2dPlugin({ backend: box2dForTests() }))
+        .use(animationPlugin())
+        .use(animationPhysicsPlugin),
+    );
+    const { world } = app;
+    const root = world.spawn();
+    addTransform(world, root);
+    const trunk = spawnBone(world, { name: "trunk", parent: root, length: 30 });
+    addPhysicalBone(world, trunk, { radius: 4 });
+    const left = spawnBone(world, { name: "left", parent: trunk, x: 30, y: -10, length: 20 });
+    const right = spawnBone(world, { name: "right", parent: trunk, x: 30, y: 10, length: 20 });
+
+    if (swapFirst) {
+      const dummy = spawnBone(world, { name: "dummy", parent: root, length: 10 });
+      world.add(dummy, PhysicalBone2D, { radius: 3 });
+      world.add(left, PhysicalBone2D, { radius: 3 });
+      world.add(right, PhysicalBone2D, { radius: 3 });
+      world.remove(dummy, PhysicalBone2D);
+      world.destroyImmediate(dummy);
+    } else {
+      world.add(left, PhysicalBone2D, { radius: 3 });
+      world.add(right, PhysicalBone2D, { radius: 3 });
+    }
+
+    app.step();
+    setPhysicalBones(world, root, true);
+    app.stepN(10);
+    return {
+      left: world.get(left, GlobalTransform2D),
+      right: world.get(right, GlobalTransform2D),
+    };
+  };
+
+  expect(runScenario(true)).toEqual(runScenario(false));
+});

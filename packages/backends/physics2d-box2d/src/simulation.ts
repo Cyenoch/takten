@@ -1,5 +1,10 @@
 import type { EntityId, World } from "@takten/ecs";
-import { ContactBegin2D, ContactEnd2D, Physics2DSettings } from "@takten/physics2d";
+import {
+  ContactBegin2D,
+  ContactEnd2D,
+  Physics2DSettings,
+  validatePhysics2DSettings,
+} from "@takten/physics2d";
 import type { BodyMass, Colliders, StaticGround } from "@takten/physics2d/queries";
 
 import { BodySync } from "./bodySync";
@@ -58,19 +63,8 @@ export class Simulation {
 
   private run(dt: number): void {
     const { bodySync, colliderSync, image, jointSync, native, sensors, settings } = this;
-    const { gravityX, gravityY, substeps, unitsPerMeter } = settings;
-    // Box2D has 32 bits for them.
-    const units = Math.fround(unitsPerMeter);
-    if (substeps < 1 || !(units > 0) || units === Infinity) {
-      throw new Error(
-        `[physics2d] Physics2DSettings needs substeps >= 1 and unitsPerMeter > 0, got ${substeps} and ${unitsPerMeter}`,
-      );
-    }
-    if (!Number.isFinite(Math.fround(gravityX)) || !Number.isFinite(Math.fround(gravityY))) {
-      throw new Error(
-        `[physics2d] gravityX and gravityY of Physics2DSettings have to be finite, got ${gravityX} and ${gravityY}`,
-      );
-    }
+    validatePhysics2DSettings(settings);
+    const { substeps } = settings;
     colliderSync.gather();
     bodySync.gather();
     jointSync.gather();

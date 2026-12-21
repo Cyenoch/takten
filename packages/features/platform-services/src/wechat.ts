@@ -167,6 +167,30 @@ const cardOf = ({ title, imageUrl, query }: ShareContent): WechatCard => ({
   query: encodeQuery(query),
 });
 
+interface ShareMenuState {
+  menuCount: number;
+  timelineCount: number;
+}
+
+const shareMenuStates = new WeakMap<WechatServicesApi, ShareMenuState>();
+
+function shareMenuStateOf(api: WechatServicesApi): ShareMenuState {
+  let state = shareMenuStates.get(api);
+  if (!state) {
+    state = { menuCount: 0, timelineCount: 0 };
+    shareMenuStates.set(api, state);
+  }
+  return state;
+}
+
+function syncShareMenus(api: WechatServicesApi, state: ShareMenuState): void {
+  const menus: string[] = [];
+  if (state.menuCount > 0 || state.timelineCount > 0) menus.push("shareAppMessage");
+  // WeChat shows the Moments entry only together with the normal one.
+  if (state.timelineCount > 0) menus.push("shareTimeline");
+  if (menus.length > 0) api.showShareMenu?.({ menus });
+}
+
 /** Provides each service this client and `config` have what it takes for. Ids come from the project, never from here. */
 export function wechatServices(config: WechatServicesConfig = {}, api?: WechatServicesApi): Plugin {
   const timeout = config.timeout ?? DEFAULT_HOST_TIMEOUT;
@@ -211,10 +235,15 @@ export function wechatServices(config: WechatServicesConfig = {}, api?: WechatSe
 
       provide(Share, (api, { onDispose }) => {
         if (!api.shareAppMessage) return undefined;
+        const shareMenus = shareMenuStateOf(api);
         let menu: (() => ShareContent) | undefined;
         const onMenu = () => cardOf(menu?.() ?? {});
         onDispose(() => {
-          if (menu) api.offShareAppMessage?.(onMenu);
+          if (menu) {
+            menu = undefined;
+            shareMenus.menuCount = Math.max(0, shareMenus.menuCount - 1);
+            api.offShareAppMessage?.(onMenu);
+          }
         });
         return {
           share: (content: ShareContent) =>
@@ -224,8 +253,9 @@ export function wechatServices(config: WechatServicesConfig = {}, api?: WechatSe
             }).pipe(Effect.withSpan("WechatShare.share")),
           setMenuContent(content) {
             if (!menu) {
+              shareMenus.menuCount++;
               api.onShareAppMessage?.(onMenu);
-              api.showShareMenu?.({ menus: ["shareAppMessage"] });
+              syncShareMenus(api, shareMenus);
             }
             menu = content;
           },
@@ -283,10 +313,15 @@ export function wechatServices(config: WechatServicesConfig = {}, api?: WechatSe
       );
 
       provide(WechatServices, (api, { onDispose }) => {
+        const shareMenus = shareMenuStateOf(api);
         let timeline: (() => ShareContent) | undefined;
         const onTimeline = () => cardOf(timeline?.() ?? {});
         onDispose(() => {
-          if (timeline) api.offShareTimeline?.(onTimeline);
+          if (timeline) {
+            timeline = undefined;
+            shareMenus.timelineCount = Math.max(0, shareMenus.timelineCount - 1);
+            api.offShareTimeline?.(onTimeline);
+          }
         });
         const recorder = createWechatRecorder(api, onDispose, config.recorder, interactiveTimeout);
         const posterTopic = createWechatPosterTopic(api, onDispose, interactiveTimeout);
@@ -297,9 +332,9 @@ export function wechatServices(config: WechatServicesConfig = {}, api?: WechatSe
         return {
           setTimelineContent(content) {
             if (!timeline) {
+              shareMenus.timelineCount++;
               api.onShareTimeline?.(onTimeline);
-              // WeChat shows the Moments entry only together with the normal one.
-              api.showShareMenu?.({ menus: ["shareAppMessage", "shareTimeline"] });
+              syncShareMenus(api, shareMenus);
             }
             timeline = content;
           },

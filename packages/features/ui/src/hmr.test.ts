@@ -469,4 +469,70 @@ describe("mountHot metadata registry and truthful swapModule reporting", () => {
     expect(disposeDirect()).toBe("custom-disposed" as unknown as void);
     expect(disposeWrapped()).toBe("custom-disposed" as unknown as void);
   });
+
+  test("hot-swapping an empty or non-content mount never captures an unrelated sibling root's viewNode", () => {
+    const { ui, frames } = setupUi();
+    const registry = createHotUiRegistry();
+    let siblingScroll!: ScrollNode;
+
+    // Mount a sibling view with scroll state and an exit animation flag.
+    const disposeSibling = ui.mount(
+      () =>
+        Box(
+          { exit: { opacity: 0 } },
+          Scroll(
+            {
+              focusId: "sibling-scroll",
+              width: 200,
+              height: 80,
+              ref: (n) => {
+                siblingScroll = n;
+              },
+            },
+            Column(
+              {},
+              Array.from({ length: 10 }, (_, i) => Text(`row-${i}`, { height: 24 })),
+            ),
+          ),
+        ),
+      { safeArea: false },
+    );
+    frames();
+    siblingScroll.scroll.scrollTo({ y: 72 }, false);
+    frames();
+    expect(siblingScroll.scroll.y()).toBe(72);
+
+    const siblingView = ui.root.children[0]!.children.at(-1)!;
+    const siblingBox = siblingView.children[0]!;
+    expect(siblingBox.exit).not.toBe(false);
+
+    // Simulate a mount that leaves no content child of its own (e.g. overlay-only/empty),
+    // so content.children.at(-1) is the unrelated siblingView when runMount resolves viewNode.
+    const origMount = ui.mount.bind(ui);
+    const contentChildren = ui.root.children[0]!.children as (typeof ui.root.children)[number][];
+    ui.mount = ((view, opts) => {
+      const dispose = origMount(view, opts);
+      // Remove the mount's own empty View from content so siblingView remains content.children.at(-1).
+      if (contentChildren.at(-1) !== siblingView) contentChildren.pop();
+      return dispose;
+    }) as typeof ui.mount;
+
+    let disposeHot!: () => void;
+    try {
+      disposeHot = registry.mountHot(ui, "empty-view", () => null, undefined, { safeArea: false });
+      expect(contentChildren.at(-1)).toBe(siblingView);
+
+      registry.hotSwap("empty-view", () => null);
+      frames();
+    } finally {
+      ui.mount = origMount;
+    }
+
+    // Sibling's exit flag and scroll position must remain completely untouched.
+    expect(siblingBox.exit).not.toBe(false);
+    expect(siblingScroll.scroll.y()).toBe(72);
+
+    disposeHot();
+    disposeSibling();
+  });
 });

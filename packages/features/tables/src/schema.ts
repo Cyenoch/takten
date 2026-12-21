@@ -44,8 +44,16 @@ export {
   type CsvRowRecord,
 } from "./schema/csv";
 export {
-  TableValidationError,
   buildDatabaseMainSnapshot,
+  normalizeTableData,
+  orderedTableEntries,
+  orderedTableRows,
+  parseTableCsvToData,
+  runtimeTableContent,
+  serializeTableDataToCsv,
+} from "./schema/csvCodec";
+export {
+  TableValidationError,
   compareKeys,
   defineConstantsTable,
   defineDatabase,
@@ -53,24 +61,14 @@ export {
   isIntRefColumn,
   isMessageParamAssignable,
   matchesMessageContract,
-  normalizeTableData,
-  orderedTableEntries,
-  orderedTableRows,
-  parseTableCsvToData,
-  resolveColumnScalarKind,
   resolveConstantEntrySpec,
   resolveConstantRowValueDef,
   resolveTableExportNames,
-  resolveTableKeyScalarKind,
-  runtimeTableContent,
-  serializeTableDataToCsv,
-  validateDatabase,
   type AnyTableDef,
   type DatabaseCheckFn,
   type DatabaseCheckIssueInput,
   type DatabaseDef,
   type DatabaseRowTarget,
-  type DatabaseValidationContext,
   type DecodedCompositeTableView,
   type DecodedConstantsTableView,
   type DecodedDatabaseViews,
@@ -92,4 +90,5 @@ export {
   type TableIssue,
   type TableMode,
   type TableRowEntry,
-} from "./schema/table";
+} from "./schema/dsl";
+export { validateDatabase, type DatabaseValidationContext } from "./schema/validateDatabase";

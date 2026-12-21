@@ -1309,6 +1309,74 @@ describe("profiles", () => {
     expect((await late).code).toBe("CLOSED");
     expect([...memory.texts.keys()].filter((key) => key.includes("/ann/"))).toEqual([]);
   });
+
+  test("deleteAll keeps store open and open documents intact on transient storage failure so retry succeeds", async () => {
+    const memory = memoryStorage();
+    let failNextRemove = false;
+    const storage = {
+      ...memory.storage,
+      remove(key: string) {
+        if (failNextRemove) {
+          failNextRemove = false;
+          return Effect.fail(new PlatformError({ detail: "transient io error", reason: "io" }));
+        }
+        return memory.storage.remove(key);
+      },
+    };
+    const store = open({ storage });
+    const doc = await runSave(openDoc(store, Progress));
+    doc.edit((d) => {
+      d.wins = 3;
+    });
+    await runSave(store.flush());
+
+    failNextRemove = true;
+    const failedExit = await Effect.runPromise(Effect.exit(store.deleteAll()));
+    expect(Exit.isFailure(failedExit)).toBe(true);
+
+    // Store is NOT closed and open document is NOT discarded; caller can retry deleteAll().
+    expect(doc.value.wins).toBe(3);
+    await runSave(store.deleteAll());
+    expect((await failure(store.load(Progress, "main"))).code).toBe("CLOSED");
+    expect([...memory.texts.keys()].filter((key) => key.includes("/ann/"))).toEqual([]);
+  });
+
+  test("acceptRepair does not poison seen revision on CONFLICT, while non-conflict no-op still records seen", async () => {
+    const memory = memoryStorage();
+    const tabA = open(memory);
+    const tabB = open(memory);
+
+    // Tab B writes two revisions and damages the newest payload so the slot resolves as "repaired" (falling back to wins: 1).
+    for (const wins of [1, 2]) {
+      await runSave(tabB.save(Progress, "main", { wins, volume: 0.5 }));
+    }
+    for (const [key, text] of memory.texts) {
+      if (text.includes('"wins":2')) memory.texts.set(key, text.slice(0, -9));
+    }
+
+    // Tab A has never loaded the slot (expect rev 0), so acceptRepair must fail with CONFLICT.
+    expect((await failure(tabA.acceptRepair(Progress, "main"))).code).toBe("CONFLICT");
+    // seen MUST NOT have been updated to the unseen revision: retrying save or acceptRepair still conflicts!
+    expect((await failure(tabA.save(Progress, "main", { wins: 99, volume: 0.5 }))).code).toBe(
+      "CONFLICT",
+    );
+    expect((await failure(tabA.acceptRepair(Progress, "main"))).code).toBe("CONFLICT");
+
+    // Once Tab A explicitly loads the repaired slot, acceptRepair succeeds.
+    expect((await runSave(tabA.load(Progress, "main"))).status).toBe("repaired");
+    const repaired = await runSave(tabA.acceptRepair(Progress, "main"));
+    expect(repaired.status).toBe("repaired");
+
+    // Non-conflict no-op acceptRepair on an "ok" slot from a fresh store still records seen.
+    const tabC = open(memory);
+    const okResult = await runSave(tabC.acceptRepair(Progress, "main"));
+    expect(okResult.status).toBe("ok");
+    await runSave(tabC.save(Progress, "main", { wins: 6, volume: 0.5 }));
+    expect(await runSave(open(memory).load(Progress, "main"))).toMatchObject({
+      status: "ok",
+      value: { wins: 6 },
+    });
+  });
 });
 
 describe("documents", () => {

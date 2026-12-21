@@ -1,25 +1,22 @@
 import { hashString } from "@takten/math";
 
+import { resolveSchemaColumnScalarKind, setOwnProp } from "../readers";
 import { TABLE_DATA_PREFIX, type SubpackageTablePayload } from "../refs";
 import type { AnyColumnDef, MessageParamKind, MessageParamSpec } from "./columns";
+import { orderedTableEntries, orderedTableRows, runtimeTableContent } from "./csvCodec";
 import {
   compareKeys,
   isIntRefColumn,
   matchesMessageContract,
-  orderedTableEntries,
-  orderedTableRows,
-  resolveColumnScalarKind,
   resolveConstantEntrySpec,
   resolveTableExportNames,
-  runtimeTableContent,
-  setOwn,
   toUpperSnake,
   type AnyTableDef,
   type DatabaseDef,
   type TableDataRoot,
   type TableExportNames,
   type TableMode,
-} from "./table";
+} from "./dsl";
 
 const IDENTIFIER_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
 
@@ -361,7 +358,7 @@ export function generateTablesModules(
   for (const table of db.tableList) {
     tableByName.set(table.name, table);
     namesByTable.set(table.name, resolveTableExportNames(table));
-    setOwn(schemaHashes, table.name, computeTableSchemaHash(table));
+    setOwnProp(schemaHashes, table.name, computeTableSchemaHash(table));
   }
 
   // Track required imports for `.takten/tables.ts`.
@@ -738,7 +735,7 @@ export function generateTablesModules(
       case "key": {
         const keyCol = table.mode.column;
         const keyColDef = table.columns[keyCol]!;
-        const isIntKey = resolveColumnScalarKind(keyColDef) === "int";
+        const isIntKey = resolveSchemaColumnScalarKind(keyColDef) === "int";
         const ids = orderedRows.map((r) => r[keyCol] as string | number);
         const idUnion =
           ids.length === 0 ? "never" : ids.map((id) => JSON.stringify(id)).join(" | ");
@@ -792,7 +789,7 @@ export function generateTablesModules(
             "});",
           );
 
-          setOwn(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
+          setOwnProp(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
         } else {
           useTable("defineMainTable", "MainTableRef");
           lines.push(
@@ -857,7 +854,7 @@ export function generateTablesModules(
           `export const ${names.keysConstName} = ${keysLiteral} as const satisfies readonly ${names.keyTypeName}[];`,
         ];
 
-        const keyColKinds = keyCols.map((c) => resolveColumnScalarKind(table.columns[c]!));
+        const keyColKinds = keyCols.map((c) => resolveSchemaColumnScalarKind(table.columns[c]!));
         const keyTypesLiteral = `[${keyColKinds.map((k) => JSON.stringify(k)).join(", ")}]`;
 
         if (subpkg !== undefined) {
@@ -878,7 +875,7 @@ export function generateTablesModules(
             "});",
           );
 
-          setOwn(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
+          setOwnProp(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
         } else {
           useTable("defineMainCompositeTable", "MainCompositeTableRef");
           lines.push(
@@ -929,7 +926,9 @@ export function generateTablesModules(
           "}",
         ];
 
-        const groupColKinds = groupCols.map((c) => resolveColumnScalarKind(table.columns[c]!));
+        const groupColKinds = groupCols.map((c) =>
+          resolveSchemaColumnScalarKind(table.columns[c]!),
+        );
         const groupTypesLiteral = `[${groupColKinds.map((k) => JSON.stringify(k)).join(", ")}]`;
 
         if (subpkg !== undefined) {
@@ -950,7 +949,7 @@ export function generateTablesModules(
             "});",
           );
 
-          setOwn(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
+          setOwnProp(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
         } else {
           useTable("defineMainGroupedTable", "MainGroupedTableRef");
           lines.push(
@@ -1197,7 +1196,7 @@ export function generateTablesModules(
             "});",
           );
 
-          setOwn(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
+          setOwnProp(subpackagePayloads, path, compileSubpackageTable(table, data, schemaHash));
         } else {
           useTable("defineMainConstantsTable", "MainConstantsTableRef");
           lines.push(

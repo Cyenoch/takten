@@ -47,25 +47,38 @@ export function clampCornerRadii(
   return [cTl * f, cTr * f, cBr * f, cBl * f];
 }
 
-function toParent(node: UiNode, p: Readonly<Vec2>): Vec2 {
-  const o = originInParent(node);
-  const sx = drawnScaleX(node);
-  const sy = drawnScaleY(node);
-  const rotate = drawnRotation(node);
-  const skew = node.paint.skewX;
-  if (sx === 1 && sy === 1 && rotate === 0 && skew === 0) return { x: o.x + p.x, y: o.y + p.y };
-  const cx = drawnWidth(node) / 2;
-  const cy = drawnHeight(node) / 2;
+const affineScratch = new Float64Array(6);
+
+/** Writes the 2×2 linear part `[a, b, c, d]` of a UI transform (`scale`, `rotate`, `skewX`) into `out[0..3]`. */
+export function writeLinearTransform(
+  sx: number,
+  sy: number,
+  rotate: number,
+  skewX: number,
+  out: Float64Array,
+): void {
+  if (sx === 1 && sy === 1 && rotate === 0 && skewX === 0) {
+    out[0] = 1;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 1;
+    return;
+  }
   const cos = rotate === 0 ? 1 : Math.cos(rotate);
   const sin = rotate === 0 ? 0 : Math.sin(rotate);
-  const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-  const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-  const dx = (p.x - cx) * sx;
-  const dy = (p.y - cy) * sy;
-  return { x: o.x + cx + dx * cos - dy * cSin, y: o.y + cy + dx * sin + dy * cCos };
+  const cSin = skewX === 0 ? sin : Math.sin(rotate - skewX);
+  const cCos = skewX === 0 ? cos : Math.cos(rotate - skewX);
+  out[0] = sx * cos;
+  out[1] = sx * sin;
+  out[2] = -sy * cSin;
+  out[3] = sy * cCos;
 }
 
-function fromParentInto(node: UiNode, px: number, py: number, out: Vec2): boolean {
+/**
+ * Writes the 2D local-to-parent affine `[a, b, c, d, tx, ty]` of `node` into `out` (zero allocation).
+ * Returns `false` when the transform is a pure translation (`a=1, b=0, c=0, d=1`), `true` otherwise.
+ */
+export function writeLocalAffine(node: UiNode, out: Float64Array): boolean {
   const { box, paint, parent } = node;
   const ox = box.x + paint.x + paint.dx + paint.shakeX - (parent?.scrollX ?? 0);
   const oy = box.y + paint.y + paint.dy + paint.shakeY - (parent?.scrollY ?? 0);
@@ -74,24 +87,57 @@ function fromParentInto(node: UiNode, px: number, py: number, out: Vec2): boolea
   const rotate = drawnRotation(node);
   const skew = paint.skewX;
   if (sx === 1 && sy === 1 && rotate === 0 && skew === 0) {
-    out.x = px - ox;
-    out.y = py - oy;
+    out[0] = 1;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 1;
+    out[4] = ox;
+    out[5] = oy;
+    return false;
+  }
+  writeLinearTransform(sx, sy, rotate, skew, out);
+  const a = out[0]!;
+  const b = out[1]!;
+  const c = out[2]!;
+  const d = out[3]!;
+  const cx = drawnWidth(node) * 0.5;
+  const cy = drawnHeight(node) * 0.5;
+  out[4] = ox + cx - a * cx - c * cy;
+  out[5] = oy + cy - b * cx - d * cy;
+  return true;
+}
+
+function toParent(node: UiNode, p: Readonly<Vec2>): Vec2 {
+  if (!writeLocalAffine(node, affineScratch)) {
+    return { x: p.x + affineScratch[4]!, y: p.y + affineScratch[5]! };
+  }
+  const a = affineScratch[0]!;
+  const b = affineScratch[1]!;
+  const c = affineScratch[2]!;
+  const d = affineScratch[3]!;
+  return {
+    x: a * p.x + c * p.y + affineScratch[4]!,
+    y: b * p.x + d * p.y + affineScratch[5]!,
+  };
+}
+
+function fromParentInto(node: UiNode, px: number, py: number, out: Vec2): boolean {
+  if (!writeLocalAffine(node, affineScratch)) {
+    out.x = px - affineScratch[4]!;
+    out.y = py - affineScratch[5]!;
     return true;
   }
-  if (sx === 0 || sy === 0) return false;
-  const cx = drawnWidth(node) / 2;
-  const cy = drawnHeight(node) / 2;
-  const cos = rotate === 0 ? 1 : Math.cos(rotate);
-  const sin = rotate === 0 ? 0 : Math.sin(rotate);
-  const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-  const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-  const det = sx * sy * (cos * cCos + sin * cSin);
+  const a = affineScratch[0]!;
+  const b = affineScratch[1]!;
+  const c = affineScratch[2]!;
+  const d = affineScratch[3]!;
+  const det = a * d - b * c;
   if (Math.abs(det) < 1e-8) return false;
   const invDet = 1 / det;
-  const ux = px - ox - cx;
-  const uy = py - oy - cy;
-  out.x = cx + (sy * cCos * ux + sy * cSin * uy) * invDet;
-  out.y = cy + (-sx * sin * ux + sx * cos * uy) * invDet;
+  const ux = px - affineScratch[4]!;
+  const uy = py - affineScratch[5]!;
+  out.x = (d * ux - c * uy) * invDet;
+  out.y = (-b * ux + a * uy) * invDet;
   return true;
 }
 
@@ -115,18 +161,17 @@ export function screenScale(node: UiNode): number {
   let c = 0;
   let d = 1;
   for (let n: UiNode | null = node; n; n = n.parent) {
-    const sx = drawnScaleX(n);
-    const sy = drawnScaleY(n);
-    const rotate = drawnRotation(n);
-    const skew = n.paint.skewX;
-    const cos = rotate === 0 ? 1 : Math.cos(rotate);
-    const sin = rotate === 0 ? 0 : Math.sin(rotate);
-    const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-    const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-    const pa = sx * cos;
-    const pb = sx * sin;
-    const pc = -sy * cSin;
-    const pd = sy * cCos;
+    writeLinearTransform(
+      drawnScaleX(n),
+      drawnScaleY(n),
+      drawnRotation(n),
+      n.paint.skewX,
+      affineScratch,
+    );
+    const pa = affineScratch[0]!;
+    const pb = affineScratch[1]!;
+    const pc = affineScratch[2]!;
+    const pd = affineScratch[3]!;
     const na = pa * a + pc * b;
     const nb = pb * a + pd * b;
     const nc = pa * c + pc * d;
@@ -181,47 +226,39 @@ export function screenRect(node: UiNode, part?: Rect, out?: MutableRect): Rect {
   let x3 = x0;
   let y3 = y0 + h;
   for (let n: UiNode | null = node; n; n = n.parent) {
-    const { box, paint, parent } = n;
-    const ox = box.x + paint.x + paint.dx + paint.shakeX - (parent?.scrollX ?? 0);
-    const oy = box.y + paint.y + paint.dy + paint.shakeY - (parent?.scrollY ?? 0);
-    const sx = drawnScaleX(n);
-    const sy = drawnScaleY(n);
-    const rotate = drawnRotation(n);
-    const skew = paint.skewX;
-    if (sx === 1 && sy === 1 && rotate === 0 && skew === 0) {
-      x0 += ox;
-      y0 += oy;
-      x1 += ox;
-      y1 += oy;
-      x2 += ox;
-      y2 += oy;
-      x3 += ox;
-      y3 += oy;
+    const hasLinear = writeLocalAffine(n, affineScratch);
+    const tx = affineScratch[4]!;
+    const ty = affineScratch[5]!;
+    if (!hasLinear) {
+      x0 += tx;
+      y0 += ty;
+      x1 += tx;
+      y1 += ty;
+      x2 += tx;
+      y2 += ty;
+      x3 += tx;
+      y3 += ty;
     } else {
-      const cx = drawnWidth(n) / 2;
-      const cy = drawnHeight(n) / 2;
-      const cos = rotate === 0 ? 1 : Math.cos(rotate);
-      const sin = rotate === 0 ? 0 : Math.sin(rotate);
-      const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-      const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-      const baseX = ox + cx;
-      const baseY = oy + cy;
-      let dx = (x0 - cx) * sx;
-      let dy = (y0 - cy) * sy;
-      x0 = baseX + dx * cos - dy * cSin;
-      y0 = baseY + dx * sin + dy * cCos;
-      dx = (x1 - cx) * sx;
-      dy = (y1 - cy) * sy;
-      x1 = baseX + dx * cos - dy * cSin;
-      y1 = baseY + dx * sin + dy * cCos;
-      dx = (x2 - cx) * sx;
-      dy = (y2 - cy) * sy;
-      x2 = baseX + dx * cos - dy * cSin;
-      y2 = baseY + dx * sin + dy * cCos;
-      dx = (x3 - cx) * sx;
-      dy = (y3 - cy) * sy;
-      x3 = baseX + dx * cos - dy * cSin;
-      y3 = baseY + dx * sin + dy * cCos;
+      const a = affineScratch[0]!;
+      const b = affineScratch[1]!;
+      const c = affineScratch[2]!;
+      const d = affineScratch[3]!;
+      const nx0 = a * x0 + c * y0 + tx;
+      const ny0 = b * x0 + d * y0 + ty;
+      const nx1 = a * x1 + c * y1 + tx;
+      const ny1 = b * x1 + d * y1 + ty;
+      const nx2 = a * x2 + c * y2 + tx;
+      const ny2 = b * x2 + d * y2 + ty;
+      const nx3 = a * x3 + c * y3 + tx;
+      const ny3 = b * x3 + d * y3 + ty;
+      x0 = nx0;
+      y0 = ny0;
+      x1 = nx1;
+      y1 = ny1;
+      x2 = nx2;
+      y2 = ny2;
+      x3 = nx3;
+      y3 = ny3;
     }
   }
   const minX = Math.min(x0, x1, x2, x3);

@@ -2,17 +2,14 @@ import { describe, expect, test } from "bun:test";
 
 import { col } from "./columns";
 import {
-  TableValidationError,
-  defineConstantsTable,
-  defineDatabase,
-  defineTable,
   normalizeTableData,
   orderedTableRows,
   parseTableCsvToData,
   runtimeTableContent,
   serializeTableDataToCsv,
-  validateDatabase,
-} from "./table";
+} from "./csvCodec";
+import { TableValidationError, defineConstantsTable, defineDatabase, defineTable } from "./dsl";
+import { validateDatabase } from "./validateDatabase";
 
 const ATTACK_KINDS = ["sweep", "thrust", "burst", "zone"] as const;
 const WEAPON_TAGS = ["melee", "projectile", "rapid", "aoe", "elemental"] as const;

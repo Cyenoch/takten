@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { openWebView } from "../../../tools/host/src/webView";
+import { openWebView } from "@takten/tools-host";
 
 const wasmPath = fileURLToPath(
   import.meta.resolve("@dimforge/rapier2d-deterministic/rapier_wasm2d_bg.wasm"),

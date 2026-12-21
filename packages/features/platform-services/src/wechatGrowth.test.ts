@@ -10,6 +10,7 @@ import {
   Entry,
   Leaderboard,
   Login,
+  Share,
   WechatPosterTopicError,
   WechatServices,
   type LeaderboardCanvasEvent,
@@ -348,6 +349,156 @@ describe("WechatServices.recorder", () => {
         expect(states).toEqual(["recording", "idle"]);
       }),
     );
+  });
+
+  test("invokes native wxRecorder methods before stateListeners, emits no phantom states on throw, and rejects re-entrancy", async () => {
+    await runTest(
+      Effect.gen(function* () {
+        const events: string[] = [];
+        let reentrantResult: string | undefined;
+        let recorderRef: ReturnType<typeof createMockRecorderHost>["start"] extends (
+          ...a: any[]
+        ) => infer R
+          ? R extends { recorder: infer Rec }
+            ? Rec
+            : never
+          : never;
+
+        let failOn: "start" | "pause" | "resume" | "stop" | undefined;
+        let tryReentrantOnStart = false;
+
+        const wxRecorder: WxGameRecorder = {
+          isFrameSupported: () => true,
+          start() {
+            events.push("native:start");
+            if (tryReentrantOnStart) {
+              tryReentrantOnStart = false;
+              const exit = Effect.runSyncExit(recorderRef.pause());
+              reentrantResult = Exit.isFailure(exit)
+                ? Cause.squash(exit.cause) instanceof Error
+                  ? (Cause.squash(exit.cause) as { reason?: { _tag?: string } }).reason?._tag
+                  : undefined
+                : "ok";
+            }
+            if (failOn === "start") throw new Error("start boom");
+          },
+          pause() {
+            events.push("native:pause");
+            if (failOn === "pause") throw new Error("pause boom");
+          },
+          resume() {
+            events.push("native:resume");
+            if (failOn === "resume") throw new Error("resume boom");
+          },
+          stop() {
+            events.push("native:stop");
+            if (failOn === "stop") throw new Error("stop boom");
+          },
+          abort() {
+            events.push("native:abort");
+          },
+        };
+
+        const api: WechatServicesApi = {
+          getDeviceInfo: () => ({ platform: "ios", benchmarkLevel: 35 }),
+          getGameRecorder: () => wxRecorder,
+        };
+        const app = buildTestApp(createApp().use(wechatServices({}, api)));
+        recorderRef = app.get(WechatServices).recorder;
+        recorderRef.onState((next) => events.push(`state:${next}`));
+
+        // 1. Native methods run strictly before stateListeners; re-entrancy during start() is rejected.
+        tryReentrantOnStart = true;
+        yield* recorderRef.start();
+        expect(reentrantResult).toBe("InvalidState");
+        yield* recorderRef.pause();
+        yield* recorderRef.resume();
+        yield* recorderRef.stop();
+        expect(events).toEqual([
+          "native:start",
+          "state:recording",
+          "native:pause",
+          "state:paused",
+          "native:resume",
+          "state:recording",
+          "native:stop",
+          "state:stopped",
+        ]);
+
+        // 2. Throwing native start() emits NO phantom "recording" before "aborted".
+        events.length = 0;
+        recorderRef.clearClip();
+        events.length = 0;
+        failOn = "start";
+        expect((yield* failReasonOf(recorderRef.start())).reason._tag).toBe("HostFailure");
+        expect(events).toEqual(["native:start", "state:aborted"]);
+        expect(recorderRef.state()).toBe("aborted");
+
+        // 3. Throwing native pause() emits NO phantom "paused" before "aborted".
+        failOn = undefined;
+        recorderRef.clearClip();
+        yield* recorderRef.start();
+        events.length = 0;
+        failOn = "pause";
+        expect((yield* failReasonOf(recorderRef.pause())).reason._tag).toBe("HostFailure");
+        expect(events).toEqual(["native:pause", "native:abort", "state:aborted"]);
+
+        // 4. Throwing native resume() emits NO phantom "recording" before "aborted".
+        failOn = undefined;
+        recorderRef.clearClip();
+        yield* recorderRef.start();
+        yield* recorderRef.pause();
+        events.length = 0;
+        failOn = "resume";
+        expect((yield* failReasonOf(recorderRef.resume())).reason._tag).toBe("HostFailure");
+        expect(events).toEqual(["native:resume", "native:abort", "state:aborted"]);
+
+        // 5. Throwing native stop() emits NO phantom "stopped" before "aborted".
+        failOn = undefined;
+        recorderRef.clearClip();
+        yield* recorderRef.start();
+        events.length = 0;
+        failOn = "stop";
+        expect((yield* failReasonOf(recorderRef.stop())).reason._tag).toBe("HostFailure");
+        expect(events).toEqual(["native:stop", "state:aborted"]);
+      }),
+    );
+  });
+});
+
+describe("WechatServices share menu coordination", () => {
+  test("setTimelineContent and Share.setMenuContent preserve the union of wx.showShareMenu menus regardless of call order", () => {
+    const shownMenus: (readonly string[])[] = [];
+    const api: WechatServicesApi = {
+      shareAppMessage() {},
+      onShareAppMessage() {},
+      offShareAppMessage() {},
+      onShareTimeline() {},
+      offShareTimeline() {},
+      showShareMenu({ menus }) {
+        shownMenus.push([...menus]);
+      },
+    };
+
+    // Order A: timeline first, then menu -> must NOT clobber shareTimeline.
+    const scopeA = Effect.runSync(Scope.make());
+    const appA = buildTestApp(createApp().use(wechatServices({}, api)), scopeA);
+    appA.get(WechatServices).setTimelineContent(() => ({ title: "Moments" }));
+    appA.get(Share).setMenuContent(() => ({ title: "Friend" }));
+    expect(shownMenus).toEqual([
+      ["shareAppMessage", "shareTimeline"],
+      ["shareAppMessage", "shareTimeline"],
+    ]);
+    Effect.runSync(Scope.close(scopeA, Exit.void));
+
+    // Order B: after Scope close, menu first then timeline works cleanly with no stale state.
+    shownMenus.length = 0;
+    const scopeB = Effect.runSync(Scope.make());
+    const appB = buildTestApp(createApp().use(wechatServices({}, api)), scopeB);
+    appB.get(Share).setMenuContent(() => ({ title: "Friend" }));
+    appB.get(WechatServices).setTimelineContent(() => ({ title: "Moments" }));
+    expect(shownMenus).toEqual([["shareAppMessage"], ["shareAppMessage", "shareTimeline"]]);
+    Effect.runSync(Scope.close(scopeB, Exit.void));
   });
 });
 

@@ -1,4 +1,4 @@
-import { isNullEntity, type EntityId, type World } from "@takten/ecs";
+import { entitySlot, isNullEntity, type EntityId, type World } from "@takten/ecs";
 import { angleDelta, detCos, detSin } from "@takten/math";
 import {
   BodyType,
@@ -109,7 +109,7 @@ const depthOf = (world: World, e: EntityId): number => {
 /** Parents before children. */
 function byDepth(world: World, bones: { bone: EntityId; depth: number }[]): void {
   for (const b of bones) b.depth = depthOf(world, b.bone);
-  bones.sort((x, y) => x.depth - y.depth);
+  bones.sort((x, y) => x.depth - y.depth || entitySlot(x.bone) - entitySlot(y.bone));
 }
 
 /**

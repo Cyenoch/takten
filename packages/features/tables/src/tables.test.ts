@@ -881,6 +881,61 @@ describe("Subpackage table loading via AssetsApi.setLoader", () => {
       ),
     );
   });
+
+  test("invalid pre-load invalidateSubpackage payload clears pendingChanges on parse failure so retry fetches fresh data", async () => {
+    const validPayload = JSON.stringify({
+      v: 1,
+      table: "dialogues_ch2",
+      schemaHash: "9c41e0a7",
+      rows: [
+        {
+          id: "intro-1",
+          speaker: "Recovered",
+          line_key: "dlg.intro.1",
+          weight: 10,
+          tags: ["story"],
+        },
+        { id: "intro-2", speaker: "Chef", line_key: "dlg.intro.2", weight: 20, tags: ["boss"] },
+      ],
+    });
+    let fetchCount = 0;
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const app = yield* buildApp(
+            new AppBuilder().use(assetsPlugin).use(
+              tablesPlugin({
+                mainData: defaultMainData,
+                loadSubpackage: () => Effect.void,
+                files: {
+                  fetchText: () =>
+                    Effect.sync(() => {
+                      fetchCount += 1;
+                      return validPayload;
+                    }),
+                },
+              }),
+            ),
+          );
+
+          const tables = app.get(Tables);
+          // Poison pendingChanges BEFORE the first load with invalid JSON.
+          tables.invalidateSubpackage(dialogues.path, "{invalid json");
+
+          const firstExit = yield* Effect.exit(tables.load(dialogues));
+          expect(Exit.isFailure(firstExit)).toBe(true);
+          expect(fetchCount).toBe(0);
+
+          // Subsequent retry must NOT re-parse the stale invalid payload; it fetches fresh text.
+          const loaded = yield* tables.load(dialogues);
+          expect(fetchCount).toBe(1);
+          expect(loaded.get("intro-1").speaker).toBe("Recovered");
+          expect(tables.get(dialogues, "intro-1").speaker).toBe("Recovered");
+        }),
+      ),
+    );
+  });
 });
 
 describe("Tables runtime service across custom single keys, composite keys, grouped tables, and constants", () => {

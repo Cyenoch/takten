@@ -216,6 +216,8 @@ export function createWechatRecorder(
 
   let disposed = false;
   let hidden = false;
+  let transitioning = false;
+  let abortedDuringTransition = false;
   let state: WechatRecorderState = "idle";
   let circuit: CircuitBreaker = "ok";
   let activeDurationCapMs = defaultDurationSec * 1_000;
@@ -289,7 +291,18 @@ export function createWechatRecorder(
     segmentStartClock = 0;
     usedHookBgm = false;
     resetFrameStats();
-    if (wasActive) safeAbortNative();
+    if (transitioning) {
+      abortedDuringTransition = true;
+      return;
+    }
+    if (wasActive) {
+      transitioning = true;
+      try {
+        safeAbortNative();
+      } finally {
+        transitioning = false;
+      }
+    }
     if (wasActive || state === "stopped") setState("aborted");
   };
 
@@ -307,6 +320,14 @@ export function createWechatRecorder(
   };
 
   const onNativeAbort: WxGameRecorderListener = () => {
+    if (transitioning) {
+      abortedDuringTransition = true;
+      accumulatedRecMs = 0;
+      segmentStartClock = 0;
+      usedHookBgm = false;
+      resetFrameStats();
+      return;
+    }
     if (state === "recording" || state === "paused") {
       accumulatedRecMs = 0;
       segmentStartClock = 0;
@@ -321,6 +342,13 @@ export function createWechatRecorder(
     const duration = res?.duration;
     const hasAuthoritativeDuration =
       typeof duration === "number" && Number.isFinite(duration) && duration >= 0;
+    if (transitioning) {
+      if (hasAuthoritativeDuration) {
+        accumulatedRecMs = Math.min(activeDurationCapMs, duration);
+      }
+      resetFrameStats();
+      return;
+    }
     if (state === "recording" || state === "paused") {
       flushElapsed();
       if (hasAuthoritativeDuration) {
@@ -335,14 +363,23 @@ export function createWechatRecorder(
 
   const onHide = () => {
     hidden = true;
-    if (disposed || !wxRecorder || state !== "recording") return;
+    if (disposed || !wxRecorder || transitioning || state !== "recording") return;
     flushElapsed();
-    setState("paused");
+    transitioning = true;
+    abortedDuringTransition = false;
     try {
       wxRecorder.pause();
     } catch {
+      transitioning = false;
       doAbort("error");
+      return;
     }
+    transitioning = false;
+    if (abortedDuringTransition || disposed) {
+      if (!disposed) setState("aborted");
+      return;
+    }
+    if (state === "recording") setState("paused");
   };
 
   const onShow = () => {
@@ -385,6 +422,14 @@ export function createWechatRecorder(
   const start = Effect.fn("WechatRecorder.start")(function* (
     options: WechatRecorderStartOptions = {},
   ): Effect.fn.Return<void, WechatRecorderError> {
+    if (transitioning) {
+      return yield* new WechatRecorderError({
+        reason: new InvalidStateReason({
+          state,
+          detail: "recorder transition already in progress",
+        }),
+      });
+    }
     if (state === "recording" || state === "paused") {
       return yield* new WechatRecorderError({
         reason: new InvalidStateReason({ state, detail: "recorder is already active" }),
@@ -409,8 +454,8 @@ export function createWechatRecorder(
     segmentStartClock = clock();
     usedHookBgm = hookBgm;
     resetFrameStats();
-    setState("recording");
-
+    transitioning = true;
+    abortedDuringTransition = false;
     try {
       wxRecorder.start({
         fps: profile.fps,
@@ -420,12 +465,24 @@ export function createWechatRecorder(
         hookBgm,
       });
     } catch (cause) {
+      transitioning = false;
       accumulatedRecMs = 0;
       segmentStartClock = 0;
       usedHookBgm = false;
+      resetFrameStats();
       setState("aborted");
       return yield* errorOfThrown(cause);
     }
+    transitioning = false;
+    if (abortedDuringTransition || disposed) {
+      accumulatedRecMs = 0;
+      segmentStartClock = 0;
+      usedHookBgm = false;
+      resetFrameStats();
+      if (!disposed) setState("aborted");
+      return;
+    }
+    setState("recording");
   });
 
   const pause = Effect.fn("WechatRecorder.pause")(function* (): Effect.fn.Return<
@@ -435,19 +492,35 @@ export function createWechatRecorder(
     if (disposed || !wxRecorder) {
       return yield* new WechatRecorderError({ reason: new UnavailableReason({}) });
     }
+    if (transitioning) {
+      return yield* new WechatRecorderError({
+        reason: new InvalidStateReason({
+          state,
+          detail: "recorder transition already in progress",
+        }),
+      });
+    }
     if (state !== "recording") {
       return yield* new WechatRecorderError({
         reason: new InvalidStateReason({ state, detail: "recorder is not recording" }),
       });
     }
     flushElapsed();
-    setState("paused");
+    transitioning = true;
+    abortedDuringTransition = false;
     try {
       wxRecorder.pause();
     } catch (cause) {
+      transitioning = false;
       doAbort("error");
       return yield* errorOfThrown(cause);
     }
+    transitioning = false;
+    if (abortedDuringTransition || disposed) {
+      if (!disposed) setState("aborted");
+      return;
+    }
+    if (state === "recording") setState("paused");
   });
 
   const resume = Effect.fn("WechatRecorder.resume")(function* (): Effect.fn.Return<
@@ -456,6 +529,14 @@ export function createWechatRecorder(
   > {
     if (disposed || !wxRecorder) {
       return yield* new WechatRecorderError({ reason: new UnavailableReason({}) });
+    }
+    if (transitioning) {
+      return yield* new WechatRecorderError({
+        reason: new InvalidStateReason({
+          state,
+          detail: "recorder transition already in progress",
+        }),
+      });
     }
     if (state !== "paused") {
       return yield* new WechatRecorderError({
@@ -466,13 +547,24 @@ export function createWechatRecorder(
       doAbort("user");
       return yield* new WechatRecorderError({ reason: new UnavailableReason({}) });
     }
-    segmentStartClock = clock();
-    setState("recording");
+    const resumeClock = clock();
+    transitioning = true;
+    abortedDuringTransition = false;
     try {
       wxRecorder.resume();
     } catch (cause) {
+      transitioning = false;
       doAbort("error");
       return yield* errorOfThrown(cause);
+    }
+    transitioning = false;
+    if (abortedDuringTransition || disposed) {
+      if (!disposed) setState("aborted");
+      return;
+    }
+    if (state === "paused") {
+      segmentStartClock = resumeClock;
+      setState("recording");
     }
   });
 
@@ -483,6 +575,14 @@ export function createWechatRecorder(
     if (disposed || !wxRecorder) {
       return yield* new WechatRecorderError({ reason: new UnavailableReason({}) });
     }
+    if (transitioning) {
+      return yield* new WechatRecorderError({
+        reason: new InvalidStateReason({
+          state,
+          detail: "recorder transition already in progress",
+        }),
+      });
+    }
     if (state !== "recording" && state !== "paused") {
       return yield* new WechatRecorderError({
         reason: new InvalidStateReason({ state, detail: "recorder is not active" }),
@@ -490,19 +590,37 @@ export function createWechatRecorder(
     }
     flushElapsed();
     resetFrameStats();
-    setState("stopped");
+    transitioning = true;
+    abortedDuringTransition = false;
     try {
       wxRecorder.stop();
     } catch (cause) {
+      transitioning = false;
       accumulatedRecMs = 0;
+      segmentStartClock = 0;
+      usedHookBgm = false;
       setState("aborted");
       return yield* errorOfThrown(cause);
     }
-    return {
+    transitioning = false;
+    if (abortedDuringTransition || disposed) {
+      accumulatedRecMs = 0;
+      segmentStartClock = 0;
+      usedHookBgm = false;
+      if (!disposed) setState("aborted");
+      return {
+        durationMs: 0,
+        hasHighlight: false,
+        usedHookBgm: false,
+      };
+    }
+    const clipInfo: WechatRecorderClipInfo = {
       durationMs: accumulatedRecMs,
       hasHighlight: accumulatedRecMs >= minClipMs,
       usedHookBgm,
     };
+    if (state === "recording" || state === "paused") setState("stopped");
+    return clipInfo;
   });
 
   const openShareEditor = Effect.fn("WechatRecorder.openShareEditor")(function* (
@@ -593,14 +711,21 @@ export function createWechatRecorder(
     resume,
     stop,
     rollingReset() {
-      if (disposed) return;
+      if (disposed || transitioning) return;
       const wasActive = state === "recording" || state === "paused";
       accumulatedRecMs = 0;
       segmentStartClock = 0;
       usedHookBgm = false;
       resetFrameStats();
+      if (wasActive) {
+        transitioning = true;
+        try {
+          safeAbortNative();
+        } finally {
+          transitioning = false;
+        }
+      }
       setState("idle");
-      if (wasActive) safeAbortNative();
     },
     abort: doAbort,
     clearClip() {

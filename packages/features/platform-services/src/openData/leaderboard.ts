@@ -125,7 +125,7 @@ function rank(
     const game = (stored.wxgame ?? stored.ttgame) as
       { readonly score?: unknown; readonly update_time?: unknown } | undefined;
     if (!isNum(game?.score)) continue;
-    const period = isStr(stored.p) ? stored.p : isStr(stored.w) ? stored.w : undefined;
+    const period = isStr(stored.p) ? stored.p : undefined;
     if (periodId !== undefined && period !== periodId) continue;
     rows.push({
       n: nickname,

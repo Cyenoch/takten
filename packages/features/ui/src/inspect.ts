@@ -10,6 +10,7 @@ import {
   drawnWidth,
   hitTest,
   screenRect,
+  writeLocalAffine,
 } from "./geometry";
 import type { HitMode, Paint, UiClipMode, UiNode, DebugSignalBinding } from "./node";
 import type { Style } from "./style";
@@ -194,41 +195,6 @@ export function writeNodeRadii(
   out[3] = clamped[3];
 }
 
-function localAffineInto(node: UiNode, out: Float64Array): void {
-  const { box, paint, parent } = node;
-  const ox = box.x + paint.x + paint.dx + paint.shakeX - (parent?.scrollX ?? 0);
-  const oy = box.y + paint.y + paint.dy + paint.shakeY - (parent?.scrollY ?? 0);
-  const sx = drawnScaleX(node);
-  const sy = drawnScaleY(node);
-  const rotate = drawnRotation(node);
-  const skew = paint.skewX;
-  if (sx === 1 && sy === 1 && rotate === 0 && skew === 0) {
-    out[0] = 1;
-    out[1] = 0;
-    out[2] = 0;
-    out[3] = 1;
-    out[4] = ox;
-    out[5] = oy;
-    return;
-  }
-  const cx = drawnWidth(node) / 2;
-  const cy = drawnHeight(node) / 2;
-  const cos = rotate === 0 ? 1 : Math.cos(rotate);
-  const sin = rotate === 0 ? 0 : Math.sin(rotate);
-  const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-  const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-  const a = sx * cos;
-  const b = sx * sin;
-  const c = -sy * cSin;
-  const d = sy * cCos;
-  out[0] = a;
-  out[1] = b;
-  out[2] = c;
-  out[3] = d;
-  out[4] = ox + cx - a * cx - c * cy;
-  out[5] = oy + cy - b * cx - d * cy;
-}
-
 function concatAffineInto(parent: Float64Array, local: Float64Array, out: Float64Array): void {
   const pa = parent[0]!;
   const pb = parent[1]!;
@@ -305,7 +271,7 @@ function visitClipSubtree(
       m = new Float64Array(6);
       clipAffineStack[depth] = m;
     }
-    localAffineInto(child, localAffineScratch);
+    writeLocalAffine(child, localAffineScratch);
     concatAffineInto(parentToClip, localAffineScratch, m);
     const w = drawnWidth(child);
     const h = drawnHeight(child);

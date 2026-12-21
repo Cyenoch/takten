@@ -1,5 +1,5 @@
 // `@takten/animation/editing`: what an editor needs to show and record clips. Never part of a game.
-import type { EntityId, World } from "@takten/ecs";
+import { entitySlot, type EntityId, type World } from "@takten/ecs";
 import { mat2d, type Mat2d } from "@takten/math";
 import type { ComponentRegistry } from "@takten/scene";
 import {
@@ -196,7 +196,10 @@ function solveChains(world: World, root: EntityId): void {
     world.eachSource(e, ChildOf, visit);
   };
   visit(root);
-  for (const { tip } of found.sort((a, b) => a.order - b.order)) solveChain(world, tip);
+  for (const { tip } of found.sort(
+    (a, b) => a.order - b.order || entitySlot(a.tip) - entitySlot(b.tip),
+  ))
+    solveChain(world, tip);
 }
 
 function refreshMatrices(world: World, e: EntityId): void {

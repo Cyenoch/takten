@@ -572,7 +572,15 @@ export function tablesLayer(options: TablesOptions): Layer.Layer<Tables, never, 
             const parsed = yield* Effect.try({
               try: () => parseAnySubpackagePayload(text, ref.path, ref),
               catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
-            });
+            }).pipe(
+              Effect.tapError(() =>
+                Effect.sync(() => {
+                  if ((pathRevision.get(ref.path) ?? 0) === startRev) {
+                    pendingChanges.delete(ref.path);
+                  }
+                }),
+              ),
+            );
             if ((pathRevision.get(ref.path) ?? 0) !== startRev) {
               continue;
             }

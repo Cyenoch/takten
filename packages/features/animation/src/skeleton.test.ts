@@ -180,6 +180,42 @@ describe("inverse kinematics", () => {
     world.restore(snapshot);
     expect(hashes()).toEqual(first);
   });
+
+  test("equal-order overlapping IK chains solve in deterministic entitySlot order regardless of sparse swap-remove history", () => {
+    const runWithOrder = (swapFirst: boolean) => {
+      const { app, world, entity } = setup();
+      const root = entity();
+      const shared = spawnBone(world, { name: "shared", parent: root, length: 10 });
+      const tipA = spawnBone(world, { name: "tipA", parent: shared, x: 10, length: 10 });
+      const tipB = spawnBone(world, { name: "tipB", parent: shared, x: 10, length: 10 });
+      const targetA = entity();
+      world.set(targetA, Transform2D, { x: 15, y: 12 });
+      const targetB = entity();
+      world.set(targetB, Transform2D, { x: 15, y: -12 });
+
+      if (swapFirst) {
+        // Insert a throwaway IK entity first, then tipA, then tipB, then remove the throwaway
+        // so sparse storage swap-removes tipB into index 0 before tipA.
+        const dummy = spawnBone(world, { name: "dummy", parent: root, length: 10 });
+        world.add(dummy, IkChain2D, { target: targetA, order: 0 });
+        world.add(tipA, IkChain2D, { target: targetA, order: 0 });
+        world.add(tipB, IkChain2D, { target: targetB, order: 0 });
+        world.remove(dummy, IkChain2D);
+      } else {
+        world.add(tipA, IkChain2D, { target: targetA, order: 0 });
+        world.add(tipB, IkChain2D, { target: targetB, order: 0 });
+      }
+
+      app.step();
+      return {
+        sharedRot: world.getField(shared, Transform2D, "rotation"),
+        tipARot: world.getField(tipA, Transform2D, "rotation"),
+        tipBRot: world.getField(tipB, Transform2D, "rotation"),
+      };
+    };
+
+    expect(runWithOrder(true)).toEqual(runWithOrder(false));
+  });
 });
 
 describe("skeletons", () => {

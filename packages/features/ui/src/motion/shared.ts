@@ -11,6 +11,8 @@ import {
   originInParent,
   screenRect,
   toLocal,
+  writeLinearTransform,
+  writeLocalAffine,
 } from "../geometry";
 import { markPaint, type PaintKey, type UiNode } from "../node";
 import { resolveTransition } from "../style";
@@ -69,6 +71,8 @@ function wrapAngle(rad: number): number {
   return a - Math.PI;
 }
 
+const sharedAffineScratch = new Float64Array(6);
+
 function screenLinear(node: UiNode, useTargets: boolean): ScreenLinear {
   let a = 1;
   let b = 0;
@@ -80,14 +84,11 @@ function screenLinear(node: UiNode, useTargets: boolean): ScreenLinear {
     const sy = useTarget ? n.targets.scale * n.targets.scaleY * n.targets.zoom : drawnScaleY(n);
     const rotate = useTarget ? n.targets.rotate + n.targets.shakeRotate : drawnRotation(n);
     const skew = useTarget ? n.targets.skewX : n.paint.skewX;
-    const cos = rotate === 0 ? 1 : Math.cos(rotate);
-    const sin = rotate === 0 ? 0 : Math.sin(rotate);
-    const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-    const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-    const pa = sx * cos;
-    const pb = sx * sin;
-    const pc = -sy * cSin;
-    const pd = sy * cCos;
+    writeLinearTransform(sx, sy, rotate, skew, sharedAffineScratch);
+    const pa = sharedAffineScratch[0]!;
+    const pb = sharedAffineScratch[1]!;
+    const pc = sharedAffineScratch[2]!;
+    const pd = sharedAffineScratch[3]!;
     const na = pa * a + pc * b;
     const nb = pb * a + pd * b;
     const nc = pa * c + pc * d;
@@ -105,25 +106,17 @@ function screenCenter(node: UiNode): Vec2 {
   let x = o.x + drawnWidth(node) * 0.5;
   let y = o.y + drawnHeight(node) * 0.5;
   for (let p = node.parent; p; p = p.parent) {
-    const po = originInParent(p);
-    const sx = drawnScaleX(p);
-    const sy = drawnScaleY(p);
-    const rotate = drawnRotation(p);
-    const skew = p.paint.skewX;
-    if (sx === 1 && sy === 1 && rotate === 0 && skew === 0) {
-      x += po.x;
-      y += po.y;
+    const hasLinear = writeLocalAffine(p, sharedAffineScratch);
+    const tx = sharedAffineScratch[4]!;
+    const ty = sharedAffineScratch[5]!;
+    if (!hasLinear) {
+      x += tx;
+      y += ty;
     } else {
-      const cx = drawnWidth(p) * 0.5;
-      const cy = drawnHeight(p) * 0.5;
-      const cos = rotate === 0 ? 1 : Math.cos(rotate);
-      const sin = rotate === 0 ? 0 : Math.sin(rotate);
-      const cSin = skew === 0 ? sin : Math.sin(rotate - skew);
-      const cCos = skew === 0 ? cos : Math.cos(rotate - skew);
-      const dx = (x - cx) * sx;
-      const dy = (y - cy) * sy;
-      x = po.x + cx + dx * cos - dy * cSin;
-      y = po.y + cy + dx * sin + dy * cCos;
+      const nx = sharedAffineScratch[0]! * x + sharedAffineScratch[2]! * y + tx;
+      const ny = sharedAffineScratch[1]! * x + sharedAffineScratch[3]! * y + ty;
+      x = nx;
+      y = ny;
     }
   }
   return { x, y };
@@ -473,14 +466,11 @@ export class SharedElements {
       }
       const destLocalAnchorX = (side - 0.5) * box.width;
       const destLocalAnchorY = -0.5 * box.height;
-      const cos = Math.cos(startRot);
-      const sin = Math.sin(startRot);
-      const cSin = startSkewX === 0 ? sin : Math.sin(startRot - startSkewX);
-      const cCos = startSkewX === 0 ? cos : Math.cos(startRot - startSkewX);
-      const dxAnchor = destLocalAnchorX * startSX;
-      const dyAnchor = destLocalAnchorY * startSY;
-      const ox = dxAnchor * cos - dyAnchor * cSin;
-      const oy = dxAnchor * sin + dyAnchor * cCos;
+      writeLinearTransform(startSX, startSY, startRot, startSkewX, sharedAffineScratch);
+      const ox =
+        sharedAffineScratch[0]! * destLocalAnchorX + sharedAffineScratch[2]! * destLocalAnchorY;
+      const oy =
+        sharedAffineScratch[1]! * destLocalAnchorX + sharedAffineScratch[3]! * destLocalAnchorY;
       const origin = originInParent(node);
       const restOriginX = origin.x - paint.dx;
       const restOriginY = origin.y - paint.dy;

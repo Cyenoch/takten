@@ -301,6 +301,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   let flushingSync = false;
   let rebuildNonce = 0;
   let closed = false;
+  let deletingAll = false;
 
   const nowEffect: Effect.Effect<number> = options.now
     ? Effect.sync(options.now)
@@ -989,7 +990,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
   );
 
   stopListening = host.lifecycle?.onHide(() => {
-    if (!closed) runBg(flushInBackground);
+    if (!closed && !deletingAll) runBg(flushInBackground);
   });
 
   yield* Effect.addFinalizer(() =>
@@ -1102,18 +1103,25 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
       kind: SaveKind<S>,
       slot: string,
     ): Effect.fn.Return<LoadResult<Output<S>>, SaveError | PlatformError> {
-      const expect = seenOf(kind, slot).rev;
       let found: LoadResult<Output<S>> = { status: "empty" };
       let rescued: Change | undefined;
       yield* commit(() =>
         Effect.gen(function* () {
-          const prev = yield* look(kind, slot);
+          const expect = seenOf(kind, slot).rev;
+          const prev = yield* examine(kind, slot);
           const { result, sparse, rewinds } = prev;
           found = result;
           const time = yield* nowEffect;
           rescued = rescue(kind, slot, prev, time);
           if (rescued) return [rescued];
-          if (result.status !== "repaired" || !sparse) return [];
+          if (result.status !== "repaired" || !sparse) {
+            seen.set(keyOf(kind, slot), {
+              rev: prev.rev,
+              damaged: prev.damaged,
+              rewinds: prev.rewinds,
+            });
+            return [];
+          }
           const { version } = kind;
           const content = { ...metaOf(result.info), version, time, ...sparse };
           return [{ kind, slot, expect, damaged: true, rewinds, content }];
@@ -1255,8 +1263,9 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     deleteAll: Effect.fn("SaveStore.deleteAll")(function* () {
       yield* run(
         Effect.gen(function* () {
+          deletingAll = true;
+          yield* stopAutosave();
           const copies = yield* readDirectory;
-          end();
           const slots = copies.newest.content;
           const emptied = Object.fromEntries(
             Object.entries(slots).map(([key, { top }]) => [key, { ...EMPTY_SLOT, top }]),
@@ -1269,7 +1278,14 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
           for (const [key, { top }] of Object.entries(slots)) yield* sweep(key, top);
           yield* directory.remove();
           yield* changeProfiles((names) => names.filter((name) => name !== profile));
-        }),
+          end();
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              deletingAll = false;
+            }),
+          ),
+        ),
       );
     }),
     rebuild: Effect.fn("SaveStore.rebuild")(function* (slots) {
@@ -1383,6 +1399,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     },
     schedule() {
       if (closed) throw saveError("CLOSED", profile, "the store was closed");
+      if (deletingAll) return;
       const delay = options.autosaveDelay ?? 1000;
       if (delay <= 0) {
         if (flushingSync) return;
@@ -1469,7 +1486,7 @@ export const openSaves = Effect.fn("SaveStore.openSaves")(function* (
     },
     where,
     flushForSandbox() {
-      if (closed) return;
+      if (closed || deletingAll) return;
       cancelAutosaveSync();
       runBg(
         commitDirtyDocs().pipe(

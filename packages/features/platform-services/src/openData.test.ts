@@ -172,7 +172,7 @@ test("periodId filters out prior-period and unperioded friends under a fixed boa
       ),
       friend(
         "TieFast",
-        JSON.stringify({ wxgame: { score: 500, update_time: 200 }, w: "2026W12", tb: [1, 12, 0] }),
+        JSON.stringify({ wxgame: { score: 500, update_time: 200 }, p: "2026W12", tb: [1, 12, 0] }),
         "weekly",
       ),
     ],

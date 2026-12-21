@@ -139,6 +139,30 @@ export const Physics2DSettings = defineBinaryResource("Physics2DSettings", {
   paused: bool(false),
 });
 
+export interface Physics2DSettingsLike {
+  readonly gravityX: number;
+  readonly gravityY: number;
+  readonly substeps: number;
+  readonly unitsPerMeter: number;
+}
+
+/** Validates `Physics2DSettings` against the 32-bit float range and positivity invariants shared by physics backends. */
+export function validatePhysics2DSettings(settings: Physics2DSettingsLike): void {
+  const { gravityX, gravityY, substeps, unitsPerMeter } = settings;
+  // Backends store these values in 32-bit floats.
+  const units = Math.fround(unitsPerMeter);
+  if (!(substeps >= 1) || !(units > 0) || units === Infinity) {
+    throw new Error(
+      `[physics2d] Physics2DSettings needs substeps >= 1 and unitsPerMeter > 0, got ${substeps} and ${unitsPerMeter}`,
+    );
+  }
+  if (!Number.isFinite(Math.fround(gravityX)) || !Number.isFinite(Math.fround(gravityY))) {
+    throw new Error(
+      `[physics2d] gravityX and gravityY of Physics2DSettings have to be finite, got ${gravityX} and ${gravityY}`,
+    );
+  }
+}
+
 /**
  * State of a character moved by `moveAndSlide`. Put it next to `Transform2D`, `Collider2D` and a kinematic
  * `RigidBody2D` whose `Velocity2D` stays 0: the velocity used for movement is the one here.

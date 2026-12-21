@@ -92,12 +92,14 @@ const CLASSES: readonly (readonly [C, RegExp])[] = [
   ],
 ];
 
+const MAX_KNOWN = 4096;
 const known = new Map<string, C>();
 
 function classOf(char: string): C {
   let found = known.get(char);
   if (found === undefined) {
     found = CLASSES.find(([, pattern]) => pattern.test(char))?.[0] ?? C.L;
+    if (known.size >= MAX_KNOWN) known.clear();
     known.set(char, found);
   }
   return found;
