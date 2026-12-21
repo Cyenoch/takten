@@ -48,7 +48,7 @@ The project's `src/authoring.ts` exports `registry`, and optionally `dataKinds` 
 
 The server listens on localhost only. A connection needs the `Origin` of the server itself and the token of this run, sent in `Sec-WebSocket-Protocol: engine-session, token.<token>` (protocol first, never in the URL) and validated before the WebSocket upgrade. The token is in `.takten/session.json`, which only the user can read and which Git ignores. A record left by a crash is recognized because nothing at its address knows its token.
 
-Paths outside the project are refused, also through links. `ProjectFiles` is the only code that touches files.
+Paths outside the project are refused, also through links (including `.takten/.gitignore` creation via `ensureSafeEngineDir`). `ProjectFiles` is the only code that touches files, reading raw snapshots atomically so UTF-8 BOM files match disk hashes during conflict checks.
 
 ## Protocol
 
