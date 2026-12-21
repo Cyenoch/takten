@@ -1,8 +1,20 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Effect } from "effect";
 
 import {
+  ReleaseCommandError,
+  ReleaseValidationError,
+  TRANSIENT_REGISTRY_RETRIES,
+  isTransientRegistryFailure,
+  parseConcurrencyArg,
+  runCommandCapture,
+  transientRegistryRetrySchedule,
+} from "./exec";
+import {
   discoverPublishablePackages,
+  groupByDependencyWaves,
   npmDistTagForVersion,
   parsePackagesSelection,
   REPO_ROOT,
@@ -19,6 +31,7 @@ interface PublishOptions {
   readonly client: "bun" | "npm";
   readonly provenance: boolean;
   readonly skipExisting: boolean;
+  readonly concurrency: number;
   readonly tagOverride?: string;
   readonly otp?: string;
 }
@@ -57,38 +70,129 @@ function parsePublishArgs(argv: readonly string[]): PublishOptions {
     }
   }
 
-  return { dryRun, allowDirty, client, provenance, skipExisting, tagOverride, otp };
+  // Serial publish when an interactive one-time password is provided unless explicitly overridden.
+  const defaultConc = otp !== undefined ? 1 : 4;
+  return {
+    dryRun,
+    allowDirty,
+    client,
+    provenance,
+    skipExisting,
+    concurrency: parseConcurrencyArg(argv, defaultConc),
+    tagOverride,
+    otp,
+  };
 }
 
-async function runCmd(cmd: readonly string[], cwd: string) {
-  const proc = Bun.spawn([...cmd], { cwd, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, stdout, stderr };
-}
+const isAlreadyPublished = Effect.fn("release.publish.isAlreadyPublished")(function* (
+  entry: ReleaseManifestEntry,
+) {
+  const res = yield* Effect.gen(function* () {
+    const out = yield* runCommandCapture([
+      "npm",
+      "view",
+      `${entry.name}@${entry.version}`,
+      "version",
+    ]);
+    if (out.code !== 0 && isTransientRegistryFailure(out.stdout, out.stderr)) {
+      return yield* new ReleaseCommandError({
+        command: `npm view ${entry.name}@${entry.version} version`,
+        exitCode: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        detail: `Transient npm view failure for ${entry.name}@${entry.version}`,
+      });
+    }
+    return out;
+  }).pipe(
+    Effect.retry({
+      schedule: transientRegistryRetrySchedule,
+      times: TRANSIENT_REGISTRY_RETRIES,
+    }),
+  );
 
-async function isAlreadyPublished(entry: ReleaseManifestEntry): Promise<boolean> {
-  const res = await runCmd(["npm", "view", `${entry.name}@${entry.version}`, "version"], REPO_ROOT);
   return res.code === 0 && res.stdout.trim() === entry.version;
-}
+});
 
-async function main() {
-  const argv = Bun.argv.slice(2);
+const publishEntry = Effect.fn("release.publish.entry")(function* (
+  entry: ReleaseManifestEntry,
+  index: number,
+  total: number,
+  options: PublishOptions,
+) {
+  const tag = options.tagOverride ?? npmDistTagForVersion(entry.version);
+  const absTarball = resolve(REPO_ROOT, entry.tarball);
+  if (!existsSync(absTarball)) {
+    return yield* new ReleaseValidationError({ detail: `Missing tarball: ${entry.tarball}` });
+  }
+
+  const cmd: [string, ...string[]] =
+    options.client === "bun"
+      ? [
+          "bun",
+          "publish",
+          "--access",
+          "public",
+          "--tag",
+          tag,
+          ...(options.dryRun ? ["--dry-run"] : []),
+          ...(options.otp ? ["--otp", options.otp] : []),
+          absTarball,
+        ]
+      : [
+          "npm",
+          "publish",
+          absTarball,
+          "--access",
+          "public",
+          "--tag",
+          tag,
+          ...(options.provenance ? ["--provenance"] : []),
+          ...(options.dryRun ? ["--dry-run"] : []),
+          ...(options.otp ? ["--otp", options.otp] : []),
+        ];
+
+  console.log(
+    `[${index + 1}/${total}] ${options.dryRun ? "[dry-run] " : ""}publishing ${entry.name}@${entry.version} (--tag ${tag})...`,
+  );
+
+  yield* Effect.gen(function* () {
+    const res = yield* runCommandCapture(cmd);
+    if (res.code !== 0) {
+      return yield* new ReleaseCommandError({
+        command: cmd.join(" "),
+        exitCode: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        detail: `Publish${options.dryRun ? " (dry-run)" : ""} failed for ${entry.name}@${entry.version}`,
+      });
+    }
+  }).pipe(
+    Effect.retry({
+      schedule: transientRegistryRetrySchedule,
+      times: TRANSIENT_REGISTRY_RETRIES,
+      while: (err) => isTransientRegistryFailure(err.stdout, err.stderr),
+    }),
+  );
+});
+
+const runPublish = Effect.fn("release.publish")(function* (argv: readonly string[]) {
   const options = parsePublishArgs(argv);
   const paths = resolveReleasePaths(argv);
 
   if (!options.dryRun && !options.allowDirty) {
-    const git = await runCmd(["git", "status", "--porcelain"], REPO_ROOT);
+    const git = yield* runCommandCapture(["git", "status", "--porcelain"]);
     if (git.code !== 0 || git.stdout.trim().length > 0) {
-      throw new Error("Working tree is dirty. Commit changes or pass --allow-dirty.");
+      return yield* new ReleaseValidationError({
+        detail: "Working tree is dirty. Commit changes or pass --allow-dirty.",
+      });
     }
   }
 
   if (!existsSync(paths.manifestPath)) {
-    throw new Error(`Missing ${paths.manifestPath}. Run \`bun run release:pack\` first.`);
+    return yield* new ReleaseValidationError({
+      detail: `Missing ${paths.manifestPath}. Run \`bun run release:pack\` first.`,
+    });
   }
 
   const manifest = JSON.parse(readFileSync(paths.manifestPath, "utf8")) as ReleaseManifest;
@@ -99,66 +203,51 @@ async function main() {
 
   const entries = manifest.packages.filter((e) => selectedNames.has(e.name));
   if (entries.length !== selected.length) {
-    throw new Error(
-      "Manifest is out of sync with selected packages; re-run `bun run release:pack`.",
-    );
+    return yield* new ReleaseValidationError({
+      detail: "Manifest is out of sync with selected packages; re-run `bun run release:pack`.",
+    });
   }
 
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i]!;
-    const tag = options.tagOverride ?? npmDistTagForVersion(entry.version);
-    const absTarball = resolve(REPO_ROOT, entry.tarball);
-    if (!existsSync(absTarball)) {
-      throw new Error(`Missing tarball: ${entry.tarball}`);
-    }
+  const indexByName = new Map(entries.map((e, i) => [e.name, i]));
 
-    if (options.skipExisting && !options.dryRun && (await isAlreadyPublished(entry))) {
-      console.log(
-        `[${i + 1}/${entries.length}] skip ${entry.name}@${entry.version} (already on npm)`,
-      );
-      continue;
-    }
-
-    const cmd =
-      options.client === "bun"
-        ? [
-            "bun",
-            "publish",
-            "--access",
-            "public",
-            "--tag",
-            tag,
-            ...(options.dryRun ? ["--dry-run"] : []),
-            ...(options.otp ? ["--otp", options.otp] : []),
-            absTarball,
-          ]
-        : [
-            "npm",
-            "publish",
-            absTarball,
-            "--access",
-            "public",
-            "--tag",
-            tag,
-            ...(options.provenance ? ["--provenance"] : []),
-            ...(options.dryRun ? ["--dry-run"] : []),
-            ...(options.otp ? ["--otp", options.otp] : []),
-          ];
-
-    console.log(
-      `[${i + 1}/${entries.length}] ${options.dryRun ? "[dry-run] " : ""}publishing ${entry.name}@${entry.version} (--tag ${tag})...`,
+  // Phase 1: Check existing published versions concurrently when --skip-existing is set.
+  let pendingEntries: readonly ReleaseManifestEntry[] = entries;
+  if (options.skipExisting && !options.dryRun) {
+    const checks = yield* Effect.forEach(
+      entries,
+      (entry) => isAlreadyPublished(entry).pipe(Effect.map((exists) => ({ entry, exists }))),
+      { concurrency: Math.max(options.concurrency, 8) },
     );
-    const res = await runCmd(cmd, REPO_ROOT);
-    if (res.code !== 0) {
-      throw new Error(
-        `Publish${options.dryRun ? " (dry-run)" : ""} failed for ${entry.name}@${entry.version}:\n${res.stdout}\n${res.stderr}`,
-      );
+    const toPublish: ReleaseManifestEntry[] = [];
+    for (const { entry, exists } of checks) {
+      const idx = indexByName.get(entry.name) ?? 0;
+      if (exists) {
+        console.log(
+          `[${idx + 1}/${entries.length}] skip ${entry.name}@${entry.version} (already on npm)`,
+        );
+      } else {
+        toPublish.push(entry);
+      }
     }
+    pendingEntries = toPublish;
+  }
+
+  // Phase 2: Publish wave-by-wave so every internal dependency is live before its dependents,
+  // while independent packages in the same topological wave publish concurrently.
+  const waves = groupByDependencyWaves(pendingEntries);
+  for (const wave of waves) {
+    yield* Effect.forEach(
+      wave,
+      (entry) => publishEntry(entry, indexByName.get(entry.name) ?? 0, entries.length, options),
+      { concurrency: options.concurrency },
+    );
   }
 
   console.log(
     `${options.dryRun ? "[dry-run] Verified" : "Published"} ${entries.length} package(s) in topological order.`,
   );
-}
+});
 
-await main();
+if (import.meta.main) {
+  runPublish(Bun.argv.slice(2)).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
+}

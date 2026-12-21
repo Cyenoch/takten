@@ -12,7 +12,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Effect } from "effect";
 
+import {
+  ReleaseValidationError,
+  defaultConcurrency,
+  parseConcurrencyArg,
+  runCommandOrFail,
+} from "./exec";
 import {
   discoverPublishablePackages,
   distPathForSource,
@@ -40,7 +48,6 @@ import { listTarballEntries } from "./tarball";
 
 const TSC_BIN = join(REPO_ROOT, "node_modules/.bin/tsc");
 const GAME_ENV_DTS = join(REPO_ROOT, "packages/tools/build/types/game.d.ts");
-const CONCURRENCY = 8;
 
 function resolveEmittedRelativeSpecifier(fileDir: string, spec: string): string {
   if (/\.(?:[cm]?js|d\.[cm]?ts|json|wasm|cjs|mjs|css)$/i.test(spec)) {
@@ -111,7 +118,7 @@ interface CompileOptions {
   readonly tag: string;
 }
 
-async function compilePackage({
+const compilePackage = Effect.fn("release.pack.compilePackage")(function* ({
   pkg,
   allPackages,
   compiledSet,
@@ -119,7 +126,7 @@ async function compilePackage({
   includeFiles,
   excludePatterns = [],
   tag,
-}: CompileOptions): Promise<void> {
+}: CompileOptions) {
   const rootDir = pkg.rootDir === "src" ? join(pkg.dir, "src") : pkg.dir;
   const outDir = join(pkg.stageDir, "dist");
   const tsconfigPath = join(stageDir, `.tsconfig.${pkg.slug}.${tag}.json`);
@@ -219,25 +226,19 @@ async function compilePackage({
     ],
   };
 
-  writeFileSync(tsconfigPath, `${JSON.stringify(tsconfig, null, 2)}\n`);
-  try {
-    const proc = Bun.spawn([TSC_BIN, "-p", tsconfigPath], {
-      cwd: REPO_ROOT,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (code !== 0) {
-      throw new Error(`tsc failed for ${pkg.name} (${tag}):\n${stdout}\n${stderr}`);
-    }
-  } finally {
-    rmSync(tsconfigPath, { force: true });
-  }
-}
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          writeFileSync(tsconfigPath, `${JSON.stringify(tsconfig, null, 2)}\n`);
+          return tsconfigPath;
+        }),
+        (path) => Effect.sync(() => rmSync(path, { force: true })),
+      );
+      yield* runCommandOrFail([TSC_BIN, "-p", tsconfigPath], `tsc failed for ${pkg.name} (${tag})`);
+    }),
+  );
+});
 
 function copyExtraAssets(pkg: PublishablePackage): string[] {
   const extraFiles: string[] = [];
@@ -379,47 +380,31 @@ function buildStagedManifest(
   };
 }
 
-async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>) {
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const next = items[cursor++]!;
-      await fn(next);
-    }
-  });
-  await Promise.all(workers);
-}
-
-async function packTarball(
+const packTarball = Effect.fn("release.pack.packTarball")(function* (
   pkg: PublishablePackage,
   paths: ReleasePaths,
-): Promise<{
-  readonly tarball: string;
-  readonly sha256: string;
-  readonly bytes: number;
-  readonly unpackedFiles: number;
-}> {
-  const proc = Bun.spawn(["bun", "pm", "pack", "--destination", paths.tarballsDir, "--quiet"], {
-    cwd: pkg.stageDir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (code !== 0) {
-    throw new Error(`bun pm pack failed for ${pkg.name}:\n${stdout}\n${stderr}`);
-  }
-  const tgzName = stdout.trim().split("\n").at(-1)?.trim();
+) {
+  const res = yield* runCommandOrFail(
+    ["bun", "pm", "pack", "--destination", paths.tarballsDir, "--quiet"],
+    `bun pm pack failed for ${pkg.name}`,
+    { cwd: pkg.stageDir },
+  );
+  const tgzName = res.stdout.trim().split("\n").at(-1)?.trim();
   if (!tgzName) {
-    throw new Error(`bun pm pack returned no tarball name for ${pkg.name}`);
+    return yield* new ReleaseValidationError({
+      detail: `bun pm pack returned no tarball name for ${pkg.name}`,
+    });
   }
   const absTarball = resolve(pkg.stageDir, tgzName);
   const bytesBuffer = readFileSync(absTarball);
   const sha256 = createHash("sha256").update(bytesBuffer).digest("hex");
-  const unpackedFiles = (await listTarballEntries(bytesBuffer, absTarball)).length;
+  const unpackedFiles = yield* Effect.tryPromise({
+    try: () => listTarballEntries(bytesBuffer, absTarball).then((entries) => entries.length),
+    catch: (cause) =>
+      new ReleaseValidationError({
+        detail: cause instanceof Error ? cause.message : String(cause),
+      }),
+  });
   const relTarball = relative(REPO_ROOT, absTarball).replaceAll("\\", "/");
 
   return {
@@ -428,15 +413,17 @@ async function packTarball(
     bytes: bytesBuffer.byteLength,
     unpackedFiles,
   };
-}
+});
 
-async function main() {
+const runPack = Effect.fn("release.pack")(function* (argv: readonly string[]) {
   const startMs = Date.now();
-  const argv = Bun.argv.slice(2);
+  const concurrency = parseConcurrencyArg(argv, defaultConcurrency(12, 4));
   const paths = resolveReleasePaths(argv);
   const allPackages = sortTopologically(discoverPublishablePackages(paths.stageDir));
   if (allPackages.length !== 59) {
-    throw new Error(`Expected 59 publishable packages, found ${allPackages.length}`);
+    return yield* new ReleaseValidationError({
+      detail: `Expected 59 publishable packages, found ${allPackages.length}`,
+    });
   }
   const selection = parsePackagesSelection(argv);
   const selectedPackages = selectPublishablePackages(allPackages, selection);
@@ -492,53 +479,59 @@ async function main() {
     }
 
     if (ready.length === 0) {
-      throw new Error(`Deadlock in compilation waves; remaining: ${[...remaining].join(", ")}`);
+      return yield* new ReleaseValidationError({
+        detail: `Deadlock in compilation waves; remaining: ${[...remaining].join(", ")}`,
+      });
     }
 
-    await runPool(ready, CONCURRENCY, async (pkg) => {
-      mkdirSync(pkg.stageDir, { recursive: true });
-      const pkgNodeModules = join(pkg.dir, "node_modules");
-      const stageNodeModules = join(pkg.stageDir, "node_modules");
-      if (existsSync(pkgNodeModules) && !lstatSync(stageNodeModules, { throwIfNoEntry: false })) {
-        symlinkSync(pkgNodeModules, stageNodeModules, "dir");
-      }
-      if (pkg.name === "@takten/transform" && scenePkg && !compiledSet.has("@takten/scene")) {
-        await compilePackage({
+    yield* Effect.forEach(
+      ready,
+      Effect.fn("release.pack.stagePackage")(function* (pkg: PublishablePackage) {
+        mkdirSync(pkg.stageDir, { recursive: true });
+        const pkgNodeModules = join(pkg.dir, "node_modules");
+        const stageNodeModules = join(pkg.stageDir, "node_modules");
+        if (existsSync(pkgNodeModules) && !lstatSync(stageNodeModules, { throwIfNoEntry: false })) {
+          symlinkSync(pkgNodeModules, stageNodeModules, "dir");
+        }
+        if (pkg.name === "@takten/transform" && scenePkg && !compiledSet.has("@takten/scene")) {
+          yield* compilePackage({
+            pkg,
+            allPackages,
+            compiledSet,
+            stageDir: paths.stageDir,
+            excludePatterns: [join(pkg.dir, "src/authoring.ts")],
+            tag: "bootstrap",
+          });
+          rewriteAllEmittedSpecifiers(join(pkg.stageDir, "dist"));
+          bootstrappedTransform = true;
+          return;
+        }
+
+        rmSync(join(pkg.stageDir, "dist"), { recursive: true, force: true });
+        yield* compilePackage({
           pkg,
           allPackages,
           compiledSet,
           stageDir: paths.stageDir,
-          excludePatterns: [join(pkg.dir, "src/authoring.ts")],
-          tag: "bootstrap",
+          tag: "full",
         });
         rewriteAllEmittedSpecifiers(join(pkg.stageDir, "dist"));
-        bootstrappedTransform = true;
-        return;
-      }
-
-      rmSync(join(pkg.stageDir, "dist"), { recursive: true, force: true });
-      await compilePackage({
-        pkg,
-        allPackages,
-        compiledSet,
-        stageDir: paths.stageDir,
-        tag: "full",
-      });
-      rewriteAllEmittedSpecifiers(join(pkg.stageDir, "dist"));
-      const extraFiles = copyExtraAssets(pkg);
-      const rewrittenBin = ensureExecutableBins(pkg);
-      writeFileSync(join(pkg.stageDir, "LICENSE"), licenseText);
-      const readmeSrc = join(pkg.dir, "README.md");
-      if (!existsSync(readmeSrc)) {
-        throw new Error(`Missing README.md for ${pkg.name}`);
-      }
-      cpSync(readmeSrc, join(pkg.stageDir, "README.md"));
-      const stagedManifest = buildStagedManifest(pkg, versionByName, extraFiles, rewrittenBin);
-      writeFileSync(
-        join(pkg.stageDir, "package.json"),
-        `${JSON.stringify(stagedManifest, null, 2)}\n`,
-      );
-    });
+        const extraFiles = copyExtraAssets(pkg);
+        const rewrittenBin = ensureExecutableBins(pkg);
+        writeFileSync(join(pkg.stageDir, "LICENSE"), licenseText);
+        const readmeSrc = join(pkg.dir, "README.md");
+        if (!existsSync(readmeSrc)) {
+          return yield* new ReleaseValidationError({ detail: `Missing README.md for ${pkg.name}` });
+        }
+        cpSync(readmeSrc, join(pkg.stageDir, "README.md"));
+        const stagedManifest = buildStagedManifest(pkg, versionByName, extraFiles, rewrittenBin);
+        writeFileSync(
+          join(pkg.stageDir, "package.json"),
+          `${JSON.stringify(stagedManifest, null, 2)}\n`,
+        );
+      }),
+      { concurrency },
+    );
 
     for (const pkg of ready) {
       if (pkg.name === "@takten/transform" && scenePkg && !compiledSet.has("@takten/scene")) {
@@ -559,13 +552,12 @@ async function main() {
   }
 
   // Pack tarballs in parallel for selected packages and emit manifest in strict topological order.
-  const packedResults = new Map<
-    string,
-    { tarball: string; sha256: string; bytes: number; unpackedFiles: number }
-  >();
-  await runPool(selectedPackages, CONCURRENCY, async (pkg) => {
-    packedResults.set(pkg.name, await packTarball(pkg, paths));
-  });
+  const packedPairs = yield* Effect.forEach(
+    selectedPackages,
+    (pkg) => packTarball(pkg, paths).pipe(Effect.map((packed) => [pkg.name, packed] as const)),
+    { concurrency },
+  );
+  const packedResults = new Map(packedPairs);
 
   const entries: ReleaseManifestEntry[] = selectedPackages.map((pkg) => {
     const packed = packedResults.get(pkg.name)!;
@@ -598,8 +590,8 @@ async function main() {
     `Packed ${entries.length} package(s) into ${displayOut.startsWith("..") ? paths.tarballsDir : displayOut} ` +
       `(${(totalBytes / (1024 * 1024)).toFixed(2)} MB total) in ${elapsedSec}s.`,
   );
-}
+});
 
 if (import.meta.main) {
-  await main();
+  runPack(Bun.argv.slice(2)).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
 }

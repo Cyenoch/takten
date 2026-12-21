@@ -332,6 +332,47 @@ export function sortTopologically(packages: readonly PublishablePackage[]): Publ
   return ordered;
 }
 
+/**
+ * Partitions an ordered item list into parallelizable dependency waves where every item in wave `k`
+ * depends only on items in waves `< k` (or items outside the selection). Breaks the known
+ * `@takten/transform` <-> `@takten/scene` cycle consistently with `sortTopologically`.
+ */
+export function groupByDependencyWaves<
+  T extends { readonly name: string; readonly dependencies: readonly string[] },
+>(items: readonly T[]): readonly (readonly T[])[] {
+  const selected = new Set(items.map((item) => item.name));
+  const remaining = new Map(items.map((item) => [item.name, item]));
+  const completed = new Set<string>();
+  const waves: T[][] = [];
+
+  while (remaining.size > 0) {
+    const wave: T[] = [];
+    for (const item of items) {
+      if (!remaining.has(item.name)) continue;
+      const depsReady = item.dependencies.every((dep) => {
+        if (!selected.has(dep)) return true;
+        if (item.name === "@takten/transform" && dep === "@takten/scene") return true;
+        return completed.has(dep);
+      });
+      if (depsReady) {
+        wave.push(item);
+      }
+    }
+    if (wave.length === 0) {
+      throw new Error(
+        `Unexpected dependency cycle while building release waves: ${[...remaining.keys()].join(", ")}`,
+      );
+    }
+    for (const item of wave) {
+      completed.add(item.name);
+      remaining.delete(item.name);
+    }
+    waves.push(wave);
+  }
+
+  return waves;
+}
+
 export function distPathForSource(pkg: PublishablePackage, sourceRel: string): string {
   const clean = sourceRel.replace(/^\.\//, "");
   const withoutSrc =

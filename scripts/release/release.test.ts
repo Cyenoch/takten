@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { validateReleaseMetadataSync } from "./check-sync";
+import { isTransientRegistryFailure } from "./exec";
 import { rewriteDeps } from "./pack";
 import {
   discoverPublishablePackages,
+  groupByDependencyWaves,
+  internalDepsOf,
   npmDistTagForVersion,
   parsePackagesSelection,
   REPO_ROOT,
@@ -224,4 +227,41 @@ test("parseTrustListJson handles 0, 1, and 2+ concatenated JSON objects from npm
     false,
   );
   expect(hasMatchingTrust(multiParsed, { file: "stage.yml", repo: "Cyenoch/takten" })).toBe(false);
+});
+
+test("groupByDependencyWaves partitions all 59 packages into valid parallel topological waves", () => {
+  const ordered = sortTopologically(discoverPublishablePackages());
+  const names = new Set(ordered.map((p) => p.name));
+  const items = ordered.map((p) => ({
+    name: p.name,
+    dependencies: internalDepsOf(p, names),
+  }));
+  const waves = groupByDependencyWaves(items);
+  expect(waves.length).toBeGreaterThan(1);
+  expect(waves.length).toBeLessThan(ordered.length);
+
+  const waveOf = new Map<string, number>();
+  waves.forEach((wave, waveIndex) => {
+    for (const item of wave) {
+      waveOf.set(item.name, waveIndex);
+    }
+  });
+  expect(waveOf.size).toBe(59);
+
+  for (const item of items) {
+    const myWave = waveOf.get(item.name)!;
+    for (const dep of item.dependencies) {
+      if (item.name === "@takten/transform" && dep === "@takten/scene") continue;
+      expect(waveOf.get(dep)!).toBeLessThan(myWave);
+    }
+  }
+});
+
+test("isTransientRegistryFailure distinguishes transient rate-limit/network errors from auth/conflict failures", () => {
+  expect(isTransientRegistryFailure("", "npm error code E429 Too Many Requests")).toBe(true);
+  expect(isTransientRegistryFailure("", "503 Service Unavailable")).toBe(true);
+  expect(isTransientRegistryFailure("", "ETIMEDOUT connecting to registry")).toBe(true);
+  expect(isTransientRegistryFailure("", "npm error code ENEEDAUTH")).toBe(false);
+  expect(isTransientRegistryFailure("", "npm error code E403 Forbidden")).toBe(false);
+  expect(isTransientRegistryFailure("", "npm error code EPUBLISHCONFLICT")).toBe(false);
 });

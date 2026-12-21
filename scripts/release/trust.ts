@@ -1,9 +1,21 @@
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Effect } from "effect";
+
+import {
+  ReleaseCommandError,
+  TRANSIENT_REGISTRY_RETRIES,
+  isTransientRegistryFailure,
+  parseConcurrencyArg,
+  runCommandCapture,
+  runCommandInteractive,
+  transientRegistryRetrySchedule,
+} from "./exec";
 import {
   discoverPublishablePackages,
   parsePackagesSelection,
-  REPO_ROOT,
   selectPublishablePackages,
   sortTopologically,
+  type PublishablePackage,
 } from "./packages";
 
 export interface TrustOptions {
@@ -11,6 +23,7 @@ export interface TrustOptions {
   readonly file: string;
   readonly repo: string;
   readonly environment?: string;
+  readonly concurrency: number;
 }
 
 export interface TrustEntry {
@@ -39,27 +52,7 @@ function parseTrustArgs(argv: readonly string[]): TrustOptions {
     else if (arg.startsWith("--environment=")) environment = arg.slice("--environment=".length);
   }
 
-  return { dryRun, file, repo, environment };
-}
-
-async function runCmdPiped(cmd: readonly string[]) {
-  const proc = Bun.spawn([...cmd], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, stdout, stderr };
-}
-
-async function runCmdInteractive(cmd: readonly string[]): Promise<number> {
-  const proc = Bun.spawn([...cmd], {
-    cwd: REPO_ROOT,
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  return proc.exited;
+  return { dryRun, file, repo, environment, concurrency: parseConcurrencyArg(argv, 8) };
 }
 
 /**
@@ -133,63 +126,131 @@ export function hasMatchingTrust(
   });
 }
 
-async function main() {
-  const argv = Bun.argv.slice(2);
+type TrustInspectionStatus = "configured" | "not_on_registry" | "needs_config";
+
+interface TrustInspection {
+  readonly pkg: PublishablePackage;
+  readonly index: number;
+  readonly status: TrustInspectionStatus;
+}
+
+const inspectPackageTrust = Effect.fn("release.trust.inspect")(function* (
+  pkg: PublishablePackage,
+  index: number,
+  options: TrustOptions,
+) {
+  const listRes = yield* Effect.gen(function* () {
+    const res = yield* runCommandCapture(["npm", "trust", "list", pkg.name, "--json"]);
+    if (res.code !== 0 && isTransientRegistryFailure(res.stdout, res.stderr)) {
+      return yield* new ReleaseCommandError({
+        command: `npm trust list ${pkg.name} --json`,
+        exitCode: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        detail: `Transient npm trust list failure for ${pkg.name}`,
+      });
+    }
+    return res;
+  }).pipe(
+    Effect.retry({
+      schedule: transientRegistryRetrySchedule,
+      times: TRANSIENT_REGISTRY_RETRIES,
+    }),
+  );
+
+  if (listRes.code === 0) {
+    try {
+      const parsed = parseTrustListJson(listRes.stdout);
+      if (hasMatchingTrust(parsed, options)) {
+        return { pkg, index, status: "configured" } satisfies TrustInspection;
+      }
+    } catch {
+      // Fall through to configure trust if list JSON output cannot be parsed.
+    }
+    return { pkg, index, status: "needs_config" } satisfies TrustInspection;
+  }
+
+  if (listRes.stderr.includes("E404") || listRes.stdout.includes("E404")) {
+    return { pkg, index, status: "not_on_registry" } satisfies TrustInspection;
+  }
+
+  return { pkg, index, status: "needs_config" } satisfies TrustInspection;
+});
+
+function buildTrustCommand(pkgName: string, options: TrustOptions): [string, ...string[]] {
+  return [
+    "npm",
+    "trust",
+    "github",
+    pkgName,
+    "--file",
+    options.file,
+    "--repo",
+    options.repo,
+    "--allow-publish",
+    ...(options.environment ? ["--environment", options.environment] : []),
+    "--yes",
+  ];
+}
+
+const runTrust = Effect.fn("release.trust")(function* (argv: readonly string[]) {
   const options = parseTrustArgs(argv);
   const allPackages = sortTopologically(discoverPublishablePackages());
   const selection = parsePackagesSelection(argv);
   const packages = selectPublishablePackages(allPackages, selection);
 
+  if (options.dryRun) {
+    for (let i = 0; i < packages.length; i++) {
+      const pkg = packages[i]!;
+      console.log(
+        `[${i + 1}/${packages.length}] [dry-run] ${buildTrustCommand(pkg.name, options).join(" ")}`,
+      );
+    }
+    console.log(`release:trust summary: configured=${packages.length}, skipped=0, notOnRegistry=0`);
+    return;
+  }
+
+  // Phase 1: Check existing OIDC trusted publishers concurrently (read-only registry queries).
+  const inspections = yield* Effect.forEach(
+    packages,
+    (pkg, idx) => inspectPackageTrust(pkg, idx, options),
+    { concurrency: options.concurrency },
+  );
+
   let configured = 0;
   let skipped = 0;
   let notOnRegistry = 0;
+  const toConfigure: TrustInspection[] = [];
 
-  for (let i = 0; i < packages.length; i++) {
-    const pkg = packages[i]!;
-    const trustCmd = [
-      "npm",
-      "trust",
-      "github",
-      pkg.name,
-      "--file",
-      options.file,
-      "--repo",
-      options.repo,
-      "--allow-publish",
-      ...(options.environment ? ["--environment", options.environment] : []),
-      "--yes",
-    ];
-
-    if (options.dryRun) {
-      console.log(`[${i + 1}/${packages.length}] [dry-run] ${trustCmd.join(" ")}`);
-      configured++;
-      continue;
-    }
-
-    const listRes = await runCmdPiped(["npm", "trust", "list", pkg.name, "--json"]);
-    if (listRes.code === 0) {
-      try {
-        const parsed = parseTrustListJson(listRes.stdout);
-        if (hasMatchingTrust(parsed, options)) {
-          console.log(`[${i + 1}/${packages.length}] skip ${pkg.name} (trust already configured)`);
-          skipped++;
-          continue;
-        }
-      } catch {
-        // Proceed to configure trust if list JSON output cannot be parsed.
-      }
-    } else if (listRes.stderr.includes("E404") || listRes.stdout.includes("E404")) {
+  for (const item of inspections) {
+    if (item.status === "configured") {
+      console.log(
+        `[${item.index + 1}/${packages.length}] skip ${item.pkg.name} (trust already configured)`,
+      );
+      skipped++;
+    } else if (item.status === "not_on_registry") {
       console.warn(
-        `[${i + 1}/${packages.length}] defer ${pkg.name} (404 on npm; publish initial version first)`,
+        `[${item.index + 1}/${packages.length}] defer ${item.pkg.name} (404 on npm; publish initial version first)`,
       );
       notOnRegistry++;
-      continue;
+    } else {
+      toConfigure.push(item);
     }
+  }
 
-    console.log(`[${i + 1}/${packages.length}] configuring trust for ${pkg.name}...`);
-    const exitCode = await runCmdInteractive(trustCmd);
+  // Phase 2: Configure missing trusts serially so interactive npm auth/2FA prompts stay clean.
+  for (const item of toConfigure) {
+    const trustCmd = buildTrustCommand(item.pkg.name, options);
+    console.log(`[${item.index + 1}/${packages.length}] configuring trust for ${item.pkg.name}...`);
+    const exitCode = yield* runCommandInteractive(trustCmd);
     if (exitCode !== 0) {
-      throw new Error(`npm trust github failed for ${pkg.name} (exit code ${exitCode})`);
+      return yield* new ReleaseCommandError({
+        command: trustCmd.join(" "),
+        exitCode,
+        stdout: "",
+        stderr: "",
+        detail: `npm trust github failed for ${item.pkg.name}`,
+      });
     }
     configured++;
   }
@@ -197,8 +258,8 @@ async function main() {
   console.log(
     `release:trust summary: configured=${configured}, skipped=${skipped}, notOnRegistry=${notOnRegistry}`,
   );
-}
+});
 
 if (import.meta.main) {
-  await main();
+  runTrust(Bun.argv.slice(2)).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
 }

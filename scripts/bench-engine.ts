@@ -1,4 +1,8 @@
-const workloads = [
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Effect, Schema } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+const workloads: readonly (readonly [string, ...string[]])[] = [
   ["packages/ecs/bench/ecs.bench.ts"],
   ["packages/backends/physics2d-box2d/bench/step.ts"],
   ["packages/backends/render-pixi/src/uiPerf.bench.ts"],
@@ -11,18 +15,39 @@ const workloads = [
   ["packages/backends/render-pixi/pixels/run.ts", "perf-batching", "--perf", "--webgpu"],
 ];
 
-const abort = new AbortController();
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-  process.once(signal, () => abort.abort(signal));
+class BenchmarkFailedError extends Schema.TaggedError<BenchmarkFailedError>()(
+  "BenchmarkFailedError",
+  {
+    command: Schema.String,
+    exitCode: Schema.Number,
+  },
+) {
+  override get message(): string {
+    return `${this.command} exited with ${this.exitCode}`;
+  }
 }
 
-for (const args of workloads) {
-  console.log(`\n$ bun ${args.join(" ")}`);
-  const child = Bun.spawn([process.execPath, ...args], {
-    stdio: ["ignore", "inherit", "inherit"],
-    signal: abort.signal,
-    killSignal: "SIGTERM",
-  });
-  const code = await child.exited;
-  if (code !== 0) throw new Error(`${args.join(" ")} exited with ${code}`);
-}
+// Benchmarks run sequentially so CPU/GPU workloads never contend with one another.
+const runBenchmarks = Effect.fn("scripts.benchEngine")(function* () {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  for (const args of workloads) {
+    console.log(`\n$ bun ${args.join(" ")}`);
+    const exitCode = yield* Effect.scoped(
+      spawner.exitCode(
+        ChildProcess.make(process.execPath, [...args], {
+          stdin: "ignore",
+          stdout: "inherit",
+          stderr: "inherit",
+        }),
+      ),
+    );
+    if (Number(exitCode) !== 0) {
+      return yield* new BenchmarkFailedError({
+        command: args.join(" "),
+        exitCode: Number(exitCode),
+      });
+    }
+  }
+});
+
+runBenchmarks().pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);

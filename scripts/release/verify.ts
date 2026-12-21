@@ -1,10 +1,19 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { BunRuntime, BunServices } from "@effect/platform-bun";
+import { Deferred, Duration, Effect, Ref, Stream } from "effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { publint } from "publint";
 import { formatMessage } from "publint/utils";
 
+import {
+  ReleaseValidationError,
+  defaultConcurrency,
+  parseConcurrencyArg,
+  runCommandOrFail,
+  withTempDir,
+} from "./exec";
 import {
   discoverPublishablePackages,
   parsePackagesSelection,
@@ -30,25 +39,6 @@ const FORBIDDEN_TARBALL_PATTERNS = [
   /^package\/checks\//,
   /^package\/native\//,
 ];
-
-async function runCmd(
-  cmd: readonly string[],
-  cwd: string,
-  env?: Record<string, string | undefined>,
-): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
-  const proc = Bun.spawn([...cmd], {
-    cwd,
-    env: env ? { ...process.env, ...env } : process.env,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { code, stdout, stderr };
-}
 
 const NODE_BUILTINS = new Set([
   ...builtinModules,
@@ -111,72 +101,119 @@ function verifyStagedImportClosure(
   }
 }
 
-async function verifyTarball(entry: ReleaseManifestEntry): Promise<void> {
+const verifyTarball = Effect.fn("release.verify.tarball")(function* (entry: ReleaseManifestEntry) {
   const absTarball = resolve(REPO_ROOT, entry.tarball);
   if (!existsSync(absTarball)) {
-    throw new Error(`Missing tarball for ${entry.name}: ${entry.tarball}`);
+    return yield* new ReleaseValidationError({
+      detail: `Missing tarball for ${entry.name}: ${entry.tarball}`,
+    });
   }
 
-  const tarballBytes = await Bun.file(absTarball).bytes();
-  const tarEntries = await listTarballEntries(tarballBytes, absTarball);
+  const tarballBytes = yield* Effect.tryPromise({
+    try: () => Bun.file(absTarball).bytes(),
+    catch: (cause) =>
+      new ReleaseValidationError({
+        detail: `Failed to read ${entry.tarball}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      }),
+  });
+  const tarEntries = yield* Effect.tryPromise({
+    try: () => listTarballEntries(tarballBytes, absTarball),
+    catch: (cause) =>
+      new ReleaseValidationError({
+        detail: cause instanceof Error ? cause.message : String(cause),
+      }),
+  });
   const leaked = tarEntries.filter((path) =>
     FORBIDDEN_TARBALL_PATTERNS.some((pattern) => pattern.test(path)),
   );
   if (leaked.length > 0) {
-    throw new Error(`Tarball ${entry.tarball} leaked forbidden files:\n${leaked.join("\n")}`);
+    return yield* new ReleaseValidationError({
+      detail: `Tarball ${entry.tarball} leaked forbidden files:\n${leaked.join("\n")}`,
+    });
   }
   if (!tarEntries.includes("package/LICENSE")) {
-    throw new Error(`Tarball ${entry.tarball} is missing package/LICENSE`);
+    return yield* new ReleaseValidationError({
+      detail: `Tarball ${entry.tarball} is missing package/LICENSE`,
+    });
   }
   if (!tarEntries.includes("package/README.md")) {
-    throw new Error(`Tarball ${entry.tarball} is missing package/README.md`);
+    return yield* new ReleaseValidationError({
+      detail: `Tarball ${entry.tarball} is missing package/README.md`,
+    });
   }
 
-  const unpackTemp = mkdtempSync(join(tmpdir(), "takten-verify-tar-"));
-  try {
-    await extractTarball(tarballBytes, absTarball, unpackTemp);
-    const pkgDir = join(unpackTemp, "package");
-    const pkgJsonText = readFileSync(join(pkgDir, "package.json"), "utf8");
-    if (pkgJsonText.includes("workspace:")) {
-      throw new Error(
-        `Tarball ${entry.tarball} still contains unrewritten "workspace:" dependency`,
-      );
-    }
-    const pkgJson = JSON.parse(pkgJsonText) as {
-      readonly name?: string;
-      readonly private?: boolean;
-      readonly version?: string;
-      readonly dependencies?: Readonly<Record<string, string>>;
-      readonly peerDependencies?: Readonly<Record<string, string>>;
-    };
-    if (pkgJson.private === true) {
-      throw new Error(`Tarball ${entry.tarball} still has "private": true`);
-    }
-    if (pkgJson.version !== entry.version) {
-      throw new Error(
-        `Tarball ${entry.tarball} version mismatch: ${pkgJson.version} !== ${entry.version}`,
-      );
-    }
+  yield* withTempDir("takten-verify-tar-", (unpackTemp) =>
+    Effect.gen(function* () {
+      yield* Effect.tryPromise({
+        try: () => extractTarball(tarballBytes, absTarball, unpackTemp),
+        catch: (cause) =>
+          new ReleaseValidationError({
+            detail: cause instanceof Error ? cause.message : String(cause),
+          }),
+      });
+      const pkgDir = join(unpackTemp, "package");
+      const pkgJsonText = readFileSync(join(pkgDir, "package.json"), "utf8");
+      if (pkgJsonText.includes("workspace:")) {
+        return yield* new ReleaseValidationError({
+          detail: `Tarball ${entry.tarball} still contains unrewritten "workspace:" dependency`,
+        });
+      }
+      const pkgJson = JSON.parse(pkgJsonText) as {
+        readonly name?: string;
+        readonly private?: boolean;
+        readonly version?: string;
+        readonly dependencies?: Readonly<Record<string, string>>;
+        readonly peerDependencies?: Readonly<Record<string, string>>;
+      };
+      if (pkgJson.private === true) {
+        return yield* new ReleaseValidationError({
+          detail: `Tarball ${entry.tarball} still has "private": true`,
+        });
+      }
+      if (pkgJson.version !== entry.version) {
+        return yield* new ReleaseValidationError({
+          detail: `Tarball ${entry.tarball} version mismatch: ${pkgJson.version} !== ${entry.version}`,
+        });
+      }
 
-    const declared = new Set([
-      ...Object.keys(pkgJson.dependencies ?? {}),
-      ...Object.keys(pkgJson.peerDependencies ?? {}),
-    ]);
-    verifyStagedImportClosure(pkgDir, pkgJson.name ?? entry.name, entry.tarball, declared);
-  } finally {
-    rmSync(unpackTemp, { recursive: true, force: true });
-  }
+      const declared = new Set([
+        ...Object.keys(pkgJson.dependencies ?? {}),
+        ...Object.keys(pkgJson.peerDependencies ?? {}),
+      ]);
+      yield* Effect.try({
+        try: () =>
+          verifyStagedImportClosure(pkgDir, pkgJson.name ?? entry.name, entry.tarball, declared),
+        catch: (cause) =>
+          new ReleaseValidationError({
+            detail: cause instanceof Error ? cause.message : String(cause),
+          }),
+      });
+    }),
+  );
 
-  const bytes = await Bun.file(absTarball).arrayBuffer();
-  const lintResult = await publint({ pack: { tarball: bytes }, level: "warning" });
+  const bytes = tarballBytes.buffer.slice(
+    tarballBytes.byteOffset,
+    tarballBytes.byteOffset + tarballBytes.byteLength,
+  );
+  const lintResult = yield* Effect.tryPromise({
+    try: () => publint({ pack: { tarball: bytes }, level: "warning" }),
+    catch: (cause) =>
+      new ReleaseValidationError({
+        detail: `publint failed for ${entry.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      }),
+  });
   const errors = lintResult.messages.filter((m) => m.type === "error");
   if (errors.length > 0) {
     const formatted = errors.map((m) => `  - ${formatMessage(m, lintResult.pkg)}`).join("\n");
-    throw new Error(`publint errors in ${entry.name} (${entry.tarball}):\n${formatted}`);
+    return yield* new ReleaseValidationError({
+      detail: `publint errors in ${entry.name} (${entry.tarball}):\n${formatted}`,
+    });
   }
-}
+});
 
-async function verifyNodeAndTscConsumer(entriesByName: ReadonlyMap<string, ReleaseManifestEntry>) {
+const verifyNodeAndTscConsumer = Effect.fn("release.verify.nodeAndTsc")(function* (
+  entriesByName: ReadonlyMap<string, ReleaseManifestEntry>,
+) {
   const runtimeCoreNames = [
     "@takten/ecs",
     "@takten/signals",
@@ -186,48 +223,47 @@ async function verifyNodeAndTscConsumer(entriesByName: ReadonlyMap<string, Relea
   ];
   for (const name of runtimeCoreNames) {
     if (!entriesByName.has(name)) {
-      throw new Error(`Missing ${name} in manifest for Node/tsc consumer verification`);
+      return yield* new ReleaseValidationError({
+        detail: `Missing ${name} in manifest for Node/tsc consumer verification`,
+      });
     }
   }
 
-  const tempDir = mkdtempSync(join(tmpdir(), "takten-verify-node-tsc-"));
-  try {
-    const overrides: Record<string, string> = {};
-    for (const [name, entry] of entriesByName) {
-      overrides[name] = `file:${resolve(REPO_ROOT, entry.tarball)}`;
-    }
-    const deps: Record<string, string> = {};
-    for (const name of runtimeCoreNames) {
-      deps[name] = overrides[name]!;
-    }
-    deps["effect"] = "4.2.0";
+  yield* withTempDir("takten-verify-node-tsc-", (tempDir) =>
+    Effect.gen(function* () {
+      const overrides: Record<string, string> = {};
+      for (const [name, entry] of entriesByName) {
+        overrides[name] = `file:${resolve(REPO_ROOT, entry.tarball)}`;
+      }
+      const deps: Record<string, string> = {};
+      for (const name of runtimeCoreNames) {
+        deps[name] = overrides[name]!;
+      }
+      deps["effect"] = "4.2.0";
 
-    writeFileSync(
-      join(tempDir, "package.json"),
-      `${JSON.stringify(
-        {
-          name: "takten-node-tsc-consumer",
-          private: true,
-          type: "module",
-          dependencies: deps,
-          overrides,
-          devDependencies: {
-            typescript: "7.1.2",
+      writeFileSync(
+        join(tempDir, "package.json"),
+        `${JSON.stringify(
+          {
+            name: "takten-node-tsc-consumer",
+            private: true,
+            type: "module",
+            dependencies: deps,
+            overrides,
+            devDependencies: {
+              typescript: "7.1.2",
+            },
           },
-        },
-        null,
-        2,
-      )}\n`,
-    );
+          null,
+          2,
+        )}\n`,
+      );
 
-    const install = await runCmd(["bun", "install"], tempDir);
-    if (install.code !== 0) {
-      throw new Error(`Consumer bun install failed:\n${install.stdout}\n${install.stderr}`);
-    }
+      yield* runCommandOrFail(["bun", "install"], "Consumer bun install failed", { cwd: tempDir });
 
-    writeFileSync(
-      join(tempDir, "consumer.mjs"),
-      `import { createWorld, defineComponent, f32, SnapshotRing } from "@takten/ecs";
+      writeFileSync(
+        join(tempDir, "consumer.mjs"),
+        `import { createWorld, defineComponent, f32, SnapshotRing } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { detSin, v2 } from "@takten/math";
 import { signal, computed } from "@takten/signals";
@@ -247,16 +283,11 @@ if (world.aliveCount !== 1 || typeof app.use !== "function" || v.y !== 20) {
 }
 console.log("NODE_ESM_OK", world.stateHash());
 `,
-    );
+      );
 
-    const nodeRun = await runCmd(["node", "consumer.mjs"], tempDir);
-    if (nodeRun.code !== 0 || !nodeRun.stdout.includes("NODE_ESM_OK")) {
-      throw new Error(`Node ESM verification failed:\n${nodeRun.stdout}\n${nodeRun.stderr}`);
-    }
-
-    writeFileSync(
-      join(tempDir, "consumer.ts"),
-      `import { createWorld, defineComponent, f32 } from "@takten/ecs";
+      writeFileSync(
+        join(tempDir, "consumer.ts"),
+        `import { createWorld, defineComponent, f32 } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { detSin, v2 } from "@takten/math";
 import { signal } from "@takten/signals";
@@ -269,222 +300,284 @@ export const count = signal(0);
 export const v = v2.vec2(detSin(0.5), count());
 export type MaybeChild = UiChild | null;
 `,
-    );
-
-    const tscBin = join(tempDir, "node_modules/.bin/tsc");
-    for (const [label, moduleName, resolution] of [
-      ["NodeNext", "NodeNext", "NodeNext"],
-      ["Bundler", "ESNext", "Bundler"],
-    ] as const) {
-      const cfgPath = join(tempDir, `tsconfig.${label.toLowerCase()}.json`);
-      writeFileSync(
-        cfgPath,
-        JSON.stringify({
-          compilerOptions: {
-            target: "ES2023",
-            module: moduleName,
-            moduleResolution: resolution,
-            strict: true,
-            noEmit: true,
-            skipLibCheck: true,
-            types: [],
-          },
-          include: ["consumer.ts"],
-        }),
       );
-      const tscRes = await runCmd([tscBin, "-p", cfgPath], tempDir);
-      if (tscRes.code !== 0) {
-        throw new Error(`Consumer tsc (${label}) failed:\n${tscRes.stdout}\n${tscRes.stderr}`);
-      }
-    }
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
-}
 
-async function verifyIsolatedEditorBundle(
+      const tscBin = join(tempDir, "node_modules/.bin/tsc");
+      const tscConfigs = (
+        [
+          ["NodeNext", "NodeNext", "NodeNext"],
+          ["Bundler", "ESNext", "Bundler"],
+        ] as const
+      ).map(([label, moduleName, resolution]) => {
+        const cfgPath = join(tempDir, `tsconfig.${label.toLowerCase()}.json`);
+        writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            compilerOptions: {
+              target: "ES2023",
+              module: moduleName,
+              moduleResolution: resolution,
+              strict: true,
+              noEmit: true,
+              skipLibCheck: true,
+              types: [],
+            },
+            include: ["consumer.ts"],
+          }),
+        );
+        return { label, cfgPath };
+      });
+
+      // Run Node ESM check and both tsc resolution checks concurrently.
+      yield* Effect.all(
+        [
+          Effect.gen(function* () {
+            const nodeRun = yield* runCommandOrFail(
+              ["node", "consumer.mjs"],
+              "Node ESM verification failed",
+              { cwd: tempDir },
+            );
+            if (!nodeRun.stdout.includes("NODE_ESM_OK")) {
+              return yield* new ReleaseValidationError({
+                detail: `Node ESM verification missing NODE_ESM_OK:\n${nodeRun.stdout}\n${nodeRun.stderr}`,
+              });
+            }
+          }),
+          ...tscConfigs.map(({ label, cfgPath }) =>
+            runCommandOrFail([tscBin, "-p", cfgPath], `Consumer tsc (${label}) failed`, {
+              cwd: tempDir,
+            }),
+          ),
+        ],
+        { concurrency: 3 },
+      );
+    }),
+  );
+});
+
+const verifyIsolatedEditorBundle = Effect.fn("release.verify.isolatedEditor")(function* (
   taktenBin: string,
   cliHostDir: string,
   projectDir: string,
-): Promise<void> {
-  const proc = Bun.spawn([taktenBin, "editor", projectDir, "--port", "0"], {
-    cwd: cliHostDir,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-
-  const decoder = new TextDecoder();
-  let stdoutText = "";
-  let stderrText = "";
-
-  const readStderr = (async () => {
-    for await (const chunk of proc.stderr) {
-      stderrText += decoder.decode(chunk, { stream: true });
-    }
-  })();
-
-  try {
-    const url = await new Promise<string>((resolveUrl, rejectUrl) => {
-      const timeout = setTimeout(() => {
-        rejectUrl(
-          new Error(
-            `Timed out waiting for isolated \`takten editor\` URL.\nstdout: ${stdoutText}\nstderr: ${stderrText}`,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      const handle = yield* spawner
+        .spawn(
+          ChildProcess.make(taktenBin, ["editor", projectDir, "--port", "0"], {
+            cwd: cliHostDir,
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+            forceKillAfter: "3 seconds",
+          }),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ReleaseValidationError({
+                detail: `Failed to spawn isolated takten editor: ${cause.message}`,
+              }),
           ),
         );
-      }, 30_000);
 
-      void (async () => {
-        try {
-          for await (const chunk of proc.stdout) {
-            stdoutText += decoder.decode(chunk, { stream: true });
-            const match = stdoutText.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+[^\s]*/);
-            if (match) {
-              clearTimeout(timeout);
-              resolveUrl(match[0]);
-              return;
-            }
-          }
-          clearTimeout(timeout);
-          rejectUrl(
-            new Error(
-              `Isolated \`takten editor\` exited before printing URL (code ${await proc.exited}).\nstdout: ${stdoutText}\nstderr: ${stderrText}`,
+      const stdoutRef = yield* Ref.make("");
+      const stderrRef = yield* Ref.make("");
+      const urlDeferred = yield* Deferred.make<string, ReleaseValidationError>();
+
+      yield* Effect.forkScoped(
+        handle.stderr.pipe(
+          Stream.decodeText(),
+          Stream.runForEach((chunk) => Ref.update(stderrRef, (s) => s + chunk)),
+          Effect.ignore,
+        ),
+      );
+
+      yield* Effect.forkScoped(
+        handle.stdout.pipe(
+          Stream.decodeText(),
+          Stream.runForEach((chunk) =>
+            Effect.gen(function* () {
+              const next = yield* Ref.updateAndGet(stdoutRef, (s) => s + chunk);
+              const match = next.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+[^\s]*/);
+              if (match) {
+                yield* Deferred.succeed(urlDeferred, match[0]);
+              }
+            }),
+          ),
+          Effect.andThen(
+            Effect.gen(function* () {
+              const [out, err] = yield* Effect.all([Ref.get(stdoutRef), Ref.get(stderrRef)]);
+              yield* Deferred.fail(
+                urlDeferred,
+                new ReleaseValidationError({
+                  detail: `Isolated \`takten editor\` exited before printing URL.\nstdout: ${out}\nstderr: ${err}`,
+                }),
+              );
+            }),
+          ),
+          Effect.catch((cause) =>
+            Deferred.fail(
+              urlDeferred,
+              new ReleaseValidationError({
+                detail: `Isolated \`takten editor\` stdout stream failed: ${String(cause)}`,
+              }),
             ),
-          );
-        } catch (err) {
-          clearTimeout(timeout);
-          rejectUrl(err);
-        }
-      })();
-    });
-
-    const baseUrl = url.split("#")[0]!;
-    const htmlRes = await fetch(baseUrl);
-    if (!htmlRes.ok) {
-      throw new Error(`Isolated editor GET / returned HTTP ${htmlRes.status}`);
-    }
-    const html = await htmlRes.text();
-    if (html.includes("<title>Build failed</title>")) {
-      throw new Error(`Isolated editor served failure page:\n${html}`);
-    }
-
-    const cssMatch = html.match(/<link\s+rel="stylesheet"\s+href="(\/code\/[^"]+)"/);
-    const jsMatch = html.match(/<script\s+type="module"\s+src="(\/code\/[^"]+)"/);
-    if (!cssMatch || !jsMatch) {
-      throw new Error(`Isolated editor HTML missing client CSS or JS links:\n${html}`);
-    }
-
-    const [cssRes, jsRes] = await Promise.all([
-      fetch(`${baseUrl}${cssMatch[1]}`),
-      fetch(`${baseUrl}${jsMatch[1]}`),
-    ]);
-    if (!cssRes.ok || !jsRes.ok) {
-      throw new Error(
-        `Isolated editor asset fetch failed (css=${cssRes.status}, js=${jsRes.status})`,
+          ),
+        ),
       );
-    }
-    const [cssText, jsText] = await Promise.all([cssRes.text(), jsRes.text()]);
-    if (cssText.length < 1000 || jsText.length < 10_000) {
-      throw new Error(
-        `Isolated editor produced suspiciously small bundle (css=${cssText.length}, js=${jsText.length})`,
+
+      const url = yield* Deferred.await(urlDeferred).pipe(
+        Effect.timeoutOption(Duration.seconds(30)),
+        Effect.flatMap((opt) =>
+          opt._tag === "Some"
+            ? Effect.succeed(opt.value)
+            : Effect.gen(function* () {
+                const [out, err] = yield* Effect.all([Ref.get(stdoutRef), Ref.get(stderrRef)]);
+                return yield* new ReleaseValidationError({
+                  detail: `Timed out waiting for isolated \`takten editor\` URL.\nstdout: ${out}\nstderr: ${err}`,
+                });
+              }),
+        ),
       );
-    }
-  } finally {
-    proc.kill("SIGTERM");
-    const exitTimeout = setTimeout(() => proc.kill("SIGKILL"), 3000);
-    await proc.exited;
-    clearTimeout(exitTimeout);
-    await readStderr.catch(() => {});
-  }
-}
 
-async function verifyIsolatedCliTemplates(entries: readonly ReleaseManifestEntry[]) {
-  const tempDir = mkdtempSync(join(tmpdir(), "takten-verify-cli-"));
-  try {
-    const cliHostDir = join(tempDir, "cli-host");
-    mkdirSync(cliHostDir, { recursive: true });
+      const baseUrl = url.split("#")[0]!;
+      yield* Effect.tryPromise({
+        try: async () => {
+          const htmlRes = await fetch(baseUrl);
+          if (!htmlRes.ok) {
+            throw new Error(`Isolated editor GET / returned HTTP ${htmlRes.status}`);
+          }
+          const html = await htmlRes.text();
+          if (html.includes("<title>Build failed</title>")) {
+            throw new Error(`Isolated editor served failure page:\n${html}`);
+          }
 
-    const overrides: Record<string, string> = {};
-    for (const entry of entries) {
-      overrides[entry.name] = `file:${resolve(REPO_ROOT, entry.tarball)}`;
-    }
+          const cssMatch = html.match(/<link\s+rel="stylesheet"\s+href="(\/code\/[^"]+)"/);
+          const jsMatch = html.match(/<script\s+type="module"\s+src="(\/code\/[^"]+)"/);
+          if (!cssMatch || !jsMatch) {
+            throw new Error(`Isolated editor HTML missing client CSS or JS links:\n${html}`);
+          }
 
-    writeFileSync(
-      join(cliHostDir, "package.json"),
-      `${JSON.stringify(
-        {
-          name: "isolated-cli-consumer",
-          private: true,
-          type: "module",
-          devDependencies: {
-            takten: overrides["takten"]!,
-          },
-          overrides,
+          const [cssRes, jsRes] = await Promise.all([
+            fetch(`${baseUrl}${cssMatch[1]}`),
+            fetch(`${baseUrl}${jsMatch[1]}`),
+          ]);
+          if (!cssRes.ok || !jsRes.ok) {
+            throw new Error(
+              `Isolated editor asset fetch failed (css=${cssRes.status}, js=${jsRes.status})`,
+            );
+          }
+          const [cssText, jsText] = await Promise.all([cssRes.text(), jsRes.text()]);
+          if (cssText.length < 1000 || jsText.length < 10_000) {
+            throw new Error(
+              `Isolated editor produced suspiciously small bundle (css=${cssText.length}, js=${jsText.length})`,
+            );
+          }
         },
-        null,
-        2,
-      )}\n`,
-    );
+        catch: (cause) =>
+          new ReleaseValidationError({
+            detail: cause instanceof Error ? cause.message : String(cause),
+          }),
+      });
+    }),
+  );
+});
 
-    const install = await runCmd(["bun", "install"], cliHostDir);
-    if (install.code !== 0) {
-      throw new Error(`Isolated CLI bun install failed:\n${install.stdout}\n${install.stderr}`);
-    }
+const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplates")(function* (
+  entries: readonly ReleaseManifestEntry[],
+) {
+  yield* withTempDir("takten-verify-cli-", (tempDir) =>
+    Effect.gen(function* () {
+      const cliHostDir = join(tempDir, "cli-host");
+      mkdirSync(cliHostDir, { recursive: true });
 
-    const taktenBin = join(cliHostDir, "node_modules/.bin/takten");
-    if (!existsSync(taktenBin)) {
-      throw new Error(`Missing installed bin at ${taktenBin}`);
-    }
+      const overrides: Record<string, string> = {};
+      for (const entry of entries) {
+        overrides[entry.name] = `file:${resolve(REPO_ROOT, entry.tarball)}`;
+      }
 
-    const verRes = await runCmd([taktenBin, "--version"], cliHostDir);
-    if (verRes.code !== 0) {
-      throw new Error(`takten --version failed:\n${verRes.stdout}\n${verRes.stderr}`);
-    }
-
-    for (const template of ["blank", "action-2d", "fullstack-rpc"] as const) {
-      const projectDir = join(tempDir, `game-${template}`);
-      const newRes = await runCmd(
-        [taktenBin, "new", projectDir, "--template", template],
-        cliHostDir,
+      writeFileSync(
+        join(cliHostDir, "package.json"),
+        `${JSON.stringify(
+          {
+            name: "isolated-cli-consumer",
+            private: true,
+            type: "module",
+            devDependencies: {
+              takten: overrides["takten"]!,
+            },
+            overrides,
+          },
+          null,
+          2,
+        )}\n`,
       );
-      if (newRes.code !== 0) {
-        throw new Error(
-          `takten new --template ${template} failed:\n${newRes.stdout}\n${newRes.stderr}`,
-        );
+
+      yield* runCommandOrFail(["bun", "install"], "Isolated CLI bun install failed", {
+        cwd: cliHostDir,
+      });
+
+      const taktenBin = join(cliHostDir, "node_modules/.bin/takten");
+      if (!existsSync(taktenBin)) {
+        return yield* new ReleaseValidationError({
+          detail: `Missing installed bin at ${taktenBin}`,
+        });
       }
 
-      for (const args of [
-        ["types", projectDir],
-        ["types", projectDir, "--check"],
-        ["check", projectDir],
-        ["build", projectDir, "--target", "web"],
-      ]) {
-        const res = await runCmd([taktenBin, ...args], cliHostDir);
-        if (res.code !== 0) {
-          throw new Error(
-            `takten ${args.join(" ")} failed for template ${template}:\n${res.stdout}\n${res.stderr}`,
+      yield* runCommandOrFail([taktenBin, "--version"], "takten --version failed", {
+        cwd: cliHostDir,
+      });
+
+      // Verify all 3 isolated templates in parallel.
+      yield* Effect.forEach(
+        ["blank", "action-2d", "fullstack-rpc"] as const,
+        Effect.fn("release.verify.template")(function* (template) {
+          const projectDir = join(tempDir, `game-${template}`);
+          yield* runCommandOrFail(
+            [taktenBin, "new", projectDir, "--template", template],
+            `takten new --template ${template} failed`,
+            { cwd: cliHostDir },
           );
-        }
-      }
 
-      if (!existsSync(join(projectDir, "dist/web/index.html"))) {
-        throw new Error(`Missing dist/web/index.html after build for template ${template}`);
-      }
+          for (const args of [
+            ["types", projectDir],
+            ["types", projectDir, "--check"],
+            ["check", projectDir],
+            ["build", projectDir, "--target", "web"],
+          ] as const) {
+            yield* runCommandOrFail(
+              [taktenBin, ...args],
+              `takten ${args.join(" ")} failed for template ${template}`,
+              { cwd: cliHostDir },
+            );
+          }
 
-      if (template === "action-2d") {
-        await verifyIsolatedEditorBundle(taktenBin, cliHostDir, projectDir);
-      }
-    }
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
-}
+          if (!existsSync(join(projectDir, "dist/web/index.html"))) {
+            return yield* new ReleaseValidationError({
+              detail: `Missing dist/web/index.html after build for template ${template}`,
+            });
+          }
 
-async function main() {
+          if (template === "action-2d") {
+            yield* verifyIsolatedEditorBundle(taktenBin, cliHostDir, projectDir);
+          }
+        }),
+        { concurrency: 3 },
+      );
+    }),
+  );
+});
+
+const runVerify = Effect.fn("release.verify")(function* (argv: readonly string[]) {
   const startMs = Date.now();
-  const argv = Bun.argv.slice(2);
+  const concurrency = parseConcurrencyArg(argv, defaultConcurrency(8, 4));
   const paths = resolveReleasePaths(argv);
   if (!existsSync(paths.manifestPath)) {
-    throw new Error(`Missing ${paths.manifestPath}. Run \`bun run release:pack\` first.`);
+    return yield* new ReleaseValidationError({
+      detail: `Missing ${paths.manifestPath}. Run \`bun run release:pack\` first.`,
+    });
   }
 
   const manifest = JSON.parse(readFileSync(paths.manifestPath, "utf8")) as ReleaseManifest;
@@ -497,10 +590,12 @@ async function main() {
   if (entriesToVerify.length !== selected.length) {
     const present = new Set(entriesToVerify.map((e) => e.name));
     const missing = selected.filter((p) => !present.has(p.name)).map((p) => p.name);
-    throw new Error(`Manifest does not contain packed tarballs for: ${missing.join(", ")}`);
+    return yield* new ReleaseValidationError({
+      detail: `Manifest does not contain packed tarballs for: ${missing.join(", ")}`,
+    });
   }
 
-  await Promise.all(entriesToVerify.map(verifyTarball));
+  yield* Effect.forEach(entriesToVerify, verifyTarball, { concurrency });
   console.log(
     `Verified ${entriesToVerify.length} tarball(s) (publint + contents + manifest checks).`,
   );
@@ -513,20 +608,45 @@ async function main() {
     "@takten/core",
     "@takten/ui",
   ].every((name) => manifestByName.has(name));
-  if (hasCoreStack) {
-    await verifyNodeAndTscConsumer(manifestByName);
-    console.log("Verified Node.js ESM execution and tsc (NodeNext + Bundler) consumer builds.");
-  }
+  const runIsolatedCli = manifest.packages.length === 59 && selection === undefined;
 
-  if (manifest.packages.length === 59 && selection === undefined) {
-    await verifyIsolatedCliTemplates(manifest.packages);
-    console.log(
-      "Verified isolated /tmp takten CLI (new/types/check/build across 3 templates + @takten/editor client/CSS server boot).",
+  const consumerTasks: Array<
+    Effect.Effect<void, unknown, ChildProcessSpawner.ChildProcessSpawner>
+  > = [];
+  if (hasCoreStack) {
+    consumerTasks.push(
+      verifyNodeAndTscConsumer(manifestByName).pipe(
+        Effect.tap(() =>
+          Effect.sync(() =>
+            console.log(
+              "Verified Node.js ESM execution and tsc (NodeNext + Bundler) consumer builds.",
+            ),
+          ),
+        ),
+      ),
     );
+  }
+  if (runIsolatedCli) {
+    consumerTasks.push(
+      verifyIsolatedCliTemplates(manifest.packages).pipe(
+        Effect.tap(() =>
+          Effect.sync(() =>
+            console.log(
+              "Verified isolated /tmp takten CLI (new/types/check/build across 3 templates + @takten/editor client/CSS server boot).",
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+  if (consumerTasks.length > 0) {
+    yield* Effect.all(consumerTasks, { concurrency: 2 });
   }
 
   const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(2);
   console.log(`release:verify passed in ${elapsedSec}s.`);
-}
+});
 
-await main();
+if (import.meta.main) {
+  runVerify(Bun.argv.slice(2)).pipe(Effect.provide(BunServices.layer), BunRuntime.runMain);
+}
