@@ -1,9 +1,15 @@
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { Effect, Schema, type SchemaIssue } from "effect";
+
+import {
+  ContainedPathError,
+  ensureSafeEngineDirEffect,
+  writeEngineFileAtomicEffect,
+} from "../containedFs";
 
 import type {
   CustomServiceConfig,
@@ -237,6 +243,26 @@ export const verifyInitSqlFile = (
     });
   });
 
+function mapContainedErrorToServices(
+  error: ContainedPathError,
+  defaultReason: "symlink-path" | "not-regular-file",
+): ServicesSecurityError {
+  const reason =
+    error.reason === "symlink-path"
+      ? "symlink-path"
+      : error.reason === "outside-root"
+        ? "outside-project"
+        : error.reason === "not-a-file" || error.reason === "not-a-directory"
+          ? "not-regular-file"
+          : defaultReason;
+  return new ServicesSecurityError({
+    reason,
+    target: error.target,
+    details: error.details,
+    message: `[services] ${error.details} (${error.target})`,
+  });
+}
+
 /**
  * Ensures `<projectRealPath>/.takten` is a real directory inside the project (never a symlink)
  * and contains a `.gitignore` ignoring generated state/secrets.
@@ -244,84 +270,9 @@ export const verifyInitSqlFile = (
 export const ensureEngineDirSafe = (
   projectRealPath: string,
 ): Effect.Effect<string, ServicesSecurityError> =>
-  Effect.tryPromise({
-    try: async () => {
-      const engineDir = join(projectRealPath, ".takten");
-      try {
-        const info = await lstat(engineDir);
-        if (info.isSymbolicLink()) {
-          throw new ServicesSecurityError({
-            reason: "symlink-path",
-            target: engineDir,
-            details: ".takten is a symbolic link",
-            message: `[services] refusing to write into symlinked ".takten" directory at ${engineDir}`,
-          });
-        }
-        if (!info.isDirectory()) {
-          throw new ServicesSecurityError({
-            reason: "not-regular-file",
-            target: engineDir,
-            details: ".takten exists and is not a directory",
-            message: `[services] "${engineDir}" exists and is not a directory`,
-          });
-        }
-      } catch (error) {
-        if (error instanceof ServicesSecurityError) throw error;
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        await mkdir(engineDir, { mode: 0o700 });
-      }
-      const realEngineDir = await realpath(engineDir);
-      if (!realEngineDir.startsWith(`${projectRealPath}${sep}`)) {
-        throw new ServicesSecurityError({
-          reason: "outside-project",
-          target: engineDir,
-          details: `resolved .takten directory "${realEngineDir}" escapes project root`,
-          message: `[services] ".takten" resolves outside project root`,
-        });
-      }
-      // Ensure `.takten/.gitignore` exists (without following symlinks).
-      const gitignorePath = join(realEngineDir, ".gitignore");
-      try {
-        const giInfo = await lstat(gitignorePath);
-        if (giInfo.isSymbolicLink()) {
-          throw new ServicesSecurityError({
-            reason: "symlink-path",
-            target: gitignorePath,
-            details: ".takten/.gitignore is a symbolic link",
-            message: `[services] refusing symlinked "${gitignorePath}"`,
-          });
-        }
-      } catch (error) {
-        if (error instanceof ServicesSecurityError) throw error;
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          const handle = await open(
-            gitignorePath,
-            fsConstants.O_WRONLY |
-              fsConstants.O_CREAT |
-              fsConstants.O_EXCL |
-              fsConstants.O_NOFOLLOW,
-            0o644,
-          );
-          try {
-            await handle.writeFile("*\n", "utf8");
-            await handle.sync();
-          } finally {
-            await handle.close();
-          }
-        }
-      }
-      return realEngineDir;
-    },
-    catch: (error) =>
-      error instanceof ServicesSecurityError
-        ? error
-        : new ServicesSecurityError({
-            reason: "symlink-path",
-            target: join(projectRealPath, ".takten"),
-            details: error instanceof Error ? error.message : String(error),
-            message: `[services] failed to verify .takten directory: ${error instanceof Error ? error.message : String(error)}`,
-          }),
-  });
+  ensureSafeEngineDirEffect(projectRealPath).pipe(
+    Effect.mapError((error) => mapContainedErrorToServices(error, "symlink-path")),
+  );
 
 /**
  * Atomically writes a file inside verified `<projectRealPath>/.takten` using `O_CREAT | O_EXCL | O_NOFOLLOW`,
@@ -333,64 +284,8 @@ export const writeEngineFileAtomic = (
   content: string,
   mode: number,
 ): Effect.Effect<string, ServicesSecurityError> =>
-  Effect.uninterruptible(
-    Effect.gen(function* () {
-      const engineDir = yield* ensureEngineDirSafe(projectRealPath);
-      return yield* Effect.tryPromise({
-        try: async () => {
-          const target = join(engineDir, fileName);
-          try {
-            const existing = await lstat(target);
-            if (existing.isSymbolicLink()) {
-              throw new ServicesSecurityError({
-                reason: "symlink-path",
-                target,
-                details: `"${fileName}" is a symbolic link`,
-                message: `[services] refusing to overwrite symlink "${target}"`,
-              });
-            }
-          } catch (error) {
-            if (error instanceof ServicesSecurityError) throw error;
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          }
-
-          const tempName = `.${fileName}.${process.pid}.${crypto.randomUUID()}.tmp`;
-          const tempPath = join(engineDir, tempName);
-          const flags =
-            fsConstants.O_WRONLY |
-            fsConstants.O_CREAT |
-            fsConstants.O_EXCL |
-            (fsConstants.O_NOFOLLOW ?? 0);
-          const handle = await open(tempPath, flags, mode);
-          try {
-            await handle.writeFile(content, "utf8");
-            await handle.sync();
-          } catch (writeError) {
-            await handle.close().catch(() => {});
-            await unlink(tempPath).catch(() => {});
-            throw writeError;
-          }
-          await handle.close();
-
-          try {
-            await rename(tempPath, target);
-          } catch (renameError) {
-            await unlink(tempPath).catch(() => {});
-            throw renameError;
-          }
-          return target;
-        },
-        catch: (error) =>
-          error instanceof ServicesSecurityError
-            ? error
-            : new ServicesSecurityError({
-                reason: "not-regular-file",
-                target: join(engineDir, fileName),
-                details: error instanceof Error ? error.message : String(error),
-                message: `[services] failed to write "${fileName}": ${error instanceof Error ? error.message : String(error)}`,
-              }),
-      });
-    }),
+  writeEngineFileAtomicEffect(projectRealPath, fileName, content, { mode }).pipe(
+    Effect.mapError((error) => mapContainedErrorToServices(error, "not-regular-file")),
   );
 
 /**

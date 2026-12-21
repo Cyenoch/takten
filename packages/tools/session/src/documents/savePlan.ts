@@ -1,0 +1,778 @@
+import {
+  CommandError,
+  dataEqual,
+  type ContentTarget,
+  type DataRoot,
+  type DocumentOp,
+} from "@takten/commands";
+import {
+  DocumentError,
+  normalizeDocument,
+  resolveDocument,
+  type SourceDocument,
+} from "@takten/scene";
+import { FileChangedError } from "@takten/tools-host";
+
+import { planSafeSave } from "../contentReferences";
+import { UnreadableError } from "../files";
+import { changesBetween, withWritten, type Content } from "../merge";
+import {
+  assertNoLiveUncommittedReferences,
+  checkTargetsRemovable,
+  readLiveDiskSnapshotForCommit,
+  revalidateCommitCriticalSection,
+} from "./commitGuards";
+import { conflictOf, everyFile, readDisk, takeOver } from "./diskSync";
+import {
+  changedMeanwhile,
+  DISK,
+  hashTextSha256,
+  inAnyOrder,
+  isAuthoringDocument,
+  isDataFile,
+  kindOf,
+  ManagedInSourceEditError,
+  ManagedSourceConflictError,
+  ManagedVisualDirtyError,
+  messageOf,
+  NotSavedError,
+  parseText,
+  readTextWithIdentity,
+  serializeContent,
+  UNREAD,
+  type DocumentsContext,
+  type FileRecord,
+  type SaveCommitGuard,
+  type SaveManagedSourceOptions,
+  type SaveManagedSourceResult,
+} from "./types";
+
+/**
+ * Writes every changed document, except those in conflict, for which it throws at the end.
+ */
+export async function saveAllCore(ctx: DocumentsContext): Promise<void> {
+  const hasTargetKinds = (ctx.authoring.dataKinds ?? []).some(
+    (kind) => kind.definedTargets !== undefined,
+  );
+  for (let isDone = false; !isDone;) {
+    ctx.assertNoTransaction();
+    const state = ctx.getState();
+    const asked = state.conflicts.map(({ file }) => file);
+    const opened = ctx.getClosed().length > 0 || hasTargetKinds ? everyFile(ctx) : [];
+    takeOver(ctx, readDisk(ctx, [...new Set([...state.unsaved, ...asked, ...opened])]));
+    const { unsaved, conflicts } = ctx.getState();
+    const open = new Set(conflicts.map(({ file }) => file));
+    const ready = unsaved.filter((file) => !open.has(file));
+
+    if (ready.length > 0) {
+      const pendingWrites = new Map<string, Content | undefined>();
+      const removedFiles: string[] = [];
+      for (const file of ready) {
+        const content = ctx.content(file);
+        pendingWrites.set(file, content);
+        if (content === undefined) removedFiles.push(file);
+      }
+      assertNoLiveUncommittedReferences(ctx, pendingWrites, removedFiles);
+      if (hasTargetKinds) {
+        const frozenAppliedDisk = new Map<string, string | null>();
+        for (const record of ctx.records.values()) {
+          frozenAppliedDisk.set(record.diskPath, record.text);
+        }
+        const plan = planSafeSave({
+          diskSnapshot: ctx.saved(),
+          pendingWrites,
+          registry: ctx.authoring.registry,
+          kindOf: (file) => kindOf(ctx.authoring, file),
+        });
+        if (plan.removedTargets.length > 0 || plan.addedTargets.length > 0) {
+          if (plan.removedTargets.length > 0) {
+            if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
+            const decision = checkTargetsRemovable(
+              ctx,
+              "cannot save",
+              plan.removedTargets,
+              plan.removedTargets,
+              ctx.allowedIncompleteTargets,
+            );
+            if (!decision.ok) {
+              throw new CommandError({
+                code: "NOT_ALLOWED",
+                message: decision.reason ?? "cannot save: target removal preconditions not met",
+                issues: decision.issues ?? [],
+              });
+            }
+          }
+          await executeSavePlan(ctx, plan, frozenAppliedDisk, {
+            pendingWrites,
+            removedFiles,
+            actionLabel: "cannot save",
+          });
+          const refused = unsaved.filter((file) => open.has(file));
+          if (refused.length > 0) throw new NotSavedError(refused);
+          return;
+        }
+      }
+    }
+
+    const targets = new Map<FileRecord, Content | undefined>();
+    const plainPending = new Map<string, Content | undefined>();
+    const plainRemoved: string[] = [];
+    for (const file of ready) {
+      const record = ctx.ensureRecord(file);
+      ctx.agree(record, record.disk);
+      const content = ctx.content(file);
+      targets.set(record, content);
+      plainPending.set(file, content);
+      if (content === undefined) plainRemoved.push(file);
+    }
+    const errors: unknown[] = [];
+    const plainBeforeSwap =
+      ready.length > 0
+        ? (targetFile: string) =>
+            revalidateCommitCriticalSection(
+              ctx,
+              plainPending,
+              plainRemoved,
+              [],
+              "cannot save",
+              undefined,
+              targetFile,
+            )
+        : undefined;
+    isDone = await writePlainTargets(ctx, targets, errors, plainBeforeSwap);
+    if (errors.length > 0) throw new AggregateError(errors, errors.map(String).join("\n"));
+    const refused = unsaved.filter((file) => open.has(file));
+    if (isDone && refused.length > 0) throw new NotSavedError(refused);
+  }
+}
+
+/**
+ * Single-file managed source commit core.
+ */
+export async function saveManagedSourceCore(
+  ctx: DocumentsContext,
+  file: string,
+  rawText: string,
+  expectedDiskHash: string | null,
+  options?: SaveManagedSourceOptions,
+): Promise<SaveManagedSourceResult> {
+  ctx.assertNoTransaction();
+  if (!isAuthoringDocument(ctx.authoring, file)) {
+    throw new CommandError({
+      code: "NOT_ALLOWED",
+      message: `${file} is not a managed document`,
+      issues: [{ file, path: "", message: "not a managed document" }],
+    });
+  }
+  ctx.syncVisualOwnership([file]);
+  const currentOwner = ctx.getManagedOwner(file);
+  if (currentOwner.mode === "visual") {
+    throw new ManagedVisualDirtyError(file);
+  }
+  if (
+    currentOwner.mode === "source" &&
+    options?.ownerSessionId !== undefined &&
+    currentOwner.ownerSessionId !== options.ownerSessionId
+  ) {
+    throw new CommandError({
+      code: "NOT_ALLOWED",
+      message: `${file} is locked by another source editing session`,
+      issues: [{ file, path: "", message: "locked by another source session" }],
+    });
+  }
+
+  // Refresh disk view without writing or touching other unsaved visual documents.
+  takeOver(ctx, readDisk(ctx, everyFile(ctx)));
+  const record = ctx.ensureRecord(file);
+  const diskText = record.text;
+  if (diskText !== null && diskText.startsWith(UNREAD)) {
+    throw new CommandError({
+      code: "NOT_ALLOWED",
+      message: `${file}: ${diskText.slice(1)}`,
+      issues: [{ file, path: "", message: diskText.slice(1) }],
+    });
+  }
+  const actualDiskHash =
+    diskText === null
+      ? null
+      : (ctx.project.rawMetaOf(record.diskPath)?.rawSha256 ?? hashTextSha256(diskText));
+  if (expectedDiskHash !== actualDiskHash) {
+    throw new ManagedSourceConflictError(file, diskText, actualDiskHash);
+  }
+
+  // Parse & validate raw text against document / data kind schema.
+  let parsed: Content;
+  try {
+    parsed = parseText(ctx.authoring, file, rawText);
+    const kind = kindOf(ctx.authoring, file);
+    if (kind) {
+      parsed = kind.normalize(parsed as DataRoot, file);
+    } else {
+      parsed = normalizeDocument(parsed as SourceDocument, file, ctx.authoring.registry);
+      const nextDocs = new Map(ctx.saved().documents);
+      nextDocs.set(file, parsed as SourceDocument);
+      const resolved = resolveDocument(nextDocs, ctx.authoring.registry, file);
+      const errors = resolved.diagnostics.filter((d) => d.file === file && d.severity === "error");
+      if (errors.length > 0) {
+        throw new DocumentError({ issues: errors });
+      }
+    }
+  } catch (error) {
+    if (error instanceof DocumentError) {
+      throw new CommandError({
+        code: "INVALID_DOCUMENT",
+        message: `${file}: ${error.message}`,
+        issues: error.issues,
+      });
+    }
+    throw error;
+  }
+
+  const normalizedText = serializeContent(ctx.authoring, file, parsed);
+  const pendingWrites = new Map<string, Content | undefined>([[file, parsed]]);
+  const allowSupersededManaged =
+    options?.ownerSessionId !== undefined && options.docVersion !== undefined
+      ? {
+          file,
+          ownerSessionId: options.ownerSessionId,
+          savedVersion: options.docVersion,
+        }
+      : undefined;
+  assertNoLiveUncommittedReferences(ctx, pendingWrites, [], {
+    ...(allowSupersededManaged !== undefined ? { allowSupersededManaged } : {}),
+    checkOrphanPrefabOverrides: true,
+  });
+
+  const commitRecheck = () =>
+    revalidateCommitCriticalSection(
+      ctx,
+      pendingWrites,
+      [],
+      [],
+      "cannot save",
+      allowSupersededManaged,
+      undefined,
+      true,
+    );
+
+  const hasTargetKinds = (ctx.authoring.dataKinds ?? []).some(
+    (kind) => kind.definedTargets !== undefined,
+  );
+
+  if (hasTargetKinds) {
+    const frozenAppliedDisk = new Map<string, string | null>();
+    for (const rec of ctx.records.values()) {
+      frozenAppliedDisk.set(rec.diskPath, rec.text);
+    }
+    const plan = planSafeSave({
+      diskSnapshot: ctx.saved(),
+      pendingWrites,
+      registry: ctx.authoring.registry,
+      kindOf: (f) => kindOf(ctx.authoring, f),
+    });
+    if (plan.removedTargets.length > 0 || plan.addedTargets.length > 0) {
+      if (plan.removedTargets.length > 0) {
+        if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
+        const decision = checkTargetsRemovable(
+          ctx,
+          "cannot save",
+          plan.removedTargets,
+          plan.removedTargets,
+        );
+        if (!decision.ok) {
+          throw new CommandError({
+            code: "NOT_ALLOWED",
+            message: decision.reason ?? "cannot save: target removal preconditions not met",
+            issues: decision.issues ?? [],
+          });
+        }
+      }
+      await executeSavePlan(ctx, plan, frozenAppliedDisk, {
+        pendingWrites,
+        removedFiles: [],
+        actionLabel: "cannot save",
+        ...(allowSupersededManaged !== undefined ? { allowSupersededManaged } : {}),
+        checkOrphanPrefabOverrides: true,
+      });
+    } else {
+      await writeSingleManagedFile(ctx, record, parsed, normalizedText, commitRecheck);
+    }
+  } else {
+    await writeSingleManagedFile(ctx, record, parsed, normalizedText, commitRecheck);
+  }
+
+  // Sync ONLY `file` into the live session so visual views see the newly saved state without
+  // touching any other unsaved visual documents.
+  if (!dataEqual(ctx.content(file), parsed)) {
+    ctx.session.run("document.write", ctx.writing(file, parsed), DISK);
+  }
+  const synced = ctx.content(file) ?? parsed;
+  ctx.texts.set(synced, normalizedText);
+  record.text = normalizedText;
+  record.identity = ctx.project.identityOf(record.diskPath);
+  record.disk = synced;
+  record.theirs = synced;
+  record.base = synced;
+  record.issues = [];
+  record.failure = undefined;
+  record.step = ctx.session.history.at(-1)?.id ?? -1;
+  ctx.invalidateState();
+
+  // Retain `source` write ownership until explicit handoff / close, preserving any newer
+  // monotonic `docVersion` that arrived while disk I/O was in flight.
+  if (options?.ownerSessionId !== undefined) {
+    ctx.retainSourceOwnershipAfterSave(file, options.ownerSessionId, options.docVersion);
+  }
+
+  return {
+    file,
+    normalizedText,
+    baseHash: ctx.project.rawMetaOf(record.diskPath)?.rawSha256 ?? hashTextSha256(normalizedText),
+  };
+}
+
+/**
+ * Atomically deletes one or more managed documents (`.scene`, `.prefab`, `.csv`, `.messages`)
+ * through `planSafeSave` + `checkTargetsRemovable` + `executeSavePlan`, preserving unrelated
+ * unsaved visual documents.
+ */
+export async function deleteManagedFilesCore(
+  ctx: DocumentsContext,
+  files: readonly string[],
+): Promise<void> {
+  ctx.assertNoTransaction();
+  const sorted = [...new Set(files)].sort();
+  if (sorted.length === 0) return;
+  for (const file of sorted) {
+    if (!isAuthoringDocument(ctx.authoring, file)) {
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: `${file} is not a managed document`,
+        issues: [{ file, path: "", message: "not a managed document" }],
+      });
+    }
+  }
+  takeOver(ctx, readDisk(ctx, everyFile(ctx)));
+  ctx.syncVisualOwnership(sorted);
+  for (const file of sorted) {
+    const ownerMsg = ctx.sessionDisk.ownerOf?.(file);
+    if (ownerMsg !== undefined) {
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: `cannot delete ${file}: ${ownerMsg}`,
+        issues: [{ file, path: "", message: ownerMsg }],
+      });
+    }
+    const owner = ctx.getManagedOwner(file);
+    if (owner.mode === "visual") {
+      throw new CommandError({
+        code: "UNSAVED_FILE",
+        message: `save ${file} first`,
+        issues: [{ file, path: "", message: "has unsaved visual edits" }],
+      });
+    }
+    if (owner.mode === "source") {
+      throw new ManagedInSourceEditError(file, owner.ownerSessionId);
+    }
+    const conflict = conflictOf(ctx, file);
+    if (conflict !== null) {
+      throw new CommandError({
+        code: "CONFLICT",
+        message: `${file} has an unanswered conflict`,
+        issues: conflict.issues,
+      });
+    }
+  }
+
+  const pendingWrites = new Map<string, Content | undefined>(
+    sorted.map((file) => [file, undefined]),
+  );
+  assertNoLiveUncommittedReferences(ctx, pendingWrites, sorted);
+
+  const frozenAppliedDisk = new Map<string, string | null>();
+  for (const rec of ctx.records.values()) {
+    frozenAppliedDisk.set(rec.diskPath, rec.text);
+  }
+  const plan = planSafeSave({
+    diskSnapshot: ctx.saved(),
+    pendingWrites,
+    registry: ctx.authoring.registry,
+    kindOf: (f) => kindOf(ctx.authoring, f),
+  });
+  if (plan.removedTargets.length > 0) {
+    if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
+    const decision = checkTargetsRemovable(
+      ctx,
+      "cannot delete",
+      plan.removedTargets,
+      plan.removedTargets,
+    );
+    if (!decision.ok) {
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: decision.reason ?? "cannot delete: target removal preconditions not met",
+        issues: decision.issues ?? [],
+      });
+    }
+  }
+  await executeSavePlan(ctx, plan, frozenAppliedDisk, {
+    pendingWrites,
+    removedFiles: sorted,
+    actionLabel: "cannot delete",
+  });
+
+  const inMemory = sorted.filter((file) => ctx.content(file) !== undefined);
+  if (inMemory.length > 0) {
+    const tx = ctx.session.begin(DISK, "document.write");
+    try {
+      const refused = inAnyOrder(inMemory, (file) =>
+        tx.run("document.write", ctx.writing(file, undefined)),
+      );
+      if (refused.size > 0) {
+        const firstErr = refused.values().next().value;
+        if (firstErr) throw firstErr;
+      }
+      tx.commit();
+    } catch (error) {
+      if (tx.open) tx.bail();
+      throw error;
+    }
+  }
+  const latestStep = ctx.session.history.at(-1)?.id ?? -1;
+  for (const file of sorted) {
+    const rec = ctx.bySession.get(file);
+    if (rec) {
+      rec.text = null;
+      rec.identity = null;
+      rec.disk = undefined;
+      rec.theirs = undefined;
+      rec.base = undefined;
+      rec.issues = [];
+      rec.failure = undefined;
+      rec.step = latestStep;
+    }
+    ctx.deleteManagedOwner(file);
+  }
+  ctx.invalidateState();
+}
+
+export async function writeSingleManagedFile(
+  ctx: DocumentsContext,
+  record: FileRecord,
+  parsed: Content,
+  normalizedText: string,
+  beforeSwap?: () => Promise<void> | void,
+): Promise<void> {
+  try {
+    if (normalizedText !== record.text) {
+      await ctx.project.write(
+        record.diskPath,
+        normalizedText,
+        record.text,
+        beforeSwap ? { beforeSwap } : undefined,
+      );
+    } else if (beforeSwap) {
+      await beforeSwap();
+    }
+  } catch (error) {
+    if (error instanceof FileChangedError) {
+      let cleanText: string | null = null;
+      let diskHash: string | null = null;
+      try {
+        const snapshot = ctx.project.readRawSnapshot(record.diskPath);
+        if (snapshot !== null) {
+          cleanText = snapshot.text;
+          diskHash = snapshot.rawSha256;
+        }
+      } catch (readError) {
+        if (!(readError instanceof UnreadableError)) throw readError;
+      }
+      throw new ManagedSourceConflictError(record.sessionPath, cleanText, diskHash);
+    }
+    if (error instanceof UnreadableError) {
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: error.message,
+        issues: [{ file: record.sessionPath, path: "", message: error.reason }],
+      });
+    }
+    record.failure = messageOf(error);
+    ctx.invalidateState();
+    throw error;
+  }
+  ctx.texts.set(parsed, normalizedText);
+  record.text = normalizedText;
+  record.identity = readTextWithIdentity(ctx.project, record.diskPath).identity;
+  record.disk = parsed;
+  record.theirs = parsed;
+  record.base = parsed;
+  record.issues = [];
+  record.failure = undefined;
+  ctx.invalidateState();
+}
+
+/**
+ * Executes a pre-validated multi-step save plan inside the write lock, advancing `appliedDisk`
+ * (frozen from the exact `this.records` used to build `plan`) after each step and re-checking
+ * source hashes + all potential referencing files against `appliedDisk` immediately before the
+ * atomic swap of any step that removes keys/rows.
+ */
+export async function executeSavePlan(
+  ctx: DocumentsContext,
+  plan: ReturnType<typeof planSafeSave>,
+  appliedDisk: Map<string, string | null>,
+  commitGuard?: SaveCommitGuard,
+): Promise<void> {
+  const last = ctx.session.history.at(-1)?.id ?? -1;
+  const steppedDiskPaths = new Set<string>();
+
+  const origMeta = new Map<
+    string,
+    {
+      readonly record: FileRecord;
+      readonly origDisk: Content | undefined;
+      readonly step: number;
+    }
+  >();
+  for (const step of plan.steps) {
+    if (origMeta.has(step.file)) continue;
+    const record = ctx.ensureRecord(step.file);
+    ctx.agree(record, record.disk);
+    origMeta.set(step.file, {
+      record,
+      origDisk: record.disk,
+      step: last,
+    });
+  }
+
+  const verifyCodeGuardBeforeDeletion = (targets: readonly ContentTarget[]) => {
+    if (!ctx.codeGuard) {
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message:
+          "cannot complete deletion step: code reference coverage is unavailable (no LSP code guard attached)",
+      });
+    }
+    const recheck = ctx.codeGuard.checkCodeReferences({
+      targets,
+      skipManagedFiles: true,
+      allowIncompleteCoverageTargets: ctx.allowedIncompleteTargets,
+    });
+    if (!recheck.ok) {
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: recheck.reason ?? "cannot complete deletion step: source files changed on disk",
+        issues: recheck.issues ?? [],
+      });
+    }
+  };
+
+  for (const step of plan.steps) {
+    const meta = origMeta.get(step.file)!;
+    const { record } = meta;
+    const expectedText = appliedDisk.get(record.diskPath) ?? null;
+    const known =
+      step.isFinal && record.theirs && dataEqual(step.content, record.theirs)
+        ? record.theirs
+        : step.content;
+    const nextText = known
+      ? (ctx.texts.get(known) ?? serializeContent(ctx.authoring, step.file, known))
+      : null;
+
+    const stepBeforeSwap = async () => {
+      if (commitGuard?.allowSupersededManaged !== undefined) {
+        const sup = commitGuard.allowSupersededManaged;
+        const ownerNow = ctx.getManagedOwner(sup.file);
+        if (ownerNow.mode === "visual") {
+          throw new ManagedVisualDirtyError(sup.file);
+        }
+        if (ownerNow.mode === "source" && ownerNow.ownerSessionId !== sup.ownerSessionId) {
+          throw new CommandError({
+            code: "NOT_ALLOWED",
+            message: `${sup.file} is locked by another source editing session`,
+            issues: [{ file: sup.file, path: "", message: "locked by another source session" }],
+          });
+        }
+      }
+
+      if (step.isDeletion && plan.removedTargets.length > 0 && ctx.prepareCodeGuard) {
+        await ctx.prepareCodeGuard();
+      }
+      if (step.isDeletion) {
+        verifyCodeGuardBeforeDeletion(plan.removedTargets);
+      }
+
+      const effectivePending =
+        commitGuard?.pendingWrites ??
+        new Map<string, Content | undefined>([[step.file, step.content]]);
+      const liveDisk = readLiveDiskSnapshotForCommit(ctx, effectivePending, {
+        currentTargetFile: step.file,
+        ...(step.isDeletion ? { expectedDiskTexts: appliedDisk } : {}),
+        steppedDiskPaths,
+        touchesRemovedOrPrefab: true,
+      });
+
+      if (commitGuard && (step.isDeletion || step.isFinal)) {
+        assertNoLiveUncommittedReferences(
+          ctx,
+          commitGuard.pendingWrites,
+          commitGuard.removedFiles,
+          {
+            liveDisk,
+            ...(commitGuard.allowSupersededManaged !== undefined
+              ? { allowSupersededManaged: commitGuard.allowSupersededManaged }
+              : {}),
+            ...(commitGuard.checkOrphanPrefabOverrides !== undefined
+              ? { checkOrphanPrefabOverrides: commitGuard.checkOrphanPrefabOverrides }
+              : {}),
+          },
+        );
+      }
+    };
+
+    try {
+      if (nextText !== expectedText) {
+        await ctx.project.write(
+          record.diskPath,
+          nextText,
+          expectedText,
+          step.isDeletion || (commitGuard && step.isFinal)
+            ? { beforeSwap: stepBeforeSwap }
+            : undefined,
+        );
+      } else if (step.isDeletion || (commitGuard && step.isFinal)) {
+        await stepBeforeSwap();
+      }
+    } catch (error) {
+      if (error instanceof FileChangedError) throw changedMeanwhile([step.file]);
+      if (error instanceof UnreadableError) {
+        throw new CommandError({
+          code: "NOT_ALLOWED",
+          message: error.message,
+          issues: [{ file: step.file, path: "", message: error.reason }],
+        });
+      }
+      if (error instanceof CommandError) throw error;
+      record.failure = messageOf(error);
+      ctx.invalidateState();
+      throw error;
+    }
+
+    appliedDisk.set(record.diskPath, nextText);
+    steppedDiskPaths.add(record.diskPath);
+    if (step.isFinal) {
+      const fullChanges = changesBetween(
+        step.file,
+        isDataFile(ctx.authoring, step.file),
+        meta.origDisk,
+        step.content,
+      );
+      const noteSaved = ctx.session.prepareSave(step.file, fullChanges);
+      markWritten(ctx, record, step.content, nextText, meta.step, fullChanges);
+      noteSaved();
+    } else {
+      if (step.content && nextText !== null) ctx.texts.set(step.content, nextText);
+      record.text = nextText;
+      record.identity = nextText === null ? null : ctx.project.identityOf(record.diskPath);
+      record.disk = step.content;
+      record.issues = [];
+      record.failure = undefined;
+      ctx.invalidateState();
+    }
+  }
+}
+
+/**
+ * Writes these files at their actual on-disk spelling. Whatever happens in the session meanwhile belongs to the next save.
+ * Returns false if somebody else has written one of them since it was read: it is left as it is.
+ */
+export async function writePlainTargets(
+  ctx: DocumentsContext,
+  contents: ReadonlyMap<FileRecord, Content | undefined>,
+  errors: unknown[] = [],
+  beforeSwap?: (sessionPath: string) => Promise<void> | void,
+): Promise<boolean> {
+  const last = ctx.session.history.at(-1)?.id ?? -1;
+  const work = [...contents].map(([record, content]) => {
+    const { text: expected, theirs, step, sessionPath, diskPath } = record;
+    const known = theirs && dataEqual(content, theirs) ? theirs : content;
+    const text = known
+      ? (ctx.texts.get(known) ?? serializeContent(ctx.authoring, sessionPath, known))
+      : null;
+    const isOurs = content === ctx.content(sessionPath);
+    const changes = changesBetween(
+      sessionPath,
+      isDataFile(ctx.authoring, sessionPath),
+      record.disk,
+      content,
+    );
+    return {
+      record,
+      path: diskPath,
+      content,
+      text,
+      expected,
+      step: isOurs ? last : step,
+      changes,
+      noteSaved: ctx.session.prepareSave(sessionPath, changes),
+    };
+  });
+  let isDone = true;
+  for (const { record, path, content, text, expected, step, changes, noteSaved } of work) {
+    const runBeforeSwap = beforeSwap ? () => beforeSwap(record.sessionPath) : undefined;
+    try {
+      if (text !== expected) {
+        await ctx.project.write(
+          path,
+          text,
+          expected,
+          runBeforeSwap ? { beforeSwap: runBeforeSwap } : undefined,
+        );
+      } else if (runBeforeSwap) {
+        await runBeforeSwap();
+      }
+    } catch (error) {
+      const isOther = error instanceof FileChangedError || error instanceof UnreadableError;
+      if (isOther) isDone = false;
+      else {
+        errors.push(error);
+        record.failure = messageOf(error);
+        ctx.invalidateState();
+      }
+      continue;
+    }
+    markWritten(ctx, record, content, text, step, changes);
+    noteSaved();
+  }
+  return isDone;
+}
+
+/** The same has changed in `base` as on disk: what else is open there stays open, also if it has only been since. */
+export function markWritten(
+  ctx: DocumentsContext,
+  record: FileRecord,
+  disk: Content | undefined,
+  text: string | null,
+  step: number,
+  changes: readonly DocumentOp[],
+): void {
+  const file = record.sessionPath;
+  const isData = isDataFile(ctx.authoring, file);
+  const beforeDisk = record.disk;
+  const beforeBase = record.base;
+  const isSettled = beforeBase === beforeDisk || dataEqual(ctx.content(file), disk);
+  const base = isSettled ? disk : withWritten(isData, beforeBase, disk, changes);
+  if (disk && text !== null) ctx.texts.set(disk, text);
+  record.text = text;
+  record.identity = text === null ? null : ctx.project.identityOf(record.diskPath);
+  record.disk = disk;
+  record.base = base;
+  record.step = step;
+  record.issues = [];
+  record.failure = undefined;
+  if (isSettled) record.gone = undefined;
+  if (text === null) record.diskPath = record.sessionPath;
+  ctx.invalidateState();
+  ctx.forget(record, changes);
+  ctx.syncVisualOwnership([file]);
+}

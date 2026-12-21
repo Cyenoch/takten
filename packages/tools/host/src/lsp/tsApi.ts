@@ -10,6 +10,7 @@ import type * as TsAst from "typescript/ast";
 import type * as TsAsync from "typescript/async";
 import type * as TsFs from "typescript/fs";
 
+import { createJsonRpcFrameReader, encodeJsonRpcFrame } from "./framing";
 import type { LspTransport } from "./transport";
 import { LspClosedError, LspExecutableError, LspTimeoutError } from "./types";
 
@@ -123,35 +124,18 @@ function writeJsonRpcError(sock: Socket, id: number, reason: string): void {
   // A client that is gone has nobody left to wait for the answer.
   if (sock.destroyed || sock.writableEnded) return;
   const body = JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32097, message: reason } });
-  sock.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+  sock.write(encodeJsonRpcFrame(body));
 }
 
 function createFrameReader(
   onFrame: (rawFrame: Buffer, bodyUtf8: string) => void,
   onMalformed: (detail: string) => void,
 ): (chunk: Buffer | string) => void {
-  let buffer: Buffer = Buffer.alloc(0);
-  return (chunk: Buffer | string) => {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    buffer = buffer.length === 0 ? buf : Buffer.concat([buffer, buf]);
-    while (true) {
-      const sep = buffer.indexOf("\r\n\r\n");
-      if (sep === -1) break;
-      const header = buffer.subarray(0, sep).toString("ascii");
-      const match = /Content-Length:\s*(\d+)/i.exec(header);
-      if (!match) {
-        onMalformed(`malformed Content-Length header on TS 7 API pipe: ${header}`);
-        return;
-      }
-      const length = Number(match[1]);
-      const end = sep + 4 + length;
-      if (buffer.length < end) break;
-      const rawFrame = buffer.subarray(0, end);
-      const bodyUtf8 = buffer.subarray(sep + 4, end).toString("utf8");
-      buffer = buffer.subarray(end);
-      onFrame(rawFrame, bodyUtf8);
-    }
-  };
+  return createJsonRpcFrameReader({
+    onFrame: (bodyUtf8, rawFrame) => onFrame(rawFrame, bodyUtf8),
+    onError: (_reason, detail) => onMalformed(`TS 7 API pipe framing error: ${detail}`),
+    abortOnError: true,
+  });
 }
 
 /** A JSON-RPC request (which has a `method` and a numeric `id`), or null for responses and notifications. */

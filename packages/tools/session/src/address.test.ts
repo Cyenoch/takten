@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Result, Schema } from "effect";
 
-import { findSession } from "./address";
+import { engineFile, findSession } from "./address";
 import { LoopbackUrl, loopbackOrigin } from "./loopback";
 
 const decodeLoopback = Schema.decodeUnknownResult(LoopbackUrl);
@@ -160,4 +160,14 @@ test("findSession does not follow HTTP redirects and accepts only HTTP 204", asy
     await decoy.stop(true);
     await target.stop(true);
   }
+});
+
+test("engineFile refuses a symlinked .takten/.gitignore without modifying the symlink target", async () => {
+  const outside = join(temp, "outside.txt");
+  await writeFile(outside, "untouched");
+  await mkdir(join(root, ".takten"), { recursive: true });
+  await symlink(outside, join(root, ".takten/.gitignore"));
+
+  await expect(engineFile(root, "session.json")).rejects.toThrow();
+  expect(await readFile(outside, "utf8")).toBe("untouched");
 });

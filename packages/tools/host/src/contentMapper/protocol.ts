@@ -1,8 +1,8 @@
+import { extractParamContract, parseMessage } from "@takten/i18n/compiler";
 import { Predicate, Schema } from "effect";
 
 import {
   BUILTIN_CONSTANT_UNIT_TYPES,
-  compareKeys,
   TS_IDENTIFIER,
   tsTypeOfParamKind,
   type IcuParamKind,
@@ -446,180 +446,17 @@ export function scanJsonObjectKeySpans(
 }
 
 // ---------------------------------------------------------------------------
-// ICU MessageFormat parser aligned with `packages/features/i18n/src/message.ts`
+// ICU MessageFormat contract extraction (delegated to single owner `@takten/i18n/compiler`)
 // ---------------------------------------------------------------------------
-
-const PLURAL_CATEGORIES = new Set(["zero", "one", "two", "few", "many", "other"]);
-
-const ICU_STYLES = {
-  number: new Set(["", "integer", "percent"]),
-  date: new Set(["", "short", "medium", "long"]),
-  time: new Set(["", "short", "medium"]),
-} as const;
 
 export type IcuMessageParamContract = Readonly<Record<string, IcuParamKind>>;
 
-type IcuPart =
-  | string
-  | { readonly kind: "text"; readonly name: string }
-  | { readonly kind: "number" | "date" | "time"; readonly name: string; readonly style: string }
-  | {
-      readonly kind: "plural" | "select";
-      readonly name: string;
-      readonly branches: ReadonlyMap<string, readonly IcuPart[]>;
-    }
-  | { readonly kind: "count"; readonly name: string };
-
-function mergeParamKind(a: IcuParamKind, b: IcuParamKind): IcuParamKind | undefined {
-  if (a === b) return a;
-  if (a === "text" && (b === "number" || b === "select")) return b;
-  if (b === "text" && (a === "number" || a === "select")) return a;
-  return undefined;
-}
-
-function parseIcuMessageAst(text: string): readonly IcuPart[] {
-  let at = 0;
-
-  const fail = (message: string): never => {
-    throw new Error(`${message} at character ${at + 1} of "${text}"`);
-  };
-  const skipSpace = () => {
-    while (at < text.length && /\s/.test(text.charAt(at))) at += 1;
-  };
-  const word = (what: string): string => {
-    skipSpace();
-    const found = /^[\w.=-]+/.exec(text.slice(at))?.[0] ?? fail(`expected ${what}`);
-    at += found.length;
-    skipSpace();
-    return found;
-  };
-  const expect = (char: string) => {
-    if (text.charAt(at) !== char) fail(`expected "${char}"`);
-    at += 1;
-  };
-
-  const body = (nested: boolean, count: string | undefined): readonly IcuPart[] => {
-    const parts: IcuPart[] = [];
-    let plain = "";
-    const flush = () => {
-      if (plain !== "") parts.push(plain);
-      plain = "";
-    };
-    while (at < text.length) {
-      const char = text.charAt(at);
-      const quoted = /^'([{}#])'/.exec(text.slice(at, at + 3))?.[1];
-      if (quoted !== undefined) {
-        plain += quoted;
-        at += 3;
-      } else if (char === "{") {
-        flush();
-        at += 1;
-        parts.push(argument(count));
-      } else if (char === "}") {
-        if (!nested) fail(`"}" without "{"; write '}' for the character`);
-        break;
-      } else if (char === "#" && count !== undefined) {
-        flush();
-        at += 1;
-        parts.push({ kind: "count", name: count });
-      } else {
-        plain += char;
-        at += 1;
-      }
-    }
-    flush();
-    return parts;
-  };
-
-  const argument = (count: string | undefined): IcuPart => {
-    const name = word("a parameter name");
-    if (text.charAt(at) === "}") {
-      at += 1;
-      return { kind: "text", name };
-    }
-    expect(",");
-    const kind = word("a kind");
-    if (kind === "number" || kind === "date" || kind === "time") {
-      let style = "";
-      if (text.charAt(at) === ",") {
-        at += 1;
-        style = word("a style");
-        if (!ICU_STYLES[kind].has(style)) {
-          const known = [...ICU_STYLES[kind]].filter((s) => s !== "").join(", ");
-          fail(`unknown ${kind} style "${style}"; known: ${known}`);
-        }
-      }
-      expect("}");
-      return { kind, name, style };
-    }
-    if (kind !== "plural" && kind !== "select") {
-      return fail(`unknown kind "${kind}"; known: number, date, time, plural, select`);
-    }
-    expect(",");
-    const branches = new Map<string, readonly IcuPart[]>();
-    skipSpace();
-    while (text.charAt(at) !== "}") {
-      const selector = word("a branch name");
-      if (kind === "plural" && !PLURAL_CATEGORIES.has(selector) && !/^=\d+$/.test(selector)) {
-        fail(
-          `"${selector}" is not a plural branch; known: =<number>, ${[...PLURAL_CATEGORIES].join(", ")}`,
-        );
-      }
-      if (branches.has(selector)) fail(`second branch "${selector}"`);
-      expect("{");
-      branches.set(selector, body(true, kind === "plural" ? name : count));
-      expect("}");
-      skipSpace();
-    }
-    at += 1;
-    if (!branches.has("other")) fail(`{${name}, ${kind}} needs a branch "other"`);
-    return { kind, name, branches };
-  };
-
-  return body(false, undefined);
-}
-
 /**
- * Extracts the exact parameter contract of a message template using the same ICU MessageFormat
- * grammar and narrowing rules as `@takten/i18n` (`packages/features/i18n/src/message.ts`).
+ * Extracts the exact parameter contract of a message template using `@takten/i18n/compiler`'s
+ * canonical ICU MessageFormat parser and narrowing rules.
  */
 export function extractMessageParamContract(template: string): IcuMessageParamContract {
-  const ast = parseIcuMessageAst(template);
-  const found = new Map<string, IcuParamKind>();
-  const visit = (parts: readonly IcuPart[]): void => {
-    for (const part of parts) {
-      if (typeof part === "string") continue;
-      let kind: IcuParamKind = "text";
-      if (part.kind === "number" || part.kind === "plural" || part.kind === "count") {
-        kind = "number";
-      } else if (part.kind === "date" || part.kind === "time") {
-        kind = "date";
-      } else if (part.kind === "select") {
-        kind = "select";
-      }
-      const prev = found.get(part.name);
-      if (prev === undefined) {
-        found.set(part.name, kind);
-      } else {
-        const merged = mergeParamKind(prev, kind);
-        if (merged === undefined) {
-          throw new Error(`parameter "${part.name}" cannot be used as both ${prev} and ${kind}`);
-        }
-        found.set(part.name, merged);
-      }
-      if (part.kind === "plural" || part.kind === "select") {
-        for (const branch of part.branches.values()) {
-          visit(branch);
-        }
-      }
-    }
-  };
-  visit(ast);
-  const sorted = Object.create(null) as Record<string, IcuParamKind>;
-  for (const name of [...found.keys()].sort(compareKeys)) {
-    sorted[name] = found.get(name)!;
-  }
-  return sorted;
+  return extractParamContract(parseMessage(template));
 }
 
 /** Extracts sorted ICU parameter names from a message template using the real ICU parser. */

@@ -49,11 +49,25 @@
     "./pathPolicy": {
       "types": "./src/pathPolicy.ts",
       "default": "./src/pathPolicy.ts"
+    },
+    "./containedFs": {
+      "types": "./src/containedFs.ts",
+      "default": "./src/containedFs.ts"
+    },
+    "./loopbackHttp": {
+      "types": "./src/loopbackHttp.ts",
+      "default": "./src/loopbackHttp.ts"
     }
   },
   "dependencies": {
+    "@babel/parser": "7.29.17",
+    "@takten/i18n": "workspace:*",
     "@takten/log": "workspace:*",
     "effect": "4.2.0",
     "typescript": "7.1.2"
+  },
+  "devDependencies": {
+    "@effect/platform-bun": "4.2.0",
+    "pixi.js": "8.23.0"
   }
 }

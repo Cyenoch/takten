@@ -182,6 +182,16 @@ export class ProjectFiles {
   }
 
   /**
+   * Reads `path` once as raw bytes and derives both BOM-stripped UTF-8 text and raw-byte SHA-256
+   * digest (including any UTF-8 BOM) from the same snapshot, avoiding TOCTOU between text and hash.
+   */
+  readRawSnapshot(path: string): { readonly text: string; readonly rawSha256: string } | null {
+    const b = this.bytes(path);
+    if (b === null) return null;
+    return { text: new TextDecoder().decode(b), rawSha256: sha256Hex(b) };
+  }
+
+  /**
    * Returns the physical `(dev, ino)` identity of `path` on disk when it exists as a regular file
    * at this exact case spelling, or `null` otherwise (never throws on missing/unreadable files).
    */

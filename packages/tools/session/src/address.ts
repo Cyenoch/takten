@@ -1,5 +1,6 @@
 import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
+import { ensureSafeEngineDir } from "@takten/tools-host";
 import { Schema } from "effect";
 
 import { ProjectFiles } from "./files";
@@ -28,9 +29,10 @@ const recordOf = async (root: string) =>
 /** The path of a file in the folder that Git ignores, which is made if it is missing. */
 export async function engineFile(root: string, name: string): Promise<string> {
   const file = (await ProjectFiles.open(root)).locate(`.takten/${name}`);
-  await mkdir(dirname(file), { recursive: true });
-  // Also in projects without a .gitignore: the record of the session holds its token.
-  await Bun.write(join(dirname(file), ".gitignore"), "*\n");
+  const engineDir = await ensureSafeEngineDir(root);
+  if (dirname(file) !== engineDir) {
+    await mkdir(dirname(file), { recursive: true });
+  }
   return file;
 }
 

@@ -133,17 +133,80 @@ const wechat = Schema.Struct({
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
 });
 
+/** Project-relative POSIX path that stays strictly inside the project root. */
+const projectRelPath = nonEmpty
+  .check(
+    Schema.makeFilter((raw) => {
+      if (hasControlChar(raw)) return "cannot contain control characters";
+      if (raw.includes("\\")) return 'use "/" instead of "\\\\"';
+      if (posix.isAbsolute(raw) || WINDOWS_DRIVE.test(raw)) {
+        return "must be a path relative to the project";
+      }
+      const norm = posix.normalize(raw).replace(/\/+$/, "");
+      if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../")) {
+        return "must stay inside the project folder";
+      }
+      return true;
+    }),
+  )
+  .pipe(
+    Schema.decodeTo(
+      Schema.String,
+      SchemaTransformation.transform({
+        decode: (path) => posix.normalize(path).replace(/\/+$/, ""),
+        encode: (path) => path,
+      }),
+    ),
+  );
+
+/** Project-relative module path retaining its required `"./"` prefix while enforcing root containment. */
+const projectRelModulePath = Schema.String.check(
+  Schema.isPattern(/^\.\/./, { message: 'start with "./"' }),
+)
+  .pipe(
+    Schema.decodeTo(
+      projectRelPath,
+      SchemaTransformation.transform({
+        decode: (path) => path,
+        encode: (path) => (path.startsWith("./") ? path : `./${path}`),
+      }),
+    ),
+  )
+  .pipe(
+    Schema.decodeTo(
+      Schema.String,
+      SchemaTransformation.transform({
+        decode: (path) => `./${path}`,
+        encode: (path) => path.replace(/^\.\//, ""),
+      }),
+    ),
+  );
+
+/** Validated project display/package name that cannot be `"."`, `".."`, or contain path separators. */
+const projectName = nonEmpty.check(
+  Schema.makeFilter((raw) => {
+    const trimmed = raw.trim();
+    if (trimmed === "" || trimmed === "." || trimmed === "..") {
+      return 'must not be empty, ".", or ".."';
+    }
+    if (hasControlChar(raw) || raw.includes("/") || raw.includes("\\")) {
+      return "must not contain path separators or control characters";
+    }
+    return true;
+  }),
+);
+
 /** Files with licence texts, relative to the project, for what brings none of its own. */
 const licenses = Schema.Struct({
   /** By the name of the npm package. */
-  packages: Schema.Record(Schema.String, nonEmpty).pipe(
+  packages: Schema.Record(Schema.String, projectRelPath).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed({})),
   ),
   /** Patterns relative to the assets folder; the first entry that matches an asset applies. */
   assets: Schema.Array(
     Schema.Struct({
       include: Schema.Array(nonEmpty).check(Schema.isMinLength(1)),
-      file: nonEmpty,
+      file: projectRelPath,
     }),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
 });
@@ -180,32 +243,6 @@ const localeTag = Schema.String.check(
 );
 
 const WINDOWS_DRIVE = /^[A-Za-z]:/;
-
-/** Project-relative POSIX path that stays strictly inside the project root. */
-const projectRelPath = nonEmpty
-  .check(
-    Schema.makeFilter((raw) => {
-      if (hasControlChar(raw)) return "cannot contain control characters";
-      if (raw.includes("\\")) return 'use "/" instead of "\\\\"';
-      if (posix.isAbsolute(raw) || WINDOWS_DRIVE.test(raw)) {
-        return "must be a path relative to the project";
-      }
-      const norm = posix.normalize(raw).replace(/\/+$/, "");
-      if (norm === "" || norm === "." || norm === ".." || norm.startsWith("../")) {
-        return "must stay inside the project folder";
-      }
-      return true;
-    }),
-  )
-  .pipe(
-    Schema.decodeTo(
-      Schema.String,
-      SchemaTransformation.transform({
-        decode: (path) => posix.normalize(path).replace(/\/+$/, ""),
-        encode: (path) => path,
-      }),
-    ),
-  );
 
 const IGNORED_PATH_SEGMENTS = new Set(["dist", "node_modules"]);
 
@@ -434,9 +471,7 @@ const startScreen = Schema.Struct({
     .check(Schema.makeFilter((texts) => Object.keys(texts).length > 0 || "needs a language"))
     .pipe(Schema.withDecodingDefaultKey(Effect.succeed({ en: {}, "zh-CN": {} }))),
   /** A module that exports `startScreen`, see `StartScreen` of `@takten/platform`. Relative to the project. */
-  use: Schema.optionalKey(
-    Schema.String.check(Schema.isPattern(/^\.\/./, { message: 'start with "./"' })),
-  ),
+  use: Schema.optionalKey(projectRelModulePath),
 });
 
 const remoteUrlSchema = Schema.String.check(
@@ -905,7 +940,7 @@ const serverConfig = Schema.Struct({
 
 const configSchema = Schema.Struct({
   $schema: Schema.optionalKey(Schema.String),
-  name: nonEmpty,
+  name: projectName,
   entry: nonEmpty.pipe(Schema.withDecodingDefaultKey(Effect.succeed("src/main.ts"))),
   assets: nonEmpty.pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_ASSETS))),
   /**

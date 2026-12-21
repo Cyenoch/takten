@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { logger } from "@takten/log";
 import { Deferred, Duration, Effect, Scope } from "effect";
 
+import { createJsonRpcFrameReader, encodeJsonRpcFrame } from "./framing";
 import { LspClosedError, LspProtocolError, LspSpawnError } from "./types";
 
 const log = logger("lsp");
@@ -187,8 +188,7 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
    */
   const writeFrame = (what: string, payload: object): void => {
     const body = JSON.stringify({ jsonrpc: "2.0", ...payload });
-    const header = `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n`;
-    safeWriteSink(proc.stdin, header + body, (cause) =>
+    safeWriteSink(proc.stdin, encodeJsonRpcFrame(body), (cause) =>
       giveUp(`writing ${what} to tsc failed: ${String(cause)}`),
     );
   };
@@ -211,58 +211,52 @@ export const startLspTransport = Effect.fn("ProjectLsp.startTransport")(function
   // Parse Content-Length framed JSON-RPC messages from stdout.
   void (async () => {
     const reader = proc.stdout.getReader();
-    let buffer = Buffer.alloc(0);
+    const feed = createJsonRpcFrameReader({
+      abortOnError: false,
+      onError: (reason, detail) => {
+        log.warn("LSP framing error from tsc ({reason}): {detail}", { reason, detail });
+        if (reason === "header-too-large" || reason === "frame-too-large") {
+          giveUp(`tsc sent oversized LSP frame: ${detail}`);
+        }
+      },
+      onFrame: (raw) => {
+        let message: JsonRpcMessage;
+        try {
+          message = JSON.parse(raw) as JsonRpcMessage;
+        } catch (error) {
+          log.warn("malformed JSON-RPC payload from tsc: {error}", { error: String(error) });
+          return;
+        }
+        if (message.id !== undefined && message.method === undefined) {
+          const entry = pending.get(message.id);
+          if (!entry) return;
+          pending.delete(message.id);
+          Deferred.doneUnsafe(
+            entry.deferred,
+            message.error
+              ? Effect.fail(
+                  new LspProtocolError({
+                    method: entry.method,
+                    code: message.error.code,
+                    detail: message.error.message,
+                  }),
+                )
+              : Effect.succeed(message.result),
+          );
+        } else if (message.id !== undefined && message.method !== undefined) {
+          // Server-to-client request (e.g. workspace/configuration, client/registerCapability, workspace/diagnostic/refresh).
+          const result = options.onServerRequest?.(message.method, message.params) ?? null;
+          if (!closed) writeFrame(`response to ${message.method}`, { id: message.id, result });
+        } else if (message.method !== undefined) {
+          options.onNotification?.(message.method, message.params);
+        }
+      },
+    });
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer = Buffer.concat([buffer, Buffer.from(value)]);
-        while (true) {
-          const sep = buffer.indexOf("\r\n\r\n");
-          if (sep === -1) break;
-          const header = buffer.subarray(0, sep).toString("ascii");
-          const match = /Content-Length:\s*(\d+)/i.exec(header);
-          if (!match) {
-            log.warn("malformed LSP header from tsc: {header}", { header });
-            buffer = buffer.subarray(sep + 4);
-            continue;
-          }
-          const length = Number(match[1]);
-          const end = sep + 4 + length;
-          if (buffer.length < end) break;
-          const raw = buffer.subarray(sep + 4, end).toString("utf8");
-          buffer = buffer.subarray(end);
-          let message: JsonRpcMessage;
-          try {
-            message = JSON.parse(raw) as JsonRpcMessage;
-          } catch (error) {
-            log.warn("malformed JSON-RPC payload from tsc: {error}", { error: String(error) });
-            continue;
-          }
-          if (message.id !== undefined && message.method === undefined) {
-            const entry = pending.get(message.id);
-            if (!entry) continue;
-            pending.delete(message.id);
-            Deferred.doneUnsafe(
-              entry.deferred,
-              message.error
-                ? Effect.fail(
-                    new LspProtocolError({
-                      method: entry.method,
-                      code: message.error.code,
-                      detail: message.error.message,
-                    }),
-                  )
-                : Effect.succeed(message.result),
-            );
-          } else if (message.id !== undefined && message.method !== undefined) {
-            // Server-to-client request (e.g. workspace/configuration, client/registerCapability, workspace/diagnostic/refresh).
-            const result = options.onServerRequest?.(message.method, message.params) ?? null;
-            if (!closed) writeFrame(`response to ${message.method}`, { id: message.id, result });
-          } else if (message.method !== undefined) {
-            options.onNotification?.(message.method, message.params);
-          }
-        }
+        feed(value);
       }
     } catch (error) {
       if (!closed) log.warn("LSP stdout reader ended: {error}", { error: String(error) });

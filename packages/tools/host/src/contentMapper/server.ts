@@ -17,6 +17,7 @@ import {
   type StaticTableSchema,
   type TransformResult,
 } from "./protocol";
+import { createJsonRpcFrameReader, encodeJsonRpcFrame } from "../lsp/framing";
 import {
   createContainedModuleResolver,
   isPathInsideDir,
@@ -234,43 +235,30 @@ export function handleMapperMessage(
 }
 
 function writeFrame(message: JsonRpcResponseMessage): void {
-  const body = JSON.stringify(message);
-  process.stdout.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+  process.stdout.write(encodeJsonRpcFrame(JSON.stringify(message)));
 }
 
 /** Starts the Content-Length framed stdio JSON-RPC server used by TS 7.1.1-rc `tsc --lsp`. */
 export function startContentMapperStdio(): void {
   const state = createMapperServerState();
-  let buffer = Buffer.alloc(0);
-
-  process.stdin.on("data", (chunk: Buffer) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    while (true) {
-      const headerEnd = buffer.indexOf("\r\n\r\n");
-      if (headerEnd === -1) break;
-      const header = buffer.subarray(0, headerEnd).toString("ascii");
-      const match = /Content-Length:\s*(\d+)/i.exec(header);
-      if (match === null) {
-        buffer = buffer.subarray(headerEnd + 4);
-        continue;
-      }
-      const contentLength = Number(match[1]);
-      const frameEnd = headerEnd + 4 + contentLength;
-      if (buffer.length < frameEnd) break;
-      const payloadText = buffer.subarray(headerEnd + 4, frameEnd).toString("utf8");
-      buffer = buffer.subarray(frameEnd);
-
+  const feed = createJsonRpcFrameReader({
+    abortOnError: false,
+    onFrame: (payloadText) => {
       let decoded: unknown;
       try {
         decoded = JSON.parse(payloadText);
       } catch {
-        continue;
+        return;
       }
       const reply = handleMapperMessage(state, decoded);
       if (reply !== null) {
         writeFrame(reply);
       }
-    }
+    },
+  });
+
+  process.stdin.on("data", (chunk: Buffer) => {
+    feed(chunk);
   });
 }
 

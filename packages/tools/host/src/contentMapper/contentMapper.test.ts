@@ -3341,4 +3341,48 @@ export const bossMarkerBadComp: keyof PrefabShapes["boss"]["boss/marker"] = "Wro
     expect(tscCheck.stderr.toString()).toBe("");
     expect(tscCheck.exitCode).toBe(0);
   });
+
+  test("parseStaticTableSchemas handles nested template literal expressions and comments without corruption", () => {
+    const src = `
+import { col, defineDatabase, defineTable } from "@takten/tables/schema";
+const note = \`prefix \${\`nested \${"}" + "/*"} backtick\`} suffix\`;
+export const heroes = defineTable("heroes", {
+  columns: {
+    id: col.id(),
+    hp: col.int(),
+    tag: col.enum(["warrior", "mage"] as const),
+  },
+});
+export const keepNote = note;
+export default defineDatabase({ tables: { heroes } });
+`;
+    const parsed = parseStaticTableSchemas(src);
+    expect(parsed.get("heroes")?.columns.get("hp")?.tsType).toBe("number");
+    expect(parsed.get("heroes")?.columns.get("tag")?.tsType).toBe('"warrior" | "mage"');
+  });
+
+  test("controlledConfig uses Bun.TOML.parse to ignore commented [fmt] sections in bunfig.toml", async () => {
+    const proj = join(tempRoot, "bunfig-toml-comments");
+    mkdirSync(join(proj, "src"), { recursive: true });
+    mkdirSync(join(proj, "tables"), { recursive: true });
+    writeFileSync(join(proj, "src/index.ts"), "export const ok = 1;\n");
+    writeFileSync(join(proj, "tables/items.csv"), "id,hp\nslime,10\n");
+    writeFileSync(
+      join(proj, "bunfig.toml"),
+      [
+        "# [fmt]",
+        "# printWidth = 40",
+        "[fmt]",
+        'quote = "double" # inline comment',
+        "printWidth = 120",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(proj, "tsconfig.json"),
+      JSON.stringify({ compilerOptions: { strict: true } }),
+    );
+
+    const setup = await Effect.runPromise(ensureControlledLspConfig(proj));
+    expect(setup.mode).toBe("controlled-mapper");
+  });
 });

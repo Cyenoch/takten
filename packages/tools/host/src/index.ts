@@ -429,6 +429,48 @@ export {
   type WatchBatch,
   type WatchSubscription,
 } from "./watchStream";
+export {
+  ContainedPathError,
+  ContainedPathReason,
+  ensureSafeEngineDir,
+  ensureSafeEngineDirEffect,
+  resolveContainedFile,
+  resolveContainedFileResult,
+  resolveContainedServerEntry,
+  writeEngineFileAtomic,
+  writeEngineFileAtomicEffect,
+  type ResolveContainedFileOptions,
+  type ResolvedContainedFile,
+  type WriteEngineFileAtomicOptions,
+} from "./containedFs";
+export {
+  decodeStrictLoopbackJsonBody,
+  DEFAULT_LOOPBACK_BODY_MAX_BYTES,
+  DEFAULT_LOOPBACK_BODY_TIMEOUT_MS,
+  hasValidLoopbackBearerToken,
+  isSingleCleanHeaderValue,
+  LOOPBACK_SANDBOX_CSP,
+  LOOPBACK_SECURITY_HEADERS,
+  loopbackBodyErrorResponse,
+  loopbackSecurityHeaders,
+  parseLoopbackHostHeader,
+  readBoundedBodyBytes,
+  readBoundedBodyText,
+  refuseLoopbackBearer,
+  refuseLoopbackOrigin,
+  refuseLoopbackPost,
+  refuseLoopbackWsUpgrade,
+  refuseNonLoopbackHost,
+  withLoopbackSecurityHeaders,
+  type BearerTokenOptions,
+  type LoopbackAuthContext,
+  type LoopbackBodyError,
+  type LoopbackBodyErrorReason,
+  type LoopbackHostGuardOptions,
+  type LoopbackSecurityHeadersOptions,
+  type LoopbackWsAuthContext,
+  type ReadBoundedBodyOptions,
+} from "./loopbackHttp";
 export { connectTcp, resolveHostAddresses } from "./connectTcp";
 export { openWebView, type WebViewOptions } from "./webView";
 export {

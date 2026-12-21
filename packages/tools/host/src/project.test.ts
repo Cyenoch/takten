@@ -533,4 +533,44 @@ describe("takten.json serverConfig and SERVER_TARGETS", () => {
       ),
     );
   });
+
+  test("validates startScreen.use containment (preserving ./ prefix), licenses paths, and project name against traversal", async () => {
+    const validStart = await makeProject("valid-start-screen", {
+      name: "demo",
+      startScreen: { use: "./src/boot.ts" },
+      licenses: {
+        packages: { foo: "licenses/foo.txt" },
+        assets: [{ include: ["hero/**"], file: "licenses/hero.txt" }],
+      },
+    });
+    const loaded = await loadProject(validStart);
+    expect(loaded.config.startScreen?.use).toBe("./src/boot.ts");
+    expect(loaded.config.licenses?.packages?.foo).toBe("licenses/foo.txt");
+    expect(loaded.config.licenses?.assets?.[0]?.file).toBe("licenses/hero.txt");
+
+    const escapingStart = await makeProject("escaping-start-screen", {
+      name: "demo",
+      startScreen: { use: "./../../outside.ts" },
+    });
+    await expect(loadProject(escapingStart)).rejects.toBeInstanceOf(ProblemError);
+
+    const escapingLicensePkg = await makeProject("escaping-license-pkg", {
+      name: "demo",
+      licenses: { packages: { foo: "../outside.txt" } },
+    });
+    await expect(loadProject(escapingLicensePkg)).rejects.toBeInstanceOf(ProblemError);
+
+    const escapingLicenseAsset = await makeProject("escaping-license-asset", {
+      name: "demo",
+      licenses: { assets: [{ include: ["hero/**"], file: "../../outside.txt" }] },
+    });
+    await expect(loadProject(escapingLicenseAsset)).rejects.toBeInstanceOf(ProblemError);
+
+    for (const badName of [".", "..", "a/b", "a\\b"]) {
+      const badDir = await makeProject(`bad-name-${encodeURIComponent(badName)}`, {
+        name: badName,
+      });
+      await expect(loadProject(badDir)).rejects.toBeInstanceOf(ProblemError);
+    }
+  });
 });

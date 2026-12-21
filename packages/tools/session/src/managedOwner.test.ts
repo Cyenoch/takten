@@ -253,4 +253,64 @@ describe("ProjectDocuments ManagedEditOwner + saveManagedSource", () => {
     expect(saved.normalizedText).toContain("greeting");
     expect(saved.normalizedText).not.toContain("unused");
   });
+
+  test("saveManagedSource conflict on externally UTF-8 BOM-prefixed file returns raw-byte diskHash so retry succeeds (#16-7)", async () => {
+    const root = join(tempDir, "bom-conflict");
+    mkdirSync(join(root, "assets"), { recursive: true });
+    mkdirSync(join(root, "scenes"), { recursive: true });
+    const initial = `${JSON.stringify({ entities: { hero: {} } }, null, 2)}\n`;
+    writeFileSync(join(root, "scenes/a.scene"), initial);
+
+    // Concurrent external write replaces disk content with UTF-8 BOM-prefixed bytes right before atomic swap.
+    const bomBytes = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(`${JSON.stringify({ entities: { hero: {}, external: {} } }, null, 2)}\n`, "utf8"),
+    ]);
+    let liveBufferCalls = 0;
+
+    const documents = await ProjectDocuments.open(
+      { root, assetsDir: join(root, "assets") },
+      { registry: new ComponentRegistry() },
+      () => undefined,
+      {
+        getLiveManagedBuffers: () => {
+          liveBufferCalls += 1;
+          // 1st call is pre-write validation; 2nd call runs inside writeFileAtomic's beforeSwap critical section.
+          if (liveBufferCalls === 2) {
+            writeFileSync(join(root, "scenes/a.scene"), bomBytes);
+          }
+          return new Map();
+        },
+      },
+    );
+    await documents.acquireSourceEdit("scenes/a.scene", "src-1", 1);
+
+    let conflict: ManagedSourceConflictError | null = null;
+    try {
+      await documents.saveManagedSource(
+        "scenes/a.scene",
+        JSON.stringify({ entities: { hero: {}, local: {} } }),
+        hashSha256(initial),
+        { ownerSessionId: "src-1", docVersion: 1 },
+      );
+    } catch (error) {
+      if (error instanceof ManagedSourceConflictError) conflict = error;
+      else throw error;
+    }
+
+    expect(conflict).not.toBeNull();
+    // diskHash MUST match the raw on-disk bytes (including BOM), NOT the BOM-stripped text!
+    const expectedRawHash = new Bun.CryptoHasher("sha256").update(bomBytes).digest("hex");
+    expect(conflict?.diskHash).toBe(expectedRawHash);
+    expect(conflict?.diskText?.startsWith("\uFEFF")).toBe(false);
+
+    // Retrying with the conflict's returned diskHash must succeed cleanly.
+    const retried = await documents.saveManagedSource(
+      "scenes/a.scene",
+      JSON.stringify({ entities: { hero: {}, merged: {} } }),
+      conflict?.diskHash ?? null,
+      { ownerSessionId: "src-1", docVersion: 2 },
+    );
+    expect(retried.normalizedText).toContain('"merged"');
+  });
 });

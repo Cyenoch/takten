@@ -1,3 +1,5 @@
+import { parse as babelParse } from "@babel/parser";
+
 import { compareCodeUnit } from "../pure";
 
 export const MAX_STATIC_MODULES = 128;
@@ -141,256 +143,23 @@ export const BUILTIN_CONSTANT_UNIT_TYPES: ReadonlyMap<string, TableColumnSchema>
   ["string", { tsType: "string" }],
 ]);
 
-const REGEX_PREFIX_CHARS = new Set([
-  "=",
-  "(",
-  ",",
-  ":",
-  "[",
-  "!",
-  "&",
-  "|",
-  "?",
-  ";",
-  "{",
-  "}",
-  "~",
-  "^",
-  "+",
-  "-",
-  "*",
-  "%",
-  "<",
-  ">",
-]);
+type ParsedFile = ReturnType<typeof babelParse>;
+type ProgramNode = ParsedFile["program"];
+type StatementNode = ProgramNode["body"][number];
 
-const REGEX_PREFIX_KEYWORDS = new Set([
-  "return",
-  "case",
-  "throw",
-  "else",
-  "do",
-  "typeof",
-  "void",
-  "delete",
-  "in",
-  "instanceof",
-  "new",
-  "of",
-  "await",
-  "yield",
-]);
-
-const STATEMENT_START_KEYWORDS = new Set([
-  "import",
-  "export",
-  "const",
-  "let",
-  "var",
-  "function",
-  "type",
-  "interface",
-  "enum",
-  "class",
-  "declare",
-  "abstract",
-  "if",
-  "for",
-  "while",
-  "switch",
-  "try",
-  "return",
-  "throw",
-]);
-
-function isRegexStart(precedingText: string): boolean {
-  let k = precedingText.length - 1;
-  while (k >= 0 && /\s/.test(precedingText[k]!)) k -= 1;
-  if (k < 0) return true;
-  const last = precedingText[k]!;
-  if (REGEX_PREFIX_CHARS.has(last)) return true;
-  if (/[A-Za-z0-9_$]/.test(last)) {
-    let start = k;
-    while (start > 0 && /[A-Za-z0-9_$]/.test(precedingText[start - 1]!)) start -= 1;
-    return REGEX_PREFIX_KEYWORDS.has(precedingText.slice(start, k + 1));
-  }
-  return false;
+/** Minimal structural view of Babel AST nodes used by static table schema extraction. */
+interface AstNode {
+  readonly type: string;
+  readonly [key: string]: unknown;
 }
 
-function tryScanRegexLiteral(text: string, slashIdx: number): number {
-  const next = text[slashIdx + 1];
-  if (next === "/" || next === "*" || next === undefined) return -1;
-  let i = slashIdx + 1;
-  let inClass = false;
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch === "\n" || ch === "\r") return -1;
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "[") {
-      inClass = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "]" && inClass) {
-      inClass = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && !inClass) {
-      i += 1;
-      while (i < text.length && /[A-Za-z]/.test(text[i]!)) i += 1;
-      return i;
-    }
-    i += 1;
-  }
-  return -1;
-}
-
-function skipStringLiteral(text: string, quoteIdx: number): number {
-  const quote = text[quoteIdx]!;
-  let i = quoteIdx + 1;
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === quote) return i + 1;
-    i += 1;
-  }
-  return text.length;
-}
-
-function stripTsComments(source: string): string {
-  let out = "";
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const end = skipStringLiteral(source, i);
-      out += source.slice(i, end);
-      i = end;
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "/") {
-      while (i < len && source[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    if (ch === "/" && isRegexStart(out)) {
-      const reEnd = tryScanRegexLiteral(source, i);
-      if (reEnd !== -1) {
-        out += source.slice(i, reEnd);
-        i = reEnd;
-        continue;
-      }
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-function findMatchingDelimiter(text: string, openIdx: number, open: string, close: string): number {
-  let depth = 0;
-  for (let i = openIdx; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i = skipStringLiteral(text, i) - 1;
-      continue;
-    }
-    if (ch === "/" && isRegexStart(text.slice(openIdx, i))) {
-      const reEnd = tryScanRegexLiteral(text, i);
-      if (reEnd !== -1) {
-        i = reEnd - 1;
-        continue;
-      }
-    }
-    if (ch === open) depth += 1;
-    else if (ch === close) {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-function splitTopLevelCommas(text: string): string[] {
-  const parts: string[] = [];
-  let start = 0;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i = skipStringLiteral(text, i) - 1;
-      continue;
-    }
-    if (ch === "/" && isRegexStart(text.slice(start, i))) {
-      const reEnd = tryScanRegexLiteral(text, i);
-      if (reEnd !== -1) {
-        i = reEnd - 1;
-        continue;
-      }
-    }
-    if (ch === "(") paren += 1;
-    else if (ch === ")") paren -= 1;
-    else if (ch === "{") brace += 1;
-    else if (ch === "}") brace -= 1;
-    else if (ch === "[") bracket += 1;
-    else if (ch === "]") bracket -= 1;
-    else if (ch === "," && paren === 0 && brace === 0 && bracket === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
-    }
-  }
-  parts.push(text.slice(start));
-  return parts;
-}
-
-/**
- * Finds the top-level `:` separating a key from its value inside an object entry,
- * skipping colons inside quoted keys, string values, or nested delimiters.
- */
-function findTopLevelColon(entry: string): number {
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-  for (let i = 0; i < entry.length; i += 1) {
-    const ch = entry[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i = skipStringLiteral(entry, i) - 1;
-      continue;
-    }
-    if (ch === "/" && isRegexStart(entry.slice(0, i))) {
-      const reEnd = tryScanRegexLiteral(entry, i);
-      if (reEnd !== -1) {
-        i = reEnd - 1;
-        continue;
-      }
-    }
-    if (ch === "(") paren += 1;
-    else if (ch === ")") paren -= 1;
-    else if (ch === "{") brace += 1;
-    else if (ch === "}") brace -= 1;
-    else if (ch === "[") bracket += 1;
-    else if (ch === "]") bracket -= 1;
-    else if (ch === ":" && paren === 0 && brace === 0 && bracket === 0) {
-      return i;
-    }
-  }
-  return -1;
+function isAstNode(value: unknown): value is AstNode {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "type" in value &&
+    typeof (value as { type: unknown }).type === "string"
+  );
 }
 
 function toPascalCaseTable(name: string): string {
@@ -424,54 +193,160 @@ export function toSafeUpperSnakeTable(baseName: string): string {
     : `_${candidate}`;
 }
 
-function unquoteJsStringLiteral(raw: string): string | null {
-  const s = raw.trim();
-  if (s.length < 2) return null;
-  if (s.startsWith('"') && s.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(s) as unknown;
-      return typeof parsed === "string" ? parsed : null;
-    } catch {
-      return null;
+function unwrapStaticNode(node: AstNode): AstNode {
+  let cur = node;
+  for (;;) {
+    if (
+      cur.type === "ParenthesizedExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "TSTypeAssertion" ||
+      cur.type === "TSInstantiationExpression"
+    ) {
+      const inner = cur.expression;
+      if (isAstNode(inner)) {
+        cur = inner;
+        continue;
+      }
     }
+    if (cur.type === "CallExpression") {
+      const callee = cur.callee;
+      const args = cur.arguments;
+      if (
+        isAstNode(callee) &&
+        callee.type === "MemberExpression" &&
+        callee.computed === false &&
+        isAstNode(callee.object) &&
+        callee.object.type === "Identifier" &&
+        callee.object.name === "Object" &&
+        isAstNode(callee.property) &&
+        callee.property.type === "Identifier" &&
+        callee.property.name === "freeze" &&
+        Array.isArray(args) &&
+        args.length === 1 &&
+        isAstNode(args[0])
+      ) {
+        cur = args[0];
+        continue;
+      }
+    }
+    return cur;
   }
-  if (s.startsWith("'") && s.endsWith("'")) {
-    return s.slice(1, -1).replace(/\\(['\\])/g, "$1");
+}
+
+function stripAnnotateChains(node: AstNode): AstNode {
+  let cur = unwrapStaticNode(node);
+  for (;;) {
+    if (cur.type !== "CallExpression") return cur;
+    const callee = cur.callee;
+    if (
+      isAstNode(callee) &&
+      callee.type === "MemberExpression" &&
+      callee.computed === false &&
+      isAstNode(callee.property) &&
+      callee.property.type === "Identifier" &&
+      callee.property.name === "annotate" &&
+      isAstNode(callee.object)
+    ) {
+      cur = unwrapStaticNode(callee.object);
+      continue;
+    }
+    return cur;
+  }
+}
+
+function getStringLiteralValue(node: AstNode | undefined): string | null {
+  if (node === undefined) return null;
+  const unwrapped = unwrapStaticNode(node);
+  if (unwrapped.type === "StringLiteral" && typeof unwrapped.value === "string") {
+    return unwrapped.value;
+  }
+  if (
+    unwrapped.type === "TemplateLiteral" &&
+    Array.isArray(unwrapped.expressions) &&
+    unwrapped.expressions.length === 0 &&
+    Array.isArray(unwrapped.quasis) &&
+    unwrapped.quasis.length === 1 &&
+    isAstNode(unwrapped.quasis[0])
+  ) {
+    const val = unwrapped.quasis[0].value as { cooked?: string | null; raw?: string } | undefined;
+    if (typeof val?.cooked === "string") return val.cooked;
   }
   return null;
 }
 
-function stripTrailingAnnotateChains(expr: string): string {
-  let text = expr.trim();
-  for (;;) {
-    const match = /\.annotate\s*\(/.exec(text);
-    if (match === null) break;
-    const openIdx = match.index + match[0].length - 1;
-    const closeIdx = findMatchingDelimiter(text, openIdx, "(", ")");
-    if (closeIdx === -1) break;
-    const before = text.slice(0, match.index).trimEnd();
-    const after = text.slice(closeIdx + 1).trimStart();
-    text = `${before}${after}`;
+function getSignedIntegerValue(node: AstNode | undefined): number | null {
+  if (node === undefined) return null;
+  const unwrapped = unwrapStaticNode(node);
+  if (unwrapped.type === "NumericLiteral" && typeof unwrapped.value === "number") {
+    return Number.isInteger(unwrapped.value) ? unwrapped.value : null;
   }
-  return text.trim();
+  if (
+    unwrapped.type === "UnaryExpression" &&
+    (unwrapped.operator === "-" || unwrapped.operator === "+") &&
+    isAstNode(unwrapped.argument)
+  ) {
+    const inner = getSignedIntegerValue(unwrapped.argument);
+    if (inner === null) return null;
+    return unwrapped.operator === "-" ? -inner : inner;
+  }
+  return null;
 }
 
-function parseMessageParamsArg(argsText: string): string {
-  const paramsMatch = /\bparams\s*:\s*\{/.exec(argsText);
-  if (paramsMatch === null) return "never";
-  const openIdx = paramsMatch.index + paramsMatch[0].length - 1;
-  const closeIdx = findMatchingDelimiter(argsText, openIdx, "{", "}");
-  if (closeIdx === -1) return "never";
-  const body = argsText.slice(openIdx + 1, closeIdx);
+function getStaticPropertyKey(prop: AstNode): string | null {
+  const key = prop.key;
+  if (!isAstNode(key)) return null;
+  if (prop.computed === true) {
+    return getStringLiteralValue(key);
+  }
+  if (key.type === "Identifier" && typeof key.name === "string") return key.name;
+  if (key.type === "StringLiteral" && typeof key.value === "string") return key.value;
+  if (key.type === "NumericLiteral" && typeof key.value === "number") return String(key.value);
+  return null;
+}
+
+function getMemberChain(node: AstNode): readonly string[] | null {
+  const cur = unwrapStaticNode(node);
+  if (cur.type === "Identifier" && typeof cur.name === "string") {
+    return [cur.name];
+  }
+  if (cur.type === "MemberExpression" && cur.computed === false) {
+    if (!isAstNode(cur.object) || !isAstNode(cur.property)) return null;
+    if (cur.property.type !== "Identifier" || typeof cur.property.name !== "string") return null;
+    const prefix = getMemberChain(cur.object);
+    if (prefix === null) return null;
+    return [...prefix, cur.property.name];
+  }
+  return null;
+}
+
+function parseMessageParamsArg(args: readonly AstNode[]): string {
+  const opts = args[0];
+  if (opts === undefined) return "never";
+  const obj = unwrapStaticNode(opts);
+  if (obj.type !== "ObjectExpression" || !Array.isArray(obj.properties)) return "never";
+  let paramsObj: AstNode | undefined;
+  for (const prop of obj.properties) {
+    if (!isAstNode(prop) || prop.type !== "ObjectProperty") continue;
+    if (getStaticPropertyKey(prop) === "params" && isAstNode(prop.value)) {
+      paramsObj = unwrapStaticNode(prop.value);
+      break;
+    }
+  }
+  if (
+    paramsObj === undefined ||
+    paramsObj.type !== "ObjectExpression" ||
+    !Array.isArray(paramsObj.properties)
+  ) {
+    return "never";
+  }
   const parsed: Record<string, IcuParamKind> = {};
-  for (const entry of splitTopLevelCommas(body)) {
-    const trimmed = entry.trim();
-    if (trimmed === "") continue;
-    const colonIdx = findTopLevelColon(trimmed);
-    if (colonIdx === -1) continue;
-    const rawKey = trimmed.slice(0, colonIdx).trim();
-    const key = unquoteJsStringLiteral(rawKey) ?? rawKey;
-    const val = unquoteJsStringLiteral(trimmed.slice(colonIdx + 1));
+  for (const prop of paramsObj.properties) {
+    if (!isAstNode(prop) || prop.type !== "ObjectProperty") continue;
+    const key = getStaticPropertyKey(prop);
+    if (key === null || !isAstNode(prop.value)) continue;
+    const val = getStringLiteralValue(prop.value);
     if (val === "number" || val === "date" || val === "select" || val === "text") {
       parsed[key] = val;
     }
@@ -497,8 +372,8 @@ interface TsReexportBinding {
 
 interface ParsedTsModule {
   readonly filePath: string;
-  readonly clean: string;
-  readonly locals: ReadonlyMap<string, string>;
+  readonly program: ProgramNode | null;
+  readonly locals: ReadonlyMap<string, AstNode>;
   readonly localExports: ReadonlyMap<string, string>;
   readonly imports: ReadonlyMap<string, TsImportBinding>;
   readonly reexports: ReadonlyMap<string, TsReexportBinding>;
@@ -517,19 +392,19 @@ interface ResolutionBudget {
 
 interface ResolutionContext {
   readonly graph: StaticModuleGraph;
-  readonly objectMemo: Map<string, ResolvedObjectProps>;
-  readonly arrayMemo: Map<string, readonly string[]>;
-  readonly scalarMemo: Map<string, string>;
+  readonly objectMemo: Map<AstNode, ResolvedObjectProps>;
+  readonly arrayMemo: Map<AstNode, readonly string[]>;
+  readonly scalarMemo: Map<AstNode, string>;
 }
 
 interface ResolvedExpr {
-  readonly expr: string;
+  readonly node: AstNode;
   readonly mod: ParsedTsModule;
   readonly activeKeys: readonly string[];
 }
 
 interface ResolvedObjectProp {
-  readonly valueExpr: string;
+  readonly valueNode: AstNode;
   readonly mod: ParsedTsModule;
 }
 
@@ -538,314 +413,152 @@ interface ResolvedObjectProps {
   readonly complete: boolean;
 }
 
-function skipWs(text: string, idx: number): number {
-  let i = idx;
-  while (i < text.length && /\s/.test(text[i]!)) i += 1;
-  return i;
-}
-
-function readIdentAt(
-  text: string,
-  idx: number,
-): { readonly ident: string; readonly end: number } | null {
-  if (idx >= text.length || !/[A-Za-z_$]/.test(text[idx]!)) return null;
-  let end = idx + 1;
-  while (end < text.length && /[A-Za-z0-9_$]/.test(text[end]!)) end += 1;
-  return { ident: text.slice(idx, end), end };
-}
-
-function isContinuationBeforeNewline(text: string, newlineIdx: number): boolean {
-  let k = newlineIdx - 1;
-  while (k >= 0 && (text[k] === " " || text[k] === "\t" || text[k] === "\r")) k -= 1;
-  if (k < 0) return false;
-  return ".,(+-[{=?:&|!~^*/%<>".includes(text[k]!);
-}
-
-function scanStatementOrInitEnd(
-  text: string,
-  startIdx: number,
-  mode: "statement" | "initializer",
-): number {
-  let i = startIdx;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i = skipStringLiteral(text, i);
-      continue;
-    }
-    if (ch === "/" && isRegexStart(text.slice(startIdx, i))) {
-      const reEnd = tryScanRegexLiteral(text, i);
-      if (reEnd !== -1) {
-        i = reEnd;
-        continue;
-      }
-    }
-    if (ch === "(") paren += 1;
-    else if (ch === ")") paren -= 1;
-    else if (ch === "{") brace += 1;
-    else if (ch === "}") {
-      if (paren === 0 && brace === 0 && bracket === 0) return i;
-      brace -= 1;
-    } else if (ch === "[") bracket += 1;
-    else if (ch === "]") bracket -= 1;
-    else if (paren === 0 && brace === 0 && bracket === 0) {
-      if (ch === ";") return mode === "statement" ? i + 1 : i;
-      if (mode === "initializer" && ch === ",") return i;
-      if (ch === "\n" && !isContinuationBeforeNewline(text, i)) {
-        const nextIdx = skipWs(text, i + 1);
-        const nextWord = readIdentAt(text, nextIdx);
-        if (nextWord !== null && STATEMENT_START_KEYWORDS.has(nextWord.ident)) {
-          return i;
-        }
-      }
-    }
-    i += 1;
-  }
-  return text.length;
-}
-
-function scanTypeAnnotationEnd(text: string, colonIdx: number): number {
-  let i = colonIdx + 1;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-  let angle = 0;
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i = skipStringLiteral(text, i);
-      continue;
-    }
-    if (ch === "(") paren += 1;
-    else if (ch === ")") paren -= 1;
-    else if (ch === "{") brace += 1;
-    else if (ch === "}") brace -= 1;
-    else if (ch === "[") bracket += 1;
-    else if (ch === "]") bracket -= 1;
-    else if (ch === "<") angle += 1;
-    else if (ch === ">" && text[i - 1] !== "=") {
-      if (angle > 0) angle -= 1;
-    } else if (paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
-      if (ch === "=" && text[i + 1] !== ">" && text[i + 1] !== "=") {
-        return i;
-      }
-      if (ch === ";" || ch === ",") {
-        return i;
-      }
-    }
-    i += 1;
-  }
-  return i;
-}
-
-function parseNamedSpecifierList(
-  braceBody: string,
-): { readonly orig: string; readonly alias: string }[] {
-  const out: { readonly orig: string; readonly alias: string }[] = [];
-  for (const rawItem of braceBody.split(",")) {
-    const trimmed = rawItem.trim();
-    if (trimmed === "" || /^type\s+[A-Za-z_$]/.test(trimmed)) continue;
-    const match = /^([A-Za-z_$][A-Za-z0-9_$]*)(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?$/.exec(
-      trimmed,
-    );
-    if (match !== null) {
-      out.push({ orig: match[1]!, alias: match[2] ?? match[1]! });
-    }
-  }
-  return out;
+function exportedNameOf(node: AstNode): string | null {
+  if (node.type === "Identifier" && typeof node.name === "string") return node.name;
+  if (node.type === "StringLiteral" && typeof node.value === "string") return node.value;
+  return null;
 }
 
 function parseTsModule(filePath: string, source: string): ParsedTsModule {
-  const clean = stripTsComments(source);
-  const locals = new Map<string, string>();
+  const locals = new Map<string, AstNode>();
   const localExports = new Map<string, string>();
   const imports = new Map<string, TsImportBinding>();
   const reexports = new Map<string, TsReexportBinding>();
   const namespaceReexports = new Map<string, string>();
   const starReexports: string[] = [];
 
-  const parseVarDecls = (startIdx: number, exported: boolean): number => {
-    let i = startIdx;
-    while (i < clean.length) {
-      i = skipWs(clean, i);
-      const ch = clean[i];
-      if (ch === ";" || ch === undefined) {
-        return ch === ";" ? i + 1 : i;
+  let program: ProgramNode | null = null;
+  try {
+    const parsed = babelParse(source, {
+      sourceType: "unambiguous",
+      plugins: ["typescript", "jsx"],
+      errorRecovery: true,
+    });
+    program = parsed.program;
+  } catch {
+    return {
+      filePath,
+      program: null,
+      locals,
+      localExports,
+      imports,
+      reexports,
+      namespaceReexports,
+      starReexports,
+    };
+  }
+
+  const recordVarDecl = (decl: AstNode, exported: boolean): void => {
+    const declarations = decl.declarations;
+    if (!Array.isArray(declarations)) return;
+    for (const d of declarations) {
+      if (!isAstNode(d) || d.type !== "VariableDeclarator") continue;
+      const id = d.id;
+      if (!isAstNode(id) || id.type !== "Identifier" || typeof id.name !== "string") continue;
+      if (isAstNode(d.init)) {
+        locals.set(id.name, d.init);
       }
-      if (ch === "{" || ch === "[") {
-        const close = ch === "{" ? "}" : "]";
-        const matchEnd = findMatchingDelimiter(clean, i, ch, close);
-        if (matchEnd === -1) return scanStatementOrInitEnd(clean, i, "statement");
-        i = skipWs(clean, matchEnd + 1);
-        if (clean[i] === ":") i = scanTypeAnnotationEnd(clean, i);
-        if (clean[i] === "=") i = scanStatementOrInitEnd(clean, i + 1, "initializer");
-        i = skipWs(clean, i);
-        if (clean[i] === ",") {
-          i += 1;
-          continue;
-        }
-        return clean[i] === ";" ? i + 1 : i;
+      if (exported) {
+        localExports.set(id.name, id.name);
       }
-      const identTok = readIdentAt(clean, i);
-      if (identTok === null) {
-        return Math.max(i + 1, scanStatementOrInitEnd(clean, i, "statement"));
-      }
-      i = skipWs(clean, identTok.end);
-      if (clean[i] === ":") {
-        i = scanTypeAnnotationEnd(clean, i);
-      }
-      if (clean[i] === "=" && clean[i + 1] !== ">" && clean[i + 1] !== "=") {
-        const initStart = skipWs(clean, i + 1);
-        const initEnd = scanStatementOrInitEnd(clean, initStart, "initializer");
-        const initExpr = clean.slice(initStart, initEnd).trim();
-        if (initExpr !== "") {
-          locals.set(identTok.ident, initExpr);
-          if (exported) {
-            localExports.set(identTok.ident, identTok.ident);
-          }
-        }
-        i = initEnd;
-      } else if (exported) {
-        localExports.set(identTok.ident, identTok.ident);
-      }
-      i = skipWs(clean, i);
-      if (clean[i] === ",") {
-        i += 1;
-        continue;
-      }
-      return clean[i] === ";" ? i + 1 : i;
     }
-    return i;
   };
 
-  let i = 0;
-  while (i < clean.length) {
-    i = skipWs(clean, i);
-    while (i < clean.length && clean[i] === ";") {
-      i = skipWs(clean, i + 1);
-    }
-    if (i >= clean.length) break;
-
-    const kw = readIdentAt(clean, i);
-    if (kw === null) {
-      i = Math.max(i + 1, scanStatementOrInitEnd(clean, i, "statement"));
-      continue;
-    }
-
-    if (kw.ident === "import") {
-      const afterKw = skipWs(clean, kw.end);
-      if (clean[afterKw] === "(" || clean[afterKw] === ".") {
-        i = Math.max(i + 1, scanStatementOrInitEnd(clean, i, "statement"));
+  for (const rawStmt of program.body as readonly StatementNode[]) {
+    const stmt = rawStmt as unknown as AstNode;
+    if (stmt.type === "ImportDeclaration") {
+      if (stmt.importKind === "type") continue;
+      const src = stmt.source;
+      if (!isAstNode(src) || src.type !== "StringLiteral" || typeof src.value !== "string") {
         continue;
       }
-      const stmtEnd = scanStatementOrInitEnd(clean, i, "statement");
-      const stmt = clean.slice(kw.end, stmtEnd).replace(/;\s*$/, "").trim();
-      i = stmtEnd;
-      if (/^type\s+(?:\{|[*A-Za-z_$])/.test(stmt) && !/^type\s*(?:,|from\b)/.test(stmt)) {
-        continue;
-      }
-      const fromMatch = /\bfrom\s*(["'][^"']+["'])\s*$/.exec(stmt);
-      if (fromMatch === null) continue;
-      const specifier = unquoteJsStringLiteral(fromMatch[1]!);
-      if (specifier === null) continue;
-      const clause = stmt.slice(0, fromMatch.index).trim();
-      const nsMatch = /^\*\s*as\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(clause);
-      if (nsMatch !== null) {
-        imports.set(nsMatch[1]!, { kind: "namespace", specifier });
-        continue;
-      }
-      const braceStart = clause.indexOf("{");
-      if (braceStart !== -1) {
-        const braceEnd = findMatchingDelimiter(clause, braceStart, "{", "}");
-        if (braceEnd !== -1) {
-          const defaultPart = clause.slice(0, braceStart).replace(/,\s*$/, "").trim();
-          if (TS_IDENTIFIER.test(defaultPart)) {
-            imports.set(defaultPart, { kind: "named", specifier, exportedName: "default" });
-          }
-          for (const spec of parseNamedSpecifierList(clause.slice(braceStart + 1, braceEnd))) {
-            imports.set(spec.alias, { kind: "named", specifier, exportedName: spec.orig });
+      const specifier = src.value;
+      const specifiers = stmt.specifiers;
+      if (!Array.isArray(specifiers)) continue;
+      for (const spec of specifiers) {
+        if (!isAstNode(spec)) continue;
+        if (spec.importKind === "type") continue;
+        const local = spec.local;
+        if (!isAstNode(local) || local.type !== "Identifier" || typeof local.name !== "string") {
+          continue;
+        }
+        if (spec.type === "ImportNamespaceSpecifier") {
+          imports.set(local.name, { kind: "namespace", specifier });
+        } else if (spec.type === "ImportDefaultSpecifier") {
+          imports.set(local.name, { kind: "named", specifier, exportedName: "default" });
+        } else if (spec.type === "ImportSpecifier" && isAstNode(spec.imported)) {
+          const importedName = exportedNameOf(spec.imported);
+          if (importedName !== null) {
+            imports.set(local.name, { kind: "named", specifier, exportedName: importedName });
           }
         }
-      } else if (TS_IDENTIFIER.test(clause)) {
-        imports.set(clause, { kind: "named", specifier, exportedName: "default" });
       }
       continue;
     }
 
-    if (kw.ident === "export") {
-      const nextIdx = skipWs(clean, kw.end);
-      const nextWord = readIdentAt(clean, nextIdx);
-      if (nextWord !== null) {
-        if (nextWord.ident === "const" || nextWord.ident === "let" || nextWord.ident === "var") {
-          i = parseVarDecls(nextWord.end, true);
-          continue;
+    if (stmt.type === "VariableDeclaration") {
+      recordVarDecl(stmt, false);
+      continue;
+    }
+
+    if (stmt.type === "ExportDefaultDeclaration") {
+      const decl = stmt.declaration;
+      if (isAstNode(decl)) {
+        locals.set("default", decl);
+        localExports.set("default", "default");
+      }
+      continue;
+    }
+
+    if (stmt.type === "ExportAllDeclaration") {
+      if (stmt.exportKind === "type") continue;
+      const src = stmt.source;
+      if (isAstNode(src) && src.type === "StringLiteral" && typeof src.value === "string") {
+        starReexports.push(src.value);
+      }
+      continue;
+    }
+
+    if (stmt.type === "ExportNamedDeclaration") {
+      if (stmt.exportKind === "type") continue;
+      if (isAstNode(stmt.declaration)) {
+        if (stmt.declaration.type === "VariableDeclaration") {
+          recordVarDecl(stmt.declaration, true);
         }
-        if (nextWord.ident === "type") {
-          i = Math.max(i + 1, scanStatementOrInitEnd(clean, i, "statement"));
-          continue;
-        }
-        if (nextWord.ident === "default") {
-          const exprStart = skipWs(clean, nextWord.end);
-          const stmtEnd = scanStatementOrInitEnd(clean, i, "statement");
-          const exprText = clean.slice(exprStart, stmtEnd).replace(/;\s*$/, "").trim();
-          if (exprText !== "") {
-            locals.set("default", exprText);
-            localExports.set("default", "default");
+        continue;
+      }
+      const src = stmt.source;
+      const sourceSpecifier =
+        isAstNode(src) && src.type === "StringLiteral" && typeof src.value === "string"
+          ? src.value
+          : null;
+      const specifiers = stmt.specifiers;
+      if (!Array.isArray(specifiers)) continue;
+      for (const spec of specifiers) {
+        if (!isAstNode(spec)) continue;
+        if (spec.exportKind === "type") continue;
+        const exported = isAstNode(spec.exported) ? exportedNameOf(spec.exported) : null;
+        if (exported === null) continue;
+        if (spec.type === "ExportNamespaceSpecifier") {
+          if (sourceSpecifier !== null) {
+            namespaceReexports.set(exported, sourceSpecifier);
           }
-          i = stmtEnd;
-          continue;
-        }
-      }
-      const stmtEnd = scanStatementOrInitEnd(clean, i, "statement");
-      const stmt = clean.slice(kw.end, stmtEnd).replace(/;\s*$/, "").trim();
-      i = stmtEnd;
-      const starNs = /^\*\s*as\s+([A-Za-z_$][A-Za-z0-9_$]*)\s+from\s*(["'][^"']+["'])$/.exec(stmt);
-      if (starNs !== null) {
-        const spec = unquoteJsStringLiteral(starNs[2]!);
-        if (spec !== null) namespaceReexports.set(starNs[1]!, spec);
-        continue;
-      }
-      const starOnly = /^\*\s+from\s*(["'][^"']+["'])$/.exec(stmt);
-      if (starOnly !== null) {
-        const spec = unquoteJsStringLiteral(starOnly[1]!);
-        if (spec !== null) starReexports.push(spec);
-        continue;
-      }
-      if (stmt.startsWith("{")) {
-        const braceEnd = findMatchingDelimiter(stmt, 0, "{", "}");
-        if (braceEnd !== -1) {
-          const specs = parseNamedSpecifierList(stmt.slice(1, braceEnd));
-          const rest = stmt.slice(braceEnd + 1).trim();
-          const fromMatch = /^from\s*(["'][^"']+["'])$/.exec(rest);
-          if (fromMatch !== null) {
-            const spec = unquoteJsStringLiteral(fromMatch[1]!);
-            if (spec !== null) {
-              for (const s of specs) {
-                reexports.set(s.alias, { specifier: spec, originalName: s.orig });
-              }
-            }
+        } else if (spec.type === "ExportSpecifier" && isAstNode(spec.local)) {
+          const localName = exportedNameOf(spec.local);
+          if (localName === null) continue;
+          if (sourceSpecifier !== null) {
+            reexports.set(exported, { specifier: sourceSpecifier, originalName: localName });
           } else {
-            for (const s of specs) localExports.set(s.alias, s.orig);
+            localExports.set(exported, localName);
           }
         }
       }
-      continue;
     }
-
-    if (kw.ident === "const" || kw.ident === "let" || kw.ident === "var") {
-      i = parseVarDecls(kw.end, false);
-      continue;
-    }
-
-    i = Math.max(i + 1, scanStatementOrInitEnd(clean, i, "statement"));
   }
 
   return {
     filePath,
-    clean,
+    program,
     locals,
     localExports,
     imports,
@@ -897,73 +610,6 @@ function createStaticModuleGraph(
   };
 
   return { entryMod, resolveModule };
-}
-
-function unwrapStaticExpr(rawExpr: string): string {
-  let expr = rawExpr.trim();
-  for (;;) {
-    let changed = false;
-    if (expr.startsWith("(")) {
-      const close = findMatchingDelimiter(expr, 0, "(", ")");
-      if (close === expr.length - 1) {
-        expr = expr.slice(1, close).trim();
-        changed = true;
-      }
-    }
-    const freezeMatch = /^Object\.freeze\s*\(([\s\S]*)\)$/.exec(expr);
-    if (freezeMatch !== null) {
-      const openIdx = expr.indexOf("(");
-      const closeIdx = findMatchingDelimiter(expr, openIdx, "(", ")");
-      if (closeIdx === expr.length - 1) {
-        expr = expr.slice(openIdx + 1, closeIdx).trim();
-        changed = true;
-      }
-    }
-    // Strip top-level trailing `as ...` / `satisfies ...` type assertions.
-    let paren = 0;
-    let brace = 0;
-    let bracket = 0;
-    let angle = 0;
-    for (let i = 0; i < expr.length; i += 1) {
-      const ch = expr[i]!;
-      if (ch === '"' || ch === "'" || ch === "`") {
-        i = skipStringLiteral(expr, i) - 1;
-        continue;
-      }
-      if (ch === "/" && isRegexStart(expr.slice(0, i))) {
-        const reEnd = tryScanRegexLiteral(expr, i);
-        if (reEnd !== -1) {
-          i = reEnd - 1;
-          continue;
-        }
-      }
-      if (ch === "(") paren += 1;
-      else if (ch === ")") paren -= 1;
-      else if (ch === "{") brace += 1;
-      else if (ch === "}") brace -= 1;
-      else if (ch === "[") bracket += 1;
-      else if (ch === "]") bracket -= 1;
-      else if (ch === "<") angle += 1;
-      else if (ch === ">" && expr[i - 1] !== "=" && angle > 0) angle -= 1;
-      else if (paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
-        const prev = i > 0 ? expr[i - 1]! : "";
-        if (prev === ")" || prev === "]" || prev === "}" || /\s/.test(prev)) {
-          if (expr.startsWith("as", i) && i + 2 < expr.length && /\s/.test(expr[i + 2]!)) {
-            expr = expr.slice(0, i).trim();
-            changed = true;
-            break;
-          }
-          if (expr.startsWith("satisfies", i) && i + 9 < expr.length && /\s/.test(expr[i + 9]!)) {
-            expr = expr.slice(0, i).trim();
-            changed = true;
-            break;
-          }
-        }
-      }
-    }
-    if (!changed) break;
-  }
-  return expr;
 }
 
 function consumeStep(depth: number, budget: ResolutionBudget): boolean {
@@ -1053,7 +699,7 @@ function resolveExportedBinding(
   if (localName !== undefined) {
     const found = resolveLocalOrImportedIdent(ctx, mod, localName, visited, depth + 1, budget);
     if (found !== null) {
-      return { expr: found.expr, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
+      return { node: found.node, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
     }
     visited.delete(key);
     return null;
@@ -1075,7 +721,7 @@ function resolveExportedBinding(
       budget,
     );
     if (found !== null) {
-      return { expr: found.expr, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
+      return { node: found.node, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
     }
     visited.delete(key);
     return null;
@@ -1086,7 +732,7 @@ function resolveExportedBinding(
     if (targetMod === null) continue;
     const found = resolveExportedBinding(ctx, targetMod, exportName, visited, depth + 1, budget);
     if (found !== null) {
-      return { expr: found.expr, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
+      return { node: found.node, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
     }
   }
 
@@ -1107,9 +753,9 @@ function resolveLocalOrImportedIdent(
   if (visited.has(key)) return null;
   visited.add(key);
 
-  const localExpr = mod.locals.get(ident);
-  if (localExpr !== undefined) {
-    return { expr: localExpr, mod, activeKeys: [key] };
+  const localNode = mod.locals.get(ident);
+  if (localNode !== undefined) {
+    return { node: localNode, mod, activeKeys: [key] };
   }
 
   const imp = mod.imports.get(ident);
@@ -1128,7 +774,7 @@ function resolveLocalOrImportedIdent(
       budget,
     );
     if (found !== null) {
-      return { expr: found.expr, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
+      return { node: found.node, mod: found.mod, activeKeys: [key, ...found.activeKeys] };
     }
   }
 
@@ -1136,8 +782,8 @@ function resolveLocalOrImportedIdent(
   return null;
 }
 
-function resolveStaticReferenceExpr(
-  rawExpr: string,
+function resolveStaticReferenceNode(
+  rawNode: AstNode,
   ctx: ResolutionContext,
   mod: ParsedTsModule,
   visited: Set<string>,
@@ -1145,19 +791,16 @@ function resolveStaticReferenceExpr(
   budget: ResolutionBudget,
 ): ResolvedExpr | null {
   if (!consumeStep(depth, budget)) return null;
-  const expr = unwrapStaticExpr(rawExpr);
-  if (TS_IDENTIFIER.test(expr)) {
-    return resolveLocalOrImportedIdent(ctx, mod, expr, visited, depth + 1, budget);
-  }
-  if (!/^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$/.test(expr)) {
-    return null;
+  const parts = getMemberChain(rawNode);
+  if (parts === null || parts.length === 0) return null;
+  if (parts.length === 1) {
+    return resolveLocalOrImportedIdent(ctx, mod, parts[0]!, visited, depth + 1, budget);
   }
 
-  const parts = expr.split(".");
   const acquiredKeys: string[] = [];
   let curState:
     | { readonly kind: "namespace"; readonly mod: ParsedTsModule }
-    | { readonly kind: "expr"; readonly expr: string; readonly mod: ParsedTsModule }
+    | { readonly kind: "expr"; readonly node: AstNode; readonly mod: ParsedTsModule }
     | null = null;
 
   const baseName = parts[0]!;
@@ -1188,7 +831,7 @@ function resolveStaticReferenceExpr(
       const identRes = resolveLocalOrImportedIdent(ctx, mod, baseName, visited, depth + 1, budget);
       if (identRes !== null) {
         acquiredKeys.push(...identRes.activeKeys);
-        curState = { kind: "expr", expr: identRes.expr, mod: identRes.mod };
+        curState = { kind: "expr", node: identRes.node, mod: identRes.mod };
       }
     }
   }
@@ -1243,12 +886,12 @@ function resolveStaticReferenceExpr(
         return null;
       }
       acquiredKeys.push(...expRes.activeKeys);
-      curState = { kind: "expr", expr: expRes.expr, mod: expRes.mod };
+      curState = { kind: "expr", node: expRes.node, mod: expRes.mod };
       continue;
     }
 
-    const objProps = resolveObjectPropsExpr(
-      curState.expr,
+    const objProps = resolveObjectPropsNode(
+      curState.node,
       ctx,
       curState.mod,
       visited,
@@ -1260,29 +903,27 @@ function resolveStaticReferenceExpr(
       releaseActiveKeys(visited, acquiredKeys);
       return null;
     }
-    curState = { kind: "expr", expr: prop.valueExpr, mod: prop.mod };
+    curState = { kind: "expr", node: prop.valueNode, mod: prop.mod };
   }
 
   if (curState.kind !== "expr") {
     releaseActiveKeys(visited, acquiredKeys);
     return null;
   }
-  return { expr: curState.expr, mod: curState.mod, activeKeys: acquiredKeys };
+  return { node: curState.node, mod: curState.mod, activeKeys: acquiredKeys };
 }
 
-function isCyclicRefVisited(expr: string, mod: ParsedTsModule, visited: Set<string>): boolean {
-  if (TS_IDENTIFIER.test(expr) && visited.has(`${mod.filePath}::ident::${expr}`)) {
-    return true;
+function isCyclicRefVisited(node: AstNode, mod: ParsedTsModule, visited: Set<string>): boolean {
+  const parts = getMemberChain(node);
+  if (parts === null || parts.length === 0) return false;
+  if (parts.length === 1) {
+    return visited.has(`${mod.filePath}::ident::${parts[0]!}`);
   }
-  const dotIdx = expr.lastIndexOf(".");
-  if (dotIdx > 0 && visited.has(`${mod.filePath}::member::${expr}`)) {
-    return true;
-  }
-  return false;
+  return visited.has(`${mod.filePath}::member::${parts.join(".")}`);
 }
 
-function resolveObjectPropsExpr(
-  rawExpr: string,
+function resolveObjectPropsNode(
+  rawNode: AstNode,
   ctx: ResolutionContext,
   mod: ParsedTsModule,
   visited: Set<string>,
@@ -1290,27 +931,21 @@ function resolveObjectPropsExpr(
   budget: ResolutionBudget,
 ): ResolvedObjectProps | null {
   if (!consumeStep(depth, budget)) return null;
-  const expr = unwrapStaticExpr(rawExpr);
-  if (isCyclicRefVisited(expr, mod, visited)) return null;
+  const node = unwrapStaticNode(rawNode);
+  if (isCyclicRefVisited(node, mod, visited)) return null;
 
-  const memoKey = `${mod.filePath}\0${expr}`;
-  const cached = ctx.objectMemo.get(memoKey);
+  const cached = ctx.objectMemo.get(node);
   if (cached !== undefined) return cached;
 
   let result: ResolvedObjectProps | null = null;
-  if (expr.startsWith("{")) {
-    const closeIdx = findMatchingDelimiter(expr, 0, "{", "}");
-    if (closeIdx !== expr.length - 1) return null;
-    const body = expr.slice(1, closeIdx);
+  if (node.type === "ObjectExpression" && Array.isArray(node.properties)) {
     const props = new Map<string, ResolvedObjectProp>();
     let complete = true;
-    for (const entry of splitTopLevelCommas(body)) {
-      const trimmed = entry.trim();
-      if (trimmed === "") continue;
-      if (trimmed.startsWith("...")) {
-        const spreadTarget = trimmed.slice(3).trim();
-        const spreadResolved = resolveObjectPropsExpr(
-          spreadTarget,
+    for (const entry of node.properties) {
+      if (!isAstNode(entry)) continue;
+      if (entry.type === "SpreadElement" && isAstNode(entry.argument)) {
+        const spreadResolved = resolveObjectPropsNode(
+          entry.argument,
           ctx,
           mod,
           visited,
@@ -1327,28 +962,24 @@ function resolveObjectPropsExpr(
         }
         continue;
       }
-      const colonIdx = findTopLevelColon(trimmed);
-      if (colonIdx !== -1) {
-        const rawKey = trimmed.slice(0, colonIdx).trim();
-        const key = unquoteJsStringLiteral(rawKey) ?? (TS_IDENTIFIER.test(rawKey) ? rawKey : null);
+      if (entry.type === "ObjectProperty" && isAstNode(entry.value)) {
+        const key = getStaticPropertyKey(entry);
         if (key === null) {
           complete = false;
           continue;
         }
-        props.set(key, { valueExpr: trimmed.slice(colonIdx + 1).trim(), mod });
-      } else if (TS_IDENTIFIER.test(trimmed)) {
-        props.set(trimmed, { valueExpr: trimmed, mod });
+        props.set(key, { valueNode: entry.value, mod });
       } else {
         complete = false;
       }
     }
     result = { props, complete };
   } else {
-    const refResolved = resolveStaticReferenceExpr(expr, ctx, mod, visited, depth + 1, budget);
+    const refResolved = resolveStaticReferenceNode(node, ctx, mod, visited, depth + 1, budget);
     if (refResolved !== null) {
       try {
-        result = resolveObjectPropsExpr(
-          refResolved.expr,
+        result = resolveObjectPropsNode(
+          refResolved.node,
           ctx,
           refResolved.mod,
           visited,
@@ -1362,13 +993,13 @@ function resolveObjectPropsExpr(
   }
 
   if (result !== null && result.complete && budget.remaining > 0) {
-    ctx.objectMemo.set(memoKey, result);
+    ctx.objectMemo.set(node, result);
   }
   return result;
 }
 
-function resolveStringScalarExpr(
-  rawExpr: string,
+function resolveStringScalarNode(
+  rawNode: AstNode,
   ctx: ResolutionContext,
   mod: ParsedTsModule,
   visited: Set<string>,
@@ -1376,22 +1007,21 @@ function resolveStringScalarExpr(
   budget: ResolutionBudget,
 ): string | null {
   if (!consumeStep(depth, budget)) return null;
-  const expr = unwrapStaticExpr(rawExpr);
-  if (isCyclicRefVisited(expr, mod, visited)) return null;
+  const node = unwrapStaticNode(rawNode);
+  if (isCyclicRefVisited(node, mod, visited)) return null;
 
-  const lit = unquoteJsStringLiteral(expr);
+  const lit = getStringLiteralValue(node);
   if (lit !== null) return lit;
 
-  const memoKey = `${mod.filePath}\0${expr}`;
-  const cached = ctx.scalarMemo.get(memoKey);
+  const cached = ctx.scalarMemo.get(node);
   if (cached !== undefined) return cached;
 
   let result: string | null = null;
-  const refResolved = resolveStaticReferenceExpr(expr, ctx, mod, visited, depth + 1, budget);
+  const refResolved = resolveStaticReferenceNode(node, ctx, mod, visited, depth + 1, budget);
   if (refResolved !== null) {
     try {
-      result = resolveStringScalarExpr(
-        refResolved.expr,
+      result = resolveStringScalarNode(
+        refResolved.node,
         ctx,
         refResolved.mod,
         visited,
@@ -1404,67 +1034,45 @@ function resolveStringScalarExpr(
   }
 
   if (result !== null && budget.remaining > 0) {
-    ctx.scalarMemo.set(memoKey, result);
+    ctx.scalarMemo.set(node, result);
   }
   return result;
 }
 
-function findTrailingSliceCall(expr: string): {
-  readonly baseExpr: string;
+function matchSliceCall(node: AstNode): {
+  readonly baseNode: AstNode;
   readonly start: number | undefined;
   readonly end: number | undefined;
 } | null {
-  if (!expr.endsWith(")")) return null;
-  let paren = 0;
-  let brace = 0;
-  let bracket = 0;
-  for (let i = 0; i < expr.length; i += 1) {
-    const ch = expr[i]!;
-    if (ch === '"' || ch === "'" || ch === "`") {
-      i = skipStringLiteral(expr, i) - 1;
-      continue;
-    }
-    if (ch === "/" && isRegexStart(expr.slice(0, i))) {
-      const reEnd = tryScanRegexLiteral(expr, i);
-      if (reEnd !== -1) {
-        i = reEnd - 1;
-        continue;
-      }
-    }
-    if (ch === "(") paren += 1;
-    else if (ch === ")") paren -= 1;
-    else if (ch === "{") brace += 1;
-    else if (ch === "}") brace -= 1;
-    else if (ch === "[") bracket += 1;
-    else if (ch === "]") bracket -= 1;
-    else if (paren === 0 && brace === 0 && bracket === 0 && ch === ".") {
-      const rest = expr.slice(i + 1);
-      const m = /^slice\s*\(/.exec(rest);
-      if (m === null) continue;
-      const openIdx = i + 1 + m[0].length - 1;
-      const closeIdx = findMatchingDelimiter(expr, openIdx, "(", ")");
-      if (closeIdx !== expr.length - 1) continue;
-      const baseExpr = expr.slice(0, i).trim();
-      if (baseExpr === "") return null;
-      const argsText = expr.slice(openIdx + 1, closeIdx).trim();
-      const rawArgs = argsText === "" ? [] : splitTopLevelCommas(argsText).map((s) => s.trim());
-      if (rawArgs.length > 2) return null;
-      const parseIntArg = (raw: string | undefined): number | undefined | null => {
-        if (raw === undefined || raw === "") return undefined;
-        if (!/^-?\d+$/.test(raw)) return null;
-        return Number.parseInt(raw, 10);
-      };
-      const start = parseIntArg(rawArgs[0]);
-      const end = parseIntArg(rawArgs[1]);
-      if (start === null || end === null) return null;
-      return { baseExpr, start, end };
-    }
+  if (node.type !== "CallExpression" || !Array.isArray(node.arguments)) return null;
+  const callee = node.callee;
+  if (
+    !isAstNode(callee) ||
+    callee.type !== "MemberExpression" ||
+    callee.computed !== false ||
+    !isAstNode(callee.property) ||
+    callee.property.type !== "Identifier" ||
+    callee.property.name !== "slice" ||
+    !isAstNode(callee.object)
+  ) {
+    return null;
   }
-  return null;
+  if (node.arguments.length > 2) return null;
+  const parseArg = (arg: unknown): number | undefined | null => {
+    if (arg === undefined) return undefined;
+    if (!isAstNode(arg)) return null;
+    const unwrapped = unwrapStaticNode(arg);
+    if (unwrapped.type === "Identifier" && unwrapped.name === "undefined") return undefined;
+    return getSignedIntegerValue(unwrapped);
+  };
+  const start = parseArg(node.arguments[0]);
+  const end = parseArg(node.arguments[1]);
+  if (start === null || end === null) return null;
+  return { baseNode: callee.object, start, end };
 }
 
-function resolveStringArrayExpr(
-  rawExpr: string,
+function resolveStringArrayNode(
+  rawNode: AstNode,
   ctx: ResolutionContext,
   mod: ParsedTsModule,
   visited: Set<string>,
@@ -1472,80 +1080,93 @@ function resolveStringArrayExpr(
   budget: ResolutionBudget,
 ): readonly string[] | null {
   if (!consumeStep(depth, budget)) return null;
-  const expr = unwrapStaticExpr(rawExpr);
-  if (isCyclicRefVisited(expr, mod, visited)) return null;
+  const node = unwrapStaticNode(rawNode);
+  if (isCyclicRefVisited(node, mod, visited)) return null;
 
-  const memoKey = `${mod.filePath}\0${expr}`;
-  const cached = ctx.arrayMemo.get(memoKey);
+  const cached = ctx.arrayMemo.get(node);
   if (cached !== undefined) return cached;
 
   let result: readonly string[] | null = null;
-  const sliceCall = findTrailingSliceCall(expr);
+  const sliceCall = matchSliceCall(node);
   if (sliceCall !== null) {
-    const base = resolveStringArrayExpr(sliceCall.baseExpr, ctx, mod, visited, depth + 1, budget);
+    const base = resolveStringArrayNode(sliceCall.baseNode, ctx, mod, visited, depth + 1, budget);
     if (base !== null) {
       result = base.slice(sliceCall.start, sliceCall.end);
     }
-  } else if (expr.startsWith("[")) {
-    const closeIdx = findMatchingDelimiter(expr, 0, "[", "]");
-    if (closeIdx === expr.length - 1) {
-      const inner = expr.slice(1, closeIdx);
-      const out: string[] = [];
-      let failed = false;
-      for (const part of splitTopLevelCommas(inner)) {
-        const trimmed = part.trim();
-        if (trimmed === "") continue;
-        if (trimmed.startsWith("...")) {
-          const spreadItems = resolveStringArrayExpr(
-            trimmed.slice(3).trim(),
-            ctx,
-            mod,
-            visited,
-            depth + 1,
-            budget,
-          );
-          if (spreadItems === null) {
-            failed = true;
-            break;
-          }
-          out.push(...spreadItems);
-          continue;
-        }
-        const strVal = resolveStringScalarExpr(trimmed, ctx, mod, visited, depth + 1, budget);
-        if (strVal === null) {
+  } else if (node.type === "ArrayExpression" && Array.isArray(node.elements)) {
+    const out: string[] = [];
+    let failed = false;
+    for (const el of node.elements) {
+      if (el === null || !isAstNode(el)) continue;
+      if (el.type === "SpreadElement" && isAstNode(el.argument)) {
+        const spreadItems = resolveStringArrayNode(
+          el.argument,
+          ctx,
+          mod,
+          visited,
+          depth + 1,
+          budget,
+        );
+        if (spreadItems === null) {
           failed = true;
           break;
         }
-        out.push(strVal);
+        out.push(...spreadItems);
+        continue;
       }
-      if (!failed) result = out;
+      const strVal = resolveStringScalarNode(el, ctx, mod, visited, depth + 1, budget);
+      if (strVal === null) {
+        failed = true;
+        break;
+      }
+      out.push(strVal);
     }
-  } else if (/^Object\.keys\s*\(/.test(expr)) {
-    const openIdx = expr.indexOf("(");
-    const closeIdx = findMatchingDelimiter(expr, openIdx, "(", ")");
-    if (closeIdx === expr.length - 1) {
-      const targetExpr = expr.slice(openIdx + 1, closeIdx).trim();
-      const objProps = resolveObjectPropsExpr(targetExpr, ctx, mod, visited, depth + 1, budget);
-      if (objProps !== null && objProps.complete) {
-        result = [...objProps.props.keys()];
-      }
+    if (!failed) result = out;
+  } else if (
+    node.type === "CallExpression" &&
+    Array.isArray(node.arguments) &&
+    node.arguments.length === 1 &&
+    isAstNode(node.arguments[0]) &&
+    isAstNode(node.callee) &&
+    node.callee.type === "MemberExpression" &&
+    node.callee.computed === false &&
+    isAstNode(node.callee.object) &&
+    node.callee.object.type === "Identifier" &&
+    node.callee.object.name === "Object" &&
+    isAstNode(node.callee.property) &&
+    node.callee.property.type === "Identifier" &&
+    node.callee.property.name === "keys"
+  ) {
+    const objProps = resolveObjectPropsNode(
+      node.arguments[0],
+      ctx,
+      mod,
+      visited,
+      depth + 1,
+      budget,
+    );
+    if (objProps !== null && objProps.complete) {
+      result = [...objProps.props.keys()];
     }
-  } else if (/^new\s+Set\s*\(/.test(expr)) {
-    const openIdx = expr.indexOf("(");
-    const closeIdx = findMatchingDelimiter(expr, openIdx, "(", ")");
-    if (closeIdx === expr.length - 1) {
-      const targetExpr = expr.slice(openIdx + 1, closeIdx).trim();
-      const inner = resolveStringArrayExpr(targetExpr, ctx, mod, visited, depth + 1, budget);
-      if (inner !== null) {
-        result = [...new Set(inner)];
-      }
+  } else if (
+    node.type === "NewExpression" &&
+    Array.isArray(node.arguments) &&
+    node.arguments.length === 1 &&
+    isAstNode(node.arguments[0]) &&
+    isAstNode(node.callee) &&
+    node.callee.type === "Identifier" &&
+    node.callee.name === "Set"
+  ) {
+    const inner = resolveStringArrayNode(node.arguments[0], ctx, mod, visited, depth + 1, budget);
+    if (inner !== null) {
+      result = [...new Set(inner)];
     }
   } else {
-    const refResolved = resolveStaticReferenceExpr(expr, ctx, mod, visited, depth + 1, budget);
+    const refResolved = resolveStaticReferenceNode(node, ctx, mod, visited, depth + 1, budget);
     if (refResolved !== null) {
       try {
-        result = resolveStringArrayExpr(
-          refResolved.expr,
+        result = resolveStringArrayNode(
+          refResolved.node,
           ctx,
           refResolved.mod,
           visited,
@@ -1559,21 +1180,42 @@ function resolveStringArrayExpr(
   }
 
   if (result !== null && budget.remaining > 0) {
-    ctx.arrayMemo.set(memoKey, result);
+    ctx.arrayMemo.set(node, result);
   }
   return result;
 }
 
-function parseOptionalOption(optsArg: string): boolean {
-  const trimmed = optsArg.trim();
-  if (trimmed.startsWith("{")) {
-    const closeIdx = findMatchingDelimiter(trimmed, 0, "{", "}");
-    if (closeIdx === trimmed.length - 1) {
-      const props = extractTopLevelProps(trimmed.slice(1, closeIdx));
-      return props.get("optional")?.trim() === "true";
+function parseOptionalOption(optsNode: AstNode | undefined): boolean {
+  if (optsNode === undefined) return false;
+  const obj = unwrapStaticNode(optsNode);
+  if (obj.type !== "ObjectExpression" || !Array.isArray(obj.properties)) return false;
+  for (const prop of obj.properties) {
+    if (!isAstNode(prop) || prop.type !== "ObjectProperty") continue;
+    if (getStaticPropertyKey(prop) === "optional" && isAstNode(prop.value)) {
+      const val = unwrapStaticNode(prop.value);
+      return val.type === "BooleanLiteral" && val.value === true;
     }
   }
-  return /\boptional\s*:\s*true\b/.test(optsArg);
+  return false;
+}
+
+function extractRefArrowTarget(argNode: AstNode | undefined): string | undefined {
+  if (argNode === undefined) return undefined;
+  const fn = unwrapStaticNode(argNode);
+  if (fn.type !== "ArrowFunctionExpression" && fn.type !== "FunctionExpression") return undefined;
+  const body = fn.body;
+  if (!isAstNode(body)) return undefined;
+  if (body.type === "BlockStatement" && Array.isArray(body.body)) {
+    for (const stmt of body.body) {
+      if (isAstNode(stmt) && stmt.type === "ReturnStatement" && isAstNode(stmt.argument)) {
+        const ret = unwrapStaticNode(stmt.argument);
+        if (ret.type === "Identifier" && typeof ret.name === "string") return ret.name;
+      }
+    }
+    return undefined;
+  }
+  const expr = unwrapStaticNode(body);
+  return expr.type === "Identifier" && typeof expr.name === "string" ? expr.name : undefined;
 }
 
 interface ParsedColumnInternal {
@@ -1582,7 +1224,7 @@ interface ParsedColumnInternal {
 }
 
 function parseStaticColumnCallInternal(
-  rawExpr: string,
+  rawNode: AstNode,
   currentTableName: string,
   tableIdByVar: ReadonlyMap<string, TableIdLookupEntry>,
   ctx: ResolutionContext,
@@ -1592,15 +1234,34 @@ function parseStaticColumnCallInternal(
   budget: ResolutionBudget,
 ): ParsedColumnInternal | null {
   if (!consumeStep(depth, budget)) return null;
-  const cleaned = unwrapStaticExpr(stripTrailingAnnotateChains(unwrapStaticExpr(rawExpr)));
-  const match = /^col\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([\s\S]*)\)$/.exec(cleaned);
-  if (match === null) {
+  const cleaned = stripAnnotateChains(rawNode);
+
+  let colKind: string | null = null;
+  let callArgs: readonly AstNode[] = [];
+  if (
+    cleaned.type === "CallExpression" &&
+    Array.isArray(cleaned.arguments) &&
+    isAstNode(cleaned.callee) &&
+    cleaned.callee.type === "MemberExpression" &&
+    cleaned.callee.computed === false &&
+    isAstNode(cleaned.callee.object) &&
+    cleaned.callee.object.type === "Identifier" &&
+    cleaned.callee.object.name === "col" &&
+    isAstNode(cleaned.callee.property) &&
+    cleaned.callee.property.type === "Identifier" &&
+    typeof cleaned.callee.property.name === "string"
+  ) {
+    colKind = cleaned.callee.property.name;
+    callArgs = cleaned.arguments.filter(isAstNode);
+  }
+
+  if (colKind === null) {
     if (isCyclicRefVisited(cleaned, mod, visited)) return null;
-    const refResolved = resolveStaticReferenceExpr(cleaned, ctx, mod, visited, depth + 1, budget);
+    const refResolved = resolveStaticReferenceNode(cleaned, ctx, mod, visited, depth + 1, budget);
     if (refResolved === null) return null;
     try {
       return parseStaticColumnCallInternal(
-        refResolved.expr,
+        refResolved.node,
         currentTableName,
         tableIdByVar,
         ctx,
@@ -1614,16 +1275,13 @@ function parseStaticColumnCallInternal(
     }
   }
 
-  const kind = match[1]!;
-  const argsText = match[2]!.trim();
-  const topArgs = splitTopLevelCommas(argsText);
   const optsArg =
-    kind === "enum" || kind === "ref" || kind === "asset" || kind === "list"
-      ? (topArgs[1] ?? "")
-      : (topArgs[0] ?? "");
+    colKind === "enum" || colKind === "ref" || colKind === "asset" || colKind === "list"
+      ? callArgs[1]
+      : callArgs[0];
   const optional = parseOptionalOption(optsArg);
 
-  switch (kind) {
+  switch (colKind) {
     case "id":
       return { column: { tsType: "RowId", isIdColumn: true } };
     case "devNote":
@@ -1638,7 +1296,7 @@ function parseStaticColumnCallInternal(
     case "string":
       return { column: { tsType: "string", optional } };
     case "asset": {
-      const assetKind = unquoteJsStringLiteral(topArgs[0] ?? "");
+      const assetKind = getStringLiteralValue(callArgs[0]);
       return {
         column: {
           tsType:
@@ -1650,10 +1308,7 @@ function parseStaticColumnCallInternal(
       };
     }
     case "ref": {
-      const firstArg = (topArgs[0] ?? "").trim();
-      const arrowTarget =
-        /^\(\s*\)\s*=>\s*(?:\{\s*return\s+)?([A-Za-z_$][A-Za-z0-9_$]*)/.exec(firstArg)?.[1] ??
-        /^function\s*\(\s*\)\s*\{\s*return\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(firstArg)?.[1];
+      const arrowTarget = extractRefArrowTarget(callArgs[0]);
       if (arrowTarget === undefined) {
         return { column: { tsType: "string", optional } };
       }
@@ -1682,7 +1337,7 @@ function parseStaticColumnCallInternal(
     }
     case "message":
     case "messageKey": {
-      const paramsTs = parseMessageParamsArg(argsText);
+      const paramsTs = parseMessageParamsArg(callArgs);
       return {
         column: {
           tsType: `import("@project/messages").MessageKeyFor<${paramsTs}>`,
@@ -1691,8 +1346,11 @@ function parseStaticColumnCallInternal(
       };
     }
     case "enum": {
-      const firstArg = (topArgs[0] ?? "").trim();
-      const resolved = resolveStringArrayExpr(firstArg, ctx, mod, visited, depth + 1, budget);
+      const firstArg = callArgs[0];
+      const resolved =
+        firstArg !== undefined
+          ? resolveStringArrayNode(firstArg, ctx, mod, visited, depth + 1, budget)
+          : null;
       if (resolved !== null && resolved.length > 0) {
         const unique = [...new Set(resolved)];
         return {
@@ -1705,17 +1363,20 @@ function parseStaticColumnCallInternal(
       return { column: { tsType: "string", optional } };
     }
     case "list": {
-      const firstArg = (topArgs[0] ?? "").trim();
-      const inner = parseStaticColumnCallInternal(
-        firstArg,
-        currentTableName,
-        tableIdByVar,
-        ctx,
-        mod,
-        visited,
-        depth + 1,
-        budget,
-      );
+      const firstArg = callArgs[0];
+      const inner =
+        firstArg !== undefined
+          ? parseStaticColumnCallInternal(
+              firstArg,
+              currentTableName,
+              tableIdByVar,
+              ctx,
+              mod,
+              visited,
+              depth + 1,
+              budget,
+            )
+          : null;
       const itemType = inner?.column.tsType ?? "string";
       const wrapped = itemType.includes("|") ? `(${itemType})` : itemType;
       return { column: { tsType: `readonly ${wrapped}[]`, optional } };
@@ -1738,41 +1399,151 @@ interface RawParsedTableDecl {
   readonly rowTypeName: string;
   readonly idsConstName: string;
   readonly keysConstName: string;
-  readonly specBody: string;
-  readonly topLevelProps: ReadonlyMap<string, string>;
+  readonly topLevelProps: ReadonlyMap<string, AstNode>;
 }
 
-function extractTopLevelProps(specBody: string): ReadonlyMap<string, string> {
-  const props = new Map<string, string>();
-  for (const entry of splitTopLevelCommas(specBody)) {
-    const trimmed = entry.trim();
-    if (trimmed === "") continue;
-    const colonIdx = findTopLevelColon(trimmed);
-    if (colonIdx === -1) continue;
-    const rawKey = trimmed.slice(0, colonIdx).trim();
-    const key = unquoteJsStringLiteral(rawKey) ?? (TS_IDENTIFIER.test(rawKey) ? rawKey : null);
-    if (key === null) continue;
-    props.set(key, trimmed.slice(colonIdx + 1).trim());
+function extractObjectTopLevelProps(node: AstNode | undefined): ReadonlyMap<string, AstNode> {
+  const props = new Map<string, AstNode>();
+  if (node === undefined) return props;
+  const obj = unwrapStaticNode(node);
+  if (obj.type !== "ObjectExpression" || !Array.isArray(obj.properties)) return props;
+  for (const prop of obj.properties) {
+    if (!isAstNode(prop) || prop.type !== "ObjectProperty" || !isAstNode(prop.value)) continue;
+    const key = getStaticPropertyKey(prop);
+    if (key !== null) props.set(key, prop.value);
   }
   return props;
 }
 
-function parseStringOrArrayOption(raw: string | undefined): readonly string[] | undefined {
+function parseStringOrArrayOption(raw: AstNode | undefined): readonly string[] | undefined {
   if (raw === undefined) return undefined;
-  const trimmed = unwrapStaticExpr(raw);
-  if (trimmed.startsWith("[")) {
-    const closeIdx = findMatchingDelimiter(trimmed, 0, "[", "]");
-    if (closeIdx === -1) return undefined;
-    const inner = trimmed.slice(1, closeIdx);
+  const node = unwrapStaticNode(raw);
+  if (node.type === "ArrayExpression" && Array.isArray(node.elements)) {
     const items: string[] = [];
-    for (const part of splitTopLevelCommas(inner)) {
-      const value = unquoteJsStringLiteral(part);
+    for (const el of node.elements) {
+      if (!isAstNode(el)) continue;
+      const value = getStringLiteralValue(el);
       if (value !== null && value !== "") items.push(value);
     }
     return items.length > 0 ? items : undefined;
   }
-  const single = unquoteJsStringLiteral(trimmed);
+  const single = getStringLiteralValue(node);
   return single !== null && single !== "" ? [single] : undefined;
+}
+
+function collectTableDeclCalls(
+  program: ProgramNode | null,
+  tableIdByVar: Map<string, TableIdLookupEntry>,
+): RawParsedTableDecl[] {
+  const decls: RawParsedTableDecl[] = [];
+  if (program === null) return decls;
+
+  const visit = (node: unknown, boundVarName?: string): void => {
+    if (!isAstNode(node)) return;
+
+    if (node.type === "VariableDeclarator") {
+      const id = node.id;
+      const name =
+        isAstNode(id) && id.type === "Identifier" && typeof id.name === "string"
+          ? id.name
+          : undefined;
+      if (isAstNode(node.init)) {
+        visit(node.init, name);
+      }
+      return;
+    }
+
+    if (node.type === "CallExpression" && isAstNode(node.callee) && Array.isArray(node.arguments)) {
+      const callee = unwrapStaticNode(node.callee);
+      if (
+        callee.type === "Identifier" &&
+        (callee.name === "defineTable" || callee.name === "defineConstantsTable")
+      ) {
+        const callKind = callee.name === "defineConstantsTable" ? "constants" : "table";
+        const firstArg = isAstNode(node.arguments[0]) ? node.arguments[0] : undefined;
+        const tableName = getStringLiteralValue(firstArg);
+        if (tableName !== null && tableName !== "") {
+          const secondArg = isAstNode(node.arguments[1]) ? node.arguments[1] : undefined;
+          if (callKind === "table" && secondArg === undefined) {
+            return;
+          }
+          const topLevelProps = extractObjectTopLevelProps(secondArg);
+          const rawTypeName = getStringLiteralValue(topLevelProps.get("typeName")) ?? undefined;
+          const typeName =
+            rawTypeName !== undefined &&
+            TS_IDENTIFIER.test(rawTypeName) &&
+            !RESERVED_IDENTIFIERS.has(rawTypeName)
+              ? rawTypeName
+              : undefined;
+          const baseName = typeName ?? toSafeTableTypeBase(tableName);
+          const upper = toSafeUpperSnakeTable(baseName);
+          const idTypeName = `${baseName}Id`;
+          const keyTypeName = `${baseName}Key`;
+          const keyInputTypeName = `${baseName}KeyInput`;
+          const groupKeyTypeName = `${baseName}GroupKey`;
+          const valuesTypeName = `${baseName}Values`;
+          const rowTypeName = `${baseName}Row`;
+          const idsConstName = `${upper}_IDS`;
+          const keysConstName = `${upper}_KEYS`;
+          if (boundVarName !== undefined) {
+            tableIdByVar.set(boundVarName, { tableName, idTypeName });
+          }
+          decls.push({
+            kind: callKind,
+            varName: boundVarName,
+            tableName,
+            typeName,
+            idTypeName,
+            keyTypeName,
+            keyInputTypeName,
+            groupKeyTypeName,
+            valuesTypeName,
+            rowTypeName,
+            idsConstName,
+            keysConstName,
+            topLevelProps,
+          });
+          return;
+        }
+      }
+    }
+
+    if (
+      node.type === "ParenthesizedExpression" ||
+      node.type === "TSAsExpression" ||
+      node.type === "TSSatisfiesExpression" ||
+      node.type === "TSNonNullExpression" ||
+      node.type === "TSTypeAssertion"
+    ) {
+      visit(node.expression, boundVarName);
+      return;
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (
+        key === "type" ||
+        key === "loc" ||
+        key === "start" ||
+        key === "end" ||
+        key === "leadingComments" ||
+        key === "trailingComments" ||
+        key === "innerComments" ||
+        key === "extra"
+      ) {
+        continue;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isAstNode(item)) visit(item);
+        }
+      } else if (isAstNode(value)) {
+        visit(value);
+      }
+    }
+  };
+
+  visit(program as unknown as AstNode);
+  return decls;
 }
 
 /**
@@ -1792,66 +1563,8 @@ export function parseStaticTableSchemas(
     arrayMemo: new Map(),
     scalarMemo: new Map(),
   };
-  const clean = graph.entryMod.clean;
-  const decls: RawParsedTableDecl[] = [];
   const tableIdByVar = new Map<string, TableIdLookupEntry>();
-
-  const callRe =
-    /(?:(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*)?\b(defineTable|defineConstantsTable)\s*\(\s*["']([^"']+)["']\s*(?:,|\))/g;
-  let match: RegExpExecArray | null;
-  while ((match = callRe.exec(clean)) !== null) {
-    const varName = match[1];
-    const callKind = match[2] === "defineConstantsTable" ? "constants" : "table";
-    const tableName = match[3]!;
-    let specBody = "";
-    if (match[0].endsWith(",")) {
-      const specStart = clean.indexOf("{", match.index + match[0].length);
-      if (specStart === -1) continue;
-      const specEnd = findMatchingDelimiter(clean, specStart, "{", "}");
-      if (specEnd === -1) continue;
-      specBody = clean.slice(specStart + 1, specEnd);
-    } else if (callKind === "table") {
-      continue;
-    }
-
-    const topLevelProps = extractTopLevelProps(specBody);
-    const rawTypeName = unquoteJsStringLiteral(topLevelProps.get("typeName") ?? "") ?? undefined;
-    const typeName =
-      rawTypeName !== undefined &&
-      TS_IDENTIFIER.test(rawTypeName) &&
-      !RESERVED_IDENTIFIERS.has(rawTypeName)
-        ? rawTypeName
-        : undefined;
-    const baseName = typeName ?? toSafeTableTypeBase(tableName);
-    const upper = toSafeUpperSnakeTable(baseName);
-    const idTypeName = `${baseName}Id`;
-    const keyTypeName = `${baseName}Key`;
-    const keyInputTypeName = `${baseName}KeyInput`;
-    const groupKeyTypeName = `${baseName}GroupKey`;
-    const valuesTypeName = `${baseName}Values`;
-    const rowTypeName = `${baseName}Row`;
-    const idsConstName = `${upper}_IDS`;
-    const keysConstName = `${upper}_KEYS`;
-    if (varName !== undefined) {
-      tableIdByVar.set(varName, { tableName, idTypeName });
-    }
-    decls.push({
-      kind: callKind,
-      varName,
-      tableName,
-      typeName,
-      idTypeName,
-      keyTypeName,
-      keyInputTypeName,
-      groupKeyTypeName,
-      valuesTypeName,
-      rowTypeName,
-      idsConstName,
-      keysConstName,
-      specBody,
-      topLevelProps,
-    });
-  }
+  const decls = collectTableDeclCalls(graph.entryMod.program, tableIdByVar);
 
   const mutableSchemas = new Map<
     string,
@@ -1879,22 +1592,21 @@ export function parseStaticTableSchemas(
     };
 
     if (decl.kind === "constants") {
-      const keyColumn = unquoteJsStringLiteral(decl.topLevelProps.get("keyColumn") ?? "") ?? "id";
-      const valueColumn =
-        unquoteJsStringLiteral(decl.topLevelProps.get("valueColumn") ?? "") ?? "value";
+      const keyColumn = getStringLiteralValue(decl.topLevelProps.get("keyColumn")) ?? "id";
+      const valueColumn = getStringLiteralValue(decl.topLevelProps.get("valueColumn")) ?? "value";
       const hasExplicitTypeCol = decl.topLevelProps.has("typeColumn");
       const hasUnits = decl.topLevelProps.has("units");
       const explicitTypeCol = hasExplicitTypeCol
-        ? (unquoteJsStringLiteral(decl.topLevelProps.get("typeColumn") ?? "") ?? undefined)
+        ? (getStringLiteralValue(decl.topLevelProps.get("typeColumn")) ?? undefined)
         : undefined;
       const typeColumn = hasExplicitTypeCol ? explicitTypeCol : hasUnits ? "unit" : undefined;
       const devNoteColumn =
-        unquoteJsStringLiteral(decl.topLevelProps.get("devNoteColumn") ?? "") ?? undefined;
+        getStringLiteralValue(decl.topLevelProps.get("devNoteColumn")) ?? undefined;
 
       let unitsMap: Map<string, TableColumnSchema> | undefined;
       if (hasUnits) {
         const rawUnits = decl.topLevelProps.get("units")!;
-        const resolvedUnits = resolveObjectPropsExpr(
+        const resolvedUnits = resolveObjectPropsNode(
           rawUnits,
           ctx,
           graph.entryMod,
@@ -1906,7 +1618,7 @@ export function parseStaticTableSchemas(
           const parsedUnits = new Map<string, TableColumnSchema>();
           for (const [unitName, prop] of resolvedUnits.props) {
             const parsedCol = parseStaticColumnCallInternal(
-              prop.valueExpr,
+              prop.valueNode,
               decl.tableName,
               tableIdByVar,
               ctx,
@@ -1945,7 +1657,7 @@ export function parseStaticTableSchemas(
       let entriesMap: Map<string, StaticConstantEntryRule> | undefined;
       if (decl.topLevelProps.has("entries")) {
         const rawEntries = decl.topLevelProps.get("entries")!;
-        const resolvedEntries = resolveObjectPropsExpr(
+        const resolvedEntries = resolveObjectPropsNode(
           rawEntries,
           ctx,
           graph.entryMod,
@@ -1956,8 +1668,8 @@ export function parseStaticTableSchemas(
         if (resolvedEntries !== null) {
           const parsedEntries = new Map<string, StaticConstantEntryRule>();
           for (const [entryKey, prop] of resolvedEntries.props) {
-            const unitName = resolveStringScalarExpr(
-              prop.valueExpr,
+            const unitName = resolveStringScalarNode(
+              prop.valueNode,
               ctx,
               prop.mod,
               new Set(),
@@ -1969,7 +1681,7 @@ export function parseStaticTableSchemas(
               continue;
             }
             const entryCol = parseStaticColumnCallInternal(
-              prop.valueExpr,
+              prop.valueNode,
               decl.tableName,
               tableIdByVar,
               ctx,
@@ -2039,13 +1751,13 @@ export function parseStaticTableSchemas(
 
     const colsRaw = decl.topLevelProps.get("columns");
     if (colsRaw === undefined) continue;
-    const resolvedCols = resolveObjectPropsExpr(colsRaw, ctx, graph.entryMod, new Set(), 0, budget);
+    const resolvedCols = resolveObjectPropsNode(colsRaw, ctx, graph.entryMod, new Set(), 0, budget);
     if (resolvedCols === null) continue;
     const columns = new Map<string, TableColumnSchema>();
     const refTargets = new Map<string, string>();
     for (const [key, prop] of resolvedCols.props) {
       const parsedCol = parseStaticColumnCallInternal(
-        prop.valueExpr,
+        prop.valueNode,
         decl.tableName,
         tableIdByVar,
         ctx,

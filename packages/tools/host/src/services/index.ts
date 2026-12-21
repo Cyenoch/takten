@@ -114,7 +114,6 @@ export {
   verifyNetworkForReuse,
   verifyVolumeForReuse,
   volumeNameFor,
-  writeEngineFileAtomic,
   writeEngineSecretFileAtomic,
   type ApprovalCheckInput,
   type ApprovalRecord,

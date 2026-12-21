@@ -105,15 +105,15 @@ function readBunFmtPrintWidth(realRoot: string): number {
   }
   try {
     const raw = readFileSync(bunfigPath, "utf8");
-    const fmtSection =
-      /(?:^|\r?\n)[ \t]*\[fmt\][^\n]*([\s\S]*?)(?=\r?\n[ \t]*\[|$)/.exec(raw)?.[1] ?? "";
-    const match = /^[ \t]*printWidth[ \t]*=[ \t]*(\d+)/m.exec(fmtSection);
-    if (match !== null) {
-      const n = Number(match[1]);
-      if (Number.isInteger(n) && n >= 40 && n <= 320) return n;
+    const parsed: unknown = Bun.TOML.parse(raw);
+    if (Predicate.isObject(parsed) && "fmt" in parsed && Predicate.isObject(parsed.fmt)) {
+      const width = (parsed.fmt as Record<string, unknown>).printWidth;
+      if (typeof width === "number" && Number.isInteger(width) && width >= 40 && width <= 320) {
+        return width;
+      }
     }
   } catch {
-    // Ignore unreadable bunfig.toml and fall back to default width.
+    // Ignore unreadable or malformed bunfig.toml and fall back to default width.
   }
   return 80;
 }
