@@ -1,4 +1,29 @@
 export {
+  BadRequestError,
+  InvalidRoomTransitionError,
+  PayloadTooLargeError,
+  RoomCapacityError,
+  RoomNotFoundError,
+  RoomPolicyError,
+  ServerDrainError,
+  TicketError,
+  UnauthorizedError,
+} from "../errors";
+export {
+  createTicketAuthority,
+  DEFAULT_TICKET_TTL_MS,
+  extractTicketFromUpgrade,
+  redactTicketFromUrl,
+  verifyRoomTicket,
+  type ExpectedTicketFence,
+  type IssuedTicket,
+  type IssueTicketInput,
+  type JoinTicketPayload,
+  type TicketAuthority,
+  type TicketAuthorityOptions,
+  type TicketConsumeResult,
+} from "../tickets";
+export {
   DEFAULT_DO_GRACE_PERIOD_MS,
   DEFAULT_DO_MAX_OUTBOUND_BYTES,
   DEFAULT_DO_MAX_PLAYERS,

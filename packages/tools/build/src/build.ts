@@ -1343,7 +1343,13 @@ const createBuildService = (
         }
         const checkOutput: BuildOutput =
           target === "cloudflare"
-            ? { ...output, files: output.files.filter((f) => f.path.startsWith("public/")) }
+            ? {
+                ...output,
+                files: output.files.filter((f) => f.path.startsWith("public/")),
+                sourceMaps: Object.fromEntries(
+                  Object.entries(output.sourceMaps).filter(([k]) => k.startsWith("public/")),
+                ),
+              }
             : output;
         for (const [name, check] of checks.entries()) {
           if (target === "cloudflare" && cfMode === "worker") {

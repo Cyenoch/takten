@@ -332,7 +332,7 @@ export default {
       directory: "./public",
       not_found_handling: "single-page-application",
       binding: "ASSETS",
-      run_worker_first: ["/api/*", "/rpc/*", "/rooms/*", "/healthz"],
+      run_worker_first: ["/api", "/api/*", "/rpc", "/rpc/*", "/rooms", "/rooms/*", "/healthz"],
     });
     expect(wranglerJson.rules).toEqual([
       { type: "CompiledWasm", globs: ["**/*.wasm"], fallthrough: false },

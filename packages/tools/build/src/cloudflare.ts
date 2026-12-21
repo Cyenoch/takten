@@ -150,9 +150,10 @@ ${globalHeaders}
 `;
 }
 
-function normalizeRouteGlob(prefix: string): string {
+function normalizeRouteGlobs(prefix: string): string[] {
   const trimmed = prefix.replace(/\/+$/, "");
-  return `${trimmed || ""}/*`;
+  if (trimmed === "" || trimmed === "/") return ["/*"];
+  return [trimmed, `${trimmed}/*`];
 }
 
 /** Generates a Wrangler-ready `wrangler.jsonc` containing only non-secret configuration and bindings. */
@@ -195,9 +196,9 @@ export function cloudflareWranglerConfig(
     if (mode === "fullstack") {
       const server = project.config.server;
       const runWorkerFirst = [
-        normalizeRouteGlob(server?.apiPrefix ?? "/api"),
-        normalizeRouteGlob(server?.rpcPrefix ?? "/rpc"),
-        normalizeRouteGlob(server?.wsPrefix ?? "/rooms"),
+        ...normalizeRouteGlobs(server?.apiPrefix ?? "/api"),
+        ...normalizeRouteGlobs(server?.rpcPrefix ?? "/rpc"),
+        ...normalizeRouteGlobs(server?.wsPrefix ?? "/rooms"),
         "/healthz",
       ];
       assets.binding = "ASSETS";
