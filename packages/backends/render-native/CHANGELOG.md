@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.2...@takten/render-native@0.1.0-alpha.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** exclude .native modules from portable tsconfig.game.json, drop Buffer in render-native, and install libxtst-dev for Linux SDL3 ([dc0ce3c](https://github.com/Cyenoch/takten/commit/dc0ce3c208159befbd3168c6a77594a10f2d7345))
+
 ## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.1...@takten/render-native@0.1.0-alpha.2) (2026-12-21)
 
 
