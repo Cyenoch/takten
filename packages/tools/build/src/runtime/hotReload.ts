@@ -4,6 +4,9 @@ import type { RawResourceDef } from "@takten/ecs";
 import { logger, logStepsFrom } from "@takten/log";
 import type { PlatformApi } from "@takten/platform";
 import {
+  base64ToBytes,
+  bytesToBase64,
+  DEFAULT_INPUT_HOOKS,
   formatDivergence,
   layoutHash,
   recordingFromBytes,
@@ -59,20 +62,9 @@ const RUN = "engine.run";
 /** The dev server's script writes it as well, also from a page with an error, which has no run. */
 export const RESUME = "engine.resume";
 
-function toBase64(bytes: Uint8Array): string {
-  let text = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(text);
-}
-
-const fromBase64 = (text: string): Uint8Array =>
-  Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
-
 function keepRun(recorder: Recorder): void {
   sessionStorage.removeItem(RUN);
-  const text = toBase64(new Uint8Array(recordingToBytes(recorder.recording())));
+  const text = bytesToBase64(new Uint8Array(recordingToBytes(recorder.recording())));
   try {
     sessionStorage.setItem(RUN, text);
   } catch (error) {
@@ -98,7 +90,7 @@ export function keptRun(hashes: RunHashes): Recording | undefined {
     return undefined;
   }
   try {
-    const recording = recordingFromBytes(fromBase64(run));
+    const recording = recordingFromBytes(base64ToBytes(run));
     if (askedScene(recording.contentHash) === askedScene(hashes.contentHash)) return recording;
     startsOver("it begins in another scene now");
     return undefined;
@@ -180,9 +172,29 @@ interface PreparedHotReplay {
   readonly actualLayoutHash: string;
   readonly end: number;
   readonly targetStep: number;
-  readonly inputHooks: readonly string[];
+  readonly inputHooks: readonly string[] | undefined;
   readonly contentChanged: boolean;
   readonly codeChanged: boolean;
+}
+
+function setInputHooksEnabled(
+  app: App,
+  inputHooks: readonly string[] | undefined,
+  enabled: boolean,
+): void {
+  if (inputHooks !== undefined) {
+    for (const hook of inputHooks) app.setStepHookEnabled(hook, enabled);
+    return;
+  }
+  for (const hook of DEFAULT_INPUT_HOOKS) {
+    try {
+      app.setStepHookEnabled(hook, enabled);
+    } catch (error) {
+      if (!(error instanceof Error && error.message === `[app] no step hook named "${hook}"`)) {
+        throw error;
+      }
+    }
+  }
 }
 
 const describeInputs = (list: readonly { readonly name: string; readonly byteLength: number }[]) =>
@@ -295,13 +307,12 @@ function validateHotReplay(
     checkSetup("the World's tick", 0, app.world.tick);
   }
 
-  const inputHooks = options.inputHooks ?? (inputs.length === 0 ? [] : ["input.sample"]);
   return {
     mode: layoutChanged ? "input-only" : "snapshot",
     actualLayoutHash,
     end,
     targetStep,
-    inputHooks,
+    inputHooks: options.inputHooks,
     contentChanged: contentHash !== recording.contentHash,
     codeChanged: codeHash !== recording.codeHash,
   };
@@ -326,7 +337,7 @@ export function hotReplay(
       inputs,
       contentHash,
       codeHash,
-      inputHooks: prepared.inputHooks,
+      ...(prepared.inputHooks !== undefined && { inputHooks: prepared.inputHooks }),
       ...(checkpoints !== undefined && { checkpoints }),
       ...(reference !== undefined && { reference }),
     });
@@ -337,7 +348,7 @@ export function hotReplay(
         player.run();
       }
     } finally {
-      for (const hook of prepared.inputHooks) app.setStepHookEnabled(hook, true);
+      setInputHooksEnabled(app, prepared.inputHooks, true);
     }
     return {
       kind: "snapshot-replay",
@@ -353,7 +364,7 @@ export function hotReplay(
 
   // Discard any snapshots from the previous layout before stepping or hooking input.
   checkpoints?.claim("");
-  for (const hook of prepared.inputHooks) app.setStepHookEnabled(hook, false);
+  setInputHooksEnabled(app, prepared.inputHooks, false);
   let replayedSteps = 0;
   try {
     app.withExecutionPhase("scrub_resim", () => {
@@ -367,7 +378,7 @@ export function hotReplay(
       app.notifyTimelineSeek(replayedSteps);
     }
   } finally {
-    for (const hook of prepared.inputHooks) app.setStepHookEnabled(hook, true);
+    setInputHooksEnabled(app, prepared.inputHooks, true);
   }
   return {
     kind: "input-only-replay",
@@ -416,7 +427,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
       player = new ReplayPlayer(app, masterInputs, {
         inputs,
         ...hashes,
-        inputHooks: prepared.inputHooks,
+        ...(prepared.inputHooks !== undefined && { inputHooks: prepared.inputHooks }),
       });
     } catch (error) {
       if (!(error instanceof ReplayError)) return yield* Effect.die(error);
@@ -424,7 +435,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
       return undefined;
     }
   } else {
-    for (const hook of prepared.inputHooks) app.setStepHookEnabled(hook, false);
+    setInputHooksEnabled(app, prepared.inputHooks, false);
   }
 
   const start = performance.now();
@@ -461,7 +472,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
     }
   } finally {
     progress.remove();
-    for (const hook of prepared.inputHooks) app.setStepHookEnabled(hook, true);
+    setInputHooksEnabled(app, prepared.inputHooks, true);
   }
   const delta = app.stepIndex - origin;
   if (delta !== 0) app.notifyTimelineSeek(delta);

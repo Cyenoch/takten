@@ -1447,6 +1447,16 @@ export { a, b, c, d };
         `import { RpcClient } from "effect/rpc";\nconst { layerProtocolHttp }: typeof RpcClient = RpcClient;\nexport { layerProtocolHttp };`,
         /RpcClient\.layerProtocolHttp/,
       ],
+      [
+        "(e5) nested barrel destructuring",
+        `import * as Rpc from "effect/rpc";\nconst { RpcClient: { layerProtocolHttp } } = Rpc;\nexport { layerProtocolHttp };`,
+        /RpcClient\.layerProtocolHttp/,
+      ],
+      [
+        "(e6) satisfies / as wrapped barrel access",
+        `import * as Rpc from "effect/rpc";\nexport const p = (Rpc as typeof Rpc).RpcClient.makeProtocolHttp;`,
+        /RpcClient\.makeProtocolHttp/,
+      ],
     ];
     for (const [label, snippet, pattern] of bypassVariants) {
       const hits = findDirectClientRpcReferences(snippet);

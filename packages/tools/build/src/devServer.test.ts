@@ -250,7 +250,7 @@ test("a change of a local package outside the project loads the page again", asy
 
 test("installed packages of the engine get no watcher, though the game imports them", async () => {
   const root = await newProject("installed");
-  const pixi = realpathSync(Bun.resolveSync("pixi.js", join(ENGINE_ROOT, "render-pixi")));
+  const pixi = realpathSync(Bun.resolveSync("pixi.js", join(ENGINE_ROOT, "backends/render-pixi")));
   const effect = realpathSync(Bun.resolveSync("effect", join(ENGINE_ROOT, "core")));
   const shared = join(temp, "installed-shared");
   await Bun.write(join(shared, "index.ts"), "export {};\n");
@@ -1596,4 +1596,44 @@ setInterval(() => {}, 1000);
   // Confirm child process was terminated (ESRCH when signaling PID 0).
   await Bun.sleep(50);
   expect(() => process.kill(childPid, 0)).toThrow();
+});
+
+test("devServer rejects symlinked server.entry escaping project root on initial start", async () => {
+  const outside = await mkdtemp(join(tmpdir(), "engine-dev-outside-"));
+  try {
+    const evilServer = join(outside, "evil-server.ts");
+    await Bun.write(evilServer, `console.log("should never run");\n`);
+    const root = await newProject("dev-symlink-server", {
+      "takten.json": JSON.stringify({
+        name: "dev-symlink-server",
+        server: { entry: "src/server/main.ts" },
+      }),
+    });
+    await Bun.write(join(root, "src/server/.keep"), "");
+    await symlink(evilServer, join(root, "src/server/main.ts"));
+
+    const scope = Scope.makeUnsafe();
+    try {
+      await expect(
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const created = yield* createHostEffect();
+            yield* created.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+            yield* created.project.open(root);
+            return yield* startDevServer(created, {
+              port: 0,
+              hostname: "127.0.0.1",
+              watchEngine: false,
+              noServices: true,
+              onError() {},
+            });
+          }).pipe(Scope.provide(scope)),
+        ),
+      ).rejects.toThrow(/outside the project root|outside project root/i);
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
 });

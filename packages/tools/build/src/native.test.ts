@@ -7,10 +7,13 @@ import { loadProject, ProblemError } from "@takten/tools-host";
 
 import { bundleCode, compileNativeAot } from "./bundle";
 import {
+  adHocSignMacApp,
   macosInfoPlist,
   nativeExecutableName,
   nativeHostLibraryName,
   packageNative,
+  parseOtoolDylibDeps,
+  sanitizeNativeName,
   sdl3LibraryName,
   type NativeBuildManifest,
 } from "./native";
@@ -368,3 +371,39 @@ test("packageNative supports non-macOS flat layout for Linux and Windows manifes
   ]);
   expect(existsSync(join(outDir, "native.json"))).toBe(true);
 });
+
+test("sanitizeNativeName rejects dot-only and leading-dot traversal names", () => {
+  expect(sanitizeNativeName(".")).toBe("game");
+  expect(sanitizeNativeName("..")).toBe("game");
+  expect(sanitizeNativeName("...")).toBe("game");
+  expect(sanitizeNativeName("../escape")).toBe("escape");
+  expect(sanitizeNativeName(".hidden")).toBe("hidden");
+  expect(sanitizeNativeName("My Game 2.0.")).toBe("My-Game-2.0");
+  expect(sanitizeNativeName("v1.2.3")).toBe("v1.2.3");
+});
+
+test("parseOtoolDylibDeps preserves library paths containing spaces", () => {
+  const sample = [
+    "/Users/My User/My App/libtakten_native.dylib:",
+    "\t@loader_path/libtakten_native.dylib (compatibility version 0.0.0, current version 0.0.0)",
+    "\t/Users/My User/My Libraries/SDL 3/libSDL3.0.dylib (compatibility version 1.0.0, current version 3.2.0)",
+    "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)",
+    "",
+  ].join("\n");
+  expect(parseOtoolDylibDeps(sample)).toEqual([
+    "@loader_path/libtakten_native.dylib",
+    "/Users/My User/My Libraries/SDL 3/libSDL3.0.dylib",
+    "/usr/lib/libSystem.B.dylib",
+  ]);
+});
+
+if (process.platform === "darwin") {
+  test("adHocSignMacApp fails explicitly when otool -L fails instead of swallowing errors", async () => {
+    const dir = await makeTempDir("takten-native-otool-fail-");
+    const bogusLib = join(dir, "broken.dylib");
+    await writeFile(bogusLib, "not-a-mach-o");
+    expect(() => adHocSignMacApp(dir, join(dir, "app"), [bogusLib])).toThrow(
+      /install_name_tool|otool -L failed/,
+    );
+  });
+}

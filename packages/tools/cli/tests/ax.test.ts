@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -1184,6 +1184,91 @@ export default defineDatabase({ tables: { weapons } });
       expect(await Bun.file(ledgerPath).text()).toBe("{corrupted-json");
     } finally {
       await tools.dispose();
+    }
+  });
+
+  test("concurrent applyEdit calls serialize via dedicated idempotency.lock without deadlocking live sessions and reject symlinked ledgers", async () => {
+    const project = await setupSpatialProject("ledger-concurrency-live");
+    const tools = await openTestTools(project);
+    const { registry } = await loadAuthoring(tools.project);
+    const live = await tools.serveLive({ port: 0, authoring: { registry } });
+    try {
+      // Concurrent identical idempotencyKey against a live editor session must execute exactly once.
+      const dupPayload = {
+        label: "Edit",
+        idempotencyKey: "concurrent-same-key",
+        commands: [
+          { name: "entity.create", input: { file: SCENE, entity: "concurrent_crate_once" } },
+        ],
+      };
+      const [first, second] = await Promise.all([
+        Effect.runPromise(applyEdit(tools.host, dupPayload)),
+        Effect.runPromise(applyEdit(tools.host, dupPayload)),
+      ]);
+      const replays = [first, second].filter((r) => r.replay === true);
+      const executed = [first, second].filter((r) => r.replay !== true);
+      expect(replays).toHaveLength(1);
+      expect(executed).toHaveLength(1);
+      expect(executed[0]!.changed).toContain(SCENE);
+
+      // Concurrent distinct idempotencyKeys must not lose either entry in `.takten/idempotency.json`.
+      const [resA, resB] = await Promise.all([
+        Effect.runPromise(
+          applyEdit(tools.host, {
+            label: "Edit",
+            idempotencyKey: "concurrent-key-a",
+            commands: [{ name: "entity.create", input: { file: SCENE, entity: "crate_a" } }],
+          }),
+        ),
+        Effect.runPromise(
+          applyEdit(tools.host, {
+            label: "Edit",
+            idempotencyKey: "concurrent-key-b",
+            commands: [{ name: "entity.create", input: { file: SCENE, entity: "crate_b" } }],
+          }),
+        ),
+      ]);
+      expect(resA.replay).toBeUndefined();
+      expect(resB.replay).toBeUndefined();
+      const ledger = (await Bun.file(join(project, ".takten/idempotency.json")).json()) as {
+        entries: Array<{ key: string }>;
+      };
+      const keys = ledger.entries.map((e) => e.key);
+      expect(keys).toContain("concurrent-same-key");
+      expect(keys).toContain("concurrent-key-a");
+      expect(keys).toContain("concurrent-key-b");
+      const engineFiles = await readdir(join(project, ".takten"));
+      expect(engineFiles.filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      await live.stop();
+      await tools.dispose();
+    }
+
+    // Symlinked `.takten/idempotency.json` must be rejected without modifying the outside target.
+    const outside = await mkdtemp(join(tmpdir(), "engine-cli-ledger-outside-"));
+    try {
+      const victim = join(outside, "victim.txt");
+      await Bun.write(victim, "DO NOT OVERWRITE");
+      const symlinkProject = await setupSpatialProject("ledger-symlink-reject");
+      await mkdir(join(symlinkProject, ".takten"), { recursive: true });
+      await symlink(victim, join(symlinkProject, ".takten/idempotency.json"));
+      const symTools = await openTestTools(symlinkProject);
+      try {
+        await expect(
+          Effect.runPromise(
+            applyEdit(symTools.host, {
+              label: "Edit",
+              idempotencyKey: "sym-key",
+              commands: [{ name: "entity.create", input: { file: SCENE, entity: "sym_crate" } }],
+            }),
+          ),
+        ).rejects.toThrow(/unsafe ledger|symbolic link|INVALID_IDEMPOTENCY_LEDGER/i);
+        expect(await Bun.file(victim).text()).toBe("DO NOT OVERWRITE");
+      } finally {
+        await symTools.dispose();
+      }
+    } finally {
+      await rm(outside, { recursive: true, force: true });
     }
   });
 

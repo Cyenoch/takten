@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, spyOn, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BuildServiceKey, buildTools, runHeadless } from "@takten/build";
@@ -189,4 +189,131 @@ export const configure = (options) =>
   await Effect.runPromise(host.project.open(root));
   await Effect.runPromise(runHeadless(host, { steps: 1 }));
   expect((globalThis as { __credits?: string }).__credits).toContain("RVO2 Library");
+});
+
+test("licenses rejects symlinked or out-of-root package and asset license files", async () => {
+  const outside = await mkdtemp(join(tmpdir(), "engine-licenses-outside-"));
+  try {
+    const secretFile = join(outside, "secret.txt");
+    await Bun.write(secretFile, "SECRET HOST CONTENT");
+
+    const symPkg = await newProject(
+      "sym-pkg",
+      { ...npmPackage("used") },
+      { packages: { used: "licenses/used.txt" } },
+    );
+    await mkdir(join(symPkg.root, "licenses"), { recursive: true });
+    await symlink(secretFile, join(symPkg.root, "licenses/used.txt"));
+    await expect(symPkg.release("web")).rejects.toThrow(/symbolic link|outside/i);
+
+    const escapePkg = await newProject(
+      "escape-pkg",
+      { ...npmPackage("used") },
+      { packages: { used: "../outside.txt" } },
+    );
+    await expect(escapePkg.release("web")).rejects.toThrow(/outside the project root/i);
+
+    const symAsset = await newProject(
+      "sym-asset",
+      { "assets/fonts/body.ttf": "font-bytes" },
+      { assets: [{ include: ["fonts/**"], file: "licenses/OFL.txt" }] },
+    );
+    await mkdir(join(symAsset.root, "licenses"), { recursive: true });
+    await symlink(secretFile, join(symAsset.root, "licenses/OFL.txt"));
+    await expect(symAsset.release("web")).rejects.toThrow(/symbolic link|outside/i);
+
+    const symDirAsset = await newProject(
+      "sym-dir-asset",
+      { "assets/fonts/body.ttf": "font-bytes" },
+      { assets: [{ include: ["fonts/**"], file: "licenses/secret.txt" }] },
+    );
+    await symlink(outside, join(symDirAsset.root, "licenses"));
+    await expect(symDirAsset.release("web")).rejects.toThrow(/symbolic link|outside/i);
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test("cloudflare worker and fullstack releases include worker npm dependencies in licenses.txt and manifest", async () => {
+  const workerDep = {
+    "node_modules/worker-only-pkg/package.json": JSON.stringify({
+      name: "worker-only-pkg",
+      version: "2.0.1",
+      license: "BSD-3-Clause",
+      sideEffects: false,
+      main: "index.js",
+    }),
+    "node_modules/worker-only-pkg/index.js": `export const workerGreeting = () => "hello from worker dep";`,
+    "node_modules/worker-only-pkg/LICENSE": "Copyright Worker Only Authors",
+  };
+  const workerSrc = `import { workerGreeting } from "worker-only-pkg";
+export default {
+  fetch() {
+    return new Response(workerGreeting());
+  },
+};
+`;
+
+  for (const mode of ["worker", "fullstack"] as const) {
+    const root = join(temp, `cf-licenses-${mode}`);
+    const all = {
+      "takten.json": JSON.stringify({
+        name: `cf-licenses-${mode}`,
+        server: {
+          entry: "src/server/main.ts",
+          workerEntry: "src/server/worker.ts",
+        },
+        targets: {
+          cloudflare: { mode },
+        },
+      }),
+      "src/main.ts": MAIN,
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";\nexport const registry = new ComponentRegistry();\n`,
+      "scenes/main.scene": `{"entities":{}}`,
+      "src/server/main.ts": `export {};\n`,
+      "src/server/worker.ts": workerSrc,
+      ...npmPackage("used", "Copyright Used Authors"),
+      ...workerDep,
+    };
+    for (const [path, content] of Object.entries(all)) await Bun.write(join(root, path), content);
+
+    const scope = Scope.makeUnsafe();
+    scopes.push(scope);
+    const { host } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const created = yield* createHostEffect();
+        yield* created.host.loadAll(
+          [...buildTools, ...releaseCommands].map((plugin) => ({ plugin })),
+        );
+        return { host: created };
+      }).pipe(Scope.provide(scope), Effect.provide(releaseLayer)),
+    );
+    const found = await Effect.runPromise(host.cli.find("release"));
+    if (Option.isNone(found)) throw new Error("no command release");
+    await Effect.runPromise(
+      Command.runWith(found.value as Command.Command<string, unknown, unknown, unknown, never>, {
+        version: "0.1.0",
+        renderErrors: false,
+      })([root, "--target", "cloudflare"]).pipe(Effect.provide(releaseLayer)),
+    );
+
+    const licensesPath =
+      mode === "worker"
+        ? join(root, "dist", "cloudflare", "licenses.txt")
+        : join(root, "dist", "cloudflare", "public", "licenses.txt");
+    const licensesText = await Bun.file(licensesPath).text();
+    expect(licensesText).toContain("worker-only-pkg 2.0.1 (BSD-3-Clause)");
+    expect(licensesText).toContain("Copyright Worker Only Authors");
+    if (mode === "fullstack") {
+      expect(licensesText).toContain("used 1.2.3 (MIT)");
+    }
+
+    const [archive = ""] = [
+      ...new Bun.Glob("*").scanSync({ cwd: join(root, "releases"), onlyFiles: false }),
+    ];
+    const manifest = await Effect.runPromise(
+      readManifest(join(root, "releases", archive)).pipe(Effect.provide(releaseLayer)),
+    );
+    expect(manifest.dependencies.map((d) => d.name)).toContain("worker-only-pkg");
+  }
 });

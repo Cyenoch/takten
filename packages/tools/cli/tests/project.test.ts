@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { buildTools, bundleCode, gameEntry, startDevServer } from "@takten/build";
 import { recordingFromBytes } from "@takten/replay";
 import { reportToBytes } from "@takten/report";
-import { createHostEffect, loadProject } from "@takten/tools-host";
+import { createHostEffect, ENGINE_ROOT, loadProject } from "@takten/tools-host";
 import { Effect } from "effect";
 import sharp from "sharp";
 
@@ -902,10 +902,11 @@ describe("takten new templates and external single-instance consumption", () => 
     const canonicalEffectPkgJson = realpathSync(
       Bun.resolveSync("effect/package.json", import.meta.dir),
     );
-    const canonicalPixi = realpathSync(Bun.resolveSync("pixi.js", import.meta.dir));
+    const pixiFromDir = join(ENGINE_ROOT, "backends/render-pixi");
+    const canonicalPixi = realpathSync(Bun.resolveSync("pixi.js", pixiFromDir));
     const canonicalEffectDir = realpathSync(dirname(canonicalEffectPkgJson));
     const canonicalPixiDir = realpathSync(
-      dirname(Bun.resolveSync("pixi.js/package.json", import.meta.dir)),
+      dirname(Bun.resolveSync("pixi.js/package.json", pixiFromDir)),
     );
     const canonicalEffectVersion = (
       (await Bun.file(canonicalEffectPkgJson).json()) as { readonly version: string }

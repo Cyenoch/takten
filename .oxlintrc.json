@@ -117,13 +117,13 @@
               },
               {
                 "name": "electrobun/main",
-                "importNames": ["default", "Updater", "Insights"],
-                "message": "Do not use Electrobun Updater or Insights (including via default exports); import events from electrobun/main/events (see docs/plans/electrobun.md Section 2 Rule 6)"
+                "importNames": ["default", "Updater", "Insights", "GlobalShortcut"],
+                "message": "Do not use Electrobun Updater, Insights, or GlobalShortcut (including via default exports); import events from electrobun/main/events and keep shortcuts scoped to the focused window (see docs/plans/electrobun.md Section 2 Rule 6)"
               },
               {
                 "name": "electrobun",
-                "importNames": ["default", "Updater", "Insights"],
-                "message": "Do not use Electrobun Updater or Insights (including via default exports); import events from electrobun/main/events (see docs/plans/electrobun.md Section 2 Rule 6)"
+                "importNames": ["default", "Updater", "Insights", "GlobalShortcut"],
+                "message": "Do not use Electrobun Updater, Insights, or GlobalShortcut (including via default exports); import events from electrobun/main/events and keep shortcuts scoped to the focused window (see docs/plans/electrobun.md Section 2 Rule 6)"
               }
             ],
             "patterns": [
@@ -176,7 +176,9 @@
         "packages/scene/**",
         "packages/commands/**",
         "packages/replay/**",
+        "packages/report/**",
         "packages/net/**",
+        "packages/api-client/**",
         "packages/log/**",
         "packages/signals/**",
         "packages/features/**",
@@ -245,10 +247,18 @@
         "packages/scene/src/**",
         "packages/commands/src/**",
         "packages/replay/src/**",
+        "packages/report/src/**",
         "packages/net/src/**",
+        "packages/api-client/src/**",
         "packages/log/src/**",
         "packages/signals/src/**",
-        "packages/features/*/src/**"
+        "packages/features/*/src/**",
+        "packages/backends/physics2d-box2d/src/**",
+        "packages/backends/physics2d-rapier/src/**",
+        "packages/backends/render-pixi/src/**",
+        "packages/backends/audio-webaudio/src/**",
+        "packages/backends/audio-minigame/src/**",
+        "packages/backends/audio-silent/src/**"
       ],
       "excludeFiles": [
         "packages/commands/src/docs/**",
@@ -591,9 +601,11 @@
         "packages/features/timer/**",
         "packages/features/transform/**",
         "packages/features/tween/**",
-        "packages/backends/physics2d-builtin/**"
+        "packages/backends/physics2d-builtin/**",
+        "packages/backends/physics2d-box2d/**",
+        "packages/backends/physics2d-rapier/**"
       ],
-      "excludeFiles": ["packages/tools/editor/src/plugins/tilemap/createModel.ts"],
+      "excludeFiles": ["packages/backends/physics2d-*/native/**"],
       "rules": {
         "no-restricted-globals": [
           "error",
@@ -2313,7 +2325,9 @@
         "packages/scene/src/**",
         "packages/commands/src/**",
         "packages/replay/src/**",
+        "packages/report/src/**",
         "packages/net/src/**",
+        "packages/api-client/src/**",
         "packages/log/src/**",
         "packages/signals/src/**",
         "packages/features/audio/src/**",
@@ -2329,7 +2343,13 @@
         "packages/features/tables/src/**",
         "packages/features/text/src/**",
         "packages/features/ui/src/**",
-        "packages/features/ui-kit/src/**"
+        "packages/features/ui-kit/src/**",
+        "packages/backends/physics2d-box2d/src/**",
+        "packages/backends/physics2d-rapier/src/**",
+        "packages/backends/render-pixi/src/**",
+        "packages/backends/audio-webaudio/src/**",
+        "packages/backends/audio-minigame/src/**",
+        "packages/backends/audio-silent/src/**"
       ],
       "excludeFiles": [
         "packages/features/platform-services/src/wechat.ts",

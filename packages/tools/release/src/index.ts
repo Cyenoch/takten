@@ -180,9 +180,14 @@ export const licenses = definePlugin({
 
         yield* build.check(
           "licenses",
-          ({ project, modules, release }) =>
+          ({ project, modules, workerModules, release }) =>
             provideFs(
-              collectLicenses(project, modules).pipe(
+              collectLicenses(
+                project,
+                workerModules !== undefined && workerModules.length > 0
+                  ? [...new Set([...modules, ...workerModules])]
+                  : modules,
+              ).pipe(
                 Effect.map(({ missing }) =>
                   missing.map((message) => ({
                     severity: release ? ("error" as const) : ("warning" as const),

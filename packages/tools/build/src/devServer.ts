@@ -49,6 +49,7 @@ import { bundleIncrementalUiModules, type DevUiHmrPlan } from "./hmrUi";
 import { runCancellablePromise } from "./output";
 import { RESUME, type HotSystemModuleChange, type HotUiModuleChange } from "./runtime/hotReload";
 import { resolveDevServerServices, type DevServerServices } from "./services";
+import { resolveContainedServerEntry } from "./serverEntry";
 import { bundleIncrementalSystemModules, type DevSystemHmrPlan } from "./systemHmr";
 import { upgradeUpstreamWebSocket, type WsUpstreamBridge } from "./wsProxy";
 
@@ -1506,12 +1507,10 @@ function registerServerProxyRoutes(
       };
     }
 
-    const serverEntry = resolve(initialProject.root, serverCfg.entry);
-    if (!existsSync(serverEntry)) {
-      return yield* Effect.fail(
-        new Error(`[dev] server entry "${serverCfg.entry}" (${serverEntry}) does not exist`),
-      );
-    }
+    const serverEntry = yield* Effect.try({
+      try: () => resolveContainedServerEntry(initialProject, "entry", serverCfg.entry),
+      catch: (error) => error,
+    });
 
     // Materialize `.takten/` configs, `@project/migrations.gen`, and modules before spawning.
     yield* services.build.ensureTypes();
@@ -1604,11 +1603,11 @@ function registerServerProxyRoutes(
 
       const nextServerCfg = nextProject.config.server;
       if (!nextServerCfg) return;
-      const nextEntry = resolve(nextProject.root, nextServerCfg.entry);
-      if (!existsSync(nextEntry)) {
-        options.onError(
-          new Error(`[dev] server entry "${nextServerCfg.entry}" (${nextEntry}) does not exist`),
-        );
+      let nextEntry: string;
+      try {
+        nextEntry = resolveContainedServerEntry(nextProject, "entry", nextServerCfg.entry);
+      } catch (error) {
+        options.onError(error);
         return;
       }
 

@@ -1,5 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { join, sep } from "node:path";
 import { BuildServiceKey, loadAuthoring, withOneAuthoringEffect } from "@takten/build";
 import {
   applyMoves,
@@ -24,14 +31,22 @@ import {
   type SessionCatalog,
 } from "@takten/session";
 import { RequestError, type SessionClient } from "@takten/session/client";
-import { formatProblem, type Problem, type ToolHost } from "@takten/tools-host";
+import {
+  acquireLeaseScoped,
+  ensureEngineDirSafe,
+  formatProblem,
+  writeEngineFileAtomic,
+  type Problem,
+  type ToolHost,
+} from "@takten/tools-host";
 import { Effect, JsonSchema, Option, Schema } from "effect";
 
 /** They cannot be taken back together with others when one of those fails. */
 const isAlone = (name: string) => FILE_COMMANDS.has(name);
 const alone = [...FILE_COMMANDS].join(", ");
 const MAX_LEDGER_ENTRIES = 256;
-const IDEMPOTENCY_FILE = ".takten/idempotency.json";
+const IDEMPOTENCY_FILE = "idempotency.json";
+const IDEMPOTENCY_LOCK = "idempotency.lock";
 
 /**
  * What `takten apply` and the tool `edit` take. Which commands there are and what they take is left to the session
@@ -141,12 +156,65 @@ function normalizeLedgerKey(key: string | undefined): string | undefined {
   return key;
 }
 
+function resolveLedgerPathForRead(root: string): string | undefined {
+  const rootReal = realpathSync(root);
+  const engineDir = join(rootReal, ".takten");
+  let dirInfo: ReturnType<typeof lstatSync>;
+  try {
+    dirInfo = lstatSync(engineDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+    throw new Error(
+      `[edit] INVALID_IDEMPOTENCY_LEDGER: refusing unsafe ".takten" directory at ${engineDir}`,
+    );
+  }
+  const realEngineDir = realpathSync(engineDir);
+  if (!realEngineDir.startsWith(`${rootReal}${sep}`)) {
+    throw new Error(`[edit] INVALID_IDEMPOTENCY_LEDGER: ".takten" resolves outside project root`);
+  }
+  const ledgerPath = join(realEngineDir, IDEMPOTENCY_FILE);
+  let fileInfo: ReturnType<typeof lstatSync>;
+  try {
+    fileInfo = lstatSync(ledgerPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
+    throw new Error(
+      `[edit] INVALID_IDEMPOTENCY_LEDGER: refusing unsafe ledger file at ${ledgerPath}`,
+    );
+  }
+  const realLedgerPath = realpathSync(ledgerPath);
+  if (realLedgerPath !== ledgerPath || !realLedgerPath.startsWith(`${realEngineDir}${sep}`)) {
+    throw new Error(`[edit] INVALID_IDEMPOTENCY_LEDGER: ledger resolves outside ".takten"`);
+  }
+  return realLedgerPath;
+}
+
 function readLedger(root: string): LedgerEntry[] {
-  const path = join(root, IDEMPOTENCY_FILE);
-  if (!existsSync(path)) return [];
+  const path = resolveLedgerPathForRead(root);
+  if (path === undefined) return [];
+  let raw: string;
+  try {
+    const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      raw = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch (cause) {
+    throw new Error(
+      `[edit] INVALID_IDEMPOTENCY_LEDGER: cannot read ledger file at ${path}: ${(cause as Error).message}`,
+      { cause },
+    );
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = JSON.parse(raw);
   } catch (cause) {
     throw new Error(
       `[edit] INVALID_IDEMPOTENCY_LEDGER: corrupted ledger file at ${path}: ${(cause as Error).message}`,
@@ -178,12 +246,16 @@ function readLedger(root: string): LedgerEntry[] {
   return valid;
 }
 
-function writeLedger(root: string, entries: readonly LedgerEntry[]): void {
-  const path = join(root, IDEMPOTENCY_FILE);
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ entries: entries.slice(-MAX_LEDGER_ENTRIES) }));
-  renameSync(tmp, path);
+function writeLedgerEffect(
+  projectRealPath: string,
+  entries: readonly LedgerEntry[],
+): Effect.Effect<string, unknown> {
+  return writeEngineFileAtomic(
+    projectRealPath,
+    IDEMPOTENCY_FILE,
+    JSON.stringify({ entries: entries.slice(-MAX_LEDGER_ENTRIES) }),
+    0o600,
+  );
 }
 
 function checkLedger(
@@ -201,10 +273,14 @@ function checkLedger(
   return existing;
 }
 
-function recordLedger(root: string, entries: readonly LedgerEntry[], next: LedgerEntry): void {
+function recordLedgerEffect(
+  projectRealPath: string,
+  entries: readonly LedgerEntry[],
+  next: LedgerEntry,
+): Effect.Effect<string, unknown> {
   const filtered = entries.filter((item) => item.key !== next.key);
   filtered.push(next);
-  writeLedger(root, filtered.slice(-MAX_LEDGER_ENTRIES));
+  return writeLedgerEffect(projectRealPath, filtered.slice(-MAX_LEDGER_ENTRIES));
 }
 
 const mapRequestError = (error: unknown): unknown => {
@@ -371,55 +447,81 @@ export function applyEdit(host: ToolHost, edit: Edit): Effect.Effect<EditResult,
     const key = normalizeLedgerKey(edit.idempotencyKey);
     const fingerprint = key !== undefined ? commandsFingerprint(edit.commands) : undefined;
 
-    return yield* withSession(host, async ({ client, live }) => {
-      const ledger = key !== undefined ? readLedger(project.root) : [];
-      if (key !== undefined && fingerprint !== undefined) {
-        const existing = checkLedger(ledger, key, fingerprint);
+    const executeEdit = (): Effect.Effect<EditResult, unknown> =>
+      withSession(host, async ({ client, live }) => {
+        const before = filesOf(client);
+        const [first] = edit.commands;
+        if (first && isAlone(first.name)) {
+          await client.run(first.name, first.input);
+        } else {
+          const step = client.drag(edit.label);
+          step.update(edit.commands);
+          await step.commit();
+        }
+        // After a rename it says which files could not get the new names.
+        if (!live) await client.request({ type: "save" });
+        const { source, history, status } = client.state;
+        const moved = history.findLast((step) => step.source === source)?.moves ?? [];
+        const old = applyMoves(before, moved);
+        const after = filesOf(client);
+        const changed = [...new Set([...old.keys(), ...after.keys()])]
+          .filter((file) => old.get(file) !== after.get(file))
+          .sort();
+        return {
+          changed,
+          unsaved: changed.filter((file) => status.unsaved.includes(file)),
+          moved,
+        };
+      });
+
+    if (key === undefined || fingerprint === undefined) {
+      return yield* executeEdit();
+    }
+
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const projectRealPath = yield* Effect.try({
+          try: () => realpathSync(project.root),
+          catch: (cause) => cause,
+        });
+        const engineDir = yield* ensureEngineDirSafe(projectRealPath);
+        yield* acquireLeaseScoped(join(engineDir, IDEMPOTENCY_LOCK));
+
+        const ledger = yield* Effect.try({
+          try: () => readLedger(project.root),
+          catch: (cause) => cause,
+        });
+        const existing = yield* Effect.try({
+          try: () => checkLedger(ledger, key, fingerprint),
+          catch: (cause) => cause,
+        });
         if (existing) {
-          recordLedger(project.root, ledger, existing);
+          if (ledger.at(-1)?.key !== existing.key) {
+            yield* recordLedgerEffect(projectRealPath, ledger, existing);
+          }
           return {
             changed: [],
             unsaved: [],
             moved: [],
             replay: true,
-          };
+          } satisfies EditResult;
         }
-      }
 
-      const before = filesOf(client);
-      const [first] = edit.commands;
-      if (first && isAlone(first.name)) {
-        await client.run(first.name, first.input);
-      } else {
-        const step = client.drag(edit.label);
-        step.update(edit.commands);
-        await step.commit();
-      }
-      // After a rename it says which files could not get the new names.
-      if (!live) await client.request({ type: "save" });
-      const { source, history, status } = client.state;
-      const moved = history.findLast((step) => step.source === source)?.moves ?? [];
-      const old = applyMoves(before, moved);
-      const after = filesOf(client);
-      const changed = [...new Set([...old.keys(), ...after.keys()])]
-        .filter((file) => old.get(file) !== after.get(file))
-        .sort();
-      const result: EditResult = {
-        changed,
-        unsaved: changed.filter((file) => status.unsaved.includes(file)),
-        moved,
-      };
-      if (key !== undefined && fingerprint !== undefined) {
-        recordLedger(project.root, ledger, {
+        const result = yield* executeEdit();
+        const latestLedger = yield* Effect.try({
+          try: () => readLedger(project.root),
+          catch: (cause) => cause,
+        });
+        yield* recordLedgerEffect(projectRealPath, latestLedger, {
           key,
           fingerprint,
           changed: result.changed,
           unsaved: result.unsaved,
           moved: result.moved,
         });
-      }
-      return result;
-    });
+        return result;
+      }),
+    );
   });
 }
 

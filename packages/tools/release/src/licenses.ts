@@ -1,5 +1,13 @@
-import { existsSync } from "node:fs";
-import { extname, join, resolve } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { scanAssets } from "@takten/build";
 import { configFile, ENGINE_ROOT, matchesAny, type Project } from "@takten/tools-host";
 import { Effect, FileSystem } from "effect";
@@ -21,28 +29,73 @@ const FONTS = new Set([".ttf", ".otf", ".woff", ".woff2"]);
 const section = (title: string, texts: readonly string[]): string =>
   [title, "=".repeat(title.length), ...texts.map((text) => text.trim())].join("\n\n");
 
+const isInsideRoot = (root: string, candidate: string): boolean => {
+  const rel = relative(root, candidate);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+};
+
 const projectText = (project: Project, file: string) =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const full = join(project.root, file);
-    const present = yield* fs
-      .exists(full)
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new LicensesError({ reason: `cannot inspect ${full}: ${errorMessage(cause)}`, cause }),
-        ),
-      );
-    const raw = present
-      ? yield* fs
-          .readFileString(full)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new LicensesError({ reason: `cannot read ${full}: ${errorMessage(cause)}`, cause }),
+    const normalized = file.replaceAll("\\", "/");
+    const full = resolve(project.root, normalized);
+    if (!isInsideRoot(project.root, full)) {
+      return yield* new LicensesError({
+        reason: `${configFile(project.root)} names the licence file ${file}, which resolves outside the project root`,
+      });
+    }
+    const info = yield* Effect.try({
+      try: () => lstatSync(full),
+      catch: (cause) => cause,
+    }).pipe(
+      Effect.catch((cause) =>
+        (cause as NodeJS.ErrnoException).code === "ENOENT"
+          ? Effect.succeed(undefined)
+          : Effect.fail(
+              new LicensesError({
+                reason: `cannot inspect ${full}: ${errorMessage(cause)}`,
+                cause,
+              }),
             ),
-          )
-      : "";
+      ),
+    );
+    if (info === undefined) {
+      return yield* new LicensesError({
+        reason: `${configFile(project.root)} names the licence file ${file}, which is missing or empty`,
+      });
+    }
+    if (info.isSymbolicLink()) {
+      return yield* new LicensesError({
+        reason: `${configFile(project.root)} names the licence file ${file}, refusing symbolic link`,
+      });
+    }
+    if (!info.isFile()) {
+      return yield* new LicensesError({
+        reason: `${configFile(project.root)} names the licence file ${file}, which must be a regular file`,
+      });
+    }
+    const { rootReal, realFull } = yield* Effect.try({
+      try: () => ({ rootReal: realpathSync(project.root), realFull: realpathSync(full) }),
+      catch: (cause) =>
+        new LicensesError({ reason: `cannot inspect ${full}: ${errorMessage(cause)}`, cause }),
+    });
+    const rel = relative(project.root, full);
+    if (realFull !== join(rootReal, rel) || !isInsideRoot(rootReal, realFull)) {
+      return yield* new LicensesError({
+        reason: `${configFile(project.root)} names the licence file ${file}, which resolves outside the project root or traverses a symbolic link`,
+      });
+    }
+    const raw = yield* Effect.try({
+      try: () => {
+        const fd = openSync(realFull, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        try {
+          return readFileSync(fd, "utf8");
+        } finally {
+          closeSync(fd);
+        }
+      },
+      catch: (cause) =>
+        new LicensesError({ reason: `cannot read ${full}: ${errorMessage(cause)}`, cause }),
+    });
     const text = raw.trim();
     if (text !== "") return text;
     return yield* new LicensesError({

@@ -1,5 +1,4 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { join, posix, resolve, sep } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { DocumentError, documentKind, type SceneData } from "@takten/scene";
 import {
   definePlugin,
@@ -79,6 +78,7 @@ import { playedByCode } from "./references";
 import { renderChoice, type RenderChoice } from "./renderChoice";
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
+import { resolveContainedServerEntry } from "./serverEntry";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
 import { miniGameSubpackageEntry, resolveCodeSubpackages } from "./subpackages";
 import {
@@ -105,6 +105,10 @@ export interface BuildOutput {
   readonly modules: readonly string[];
   /** Absolute paths of every module read during target bundling (even if tree-shaken). */
   readonly inputs: readonly string[];
+  /** Absolute paths of worker source files bundled alongside client assets (e.g. Cloudflare `worker.js`). */
+  readonly workerModules?: readonly string[];
+  /** Absolute paths of all inputs read while bundling a target's worker bundle. */
+  readonly workerInputs?: readonly string[];
   /** Per-file resolved import map from target bundling. */
   readonly imports: Bundle["imports"];
   /** Output path of each script to its source map. */
@@ -972,6 +976,8 @@ const createBuildService = (
           nativeStage,
           cfMode,
           cfWorkerArtifacts,
+          cfWorkerModules,
+          cfWorkerInputs,
           inputs,
           imports: bundleImports,
         } = yield* runCancellablePromise(
@@ -1086,6 +1092,8 @@ const createBuildService = (
                     nativeStage: undefined as StagedNativePackage | undefined,
                     cfMode: "worker" as CloudflareMode,
                     cfWorkerArtifacts: cfCode.workerArtifacts,
+                    cfWorkerModules: cfCode.workerModules,
+                    cfWorkerInputs: cfCode.workerInputs,
                     inputs: [...cfCode.inputs],
                     imports: cfCode.imports,
                   };
@@ -1153,6 +1161,8 @@ const createBuildService = (
                   nativeStage: undefined as StagedNativePackage | undefined,
                   cfMode: cfMode!,
                   cfWorkerArtifacts: cfCode.workerArtifacts,
+                  cfWorkerModules: cfCode.workerModules,
+                  cfWorkerInputs: cfCode.workerInputs,
                   inputs: [...new Set([...entryInputs, ...cfCode.inputs])],
                   imports: mergeBundleImports(entryImports, cfCode.imports),
                 };
@@ -1257,6 +1267,8 @@ const createBuildService = (
                 nativeStage: nativeStaged,
                 cfMode: undefined,
                 cfWorkerArtifacts: undefined,
+                cfWorkerModules: undefined,
+                cfWorkerInputs: undefined,
                 inputs: [...new Set([...entryInputs, ...codeResult.inputs])],
                 imports: mergeBundleImports(entryImports, codeResult.imports),
               };
@@ -1265,9 +1277,13 @@ const createBuildService = (
           signal,
         );
         const { modules: bundledModules, sourceMaps } = code;
-        // Generated files (e.g. baked navigation meshes) may invoke `generate()` headlessly after bundling completes.
+        const licenseModules =
+          cfWorkerModules !== undefined && cfWorkerModules.length > 0
+            ? [...new Set([...bundledModules, ...cfWorkerModules])]
+            : bundledModules;
+        // Generated files (e.g. baked navigation meshes, licenses.txt) may invoke `generate()` headlessly after bundling completes.
         const generatedFiles = Object.fromEntries(
-          yield* files.contents({ project, target: platformOf(target), modules: bundledModules }),
+          yield* files.contents({ project, target: platformOf(target), modules: licenseModules }),
         );
         const generatedOutRoot =
           nativeStage !== undefined
@@ -1316,6 +1332,8 @@ const createBuildService = (
           generatedFiles,
           modules: bundledModules,
           inputs,
+          ...(cfWorkerModules !== undefined && { workerModules: cfWorkerModules }),
+          ...(cfWorkerInputs !== undefined && { workerInputs: cfWorkerInputs }),
           imports: bundleImports,
           sourceMaps,
           scenes: data,
@@ -1352,7 +1370,7 @@ const createBuildService = (
               }
             : output;
         for (const [name, check] of checks.entries()) {
-          if (target === "cloudflare" && cfMode === "worker") {
+          if (target === "cloudflare" && cfMode === "worker" && name !== "licenses") {
             continue;
           }
           for (const result of yield* runCheck(check, checkOutput)) {
@@ -1641,46 +1659,10 @@ const createBuildService = (
               ),
             );
           }
-          const rootReal = realpathSync(project.root);
-          const absEntry = resolve(project.root, relEntry);
-          if (!existsSync(absEntry)) {
-            return yield* Effect.fail(
-              new ProblemError(`[build] server entry not found: ${relEntry}`, [
-                {
-                  severity: "error",
-                  code: "project",
-                  file: relEntry,
-                  message: `server entry does not exist: ${relEntry}`,
-                },
-              ]),
-            );
-          }
-          const realEntry = realpathSync(absEntry);
-          if (realEntry !== rootReal && !realEntry.startsWith(`${rootReal}${sep}`)) {
-            return yield* Effect.fail(
-              new ProblemError(`[build] server entry resolves outside project root: ${relEntry}`, [
-                {
-                  severity: "error",
-                  code: "project",
-                  file: "takten.json",
-                  path: `/server/${field}`,
-                  message: `server.${field} resolves outside the project root`,
-                },
-              ]),
-            );
-          }
-          if (!statSync(absEntry).isFile()) {
-            return yield* Effect.fail(
-              new ProblemError(`[build] server entry is not a file: ${relEntry}`, [
-                {
-                  severity: "error",
-                  code: "project",
-                  file: relEntry,
-                  message: `server.${field} must point to a file`,
-                },
-              ]),
-            );
-          }
+          const absEntry = yield* Effect.try({
+            try: () => resolveContainedServerEntry(project, field, relEntry),
+            catch: (cause) => cause,
+          });
 
           const outDir = out === undefined ? join(project.root, "dist", target) : resolve(out);
           return yield* replaceOutput(outDir, target, (staging, signal) =>

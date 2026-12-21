@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { validateReleaseMetadataSync } from "./check-sync";
-import { isTransientRegistryFailure } from "./exec";
+import { isTransientRegistryFailure, ReleaseValidationError } from "./exec";
 import { rewriteDeps } from "./pack";
 import {
   discoverPublishablePackages,
@@ -16,6 +16,7 @@ import {
   selectPublishablePackages,
   sortTopologically,
 } from "./packages";
+import { parsePublishArgs } from "./publish";
 import { hasMatchingTrust, parseTrustListJson } from "./trust";
 
 test("release-please config, manifest, and publishable package.json versions are in sync", () => {
@@ -264,4 +265,26 @@ test("isTransientRegistryFailure distinguishes transient rate-limit/network erro
   expect(isTransientRegistryFailure("", "npm error code ENEEDAUTH")).toBe(false);
   expect(isTransientRegistryFailure("", "npm error code E403 Forbidden")).toBe(false);
   expect(isTransientRegistryFailure("", "npm error code EPUBLISHCONFLICT")).toBe(false);
+});
+
+test("parsePublishArgs fails explicitly when --provenance is used with bun client", async () => {
+  expect(() => parsePublishArgs(["--provenance"])).toThrow(ReleaseValidationError);
+  expect(() => parsePublishArgs(["--client", "bun", "--provenance"])).toThrow(/--client npm/);
+  expect(parsePublishArgs(["--client", "npm", "--provenance"])).toMatchObject({
+    client: "npm",
+    provenance: true,
+  });
+
+  const proc = Bun.spawn(["bun", "scripts/release/publish.ts", "--provenance", "--dry-run"], {
+    cwd: REPO_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  expect(code).not.toBe(0);
+  expect(`${stdout}\n${stderr}`).toContain("--provenance requires --client npm");
 });

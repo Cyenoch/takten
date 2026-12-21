@@ -172,7 +172,11 @@ export const archiveBuild: (
       reason: `staged build for ${outDir} has no ${LICENSES_FILE}; load releaseCommands before building`,
     });
   }
-  const dependencies = yield* dependenciesOf(modules);
+  const allModules =
+    report.workerModules !== undefined && report.workerModules.length > 0
+      ? [...new Set([...modules, ...report.workerModules])]
+      : modules;
+  const dependencies = yield* dependenciesOf(allModules);
   const files = report.files.map(({ path, bytes, sha256: digest }) => ({
     path,
     bytes,

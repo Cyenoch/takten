@@ -7,6 +7,7 @@ import { engineResolver, generatedModule, toolsEffect } from "./engineResolver";
 import { buildMark } from "./output";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
 import type { PublishedAssets } from "./runtime/assetPaths";
+import { resolveContainedServerEntry } from "./serverEntry";
 import { packageWeb, type PackagedCode } from "./web";
 
 /** Resolved deployment mode for a `cloudflare` target build. */
@@ -26,6 +27,21 @@ export const CLOUDFLARE_WORKER_COMPRESSED_LIMITS: Readonly<Record<CloudflarePlan
   free: 3 * 1024 * 1024,
   paid: 10 * 1024 * 1024,
 };
+
+/** Canonical Cloudflare Worker route and binding defaults shared with `@takten/server/cloudflare`. */
+export const CLOUDFLARE_ROUTE_DEFAULTS = {
+  apiPrefix: "/api",
+  rpcPrefix: "/rpc",
+  wsPrefix: "/rooms",
+  healthPath: "/healthz",
+  assetsBinding: "ASSETS",
+  roomBinding: "ROOMS",
+} as const;
+
+export interface CloudflareWranglerRouteOptions {
+  readonly healthPath?: string;
+  readonly assetsBinding?: string;
+}
 
 const DEFAULT_COMPATIBILITY_DATE = "2026-01-01";
 const FORBIDDEN_WORKER_EXACT = new Set(["bun", "@effect/platform-bun"]);
@@ -150,10 +166,17 @@ ${globalHeaders}
 `;
 }
 
+function normalizeRoutePrefix(raw: string): string {
+  if (raw === "/") return "/";
+  const trimmed = raw.replace(/\/+$/, "");
+  if (trimmed === "") return "/";
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
 function normalizeRouteGlobs(prefix: string): string[] {
-  const trimmed = prefix.replace(/\/+$/, "");
-  if (trimmed === "" || trimmed === "/") return ["/*"];
-  return [trimmed, `${trimmed}/*`];
+  const norm = normalizeRoutePrefix(prefix);
+  if (norm === "/") return ["/*"];
+  return [norm, `${norm}/*`];
 }
 
 /** Generates a Wrangler-ready `wrangler.jsonc` containing only non-secret configuration and bindings. */
@@ -161,6 +184,7 @@ export function cloudflareWranglerConfig(
   project: Project,
   mode: CloudflareMode,
   wasmFiles: readonly string[] = [],
+  routes: CloudflareWranglerRouteOptions = {},
 ): string {
   const cf = project.config.targets.cloudflare;
   const workerName = cf?.name ?? sanitizeWorkerName(project.config.name);
@@ -195,13 +219,16 @@ export function cloudflareWranglerConfig(
     };
     if (mode === "fullstack") {
       const server = project.config.server;
+      const healthPath = normalizeRoutePrefix(
+        routes.healthPath ?? CLOUDFLARE_ROUTE_DEFAULTS.healthPath,
+      );
       const runWorkerFirst = [
-        ...normalizeRouteGlobs(server?.apiPrefix ?? "/api"),
-        ...normalizeRouteGlobs(server?.rpcPrefix ?? "/rpc"),
-        ...normalizeRouteGlobs(server?.wsPrefix ?? "/rooms"),
-        "/healthz",
+        ...normalizeRouteGlobs(server?.apiPrefix ?? CLOUDFLARE_ROUTE_DEFAULTS.apiPrefix),
+        ...normalizeRouteGlobs(server?.rpcPrefix ?? CLOUDFLARE_ROUTE_DEFAULTS.rpcPrefix),
+        ...normalizeRouteGlobs(server?.wsPrefix ?? CLOUDFLARE_ROUTE_DEFAULTS.wsPrefix),
+        healthPath,
       ];
-      assets.binding = "ASSETS";
+      assets.binding = routes.assetsBinding ?? CLOUDFLARE_ROUTE_DEFAULTS.assetsBinding;
       assets.run_worker_first = [...new Set(runWorkerFirst)];
     }
     doc.assets = assets;
@@ -323,7 +350,17 @@ export interface BundledCloudflareWorker {
   readonly sourceMap?: string;
   readonly wasmFiles: ReadonlyMap<string, string>;
   readonly warnings: readonly Problem[];
+  readonly modules: readonly string[];
   readonly inputs: readonly string[];
+}
+
+function isVirtualBuiltinPath(path: string): boolean {
+  return path === "bun" || path.startsWith("bun:") || path.startsWith("node:");
+}
+
+function hasNodejsCompatFlag(project: Project): boolean {
+  const flags = project.config.targets.cloudflare?.compatibilityFlags ?? [];
+  return flags.includes("nodejs_compat") || flags.includes("nodejs_compat_v2");
 }
 
 /**
@@ -354,6 +391,7 @@ export async function bundleCloudflareWorker(
   const warnings: Problem[] = [];
   const warnedRapier = new Set<string>();
   const wasm = workerWasmImports();
+  const allowNodejsCompat = hasNodejsCompatFlag(project);
 
   const guardPlugin: Bun.BunPlugin = {
     name: "cloudflare-worker-guard",
@@ -385,6 +423,18 @@ export async function bundleCloudflareWorker(
             file: importerRel,
             message: reason,
           });
+          return { path: specifier, external: true };
+        }
+        if (specifier.startsWith("node:")) {
+          if (!allowNodejsCompat) {
+            forbiddenProblems.push({
+              severity: "error",
+              code: "cloudflare-runtime",
+              target: "cloudflare",
+              file: importerRel,
+              message: `Node module "${specifier}" requires "nodejs_compat" in targets.cloudflare.compatibilityFlags for Cloudflare Workers (workerd)`,
+            });
+          }
           return { path: specifier, external: true };
         }
         return undefined;
@@ -420,12 +470,37 @@ export async function bundleCloudflareWorker(
 
   if (forbiddenProblems.length > 0) {
     throw new ProblemError(
-      `[build] cloudflare worker bundle imports unsupported runtime modules (${forbiddenProblems.length})`,
+      `[build] cloudflare worker bundle imports unsupported runtime modules (${forbiddenProblems.length}): ${forbiddenProblems.map((p) => p.message).join("; ")}`,
       forbiddenProblems,
     );
   }
   if (!result.success) {
     failBundle(project, "cloudflare", result.logs);
+  }
+
+  // Catch bare Node builtins (e.g. `import "crypto"` / `import "buffer"`) that Bun resolved to virtual `node:*` shims.
+  if (!allowNodejsCompat && result.metafile) {
+    const metaNodeProblems: Problem[] = [];
+    for (const [importerPath, metaInput] of Object.entries(result.metafile.inputs)) {
+      if (isVirtualBuiltinPath(importerPath)) continue;
+      for (const imp of metaInput.imports) {
+        if (!imp.path.startsWith("node:")) continue;
+        const spec = imp.original ?? imp.path;
+        metaNodeProblems.push({
+          severity: "error",
+          code: "cloudflare-runtime",
+          target: "cloudflare",
+          file: problemFile(project, resolve(importerPath)),
+          message: `Node module "${spec}" requires "nodejs_compat" in targets.cloudflare.compatibilityFlags for Cloudflare Workers (workerd)`,
+        });
+      }
+    }
+    if (metaNodeProblems.length > 0) {
+      throw new ProblemError(
+        `[build] cloudflare worker bundle imports Node modules without "nodejs_compat" (${metaNodeProblems.length})`,
+        metaNodeProblems,
+      );
+    }
   }
 
   if (provideDocuments && result.metafile) {
@@ -452,7 +527,21 @@ export async function bundleCloudflareWorker(
   const usedWasm = wasm.usedBy(scriptText);
   const mapArtifact = result.outputs.find((o) => o.kind === "sourcemap");
   const sourceMap = mapArtifact ? await mapArtifact.text() : undefined;
-  const inputs = result.metafile ? Object.keys(result.metafile.inputs).map((p) => resolve(p)) : [];
+  const normalizeInputPath = (p: string): string => (isVirtualBuiltinPath(p) ? p : resolve(p));
+  const modules = result.metafile
+    ? [
+        ...new Set(
+          Object.values(result.metafile.outputs).flatMap((output) =>
+            Object.entries(output.inputs)
+              .filter(([, input]) => input.bytesInOutput > 0)
+              .map(([file]) => normalizeInputPath(file)),
+          ),
+        ),
+      ]
+    : [];
+  const inputs = result.metafile
+    ? Object.keys(result.metafile.inputs).map((p) => normalizeInputPath(p))
+    : [];
 
   return {
     scriptText,
@@ -460,6 +549,7 @@ export async function bundleCloudflareWorker(
     ...(sourceMap !== undefined && { sourceMap }),
     wasmFiles: usedWasm,
     warnings,
+    modules,
     inputs,
   };
 }
@@ -541,6 +631,10 @@ export interface PackagedCloudflare extends PackagedCode {
     readonly path: string;
     readonly bytes: Uint8Array<ArrayBuffer>;
   }[];
+  /** Absolute paths of source files bundled into `worker.js` (kept separate from client `modules`). */
+  readonly workerModules: readonly string[];
+  /** Absolute paths of all inputs read while bundling `worker.js` (kept separate from client `inputs`). */
+  readonly workerInputs: readonly string[];
 }
 
 /** Packages a Takten project into `dir` as a Wrangler-ready Cloudflare Workers bundle. */
@@ -583,6 +677,8 @@ export async function packageCloudflare(
 
   const emittedWasm: string[] = [];
   const workerArtifacts: { readonly path: string; readonly bytes: Uint8Array<ArrayBuffer> }[] = [];
+  const workerModules: string[] = [];
+  const workerInputs: string[] = [];
   let workerBuildId: string | undefined;
 
   if (mode === "fullstack" || mode === "worker") {
@@ -602,7 +698,7 @@ export async function packageCloudflare(
         ],
       );
     }
-    const absEntry = resolve(project.root, relEntry);
+    const absEntry = resolveContainedServerEntry(project, "workerEntry", relEntry, "cloudflare");
     const bundled = await bundleCloudflareWorker(project, absEntry, {
       ...(webCode !== undefined && { buildId: webCode.buildId }),
       ...(options.workerModules !== undefined && { modules: options.workerModules }),
@@ -613,6 +709,8 @@ export async function packageCloudflare(
     });
     await Bun.write(join(dir, "worker.js"), bundled.scriptBytes);
     workerArtifacts.push({ path: "worker.js", bytes: bundled.scriptBytes });
+    workerModules.push(...bundled.modules);
+    workerInputs.push(...bundled.inputs);
     if (bundled.sourceMap !== undefined) {
       sourceMaps["worker.js"] = bundled.sourceMap;
     }
@@ -667,6 +765,8 @@ export async function packageCloudflare(
     wasmFiles: emittedWasm,
     compressedWorkerBytes,
     workerArtifacts,
+    workerModules: [...new Set(workerModules)],
+    workerInputs: [...new Set(workerInputs)],
     modules: [...new Set(modules)],
     inputs: [...new Set(inputs)],
     imports,

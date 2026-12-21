@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,8 @@ import { contrastInk } from "./runtime/start/webScreen";
 import {
   MAX_START_SCREEN_IMAGE_BYTES,
   miniGameStart,
+  resolveStartScreenFile,
+  resolveStartScreenModule,
   resolveWebFaviconHref,
   startScreenAssetInputs,
   webStart,
@@ -352,4 +354,42 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
   } finally {
     server.stop(true);
   }
+});
+
+test("resolveStartScreenFile and resolveStartScreenModule reject symlinks and path traversal", async () => {
+  const outside = await mkdtemp(join(tmpdir(), "takten-start-outside-"));
+  tempDirs.push(outside);
+  const secretSvg = join(outside, "secret.svg");
+  const outsideMod = join(outside, "evil.ts");
+  await writeFile(secretSvg, TINY_SVG);
+  await writeFile(outsideMod, "export const startScreen = () => () => {};\n");
+
+  const root = await makeProject(
+    {
+      startScreen: {
+        logo: "assets/linked-logo.svg",
+      },
+    },
+    {
+      "src/validStart.ts": "export const startScreen = () => () => {};\n",
+    },
+  );
+  await symlink(secretSvg, join(root, "assets/linked-logo.svg"));
+  await symlink(outside, join(root, "assets/linked-dir"));
+  await symlink(outsideMod, join(root, "src/linkedStart.ts"));
+
+  const project = await loadProject(root);
+  expect(() => resolveStartScreenFile(project, "assets/linked-logo.svg", "logo")).toThrow(
+    ProblemError,
+  );
+  expect(() => resolveStartScreenFile(project, "assets/linked-dir/secret.svg", "logo")).toThrow(
+    ProblemError,
+  );
+  expect(() => resolveStartScreenFile(project, "../secret.svg", "logo")).toThrow(ProblemError);
+
+  expect(() => resolveStartScreenModule(project, "./../../outside.ts")).toThrow(ProblemError);
+  expect(() => resolveStartScreenModule(project, "./src/linkedStart.ts")).toThrow(ProblemError);
+  expect(resolveStartScreenModule(project, "./src/validStart.ts")).toBe(
+    join(project.root, "src/validStart.ts"),
+  );
 });

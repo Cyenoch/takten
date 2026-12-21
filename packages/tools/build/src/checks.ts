@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { parse, type ParserPlugin } from "@babel/parser";
 import { sceneAssets, type AssetValue } from "@takten/scene/runtime";
 import {
   definePlugin,
@@ -28,7 +29,7 @@ import { managedLocaleFiles, validateProjectSceneMessages } from "./i18n";
 import { parseMiniGameAppid } from "./miniGame";
 import { failedConfigure, missingPlugins, wrongTarget } from "./missingPlugins";
 import { newerCode } from "./newerCode";
-import { checkTargetOverlayLeaks, decodeTextEscapes } from "./overlayGate";
+import { checkTargetOverlayLeaks } from "./overlayGate";
 import { validateTargetOverrides } from "./overrides";
 import { sourceFiles } from "./references";
 import { discoverProjectShaders } from "./shaders";
@@ -644,271 +645,6 @@ export function serverLeakCheck({
   return results;
 }
 
-interface JsToken {
-  readonly kind: "ident" | "punct" | "string";
-  readonly text: string;
-  readonly line: number;
-}
-
-const RPC_REGEX_PRECEDING_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "else",
-  "do",
-  "typeof",
-  "void",
-  "delete",
-  "in",
-  "instanceof",
-  "new",
-  "yield",
-  "await",
-  "of",
-]);
-
-const isJsIdentStart = (code: number): boolean =>
-  (code >= 65 && code <= 90) ||
-  (code >= 97 && code <= 122) ||
-  code === 95 ||
-  code === 36 ||
-  code > 0x7f;
-
-const isJsIdentPart = (code: number): boolean => isJsIdentStart(code) || (code >= 48 && code <= 57);
-
-/** Tokenizes JS/TS source with 1-based line numbers while skipping comments, regexes, and string contents. */
-function scanJsTokens(source: string): JsToken[] {
-  const tokens: JsToken[] = [];
-  const len = source.length;
-  let i = 0;
-  let line = 1;
-  let canStartRegex = true;
-  let afterDot = false;
-
-  const advance = (count = 1) => {
-    for (let k = 0; k < count && i < len; k += 1) {
-      if (source[i] === "\n") line += 1;
-      i += 1;
-    }
-  };
-
-  const scanQuoted = (quote: string) => {
-    const startLine = line;
-    i += 1;
-    let raw = "";
-    while (i < len) {
-      const ch = source[i]!;
-      if (ch === "\\") {
-        const next = source[i + 1] ?? "";
-        if (next === "\n") line += 1;
-        raw += ch + next;
-        i += next === "" ? 1 : 2;
-        continue;
-      }
-      if (ch === quote) {
-        i += 1;
-        break;
-      }
-      if (ch === "\n") {
-        line += 1;
-        i += 1;
-        break;
-      }
-      raw += ch;
-      i += 1;
-    }
-    tokens.push({ kind: "string", text: decodeTextEscapes(raw), line: startLine });
-    canStartRegex = false;
-    afterDot = false;
-  };
-
-  const scanRegex = () => {
-    i += 1;
-    let inCharClass = false;
-    while (i < len) {
-      const ch = source[i]!;
-      if (ch === "\\") {
-        const next = source[i + 1] ?? "";
-        if (next === "\n") line += 1;
-        i += next === "" ? 1 : 2;
-        continue;
-      }
-      if (ch === "\n") {
-        line += 1;
-        i += 1;
-        break;
-      }
-      if (ch === "[") {
-        inCharClass = true;
-        i += 1;
-        continue;
-      }
-      if (ch === "]" && inCharClass) {
-        inCharClass = false;
-        i += 1;
-        continue;
-      }
-      if (ch === "/" && !inCharClass) {
-        i += 1;
-        while (i < len && isJsIdentPart(source.charCodeAt(i))) i += 1;
-        break;
-      }
-      i += 1;
-    }
-    canStartRegex = false;
-    afterDot = false;
-  };
-
-  const scanTemplate = () => {
-    const startLine = line;
-    i += 1;
-    let raw = "";
-    let hasInterpolation = false;
-    while (i < len) {
-      const ch = source[i]!;
-      if (ch === "\\") {
-        const next = source[i + 1] ?? "";
-        if (next === "\n") line += 1;
-        if (!hasInterpolation) raw += ch + next;
-        i += next === "" ? 1 : 2;
-        continue;
-      }
-      if (ch === "`") {
-        tokens.push({
-          kind: "string",
-          text: hasInterpolation ? "" : decodeTextEscapes(raw),
-          line: startLine,
-        });
-        i += 1;
-        canStartRegex = false;
-        afterDot = false;
-        return;
-      }
-      if (ch === "$" && source[i + 1] === "{") {
-        hasInterpolation = true;
-        tokens.push({ kind: "string", text: "", line: startLine });
-        i += 2;
-        canStartRegex = true;
-        afterDot = false;
-        let braceDepth = 1;
-        while (i < len && braceDepth > 0) {
-          const inner = source[i]!;
-          if (inner === "{") {
-            tokens.push({ kind: "punct", text: "{", line });
-            braceDepth += 1;
-            canStartRegex = true;
-            afterDot = false;
-            i += 1;
-          } else if (inner === "}") {
-            braceDepth -= 1;
-            if (braceDepth > 0) tokens.push({ kind: "punct", text: "}", line });
-            i += 1;
-          } else {
-            stepToken();
-          }
-        }
-        continue;
-      }
-      if (!hasInterpolation) raw += ch;
-      advance(1);
-    }
-    canStartRegex = false;
-    afterDot = false;
-  };
-
-  const stepToken = () => {
-    const ch = source[i]!;
-    const code = source.charCodeAt(i);
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      advance(1);
-      return;
-    }
-    if (ch === "/" && source[i + 1] === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") i += 1;
-      return;
-    }
-    if (ch === "/" && source[i + 1] === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) advance(1);
-      if (i < len) i += 2;
-      return;
-    }
-    if (ch === '"' || ch === "'") {
-      scanQuoted(ch);
-      return;
-    }
-    if (ch === "`") {
-      scanTemplate();
-      return;
-    }
-    if (ch === "/") {
-      if (canStartRegex) {
-        scanRegex();
-      } else {
-        const two = source[i + 1] === "=";
-        tokens.push({ kind: "punct", text: two ? "/=" : "/", line });
-        i += two ? 2 : 1;
-        canStartRegex = true;
-        afterDot = false;
-      }
-      return;
-    }
-    if (isJsIdentStart(code)) {
-      const start = i;
-      i += 1;
-      while (i < len && isJsIdentPart(source.charCodeAt(i))) i += 1;
-      const word = source.slice(start, i);
-      tokens.push({ kind: "ident", text: word, line });
-      canStartRegex = !afterDot && RPC_REGEX_PRECEDING_KEYWORDS.has(word);
-      afterDot = false;
-      return;
-    }
-    if (code >= 48 && code <= 57) {
-      i += 1;
-      while (i < len && (isJsIdentPart(source.charCodeAt(i)) || source[i] === ".")) i += 1;
-      canStartRegex = false;
-      afterDot = false;
-      return;
-    }
-    if (ch === "?" && source[i + 1] === ".") {
-      tokens.push({ kind: "punct", text: "?.", line });
-      i += 2;
-      afterDot = true;
-      canStartRegex = false;
-      return;
-    }
-    if (ch === ".") {
-      tokens.push({ kind: "punct", text: ".", line });
-      i += 1;
-      afterDot = true;
-      canStartRegex = false;
-      return;
-    }
-    if ((ch === "+" && source[i + 1] === "+") || (ch === "-" && source[i + 1] === "-")) {
-      tokens.push({ kind: "punct", text: source.slice(i, i + 2), line });
-      i += 2;
-      canStartRegex = false;
-      afterDot = false;
-      return;
-    }
-    if (ch === ")" || ch === "]") {
-      tokens.push({ kind: "punct", text: ch, line });
-      i += 1;
-      canStartRegex = false;
-      afterDot = false;
-      return;
-    }
-    tokens.push({ kind: "punct", text: ch, line });
-    i += 1;
-    canStartRegex = true;
-    afterDot = false;
-  };
-
-  while (i < len) stepToken();
-  return tokens;
-}
-
 const FORBIDDEN_RPC_CLIENT_MEMBERS = new Set(["layerProtocolHttp", "makeProtocolHttp"]);
 const FORBIDDEN_SOCKET_MEMBERS = new Set(["makeWebSocket", "layerWebSocketConstructorGlobal"]);
 
@@ -919,6 +655,12 @@ export interface DirectClientRpcMatch {
 
 type RpcSocketModuleKind = "rpc-root" | "rpc-client" | "socket-root" | "socket-mod";
 type OwnerKind = RpcSocketModuleKind;
+
+interface AstNode {
+  readonly type: string;
+  readonly loc?: { readonly start: { readonly line: number } } | null;
+  readonly [key: string]: unknown;
+}
 
 function classifyRpcSocketModule(spec: string): RpcSocketModuleKind | undefined {
   switch (spec) {
@@ -935,153 +677,116 @@ function classifyRpcSocketModule(spec: string): RpcSocketModuleKind | undefined 
   }
 }
 
-function findStatementModuleFrom(tokens: readonly JsToken[], startIdx: number): number {
-  let braceDepth = 0;
-  for (let j = startIdx + 1; j < tokens.length; j += 1) {
-    const cur = tokens[j]!;
-    if (cur.kind === "punct") {
-      if (cur.text === "{") {
-        braceDepth += 1;
-        continue;
-      }
-      if (cur.text === "}") {
-        if (braceDepth > 0) braceDepth -= 1;
-        continue;
-      }
-      if (cur.text === ";" && braceDepth === 0) return -1;
-    }
-    if (
-      braceDepth === 0 &&
-      cur.kind === "ident" &&
-      (cur.text === "import" || cur.text === "export")
-    ) {
-      return -1;
-    }
-    if (
-      braceDepth === 0 &&
-      cur.kind === "ident" &&
-      cur.text === "from" &&
-      tokens[j + 1]?.kind === "string"
-    ) {
-      return j;
-    }
-  }
-  return -1;
+function isAstNode(value: unknown): value is AstNode {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { readonly type?: unknown }).type === "string"
+  );
 }
 
-function findMatchingClose(
-  tokens: readonly JsToken[],
-  openIdx: number,
-  openChar: string,
-  closeChar: string,
-): number {
-  let depth = 0;
-  for (let k = openIdx; k < tokens.length; k += 1) {
-    const text = tokens[k]!.text;
-    if (text === openChar) depth += 1;
-    else if (text === closeChar) {
-      depth -= 1;
-      if (depth === 0) return k;
-    }
-  }
-  return -1;
+function nodeLine(node: AstNode): number {
+  return node.loc?.start.line ?? 1;
 }
 
-function findMatchingOpen(
-  tokens: readonly JsToken[],
-  closeIdx: number,
-  openChar: string,
-  closeChar: string,
-): number {
-  let depth = 0;
-  for (let k = closeIdx; k >= 0; k -= 1) {
-    const text = tokens[k]!.text;
-    if (text === closeChar) depth += 1;
-    else if (text === openChar) {
-      depth -= 1;
-      if (depth === 0) return k;
-    }
-  }
-  return -1;
-}
-
-function findAssignmentLhsEnd(tokens: readonly JsToken[], assignIdx: number): number {
-  let parens = 0;
-  let brackets = 0;
-  let braces = 0;
-  let angles = 0;
-  for (let k = assignIdx - 1; k >= 0; k -= 1) {
-    const tok = tokens[k]!;
-    if (tok.kind === "punct") {
-      if (tok.text === ")") parens += 1;
-      else if (tok.text === "(") {
-        if (parens === 0) break;
-        parens -= 1;
-      } else if (tok.text === "]") brackets += 1;
-      else if (tok.text === "[") {
-        if (brackets === 0) break;
-        brackets -= 1;
-      } else if (tok.text === "}") braces += 1;
-      else if (tok.text === "{") {
-        if (braces === 0) break;
-        braces -= 1;
-      } else if (tok.text === ">") angles += 1;
-      else if (tok.text === "<") {
-        if (angles > 0) angles -= 1;
-      } else if (parens === 0 && brackets === 0 && braces === 0 && angles === 0) {
-        if (tok.text === ":") return k - 1;
-        if (tok.text === ";" || tok.text === "=") break;
-      }
-    } else if (
-      parens === 0 &&
-      brackets === 0 &&
-      braces === 0 &&
-      angles === 0 &&
-      tok.kind === "ident" &&
-      (tok.text === "const" || tok.text === "let" || tok.text === "var")
-    ) {
-      break;
-    }
-  }
-  return assignIdx - 1;
-}
-
-function resolveMemberAccess(
-  tokens: readonly JsToken[],
-  ownerEndIdx: number,
-): { readonly name: string; readonly line: number; readonly endIdx: number } | undefined {
-  const op = tokens[ownerEndIdx + 1];
-  if (!op) return undefined;
-  if (op.text === "." || op.text === "?.") {
-    const prop = tokens[ownerEndIdx + 2];
-    if (!prop) return undefined;
-    if (prop.kind === "ident") {
-      return { name: prop.text, line: prop.line, endIdx: ownerEndIdx + 2 };
-    }
-    if (
-      prop.text === "[" &&
-      tokens[ownerEndIdx + 3]?.kind === "string" &&
-      tokens[ownerEndIdx + 4]?.text === "]"
-    ) {
-      const str = tokens[ownerEndIdx + 3]!;
-      return { name: str.text, line: str.line, endIdx: ownerEndIdx + 4 };
-    }
-    return undefined;
+function staticStringValue(node: unknown): string | undefined {
+  if (!isAstNode(node)) return undefined;
+  if (node.type === "StringLiteral" && typeof node.value === "string") {
+    return node.value;
   }
   if (
-    op.text === "[" &&
-    tokens[ownerEndIdx + 2]?.kind === "string" &&
-    tokens[ownerEndIdx + 3]?.text === "]"
+    node.type === "TemplateLiteral" &&
+    Array.isArray(node.expressions) &&
+    node.expressions.length === 0 &&
+    Array.isArray(node.quasis) &&
+    node.quasis.length === 1
   ) {
-    const str = tokens[ownerEndIdx + 2]!;
-    return { name: str.text, line: str.line, endIdx: ownerEndIdx + 3 };
+    const quasi = node.quasis[0] as {
+      readonly value?: { readonly cooked?: string | null; readonly raw?: string };
+    };
+    return quasi.value?.cooked ?? quasi.value?.raw;
   }
   return undefined;
 }
 
+function staticPropertyKey(
+  key: unknown,
+  computed: boolean,
+): { readonly name: string; readonly line: number } | undefined {
+  if (!isAstNode(key)) return undefined;
+  if (!computed && key.type === "Identifier" && typeof key.name === "string") {
+    return { name: key.name, line: nodeLine(key) };
+  }
+  const str = staticStringValue(key);
+  if (str !== undefined) {
+    return { name: str, line: nodeLine(key) };
+  }
+  return undefined;
+}
+
+function unwrapExpression(node: unknown): AstNode | undefined {
+  let cur = isAstNode(node) ? node : undefined;
+  while (
+    cur &&
+    (cur.type === "ParenthesizedExpression" ||
+      cur.type === "AwaitExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSTypeAssertion" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression")
+  ) {
+    const inner = cur.type === "AwaitExpression" ? cur.argument : cur.expression;
+    cur = isAstNode(inner) ? inner : undefined;
+  }
+  return cur;
+}
+
+function parseClientRpcAst(source: string, filePath?: string): AstNode {
+  const tryParse = (plugins: ParserPlugin[], errorRecovery: boolean): AstNode =>
+    parse(source, {
+      sourceType: "unambiguous",
+      errorRecovery,
+      plugins,
+    }).program as unknown as AstNode;
+
+  if (filePath !== undefined) {
+    const lower = filePath.toLowerCase();
+    const plugins: ParserPlugin[] = lower.endsWith(".tsx")
+      ? ["typescript", "jsx", "decorators-legacy"]
+      : lower.endsWith(".jsx")
+        ? ["jsx", "decorators-legacy"]
+        : lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")
+          ? ["typescript", "decorators-legacy"]
+          : ["typescript", "jsx", "decorators-legacy"];
+    return tryParse(plugins, true);
+  }
+  try {
+    return tryParse(["typescript", "decorators-legacy"], false);
+  } catch {
+    return tryParse(["typescript", "jsx", "decorators-legacy"], true);
+  }
+}
+
+const SKIPPED_AST_KEYS = new Set([
+  "loc",
+  "start",
+  "end",
+  "extra",
+  "leadingComments",
+  "trailingComments",
+  "innerComments",
+  "typeAnnotation",
+  "typeParameters",
+  "returnType",
+]);
+
 /** Finds forbidden direct `effect/rpc` HTTP or `effect/socket` WebSocket references in client JS/TS source. */
-export function findDirectClientRpcReferences(source: string): DirectClientRpcMatch[] {
-  const tokens = scanJsTokens(source);
+export function findDirectClientRpcReferences(
+  source: string,
+  filePath?: string,
+): DirectClientRpcMatch[] {
+  const program = parseClientRpcAst(source, filePath);
+  const body = Array.isArray(program.body) ? (program.body as readonly AstNode[]) : [];
   const matches: DirectClientRpcMatch[] = [];
   const rpcClientAliases = new Set(["RpcClient"]);
   const socketAliases = new Set(["Socket"]);
@@ -1097,318 +802,289 @@ export function findDirectClientRpcReferences(source: string): DirectClientRpcMa
     matches.push({ symbol, line });
   };
 
-  const applyNamedSpecifiers = (
-    openBraceIdx: number,
-    closeBraceIdx: number,
-    kind: OwnerKind,
-    mode: "import" | "export" | "destructure",
-  ) => {
-    let braceDepth = 0;
-    let atEntryStart = true;
-    for (let j = openBraceIdx + 1; j < closeBraceIdx; j += 1) {
-      const cur = tokens[j]!;
-      if (cur.kind === "punct") {
-        if (cur.text === "{") braceDepth += 1;
-        else if (cur.text === "}") {
-          if (braceDepth > 0) braceDepth -= 1;
-        } else if (cur.text === "," && braceDepth === 0) {
-          atEntryStart = true;
-        }
-        continue;
-      }
-      if (braceDepth !== 0 || !atEntryStart) continue;
-      atEntryStart = false;
-
-      if (
-        mode !== "destructure" &&
-        cur.kind === "ident" &&
-        cur.text === "type" &&
-        (tokens[j + 1]?.kind === "ident" || tokens[j + 1]?.kind === "string")
-      ) {
-        continue;
-      }
-
-      if (cur.kind !== "ident" && cur.kind !== "string") continue;
-      const keyName = cur.text;
-      let localName = cur.kind === "ident" ? cur.text : undefined;
-      if (mode !== "destructure") {
-        if (tokens[j + 1]?.text === "as" && tokens[j + 2]?.kind === "ident") {
-          localName = tokens[j + 2]!.text;
-        }
-      } else if (tokens[j + 1]?.text === ":" && tokens[j + 2]?.kind === "ident") {
-        localName = tokens[j + 2]!.text;
-      }
-
-      if (kind === "rpc-root") {
-        if (keyName === "RpcClient" && localName && mode !== "export") {
-          rpcClientAliases.add(localName);
-        }
-        if (FORBIDDEN_RPC_CLIENT_MEMBERS.has(keyName)) {
-          const canonical = `RpcClient.${keyName}`;
-          record(canonical, cur.line);
-          if (localName && mode !== "export") directForbiddenIdents.set(localName, canonical);
-        }
-      } else if (kind === "rpc-client") {
-        if (FORBIDDEN_RPC_CLIENT_MEMBERS.has(keyName)) {
-          const canonical = `RpcClient.${keyName}`;
-          record(canonical, cur.line);
-          if (localName && mode !== "export") directForbiddenIdents.set(localName, canonical);
-        }
-      } else if (kind === "socket-root") {
-        if (keyName === "Socket" && localName && mode !== "export") {
-          socketAliases.add(localName);
-        }
-        if (FORBIDDEN_SOCKET_MEMBERS.has(keyName)) {
-          const canonical = `Socket.${keyName}`;
-          record(canonical, cur.line);
-          if (localName && mode !== "export") directForbiddenIdents.set(localName, canonical);
-        }
-      } else if (kind === "socket-mod") {
-        if (FORBIDDEN_SOCKET_MEMBERS.has(keyName)) {
-          const canonical = `Socket.${keyName}`;
-          record(canonical, cur.line);
-          if (localName && mode !== "export") directForbiddenIdents.set(localName, canonical);
-        }
-      }
-    }
+  const addAlias = (kind: OwnerKind, name: string) => {
+    if (kind === "rpc-root") rpcBarrelAliases.add(name);
+    else if (kind === "rpc-client") rpcClientAliases.add(name);
+    else if (kind === "socket-root") socketBarrelAliases.add(name);
+    else socketAliases.add(name);
   };
-
-  // Pass 1: inspect static `import ... from` and `export ... from` declarations cleanly bounded per statement.
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i]!;
-    if (tok.kind !== "ident") continue;
-    const prev = tokens[i - 1];
-    if (prev && (prev.text === "." || prev.text === "?.")) continue;
-
-    if (tok.text === "import") {
-      const next = tokens[i + 1];
-      if (!next || next.text === "(") continue;
-      if (next.kind === "string") {
-        i += 1;
-        continue;
-      }
-      if (next.kind === "ident" && next.text === "type") {
-        const afterType = tokens[i + 2];
-        if (
-          afterType &&
-          (afterType.kind === "string" ||
-            (afterType.kind === "ident" && afterType.text !== "from") ||
-            afterType.text === "{" ||
-            afterType.text === "*")
-        ) {
-          continue;
-        }
-      }
-      const fromIdx = findStatementModuleFrom(tokens, i);
-      if (fromIdx < 0) continue;
-      const modKind = classifyRpcSocketModule(tokens[fromIdx + 1]!.text);
-      if (!modKind) {
-        i = fromIdx + 1;
-        continue;
-      }
-
-      if (
-        tokens[i + 1]?.text === "*" &&
-        tokens[i + 2]?.text === "as" &&
-        tokens[i + 3]?.kind === "ident"
-      ) {
-        const alias = tokens[i + 3]!.text;
-        if (modKind === "rpc-root") rpcBarrelAliases.add(alias);
-        else if (modKind === "rpc-client") rpcClientAliases.add(alias);
-        else if (modKind === "socket-root") socketBarrelAliases.add(alias);
-        else socketAliases.add(alias);
-      }
-
-      for (let j = i + 1; j < fromIdx; j += 1) {
-        if (tokens[j]!.text === "{") {
-          const closeIdx = findMatchingClose(tokens, j, "{", "}");
-          if (closeIdx > j && closeIdx < fromIdx) {
-            applyNamedSpecifiers(j, closeIdx, modKind, "import");
-          }
-          break;
-        }
-      }
-      i = fromIdx + 1;
-      continue;
-    }
-
-    if (tok.text === "export") {
-      const next = tokens[i + 1];
-      if (!next) continue;
-      const isReexportHead =
-        next.text === "{" ||
-        next.text === "*" ||
-        (next.text === "type" && (tokens[i + 2]?.text === "{" || tokens[i + 2]?.text === "*"));
-      if (!isReexportHead || next.text === "type") continue;
-
-      const fromIdx = findStatementModuleFrom(tokens, i);
-      if (fromIdx < 0) continue;
-      const modKind = classifyRpcSocketModule(tokens[fromIdx + 1]!.text);
-      if (!modKind) {
-        i = fromIdx + 1;
-        continue;
-      }
-
-      if (tokens[i + 1]?.text === "*") {
-        if (modKind === "rpc-client") {
-          record("RpcClient.layerProtocolHttp (re-export effect/rpc/RpcClient)", tok.line);
-        } else if (modKind === "socket-mod") {
-          record("Socket.makeWebSocket (re-export effect/socket/Socket)", tok.line);
-        }
-      } else {
-        for (let j = i + 1; j < fromIdx; j += 1) {
-          if (tokens[j]!.text === "{") {
-            const closeIdx = findMatchingClose(tokens, j, "{", "}");
-            if (closeIdx > j && closeIdx < fromIdx) {
-              applyNamedSpecifiers(j, closeIdx, modKind, "export");
-            }
-            break;
-          }
-        }
-      }
-      i = fromIdx + 1;
-    }
-  }
 
   const recordMemberHit = (
     ownerKind: OwnerKind,
-    member: { readonly name: string; readonly line: number },
-  ) => {
+    name: string,
+    line: number,
+  ): string | undefined => {
     if (
       (ownerKind === "rpc-client" || ownerKind === "rpc-root") &&
-      FORBIDDEN_RPC_CLIENT_MEMBERS.has(member.name)
+      FORBIDDEN_RPC_CLIENT_MEMBERS.has(name)
     ) {
-      record(`RpcClient.${member.name}`, member.line);
-    } else if (
+      const canonical = `RpcClient.${name}`;
+      record(canonical, line);
+      return canonical;
+    }
+    if (
       (ownerKind === "socket-mod" || ownerKind === "socket-root") &&
-      FORBIDDEN_SOCKET_MEMBERS.has(member.name)
+      FORBIDDEN_SOCKET_MEMBERS.has(name)
     ) {
-      record(`Socket.${member.name}`, member.line);
+      const canonical = `Socket.${name}`;
+      record(canonical, line);
+      return canonical;
+    }
+    return undefined;
+  };
+
+  const applyNamedMember = (
+    kind: OwnerKind,
+    importedName: string,
+    localName: string | undefined,
+    line: number,
+    bindLocal: boolean,
+  ) => {
+    if (kind === "rpc-root" && importedName === "RpcClient" && localName && bindLocal) {
+      rpcClientAliases.add(localName);
+    } else if (kind === "socket-root" && importedName === "Socket" && localName && bindLocal) {
+      socketAliases.add(localName);
+    }
+    const canonical = recordMemberHit(kind, importedName, line);
+    if (canonical !== undefined && localName && bindLocal) {
+      directForbiddenIdents.set(localName, canonical);
     }
   };
 
-  const applyAssignmentBinding = (exprStartIdx: number, ownerKind: OwnerKind) => {
-    let bindStart = exprStartIdx;
-    while (bindStart > 0 && tokens[bindStart - 1]?.text === "(") {
-      bindStart -= 1;
-    }
-    if (bindStart > 0 && tokens[bindStart - 1]?.text === "await") {
-      bindStart -= 1;
-      while (bindStart > 0 && tokens[bindStart - 1]?.text === "(") {
-        bindStart -= 1;
-      }
-    }
-    if (bindStart <= 0 || tokens[bindStart - 1]?.text !== "=") return;
-
-    const lhsEnd = findAssignmentLhsEnd(tokens, bindStart - 1);
-    if (lhsEnd < 0) return;
-    const lhsTok = tokens[lhsEnd]!;
-    if (lhsTok.text === "}") {
-      const openBrace = findMatchingOpen(tokens, lhsEnd, "{", "}");
-      if (openBrace >= 0) {
-        applyNamedSpecifiers(openBrace, lhsEnd, ownerKind, "destructure");
-      }
-      return;
-    }
-    if (lhsTok.kind === "ident") {
-      if (ownerKind === "rpc-root") rpcBarrelAliases.add(lhsTok.text);
-      else if (ownerKind === "rpc-client") rpcClientAliases.add(lhsTok.text);
-      else if (ownerKind === "socket-root") socketBarrelAliases.add(lhsTok.text);
-      else if (ownerKind === "socket-mod") socketAliases.add(lhsTok.text);
-    }
-  };
-
-  const resolveChainAfter = (startExprIdx: number, startKind: OwnerKind, startEndIdx: number) => {
-    let curKind: OwnerKind = startKind;
-    let curEnd = startEndIdx;
-    let parenStart = startExprIdx;
-    while (parenStart > 0 && tokens[parenStart - 1]?.text === "await") {
-      parenStart -= 1;
-    }
-    while (
-      parenStart > 0 &&
-      tokens[parenStart - 1]?.text === "(" &&
-      tokens[curEnd + 1]?.text === ")"
-    ) {
-      parenStart -= 1;
-      curEnd += 1;
-    }
-    const firstMember = resolveMemberAccess(tokens, curEnd);
-    if (!firstMember) {
-      return { kind: curKind, endIdx: curEnd, consumedMember: false };
-    }
-    if (curKind === "rpc-root" && firstMember.name === "RpcClient") {
-      curKind = "rpc-client";
-      curEnd = firstMember.endIdx;
-      const secondMember = resolveMemberAccess(tokens, curEnd);
-      if (secondMember) {
-        recordMemberHit(curKind, secondMember);
-        return { kind: curKind, endIdx: secondMember.endIdx, consumedMember: true };
-      }
-      return { kind: curKind, endIdx: curEnd, consumedMember: false };
-    }
-    if (curKind === "socket-root" && firstMember.name === "Socket") {
-      curKind = "socket-mod";
-      curEnd = firstMember.endIdx;
-      const secondMember = resolveMemberAccess(tokens, curEnd);
-      if (secondMember) {
-        recordMemberHit(curKind, secondMember);
-        return { kind: curKind, endIdx: secondMember.endIdx, consumedMember: true };
-      }
-      return { kind: curKind, endIdx: curEnd, consumedMember: false };
-    }
-    recordMemberHit(curKind, firstMember);
-    return { kind: curKind, endIdx: firstMember.endIdx, consumedMember: true };
-  };
-
-  // Pass 2: left-to-right scan for dynamic `import(...)`, chained barrel members, destructuring (with TS types), and direct calls.
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i]!;
-    if (tok.kind !== "ident") continue;
-
-    const prev = tokens[i - 1];
-    const isAfterDot = prev !== undefined && (prev.text === "." || prev.text === "?.");
-
-    if (tok.text === "import" && tokens[i + 1]?.text === "(" && !isAfterDot) {
-      const closeParen = findMatchingClose(tokens, i + 1, "(", ")");
-      if (closeParen > i + 1 && tokens[i + 2]?.kind === "string") {
-        const modKind = classifyRpcSocketModule(tokens[i + 2]!.text);
-        if (modKind) {
-          if (modKind === "rpc-client") {
-            record("RpcClient.layerProtocolHttp (dynamic import effect/rpc/RpcClient)", tok.line);
-          } else if (modKind === "socket-mod") {
-            record("Socket.makeWebSocket (dynamic import effect/socket/Socket)", tok.line);
+  // Pass 1: inspect static `import ... from` and `export ... from` declarations.
+  for (const stmt of body) {
+    if (stmt.type === "ImportDeclaration") {
+      if (stmt.importKind === "type") continue;
+      const specValue = staticStringValue(stmt.source);
+      if (specValue === undefined) continue;
+      const modKind = classifyRpcSocketModule(specValue);
+      if (!modKind) continue;
+      const specifiers = Array.isArray(stmt.specifiers)
+        ? (stmt.specifiers as readonly AstNode[])
+        : [];
+      for (const spec of specifiers) {
+        if (spec.type === "ImportNamespaceSpecifier" && isAstNode(spec.local)) {
+          if (typeof spec.local.name === "string") addAlias(modKind, spec.local.name);
+        } else if (spec.type === "ImportSpecifier" && spec.importKind !== "type") {
+          const imported = staticPropertyKey(spec.imported, false);
+          const localName =
+            isAstNode(spec.local) && typeof spec.local.name === "string"
+              ? spec.local.name
+              : undefined;
+          if (imported) {
+            applyNamedMember(modKind, imported.name, localName, imported.line, true);
           }
-          const resolved = resolveChainAfter(i, modKind, closeParen);
-          if (!resolved.consumedMember) {
-            applyAssignmentBinding(i, resolved.kind);
-          }
-          i = resolved.endIdx;
-          continue;
         }
       }
-    }
-
-    const directCanonical = !isAfterDot ? directForbiddenIdents.get(tok.text) : undefined;
-    if (directCanonical !== undefined) {
-      record(directCanonical, tok.line);
-    }
-
-    if (isAfterDot) continue;
-
-    let baseKind: OwnerKind | undefined;
-    if (rpcClientAliases.has(tok.text)) baseKind = "rpc-client";
-    else if (socketAliases.has(tok.text)) baseKind = "socket-mod";
-    else if (rpcBarrelAliases.has(tok.text)) baseKind = "rpc-root";
-    else if (socketBarrelAliases.has(tok.text)) baseKind = "socket-root";
-    if (!baseKind) continue;
-
-    const resolved = resolveChainAfter(i, baseKind, i);
-    if (!resolved.consumedMember) {
-      applyAssignmentBinding(i, resolved.kind);
+    } else if (stmt.type === "ExportNamedDeclaration" && stmt.source) {
+      if (stmt.exportKind === "type") continue;
+      const specValue = staticStringValue(stmt.source);
+      if (specValue === undefined) continue;
+      const modKind = classifyRpcSocketModule(specValue);
+      if (!modKind) continue;
+      const specifiers = Array.isArray(stmt.specifiers)
+        ? (stmt.specifiers as readonly AstNode[])
+        : [];
+      for (const spec of specifiers) {
+        if (spec.type === "ExportNamespaceSpecifier") {
+          if (modKind === "rpc-client") {
+            record("RpcClient.layerProtocolHttp (re-export effect/rpc/RpcClient)", nodeLine(stmt));
+          } else if (modKind === "socket-mod") {
+            record("Socket.makeWebSocket (re-export effect/socket/Socket)", nodeLine(stmt));
+          }
+        } else if (spec.type === "ExportSpecifier" && spec.exportKind !== "type") {
+          const imported = staticPropertyKey(spec.local, false);
+          if (imported) {
+            applyNamedMember(modKind, imported.name, undefined, imported.line, false);
+          }
+        }
+      }
+    } else if (stmt.type === "ExportAllDeclaration") {
+      if (stmt.exportKind === "type") continue;
+      const specValue = staticStringValue(stmt.source);
+      if (specValue === undefined) continue;
+      const modKind = classifyRpcSocketModule(specValue);
+      if (modKind === "rpc-client") {
+        record("RpcClient.layerProtocolHttp (re-export effect/rpc/RpcClient)", nodeLine(stmt));
+      } else if (modKind === "socket-mod") {
+        record("Socket.makeWebSocket (re-export effect/socket/Socket)", nodeLine(stmt));
+      }
     }
   }
 
+  const resolveOwnerKind = (expr: unknown): OwnerKind | undefined => {
+    const node = unwrapExpression(expr);
+    if (!node) return undefined;
+    if (
+      node.type === "CallExpression" &&
+      isAstNode(node.callee) &&
+      node.callee.type === "Import" &&
+      Array.isArray(node.arguments) &&
+      node.arguments.length > 0
+    ) {
+      const spec = staticStringValue(node.arguments[0]);
+      return spec !== undefined ? classifyRpcSocketModule(spec) : undefined;
+    }
+    if (node.type === "Identifier" && typeof node.name === "string") {
+      if (rpcClientAliases.has(node.name)) return "rpc-client";
+      if (socketAliases.has(node.name)) return "socket-mod";
+      if (rpcBarrelAliases.has(node.name)) return "rpc-root";
+      if (socketBarrelAliases.has(node.name)) return "socket-root";
+      return undefined;
+    }
+    if (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") {
+      const parentKind = resolveOwnerKind(node.object);
+      if (!parentKind) return undefined;
+      const prop = staticPropertyKey(node.property, Boolean(node.computed));
+      if (!prop) return undefined;
+      if (parentKind === "rpc-root" && prop.name === "RpcClient") return "rpc-client";
+      if (parentKind === "socket-root" && prop.name === "Socket") return "socket-mod";
+    }
+    return undefined;
+  };
+
+  const applyPatternBinding = (pattern: unknown, ownerKind: OwnerKind): void => {
+    if (!isAstNode(pattern)) return;
+    if (pattern.type === "AssignmentPattern") {
+      applyPatternBinding(pattern.left, ownerKind);
+      return;
+    }
+    if (pattern.type === "Identifier" && typeof pattern.name === "string") {
+      addAlias(ownerKind, pattern.name);
+      return;
+    }
+    if (pattern.type === "ObjectPattern" && Array.isArray(pattern.properties)) {
+      for (const prop of pattern.properties as readonly AstNode[]) {
+        if (prop.type !== "ObjectProperty") continue;
+        const key = staticPropertyKey(prop.key, Boolean(prop.computed));
+        if (!key) continue;
+        const target = isAstNode(prop.value)
+          ? prop.value.type === "AssignmentPattern"
+            ? prop.value.left
+            : prop.value
+          : undefined;
+        const localName =
+          isAstNode(target) && target.type === "Identifier" && typeof target.name === "string"
+            ? target.name
+            : undefined;
+        applyNamedMember(ownerKind, key.name, localName, key.line, true);
+        if (isAstNode(target) && target.type === "ObjectPattern") {
+          if (ownerKind === "rpc-root" && key.name === "RpcClient") {
+            applyPatternBinding(target, "rpc-client");
+          } else if (ownerKind === "socket-root" && key.name === "Socket") {
+            applyPatternBinding(target, "socket-mod");
+          }
+        }
+      }
+    }
+  };
+
+  const visitChildren = (node: AstNode, skipKeys?: ReadonlySet<string>): void => {
+    for (const [key, value] of Object.entries(node)) {
+      if (SKIPPED_AST_KEYS.has(key) || skipKeys?.has(key)) continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isAstNode(item)) visit(item);
+        }
+      } else if (isAstNode(value)) {
+        visit(value);
+      }
+    }
+  };
+
+  const visit = (node: AstNode): void => {
+    if (
+      node.type === "ImportDeclaration" ||
+      node.type === "ExportAllDeclaration" ||
+      node.type === "TSInterfaceDeclaration" ||
+      node.type === "TSTypeAliasDeclaration" ||
+      node.type === "TSDeclareFunction" ||
+      node.type === "TSModuleDeclaration" ||
+      node.type.startsWith("TSType")
+    ) {
+      return;
+    }
+    if (node.type === "ExportNamedDeclaration") {
+      if (node.exportKind === "type" || node.source) return;
+      if (isAstNode(node.declaration)) visit(node.declaration);
+      if (Array.isArray(node.specifiers)) {
+        for (const spec of node.specifiers as readonly AstNode[]) {
+          if (
+            spec.type === "ExportSpecifier" &&
+            spec.exportKind !== "type" &&
+            isAstNode(spec.local)
+          ) {
+            visit(spec.local);
+          }
+        }
+      }
+      return;
+    }
+    if (
+      node.type === "CallExpression" &&
+      isAstNode(node.callee) &&
+      node.callee.type === "Import" &&
+      Array.isArray(node.arguments) &&
+      node.arguments.length > 0
+    ) {
+      const spec = staticStringValue(node.arguments[0]);
+      const modKind = spec !== undefined ? classifyRpcSocketModule(spec) : undefined;
+      if (modKind === "rpc-client") {
+        record("RpcClient.layerProtocolHttp (dynamic import effect/rpc/RpcClient)", nodeLine(node));
+      } else if (modKind === "socket-mod") {
+        record("Socket.makeWebSocket (dynamic import effect/socket/Socket)", nodeLine(node));
+      }
+    }
+    if (node.type === "VariableDeclarator") {
+      if (node.init) {
+        const ownerKind = resolveOwnerKind(node.init);
+        if (ownerKind) applyPatternBinding(node.id, ownerKind);
+        if (isAstNode(node.init)) visit(node.init);
+      }
+      return;
+    }
+    if (node.type === "AssignmentExpression" && node.operator === "=") {
+      const ownerKind = resolveOwnerKind(node.right);
+      if (ownerKind) applyPatternBinding(node.left, ownerKind);
+      if (isAstNode(node.right)) visit(node.right);
+      return;
+    }
+    if (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") {
+      const ownerKind = resolveOwnerKind(node.object);
+      const prop = staticPropertyKey(node.property, Boolean(node.computed));
+      if (ownerKind && prop) {
+        recordMemberHit(ownerKind, prop.name, prop.line);
+      }
+      if (isAstNode(node.object)) visit(node.object);
+      if (node.computed && isAstNode(node.property)) visit(node.property);
+      return;
+    }
+    if (node.type === "ObjectProperty") {
+      if (node.computed && isAstNode(node.key)) visit(node.key);
+      if (isAstNode(node.value)) visit(node.value);
+      return;
+    }
+    if (node.type === "Identifier" && typeof node.name === "string") {
+      const directCanonical = directForbiddenIdents.get(node.name);
+      if (directCanonical !== undefined) {
+        record(directCanonical, nodeLine(node));
+      }
+      return;
+    }
+    if (
+      node.type === "FunctionDeclaration" ||
+      node.type === "FunctionExpression" ||
+      node.type === "ArrowFunctionExpression" ||
+      node.type === "ClassMethod" ||
+      node.type === "ObjectMethod"
+    ) {
+      visitChildren(node, new Set(["id", "key", "params"]));
+      return;
+    }
+    visitChildren(node);
+  };
+
+  for (const stmt of body) visit(stmt);
   return matches;
 }
 
@@ -1451,7 +1127,7 @@ export function clientRpcGate(output: BuildOutput): CheckResult[] {
   const results: CheckResult[] = [];
   for (const file of [...candidates].sort()) {
     const source = readFileSync(file, "utf8");
-    const hits = findDirectClientRpcReferences(source);
+    const hits = findDirectClientRpcReferences(source, file);
     if (hits.length === 0) continue;
     const rel = problemFile(project, file);
     for (const hit of hits) {

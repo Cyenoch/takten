@@ -19,7 +19,8 @@
     "@takten/scene": "workspace:*",
     "@takten/sprite": "workspace:*",
     "@takten/tilemap": "workspace:*",
-    "@takten/transform": "workspace:*"
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
   },
   "devDependencies": {
     "@takten/build": "workspace:*"

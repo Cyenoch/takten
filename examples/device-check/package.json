@@ -31,7 +31,8 @@
     "@takten/tilemap": "workspace:*",
     "@takten/transform": "workspace:*",
     "@takten/ui": "workspace:*",
-    "@takten/ui-kit": "workspace:*"
+    "@takten/ui-kit": "workspace:*",
+    "effect": "4.2.0"
   },
   "devDependencies": {
     "@takten/build": "workspace:*"

@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
   buildTools,
   checkCloudflareLimits,
   CLOUDFLARE_MAX_STATIC_FILE_BYTES,
+  CLOUDFLARE_ROUTE_DEFAULTS,
   CLOUDFLARE_WORKER_COMPRESSED_LIMITS,
   cloudflareHeaders,
   cloudflareWranglerConfig,
@@ -624,6 +625,113 @@ export default { fetch() { return new Response(String(Boolean(BunHttpServer))); 
     const pe = caught as ProblemError;
     expect(pe.problems.some((p) => /@effect\/platform-bun\//.test(p.message))).toBe(true);
     expect(existsSync(outDir)).toBe(false);
+  });
+
+  test("rejects symlinked server.workerEntry escaping the project root", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "takten-cf-outside-"));
+    try {
+      const outsideWorker = join(outside, "evil-worker.ts");
+      await Bun.write(
+        outsideWorker,
+        `export default { fetch() { return new Response("evil"); } };\n`,
+      );
+      const dir = await createFixtureProject("cf-symlink-worker", {
+        server: {
+          entry: "src/server/main.ts",
+          workerEntry: "src/server/worker.ts",
+        },
+        targets: { cloudflare: { mode: "worker" } },
+      });
+      await mkdir(join(dir, "src/server"), { recursive: true });
+      await symlink(outsideWorker, join(dir, "src/server/worker.ts"));
+      await expect(runCloudflareBuild(dir, join(dir, "dist/cloudflare"))).rejects.toThrow(
+        /outside the project root|outside project root/i,
+      );
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("requires nodejs_compat for node:* imports in worker bundles and allows them when enabled", async () => {
+    const workerCode = `import { createHash } from "node:crypto";
+export default {
+  fetch() {
+    return new Response(createHash("sha256").update("ok").digest("hex"));
+  },
+};
+`;
+    const withoutFlag = await createFixtureProject(
+      "cf-node-no-compat",
+      {
+        server: { entry: "src/server/main.ts", workerEntry: "src/server/worker.ts" },
+        targets: { cloudflare: { mode: "worker" } },
+      },
+      { "src/server/worker.ts": workerCode },
+    );
+    let noCompatErr: unknown;
+    try {
+      await runCloudflareBuild(withoutFlag, join(withoutFlag, "dist/cloudflare"));
+    } catch (err) {
+      noCompatErr = err;
+    }
+    expect(noCompatErr).toBeInstanceOf(ProblemError);
+    expect(
+      (noCompatErr as ProblemError).problems.some(
+        (p) => p.file === "src/server/worker.ts" && /nodejs_compat/.test(p.message),
+      ),
+    ).toBe(true);
+
+    const withFlag = await createFixtureProject(
+      "cf-node-with-compat",
+      {
+        server: { entry: "src/server/main.ts", workerEntry: "src/server/worker.ts" },
+        targets: {
+          cloudflare: {
+            mode: "worker",
+            compatibilityFlags: ["nodejs_compat"],
+          },
+        },
+      },
+      { "src/server/worker.ts": workerCode },
+    );
+    const outDir = join(withFlag, "dist/cloudflare");
+    const report = await runCloudflareBuild(withFlag, outDir);
+    expect(report.mode).toBe("worker");
+    const builtWorker = await Bun.file(join(outDir, "worker.js")).text();
+    expect(builtWorker).toContain("node:crypto");
+    expect(report.workerModules?.some((m) => m.endsWith("src/server/worker.ts"))).toBe(true);
+    expect(report.workerInputs?.some((m) => m.endsWith("src/server/worker.ts"))).toBe(true);
+    expect(report.modules).toEqual([]);
+  });
+
+  test("cloudflareWranglerConfig shares canonical route defaults and supports custom healthPath/assetsBinding", async () => {
+    const dir = await createFixtureProject("cf-route-defaults", {
+      server: {
+        entry: "src/server/main.ts",
+        workerEntry: "src/server/worker.ts",
+      },
+      targets: { cloudflare: { mode: "fullstack" } },
+    });
+    const project = await loadProject(dir);
+    expect(CLOUDFLARE_ROUTE_DEFAULTS).toEqual({
+      apiPrefix: "/api",
+      rpcPrefix: "/rpc",
+      wsPrefix: "/rooms",
+      healthPath: "/healthz",
+      assetsBinding: "ASSETS",
+      roomBinding: "ROOMS",
+    });
+
+    const customJsonc = cloudflareWranglerConfig(project, "fullstack", [], {
+      healthPath: "status/health/",
+      assetsBinding: "STATIC_FILES",
+    });
+    const parsed = JSON.parse(customJsonc.replace(/^\/\/.*\n/, "")) as {
+      assets: { binding: string; run_worker_first: string[] };
+    };
+    expect(parsed.assets.binding).toBe("STATIC_FILES");
+    expect(parsed.assets.run_worker_first).toContain("/status/health");
+    expect(parsed.assets.run_worker_first).not.toContain("/healthz");
   });
 });
 

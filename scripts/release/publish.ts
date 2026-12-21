@@ -25,7 +25,7 @@ import {
   type ReleaseManifestEntry,
 } from "./packages";
 
-interface PublishOptions {
+export interface PublishOptions {
   readonly dryRun: boolean;
   readonly allowDirty: boolean;
   readonly client: "bun" | "npm";
@@ -36,7 +36,7 @@ interface PublishOptions {
   readonly otp?: string;
 }
 
-function parsePublishArgs(argv: readonly string[]): PublishOptions {
+export function parsePublishArgs(argv: readonly string[]): PublishOptions {
   let dryRun = false;
   let allowDirty = false;
   let client: "bun" | "npm" = "bun";
@@ -53,11 +53,15 @@ function parsePublishArgs(argv: readonly string[]): PublishOptions {
     else if (arg === "--skip-existing") skipExisting = true;
     else if (arg === "--client" && i + 1 < argv.length) {
       const val = argv[++i]!;
-      if (val !== "bun" && val !== "npm") throw new Error(`Invalid --client "${val}"`);
+      if (val !== "bun" && val !== "npm") {
+        throw new ReleaseValidationError({ detail: `Invalid --client "${val}"` });
+      }
       client = val;
     } else if (arg.startsWith("--client=")) {
       const val = arg.slice("--client=".length);
-      if (val !== "bun" && val !== "npm") throw new Error(`Invalid --client "${val}"`);
+      if (val !== "bun" && val !== "npm") {
+        throw new ReleaseValidationError({ detail: `Invalid --client "${val}"` });
+      }
       client = val;
     } else if (arg === "--tag" && i + 1 < argv.length) {
       tagOverride = argv[++i];
@@ -68,6 +72,13 @@ function parsePublishArgs(argv: readonly string[]): PublishOptions {
     } else if (arg.startsWith("--otp=")) {
       otp = arg.slice("--otp=".length);
     }
+  }
+
+  if (provenance && client === "bun") {
+    throw new ReleaseValidationError({
+      detail:
+        "--provenance requires --client npm; `bun publish` does not support npm SLSA provenance attestations.",
+    });
   }
 
   // Serial publish when an interactive one-time password is provided unless explicitly overridden.
@@ -209,7 +220,15 @@ const publishEntry = Effect.fn("release.publish.entry")(function* (
 });
 
 const runPublish = Effect.fn("release.publish")(function* (argv: readonly string[]) {
-  const options = parsePublishArgs(argv);
+  const options = yield* Effect.try({
+    try: () => parsePublishArgs(argv),
+    catch: (error) =>
+      error instanceof ReleaseValidationError
+        ? error
+        : new ReleaseValidationError({
+            detail: error instanceof Error ? error.message : String(error),
+          }),
+  });
   const paths = resolveReleasePaths(argv);
 
   if (!options.dryRun && !options.allowDirty) {

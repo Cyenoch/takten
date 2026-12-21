@@ -85,6 +85,7 @@ export {
   bundleCloudflareWorker,
   checkCloudflareLimits,
   CLOUDFLARE_MAX_STATIC_FILE_BYTES,
+  CLOUDFLARE_ROUTE_DEFAULTS,
   CLOUDFLARE_STATIC_FILE_COUNT_LIMITS,
   CLOUDFLARE_WORKER_COMPRESSED_LIMITS,
   cloudflareHeaders,
@@ -98,6 +99,7 @@ export {
   type CloudflareManifest,
   type CloudflareMode,
   type CloudflarePlan,
+  type CloudflareWranglerRouteOptions,
   type PackageCloudflareOptions,
   type PackagedCloudflare,
 } from "./cloudflare";
@@ -177,6 +179,7 @@ export {
   nativeExecutableName,
   nativeHostLibraryName,
   packageNative,
+  parseOtoolDylibDeps,
   resolveNativeHostLibrary,
   resolveSdl3RuntimeLibrary,
   sanitizeNativeName,
@@ -185,6 +188,7 @@ export {
   type NativeLibraryManifestEntry,
   type NativePackageOptions,
 } from "./native";
+export { resolveContainedServerEntry } from "./serverEntry";
 export { buildDevPage, type DevBuild } from "./devPage";
 export {
   assetRoutes,

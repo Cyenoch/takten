@@ -90,8 +90,11 @@ export function sanitizeNativeName(raw: string): string {
   const cleaned = raw
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return cleaned.length > 0 ? cleaned : "game";
+    .replace(/^[.-]+|[.-]+$/g, "");
+  if (cleaned.length === 0 || cleaned === "." || cleaned === "..") {
+    return "game";
+  }
+  return cleaned;
 }
 
 export function nativeExecutableName(
@@ -313,6 +316,18 @@ function runCodesign(args: readonly string[], label: string): void {
   }
 }
 
+/** Parses `otool -L` output lines into full dylib paths (preserving spaces in paths). */
+export function parseOtoolDylibDeps(stdout: string): string[] {
+  const deps: string[] = [];
+  for (const rawLine of stdout.split(/\r?\n/).slice(1)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) continue;
+    const dep = trimmed.replace(/\s+\(compatibility version .*$/, "").trim();
+    if (dep.length > 0) deps.push(dep);
+  }
+  return deps;
+}
+
 /**
  * Rewrites macOS dylib install names so bundled libraries resolve each other via `@loader_path`
  * rather than host-local build or Homebrew paths, then ad-hoc signs the `.app` bundle inside-out
@@ -335,11 +350,13 @@ function relinkMacDylibs(libraryPaths: readonly string[]): void {
       );
     }
     const otool = Bun.spawnSync(["otool", "-L", libPath], { stdout: "pipe", stderr: "pipe" });
-    if (otool.exitCode !== 0) continue;
-    const lines = otool.stdout.toString().split("\n").slice(1);
-    for (const line of lines) {
-      const dep = line.trim().split(/\s+/)[0];
-      if (!dep || dep.startsWith("@loader_path/")) continue;
+    if (otool.exitCode !== 0) {
+      throw new Error(
+        `[build] otool -L failed on ${libPath} (exit ${otool.exitCode}): ${otool.stderr.toString().trim()}`,
+      );
+    }
+    for (const dep of parseOtoolDylibDeps(otool.stdout.toString())) {
+      if (dep.startsWith("@loader_path/")) continue;
       const depName = basename(dep);
       if (!bundledNames.has(depName) || depName === selfName) continue;
       const ch = Bun.spawnSync(

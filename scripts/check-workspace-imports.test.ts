@@ -35,6 +35,27 @@ test("a workspace package must declare a sibling before importing its subpath", 
       }),
     );
     expect(run().exitCode).toBe(0);
+
+    // Undeclared external dependencies must also fail in runtime files.
+    await write("packages/a/src/ext.ts", 'export { Effect } from "effect";\n');
+    const missingExt = run();
+    expect(missingExt.exitCode).toBe(1);
+    expect(missingExt.stderr.toString()).toContain(
+      "packages/a/src/ext.ts:1 imports effect. Add effect to dependencies of packages/a/package.json.",
+    );
+
+    // Nested non-workspace directories with their own package.json are skipped.
+    await write("packages/a/bench-local/package.json", JSON.stringify({ name: "local-bench" }));
+    await write("packages/a/bench-local/run.ts", 'import "some-bench-only-dep";\n');
+
+    await write(
+      "packages/a/package.json",
+      JSON.stringify({
+        name: "@takten/a",
+        dependencies: { "@takten/b": "workspace:*", effect: "4.2.0" },
+      }),
+    );
+    expect(run().exitCode).toBe(0);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

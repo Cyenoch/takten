@@ -31,9 +31,6 @@
     "release:publish": "bun scripts/release/publish.ts",
     "release:trust": "bun scripts/release/trust.ts"
   },
-  "dependencies": {
-    "pixi.js": "8.23.0"
-  },
   "devDependencies": {
     "@effect/platform-bun": "4.2.0",
     "@takten/cli": "workspace:*",
