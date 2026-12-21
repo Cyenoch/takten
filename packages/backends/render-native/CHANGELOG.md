@@ -1,0 +1,14 @@
+# Changelog
+
+## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/render-native@0.1.0-alpha.1...@takten/render-native@0.1.0-alpha.2) (2026-12-21)
+
+
+### Features
+
+* **native:** add pure-Rust sdl3+wgpu native host, render/audio backends, and native desktop target ([898d188](https://github.com/Cyenoch/takten/commit/898d1880a85b15a569f13cbb00c788222f993177))
+* **render-native:** add offscreen RenderTarget for fullscreen PostShader and PrefabPortrait baking ([d6c291e](https://github.com/Cyenoch/takten/commit/d6c291edff81e6ab283018f8a6b6c9c9e2a84b39))
+
+
+### Bug Fixes
+
+* **native:** resolve swapchain resize, macOS codesign, audio fade, playtest SHA-256, and render-native review findings ([6ba3471](https://github.com/Cyenoch/takten/commit/6ba3471e815755195e9e3ace367e61e2c3235fe6))

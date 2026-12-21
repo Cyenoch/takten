@@ -1,0 +1,15 @@
+# Changelog
+
+## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.1...@takten/platform@0.1.0-alpha.2) (2026-12-21)
+
+
+### Features
+
+* **cloudflare:** add Cloudflare Workers target, precompiled WASM, and portable server runtime ([ca7376c](https://github.com/Cyenoch/takten/commit/ca7376c8bc82e64c130f83da6aebc9e5ee4b23da))
+* **native:** add pure-Rust sdl3+wgpu native host, render/audio backends, and native desktop target ([898d188](https://github.com/Cyenoch/takten/commit/898d1880a85b15a569f13cbb00c788222f993177))
+* **render-native:** add offscreen RenderTarget for fullscreen PostShader and PrefabPortrait baking ([d6c291e](https://github.com/Cyenoch/takten/commit/d6c291edff81e6ab283018f8a6b6c9c9e2a84b39))
+
+
+### Bug Fixes
+
+* **release:** update publishable package count to 59 and isolate process typing in platform/native ([85012bf](https://github.com/Cyenoch/takten/commit/85012bfa4e4c308f1ced466cb19f349f80e4196e))
