@@ -134,11 +134,40 @@ interface TrustInspection {
   readonly status: TrustInspectionStatus;
 }
 
+const packageExistsOnRegistry = Effect.fn("release.trust.existsOnRegistry")(function* (
+  pkgName: string,
+) {
+  const res = yield* Effect.gen(function* () {
+    const out = yield* runCommandCapture(["npm", "view", pkgName, "version"]);
+    if (out.code !== 0 && isTransientRegistryFailure(out.stdout, out.stderr)) {
+      return yield* new ReleaseCommandError({
+        command: `npm view ${pkgName} version`,
+        exitCode: out.code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        detail: `Transient npm view failure for ${pkgName}`,
+      });
+    }
+    return out;
+  }).pipe(
+    Effect.retry({
+      schedule: transientRegistryRetrySchedule,
+      times: TRANSIENT_REGISTRY_RETRIES,
+    }),
+  );
+  return res.code === 0 && res.stdout.trim().length > 0;
+});
+
 const inspectPackageTrust = Effect.fn("release.trust.inspect")(function* (
   pkg: PublishablePackage,
   index: number,
   options: TrustOptions,
 ) {
+  const exists = yield* packageExistsOnRegistry(pkg.name);
+  if (!exists) {
+    return { pkg, index, status: "not_on_registry" } satisfies TrustInspection;
+  }
+
   const listRes = yield* Effect.gen(function* () {
     const res = yield* runCommandCapture(["npm", "trust", "list", pkg.name, "--json"]);
     if (res.code !== 0 && isTransientRegistryFailure(res.stdout, res.stderr)) {
@@ -167,11 +196,6 @@ const inspectPackageTrust = Effect.fn("release.trust.inspect")(function* (
     } catch {
       // Fall through to configure trust if list JSON output cannot be parsed.
     }
-    return { pkg, index, status: "needs_config" } satisfies TrustInspection;
-  }
-
-  if (listRes.stderr.includes("E404") || listRes.stdout.includes("E404")) {
-    return { pkg, index, status: "not_on_registry" } satisfies TrustInspection;
   }
 
   return { pkg, index, status: "needs_config" } satisfies TrustInspection;
