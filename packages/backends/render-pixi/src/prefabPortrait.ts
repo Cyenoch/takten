@@ -1,28 +1,55 @@
-import { type AssetsApi, type AssetStatus } from "@takten/assets";
+import type { AssetStatus } from "@takten/assets";
 import type { App } from "@takten/core";
-import type {
-  AnyDataComponentDef,
-  ComponentInit,
-  ComponentSchema,
-  ReadonlyFixedArrayView,
-} from "@takten/ecs";
-import { mat2d, WHITE, type Mat2d, type Rect } from "@takten/math";
+import type { AnyDataComponentDef, ReadonlyFixedArrayView } from "@takten/ecs";
+import { mat2d, WHITE, type Mat2d } from "@takten/math";
 import {
+  addPositionsToBounds,
+  addRectToBounds,
+  boundsToRect,
+  buildPortraitAssetSignature,
+  buildPortraitCacheKey,
+  computePortraitFraming,
+  computePrefabEntityMatrices,
+  createBoundsAccumulator,
+  createPrefabPortraitSource,
+  expandBoundsWithOutline,
+  hasValidBounds,
   isCanvasTextureHandle,
+  isPortraitTextureHandle,
   Material,
-  shaderParamSize,
+  normalizePortraitOptions,
+  OUTLINE_DIRECTIONS,
+  PrefabPortraitCacheCore,
+  PrefabPortraitNotReadyError,
+  readPortraitMaterialParams,
+  readPrefabComponent,
+  resolveSpriteLocalBounds,
+  sortPortraitDrawItems,
   TextureWrap,
   type Layers,
   type MeshData,
+  type NormalizedPortraitOptions,
+  type PortraitBoundsAccumulator,
+  type PortraitCacheEntryBase,
+  type PortraitFit,
+  type PortraitFraming,
+  type PortraitOutline,
+  type PortraitPadding,
+  type PrefabPortraitBaseHandle,
+  type PrefabPortraitCacheStats,
+  type PrefabPortraitOpaqueBounds,
+  type PrefabPortraitOptions,
+  type PrefabPortraitSourceLike,
+  type PrefabPortraitSourceResult,
+  type PrefabPortraitSourceSnapshot,
   type ShaderDef,
   type TextureSize,
 } from "@takten/render";
-import {
-  prefabPart,
-  type CompiledEntity,
-  type CompiledPrefab,
-  type PrefabOverrides,
-  type PrefabShape,
+import type {
+  CompiledEntity,
+  CompiledPrefab,
+  PrefabOverrides,
+  PrefabShape,
 } from "@takten/scene/runtime";
 import {
   buildLine,
@@ -47,7 +74,6 @@ import {
   TilingSprite,
   tilingMesh,
 } from "@takten/sprite";
-import { Inherit2D, Transform2D, inheritedMatrix } from "@takten/transform";
 import { Container, RenderTexture, Texture, type BLEND_MODES, type Renderer } from "pixi.js";
 
 import { BatchSprite, setFlash, swapBytes } from "./batchNodes";
@@ -61,69 +87,33 @@ import { OutlineNode } from "./outlines";
 import { ShadedSprite } from "./shadedSprites";
 import type { TextureFilter } from "./textures";
 
-/** Portrait handles occupy negative integers, disjoint from `0`, `Assets`, and `CanvasTexture` handles. */
-export const isPortraitTextureHandle = (handle: number): boolean =>
-  Number.isInteger(handle) && handle < 0;
+export {
+  createPrefabPortraitSource,
+  isPortraitTextureHandle,
+  PrefabPortraitNotReadyError,
+  type PortraitFit,
+  type PortraitOutline,
+  type PortraitPadding,
+  type PrefabPortraitCacheStats,
+  type PrefabPortraitOpaqueBounds,
+  type PrefabPortraitOptions,
+  type PrefabPortraitSourceLike,
+  type PrefabPortraitSourceResult,
+  type PrefabPortraitSourceSnapshot,
+};
 
-export type PortraitFit = "contain" | "cover";
+const BACKEND_TAG = "render-pixi";
+const SHAPE_DEFS: readonly AnyDataComponentDef[] = [
+  Primitive2D as AnyDataComponentDef,
+  Polygon2D as AnyDataComponentDef,
+  Line2D as AnyDataComponentDef,
+  Mesh2D as AnyDataComponentDef,
+];
+const QUAD_UVS = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+const QUAD_INDICES = new Uint32Array([0, 1, 2, 0, 2, 3]);
 
-export interface PortraitPadding {
-  readonly top?: number;
-  readonly right?: number;
-  readonly bottom?: number;
-  readonly left?: number;
-}
-
-export interface PortraitOutline {
-  readonly color: number;
-  readonly width: number;
-  readonly alpha?: number;
-}
-
-export interface PrefabPortraitOpaqueBounds {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-  readonly empty?: boolean;
-}
-
-export interface PrefabPortraitOptions<TShape = PrefabShape> {
-  readonly prefab: CompiledPrefab<TShape>;
-  readonly partId?: Extract<keyof NoInfer<TShape>, string>;
-  readonly overrides?: PrefabOverrides<NoInfer<TShape>>;
-  readonly width: number;
-  readonly height: number;
-  readonly fit?: PortraitFit;
-  readonly padding?: number | PortraitPadding;
-  readonly pixelRatio?: number;
-  readonly background?: number;
-  readonly backgroundAlpha?: number;
-  readonly outline?: PortraitOutline;
-  readonly flipX?: boolean;
-  readonly flipY?: boolean;
-  readonly scaleMode?: TextureFilter;
-  readonly opaqueBounds?: (handle: number) => PrefabPortraitOpaqueBounds | undefined;
-  readonly allowEmpty?: boolean;
-  readonly key?: string;
-}
-
-export interface PrefabPortraitHandle {
-  readonly textureHandle: number;
+export interface PrefabPortraitHandle extends PrefabPortraitBaseHandle {
   readonly texture: RenderTexture;
-  readonly key: string;
-  readonly prefabFile: string;
-  readonly width: number;
-  readonly height: number;
-  readonly pixelRatio: number;
-  readonly contentBounds: Rect;
-  readonly fitScale: number;
-  readonly offsetX: number;
-  readonly offsetY: number;
-  readonly partCount: number;
-  readonly rendered: boolean;
-  readonly refCount: number;
-  release(): void;
 }
 
 export interface PrefabPortraitCacheDeps {
@@ -142,93 +132,6 @@ export interface PrefabPortraitCacheDeps {
   readonly opaqueBounds?: (handle: number) => PrefabPortraitOpaqueBounds | undefined;
 }
 
-export interface PrefabPortraitCacheStats {
-  readonly activeCount: number;
-  readonly unusedCount: number;
-  readonly totalRefs: number;
-}
-
-export interface PrefabPortraitSourceResult {
-  readonly textureHandle: number;
-  readonly width: number;
-  readonly height: number;
-  release(): void;
-}
-
-export type PrefabPortraitSourceSnapshot =
-  | { readonly status: "ready"; readonly portrait: PrefabPortraitSourceResult }
-  | { readonly status: "loading" }
-  | { readonly status: "error"; readonly error: unknown };
-
-export interface PrefabPortraitSourceLike<TPrefab = CompiledPrefab, TOverrides = PrefabOverrides> {
-  resolve(request: {
-    readonly prefab: TPrefab;
-    readonly partId?: string;
-    readonly overrides?: TOverrides;
-    readonly width: number;
-    readonly height: number;
-    readonly fit?: PortraitFit;
-    readonly padding?: number | PortraitPadding;
-    readonly pixelRatio?: number;
-    readonly background?: number;
-    readonly backgroundAlpha?: number;
-    readonly outline?: PortraitOutline;
-    readonly flipX?: boolean;
-    readonly flipY?: boolean;
-    readonly key?: string;
-  }): PrefabPortraitSourceSnapshot;
-}
-
-/** Raised when a visible prefab part references a non-zero asset handle that is not loaded yet. */
-export class PrefabPortraitNotReadyError extends Error {
-  constructor(
-    readonly prefabFile: string,
-    readonly entityId: string,
-    readonly assetKind: "texture" | "shader",
-    readonly handle: number,
-  ) {
-    super(
-      `[render-pixi] renderPrefabPortrait(${prefabFile}): entity "${entityId}" ${assetKind} handle ${handle} is not loaded`,
-    );
-    this.name = "PrefabPortraitNotReadyError";
-  }
-}
-
-interface ResolvedPadding {
-  readonly top: number;
-  readonly right: number;
-  readonly bottom: number;
-  readonly left: number;
-}
-
-interface NormalizedOptions {
-  readonly prefab: CompiledPrefab;
-  readonly targetPrefab: CompiledPrefab;
-  readonly width: number;
-  readonly height: number;
-  readonly fit: PortraitFit;
-  readonly padding: ResolvedPadding;
-  readonly innerW: number;
-  readonly innerH: number;
-  readonly pixelRatio: number;
-  readonly background: number | undefined;
-  readonly backgroundAlpha: number;
-  readonly outline:
-    { readonly color: number; readonly width: number; readonly alpha: number } | undefined;
-  readonly flipX: boolean;
-  readonly flipY: boolean;
-  readonly scaleMode: TextureFilter;
-  readonly allowEmpty: boolean;
-  readonly opaqueBounds: ((handle: number) => PrefabPortraitOpaqueBounds | undefined) | undefined;
-}
-
-interface BoundsAccumulator {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-}
-
 interface DrawItem {
   readonly layer: number;
   readonly zIndex: number;
@@ -239,38 +142,12 @@ interface DrawItem {
   readonly destroy: () => void;
 }
 
-interface CacheEntry {
-  readonly handle: number;
-  readonly key: string;
-  readonly prefabFile: string;
+interface PixiCacheEntry extends PortraitCacheEntryBase {
   readonly texture: RenderTexture;
-  readonly width: number;
-  readonly height: number;
-  readonly pixelRatio: number;
-  readonly contentBounds: Rect;
-  readonly fitScale: number;
-  readonly offsetX: number;
-  readonly offsetY: number;
-  readonly partCount: number;
-  rendered: boolean;
   needsRerender: boolean;
-  version: number;
-  refCount: number;
-  invalidated: boolean;
-  readonly rerenderOptions: NormalizedOptions;
+  readonly rerenderOptions: NormalizedPortraitOptions;
   readonly rerenderOverrides: PrefabOverrides | undefined;
 }
-
-const OUTLINE_DIRECTIONS: readonly { readonly x: number; readonly y: number }[] = Array.from(
-  { length: 8 },
-  (_, i) => {
-    const angle = (i * 2 * Math.PI) / 8;
-    return { x: Math.cos(angle), y: Math.sin(angle) };
-  },
-);
-
-const QUAD_UVS = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
-const QUAD_INDICES = new Uint32Array([0, 1, 2, 0, 2, 3]);
 
 function spriteQuadMesh(texture: Texture, anchorX: number, anchorY: number): MeshData {
   const { orig, trim } = texture;
@@ -295,528 +172,90 @@ function spriteQuadMesh(texture: Texture, anchorX: number, anchorY: number): Mes
   };
 }
 
-function makeFixedArrayView<T extends number | boolean | string>(
-  raw: unknown,
-  length: number,
-  fallback: T,
-): ReadonlyFixedArrayView<T> {
-  const arr = Array.isArray(raw) ? (raw as readonly T[]) : undefined;
-  return {
-    length,
-    get(index: number): T {
-      const v = arr?.[index];
-      return v === undefined ? fallback : v;
-    },
-    indexOf(value: T): number {
-      for (let i = 0; i < length; i++) {
-        const v = arr?.[i];
-        if ((v === undefined ? fallback : v) === value) return i;
-      }
-      return -1;
-    },
-  };
-}
-
-function readComponent<S extends ComponentSchema>(
-  entity: CompiledEntity,
-  def: AnyDataComponentDef<S>,
-  overrides: Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined,
-): Record<string, unknown> | undefined {
-  let hasBase = false;
-  let base: ComponentInit<S> | undefined;
-  for (const item of entity.blueprint.entries) {
-    if (item.kind === "data" && item.def.id === def.id) {
-      hasBase = true;
-      base = item.init as ComponentInit<S> | undefined;
-      break;
-    }
-  }
-  const extra = overrides?.[def.name];
-  if (!hasBase && !extra) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [field, fieldDef] of Object.entries(def.schema)) {
-    const hasExtra =
-      extra !== undefined && Object.hasOwn(extra, field) && extra[field] !== undefined;
-    const raw = hasExtra
-      ? extra[field]
-      : base && Object.hasOwn(base, field)
-        ? (base as Record<string, unknown>)[field]
-        : undefined;
-    if (fieldDef.isFixedArray) {
-      out[field] = makeFixedArrayView(
-        raw,
-        fieldDef.length,
-        fieldDef.element.defaultValue as number | boolean | string,
-      );
-    } else {
-      out[field] = raw === undefined ? fieldDef.defaultValue : raw;
-    }
-  }
-  return out;
-}
-
-function checkOverrides(
-  prefab: CompiledPrefab,
-  overrides: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
-): void {
-  const fail = (message: string): never => {
-    throw new Error(`[render-pixi] renderPrefabPortrait(${prefab.file}): ${message}`);
-  };
-  for (const [id, components] of Object.entries(overrides)) {
-    const entity = prefab.entities.find((e) => e.id === id);
-    if (!entity) fail(`the prefab has no entity "${id}"`);
-    const resolved = entity!;
-    for (const [name, fields] of Object.entries(components ?? {})) {
-      if (resolved.relations.some(({ def }) => def.name === name)) {
-        const unknown = Object.keys(fields ?? {}).find((field) => field !== "target");
-        if (unknown !== undefined) fail(`${name} has no field "${unknown}"`);
-        continue;
-      }
-      const item = resolved.blueprint.entries.find((e) => e.def.name === name);
-      if (!item || item.kind !== "data") {
-        throw new Error(
-          `[render-pixi] renderPrefabPortrait(${prefab.file}): "${id}" has no component "${name}" with fields`,
+function resolveShapeMesh(
+  def: typeof Primitive2D | typeof Polygon2D | typeof Line2D | typeof Mesh2D,
+  comp: Record<string, unknown>,
+  shapesApi: ShapesApi | undefined,
+  texHandle: number,
+  shapeTex: Texture | undefined,
+): { readonly meshData: MeshData | undefined; readonly wrap: number } {
+  let meshData: MeshData | undefined;
+  let wrap: number = TextureWrap.Clamp;
+  if (def === Primitive2D) {
+    meshData = primitiveMesh(comp as never);
+  } else if (def === Polygon2D) {
+    wrap = Number(comp["wrap"]);
+    if (shapesApi) {
+      meshData = buildPolygon(shapesApi, comp as never, shapeTex);
+    } else if (Number(comp["outline"]) === 0) {
+      const ptsView = comp["points"] as ReadonlyFixedArrayView<number>;
+      const count = Number(comp["pointCount"]);
+      if (count >= 3) {
+        const pts = Array.from({ length: count * 2 }, (_, i) => ptsView.get(i));
+        const colors = comp["vertexColors"]
+          ? Array.from({ length: count }, (_, i) =>
+              (comp["colors"] as ReadonlyFixedArrayView<number>).get(i),
+            )
+          : undefined;
+        meshData = polygonMesh(
+          { points: pts, ...(colors && { colors }) },
+          shapeTex ?? { width: 1, height: 1 },
+          comp as never,
+          Number(comp["invertBorder"]),
         );
       }
-      for (const field of Object.keys(fields ?? {})) {
-        if (!Object.hasOwn(item.def.schema, field)) fail(`${name} has no field "${field}"`);
-      }
     }
-  }
-}
-
-function computeEntityMatrices(
-  entities: readonly CompiledEntity[],
-  overrides: PrefabOverrides | undefined,
-  file: string,
-): (Mat2d | null)[] {
-  const out: (Mat2d | null | undefined)[] = entities.map(() => undefined);
-  const entityOverrides = (id: string) =>
-    overrides?.[id] as Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
-
-  const matrixWithin = (entity: CompiledEntity): Mat2d | null => {
-    const refs = entity.references.find(({ def }) => def.id === Inherit2D.id);
-    const within = (refs?.fields["within"] ?? -1) as number;
-    if (within < 0) return null;
-    let above = entity.parent;
-    while (above >= 0 && above !== within) above = (entities[above] as CompiledEntity).parent;
-    if (above < 0) {
-      const name = (entities[within] as CompiledEntity | undefined)?.id ?? String(within);
-      throw new Error(
-        `[render-pixi] renderPrefabPortrait(${file}): entity "${entity.id}" Inherit2D.within "${name}" is not an ancestor`,
-      );
-    }
-    return compute(within);
-  };
-
-  const compute = (index: number): Mat2d | null => {
-    const cached = out[index];
-    if (cached !== undefined) return cached;
-    const entity = entities[index] as CompiledEntity;
-    const tr = readComponent(entity, Transform2D, entityOverrides(entity.id));
-    let matrix: Mat2d | null = null;
-    if (tr) {
-      let parent = entity.parent < 0 ? null : compute(entity.parent);
-      const inherit = readComponent(entity, Inherit2D, entityOverrides(entity.id));
-      if (parent && inherit) {
-        parent = inheritedMatrix(
-          mat2d.identity(),
-          parent,
-          matrixWithin(entity),
-          {
-            position: Boolean(inherit["position"]),
-            rotation: Boolean(inherit["rotation"]),
-            scale: Boolean(inherit["scale"]),
-          },
-          Number(tr["x"]),
-          Number(tr["y"]),
-        );
-      }
-      matrix = mat2d.fromTRS(
-        mat2d.identity(),
-        Number(tr["x"]),
-        Number(tr["y"]),
-        Number(tr["rotation"]),
-        Number(tr["scaleX"]),
-        Number(tr["scaleY"]),
-      );
-      if (parent) mat2d.multiply(matrix, parent, matrix);
-    }
-    out[index] = matrix;
-    return matrix;
-  };
-
-  return entities.map((_, index) => compute(index));
-}
-
-function addPointToBounds(
-  bounds: BoundsAccumulator,
-  m: Readonly<Mat2d>,
-  x: number,
-  y: number,
-): void {
-  const wx = m.a * x + m.c * y + m.tx;
-  const wy = m.b * x + m.d * y + m.ty;
-  if (wx < bounds.minX) bounds.minX = wx;
-  if (wy < bounds.minY) bounds.minY = wy;
-  if (wx > bounds.maxX) bounds.maxX = wx;
-  if (wy > bounds.maxY) bounds.maxY = wy;
-}
-
-function addRectToBounds(
-  bounds: BoundsAccumulator,
-  m: Readonly<Mat2d>,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-): void {
-  addPointToBounds(bounds, m, x0, y0);
-  addPointToBounds(bounds, m, x1, y0);
-  addPointToBounds(bounds, m, x1, y1);
-  addPointToBounds(bounds, m, x0, y1);
-}
-
-function addPositionsToBounds(
-  bounds: BoundsAccumulator,
-  m: Readonly<Mat2d>,
-  positions: Float32Array,
-): void {
-  for (let i = 0; i < positions.length; i += 2) {
-    addPointToBounds(bounds, m, positions[i]!, positions[i + 1]!);
-  }
-}
-
-function validatePadding(
-  padding: number | PortraitPadding | undefined,
-  file: string,
-): ResolvedPadding {
-  if (padding === undefined) return { top: 0, right: 0, bottom: 0, left: 0 };
-  if (typeof padding === "number") {
-    if (!Number.isFinite(padding) || padding < 0) {
-      throw new Error(
-        `[render-pixi] renderPrefabPortrait(${file}): padding must be finite and >= 0 (got ${String(padding)})`,
-      );
-    }
-    return { top: padding, right: padding, bottom: padding, left: padding };
-  }
-  const top = padding.top ?? 0;
-  const right = padding.right ?? 0;
-  const bottom = padding.bottom ?? 0;
-  const left = padding.left ?? 0;
-  for (const [edge, val] of [
-    ["top", top],
-    ["right", right],
-    ["bottom", bottom],
-    ["left", left],
-  ] as const) {
-    if (!Number.isFinite(val) || val < 0) {
-      throw new Error(
-        `[render-pixi] renderPrefabPortrait(${file}): padding.${edge} must be finite and >= 0 (got ${String(val)})`,
-      );
-    }
-  }
-  return { top, right, bottom, left };
-}
-
-function normalizeOptions(
-  options: PrefabPortraitOptions,
-  deps: PrefabPortraitCacheDeps,
-): NormalizedOptions {
-  const { prefab } = options;
-  if (
-    !prefab ||
-    typeof prefab !== "object" ||
-    typeof prefab.file !== "string" ||
-    !Array.isArray(prefab.entities)
-  ) {
-    throw new Error("[render-pixi] renderPrefabPortrait: invalid CompiledPrefab descriptor");
-  }
-  if (!Number.isInteger(prefab.root) || prefab.root < 0 || prefab.root >= prefab.entities.length) {
-    throw new Error(
-      `[render-pixi] renderPrefabPortrait(${prefab.file}): invalid root entity index ${String(prefab.root)}`,
-    );
-  }
-  const targetPrefab = options.partId !== undefined ? prefabPart(prefab, options.partId) : prefab;
-  if (options.overrides !== undefined) {
-    if (typeof options.overrides !== "object" || options.overrides === null) {
-      throw new Error(
-        `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): overrides must be a plain object`,
-      );
-    }
-    checkOverrides(
-      targetPrefab,
-      options.overrides as Readonly<Record<string, Readonly<Record<string, unknown>>>>,
-    );
-  }
-
-  const { width, height } = options;
-  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
-    throw new Error(
-      `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): width and height must be positive finite numbers (got ${String(width)}x${String(height)})`,
-    );
-  }
-
-  const pixelRatio = options.pixelRatio ?? 1;
-  if (!Number.isFinite(pixelRatio) || pixelRatio <= 0) {
-    throw new Error(
-      `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): pixelRatio must be positive and finite (got ${String(pixelRatio)})`,
-    );
-  }
-
-  const fit = options.fit ?? "contain";
-  if (fit !== "contain" && fit !== "cover") {
-    throw new Error(
-      `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): fit must be "contain" or "cover" (got ${String(fit)})`,
-    );
-  }
-
-  const padding = validatePadding(options.padding, targetPrefab.file);
-  const innerW = width - padding.left - padding.right;
-  const innerH = height - padding.top - padding.bottom;
-  if (!(innerW > 0 && innerH > 0)) {
-    throw new Error(
-      `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): padding leaves non-positive inner viewport (${innerW}x${innerH})`,
-    );
-  }
-
-  const background = options.background;
-  const backgroundAlpha = background === undefined ? 0 : (options.backgroundAlpha ?? 1);
-  if (!Number.isFinite(backgroundAlpha) || backgroundAlpha < 0 || backgroundAlpha > 1) {
-    throw new Error(
-      `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): backgroundAlpha must be within [0, 1] (got ${String(backgroundAlpha)})`,
-    );
-  }
-
-  let outline: NormalizedOptions["outline"];
-  if (options.outline) {
-    const ow = options.outline.width;
-    const oa = options.outline.alpha ?? 1;
-    if (!Number.isFinite(ow) || ow < 0) {
-      throw new Error(
-        `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): outline.width must be finite and >= 0 (got ${String(ow)})`,
-      );
-    }
-    if (!Number.isFinite(oa) || oa < 0 || oa > 1) {
-      throw new Error(
-        `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): outline.alpha must be within [0, 1] (got ${String(oa)})`,
-      );
-    }
-    if (ow > 0 && oa > 0) {
-      outline = { color: options.outline.color >>> 0, width: ow, alpha: oa };
-    }
-  }
-
-  return {
-    prefab,
-    targetPrefab,
-    width,
-    height,
-    fit,
-    padding,
-    innerW,
-    innerH,
-    pixelRatio,
-    background: background === undefined ? undefined : background >>> 0,
-    backgroundAlpha,
-    outline,
-    flipX: Boolean(options.flipX),
-    flipY: Boolean(options.flipY),
-    scaleMode: options.scaleMode ?? deps.defaultScaleMode ?? "linear",
-    allowEmpty: Boolean(options.allowEmpty),
-    opaqueBounds: options.opaqueBounds ?? deps.opaqueBounds,
-  };
-}
-
-function canonicalValue(value: unknown, seen = new WeakSet<object>()): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  const kind = typeof value;
-  if (kind === "number" || kind === "boolean") return String(value);
-  if (kind === "string") return JSON.stringify(value);
-  if (kind !== "object") return String(value);
-  const obj = value as object;
-  if (seen.has(obj)) throw new Error("[render-pixi] cyclic overrides in PrefabPortraitOptions");
-  seen.add(obj);
-  try {
-    if (Array.isArray(value)) {
-      return `[${value.map((v) => canonicalValue(v, seen)).join(",")}]`;
-    }
-    if (ArrayBuffer.isView(value)) {
-      return `typed[${Array.from(value as unknown as ArrayLike<number>).join(",")}]`;
-    }
-    const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec).sort();
-    const parts: string[] = [];
-    for (const k of keys) {
-      if (rec[k] !== undefined) parts.push(`${JSON.stringify(k)}:${canonicalValue(rec[k], seen)}`);
-    }
-    return `{${parts.join(",")}}`;
-  } finally {
-    seen.delete(obj);
-  }
-}
-
-function buildAssetSignature(
-  prefab: CompiledPrefab,
-  overrides: PrefabOverrides | undefined,
-  deps: PrefabPortraitCacheDeps,
-  opaqueBounds?: (handle: number) => PrefabPortraitOpaqueBounds | undefined,
-): string {
-  const parts: string[] = [];
-  const touchTexture = (entityId: string, handle: number, includeOpaque = false) => {
-    if (handle === 0) return;
-    const tex = deps.textureOf(handle);
-    if (!tex) throw new PrefabPortraitNotReadyError(prefab.file, entityId, "texture", handle);
-    const ver = deps.textureVersion?.(handle) ?? 0;
-    const size = isCanvasTextureHandle(handle) ? deps.textureSize?.(handle) : undefined;
-    const ob = includeOpaque ? opaqueBounds?.(handle) : undefined;
-    const obKey = ob ? `ob:${ob.x},${ob.y},${ob.width},${ob.height},${ob.empty ? 1 : 0}` : "";
-    parts.push(
-      `t:${handle}:${tex.uid}:${ver}:${size?.width ?? tex.width}x${size?.height ?? tex.height}:${obKey}`,
-    );
-  };
-  const touchShader = (entityId: string, handle: number) => {
-    if (handle === 0) return;
-    const def = deps.shaderOf?.(handle);
-    if (!def) throw new PrefabPortraitNotReadyError(prefab.file, entityId, "shader", handle);
-    parts.push(`s:${handle}:${def.name}`);
-  };
-
-  for (const entity of prefab.entities) {
-    const ov = overrides?.[entity.id] as
-      Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
-    const sprite = readComponent(entity, Sprite, ov);
-    if (
-      sprite &&
-      sprite["visible"] &&
-      Number(sprite["alpha"]) > 0 &&
-      Number(sprite["texture"]) !== 0
+  } else if (def === Line2D) {
+    wrap =
+      Number(comp["textureMode"]) === LineTexture.Tile ? TextureWrap.Repeat : TextureWrap.Clamp;
+    if (shapesApi) {
+      meshData = buildLine(shapesApi, comp as never, shapeTex);
+    } else if (
+      Number(comp["outline"]) === 0 &&
+      Number(comp["widthCurve"]) === 0 &&
+      Number(comp["gradient"]) === 0
     ) {
-      touchTexture(entity.id, Number(sprite["texture"]), true);
-      const mat = readComponent(entity, Material, ov);
-      if (mat) {
-        touchShader(entity.id, Number(mat["shader"]));
-        if (Number(mat["shader"]) !== 0 && Number(mat["map"]) !== 0) {
-          touchTexture(entity.id, Number(mat["map"]));
-        }
+      const ptsView = comp["points"] as ReadonlyFixedArrayView<number>;
+      const count = Number(comp["pointCount"]);
+      if (count >= 2) {
+        const pts = Array.from({ length: count * 2 }, (_, i) => ptsView.get(i));
+        const w = Number(comp["width"]);
+        const tiled = texHandle !== 0 && Number(comp["textureMode"]) === LineTexture.Tile && w > 0;
+        meshData = lineMesh({
+          points: pts,
+          closed: Boolean(comp["closed"]),
+          width: w,
+          joint: Number(comp["joint"]),
+          beginCap: Number(comp["beginCap"]),
+          endCap: Number(comp["endCap"]),
+          miterLimit: Number(comp["miterLimit"]),
+          roundPieces: Math.max(2, Number(comp["roundPieces"])),
+          ...(tiled && shapeTex && { tileLength: (w * shapeTex.width) / shapeTex.height }),
+        });
       }
     }
-    for (const def of [Primitive2D, Polygon2D, Line2D, Mesh2D] as const) {
-      const shape = readComponent(entity, def as AnyDataComponentDef, ov);
-      if (shape && shape["visible"] && Number(shape["alpha"]) > 0) {
-        touchTexture(entity.id, Number(shape["texture"]));
-      }
-    }
+  } else if (def === Mesh2D && shapesApi) {
+    wrap = Number(comp["wrap"]);
+    meshData = shapesApi.meshes.get(Number(comp["mesh"]));
   }
-  return JSON.stringify(parts);
-}
-
-function buildEntitySnapshotKey(prefab: CompiledPrefab): string {
-  return JSON.stringify(
-    prefab.entities.map((entity) => [
-      entity.id,
-      entity.parent,
-      entity.blueprint.entries.map((entry) =>
-        entry.kind === "tag" ? entry.def.name : [entry.def.name, canonicalValue(entry.init ?? {})],
-      ),
-      entity.references.map((r) => [r.def.name, canonicalValue(r.fields)]),
-      entity.relations.map((r) => [r.def.name, r.target]),
-    ]),
-  );
-}
-
-function canonicalOverrides(overrides: PrefabOverrides | undefined): string {
-  if (!overrides) return "{}";
-  const entityEntries: string[] = [];
-  for (const eid of Object.keys(overrides).sort()) {
-    const comps = overrides[eid];
-    if (!comps) continue;
-    const compEntries: string[] = [];
-    for (const cname of Object.keys(comps).sort()) {
-      const fields = comps[cname];
-      if (!fields) continue;
-      const fieldEntries: string[] = [];
-      for (const fname of Object.keys(fields).sort()) {
-        const val = (fields as Record<string, unknown>)[fname];
-        if (val !== undefined) {
-          fieldEntries.push(`${JSON.stringify(fname)}:${canonicalValue(val)}`);
-        }
-      }
-      if (fieldEntries.length > 0) {
-        compEntries.push(`${JSON.stringify(cname)}:{${fieldEntries.join(",")}}`);
-      }
-    }
-    if (compEntries.length > 0) {
-      entityEntries.push(`${JSON.stringify(eid)}:{${compEntries.join(",")}}`);
-    }
-  }
-  return `{${entityEntries.join(",")}}`;
-}
-
-function buildCacheKey(
-  norm: NormalizedOptions,
-  options: PrefabPortraitOptions,
-  assetSig: string,
-): string {
-  const { targetPrefab } = norm;
-  return JSON.stringify([
-    targetPrefab.file,
-    options.partId ?? "",
-    targetPrefab.root,
-    buildEntitySnapshotKey(targetPrefab),
-    canonicalOverrides(options.overrides),
-    norm.width,
-    norm.height,
-    norm.pixelRatio,
-    norm.fit,
-    [norm.padding.top, norm.padding.right, norm.padding.bottom, norm.padding.left],
-    norm.background === undefined ? null : [norm.background, norm.backgroundAlpha],
-    norm.outline ? [norm.outline.color, norm.outline.width, norm.outline.alpha] : null,
-    norm.flipX ? 1 : 0,
-    norm.flipY ? 1 : 0,
-    norm.scaleMode,
-    norm.allowEmpty ? 1 : 0,
-    options.key ?? "",
-    assetSig,
-  ]);
-}
-
-function readMaterialParams(
-  rawParams: ReadonlyFixedArrayView<number>,
-  def: ShaderDef,
-): Float32Array {
-  const needed = shaderParamSize(def);
-  const out = new Float32Array(Math.max(16, needed));
-  const limit = Math.min(rawParams.length, out.length);
-  for (let i = 0; i < limit; i++) out[i] = rawParams.get(i);
-  return out;
-}
-
-function resolveShapesApi(app: App | undefined): ShapesApi | undefined {
-  return app?.tryGet(Shapes);
+  return { meshData, wrap };
 }
 
 function buildSceneItems(
-  norm: NormalizedOptions,
+  norm: NormalizedPortraitOptions,
   overrides: PrefabOverrides | undefined,
   deps: PrefabPortraitCacheDeps,
 ): {
   readonly items: DrawItem[];
-  readonly bounds: BoundsAccumulator;
+  readonly bounds: PortraitBoundsAccumulator;
   readonly validBounds: boolean;
 } {
   const { targetPrefab, opaqueBounds } = norm;
   const { entities } = targetPrefab;
-  const matrices = computeEntityMatrices(entities, overrides, targetPrefab.file);
-  const bounds: BoundsAccumulator = {
-    minX: Infinity,
-    minY: Infinity,
-    maxX: -Infinity,
-    maxY: -Infinity,
-  };
+  const matrices = computePrefabEntityMatrices(entities, overrides, targetPrefab.file, BACKEND_TAG);
+  const bounds = createBoundsAccumulator();
   const items: DrawItem[] = [];
-  const shapesApi = resolveShapesApi(deps.app);
+  const shapesApi = deps.app?.tryGet(Shapes);
   const activeRenderer = deps.renderer();
 
   const destroyAll = () => {
@@ -830,8 +269,7 @@ function buildSceneItems(
         Readonly<Record<string, Readonly<Record<string, unknown>>>> | undefined;
       const baseMatrix = matrices[entityIndex] ?? mat2d.identity();
 
-      // 1. Sprite / NineSlice / TilingSprite (+ Material, Flash2D, SpriteOutline)
-      const sprite = readComponent(entity, Sprite, ov);
+      const sprite = readPrefabComponent(entity, Sprite, ov);
       if (
         sprite &&
         Boolean(sprite["visible"]) &&
@@ -841,7 +279,13 @@ function buildSceneItems(
         const texHandle = Number(sprite["texture"]);
         const texture = deps.textureOf(texHandle);
         if (!texture) {
-          throw new PrefabPortraitNotReadyError(targetPrefab.file, entity.id, "texture", texHandle);
+          throw new PrefabPortraitNotReadyError(
+            targetPrefab.file,
+            entity.id,
+            "texture",
+            texHandle,
+            BACKEND_TAG,
+          );
         }
         const anchorX = Number(sprite["anchorX"]);
         const anchorY = Number(sprite["anchorY"]);
@@ -849,13 +293,10 @@ function buildSceneItems(
         const alpha = Number(sprite["alpha"]);
         const layer = Number(sprite["layer"]);
         const zIndex = Number(sprite["zIndex"]);
-        const flipX = Boolean(sprite["flipX"]);
-        const flipY = Boolean(sprite["flipY"]);
-
         const mFlip: Mat2d = { ...baseMatrix };
-        flip(mFlip, flipX, flipY);
+        flip(mFlip, Boolean(sprite["flipX"]), Boolean(sprite["flipY"]));
 
-        const mat = readComponent(entity, Material, ov);
+        const mat = readPrefabComponent(entity, Material, ov);
         const blend: BLEND_MODES = mat ? (BLENDS[Number(mat["blend"])] ?? "normal") : "normal";
         const shaderHandle = mat ? Number(mat["shader"]) : 0;
         let shaderDef: ShaderDef | undefined;
@@ -869,19 +310,18 @@ function buildSceneItems(
               entity.id,
               "shader",
               shaderHandle,
+              BACKEND_TAG,
             );
           }
           const mapHandle = Number(mat!["map"]);
-          if (mapHandle !== 0) {
-            mapTex = deps.textureOf(mapHandle) ?? Texture.EMPTY;
-          }
-          shaderParams = readMaterialParams(
+          if (mapHandle !== 0) mapTex = deps.textureOf(mapHandle) ?? Texture.EMPTY;
+          shaderParams = readPortraitMaterialParams(
             mat!["params"] as ReadonlyFixedArrayView<number>,
             shaderDef,
           );
         }
 
-        const flash = readComponent(entity, Flash2D, ov);
+        const flash = readPrefabComponent(entity, Flash2D, ov);
         const flashAmount = flash ? Number(flash["amount"]) : 0;
         const flashValue =
           flash && flashAmount > 0
@@ -891,15 +331,27 @@ function buildSceneItems(
               )
             : 0;
 
-        const nineSlice = readComponent(entity, NineSlice, ov);
-        const tiling = readComponent(entity, TilingSprite, ov);
+        const nineSlice = readPrefabComponent(entity, NineSlice, ov);
+        const tiling = readPrefabComponent(entity, TilingSprite, ov);
         if (nineSlice && tiling) {
           throw new Error(
-            `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): entity "${entity.id}" has both NineSlice and TilingSprite`,
+            `[${BACKEND_TAG}] renderPrefabPortrait(${targetPrefab.file}): entity "${entity.id}" has both NineSlice and TilingSprite`,
           );
         }
 
-        const outlineComp = readComponent(entity, SpriteOutline, ov);
+        const customArg =
+          shaderDef && shaderParams
+            ? {
+                def: shaderDef,
+                map: mapTex,
+                params: shaderParams,
+                time: 0,
+                globalGroup:
+                  shaderDef.globals && activeRenderer
+                    ? globalUboOf(activeRenderer)?.groupFor(shaderDef.globals)
+                    : undefined,
+              }
+            : undefined;
 
         if (nineSlice) {
           const nw = Number(nineSlice["width"]);
@@ -925,20 +377,7 @@ function buildSceneItems(
             );
             const node = new MeshNode();
             node.update([1], () => meshData);
-            const custom =
-              shaderDef && shaderParams
-                ? {
-                    def: shaderDef,
-                    map: mapTex,
-                    params: shaderParams,
-                    time: 0,
-                    globalGroup:
-                      shaderDef.globals && activeRenderer
-                        ? globalUboOf(activeRenderer)?.groupFor(shaderDef.globals)
-                        : undefined,
-                  }
-                : undefined;
-            node.draw(texture, TextureWrap.Clamp, TextureWrap.Clamp, tint, alpha, custom);
+            node.draw(texture, TextureWrap.Clamp, TextureWrap.Clamp, tint, alpha, customArg);
             node.mesh.blendMode = blend;
             if (flashValue !== 0) setFlash(node.mesh, flashValue);
             place(node.mesh, mFlip);
@@ -982,20 +421,7 @@ function buildSceneItems(
             node.update([1], () => meshData);
             const wrapX = tiling["mirrorX"] ? TextureWrap.Mirror : TextureWrap.Repeat;
             const wrapY = tiling["mirrorY"] ? TextureWrap.Mirror : TextureWrap.Repeat;
-            const custom =
-              shaderDef && shaderParams
-                ? {
-                    def: shaderDef,
-                    map: mapTex,
-                    params: shaderParams,
-                    time: 0,
-                    globalGroup:
-                      shaderDef.globals && activeRenderer
-                        ? globalUboOf(activeRenderer)?.groupFor(shaderDef.globals)
-                        : undefined,
-                  }
-                : undefined;
-            node.draw(texture, wrapX, wrapY, tint, alpha, custom);
+            node.draw(texture, wrapX, wrapY, tint, alpha, customArg);
             node.mesh.blendMode = blend;
             if (flashValue !== 0) setFlash(node.mesh, flashValue);
             place(node.mesh, mFlip);
@@ -1018,42 +444,30 @@ function buildSceneItems(
             });
           }
         } else {
-          // Plain Sprite
           const logical = isCanvasTextureHandle(texHandle)
             ? deps.textureSize?.(texHandle)
             : undefined;
           const origW = logical?.width ?? texture.orig.width;
           const origH = logical?.height ?? texture.orig.height;
-          const opaque = opaqueBounds?.(texHandle);
-          let skippedEmpty = false;
-          let x0: number;
-          let y0: number;
-          let x1: number;
-          let y1: number;
-          if (opaque) {
-            if (opaque.empty || opaque.width <= 0 || opaque.height <= 0) {
-              skippedEmpty = true;
-              x0 = y0 = x1 = y1 = 0;
-            } else {
-              x0 = opaque.x - anchorX * origW;
-              y0 = opaque.y - anchorY * origH;
-              x1 = x0 + opaque.width;
-              y1 = y0 + opaque.height;
-            }
-          } else if (texture.trim) {
-            x0 = texture.trim.x - anchorX * origW;
-            y0 = texture.trim.y - anchorY * origH;
-            x1 = x0 + texture.trim.width;
-            y1 = y0 + texture.trim.height;
-          } else {
-            x0 = -anchorX * origW;
-            y0 = -anchorY * origH;
-            x1 = x0 + origW;
-            y1 = y0 + origH;
-          }
+          const local = resolveSpriteLocalBounds(
+            origW,
+            origH,
+            anchorX,
+            anchorY,
+            texture.trim
+              ? {
+                  x: texture.trim.x,
+                  y: texture.trim.y,
+                  width: texture.trim.width,
+                  height: texture.trim.height,
+                }
+              : undefined,
+            opaqueBounds?.(texHandle),
+          );
 
-          if (!skippedEmpty) {
-            addRectToBounds(bounds, mFlip, x0, y0, x1, y1);
+          if (!local.empty) {
+            addRectToBounds(bounds, mFlip, local.x0, local.y0, local.x1, local.y1);
+            const outlineComp = readPrefabComponent(entity, SpriteOutline, ov);
             const padOutline =
               outlineComp && Number(outlineComp["width"]) > 0 && Number(outlineComp["alpha"]) > 0
                 ? Number(outlineComp["width"])
@@ -1061,33 +475,25 @@ function buildSceneItems(
             const det = mFlip.a * mFlip.d - mFlip.b * mFlip.c;
 
             if (padOutline > 0 && det !== 0 && outlineComp) {
-              const spriteWorld: BoundsAccumulator = {
-                minX: Infinity,
-                minY: Infinity,
-                maxX: -Infinity,
-                maxY: -Infinity,
-              };
-              addRectToBounds(spriteWorld, mFlip, x0, y0, x1, y1);
-              if (spriteWorld.minX - padOutline < bounds.minX) {
-                bounds.minX = spriteWorld.minX - padOutline;
-              }
-              if (spriteWorld.minY - padOutline < bounds.minY) {
-                bounds.minY = spriteWorld.minY - padOutline;
-              }
-              if (spriteWorld.maxX + padOutline > bounds.maxX) {
-                bounds.maxX = spriteWorld.maxX + padOutline;
-              }
-              if (spriteWorld.maxY + padOutline > bounds.maxY) {
-                bounds.maxY = spriteWorld.maxY + padOutline;
-              }
-
+              expandBoundsWithOutline(
+                bounds,
+                mFlip,
+                local.x0,
+                local.y0,
+                local.x1,
+                local.y1,
+                padOutline,
+              );
               const outlineNode = new OutlineNode();
-              const quadShape = spriteQuadMesh(texture, anchorX, anchorY);
-              outlineNode.update(quadShape, texture, mFlip, padOutline);
+              outlineNode.update(
+                spriteQuadMesh(texture, anchorX, anchorY),
+                texture,
+                mFlip,
+                padOutline,
+              );
               const outColor = Number(outlineComp["color"]) >>> 0;
-              const outAlpha = Number(outlineComp["alpha"]) * alpha;
               outlineNode.mesh.tint = outColor;
-              outlineNode.mesh.alpha = outAlpha;
+              outlineNode.mesh.alpha = Number(outlineComp["alpha"]) * alpha;
               setFlash(outlineNode.mesh, swapBytes(((outColor & 0xffffff) << 8) | 0xff));
               place(outlineNode.mesh, mFlip);
               items.push({
@@ -1125,16 +531,7 @@ function buildSceneItems(
                 const node = new MeshNode();
                 const quad = spriteQuadMesh(texture, anchorX, anchorY);
                 node.update([1], () => quad);
-                node.draw(texture, TextureWrap.Clamp, TextureWrap.Clamp, tint, alpha, {
-                  def: shaderDef,
-                  map: mapTex,
-                  params: shaderParams,
-                  time: 0,
-                  globalGroup:
-                    shaderDef.globals && activeRenderer
-                      ? globalUboOf(activeRenderer)?.groupFor(shaderDef.globals)
-                      : undefined,
-                });
+                node.draw(texture, TextureWrap.Clamp, TextureWrap.Clamp, tint, alpha, customArg);
                 node.mesh.blendMode = blend;
                 if (flashValue !== 0) setFlash(node.mesh, flashValue);
                 place(node.mesh, mFlip);
@@ -1170,7 +567,6 @@ function buildSceneItems(
         }
       }
 
-      // 2. Shapes (Primitive2D, Polygon2D, Line2D, Mesh2D)
       const shapeSpecs: readonly {
         readonly def: typeof Primitive2D | typeof Polygon2D | typeof Line2D | typeof Mesh2D;
         readonly part: number;
@@ -1181,7 +577,7 @@ function buildSceneItems(
         { def: Line2D, part: Part.Line },
       ];
       for (const { def, part } of shapeSpecs) {
-        const comp = readComponent(entity, def as AnyDataComponentDef, ov);
+        const comp = readPrefabComponent(entity, def as AnyDataComponentDef, ov);
         if (!comp || !comp["visible"] || Number(comp["alpha"]) <= 0) continue;
         const texHandle = Number(comp["texture"]);
         let shapeTex: Texture | undefined;
@@ -1193,71 +589,11 @@ function buildSceneItems(
               entity.id,
               "texture",
               texHandle,
+              BACKEND_TAG,
             );
           }
         }
-        let meshData: MeshData | undefined;
-        let wrap: number = TextureWrap.Clamp;
-        if (def === Primitive2D) {
-          meshData = primitiveMesh(comp as never);
-        } else if (def === Polygon2D) {
-          wrap = Number(comp["wrap"]);
-          if (shapesApi) {
-            meshData = buildPolygon(shapesApi, comp as never, shapeTex);
-          } else if (Number(comp["outline"]) === 0) {
-            const ptsView = comp["points"] as ReadonlyFixedArrayView<number>;
-            const count = Number(comp["pointCount"]);
-            if (count >= 3) {
-              const pts = Array.from({ length: count * 2 }, (_, i) => ptsView.get(i));
-              const colors = comp["vertexColors"]
-                ? Array.from({ length: count }, (_, i) =>
-                    (comp["colors"] as ReadonlyFixedArrayView<number>).get(i),
-                  )
-                : undefined;
-              meshData = polygonMesh(
-                { points: pts, ...(colors && { colors }) },
-                shapeTex ?? { width: 1, height: 1 },
-                comp as never,
-                Number(comp["invertBorder"]),
-              );
-            }
-          }
-        } else if (def === Line2D) {
-          wrap =
-            Number(comp["textureMode"]) === LineTexture.Tile
-              ? TextureWrap.Repeat
-              : TextureWrap.Clamp;
-          if (shapesApi) {
-            meshData = buildLine(shapesApi, comp as never, shapeTex);
-          } else if (
-            Number(comp["outline"]) === 0 &&
-            Number(comp["widthCurve"]) === 0 &&
-            Number(comp["gradient"]) === 0
-          ) {
-            const ptsView = comp["points"] as ReadonlyFixedArrayView<number>;
-            const count = Number(comp["pointCount"]);
-            if (count >= 2) {
-              const pts = Array.from({ length: count * 2 }, (_, i) => ptsView.get(i));
-              const w = Number(comp["width"]);
-              const tiled =
-                texHandle !== 0 && Number(comp["textureMode"]) === LineTexture.Tile && w > 0;
-              meshData = lineMesh({
-                points: pts,
-                closed: Boolean(comp["closed"]),
-                width: w,
-                joint: Number(comp["joint"]),
-                beginCap: Number(comp["beginCap"]),
-                endCap: Number(comp["endCap"]),
-                miterLimit: Number(comp["miterLimit"]),
-                roundPieces: Math.max(2, Number(comp["roundPieces"])),
-                ...(tiled && shapeTex && { tileLength: (w * shapeTex.width) / shapeTex.height }),
-              });
-            }
-          }
-        } else if (def === Mesh2D && shapesApi) {
-          wrap = Number(comp["wrap"]);
-          meshData = shapesApi.meshes.get(Number(comp["mesh"]));
-        }
+        const { meshData, wrap } = resolveShapeMesh(def, comp, shapesApi, texHandle, shapeTex);
         if (!meshData || meshData.positions.length === 0) continue;
         const node = new MeshNode();
         node.update([1], () => meshData);
@@ -1280,70 +616,26 @@ function buildSceneItems(
     throw err;
   }
 
-  const validBounds =
-    Number.isFinite(bounds.minX) &&
-    Number.isFinite(bounds.minY) &&
-    bounds.maxX > bounds.minX &&
-    bounds.maxY > bounds.minY;
-
-  if (!validBounds) {
+  if (!hasValidBounds(bounds)) {
     destroyAll();
     if (!norm.allowEmpty) {
       throw new Error(
-        `[render-pixi] renderPrefabPortrait(${targetPrefab.file}): prefab has no visible renderable bounds`,
+        `[${BACKEND_TAG}] renderPrefabPortrait(${targetPrefab.file}): prefab has no visible renderable bounds`,
       );
     }
     return { items: [], bounds: { minX: 0, minY: 0, maxX: 1, maxY: 1 }, validBounds: false };
   }
 
-  const layerDefs = deps.layers?.defs;
-  items.sort((a, b) => {
-    if (a.layer !== b.layer) return a.layer - b.layer;
-    if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
-    if (layerDefs?.[a.layer]?.sort === "y" && a.sortY !== b.sortY) return a.sortY - b.sortY;
-    if (a.entityIndex !== b.entityIndex) return a.entityIndex - b.entityIndex;
-    return a.part - b.part;
-  });
-
+  sortPortraitDrawItems(items, deps.layers);
   return { items, bounds, validBounds: true };
-}
-
-function computeFraming(
-  norm: NormalizedOptions,
-  contentBounds: Rect,
-): {
-  readonly fitScale: number;
-  readonly offsetX: number;
-  readonly offsetY: number;
-  readonly sx: number;
-  readonly sy: number;
-} {
-  const outlinePad =
-    norm.fit === "contain" && norm.outline
-      ? Math.min(norm.outline.width, Math.min(norm.innerW, norm.innerH) * 0.25)
-      : 0;
-  const availW = Math.max(1e-6, norm.innerW - 2 * outlinePad);
-  const availH = Math.max(1e-6, norm.innerH - 2 * outlinePad);
-  const scaleX = availW / contentBounds.width;
-  const scaleY = availH / contentBounds.height;
-  const fitScale = norm.fit === "cover" ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
-  const sx = norm.flipX ? -fitScale : fitScale;
-  const sy = norm.flipY ? -fitScale : fitScale;
-  const cx = contentBounds.x + contentBounds.width / 2;
-  const cy = contentBounds.y + contentBounds.height / 2;
-  const tx = norm.padding.left + norm.innerW / 2;
-  const ty = norm.padding.top + norm.innerH / 2;
-  const offsetX = tx - cx * sx;
-  const offsetY = ty - cy * sy;
-  return { fitScale, offsetX, offsetY, sx, sy };
 }
 
 function renderToTarget(
   renderer: Renderer,
   target: RenderTexture,
-  norm: NormalizedOptions,
+  norm: NormalizedPortraitOptions,
   items: readonly DrawItem[],
-  framing: ReturnType<typeof computeFraming>,
+  framing: PortraitFraming,
 ): void {
   const contentContainer = new Container({ label: "prefabPortraitContent" });
   for (const item of items) contentContainer.addChild(item.node);
@@ -1363,12 +655,7 @@ function renderToTarget(
 
   if (!norm.outline) {
     try {
-      renderer.render({
-        container: contentContainer,
-        target,
-        clear: true,
-        clearColor: bg,
-      });
+      renderer.render({ container: contentContainer, target, clear: true, clearColor: bg });
     } finally {
       contentContainer.removeChildren();
       contentContainer.destroy();
@@ -1391,7 +678,6 @@ function renderToTarget(
       clear: true,
       clearColor: [0, 0, 0, 0],
     });
-
     const flashColor = swapBytes(((norm.outline.color & 0xffffff) << 8) | 0xff);
     for (const dir of OUTLINE_DIRECTIONS) {
       const s = new BatchSprite({ texture: tempRt });
@@ -1402,17 +688,10 @@ function renderToTarget(
       outlineSprites.push(s);
       outlineRoot.addChild(s);
     }
-
     const center = new BatchSprite({ texture: tempRt });
     outlineSprites.push(center);
     outlineRoot.addChild(center);
-
-    renderer.render({
-      container: outlineRoot,
-      target,
-      clear: true,
-      clearColor: bg,
-    });
+    renderer.render({ container: outlineRoot, target, clear: true, clearColor: bg });
   } finally {
     for (const s of outlineSprites) s.destroy();
     outlineRoot.destroy();
@@ -1427,34 +706,35 @@ function renderToTarget(
  * descriptors when no Pixi `Renderer` is attached).
  */
 export class PrefabPortraitCache {
-  private readonly entriesByKey = new Map<string, CacheEntry>();
-  private readonly entriesByHandle = new Map<number, CacheEntry>();
-  private readonly unusedOrder: string[] = [];
-  private nextHandle = -1;
-  private disposed = false;
+  private readonly core: PrefabPortraitCacheCore<PixiCacheEntry>;
 
-  constructor(private readonly deps: PrefabPortraitCacheDeps) {}
+  constructor(private readonly deps: PrefabPortraitCacheDeps) {
+    this.core = new PrefabPortraitCacheCore<PixiCacheEntry>({
+      maxUnusedEntries: () => this.deps.maxUnusedEntries ?? 0,
+      isDisposed: this.deps.isDisposed,
+      destroyResources: (entry) => entry.texture.destroy(true),
+    });
+  }
 
   get isDisposed(): boolean {
-    return this.disposed || this.deps.isDisposed?.() === true;
+    return this.core.isDisposed;
   }
 
   has(key: string): boolean {
-    return this.entriesByKey.has(key);
+    return this.core.has(key);
   }
 
   get(key: string): PrefabPortraitHandle | undefined {
     if (this.isDisposed) {
-      throw new Error("[render-pixi] PrefabPortraitCache.get: renderer is disposed");
+      throw new Error(`[${BACKEND_TAG}] PrefabPortraitCache.get: renderer is disposed`);
     }
-    const entry = this.entriesByKey.get(key);
-    if (!entry || entry.invalidated) return undefined;
-    return this.activateEntry(entry);
+    const entry = this.core.lookupByKey(key);
+    return entry ? this.activateEntry(entry) : undefined;
   }
 
   textureOf(handle: number): RenderTexture | undefined {
-    const entry = this.entriesByHandle.get(handle);
-    if (!entry || entry.invalidated) return undefined;
+    const entry = this.core.lookupByHandle(handle);
+    if (!entry) return undefined;
     if (entry.needsRerender) {
       const renderer = this.deps.renderer();
       if (renderer && !this.deps.isDrawing?.()) {
@@ -1465,27 +745,15 @@ export class PrefabPortraitCache {
   }
 
   textureSize(handle: number): TextureSize | undefined {
-    const entry = this.entriesByHandle.get(handle);
-    if (!entry || entry.invalidated) return undefined;
-    return { width: entry.width, height: entry.height };
+    return this.core.textureSize(handle);
   }
 
   versionOf(handle: number): number {
-    return this.entriesByHandle.get(handle)?.version ?? 0;
+    return this.core.versionOf(handle);
   }
 
   stats(): PrefabPortraitCacheStats {
-    let unusedCount = 0;
-    let totalRefs = 0;
-    for (const entry of this.entriesByHandle.values()) {
-      if (entry.refCount === 0) unusedCount++;
-      totalRefs += entry.refCount;
-    }
-    return {
-      activeCount: this.entriesByHandle.size - unusedCount,
-      unusedCount,
-      totalRefs,
-    };
+    return this.core.stats();
   }
 
   getAssetStatus(handle: number): AssetStatus | undefined {
@@ -1495,38 +763,42 @@ export class PrefabPortraitCache {
   acquire<TShape = PrefabShape>(options: PrefabPortraitOptions<TShape>): PrefabPortraitHandle {
     if (this.isDisposed) {
       const file = (options?.prefab as unknown as CompiledPrefab | undefined)?.file ?? "unknown";
-      throw new Error(`[render-pixi] renderPrefabPortrait(${file}): renderer is disposed`);
+      throw new Error(`[${BACKEND_TAG}] renderPrefabPortrait(${file}): renderer is disposed`);
     }
     if (this.deps.isDrawing?.()) {
       const file = (options?.prefab as unknown as CompiledPrefab | undefined)?.file ?? "unknown";
       throw new Error(
-        `[render-pixi] renderPrefabPortrait(${file}): cannot render offscreen portrait during active frame draw`,
+        `[${BACKEND_TAG}] renderPrefabPortrait(${file}): cannot render offscreen portrait during active frame draw`,
       );
     }
 
     const typedOptions = options as unknown as PrefabPortraitOptions;
-    const norm = normalizeOptions(typedOptions, this.deps);
-    const assetSig = buildAssetSignature(
-      norm.targetPrefab,
-      typedOptions.overrides,
-      this.deps,
-      norm.opaqueBounds,
-    );
-    const key = buildCacheKey(norm, typedOptions, assetSig);
+    const norm = normalizePortraitOptions(typedOptions, {
+      backendTag: BACKEND_TAG,
+      defaultScaleMode: this.deps.defaultScaleMode,
+      opaqueBounds: this.deps.opaqueBounds,
+    });
+    const assetSig = buildPortraitAssetSignature(norm.targetPrefab, typedOptions.overrides, {
+      backendTag: BACKEND_TAG,
+      spriteDef: Sprite as AnyDataComponentDef,
+      shapeDefs: SHAPE_DEFS,
+      resolveTexture: (h) => {
+        const tex = this.deps.textureOf(h);
+        return tex ? { id: tex.uid, width: tex.width, height: tex.height } : undefined;
+      },
+      textureVersion: this.deps.textureVersion,
+      textureSize: this.deps.textureSize,
+      resolveShader: this.deps.shaderOf,
+      opaqueBounds: norm.opaqueBounds,
+    });
+    const key = buildPortraitCacheKey(norm, typedOptions, assetSig, BACKEND_TAG);
 
-    const existing = this.entriesByKey.get(key);
-    if (existing && !existing.invalidated) {
-      return this.activateEntry(existing);
-    }
+    const existing = this.core.lookupByKey(key);
+    if (existing) return this.activateEntry(existing);
 
     const built = buildSceneItems(norm, typedOptions.overrides, this.deps);
-    const contentBounds: Rect = {
-      x: built.bounds.minX,
-      y: built.bounds.minY,
-      width: built.bounds.maxX - built.bounds.minX,
-      height: built.bounds.maxY - built.bounds.minY,
-    };
-    const framing = computeFraming(norm, contentBounds);
+    const contentBounds = boundsToRect(built.bounds);
+    const framing = computePortraitFraming(norm, contentBounds);
     const texture = RenderTexture.create({
       width: norm.width,
       height: norm.height,
@@ -1534,7 +806,7 @@ export class PrefabPortraitCache {
       scaleMode: norm.scaleMode,
     });
 
-    const handle = this.nextHandle--;
+    const handle = this.core.allocHandle();
     let rendered = false;
     try {
       const renderer = this.deps.renderer();
@@ -1549,7 +821,7 @@ export class PrefabPortraitCache {
       for (const item of built.items) item.destroy();
     }
 
-    const entry: CacheEntry = {
+    const entry: PixiCacheEntry = {
       handle,
       key,
       prefabFile: norm.targetPrefab.file,
@@ -1570,39 +842,24 @@ export class PrefabPortraitCache {
       rerenderOptions: norm,
       rerenderOverrides: typedOptions.overrides,
     };
-    this.entriesByKey.set(key, entry);
-    this.entriesByHandle.set(handle, entry);
-    return this.retainEntry(entry);
+    this.core.insert(entry);
+    return this.retainHandle(entry);
   }
 
   invalidate(key: string): boolean {
-    const entry = this.entriesByKey.get(key);
-    if (!entry) return false;
-    this.destroyEntry(entry);
-    return true;
+    return this.core.invalidate(key);
   }
 
   invalidateHandle(textureHandle: number): boolean {
-    const entry = this.entriesByHandle.get(textureHandle);
-    if (!entry) return false;
-    this.destroyEntry(entry);
-    return true;
+    return this.core.invalidateHandle(textureHandle);
   }
 
   invalidateByPrefab(prefabOrFile: string | CompiledPrefab): number {
-    const file = typeof prefabOrFile === "string" ? prefabOrFile : prefabOrFile.file;
-    let count = 0;
-    for (const entry of Array.from(this.entriesByHandle.values())) {
-      if (entry.prefabFile === file) {
-        this.destroyEntry(entry);
-        count++;
-      }
-    }
-    return count;
+    return this.core.invalidateByPrefab(prefabOrFile);
   }
 
   invalidateRenderTargets(): void {
-    for (const entry of this.entriesByHandle.values()) {
+    for (const entry of this.core.entriesByHandle.values()) {
       entry.needsRerender = true;
       entry.rendered = false;
       entry.version++;
@@ -1610,44 +867,29 @@ export class PrefabPortraitCache {
   }
 
   evictUnused(): number {
-    let count = 0;
-    while (this.unusedOrder.length > 0) {
-      const key = this.unusedOrder.shift()!;
-      const entry = this.entriesByKey.get(key);
-      if (entry && entry.refCount === 0) {
-        this.destroyEntry(entry);
-        count++;
-      }
-    }
-    return count;
+    return this.core.evictUnused();
   }
 
   clear(): void {
-    for (const entry of Array.from(this.entriesByHandle.values())) {
-      this.destroyEntry(entry);
-    }
-    this.unusedOrder.length = 0;
+    this.core.clear();
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.clear();
+    this.core.dispose();
   }
 
-  private activateEntry(entry: CacheEntry): PrefabPortraitHandle {
-    const idx = this.unusedOrder.indexOf(entry.key);
-    if (idx >= 0) this.unusedOrder.splice(idx, 1);
+  private activateEntry(entry: PixiCacheEntry): PrefabPortraitHandle {
+    this.core.markActive(entry);
     if (entry.needsRerender) {
       const renderer = this.deps.renderer();
       if (renderer && !this.deps.isDrawing?.()) {
         this.tryRerenderEntry(entry, renderer);
       }
     }
-    return this.retainEntry(entry);
+    return this.retainHandle(entry);
   }
 
-  private tryRerenderEntry(entry: CacheEntry, renderer: Renderer): void {
+  private tryRerenderEntry(entry: PixiCacheEntry, renderer: Renderer): void {
     const norm = entry.rerenderOptions;
     let built: ReturnType<typeof buildSceneItems>;
     try {
@@ -1657,13 +899,8 @@ export class PrefabPortraitCache {
       throw err;
     }
     try {
-      const contentBounds: Rect = {
-        x: built.bounds.minX,
-        y: built.bounds.minY,
-        width: built.bounds.maxX - built.bounds.minX,
-        height: built.bounds.maxY - built.bounds.minY,
-      };
-      const framing = computeFraming(norm, contentBounds);
+      const contentBounds = boundsToRect(built.bounds);
+      const framing = computePortraitFraming(norm, contentBounds);
       renderToTarget(renderer, entry.texture, norm, built.validBounds ? built.items : [], framing);
       entry.rendered = true;
       entry.needsRerender = false;
@@ -1673,9 +910,8 @@ export class PrefabPortraitCache {
     }
   }
 
-  private retainEntry(entry: CacheEntry): PrefabPortraitHandle {
-    entry.refCount++;
-    let released = false;
+  private retainHandle(entry: PixiCacheEntry): PrefabPortraitHandle {
+    const { release, getRefCount } = this.core.retain(entry);
     return {
       textureHandle: entry.handle,
       texture: entry.texture,
@@ -1689,41 +925,14 @@ export class PrefabPortraitCache {
       offsetX: entry.offsetX,
       offsetY: entry.offsetY,
       partCount: entry.partCount,
-      rendered: entry.rendered,
+      get rendered() {
+        return entry.rendered;
+      },
       get refCount() {
-        return entry.invalidated ? 0 : entry.refCount;
+        return getRefCount();
       },
-      release: () => {
-        if (released) return;
-        released = true;
-        if (entry.invalidated) return;
-        if (entry.refCount > 0) entry.refCount--;
-        if (entry.refCount === 0) {
-          const maxUnused = this.deps.maxUnusedEntries ?? 0;
-          if (maxUnused <= 0) {
-            this.destroyEntry(entry);
-          } else {
-            this.unusedOrder.push(entry.key);
-            while (this.unusedOrder.length > maxUnused) {
-              const oldestKey = this.unusedOrder.shift()!;
-              const oldest = this.entriesByKey.get(oldestKey);
-              if (oldest && oldest.refCount === 0) this.destroyEntry(oldest);
-            }
-          }
-        }
-      },
+      release,
     };
-  }
-
-  private destroyEntry(entry: CacheEntry): void {
-    if (entry.invalidated) return;
-    entry.invalidated = true;
-    entry.refCount = 0;
-    this.entriesByKey.delete(entry.key);
-    this.entriesByHandle.delete(entry.handle);
-    const idx = this.unusedOrder.indexOf(entry.key);
-    if (idx >= 0) this.unusedOrder.splice(idx, 1);
-    entry.texture.destroy(true);
   }
 }
 
@@ -1736,59 +945,15 @@ export function renderPrefabPortrait<TShape = PrefabShape>(
   const handle = cache.acquire(options);
   return {
     ...handle,
+    get rendered() {
+      return handle.rendered;
+    },
     get refCount() {
       return handle.refCount;
     },
     release() {
       handle.release();
       cache.dispose();
-    },
-  };
-}
-
-/** Adapts `PixiRender` or a `PrefabPortraitCache` into a `@takten/ui-kit` `PrefabPortraitSource`. */
-export function createPrefabPortraitSource(
-  target:
-    | PrefabPortraitCache
-    | {
-        acquirePrefabPortrait<TShape = PrefabShape>(
-          options: PrefabPortraitOptions<TShape>,
-        ): PrefabPortraitHandle;
-        readonly prefabPortraitCache: PrefabPortraitCache;
-      },
-  assets?: Pick<AssetsApi, "status">,
-): PrefabPortraitSourceLike<CompiledPrefab, PrefabOverrides> {
-  const cache = target instanceof PrefabPortraitCache ? target : target.prefabPortraitCache;
-  const acquire =
-    target instanceof PrefabPortraitCache
-      ? (req: PrefabPortraitOptions) => target.acquire(req as PrefabPortraitOptions)
-      : (req: PrefabPortraitOptions) => target.acquirePrefabPortrait(req as PrefabPortraitOptions);
-
-  return {
-    resolve(request) {
-      try {
-        const handle = acquire(request as unknown as PrefabPortraitOptions);
-        return {
-          status: "ready",
-          portrait: {
-            textureHandle: handle.textureHandle,
-            width: handle.width,
-            height: handle.height,
-            release: () => handle.release(),
-          },
-        };
-      } catch (error) {
-        if (error instanceof PrefabPortraitNotReadyError) {
-          try {
-            const status = assets?.status(error.handle) ?? cache.getAssetStatus(error.handle);
-            if (status?.state === "pending") return { status: "loading" };
-            if (status?.state === "failed") return { status: "error", error: status.error };
-          } catch (statusError) {
-            return { status: "error", error: statusError };
-          }
-        }
-        return { status: "error", error };
-      }
     },
   };
 }

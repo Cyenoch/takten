@@ -212,7 +212,7 @@ function createWorldTilemapContributor(
   };
 }
 
-function visibleWorldRect(
+export function visibleWorldRect(
   view: View,
   mA: number,
   mB: number,
@@ -232,6 +232,8 @@ function visibleWorldRect(
   const det = a * d - b * c;
   if (Math.abs(det) < 1e-8) return ALL_BOUNDS;
   const inv = 1 / det;
+  const vx = view.viewport.x;
+  const vy = view.viewport.y;
   const vw = view.viewport.width;
   const vh = view.viewport.height;
   let minX = Infinity;
@@ -239,10 +241,10 @@ function visibleWorldRect(
   let maxX = -Infinity;
   let maxY = -Infinity;
   const corners = [
-    [0, 0],
-    [vw, 0],
-    [vw, vh],
-    [0, vh],
+    [vx, vy],
+    [vx + vw, vy],
+    [vx + vw, vy + vh],
+    [vx, vy + vh],
   ] as const;
   for (const [sx, sy] of corners) {
     const dx = sx - tx;

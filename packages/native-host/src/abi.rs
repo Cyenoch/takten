@@ -1,4 +1,4 @@
-//! Flat C ABI v1 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
+//! Flat C ABI v2 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -12,6 +12,13 @@ use crate::gpu::GpuState;
 use crate::input::{GamepadTracker, copy_utf8_truncated, poll_events, set_text_input};
 use crate::media::CropRect;
 use crate::text::TextEngine;
+
+pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 2;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tn_abi_version() -> u32 {
+    TAKTEN_NATIVE_ABI_VERSION
+}
 
 fn write_error_buf(msg: &str, out_ptr: *mut u8, out_cap: usize) -> usize {
     if out_ptr.is_null() || out_cap == 0 {
@@ -484,7 +491,6 @@ pub extern "C" fn tn_audio_load_bytes(
     sound_id: u32,
     bytes_ptr: *const u8,
     bytes_len: usize,
-    is_stream: u32,
 ) -> i32 {
     if host.is_null() || bytes_ptr.is_null() || bytes_len == 0 {
         return -1;
@@ -495,12 +501,52 @@ pub extern "C" fn tn_audio_load_bytes(
         return -2;
     };
     let bytes = unsafe { slice::from_raw_parts(bytes_ptr, bytes_len) };
-    match audio.load_bytes(sound_id, bytes, is_stream != 0) {
+    match audio.load_bytes(sound_id, bytes) {
         Ok(()) => 0,
         Err(e) => {
             host.set_error(e);
             -3
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tn_audio_sound_duration(host: *const Host, sound_id: u32) -> f32 {
+    if host.is_null() {
+        return -1.0;
+    }
+    let host = unsafe { &*host };
+    host.audio
+        .as_ref()
+        .map(|a| a.sound_duration(sound_id))
+        .unwrap_or(-1.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tn_audio_drain_finished_voices(
+    host: *mut Host,
+    out_u32: *mut u32,
+    max_count: u32,
+) -> u32 {
+    if host.is_null() || out_u32.is_null() || max_count == 0 {
+        return 0;
+    }
+    let host = unsafe { &mut *host };
+    let Some(audio) = &host.audio else {
+        return 0;
+    };
+    let out = unsafe { slice::from_raw_parts_mut(out_u32, max_count as usize) };
+    audio.drain_finished_voices(out) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tn_audio_set_bus_parent(host: *mut Host, bus_id: u32, parent_id: u32) {
+    if host.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *host };
+    if let Some(audio) = &host.audio {
+        audio.set_bus_parent(bus_id, parent_id);
     }
 }
 
@@ -572,13 +618,34 @@ pub extern "C" fn tn_audio_set_voice(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_stop_voice(host: *mut Host, voice_id: u32, fade_sec: f32) {
+pub extern "C" fn tn_audio_set_voice_bounds(
+    host: *mut Host,
+    voice_id: u32,
+    loop_start_sec: f32,
+    end_sec: f32,
+) {
     if host.is_null() {
         return;
     }
     let host = unsafe { &mut *host };
     if let Some(audio) = &host.audio {
-        audio.stop_voice(voice_id, fade_sec);
+        audio.set_voice_bounds(voice_id, loop_start_sec, end_sec);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tn_audio_stop_voice(
+    host: *mut Host,
+    voice_id: u32,
+    fade_sec: f32,
+    delay_sec: f32,
+) {
+    if host.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *host };
+    if let Some(audio) = &host.audio {
+        audio.stop_voice(voice_id, fade_sec, delay_sec);
     }
 }
 
@@ -634,6 +701,7 @@ pub extern "C" fn tn_upload_image_bytes(
     bytes_ptr: *const u8,
     bytes_len: usize,
     linear: u32,
+    premultiply: u32,
     crop_x: u32,
     crop_y: u32,
     crop_w: u32,
@@ -655,7 +723,10 @@ pub extern "C" fn tn_upload_image_bytes(
     } else {
         None
     };
-    match host.gpu.upload_image_bytes(tex_id, bytes, linear != 0, crop) {
+    match host
+        .gpu
+        .upload_image_bytes(tex_id, bytes, linear != 0, premultiply != 0, crop)
+    {
         Ok((w, h)) => {
             if !out_wh_u32_2.is_null() {
                 let out = unsafe { slice::from_raw_parts_mut(out_wh_u32_2, 2) };

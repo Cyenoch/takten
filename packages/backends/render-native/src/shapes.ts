@@ -41,25 +41,24 @@ type DrawnCursor = Pick<
   "texture" | "tint" | "alpha" | "layer" | "zIndex" | "visible"
 >;
 
-const centredRectCache = new Map<string, MeshData>();
-function centredRect(width: number, height: number): MeshData {
-  const key = `${width}x${height}`;
-  let mesh = centredRectCache.get(key);
-  if (!mesh) {
-    const w = new MeshWriter();
-    w.rect(-width / 2, -height / 2, width / 2, height / 2, 0, 0, 1, 1);
-    mesh = w.build();
-    centredRectCache.set(key, mesh);
-  }
-  return mesh;
-}
-
 function createWorldShapesContributor(
   render: NativeRender,
   shapes: ShapesApi,
   world: World,
   isPresentation: boolean,
 ): NativeContributor {
+  const centredRectCache = new Map<string, MeshData>();
+  const centredRect = (width: number, height: number): MeshData => {
+    const key = `${width}x${height}`;
+    let mesh = centredRectCache.get(key);
+    if (!mesh) {
+      const w = new MeshWriter();
+      w.rect(-width / 2, -height / 2, width / 2, height / 2, 0, 0, 1, 1);
+      mesh = w.build();
+      centredRectCache.set(key, mesh);
+    }
+    return mesh;
+  };
   const drawn = new DrawnTransforms(world);
   const m = mat2d.identity();
   const visKind = isPresentation ? ("presentation" as const) : undefined;
@@ -470,6 +469,9 @@ function createWorldShapesContributor(
         });
       }
     },
+    dispose() {
+      centredRectCache.clear();
+    },
   };
 }
 
@@ -486,15 +488,24 @@ export function nativeShapes(): Plugin<never, Render | Shapes> {
             const render = (yield* Render) as NativeRender;
             const shapes = yield* Shapes;
             const disposers: (() => void)[] = [];
-            disposers.push(
-              render.addContributor(createWorldShapesContributor(render, shapes, app.world, false)),
-            );
+            const worldContributor = createWorldShapesContributor(render, shapes, app.world, false);
+            const removeWorld = render.addContributor(worldContributor);
+            disposers.push(() => {
+              removeWorld();
+              worldContributor.dispose?.();
+            });
             if (app.hasPresentation) {
-              disposers.push(
-                render.addContributor(
-                  createWorldShapesContributor(render, shapes, app.presentation, true),
-                ),
+              const presContributor = createWorldShapesContributor(
+                render,
+                shapes,
+                app.presentation,
+                true,
               );
+              const removePres = render.addContributor(presContributor);
+              disposers.push(() => {
+                removePres();
+                presContributor.dispose?.();
+              });
             }
             yield* Effect.addFinalizer(() => Effect.sync(() => disposers.forEach((d) => d())));
           }),

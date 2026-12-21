@@ -37,7 +37,6 @@ export const CMD_KIND_SET_VIEWPORT = 4;
 export const CMD_KIND_SET_CUSTOM = 5;
 export const CMD_KIND_SET_RENDER_TARGET = 6;
 
-export const SHADER_FLAG_FLASHING = 1;
 export const SHADER_FLAG_ADDITIVE = 2;
 export const SHADER_FLAG_UI_SDF = 4;
 export const SHADER_FLAG_CUSTOM_GLSL = 8;

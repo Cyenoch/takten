@@ -26,7 +26,11 @@ export type AudioAbiBindings = Pick<
   | "audioInit"
   | "audioLoadBytes"
   | "audioUnload"
+  | "audioSoundDuration"
+  | "audioDrainFinishedVoices"
+  | "audioSetBusParent"
   | "audioPlay"
+  | "audioSetVoiceBounds"
   | "audioSetVoice"
   | "audioStopVoice"
   | "audioSeekVoice"
@@ -139,6 +143,14 @@ export function nativeAudio(
           });
         }
 
+        // Propagate bus parent hierarchy to the Rust mixer so nested bus gain/mute cascades accurately.
+        for (let busId = 1; busId < host.busParents.length; busId++) {
+          const parentId = host.busParents[busId];
+          if (parentId !== undefined && parentId < busId) {
+            resolvedBindings.audioSetBusParent?.(resolvedHostPtr, busId, parentId);
+          }
+        }
+
         const musicFibers = yield* FiberSet.make();
         const runMusic = yield* FiberSet.runtimePromise(musicFibers)<never>();
         const loadedSounds = new Map<number, string>();
@@ -146,7 +158,7 @@ export function nativeAudio(
         let nextStreamSoundId = STREAM_SOUND_ID_BASE;
         let nextStreamVoiceId = STREAM_VOICE_ID_BASE;
         const activeMusicStops = new Set<() => void>();
-        const activeVoices = new Map<VoiceId, { timer?: ReturnType<typeof setTimeout> }>();
+        const activeVoices = new Set<VoiceId>();
 
         const device = new NativeAudioDevice(
           resolvedBindings,
@@ -166,7 +178,7 @@ export function nativeAudio(
             Effect.gen(function* () {
               const bytes = yield* loadBytes(path);
               const soundId = nextSoundId++;
-              const rc = resolvedBindings.audioLoadBytes(resolvedHostPtr, soundId, bytes, false);
+              const rc = resolvedBindings.audioLoadBytes(resolvedHostPtr, soundId, bytes);
               if (rc < 0) {
                 const detail = readHostError(resolvedBindings, resolvedHostPtr);
                 return yield* new PlatformError({
@@ -186,11 +198,11 @@ export function nativeAudio(
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
             loader.release();
+            device.dispose();
             for (const stopMusic of activeMusicStops) stopMusic();
             activeMusicStops.clear();
-            for (const [voiceId, entry] of activeVoices) {
-              if (entry.timer !== undefined) clearTimeout(entry.timer);
-              resolvedBindings.audioStopVoice(resolvedHostPtr, voiceId, 0);
+            for (const voiceId of activeVoices) {
+              resolvedBindings.audioStopVoice(resolvedHostPtr, voiceId, 0, 0);
             }
             activeVoices.clear();
             for (const soundId of loadedSounds.keys()) {
@@ -205,8 +217,14 @@ export function nativeAudio(
   };
 }
 
+const FINISHED_POLL_INTERVAL_MS = 16;
+
 class NativeAudioDevice implements AudioDevice {
   readonly musicLookahead = 0.05;
+  private readonly finishedBuf = new Uint32Array(64);
+  private readonly musicEndCallbacks = new Map<number, () => void>();
+  private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private disposed = false;
 
   constructor(
     private readonly bindings: AudioAbiBindings,
@@ -218,14 +236,62 @@ class NativeAudioDevice implements AudioDevice {
     private readonly allocStreamVoiceId: () => number,
     private readonly loadedSounds: Map<number, string>,
     private readonly activeMusicStops: Set<() => void>,
-    private readonly activeVoices: Map<VoiceId, { timer?: ReturnType<typeof setTimeout> }>,
+    private readonly activeVoices: Set<VoiceId>,
   ) {}
+
+  dispose(): void {
+    this.disposed = true;
+    this.stopPolling();
+    this.musicEndCallbacks.clear();
+  }
+
+  private ensurePolling(): void {
+    if (this.disposed || this.pollTimer !== undefined || !this.bindings.audioDrainFinishedVoices) {
+      return;
+    }
+    if (this.activeVoices.size === 0 && this.musicEndCallbacks.size === 0) return;
+    this.pollTimer = setInterval(() => this.drainFinishedVoices(), FINISHED_POLL_INTERVAL_MS);
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer !== undefined) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+  }
+
+  /** Drains sample-accurate naturally finished voice IDs from the Rust mixer. */
+  drainFinishedVoices(): void {
+    if (this.disposed || !this.bindings.audioDrainFinishedVoices) return;
+    while (true) {
+      const count = this.bindings.audioDrainFinishedVoices(this.hostPtr, this.finishedBuf);
+      if (count <= 0) break;
+      const n = Math.min(count, this.finishedBuf.length);
+      for (let i = 0; i < n; i++) {
+        const id = this.finishedBuf[i]!;
+        if (this.activeVoices.delete(id as VoiceId)) {
+          this.host.voiceEnded(id as VoiceId);
+        } else {
+          const onEnded = this.musicEndCallbacks.get(id);
+          if (onEnded) {
+            this.musicEndCallbacks.delete(id);
+            onEnded();
+          }
+        }
+      }
+      if (count < this.finishedBuf.length) break;
+    }
+    if (this.activeVoices.size === 0 && this.musicEndCallbacks.size === 0) {
+      this.stopPolling();
+    }
+  }
 
   supports(feature: AudioFeature): boolean {
     return feature === "pan" || feature === "pitch" || feature === "musicLayers";
   }
 
   startVoice(voice: VoiceId, start: VoiceStart): void {
+    this.drainFinishedVoices();
     const soundId = start.sound;
     if (soundId <= 0 || !this.loadedSounds.has(soundId)) {
       this.host.voiceEnded(voice);
@@ -247,29 +313,23 @@ class NativeAudioDevice implements AudioDevice {
       this.host.voiceEnded(voice);
       return;
     }
-    if (start.from > 0) {
-      this.bindings.audioSeekVoice(this.hostPtr, voice, clampSeconds(start.from));
+    const fromSec = clampSeconds(start.from);
+    if (!start.loop && start.duration !== undefined && Number.isFinite(start.duration)) {
+      const endSec = fromSec + clampSeconds(start.duration);
+      this.bindings.audioSetVoiceBounds?.(this.hostPtr, voice, 0, endSec);
+    }
+    if (fromSec > 0) {
+      this.bindings.audioSeekVoice(this.hostPtr, voice, fromSec);
     }
 
-    const entry: { timer?: ReturnType<typeof setTimeout> } = {};
-    this.activeVoices.set(voice, entry);
-
+    this.activeVoices.add(voice);
     if (!start.loop) {
-      const level = this.host.levels[start.path];
-      const baseDuration = start.duration ?? level?.duration;
-      if (baseDuration !== undefined && Number.isFinite(baseDuration) && baseDuration > 0) {
-        const remaining = Math.max(0, baseDuration - Math.max(0, start.from));
-        const rate = clampPitch(start.pitch);
-        const ms = Math.ceil((remaining / rate) * 1000);
-        entry.timer = setTimeout(() => {
-          if (!this.activeVoices.delete(voice)) return;
-          this.host.voiceEnded(voice);
-        }, ms);
-      }
+      this.ensurePolling();
     }
   }
 
   setVoice(voice: VoiceId, params: VoiceParams, seconds: number): void {
+    this.drainFinishedVoices();
     this.bindings.audioSetVoice(
       this.hostPtr,
       voice,
@@ -281,12 +341,12 @@ class NativeAudioDevice implements AudioDevice {
   }
 
   stopVoice(voice: VoiceId, fadeSeconds: number): void {
-    const entry = this.activeVoices.get(voice);
-    if (entry) {
-      if (entry.timer !== undefined) clearTimeout(entry.timer);
-      this.activeVoices.delete(voice);
+    this.drainFinishedVoices();
+    this.activeVoices.delete(voice);
+    this.bindings.audioStopVoice(this.hostPtr, voice, clampSeconds(fadeSeconds), 0);
+    if (this.activeVoices.size === 0 && this.musicEndCallbacks.size === 0) {
+      this.stopPolling();
     }
-    this.bindings.audioStopVoice(this.hostPtr, voice, clampSeconds(fadeSeconds));
   }
 
   openMusic(paths: readonly string[]): Promise<MusicTrack> {
@@ -309,13 +369,17 @@ class NativeAudioDevice implements AudioDevice {
             ),
           );
           const soundId = allocStreamSoundId();
-          const rc = bindings.audioLoadBytes(hostPtr, soundId, bytes, true);
+          const rc = bindings.audioLoadBytes(hostPtr, soundId, bytes);
           if (rc < 0) {
             return yield* Effect.fail(
               new Error(`[audio-native] cannot open music stream "${path}" (code ${rc})`),
             );
           }
-          const duration = host.levels[path]?.duration ?? Infinity;
+          const nativeDur = bindings.audioSoundDuration?.(hostPtr, soundId);
+          const duration =
+            nativeDur !== undefined && Number.isFinite(nativeDur) && nativeDur > 0
+              ? nativeDur
+              : (host.levels[path]?.duration ?? Infinity);
           loaded.push({
             path,
             soundId,
@@ -341,52 +405,51 @@ class NativeAudioDevice implements AudioDevice {
   private createMusicTrack(
     loaded: { path: string; soundId: number; voiceId: number; duration: number }[],
   ): MusicTrack {
-    const { bindings, hostPtr, activeMusicStops } = this;
+    const { bindings, hostPtr, activeMusicStops, musicEndCallbacks } = this;
     const totalDuration = loaded.reduce((max, item) => Math.max(max, item.duration), 0) || Infinity;
+    const primary = loaded[0];
     let started = false;
     let stopped = false;
     let paused = false;
     let pausedPos = 0;
     let lastVolumes = loaded.map(() => 1);
     let lastLoop = false;
+    let lastLoopStart = 0;
+    let lastLoopEnd: number | undefined;
     let lastOnEnded: (() => void) | undefined;
-    let endedTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const clearEndedTimer = () => {
-      if (endedTimer !== undefined) {
-        clearTimeout(endedTimer);
-        endedTimer = undefined;
-      }
+    const clearMusicEndCallback = () => {
+      if (primary) musicEndCallbacks.delete(primary.voiceId);
     };
 
-    const scheduleEndedTimer = (fromSeconds: number) => {
-      clearEndedTimer();
-      if (!lastLoop && lastOnEnded && Number.isFinite(totalDuration) && totalDuration > 0) {
+    const registerMusicEndCallback = () => {
+      clearMusicEndCallback();
+      if (!lastLoop && lastOnEnded && primary && !stopped && !paused) {
         const onEnded = lastOnEnded;
-        const remaining = Math.max(0, totalDuration - fromSeconds);
-        endedTimer = setTimeout(
-          () => {
-            endedTimer = undefined;
-            if (!stopped && !paused) onEnded();
-          },
-          Math.ceil(remaining * 1000),
-        );
+        musicEndCallbacks.set(primary.voiceId, () => {
+          if (!stopped && !paused) onEnded();
+        });
+        this.ensurePolling();
       }
     };
 
     const cleanup = () => {
       if (stopped) return;
       stopped = true;
-      clearEndedTimer();
+      clearMusicEndCallback();
       activeMusicStops.delete(cleanup);
       for (const item of loaded) {
-        bindings.audioStopVoice(hostPtr, item.voiceId, 0);
+        bindings.audioStopVoice(hostPtr, item.voiceId, 0, 0);
         bindings.audioUnload(hostPtr, item.soundId);
       }
     };
     activeMusicStops.add(cleanup);
 
     const startVoices = (fromSeconds: number, fadeIn: number) => {
+      const endSec =
+        lastLoopEnd !== undefined && Number.isFinite(lastLoopEnd) && lastLoopEnd > 0
+          ? lastLoopEnd
+          : -1;
       for (let i = 0; i < loaded.length; i++) {
         const item = loaded[i]!;
         const vol = clampVolume(lastVolumes[i] ?? 1);
@@ -401,27 +464,42 @@ class NativeAudioDevice implements AudioDevice {
           lastLoop,
           clampSeconds(fadeIn),
         );
+        if (lastLoop && (lastLoopStart > 0 || endSec > 0)) {
+          bindings.audioSetVoiceBounds?.(
+            hostPtr,
+            item.voiceId,
+            clampSeconds(lastLoopStart),
+            endSec,
+          );
+        }
         if (fromSeconds > 0) {
           bindings.audioSeekVoice(hostPtr, item.voiceId, clampSeconds(fromSeconds));
         }
       }
-      scheduleEndedTimer(fromSeconds);
+      registerMusicEndCallback();
     };
 
+    const drainFinished = () => this.drainFinishedVoices();
     return {
       duration: totalDuration,
       get position() {
+        drainFinished();
         if (paused) return pausedPos;
-        const primary = loaded[0];
         if (!primary || !started || stopped) return 0;
         const pos = bindings.audioVoicePos(hostPtr, primary.voiceId);
         return Number.isFinite(pos) && pos >= 0 ? pos : 0;
       },
       start(options: MusicStart) {
         if (stopped) return;
+        drainFinished();
         started = true;
         paused = false;
         lastLoop = options.loop;
+        lastLoopStart = clampSeconds(options.loopStart);
+        lastLoopEnd =
+          options.loopEnd !== undefined && Number.isFinite(options.loopEnd) && options.loopEnd > 0
+            ? options.loopEnd
+            : undefined;
         lastOnEnded = options.onEnded;
         lastVolumes = loaded.map((_, i) => options.volumes[i] ?? 1);
         startVoices(0, options.fadeIn);
@@ -436,25 +514,25 @@ class NativeAudioDevice implements AudioDevice {
           bindings.audioSetVoice(hostPtr, item.voiceId, v, 0, 1, clampSeconds(seconds));
         }
       },
-      stop(fadeSeconds) {
+      stop(fadeSeconds, delay) {
         if (stopped) return;
         stopped = true;
-        clearEndedTimer();
+        clearMusicEndCallback();
         activeMusicStops.delete(cleanup);
         const fade = clampSeconds(fadeSeconds);
+        const safeDelay = clampSeconds(delay);
         for (const item of loaded) {
-          bindings.audioStopVoice(hostPtr, item.voiceId, fade);
+          bindings.audioStopVoice(hostPtr, item.voiceId, fade, safeDelay);
           bindings.audioUnload(hostPtr, item.soundId);
         }
       },
       pause() {
         if (stopped || !started || paused) return;
-        const primary = loaded[0];
         pausedPos = primary ? Math.max(0, bindings.audioVoicePos(hostPtr, primary.voiceId)) : 0;
         paused = true;
-        clearEndedTimer();
+        clearMusicEndCallback();
         for (const item of loaded) {
-          bindings.audioStopVoice(hostPtr, item.voiceId, 0);
+          bindings.audioStopVoice(hostPtr, item.voiceId, 0, 0);
         }
       },
       resume() {
@@ -472,22 +550,21 @@ class NativeAudioDevice implements AudioDevice {
         for (const item of loaded) {
           bindings.audioSeekVoice(hostPtr, item.voiceId, target);
         }
-        if (started) {
-          scheduleEndedTimer(target);
-        }
       },
     };
   }
 
   setBusGain(bus: BusId, gain: number, seconds: number): void {
+    this.drainFinishedVoices();
     this.bindings.audioSetBusGain(this.hostPtr, bus, clampBusGain(gain), clampSeconds(seconds));
   }
 
   setBusEffects(_bus: BusId, _effects: readonly BusEffect[], _seconds: number): void {
-    // DSP bus effects are unsupported in ABI v1 (declared honestly via supports()).
+    // DSP bus effects are unsupported in ABI v2 (declared honestly via supports()).
   }
 
   setTimelineSuspended(suspended: boolean): void {
+    this.drainFinishedVoices();
     this.bindings.audioSetSuspended(this.hostPtr, suspended);
   }
 }

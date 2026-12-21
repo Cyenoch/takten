@@ -47,7 +47,7 @@ import {
   TilingSprite,
 } from "@takten/sprite";
 import { DrawnTransforms, GlobalTransform2D, PrevGlobalTransform2D } from "@takten/transform";
-import { Effect } from "effect";
+import { Deferred, Effect, type Fiber } from "effect";
 
 import {
   BUILTIN_SHADER_ADDITIVE,
@@ -220,7 +220,7 @@ export class NativeRender extends RenderBase {
   private readonly textures = new Map<number, NativeTextureEntry>();
   private readonly portraitTextures = new Map<number, NativeTextureEntry>();
   private readonly pages = new Map<string, PageEntry>();
-  private readonly pageInflight = new Map<string, Promise<PageEntry>>();
+  private readonly pageInflight = new Map<string, Deferred.Deferred<PageEntry, PlatformError>>();
   private readonly drawnPartsCache: DrawnPart[] = [];
   private readonly contributors: NativeContributor[] = [];
   private readonly pendingOffscreenPasses: NativeOffscreenPass[] = [];
@@ -247,6 +247,7 @@ export class NativeRender extends RenderBase {
   private textureAssets: LoaderBinding<NativeTextureEntry> | undefined;
   private shaderAssets: LoaderBinding<ShaderDef> | undefined;
   private _prefabPortraits: NativePrefabPortraitCache | undefined;
+  private readonly customShaderByDef = new WeakMap<ShaderDef, Map<number, number>>();
   private readonly customShaderIds = new Map<string, number>();
   private readonly failedShaders = new Set<string>();
   private nextCustomShaderId = FIRST_CUSTOM_SHADER_ID;
@@ -254,6 +255,7 @@ export class NativeRender extends RenderBase {
   private nextTexId = 2; // 0 = white 1x1, 1 = glyph atlas 2048x2048
   private shadersRegistered = false;
   private disposed = false;
+  private disposing = false;
   private sortCount = 0;
 
   constructor(
@@ -324,6 +326,9 @@ export class NativeRender extends RenderBase {
     logicalWidth = pixelWidth,
     logicalHeight = pixelHeight,
   ): NativeTextureEntry {
+    if (this.disposed) {
+      throw new Error("[render-native] ensureRenderTarget: renderer is disposed");
+    }
     if (!this.bindings.createRenderTarget) {
       throw new Error(
         "[render-native] native bindings do not export tn_create_render_target for offscreen RenderTarget",
@@ -403,7 +408,7 @@ export class NativeRender extends RenderBase {
 
   /** Registers built-in WGSL sprite/mesh/additive/UI-SDF pipelines with `libtakten_native`. */
   registerBuiltinShaders(): void {
-    if (this.shadersRegistered) return;
+    if (this.shadersRegistered || this.disposed) return;
     const batchSrc = utf8.encode(batchWgsl(1, false, false));
     const rc1 = this.bindings.registerShader(this.hostPtr, BUILTIN_SHADER_BATCH, batchSrc, 0);
     if (rc1 < 0) {
@@ -469,14 +474,27 @@ export class NativeRender extends RenderBase {
 
   /** Lazily compiles and caches a `ShaderDef` + `BlendMode` pipeline in `libtakten_native`. */
   compileCustomShader(def: ShaderDef, blend: number): number {
-    const key = `${def.name}:${blend}:${def.fragment.length}`;
+    if (this.disposed) return 0;
+    const byBlend = this.customShaderByDef.get(def);
+    const fastHit = byBlend?.get(blend);
+    if (fastHit !== undefined) return fastHit;
+
+    const glsl = buildCustomFragmentGlsl(def);
+    const key = `${blend}\0${glsl}`;
     const existing = this.customShaderIds.get(key);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      let map = byBlend;
+      if (!map) {
+        map = new Map();
+        this.customShaderByDef.set(def, map);
+      }
+      map.set(blend, existing);
+      return existing;
+    }
     if (this.failedShaders.has(key)) return 0;
 
     if (!this.shadersRegistered) this.registerBuiltinShaders();
     const id = this.nextCustomShaderId++;
-    const glsl = buildCustomFragmentGlsl(def);
     const flags = customShaderFlagsForBlend(blend);
     const rc = this.bindings.registerShader(this.hostPtr, id, utf8.encode(glsl), flags);
     if (rc < 0) {
@@ -490,6 +508,12 @@ export class NativeRender extends RenderBase {
       return 0;
     }
     this.customShaderIds.set(key, id);
+    let map = byBlend;
+    if (!map) {
+      map = new Map();
+      this.customShaderByDef.set(def, map);
+    }
+    map.set(blend, id);
     return id;
   }
 
@@ -568,6 +592,9 @@ export class NativeRender extends RenderBase {
     height: number,
     linear = true,
   ): void {
+    if (this.disposed) {
+      throw new Error("[render-native] uploadTexture: renderer is disposed");
+    }
     const rc = this.bindings.uploadTexture(this.hostPtr, handle, rgba, width, height, linear);
     if (rc < 0) {
       throw new Error(
@@ -615,7 +642,7 @@ export class NativeRender extends RenderBase {
 
   destroyTexture(handle: number): void {
     if (!this.textures.delete(handle)) return;
-    if (handle >= 2) {
+    if (handle >= 2 && !this.disposed) {
       this.bindings.destroyTexture(this.hostPtr, handle);
     }
   }
@@ -637,81 +664,165 @@ export class NativeRender extends RenderBase {
   bindAssets(
     assets: AssetsApi,
     platform: Pick<PlatformApi, "loadImage" | "texturePath" | "fetchText">,
+    runPageFiber?: <A, E>(
+      key: string,
+      effect: Effect.Effect<A, E>,
+      options?: { readonly onlyIfMissing?: boolean },
+    ) => Fiber.Fiber<A, E>,
   ): void {
     this.assetsApi = assets;
     this.shaderAssets = assets.setLoader<ShaderDef, unknown>("shader", {
       load: (path) => loadShader(path, (url) => platform.fetchText(url)),
       unload: () => {},
     });
-    const loadPage = (
-      file: string,
+
+    const isDisposed = () => this.disposed || this.disposing;
+    const allocTexId = () => this.nextTexId++;
+    const { bindings, hostPtr, host, pages, pageInflight, textures, whBuf } = this;
+    const loadAndUploadPage = (
+      pageKey: string,
+      fetchUrl: string,
       linear: boolean,
-      bytesPromise: () => Promise<Uint8Array>,
-    ): Promise<PageEntry> => {
-      const pageKey = `${linear ? "L" : "N"}:${file}`;
-      const existing = this.pages.get(pageKey);
-      if (existing) {
-        existing.refs += 1;
-        return Promise.resolve(existing);
-      }
-      const inflight = this.pageInflight.get(pageKey);
-      if (inflight) {
-        return inflight.then((entry) => {
-          entry.refs += 1;
-          return entry;
-        });
-      }
-      const pending = bytesPromise()
-        .then((bytes) => {
-          const texId = this.nextTexId++;
-          if (this.bindings.uploadImageBytes) {
-            const rc = this.bindings.uploadImageBytes(
-              this.hostPtr,
-              texId,
-              bytes,
-              linear,
-              0,
-              0,
-              0,
-              0,
-              this.whBuf,
-            );
-            if (rc < 0) {
-              throw new PlatformError({
-                detail: `[render-native] failed to decode/upload "${file}": ${this.host?.lastError() || `code ${rc}`}`,
-              });
-            }
-            const width = this.whBuf[0]!;
-            const height = this.whBuf[1]!;
-            const entry: PageEntry = { texId, width, height, refs: 1 };
-            this.textures.set(texId, {
-              texId,
-              width,
-              height,
-              frameWidth: width,
-              frameHeight: height,
-              trimX: 0,
-              trimY: 0,
-              u0: 0,
-              v0: 0,
-              u1: 1,
-              v1: 1,
-              pageWidth: width,
-              pageHeight: height,
-            });
-            this.pages.set(pageKey, entry);
-            return entry;
-          }
-          throw new PlatformError({
-            detail: `[render-native] native bindings do not export uploadImageBytes for "${file}"`,
+      premultiply: boolean,
+    ): Effect.Effect<PageEntry, PlatformError> =>
+      Effect.gen(function* () {
+        if (isDisposed()) {
+          return yield* new PlatformError({
+            detail: `[render-native] cannot load "${fetchUrl}": renderer is disposed`,
           });
-        })
-        .finally(() => {
-          this.pageInflight.delete(pageKey);
+        }
+        const loaded = yield* platform.loadImage(fetchUrl).pipe(
+          Effect.mapError((cause) =>
+            cause instanceof PlatformError
+              ? cause
+              : new PlatformError({
+                  detail: `[render-native] loadImage("${fetchUrl}") failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+                  cause,
+                }),
+          ),
+        );
+        if (isDisposed()) {
+          return yield* new PlatformError({
+            detail: `[render-native] aborted upload of "${fetchUrl}": renderer was disposed`,
+          });
+        }
+        const bytes = loaded.source as unknown as Uint8Array;
+        if (!(bytes instanceof Uint8Array)) {
+          return yield* new PlatformError({
+            detail: `[render-native] expected Uint8Array bytes from loadImage("${fetchUrl}")`,
+          });
+        }
+        if (!bindings.uploadImageBytes) {
+          return yield* new PlatformError({
+            detail: `[render-native] native bindings do not export uploadImageBytes for "${fetchUrl}"`,
+          });
+        }
+        const texId = allocTexId();
+        const rc = bindings.uploadImageBytes(
+          hostPtr,
+          texId,
+          bytes,
+          linear,
+          premultiply,
+          0,
+          0,
+          0,
+          0,
+          whBuf,
+        );
+        if (rc < 0) {
+          return yield* new PlatformError({
+            detail: `[render-native] failed to decode/upload "${fetchUrl}": ${host?.lastError() || `code ${rc}`}`,
+          });
+        }
+        const width = whBuf[0]!;
+        const height = whBuf[1]!;
+        const entry: PageEntry = { texId, width, height, refs: 0 };
+        textures.set(texId, {
+          texId,
+          width,
+          height,
+          frameWidth: width,
+          frameHeight: height,
+          trimX: 0,
+          trimY: 0,
+          u0: 0,
+          v0: 0,
+          u1: 1,
+          v1: 1,
+          pageWidth: width,
+          pageHeight: height,
         });
-      this.pageInflight.set(pageKey, pending);
-      return pending;
-    };
+        pages.set(pageKey, entry);
+        return entry;
+      });
+
+    const acquirePage = (
+      pageKey: string,
+      fetchUrl: string,
+      linear: boolean,
+      premultiply: boolean,
+    ): Effect.Effect<PageEntry, PlatformError> =>
+      Effect.gen(function* () {
+        if (isDisposed()) {
+          return yield* new PlatformError({
+            detail: `[render-native] cannot load "${fetchUrl}": renderer is disposed`,
+          });
+        }
+        const existing = pages.get(pageKey);
+        if (existing) {
+          existing.refs += 1;
+          return existing;
+        }
+        let deferred = pageInflight.get(pageKey);
+        let owner = false;
+        if (!deferred) {
+          deferred = Deferred.makeUnsafe<PageEntry, PlatformError>();
+          pageInflight.set(pageKey, deferred);
+          owner = true;
+          if (runPageFiber) {
+            const targetDeferred = deferred;
+            runPageFiber(
+              pageKey,
+              loadAndUploadPage(pageKey, fetchUrl, linear, premultiply).pipe(
+                Effect.onExit((exit) =>
+                  Effect.gen(function* () {
+                    if (pageInflight.get(pageKey) === targetDeferred) {
+                      pageInflight.delete(pageKey);
+                    }
+                    yield* Deferred.done(targetDeferred, exit);
+                  }),
+                ),
+              ),
+              { onlyIfMissing: true },
+            );
+          }
+        }
+
+        let entry: PageEntry;
+        if (owner && !runPageFiber) {
+          const targetDeferred = deferred;
+          entry = yield* loadAndUploadPage(pageKey, fetchUrl, linear, premultiply).pipe(
+            Effect.onExit((exit) =>
+              Effect.gen(function* () {
+                if (pageInflight.get(pageKey) === targetDeferred) {
+                  pageInflight.delete(pageKey);
+                }
+                yield* Deferred.done(targetDeferred, exit);
+              }),
+            ),
+          );
+        } else {
+          entry = yield* Deferred.await(deferred);
+        }
+        if (isDisposed()) {
+          return yield* new PlatformError({
+            detail: `[render-native] aborted load of "${fetchUrl}": renderer was disposed`,
+          });
+        }
+        entry.refs += 1;
+        return entry;
+      });
 
     const releasePage = (pageKey: string) => {
       const page = this.pages.get(pageKey);
@@ -729,27 +840,11 @@ export class NativeRender extends RenderBase {
           const parsed = parseTexturePath(path);
           const resolved = platform.texturePath ? platform.texturePath(path) : path;
           const fromResolved = parseTexturePath(resolved);
-          const file = fromResolved.url;
+          const { fetchUrl, premultiply } = splitTextureAlphaQuery(fromResolved.url);
           const rect = fromResolved.region ?? parsed.region;
           const linear = true;
-          const loaded = yield* platform.loadImage(file);
-          const bytes = loaded.source as unknown as Uint8Array;
-          if (!(bytes instanceof Uint8Array)) {
-            throw new PlatformError({
-              detail: `[render-native] expected Uint8Array bytes from loadImage("${file}")`,
-            });
-          }
-          const pageKey = `${linear ? "L" : "N"}:${file}`;
-          const page = yield* Effect.tryPromise({
-            try: () => loadPage(file, linear, () => Promise.resolve(bytes)),
-            catch: (cause) =>
-              cause instanceof PlatformError
-                ? cause
-                : new PlatformError({
-                    detail: `[render-native] upload "${file}" failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-                    cause,
-                  }),
-          });
+          const pageKey = `${linear ? "L" : "N"}:${premultiply ? "P" : "S"}:${fetchUrl}`;
+          const page = yield* acquirePage(pageKey, fetchUrl, linear, premultiply);
           if (!rect) {
             return {
               texId: page.texId,
@@ -1256,6 +1351,7 @@ export class NativeRender extends RenderBase {
 
   frame(alpha: number, realDt: number): void {
     if (this.disposed) return;
+    if (!this.shadersRegistered) this.registerBuiltinShaders();
 
     const views = this.views;
     if (views.length === 0) return;
@@ -1309,7 +1405,6 @@ export class NativeRender extends RenderBase {
 
     const fullPxW = Math.max(1, Math.round(width * pixelRatio));
     const fullPxH = Math.max(1, Math.round(height * pixelRatio));
-    const multiView = views.length > 1;
 
     // Resolve active per-camera PostShader effects (zero RT allocation when absent or disabled).
     const viewPosts = this.viewPosts;
@@ -1367,26 +1462,26 @@ export class NativeRender extends RenderBase {
       this.postQuadUboOffsets.length = 0;
       for (let i = 0; i < views.length; i++) {
         const v = views[i]!;
+        const localMatrix =
+          v.viewport.x !== 0 || v.viewport.y !== 0
+            ? {
+                a: v.matrix.a,
+                b: v.matrix.b,
+                c: v.matrix.c,
+                d: v.matrix.d,
+                tx: v.matrix.tx - v.viewport.x,
+                ty: v.matrix.ty - v.viewport.y,
+              }
+            : v.matrix;
         if (viewPosts[i]) {
-          const rtMatrix =
-            v.viewport.x !== 0 || v.viewport.y !== 0
-              ? {
-                  a: v.matrix.a,
-                  b: v.matrix.b,
-                  c: v.matrix.c,
-                  d: v.matrix.d,
-                  tx: v.matrix.tx - v.viewport.x,
-                  ty: v.matrix.ty - v.viewport.y,
-                }
-              : v.matrix;
           this.viewUboOffsets.push(0);
           this.postRtUboOffsets.push(
-            batch.pushGlobals(v.viewport.width, v.viewport.height, rtMatrix),
+            batch.pushGlobals(v.viewport.width, v.viewport.height, localMatrix),
           );
           this.postQuadUboOffsets.push(batch.pushGlobals(v.viewport.width, v.viewport.height));
         } else {
           this.viewUboOffsets.push(
-            batch.pushGlobals(v.viewport.width, v.viewport.height, v.matrix),
+            batch.pushGlobals(v.viewport.width, v.viewport.height, localMatrix),
           );
           this.postRtUboOffsets.push(0);
           this.postQuadUboOffsets.push(0);
@@ -1401,6 +1496,7 @@ export class NativeRender extends RenderBase {
 
       let onSurface = !hasOffscreenBakes && !anyPost;
       let surfaceCleared = onSurface;
+      let viewportRestricted = false;
       if (onSurface) {
         passCount += 1;
       }
@@ -1410,6 +1506,7 @@ export class NativeRender extends RenderBase {
         batch.setRenderTarget(0, surfaceCleared ? 0 : mainClearRgba, !surfaceCleared);
         onSurface = true;
         surfaceCleared = true;
+        viewportRestricted = false;
         passCount += 1;
       };
 
@@ -1417,6 +1514,12 @@ export class NativeRender extends RenderBase {
       for (let vi = 0; vi < views.length; vi++) {
         const view = views[vi]!;
         const post = viewPosts[vi];
+        const vx = Math.round(view.viewport.x * pixelRatio);
+        const vy = Math.round(view.viewport.y * pixelRatio);
+        const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
+        const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+        const isSubViewport = vx !== 0 || vy !== 0 || vw !== fullPxW || vh !== fullPxH;
+
         if (post) {
           // 1a. Render world items into offscreen scene RenderTarget.
           batch.setRenderTarget(post.target.texId, packRgbaU32(view.clearColor, 1), true);
@@ -1431,13 +1534,13 @@ export class NativeRender extends RenderBase {
 
           // 1b. Composite scene RenderTarget onto main swapchain surface through PostShader.
           switchToSurface();
-          if (multiView) {
-            const vx = Math.round(view.viewport.x * pixelRatio);
-            const vy = Math.round(view.viewport.y * pixelRatio);
-            const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
-            const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+          if (isSubViewport) {
             batch.setViewport(vx, vy, vw, vh);
             batch.pushScissor(vx, vy, vw, vh);
+            viewportRestricted = true;
+          } else if (viewportRestricted) {
+            batch.setViewport(0, 0, fullPxW, fullPxH);
+            viewportRestricted = false;
           }
           batch.setGlobals(this.postQuadUboOffsets[vi]!);
 
@@ -1495,26 +1598,26 @@ export class NativeRender extends RenderBase {
             0,
             0,
           );
-          if (multiView) {
+          if (isSubViewport) {
             batch.clearScissor();
           }
         } else {
           switchToSurface();
           batch.setGlobals(this.viewUboOffsets[vi]!);
-          if (multiView) {
-            const vx = Math.round(view.viewport.x * pixelRatio);
-            const vy = Math.round(view.viewport.y * pixelRatio);
-            const vw = Math.max(1, Math.round(view.viewport.width * pixelRatio));
-            const vh = Math.max(1, Math.round(view.viewport.height * pixelRatio));
+          if (isSubViewport) {
             batch.setViewport(vx, vy, vw, vh);
             batch.pushScissor(vx, vy, vw, vh);
+            viewportRestricted = true;
+          } else if (viewportRestricted) {
+            batch.setViewport(0, 0, fullPxW, fullPxH);
+            viewportRestricted = false;
           }
           for (let i = 0; i < worldItems.length; i++) {
             const item = worldItems[i]!;
             if (!showsLayer(view, item.layer)) continue;
             item.emit(batch, this, view);
           }
-          if (multiView) {
+          if (isSubViewport) {
             batch.clearScissor();
           }
         }
@@ -1523,8 +1626,9 @@ export class NativeRender extends RenderBase {
       // 2. Screen-space layers (UI, screen overlays) rendered on surface above PostShader.
       if (screenItems.length > 0) {
         switchToSurface();
-        if (multiView) {
+        if (viewportRestricted) {
           batch.setViewport(0, 0, fullPxW, fullPxH);
+          viewportRestricted = false;
         }
         batch.setGlobals(screenUbo);
         for (let i = 0; i < screenItems.length; i++) {
@@ -1540,7 +1644,6 @@ export class NativeRender extends RenderBase {
     if (genBefore !== undefined && this.host && this.host.atlasGeneration() !== genBefore) {
       passCount = emitPass();
     }
-    this.pendingOffscreenPasses.length = 0;
 
     const clear = views[0]!.clearColor;
     const clearR = ((clear >>> 16) & 0xff) / 255;
@@ -1548,7 +1651,9 @@ export class NativeRender extends RenderBase {
     const clearB = (clear & 0xff) / 255;
 
     const rc = batch.submitTo(this.bindings, this.hostPtr, clearR, clearG, clearB, 1);
-    if (rc === 1) {
+    if (rc === 0) {
+      this.pendingOffscreenPasses.length = 0;
+    } else if (rc === 1) {
       this.options.onQuit?.();
     } else if (rc < 0) {
       log.error("tn_submit_frame failed", { code: rc, error: this.host?.lastError() });
@@ -1568,8 +1673,8 @@ export class NativeRender extends RenderBase {
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this.disposed || this.disposing) return;
+    this.disposing = true;
     this._prefabPortraits?.dispose();
     this._prefabPortraits = undefined;
     for (const c of this.contributors) c.dispose?.();
@@ -1583,12 +1688,24 @@ export class NativeRender extends RenderBase {
     }
     this.textures.clear();
     this.pages.clear();
+    for (const [pageKey, deferred] of this.pageInflight) {
+      Deferred.doneUnsafe(
+        deferred,
+        Effect.fail(
+          new PlatformError({
+            detail: `[render-native] aborted load "${pageKey}": renderer disposed`,
+          }),
+        ),
+      );
+    }
     this.pageInflight.clear();
     this.worldSpritePool.length = 0;
     this.presSpritePool.length = 0;
     this.frameWorldItems.length = 0;
     this.frameScreenItems.length = 0;
     this.drawnPartsCache.length = 0;
+    this.disposed = true;
+    this.disposing = false;
   }
 }
 
@@ -1727,6 +1844,28 @@ function emitSpriteRecord(
   );
 }
 
+function splitTextureAlphaQuery(url: string): {
+  readonly fetchUrl: string;
+  readonly premultiply: boolean;
+} {
+  const qIndex = url.indexOf("?");
+  if (qIndex < 0) {
+    return { fetchUrl: url, premultiply: true };
+  }
+  const base = url.slice(0, qIndex);
+  const query = url.slice(qIndex + 1);
+  const params = new URLSearchParams(query);
+  if (params.get("alphaMode") !== "no-premultiply-alpha") {
+    return { fetchUrl: url, premultiply: true };
+  }
+  params.delete("alphaMode");
+  const rest = params.toString();
+  return {
+    fetchUrl: rest ? `${base}?${rest}` : base,
+    premultiply: false,
+  };
+}
+
 function compareItems(a: NativeDrawItem, b: NativeDrawItem): number {
   if (a.layer !== b.layer) return a.layer - b.layer;
   if (a.zIndex !== b.zIndex) return a.zIndex - b.zIndex;
@@ -1734,28 +1873,41 @@ function compareItems(a: NativeDrawItem, b: NativeDrawItem): number {
   return a.tie - b.tie;
 }
 
-function sortDrawItems(arr: NativeDrawItem[]): void {
-  const len = arr.length;
-  let gap = 1;
-  while (gap < len / 3) gap = gap * 3 + 1;
-  while (gap >= 1) {
-    for (let i = gap; i < len; i++) {
-      const item = arr[i]!;
-      let j = i;
-      while (j >= gap && compareItems(arr[j - gap]!, item) > 0) {
-        arr[j] = arr[j - gap]!;
-        j -= gap;
-      }
-      arr[j] = item;
-    }
-    gap = Math.floor(gap / 3);
-  }
+export function sortDrawItems(arr: NativeDrawItem[]): void {
+  arr.sort(compareItems);
 }
 
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]!);
+const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+export function encodeBase64(bytes: Uint8Array): string {
+  const len = bytes.byteLength;
+  if (len === 0) return "";
+  const chunks: string[] = [];
+  let out = "";
+  let i = 0;
+  for (; i + 2 < len; i += 3) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out +=
+      BASE64_CHARS[(n >>> 18) & 63]! +
+      BASE64_CHARS[(n >>> 12) & 63]! +
+      BASE64_CHARS[(n >>> 6) & 63]! +
+      BASE64_CHARS[n & 63]!;
+    if (out.length >= 16384) {
+      chunks.push(out);
+      out = "";
+    }
   }
-  return btoa(binary);
+  if (i < len) {
+    const b0 = bytes[i]!;
+    const b1 = i + 1 < len ? bytes[i + 1]! : 0;
+    const n = (b0 << 16) | (b1 << 8);
+    out +=
+      BASE64_CHARS[(n >>> 18) & 63]! +
+      BASE64_CHARS[(n >>> 12) & 63]! +
+      (i + 1 < len ? BASE64_CHARS[(n >>> 6) & 63]! : "=") +
+      "=";
+  }
+  if (chunks.length === 0) return out;
+  if (out.length > 0) chunks.push(out);
+  return chunks.join("");
 }

@@ -42,6 +42,9 @@ import {
 
 const log = logger("platform");
 
+/** Shared C ABI version enforced by `openNativeBindings()` via `tn_abi_version()`. */
+export const TAKTEN_NATIVE_ABI_VERSION = 2;
+
 export const NATIVE_EVENT = {
   Quit: 1,
   KeyDown: 2,
@@ -71,10 +74,11 @@ export type NativePresentMode = keyof typeof NATIVE_PRESENT_MODE;
 export type NativeHostPtr = Pointer | number | bigint;
 
 /**
- * Shared C ABI v1 bindings exported by `libtakten_native.{dylib,so,dll}`.
+ * Shared C ABI v2 bindings exported by `libtakten_native.{dylib,so,dll}`.
  * Typed-array arguments map directly to caller-owned buffers with zero per-item copying.
  */
 export interface NativeHostBindings {
+  abiVersion?(): number;
   init(
     width: number,
     height: number,
@@ -117,6 +121,7 @@ export interface NativeHostBindings {
     texId: number,
     bytes: Uint8Array,
     linear: boolean,
+    premultiply: boolean,
     cropX: number,
     cropY: number,
     cropW: number,
@@ -162,13 +167,11 @@ export interface NativeHostBindings {
   textAtlasGeneration?(host: NativeHostPtr): number;
   free(host: NativeHostPtr): void;
   audioInit(host: NativeHostPtr): number;
-  audioLoadBytes(
-    host: NativeHostPtr,
-    soundId: number,
-    bytes: Uint8Array,
-    isStream: boolean,
-  ): number;
+  audioLoadBytes(host: NativeHostPtr, soundId: number, bytes: Uint8Array): number;
   audioUnload(host: NativeHostPtr, soundId: number): void;
+  audioSoundDuration?(host: NativeHostPtr, soundId: number): number;
+  audioDrainFinishedVoices?(host: NativeHostPtr, outIds: Uint32Array): number;
+  audioSetBusParent?(host: NativeHostPtr, busId: number, parentId: number): void;
   audioPlay(
     host: NativeHostPtr,
     voiceId: number,
@@ -180,6 +183,12 @@ export interface NativeHostBindings {
     loop: boolean,
     fadeSec: number,
   ): number;
+  audioSetVoiceBounds?(
+    host: NativeHostPtr,
+    voiceId: number,
+    loopStartSec: number,
+    endSec: number,
+  ): void;
   audioSetVoice(
     host: NativeHostPtr,
     voiceId: number,
@@ -188,7 +197,7 @@ export interface NativeHostBindings {
     pitch: number,
     seconds: number,
   ): void;
-  audioStopVoice(host: NativeHostPtr, voiceId: number, fadeSec: number): void;
+  audioStopVoice(host: NativeHostPtr, voiceId: number, fadeSec: number, delaySec?: number): void;
   audioSeekVoice(host: NativeHostPtr, voiceId: number, seconds: number): void;
   audioVoicePos(host: NativeHostPtr, voiceId: number): number;
   audioSetBusGain(host: NativeHostPtr, busId: number, gain: number, seconds: number): void;
@@ -281,13 +290,18 @@ export function resolveNativeLibraryPath(override?: string): string {
 }
 
 /**
- * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v1.
+ * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v2.
+ * Verifies `tn_abi_version()` on open so ABI mismatches fail explicitly.
  * Calling this is the sole place `bun:ffi` is invoked for the native host.
  */
 export function openNativeBindings(libPath?: string): NativeHostBindings {
   const resolved = resolveNativeLibraryPath(libPath);
   const ffiUsize = (FFIType as unknown as { readonly usize: typeof FFIType.u64 }).usize;
   const lib = dlopen(resolved, {
+    tn_abi_version: {
+      args: [],
+      returns: FFIType.u32,
+    },
     tn_init: {
       args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize],
       returns: FFIType.ptr,
@@ -375,11 +389,23 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
       returns: FFIType.i32,
     },
     tn_audio_load_bytes: {
-      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize, FFIType.u32],
+      args: [FFIType.ptr, FFIType.u32, FFIType.ptr, ffiUsize],
       returns: FFIType.i32,
     },
     tn_audio_unload: {
       args: [FFIType.ptr, FFIType.u32],
+      returns: FFIType.void,
+    },
+    tn_audio_sound_duration: {
+      args: [FFIType.ptr, FFIType.u32],
+      returns: FFIType.f32,
+    },
+    tn_audio_drain_finished_voices: {
+      args: [FFIType.ptr, FFIType.ptr, FFIType.u32],
+      returns: FFIType.u32,
+    },
+    tn_audio_set_bus_parent: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.u32],
       returns: FFIType.void,
     },
     tn_audio_play: {
@@ -396,12 +422,16 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
       ],
       returns: FFIType.i32,
     },
+    tn_audio_set_voice_bounds: {
+      args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32],
+      returns: FFIType.void,
+    },
     tn_audio_set_voice: {
       args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32],
       returns: FFIType.void,
     },
     tn_audio_stop_voice: {
-      args: [FFIType.ptr, FFIType.u32, FFIType.f32],
+      args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32],
       returns: FFIType.void,
     },
     tn_audio_seek_voice: {
@@ -426,6 +456,7 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         FFIType.u32,
         FFIType.ptr,
         ffiUsize,
+        FFIType.u32,
         FFIType.u32,
         FFIType.u32,
         FFIType.u32,
@@ -476,8 +507,16 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     },
   });
   const s = lib.symbols;
+  const actualAbiVersion = s.tn_abi_version();
+  if (actualAbiVersion !== TAKTEN_NATIVE_ABI_VERSION) {
+    lib.close();
+    throw new Error(
+      `[platform/native] ABI version mismatch for "${resolved}": expected ${TAKTEN_NATIVE_ABI_VERSION}, got ${actualAbiVersion}`,
+    );
+  }
 
   return {
+    abiVersion: () => s.tn_abi_version(),
     init(width, height, title, presentMode, errBuf) {
       const titleBytes = cstringBytes(title);
       const handle = s.tn_init(
@@ -561,21 +600,24 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         cmdCount >>> 0,
       ),
     readbackRgba: (host, outBuf, outWH) =>
-      s.tn_readback_rgba(host as Pointer, ptr(outBuf), outBuf.byteLength, ptr(outWH)),
+      s.tn_readback_rgba(host as Pointer, ptrOrNull(outBuf), outBuf.byteLength, ptr(outWH)),
     free: (host) => {
       s.tn_free(host as Pointer);
     },
     audioInit: (host) => s.tn_audio_init(host as Pointer),
-    audioLoadBytes: (host, soundId, bytes, isStream) =>
-      s.tn_audio_load_bytes(
-        host as Pointer,
-        soundId >>> 0,
-        ptrOrNull(bytes),
-        bytes.byteLength,
-        isStream ? 1 : 0,
-      ),
+    audioLoadBytes: (host, soundId, bytes) =>
+      s.tn_audio_load_bytes(host as Pointer, soundId >>> 0, ptrOrNull(bytes), bytes.byteLength),
     audioUnload: (host, soundId) => {
       s.tn_audio_unload(host as Pointer, soundId >>> 0);
+    },
+    audioSoundDuration: (host, soundId) =>
+      s.tn_audio_sound_duration(host as Pointer, soundId >>> 0),
+    audioDrainFinishedVoices: (host, outIds) =>
+      outIds.length > 0
+        ? s.tn_audio_drain_finished_voices(host as Pointer, ptr(outIds), outIds.length >>> 0)
+        : 0,
+    audioSetBusParent: (host, busId, parentId) => {
+      s.tn_audio_set_bus_parent(host as Pointer, busId >>> 0, parentId >>> 0);
     },
     audioPlay: (host, voiceId, soundId, busId, volume, pan, pitch, loop, fadeSec) =>
       s.tn_audio_play(
@@ -589,11 +631,14 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         loop ? 1 : 0,
         fadeSec,
       ),
+    audioSetVoiceBounds: (host, voiceId, loopStartSec, endSec) => {
+      s.tn_audio_set_voice_bounds(host as Pointer, voiceId >>> 0, loopStartSec, endSec);
+    },
     audioSetVoice: (host, voiceId, volume, pan, pitch, seconds) => {
       s.tn_audio_set_voice(host as Pointer, voiceId >>> 0, volume, pan, pitch, seconds);
     },
-    audioStopVoice: (host, voiceId, fadeSec) => {
-      s.tn_audio_stop_voice(host as Pointer, voiceId >>> 0, fadeSec);
+    audioStopVoice: (host, voiceId, fadeSec, delaySec = 0) => {
+      s.tn_audio_stop_voice(host as Pointer, voiceId >>> 0, fadeSec, delaySec);
     },
     audioSeekVoice: (host, voiceId, seconds) => {
       s.tn_audio_seek_voice(host as Pointer, voiceId >>> 0, seconds);
@@ -605,13 +650,25 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     audioSetSuspended: (host, suspended) => {
       s.tn_audio_set_suspended(host as Pointer, suspended ? 1 : 0);
     },
-    uploadImageBytes: (host, texId, bytes, linear, cropX, cropY, cropW, cropH, outWH) =>
+    uploadImageBytes: (
+      host,
+      texId,
+      bytes,
+      linear,
+      premultiply,
+      cropX,
+      cropY,
+      cropW,
+      cropH,
+      outWH,
+    ) =>
       s.tn_upload_image_bytes(
         host as Pointer,
         texId >>> 0,
         ptrOrNull(bytes),
         bytes.byteLength,
         linear ? 1 : 0,
+        premultiply ? 1 : 0,
         cropX >>> 0,
         cropY >>> 0,
         cropW >>> 0,
@@ -829,7 +886,8 @@ export interface NativeEventHandlers {
 }
 
 const DEFAULT_GAMEPAD_AXES = 4;
-const DEFAULT_GAMEPAD_BUTTONS = 16;
+const DEFAULT_GAMEPAD_BUTTONS = 17;
+const ANALOG_TRIGGER_PRESSED_THRESHOLD = 0.1;
 
 function ensureGamepad(state: NativeInputDecodeState, padId: number): MutableGamepadState {
   let pad = state.gamepads.get(padId);
@@ -943,6 +1001,16 @@ export function decodeNativeEvents(
       case NATIVE_EVENT.GamepadAxis: {
         if (b < 0 || b >= 16) break;
         const pad = ensureGamepad(state, a);
+        if (b === 4 || b === 5) {
+          // SDL3 TriggerLeft (4) / TriggerRight (5) -> W3C Standard Gamepad analog buttons 6 / 7.
+          const btnIndex = b === 4 ? 6 : 7;
+          const value = Math.max(0, Math.min(1, c / 32767));
+          pad.buttons[btnIndex] = {
+            pressed: value > ANALOG_TRIGGER_PRESSED_THRESHOLD,
+            value,
+          };
+          break;
+        }
         while (pad.axes.length <= b) pad.axes.push(0);
         const normalized = Math.max(-1, Math.min(1, c / 32767));
         pad.axes[b] = normalized;
@@ -1022,8 +1090,9 @@ function isEmbeddedBunfsPath(url: string): boolean {
 }
 
 function resolveAssetPath(assetRoot: string, url: string): string | null {
+  const cleanUrl = url.split(/[?#]/, 1)[0] ?? url;
   const root = resolve(assetRoot);
-  const candidate = isAbsolute(url) ? resolve(url) : resolve(root, url);
+  const candidate = isAbsolute(cleanUrl) ? resolve(cleanUrl) : resolve(root, cleanUrl);
   if (
     candidate !== root &&
     !candidate.startsWith(root + "/") &&

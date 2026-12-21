@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { Effect, Layer, Scope } from "effect";
 
@@ -12,8 +13,10 @@ import {
   NATIVE_PRESENT_MODE,
   NativeHost,
   nativePlatform,
+  openNativeBindings,
   sdlScancodeToCode,
   snapshotNativeGamepads,
+  TAKTEN_NATIVE_ABI_VERSION,
   type NativeEventHandlers,
   type NativeHostBindings,
 } from "./native";
@@ -274,9 +277,36 @@ describe("decodeNativeEvents", () => {
     const pads = snapshotNativeGamepads(state.gamepads);
     expect(pads.length).toBe(1);
     expect(pads[0]!.index).toBe(2);
+    expect(pads[0]!.axes.length).toBe(4);
+    expect(pads[0]!.buttons.length).toBe(17);
     expect(pads[0]!.axes[0]).toBeCloseTo(16384 / 32767, 4);
     expect(pads[0]!.axes[1]).toBe(-1);
     expect(pads[0]!.buttons[0]).toEqual({ pressed: true, value: 1 });
+
+    // SDL3 TriggerLeft (axis 4) / TriggerRight (axis 5) map into W3C analog buttons 6/7
+    // without growing pad.axes past 4, and Guide maps to button 16.
+    const triggersAndGuide = new Int32Array([
+      NATIVE_EVENT.GamepadAxis,
+      2,
+      4,
+      16384, // LT ~ 0.5 -> button 6 pressed
+      NATIVE_EVENT.GamepadAxis,
+      2,
+      5,
+      1000, // RT ~ 0.03 -> button 7 not pressed (< 0.1 threshold)
+      NATIVE_EVENT.GamepadButton,
+      2,
+      16,
+      1, // Guide button 16
+    ]);
+    decodeNativeEvents(triggersAndGuide, 3, new Uint8Array(0), state, () => {}, handlers);
+    const updated = snapshotNativeGamepads(state.gamepads)[0]!;
+    expect(updated.axes.length).toBe(4);
+    expect(updated.buttons[6]!.pressed).toBe(true);
+    expect(updated.buttons[6]!.value).toBeCloseTo(16384 / 32767, 4);
+    expect(updated.buttons[7]!.pressed).toBe(false);
+    expect(updated.buttons[7]!.value).toBeCloseTo(1000 / 32767, 4);
+    expect(updated.buttons[16]).toEqual({ pressed: true, value: 1 });
 
     const disconnect = new Int32Array([NATIVE_EVENT.GamepadConnected, 2, 0, 0]);
     decodeNativeEvents(disconnect, 1, new Uint8Array(0), state, () => {}, handlers);
@@ -382,4 +412,108 @@ describe("nativePlatform", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("strips query strings such as ?alphaMode=no-premultiply-alpha when loading local assets", async () => {
+    const fake = makeFakeBindings();
+    const assetDir = await mkdtemp(join(tmpdir(), "takten-native-assets-"));
+    try {
+      await writeFile(join(assetDir, "lut.png"), new Uint8Array([1, 2, 3, 4]));
+      const scope = Effect.runSync(Scope.make());
+      const ctx = await Effect.runPromise(
+        Layer.buildWithScope(
+          nativePlatform({ bindings: fake.bindings, assetRoot: assetDir, storageDir: assetDir }),
+          scope,
+        ),
+      );
+      const platform = ctx.mapUnsafe.get(Platform.key) as Platform["Service"];
+      const loaded = await Effect.runPromise(
+        platform.loadImage("lut.png?alphaMode=no-premultiply-alpha"),
+      );
+      expect(Array.from(loaded.source as unknown as Uint8Array)).toEqual([1, 2, 3, 4]);
+      await Effect.runPromise(Scope.close(scope, Effect.void as any));
+    } finally {
+      await rm(assetDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function findBuiltNativeLib(): string | undefined {
+  const libName =
+    process.platform === "darwin"
+      ? "libtakten_native.dylib"
+      : process.platform === "win32"
+        ? "takten_native.dll"
+        : "libtakten_native.so";
+  const candidates = [
+    process.env["TAKTEN_NATIVE_LIB"],
+    resolve(import.meta.dir, "../../native-host/target/debug", libName),
+    resolve(import.meta.dir, "../../native-host/target/release", libName),
+  ];
+  return candidates.find((p): p is string => typeof p === "string" && existsSync(p));
+}
+
+describe("bun:ffi <-> libtakten_native contract", () => {
+  const nativeLibPath = findBuiltNativeLib();
+
+  test.skipIf(!nativeLibPath)(
+    "dlopens real libtakten_native, verifies tn_abi_version(), and round-trips ABI guards",
+    () => {
+      const bindings = openNativeBindings(nativeLibPath!);
+      expect(bindings.abiVersion?.()).toBe(TAKTEN_NATIVE_ABI_VERSION);
+
+      // Verify real FFI marshalling for all pointer/typed-array/scalar signatures with null host
+      // (zero GUI window needed; confirms exact symbol presence & FFIType compatibility).
+      const errBuf = new Uint8Array(64);
+      expect(bindings.lastError(0, errBuf)).toBe(0);
+      expect(bindings.registerShader(0, 1, new Uint8Array([65]), 0)).toBe(-1);
+      expect(bindings.uploadTexture(0, 2, new Uint8Array(4), 1, 1, true)).toBe(-1);
+      expect(
+        bindings.uploadImageBytes!(
+          0,
+          2,
+          new Uint8Array([1, 2]),
+          true,
+          false,
+          0,
+          0,
+          0,
+          0,
+          new Uint32Array(2),
+        ),
+      ).toBe(-1);
+      expect(bindings.createRenderTarget!(0, 3, 16, 16)).toBe(-1);
+      expect(
+        bindings.submitFrame(
+          0,
+          0,
+          0,
+          0,
+          1,
+          new Uint8Array(0),
+          new Uint8Array(0),
+          new Uint8Array(0),
+          new Uint32Array(0),
+          0,
+        ),
+      ).toBe(-1);
+      expect(bindings.readbackRgba(0, new Uint8Array(0), new Uint32Array(2))).toBe(-1);
+      expect(bindings.audioInit(0)).toBe(-1);
+      expect(bindings.audioLoadBytes(0, 1, new Uint8Array([1, 2]))).toBe(-1);
+      expect(bindings.audioSoundDuration!(0, 1)).toBe(-1);
+      expect(bindings.audioDrainFinishedVoices!(0, new Uint32Array(8))).toBe(0);
+      expect(bindings.audioPlay(0, 1, 1, 0, 1, 0, 1, false, 0)).toBe(-1);
+      expect(bindings.audioVoicePos(0, 1)).toBe(0);
+      expect(
+        bindings.textMeasure!(
+          0,
+          "sans-serif",
+          400,
+          false,
+          16,
+          new TextEncoder().encode("hi"),
+          new Float32Array(3),
+        ),
+      ).toBe(-1);
+    },
+  );
 });

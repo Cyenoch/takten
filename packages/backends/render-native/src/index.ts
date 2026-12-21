@@ -9,7 +9,7 @@ import {
   Render,
   type Layers,
 } from "@takten/render";
-import { Effect, Layer } from "effect";
+import { Effect, FiberMap, Layer } from "effect";
 
 import { NativeRender, type NativeRenderOptions } from "./backend";
 
@@ -44,7 +44,6 @@ export {
   SHADER_FLAG_BLEND_MULTIPLY,
   SHADER_FLAG_BLEND_SCREEN,
   SHADER_FLAG_CUSTOM_GLSL,
-  SHADER_FLAG_FLASHING,
   SHADER_FLAG_UI_SDF,
   VERTEX_STRIDE_BYTES,
   VERTEX_STRIDE_WORDS,
@@ -111,6 +110,8 @@ export function nativeRender(
             const assets = yield* Assets;
             const platform = yield* Platform;
             const nativeHost = yield* NativeHost;
+            const pageFibers = yield* FiberMap.make<string>();
+            const runPageFiber = yield* FiberMap.runtime(pageFibers)<never>();
             const vp = platform.getViewport();
             const backend = new NativeRender(
               app,
@@ -123,7 +124,7 @@ export function nativeRender(
               nativeHost,
             );
             backend.resize(vp.width, vp.height, vp.devicePixelRatio);
-            backend.bindAssets(assets, platform);
+            backend.bindAssets(assets, platform, runPageFiber);
             const stopResize = platform.onResize((next) => {
               backend.resize(next.width, next.height, next.devicePixelRatio);
             });

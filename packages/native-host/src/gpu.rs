@@ -33,7 +33,6 @@ pub const WHITE_TEX_ID: u32 = 0;
 pub const GLYPH_ATLAS_TEX_ID: u32 = 1;
 pub const GLYPH_ATLAS_SIZE: u32 = 2048;
 
-pub const SHADER_FLAG_FLASHING: u32 = 1 << 0;
 pub const SHADER_FLAG_ADDITIVE: u32 = 1 << 1;
 pub const SHADER_FLAG_UI_SDF: u32 = 1 << 2;
 pub const SHADER_FLAG_CUSTOM_GLSL: u32 = 1 << 3;
@@ -49,7 +48,6 @@ pub const CMD_SET_CUSTOM: u32 = 5;
 pub const CMD_SET_RENDER_TARGET: u32 = 6;
 
 const VERTEX_STRIDE_STD: u64 = 48;
-const VERTEX_STRIDE_FLASH: u64 = 64;
 const VERTEX_STRIDE_UI_SDF: u64 = 120;
 const DEFAULT_GLOBALS_BYTES: u64 = 128;
 /// Custom material UBO size: 9 header vec4s (144 B) + 64 param vec4s (1024 B) = 1168 B.
@@ -193,6 +191,66 @@ pub fn clamp_viewport(
     let vw = (w as f32).min((target_w as f32) - vx).max(1.0);
     let vh = (h as f32).min((target_h as f32) - vy).max(1.0);
     Some((vx, vy, vw, vh))
+}
+
+/// Selects which render passes are encoded for a given command submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassFilter {
+    /// Execute both offscreen (`target_tex_id != 0`) and main surface (`0`) passes.
+    All,
+    /// Execute only offscreen (`target_tex_id != 0`) passes (e.g. when swapchain acquisition is skipped).
+    OffscreenOnly,
+    /// Execute only main surface (`target_tex_id == 0`) passes (e.g. during `readback_rgba`).
+    SurfaceOnly,
+}
+
+impl PassFilter {
+    #[inline]
+    pub fn includes(self, target_tex_id: u32) -> bool {
+        match self {
+            PassFilter::All => true,
+            PassFilter::OffscreenOnly => target_tex_id != 0,
+            PassFilter::SurfaceOnly => target_tex_id == 0,
+        }
+    }
+}
+
+/// Validates index and vertex buffer bounds for a `DrawIndexed` command before recording into wgpu.
+pub fn validate_draw_bounds(
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+    is_sdf: bool,
+    vtx_len: u64,
+    idx_len: u64,
+) -> Result<(), String> {
+    let total_indices = idx_len / 4;
+    let first = first_index as u64;
+    let count = index_count as u64;
+    let end = first
+        .checked_add(count)
+        .ok_or_else(|| format!("draw_indexed index range overflow: {first_index} + {index_count}"))?;
+    if end > total_indices {
+        return Err(format!(
+            "draw_indexed range {first_index}..{end} exceeds index buffer length ({total_indices} indices)"
+        ));
+    }
+    if is_sdf {
+        if vertex_offset < 0 {
+            return Err(format!("SDF draw_indexed has negative byte offset {vertex_offset}"));
+        }
+        let byte_off = vertex_offset as u64;
+        if byte_off + VERTEX_STRIDE_UI_SDF > vtx_len {
+            return Err(format!(
+                "SDF draw_indexed byte offset {byte_off} exceeds vertex buffer ({vtx_len} bytes)"
+            ));
+        }
+    } else if vtx_len < VERTEX_STRIDE_STD {
+        return Err(format!(
+            "draw_indexed vertex buffer too small ({vtx_len} bytes, need at least {VERTEX_STRIDE_STD})"
+        ));
+    }
+    Ok(())
 }
 
 /// One sequential `wgpu::RenderPass` planned from a frame command stream.
@@ -401,6 +459,9 @@ impl GpuState {
             ..Default::default()
         }))
         .map_err(|e| format!("failed to request GPU device from adapter '{}': {e}", adapter.get_info().name))?;
+        device.on_uncaptured_error(std::sync::Arc::new(|err| {
+            eprintln!("[takten_native] wgpu uncaptured error: {err}");
+        }));
 
         let surface_caps = surface.get_capabilities(&adapter);
         if surface_caps.formats.is_empty() {
@@ -737,7 +798,6 @@ impl GpuState {
     }
 
     pub fn register_shader(&mut self, id: u32, wgsl: &str, flags: u32) -> Result<(), String> {
-        let flashing = (flags & SHADER_FLAG_FLASHING) != 0;
         let additive = (flags & SHADER_FLAG_ADDITIVE) != 0;
         let is_sdf = (flags & SHADER_FLAG_UI_SDF) != 0;
         let is_custom_glsl = (flags & SHADER_FLAG_CUSTOM_GLSL) != 0;
@@ -805,17 +865,6 @@ impl GpuState {
                 shader_location: 3,
             },
         ];
-        let flash_attrs: [VertexAttribute; 5] = [
-            std_attrs[0],
-            std_attrs[1],
-            std_attrs[2],
-            std_attrs[3],
-            VertexAttribute {
-                format: VertexFormat::Float32x4,
-                offset: 48,
-                shader_location: 4,
-            },
-        ];
         let sdf_attrs: [VertexAttribute; 9] = [
             VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 },
             VertexAttribute { format: VertexFormat::Float32x2, offset: 8, shader_location: 1 },
@@ -829,8 +878,6 @@ impl GpuState {
         ];
         let (stride, attributes): (u64, &[VertexAttribute]) = if is_sdf {
             (VERTEX_STRIDE_UI_SDF, &sdf_attrs)
-        } else if flashing {
-            (VERTEX_STRIDE_FLASH, &flash_attrs)
         } else {
             (VERTEX_STRIDE_STD, &std_attrs)
         };
@@ -1105,9 +1152,10 @@ impl GpuState {
         tex_id: u32,
         bytes: &[u8],
         linear: bool,
+        premultiply: bool,
         crop: Option<CropRect>,
     ) -> Result<(u32, u32), String> {
-        let (rgba, w, h) = decode_image_rgba(bytes, crop, true)?;
+        let (rgba, w, h) = decode_image_rgba(bytes, crop, premultiply)?;
         self.upload_texture(tex_id, &rgba, w, h, linear)?;
         Ok((w, h))
     }
@@ -1203,55 +1251,76 @@ impl GpuState {
     fn encode_commands(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        surface_view: &wgpu::TextureView,
+        surface_view: Option<&wgpu::TextureView>,
         surface_w: u32,
         surface_h: u32,
         clear: Color,
         cmds: &[DrawCmd],
         vtx_len: u64,
         idx_len: u64,
-    ) {
+        filter: PassFilter,
+    ) -> Result<(), String> {
         let passes = plan_render_passes(cmds, clear);
         let mut globals_offset: u32 = 0;
         let mut custom_offset: u32 = 0;
         let mut custom_map_tex: u32 = WHITE_TEX_ID;
 
+        let track_skipped_state =
+            |pass_cmds: &[DrawCmd], globals_offset: &mut u32, custom_offset: &mut u32, custom_map_tex: &mut u32| {
+                for cmd in pass_cmds {
+                    match *cmd {
+                        DrawCmd::SetGlobals { byte_offset } => {
+                            if byte_offset as u64 + DEFAULT_GLOBALS_BYTES <= self.globals_cap_bytes
+                                && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                            {
+                                *globals_offset = byte_offset;
+                            }
+                        }
+                        DrawCmd::SetCustom {
+                            byte_offset,
+                            map_tex_id,
+                        } => {
+                            if byte_offset as u64 + CUSTOM_UBO_BYTES <= self.globals_cap_bytes
+                                && byte_offset % GLOBALS_ALIGN_BYTES == 0
+                            {
+                                *custom_offset = byte_offset;
+                            }
+                            *custom_map_tex = map_tex_id;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
         for spec in passes {
             let pass_cmds = &cmds[spec.cmd_start..spec.cmd_end];
+            if !filter.includes(spec.target_tex_id) {
+                track_skipped_state(pass_cmds, &mut globals_offset, &mut custom_offset, &mut custom_map_tex);
+                continue;
+            }
             let (pass_view, current_target_w, current_target_h) = if spec.target_tex_id == 0 {
-                (surface_view, surface_w, surface_h)
+                let Some(sv) = surface_view else {
+                    track_skipped_state(
+                        pass_cmds,
+                        &mut globals_offset,
+                        &mut custom_offset,
+                        &mut custom_map_tex,
+                    );
+                    continue;
+                };
+                (sv, surface_w, surface_h)
             } else {
                 match self.textures.get(&spec.target_tex_id) {
                     Some(entry) if entry.is_render_target => {
                         (&entry.view, entry.width, entry.height)
                     }
                     _ => {
-                        // Missing or non-render-target texture: preserve state commands and skip draw.
-                        for cmd in pass_cmds {
-                            match *cmd {
-                                DrawCmd::SetGlobals { byte_offset } => {
-                                    if byte_offset as u64 + DEFAULT_GLOBALS_BYTES
-                                        <= self.globals_cap_bytes
-                                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
-                                    {
-                                        globals_offset = byte_offset;
-                                    }
-                                }
-                                DrawCmd::SetCustom {
-                                    byte_offset,
-                                    map_tex_id,
-                                } => {
-                                    if byte_offset as u64 + CUSTOM_UBO_BYTES
-                                        <= self.globals_cap_bytes
-                                        && byte_offset % GLOBALS_ALIGN_BYTES == 0
-                                    {
-                                        custom_offset = byte_offset;
-                                    }
-                                    custom_map_tex = map_tex_id;
-                                }
-                                _ => {}
-                            }
-                        }
+                        track_skipped_state(
+                            pass_cmds,
+                            &mut globals_offset,
+                            &mut custom_offset,
+                            &mut custom_map_tex,
+                        );
                         continue;
                     }
                 }
@@ -1356,6 +1425,14 @@ impl GpuState {
                         let Some(entry) = self.pipelines.get(&shader_id) else {
                             continue;
                         };
+                        validate_draw_bounds(
+                            first_index,
+                            index_count,
+                            vertex_offset,
+                            entry.is_sdf,
+                            vtx_len,
+                            idx_len,
+                        )?;
                         if bound_shader != Some(shader_id) {
                             pass.set_pipeline(&entry.pipeline);
                             bound_shader = Some(shader_id);
@@ -1364,10 +1441,7 @@ impl GpuState {
                             bound_custom_map = None;
                         }
                         if entry.is_sdf {
-                            let vtx_byte_off = (vertex_offset.max(0)) as u64;
-                            if vtx_byte_off >= vtx_len {
-                                continue;
-                            }
+                            let vtx_byte_off = vertex_offset as u64;
                             if bound_vtx_offset != vtx_byte_off {
                                 pass.set_vertex_buffer(
                                     0,
@@ -1424,6 +1498,50 @@ impl GpuState {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn acquire_surface_with_retry(
+        &mut self,
+        pixel_w: u32,
+        pixel_h: u32,
+    ) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(tex) => Ok(Some(tex)),
+            CurrentSurfaceTexture::Suboptimal(tex) => {
+                drop(tex);
+                self.reconfigure(pixel_w, pixel_h);
+                match self.surface.get_current_texture() {
+                    CurrentSurfaceTexture::Success(retry_tex)
+                    | CurrentSurfaceTexture::Suboptimal(retry_tex) => Ok(Some(retry_tex)),
+                    CurrentSurfaceTexture::Outdated
+                    | CurrentSurfaceTexture::Lost
+                    | CurrentSurfaceTexture::Timeout
+                    | CurrentSurfaceTexture::Occluded => Ok(None),
+                    CurrentSurfaceTexture::Validation => {
+                        Err("surface acquisition retry failed with validation error".to_string())
+                    }
+                }
+            }
+            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
+                self.reconfigure(pixel_w, pixel_h);
+                match self.surface.get_current_texture() {
+                    CurrentSurfaceTexture::Success(retry_tex)
+                    | CurrentSurfaceTexture::Suboptimal(retry_tex) => Ok(Some(retry_tex)),
+                    CurrentSurfaceTexture::Outdated
+                    | CurrentSurfaceTexture::Lost
+                    | CurrentSurfaceTexture::Timeout
+                    | CurrentSurfaceTexture::Occluded => Ok(None),
+                    CurrentSurfaceTexture::Validation => {
+                        Err("surface acquisition retry failed with validation error".to_string())
+                    }
+                }
+            }
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Ok(None),
+            CurrentSurfaceTexture::Validation => {
+                Err("surface acquisition failed with validation error".to_string())
+            }
+        }
     }
 
     pub fn submit_frame(
@@ -1454,6 +1572,8 @@ impl GpuState {
             cmds.push(cmd);
         }
 
+        let error_scope = self.device.push_error_scope(ErrorFilter::Validation);
+
         if !ubo.is_empty() {
             self.ensure_globals_cap(ubo.len() as u64);
             self.queue.write_buffer(&self.globals_buf, 0, ubo);
@@ -1473,43 +1593,83 @@ impl GpuState {
         self.last_cmds = cmds;
         self.has_last_frame = true;
 
-        let frame = match self.surface.get_current_texture() {
-            CurrentSurfaceTexture::Success(tex) => tex,
-            CurrentSurfaceTexture::Suboptimal(tex) => {
-                drop(tex);
-                self.reconfigure(pixel_w, pixel_h);
-                return Ok(());
-            }
-            CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
-                self.reconfigure(pixel_w, pixel_h);
-                return Ok(());
-            }
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
-            CurrentSurfaceTexture::Validation => {
-                return Err("surface acquisition failed with validation error".to_string());
+        let maybe_frame = match self.acquire_surface_with_retry(pixel_w, pixel_h) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = pollster::block_on(error_scope.pop());
+                return Err(e);
             }
         };
 
-        let frame_w = frame.texture.width();
-        let frame_h = frame.texture.height();
-        let view = frame.texture.create_view(&TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("takten_frame_encoder"),
-            });
-        self.encode_commands(
-            &mut encoder,
-            &view,
-            frame_w,
-            frame_h,
-            self.last_clear,
-            &self.last_cmds,
-            self.last_vtx_len,
-            self.last_idx_len,
-        );
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(frame);
+        if let Some(frame) = maybe_frame {
+            let frame_w = frame.texture.width();
+            let frame_h = frame.texture.height();
+            let view = frame.texture.create_view(&TextureViewDescriptor::default());
+            let mut encoder = self
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("takten_frame_encoder"),
+                });
+            let encode_res = self.encode_commands(
+                &mut encoder,
+                Some(&view),
+                frame_w,
+                frame_h,
+                self.last_clear,
+                &self.last_cmds,
+                self.last_vtx_len,
+                self.last_idx_len,
+                PassFilter::All,
+            );
+            if let Err(e) = encode_res {
+                drop(encoder);
+                drop(frame);
+                let _ = pollster::block_on(error_scope.pop());
+                return Err(e);
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+            if let Some(err) = pollster::block_on(error_scope.pop()) {
+                drop(frame);
+                return Err(format!("frame validation failed: {err}"));
+            }
+            self.queue.present(frame);
+            return Ok(());
+        }
+
+        // Swapchain acquisition was skipped (Outdated/Lost/Timeout/Occluded): still submit
+        // any offscreen RenderTarget passes (e.g. one-shot PrefabPortrait bakes) so they
+        // are never silently dropped.
+        let has_offscreen = self
+            .last_cmds
+            .iter()
+            .any(|c| matches!(c, DrawCmd::SetRenderTarget { tex_id, .. } if *tex_id != 0));
+        if has_offscreen {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("takten_offscreen_only_encoder"),
+                });
+            let encode_res = self.encode_commands(
+                &mut encoder,
+                None,
+                pixel_w.max(1),
+                pixel_h.max(1),
+                self.last_clear,
+                &self.last_cmds,
+                self.last_vtx_len,
+                self.last_idx_len,
+                PassFilter::OffscreenOnly,
+            );
+            if let Err(e) = encode_res {
+                drop(encoder);
+                let _ = pollster::block_on(error_scope.pop());
+                return Err(e);
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+        }
+        if let Some(err) = pollster::block_on(error_scope.pop()) {
+            return Err(format!("offscreen frame validation failed: {err}"));
+        }
         Ok(())
     }
 
@@ -1555,21 +1715,29 @@ impl GpuState {
             mapped_at_creation: false,
         });
 
+        let error_scope = self.device.push_error_scope(ErrorFilter::Validation);
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("takten_readback_encoder"),
             });
-        self.encode_commands(
+        // Replay only main-surface passes so offscreen RenderTargets (e.g. one-shot PrefabPortrait
+        // bakes) are never re-executed during screenshot readback.
+        if let Err(e) = self.encode_commands(
             &mut encoder,
-            &view,
+            Some(&view),
             w,
             h,
             self.last_clear,
             &self.last_cmds,
             self.last_vtx_len,
             self.last_idx_len,
-        );
+            PassFilter::SurfaceOnly,
+        ) {
+            drop(encoder);
+            let _ = pollster::block_on(error_scope.pop());
+            return Err(e);
+        }
         encoder.copy_texture_to_buffer(
             TexelCopyTextureInfo {
                 texture: &target,
@@ -1592,6 +1760,9 @@ impl GpuState {
             },
         );
         self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(err) = pollster::block_on(error_scope.pop()) {
+            return Err(format!("readback validation failed: {err}"));
+        }
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1788,5 +1959,43 @@ mod tests {
         assert_eq!(passes_off[0].target_tex_id, 11);
         assert_eq!(passes_off[1].target_tex_id, 0);
         assert_eq!(passes_off[1].clear, Some(default_clear));
+    }
+
+    #[test]
+    fn pass_filter_separates_offscreen_and_surface_passes() {
+        assert!(PassFilter::All.includes(0));
+        assert!(PassFilter::All.includes(12));
+        assert!(!PassFilter::OffscreenOnly.includes(0));
+        assert!(PassFilter::OffscreenOnly.includes(12));
+        assert!(PassFilter::SurfaceOnly.includes(0));
+        assert!(!PassFilter::SurfaceOnly.includes(12));
+    }
+
+    #[test]
+    fn validates_draw_indexed_bounds_for_std_and_sdf() {
+        assert!(validate_draw_bounds(0, 6, 0, false, 4 * VERTEX_STRIDE_STD, 6 * 4).is_ok());
+        assert!(validate_draw_bounds(0, 7, 0, false, 4 * VERTEX_STRIDE_STD, 6 * 4).is_err());
+        assert!(validate_draw_bounds(u32::MAX, 1, 0, false, 4 * VERTEX_STRIDE_STD, 6 * 4).is_err());
+        assert!(validate_draw_bounds(0, 6, 0, false, 16, 6 * 4).is_err());
+
+        assert!(validate_draw_bounds(0, 6, 0, true, VERTEX_STRIDE_UI_SDF, 6 * 4).is_ok());
+        assert!(validate_draw_bounds(0, 6, -4, true, VERTEX_STRIDE_UI_SDF * 2, 6 * 4).is_err());
+        assert!(
+            validate_draw_bounds(0, 6, VERTEX_STRIDE_UI_SDF as i32, true, VERTEX_STRIDE_UI_SDF, 6 * 4)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn naga_validates_custom_vertex_wgsl() {
+        let module = wgpu::naga::front::wgsl::parse_str(CUSTOM_VS_WGSL)
+            .expect("CUSTOM_VS_WGSL should parse");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("CUSTOM_VS_WGSL should validate");
     }
 }

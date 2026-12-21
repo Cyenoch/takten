@@ -9,6 +9,7 @@ import {
   defineShader,
   Material,
   PostShader,
+  PrefabPortraitNotReadyError as CanonicalPrefabPortraitNotReadyError,
   Render,
   setUniforms,
   ShaderParamData,
@@ -29,8 +30,8 @@ import {
 } from "@takten/transform";
 import { Effect, Layer } from "effect";
 
-import { NativeRender } from "./backend";
-import { nativeTilemap } from "./tilemap";
+import { encodeBase64, NativeRender, sortDrawItems, type NativeDrawItem } from "./backend";
+import { nativeTilemap, visibleWorldRect } from "./tilemap";
 import {
   BUILTIN_SHADER_ADDITIVE,
   BUILTIN_SHADER_BATCH,
@@ -45,6 +46,7 @@ import {
   CMD_KIND_SET_CUSTOM,
   CMD_KIND_SET_GLOBALS,
   CMD_KIND_SET_RENDER_TARGET,
+  CMD_KIND_SET_VIEWPORT,
   CMD_STRIDE_WORDS,
   CUSTOM_UBO_SLOTS,
   GLOBALS_ALIGN_BYTES,
@@ -67,6 +69,7 @@ import {
   createPrefabPortraitSource,
   isPortraitTextureHandle,
   NativePrefabPortraitCache,
+  PrefabPortraitNotReadyError,
 } from "./prefabPortrait";
 
 function makeFakeRenderBindings() {
@@ -1310,5 +1313,347 @@ vec4 effect(vec2 uv) {
     snapOutlined.portrait.release();
     render.dispose();
     expect(fake.textures.size).toBe(0);
+  });
+
+  test("lazily registers builtin shaders on first frame and keys custom shaders by source content", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+
+    // Calling frame() without prepare()/registerBuiltinShaders() still registers all 7 builtins.
+    render.frame(1, 1 / 60);
+    expect(fake.shaders.length).toBe(7);
+
+    // Two shaders with identical name, blend, and fragment.length must NOT collide.
+    const defA = defineShader({
+      name: "same",
+      uniforms: {},
+      fragment: "vec4 effect(vec2 uv) { return vec4(1.0, 0.0, 0.0, 1.0); }",
+    });
+    const defB = defineShader({
+      name: "same",
+      uniforms: {},
+      fragment: "vec4 effect(vec2 uv) { return vec4(0.0, 1.0, 0.0, 1.0); }",
+    });
+    expect(defA.fragment.length).toBe(defB.fragment.length);
+    const idA = render.compileCustomShader(defA, BlendMode.Normal);
+    const idB = render.compileCustomShader(defB, BlendMode.Normal);
+    expect(idA).toBeGreaterThan(0);
+    expect(idB).toBeGreaterThan(0);
+    expect(idA).not.toBe(idB);
+    render.dispose();
+  });
+
+  test("subtracts viewport offset on non-PostShader views, restricts single sub-viewports, and offsets tilemap culling", () => {
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const e = world.spawn();
+    addTransform(world, e, { x: 0, y: 0 });
+    world.add(e, Sprite, { texture: 4, layer: 0 });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+    render.uploadTexture(4, new Uint8Array(16 * 16 * 4), 16, 16, true);
+
+    // Single non-fullscreen letterboxed view at (100, 50, 400, 300)
+    const subView = view2D({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      rotation: 0,
+      viewport: { x: 100, y: 50, width: 400, height: 300 },
+      clearColor: 0x000000,
+    });
+    render.setViews([subView]);
+    render.frame(1, 1 / 60);
+
+    const sub = fake.submits[0]!;
+    // UBO world transform tx/ty must be viewport-local (200, 150), NOT doubled (300, 200).
+    expect(sub.uboF32[20]).toBeCloseTo(200, 4);
+    expect(sub.uboF32[21]).toBeCloseTo(150, 4);
+    const decoded: number[][] = [];
+    for (let i = 0; i < sub.cmdCount; i++) {
+      decoded.push(Array.from(sub.cmds.subarray(i * CMD_STRIDE_WORDS, (i + 1) * CMD_STRIDE_WORDS)));
+    }
+    expect(decoded).toContainEqual([CMD_KIND_SET_VIEWPORT, 100, 50, 400, 300, 0]);
+    expect(decoded).toContainEqual([CMD_KIND_SCISSOR, 100, 50, 400, 300, 0]);
+
+    // Tilemap visibleWorldRect must unproject [vx, vx+vw] x [vy, vy+vh], centered at (0, 0).
+    const rect = visibleWorldRect(subView, 1, 0, 0, 1, 0, 0);
+    expect(rect.x + rect.width / 2).toBeCloseTo(0, 4);
+    expect(rect.y + rect.height / 2).toBeCloseTo(0, 4);
+    render.dispose();
+  });
+
+  test("retains pendingOffscreenPasses when submitFrame fails and clears once it succeeds", () => {
+    const fake = makeFakeRenderBindings();
+    let failSubmit = true;
+    const origSubmit = fake.bindings.submitFrame;
+    fake.bindings.submitFrame = (...args) => (failSubmit ? -2 : origSubmit(...args));
+
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+
+    let emitCount = 0;
+    render.enqueueOffscreenPass({
+      emit() {
+        emitCount++;
+        return 1;
+      },
+    });
+
+    render.frame(1, 1 / 60);
+    expect(emitCount).toBe(1);
+    // Failed submit retained the pass so next frame retries it
+    failSubmit = false;
+    render.frame(1, 1 / 60);
+    expect(emitCount).toBe(2);
+    // Successful submit cleared the pass so third frame does not re-emit
+    render.frame(1, 1 / 60);
+    expect(emitCount).toBe(2);
+    render.dispose();
+  });
+
+  test("bindAssets deduplicates loadImage across atlas regions, honours ?alphaMode=no-premultiply-alpha, and avoids UAF on dispose", async () => {
+    const fake = makeFakeRenderBindings();
+    const uploads: { texId: number; linear: boolean; premultiply: boolean }[] = [];
+    fake.bindings.uploadImageBytes = (
+      _host,
+      texId,
+      _bytes,
+      linear,
+      premultiply,
+      _cx,
+      _cy,
+      _cw,
+      _ch,
+      outWH,
+    ) => {
+      uploads.push({ texId, linear, premultiply });
+      outWH[0] = 64;
+      outWH[1] = 64;
+      return 0;
+    };
+
+    const loadCalls: string[] = [];
+    let releaseSlow: ((bytes: Uint8Array) => void) | undefined;
+    const platformStub = {
+      loadImage: (url: string) => {
+        loadCalls.push(url);
+        if (url === "slow.png") {
+          return Effect.promise(
+            () =>
+              new Promise<{ width: number; height: number; source: TexImageSource }>((resolve) => {
+                releaseSlow = (bytes) =>
+                  resolve({ width: 0, height: 0, source: bytes as unknown as TexImageSource });
+              }),
+          );
+        }
+        return Effect.succeed({
+          width: 0,
+          height: 0,
+          source: new Uint8Array([1, 2, 3, 4]) as unknown as TexImageSource,
+        });
+      },
+      fetchText: () => Effect.succeed(""),
+    };
+
+    const loaders = new Map<
+      string,
+      { load: (path: string, ask: any) => Effect.Effect<any, any> }
+    >();
+    const assetsStub = {
+      status: () => ({ state: "loaded" as const }),
+      setLoader(kind: string, loader: any) {
+        loaders.set(kind, loader);
+        return { get: () => undefined, release() {} };
+      },
+    } as any;
+
+    const world = new World({
+      components: [Transform2D, GlobalTransform2D, PrevGlobalTransform2D, Inherit2D, Sprite],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.bindAssets(assetsStub, platformStub);
+
+    const texLoader = loaders.get("texture")!;
+    // 1. Two concurrent regions of the same atlas call loadImage and uploadImageBytes ONLY ONCE.
+    const [r1, r2] = await Effect.runPromise(
+      Effect.all(
+        [
+          texLoader.load("atlas.png#xywh=0,0,16,16", (ask: any) => ask()),
+          texLoader.load("atlas.png#xywh=16,0,16,16", (ask: any) => ask()),
+        ],
+        { concurrency: "unbounded" },
+      ),
+    );
+    expect(r1.texId).toBe(r2.texId);
+    expect(loadCalls.filter((u) => u === "atlas.png").length).toBe(1);
+    expect(uploads.length).toBe(1);
+    expect(uploads[0]!.premultiply).toBe(true);
+
+    // 2. ?alphaMode=no-premultiply-alpha strips query before loadImage and passes premultiply=false.
+    await Effect.runPromise(
+      texLoader.load("lut.png?alphaMode=no-premultiply-alpha", (ask: any) => ask()),
+    );
+    expect(loadCalls).toContain("lut.png");
+    expect(uploads[1]!.premultiply).toBe(false);
+
+    // 3. Disposing while a load is in flight never calls uploadImageBytes (no FFI UAF).
+    const slowPromise = Effect.runPromiseExit(texLoader.load("slow.png", (ask: any) => ask()));
+    await Bun.sleep(0);
+    render.dispose();
+    releaseSlow?.(new Uint8Array([9, 9, 9, 9]));
+    const exit = await slowPromise;
+    expect(exit._tag).toBe("Failure");
+    expect(uploads.length).toBe(2);
+  });
+
+  test("sortDrawItems is stable across equal keys and encodeBase64 matches RFC 4648 without Buffer", () => {
+    const items: NativeDrawItem[] = Array.from({ length: 50 }, (_, idx) => ({
+      layer: 0,
+      zIndex: 0,
+      ySort: 0,
+      tie: 0x700000,
+      emit: Object.assign(() => {}, { order: idx }),
+    }));
+    sortDrawItems(items);
+    expect(items.map((item) => (item.emit as any).order)).toEqual(
+      Array.from({ length: 50 }, (_, idx) => idx),
+    );
+
+    const enc = (s: string) => encodeBase64(new TextEncoder().encode(s));
+    expect(enc("")).toBe("");
+    expect(enc("f")).toBe("Zg==");
+    expect(enc("fo")).toBe("Zm8=");
+    expect(enc("foo")).toBe("Zm9v");
+    expect(enc("foob")).toBe("Zm9vYg==");
+    expect(enc("fooba")).toBe("Zm9vYmE=");
+    expect(enc("foobar")).toBe("Zm9vYmFy");
+
+    const large = new Uint8Array(40_000);
+    for (let i = 0; i < large.length; i++) large[i] = (i * 31) & 0xff;
+    const encoded = encodeBase64(large);
+    expect(encoded.length).toBe(Math.ceil(large.length / 3) * 4);
+  });
+
+  test("shares canonical PrefabPortraitNotReadyError, defaults maxUnusedEntries to 0, and tracks scaleMode/rendered", () => {
+    expect(PrefabPortraitNotReadyError).toBe(CanonicalPrefabPortraitNotReadyError);
+
+    const fake = makeFakeRenderBindings();
+    const world = new World({
+      components: [
+        Transform2D,
+        GlobalTransform2D,
+        PrevGlobalTransform2D,
+        Inherit2D,
+        Sprite,
+        NineSlice,
+        TilingSprite,
+        Flash2D,
+        Material,
+        SortOrigin,
+      ],
+      relations: [ChildOf],
+      resources: [DrawnOffsets],
+    });
+    const fakeApp = { world, hasPresentation: false, stepDt: 1 / 60 } as unknown as App;
+    const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
+    render.resize(800, 600, 1);
+    render.uploadTexture(10, new Uint8Array(16 * 16 * 4), 16, 16, true);
+
+    const prefab: CompiledPrefab = {
+      file: "unit.prefab.json",
+      root: 0,
+      partIds: [],
+      entities: [
+        {
+          id: "root",
+          parent: -1,
+          blueprint: defineBlueprint("unit.root", [
+            entry(Transform2D, { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1 }),
+            entry(Sprite, { texture: 10, visible: true, alpha: 1 }),
+          ]),
+          references: [],
+          relations: [],
+        },
+      ],
+    };
+
+    const hLinear = render.acquirePrefabPortrait({
+      prefab,
+      width: 32,
+      height: 32,
+      scaleMode: "linear",
+    });
+    const hNearest = render.acquirePrefabPortrait({
+      prefab,
+      width: 32,
+      height: 32,
+      scaleMode: "nearest",
+    });
+    expect(hLinear.key).not.toBe(hNearest.key);
+    expect(hLinear.rendered).toBe(false);
+    render.frame(1, 1 / 60);
+    expect(hLinear.rendered).toBe(true);
+
+    // Default maxUnusedEntries === 0 destroys RT immediately on final release per spec.
+    const texId = hLinear.texId;
+    hLinear.release();
+    expect(fake.textures.has(texId)).toBe(false);
+    hNearest.release();
+    render.dispose();
   });
 });

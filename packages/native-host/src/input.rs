@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use sdl3::event::{Event, WindowEvent};
-use sdl3::gamepad::Gamepad;
+use sdl3::gamepad::{Axis, Button, Gamepad};
 use sdl3::keyboard::Scancode;
 use sdl3::mouse::MouseButton;
 use sdl3::rect::Rect;
@@ -55,6 +55,56 @@ pub fn scale_x100(value: f32) -> i32 {
         return 0;
     }
     (value * 100.0).round() as i32
+}
+
+/// Maps an SDL3 `Gamepad` axis to a stable ABI axis index:
+/// `0..=3` are W3C standard stick axes (`LeftX, LeftY, RightX, RightY`),
+/// `4..=5` are analog triggers (`TriggerLeft, TriggerRight`, mapped to W3C buttons 6/7).
+#[inline]
+pub fn gamepad_axis_code(axis: Axis) -> i32 {
+    match axis {
+        Axis::LeftX => 0,
+        Axis::LeftY => 1,
+        Axis::RightX => 2,
+        Axis::RightY => 3,
+        Axis::TriggerLeft => 4,
+        Axis::TriggerRight => 5,
+    }
+}
+
+/// Maps an SDL3 `Gamepad` button to its W3C Standard Gamepad button index (`0..=16`).
+/// Returns `None` for non-standard extra buttons (paddles, misc, touchpad).
+#[inline]
+pub fn gamepad_button_to_w3c(button: Button) -> Option<i32> {
+    match button {
+        Button::South => Some(0),
+        Button::East => Some(1),
+        Button::West => Some(2),
+        Button::North => Some(3),
+        Button::LeftShoulder => Some(4),
+        Button::RightShoulder => Some(5),
+        Button::Back => Some(8),
+        Button::Start => Some(9),
+        Button::LeftStick => Some(10),
+        Button::RightStick => Some(11),
+        Button::DPadUp => Some(12),
+        Button::DPadDown => Some(13),
+        Button::DPadLeft => Some(14),
+        Button::DPadRight => Some(15),
+        Button::Guide => Some(16),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn encode_gamepad_axis(which: i32, axis: Axis, value: i16) -> EncodedEvent {
+    EncodedEvent::new(EV_GAMEPAD_AXIS, which, gamepad_axis_code(axis), value as i32)
+}
+
+#[inline]
+pub fn encode_gamepad_button(which: i32, button: Button, pressed: bool) -> Option<EncodedEvent> {
+    gamepad_button_to_w3c(button)
+        .map(|idx| EncodedEvent::new(EV_GAMEPAD_BUTTON, which, idx, i32::from(pressed)))
 }
 
 /// Maps an SDL3 `MouseButton` to a stable ABI button index.
@@ -208,24 +258,13 @@ pub fn encode_sdl_event(
         }
         Event::GamepadAxisMotion {
             which, axis, value, ..
-        } => Some(EncodedEvent::new(
-            EV_GAMEPAD_AXIS,
-            which.raw() as i32,
-            axis as i32,
-            value as i32,
-        )),
-        Event::GamepadButtonDown { which, button, .. } => Some(EncodedEvent::new(
-            EV_GAMEPAD_BUTTON,
-            which.raw() as i32,
-            button as i32,
-            1,
-        )),
-        Event::GamepadButtonUp { which, button, .. } => Some(EncodedEvent::new(
-            EV_GAMEPAD_BUTTON,
-            which.raw() as i32,
-            button as i32,
-            0,
-        )),
+        } => Some(encode_gamepad_axis(which.raw() as i32, axis, value)),
+        Event::GamepadButtonDown { which, button, .. } => {
+            encode_gamepad_button(which.raw() as i32, button, true)
+        }
+        Event::GamepadButtonUp { which, button, .. } => {
+            encode_gamepad_button(which.raw() as i32, button, false)
+        }
         Event::GamepadAdded { which, .. } => {
             gamepads.handle_added(which);
             Some(EncodedEvent::new(
@@ -362,5 +401,46 @@ mod tests {
         assert_eq!(mouse_button_code(MouseButton::X1), 4);
         assert_eq!(mouse_button_code(MouseButton::X2), 5);
         assert_eq!(mouse_button_code(MouseButton::Unknown), 0);
+    }
+
+    #[test]
+    fn maps_sdl3_gamepad_buttons_and_axes_to_w3c_standard_layout() {
+        assert_eq!(gamepad_button_to_w3c(Button::South), Some(0));
+        assert_eq!(gamepad_button_to_w3c(Button::East), Some(1));
+        assert_eq!(gamepad_button_to_w3c(Button::West), Some(2));
+        assert_eq!(gamepad_button_to_w3c(Button::North), Some(3));
+        assert_eq!(gamepad_button_to_w3c(Button::LeftShoulder), Some(4));
+        assert_eq!(gamepad_button_to_w3c(Button::RightShoulder), Some(5));
+        assert_eq!(gamepad_button_to_w3c(Button::Back), Some(8));
+        assert_eq!(gamepad_button_to_w3c(Button::Start), Some(9));
+        assert_eq!(gamepad_button_to_w3c(Button::LeftStick), Some(10));
+        assert_eq!(gamepad_button_to_w3c(Button::RightStick), Some(11));
+        assert_eq!(gamepad_button_to_w3c(Button::DPadUp), Some(12));
+        assert_eq!(gamepad_button_to_w3c(Button::DPadDown), Some(13));
+        assert_eq!(gamepad_button_to_w3c(Button::DPadLeft), Some(14));
+        assert_eq!(gamepad_button_to_w3c(Button::DPadRight), Some(15));
+        assert_eq!(gamepad_button_to_w3c(Button::Guide), Some(16));
+        assert_eq!(gamepad_button_to_w3c(Button::Misc1), None);
+
+        assert_eq!(
+            encode_gamepad_button(3, Button::RightShoulder, true),
+            Some(EncodedEvent::new(EV_GAMEPAD_BUTTON, 3, 5, 1))
+        );
+        assert_eq!(
+            encode_gamepad_button(3, Button::Guide, false),
+            Some(EncodedEvent::new(EV_GAMEPAD_BUTTON, 3, 16, 0))
+        );
+        assert_eq!(encode_gamepad_button(3, Button::Touchpad, true), None);
+
+        assert_eq!(gamepad_axis_code(Axis::LeftX), 0);
+        assert_eq!(gamepad_axis_code(Axis::LeftY), 1);
+        assert_eq!(gamepad_axis_code(Axis::RightX), 2);
+        assert_eq!(gamepad_axis_code(Axis::RightY), 3);
+        assert_eq!(gamepad_axis_code(Axis::TriggerLeft), 4);
+        assert_eq!(gamepad_axis_code(Axis::TriggerRight), 5);
+        assert_eq!(
+            encode_gamepad_axis(1, Axis::TriggerRight, 16384),
+            EncodedEvent::new(EV_GAMEPAD_AXIS, 1, 5, 16384)
+        );
     }
 }

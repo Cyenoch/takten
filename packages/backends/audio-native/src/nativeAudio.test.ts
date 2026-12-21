@@ -17,6 +17,8 @@ import {
 function makeFakeAudioBindings(initResult = 0) {
   const calls: unknown[][] = [];
   let voicePos = 0;
+  const durations = new Map<number, number>();
+  const finishedQueue: number[] = [];
 
   const bindings: AudioAbiBindings = {
     lastError(_host, outBuf) {
@@ -28,22 +30,36 @@ function makeFakeAudioBindings(initResult = 0) {
       calls.push(["init"]);
       return initResult;
     },
-    audioLoadBytes(_host, soundId, bytes, isStream) {
-      calls.push(["load", soundId, bytes.byteLength, isStream]);
+    audioLoadBytes(_host, soundId, bytes) {
+      calls.push(["load", soundId, bytes.byteLength]);
       return 0;
     },
     audioUnload(_host, soundId) {
       calls.push(["unload", soundId]);
     },
+    audioSoundDuration(_host, soundId) {
+      return durations.get(soundId) ?? -1;
+    },
+    audioDrainFinishedVoices(_host, outIds) {
+      const count = Math.min(outIds.length, finishedQueue.length);
+      for (let i = 0; i < count; i++) outIds[i] = finishedQueue.shift()!;
+      return count;
+    },
+    audioSetBusParent(_host, busId, parentId) {
+      calls.push(["setBusParent", busId, parentId]);
+    },
     audioPlay(_host, voiceId, soundId, busId, volume, pan, pitch, loop, fadeSec) {
       calls.push(["play", voiceId, soundId, busId, volume, pan, pitch, loop, fadeSec]);
       return 0;
     },
+    audioSetVoiceBounds(_host, voiceId, loopStartSec, endSec) {
+      calls.push(["setVoiceBounds", voiceId, loopStartSec, endSec]);
+    },
     audioSetVoice(_host, voiceId, volume, pan, pitch, seconds) {
       calls.push(["setVoice", voiceId, volume, pan, pitch, seconds]);
     },
-    audioStopVoice(_host, voiceId, fadeSec) {
-      calls.push(["stopVoice", voiceId, fadeSec]);
+    audioStopVoice(_host, voiceId, fadeSec, delaySec = 0) {
+      calls.push(["stopVoice", voiceId, fadeSec, delaySec]);
     },
     audioSeekVoice(_host, voiceId, seconds) {
       voicePos = seconds;
@@ -65,6 +81,12 @@ function makeFakeAudioBindings(initResult = 0) {
     calls,
     setVoicePos(pos: number) {
       voicePos = pos;
+    },
+    setDuration(soundId: number, sec: number) {
+      durations.set(soundId, sec);
+    },
+    pushFinished(...voiceIds: number[]) {
+      finishedQueue.push(...voiceIds);
     },
   };
 }
@@ -169,7 +191,9 @@ describe("nativeAudio", () => {
     const soundLoader = assets.loaders.get("sound")!;
     const soundId = await Effect.runPromise(soundLoader.load("sfx/hit.wav", (ask) => ask()));
     expect(soundId).toBe(1);
-    expect(fake.calls).toContainEqual(["load", 1, 16, false]);
+    expect(fake.calls).toContainEqual(["load", 1, 16]);
+    expect(fake.calls).toContainEqual(["setBusParent", 1, 0]);
+    expect(fake.calls).toContainEqual(["setBusParent", 2, 0]);
 
     // Missing sound immediately triggers voiceEnded
     device.startVoice(99 as VoiceId, {
@@ -214,7 +238,7 @@ describe("nativeAudio", () => {
     device.setTimelineSuspended?.(false);
     expect(fake.calls).toContainEqual(["setSuspended", false]);
 
-    // Streamed music lifecycle
+    // Streamed music lifecycle with loopStart/loopEnd and delayed stop
     const track = await device.openMusic(["music/theme.ogg"]);
     expect(track.duration).toBe(120);
     track.start({
@@ -222,11 +246,14 @@ describe("nativeAudio", () => {
       volumes: [0.6],
       fadeIn: 0.5,
       loop: true,
-      loopStart: 0,
-      loopEnd: undefined,
+      loopStart: 4.5,
+      loopEnd: 60.0,
       onEnded() {},
     });
-    expect(fake.calls.some((c) => c[0] === "load" && c[3] === true)).toBe(true);
+    expect(fake.calls.some((c) => c[0] === "load" && c[2] === 32)).toBe(true);
+    expect(fake.calls.some((c) => c[0] === "setVoiceBounds" && c[2] === 4.5 && c[3] === 60.0)).toBe(
+      true,
+    );
     fake.setVoicePos(12.5);
     expect(track.position).toBe(12.5);
     track.pause?.();
@@ -235,7 +262,10 @@ describe("nativeAudio", () => {
     expect(track.position).toBe(20);
     track.resume?.();
     track.setVolume(0, 0.9, 0.2);
-    track.stop(0.3, 0);
+    track.stop(0.3, 0.15);
+    expect(fake.calls.some((c) => c[0] === "stopVoice" && c[2] === 0.3 && c[3] === 0.15)).toBe(
+      true,
+    );
 
     await Effect.runPromise(Scope.close(scope, Effect.void as any));
     expect(assets.loaders.has("sound")).toBe(false);
@@ -272,9 +302,10 @@ describe("nativeAudio", () => {
     await Effect.runPromise(Scope.close(scope, Effect.void as any));
   });
 
-  test("music track fires onEnded after pause/resume and reschedules after seek", async () => {
+  test("drains sample-accurate voice completion without levels metadata and reads native sound duration", async () => {
     const fake = makeFakeAudioBindings(0);
     const assets = makeFakeAssets();
+    const endedVoices: VoiceId[] = [];
     const backend = nativeAudio({
       bindings: fake.bindings,
       hostPtr: 1,
@@ -285,36 +316,62 @@ describe("nativeAudio", () => {
     const device = await Effect.runPromise(
       backend
         .create({
-          busParents: [DEFAULT_BUSES.master, DEFAULT_BUSES.master],
-          levels: { "music/short.ogg": { gain: 1, duration: 0.08, delay: 0 } },
-          voiceEnded() {},
+          busParents: [DEFAULT_BUSES.master, DEFAULT_BUSES.master, 1 as any],
+          levels: {}, // deliberately empty: no level JSON metadata
+          voiceEnded: (v) => void endedVoices.push(v),
         })
         .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
     );
 
+    // Multi-level bus hierarchy propagated to Rust mixer
+    expect(fake.calls).toContainEqual(["setBusParent", 1, 0]);
+    expect(fake.calls).toContainEqual(["setBusParent", 2, 1]);
+
+    // Non-looping SFX without levels metadata completes via audioDrainFinishedVoices
+    const soundLoader = assets.loaders.get("sound")!;
+    const soundId = await Effect.runPromise(soundLoader.load("sfx/nolevel.wav", (ask) => ask()));
+    device.startVoice(42 as VoiceId, {
+      sound: soundId,
+      path: "sfx/nolevel.wav",
+      bus: DEFAULT_BUSES.sfx,
+      volume: 1,
+      pitch: 1,
+      pan: 0,
+      loop: false,
+      from: 0.2,
+      duration: 0.5,
+    });
+    expect(fake.calls).toContainEqual(["setVoiceBounds", 42, 0, 0.7]);
+    fake.pushFinished(42);
+    // Any API touch (or poll tick) drains finished voices immediately
+    device.setTimelineSuspended?.(false);
+    expect(endedVoices).toEqual([42 as VoiceId]);
+
+    // Music without levels metadata reads duration from Rust tn_audio_sound_duration and ends via mixer drain
+    fake.setDuration(0x4000_0000, 3.25);
     const track = await device.openMusic(["music/short.ogg"]);
+    expect(track.duration).toBe(3.25);
+
     let endedCount = 0;
-    const ended = new Promise<void>((resolve) => {
-      track.start({
-        delay: 0,
-        volumes: [1],
-        fadeIn: 0,
-        loop: false,
-        loopStart: 0,
-        loopEnd: undefined,
-        onEnded: () => {
-          endedCount += 1;
-          resolve();
-        },
-      });
+    track.start({
+      delay: 0,
+      volumes: [1],
+      fadeIn: 0,
+      loop: false,
+      loopStart: 0,
+      loopEnd: undefined,
+      onEnded: () => {
+        endedCount += 1;
+      },
     });
 
-    fake.setVoicePos(0.05);
+    fake.setVoicePos(1.5);
     track.pause?.();
-    // Seeking while playing should also reschedule; test pause -> resume -> seek close to end.
     track.resume?.();
-    track.seek?.(0.07);
-    await ended;
+    track.seek?.(3.0);
+    // Simulate Rust mixer completing the primary music voice (0x4000_0000)
+    fake.pushFinished(0x4000_0000);
+    void track.position;
     expect(endedCount).toBe(1);
 
     await Effect.runPromise(Scope.close(scope, Effect.void as any));
