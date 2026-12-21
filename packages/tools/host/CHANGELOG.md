@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.3...@takten/tools-host@0.1.0-alpha.4) (2026-12-21)
+
+
+### Features
+
+* **build:** modernize default start screen, declarative customization, and built-in Takten icons ([6239eae](https://github.com/Cyenoch/takten/commit/6239eae95c7e23e4aaef69a031f32e38a7526e23))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.2...@takten/tools-host@0.1.0-alpha.3) (2026-12-21)
 
 
