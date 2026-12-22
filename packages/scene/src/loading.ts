@@ -14,13 +14,14 @@ import { isSceneDefinition, type AnySceneDefinition } from "./defineScene";
 import {
   Library,
   findSceneData,
+  findCompiledLayout,
   hashOf,
   providedScene,
   sceneData,
   sceneLabel,
   type SceneLibrary,
 } from "./library";
-import type { ResolveAsset, SceneData } from "./load";
+import { sceneSource, type ResolveAsset, type SceneData } from "./load";
 import { SceneOrigin, SceneState } from "./members";
 import { assetFields, isFileAsset, sceneAssets } from "./sceneAssets";
 
@@ -44,7 +45,8 @@ export const prepareSceneAssets = Effect.fn("Scene.prepareSceneAssets")(function
 
 /** A scene and what code spawns in it. */
 const withSpawned = (library: SceneLibrary, hash: number): SceneData[] => {
-  const data = findSceneData(library, hash);
+  const compiled = findCompiledLayout(library, hash);
+  const data = compiled ? sceneSource(compiled) : findSceneData(library, hash);
   return [...(data ? [data] : []), ...(library.spawned.get(hash) ?? [])];
 };
 
@@ -57,7 +59,7 @@ function resolveTargetScene(
     return { hash: hashOf(scene), label: scene };
   }
   const library = app.world.getResource(Library);
-  if (!library.definitions.has(scene.hash)) {
+  if (library.definitions.get(scene.hash) !== scene) {
     throw new Error(`[scene] scene "${scene.id}" was not registered`);
   }
   if (typeof scene.layout === "string") {

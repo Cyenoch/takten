@@ -85,6 +85,8 @@ export {
 export { readerKind, type ReaderKindOptions } from "./readerKind";
 export type { Draft } from "./draft";
 export { setFields } from "./edit";
+export { explainField, type FieldExplanation } from "./explain";
+export type { EditImpact, ImpactItem, ImpactOptions } from "./impact";
 export { CommandError, CommandErrorCodeSchema, type CommandErrorCode } from "./errors";
 export { entityDepth, locate, type Location } from "./locate";
 export {
@@ -98,7 +100,13 @@ export {
   type Stuck,
 } from "./moves";
 export { applyDocumentOps, diffDocument, invertOps, isWithin, setAt, type DocumentOp } from "./ops";
-export { builtinCommands, FILE_COMMANDS, projectCommands, type CommandSources } from "./table";
+export {
+  builtinCommands,
+  FILE_COMMANDS,
+  projectCommands,
+  type AuthoringScript,
+  type CommandSources,
+} from "./table";
 export {
   commandsFingerprint,
   decodeCommandInputEffect,

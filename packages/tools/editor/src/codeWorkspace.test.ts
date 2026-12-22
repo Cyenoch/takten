@@ -541,6 +541,8 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       expect(changeRes.ok).toBe(true);
       expect(hoverRes.status).toBe("ok");
       expect(hoverRes.result?.contents).toContain("pipelinedBrandNewSymbol");
+      const tsSnapshot = await visualClient.request({ type: "snapshot" });
+      expect(tsSnapshot.files["src/main.ts"]).toBe(updatedTs);
 
       // Stale docVersion returns stale.
       const staleRes = await ws1.send<{ status: string }>({
@@ -617,6 +619,21 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       });
 
       // Visual/MCP write to source-locked `scenes/main.scene` MUST fail with `MANAGED_IN_SOURCE_EDIT`!
+      const snapshot = await visualClient.request({ type: "snapshot" });
+      expect(snapshot.revision).not.toBe(tsSnapshot.revision);
+      expect(snapshot.files["src/main.ts"]).toBe(updatedTs);
+      expect(snapshot.files["scenes/other.scene"]).toContain("unsavedVisual");
+      expect(snapshot.files["scenes/main.scene"]).toContain("hero");
+      await expect(
+        visualClient.request({
+          type: "preview",
+          label: "conflicting edit",
+          expectedRevision: snapshot.revision,
+          commands: [
+            { name: "entity.create", input: { file: "scenes/main.scene", entity: "blocked" } },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: "MANAGED_IN_SOURCE_EDIT" });
       await expect(
         visualClient.run("entity.create", { file: "scenes/main.scene", entity: "blocked" }),
       ).rejects.toMatchObject({ code: "MANAGED_IN_SOURCE_EDIT" });
@@ -1798,7 +1815,12 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         file: "scenes/main.scene",
         entity: "freshFromVisual",
       });
-      await visualClient.request({ type: "save" });
+      const review = await visualClient.request({ type: "list" });
+      await visualClient.request({
+        type: "save",
+        files: ["scenes/main.scene"],
+        expectedRevision: review.revision,
+      });
 
       await view.evaluate(`(() => {
         const btn = [...document.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.trim() === ${JSON.stringify(t.app.viewCode)});

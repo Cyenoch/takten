@@ -1,4 +1,4 @@
-import { defineComponent, defineRawResource, f32 } from "@takten/ecs";
+import { defineComponent, defineRawResource, f32, shortString } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import {
@@ -10,7 +10,7 @@ import {
   sceneEntity,
   scenesPlugin,
 } from "@takten/scene";
-import { recordingFromBytes, ReplayPlayer } from "@takten/replay";
+import { ReplayPlayer } from "@takten/replay";
 import { Transform2D, transformPlugin } from "@takten/transform";
 import { describe, expect, test } from "bun:test";
 
@@ -28,8 +28,15 @@ import { Timeline, type Write } from "./timeline";
 const Input = defineRawResource("ReproInput", 2);
 const Mover = defineComponent("Mover", { speed: f32(3) });
 
+const AuthToken = defineComponent("AuthToken", { value: shortString(128, ""), expiresAt: f32(0) });
+const SecretConfig = defineComponent("SecretConfig", { endpoint: shortString(128, "") });
+
 function createReproHarness() {
-  const registry = new ComponentRegistry().register(Transform2D).register(Mover);
+  const registry = new ComponentRegistry()
+    .register(Transform2D)
+    .register(Mover)
+    .register(AuthToken)
+    .register(SecretConfig);
   const doc = parseDocument(
     JSON.stringify({
       entities: {
@@ -53,6 +60,8 @@ function createReproHarness() {
     .use(scenesPlugin)
     .use(transformPlugin)
     .component(Mover)
+    .component(AuthToken)
+    .component(SecretConfig)
     .resource(Input)
     .beforeStep("input.sample", ({ world }) => {
       const bytes = world.rawResource(Input);
@@ -144,7 +153,7 @@ describe("Deliverable 5: Deterministic redacted .takten-repro export", () => {
 
     // Bidirectional Effect Schema decode validation.
     const decoded = parseTaktenRepro(json1);
-    expect(decoded.formatVersion).toBe(1);
+    expect(decoded.formatVersion).toBe(2);
     expect(decoded.kind).toBe("takten-repro");
     expect(decoded.seed).toBe(99);
     expect(decoded.sceneFile).toBe("scenes/main.scene");
@@ -396,10 +405,14 @@ describe("Deliverable 5: Deterministic redacted .takten-repro export", () => {
       expect(json).not.toContain(secret);
     }
     expect(json).not.toContain("wss://admin:");
+    expect(bundle.evidence.gaps).toContainEqual({
+      step: 0,
+      reason: "protected initial entity omitted",
+    });
   });
 
-  test("C-02: compact binary+delta encoding keeps minutes of gameplay under 1 MiB, accepts .takten-repro in recordingFromBytes, and includes starting snapshot if truncated", () => {
-    // 1. Round-trip clean unedited run through buildTaktenRepro -> recordingFromBytes -> ReplayPlayer.
+  test("C-02: compact binary+delta encoding keeps minutes of gameplay under 1 MiB, round-trips through the shared reader, and includes starting snapshot if truncated", () => {
+    // 1. Round-trip clean unedited run through buildTaktenRepro -> shared reader -> ReplayPlayer.
     const h = createReproHarness();
     for (let i = 0; i < 60; i++) h.timeline.next();
     const expectedHash = h.app.world.stateHash();
@@ -411,7 +424,7 @@ describe("Deliverable 5: Deterministic redacted .takten-repro export", () => {
       runEnv: { mode: "sandbox", rpcBackend: "schema-mock" },
     });
     const jsonText = serializeTaktenRepro(bundle);
-    const cliRecording = recordingFromBytes(Buffer.from(jsonText, "utf8"));
+    const cliRecording = decodeTaktenReproRecording(parseTaktenRepro(jsonText));
     expect(cliRecording.steps).toHaveLength(60);
 
     // Replay into a fresh App with matching world/scene setup -> exact same stateHash.
@@ -438,7 +451,7 @@ describe("Deliverable 5: Deterministic redacted .takten-repro export", () => {
     expect(longBundle.masterInputs.truncated).toBe(false);
     expect(Buffer.byteLength(longJson, "utf8")).toBeLessThan(256 * 1024);
 
-    // 3. Forced truncation preserves a packed starting snapshot at the trimmed firstStep so recordingFromBytes remains valid.
+    // 3. Forced truncation preserves a packed starting snapshot at the trimmed firstStep so the retained recording remains valid.
     const truncatedBundle = buildTaktenRepro({
       app: h.app,
       timeline: h.timeline,
@@ -448,8 +461,8 @@ describe("Deliverable 5: Deterministic redacted .takten-repro export", () => {
     });
     expect(truncatedBundle.masterInputs.truncated).toBe(true);
     expect(truncatedBundle.firstStep).toBeGreaterThan(0);
-    const truncatedRec = recordingFromBytes(
-      Buffer.from(serializeTaktenRepro(truncatedBundle), "utf8"),
+    const truncatedRec = decodeTaktenReproRecording(
+      parseTaktenRepro(serializeTaktenRepro(truncatedBundle)),
     );
     expect(truncatedRec.firstStep).toBe(truncatedBundle.firstStep);
     expect(truncatedRec.state).not.toBeNull();

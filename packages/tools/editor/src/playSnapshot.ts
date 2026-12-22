@@ -1,0 +1,90 @@
+import { relative } from "node:path";
+import {
+  AssetsServiceKey,
+  BuildServiceKey,
+  captureBuildInputs,
+  hashCode,
+  loadAuthoring,
+  scanAssets,
+  type LoadedAuthoring,
+} from "@takten/build";
+import { ProjectDocuments, type LiveSession } from "@takten/session";
+import { sha256Hex } from "@takten/tools-host";
+import { Effect, Schema } from "effect";
+
+import { computeProjectContentState } from "./contentRoutes";
+
+export const playSelection = Schema.Struct({
+  source: Schema.Literals(["session", "disk"]),
+  expectedRevision: Schema.optionalKey(Schema.NonEmptyString),
+});
+
+/** The browser already has the project's executable code. Only compatible data may
+ * enter that page. An unbuilt code buffer must never masquerade as the loaded game. */
+export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
+  session: LiveSession<LoadedAuthoring>,
+  { source, expectedRevision }: typeof playSelection.Type,
+  pageCodeHash: string | null,
+) {
+  const { root } = session.project;
+  const select = Effect.tryPromise({
+    try: async () => {
+      const selected = await session.documents.snapshot(expectedRevision);
+      const dirty = Object.keys(selected.files).filter(
+        (path) => /\.(?:[cm]?[jt]sx?|glsl|wgsl)$/.test(path) || path === "takten.json",
+      );
+      if (dirty.length) {
+        throw new Error(
+          `[play] ${dirty.join(", ")}: save or discard source edits before loading this code in the Editor, or select disk`,
+        );
+      }
+      return selected;
+    },
+    catch: (cause) => cause,
+  });
+  const { host, receipt, modified } = yield* captureBuildInputs(
+    root,
+    source === "session" ? select : undefined,
+    expectedRevision !== undefined ? { expectedRevision } : {},
+  );
+  const project = yield* host.project.current;
+  const build = yield* host.service(BuildServiceKey);
+  const assetsService = yield* host.service(AssetsServiceKey);
+  yield* build.generate();
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const authoring = await loadAuthoring(project);
+      const game = await hashCode(project, authoring.files);
+      if (game.hash !== pageCodeHash) {
+        throw new Error("[play] game code changed. Reload the project before starting Play.");
+      }
+      const content = await computeProjectContentState(project, { authoring });
+      const docs = await ProjectDocuments.open(project, authoring, (file) => build.ownerOf(file));
+      const changed = new Set(modified);
+      const assets = [];
+      for (const { path, file } of scanAssets(project)) {
+        const asset = await assetsService.read(project, path);
+        if (!asset) throw new Error(`[play] missing asset: ${path}`);
+        const bytes = new Uint8Array(await asset.arrayBuffer());
+        // Accepted asset buffers may have no matching bytes on disk.
+        const inline = changed.has(relative(project.root, file).replaceAll("\\", "/"));
+        assets.push({
+          path,
+          version: sha256Hex(bytes),
+          ...(inline && {
+            url: `data:${asset.type};base64,${Buffer.from(bytes).toString("base64")}`,
+          }),
+        });
+      }
+      return {
+        ...receipt,
+        modified,
+        snapshot: content.snapshot,
+        documents: Object.fromEntries(docs.session.documents),
+        data: Object.fromEntries(docs.session.data),
+        assets,
+      };
+    },
+    catch: (cause) => cause,
+  });
+}, Effect.scoped);

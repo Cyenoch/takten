@@ -311,11 +311,20 @@ export function loadScene(data: SceneData, options: LoadOptions): CompiledScene 
       `[scene] ${data.file}: built in format ${String(data.formatVersion)}, this engine reads ${SCENE_DATA_VERSION}; build it again`,
     );
   }
-  return {
+  const compiled = {
     file: data.file,
     entities: data.entities.map((e) => loadEntity(data, e, options)),
     ...(data.ui && data.ui.length > 0 && { ui: data.ui }),
   };
+  sources.set(compiled.entities, data);
+  return compiled;
+}
+
+/** A compiled layout has already resolved paths into handles. Keep their origin for dependency audits. */
+const sources = new WeakMap<CompiledScene["entities"], SceneData>();
+
+export function sceneSource(layout: CompiledScene | SceneData): SceneData | undefined {
+  return "formatVersion" in layout ? layout : sources.get(layout.entities);
 }
 
 const entityAssetHandles = new WeakMap<CompiledEntity, readonly number[]>();

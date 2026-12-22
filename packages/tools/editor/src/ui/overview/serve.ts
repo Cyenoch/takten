@@ -1,6 +1,6 @@
 import { join } from "node:path";
+import { EDITOR_FAVICON_HREF } from "@takten/tools-host/editorLoading";
 
-import { EDITOR_FAVICON_HREF } from "../../page";
 import { editorStyles } from "../../styles";
 
 /** Makes the states of the pointer and the focus show inside of `data-show="hover"` and so on. */

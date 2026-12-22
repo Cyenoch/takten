@@ -31,9 +31,9 @@ An entity with it also needs [JointA](JointA.md).
 - `collide` (Bodies collide): true or false. Default: `false`. Whether the two bodies collide with each other.
 - `breakForce`: number of at least 0. Default: `0`. The joint breaks, with a `JointBreak2D`, when it has to hold more than this; 0: never.
 - `breakTorque`: number of at least 0. Default: `0`.
-- `force`: number. Default: `0`. Only systems write it.
-- `torque`: number. Default: `0`. Only systems write it.
-- `state` (Solver data): object with up to 8 items in the order of their keys, each: number. Default: empty. Only systems write it.
+- `force`: number. Default: `0`. System state. Read only.
+- `torque`: number. Default: `0`. System state. Read only.
+- `state` (Solver data): object with up to 8 items in the order of their keys, each: number. Default: empty. System state. Read only.
 
 ## Example
 

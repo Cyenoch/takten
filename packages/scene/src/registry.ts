@@ -6,21 +6,25 @@ import {
   type ComponentSchema,
   type ExclusiveRelationDef,
   type FieldDef,
+  type FieldRole,
   type TagDef,
 } from "@takten/ecs";
 import { colorText } from "@takten/math";
 
 import type { Authoring, ComponentSource, Preset, PresetComponents } from "./authoring";
+import { derivedCount, fixedArrayEntries } from "./fixedArray";
 import { isEntityPath, isLocalId, isReservedKey } from "./ids";
 import {
   compareKeys,
   isObject,
   jsonEqual,
+  own,
   sortedKeys,
   type JsonObject,
   type JsonValue,
 } from "./json";
 import { nameIndices, type NameList } from "./load";
+import { fieldHints, mergeEntries, unitOf } from "./metadata";
 import { FIELDS, GROUPS, VALUES, titleOf, type Title, type TitleHint } from "./titles";
 
 export type ScalarFieldType =
@@ -100,6 +104,12 @@ export interface FieldCondition {
 }
 
 interface CommonHints {
+  readonly description?: string;
+  readonly hidden?: boolean;
+  /** Defaults to authored. A countOf field always derives its value from the list. */
+  readonly role?: FieldRole;
+  /** Opt system state into step overrides. */
+  readonly debug?: boolean;
   /** Keys that mean the same everywhere, like `alpha`, have a name already. */
   readonly title?: TitleHint;
   /** Fields with the same group stand together in the editor and the docs; `Authoring.groups` names it. */
@@ -146,7 +156,11 @@ interface CommonHints {
  * Rewrites the fields a document wrote from one version to the next. It gets whatever was written:
  * a component without its default values, or only the overridden fields.
  */
-export type Migration = (fields: JsonObject) => JsonObject;
+export type Migration = (
+  fields: JsonObject,
+  type: ComponentType,
+  mode: "full" | "override",
+) => JsonObject;
 
 export interface ComponentAuthoring<TSchema extends ComponentSchema = ComponentSchema> {
   readonly title?: TitleHint;
@@ -171,7 +185,10 @@ export interface FieldLabel {
   readonly group: string | null;
   readonly unit: Title | null;
   readonly advanced: boolean;
-  readonly state: boolean;
+  readonly role: FieldRole;
+  readonly hidden: boolean;
+  readonly debug: boolean;
+  readonly description: string | null;
   readonly countOf: { readonly field: string; readonly size: number } | null;
   /** For every value of an enum or mask, by the name that documents store; empty for other fields. */
   readonly enumTitles: ReadonlyMap<string, Title>;
@@ -200,15 +217,15 @@ function enumTitlesOf(where: string, type: FieldType, hints: FieldHints): Map<st
   );
 }
 
-const unitOf = (unit: string | Title): Title =>
-  typeof unit === "string" ? { en: unit, "zh-CN": unit } : unit;
-
 const labelOf = (where: string, field: string, type: FieldType, hints: FieldHints): FieldLabel => ({
   title: titleOf(field, hints.title ?? FIELDS.get(field)),
   group: hints.group ?? null,
   unit: hints.unit === undefined ? null : unitOf(hints.unit),
   advanced: hints.advanced === true,
-  state: hints.state === true,
+  role: hints.role ?? "authored",
+  hidden: hints.hidden === true,
+  debug: hints.debug === true,
+  description: hints.description ?? null,
   countOf: hints.countOf ?? null,
   enumTitles: enumTitlesOf(where, type, hints),
   onlyFor: hints.onlyFor ?? null,
@@ -253,10 +270,44 @@ export function fieldApplies(
 ): boolean {
   const condition = type.labels.get(field)?.onlyFor;
   if (!condition) return true;
-  const value = values[condition.field] ?? type.fields.get(condition.field)?.default;
+  const value = componentFieldValue(type, values, condition.field);
   return (
     condition.values.some((each) => each === value) && fieldApplies(type, condition.field, values)
   );
+}
+
+/** Effective value for a resolved component. Runtime inspection may supply the actual ECS count. */
+export function componentFieldValue(type: Fields, values: JsonObject, field: string): JsonValue {
+  const value = own(values, field);
+  if (value !== undefined) return value;
+  const count = type.labels.get(field)?.countOf;
+  if (count) {
+    const list = type.fields.get(count.field);
+    const items = own(values, count.field);
+    if (list?.kind === "list" && isObject(items)) {
+      const size = derivedCount(fixedArrayEntries(list, items), count.size);
+      if (typeof size === "number") return size;
+    }
+  }
+  return type.fields.get(field)?.default ?? null;
+}
+
+/** Check the completed list, after a sparse override has been applied. */
+export function validateList(
+  type: ComponentType,
+  field: string,
+  list: ListFieldType,
+  value: JsonObject,
+  fail: (field: string, message: string) => void,
+): void {
+  const layout = fixedArrayEntries(list, value);
+  if (typeof layout === "string") return fail(field, layout);
+  for (const [key, { countOf }] of type.labels) {
+    if (countOf?.field !== field) continue;
+    const count = derivedCount(layout, countOf.size);
+    if (typeof count === "string") fail(field, count);
+    else normalizeField(type.fields.get(key)!, count, "full", (message) => fail(key, message));
+  }
 }
 
 /**
@@ -279,6 +330,58 @@ export type ComponentType = {
   | { readonly def: AnyComponentDef; readonly relation: null }
   | { readonly def: ExclusiveRelationDef; readonly relation: { readonly optional: boolean } }
 );
+
+export type FieldOperation = "source" | "initial" | "step" | "promotion";
+
+/** A null result grants field access. The caller still checks the target entity and session mode. */
+export function fieldWriteError(
+  type: ComponentType,
+  name: string,
+  operation: FieldOperation,
+): string | null {
+  const label = type.labels.get(name);
+  const field = type.fields.get(name);
+  if (!field || !label) return `${type.name} has no field "${name}"`;
+  const denied = `${type.name}.${name}: ${operation} write denied`;
+  if (label.role === "derived") {
+    return `${denied}, derived value${label.countOf ? `, edit ${label.countOf.field} instead` : ""}`;
+  }
+  if (label.role === "state" && !(operation === "step" && label.debug)) {
+    return `${denied}, system-owned state`;
+  }
+  if (operation === "source" || operation === "promotion") return null;
+  if (
+    type.relation ||
+    field.kind === "list" ||
+    (field.kind === "asset" &&
+      (field.inSteps ||
+        field.asset === "part" ||
+        (field.asset === "string" && field.maxBytes === undefined)))
+  ) {
+    return `${denied}, the live scalar writer cannot change this ${type.relation ? "relation" : field.kind}`;
+  }
+  return null;
+}
+
+/** Check imported and interactive edits in document notation before encoding ECS values. */
+export function normalizePlayField(
+  type: ComponentType,
+  field: string,
+  value: unknown,
+  operation: "initial" | "step",
+  where: string,
+): JsonValue {
+  const error = fieldWriteError(type, field, operation);
+  if (error) throw new Error(`${where}: ${error}`);
+  const fail = (message: string): never => {
+    throw new Error(`${where}: ${type.name}.${field}: ${message}`);
+  };
+  const of = type.fields.get(field)!;
+  const checked = normalizeField(of, value, "full", fail)!;
+  const unknown = unknownNames(of, checked);
+  if (unknown.length > 0) fail(`unknown names: ${unknown.join(", ")}`);
+  return checked;
+}
 
 export const F32_MAX = 3.4028234663852886e38;
 
@@ -465,6 +568,8 @@ export interface RegistryOptions {
 /** Which components and relations may appear in documents, how their fields are written there, and the presets. */
 export class ComponentRegistry {
   private readonly types = new Map<string, ComponentType>();
+  private readonly entries = new Map<string, ComponentAuthoring>();
+  private readonly internal = new Set<string>();
   private readonly presetTypes = new Map<string, PresetType>();
   private readonly groups = new Map(Object.entries(GROUPS));
   private readonly lists: ReadonlyMap<string, ReadonlyMap<string, number>>;
@@ -485,6 +590,15 @@ export class ComponentRegistry {
 
   /** Registers packages, in any order: presets are checked after all components are there. */
   use(...packages: readonly Authoring[]): this {
+    for (const { internal } of packages) {
+      for (const name of internal) {
+        if (this.entries.has(name) || this.types.get(name)?.relation) {
+          throw new Error(`[scene] "${name}" is both internal and registered`);
+        }
+        this.internal.add(name);
+        this.types.delete(name);
+      }
+    }
     for (const { relations, source = "project" } of packages) {
       for (const [def, authoring] of relations) this.registerRelation(def, authoring, source);
     }
@@ -551,9 +665,16 @@ export class ComponentRegistry {
       };
       const field = type.fields.get(name);
       if (!field) return fail("no such field");
+      const denied = fieldWriteError(type, name, "source");
+      if (denied) return fail(denied);
       if (field.kind === "entity") fail("a preset cannot refer to entities");
       const checked = normalizeField(field, value, "full", fail);
       if (checked === undefined) continue;
+      if (field.kind === "list" && isObject(checked)) {
+        validateList(type, name, field, checked, (field, reason) => {
+          throw new Error(`[scene] ${where}.${field}: ${reason}`);
+        });
+      }
       const unknown = unknownNames(field, checked);
       if (unknown.length > 0) fail(`there is no ${unknown.map((n) => `"${n}"`).join(", ")}`);
       out[name] = checked;
@@ -581,13 +702,24 @@ export class ComponentRegistry {
     return this.registerComponent(def, authoring, "project");
   }
 
+  /** Discovery supplies the definition itself. Explicit entries may enrich it in either order. */
+  discover(def: AnyComponentDef): void {
+    if (this.internal.has(def.name) || def.authoring?.hidden) return;
+    if (this.types.get(def.name)?.def === def) return;
+    this.registerComponent(def, {}, "project", true);
+  }
+
   private registerComponent(
     def: AnyComponentDef,
     authoring: ComponentAuthoring = {},
     source: ComponentSource = "project",
+    discovered = false,
   ): this {
     const { name } = def;
-    this.assertFree(name);
+    const previous = this.types.get(name);
+    if (previous?.def !== def) this.assertFree(name);
+    const entry = this.entries.get(name);
+    if (entry) authoring = mergeEntries(name, entry, authoring);
     const version = authoring.version ?? 1;
     const migrations = authoring.migrations ?? {};
     for (let from = 1; from < version; from++) {
@@ -606,7 +738,7 @@ export class ComponentRegistry {
     for (const [field, fieldDef] of Object.entries(schema)) {
       if (!isLocalId(field))
         throw new Error(`[scene] ${name}.${field} is not a valid document key`);
-      const hints = authoring.fields?.[field] ?? {};
+      const hints = fieldHints(name, field, fieldDef, authoring.fields?.[field] ?? {});
       const where = `${name}.${field}`;
       const type = fieldType(where, fieldDef, hints, this.lists);
       fields.set(field, type);
@@ -614,6 +746,17 @@ export class ComponentRegistry {
       const { countOf } = hints;
       if (countOf && !schema[countOf.field]?.isFixedArray) {
         throw new Error(`[scene] ${name}.${field} counts "${countOf.field}", which is not a list`);
+      }
+      if (
+        countOf &&
+        (type.kind !== "integer" ||
+          type.default !== 0 ||
+          !Number.isSafeInteger(countOf.size) ||
+          countOf.size <= 0)
+      ) {
+        throw new Error(
+          `[scene] ${where}: a count needs an integer defaulting to 0 and a positive integer item size`,
+        );
       }
     }
     for (const field of fields.keys()) checkCondition(name, field, { fields, labels });
@@ -623,7 +766,12 @@ export class ComponentRegistry {
         `[scene] component "${name}" needs ${relation.name}, which is not registered`,
       );
     });
-    const title = titleOf(name, authoring.title);
+    const title = titleOf(name, {
+      ...(def.authoring?.label && { en: def.authoring.label }),
+      ...authoring.title,
+    });
+    if (!discovered) this.entries.set(name, authoring);
+    if (previous?.source === "builtin") source = "builtin";
     const own = { source, version, fields, labels, migrations, needs };
     this.types.set(name, { name, title, def, relation: null, ...own });
     return this;
@@ -660,6 +808,7 @@ export class ComponentRegistry {
     if (!isLocalId(name) || isReservedKey(name)) {
       throw new Error(`[scene] "${name}" cannot be used as a document key`);
     }
+    if (this.internal.has(name)) throw new Error(`[scene] "${name}" is internal`);
     if (this.types.has(name)) throw new Error(`[scene] "${name}" is already registered`);
   }
 
@@ -680,7 +829,7 @@ function checkScalar(type: ScalarFieldType, value: unknown): string | null {
     case "asset":
       if (typeof value !== "string") return `expected a ${type.asset} path`;
       if (type.maxBytes !== undefined && utf8ByteLength(value) > type.maxBytes) {
-        return `expected at most ${type.maxBytes} UTF-8 bytes`;
+        return `expected at most ${type.maxBytes} UTF-8 bytes (maxBytes)`;
       }
       return null;
     case "entity":

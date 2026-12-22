@@ -11,7 +11,7 @@ import {
   type WebGL2Error,
 } from "@takten/platform";
 import { Render, type WebGPUError } from "@takten/render";
-import { missingInSteps } from "@takten/scene/runtime";
+import { Library, missingInSteps } from "@takten/scene/runtime";
 import { Effect, Exit, Scope } from "effect";
 
 import {
@@ -78,14 +78,16 @@ function followed(platform: PlatformApi, files: StartFiles): PlatformApi {
 }
 
 /** Until every file is there or the player wants to play without. */
-const settleFiles = (app: App, scene: string, { show, texts }: Start): Effect.Effect<void, Error> =>
+const settleFiles = (app: App, { show, texts }: Start): Effect.Effect<void, Error> =>
   Effect.gen(function* () {
     const assets = app.tryGet(Assets);
     if (!assets) return;
     for (;;) {
       const broken: readonly LoadFailure[] = assets.failures();
       if (broken.length === 0) return;
-      const canPlay = missingInSteps(app, scene).length === 0;
+      const active = app.world.getResource(Library).active;
+      const canPlay =
+        !active || missingInSteps(app, active.definition ?? active.context.file).length === 0;
       const again = yield* Effect.callback<boolean>((resume) => {
         show({
           status: "failed",
@@ -129,7 +131,6 @@ const drawFirst = (app: App, { clock }: PlatformApi): Effect.Effect<void, unknow
  * Errors are shown and re-failed.
  */
 export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <E, R>(
-  scene: string,
   start: Start,
   create: (
     options: Pick<GameAppOptions, "onSceneRequested" | "onPrepareProgress">,
@@ -165,7 +166,7 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
         showProgress();
       },
     }).pipe(Effect.provideService(Platform, followed(platform, files)), Scope.provide(appScope));
-    yield* settleFiles(app, scene, start);
+    yield* settleFiles(app, start);
     renderProgress = RENDER_READY;
     showProgress();
     yield* drawFirst(app, platform) as Effect.Effect<void, Error>;
@@ -226,7 +227,7 @@ export const startGame = Effect.fn("Game.start")(function* (
   start: Start,
 ): Effect.fn.Return<void, unknown, Scope.Scope | Platform> {
   const platform = yield* Platform;
-  const app = yield* startBehindScreen(options.startScene, start, (on) =>
+  const app = yield* startBehindScreen(start, (on) =>
     createGameApp(game, { ...options, ...on, app: {} }),
   );
   const stop = startLoop(app, platform.clock);

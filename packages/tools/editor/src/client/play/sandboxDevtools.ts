@@ -881,7 +881,15 @@ export function inspectSandboxDbCache(snapshot: InspectStepResult): SandboxDbCac
 }
 
 export interface SandboxDbBridge {
-  readonly resetRun: (runId: string, seed: number, epoch: number) => Promise<number>;
+  /** Save the original step mapping while the attempt uses the same service checkpoint store. */
+  readonly beginAttempt: () => void;
+  readonly returnToOriginal: () => void;
+  readonly resetRun: (
+    runId: string,
+    seed: number,
+    epoch: number,
+    signal?: AbortSignal,
+  ) => Promise<number>;
   readonly captureStep: (step: number, epoch: number) => Promise<number>;
   /** Shows the service as it was at `step`. Scrubbing is a view: what was captured after `step` stays. */
   readonly restoreForSeek: (
@@ -909,12 +917,14 @@ export function createSandboxDbBridge(options: {
   readonly maxCacheEntries?: number;
 }): SandboxDbBridge {
   const maxCacheEntries = Math.max(1, options.maxCacheEntries ?? DEFAULT_MAX_DB_INSPECT_CACHE);
-  const stepToCheckpoint = new Map<number, number>();
-  const stepToPrevCheckpoint = new Map<number, number>();
+  let stepToCheckpoint = new Map<number, number>();
+  let stepToPrevCheckpoint = new Map<number, number>();
+  let original: { steps: Map<number, number>; previous: Map<number, number> } | null = null;
   const inspectCache = new Map<string, InspectStepResult>();
   let latest: InspectStepResult | null = null;
   let lastCheckpointId: number | undefined;
   let inspections = 0;
+  let restores = 0;
 
   const findNearestCheckpoint = (step: number): number | undefined => {
     const exact = stepToCheckpoint.get(step);
@@ -954,26 +964,57 @@ export function createSandboxDbBridge(options: {
     latestSnapshot: () => latest,
     stepCheckpoints: () => stepToCheckpoint,
 
-    async resetRun(runId, seed, epoch) {
-      stepToCheckpoint.clear();
-      stepToPrevCheckpoint.clear();
+    beginAttempt() {
+      if (original) return;
+      original = { steps: stepToCheckpoint, previous: stepToPrevCheckpoint };
+      stepToCheckpoint = new Map(stepToCheckpoint);
+      stepToPrevCheckpoint = new Map(stepToPrevCheckpoint);
+    },
+
+    returnToOriginal() {
+      if (!original) return;
+      stepToCheckpoint = original.steps;
+      stepToPrevCheckpoint = original.previous;
+      original = null;
+      latest = null;
+    },
+
+    async resetRun(runId, seed, epoch, signal) {
+      original = null;
+      stepToCheckpoint = new Map();
+      stepToPrevCheckpoint = new Map();
+      const target = stepToCheckpoint;
+      inspections++;
+      restores++;
+      lastCheckpointId = undefined;
       inspectCache.clear();
       latest = null;
-      const res = await options.postControl({ _tag: "ResetRun", runId, seed, epoch });
-      if (res._tag !== "ResetRun") {
-        throw new Error(`[sandbox] unexpected ResetRun response: ${res._tag}`);
+      const res = await options.postControl({ _tag: "ResetRun", runId, seed, epoch }, signal);
+      signal?.throwIfAborted();
+      if (
+        res._tag !== "ResetRun" ||
+        res.runId !== runId ||
+        res.epoch !== epoch ||
+        res.seed !== seed
+      ) {
+        throw new Error(
+          `[sandbox] mismatched ResetRun response for run ${runId} at epoch ${epoch}`,
+        );
       }
+      if (target !== stepToCheckpoint) throw new Error(`[sandbox] run ${runId} was replaced`);
       stepToCheckpoint.set(0, res.dbCheckpointId);
       lastCheckpointId = res.dbCheckpointId;
       return res.dbCheckpointId;
     },
 
     async captureStep(step, epoch) {
+      const target = stepToCheckpoint;
       const res = await options.postControl({ _tag: "CaptureCheckpoint", step, epoch });
       if (res._tag !== "CaptureCheckpoint") {
         throw new Error(`[sandbox] unexpected CaptureCheckpoint response: ${res._tag}`);
       }
-      stepToCheckpoint.set(step, res.dbCheckpointId);
+      if (target !== stepToCheckpoint) return res.dbCheckpointId;
+      target.set(step, res.dbCheckpointId);
       if (lastCheckpointId !== undefined && lastCheckpointId !== res.dbCheckpointId) {
         stepToPrevCheckpoint.set(step, lastCheckpointId);
       }
@@ -982,9 +1023,26 @@ export function createSandboxDbBridge(options: {
     },
 
     async restoreForSeek(step, nextEpoch, signal) {
+      signal?.throwIfAborted();
+      const target = stepToCheckpoint;
+      const request = ++restores;
       const dbCheckpointId = findNearestCheckpoint(step);
       if (dbCheckpointId === undefined) return false;
-      await options.postControl({ _tag: "RestoreCheckpoint", dbCheckpointId, nextEpoch }, signal);
+      const res = await options.postControl(
+        { _tag: "RestoreCheckpoint", dbCheckpointId, nextEpoch },
+        signal,
+      );
+      signal?.throwIfAborted();
+      if (request !== restores || target !== stepToCheckpoint) return false;
+      if (
+        res._tag !== "RestoreCheckpoint" ||
+        res.nextEpoch !== nextEpoch ||
+        res.dbCheckpointId !== dbCheckpointId
+      ) {
+        throw new Error(
+          `[sandbox] mismatched restore response for checkpoint ${dbCheckpointId} at epoch ${nextEpoch}`,
+        );
+      }
       lastCheckpointId = dbCheckpointId;
       return true;
     },

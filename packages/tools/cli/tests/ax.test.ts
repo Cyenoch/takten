@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { loadAuthoring } from "@takten/build";
+import { detectStaleTypes, loadAuthoring } from "@takten/build";
 import { Effect } from "effect";
 
 import { nextActionsForProblems, wantsJsonOutput } from "../src/answer";
@@ -476,6 +476,117 @@ export function LiveHud() {
 });
 
 describe("AX editing & CLI JSON/next_actions: apply --dry-run, idempotencyKey, MCP edit, and non-TTY JSON", () => {
+  test("live catalog, MCP, CLI preview and commit agree after a permission-only change", async () => {
+    const project = await newProject("field-contract");
+    const authoring = join(project, "src/authoring.ts");
+    const original = await Bun.file(authoring).text();
+    const registration = (role: string) => `${original}
+import { Lamp } from "./lamp";
+registry.register(Lamp, {fields:{lit:{role:"${role}"},speed:{unit:"px/s"}}});
+`;
+    await Bun.write(
+      join(project, "src/lamp.ts"),
+      `import { bool, defineComponent, f32 } from "@takten/ecs";
+export const Lamp = defineComponent("Lamp", {lit:bool(false), speed:f32(10, {authoring:{min:1,max:50}})});
+`,
+    );
+    await Bun.write(authoring, registration("authored"));
+    const file = join(project, SCENE);
+    const before = JSON.stringify({ entities: { lamp: { Lamp: {}, Transform2D: {} } } });
+    await Bun.write(file, before);
+    await Bun.write(
+      join(project, "prefabs/lamp.prefab"),
+      JSON.stringify({ root: "body", entities: { body: { Lamp: {} } } }),
+    );
+    const tools = await openTestTools(project);
+    const types = async () => {
+      const result = await engine("types", project);
+      expect(result.code, result.stderr).toBe(0);
+    };
+    await types();
+    const live = await tools.serveLive({ port: 0, authoring: await loadAuthoring(tools.project) });
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const catalog = async () => (await json("components", { names: ["Lamp"] })).components.Lamp;
+      expect((await catalog()).lit.role).toBe("authored");
+      await Bun.write(authoring, registration("state"));
+      expect(detectStaleTypes(tools.project).staleInputs).toContain("src/authoring.ts");
+      await types();
+      expect(detectStaleTypes(tools.project).fresh).toBe(true);
+      await Effect.runPromise(live.restart(await loadAuthoring(tools.project)));
+      const fields = await catalog();
+      expect(fields).toEqual(live.documents.catalog.components["Lamp"]);
+      expect(fields.lit).toMatchObject({
+        role: "state",
+        default: false,
+        hidden: false,
+        debug: false,
+        permissions: { source: false, initial: false, step: false, promotion: false },
+        denied: { source: expect.stringContaining("state") },
+      });
+      expect(fields.speed).toMatchObject({
+        role: "authored",
+        min: 1,
+        max: 50,
+        unit: { en: "px/s" },
+        permissions: { source: true, promotion: true },
+      });
+      for (const kind of ["scene", "prefab"]) {
+        const schema = await Bun.file(join(project, `.takten/${kind}.schema.json`)).json();
+        for (const mode of ["full", "override"]) {
+          const writable = schema.$defs[`${mode}.Lamp`].properties;
+          expect(writable.lit).toBeUndefined();
+          expect(writable.speed).toMatchObject({ minimum: 1, maximum: 50 });
+        }
+      }
+      const prefabs = await Bun.file(join(project, ".takten/prefabs.ts")).text();
+      expect(prefabs).toContain("speed: number");
+      expect(prefabs).not.toContain("lit: boolean");
+      const session = live.documents.session;
+      const snapshot = session.documents;
+      const depth = session.history.length;
+      for (const [key, value] of [
+        ["lit", false],
+        ["speed", 51],
+      ] as const) {
+        const commands = [
+          {
+            name: "component.set",
+            input: { file: SCENE, entity: "lamp", component: "Transform2D", fields: { x: 17 } },
+          },
+          {
+            name: "component.set",
+            input: { file: SCENE, entity: "lamp", component: "Lamp", fields: { [key]: value } },
+          },
+        ];
+        const path = `${SCENE}#/entities/lamp/Lamp/${key}`;
+        const edit = join(project, "batch.json");
+        await Bun.write(edit, JSON.stringify({ commands }));
+        for (const dryRun of [true, false]) {
+          const mcp = await call("edit", { commands, dryRun });
+          expect(mcp.failed).toBe(true);
+          expect(mcp.text).toContain(path);
+          const cli = await engine(
+            "apply",
+            edit,
+            project,
+            "--json",
+            ...(dryRun ? ["--dry-run"] : []),
+          );
+          expect(cli.code).toBe(1);
+          expect(cli.stdout).toContain(path);
+        }
+        expect(session.documents).toBe(snapshot);
+        expect(session.history).toHaveLength(depth);
+        expect(await Bun.file(file).text()).toBe(before);
+      }
+    } finally {
+      await client.close();
+      await live.stop();
+      await tools.dispose();
+    }
+  });
+
   test("takten apply --dry-run previews diffs in pure JSON (non-TTY and --json) without touching disk and includes next_actions", async () => {
     const project = await setupSpatialProject("apply-dry-run");
     const scenePath = join(project, SCENE);
@@ -595,6 +706,7 @@ describe("AX editing & CLI JSON/next_actions: apply --dry-run, idempotencyKey, M
     await Bun.write(
       reorderedEditFile,
       JSON.stringify({
+        label: "Add crate",
         commands: [
           {
             input: {
@@ -618,7 +730,7 @@ describe("AX editing & CLI JSON/next_actions: apply --dry-run, idempotencyKey, M
     expect(replay.code).toBe(0);
     const replayBody = JSON.parse(replay.stdout);
     expect(replayBody.ok).toBe(true);
-    expect(replayBody.result).toMatchObject({ replay: true, changed: [] });
+    expect(replayBody.result).toEqual({ ...firstBody.result, replay: true });
 
     // Reusing same key with different payload explicitly fails with CONFLICT.
     const conflictEditFile = join(project, "create-other.json");
@@ -689,7 +801,7 @@ describe("AX editing & CLI JSON/next_actions: apply --dry-run, idempotencyKey, M
         commands: [{ name: "entity.create", input: { entity: "barrel", file: SCENE } }],
       });
       expect(retry.failed).toBe(false);
-      expect(JSON.parse(retry.text)).toMatchObject({ replay: true, changed: [] });
+      expect(JSON.parse(retry.text)).toMatchObject({ replay: true, changed: [SCENE] });
 
       const conflict = await call("edit", {
         idempotencyKey: "mcp-barrel-1",

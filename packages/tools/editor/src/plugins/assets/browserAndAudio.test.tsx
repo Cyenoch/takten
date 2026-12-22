@@ -13,6 +13,11 @@ import { dirname, join } from "node:path";
 import { act, createElement } from "react";
 import type { Root } from "react-dom/client";
 import { openWebView } from "@takten/tools-host";
+import { defineCommand, EditSession, projectCommands, type DataKind } from "@takten/commands";
+import { describeCatalog } from "@takten/session";
+import { dataSource } from "@takten/session/client";
+import { ComponentRegistry } from "@takten/scene";
+import { Schema } from "effect";
 
 import { editorStyles } from "../../styles";
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
@@ -135,6 +140,90 @@ describe("Content Browser responsive multi-pane and AudioWaveformPreview", () =>
     }
     cleanupDom?.();
     cleanupDom = null;
+  });
+
+  test("an asset without a custom inspector offers its registered command and uses the session validator", async () => {
+    const { Details, Store, EditorProvider, TooltipProvider } = mods;
+    cleanupDom = installTestDom().cleanup;
+    const file = "assets/sample.demo.csv";
+    const registry = new ComponentRegistry();
+    const kind: DataKind = {
+      suffix: ".demo.csv",
+      normalize: () => ({ raw: "alpha,beta" }),
+      serialize: JSON.stringify,
+      commands: [
+        defineCommand(
+          "demo.replace",
+          "Replace both columns.",
+          Schema.Struct({ file: Schema.String, raw: Schema.String }),
+          (draft, { file, raw }) => draft.replaceData(file, { raw }),
+        ),
+      ],
+    };
+    const commands = projectCommands({ registry, dataKinds: [kind] });
+    const session = new EditSession({
+      registry,
+      kinds: [kind],
+      commands,
+      documents: new Map(),
+      data: new Map([[file, { raw: "alpha,beta" }]]),
+    });
+    const catalog = {
+      ...describeCatalog(registry, session.commands.values()),
+      sources: { [file]: dataSource(file, kind) },
+    };
+    const errors: string[] = [];
+    const editor = {
+      connection: new Store({ documents: session.documents, data: session.data, catalog }),
+      project: {},
+      document: { kind: "none" },
+      extensions: new Store({ documentInspectors: [] }),
+      kindOf: () => undefined,
+      assetPathOf: () => null,
+      canOpen: () => false,
+      service: {
+        post: async (path: string) => (path.endsWith("Uses") ? { places: [], lines: [] } : 12),
+      },
+      run: (name: string, input: unknown) => session.run(name, input, "user:test"),
+      report: (error: unknown) => errors.push(String(error)),
+    } as unknown as EditorService;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () =>
+      root!.render(
+        createElement(
+          EditorProvider,
+          { value: editor },
+          createElement(
+            TooltipProvider,
+            null,
+            createElement(Details, {
+              file,
+              isFolder: false,
+              owner: undefined,
+              renamed: undefined,
+              onRename() {},
+              onDelete() {},
+            }),
+          ),
+        ),
+      ),
+    );
+    const click = async (label: string) =>
+      act(async () => {
+        const button = Array.from(host.querySelectorAll("button")).find(
+          (item) => item.textContent === label,
+        );
+        expect(button).toBeDefined();
+        button!.click();
+      });
+    await click("demo.replace");
+    expect(host.textContent).toContain("raw: string");
+    await click("Apply");
+    expect(errors.join(" ")).toContain("raw");
+    expect(errors.join(" ")).toContain(file);
+    expect(session.history).toHaveLength(0);
   });
 
   test("buildFolderPaneRows, extractWaveformPeaks, formatAudioTime, and clampSeekRatio behave deterministically", () => {

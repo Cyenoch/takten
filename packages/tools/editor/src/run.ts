@@ -41,7 +41,8 @@ import {
 import type { LspController } from "./lspRoutes";
 import {
   buildEditorCsp,
-  EDITOR_FAVICON_HREF,
+  editorPage,
+  loadingScriptResponse,
   mountEditorPage,
   type EditorDesktopBridge,
 } from "./page";
@@ -140,6 +141,7 @@ function startWorkbenchEffect(
         getLiveOverlay: () => lspController?.getLiveOverlayState() ?? null,
       });
       const live = yield* serveSession(host, {
+        trustScripts: true,
         port,
         authoring,
         codeGuard,
@@ -147,6 +149,7 @@ function startWorkbenchEffect(
           await lspController?.ensureLiveOverlayReferences();
         },
         getLiveManagedBuffers: () => lspController?.activeManagedBuffers() ?? new Map(),
+        getLiveSourceBuffers: () => lspController?.dirtySourceBuffers() ?? new Map(),
       });
       // Register session teardown FIRST on `workbenchScope` so LIFO scope close unregisters
       // editor routes/LSP first, then stops the session and releases the listener cleanly.
@@ -266,22 +269,6 @@ startRepairMode({
     const repairScript = nameOf(repairBundle.entry);
     const repairStyleName = `repair-styles-${Bun.hash(repairCss).toString(36)}.css`;
     repairCode.set(repairStyleName, new Blob([repairCss], { type: "text/css" }));
-    const renderRepairHtml = (cspMeta: string) => `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="${Bun.escapeHTML(cspMeta)}" />
-    <title>${Bun.escapeHTML(initialProject.config.name)} — Data Repair Mode</title>
-    <link rel="icon" href="${EDITOR_FAVICON_HREF}" />
-    <link rel="stylesheet" href="/code/${repairStyleName}" />
-  </head>
-  <body>
-    <div id="editor"></div>
-    <script type="module" src="/code/${repairScript}"></script>
-  </body>
-</html>
-`;
-
     let origin = "";
     let repairCsp = buildEditorCsp("http://localhost");
     const stopRepairServer = (force: boolean) => {
@@ -311,16 +298,25 @@ startRepairMode({
         if (hostRefusal) return hostRefusal;
 
         if (pathname === "/") {
-          return new Response(renderRepairHtml(repairCsp.meta), {
-            headers: {
-              ...NO_STORE,
-              "Content-Type": "text/html; charset=utf-8",
-              "Content-Security-Policy": repairCsp.header,
-              "X-Content-Type-Options": "nosniff",
-              "Cross-Origin-Resource-Policy": "same-origin",
+          return new Response(
+            editorPage(
+              initialProject.config.name,
+              { script: repairScript, styles: repairStyleName },
+              repairCsp.meta,
+            ),
+            {
+              headers: {
+                ...NO_STORE,
+                "Content-Type": "text/html; charset=utf-8",
+                "Content-Security-Policy": repairCsp.header,
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+              },
             },
-          });
+          );
         }
+
+        if (pathname === "/_editor/loading.js") return loadingScriptResponse();
 
         if (pathname.startsWith("/code/")) {
           const asset = pathname.slice("/code/".length);

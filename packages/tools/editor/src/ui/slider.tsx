@@ -1,3 +1,4 @@
+import type { BaseUIEvent } from "@base-ui/react/types";
 import { Slider as Base } from "@base-ui/react/slider";
 import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
@@ -14,6 +15,7 @@ const styles = stylex.create({
     touchAction: "none",
     userSelect: "none",
   },
+  surface: { height: "100%" },
   track: { width: "100%", height: 4, borderRadius: 2, backgroundColor: color.pressed },
   filled: { borderRadius: 2, backgroundColor: color.accent },
   thumb: {
@@ -32,29 +34,35 @@ const styles = stylex.create({
 
 export function Slider({
   label,
+  valueText,
   value,
   min,
   max,
   step = 1,
+  surface,
   tone,
   disabled = false,
   style,
   inputRef,
+  onKeyDown,
   onChange,
   onDragStart,
   onDragEnd,
 }: {
   readonly label: string;
+  readonly valueText?: string;
   readonly value: number;
   readonly min: number;
   readonly max: number;
   readonly step?: number;
-  /** `run` for the time of the running game. */
+  /** Extend the pointer surface across the full height of a custom track. */
+  readonly surface?: boolean;
   readonly tone?: "run";
   readonly disabled?: boolean;
   readonly style?: StyleXStyles;
   /** What has the focus. */
   readonly inputRef?: Ref<HTMLInputElement>;
+  onKeyDown?(event: BaseUIEvent<React.KeyboardEvent<HTMLInputElement>>): void;
   onChange(value: number): void;
   onDragStart?(): void;
   onDragEnd?(): void;
@@ -116,13 +124,15 @@ export function Slider({
     >
       <Base.Control
         onPointerDownCapture={handleControlPointerDownCapture}
-        {...stylex.props(styles.control)}
+        {...stylex.props(styles.control, surface && styles.surface)}
       >
         <Base.Track {...stylex.props(styles.track)}>
           <Base.Indicator {...stylex.props(styles.filled, tone && styles[tone])} />
           <Base.Thumb
             inputRef={inputRef}
+            onKeyDown={onKeyDown}
             aria-label={label}
+            aria-valuetext={valueText}
             {...stylex.props(styles.thumb, tone && styles[tone])}
           />
         </Base.Track>

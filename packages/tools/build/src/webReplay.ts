@@ -1,6 +1,7 @@
-import { dirname } from "node:path";
+import type { InspectionRequest, PlaybackResult as ReplayResult } from "./runtime/inspectionQuery";
+import type { SceneSelection } from "@takten/scene/runtime";
 import { ReplayError, type ReplayErrorCode } from "@takten/replay";
-import { openWebView, type Project, type ToolHost } from "@takten/tools-host";
+import { openWebView, type ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { looseAssets, toUrl } from "./assets";
@@ -12,41 +13,8 @@ import { resolveBuildServices, type BuildServices } from "./services";
 import { withUrls } from "./web";
 
 type WebReplayPayload =
-  | { readonly ok: true; readonly diverged: boolean; readonly summary: string }
+  | ({ readonly ok: true } & ReplayResult)
   | { readonly ok: false; readonly error: string; readonly code?: ReplayErrorCode };
-
-/** True when `project` has `.web.{ts,tsx}` platform override files alongside its source tree. */
-export function hasWebPlatformOverrides(project: Project): boolean {
-  const sourceDir = dirname(project.entry);
-  for (const _ of new Bun.Glob("**/*.web.{ts,tsx}").scanSync({ cwd: sourceDir })) {
-    return true;
-  }
-  return false;
-}
-
-/** Inspects JSON `.takten-repro` metadata without throwing on binary recordings. */
-export function reproPlatformTarget(bytes: Uint8Array): string | null {
-  let i = 0;
-  while (
-    i < bytes.length &&
-    (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)
-  ) {
-    i++;
-  }
-  if (bytes[i] !== 0x7b) return null; // '{'
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
-      readonly kind?: unknown;
-      readonly environment?: { readonly platformTarget?: unknown };
-    };
-    if (parsed.kind !== "takten-repro") return null;
-    return typeof parsed.environment?.platformTarget === "string"
-      ? parsed.environment.platformTarget
-      : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Replays a recording in headless Chrome against the project's `"web-dev"` bundle when headless
@@ -55,8 +23,10 @@ export function reproPlatformTarget(bytes: Uint8Array): string | null {
 export function replayWeb(
   host: ToolHost | BuildServices,
   bytes: Uint8Array,
-  scene?: string,
-): Effect.Effect<{ readonly diverged: boolean; readonly summary: string }, unknown> {
+  scene?: SceneSelection,
+  replayAuthoring?: string,
+  inspection?: InspectionRequest,
+): Effect.Effect<ReplayResult, unknown> {
   return Effect.gen(function* () {
     const {
       project: projectService,
@@ -82,7 +52,7 @@ export function replayWeb(
       bundleCode(
         project,
         "web-dev",
-        webReplayEntry(project, withUrls(published), { hashes, scene }),
+        webReplayEntry(project, withUrls(published), { hashes, scene, replayAuthoring }),
         {
           files: code.files,
           modules: documents.modules,
@@ -138,22 +108,19 @@ export function replayWeb(
   );`;
 
     return yield* Effect.tryPromise({
-      try: async () => {
-        let resolveResult!: (value: {
-          readonly diverged: boolean;
-          readonly summary: string;
-        }) => void;
+      try: async (signal) => {
+        let resolveResult!: (value: ReplayResult) => void;
         let rejectResult!: (reason: unknown) => void;
-        const settled = new Promise<{ readonly diverged: boolean; readonly summary: string }>(
-          (resolve, reject) => {
-            resolveResult = resolve;
-            rejectResult = reject;
-          },
-        );
+        const settled = new Promise<ReplayResult>((resolve, reject) => {
+          resolveResult = resolve;
+          rejectResult = reject;
+        });
         settled.catch(() => {});
         const timer = setTimeout(() => {
           rejectResult(new Error("[replay] headless browser replay timed out after 60000ms"));
         }, 60_000);
+        const abort = () => rejectResult(new Error("[replay] cancelled"));
+        signal.addEventListener("abort", abort, { once: true });
 
         const server = Bun.serve({
           hostname: "127.0.0.1",
@@ -178,6 +145,7 @@ export function replayWeb(
                 },
               });
             }
+            if (path === "/_replay/inspection") return Response.json(inspection ?? null);
             if (path === "/_replay/recording") {
               const body =
                 bytes.buffer instanceof ArrayBuffer
@@ -194,7 +162,8 @@ export function replayWeb(
               try {
                 const payload = (await request.json()) as WebReplayPayload;
                 if (payload.ok) {
-                  resolveResult({ diverged: payload.diverged, summary: payload.summary });
+                  const { ok: _ok, ...result } = payload;
+                  resolveResult(result);
                 } else if (payload.code) {
                   const stripped = payload.error.replace(/^\[replay:[A-Z_]+\]\s*/, "");
                   rejectResult(new ReplayError(payload.code, stripped));
@@ -244,6 +213,7 @@ export function replayWeb(
           await view.navigate(`${server.url.origin}/`);
           return await settled;
         } finally {
+          signal.removeEventListener("abort", abort);
           clearTimeout(timer);
           view?.close();
           await server.stop(true);

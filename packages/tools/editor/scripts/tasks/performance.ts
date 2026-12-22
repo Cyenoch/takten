@@ -65,19 +65,15 @@ function findTallestBar(): { readonly x: number; readonly y: number } {
   };
 }
 
-/** Parses `step / end steps` from the top play bar. */
+/** The elapsed step and retained end of the viewport timeline. */
 async function readStep(
   page: TestEditor["page"],
 ): Promise<{ readonly step: number; readonly end: number }> {
-  const text = await page.evaluate(
-    () =>
-      [...document.querySelectorAll<HTMLElement>("header span")]
-        .map((el) => el.innerText.trim())
-        .find((s) => /^\d+\s*\/\s*\d+\s*steps$/.test(s)) ?? "",
-  );
-  const match = /^(\d+)\s*\/\s*(\d+)\s*steps$/.exec(text);
-  if (!match) throw new Error(`no step counter in header (saw "${text}")`);
-  return { step: Number(match[1]), end: Number(match[2]) };
+  return page.evaluate(() => {
+    const slider = document.querySelector<HTMLInputElement>("[data-play-scrubber] input");
+    if (!slider) throw new Error("Missing playback timeline");
+    return { step: slider.valueAsNumber, end: Number(slider.max) };
+  });
 }
 
 /** Tasks for the performance panel, display menu, and console step jump. */
@@ -173,18 +169,11 @@ export function tasks(person: Person): readonly Task[] {
           await p.click(bar);
           await Bun.sleep(400);
 
-          const headerStatus = await p.evaluate(
-            () =>
-              document.querySelector<HTMLElement>("header [role=status]")?.innerText.trim() ?? "",
+          const phase = await p.evaluate(
+            () => document.querySelector<HTMLElement>("[data-play-status]")?.dataset.playLifecycle,
           );
-          // Pause status is in header; check the pause state explicitly.
-          const paused = await p.evaluate(() =>
-            [...document.querySelectorAll<HTMLElement>("header [role=status]")]
-              .map((el) => el.innerText.trim())
-              .some((s) => s === "Paused"),
-          );
-          if (!paused)
-            throw new Error(`game did not pause after clicking bar (status "${headerStatus}")`);
+          if (phase !== "history" && phase !== "live-paused")
+            throw new Error(`Expected a paused game, got ${phase}`);
 
           const atSpike = await readStep(p);
           const selectedStep = await p.evaluate(

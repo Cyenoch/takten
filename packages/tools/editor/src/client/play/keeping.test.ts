@@ -443,6 +443,11 @@ test("R-14: stable EntityRef (spawnerSceneId, spawnStep, spawnOrdinal) and retro
   expect(app.world.get(resolvedStep6, Transform2D).x).toBe(777);
   expect(spawnedName(resolvedStep6, app.world)).toBe(keyStep6);
 
+  runEdits.deleteInitialEntity({ file: "scenes/r14.scene", entity: "spawner" });
+  expect(timeline.overrideSteps()).toEqual([]);
+  expect(editsStore.state.list.some((edit) => edit.entity === keyStep6)).toBeFalse();
+  expect(resolveEntityByRef(app.world, refStep6!)).toBeUndefined();
+
   // WriteBack translates into exact @takten/commands transaction (entity.create / component.set / entity.delete).
   const sentCommands: CommandCall[] = [];
   const editor = {

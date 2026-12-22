@@ -119,6 +119,8 @@ export type ShellMessage = typeof ShellMessage.Type;
 /** Narrow allowlist of host messages a sandboxed `lockedWindow` editor page may emit via `__electrobunSendToHost`. */
 export const LockedPageHostMessage = Schema.TaggedUnion({
   OpenLauncher: {},
+  WorkspaceReady: {},
+  ShowWorkspace: {},
   StartWindowDrag: {
     mouseDownTimestamp: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
     clickCount: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8 }))),

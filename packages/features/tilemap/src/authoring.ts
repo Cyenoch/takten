@@ -1,11 +1,12 @@
-import type { Command, DataKind } from "@takten/commands";
+import type { DataKind } from "@takten/commands";
 import { MAX_AREAS } from "@takten/navigation";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
-import { TileFocus, TileLayer, TileNavigation } from "./index";
+import { TileFocus, TileLayer, TileNavigation, type TilemapGenerators } from "./index";
 
 import { applyMapRules, paintTiles } from "./editing/commands";
+import { generatedMapEditing } from "./editing/conversion";
 import { addTileLayerCommand, createMapCommand, createTilesetCommand } from "./editing/create";
 import { tilemapKind as baseTilemapKind, tilesetKind as baseTilesetKind } from "./editing/kinds";
 import { deleteTileLayer, moveTileLayer } from "./editing/layers";
@@ -15,30 +16,36 @@ export { addTileLayerCommand, createMapCommand, createTilesetCommand } from "./e
 export { deleteTileLayer, moveTileLayer } from "./editing/layers";
 
 /** Makes tile sets editable, with `tilemap.createTileset`: list it in `dataKinds` of `src/authoring.ts`. */
-export const tilesetKind: DataKind = {
+export const tilesetKind = {
   ...baseTilesetKind,
   commands: [createTilesetCommand],
-};
+} satisfies DataKind;
 
 /**
  * Makes map files editable, with the commands that need nothing but maps: list it in `dataKinds` of
  * `src/authoring.ts`. Layer moves and deletes also update the `TileLayer`s of scenes that show the map.
  */
-export const tilemapKind: DataKind = {
+export const tilemapKind = {
   ...baseTilemapKind,
   commands: [paintTiles, moveTileLayer, deleteTileLayer],
-};
+} satisfies DataKind;
+
+/** Register in place of tilemapKind together with tilesetKind, using the runtime's generators. */
+export function tilemapKindWithGenerators(generators: TilemapGenerators) {
+  const { previewGeneratedMap, convert } = generatedMapEditing(generators);
+  return {
+    ...tilemapKind,
+    previewGeneratedMap,
+    commands: [...tilemapKind.commands, convert],
+  };
+}
 
 /**
  * Commands that need more than map files: `tilemap.createMap` and `tilemap.addLayer` place a `"tilemap/layer"` entity
  * in a scene, `tilemap.applyRules` reads tile sets. List them in `commands` of `src/authoring.ts`; the tools refuse the
  * project if it lacks `authoring`, `tilemapKind` or `tilesetKind`.
  */
-export const tilemapCommands: readonly Command[] = [
-  createMapCommand,
-  addTileLayerCommand,
-  applyMapRules,
-];
+export const tilemapCommands = [createMapCommand, addTileLayerCommand, applyMapRules];
 
 export const authoring = defineBuiltinAuthoring({
   // What the plugins derive from a layer, and the mark that `feedNavigation` leaves on it.

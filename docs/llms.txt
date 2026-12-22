@@ -2,6 +2,8 @@
 
 > Components are what scenes and prefabs consist of. Commands are the only way to change those files. Do not read generated `.takten/scene.schema.json` or `.takten/documents.ts` directly (they are large files for editor completion and TypeScript checking); use this `llms.txt` index and the MCP tools (`components`, `list`, `read`, `edit`) instead.
 
+For project-specific sources, commands and launch targets, run `takten docs` in the game project and open `.takten/docs/llms.txt`.
+
 ## Commands
 
 - [Sample project](commands/sample-project.md): The files the examples work on.

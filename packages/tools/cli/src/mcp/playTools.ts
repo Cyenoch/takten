@@ -1,9 +1,15 @@
-import { PlayedGame } from "@takten/build";
+import { PlayedGame, type ProjectSnapshot } from "@takten/build";
 import type { ToolHost } from "@takten/tools-host";
 import { Effect, Schema } from "effect";
 
+import { openSnapshot, runFields, runReceipt, snapshotFields, sourceHelp } from "../snapshot";
+import { sceneInput } from "../sceneSelection";
 import { ScopedRuns } from "./openRuns";
-import { defineTool, json, png, text, type McpTool } from "./server";
+import { defineTool, structured, png, text, type McpTool } from "./server";
+
+type ActiveRun = ProjectSnapshot & { readonly game: PlayedGame };
+
+const stateFields = { ...runFields, step: Schema.Int, hash: Schema.String };
 
 const IDLE_MS = 10 * 60_000;
 
@@ -17,21 +23,18 @@ const step = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 /** How an agent plays the game itself. Returns the tools, and how to end what is still open. */
 export function playTools(host: ToolHost): {
   tools: McpTool[];
-  getRun(name: string): Effect.Effect<PlayedGame, Error>;
+  getRun(name: string): Effect.Effect<ActiveRun, Error>;
   close(): Effect.Effect<void, unknown>;
 } {
-  const runs = new ScopedRuns<PlayedGame>(IDLE_MS);
+  const runs = new ScopedRuns<ActiveRun>(IDLE_MS);
   const tools = [
     defineTool(
       "run_start",
-      "Starts the game as it is on disk now (call save first if edits are not saved yet) and returns a handle. It stands still until run_frames. Later changes of files need a new run.",
+      "Starts the game and returns a handle pinned to its initial snapshot until run_close. Advance with run_frames. " +
+        sourceHelp,
       Schema.Struct({
-        scene: Schema.optionalKey(
-          Schema.String.annotate({
-            description:
-              "Begins to play there, in games that can skip their title. Default: like a player, in startScene",
-          }),
-        ),
+        ...snapshotFields,
+        scene: sceneInput,
         seed,
         width: side
           .annotate({ default: 1280 })
@@ -42,16 +45,24 @@ export function playTools(host: ToolHost): {
       }),
       (options) =>
         Effect.gen(function* () {
-          let first: unknown;
           const name = yield* runs.start(
             Effect.gen(function* () {
-              const { game, state } = yield* PlayedGame.open(host, options);
-              first = state;
-              return game;
+              const view = yield* openSnapshot(host, options);
+              const { game } = yield* PlayedGame.open(view.host, options);
+              return {
+                ...view,
+                game,
+                receipt: {
+                  ...runReceipt(view.receipt, "web-dev", options.seed),
+                  launch: game.state.launch,
+                },
+              };
             }),
           );
-          return json({ run: name, ...(first as object) });
+          const { game, receipt } = yield* runs.get(name);
+          return structured({ run: name, ...receipt, ...game.state });
         }),
+      Schema.Struct({ ...stateFields, run }),
     ),
     defineTool(
       "run_frames",
@@ -81,13 +92,14 @@ export function playTools(host: ToolHost): {
       }),
       ({ run: name, frames, ...input }) =>
         Effect.gen(function* () {
-          const active = yield* runs.get(name);
+          const { game, receipt } = yield* runs.get(name);
           const result = yield* Effect.tryPromise({
-            try: () => active.frames(input, frames),
+            try: () => game.frames(input, frames),
             catch: (error) => error,
           });
-          return json(result);
+          return structured({ ...receipt, ...result });
         }),
+      Schema.Struct({ ...stateFields }),
     ),
     defineTool(
       "run_entities",
@@ -110,13 +122,14 @@ export function playTools(host: ToolHost): {
       }),
       ({ run: name, ...query }) =>
         Effect.gen(function* () {
-          const active = yield* runs.get(name);
+          const { game, receipt } = yield* runs.get(name);
           const result = yield* Effect.tryPromise({
-            try: () => active.entities(query),
+            try: () => game.entities(query),
             catch: (error) => error,
           });
-          return json(result);
+          return structured({ ...receipt, ...result });
         }),
+      Schema.Struct({ ...runFields, entities: Schema.Array(Schema.Unknown), total: Schema.Int }),
     ),
     defineTool(
       "run_picture",
@@ -124,13 +137,17 @@ export function playTools(host: ToolHost): {
       Schema.Struct({ run }),
       ({ run: name }) =>
         Effect.gen(function* () {
-          const active = yield* runs.get(name);
+          const { game, receipt } = yield* runs.get(name);
           const bytes = yield* Effect.tryPromise({
-            try: () => active.picture(),
+            try: () => game.picture(),
             catch: (error) => error,
           });
-          return png(bytes);
+          return [
+            ...png(bytes),
+            ...structured({ ...receipt, step: game.state.step, hash: game.state.hash }),
+          ];
         }),
+      Schema.Struct({ ...stateFields }),
     ),
     defineTool(
       "run_back",
@@ -138,13 +155,14 @@ export function playTools(host: ToolHost): {
       Schema.Struct({ run, step }),
       ({ run: name, step: to }) =>
         Effect.gen(function* () {
-          const active = yield* runs.get(name);
+          const { game, receipt } = yield* runs.get(name);
           const result = yield* Effect.tryPromise({
-            try: () => active.goTo(to),
+            try: () => game.goTo(to),
             catch: (error) => error,
           });
-          return json(result);
+          return structured({ ...receipt, ...result });
         }),
+      Schema.Struct({ ...stateFields }),
     ),
     defineTool("run_close", "Ends a run.", Schema.Struct({ run }), ({ run: name }) =>
       Effect.gen(function* () {

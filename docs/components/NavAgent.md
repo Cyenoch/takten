@@ -20,32 +20,32 @@ read as world coordinates.
 - `status`: one of `"arrived"`, `"idle"`, `"link"` (Crossing a link), `"moving"`, `"unreachable"`. Default: `"idle"`. `NAV_IDLE`, `NAV_MOVING`, `NAV_ARRIVED`, `NAV_UNREACHABLE` or `NAV_LINK`.
 - `partial` (Goes as near as possible): true or false. Default: `true`. With no way to the goal: walk to the closest point there is a way to, instead of waiting.
 - `moveTransform` (Moves the entity itself): true or false. Default: `true`. Off: only `vx` / `vy` are written. `navigationPhysics2d` moves bodies and characters with them, or do it yourself. Then set a `stopDistance`.
-- `vx` (Velocity X): number in px/s. Default: `0`. Only systems write it. Velocity of this step, in world units per second.
-- `vy` (Velocity Y): number in px/s. Default: `0`. Only systems write it.
-- `driven`: true or false. Default: `false`. Only systems write it. `navigationPhysics2d` moves its body, which has to stop when the agent does.
-- `link` (Link being crossed): id of an entity, or null. Default: `null`. Only systems write it. The link it is crossing, and where that ends. When the link goes, the agent looks for a way from where it is.
-- `linkX`: number. Default: `0`. Only systems write it.
-- `linkY`: number. Default: `0`. Only systems write it.
-- `linkManual`: true or false. Default: `false`. Only systems write it.
-- `cornerX`: object with up to 8 items in the order of their keys, each: number. Default: empty. Only systems write it. Path points before the end. `cornerLink` is the link that leads to a point.
-- `cornerY`: object with up to 8 items in the order of their keys, each: number. Default: empty. Only systems write it.
-- `cornerLink`: object with up to 8 items in the order of their keys, each: id of an entity, or null. Default: empty. Only systems write it.
-- `cornerCount`: integer from 0 to 255. Default: `0`. Only systems write it.
-- `corner`: integer from 0 to 255. Default: `0`. Only systems write it. Point it is walking to; `cornerCount` means the end.
-- `pathPartial`: true or false. Default: `false`. Only systems write it. The path ends at (endX, endY) because the goal cannot be reached.
-- `pathCut`: true or false. Default: `false`. Only systems write it. The path was longer than an agent remembers: search again at (endX, endY).
-- `endX`: number. Default: `0`. Only systems write it.
-- `endY`: number. Default: `0`. Only systems write it.
-- `pathNone`: true or false. Default: `true`. Only systems write it. There is no path: the last search found none, or there was no search.
-- `pathLeft`: number. Default: `0`. Only systems write it. Cost from (endX, endY) to the goal, for a path that was cut.
-- `searchAt`: integer of at least 0. Default: `0`. Only systems write it. Step in which to search again, or 0. Later when it can wait.
-- `pathStart`: number. Default: `-1`. Only systems write it. What the last search was for: start cell, goal and body.
-- `pathGoalX`: number. Default: `0`. Only systems write it.
-- `pathGoalY`: number. Default: `0`. Only systems write it.
-- `pathLayers`: integer of at least 0. Default: `0`. Only systems write it.
-- `pathRadius`: number. Default: `0`. Only systems write it.
-- `flowNode`: number. Default: `-1`. Only has an effect if `mode` is `"flow"`. Only systems write it. Mesh point it is walking to in `NAV_FLOW` mode.
-- `flowing`: true or false. Default: `false`. Only has an effect if `mode` is `"flow"`. Only systems write it. It follows a flow field, straight to (endX, endY).
+- `vx` (Velocity X): number in px/s. Default: `0`. System state. Read only. Velocity of this step, in world units per second.
+- `vy` (Velocity Y): number in px/s. Default: `0`. System state. Read only.
+- `driven`: true or false. Default: `false`. System state. Read only. `navigationPhysics2d` moves its body, which has to stop when the agent does.
+- `link` (Link being crossed): id of an entity, or null. Default: `null`. System state. Read only. The link it is crossing, and where that ends. When the link goes, the agent looks for a way from where it is.
+- `linkX`: number. Default: `0`. System state. Read only.
+- `linkY`: number. Default: `0`. System state. Read only.
+- `linkManual`: true or false. Default: `false`. System state. Read only.
+- `cornerX`: object with up to 8 items in the order of their keys, each: number. Default: empty. System state. Read only. Path points before the end. `cornerLink` is the link that leads to a point.
+- `cornerY`: object with up to 8 items in the order of their keys, each: number. Default: empty. System state. Read only.
+- `cornerLink`: object with up to 8 items in the order of their keys, each: id of an entity, or null. Default: empty. System state. Read only.
+- `cornerCount`: integer from 0 to 255. Default: `0`. System state. Read only.
+- `corner`: integer from 0 to 255. Default: `0`. System state. Read only. Point it is walking to; `cornerCount` means the end.
+- `pathPartial`: true or false. Default: `false`. System state. Read only. The path ends at (endX, endY) because the goal cannot be reached.
+- `pathCut`: true or false. Default: `false`. System state. Read only. The path was longer than an agent remembers: search again at (endX, endY).
+- `endX`: number. Default: `0`. System state. Read only.
+- `endY`: number. Default: `0`. System state. Read only.
+- `pathNone`: true or false. Default: `true`. System state. Read only. There is no path: the last search found none, or there was no search.
+- `pathLeft`: number. Default: `0`. System state. Read only. Cost from (endX, endY) to the goal, for a path that was cut.
+- `searchAt`: integer of at least 0. Default: `0`. System state. Read only. Step in which to search again, or 0. Later when it can wait.
+- `pathStart`: number. Default: `-1`. System state. Read only. What the last search was for: start cell, goal and body.
+- `pathGoalX`: number. Default: `0`. System state. Read only.
+- `pathGoalY`: number. Default: `0`. System state. Read only.
+- `pathLayers`: integer of at least 0. Default: `0`. System state. Read only.
+- `pathRadius`: number. Default: `0`. System state. Read only.
+- `flowNode`: number. Default: `-1`. Only has an effect if `mode` is `"flow"`. System state. Read only. Mesh point it is walking to in `NAV_FLOW` mode.
+- `flowing`: true or false. Default: `false`. Only has an effect if `mode` is `"flow"`. System state. Read only. It follows a flow field, straight to (endX, endY).
 
 ## Example
 

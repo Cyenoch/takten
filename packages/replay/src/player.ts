@@ -34,7 +34,7 @@ export interface ReplayOptions {
   readonly contentHash: string;
   readonly codeHash: string;
   /**
-   * Step hooks that write live input, turned off for good.
+   * Step hooks that write live input, suspended until this player is disposed.
    * When omitted, defaults to `DEFAULT_INPUT_HOOKS` (`["input.sample", "scenes.sample"]`) and disables each default
    * hook only if registered on the App; passing an explicit list disables those exact hooks and throws if any named
    * hook is missing.
@@ -53,6 +53,12 @@ export interface ReplayOptions {
   readonly reference?: App;
   /** Snapshots for `seek`, possibly filled by an earlier player. */
   readonly checkpoints?: ReplayCheckpoints;
+  /** Set to false when a host publishes movement from before the player's initial restore. */
+  readonly notifySeek?: boolean;
+  /** Apply recorded effects once, after initial preparation or a step and before hashing and caching. */
+  readonly onBoundary?: (step: number) => void;
+  /** Effective evidence for a patched run. Undefined indicates an uncovered boundary. */
+  readonly expectedHash?: (step: number) => number | undefined;
 }
 
 /**
@@ -359,12 +365,38 @@ export class ReplayCheckpoints {
     }
   }
 
-  private enforceBudget(): void {
-    if (this.byteLength <= this.maxBytes) return;
+  /** Retain the dormant source and share immutable snapshots with its independently evictable attempt. */
+  fork(reservedBytes: number): ReplayCheckpoints {
+    if (!this.sameBeginning || reservedBytes < 0 || reservedBytes > this.maxBytes)
+      throw new RangeError("[replay] insufficient checkpoint budget for an attempt");
+    const available = this.maxBytes - reservedBytes;
+    this.enforceBudget(Math.floor(available / 2));
+    const attempt = new ReplayCheckpoints({
+      sameBeginning: true,
+      maxBytes: available - this.byteLength,
+      hotCapacity: this.hotCapacity,
+      recentWindowSteps: this.recentWindowSteps,
+      archiveIntervalSteps: this.archiveIntervalSteps,
+      now: this.clockNow,
+    });
+    for (const [step, entry] of this.hot) attempt.hot.set(step, entry);
+    for (const [step, entry] of this.dense) attempt.dense.set(step, entry);
+    for (const [step, entry] of this.archive) attempt.archive.set(step, entry);
+    attempt.hotBytes = this.hotBytes;
+    attempt.denseBytes = this.denseBytes;
+    attempt.archiveBytes = this.archiveBytes;
+    attempt.anchorFirstStep = this.anchorFirstStep;
+    attempt.lastDenseStep = this.lastDenseStep;
+    attempt.lastArchivedStep = this.lastArchivedStep;
+    return attempt;
+  }
+
+  private enforceBudget(limit = this.maxBytes): void {
+    if (this.byteLength <= limit) return;
 
     // Evict non-coarse L2 entries first, preserving the earliest anchor step.
     for (const [step, entry] of this.archive) {
-      if (this.byteLength <= this.maxBytes) return;
+      if (this.byteLength <= limit) return;
       if (step === this.anchorFirstStep) continue;
       if (step % COARSE_ANCHOR_STEPS === 0) continue;
       this.archive.delete(step);
@@ -372,27 +404,27 @@ export class ReplayCheckpoints {
     }
     // Evict remaining L2 entries except anchorFirstStep if still over budget.
     for (const [step, entry] of this.archive) {
-      if (this.byteLength <= this.maxBytes) return;
+      if (this.byteLength <= limit) return;
       if (step === this.anchorFirstStep) continue;
       this.archive.delete(step);
       this.archiveBytes -= entry.state.packed.byteLength;
     }
     // Evict oldest L1 entries if still over budget.
     for (const [step, entry] of this.dense) {
-      if (this.byteLength <= this.maxBytes) return;
+      if (this.byteLength <= limit) return;
       this.dense.delete(step);
       this.denseBytes -= entry.bytes.byteLength;
       this.promoteToArchive(step, entry);
     }
     // Evict oldest L0 hot entries so L0 + L1 + L2 strictly respects maxBytes even on large Arenas.
     for (const [step, entry] of this.hot) {
-      if (this.byteLength <= this.maxBytes) return;
+      if (this.byteLength <= limit) return;
       this.hot.delete(step);
       this.hotBytes -= entry.bytes.byteLength;
     }
     // Finally, if even anchorFirstStep in L2 exceeds maxBytes, evict it (ReplayPlayer retains `this.start`).
     for (const [step, entry] of this.archive) {
-      if (this.byteLength <= this.maxBytes) return;
+      if (this.byteLength <= limit) return;
       this.archive.delete(step);
       this.archiveBytes -= entry.state.packed.byteLength;
     }
@@ -472,21 +504,23 @@ function hashSteps(recording: Recording): number {
   return hash;
 }
 
-/** Disables default live-input hooks if registered, or enforces every explicitly requested hook name. */
-function disableInputHooks(app: App, inputHooks: readonly string[] | undefined): void {
-  if (inputHooks !== undefined) {
-    for (const hook of inputHooks) app.setStepHookEnabled(hook, false);
-    return;
-  }
-  for (const hook of DEFAULT_INPUT_HOOKS) {
-    try {
-      app.setStepHookEnabled(hook, false);
-    } catch (error) {
-      if (!(error instanceof Error && error.message === `[app] no step hook named "${hook}"`)) {
-        throw error;
-      }
+/** Validate the whole selection before suspending any live sampler on either App. */
+export function suspendInputHooks(
+  app: App,
+  inputHooks?: readonly string[],
+  reference?: App,
+): () => void {
+  const targets: [App, string][] = [];
+  for (const target of reference ? [app, reference] : [app]) {
+    for (const name of inputHooks ?? DEFAULT_INPUT_HOOKS) {
+      if (target.stepHookEnabled(name) !== undefined) targets.push([target, name]);
+      else if (inputHooks) throw new Error(`[app] no step hook named "${name}"`);
     }
   }
+  const releases = targets.map(([target, name]) => target.suspendStepHook(name));
+  return () => {
+    for (const release of releases) release();
+  };
 }
 
 /** Checks that `app` can replay `recording`, and puts it where that starts. */
@@ -552,6 +586,7 @@ export class ReplayPlayer {
   private readonly initialDivergence: Divergence | null;
   private firstDivergence: Divergence | null;
   private referenceActive: boolean;
+  private readonly releaseInput: () => void;
 
   constructor(
     private readonly app: App,
@@ -562,31 +597,41 @@ export class ReplayPlayer {
     this.recording = recording;
     this.contentChanged = options.contentHash !== recording.contentHash;
     this.codeChanged = options.codeHash !== recording.codeHash;
-    // The reference only runs along; its log would repeat every line.
-    if (reference) logStepsFrom(reference, Infinity);
-    const activeInputs = prepare(app, recording, inputs, strictInputs);
-    disableInputHooks(app, options.inputHooks);
-    if (reference) {
-      prepare(reference, recording, inputs, strictInputs);
-      disableInputHooks(reference, options.inputHooks);
+    this.releaseInput = suspendInputHooks(app, options.inputHooks, reference);
+    try {
+      // The reference only runs along; its log would repeat every line.
+      if (reference) logStepsFrom(reference, Infinity);
+      const activeInputs = prepare(app, recording, inputs, strictInputs);
+      if (reference) {
+        prepare(reference, recording, inputs, strictInputs);
+      }
+      this.activeInputs = activeInputs;
+      this.checkpointKey = JSON.stringify([
+        options.contentHash,
+        options.codeHash,
+        recording.layoutHash,
+        recording.seed,
+        recording.stepRate,
+        recording.firstStep,
+        recording.steps.length,
+        hashSteps(recording),
+      ]);
+      checkpoints?.claim(this.checkpointKey);
+      options.onBoundary?.(recording.firstStep);
+      this.start = app.world.snapshot();
+      this.startSandbox = captureSandbox(app);
+      this.referenceActive = reference !== undefined;
+      this.initialDivergence = this.compare(recording.firstStep - 1, recording.initialHash);
+      this.firstDivergence = this.initialDivergence;
+    } catch (error) {
+      this.dispose();
+      throw error;
     }
-    this.activeInputs = activeInputs;
-    this.checkpointKey = JSON.stringify([
-      options.contentHash,
-      options.codeHash,
-      recording.layoutHash,
-      recording.seed,
-      recording.stepRate,
-      recording.firstStep,
-      recording.steps.length,
-      hashSteps(recording),
-    ]);
-    checkpoints?.claim(this.checkpointKey);
-    this.start = app.world.snapshot();
-    this.startSandbox = captureSandbox(app);
-    this.referenceActive = reference !== undefined;
-    this.initialDivergence = this.compare(recording.firstStep - 1, recording.initialHash);
-    this.firstDivergence = this.initialDivergence;
+  }
+
+  /** Release this player's input suspension once playback or inspection is over. */
+  dispose(): void {
+    this.releaseInput();
   }
 
   /** `app.stepIndex`, from `recording.firstStep` to `end`. */
@@ -621,6 +666,7 @@ export class ReplayPlayer {
     checkpoints?.capture(this.checkpointKey, this.app, this.firstDivergence, { captureHot });
     const t0 = checkpoints ? checkpoints.nowMs() : 0;
     this.advance(this.app, recorded.input);
+    this.options.onBoundary?.(this.position);
     if (checkpoints) {
       checkpoints.observeStepMs(checkpoints.nowMs() - t0);
     }
@@ -657,7 +703,7 @@ export class ReplayPlayer {
       step < prevPosition || prevPosition > hotFrom,
     );
     this.replayTo(step, warmWindow > 0 ? hotFrom : Infinity, Infinity);
-    this.app.notifyTimelineSeek(step - prevPosition);
+    this.notifySeek(prevPosition);
   }
 
   /**
@@ -671,8 +717,14 @@ export class ReplayPlayer {
     if (step === prevPosition || this.restoreHot(step, prevPosition)) return true;
     this.restoreBefore(step, step < prevPosition);
     this.replayTo(step, Infinity, budgetMs);
-    if (this.position !== prevPosition) this.app.notifyTimelineSeek(this.position - prevPosition);
+    this.notifySeek(prevPosition);
     return this.position === step;
+  }
+
+  private notifySeek(from: number): void {
+    if (this.options.notifySeek !== false && this.position !== from) {
+      this.app.notifyTimelineSeek(this.position - from);
+    }
   }
 
   private checkRange(step: number): void {
@@ -688,14 +740,19 @@ export class ReplayPlayer {
     const hot = this.options.checkpoints?.getHot(this.checkpointKey, step) ?? null;
     if (!hot) return false;
     this.restore(hot.bytes, hot.divergence, hot.sandbox);
-    this.app.notifyTimelineSeek(step - prevPosition);
+    this.notifySeek(prevPosition);
     return true;
   }
 
   /** Jumps to the latest checkpoint up to `step`. Without `back`, only when that is ahead of where the App is. */
   private restoreBefore(step: number, back: boolean): void {
     const checkpoint = this.options.checkpoints?.latest(this.checkpointKey, step) ?? null;
-    if (checkpoint && (back || checkpoint.step > this.position)) {
+    // A rolling recorder can evict inputs while its shared cache still holds older snapshots.
+    if (
+      checkpoint &&
+      checkpoint.step >= this.recording.firstStep &&
+      (back || checkpoint.step > this.position)
+    ) {
       this.restore(checkpoint.bytes, checkpoint.divergence, checkpoint.sandbox);
     } else if (back) {
       this.restore(this.start, this.initialDivergence, this.startSandbox);
@@ -711,7 +768,11 @@ export class ReplayPlayer {
         checkpoints?.captureHot(this.checkpointKey, this.app, this.firstDivergence);
       }
       while (this.position < step) {
-        this.stepInternal(this.position + 1 >= hotFrom);
+        if (!this.stepInternal(this.position + 1 >= hotFrom)) {
+          throw new RangeError(
+            `[replay] missing input at step ${this.position} while seeking to ${step}`,
+          );
+        }
         if (budgetMs !== Infinity && defaultClockNow() - startedAt >= budgetMs) return;
       }
     });
@@ -722,7 +783,11 @@ export class ReplayPlayer {
     app.step();
   }
 
-  private compare(step: number, expectedHash: number): Divergence | null {
+  private compare(step: number, recordedHash: number): Divergence | null {
+    const expectedHash = this.options.expectedHash
+      ? this.options.expectedHash(step + 1)
+      : recordedHash;
+    if (expectedHash === undefined) return null;
     const actualHash = this.app.world.stateHash();
     if (actualHash === expectedHash) return null;
     const { reference } = this.options;

@@ -49,6 +49,7 @@ import {
 } from "./data";
 import { Draft, ResolveCache } from "./draft";
 import { CommandError } from "./errors";
+import { compareImpact, type EditImpact, type ImpactOptions } from "./impact";
 import {
   applyMoves,
   invertMoves,
@@ -67,6 +68,7 @@ import {
   type DocumentOp,
 } from "./ops";
 import { authoredOps, diskEditsAfterSave } from "./refOrigins";
+import { planPlacements } from "./placements";
 import { dependentsOf } from "./rename";
 import { builtinCommands, FILE_COMMANDS } from "./table";
 
@@ -241,6 +243,7 @@ export interface DryRunEntityImpact {
 }
 
 export interface DryRunReport {
+  readonly impact?: EditImpact;
   readonly changed: boolean;
   readonly ops: readonly DocumentOp[];
   readonly moves: readonly FileMove[];
@@ -547,7 +550,7 @@ export class EditSession {
   dryRunBatch(
     commands: readonly CommandCall[],
     source: Source,
-    options?: RunOptions,
+    options?: RunOptions & { readonly impact?: ImpactOptions | false },
   ): DryRunReport {
     this.assertNoTransaction();
     const idempotency = this.resolveIdempotency(commands, options, false);
@@ -568,12 +571,24 @@ export class EditSession {
         message: "dryRunBatch requires at least one command",
       });
     }
-    const evaluated = this.evaluateBatch(commands, source);
+    const renames: Array<(file: string, id: string) => string> = [];
+    const evaluated = this.evaluateBatch(commands, source, (map) => renames.push(map));
     if (!isFromDisk(source) && this.disk && evaluated.diskMoves.length > 0) {
       assertNotSaved(this.disk, this, evaluated.diskMoves);
       readVersions(this.disk, evaluated.diskMoves);
     }
-    return this.buildDryRunReport(evaluated.ops, evaluated.moves, evaluated.diskMoves);
+    const report = this.buildDryRunReport(evaluated.ops, evaluated.moves, evaluated.diskMoves);
+    if (options?.impact === false) return report;
+    const impact = compareImpact({
+      before: this.documents,
+      after: evaluated.files.documents,
+      registry: this.registry,
+      files: report.affectedFiles,
+      previous: pathsAfter(invertMoves(report.moves)),
+      rename: (file, id) => renames.reduce((value, map) => map(file, value), id),
+      ...options?.impact,
+    });
+    return { ...report, impact };
   }
 
   /** Runs one or more commands atomically as a single undo step, with optional `idempotencyKey`. */
@@ -803,6 +818,7 @@ export class EditSession {
           txAllowedTargets,
         );
         if (!isFromDisk(source)) {
+          this.assertLinks(before.documents, this.current.documents);
           this.assertTargetsRemovable(
             `cannot commit "${label}"`,
             before,
@@ -1736,6 +1752,7 @@ export class EditSession {
     input: unknown,
     source: Source,
     checkTargetsRemovable: boolean,
+    trackRename?: Draft["trackRename"],
   ): {
     call: CommandCall;
     moves: readonly FileMove[];
@@ -1755,7 +1772,7 @@ export class EditSession {
       onExcessProperty: "error",
     });
     if (Result.isFailure(parsed)) {
-      throw formatCommandInputError(name, parsed.failure.issue);
+      throw formatCommandInputError(name, parsed.failure.issue, input);
     }
     // The log keeps the caller's original JSON input so `replayLog` parses it once and later mutations do not touch it.
     const call: CommandCall = {
@@ -1770,6 +1787,7 @@ export class EditSession {
       this.kindOf,
       this.assetsDir,
       isFromDisk(source) ? null : this.disk,
+      trackRename,
     );
     try {
       command.apply(draft, parsed.success);
@@ -1802,6 +1820,7 @@ export class EditSession {
       if (!isFromDisk(source)) {
         this.assertDeletable(`cannot run ${name}`, base, files, moves);
         if (checkTargetsRemovable) {
+          this.assertLinks(base.documents, documents, moves);
           this.assertTargetsRemovable(
             `cannot run ${name}`,
             base,
@@ -1841,10 +1860,37 @@ export class EditSession {
     }
   }
 
-  private evaluateBatch(commands: readonly CommandCall[], source: Source) {
+  /** Prepare a conservative batch without touching the session or undo history. */
+  planScript(
+    calls: readonly CommandCall[],
+    source: Source,
+    replace: readonly { readonly file: string; readonly entity: string }[],
+  ): ReturnType<typeof planPlacements> {
+    this.assertNoTransaction();
+    return planPlacements(
+      this.registry,
+      this.current,
+      calls,
+      replace,
+      (files, { name, input }) => this.evaluateOn(files, name, input, source, false).files,
+    );
+  }
+
+  private evaluateBatch(
+    commands: readonly CommandCall[],
+    source: Source,
+    trackRename?: Draft["trackRename"],
+  ) {
     if (commands.length === 1) {
       const [only] = commands;
-      const single = this.evaluateOn(this.current, only!.name, only!.input, source, true);
+      const single = this.evaluateOn(
+        this.current,
+        only!.name,
+        only!.input,
+        source,
+        true,
+        trackRename,
+      );
       return { ...single, calls: [single.call] };
     }
     const fileCommand = commands.find(({ name }) => FILE_COMMANDS.has(name));
@@ -1859,7 +1905,7 @@ export class EditSession {
     const calls: CommandCall[] = [];
     const batchAllowedTargets = new Set<string>();
     for (const { name, input } of commands) {
-      const step = this.evaluateOn(working, name, input, source, false);
+      const step = this.evaluateOn(working, name, input, source, false, trackRename);
       if (step.moves.length > 0 || step.diskMoves.length > 0) {
         throw new CommandError({
           code: "NOT_ALLOWED",
@@ -1881,6 +1927,7 @@ export class EditSession {
       batchAllowedTargets,
     );
     if (!isFromDisk(source)) {
+      this.assertLinks(this.documents, working.documents);
       this.assertTargetsRemovable(
         "cannot run batch",
         this.current,
@@ -2062,6 +2109,43 @@ export class EditSession {
     };
   }
 
+  /** Validate dependent links only after the last edit, which may repair an intermediate removal. */
+  private assertLinks(
+    before: DocumentSet,
+    after: DocumentSet,
+    moves: readonly FileMove[] = [],
+  ): void {
+    const changed = new Set(changedFiles(before, after));
+    if (changed.size === 0) return;
+    // An external merge can retain orphaned overrides for manual repair. Only a change
+    // to their source prefab can invalidate an otherwise valid downstream link here.
+    const prefabs = new Set([...changed].filter((file) => documentKind(file) === "prefab"));
+    const files = prefabs.size ? dependentsOf([before, after], changed) : changed;
+    const problems = this.diagnose(after, files).filter(
+      (d) =>
+        d.severity === "error" ||
+        (prefabs.size > 0 && d.code.startsWith("orphan-")) ||
+        d.code === "dangling-reference",
+    );
+    if (problems.length === 0) return;
+    const moved = pathsAfter(moves);
+    const known = new Set(
+      this.diagnose(before, files).map((d) => diagnosticKey({ ...d, file: moved(d.file) })),
+    );
+    const issues = problems.filter((d) => {
+      const key = diagnosticKey(d);
+      if (known.has(key)) return false;
+      known.add(key);
+      return true;
+    });
+    if (issues.length)
+      throw new CommandError({
+        code: "INVALID_DOCUMENT",
+        message: new DocumentError({ issues }).message,
+        issues,
+      });
+  }
+
   /** Errors that were there before do not block other edits, even if a rename changes their wording. */
   private assertNoNewErrors(
     baseDocuments: DocumentSet,
@@ -2146,7 +2230,11 @@ export function replayLog(session: EditSession, log: readonly LogEntry[], as?: S
   }
 }
 
-function formatCommandInputError(name: string, issue: SchemaIssue.Issue): CommandError {
+function formatCommandInputError(
+  name: string,
+  issue: SchemaIssue.Issue,
+  input: unknown,
+): CommandError {
   const { issues } = SchemaIssue.makeFormatterStandardSchemaV1()(issue);
   const problems = issues.map((i) => {
     const path = (i.path ?? [])
@@ -2156,7 +2244,11 @@ function formatCommandInputError(name: string, issue: SchemaIssue.Issue): Comman
       .join(".");
     return `${path || "input"}: ${i.message}`;
   });
-  return new CommandError({ code: "INVALID_INPUT", message: `${name}: ${problems.join("; ")}` });
+  const location = isObject(input) && typeof input.file === "string" ? ` (${input.file})` : "";
+  return new CommandError({
+    code: "INVALID_INPUT",
+    message: `${name}: ${problems.join("; ")}${location}`,
+  });
 }
 
 /** Decodes command input strictly (`onExcessProperty: "error"`) in Effect, failing with `CommandError(INVALID_INPUT)`. */
@@ -2170,7 +2262,7 @@ export function decodeCommandInputEffect(
       errors: "all",
       onExcessProperty: "error",
     },
-  ).pipe(Effect.mapError((error) => formatCommandInputError(command.name, error.issue)));
+  ).pipe(Effect.mapError((error) => formatCommandInputError(command.name, error.issue, input)));
 }
 
 function captureCommandError<A>(thunk: () => A): Effect.Effect<A, CommandError> {

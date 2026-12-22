@@ -10,7 +10,6 @@ import {
   Row,
   ScrollFade,
   shared,
-  Tooltip,
   type IconSource,
 } from "../../ui";
 import { color, font, radius, size, space } from "../../ui/tokens.stylex";
@@ -128,14 +127,8 @@ const styles = stylex.create({
   mutedText: { color: color.muted },
   warningText: { color: color.warning },
   errorText: { color: color.error },
-  indicatorBtn: {
-    gap: space.s,
-    paddingInline: space.m,
-    fontSize: size.small,
-  },
   indicatorFailed: { color: color.error },
   indicatorStale: { color: color.warning },
-  indicatorRunning: { color: color.ink },
 });
 
 function formatTime(ms: number): string {
@@ -322,75 +315,29 @@ function TaskRow({
 /** Top-bar compact background task status indicator that focuses the bottom Tasks panel on click. */
 export function TasksIndicator() {
   const editor = useEditor();
-  const snapshot = useTasksSnapshot(editor.tasks);
-  const { tasks, runningCount, failedCount, staleCount } = snapshot;
-
-  const firstRunning = tasks.find((task) => task.status.kind === "running");
-  const firstFailed = tasks.find((task) => task.status.kind === "failed");
-  const firstStale = tasks.find((task) => task.status.kind === "stale");
-
-  if (failedCount > 0) {
-    const tooltip = firstFailed
-      ? `${t.tasks.title} · ${firstFailed.title}: ${summaryOf(firstFailed.status)}`
-      : t.tasks.failedCount(failedCount);
-    return (
-      <Tooltip text={tooltip}>
-        <Button
-          look="quiet"
-          style={[styles.indicatorBtn, styles.indicatorFailed]}
-          aria-label={tooltip}
-          onClick={() => editor.showPanel("tasks")}
-        >
-          <Icon name="problem" size={14} />
-          <span>{t.tasks.failedCount(failedCount)}</span>
-          <Badge tone="error">{failedCount}</Badge>
-        </Button>
-      </Tooltip>
-    );
-  }
-
-  if (runningCount > 0) {
-    const label =
-      runningCount === 1 && firstRunning ? firstRunning.title : t.tasks.runningCount(runningCount);
-    const tooltip = `${t.tasks.title} · ${label}`;
-    return (
-      <Tooltip text={tooltip}>
-        <Button
-          look="quiet"
-          style={[styles.indicatorBtn, styles.indicatorRunning]}
-          aria-label={tooltip}
-          onClick={() => editor.showPanel("tasks")}
-        >
-          <Icon name={SPINNER_ICON} size={14} style={styles.spinner} />
-          <span>{label}</span>
-        </Button>
-      </Tooltip>
-    );
-  }
-
-  if (staleCount > 0) {
-    const tooltip = firstStale
-      ? `${t.tasks.title} · ${firstStale.title}: ${summaryOf(firstStale.status)}`
+  const { tasks, runningCount, failedCount, staleCount } = useTasksSnapshot(editor.tasks);
+  const failed = tasks.find((task) => task.status.kind === "failed");
+  const running = tasks.find((task) => task.status.kind === "running");
+  const stale = tasks.find((task) => task.status.kind === "stale");
+  const task = failed ?? running ?? stale;
+  const count = failed
+    ? t.tasks.failedCount(failedCount)
+    : running
+      ? t.tasks.runningCount(runningCount)
       : t.tasks.staleCount(staleCount);
-    return (
-      <Tooltip text={tooltip}>
-        <Button
-          look="quiet"
-          style={[styles.indicatorBtn, styles.indicatorStale]}
-          aria-label={tooltip}
-          onClick={() => editor.showPanel("tasks")}
-        >
-          <Icon name="problem" size={14} />
-          <span>{t.tasks.staleCount(staleCount)}</span>
-        </Button>
-      </Tooltip>
-    );
-  }
-
+  const label = task
+    ? [t.tasks.title, count, task.title, summaryOf(task.status).split("\n")[0]]
+        .filter(Boolean)
+        .join(" · ")
+    : t.tasks.idleTooltip;
   return (
     <IconButton
-      icon={TASKS_ICON}
-      label={t.tasks.idleTooltip}
+      icon={!task ? TASKS_ICON : task === running ? SPINNER_ICON : "problem"}
+      style={[
+        failed && styles.indicatorFailed,
+        !failed && !running && stale && styles.indicatorStale,
+      ]}
+      label={label}
       onClick={() => editor.showPanel("tasks")}
     />
   );

@@ -43,6 +43,12 @@ export interface Recorder {
   readonly firstStep: number;
   /** Steps recorded up to where the World is now. */
   readonly length: number;
+  /** Last completed boundary, for tools observing the same step without hashing the World twice. */
+  readonly lastStepHash: number | undefined;
+  /** Shared input of the last completed step. Observers must treat these bytes as immutable. */
+  readonly lastStepInput: Uint8Array | undefined;
+  /** Captured input while a step is incomplete. Cleared by restore or successful completion. */
+  readonly pendingInput: Uint8Array | undefined;
   /** The recording up to now; call it between steps. Recording goes on. */
   recording(): Recording;
   /** The recording that ended when the World last jumped. Null if it never did, or went back to before the jump. */
@@ -92,9 +98,11 @@ export function createRecorder(options: RecorderOptions): Recorder {
   let startInput: Uint8Array = new Uint8Array(0);
   /** Input of the step that is running. */
   let input: Uint8Array = new Uint8Array(0);
+  let pendingInput: Uint8Array | undefined;
 
   // Tools restore several times in a row, so nothing is dropped before the next step.
   const onRestore = (world: World) => {
+    pendingInput = undefined;
     const { step } = world.resource(Time);
     const hash = world.stateHash();
     track = [last, ended].find((each) => each && wentThrough(each, step, hash)) ?? {
@@ -142,6 +150,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
 
   const endStep = ({ world, stepIndex }: App, of: Track) => {
     of.steps.push({ input, hash: world.stateHash() });
+    pendingInput = undefined;
     if (!keepSteps || !canRestore || (stepIndex - of.firstStep) % keepSteps !== 0) return;
     of.later.push({ step: stepIndex, bytes: world.snapshot(undefined, { canonicalNaN: false }) });
     const [next, after] = of.later;
@@ -178,6 +187,7 @@ export function createRecorder(options: RecorderOptions): Recorder {
       b.system(REPLAY_CAPTURE_PHASE, "replay.captureInput", ({ world }) => () => {
         const bytes = readInputs(world, activeInputs);
         if (!bytesEqual(input, bytes)) input = bytes;
+        pendingInput = input;
       });
     },
   };
@@ -196,8 +206,19 @@ export function createRecorder(options: RecorderOptions): Recorder {
     steps: steps.slice(),
   });
 
+  const lastStep = () =>
+    app && track ? track.steps[app.stepIndex - track.firstStep - 1] : undefined;
   return {
     plugin,
+    get pendingInput() {
+      return pendingInput?.slice();
+    },
+    get lastStepHash() {
+      return lastStep()?.hash;
+    },
+    get lastStepInput() {
+      return lastStep()?.input;
+    },
     get firstStep() {
       return track?.firstStep ?? 0;
     },

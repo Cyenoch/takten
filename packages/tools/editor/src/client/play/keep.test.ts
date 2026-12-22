@@ -11,7 +11,11 @@ import type { PlayEdit } from "./edits";
 import { isWanted, keepCommands, keepGroups, prefabClashes, type KeepGroup } from "./keep";
 import { WriteBack } from "./offer";
 
-const Health = defineComponent("Health", { hp: i32(10), speed: f32(1) });
+const Health = defineComponent("Health", {
+  hp: i32(10),
+  speed: f32(1),
+  hits: i32(0, { authoring: { role: "state", debug: true } }),
+});
 const Look = defineComponent("Look", { target: eid() });
 const registry = new ComponentRegistry().register(Transform2D).register(Health).register(Look);
 
@@ -88,6 +92,29 @@ const edit = (entity: string, component: string, field: string, value: JsonValue
   rewound: false,
 });
 const hpOf = (entity: string, value: number) => edit(entity, "Health", "hp", value);
+
+test("mixed promotion fails before writing, and an initial position survives a later step override", () => {
+  const { session, groups, editor } = project();
+  const position = edit("barrel", "Transform2D", "x", 17);
+  const changes = groups([
+    { ...position, scope: { kind: "retroactive-initial" } },
+    { ...position, value: 25, scope: { kind: "step-override", step: 2 } },
+    { ...edit("moth-1/body", "Health", "hits", 7), scope: { kind: "step-override", step: 2 } },
+  ]).flatMap((group) => group.rows);
+  const initial = changes.find((row) => row.edits[0]?.value === 17)!;
+  const state = changes.find((row) => row.edits[0]?.value === 7)!;
+  const step = changes.find((row) => row.edits[0]?.value === 25)!;
+  expect(state.lost).toContain("state");
+  expect(step.lost).toBeTruthy();
+  expect(() => keepCommands(editor, [initial, state])).toThrow(/Health.hits.*state/);
+  expect(() => keepCommands(editor, [initial, step])).toThrow(/step/i);
+  expect(session.history).toHaveLength(0);
+  session.runBatch(keepCommands(editor, [initial]), "user:a");
+  expect(session.history).toHaveLength(1);
+  expect(session.documents.get(ROOM)).toMatchObject({
+    entities: { barrel: { Transform2D: { x: 17 } } },
+  });
+});
 
 test("a value goes into the one entity, or through its prefab into all that have no own", () => {
   const { session, groups, write, hp } = project();
@@ -170,6 +197,8 @@ test("a value stays with its entity if that does not have the component from the
   const shown = () => keepGroups(editor, edits, chosen);
   expect(shown()).toMatchObject([{ prefab: "prefabs/moth", intoPrefab: true }]);
   const health = { component: "Health" };
+  // Clear the other instance's override before removing its inherited component.
+  session.run("override.revert", { file: ROOM, entity: "moth-2/body", ...health }, "agent:b");
   session.run("component.remove", { file: MOTH, entity: "body", ...health }, "agent:b");
   session.run("component.add", { file: ROOM, entity: "moth-1/body", ...health }, "agent:b");
   expect(shown()).toMatchObject([{ lost: null, prefab: null, intoPrefab: false }]);
@@ -254,7 +283,7 @@ test("WriteBack defaults retroactive-initial rows ticked and step-override rows 
   expect(rows).toContainEqual({ label: expect.stringContaining("Hp"), ticked: false });
 });
 
-test("C-11: pure Current Step Only (step-override) does not trigger persistent Stop dialog, while inspect mode still opens it", () => {
+test("leaving with temporary step edits requires a decision and never promotes them", () => {
   const { editor } = project();
   const edits = new Store({
     list: [
@@ -264,7 +293,7 @@ test("C-11: pure Current Step Only (step-override) does not trigger persistent S
   const writing = new WriteBack(editor, edits);
   let decided = false;
 
-  // Stopping with ONLY step-override edits proceeds directly without nagging "Keep 0 & Stop".
+  // Even a temporary edit can be exported before the user leaves.
   writing.ask(
     { to: "stop", back: "paused" },
     () => {
@@ -272,7 +301,10 @@ test("C-11: pure Current Step Only (step-override) does not trigger persistent S
     },
     () => {},
   );
-  expect(decided).toBe(true);
+  expect(decided).toBe(false);
+  expect(writing.state.offer?.leaving?.to).toBe("stop");
+  writing.back();
+  expect(edits.state.list).toHaveLength(1);
   expect(writing.state.offer).toBeNull();
 
   // Clicking inspect with pending edits opens the dialog cleanly without stopping.
@@ -287,5 +319,5 @@ test("C-11: pure Current Step Only (step-override) does not trigger persistent S
     () => {},
   );
   expect(writing.state.offer?.leaving?.to).toBe("inspect");
-  expect(t.play.back.running).toBe("Continue Playing");
+  expect(writing.state.offer?.leaving?.back).toBe("running");
 });

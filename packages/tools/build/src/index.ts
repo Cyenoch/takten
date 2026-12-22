@@ -69,6 +69,7 @@ export {
   type ImportStepOptions,
   type ModuleContext,
   type OwnedFileInfo,
+  type RecordImport,
   type ServerBuildOptions,
   type ServerBuildReport,
   type StageOptions,
@@ -273,6 +274,15 @@ export {
   type WaitUntilOptions,
 } from "./playedGame";
 export { openPlayHost } from "./playHost";
+export {
+  captureBuildInputs,
+  installedInputHashes,
+  projectInputRevision,
+  savedBuildInputs,
+  type BuildInputSelection,
+  type SnapshotReceipt,
+  type ProjectSnapshot,
+} from "./snapshot";
 export type {
   KeyPlayEvent,
   LogLine,
@@ -306,12 +316,19 @@ export {
 } from "./screenshotScript";
 export {
   bakeNavigationHeadless,
+  openReplay,
   replayHeadless,
   runHeadless,
   syncTestHeadless,
   type HeadlessRun,
 } from "./headless";
 export type { BuildServices, DevServerServices } from "./services";
+export {
+  inspectionQuery,
+  inspectionLimits,
+  type InspectionQuery,
+  type PlaybackResult,
+} from "./runtime/inspectionQuery";
 export {
   transformTsxAutoReactive,
   tsxAutoReactivePlugin,

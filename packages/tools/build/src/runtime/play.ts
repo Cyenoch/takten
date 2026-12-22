@@ -2,7 +2,7 @@ import { configureLogging } from "@takten/log";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
 import { Render } from "@takten/render";
-import { currentScene } from "@takten/scene/runtime";
+import { currentScene, type SceneLaunch } from "@takten/scene/runtime";
 import { Context, Effect, FiberSet, Layer, type Scope } from "effect";
 
 import type { GameModule, StartOptions } from "./createGameApp";
@@ -57,6 +57,7 @@ export interface LogLine {
 export interface PlayState {
   readonly step: number;
   readonly scene: string | null;
+  readonly launch?: SceneLaunch;
   readonly hash: string;
   /** What was written since the last answer, oldest first. */
   readonly log: readonly LogLine[];
@@ -181,6 +182,7 @@ export const play = Effect.fn("Dev.play")(function* (
   const state = (): PlayState => ({
     step: app.stepIndex,
     scene: currentScene(app.world).file,
+    launch: opened.launch,
     hash: opened.stateHash.toString(16).padStart(8, "0"),
     ...takeLog(),
   });

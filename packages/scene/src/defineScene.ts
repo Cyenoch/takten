@@ -2,7 +2,7 @@ import type { BlueprintDef, BlueprintEntry, EntityId, World } from "@takten/ecs"
 import { decodeUtf8, encodeUtf8, utf8ByteLength } from "@takten/ecs";
 import type { App } from "@takten/core";
 import { hashString } from "@takten/math";
-import { Context } from "effect";
+import { Context, type Schema } from "effect";
 
 import type { CompiledPrefab, CompiledScene, SceneData } from "./load";
 import { MAX_SCENE_PARAM_BYTES } from "./members";
@@ -51,6 +51,8 @@ export interface SceneDefinitionConfig<
 > {
   readonly id: string;
   readonly layout?: SceneLayout;
+  /** Decoder for external launch arguments. Omit for a parameterless launch. */
+  readonly params?: Schema.Decoder<TParams>;
   readonly screen?: SceneScreenComponent<TScreenProps, TNode>;
   readonly screenProps?: (ctx: SceneHookContext<TParams>) => TScreenProps;
   readonly onEnter?: (ctx: SceneHookContext<TParams>) => void;
@@ -69,6 +71,8 @@ export interface SceneDefinition<
   readonly id: string;
   readonly hash: number;
   readonly layout?: SceneLayout;
+  /** Decoder for external launch arguments. Omit for a parameterless launch. */
+  readonly params?: Schema.Decoder<TParams>;
   readonly screen?: SceneScreenComponent<TScreenProps, TNode>;
   readonly screenProps?: (ctx: SceneHookContext<TParams>) => TScreenProps;
   readonly onEnter?: (ctx: SceneHookContext<TParams>) => void;
@@ -119,7 +123,7 @@ export function isSceneDefinition(value: unknown): value is AnySceneDefinition {
 export function defineScene<TParams = void, TScreenProps = Record<never, never>, TNode = unknown>(
   config: SceneDefinitionConfig<TParams, TScreenProps, TNode>,
 ): SceneDefinition<TParams, TScreenProps, TNode> {
-  if (!config.id || typeof config.id !== "string") {
+  if (typeof config.id !== "string" || !config.id.trim()) {
     throw new Error("[scene] defineScene requires a non-empty string id");
   }
   if (config.screenProps !== undefined && config.screen === undefined) {
@@ -129,6 +133,7 @@ export function defineScene<TParams = void, TScreenProps = Record<never, never>,
     [sceneDefBrand]: true as const,
     id: config.id,
     hash: hashOf(config.id),
+    ...(config.params !== undefined && { params: config.params }),
     ...(config.layout !== undefined && { layout: config.layout }),
     ...(config.screen !== undefined && { screen: config.screen }),
     ...(config.screenProps !== undefined && { screenProps: config.screenProps }),

@@ -30,7 +30,12 @@ import {
   type ScalarData,
   type SceneData,
 } from "./load";
-import type { ComponentRegistry, FieldType, ScalarFieldType } from "./registry";
+import {
+  componentFieldValue,
+  type ComponentRegistry,
+  type FieldType,
+  type ScalarFieldType,
+} from "./registry";
 import {
   resolveDocument,
   type Diagnostic,
@@ -169,7 +174,7 @@ function buildEntities(
       // Defaults are written too: a game whose component has other defaults must not change the scene.
       for (const [field, fieldType] of type.fields) {
         try {
-          out[field] = fieldData(fieldType, own(fields, field) ?? fieldType.default, indexOf);
+          out[field] = fieldData(fieldType, componentFieldValue(type, fields, field), indexOf);
         } catch (cause) {
           const reason = cause instanceof Error ? cause.message : String(cause);
           throw new Error(`[scene] ${file}: entity "${entity.id}", ${name}.${field}: ${reason}`, {

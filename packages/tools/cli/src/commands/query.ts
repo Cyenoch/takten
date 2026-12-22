@@ -12,6 +12,7 @@ import { Effect, Layer, Option } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import { answerText, type NextAction } from "../answer";
+import { selectedInput, snapshotFlags } from "../snapshot";
 import { quoteShellArg } from "./new";
 import {
   formatRowsCsv,
@@ -32,6 +33,7 @@ const splitList = (value: Option.Option<string>): readonly string[] | undefined 
 };
 
 const commonFlags = {
+  ...snapshotFlags,
   dir: optionalDirArg(),
   scene: Flag.String("scene").pipe(Flag.withDescription("Scene file path"), Flag.optional),
   limit: wholeNumberFlag("limit", {
@@ -127,11 +129,25 @@ export const queryCommand = definePlugin({
               Flag.optional,
             ),
           },
-          ({ dir, scene, limit, cursor, fields, format, json, ids, layer, components }) =>
+          ({
+            source,
+            expectedRevision,
+            dir,
+            scene,
+            limit,
+            cursor,
+            fields,
+            format,
+            json,
+            ids,
+            layer,
+            components,
+          }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
               const ctx = yield* loadSpatialContext(host, {
+                ...selectedInput(source, expectedRevision),
                 scene: Option.getOrUndefined(scene),
               });
               const result = querySceneBounds(ctx, {
@@ -143,7 +159,12 @@ export const queryCommand = definePlugin({
                 cursor: Option.getOrUndefined(cursor),
                 fields: splitList(fields),
               });
-              const extraFlags: string[] = [];
+              const extraFlags = [
+                "--source",
+                ctx.snapshot.source,
+                "--expected-revision",
+                quoteShellArg(ctx.snapshot.revision),
+              ];
               pushOptFlag(extraFlags, "ids", ids);
               pushOptFlag(extraFlags, "layer", layer);
               pushOptFlag(extraFlags, "components", components);
@@ -184,6 +205,8 @@ export const queryCommand = definePlugin({
             ),
           },
           ({
+            source,
+            expectedRevision,
             dir,
             scene,
             limit,
@@ -200,6 +223,7 @@ export const queryCommand = definePlugin({
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
               const ctx = yield* loadSpatialContext(host, {
+                ...selectedInput(source, expectedRevision),
                 scene: Option.getOrUndefined(scene),
               });
               const result = queryCameraVisibleEntities(ctx, {
@@ -212,7 +236,12 @@ export const queryCommand = definePlugin({
                 cursor: Option.getOrUndefined(cursor),
                 fields: splitList(fields),
               });
-              const extraFlags: string[] = [];
+              const extraFlags = [
+                "--source",
+                ctx.snapshot.source,
+                "--expected-revision",
+                quoteShellArg(ctx.snapshot.revision),
+              ];
               pushOptFlag(extraFlags, "camera", camera);
               pushOptFlag(extraFlags, "width", width);
               pushOptFlag(extraFlags, "height", height);
@@ -255,6 +284,8 @@ export const queryCommand = definePlugin({
             }).pipe(Flag.optional),
           },
           ({
+            source,
+            expectedRevision,
             dir,
             scene,
             limit,
@@ -271,6 +302,7 @@ export const queryCommand = definePlugin({
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
               const ctx = yield* loadSpatialContext(host, {
+                ...selectedInput(source, expectedRevision),
                 scene: Option.getOrUndefined(scene),
               });
               const result = queryUiLayoutTree(ctx, {
@@ -283,7 +315,12 @@ export const queryCommand = definePlugin({
                 cursor: Option.getOrUndefined(cursor),
                 fields: splitList(fields),
               });
-              const extraFlags: string[] = [];
+              const extraFlags = [
+                "--source",
+                ctx.snapshot.source,
+                "--expected-revision",
+                quoteShellArg(ctx.snapshot.revision),
+              ];
               pushOptFlag(extraFlags, "root", root);
               pushOptFlag(extraFlags, "layer", layer);
               if (includeAll) extraFlags.push("--include-all");
@@ -323,6 +360,8 @@ export const queryCommand = definePlugin({
             ),
           },
           ({
+            source,
+            expectedRevision,
             dir,
             scene,
             limit,
@@ -339,6 +378,7 @@ export const queryCommand = definePlugin({
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
               const ctx = yield* loadSpatialContext(host, {
+                ...selectedInput(source, expectedRevision),
                 scene: Option.getOrUndefined(scene),
               });
               const result = queryPhysicsOverlaps(ctx, {
@@ -351,7 +391,12 @@ export const queryCommand = definePlugin({
                 cursor: Option.getOrUndefined(cursor),
                 fields: splitList(fields),
               });
-              const extraFlags: string[] = [];
+              const extraFlags = [
+                "--source",
+                ctx.snapshot.source,
+                "--expected-revision",
+                quoteShellArg(ctx.snapshot.revision),
+              ];
               pushOptFlag(extraFlags, "entity", entity);
               if (mode !== "colliders") extraFlags.push(`--mode ${quoteShellArg(mode)}`);
               if (ignoreMasks) extraFlags.push("--ignore-masks");

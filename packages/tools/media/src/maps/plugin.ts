@@ -210,7 +210,7 @@ export const mapsPlugin = definePlugin({
 
         yield* build.before(
           "maps",
-          async (project) => {
+          async (project, record) => {
             const { root, assetsDir } = project;
             const dir = resolve(root, from);
             const folder = relative(root, dir).replaceAll("\\", "/");
@@ -284,11 +284,13 @@ export const mapsPlugin = definePlugin({
                 await assertWritable(join(assetsDir, path), text);
               }
               // From here on, nothing is refused.
-              for (const path of oldNames.values()) takeSpelling(assetsDir, path);
+              for (const path of oldNames.values()) takeSpelling(assetsDir, path, record);
               for (const [path, text] of Object.entries(imported.files)) {
-                await writeIfChanged(join(assetsDir, path), text, {
-                  expected: documents[path] ?? null,
-                });
+                const file = join(assetsDir, path);
+                const expected = documents[path] ?? null;
+                if ((await writeIfChanged(file, text, { expected })) !== "unchanged") {
+                  record?.({ file, content: text, expected });
+                }
               }
               const key = hashOf(sources, { ...documents, ...imported.files });
               done = { key, images: imported.images };

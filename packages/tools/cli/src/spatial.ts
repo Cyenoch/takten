@@ -1,6 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadAuthoring, withOneAuthoringEffect, type PlayedGame } from "@takten/build";
+import {
+  loadAuthoring,
+  withOneAuthoringEffect,
+  type PlayedGame,
+  type ProjectSnapshot,
+  type SnapshotReceipt,
+} from "@takten/build";
 import type { DataRoot } from "@takten/commands";
 import { showsLayer, view2D, worldToScreen } from "@takten/render";
 import {
@@ -15,6 +21,7 @@ import type { Project, ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { withSession } from "./editing";
+import { openSnapshot, type SnapshotSelection } from "./snapshot";
 
 export interface WorldRect {
   readonly minX: number;
@@ -122,6 +129,7 @@ export interface RuntimeUiTreeNode {
 }
 
 interface SpatialContext {
+  readonly snapshot?: SnapshotReceipt;
   readonly scene: string;
   readonly source: "scene" | "run";
   readonly viewSize: { readonly width: number; readonly height: number };
@@ -894,13 +902,15 @@ export async function buildContextFromRun(
   options: { readonly includeUiTree?: boolean } = {},
 ): Promise<SpatialContext> {
   const layerNames = resolveLayerNames(registry);
+  const start = project.config.startScene;
+  const scene = run.state?.scene ?? (typeof start === "string" ? start : start.id);
   const uiTree =
     options.includeUiTree && typeof run.uiTree === "function"
       ? ((await run.uiTree()) as RuntimeUiTreeNode | null)
       : null;
   if (uiTree !== null && uiTree !== undefined) {
     return {
-      scene: project.config.startScene,
+      scene,
       source: "run",
       viewSize: project.config.viewSize ?? DEFAULT_VIEW_SIZE,
       registry,
@@ -978,7 +988,7 @@ export async function buildContextFromRun(
   }
   entities.sort((a, b) => compareKeys(a.id, b.id));
   return {
-    scene: project.config.startScene,
+    scene,
     source: "run",
     viewSize: project.config.viewSize ?? DEFAULT_VIEW_SIZE,
     registry,
@@ -991,43 +1001,53 @@ export async function buildContextFromRun(
 
 export function loadSpatialContext(
   host: ToolHost,
-  options: {
+  options: SnapshotSelection & {
     readonly scene?: string;
-    readonly run?: PlayedGame;
+    readonly run?: ProjectSnapshot & { readonly game: PlayedGame };
     readonly includeUiTree?: boolean;
   } = {},
-): Effect.Effect<SpatialContext, unknown> {
-  return Effect.gen(function* () {
-    const project = yield* host.project.current;
-    const authoring = yield* withOneAuthoringEffect(
-      Effect.tryPromise({
-        try: () => loadAuthoring(project),
-        catch: (error) => error,
-      }),
-    ).pipe(Effect.catch((error) => (options.run ? Effect.succeed(null) : Effect.fail(error))));
-
-    if (options.run) {
-      return yield* Effect.tryPromise({
-        try: () =>
-          buildContextFromRun(project, authoring?.registry ?? null, options.run!, {
-            includeUiTree: options.includeUiTree,
-          }),
-        catch: (error) => error,
-      });
-    }
-
-    return yield* withSession(host, async ({ client }) => {
-      const sceneFile = options.scene ?? client.state.startScene;
-      return buildContextFromDocuments(
-        project,
-        authoring!.registry,
-        client.state.documents,
-        client.state.data,
-        client.state.assetsFolder,
-        sceneFile,
+) {
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const view = options.run ?? (yield* openSnapshot(host, options));
+      const { receipt } = view;
+      if (
+        (options.source !== undefined && options.source !== receipt.source) ||
+        (options.expectedRevision !== undefined && options.expectedRevision !== receipt.revision)
+      ) {
+        return yield* Effect.fail(
+          new Error(
+            "[query] the requested input differs from the run's pinned revision " +
+              receipt.revision,
+          ),
+        );
+      }
+      const project = yield* view.host.project.current;
+      const authoring = yield* withOneAuthoringEffect(
+        Effect.tryPromise({
+          try: () => loadAuthoring(project),
+          catch: (error) => error,
+        }),
       );
-    });
-  });
+      const game = options.run?.game;
+      const context = game
+        ? yield* Effect.tryPromise({
+            try: () => buildContextFromRun(project, authoring.registry, game, options),
+            catch: (error) => error,
+          })
+        : yield* withSession(view.host, async ({ client }) =>
+            buildContextFromDocuments(
+              project,
+              authoring.registry,
+              client.state.documents,
+              client.state.data,
+              client.state.assetsFolder,
+              options.scene ?? client.state.startScene,
+            ),
+          );
+      return { ...context, snapshot: receipt };
+    }),
+  );
 }
 
 function paginate<T>(
@@ -1270,6 +1290,8 @@ export function querySceneBounds(ctx: SpatialContext, query: SceneBoundsQuery) {
   return {
     scene: ctx.scene,
     source: ctx.source,
+    snapshot: ctx.snapshot,
+    revision: ctx.snapshot?.revision,
     viewSize: ctx.viewSize,
     sceneBounds,
     total: page.total,
@@ -1424,6 +1446,8 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
   return {
     scene: ctx.scene,
     source: ctx.source,
+    snapshot: ctx.snapshot,
+    revision: ctx.snapshot?.revision,
     camera: camEntity?.id ?? null,
     defaultView: camEntity === null,
     viewport,
@@ -1529,6 +1553,8 @@ function queryRuntimeUiLayoutTree(
   return {
     scene: ctx.scene,
     source: ctx.source,
+    snapshot: ctx.snapshot,
+    revision: ctx.snapshot?.revision,
     retainedRuntimeTreeAvailable: true,
     total: page.total,
     limit: page.limit,
@@ -1670,6 +1696,8 @@ export function queryUiLayoutTree(ctx: SpatialContext, query: UiLayoutTreeQuery)
   return {
     scene: ctx.scene,
     source: ctx.source,
+    snapshot: ctx.snapshot,
+    revision: ctx.snapshot?.revision,
     retainedRuntimeTreeAvailable: false,
     note: "@takten/ui mounts imperative UiNode trees at runtime via UiApi.mount; this tree inspects declarative scene entities and UI-layer layout components.",
     total: page.total,
@@ -1818,6 +1846,8 @@ export function queryPhysicsOverlaps(ctx: SpatialContext, query: PhysicsOverlaps
     return {
       scene: ctx.scene,
       source: ctx.source,
+      snapshot: ctx.snapshot,
+      revision: ctx.snapshot?.revision,
       mode,
       geometrySource: "components",
       total: page.total,
@@ -1851,6 +1881,8 @@ export function queryPhysicsOverlaps(ctx: SpatialContext, query: PhysicsOverlaps
   return {
     scene: ctx.scene,
     source: ctx.source,
+    snapshot: ctx.snapshot,
+    revision: ctx.snapshot?.revision,
     mode,
     geometrySource: "components",
     total: page.total,

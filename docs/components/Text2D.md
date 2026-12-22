@@ -6,9 +6,9 @@ Text at the entity's transform. The entity needs `addTransform`. Lengths are in 
 
 ## Fields
 
-- `text`: text. Default: `""`. Set it with `setText` or `setMessage`, or to a handle from `internText` / `pinText`.
+- `text`: text. Default: `""`. Edit in the source document. Set it with `setText` or `setMessage`, or to a handle from `internText` / `pinText`.
 - `message` (Text is a message key): true or false. Default: `false`. `text` is a message key, looked up in the player's language when the text is drawn, so players with different languages keep the same state. Needs `textPlugin({ messages })`.
-- `params` (Message parameters): text. Default: `""`. Only has an effect if `message` is `true`. Handle of the message's parameters as JSON, or 0 for none.
+- `params` (Message parameters): text. Default: `""`. Only has an effect if `message` is `true`. Edit in the source document. Handle of the message's parameters as JSON, or 0 for none.
 - `markup` (Rich text markup): true or false. Default: `false`. The string is markup, see `parseMarkup`.
 - `font`: path of a font, or "" for none. Default: `""`. Handle from `assets.asset("font", path)`; 0 is the default font.
 - `size` (Font size): number of at least 0.1 in px. Default: `24`.

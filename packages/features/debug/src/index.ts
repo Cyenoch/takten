@@ -20,7 +20,7 @@ export {
   type DebugCommandSummary,
 } from "./commands";
 export type { DescribedComponent, DescribedEntity } from "./describe";
-export { entityName } from "./describe";
+export { entityName, inspectFields } from "./describe";
 export {
   FRAME_HISTORY,
   FrameHistory,

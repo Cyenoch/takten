@@ -1,0 +1,164 @@
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, relative, resolve } from "node:path";
+import { readContainedFileBytes, sha256Hex } from "@takten/tools-host";
+import { Schema } from "effect";
+
+export const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
+const ts = new Bun.Transpiler({ loader: "ts" });
+const tsx = new Bun.Transpiler({ loader: "tsx" });
+
+const dependencies = Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown));
+const decodePackage = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      dependencies,
+      peerDependencies: dependencies,
+      optionalDependencies: dependencies,
+    }),
+  ),
+);
+
+/** Mirror only reachable files and package links, preserving resolution from each real importer. */
+export function dependencyScanner(
+  project: string,
+  hashes: Map<string, string>,
+  destination?: string,
+) {
+  const root = realpathSync(project);
+  const key = (file: string) => relative(root, file).replaceAll("\\", "/");
+  const packages = new Set<string>();
+
+  function capture(file: string) {
+    const path = key(file);
+    const bytes = readContainedFileBytes(file);
+    hashes.set(path, sha256Hex(bytes));
+    if (destination) {
+      const target = join(destination, path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, bytes);
+    }
+    return bytes;
+  }
+
+  function link(file: string, target: string) {
+    if (!destination) return;
+    const path = join(destination, key(file));
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(target, path, "dir");
+  }
+
+  function copyPackage(folder: string) {
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      const file = join(folder, entry.name);
+      if (entry.isDirectory()) copyPackage(file);
+      else if (entry.isFile() && !hashes.has(key(file))) capture(file);
+    }
+  }
+
+  function visitPackage(location: string) {
+    const folder = realpathSync(location);
+    if (location !== folder && !hashes.has(key(location))) {
+      hashes.set(key(location), key(folder));
+      if (destination) link(location, join(destination, key(folder)));
+    }
+    if (packages.has(folder)) return;
+    packages.add(folder);
+    const manifest = join(folder, "package.json");
+    if (existsSync(manifest)) {
+      const bytes = capture(manifest);
+      let pkg;
+      try {
+        pkg = decodePackage(bytes.toString());
+      } catch (cause) {
+        throw new Error(`[snapshot] invalid dependency manifest: ${manifest}`, { cause });
+      }
+      for (const name of Object.keys({
+        ...pkg.dependencies,
+        ...pkg.peerDependencies,
+        ...pkg.optionalDependencies,
+      })) {
+        dependency(manifest, name);
+      }
+    }
+    copyPackage(folder);
+  }
+
+  function dependency(importer: string, specifier: string) {
+    const name = /^(?:@[\w.-]+\/)?[\w~-][\w.~-]*(?=\/|$)/.exec(specifier)?.[0];
+    if (!name || name.startsWith("@takten/") || name === "effect" || name === "pixi.js") return;
+    for (const modules of createRequire(importer).resolve.paths(name) ?? []) {
+      const location = join(modules, name);
+      if (existsSync(join(location, "package.json"))) {
+        visitPackage(location);
+        return;
+      }
+    }
+  }
+
+  function imports(file: string, bytes: string | Buffer) {
+    if (!SOURCE_FILE.test(file) || /\.d\.[cm]?ts$/.test(file)) return;
+    let entries;
+    try {
+      entries = (file.endsWith("x") ? tsx : ts).scanImports(bytes);
+    } catch (error) {
+      // An unfinished editor buffer still has a revision. The build reports its syntax errors.
+      if (error instanceof BuildMessage) return;
+      throw error;
+    }
+    for (const { path } of entries) {
+      if (!/^\.\.?\//.test(path)) {
+        dependency(file, path);
+        continue;
+      }
+      const dir = dirname(file);
+      const requested = resolve(dir, path);
+      if (!key(requested).startsWith("../")) continue;
+      const manifest = join(requested, "package.json");
+      if (!hashes.has(key(manifest)) && existsSync(manifest)) capture(manifest);
+      let resolved;
+      try {
+        resolved = Bun.resolveSync(path, dir);
+      } catch (error) {
+        // Keep unresolved imports for the target's resolver and its source-located diagnostics.
+        if (error instanceof ResolveMessage) continue;
+        throw error;
+      }
+      const external = key(resolved);
+      // Bun can return a previously resolved path after the module has been removed.
+      if (!external.startsWith("../") || hashes.has(external) || !existsSync(resolved)) continue;
+      imports(resolved, capture(resolved));
+    }
+  }
+
+  // Top-level dependencies are also available to plugins and new editor imports.
+  function installedPackages(dir: string, scope = false) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) continue;
+      const location = join(dir, entry.name);
+      if (!scope && ["@takten", "effect", "pixi.js"].includes(entry.name)) {
+        if (destination) link(location, realpathSync(location));
+      } else if (!scope && entry.name.startsWith("@") && entry.isDirectory()) {
+        installedPackages(location, true);
+      } else if (
+        entry.isDirectory() ||
+        (entry.isSymbolicLink() && existsSync(join(location, "package.json")))
+      ) {
+        visitPackage(location);
+      } else if (entry.isFile()) {
+        capture(location);
+      }
+    }
+  }
+  const installed = join(root, "node_modules");
+  if (existsSync(installed)) installedPackages(installed);
+  return (path: string, bytes: string | Buffer) => imports(join(root, path), bytes);
+}

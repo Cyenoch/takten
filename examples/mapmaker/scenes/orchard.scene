@@ -1,0 +1,17 @@
+{
+  "entities": {
+    "camera": {
+      "Camera2D": {
+        "clearColor": "#5f8a45",
+        "viewHeight": 1200
+      },
+      "Transform2D": {}
+    },
+    "grove": {
+      "TileLayer": {
+        "map": "orchard.tilemap.json"
+      },
+      "Transform2D": {}
+    }
+  }
+}

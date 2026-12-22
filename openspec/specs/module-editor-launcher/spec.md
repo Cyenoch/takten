@@ -144,3 +144,151 @@ The editor SHALL register a built-in `.tsx` `UiStyleWritebackAdapter` (`EditorSe
 - **GIVEN** an author records edits through `@takten/session`, undoes and redoes steps, or exceeds `maxUndoDepth`
 - **WHEN** the editor client reloads, reconnects with a fresh client identity, records a new edit after an undo, or attempts to undo a file modified or deleted externally on disk
 - **THEN** a new mutation clears the redo stack, bounded eviction drops only the oldest entries beyond `maxUndoDepth`, reconnecting/fresh clients immediately hydrate `canUndo`/`canRedo`/`undoLabel`/`redoLabel`/`depth`/`revision` and cleanly revert pre-reload edits on undo, and external file modifications fail explicitly with `CONFLICT` without silent overwrites
+
+### Requirement: Save exactly the reviewed working set
+
+Automation saving a live session SHALL name a reviewed file set and revision, including the complete write set of dependent atomic operations. A shared file SHALL expose all pending contributors before persistence. Saving a subset SHALL preserve unrelated dirty documents and their history. An explicit Editor save-all SHALL remain possible.
+
+#### Scenario: Save alongside another person's work
+
+- **WHEN** the Editor changes a scene, an agent edits a different prefab, and the agent requests a save limited to its independent prefab
+- **THEN** only that prefab reaches disk, a reconnect still sees the dirty scene, and undo labels and revision reflect the shared session.
+
+#### Scenario: Another author contributes to the same file
+
+- **WHEN** another author modifies the reviewed file, an external write conflicts, or a save omits part of an atomic reference update
+- **THEN** the save reports the conflict or required scope with affected paths and writes nothing until an updated complete scope is accepted.
+
+#### Scenario: Reconnect after undo or session replacement
+
+- **WHEN** a client reconnects after another client undoes an edit or the owning session restarts at the same numeric revision
+- **THEN** it receives current document and history state and an earlier conditional mutation cannot match the new state by revision number alone.
+
+### Requirement: Inspect and edit an inherited field in context
+
+The Inspector SHALL show whether a selected field is local, inherited, overridden or read-only. It SHALL offer applicable actions to edit locally, navigate to the source, revert or apply to a prefab, and preview the scope of a shared edit before committing it. The selection SHALL survive a cancelled preview.
+
+#### Scenario: Choose between local and shared changes
+
+- **WHEN** an author selects the range of one lamp, previews a shared edit and cancels, then sets an instance override
+- **THEN** the preview shows changed and protected occurrences, cancellation retains the selected lamp, and only that lamp is changed by the local edit.
+
+#### Scenario: Refresh a stale preview
+
+- **WHEN** a second client changes a dependent between preview and apply
+- **THEN** the Inspector shows that the result needs refreshing, offers the updated effect and preserves the user's proposed value without applying it to stale targets.
+
+### Requirement: Keep authoring previews silent
+
+Scene and UI previews SHALL run game startup and presentation without opening game music tracks. Only a running Play session may output game music.
+
+#### Scenario: Return to editing after Play
+
+- **WHEN** a project requests music on startup, the author opens the scene, starts Play, pauses, resumes and stops
+- **THEN** music is audible only during running playback and the underlying preview stays silent throughout.
+
+### Requirement: Inspect recorded activity on a shared time scale
+
+The viewport SHALL align scene intervals, recorded input, event markers and the displayed step on a labelled ruler. Users SHALL be able to magnify a region, pan and fit the full recording without changing simulation state. Sparse recordings SHALL show gaps truthfully.
+
+#### Scenario: Locate an input before a fault
+
+- **WHEN** a user zooms around a recorded input, scrolls to a nearby failure and selects its marker
+- **THEN** input durations and scene changes remain aligned with the playhead, the marker seeks to the restored step, and fitting restores the full view without changing the selected step.
+
+### Requirement: Viewport playback controls
+
+The Editor SHALL place the timeline, step and endpoint navigation, play or pause, speed and an explicitly labelled takeover action together below the game viewport. The top-level play controls SHALL handle start, stop and restart. The Inspector SHALL identify initial or step edit scope beside editable fields. Display settings, file actions and service diagnostics SHALL remain reachable in their respective menus or panels.
+
+#### Scenario: Find a safe way to watch or take control
+
+- **WHEN** a user pauses at 153, navigates to 49 and plays through the remainder
+- **THEN** the controls distinguish a single step from a jump to an endpoint, the play action preserves the recording, and taking control requires its own visible action identifying the retained original.
+- **AND** an active attempt offers a direct return to that original.
+
+#### Scenario: Find a less frequent operation
+
+- **WHEN** an author changes edit scope, changes viewport fit, exports or imports a recording, or inspects network activity
+- **THEN** the Inspector, display menu, recording menu and sandbox panel respectively expose the operation while playback controls retain their positions.
+
+### Requirement: Truthful playback state and recovery
+
+The viewport SHALL present one localized state reflecting live play, live pause, history pause, recorded playback, attempt, seek, service wait, divergence or fault. It SHALL distinguish the requested position from the displayed one. Actions and explanations SHALL reflect the current permitted operations, source and recoverable state. Failure details SHALL be available on demand.
+
+#### Scenario: Seek during playback
+
+- **WHEN** the displayed step is 153 and a jump to 8 is still pending
+- **THEN** the requested marker can move to 8 while the displayed step and elapsed time agree with the drawn state and recorded step rate, and they converge at settlement.
+
+#### Scenario: Show actionable recovery
+
+- **WHEN** a sandbox timeout, an imported divergence without a tail or a paused draw failure occurs
+- **THEN** the primary message identifies the affected position and available recovery without raw stack traces or machine paths, details remain accessible and no action promises a nonexistent live frame.
+- **AND** while controls are unavailable the speed selector, timeline, buttons, menu and shortcuts each reflect their actual permissions.
+
+### Requirement: Keyboard and assistive playback navigation
+
+F9 and timeline-focused Space SHALL invoke the same safe play or pause action. Focused timeline arrows SHALL move one step, modified arrows ten and Home and End to the retained endpoints. Keyboard focus, native control activation, game input, text composition and modal ownership SHALL be respected. The timeline SHALL expose an accessible name, bounds, value, readable time and visible focus.
+
+#### Scenario: Move without activating another command
+
+- **WHEN** a user steps with the pointer, focuses the timeline and presses Space or F9 in history
+- **THEN** playback toggles once without repeating the step, initiating a download, taking control or delivering game input.
+
+#### Scenario: Preserve focus ownership
+
+- **WHEN** focus is in a text field, native button, selector, modal or game input capture
+- **THEN** ordinary input belongs to that owner, a single keystroke cannot trigger both owners, and a keyboard user can leave capture and reach the playback controls.
+
+#### Scenario: Navigate an offset recording
+
+- **WHEN** a keyboard or screen reader user navigates the retained range 40 through 153 using Home, arrows, ten-step movement and End
+- **THEN** the announced position, bounds and time match the displayed step, endpoint actions clamp and disabled controls convey the reason.
+
+### Requirement: Usable playback layouts at constrained widths
+
+The Editor SHALL adapt to the actual viewport width. Primary actions, state, cursor and navigation SHALL remain usable with side panels open, long localized labels and a narrow viewport. Compact layouts SHALL collapse secondary actions deliberately and prevent clipping, orphaned labels, overlapping hit targets and movement of the game when a status changes.
+
+#### Scenario: Resize with the Inspector open
+
+- **WHEN** English and Simplified Chinese layouts are viewed at 1440 by 900 and 1024 by 720, then the viewport is narrowed to 390 CSS pixels
+- **THEN** primary controls and time remain readable and reachable, secondary actions remain accessible, and a scene label cannot wrap into a row of its own.
+- **AND** waiting, failure and attempt states introduce no accidental row or viewport shift.
+
+#### Scenario: Select close markers
+
+- **WHEN** several events share a small timeline interval
+- **THEN** the user can select each event by pointer or keyboard without accidentally dragging the playhead, and the selected destination remains discernible without color alone.
+
+### Requirement: Continuous project startup
+
+The Editor SHALL maintain a consistent loading surface across the native service handoff and editor initialization. It SHALL identify the project, support reduced motion and yield promptly to the workspace or a visible failure.
+
+#### Scenario: Editor scripts are slow
+
+- **WHEN** the service is ready while the workspace still needs project data
+- **THEN** a compact loading window stays visible and the desktop workspace stays hidden until content or an actionable error appears, unless the user explicitly requests the workspace.
+
+#### Scenario: Scene textures determine the initial zoom
+
+- **WHEN** the default scene is still loading assets that affect the camera fit
+- **THEN** the hidden editor completes the initial fit and draws the scene before requesting display, even if the host suspends animation frames.
+
+#### Scenario: The user closes the loading window
+
+- **WHEN** the user closes the loading window while the service starts or the hidden workspace initializes
+- **THEN** startup releases the service and both windows without persisting the temporary frame.
+
+#### Scenario: The user changes focus during startup
+
+- **WHEN** the loading window is minimized or loses focus before the workspace is ready
+- **THEN** the workspace preserves that state without taking focus from another project.
+
+### Requirement: Stable workspace during project updates
+
+Build failures, stale code, pending reloads and content failures SHALL leave the workspace geometry unchanged. Actions and detailed diagnostics SHALL remain reachable.
+
+#### Scenario: The engine changes during a session
+
+- **WHEN** a restart-required error with multiple file paths arrives and later clears
+- **THEN** the user can inspect it and the toolbar, scene and playhead keep their positions throughout.

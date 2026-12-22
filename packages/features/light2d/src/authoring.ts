@@ -1,4 +1,4 @@
-import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import { defineBuiltinAuthoring, definePreset, migrateListCounts } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
 import {
@@ -107,6 +107,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       LightOccluder2D,
       {
+        version: 2,
+        migrations: { 1: migrateListCounts },
         title: { "zh-CN": "遮光体" },
         fields: {
           cull: {
@@ -187,7 +189,6 @@ export const authoring = defineBuiltinAuthoring({
         [
           LightOccluder2D,
           {
-            pointCount: 4,
             // Items are stored in the order of their keys.
             points: {
               "a-x": -16,

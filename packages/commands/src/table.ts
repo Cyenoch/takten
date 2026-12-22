@@ -1,4 +1,5 @@
 import type { ComponentRegistry } from "@takten/scene";
+import type { Schema } from "effect";
 
 import { addAsset, deleteAsset } from "./assetFiles";
 import { renameAsset } from "./assetRename";
@@ -14,12 +15,33 @@ const fileCommands = [renameAsset, addAsset, deleteAsset];
 export const FILE_COMMANDS: ReadonlySet<string> = new Set(fileCommands.map(({ name }) => name));
 
 /** What every session can do; it also has the commands of its project. */
-export const builtinCommands: readonly Command[] = [
+export const builtinCommands = [
   ...basicCommands,
   ...branchCommands,
   ...contentCommands,
   ...fileCommands,
-];
+] as const;
+
+type CommandsOf<T> = T extends { readonly commands: readonly (infer C)[] } ? C : never;
+
+type CallOf<C> =
+  C extends Command<infer Name, infer Input>
+    ? string extends Name
+      ? never
+      : { readonly name: Name; readonly input: Input["Encoded"] }
+    : never;
+
+/** A tool-only module's default export. Use the type of the project's authoring module as Sources. */
+export type AuthoringScript<Sources extends CommandSources = CommandSources> = (view: {
+  readonly files: Readonly<Record<string, string>>;
+  readonly revision: string;
+  readonly args: Readonly<Record<string, Schema.Json>>;
+  readonly seed: number;
+}) => readonly CallOf<
+  | (typeof builtinCommands)[number]
+  | CommandsOf<Sources>
+  | CommandsOf<NonNullable<Sources["dataKinds"]>[number]>
+>[];
 
 /** What `src/authoring.ts` exports that decides the commands of a project. */
 export interface CommandSources {
@@ -39,7 +61,9 @@ export function projectCommands({
   dataKinds = [],
   commands = [],
 }: CommandSources): readonly Command[] {
-  const builtinByName = new Map(builtinCommands.map((command) => [command.name, command]));
+  const builtinByName = new Map<string, Command>(
+    builtinCommands.map((command) => [command.name, command]),
+  );
   const byName = new Map<string, Command>();
   const add = (command: Command) => {
     const known = builtinByName.get(command.name) ?? byName.get(command.name);

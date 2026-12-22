@@ -149,7 +149,7 @@ describe("Deliverable A/B/C: Notice summary, localization parity, and real Chrom
   });
 
   test(
-    "Real Chromium: zero control overlap and zero collapsed selects across 1024/1280/1440, NavigationButtons, hiddenInset/custom-right, and PlayDebugBar fault+overlap+outdated stress",
+    "Real Chromium: viewport transport keeps aligned rows, readable labels and distinct marker targets across widths, locales and playback states",
     async () => {
       const playDir = import.meta.dir;
       const clientDir = dirname(playDir);
@@ -165,7 +165,7 @@ import { createRoot } from "react-dom/client";
 import { AssetLoadError } from "@takten/assets";
 import { hashString } from "@takten/math";
 import { applyTheme, NoticeList, TooltipProvider } from ${JSON.stringify(join(uiDir, "index.ts"))};
-import { TopBar, Shell, DesktopBridgeProvider } from ${JSON.stringify(join(clientDir, "app.tsx"))};
+import { TopBar, Shell, DesktopBridgeProvider, WorkspaceNotices } from ${JSON.stringify(join(clientDir, "app.tsx"))};
 import { EditorProvider } from ${JSON.stringify(join(clientDir, "hooks.ts"))};
 import { CodeBridgeProvider } from ${JSON.stringify(join(clientDir, "code/context.ts"))};
 import { CodeWorkspaceStore } from ${JSON.stringify(join(clientDir, "code/store.ts"))};
@@ -173,11 +173,11 @@ import { NavigationProvider } from ${JSON.stringify(join(clientDir, "navigation/
 import { Store } from ${JSON.stringify(join(clientDir, "store.ts"))};
 import { t } from ${JSON.stringify(join(clientDir, "messages.ts"))};
 import { createNotices } from ${JSON.stringify(join(uiDir, "notices.tsx"))};
-import { PlayDebugControls, PlayService, RunControls } from ${JSON.stringify(join(playDir, "plugin.tsx"))};
+import { PlayDebugControls, PlayService, RunControls, RunEnvControls } from ${JSON.stringify(join(playDir, "plugin.tsx"))};
 import { ConsoleLog } from ${JSON.stringify(join(clientDir, "console/log.ts"))};
 import { ServicesController } from ${JSON.stringify(join(clientDir, "servicesState.ts"))};
 
-type DemoMode = "edit" | "code" | "play-running" | "play-paused" | "play-scrubbing" | "play-stress";
+type DemoMode = "edit" | "code" | "play-running" | "play-paused" | "play-scrubbing" | "play-stress" | "play-wait" | "play-attempt";
 
 const notices = createNotices();
 const shell = new Shell();
@@ -193,9 +193,10 @@ const openDoc = {
 
 let consoleOpens = 0;
 let consoleFocuses = 0;
-let outdatedFlag = false;
+const playback = {phase:"history",source:"original",canStepBackward:true,canStepForward:true,canPlay:true,canTakeOver:true,canReturnLive:true,canReturnOriginal:false,canChangeSpeed:true,canSeek:true,requestedStep:null,restriction:null};
 
 const playState = new Store({
+  playback,
   mode: "paused" as "running" | "paused",
   lifecycle: { kind: "paused" } as
     | { readonly kind: "running" }
@@ -209,6 +210,13 @@ const playState = new Store({
   fault: null as null | { readonly step: number; readonly restoredStep: number; readonly message: string },
   divergedAt: null as number | null,
   overrideSteps: [40, 97],
+  initialScene: "scenes/main-kitchen-level.scene",
+  inputSpans: [
+    { first: 8, end: 37, label: "move (1, 0)" },
+    { first: 40, end: 40, label: "strike" },
+    { first: 57, end: 97, label: "move (0, 1)" },
+    { first: 123, end: 151, label: "dash" },
+  ],
   step: 97,
   first: 0,
   end: 175,
@@ -236,7 +244,7 @@ const mockRun = {
   switchToSandbox: (rpcBackend: "schema-mock" | "inproc-fullstack") =>
     playState.set({ runEnv: { mode: "sandbox", rpcBackend, sync: "live-attached", divergedAtStep: 0 } }),
   exportRepro: () => ({ filename: "kitchen-step97.takten-repro", json: "{}" }),
-  isOutdated: () => outdatedFlag,
+
   pushOutOverlaps: () => [],
 };
 
@@ -306,6 +314,8 @@ const editor = {
   documents: docMap,
   extensions: extensionsStore,
   tasks: tasksStore,
+  pendingReload: new Store({pending: false}),
+  contentState: new Store({status: "ready"}),
   workspace: Object.assign(workspaceStore, {
     panel: (id: string) => ({ id, title: id, area: "bottom" }),
     show: (id: string) => origShow(id),
@@ -385,14 +395,10 @@ const codeBridge = {
 
 function Harness() {
   const [mode, setMode] = useState<DemoMode>("play-paused");
-  const isPlaying =
-    mode === "play-running" ||
-    mode === "play-paused" ||
-    mode === "play-scrubbing" ||
-    mode === "play-stress";
+  const isPlaying = mode.startsWith("play-");
 
   useEffect(() => {
-    applyTheme("dark", "compact", document, "mocha");
+    applyTheme(location.search.includes("zh-CN")?"light":"dark", "compact", document, "mocha");
     (window as any).__setChrome = (chrome: any) => {
       (window as any).__taktenWindowChrome = chrome;
       window.dispatchEvent(new CustomEvent("takten:window-chrome", { detail: chrome }));
@@ -400,11 +406,11 @@ function Harness() {
     (window as any).__setDemoMode = (next: DemoMode) => {
       if (next === "code") codeStore.setMode("code");
       else codeStore.setMode("visual");
-      outdatedFlag = next === "play-stress";
+
       if (next === "play-running") {
         playState.set({
           mode: "running",
-          lifecycle: { kind: "running" },
+          lifecycle: { kind: "running" },playback:{...playback,phase:"live",canTakeOver:false},
           fault: null,
           overlapCount: 0,
           runEnv: { mode: "sandbox", rpcBackend: "schema-mock", sync: "live-attached", divergedAtStep: 0 },
@@ -412,7 +418,7 @@ function Harness() {
       } else if (next === "play-paused") {
         playState.set({
           mode: "paused",
-          lifecycle: { kind: "paused" },
+          lifecycle: { kind: "paused" },playback,
           fault: null,
           overlapCount: 0,
           step: 97,
@@ -422,31 +428,39 @@ function Harness() {
       } else if (next === "play-scrubbing") {
         playState.set({
           mode: "paused",
-          lifecycle: { kind: "scrub-slice", current: 42, target: 97 },
+          lifecycle: { kind: "scrub-slice", current: 42, target: 97 },playback:{...playback,phase:"seeking",requestedStep:8},
           fault: null,
           overlapCount: 0,
           step: 97,
           end: 175,
+        });
+      } else if (next === "play-wait" || next==="play-attempt"){
+        const waiting=next==="play-wait";
+        playState.set({
+          mode:"paused", lifecycle:{kind:"paused"},fault:null,overlapCount:0,
+          playback:{...playback,phase:waiting?"waiting":"history",source:"attempt",canChangeSpeed:!waiting,canReturnOriginal:!waiting,canTakeOver:false,canStepForward:!waiting,canStepBackward:!waiting,canReturnLive:false},
+          step:98765432,end:98765435,first:40,overrideSteps:[40,41,42,98765431,98765432],
         });
       } else if (next === "play-stress") {
         playState.set({
           mode: "paused",
           lifecycle: { kind: "faulted", fault: { step: 97, restoredStep: 96, message: "Step 97 fault" } },
           fault: { step: 97, restoredStep: 96, message: "Step 97 fault" },
-          overlapCount: 3,
+          playback:{...playback,phase:"faulted",canPlay:false,canChangeSpeed:false,canTakeOver:false},
+          overlapCount: 3,first:0, overrideSteps:[40,41,42],
           step: 96,
           end: 175,
           runEnv: { mode: "sandbox", rpcBackend: "inproc-fullstack", sync: "live-attached", divergedAtStep: 0 },
         });
       }
       const topPanel =
-        next === "play-running" || next === "play-paused" || next === "play-scrubbing" || next === "play-stress"
+        next.startsWith("play-")
           ? {
               id: "play",
               title: t.play.start,
               icon: "play",
               area: "top",
-              render: () => <RunControls play={play} run={mockRun as any} />,
+              render: () => <RunControls play={play} />,
             }
           : {
               id: "play",
@@ -457,6 +471,12 @@ function Harness() {
             };
       extensionsStore.set({ panels: [topPanel] });
       setMode(next);
+    };
+    (window as any).__setBuildError = (error: string | null) => {
+      shell.set({code: error ? {error} : null});
+      tasksStore.set({failedCount: error ? 1 : 0, tasks: error ? [
+        {id:"code-build",title:t.tasks.names.codeBuild,status:{kind:"failed",error}},
+      ] : []});
     };
     (window as any).__triggerAssetToast = () => {
       const failures = Array.from({ length: 25 }, (_, i) => {
@@ -497,7 +517,15 @@ function Harness() {
             <TooltipProvider>
               <div style={{ display: "flex", flexDirection: "column", height: "100%", paddingInline: 4 }}>
                 <TopBar shell={shell} running={isPlaying} services={services} />
-                {isPlaying && <PlayDebugControls play={play} run={mockRun as any} />}
+                {isPlaying && <div style={{display:"grid",gridTemplateColumns:"1fr minmax(390px, calc(100% - 570px)) 1fr",height:450}}>
+                  <aside/>
+                  <div style={{display:"flex",flexDirection:"column", minWidth:0}}>
+                    <div data-stage="" style={{flex:1}}/>
+                    <PlayDebugControls play={play} run={mockRun as any} />
+                  </div>
+                  <aside/>
+                </div>}
+                {isPlaying && <RunEnvControls play={play} run={mockRun as any}/>}
                 <div style={{ flex: 1, background: "#181825", borderRadius: 8, marginTop: 4 }}>
                   <button type="button" data-console-focus-target="" tabIndex={-1} style={{ width: 1, height: 1, opacity: 0 }}>
                     Console
@@ -515,6 +543,7 @@ function Harness() {
                     consoleFocuses += 1;
                   }}
                 />
+                <WorkspaceNotices shell={shell} />
               </div>
             </TooltipProvider>
           </NavigationProvider>
@@ -590,14 +619,20 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           if (await view.evaluate(expr)) return;
           await Bun.sleep(20);
         }
-        throw new Error(`Timed out waiting for: ${label}`);
+        throw new Error(
+          `Timed out waiting for ${label}, focus ${await view.evaluate("document.activeElement.outerHTML.slice(0,200)")}`,
+        );
       };
 
       try {
         const viewports = [
-          [1440, 900],
-          [1280, 800],
-          [1024, 768],
+          [1440, 900, "en"],
+          [1280, 800, "en"],
+          [1024, 720, "en"],
+          [950, 720, "en"],
+          [1440, 900, "zh-CN"],
+          [1024, 720, "zh-CN"],
+          [950, 720, "zh-CN"],
         ] as const;
         const modes = [
           "edit",
@@ -605,17 +640,93 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           "play-running",
           "play-paused",
           "play-scrubbing",
+          "play-wait",
+          "play-attempt",
           "play-stress",
         ] as const;
 
-        for (const [width, height] of viewports) {
-          const view = await openWebView({ width, height });
+        for (const [width, height, lang] of viewports) {
+          const view = await openWebView({ width, height, chrome: true });
           try {
-            await view.navigate(`http://127.0.0.1:${server.port}/`);
+            await view.navigate(`http://127.0.0.1:${server.port}/?lang=${lang}`);
             await waitFor(view, "Boolean(window.__harnessReady)", "harness ready");
+            let gameBottom: number | undefined;
             for (const mode of modes) {
               await view.evaluate(`window.__setDemoMode(${JSON.stringify(mode)})`);
               await Bun.sleep(30);
+              if (mode === "play-paused") {
+                const handled = await view.evaluate(`(() => {
+                  const range = document.querySelector('[data-play-scrubber] input');
+                  return [{metaKey:true}, {altKey:true}, {ctrlKey:true}, {isComposing:true}, {}].map(options =>
+                    !range.dispatchEvent(new KeyboardEvent("keydown", {
+                      bubbles:true, cancelable:true, key:"ArrowLeft", code:"ArrowLeft", ...options
+                    }))
+                  );
+                })()`);
+                expect(handled).toEqual([false, false, false, false, true]);
+                if (width === 1440) {
+                  const measure = () =>
+                    view.evaluate(`(() => {
+                    const rect = selector => document.querySelector(selector).getBoundingClientRect();
+                    const head = rect("[data-play-head]");
+                    const input = [...document.querySelectorAll("[data-play-inputs] > div")].find(el => el.textContent === "move (0, 1)").getBoundingClientRect();
+                    return {
+                      width: rect("[data-play-scrubber]").width,
+                      x: head.x + head.width/2,
+                      inputEnd: input.right,
+                      step: document.querySelector("[data-play-steps]").textContent
+                    };
+                  })()`) as Promise<{ width: number; x: number; inputEnd: number; step: string }>;
+                  const before = await measure();
+                  const zoom = (label: string) =>
+                    view.evaluate(
+                      `document.querySelector('button[aria-label="${label}"]').click()`,
+                    );
+                  await zoom(PLAY_BAR_COPY[lang].zoomIn);
+                  await waitFor(
+                    view,
+                    `document.querySelector("[data-play-scrubber]").clientWidth > ${before.width}`,
+                    "zoom recording",
+                  );
+                  const after = await measure();
+                  expect(Math.abs(before.x - after.x)).toBeLessThan(1);
+                  expect(after.step).toBe(before.step);
+                  expect(Math.abs(after.inputEnd - after.x)).toBeLessThan(10);
+                  await view.evaluate(
+                    'document.querySelector("[data-play-viewport]").scrollLeft = 0',
+                  );
+                  expect((await measure()).x).toBeGreaterThan(after.x);
+                  const input = (await view.evaluate(`(() => {
+                    const lane = document.querySelector("[data-play-inputs]").getBoundingClientRect();
+                    return {x:lane.left,step:lane.width/175,y:lane.top+lane.height/2};
+                  })()`)) as { x: number; step: number; y: number };
+                  for (const at of [39.25, 39.75, 40.25]) {
+                    await view.cdp("Input.dispatchMouseEvent", {
+                      type: "mouseMoved",
+                      x: input.x + at * input.step,
+                      y: input.y,
+                    });
+                    const step = Math.ceil(at);
+                    await waitFor(
+                      view,
+                      `document.querySelector("[data-play-hover]")?.textContent.includes("${PLAY_BAR_COPY[lang].stepAt(step, "")}")`,
+                      "hover completed input",
+                    );
+                    expect(
+                      await view.evaluate(
+                        'document.querySelector("[data-play-hover]").textContent.includes("strike")',
+                      ),
+                    ).toBe(at < 40);
+                  }
+                  await zoom(PLAY_BAR_COPY[lang].fitTimeline);
+                  await waitFor(
+                    view,
+                    `document.querySelector("[data-play-scrubber]").clientWidth === ${before.width}`,
+                    "fit recording",
+                  );
+                  expect(await measure()).toEqual(before);
+                }
+              }
               const report = (await view.evaluate(`(() => {
                 const vw = window.innerWidth;
                 const vh = window.innerHeight;
@@ -657,6 +768,21 @@ createRoot(document.getElementById("root")!).render(<Harness />);
                 };
                 const topControls = checkContainer("top", header);
                 const debugControls = checkContainer("debug", debugBar);
+                if(debugBar){
+                  const bounds=debugBar.getBoundingClientRect();
+                  for(const item of debugControls){
+                    if(item.left<bounds.left||item.right>bounds.right) overflows.push(item.id+" outside footer "+bounds.width+" "+debugBar.innerText);
+                  }
+                  for(const element of debugBar.querySelectorAll("button,span")){
+                    if(element.scrollWidth>element.clientWidth+1 && element.clientWidth>0) overflows.push(element.textContent+" clipped");
+                  }
+                  for(const row of debugBar.querySelectorAll("[data-play-transport],[data-play-summary]")){
+                    const rects=[...row.querySelectorAll("button,[data-play-position]")].map(el=>el.getBoundingClientRect());
+                    const centers=rects.map(r=>r.y+r.height/2);
+                    if(Math.max(...centers)-Math.min(...centers)>1) overlaps.push("wrapped row: "+row.textContent);
+                  }
+                  if(Math.abs(document.querySelector("[data-stage]").getBoundingClientRect().bottom-bounds.top)>0.5) overlaps.push("gap below game");
+                }
                 for (const sel of document.querySelectorAll("[role=combobox]")) {
                   const r = sel.getBoundingClientRect();
                   if (r.width < 56) {
@@ -697,7 +823,101 @@ createRoot(document.getElementById("root")!).render(<Harness />);
               }
               if (mode.startsWith("play-")) {
                 expect(report.debugBarRect).not.toBeNull();
+                if (width === 950) expect(report.debugBarRect!.width).toBe(390);
+                if (mode === "play-wait") {
+                  expect(
+                    await view.evaluate('document.querySelector("[data-play-status]").innerText'),
+                  ).toContain(PLAY_BAR_COPY[lang].attempt);
+                  expect(
+                    await view.evaluate('document.querySelectorAll("[data-play-marker]").length'),
+                  ).toBe(2);
+                  if (width === 950) {
+                    await view.evaluate(
+                      'document.querySelector("[data-play-summary] button[aria-haspopup=menu]").click()',
+                    );
+                    await waitFor(
+                      view,
+                      'document.querySelectorAll("[role=menuitem]").length===6',
+                      "compact playback menu",
+                    );
+                    expect(
+                      await view.evaluate(
+                        'document.querySelectorAll("[role=menuitem][aria-disabled=true]").length',
+                      ),
+                    ).toBe(4);
+                    await view.press("Escape");
+                    await waitFor(
+                      view,
+                      '!document.querySelector("[role=menuitem]")',
+                      "dismiss compact menu",
+                    );
+                  }
+                }
+                gameBottom ??= report.debugBarRect!.top;
+                expect(report.debugBarRect!.top).toBe(gameBottom);
               }
+            }
+
+            if (width === 950) {
+              await view.evaluate(
+                'document.querySelector("[data-play-status]").closest("button").click()',
+              );
+              await waitFor(
+                view,
+                'Boolean(document.querySelector("[role=dialog]"))',
+                "show fault details",
+              );
+              const details = await view.evaluate(
+                'document.querySelector("[role=dialog]").innerText',
+              );
+              expect(details).toContain(PLAY_BAR_COPY[lang].faulted(97, 96));
+              expect(
+                await view.evaluate(
+                  'document.querySelector("[data-stage]").getBoundingClientRect().bottom',
+                ),
+              ).toBe(gameBottom);
+              await view.evaluate(
+                'document.querySelector("[data-play-status]").closest("button").click()',
+              );
+              await waitFor(
+                view,
+                '!document.querySelector("[role=dialog]")',
+                "dismiss fault details",
+              );
+              // The first group has three individually reachable markers. Opening it leaves the frame alone.
+              const enter = async () => {
+                const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+                await view.cdp("Input.dispatchKeyEvent", { ...key, type: "keyDown", text: "\r" });
+                await view.cdp("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
+              };
+              await view.evaluate('document.querySelector("[data-play-marker]").focus()');
+              await enter();
+              await waitFor(
+                view,
+                'document.querySelectorAll("[role=menuitem]").length===3',
+                "marker chooser opens",
+              );
+              expect(
+                await view.evaluate('document.querySelector("[data-play-steps]").innerText'),
+              ).toBe("96 / 175");
+              await view.press("ArrowDown");
+              await waitFor(
+                view,
+                'document.activeElement.matches("[role=menuitem]")',
+                "focus enters marker chooser",
+              );
+              await enter();
+              await waitFor(
+                view,
+                '!document.querySelector("[role=menuitem]")',
+                "marker chooser closes",
+              );
+              expect(
+                await view.evaluate('document.activeElement.hasAttribute("data-play-marker")'),
+              ).toBe(true);
+              expect(
+                await view.evaluate('document.querySelector("[data-play-steps]").innerText'),
+              ).toMatch(/^4[012] \/ 175$/);
             }
 
             // Also verify Windows custom-right caption buttons at 1024px & 1440px in play-stress mode
@@ -757,11 +977,30 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           await toastView.navigate(`http://127.0.0.1:${server.port}/`);
           await waitFor(toastView, "Boolean(window.__harnessReady)", "toast harness ready");
 
+          const layout = () =>
+            toastView.evaluate(
+              `["[data-stage]", "[data-play-debug-bar]", "header button:last-of-type", "header [aria-label^='Background Tasks']"].map(selector=>document.querySelector(selector).getBoundingClientRect().toJSON())`,
+            );
+          const beforeError = await layout();
+          await toastView.evaluate('window.__setBuildError("Restart the editor.\\nsrc/main.ts")');
+          await waitFor(
+            toastView,
+            'document.querySelector("[data-notice-root]")?.textContent.includes("Restart the editor.")',
+            "show build failure",
+          );
+          expect(await layout()).toEqual(beforeError);
+          await toastView.evaluate("window.__setBuildError(null)");
+          await waitFor(
+            toastView,
+            '!document.querySelector("[data-notice-root]")',
+            "clear resolved build failure",
+          );
+          expect(await layout()).toEqual(beforeError);
+
           // 1. Sandbox menu lists both modes with active checkmark and toggles Live Dev (C-19 + C-09)
-          const pausedPauseIcon = (await toastView.evaluate(
-            `document.querySelector('[aria-label^="Pause"],[aria-label^="Resume"]')?.querySelector('path')?.getAttribute('d') || ""`,
-          )) as string;
-          expect(pausedPauseIcon).toContain("12.8"); // play triangle path when paused (C-09)
+          expect(
+            await toastView.evaluate(`document.querySelector("[data-play-toggle]").textContent`),
+          ).toBe(t.play.watch);
 
           await toastView.evaluate(`document.querySelector('[data-play-env-trigger]').click()`);
           await waitFor(

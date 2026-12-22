@@ -160,6 +160,13 @@ export function vector(def: Omit<VectorDef, "kind">): VectorDef {
   return { kind: "vector", ...def };
 }
 
+const actionSets = new WeakMap<RawResourceDef, Actions>();
+
+/** Look up a recorded action resource without interpreting other raw resources as player input. */
+export function actionsForResource(resource: RawResourceDef): Actions | undefined {
+  return actionSets.get(resource);
+}
+
 /**
  * Declares the game's actions. Define them once at module level and share the result:
  * it carries the Arena resources that `inputPlugin`, `readInput` and replays refer to.
@@ -197,7 +204,7 @@ export function defineActions<const D extends ActionDefs, const C extends string
   }
   const layout = planLayout(defs, players, worldPointer);
   const historyLayout = planHistory(defs, layout, combos);
-  return {
+  const actions: Actions<D, C> = {
     defs,
     combos,
     players,
@@ -209,6 +216,8 @@ export function defineActions<const D extends ActionDefs, const C extends string
     historyLayout,
     history: defineRawResource(`InputHistory:${historyLayout.signature}`, historyLayout.byteLength),
   };
+  actionSets.set(actions.resource, actions);
+  return actions;
 }
 
 /**

@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { installedInputHashes, projectInputRevision } from "@takten/build";
 import { CommandError, folderOf } from "@takten/commands";
 import {
   deleteProjectRegularFileAtomicAsync,
@@ -107,10 +108,16 @@ function ignoresCase(folder: string): boolean {
 
 const isSkipped = (folder: string) => /^(?:\..*|node_modules|dist)$/.test(folder);
 
+/** Replace only the writes of the current save when checking its original revision. */
+export interface StagedVersion {
+  readonly before: string | null;
+  readonly after: string | null;
+}
+
 /** The files of one project, by path relative to its root with forward slashes. Nothing outside is reachable. */
 export class ProjectFiles {
   private constructor(
-    private readonly root: string,
+    readonly root: string,
     private readonly ignoresCase: boolean,
   ) {}
 
@@ -119,13 +126,46 @@ export class ProjectFiles {
     return new ProjectFiles(real, ignoresCase(real));
   }
 
+  /** A disk revision covers spelling, membership and bytes, including code and assets. */
+  revision(
+    accepted?: ReadonlyMap<string, string | null>,
+    staged?: ReadonlyMap<string, StagedVersion>,
+  ): string {
+    const { files, closed } = this.scan();
+    if (closed.length) throw refused(closed[0]!, "may not be read");
+    const remaining = new Map(accepted);
+    const inputs = installedInputHashes(this.root);
+    for (const file of files) {
+      const read = readRegularFileWithMeta(join(this.root, file), Number.MAX_SAFE_INTEGER, file, {
+        boundaryRoot: this.root,
+      });
+      if (Result.isFailure(read)) throw refused(file, read.failure.detail);
+      const { bytes } = read.success;
+      if (!staged?.has(file) && remaining.has(file) && remaining.get(file) !== textOf(bytes)) {
+        throw new FileChangedError(file);
+      }
+      remaining.delete(file);
+      inputs.set(file, sha256Hex(bytes));
+    }
+    for (const [file, { before, after }] of staged ?? []) {
+      if ((inputs.get(file) ?? null) !== after) throw new FileChangedError(file);
+      remaining.delete(file);
+      if (before === null) inputs.delete(file);
+      else inputs.set(file, before);
+    }
+    for (const [file, text] of remaining) {
+      if (text !== null) throw new FileChangedError(file);
+    }
+    return projectInputRevision(this.root, inputs);
+  }
+
   /** The same text for every way to write one path on this disk: in other case if it ignores that, and for both kinds of `é`. */
   readonly sameName = (path: string): string => {
     const composed = path.normalize("NFC");
     return this.ignoresCase ? composed.toLowerCase() : composed;
   };
 
-  /** Every file, or those with one of the endings, sorted. Links, dot folders, `node_modules` and `dist` are skipped. */
+  /** Sorted project inputs. Skip links, dot folders, node_modules, dist and the root releases folder. */
   list(suffixes?: readonly string[]): string[] {
     return this.scan(suffixes).files;
   }
@@ -137,7 +177,7 @@ export class ProjectFiles {
     const visit = (folder: string) => {
       for (const entry of this.entriesOf(folder, closed)) {
         const path = folder + entry.name;
-        if (entry.isDirectory() && !isSkipped(entry.name)) visit(`${path}/`);
+        if (entry.isDirectory() && path !== "releases" && !isSkipped(entry.name)) visit(`${path}/`);
         else if (entry.isFile() && suffixes.some((end) => path.endsWith(end))) found.push(path);
       }
     };

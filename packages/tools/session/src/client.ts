@@ -9,12 +9,21 @@ import {
   type FileMove,
   type Source,
 } from "@takten/commands";
-import { documentKind, type DocumentIssue, type DocumentSet } from "@takten/scene";
+import {
+  documentKind,
+  type DocumentIssue,
+  type DocumentSet,
+  type SceneTarget,
+} from "@takten/scene";
 import { wsAuthProtocols } from "@takten/tools-host/wsAuth";
 
 import type { SessionCatalog } from "./catalog";
+export type { ScriptPlan } from "./protocol";
+export { authoringScriptName } from "./scriptName";
 import type {
   ReadResult,
+  ReplyFor,
+  SessionResult,
   SessionError,
   SessionRequest,
   HistoryItem,
@@ -22,7 +31,21 @@ import type {
   SessionStatus,
 } from "./protocol";
 
-export type { HistoryItem, ReadResult, SessionStatus, UndoStatus } from "./protocol";
+export {
+  contentCatalog,
+  dataSource,
+  type ContentSource,
+  type ContentSources,
+} from "./contentCatalog";
+export type {
+  HistoryItem,
+  ExplanationPage,
+  ImpactPage,
+  ProjectSnapshot,
+  ReadResult,
+  SessionStatus,
+  UndoStatus,
+} from "./protocol";
 
 export const SOCKET_PATH = "/_session/socket";
 
@@ -38,8 +61,9 @@ export interface ClientState {
   readonly documents: DocumentSet;
   /** Data files such as tile sets, by path; shared the same way, down to the values inside. */
   readonly data: DataSet;
-  /** Current `startScene` of the project served by this session. */
+  /** Layout selected by path, or an empty string if the game defines the target. */
   readonly startScene: string;
+  readonly startTarget?: SceneTarget;
   /** Project-relative path of the assets folder (POSIX separators, e.g. `"assets"`). */
   readonly assetsFolder: string;
   /** Every file of the assets folder, by the name documents use. */
@@ -53,6 +77,8 @@ export interface ClientState {
 
 /** The service refused a request. */
 export class RequestError extends Error {
+  readonly detail: SessionError;
+  readonly currentRevision?: string;
   readonly code: SessionError["code"];
   readonly issues: readonly DocumentIssue[];
   /** Structured current value returned on conditional write conflicts (`expected` mismatch). */
@@ -60,9 +86,11 @@ export class RequestError extends Error {
 
   constructor(error: Omit<SessionError, "code"> & { readonly code: RequestError["code"] }) {
     super(error.message);
+    this.detail = error;
     this.name = "RequestError";
     this.code = error.code;
     this.issues = error.issues;
+    if (error.currentRevision !== undefined) this.currentRevision = error.currentRevision;
     if (error.actual !== undefined) this.actual = error.actual;
   }
 }
@@ -140,7 +168,7 @@ function deferredPromise<T>(): DeferredPromise<T> {
   return { promise, resolve, reject };
 }
 
-type Reply = DeferredPromise<ReadResult | undefined>;
+type Reply = DeferredPromise<SessionResult | undefined>;
 
 /** The service's documents as this client knows them, and the way to change them. */
 export class SessionClient {
@@ -191,15 +219,14 @@ export class SessionClient {
   }
 
   /** Waits for the end of a drag that began before it. */
-  async request(request: SessionRequest): Promise<void> {
+  async request<R extends SessionRequest>(request: R): Promise<ReplyFor<R>> {
     await this.dragged;
-    await this.send(request);
+    return (await this.send(request)) as ReplyFor<R>;
   }
 
   /** Reads one editable document or data file using the session's current `DataKind` generation. */
   async read(file: string): Promise<ReadResult> {
-    await this.dragged;
-    const result = await this.send({ type: "read", file });
+    const result = await this.request({ type: "read", file });
     if (!result) {
       throw new RequestError({
         code: "INTERNAL",
@@ -284,13 +311,14 @@ export class SessionClient {
     clearTimeout(this.retry);
     this.wire?.close();
     this.listeners.clear();
+    if (this.wire) this.lost(false);
   }
 
-  private send(request: SessionRequest): Promise<ReadResult | undefined> {
+  private send(request: SessionRequest): Promise<SessionResult | undefined> {
     const { wire } = this;
     if (!wire || this.current.connection !== "open") return Promise.reject(connectionLost());
     const id = this.nextId++;
-    const reply = deferredPromise<ReadResult | undefined>();
+    const reply = deferredPromise<SessionResult | undefined>();
     this.pending.set(id, reply);
     wire.send(JSON.stringify({ id, request }));
     return reply.promise;
@@ -321,7 +349,8 @@ export class SessionClient {
         this.set({
           connection: "open",
           source: message.source,
-          startScene: message.startScene,
+          startScene: typeof message.startScene === "string" ? message.startScene : "",
+          startTarget: message.startScene,
           assetsFolder: message.assetsFolder,
           assets: message.assets,
           catalog: message.catalog,
@@ -334,6 +363,9 @@ export class SessionClient {
       case "changed":
         this.set({
           ...this.applied(message.moves, message.ops),
+          ...(message.sources && {
+            catalog: { ...this.current.catalog, sources: message.sources },
+          }),
           history: withEntry(history, message.entry),
           status: message.status,
         });
@@ -380,7 +412,7 @@ function connectionLost(): RequestError {
 }
 
 /** Subprotocol echoed by `/_session/socket` on upgrade; the token travels as a second subprotocol entry, never in the URL. */
-export const SESSION_WS_PROTOCOL = "engine-session";
+export const SESSION_WS_PROTOCOL = "engine-session-v2";
 
 const SESSION_ALIVE_PATH = "/_session/alive";
 

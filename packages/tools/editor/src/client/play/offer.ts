@@ -1,3 +1,5 @@
+import { fieldWriteError } from "@takten/scene";
+
 import type { EditorService } from "../editor";
 import { t } from "../messages";
 import { Store } from "../store";
@@ -8,7 +10,7 @@ import { changedFields } from "./live";
 
 /** A run that waits for the answer. */
 export interface Leaving {
-  readonly to: "stop" | "restart" | "inspect";
+  readonly to: "stop" | "restart" | "inspect" | "return-original" | "take-over" | "import";
   /** What going back to it does. */
   readonly back: "running" | "paused";
 }
@@ -44,6 +46,7 @@ export class WriteBack extends Store<WriteState> {
     private readonly editor: EditorService,
     private readonly edits: PlayEdits,
     private readonly readOnlyReason?: () => string | null,
+    private readonly runRevision?: () => string | undefined,
   ) {
     super(closed);
   }
@@ -66,22 +69,32 @@ export class WriteBack extends Store<WriteState> {
       if (!live || !start) return [];
       return Object.keys(start.components).flatMap((component): PlayEdit[] => {
         if (!(component in live.components)) return [];
-        const labels = editor.registry.get(component)?.labels;
-        return (
-          Object.entries(changedFields(editor.registry, component, live, start))
-            // Systems write the state. It is not part of a scene.
-            .filter(([field]) => labels?.get(field)?.state !== true)
-            .map(([field, value]) => ({
-              file,
-              entity,
-              component,
-              field,
-              value,
-              gesture: "",
-              step: 0,
-              rewound: false,
-            }))
-        );
+        const type = editor.registry.get(component);
+        if (!type) return [];
+        return Object.entries(changedFields(editor.registry, component, live, start))
+          .filter(
+            ([field]) =>
+              fieldWriteError(type, field, "promotion") === null &&
+              !this.edits.state.list.some(
+                (edit) =>
+                  edit.file === file &&
+                  edit.entity === entity &&
+                  edit.component === component &&
+                  edit.field === field &&
+                  !edit.rewound &&
+                  edit.scope?.kind === "step-override",
+              ),
+          )
+          .map(([field, value]) => ({
+            file,
+            entity,
+            component,
+            field,
+            value,
+            gesture: "",
+            step: 0,
+            rewound: false,
+          }));
       });
     });
     const nothing = () => {};
@@ -100,21 +113,20 @@ export class WriteBack extends Store<WriteState> {
       return;
     }
     const groups = this.groups(null);
-    const hasPersistentEdits = groups.some((group) =>
-      group.rows.some(
-        (row) =>
-          row.edits.length === 0 || row.edits.some((edit) => edit.scope?.kind !== "step-override"),
-      ),
-    );
-    // Do not nag about keeping scene edits on Stop/Restart when only temporary step overrides exist.
-    const shouldPrompt =
-      leaving?.to === "inspect" ? groups.length > 0 : hasPersistentEdits && groups.length > 0;
-    if (shouldPrompt) {
+    // A saved edit still belongs to the attempt, even when its value matches the project.
+    if (groups.length > 0 || (leaving?.to === "inspect" && this.edits.state.list.length > 0)) {
       this.set({ ...closed, offer: { changes: null, leaving, decided, back } });
       return;
     }
-    this.edits.set({ list: [], ops: [] });
+    if (leaving?.to === "inspect") return back();
+    this.clearLeavingRun(leaving);
     decided();
+  }
+
+  /** Other transitions own their edits until the run actually changes. */
+  private clearLeavingRun(leaving: Leaving | null): void {
+    if (!leaving || leaving.to === "stop" || leaving.to === "restart")
+      this.edits.set({ list: [], ops: [] });
   }
 
   /** The page was loaded again while the game ran: asks as soon as the documents are there. Returns how to stop it. */
@@ -155,7 +167,7 @@ export class WriteBack extends Store<WriteState> {
     const atFirst = offer?.changes
       ? isWanted(row, this.edits.state.list)
       : !row.rewound && !onlyStepOverrides;
-    return lost === null && row.lost === null && (ticks[row.key] ?? atFirst);
+    return !onlyStepOverrides && lost === null && row.lost === null && (ticks[row.key] ?? atFirst);
   }
 
   /** The groups with only what is ticked. */
@@ -168,25 +180,35 @@ export class WriteBack extends Store<WriteState> {
 
   /** One undo step for all that is ticked. What was set stays until it is written. */
   async write(): Promise<void> {
-    const lock = this.readOnlyReason?.();
-    if (lock) {
-      this.editor.report(new UserError(lock));
-      return;
-    }
     const { offer, writing } = this.state;
     if (!offer || writing) return;
-    const rows = this.chosen(this.groups(offer.changes)).flatMap((group) => group.rows);
-    if (rows.length === 0) return;
-    this.set({ writing: true });
-    const done = await this.editor.sendAll("play.writeBack", keepCommands(this.editor, rows));
-    this.set({ writing: false });
-    if (done) this.finish();
+    let done = false;
+    try {
+      const lock = this.readOnlyReason?.();
+      if (lock) throw new UserError(lock);
+      const rows = this.chosen(this.groups(offer.changes)).flatMap((group) => group.rows);
+      if (rows.length === 0) return;
+      this.set({ writing: true });
+      done = await this.editor.sendAll(
+        "play.writeBack",
+        keepCommands(this.editor, rows),
+        this.runRevision?.(),
+      );
+    } catch (error) {
+      this.editor.report(error);
+    } finally {
+      if (this.state.offer === offer) this.set({ writing: false });
+    }
+    if (this.state.offer !== offer) return;
+    // Saving changes the project's revision. The prepared import belongs to the old one.
+    if (offer.leaving?.to === "import" || (done && offer.leaving?.to === "inspect")) this.back();
+    else if (done) this.finish();
   }
 
   finish(): void {
     const { offer, writing } = this.state;
     if (!offer || writing) return;
-    if (offer.changes === null) this.edits.set({ list: [], ops: [] });
+    if (offer.changes === null) this.clearLeavingRun(offer.leaving);
     this.set(closed);
     offer.decided();
   }
@@ -194,6 +216,14 @@ export class WriteBack extends Store<WriteState> {
   back(): void {
     const { offer, writing } = this.state;
     if (!offer || writing || !canGoBack(offer)) return;
+    this.set(closed);
+    offer.back();
+  }
+
+  /** A stopped or superseded import must also release a candidate waiting for a write. */
+  cancelImport(): void {
+    const { offer } = this.state;
+    if (offer?.leaving?.to !== "import") return;
     this.set(closed);
     offer.back();
   }

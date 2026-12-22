@@ -36,9 +36,150 @@ beforeAll(async () => {
 });
 afterAll(() => rm(temp, { recursive: true, force: true }));
 
-const { newProject } = cliIn(() => temp);
+const { newProject, engine } = cliIn(() => temp);
 
 describe("takten mcp, with the client of the official SDK", () => {
+  test("MCP and CLI select the same reviewed revision and refuse stale edits and unreviewed saves", async () => {
+    const project = await newProject("review-save");
+    const tools = await openTestTools(project);
+    const live = await tools.serveLive({ port: 0, authoring: await loadAuthoring(tools.project) });
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const listed = await client.listTools();
+      for (const name of ["list", "read", "edit", "save"]) {
+        const output = listed.tools.find((tool) => tool.name === name)?.outputSchema;
+        expect(output?.required).toContain("revision");
+        expect(output?.required).toContain("source");
+      }
+      const savedScene = await Bun.file(join(project, SCENE)).json();
+      const commands = [createLamp("accepted")];
+      const editFile = join(project, "batch.json");
+      await Bun.write(editFile, JSON.stringify({ commands }));
+      const dry = await engine(
+        "apply",
+        editFile,
+        project,
+        "--source",
+        "session",
+        "--dry-run",
+        "--json",
+      );
+      const plan = await json("edit", { commands, dryRun: true });
+      expect(JSON.parse(dry.stdout).result).toMatchObject({
+        source: "session",
+        revision: plan.revision,
+        operation: plan.operation,
+      });
+      const receipt = await client.callTool({
+        name: "edit",
+        arguments: { commands, expectedRevision: plan.revision },
+      });
+      const liveRead = await client.callTool({ name: "read", arguments: { file: SCENE } });
+      const { revision } = Schema.decodeUnknownSync(
+        Schema.Struct({ revision: Schema.NonEmptyString }),
+      )(liveRead.structuredContent);
+      expect(receipt.structuredContent).toMatchObject({ operation: plan.operation, revision });
+      expect(liveRead.structuredContent).toMatchObject({
+        source: "session",
+        format: "json",
+        content: { entities: { accepted: {} } },
+      });
+      const disk = await client.callTool({
+        name: "read",
+        arguments: { file: SCENE, source: "disk" },
+      });
+      expect(disk.structuredContent).toMatchObject({ source: "disk", content: savedScene });
+      expect(disk.structuredContent).not.toMatchObject({ revision });
+      const stale = await engine(
+        "apply",
+        editFile,
+        project,
+        "--source",
+        "session",
+        "--expected-revision",
+        plan.revision,
+        "--json",
+      );
+      expect(stale.code).toBe(1);
+      expect(stale.stdout).toContain("CONFLICT");
+      const current = await json("list");
+      expect(current.revision).toBe(revision);
+      expect((await call("save")).failed).toBeTrue();
+      expect(await Bun.file(join(project, SCENE)).json()).toEqual(savedScene);
+      expect(
+        (await json("save", { files: [SCENE], expectedRevision: current.revision })).saved,
+      ).toEqual([SCENE]);
+      expect((await json("read", { file: SCENE, source: "disk" })).entities.accepted).toBeDefined();
+    } finally {
+      await client.close();
+      await live.stop();
+      await tools.dispose();
+    }
+  });
+  test("CLI and MCP agree on named modes, ambiguous files, parameter errors and explicit layouts", async () => {
+    const project = await newProject("scene-modes");
+    await configure(project, { startScene: { id: "title" } });
+    await Bun.write(join(project, SCENE), '{"entities":{}}');
+    await Bun.write(
+      join(project, "src/main.ts"),
+      `
+      import { createApp } from "@takten/core";
+      import { defineScene } from "@takten/scene/runtime";
+      import { Effect, Schema } from "effect";
+      export const inputs = [];
+      export const scenes = [
+        defineScene({ id: "title" }),
+        defineScene({ id: "battle", layout: "${SCENE}" }),
+        defineScene({
+          id: "training", layout: "${SCENE}", params: Schema.Struct({ difficulty: Schema.Int }),
+          onEnter(ctx) { if (ctx.params.difficulty !== 2) throw new Error("wrong parameters"); ctx.spawn(); }
+        }),
+      ];
+      export const configure = options => Effect.succeed(createApp(options));
+    `,
+    );
+    const { client, call, json } = await connectAgent(project);
+    try {
+      const run = (scene: object | string) =>
+        engine(
+          "run",
+          project,
+          "--steps",
+          "2",
+          "--seed",
+          "1",
+          "--json",
+          "--scene",
+          typeof scene === "string" ? scene : JSON.stringify(scene),
+        );
+      for (const [scene, error] of [
+        [{ modeFor: SCENE }, /battle.*training.*layout-only/],
+        [{ id: "training", params: { difficulty: "easy" } }, /difficulty/],
+      ] as const) {
+        const cli = await run(scene);
+        expect(cli.code).not.toBe(0);
+        expect(cli.stdout + cli.stderr).toMatch(error);
+        const mcp = await call("run", { steps: 2, scene });
+        expect(mcp.failed).toBe(true);
+        expect(mcp.text).toMatch(error);
+      }
+      for (const scene of [SCENE, { id: "training", params: { difficulty: 2 } }]) {
+        const cli = await run(scene);
+        expect(cli.code).toBe(0);
+        const mcp = await json("run", { seed: 1, steps: 2, scene });
+        expect(mcp).toMatchObject({
+          ...JSON.parse(cli.stdout).result,
+          launch:
+            typeof scene === "string"
+              ? { kind: "layout", file: SCENE }
+              : { kind: "definition", ...scene },
+        });
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
   test("an agent can read, edit, run and look at the project", async () => {
     const project = await newProject("mcp");
     // Output of the game must not end up between the messages.
@@ -115,7 +256,7 @@ export const commands = [{ ...remove, name: "${name}" }];
     const sockets: WebSocket[] = [];
     const link = await serve(join(import.meta.dir, "../src/main.ts"), servers, "editor", project);
     const page = followPage(sockets, link);
-    const { client, call } = await connectAgent(project);
+    const { client, call, json } = await connectAgent(project);
     const told = async () => {
       const { tools } = await client.listTools();
       const edit = JSON.stringify(tools.find(({ name }) => name === "edit")?.inputSchema);
@@ -141,7 +282,11 @@ export const commands = [{ ...remove, name: "${name}" }];
         text: expect.stringContaining('UNKNOWN_COMMAND: there is no command "test.new"'),
       });
 
-      expect((await call("save")).failed).toBe(false);
+      const { revision, contributors } = await json("list");
+      expect((await call("save")).failed).toBe(true);
+      expect(
+        (await call("save", { files: [SCENE], expectedRevision: revision, contributors })).failed,
+      ).toBe(false);
       await eventually(
         async () => page.at(-1),
         (message) => message === "reload",
@@ -246,7 +391,16 @@ export const commands = [{ ...remove, name: "${name}" }];
       expect((await upload("extra", "too-early.png")).status).toBe(403);
 
       // Saving releases the restart and switches the live session, MCP list, and HTTP asset routes atomically to `extra/`.
-      expect((await call("save")).failed).toBe(false);
+      const reviewed = await json("list");
+      expect(
+        (
+          await call("save", {
+            files: [SCENE],
+            expectedRevision: reviewed.revision,
+            contributors: reviewed.contributors,
+          })
+        ).failed,
+      ).toBe(false);
       await eventually(
         async () => {
           const next = await json("list");
@@ -699,9 +853,14 @@ export default defineDatabase({ tables: { weapons } });
     await Bun.write(
       authoring,
       `${await Bun.file(authoring).text()}
+import { defineCommand } from "@takten/commands";
+import { Schema } from "effect";
 export const dataKinds = [
   {
     suffix: ".demo.csv",
+    commands: [defineCommand("demo.replace", "Replace both columns.",
+      Schema.Struct({file:Schema.String, raw:Schema.String}),
+      (draft,{file,raw})=>draft.replaceData(file,{raw}))],
     parse: (text: string) => ({ raw: text.trim() }),
     normalize: (raw: unknown) => raw as { readonly raw: string },
     serialize: (data: { readonly raw: string }) => \`\${data.raw}\\n\`,
@@ -726,6 +885,21 @@ export const dataKinds = [
 
       // A custom .demo.csv DataKind without format: "csv" keeps returning JSON.
       expect(await json("read", { file: "data/sample.demo.csv" })).toEqual({ raw: "alpha,beta" });
+      const inventory = await json("list", { includeSources: true });
+      expect(inventory.sources["data/sample.demo.csv"]).toMatchObject({
+        kind: "asset",
+        owner: "data/sample.demo.csv",
+        edit: "command",
+        commands: expect.arrayContaining(["demo.replace"]),
+      });
+      expect(inventory.sources["tables/weapons.csv"].kind).toBe("table");
+      const denied = await call("edit", {
+        dryRun: true,
+        commands: [{ name: "demo.replace", input: { file: "data/sample.demo.csv" } }],
+      });
+      expect(denied.failed).toBeTrue();
+      expect(denied.text).toContain("raw");
+      expect(denied.text).toContain("data/sample.demo.csv");
 
       // Unsaved edit against the open live session appears in MCP read as CSV while disk stays unchanged.
       const inserted = await call("edit", {

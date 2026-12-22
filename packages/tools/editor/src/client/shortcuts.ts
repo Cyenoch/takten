@@ -28,14 +28,16 @@ export function matches(event: KeyboardEvent, shortcut: string): boolean {
   const wantsMeta = mac && wantsMod;
   const wantsCtrlKey = wantsCtrl || (!mac && wantsMod);
   const keyMatches =
-    key === "-"
-      ? event.key === "-" || event.code === "Minus"
-      : key === "Space"
-        ? event.key === " "
-        : wantsAlt && /^[a-z]$/i.test(key)
-          ? event.key.toLowerCase() === key.toLowerCase() ||
-            event.code === `Key${key.toUpperCase()}`
-          : event.key.toLowerCase() === key.toLowerCase();
+    key === "Comma" || key === "Period"
+      ? event.code === key
+      : key === "-"
+        ? event.key === "-" || event.code === "Minus"
+        : key === "Space"
+          ? event.key === " "
+          : wantsAlt && /^[a-z]$/i.test(key)
+            ? event.key.toLowerCase() === key.toLowerCase() ||
+              event.code === `Key${key.toUpperCase()}`
+            : event.key.toLowerCase() === key.toLowerCase();
   return (
     keyMatches &&
     event.metaKey === wantsMeta &&
@@ -53,12 +55,16 @@ const MAC_NAMES: Readonly<Record<string, string>> = {
   Delete: "⌦",
   Backspace: "⌫",
   Escape: "esc",
+  Comma: ",",
+  Period: ".",
   ArrowLeft: "←",
   ArrowRight: "→",
 };
 
 const NON_MAC_NAMES: Readonly<Record<string, string>> = {
   Mod: "Ctrl",
+  Comma: ",",
+  Period: ".",
   ArrowLeft: "←",
   ArrowRight: "→",
 };
@@ -165,7 +171,8 @@ export function runShortcut(
   if (isComposing(event) || (event.defaultPrevented && !isDisabled)) return null;
   const presses = event.key === "Enter" || event.key === " ";
   if (presses && !event.metaKey && !event.ctrlKey && target?.closest(PRESSED)) return null;
-  const isAsked = document.querySelector(MODAL) !== null;
+  const isAsked = (target?.ownerDocument ?? document).querySelector(MODAL) !== null;
+  if (target?.closest("[data-game]") && !event.ctrlKey && !event.metaKey) return null;
   const inCodeEditor =
     !isAsked &&
     target?.closest("[data-code-editor]") != null &&
@@ -184,7 +191,23 @@ export function runShortcut(
     const { shortcut } = candidate;
     if (shortcut === undefined || !matches(event, shortcut)) return false;
     const isNavigate = candidate.id.startsWith("navigate.");
+    // A menu already owns the keys between opening and moving focus off its trigger.
+    if (
+      candidate.id.startsWith("play.") &&
+      (target?.ownerDocument ?? document).querySelector(
+        "[role=menu][data-open], [role=listbox][data-open]",
+      )
+    )
+      return false;
     if (inCodeEditor) return isNavigate || CODE_EDITOR_PASSTHROUGH_SHORTCUTS.has(shortcut);
+    if (
+      candidate.id.startsWith("play.") &&
+      (inTextOrOverlay ||
+        target?.closest("select, [role=combobox], [aria-haspopup=menu][aria-expanded=true]"))
+    )
+      return false;
+    if (candidate.id === "play.pause.space")
+      return target?.closest("[data-play-scrubber]") != null && isRangeSliderTarget(target);
     if (typingInTextField && UNDO_REDO_KEYS.test(shortcut)) return false;
     if (mode === "code" && !isAllowedInCodeMode(candidate)) return false;
     if (isNavigate) return true;
@@ -209,7 +232,8 @@ export function runShortcut(
     return null;
   }
   event.preventDefault();
-  if (isAsked) return null;
+  if (isAsked || (event.repeat && (action.id === "play.pause" || action.id === "play.pause.space")))
+    return null;
   return runnable ? action : null;
 }
 

@@ -1,20 +1,20 @@
-import { recordingFromBytes, ReplayError } from "@takten/replay";
-import { isReport, reportFromBytes } from "@takten/report";
+import type { SceneSelection } from "@takten/scene/runtime";
+import { replayFailure } from "./runtime/reproduction";
+import { editorAuthoringSource } from "./authoring";
+import { hasReproEdits, readReplaySource, type ReplayResult } from "@takten/report";
+import type { InspectionRequest, PlaybackResult } from "./runtime/inspectionQuery";
 import { importCode, validateProjectPath, type Project, type ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { looseAssets, type AssetsServiceShape } from "./assets";
 import { bundleLoose, type Bundle } from "./bundle";
-import { hashCode } from "./codeHash";
-import type { HeadlessGame, ReadFile } from "./runtime/headless";
-import { askedScene } from "./runtime/runHashes";
+import { hasWebPlatformOverrides, hashCode } from "./codeHash";
+import type { HeadlessGame, ReadFile, RunResult } from "./runtime/headless";
+import { askedTarget, reproScene } from "./runtime/runHashes";
 import { resolveBuildServices, type BuildServices } from "./services";
-import { hasWebPlatformOverrides, replayWeb, reproPlatformTarget } from "./webReplay";
+import { replayWeb } from "./webReplay";
 
-export interface HeadlessRun {
-  readonly steps: number;
-  /** `world.stateHash()` after the last step. */
-  readonly hash: number;
+export interface HeadlessRun extends RunResult {
   /** For `replayHeadless`, if `record` was set. */
   readonly recording?: Uint8Array;
 }
@@ -48,8 +48,9 @@ export function looseFiles(
 /** The open project as it is on disk now, in this process. */
 function load(
   host: ToolHost | BuildServices,
-  scene?: string,
+  scene?: SceneSelection,
   inputScript?: string,
+  replayAuthoring?: string,
 ): Effect.Effect<{ readonly game: HeadlessGame; readonly readFile: ReadFile }, unknown> {
   return Effect.gen(function* () {
     const {
@@ -73,7 +74,7 @@ function load(
       inputScript === undefined
         ? undefined
         : yield* validateProjectPath(project.root, inputScript, "read");
-    const run = { hashes, scene, inputScript: script?.absPath };
+    const run = { hashes, scene, replayAuthoring, inputScript: script?.absPath };
     const bundle = yield* Effect.tryPromise({
       try: () =>
         bundleLoose(project, "headless", assets, run, code.files, samePath, documents.modules),
@@ -103,7 +104,7 @@ function load(
 export interface StartFrom {
   readonly seed?: number | undefined;
   /** To begin to play in, see `GameStart`. Default: like a player, in `startScene` of `takten.json`. */
-  readonly scene?: string | undefined;
+  readonly scene?: SceneSelection | undefined;
 }
 
 /** The navigation meshes of scenes as they start, for `NavigationMesh.loadBaked`. */
@@ -171,34 +172,54 @@ export function replayHeadless(
   host: ToolHost | BuildServices,
   bytes: Uint8Array,
   options: Pick<StartFrom, "scene"> = {},
-): Effect.Effect<{ readonly diverged: boolean; readonly summary: string }, unknown> {
-  return Effect.gen(function* () {
-    const { contentHash } = yield* Effect.try({
-      try: () => (isReport(bytes) ? reportFromBytes(bytes).recording : recordingFromBytes(bytes)),
-      catch: (cause) => cause,
-    });
-    const scene = options.scene ?? askedScene(contentHash);
-    const { project: projectService } = yield* resolveBuildServices(host);
-    const project = yield* projectService.current;
-    const target = reproPlatformTarget(bytes);
-    const webOverrides = hasWebPlatformOverrides(project);
-    if (webOverrides && (target === "web-editor" || target === "web")) {
-      return yield* replayWeb(host, bytes, scene);
-    }
-    const { game, readFile } = yield* load(host, scene);
-    const replayEffect = Effect.tryPromise({
-      try: () => game.replay({ bytes, readFile }),
-      catch: (cause) => cause,
-    });
-    const outcome = yield* Effect.result(replayEffect);
-    if (outcome._tag === "Success") return outcome.success;
-    const error = outcome.failure;
-    const isLayoutMismatch =
-      (error instanceof ReplayError && error.code === "LAYOUT_MISMATCH") ||
-      (error instanceof Error && error.message.includes("[replay:LAYOUT_MISMATCH]"));
-    if (isLayoutMismatch && (webOverrides || target === "web-editor" || target === "web")) {
-      return yield* replayWeb(host, bytes, scene);
-    }
-    return yield* Effect.fail(error);
-  });
+): Effect.Effect<ReplayResult, unknown> {
+  return openReplay(host, bytes, options).pipe(
+    Effect.flatMap(({ play }) => play()),
+    Effect.catch((error) => Effect.succeed(replayFailure(error))),
+  );
 }
+
+/** Bind one decoded artifact to a frozen build. Each call still creates a fresh, scoped App. */
+export const openReplay = Effect.fn("Build.openReplay")(function* (
+  host: ToolHost | BuildServices,
+  bytes: Uint8Array,
+  options: Pick<StartFrom, "scene"> = {},
+) {
+  const parsed = yield* Effect.try({
+    try: () => readReplaySource(bytes),
+    catch: (cause) => cause,
+  });
+  const bundle = parsed.kind === "repro" ? parsed.bundle : undefined;
+  const scene =
+    options.scene ?? (bundle ? reproScene(bundle) : askedTarget(parsed.recording.contentHash));
+  const { project: projectService } = yield* resolveBuildServices(host);
+  const project = yield* projectService.current;
+  const target = bundle?.environment.platformTarget;
+  const web = target === "web-editor" || target === "web";
+  const authoring = bundle && hasReproEdits(bundle) ? editorAuthoringSource(project) : undefined;
+  const webOverrides = hasWebPlatformOverrides(project);
+  const loaded = yield* Effect.cached(load(host, scene, undefined, authoring));
+  const play = (inspection?: InspectionRequest): Effect.Effect<PlaybackResult, unknown> =>
+    Effect.gen(function* () {
+      if (target && !web && target !== "headless")
+        return replayFailure(
+          `[replay:SETUP_MISMATCH] platformTarget ${target} requires a matching playback host`,
+        );
+      if (webOverrides && web) return yield* replayWeb(host, bytes, scene, authoring, inspection);
+      const { game, readFile } = yield* loaded;
+      const result = yield* Effect.callback<PlaybackResult, unknown>((resume, signal) => {
+        const done = game
+          .replay({ bytes, readFile, signal, ...(inspection && { inspection }) })
+          .then(
+            (value) => resume(Effect.succeed(value)),
+            (cause) => resume(Effect.fail(cause)),
+          );
+        // Wait for the bundle's App finalizers before disposing its private snapshot.
+        return Effect.promise(() => done);
+      });
+      if (result.field === "layoutHash" && (web || (!target && webOverrides)))
+        return yield* replayWeb(host, bytes, scene, authoring, inspection);
+      return result;
+    }).pipe(Effect.catch((error) => Effect.succeed(replayFailure(error))));
+  return { parsed, play };
+});

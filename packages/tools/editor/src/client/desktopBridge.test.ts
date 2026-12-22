@@ -304,6 +304,8 @@ describe("createDesktopBridge", () => {
       "edit.redo": false,
       "navigate.back": false,
       "navigate.forward": false,
+      "play.pause": false,
+      "play.step": false,
     };
 
     // Rapid updates within 100ms coalesce to the last value.
@@ -323,6 +325,8 @@ describe("createDesktopBridge", () => {
           { command: "edit.redo", enabled: false },
           { command: "navigate.back", enabled: false },
           { command: "navigate.forward", enabled: false },
+          { command: "play.pause", enabled: false },
+          { command: "play.step", enabled: false },
         ],
       },
       { _tag: "SetTitlebarMetrics", barHeight: 40 },
@@ -369,6 +373,8 @@ describe("createDesktopBridge", () => {
       "edit.redo": true,
       "navigate.back": true,
       "navigate.forward": true,
+      "play.pause": true,
+      "play.step": true,
     });
     webBridge.syncTitlebarMetrics(36);
     await webBridge.reveal("src/main.ts");
@@ -467,6 +473,8 @@ describe("createDesktopBridge", () => {
       "edit.redo": false,
       "navigate.back": false,
       "navigate.forward": false,
+      "play.pause": false,
+      "play.step": false,
     };
 
     // First attempt rejects inside flushMenu/flushMetrics; cache must reset so identical retry succeeds.
@@ -490,6 +498,8 @@ describe("createDesktopBridge", () => {
             { command: "edit.redo", enabled: false },
             { command: "navigate.back", enabled: false },
             { command: "navigate.forward", enabled: false },
+            { command: "play.pause", enabled: false },
+            { command: "play.step", enabled: false },
           ],
         },
       },

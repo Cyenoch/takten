@@ -1,7 +1,9 @@
+import { realpathSync } from "node:fs";
 import { BuildServiceKey, scanAssets } from "@takten/build";
 import {
   assertPortFreeEffect,
   PluginDependencyError,
+  sha256Hex,
   type Project,
   type ToolHost,
 } from "@takten/tools-host";
@@ -11,7 +13,7 @@ import { Cause, Effect, Exit, Option, Schema, Scope } from "effect";
 import { ALIVE_PATH, publishSession, removeRecord, type SessionAddress } from "./address";
 import { SESSION_WS_PROTOCOL, SOCKET_PATH } from "./client";
 import type { CodeReferenceGuard } from "./contentReferences";
-import { ProjectDocuments } from "./documents";
+import { ProjectDocuments, type ProjectDocumentsOptions } from "./documents";
 import { commandsPlugin } from "./effectService";
 import { logFailure, projectInfoOf, SessionHub, type ClientKind, type HubClient } from "./hub";
 import { lockProjectEffect } from "./lock";
@@ -25,12 +27,14 @@ interface Connection {
 }
 
 export interface SessionOptions<A extends ProjectAuthoring = ProjectAuthoring> {
+  readonly trustScripts?: boolean;
   /** `0` picks a free port. */
   readonly port: number;
   readonly authoring: A;
   readonly codeGuard?: CodeReferenceGuard;
   readonly prepareCodeGuard?: () => Promise<void>;
   readonly getLiveManagedBuffers?: () => ReadonlyMap<string, string>;
+  readonly getLiveSourceBuffers?: ProjectDocumentsOptions["getLiveSourceBuffers"];
   /** Resolves which build plugin owns a generated file. Defaults to querying `BuildServiceKey` on `host`. */
   readonly ownerOf?: (file: string) => string | undefined;
   /** Maximum undo steps retained per client source (default 100). */
@@ -106,9 +110,11 @@ function serve<A extends ProjectAuthoring>(
   {
     port,
     authoring: first,
+    trustScripts,
     codeGuard,
     prepareCodeGuard,
     getLiveManagedBuffers,
+    getLiveSourceBuffers,
     ownerOf: explicitOwnerOf,
     maxUndoDepth,
   }: SessionOptions<A>,
@@ -117,6 +123,7 @@ function serve<A extends ProjectAuthoring>(
     Effect.gen(function* () {
       let project = initialProject;
       const { root } = project;
+      const projectId = sha256Hex(realpathSync(root));
       const token = crypto.randomUUID();
       let origin: string | undefined;
       let assets: readonly string[] = scanAssets(project).map(({ path }) => path);
@@ -206,8 +213,12 @@ function serve<A extends ProjectAuthoring>(
               Effect.gen(function* () {
                 yield* host.host.load({ plugin: commandsPlugin, config: { documents: docs } });
                 commandsOwned = true;
-                const currentHub = new SessionHub(docs, logFailure, assets, () =>
-                  projectInfoOf(project),
+                const currentHub = new SessionHub(
+                  docs,
+                  logFailure,
+                  assets,
+                  () => projectInfoOf(project),
+                  trustScripts ? project : undefined,
                 );
                 hub = currentHub;
                 yield* Scope.addFinalizer(
@@ -232,8 +243,9 @@ function serve<A extends ProjectAuthoring>(
                         });
                         if (refused) return refused;
                         const { searchParams } = new URL(request.url);
+                        const kind = searchParams.get("kind");
                         return {
-                          kind: searchParams.get("kind") === "agent" ? "agent" : "user",
+                          kind: kind === "agent" || kind === "editor-service" ? kind : "user",
                           id: searchParams.get("client"),
                         };
                       },
@@ -271,15 +283,13 @@ function serve<A extends ProjectAuthoring>(
             ? (file) => buildServiceOption.value.ownerOf(file)
             : () => undefined);
 
-        const docOptions =
-          codeGuard || prepareCodeGuard || getLiveManagedBuffers || maxUndoDepth !== undefined
-            ? {
-                ...(codeGuard ? { codeGuard } : {}),
-                ...(prepareCodeGuard ? { prepareCodeGuard } : {}),
-                ...(getLiveManagedBuffers ? { getLiveManagedBuffers } : {}),
-                ...(maxUndoDepth !== undefined ? { maxUndoDepth } : {}),
-              }
-            : undefined;
+        const docOptions = {
+          ...(codeGuard ? { codeGuard } : {}),
+          ...(prepareCodeGuard ? { prepareCodeGuard } : {}),
+          ...(getLiveManagedBuffers ? { getLiveManagedBuffers } : {}),
+          ...(getLiveSourceBuffers ? { getLiveSourceBuffers } : {}),
+          ...(maxUndoDepth !== undefined ? { maxUndoDepth } : {}),
+        };
         const openDocs = (of: ProjectAuthoring, target: Project) =>
           Effect.tryPromise({
             try: () => ProjectDocuments.open(target, of, ownerOf, docOptions),
@@ -307,7 +317,12 @@ function serve<A extends ProjectAuthoring>(
                       !authHeader.includes(",") &&
                       authHeader.startsWith("Bearer ") &&
                       timingSafeTokenEqual(authHeader.slice("Bearer ".length), token);
-                    return new Response(null, { status: known ? 204 : 403 });
+                    return known
+                      ? new Response(null, {
+                          status: 204,
+                          headers: { "X-Takten-Project": projectId },
+                        })
+                      : new Response(null, { status: 403 });
                   }
                   const refused = refuseWsUpgrade(request, {
                     origin,
@@ -373,6 +388,15 @@ function serve<A extends ProjectAuthoring>(
           // Only failures before `openDocs(next)` finishes leave the old session running; once the swap starts, it has ended.
           restart: (next, nextProject) =>
             Effect.gen(function* () {
+              yield* Effect.acquireRelease(
+                Effect.sync(() => hub.deferWrites()),
+                (resume) => Effect.sync(resume),
+              );
+              // A one-shot reader needs both its welcome and reply from the same hub.
+              // Acquire before the document lock so a pending read can finish first.
+              yield* Effect.acquireRelease(lockProjectEffect(root), (unlock) =>
+                Effect.sync(unlock),
+              );
               const targetProject = nextProject ?? (yield* host.project.current);
               yield* documents.replaceEffect(
                 () =>
@@ -396,7 +420,7 @@ function serve<A extends ProjectAuthoring>(
                     });
                   }),
               );
-            }),
+            }).pipe(Effect.scoped),
           stop: () => shutdown(),
         };
         return session;

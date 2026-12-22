@@ -237,6 +237,7 @@ export class Mixer implements AudioMixerApi {
     sounds: SoundTable,
     levels: SoundLevels,
     maxVoices: number,
+    isEditorPreview: boolean,
   ) {
     this.assets = assets;
     this.device = device;
@@ -245,7 +246,7 @@ export class Mixer implements AudioMixerApi {
     this.gains = new BusGains(parents, (bus, gain, seconds) =>
       this.device.setBusGain(bus, gain, seconds),
     );
-    this.music = new MusicPlayer(this.device, levels);
+    this.music = new MusicPlayer(this.device, levels, isEditorPreview);
     this.sounds = sounds;
     this.levels = levels;
     this.busNames = names;

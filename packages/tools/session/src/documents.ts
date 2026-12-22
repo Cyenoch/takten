@@ -1,10 +1,13 @@
 import { relative } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   CommandError,
+  commandsFingerprint,
   dataEqual,
   EditSession,
   FILE_COMMANDS,
   type ChangeEvent,
+  type ContentTargetGuard,
   type DataRoot,
   type FileMove,
   type HistoryEntry,
@@ -13,9 +16,10 @@ import {
   type Source,
 } from "@takten/commands";
 import type { JsonValue, ResolvedDocument, SourceDocument } from "@takten/scene";
-import type { Project } from "@takten/tools-host";
+import { sha256Hex, type Project } from "@takten/tools-host";
 import { Effect, Semaphore } from "effect";
 
+import { dataSource, type ContentSource } from "./contentCatalog";
 import { describeCatalog, type SessionCatalog } from "./catalog";
 import type { CodeReferenceGuard } from "./contentReferences";
 import { assertFilesDeletableCore, checkTargetsRemovable } from "./documents/commitGuards";
@@ -33,8 +37,15 @@ import {
   takeOver,
 } from "./documents/diskSync";
 import { ManagedOwnership } from "./documents/ownership";
-import { stepOnDiskEffect } from "./documents/renameStep";
-import { deleteManagedFilesCore, saveAllCore, saveManagedSourceCore } from "./documents/savePlan";
+import { withEditLedger } from "./documents/editLedger";
+import { stepOnDiskEffect, validateStepOnDisk } from "./documents/renameStep";
+import {
+  deleteManagedFilesCore,
+  saveAllCore,
+  saveManagedSourceCore,
+  saveReviewedCore,
+} from "./documents/savePlan";
+import { capture, checkRevision, inspectionSession } from "./documents/snapshot";
 import {
   DEFAULT_MAX_UNDO_DEPTH,
   DISK,
@@ -68,7 +79,15 @@ import { UndoHistory } from "./documents/undoHistory";
 import { ProjectFiles } from "./files";
 import type { ManagedEditOwner } from "./managedOwner";
 import type { Content } from "./merge";
-import type { ReadResult, UndoStatus } from "./protocol";
+import type {
+  EditPreview,
+  EditReceipt,
+  ProjectListing,
+  ProjectSnapshot,
+  ReadResult,
+  SessionRequest,
+  UndoStatus,
+} from "./protocol";
 import type { ProjectAuthoring } from "./registry";
 
 export {
@@ -100,9 +119,22 @@ export {
  * `diskPath` spelling on existing identities and never rewrite references.
  */
 export class ProjectDocuments {
+  readonly source: "disk" | "session";
+  readonly readOnly: boolean;
+  private readonly incarnation = crypto.randomUUID();
   readonly session: EditSession;
   /** What this session's reading of the project's code allows. */
-  readonly catalog: SessionCatalog;
+  private readonly definitions: SessionCatalog;
+  private readonly codeSources: Record<string, ContentSource>;
+
+  get catalog(): SessionCatalog {
+    const sources = { ...this.codeSources };
+    for (const file of this.session.data.keys()) {
+      const format = this.session.kindOf(file);
+      if (format) sources[file] = dataSource(file, format);
+    }
+    return { ...this.definitions, sources };
+  }
   private nextId: FileId = 1;
   private readonly records = new Map<FileId, FileRecord>();
   private readonly bySession = new Map<string, FileRecord>();
@@ -142,6 +174,8 @@ export class ProjectDocuments {
     ownerOf: OwnerOf,
     options?: ProjectDocumentsOptions,
   ) {
+    this.source = options?.source ?? "session";
+    this.readOnly = options?.readOnly ?? false;
     const maxUndoDepth = options?.maxUndoDepth ?? DEFAULT_MAX_UNDO_DEPTH;
     if (!Number.isInteger(maxUndoDepth) || maxUndoDepth < 1) {
       throw new Error(`[session] maxUndoDepth must be an integer >= 1, got ${maxUndoDepth}`);
@@ -168,6 +202,16 @@ export class ProjectDocuments {
         if (folder !== assetsDir) project.removeEmptyFolder(folder);
       },
     };
+    const targetGuard: ContentTargetGuard = {
+      checkRemovable: ({ what, removed, onDiskRemoved, allowIncompleteCoverageTargets }) =>
+        checkTargetsRemovable(
+          this.ctx,
+          what,
+          removed,
+          onDiskRemoved,
+          allowIncompleteCoverageTargets,
+        ),
+    };
     this.session = new EditSession({
       registry,
       documents,
@@ -176,33 +220,42 @@ export class ProjectDocuments {
       commands,
       assetsDir,
       disk: this.sessionDisk,
-      targetGuard: {
-        checkRemovable: ({ what, removed, onDiskRemoved, allowIncompleteCoverageTargets }) =>
-          checkTargetsRemovable(
-            this.ctx,
-            what,
-            removed,
-            onDiskRemoved,
-            allowIncompleteCoverageTargets,
-          ),
-      },
+      targetGuard,
     });
-    this.catalog = describeCatalog(registry, this.session.commands.values());
-    this.ctx = this.createContext();
+    this.definitions = describeCatalog(registry, this.session.commands.values());
+    this.codeSources = Object.fromEntries(
+      project
+        .list([".ts", ".tsx"])
+        .filter((file) => file.startsWith("src/"))
+        .map((file) => [
+          file,
+          {
+            kind: file.endsWith(".tsx") ? "tsx" : "ts",
+            owner: file,
+            edit: "source",
+          },
+        ]),
+    );
+    this.ctx = this.createContext(options?.getLiveSourceBuffers, targetGuard);
     // Before anybody else hears of it and asks for `state`.
     this.session.subscribe((event) => this.follow(event));
   }
 
-  private createContext(): DocumentsContext {
+  private createContext(
+    getLiveSourceBuffers: ProjectDocumentsOptions["getLiveSourceBuffers"],
+    targetGuard: ContentTargetGuard,
+  ): DocumentsContext {
     return {
       project: this.project,
       authoring: this.authoring,
       assetsDir: this.assetsDir,
       session: this.session,
       sessionDisk: this.sessionDisk,
+      targetGuard,
       codeGuard: this.codeGuard,
       prepareCodeGuard: this.prepareCodeGuard,
       getLiveManagedBuffers: this.getLiveManagedBuffers,
+      getLiveSourceBuffers,
       records: this.records,
       bySession: this.bySession,
       texts: this.texts,
@@ -357,6 +410,7 @@ export class ProjectDocuments {
     if (existing) return existing;
     const record: FileRecord = {
       id: this.nextId++,
+      pending: new Map(),
       sessionPath,
       diskPath,
       text: null,
@@ -404,10 +458,78 @@ export class ProjectDocuments {
     return this.session.documents.get(file) ?? this.session.data.get(file);
   }
 
-  /** Reads one editable document or data file using this session's exact `DataKind` generation. */
-  readFile(file: string): Promise<ReadResult> {
+  private capture({
+    refresh = true,
+    ...options
+  }: Parameters<typeof capture>[4] & { refresh?: boolean } = {}) {
+    this.assertNoTransaction();
+    if (refresh) {
+      const changed = readDisk(this.ctx, everyFile(this.ctx));
+      takeOver(this.ctx, changed);
+      if (changed.size) for (const listener of this.listeners) listener();
+    }
+    const generation = `${this.incarnation}:${this.undoStatus(DISK).revision}:${this.ownership.revision}`;
+    return capture(this.ctx, this.source, generation, this.sourceLockedFiles(), options);
+  }
+
+  inspect<T>(
+    expectedRevision: string | undefined,
+    inspect: (
+      identity: ProjectSnapshot,
+      parsed: ReadonlyMap<string, Content>,
+      session: EditSession,
+    ) => T,
+  ): Promise<T> {
     return this.inSession(() => {
-      const content = this.content(file);
+      const { snapshot, parsed } = this.capture();
+      checkRevision(snapshot.revision, expectedRevision);
+      return inspect(snapshot, parsed, inspectionSession(this.ctx, parsed));
+    });
+  }
+
+  snapshot(expectedRevision?: string): Promise<ProjectSnapshot> {
+    return this.inspect(expectedRevision, (snapshot) => snapshot);
+  }
+
+  private contributors(): ProjectListing["contributors"] {
+    return Object.fromEntries(
+      this.state.unsaved.map((file) => {
+        const record = this.bySession.get(file)!;
+        return [file, [...new Set(record.pending.values())].sort()];
+      }),
+    );
+  }
+
+  list(expectedRevision?: string): Promise<ProjectListing> {
+    return this.inSession(() => {
+      const {
+        snapshot: { source, revision },
+        parsed,
+      } = this.capture({ allowConflicts: true });
+      checkRevision(revision, expectedRevision);
+      const files = [
+        ...new Set([
+          ...this.session.documents.keys(),
+          ...this.session.data.keys(),
+          ...parsed.keys(),
+        ]),
+      ].sort();
+      return { source, revision, files, ...this.state, contributors: this.contributors() };
+    });
+  }
+
+  /** Reads one editable document or data file using this session's exact `DataKind` generation. */
+  readFile(file: string, expectedRevision?: string): Promise<ReadResult> {
+    return this.inSession(() => {
+      // Reading the last accepted value remains possible while resolving a disk conflict.
+      const {
+        snapshot: { source, revision },
+        parsed,
+      } = this.capture({ allowConflicts: true });
+      checkRevision(revision, expectedRevision, [file]);
+      inspectionSession(this.ctx, parsed);
+      const { conflicts } = this.state;
+      const content = parsed.get(file) ?? this.content(file);
       if (!content) {
         throw new CommandError({
           code: "DOCUMENT_NOT_FOUND",
@@ -416,9 +538,15 @@ export class ProjectDocuments {
       }
       const kind = kindOf(this.authoring, file);
       if (kind?.format === "csv") {
-        return { format: "csv" as const, text: kind.serialize(content as DataRoot) };
+        return {
+          source,
+          revision,
+          conflicts,
+          format: "csv" as const,
+          text: kind.serialize(content as DataRoot),
+        };
       }
-      return { format: "json" as const, content: content as DataRoot };
+      return { source, revision, conflicts, format: "json" as const, content: content as DataRoot };
     });
   }
 
@@ -439,6 +567,7 @@ export class ProjectDocuments {
   private agree(record: FileRecord, base: Content | undefined): void {
     const before = record.base;
     record.base = base;
+    if (!this.isUnsaved(record.sessionPath)) record.pending.clear();
     this.known = null;
     this.undoHistory.remember(this.session, this.authoring, this.assetsDir, record, before);
   }
@@ -493,6 +622,8 @@ export class ProjectDocuments {
           record,
           turns,
         );
+        if (!this.isUnsaved(record.sessionPath)) record.pending.clear();
+        else if (!record.pending.delete(entry.id)) record.pending.set(entry.id, source);
       }
     }
     this.syncVisualOwnership();
@@ -656,6 +787,132 @@ export class ProjectDocuments {
    */
   save(): Promise<void> {
     return this.exclusive(() => saveAllCore(this.ctx));
+  }
+
+  saveReviewed(request: Extract<SessionRequest, { type: "save"; files: readonly string[] }>) {
+    return this.exclusive(async () => {
+      const { expectedRevision, files } = request;
+      const { snapshot } = this.capture();
+      checkRevision(snapshot.revision, expectedRevision, files);
+      await this.persistReviewed(request);
+      const { source, revision } = this.capture({ refresh: false }).snapshot;
+      return { source, revision, saved: files, unsaved: this.state.unsaved };
+    });
+  }
+
+  private persistReviewed(
+    request: Extract<SessionRequest, { type: "save"; files: readonly string[] }>,
+  ) {
+    this.assertNotSourceLocked(request.files);
+    return saveReviewedCore(this.ctx, request, this.contributors(), (staged) => {
+      const current = this.capture({ refresh: false, staged }).snapshot;
+      checkRevision(current.revision, request.expectedRevision, request.files);
+    });
+  }
+
+  /** Acquire a view under the session lock and release it before starting project code. */
+  async script(
+    project: Project,
+    request: Extract<SessionRequest, { type: "scriptPreview" | "scriptApply" }>,
+    source: Source,
+    assertInsideProject: (input: unknown, move: boolean) => void,
+    signal: AbortSignal,
+  ) {
+    const { runScript } = await import("./script");
+    return Effect.runPromise(runScript(project, this, request, source, assertInsideProject), {
+      signal,
+    });
+  }
+
+  /** One serialized authority for preflight, revision checks, disk moves and atomic history. */
+  edit(
+    request: Extract<SessionRequest, { type: "preview" | "edit" }>,
+    source: Source,
+  ): Promise<EditPreview | EditReceipt> {
+    const { commands, label, expectedRevision } = request;
+    const turn = Effect.gen({ self: this }, function* (): Effect.fn.Return<
+      EditPreview | EditReceipt,
+      unknown
+    > {
+      if (this.prepareCodeGuard) {
+        yield* Effect.tryPromise({ try: this.prepareCodeGuard, catch: (cause) => cause });
+      }
+      const { snapshot, parsed } = this.capture();
+      const { revision, source: origin } = snapshot;
+      checkRevision(revision, expectedRevision);
+      const operation = sha256Hex(
+        JSON.stringify(["edit", origin, revision, label, commandsFingerprint(commands)]),
+      );
+      const view = inspectionSession(this.ctx, parsed);
+      // Only the final preview needs resolved occurrences. Commit preflight compares canonical ops.
+      const report = this.session.dryRunBatch(
+        commands,
+        source,
+        request.type === "preview" && view === this.session ? undefined : { impact: false },
+      );
+      this.assertNotSourceLocked(report.affectedFiles);
+      const exclusive = commands.length === 1 && FILE_COMMANDS.has(commands[0]!.name);
+      const prepare = () => this.session.prepareRun(commands[0]!.name, commands[0]!.input, source);
+      if (exclusive) {
+        const step = prepare();
+        if (step) {
+          this.ctx.assertStepNotSourceLocked(step);
+          validateStepOnDisk(this.ctx, step);
+        }
+      }
+      const preview =
+        view === this.session
+          ? report
+          : view.dryRunBatch(
+              commands,
+              source,
+              request.type === "preview" ? undefined : { impact: false },
+            );
+      if (!isDeepStrictEqual(preview.ops, report.ops)) {
+        throw new CommandError({
+          code: "CONFLICT",
+          message: `source edits change this operation: ${[...parsed.keys()].join(", ")}`,
+        });
+      }
+      if (request.type === "preview")
+        return { ...preview, dryRun: true, source: origin, revision, operation };
+      const entry = exclusive
+        ? yield* stepOnDiskEffect(this.ctx, () => {
+            checkRevision(this.capture({ refresh: false }).snapshot.revision, revision);
+            return prepare();
+          })
+        : this.session.runBatch(commands, source, { label });
+      const changed = [...new Set(entry?.ops.map((op) => op.file))].sort();
+      if (origin === "disk" && this.state.unsaved.length) {
+        const base = this.capture({ refresh: false }).snapshot;
+        yield* Effect.tryPromise({
+          try: () =>
+            this.persistReviewed({
+              type: "save",
+              files: this.state.unsaved,
+              expectedRevision: base.revision,
+            }),
+          catch: (cause) => cause,
+        });
+      }
+      const after = this.capture({ refresh: false }).snapshot;
+      const unsaved = changed.filter((file) => this.isUnsaved(file));
+      return {
+        source: origin,
+        baseRevision: revision,
+        revision: after.revision,
+        operation,
+        changed,
+        unsaved,
+        moved: entry?.moves ?? [],
+      };
+    });
+    const owner = this.source === "session" ? this.incarnation : "disk";
+    return this.inTurn(
+      Effect.scoped(withEditLedger(this.project.root, owner, request, turn)).pipe(
+        Effect.ensuring(this.notify),
+      ),
+    );
   }
 
   /**

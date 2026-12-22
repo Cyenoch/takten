@@ -8,7 +8,7 @@ With another `map` or `index` the entity shows that layer, without the changes m
 
 ## Fields
 
-- `map`: path of a tilemap, or "" for none. Default: `""`. Handle from `Tilemaps.file` or `Tilemaps.define`; 0 shows nothing.
+- `map`: path of a tilemap, or "" for none. Default: `""`. Edit in the source document. Handle from `Tilemaps.file` or `Tilemaps.define`; 0 shows nothing.
 - `index` (Layer of the map): integer from 0 to 255. Default: `0`. Which layer of the map.
 - `layer`: name from the project's `layer` list. Default: the one with index 0. `layers.index(name)` of the renderer.
 - `zIndex`: integer. Default: `0`. Added to the z of the map's layer.

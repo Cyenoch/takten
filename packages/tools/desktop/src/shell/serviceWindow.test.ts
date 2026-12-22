@@ -6,6 +6,8 @@ import { runTest } from "@takten/core/testing";
 import { LoopbackUrl } from "@takten/session/loopback";
 import { Deferred, Effect, Fiber, Layer, Queue, Redacted, Schema } from "effect";
 
+import { TestClock } from "effect/testing";
+
 import { Native, type Frame } from "./native";
 import { ServiceError, type Service, type ServiceReport } from "./service";
 import {
@@ -120,15 +122,16 @@ test("a service on a port that was used before is ended and started again", asyn
 });
 
 test("when the new service does not start, the user is asked again", async () => {
-  const { questions, windows } = await play(
+  const { questions, windows, splashes } = await play(
     [5001, undefined, 5002],
     () => true,
     (_, { stop }) => Effect.sync(() => stop(5001)),
   );
   expect(questions).toHaveLength(2);
-  expect(windows).toHaveLength(3);
-  expect(windows[1]!.isOpen).toBe(false);
-  expect(windows[2]!.calls.some((call) => call === "load http://localhost:5002/")).toBe(true);
+  expect(splashes).toHaveLength(3);
+  expect(splashes.every((win) => !win.isOpen)).toBe(true);
+  expect(windows).toHaveLength(2);
+  expect(windows[1]!.calls.some((call) => call === "load http://localhost:5002/")).toBe(true);
 });
 
 test("a second window does not get a port that another window's service had", async () => {
@@ -149,7 +152,7 @@ test("a second window does not get a port that another window's service had", as
   );
 });
 
-test("cold-start mounts styled Neutral Carbon loading window immediately while service boots, then transitions same locked window safely", async () => {
+test("a compact splash stays visible until the hidden workspace reports its first render", async () => {
   const shell = fakeNative({ platform: "darwin" });
   const gate = Deferred.makeUnsafe<void>();
   let loadingCount = 0;
@@ -159,7 +162,8 @@ test("cold-start mounts styled Neutral Carbon loading window immediately while s
     Effect.gen(function* () {
       const fiber = yield* Effect.forkScoped(
         serviceWindow({
-          title: "CarbonGame",
+          title: "project-folder",
+          projectName: "Game <test> & Co.",
           frame,
           start: Effect.gen(function* () {
             yield* Deferred.await(gate);
@@ -186,8 +190,9 @@ test("cold-start mounts styled Neutral Carbon loading window immediately while s
       // Loading window is immediately mounted and visible while service is still booting.
       expect(loadingCount).toBe(1);
       expect(openedCount).toBe(0);
-      expect(shell.windows).toHaveLength(1);
-      const win = shell.windows[0]!;
+      expect(shell.splashes).toHaveLength(1);
+      const win = shell.splashes[0]!;
+      expect(win.place).toEqual({ x: 150, y: 160, width: 520, height: 320 });
       expect(win.isOpen).toBe(true);
       expect(win.options.locked).toBe(true);
       expect(win.options.titleBarStyle).toBe("hiddenInset");
@@ -201,38 +206,100 @@ test("cold-start mounts styled Neutral Carbon loading window immediately while s
       expect(htmlRes.headers.get("content-security-policy")).toContain("script-src 'self'");
       expect(htmlRes.headers.get("content-security-policy")).toContain("frame-src 'none'");
       const html = yield* Effect.promise(() => htmlRes.text());
-      expect(html).toContain("#11111b");
-      expect(html).toContain("#1e1e2e");
-      expect(html).toContain("CarbonGame");
+      expect(html).toContain("<h1>Takten</h1>");
+      expect(html).toContain("<title>Game &lt;test&gt; &amp; Co. — Opening</title>");
+      expect(html).toContain('dir="auto">Game &lt;test&gt; &amp; Co.</p>');
+      expect(html).not.toContain("<test>");
+      expect(html).toContain('role="status">Opening project…');
+      expect(html).toContain("prefers-reduced-motion");
+      expect(html).toContain("prefers-color-scheme");
       expect(html).toContain('data-window-drag=""');
+      expect(html).toContain('aria-label="Window controls"');
       expect(html).toContain('<script src="/loading.js"></script>');
-      expect(html).toContain("-webkit-user-select: none;");
-      expect(html).toContain("user-select: none;");
-      expect(html).toContain("pre,\n  .diagnostic,\n  .error-detail");
-      expect(html).toContain("-webkit-user-select: text;\n    user-select: text;");
 
       const jsRes = yield* Effect.promise(() => fetch(new URL("/loading.js", loadingUrl)));
       expect(jsRes.status).toBe(200);
       const js = yield* Effect.promise(() => jsRes.text());
       expect(js).not.toContain("innerHTML");
-      expect(js).toContain("createElementNS");
       expect(js).toContain("takten:window-chrome");
 
-      // Complete service boot: same window updates rules BEFORE loading live editor URL and hands over live token only.
+      // Only the workspace may reveal itself.
       Deferred.doneUnsafe(gate, Effect.void);
       yield* settled;
 
       expect(openedCount).toBe(1);
       expect(shell.windows).toHaveLength(1);
-      expect(win.calls.slice(-2)).toEqual([
-        "rules ^* http://localhost:5099 http://localhost:5099/*",
-        "load http://localhost:5099/",
-      ]);
-      win.navigate();
-      expect(win.scripts().at(-1)).toContain("token-live-5099-0123456789");
-
-      win.close();
+      const editor = shell.windows[0]!;
+      expect(editor.place).toEqual(frame);
+      expect(editor.isVisible()).toBe(false);
+      expect(editor.calls).toContain("load http://localhost:5099/");
+      win.emitHostMessage({ _tag: "WorkspaceReady" });
+      yield* settled;
+      expect(editor.isVisible()).toBe(false);
+      editor.navigate();
+      expect(editor.scripts().at(-1)).toContain("token-live-5099-0123456789");
+      editor.emitHostMessage({ _tag: "WorkspaceReady" });
+      yield* settled;
+      expect(editor.isVisible()).toBe(true);
+      expect(win.isOpen).toBe(false);
+      editor.close();
       yield* Fiber.join(fiber);
+    }).pipe(Effect.provideService(UsedPorts, new Map())),
+    Layer.succeed(Native, shell.native),
+  );
+});
+
+for (const state of ["minimized", "background", "slow"] as const) {
+  test(`a ${state} splash hands off without forcing focus`, async () => {
+    const shell = fakeNative({ platform: "darwin" });
+    const set = services([5099]);
+    await runTest(
+      Effect.gen(function* () {
+        const fiber = yield* Effect.forkScoped(
+          serviceWindow({ title: "Editor", frame, start: set.start }),
+        );
+        yield* settled;
+        const splash = shell.splashes[0]!;
+        const editor = shell.windows[0]!;
+        if (state === "slow") {
+          yield* TestClock.adjust("16 seconds");
+          expect(editor.isVisible()).toBe(false);
+          expect(splash.isOpen).toBe(true);
+          splash.emitHostMessage({ _tag: "ShowWorkspace" });
+        } else {
+          if (state === "minimized") splash.minimize();
+          else splash.simulateBlur();
+          editor.emitHostMessage({ _tag: "WorkspaceReady" });
+        }
+        yield* settled;
+        expect(splash.isOpen).toBe(false);
+        expect(editor.isVisible()).toBe(true);
+        expect(editor.isMinimized()).toBe(state === "minimized");
+        expect(editor.focusedCount).toBe(state === "slow" ? 1 : 0);
+        editor.close();
+        yield* Fiber.join(fiber);
+      }).pipe(Effect.provideService(UsedPorts, new Map())),
+      Layer.succeed(Native, shell.native),
+    );
+  });
+}
+
+test("closing the splash cancels a hidden workspace and releases its service", async () => {
+  const shell = fakeNative({ platform: "darwin" });
+  const set = services([5099]);
+  await runTest(
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkScoped(
+        serviceWindow({ title: "Editor", frame, start: set.start }),
+      );
+      yield* settled;
+      const editor = shell.windows[0]!;
+      expect(editor.isVisible()).toBe(false);
+      shell.splashes[0]!.requestClose();
+      yield* Fiber.join(fiber);
+      expect(editor.isOpen).toBe(false);
+      expect(shell.splashes[0]!.isOpen).toBe(false);
+      expect(set.running.size).toBe(0);
     }).pipe(Effect.provideService(UsedPorts, new Map())),
     Layer.succeed(Native, shell.native),
   );
@@ -264,8 +331,8 @@ test("closing loading window early or failing startup interrupts boot and resets
         }),
       );
       yield* settled;
-      expect(closeShell.windows).toHaveLength(1);
-      closeShell.windows[0]!.requestClose();
+      expect(closeShell.splashes).toHaveLength(1);
+      closeShell.splashes[0]!.requestClose();
       yield* Fiber.join(fiber);
     }).pipe(Effect.provideService(UsedPorts, new Map())),
     Layer.succeed(Native, closeShell.native),
@@ -291,8 +358,8 @@ test("closing loading window early or failing startup interrupts boot and resets
     }).pipe(Effect.provideService(UsedPorts, new Map())),
     Layer.succeed(Native, failShell.native),
   );
-  expect(failShell.windows).toHaveLength(1);
-  expect(failShell.windows[0]!.isOpen).toBe(false);
+  expect(failShell.splashes).toHaveLength(1);
+  expect(failShell.splashes[0]!.isOpen).toBe(false);
   expect(failShell.dockProgresses.at(-1)).toBeNull();
 });
 
@@ -447,7 +514,7 @@ test("quitting the app keeps where the editor window was", async () => {
   expect(savedFrames).toEqual([{ x: 300, y: 200, width: 1320, height: 780 }]);
 });
 
-test("serviceWindow transition preserves single-window focus drag enforcement and pushes post-transition chrome to live origin", async () => {
+test("the hidden workspace owns its focus and sends chrome updates only to its own origin", async () => {
   // 1. Blur during Loading -> transition to Live -> focus Live window -> StartWindowDrag succeeds.
   const darwinFocusShell = fakeNative({ platform: "darwin" });
   await runTest(
@@ -474,12 +541,13 @@ test("serviceWindow transition preserves single-window focus drag enforcement an
       );
       yield* settled;
 
-      const win = darwinFocusShell.windows[0]!;
-      win.navigate();
-      win.simulateBlur();
+      const splash = darwinFocusShell.splashes[0]!;
+      splash.navigate();
+      splash.simulateBlur();
 
       Deferred.doneUnsafe(gate, Effect.void);
       yield* settled;
+      const win = darwinFocusShell.windows[0]!;
       win.navigate();
 
       // Still blurred right after transition -> drag must be refused.
@@ -523,11 +591,12 @@ test("serviceWindow transition preserves single-window focus drag enforcement an
       );
       yield* settled;
 
-      const win = darwinBlurShell.windows[0]!;
-      win.navigate();
+      const splash = darwinBlurShell.splashes[0]!;
+      splash.navigate();
 
       Deferred.doneUnsafe(gate, Effect.void);
       yield* settled;
+      const win = darwinBlurShell.windows[0]!;
       win.navigate();
 
       win.simulateBlur();
@@ -566,15 +635,16 @@ test("serviceWindow transition preserves single-window focus drag enforcement an
       );
       yield* settled;
 
-      const win = winChromeShell.windows[0]!;
-      const loadingUrl = win.calls
+      const splash = winChromeShell.splashes[0]!;
+      const loadingUrl = splash.calls
         .find((call) => call.startsWith("load http://localhost:"))!
         .slice("load ".length);
       const loadingOrigin = new URL(loadingUrl).origin;
-      win.navigate();
+      splash.navigate();
 
       Deferred.doneUnsafe(gate, Effect.void);
       yield* settled;
+      const win = winChromeShell.windows[0]!;
       win.navigate();
 
       const beforeScriptCount = win.scripts().length;
@@ -646,7 +716,8 @@ test("restarting after an unsaved service crash keeps old session close immediat
 
       // Restart attempt 2 is now booting in-flight while the unloaded old window remains open.
       expect(attempt).toBe(2);
-      expect(shell.windows).toHaveLength(2);
+      expect(shell.splashes[1]!.isOpen).toBe(true);
+      expect(shell.windows).toHaveLength(1);
 
       handle1!.sendMenuCommand("edit.undo");
       expect(sentCommands).toEqual([]);
@@ -724,6 +795,7 @@ test("SwitchSession failure leaves original window intact instead of stranding a
   const flakyNative = Native.of({
     ...shell.native,
     createWindow: (opts) => {
+      if (opts.startup === "splash") return baseCreateWindow(opts);
       createCount += 1;
       if (createCount === 2) {
         throw new Error("simulated window creation failure");

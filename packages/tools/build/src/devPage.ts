@@ -1,3 +1,4 @@
+import type { SceneSelection } from "@takten/scene/runtime";
 import type { Problem, ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
@@ -40,7 +41,7 @@ export function buildDevPage(
   host: ToolHost | BuildServices,
   head: string,
   /** See `LooseRun`. */
-  scene?: string,
+  scene?: SceneSelection,
   options: DevBuildOptions = {},
 ): Effect.Effect<DevBuild, unknown> {
   return Effect.gen(function* () {

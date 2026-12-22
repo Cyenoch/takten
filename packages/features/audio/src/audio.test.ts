@@ -246,6 +246,81 @@ describe("sound events", () => {
     expect(device.played()).toEqual(["sfx/hit.mp3", "sfx/hit.mp3"]);
   });
 
+  test("editor previews keep startup music and section changes silent alongside Play", async () => {
+    const device = silentAudio();
+    const score = { bpm: 120, sections: { calm: { files: calm }, boss: { files: boss } } };
+    const game = () =>
+      createApp()
+        .use(assetsPlugin)
+        .use(transformPlugin)
+        .use(audioPlugin({ backend: device }))
+        .startup((app) => {
+          void app.get(AudioMixer).playMusic(score, { section: "calm" });
+        });
+    const preview = buildTestApp(game().includePresentationComponentsInPreview());
+    const mixer = preview.get(AudioMixer);
+    preview.frame(0);
+    await mixer.setMusicSection("boss", { at: "now" });
+    expect(mixer.musicSection).toBe("boss");
+    expect(device.calls.filter((call) => call.type === "musicStart")).toHaveLength(0);
+
+    const play = buildTestApp(game());
+    await play.get(AudioMixer).playMusic(score);
+    expect(device.calls.filter((call) => call.type === "musicStart")).toHaveLength(1);
+    play.setExecutionPhase("paused_idle");
+    play.frame(0);
+    expect(device.calls.some((call) => call.type === "musicPause")).toBe(true);
+  });
+
+  test("resuming respects a music stop but rewinding before it restores the score", async () => {
+    const { app, mixer, device, world } = setup();
+    await mixer.playMusic(calm);
+    app.stepN(3);
+    const beforeStop = world.snapshot();
+    app.stepN(3);
+    mixer.stopMusic(0);
+    device.clear();
+    app.setExecutionPhase("paused_idle");
+    app.setExecutionPhase("playing");
+    app.frame(0);
+    expect(mixer.currentMusic).toBeUndefined();
+    expect(device.calls.some((call) => call.type === "musicStart")).toBe(false);
+    app.setExecutionPhase("paused_idle");
+    world.restore(beforeStop);
+    app.notifyTimelineSeek(-3);
+    app.setExecutionPhase("playing");
+    app.frame(0);
+    await mixer.playMusic(calm);
+    expect(device.calls).toContainEqual({ type: "musicSeek", paths: [calm], seconds: 3 * DT });
+  });
+
+  test("replacing stopped music while paused opens only the final track on resume", async () => {
+    const { app, mixer, device } = setup();
+    app.setExecutionPhase("paused_idle");
+    await mixer.playMusic(calm);
+    mixer.stopMusic(0);
+    await mixer.playMusic(boss);
+    expect(device.calls.some((call) => call.type === "musicStart")).toBe(false);
+    app.setExecutionPhase("playing");
+    app.frame(0);
+    await mixer.playMusic(boss);
+    expect(
+      device.calls.filter((call) => call.type === "musicStart").map((call) => call.paths),
+    ).toEqual([[boss]]);
+  });
+
+  test("pausing and resuming before the startup track loads leaves it audible at the resumed step", async () => {
+    const { app, mixer, device } = setup();
+    const pending = mixer.playMusic(calm);
+    app.stepN(6);
+    app.setExecutionPhase("paused_idle");
+    app.setExecutionPhase("playing");
+    app.frame(0);
+    await pending;
+    expect(device.calls).toContainEqual({ type: "musicSeek", paths: [calm], seconds: 6 * DT });
+    expect(device.calls.at(-1)?.type).not.toBe("musicPause");
+  });
+
   test("R-9: tri-state timeline audio suspends & fades in paused_idle, auditions 1 step + 100ms source window in stepping_once, and resyncs music ledger silently after scrub_resim", async () => {
     const { app, device, mixer, world } = setup((w, step) => {
       if (step % 5 === 0) emitSound(w, hit);

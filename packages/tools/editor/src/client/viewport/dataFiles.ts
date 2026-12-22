@@ -39,8 +39,11 @@ export class AppDataFiles {
     return this.i18nErrors;
   }
 
-  sync(): void {
-    const { data, status } = this.editor.connection.state;
+  sync(
+    input: Pick<EditorService["connection"]["state"], "data" | "status"> = this.editor.connection
+      .state,
+  ): void {
+    const { data, status } = input;
     const snapshot = this.editor.contentSnapshot?.state ?? null;
     const { known, knownSnapshot } = this;
     const dataChanged = data !== known;

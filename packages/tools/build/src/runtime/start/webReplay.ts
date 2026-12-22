@@ -1,16 +1,12 @@
 import { logLayer } from "@takten/log/effect";
-import {
-  createSandboxStorage,
-  Platform,
-  wrapPlatformWithSandbox,
-  type PlatformApi,
-} from "@takten/platform";
-import { recordingFromBytes, ReplayError, replayPlugin } from "@takten/replay";
-import { isReport, reportFromBytes } from "@takten/report";
+import { Platform, type PlatformApi } from "@takten/platform";
+import { ReplayError } from "@takten/replay";
+import type { ComponentRegistry } from "@takten/scene";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
-import { createGameApp, type GameModule, type StartOptions } from "../createGameApp";
-import { executeReplay } from "../headless";
+import type { GameModule, StartOptions } from "../createGameApp";
+import { headlessGame } from "../headless";
+import type { InspectionRequest } from "../inspectionQuery";
 import type { RunHashes } from "../runHashes";
 
 /**
@@ -24,6 +20,7 @@ export async function runWebReplay(
   start: StartOptions,
   hashes: RunHashes,
   subpackages: readonly string[] = [],
+  registry?: ComponentRegistry,
 ): Promise<void> {
   const scope = Scope.makeUnsafe();
   const baseLayer = platformLayer.pipe(Layer.provideMerge(logLayer));
@@ -38,34 +35,21 @@ export async function runWebReplay(
     const res = await fetch("/_replay/recording");
     if (!res.ok) throw new Error(`[replay] failed to fetch recording (${res.status})`);
     const bytes = new Uint8Array(await res.arrayBuffer());
+    const inspection = (await (
+      await fetch("/_replay/inspection")
+    ).json()) as InspectionRequest | null;
 
     const rawContext = await Effect.runPromise(Layer.buildWithScope(baseLayer, scope));
-    const sandboxWrapped = wrapPlatformWithSandbox(wrap(Context.get(rawContext, Platform), scope), {
-      storage: createSandboxStorage(),
-    }).platform;
-    const context = Context.add(rawContext, Platform, sandboxWrapped);
-
+    const context = Context.add(
+      rawContext,
+      Platform,
+      wrap(Context.get(rawContext, Platform), scope),
+    );
+    const replay = headlessGame(game, start, hashes, undefined, subpackages, registry);
     const outcome = await Effect.runPromise(
-      Effect.gen(function* () {
-        for (const name of subpackages) {
-          yield* sandboxWrapped.loadSubpackage(name);
-        }
-        const report = isReport(bytes) ? reportFromBytes(bytes) : undefined;
-        const recording = report ? report.recording : recordingFromBytes(bytes);
-        const { seed, stepRate } = recording;
-        const { app } = yield* createGameApp(game, {
-          ...start,
-          app: { seed, stepRate },
-          plugins: [replayPlugin],
-          loadAllScenes: true,
-        });
-        return executeReplay(
-          app,
-          game,
-          report ? { kind: "report", report } : { kind: "recording", recording },
-          hashes,
-        );
-      }).pipe(Scope.provide(scope), Effect.provide(context)),
+      replay
+        .replay({ bytes, ...(inspection && { inspection }) })
+        .pipe(Scope.provide(scope), Effect.provide(context)),
     );
     await reportResult({ ok: true, ...outcome });
   } catch (error) {

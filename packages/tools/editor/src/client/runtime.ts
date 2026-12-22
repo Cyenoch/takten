@@ -4,8 +4,11 @@ import { Effect, Exit, ManagedRuntime, Scope } from "effect";
 /** Single Effect runtime for the editor web page. */
 export const editorRuntime = ManagedRuntime.make(logLayer);
 
-export function runEditorPromise<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
-  return editorRuntime.runPromise(effect);
+export function runEditorPromise<A, E>(
+  effect: Effect.Effect<A, E>,
+  signal?: AbortSignal,
+): Promise<A> {
+  return editorRuntime.runPromise(effect, { signal });
 }
 
 export function runEditorSync<A, E>(effect: Effect.Effect<A, E>): A {
@@ -26,6 +29,7 @@ export function closeEditorScopeSync(scope: Scope.Closeable): void {
 
 export function openScopedEditor<A, E>(
   make: (scope: Scope.Closeable) => Effect.Effect<A, E, Scope.Scope>,
+  signal?: AbortSignal,
 ): Promise<A> {
   return runEditorPromise(
     Effect.gen(function* () {
@@ -35,5 +39,6 @@ export function openScopedEditor<A, E>(
         Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
       );
     }),
+    signal,
   );
 }

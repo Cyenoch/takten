@@ -12,6 +12,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { recordingFromBytes } from "@takten/replay";
 import type { PlatformApi } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
 import {
@@ -34,7 +35,8 @@ import sharp from "sharp";
 import { bundleCode, gameEntry } from "./bundle";
 import { hashCode } from "./codeHash";
 import { engineSourceInputs } from "./engineResolver";
-import { runHeadless } from "./headless";
+import { replayHeadless, runHeadless } from "./headless";
+import { askedTarget } from "./runtime/runHashes";
 import {
   AssetsServiceKey,
   AuditServiceKey,
@@ -1141,6 +1143,167 @@ test("the content hash covers prefabs that only code spawns, and the numbers of 
   expect(await hash()).not.toBe(changed);
 });
 
+const entryMode = (layout?: string) => `
+import { assetsPlugin } from "@takten/assets";
+import { createApp } from "@takten/core";
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { defineScene } from "@takten/scene/runtime";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { Effect, Schema } from "effect";
+export const inputs = [];
+export const configure = options => Effect.gen(function* () {
+  const platform = yield* Platform;
+  return createApp(options).use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(headlessRender({ platform }));
+});
+export const scenes = [defineScene({
+  id: "training-mode", layout: ${JSON.stringify(layout)}, params: Schema.Struct({ difficulty: Schema.Int }),
+  onEnter({ params }) { if (params.difficulty !== 2) throw new Error("wrong difficulty"); }
+})];`;
+const trainingStart = { id: "training-mode", params: { difficulty: 2 } };
+
+test("a code-only default builds and starts without any document", async () => {
+  const ctx = await newProject(
+    "code-entry",
+    [],
+    {},
+    { startScene: trainingStart },
+    { "src/main.ts": entryMode() },
+  );
+  await rm(join(ctx.project.current.root, "scenes"), { recursive: true });
+  const result = await ctx.build.stage("web", join(temp, "code-entry-out"));
+  expect(result.problems).toEqual([]);
+  expect(result.configured.entry?.launch).toEqual({
+    intent: "project",
+    kind: "definition",
+    ...trainingStart,
+    paramsJson: '{"difficulty":2}',
+  });
+  expect(result.scenes).toEqual({});
+  expect((await Effect.runPromise(runHeadless(ctx.host, { steps: 1 }))).steps).toBe(1);
+});
+
+test("a named startup reports missing and delayed dependencies before a mini-game ships", async () => {
+  const layout = "rooms/hall.scene";
+  const ctx = await newProject(
+    "mode-delayed",
+    [],
+    { "late/map.json": new TextEncoder().encode("{}") },
+    { startScene: trainingStart, subpackages: { delayed: { assets: ["late/*"] } } },
+    {
+      "src/main.ts": entryMode(layout),
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { defineComponent, u32 } from "@takten/ecs";
+export const registry = new ComponentRegistry().register(defineComponent("Ground", { map: u32(0) }), {
+  fields: { map: { asset: "map", inSteps: true } }
+});`,
+      [layout]: JSON.stringify({ entities: { floor: { Ground: { map: "late/map.json" } } } }),
+    },
+  );
+  const bundle = await ctx.build.stage("wechat", join(temp, "mode-delayed-out"));
+  expect(bundle.problems.map((p) => p.message).join()).toMatch(
+    /training-mode.*late\/map.json.*delayed/,
+  );
+  await Bun.write(join(ctx.project.current.root, "src/main.ts"), entryMode("missing.scene"));
+  const stale = await ctx.build.stage("douyin", join(temp, "mode-stale-out"));
+  expect(stale.problems.map((p) => p.message).join()).toMatch(/training-mode.*missing.scene/);
+});
+
+test("renaming the layout preserves the mode, changes content and rejects its former path", async () => {
+  const previous = "scenes/main.scene";
+  const next = "scenes/renamed.scene";
+  const ctx = await newProject(
+    "mode-move",
+    [],
+    {},
+    { startScene: trainingStart },
+    {
+      "src/main.ts": entryMode(previous),
+    },
+  );
+  const run = async (scene?: typeof trainingStart) => {
+    const { recording } = await Effect.runPromise(
+      runHeadless(ctx.host, { steps: 3, seed: 12, scene, record: true }),
+    );
+    return recordingFromBytes(recording!);
+  };
+  const project = await run();
+  const direct = await run(trainingStart);
+  expect(askedTarget(project.contentHash)).toBeUndefined();
+  expect(askedTarget(direct.contentHash)).toEqual(trainingStart);
+  expect(direct.contentHash).not.toBe(project.contentHash);
+  const root = ctx.project.current.root;
+  await rm(join(root, previous));
+  await Bun.write(join(root, next), '{"entities":{}}');
+  await Bun.write(join(root, "src/main.ts"), entryMode(next));
+  expect((await run()).contentHash).not.toBe(project.contentHash);
+  await expect(
+    Effect.runPromise(runHeadless(ctx.host, { steps: 0, scene: previous })),
+  ).rejects.toThrow(/main.scene/);
+  const moved = await Effect.runPromise(
+    runHeadless(ctx.host, { steps: 3, scene: trainingStart, record: true }),
+  );
+  const replay = await Effect.runPromise(replayHeadless(ctx.host, moved.recording!));
+  expect(replay.diverged).toBe(false);
+});
+
+for (const target of ["web", "wechat", "douyin", "native"] as const) {
+  const hasHost = existsSync(
+    join(ENGINE_ROOT, "native-host/target/release/libtakten_native.dylib"),
+  );
+  test.skipIf(target === "native" && !hasHost)(
+    `${target} packages the startup mode, layout and main asset`,
+    async () => {
+      const file = "rooms/entry.scene";
+      const ctx = await newProject(
+        `entry-${target}`,
+        [],
+        { "entry.png": await image(1, 1, BLUE).png().toBuffer() },
+        { startScene: trainingStart },
+        {
+          "src/main.ts": entryMode(file),
+          "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as sprite } from "@takten/sprite/authoring";
+import { authoring as transform } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry({ names: { layer: ["main"] } }).use(transform, sprite);`,
+          [file]: JSON.stringify({
+            entities: { "entry-prop": { Transform2D: {}, Sprite: { texture: "entry.png" } } },
+          }),
+        },
+      );
+      if (target === "web") {
+        expect((await Effect.runPromise(runHeadless(ctx.host, { steps: 1 }))).steps).toBe(1);
+      }
+      if (target === "native") {
+        await symlink(
+          join(import.meta.dir, "../node_modules"),
+          join(ctx.project.current.root, "node_modules"),
+        );
+      }
+      const result = await ctx.build.stage(target, join(temp, `entry-${target}-out`));
+      expect(result.problems).toEqual([]);
+      expect(result.configured.entry?.launch).toMatchObject({
+        ...trainingStart,
+        kind: "definition",
+        intent: "project",
+        layout: file,
+      });
+      expect(result.configured.entry?.catalog[0]?.params).toBeDefined();
+      expect(result.files.some((f) => /assets\/entry.*\.png$/.test(f.path))).toBe(true);
+      const code = result.files.filter(
+        (f) => f.path.endsWith(".js") || f.path.endsWith("/MacOS/entry-native"),
+      );
+      const artifacts = await Promise.all(
+        code.map((f) => Bun.file(join(result.dir, f.path)).bytes()),
+      );
+      for (const marker of ["training-mode", "entry-prop", "entry.png", "difficulty"]) {
+        expect(artifacts.some((bytes) => Buffer.from(bytes).includes(marker))).toBe(true);
+      }
+    },
+  );
+}
+
 test("the start scene can be written with ./", async () => {
   const ctx = await newProject("dot-scene", [], {}, { startScene: "./scenes/main.scene" });
   expect((await ctx.build.stage("web", join(temp, "dot-scene-out"))).problems).toEqual([]);
@@ -2054,6 +2217,23 @@ test("server leak audit catches external bun/node/sql/redis/server/migrations ed
       douyinServices: [],
     },
   });
+
+  const platform = join(ENGINE_ROOT, "platform/src/native.ts");
+  const nodeProcess = new Map([["node:process", "node:process"]]);
+  const platformProcess = makeOutput(new Map([[platform, nodeProcess]]));
+  expect(serverLeakCheck({ ...platformProcess, target: "native" })).toEqual([]);
+  for (const target of ["web", "wechat", "douyin", "cloudflare"] as const) {
+    expect(serverLeakCheck({ ...platformProcess, target })).toHaveLength(1);
+  }
+  for (const file of [importer, join(project.root, "node_modules/example/native.ts")]) {
+    const mixed = makeOutput(
+      new Map([
+        [platform, nodeProcess],
+        [file, nodeProcess],
+      ]),
+    );
+    expect(serverLeakCheck({ ...mixed, target: "native" })).toHaveLength(1);
+  }
 
   const badEdges: readonly [string, string][] = [
     ["bun", "bun"],

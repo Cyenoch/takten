@@ -462,6 +462,29 @@ describe("R-16: 2P weak-network rollback sandbox & Remote authoritative room loc
     );
 
     try {
+      const seat1 = create2PApp(() => ({ dx: 0 }));
+      const seat2 = create2PApp(() => ({ dx: 0 }));
+      const rollback = new TwoPlayerRollbackSandbox({
+        p1App: seat1.app,
+        p2App: seat2.app,
+        input: seat1.input,
+      });
+      try {
+        session.attachTwoPlayerSandbox(rollback);
+        expect(session.state.state.playback.canTakeOver).toBeFalse();
+        expect(session.writeBackRestriction()).toContain("multiplayer");
+        expect(session.liveDevGuard.isWriteBlocked()).toBeTrue();
+        session.switchToLiveDev();
+        expect(session.state.state.runEnv.mode).toBe("sandbox");
+        expect(() =>
+          session.edits.set([{ entity: "hero", component: "Transform2D", fields: { x: 100 } }]),
+        ).toThrow(/multiplayer/);
+        expect(editsStore.state.list).toHaveLength(0);
+      } finally {
+        session.attachTwoPlayerSandbox(null);
+        rollback.dispose();
+      }
+
       // Perform one valid edit BEFORE attaching/pausing readonly replay so done/undone stacks exist to test undo/redo guards.
       const preDrag = session.edits.drag();
       preDrag.update([{ entity: "hero", component: "Transform2D", fields: { x: 5 } }]);
@@ -486,6 +509,9 @@ describe("R-16: 2P weak-network rollback sandbox & Remote authoritative room loc
 
       session.attachRemoteRoomObserver(sessionObserver);
       session.requestSeek(6); // Must route through remoteRoomObserver.pauseAndScrub cleanly!
+      expect(sessionObserver.state.kind).toBe("local-readonly-replay");
+      expect(session.state.state.playback.canTakeOver).toBeFalse();
+      session.takeOver();
       expect(sessionObserver.state.kind).toBe("local-readonly-replay");
       expect(sessionApp.stepIndex).toBe(6);
 

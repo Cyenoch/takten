@@ -1,7 +1,7 @@
 import { compareKeys, jsonPointer, own } from "@takten/scene";
 import { Schema } from "effect";
 
-import { defineCommand, type Command } from "./command";
+import { defineCommand } from "./command";
 import { knownTableNames, sceneContentRefsInDocument } from "./contentRefs";
 import {
   isDataObject,
@@ -558,7 +558,7 @@ const i18nKeyRename = defineCommand(
   },
 );
 
-export const contentCommands: readonly Command[] = [
+export const contentCommands = [
   tablePatch,
   tableRowInsert,
   tableRowMove,

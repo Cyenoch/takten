@@ -287,7 +287,7 @@ function landed(ctx: DocumentsContext, { record, edits, nextDisk, nextText }: La
   ctx.transformBack(record, edits);
 }
 
-function validateStepOnDisk(
+export function validateStepOnDisk(
   ctx: DocumentsContext,
   step: PreparedStep,
 ): {

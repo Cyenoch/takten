@@ -9,7 +9,7 @@ import * as stylex from "@stylexjs/stylex";
 
 import { FieldRow, IconButton } from "../../ui";
 import { color, radius, space } from "../../ui/tokens.stylex";
-import { countedLength, withCounts, withoutItems } from "../componentFields";
+import { countedLength, withoutItems } from "../componentFields";
 import { fieldLines, partOf } from "../fieldLines";
 import { Field, FieldPair, type FieldBinding } from "../fields";
 import { useDocument, useEditor } from "../hooks";
@@ -87,7 +87,7 @@ function FieldValues({ view, shown }: { readonly view: EditView; readonly shown:
               view.showValues(null);
               void editor.run("component.set", {
                 ...input,
-                fields: withCounts(type, { [field]: list }),
+                fields: { [field]: list },
               });
             }}
           />
@@ -130,7 +130,7 @@ function Line({
           file,
           entity,
           component,
-          fields: withCounts(type, { [name]: valueWith(next) }),
+          fields: { [name]: valueWith(next) },
         },
       },
     ];

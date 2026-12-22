@@ -14,6 +14,12 @@ Builds, serves, runs, tests, and audits Takten projects.
 | `@takten/build/atlas`, `@takten/build/audit`, `@takten/build/images`, `@takten/build/messages`, `@takten/build/navigation`, `@takten/build/overrides`, `@takten/build/subpackages`, `@takten/build/tables` | Built-in project build/audit plugins configured in `takten.json`.                                                                                                                                                                                                                |
 | `@takten/build/content`                                                                                                                                                                                    | Content-hash helper for generated run metadata.                                                                                                                                                                                                                                  |
 
+## Project snapshots
+
+`captureBuildInputs(root, select)` in `@takten/build` returns a private project host and a receipt in the caller's Effect `Scope`. Supply the authenticated session snapshot as an effect, or omit `select` to capture saved files. Capture verifies the input paths and bytes around selection, applies accepted text and deletions, and keeps generated files and lazy asset reads in that scope. The receipt carries `source`, `revision`, `codeHash`, `contentHash` and `assetHash`.
+
+`openPlayHost(dir)` captures saved inputs. Keep the scope open until the final frame, picture or query. Release builds use `savedBuildInputs(project)` and verify the staged build against the captured inputs before publishing.
+
 ## `@takten/build/play`
 
 Use `@takten/build/play` in project tests and screenshot scenarios to launch a real renderer WebView, drive deterministic inputs (`actions`, `keys`, `keyEvents`, `pointer`, `tap`, `uiFocus`, `uiClick`), wait conditionally (`waitUntil`, `waitForText`, `waitForFocus`, `waitForScene`), inspect entities/UI trees, and capture PNG screenshots (`shot`, `picture`):

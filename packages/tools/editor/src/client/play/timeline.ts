@@ -1,7 +1,5 @@
-import { Physics2D } from "@takten/physics2d";
+import { applyInitialEntities, applyResolvedFields } from "@takten/build/reproduction";
 import {
-  isNullEntity,
-  NULL_ENTITY,
   type AnyDataComponentDef,
   type EntityId,
   type ScalarLogicalValue,
@@ -10,44 +8,38 @@ import {
   xxHash32Words,
 } from "@takten/ecs";
 import type { App, Plugin, SandboxChanges, SandboxSnapshot } from "@takten/core";
-import { logStepsFrom } from "@takten/log";
-import { mat2d } from "@takten/math";
+import { actionsForResource, POINTER_BUTTONS, readInputBlock, type ActionDef } from "@takten/input";
+import type { TaktenRepro } from "@takten/report";
+import { ChildOf } from "@takten/transform";
+import { logger, logStepsFrom } from "@takten/log";
 import {
   createRecorder,
   packState,
   ReplayCheckpoints,
   ReplayPlayer,
+  resolveInputs,
   type RecordedState,
   type RecorderOptions,
+  type ReplayOptions,
   type ReplayCheckpointsOptions,
   type Recording,
 } from "@takten/replay";
 import {
-  encodeScalarValue,
-  own,
-  SceneMember,
+  currentScene,
+  fieldWriteError,
   type ComponentMap,
   type ComponentRegistry,
   type JsonValue,
   type ResolveAsset,
 } from "@takten/scene";
 import {
-  ChildOf,
-  GlobalTransform2D,
-  PrevGlobalTransform2D,
-  Transform2D,
-  worldMatrixNow,
-} from "@takten/transform";
-
-import {
   formatEntityRef,
-  resolveEntityByKey,
+  parseEntityRef,
   resolveEntityByRef,
   resolveEntityRefOf,
   trackerForWorld,
   type EntityRef,
 } from "./entityRef";
-import { captureEntityAabb, wakeDynamicInBounds, type Aabb2D } from "./physicsWake";
 import {
   DEFAULT_MAX_GHOST_SAMPLES,
   GhostSampleCollector,
@@ -56,8 +48,8 @@ import {
   selectGhostSampleSteps,
   type GhostTrajectorySnapshot,
 } from "./ghostTrajectory";
+import type { InputSpan } from "./inputTrack";
 
-const INPUT_HOOK = "input.sample";
 const DEFAULT_SLICE_BUDGET_MS = 12;
 
 type AnyComponent = AnyDataComponentDef<Record<string, never>>;
@@ -97,6 +89,9 @@ export type InitialEntityOp =
 /** A value from outside of the game, as the component stores it. */
 export interface Write {
   readonly entity: EntityId;
+  /** Original authoring value and document, before encoding assets or entity references. */
+  readonly documentValue?: JsonValue;
+  readonly file?: string;
   readonly entityRef?: EntityRef;
   readonly component: AnyComponent;
   readonly field: string;
@@ -124,14 +119,123 @@ interface StoredStepWrite {
   readonly baseline: ScalarLogicalValue;
 }
 
+interface PausedFrame {
+  readonly step: number;
+  readonly world: Uint8Array;
+  readonly sandbox: SandboxSnapshot;
+}
+
+type SceneSwitch = { readonly step: number; readonly file: string };
+
+// Five decimals distinguish adjacent quantized axis and gesture values.
+const inputValue = (value: number) => Number(value.toFixed(5));
+
+type BlockReader = ReturnType<typeof readInputBlock>;
+
+function actionLabel(input: BlockReader, name: string, def: ActionDef): string | undefined {
+  if (def.kind === "axis") {
+    const value = input.axis(name);
+    return value ? `${name} ${inputValue(value)}` : undefined;
+  }
+  if (def.kind === "vector" || def.kind === "delta") {
+    const { x, y } = input[def.kind](name);
+    return x || y ? `${name} (${inputValue(x)}, ${inputValue(y)})` : undefined;
+  }
+  if ("analog" in def) {
+    const strength = input.strength(name);
+    if (strength) return `${name} ${inputValue(strength)}`;
+  }
+  if (!input.pressed(name) && !input.justPressed(name)) return;
+  if (def.kind === "button") {
+    const count = input.presses(name);
+    return count > 1 ? `${name} ×${count}` : name;
+  }
+  const gesture = input.gesture(name);
+  if (def.gesture === "swipe") return `${name} (${gesture.dx}, ${gesture.dy})`;
+  if (def.gesture === "pinch") return `${name} ×${inputValue(gesture.scale)}`;
+  if (def.gesture === "rotate") return `${name} ${inputValue(gesture.angle)} rad`;
+  return `${name} (${gesture.x}, ${gesture.y})`;
+}
+
+function inputLabels(app: App, options: TimelineOptions) {
+  const players: {
+    offset: number;
+    block: Uint8Array;
+    input: BlockReader;
+    defs: [string, ActionDef][];
+  }[] = [];
+  let offset = 0;
+  for (const resource of resolveInputs(app.world, options.inputs, options.strictInputs)) {
+    const actions = actionsForResource(resource);
+    if (actions) {
+      const { stride } = actions.layout;
+      const defs = Object.entries(actions.defs);
+      for (let i = 0; i < actions.players; i++) {
+        const block = new Uint8Array(stride);
+        players.push({
+          offset: offset + i * stride,
+          block,
+          input: readInputBlock(actions, block),
+          defs,
+        });
+      }
+    }
+    offset += resource.byteLength;
+  }
+  if (!players.length) return;
+  let previous: Uint8Array | undefined;
+  let label = "";
+  return (bytes: Uint8Array) => {
+    // Equal neighbouring samples share a buffer in both live and decoded recordings.
+    if (bytes === previous) return label;
+    previous = bytes;
+    const labels: string[] = [];
+    for (const [index, { offset, block, input, defs }] of players.entries()) {
+      block.set(bytes.subarray(offset, offset + block.length));
+      const active: string[] = [];
+      for (const [name, def] of defs) {
+        const action = actionLabel(input, name, def);
+        if (action) active.push(action);
+      }
+      const { pointer } = input;
+      for (const button of POINTER_BUTTONS) {
+        if (pointer.pressed(button) || pointer.justPressed(button))
+          active.push(`pointer.${button} (${pointer.x}, ${pointer.y})`);
+      }
+      if (active.length)
+        labels.push((players.length > 1 ? `P${index + 1} · ` : "") + active.join(" + "));
+    }
+    label = labels.join(" / ");
+    return label;
+  };
+}
+
+interface ImportedHistory {
+  readonly transitions?: readonly SceneSwitch[];
+  readonly bundle: TaktenRepro;
+  readonly onBoundary: (step: number, bundle: TaktenRepro) => void;
+  readonly expectedHash: (step: number) => number | undefined;
+}
+
+interface OriginalHistory {
+  readonly inputSpans: InputSpan[];
+  readonly imported: ImportedHistory | undefined;
+  readonly incident: StepFault | null;
+  readonly transitions: readonly SceneSwitch[];
+  readonly checkpoints: ReplayCheckpoints;
+  readonly recording: Recording;
+  readonly cursor: PausedFrame;
+  readonly tail: PausedFrame | null;
+  readonly betweenSteps: Map<number, SandboxChanges[]>;
+  readonly initialWrites: Map<string, Write>;
+  readonly initialBaselines: Map<string, ScalarLogicalValue>;
+  readonly initialOps: InitialEntityOp[];
+  readonly stepWrites: Map<number, Map<string, StoredStepWrite>>;
+  readonly firstMismatch: number | null;
+}
+
 const readField = (world: World, entity: EntityId, component: AnyComponent, field: string) =>
   world.getField(entity, component, field as never) as ScalarLogicalValue;
-
-const applyField = (
-  world: World,
-  entity: EntityId,
-  { component, field, value }: Pick<Write, "component" | "field" | "value">,
-) => world.setField(entity, component, field as never, value as never);
 
 const writeKey = (ref: EntityRef, { component, field }: Pick<Write, "component" | "field">) =>
   `${formatEntityRef(ref)} ${component.name} ${field}`;
@@ -152,101 +256,6 @@ function resolveWriteTarget(
     return found !== undefined && world.isAlive(found) ? found : null;
   }
   return world.isAlive(write.entity) ? write.entity : null;
-}
-
-function destroyEntitySubtree(world: World, root: EntityId): void {
-  if (isNullEntity(root) || !world.isAlive(root)) return;
-  const children: EntityId[] = [];
-  world.eachSource(root, ChildOf, (child) => children.push(child));
-  for (const child of children) destroyEntitySubtree(world, child);
-  world.destroyImmediate(root);
-}
-
-function spawnInitialEntity(
-  app: App,
-  op: Extract<InitialEntityOp, { kind: "create" }>,
-  registry: ComponentRegistry | undefined,
-  resolveAsset: ResolveAsset,
-): void {
-  const { world } = app;
-  const tracker = trackerForWorld(world);
-  const existing = resolveEntityByKey(world, op.entity);
-  if (existing !== undefined && world.isAlive(existing)) return;
-
-  const eid = world.spawn();
-  tracker.registerSceneAlias(eid, op.entity);
-  if (app.components.has(SceneMember.name)) {
-    world.addTag(eid, SceneMember);
-  }
-
-  const presetComponents =
-    op.preset !== undefined ? (registry?.preset(op.preset)?.components ?? {}) : {};
-  const merged: Record<string, Readonly<Record<string, JsonValue>>> = {};
-  for (const [name, fields] of Object.entries(presetComponents)) {
-    merged[name] = { ...fields };
-  }
-  for (const [name, fields] of Object.entries(op.components)) {
-    merged[name] = { ...merged[name], ...fields };
-  }
-
-  for (const [compName, fields] of Object.entries(merged)) {
-    const type = registry?.get(compName);
-    if (!type) continue;
-    if (type.relation) {
-      const targetKey = own(fields, "target");
-      if (typeof targetKey === "string") {
-        const target = resolveEntityByKey(world, targetKey);
-        if (target !== undefined) world.relate(eid, type.def as never, target);
-      }
-      continue;
-    }
-    if (type.fields.size === 0) {
-      world.addTag(eid, type.def as never);
-      continue;
-    }
-    const init: Record<string, ScalarLogicalValue> = {};
-    for (const [fieldName, fieldType] of type.fields) {
-      const raw = own(fields, fieldName);
-      if (raw === undefined || fieldType.kind === "list") continue;
-      if (fieldType.kind === "entity") {
-        const target = typeof raw === "string" ? resolveEntityByKey(world, raw) : undefined;
-        init[fieldName] = target ?? NULL_ENTITY;
-      } else {
-        init[fieldName] = encodeScalarValue(fieldType, raw, resolveAsset);
-      }
-    }
-    world.add(eid, type.def as never, init);
-    if (compName === Transform2D.name) {
-      if (!world.has(eid, GlobalTransform2D)) world.add(eid, GlobalTransform2D);
-      if (!world.has(eid, PrevGlobalTransform2D)) world.add(eid, PrevGlobalTransform2D);
-    }
-  }
-
-  if (op.parent !== undefined && op.parent !== null) {
-    const parent = resolveEntityByKey(world, op.parent);
-    if (parent !== undefined && world.isAlive(parent)) {
-      world.relate(eid, ChildOf, parent);
-    }
-  }
-  syncGlobalTransforms(world, eid);
-  if (world.has(eid, GlobalTransform2D) && world.has(eid, PrevGlobalTransform2D)) {
-    world.set(eid, PrevGlobalTransform2D, world.get(eid, GlobalTransform2D));
-  }
-}
-
-const isPhysicsRelated = (write: Write): boolean =>
-  write.component.name === Transform2D.name ||
-  write.component.name === "Collider2D" ||
-  write.component.name === "RigidBody2D";
-
-/** Refreshes `GlobalTransform2D` (only) down a hierarchy so `alpha = 1` paused presentation sees immediate poses. */
-function syncGlobalTransforms(world: World, entity: EntityId): void {
-  if (!world.isAlive(entity) || !world.has(entity, Transform2D)) return;
-  if (world.has(entity, GlobalTransform2D)) {
-    const matrix = worldMatrixNow(world, entity, mat2d.identity());
-    world.set(entity, GlobalTransform2D, matrix);
-  }
-  world.eachSource(entity, ChildOf, (child) => syncGlobalTransforms(world, child));
 }
 
 function cloneRecordingForReplay(source: Recording): Recording {
@@ -270,23 +279,43 @@ export class Timeline {
   private readonly recorder;
   private derivedCheckpoints: ReplayCheckpoints;
   /** Permanent `retroactive-initial` patches applied at `firstStep`. */
-  private readonly initialWrites = new Map<string, Write>();
+  private initialWrites = new Map<string, Write>();
   /** Initial-scene entity additions/deletions applied at step 0 (`R-14`). */
   private initialOps: InitialEntityOp[] = [];
   /** Step-0 baseline field values captured before applying `initialWrites`, for clean Undo. */
-  private readonly initialBaselines = new Map<string, ScalarLogicalValue>();
+  private initialBaselines = new Map<string, ScalarLogicalValue>();
   /** Explicit `step-override` keyframes keyed by step, then field key. */
-  private readonly stepWrites = new Map<number, Map<string, StoredStepWrite>>();
+  private stepWrites = new Map<number, Map<string, StoredStepWrite>>();
   /** Master recording decoupled from derived checkpoints; truncated only on explicit live branch resume. */
   private master: Recording | null = null;
   private liveBaseStep = 0;
   private replay: ReplayPlayer | null = null;
   /** The last frame as the game left it, taken when replaying began. Going back to `end` restores it. */
-  private liveTail: {
-    readonly step: number;
-    readonly world: Uint8Array;
-    readonly sandbox: SandboxSnapshot;
-  } | null = null;
+  private liveTail: PausedFrame | null = null;
+  private original: OriginalHistory | null = null;
+  private firstMismatch: number | null = null;
+  private imported: ImportedHistory | undefined;
+  private importedThrough = Infinity;
+  private readonly sceneSwitches = new Map<number, string>();
+  private labelInput: ReturnType<typeof inputLabels>;
+  private spans: InputSpan[] = [];
+  private switchesBeforeStep: number | undefined;
+
+  get importedRepro(): TaktenRepro | null {
+    return this.imported?.bundle ?? null;
+  }
+
+  hasRecomputedBoundary(step: number): boolean {
+    return this.effectiveHashes.has(step);
+  }
+
+  get retainedImportEnd(): number {
+    return this.importedThrough;
+  }
+  /** Only changed boundaries need their own evidence. The immutable prefix uses the recorder. */
+  private readonly effectiveHashes = new Map<number, number>();
+  private firstEditedStep = Infinity;
+  private failedInput: Uint8Array | undefined;
   /**
    * What the sandbox held when the last played step ended, while the game is played and not replayed. What it holds
    * more before the next step was written outside of a step.
@@ -296,9 +325,10 @@ export class Timeline {
    * What the game wrote to the sandbox outside of a step, by the step count it had then. Like the inputs it is part
    * of what was played and no outcome of a step: a replay that comes to that step count makes it again.
    */
-  private readonly betweenSteps = new Map<number, SandboxChanges[]>();
+  private betweenSteps = new Map<number, SandboxChanges[]>();
   private running: {
     readonly app: App;
+    readonly authoring: Pick<TimelineOptions, "registry" | "resolveAsset">;
     readonly start: Uint8Array;
     readonly startSandbox: SandboxSnapshot;
     readonly preStepBuffer: SnapshotBuffer;
@@ -310,9 +340,11 @@ export class Timeline {
   private samplingGhost = false;
   private liveStepStartedAt = 0;
   private _fault: StepFault | null = null;
+  private incident: StepFault | null = null;
   private watchedEntityKeys: string[] = [];
   private _ghost: GhostTrajectorySnapshot | null = null;
   private unregisterTracker: (() => void) | null = null;
+  private stopTrackingSteps: (() => void) | null = null;
 
   constructor(private readonly options: TimelineOptions) {
     this.recorder = createRecorder(options);
@@ -324,10 +356,16 @@ export class Timeline {
     this.plugins = [this.recorder.plugin, writes];
   }
 
+  get recordingOptions(): RecorderOptions {
+    return this.options;
+  }
+
   /** Once the app, which was built with `plugins`, is ready. */
-  begin(app: App): void {
-    this._ghost = null;
-    this.unregisterTracker?.();
+  begin(
+    app: App,
+    authoring: Pick<TimelineOptions, "registry" | "resolveAsset"> = this.options,
+  ): void {
+    this.dispose();
     const tracker = trackerForWorld(app.world);
     tracker.clear();
     tracker.setHasScenes(app.components.has("SceneOrigin"));
@@ -336,19 +374,49 @@ export class Timeline {
     this.unregisterTracker = app.sandbox.register(tracker);
     this.running = {
       app,
+      authoring,
       start: app.world.snapshot(),
       startSandbox: app.sandbox.captureAll(),
       preStepBuffer: new SnapshotBuffer(),
     };
     this.liveBaseStep = app.stepIndex;
+    this.labelInput = inputLabels(app, this.options);
+    this.spans = [];
+    this.sceneSwitches.clear();
     this.liveTail = null;
     this.afterLiveStep = this.running.startSandbox;
     this.derivedCheckpoints.record(app, 0);
     this.betweenSteps.clear();
-    app.onAfterStep(() => {
+    this.stopTrackingSteps = app.onAfterStep(() => {
       this.preStep = null;
+      if (
+        !this.samplingGhost &&
+        !this.replay &&
+        this.incident &&
+        app.stepIndex >= this.incident.step
+      ) {
+        this.incident = null;
+      }
+      if (!this.samplingGhost && this.switchesBeforeStep !== undefined) {
+        const { file, switches } = currentScene(app.world);
+        if (file && switches !== this.switchesBeforeStep)
+          this.sceneSwitches.set(app.stepIndex, file);
+      }
       tracker.syncWorld(app.world, Math.max(0, app.stepIndex - 1));
+      if (!this.replay && !this.samplingGhost && app.stepIndex >= this.firstEditedStep) {
+        const hash = this.recorder.lastStepHash;
+        if (hash !== undefined) this.effectiveHashes.set(app.stepIndex, hash);
+        if (this.stepWrites.has(app.stepIndex)) {
+          this.applyStepOverridesAt(app.stepIndex);
+          this.effectiveHashes.set(app.stepIndex, app.world.stateHash());
+        }
+      }
       if (!this.replay && !this.samplingGhost) {
+        const input = this.recorder.lastStepInput;
+        if (input && this.labelInput) {
+          this.trimInputs(this.first, app.stepIndex - 1);
+          this.appendInput(app.stepIndex, input);
+        }
         this.afterLiveStep = app.sandbox.captureChanging();
         // Scrubbing back later starts from the nearest of these, not from the first step. They are kept where a
         // replay keeps its own: after a step, before the next one samples its input.
@@ -358,6 +426,20 @@ export class Timeline {
         );
       }
     });
+  }
+
+  dispose(): void {
+    this.releaseReplay();
+    this.stopTrackingSteps?.();
+    this.stopTrackingSteps = null;
+    this.unregisterTracker?.();
+    this.unregisterTracker = null;
+    this._ghost = null;
+  }
+
+  private releaseReplay(): void {
+    this.replay?.dispose();
+    this.replay = null;
   }
 
   /** Steps done. */
@@ -385,11 +467,30 @@ export class Timeline {
    * the replay another timeline on purpose.
    */
   get divergence(): { readonly step: number } | null {
-    return this.hasEdits ? null : (this.replay?.divergence ?? null);
+    if (this.hasEdits || !this.replay || this.liveTail?.step === this.step) return null;
+    const mismatch = this.replay.divergence;
+    // The player indexes the input; the timeline navigates to the resulting boundary.
+    return mismatch && { ...mismatch, step: mismatch.step + 1 };
+  }
+
+  get firstDivergence(): number | null {
+    return this.firstMismatch;
+  }
+
+  private rememberDivergence(): void {
+    const mismatch = this.divergence;
+    if (mismatch && (this.firstMismatch === null || mismatch.step < this.firstMismatch)) {
+      this.firstMismatch = mismatch.step;
+    }
   }
 
   private get hasEdits(): boolean {
-    return this.initialWrites.size > 0 || this.stepWrites.size > 0 || this.initialOps.length > 0;
+    return (
+      this.initialWrites.size > 0 ||
+      this.stepWrites.size > 0 ||
+      this.initialOps.length > 0 ||
+      (this.original !== null && this.original.imported !== this.imported)
+    );
   }
 
   /** Last uncaught simulation step fault, cleared when healed or rewound before fault step. */
@@ -397,11 +498,55 @@ export class Timeline {
     return this._fault;
   }
 
+  /** Rewinding clears the active fault but keeps the location of the original incident. */
+  get recordedFault(): StepFault | null {
+    return this.incident;
+  }
+
+  get inputSpans(): readonly InputSpan[] | undefined {
+    return this.labelInput ? this.spans : undefined;
+  }
+
+  private appendInput(step: number, input: Uint8Array): void {
+    const label = this.labelInput?.(input);
+    if (!label) return;
+    const last = this.spans.at(-1);
+    if (last && last.end === step - 1 && last.label === label)
+      this.spans[this.spans.length - 1] = { ...last, end: step };
+    else this.spans.push({ first: step, end: step, label });
+  }
+
+  private trimInputs(first: number, end: number): void {
+    const spans = this.spans;
+    let drop = 0;
+    while (drop < spans.length && spans[drop]!.end <= first) drop++;
+    if (drop) spans.splice(0, drop);
+    if (spans[0] && spans[0].first <= first) spans[0] = { ...spans[0], first: first + 1 };
+    while (spans.length && spans.at(-1)!.first > end) spans.pop();
+    const last = spans.at(-1);
+    if (last && last.end > end) spans[spans.length - 1] = { ...last, end };
+  }
+
+  transitions(): readonly SceneSwitch[] {
+    const first = this.first;
+    return Array.from(this.sceneSwitches, ([step, file]) => ({ step, file }))
+      .filter((entry) => entry.step >= first)
+      .sort((a, b) => a.step - b.step);
+  }
+
+  private truncateTransitions(after: number): void {
+    for (const step of this.sceneSwitches.keys()) {
+      if (step > after) this.sceneSwitches.delete(step);
+    }
+  }
+
   /** Steps holding explicit `step-override` keyframes (sorted ascending). */
   overrideSteps(): readonly number[] {
-    return [...this.stepWrites.keys()]
-      .filter((step) => (this.stepWrites.get(step)?.size ?? 0) > 0)
-      .toSorted((a, b) => a - b);
+    const imported =
+      this.imported?.bundle.stepOverrides
+        .filter(({ step }) => step <= this.importedThrough)
+        .map(({ step }) => step) ?? [];
+    return [...new Set([...imported, ...this.stepWrites.keys()])].toSorted((a, b) => a - b);
   }
 
   /** Initial unpatched step-0 value if overridden by `retroactive-initial`. */
@@ -440,6 +585,89 @@ export class Timeline {
     return this.replay ? cloneRecordingForReplay(this.replay.recording) : this.recording();
   }
 
+  /** Capture unseen edited boundaries without moving the active player or its checkpoint cache. */
+  private completeEvidence(master: Recording): StepFault | undefined {
+    const end = master.firstStep + master.steps.length;
+    if (!this.replay || this._fault || this.firstEditedStep > end || this.effectiveHashes.has(end))
+      return;
+    const { app, start, startSandbox } = this.begun;
+    const world = app.world.snapshot();
+    const sandbox = app.sandbox.captureAll();
+    const { inputs, contentHash, codeHash } = this.options;
+    return app.withExecutionPhase("scrub_resim", () => {
+      let player: ReplayPlayer | undefined;
+      try {
+        app.world.restore(start);
+        app.sandbox.restoreAll(startSandbox);
+        player = new ReplayPlayer(app, master, {
+          inputs,
+          contentHash,
+          codeHash,
+          notifySeek: false,
+          ...this.replayBoundaries(master),
+        });
+        while (!player.atEnd) {
+          const restoredStep = player.position;
+          try {
+            player.step();
+          } catch (error) {
+            return { step: restoredStep + 1, restoredStep, error };
+          }
+        }
+        return undefined;
+      } finally {
+        player?.dispose();
+        this.preStep = null;
+        app.world.restore(world);
+        app.sandbox.restoreAll(sandbox);
+      }
+    });
+  }
+
+  exportReproHistory(): {
+    readonly fault?: StepFault;
+    readonly selection: "original" | "attempt";
+    readonly hashes: readonly number[];
+    readonly changes: ReadonlyMap<number, readonly SandboxChanges[]>;
+    readonly failingInput?: Uint8Array;
+  } {
+    if (!this.replay) this.keepWritesBetweenSteps(this.app.sandbox.captureChanging());
+    const master = this.masterRecording();
+    const { firstStep, initialHash, steps } = master;
+    const fault = this.completeEvidence(master);
+    const hashes: number[] = [];
+    for (let index = 0; index <= steps.length; index++) {
+      const at = firstStep + index;
+      const hash =
+        at >= this.firstEditedStep
+          ? this.effectiveHashes.get(at)
+          : this.imported && at <= this.importedThrough
+            ? this.imported.expectedHash(at)
+            : index === 0
+              ? initialHash
+              : steps[index - 1]!.hash;
+      if (hash === undefined) break;
+      hashes.push(hash);
+    }
+    return {
+      selection: this.inAttempt || this.hasEdits ? "attempt" : "original",
+      hashes,
+      changes: this.betweenSteps,
+      ...(fault && { fault, failingInput: steps[fault.restoredStep - firstStep]!.input }),
+      ...(this._fault && this.failedInput && { failingInput: this.failedInput.slice() }),
+    };
+  }
+
+  private invalidateEvidence(at: number): void {
+    if (this.incident && at < this.incident.step) this.incident = null;
+    this.truncateTransitions(at);
+    this.firstEditedStep = Math.min(this.firstEditedStep, at);
+    for (const step of this.effectiveHashes.keys()) {
+      if (step >= at) this.effectiveHashes.delete(step);
+    }
+    if (this.step === at) this.effectiveHashes.set(at, this.app.world.stateHash());
+  }
+
   /**
    * Returns a packed World snapshot at or before `targetStep` from derived checkpoints so a front-trimmed
    * export still carries an exact runnable starting snapshot for `firstStep`.
@@ -448,6 +676,7 @@ export class Timeline {
     readonly step: number;
     readonly initialHash: number;
     readonly state: RecordedState;
+    readonly sandbox?: SandboxSnapshot;
   } | null {
     const cp = this.derivedCheckpoints.latest("", targetStep);
     if (!cp) return null;
@@ -460,14 +689,23 @@ export class Timeline {
       step: cp.step,
       initialHash: xxHash32Words(words),
       state: packState(cp.bytes),
+      ...(cp.sandbox && { sandbox: cp.sandbox }),
     };
   }
 
   /** Replaces the timeline's master recording with an imported recording and prepares deterministic playback. */
-  loadReplayRecording(master: Recording): void {
+  loadReplayRecording(master: Recording, imported?: ImportedHistory): void {
     if (!this.running) throw new Error("[editor] the timeline has not begun");
-    const { startSandbox } = this.running;
     const cloned = cloneRecordingForReplay(master);
+    this.imported = imported;
+    this.incident = null;
+    this.sceneSwitches.clear();
+    for (const { step, file } of imported?.transitions ?? []) this.sceneSwitches.set(step, file);
+    this.importedThrough = master.firstStep + master.steps.length;
+    this.original = null;
+    this.firstMismatch = null;
+    this.firstEditedStep = Infinity;
+    this.effectiveHashes.clear();
     this.initialWrites.clear();
     this.initialBaselines.clear();
     this.initialOps = [];
@@ -478,8 +716,14 @@ export class Timeline {
     this.liveTail = null;
     this.betweenSteps.clear();
     this.dropDerived();
-    this.leaveLive(startSandbox);
+    this.afterLiveStep = null;
     this.createReplayFromStart(cloned);
+    this.spans = [];
+    if (this.labelInput) {
+      for (const [index, step] of cloned.steps.entries())
+        this.appendInput(cloned.firstStep + index + 1, step.input);
+    }
+    this.rememberDivergence();
     this.liveBaseStep = cloned.firstStep > 0 ? cloned.firstStep : 0;
   }
 
@@ -510,36 +754,132 @@ export class Timeline {
     this.initialOps = [];
     this.stepWrites.clear();
     this.dropDerived();
-    this.replay = null;
+    this.releaseReplay();
     return true;
   }
 
   /** Pause enters replay view cleanly if any future steps exist; otherwise keeps current live tail. */
   pause(): void {
     this.preStep = null;
-    if (this.replay) {
-      this.applyStepOverridesAt(this.step);
-    }
   }
 
-  /**
-   * Resumes live play forward from current `step`. Drops future master steps only when `< end`. From a frame that
-   * the replay could not reproduce there is nothing real to go on from, so that resumes at the last frame.
-   */
-  resume(): void {
+  get inHistory(): boolean {
+    return this.replay !== null;
+  }
+
+  get hasLiveTail(): boolean {
+    return this.liveTail !== null;
+  }
+
+  get inAttempt(): boolean {
+    return this.original !== null;
+  }
+
+  get canRetainOriginal(): boolean {
+    return (
+      this.inAttempt ||
+      this.app.world.snapshotByteLength + (this.liveTail?.world.byteLength ?? 0) <=
+        this.derivedCheckpoints.maxBytes
+    );
+  }
+
+  /** Retain one immutable source, sharing input bytes and copy-on-write sandbox snapshots. */
+  beginAttempt(): void {
+    if (this.original) return;
+    if (!this.canRetainOriginal)
+      throw new RangeError("[editor] insufficient memory to retain the original recording");
+    const cursor = {
+      step: this.step,
+      world: this.app.world.snapshot(),
+      sandbox: this.app.sandbox.captureAll(),
+    };
+    if (!this.replay) this.keepWritesBetweenSteps(cursor.sandbox);
+    const checkpoints = this.derivedCheckpoints;
+    this.derivedCheckpoints = checkpoints.fork(
+      cursor.world.byteLength + (this.liveTail?.world.byteLength ?? 0),
+    );
+    this.original = {
+      inputSpans: this.spans,
+      imported: this.imported,
+      incident: this.incident,
+      transitions: this.transitions(),
+      checkpoints,
+      recording: this.masterRecording(),
+      cursor,
+      tail: this.replay ? this.liveTail : cursor,
+      initialWrites: new Map(this.initialWrites),
+      initialBaselines: new Map(this.initialBaselines),
+      initialOps: this.initialOps.slice(),
+      stepWrites: new Map([...this.stepWrites].map(([step, writes]) => [step, new Map(writes)])),
+      betweenSteps: new Map(
+        [...this.betweenSteps].map(([step, changes]) => [step, changes.slice()]),
+      ),
+      firstMismatch: this.firstMismatch,
+    };
+    this.spans = this.spans.slice();
+    this.firstMismatch = null;
+  }
+
+  returnToOriginal(): void {
+    const original = this.original;
+    if (!original) return;
+    const from = this.step;
+    const { recording, cursor } = original;
+    this.spans = original.inputSpans;
+    this.master = recording;
+    this.imported = original.imported;
+    this.importedThrough = recording.firstStep + recording.steps.length;
+    this.initialOps = original.initialOps;
+    this.initialWrites = original.initialWrites;
+    this.initialBaselines = original.initialBaselines;
+    this.stepWrites = original.stepWrites;
+    this.betweenSteps = original.betweenSteps;
+    this.firstMismatch = original.firstMismatch;
+    this.incident = original.incident;
+    this.sceneSwitches.clear();
+    for (const { step, file } of original.transitions) this.sceneSwitches.set(step, file);
+    this.firstEditedStep = Infinity;
+    this.effectiveHashes.clear();
+    this._ghost = null;
+    this.preStep = null;
+    this._fault = null;
+    this.afterLiveStep = null;
+    this.derivedCheckpoints = original.checkpoints;
+    this.createReplayFromStart(recording);
+    this.app.world.restore(cursor.world);
+    this.app.sandbox.restoreAll(cursor.sandbox);
+    this.liveTail = original.tail;
+    this.original = null;
+    this.app.notifyTimelineSeek(cursor.step - from);
+  }
+
+  /** Only an explicit return to the captured tail restores live sampling. */
+  returnToLive(): void {
+    if (!this.liveTail) return;
+    const from = this.step;
+    this.restoreLiveTail();
+    this.enterLive();
+    if (this.step !== from) this.app.notifyTimelineSeek(this.step - from);
+  }
+
+  takeOver(): void {
+    if (!this.replay || this.divergence || this._fault) return;
+    this.beginAttempt();
     this.preStep = null;
     this._fault = null;
     this._ghost = null;
-    if (!this.replay) return;
-    if (this.divergence && this.liveTail) {
-      this.restoreLiveTail();
-      return;
-    }
     const at = this.step;
     const { atEnd } = this.replay;
+    this.importedThrough = Math.min(this.importedThrough, at);
+    this.incident = null;
+    this.truncateTransitions(at);
+    this.trimInputs(this.first, at);
     const master = cloneRecordingForReplay(this.replay.recording);
     if (!atEnd) {
       const keep = Math.max(0, at - master.firstStep);
+      for (const step of this.effectiveHashes.keys()) {
+        if (step > at) this.effectiveHashes.delete(step);
+      }
       this.master = { ...master, steps: master.steps.slice(0, keep) };
       for (const step of this.stepWrites.keys()) {
         if (step > at) this.stepWrites.delete(step);
@@ -555,9 +895,7 @@ export class Timeline {
   /** Executes one step forward (from master replay if present, else live). Restores `K - 1` on fault (`R-11`). */
   next(): StepFault | null {
     this._fault = null;
-    if (this.replay?.atEnd) {
-      this.resume();
-    }
+    if (this.replay?.atEnd) return null;
     const fault = this.runGuardedStep(() => {
       if (this.replay) {
         this.replay.step();
@@ -565,23 +903,16 @@ export class Timeline {
         this.app.step();
       }
     });
-    if (!fault && this.replay) this.writeBetweenStepsAgain(this.step);
+    if (!fault && this.replay) {
+      this.rememberDivergence();
+      if (!this.restoreLiveTailAt(this.step)) this.arrive();
+    }
     return fault;
   }
 
   /** Seeks to `targetStep` synchronously along `masterInputs` with fault recovery. */
   seek(targetStep: number): StepFault | null {
-    this._fault = null;
-    const clamped = this.clampStep(targetStep);
-    if (this.restoreLiveTailAt(clamped)) return null;
-    const replay = this.ensureReplay();
-    const fault = this.runGuardedStep(() => {
-      replay.seek(clamped);
-    });
-    if (!fault) {
-      this.arrive();
-    }
-    return fault;
+    return this.moveTo(targetStep).fault;
   }
 
   /**
@@ -589,19 +920,32 @@ export class Timeline {
    * while remaining in `scrub_resim` (`scrub-slice` lifecycle).
    */
   seekSlice(targetStep: number, budgetMs = DEFAULT_SLICE_BUDGET_MS): SeekSliceResult {
-    this._fault = null;
+    return this.moveTo(targetStep, budgetMs);
+  }
+
+  private moveTo(targetStep: number, budgetMs?: number): SeekSliceResult {
+    // Constructing a player can itself restore the destination, including a retained first step.
+    const from = this.step;
     const clamped = this.clampStep(targetStep);
+    if (from === clamped && !this._fault) {
+      return { done: true, current: from, target: clamped, fault: null };
+    }
+    this._fault = null;
     let done = this.restoreLiveTailAt(clamped);
     let fault: StepFault | null = null;
     if (!done) {
       const replay = this.ensureReplay();
       fault = this.runGuardedStep(() => {
-        done = replay.seekWithin(clamped, budgetMs);
-      });
+        if (budgetMs === undefined) {
+          replay.seek(clamped);
+          done = true;
+        } else {
+          done = replay.seekWithin(clamped, budgetMs);
+        }
+      }, from);
+      if (done && !fault) this.arrive();
     }
-    if (done && fault === null) {
-      this.arrive();
-    }
+    if (!fault && this.step !== from) this.app.notifyTimelineSeek(this.step - from);
     return { done: done || fault !== null, current: this.step, target: clamped, fault };
   }
 
@@ -620,6 +964,15 @@ export class Timeline {
 
     for (const write of writes) {
       const effectiveScope = write.scope ?? scope ?? { kind: "step-override", step: this.step };
+      const type = this.begun.authoring.registry?.get(write.component.name);
+      if (type) {
+        const denied = fieldWriteError(
+          type,
+          write.field,
+          effectiveScope.kind === "step-override" ? "step" : "initial",
+        );
+        if (denied) throw new Error(`[editor] entity ${write.entity}: ${denied}`);
+      }
       if (effectiveScope.kind === "retroactive-initial") {
         retroactive.push({ ...write, scope: effectiveScope });
       } else {
@@ -645,69 +998,136 @@ export class Timeline {
       fault = this.applyRetroactiveInitialWrites(retroactive, paused);
     }
 
-    if (
-      this.initialWrites.size === 0 &&
-      this.stepWrites.size === 0 &&
-      this.initialOps.length === 0
-    ) {
-      this._ghost = null;
-    }
+    if (!this.hasEdits) this._ghost = null;
 
     return fault;
   }
 
+  /** Resolve the whole proposed hierarchy at boundary zero before changing the active attempt. */
+  private atInitialBoundary<T>(
+    inspect: (app: App) => T,
+    ops = this.initialOps,
+    imported = this.imported,
+  ): T {
+    const { app, start, startSandbox } = this.begun;
+    const world = app.world.snapshot();
+    const sandbox = app.sandbox.captureAll();
+    try {
+      app.world.restore(start);
+      app.sandbox.restoreAll(startSandbox);
+      this.applyHierarchy(app, 0, ops, imported);
+      return inspect(app);
+    } finally {
+      app.world.restore(world);
+      app.sandbox.restoreAll(sandbox);
+    }
+  }
+
   /** Sets the active retroactive initial entity additions/deletions and replays to current step (`R-14`). */
-  setInitialEntityOps(
+  private setInitialEntityOps(
     ops: readonly InitialEntityOp[],
     { paused = true }: { readonly paused?: boolean } = {},
   ): StepFault | null {
-    this.maybeCaptureGhostBaseline("retroactive-initial", this.first, paused);
     this.initialOps = [...ops];
     const fault = this.applyRetroactiveInitialWrites([], paused);
-    if (
-      this.initialWrites.size === 0 &&
-      this.stepWrites.size === 0 &&
-      this.initialOps.length === 0
-    ) {
-      this._ghost = null;
-    }
+    if (!this.hasEdits) this._ghost = null;
     return fault;
+  }
+
+  /** Already verified during import. A new hierarchy assigns new slots to surviving stable references. */
+  private editedImport(
+    keep: (patch: { file?: string; entity: string }) => boolean,
+  ): ImportedHistory | undefined {
+    if (!this.imported) return;
+    const { bundle } = this.imported;
+    const { entityOps, fieldEdits } = bundle.initialScenePatch;
+    return {
+      ...this.imported,
+      bundle: {
+        ...bundle,
+        initialScenePatch: {
+          entityOps: entityOps.filter(keep),
+          fieldEdits: fieldEdits.filter(keep).map(({ lifetime: _slot, ...patch }) => patch),
+        },
+        stepOverrides: bundle.stepOverrides
+          .filter(keep)
+          .map(({ lifetime: _slot, ...patch }) => patch),
+      },
+    };
   }
 
   createInitialEntity(
     op: Omit<Extract<InitialEntityOp, { kind: "create" }>, "kind">,
-    options?: { readonly paused?: boolean },
+    options?: { readonly paused?: boolean; readonly beforeEdit?: (() => void) | undefined },
   ): StepFault | null {
     const next = this.initialOps.filter(
       (existing) => !(existing.file === op.file && existing.entity === op.entity),
     );
     next.push({ kind: "create", ...op });
+    const imported = this.editedImport(() => true);
+    this.atInitialBoundary(() => {}, next, imported);
+    options?.beforeEdit?.();
+    this.maybeCaptureGhostBaseline("retroactive-initial", this.first, options?.paused ?? true);
+    this.imported = imported;
     return this.setInitialEntityOps(next, options);
   }
 
   deleteInitialEntity(
     op: Omit<Extract<InitialEntityOp, { kind: "delete" }>, "kind">,
-    options?: { readonly paused?: boolean },
-  ): StepFault | null {
-    const hadCreate = this.initialOps.some(
-      (existing) =>
-        existing.kind === "create" && existing.file === op.file && existing.entity === op.entity,
+    options?: { readonly paused?: boolean; readonly beforeEdit?: (() => void) | undefined },
+  ): { fault: StepFault | null; removed: ReadonlySet<string> } {
+    const removed = this.atInitialBoundary((app) => {
+      const { world } = app;
+      const root = resolveEntityByRef(world, { kind: "scene", sceneId: op.entity });
+      if (root === undefined) throw new Error(`[editor] ${op.file}: missing entity "${op.entity}"`);
+      const ids = new Set([op.entity]);
+      const nodes = [root];
+      for (const node of nodes) {
+        if (!app.relations.has("ChildOf")) break;
+        world.eachSource(node, ChildOf, (child) => {
+          nodes.push(child);
+          const ref = resolveEntityRefOf(world, child);
+          if (ref?.kind === "scene") ids.add(ref.sceneId);
+        });
+      }
+      return ids;
+    });
+    const keep = (patch: { file?: string; entity: string }) => {
+      if (patch.file && patch.file !== op.file) return true;
+      const ref = parseEntityRef(patch.entity);
+      return !removed.has(ref?.kind === "spawned" ? ref.spawnerSceneId : patch.entity);
+    };
+    const fromBundle = this.imported?.bundle.initialScenePatch.entityOps ?? [];
+    const created = [...this.initialOps, ...fromBundle].some(
+      (entry) => entry.kind === "create" && entry.file === op.file && entry.entity === op.entity,
     );
-    const next = this.initialOps.filter(
-      (existing) => !(existing.file === op.file && existing.entity === op.entity),
-    );
-    if (!hadCreate) {
-      next.push({ kind: "delete", ...op });
-    }
-    // Remove initial field patches & baselines targeting the deleted entity so recreating the name never mis-diffs.
-    const prefix = `${op.entity} `;
-    for (const key of this.initialWrites.keys()) {
-      if (key.startsWith(prefix)) this.initialWrites.delete(key);
-    }
+    const next = this.initialOps.filter(keep);
+    if (!created) next.push({ kind: "delete", ...op });
+    const imported = this.editedImport(keep);
+    this.atInitialBoundary(() => {}, next, imported);
+    options?.beforeEdit?.();
+    this.maybeCaptureGhostBaseline("retroactive-initial", this.first, options?.paused ?? true);
+    this.imported = imported;
+    const prefixes = [...removed].map((id) => `${id} `);
+    const deleted = (key: string) => prefixes.some((prefix) => key.startsWith(prefix));
     for (const key of this.initialBaselines.keys()) {
-      if (key.startsWith(prefix)) this.initialBaselines.delete(key);
+      if (deleted(key)) {
+        this.initialWrites.delete(key);
+        this.initialBaselines.delete(key);
+      }
     }
-    return this.setInitialEntityOps(next, options);
+    for (const [step, writes] of this.stepWrites) {
+      for (const [key, { write }] of writes) {
+        const ref = write.entityRef;
+        if (
+          (!write.file || write.file === op.file) &&
+          (ref?.kind === "spawned" ? removed.has(ref.spawnerSceneId) : deleted(key))
+        )
+          writes.delete(key);
+      }
+      if (!writes.size) this.stepWrites.delete(step);
+    }
+    return { fault: this.setInitialEntityOps(next, options), removed };
   }
 
   private maybeCaptureGhostBaseline(
@@ -743,8 +1163,7 @@ export class Timeline {
       // Enter replay mode cleanly so stepping during baseline sampling never mutates live recorder state.
       this.ensureReplay();
     }
-    const wasReplayActive = this.replay !== null;
-    if (!wasReplayActive) {
+    if (!this.replay) {
       this.master = cloneRecordingForReplay(master);
       this.liveBaseStep = savedStep;
     }
@@ -758,30 +1177,36 @@ export class Timeline {
 
     app.withExecutionPhase("scrub_resim", () => {
       this.samplingGhost = true;
+      let tempPlayer: ReplayPlayer | undefined;
       try {
-        this.restoreInitialState(app, start, startSandbox);
-        const tempPlayer = new ReplayPlayer(app, master, {
+        app.world.restore(start);
+        app.sandbox.restoreAll(startSandbox);
+        tempPlayer = new ReplayPlayer(app, master, {
+          ...this.replayBoundaries(master),
           inputs: this.options.inputs,
           contentHash: this.options.contentHash,
           codeHash: this.options.codeHash,
         });
-        while (app.stepIndex < forkStep && tempPlayer.step()) {
-          // Advance cleanly to forkStep with existing pre-edit overrides.
-        }
         collector.record(app.world, app.stepIndex);
-        while (app.stepIndex < endLimit && tempPlayer.step()) {
+        while (app.stepIndex < endLimit) {
+          // A fault in a later step still leaves a useful prefix of the trajectory.
+          try {
+            if (!tempPlayer.step()) break;
+          } catch (error) {
+            logger("editor").warn("Ghost sampling stopped at step {step}", {
+              step: app.stepIndex,
+              error,
+            });
+            break;
+          }
           collector.record(app.world, app.stepIndex);
         }
-      } catch {
-        // Partial baseline up to fault step is still valid if simulation throws later.
       } finally {
+        tempPlayer?.dispose();
         this.samplingGhost = false;
         this.preStep = null;
         app.world.restore(savedWorld);
         app.sandbox.restoreAll(savedSandbox);
-        if (!wasReplayActive) {
-          app.setStepHookEnabled(INPUT_HOOK, true);
-        }
       }
     });
 
@@ -841,25 +1266,21 @@ export class Timeline {
   private restoreLiveTail(): void {
     const tail = this.liveTail;
     if (!tail) throw new Error("[editor] the timeline has no last frame to go back to");
-    const from = this.step;
     this.preStep = null;
     this.app.world.restore(tail.world);
     this.app.sandbox.restoreAll(tail.sandbox);
-    this.enterLive();
-    if (from !== tail.step) this.app.notifyTimelineSeek(tail.step - from);
   }
 
   /** The next step is played, not replayed. */
   private enterLive(): void {
     this.liveBaseStep = this.step;
-    this.replay = null;
+    this.releaseReplay();
     this.liveTail = null;
     for (const step of this.betweenSteps.keys()) {
       if (step > this.step) this.betweenSteps.delete(step);
     }
     this.afterLiveStep = this.app.sandbox.captureChanging();
     logStepsFrom(this.app, this.step);
-    this.app.setStepHookEnabled(INPUT_HOOK, true);
   }
 
   private newCheckpoints(): ReplayCheckpoints {
@@ -868,13 +1289,21 @@ export class Timeline {
 
   /** What was replayed so far does not hold any more. */
   private dropDerived(): void {
-    this.derivedCheckpoints = this.newCheckpoints();
+    this.derivedCheckpoints = this.original
+      ? new ReplayCheckpoints({
+          ...this.options.checkpoints,
+          sameBeginning: true,
+          maxBytes: this.derivedCheckpoints.maxBytes,
+        })
+      : this.newCheckpoints();
     this.liveTail = null;
   }
 
   private createReplayFromStart(master: Recording): ReplayPlayer {
+    this.releaseReplay();
     const { app, start, startSandbox } = this.begun;
-    this.restoreInitialState(app, start, startSandbox);
+    app.world.restore(start);
+    app.sandbox.restoreAll(startSandbox);
     const { inputs, contentHash, codeHash } = this.options;
     const effectiveMaster =
       master.firstStep === 0 && (this.initialWrites.size > 0 || this.initialOps.length > 0)
@@ -885,71 +1314,94 @@ export class Timeline {
       contentHash,
       codeHash,
       checkpoints: this.derivedCheckpoints,
+      ...this.replayBoundaries(master),
+      notifySeek: false,
     });
     return this.replay;
+  }
+
+  private replayBoundaries(master: Recording): Pick<ReplayOptions, "onBoundary" | "expectedHash"> {
+    const imported = this.imported;
+    return {
+      ...(imported && {
+        expectedHash: (step: number) =>
+          step <= this.importedThrough
+            ? imported.expectedHash(step)
+            : master.steps[step - master.firstStep - 1]?.hash,
+      }),
+      onBoundary: (step) => {
+        if (step === master.firstStep) this.applyInitialEdits(this.app, step);
+        else if (step <= this.importedThrough) imported?.onBoundary(step, imported.bundle);
+        this.applyStepOverridesAt(step);
+        if (!this.samplingGhost && step >= this.firstEditedStep) {
+          this.effectiveHashes.set(step, this.app.world.stateHash());
+        }
+      },
+    };
   }
 
   private restoreInitialState(app: App, start: Uint8Array, startSandbox: SandboxSnapshot): void {
     app.world.restore(start);
     app.sandbox.restoreAll(startSandbox);
-    if (this.initialOps.length > 0) {
-      const tracker = trackerForWorld(app.world);
-      const resolveAsset = this.options.resolveAsset ?? (() => 0);
-      for (const op of this.initialOps) {
-        if (op.kind === "delete") {
-          const eid = resolveEntityByKey(app.world, op.entity);
-          if (eid !== undefined) destroyEntitySubtree(app.world, eid);
-          tracker.markSceneDeleted(op.entity);
-        }
-      }
-      const createOps = this.initialOps.filter(
-        (op): op is Extract<InitialEntityOp, { kind: "create" }> => op.kind === "create",
-      );
-      const depthOf = (
-        op: Extract<InitialEntityOp, { kind: "create" }>,
-        seen = new Set<string>(),
-      ): number => {
-        if (!op.parent || seen.has(op.entity)) return 0;
-        const parentOp = createOps.find(
-          (candidate) => candidate.file === op.file && candidate.entity === op.parent,
-        );
-        if (!parentOp) return 0;
-        seen.add(op.entity);
-        return 1 + depthOf(parentOp, seen);
-      };
-      createOps.sort((a, b) => depthOf(a) - depthOf(b));
-      for (const op of createOps) {
-        spawnInitialEntity(app, op, this.options.registry, resolveAsset);
-      }
-    }
-    if (this.initialWrites.size === 0) return;
-    this.applyResolvedWrites(app, this.initialWrites.values());
+    this.applyInitialEdits(app, 0);
   }
 
-  private applyResolvedWrites(app: App, writes: Iterable<Write>): void {
-    const { world } = app;
-    const physics = app.tryGet(Physics2D);
-    const beforeBounds = new Map<EntityId, Aabb2D | null>();
-    const moved = new Set<EntityId>();
-    const touched = new Set<EntityId>();
-
-    for (const write of writes) {
-      const target = resolveWriteTarget(world, write);
-      if (target === null) continue;
-      if (physics && isPhysicsRelated(write) && !beforeBounds.has(target)) {
-        beforeBounds.set(target, captureEntityAabb(world, target));
-      }
-      applyField(world, target, write);
-      if (write.component.name === Transform2D.name) moved.add(target);
-      if (physics && isPhysicsRelated(write)) touched.add(target);
+  private applyHierarchy(
+    app: App,
+    step: number,
+    ops: readonly InitialEntityOp[],
+    imported: ImportedHistory | undefined,
+  ): void {
+    if (imported) {
+      const { bundle } = imported;
+      const patch = bundle.initialScenePatch;
+      // Replay and export must both delete before allocating any new entity.
+      imported.onBoundary(
+        step,
+        ops.length
+          ? {
+              ...bundle,
+              initialScenePatch: { ...patch, entityOps: [...patch.entityOps, ...ops] },
+            }
+          : bundle,
+      );
+      return;
     }
-
-    for (const entity of moved) syncGlobalTransforms(world, entity);
-    if (physics) {
-      for (const entity of touched) {
-        wakeDynamicInBounds(world, physics, entity, beforeBounds.get(entity) ?? null);
-      }
+    if (ops.length > 0) {
+      const { registry, resolveAsset } = this.begun.authoring;
+      if (!registry) throw new Error("[editor] entity operations require a component registry");
+      applyInitialEntities(
+        app,
+        ops,
+        registry,
+        resolveAsset ??
+          ((kind, path) => {
+            throw new Error(`[editor] missing asset resolver for ${kind} "${path}"`);
+          }),
+      );
     }
+  }
+
+  private applyInitialEdits(app: App, step: number): void {
+    this.applyHierarchy(app, step, this.initialOps, this.imported);
+    if (this.initialWrites.size === 0) return;
+    this.applyResolvedWrites(app);
+  }
+
+  /** Structural edits can move a stable target to another slot. Keep its lifetime at the written boundary. */
+  private applyResolvedWrites(app: App, overrides?: Map<string, StoredStepWrite>): void {
+    const resolved: Write[] = [];
+    for (const [key, entry] of overrides ?? this.initialWrites) {
+      const write = "write" in entry ? entry.write : entry;
+      const entity = resolveWriteTarget(app.world, write);
+      if (entity === null) continue;
+      const current = entity === write.entity ? write : { ...write, entity };
+      resolved.push(current);
+      if (current === write || this.samplingGhost) continue;
+      if (overrides && "write" in entry) overrides.set(key, { ...entry, write: current });
+      else this.initialWrites.set(key, current);
+    }
+    applyResolvedFields(app, resolved);
   }
 
   private applyRetroactiveInitialWrites(
@@ -957,6 +1409,7 @@ export class Timeline {
     paused: boolean,
   ): StepFault | null {
     const targetStep = this.step;
+    const editingLiveTail = !this.inHistory;
     const master = this.replay ? cloneRecordingForReplay(this.replay.recording) : this.recording();
     this.master = master;
     const { app, start, startSandbox } = this.begun;
@@ -985,25 +1438,28 @@ export class Timeline {
     }
 
     this.dropDerived();
-    this.replay = null;
+    this.releaseReplay();
     this._fault = null;
 
-    if (master.steps.length === 0 && targetStep === this.first) {
+    if (editingLiveTail && master.steps.length === 0 && targetStep === this.first) {
       this.restoreInitialState(app, start, startSandbox);
       this.writeBetweenStepsAgain(this.step);
+      this.invalidateEvidence(this.step);
       this.afterLiveStep = app.sandbox.captureChanging();
       return null;
     }
 
     const replay = this.createReplayFromStart(master);
+    this.invalidateEvidence(this.step);
     const clampedTarget = Math.min(targetStep, replay.end);
     const fault = this.runGuardedStep(() => {
       replay.seek(clampedTarget);
-    });
+    }, targetStep);
     if (!fault) {
       this.arrive();
-      if (!paused) {
-        // Re-enter live recording after running-mode retroactive edit without firing onRewind.
+      this.app.notifyTimelineSeek(this.step - targetStep);
+      if (editingLiveTail || !paused) {
+        // A paused live game stays live after rebuilding its initial conditions.
         this.master = cloneRecordingForReplay(replay.recording);
         this.enterLive();
       }
@@ -1014,16 +1470,14 @@ export class Timeline {
   private applyStepWrites(perStep: ReadonlyMap<number, readonly Write[]>, paused: boolean): void {
     const master = this.replay ? cloneRecordingForReplay(this.replay.recording) : this.recording();
     this.master = master;
+    // A restore after the edit can start a fresh recorder track at this boundary.
+    if (!this.replay) this.liveBaseStep = this.step;
 
     const { world } = this.app;
-    const physics = this.app.tryGet(Physics2D);
 
     for (const [at, writes] of perStep) {
       const map = this.stepWrites.get(at) ?? new Map<string, StoredStepWrite>();
-      const beforeBounds = new Map<EntityId, Aabb2D | null>();
-      const moved = new Set<EntityId>();
-      const touched = new Set<EntityId>();
-
+      const resolved: Write[] = [];
       for (const write of writes) {
         const ref = resolveWriteRef(world, write);
         if (!ref) continue;
@@ -1031,16 +1485,11 @@ export class Timeline {
         const key = writeKey(ref, stored);
         const target = resolveWriteTarget(world, stored);
         if (at === this.step && target !== null) {
-          if (physics && isPhysicsRelated(stored) && !beforeBounds.has(target)) {
-            beforeBounds.set(target, captureEntityAabb(world, target));
-          }
           const existing = map.get(key);
           const baseline = existing
             ? existing.baseline
             : readField(world, target, stored.component, stored.field);
-          applyField(world, target, stored);
-          if (stored.component.name === Transform2D.name) moved.add(target);
-          if (physics && isPhysicsRelated(stored)) touched.add(target);
+          resolved.push({ ...stored, entity: target });
           if (stored.value === baseline) {
             map.delete(key);
           } else {
@@ -1056,19 +1505,15 @@ export class Timeline {
       if (map.size > 0) this.stepWrites.set(at, map);
       else this.stepWrites.delete(at);
 
-      for (const entity of moved) syncGlobalTransforms(world, entity);
-      if (physics) {
-        for (const entity of touched) {
-          wakeDynamicInBounds(world, physics, entity, beforeBounds.get(entity) ?? null);
-        }
-      }
+      applyResolvedFields(this.app, resolved);
     }
 
     this._fault = null;
     // What was kept up to the first of these steps is the game as it was: only what came after is another one now.
     const firstEdited = Math.min(...perStep.keys());
-    this.derivedCheckpoints.dropAfter(firstEdited);
-    if (this.liveTail && firstEdited < this.liveTail.step) this.liveTail = null;
+    this.invalidateEvidence(firstEdited);
+    this.derivedCheckpoints.dropAfter(firstEdited - 1);
+    if (this.liveTail && firstEdited <= this.liveTail.step) this.liveTail = null;
     if (this.replay !== null) {
       if (!paused && this.step >= master.firstStep + master.steps.length) {
         this.enterLive();
@@ -1084,8 +1529,8 @@ export class Timeline {
 
   /** A replay has come to the frame that is shown. */
   private arrive(): void {
+    this.rememberDivergence();
     this.writeBetweenStepsAgain(this.step);
-    this.applyStepOverridesAt(this.step);
   }
 
   /** From here on steps are replayed: what was written since the last played one is kept with its step count. */
@@ -1113,15 +1558,12 @@ export class Timeline {
   private applyStepOverridesAt(stepIndex: number): void {
     const entries = this.stepWrites.get(stepIndex);
     if (!entries || entries.size === 0) return;
-    this.applyResolvedWrites(
-      this.app,
-      [...entries.values()].map((entry) => entry.write),
-    );
+    this.applyResolvedWrites(this.app, entries);
   }
 
   /** Recovers `World` + `SandboxRegistry` back to `restoredStep = K - 1` when an uncaught step/seek throws (`R-11`). */
-  recoverFromUncaughtStep(error: unknown): StepFault {
-    const prevStep = this.step;
+  recoverFromUncaughtStep(error: unknown, prevStep = this.step): StepFault {
+    this.failedInput = this.recorder.pendingInput;
     const snapshot = this.preStep;
     this.preStep = null;
     if (snapshot) {
@@ -1135,13 +1577,15 @@ export class Timeline {
         error,
       };
       this._fault = fault;
+      this.incident = fault;
       this.app.notifyTimelineSeek(fault.restoredStep - prevStep);
       return fault;
     }
     const at = this.step;
     const fault: StepFault = { step: at + 1, restoredStep: at, error };
     this._fault = fault;
-    this.app.notifyTimelineSeek(0);
+    this.incident = fault;
+    this.app.notifyTimelineSeek(at - prevStep);
     return fault;
   }
 
@@ -1154,14 +1598,14 @@ export class Timeline {
     };
   }
 
-  private runGuardedStep(fn: () => void): StepFault | null {
+  private runGuardedStep(fn: () => void, from?: number): StepFault | null {
     this.capturePreStep(this.app);
     try {
       fn();
       return null;
     } catch (error) {
       if (this.preStep) {
-        return this.recoverFromUncaughtStep(error);
+        return this.recoverFromUncaughtStep(error, from);
       }
       throw error;
     } finally {
@@ -1170,10 +1614,14 @@ export class Timeline {
   }
 
   private beforeStep(app: App): void {
-    if (this.samplingGhost) {
-      this.applyStepOverridesAt(app.stepIndex);
-      return;
-    }
+    if (this.samplingGhost) return;
+    this.switchesBeforeStep =
+      app.components.has("SceneOrigin") &&
+      (!this.replay ||
+        app.stepIndex >= this.firstEditedStep ||
+        (this.imported && !this.imported.transitions))
+        ? currentScene(app.world).switches
+        : undefined;
     if (this.replay) this.writeBetweenStepsAgain(app.stepIndex);
     this.capturePreStep(app);
     if (!this.replay) {
@@ -1182,7 +1630,6 @@ export class Timeline {
         if (step > app.stepIndex) this.stepWrites.delete(step);
       }
     }
-    this.applyStepOverridesAt(app.stepIndex);
     this.liveStepStartedAt = this.derivedCheckpoints.nowMs();
   }
 }

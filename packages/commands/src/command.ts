@@ -28,11 +28,14 @@ export interface CommandContext {
   readonly kinds: readonly DataKind[];
 }
 
-export interface Command {
-  readonly name: string;
+export interface Command<
+  Name extends string = string,
+  Input extends Schema.Decoder<unknown> = Schema.Decoder<unknown>,
+> {
+  readonly name: Name;
   /** One sentence for the command palette and for agents. */
   readonly description: string;
-  readonly input: Schema.Decoder<unknown>;
+  readonly input: Input;
   /**
    * Throws if the project lacks a component, preset or format that the command needs; see `CommandNeeds`.
    * `projectCommands` asks once per load of the project, so `apply` can rely on them.
@@ -52,13 +55,13 @@ export interface CommandNeeds {
   readonly check?: (context: CommandContext) => void;
 }
 
-export function defineCommand<S extends Schema.Decoder<unknown>>(
-  name: string,
+export function defineCommand<Name extends string, S extends Schema.Decoder<unknown>>(
+  name: Name,
   description: string,
   input: S,
   apply: (draft: Draft, input: S["Type"]) => void,
   { kinds, check }: CommandNeeds = {},
-): Command {
+): Command<Name, S> {
   rejectBareEmptyStruct(`[commands] ${name}`, input);
   // The session parses the input with `input` before it calls `apply`.
   return {

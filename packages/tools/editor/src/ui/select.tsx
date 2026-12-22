@@ -51,7 +51,11 @@ export function Select<T extends string | number>({
 }: {
   readonly label: string;
   readonly value: T;
-  readonly items: readonly { readonly value: T; readonly title: string }[];
+  readonly items: readonly {
+    readonly value: T;
+    readonly title: string;
+    readonly disabled?: boolean;
+  }[];
   readonly disabled?: boolean;
   readonly style?: StyleXStyles;
   onChange(value: NoInfer<T>): void;
@@ -97,6 +101,7 @@ export function Select<T extends string | number>({
                 <Base.Item
                   key={item.value}
                   value={item.value}
+                  disabled={item.disabled ?? false}
                   {...stylex.props(shared.item, styles.item)}
                 >
                   <Base.ItemText {...stylex.props(shared.grow)}>{item.title}</Base.ItemText>

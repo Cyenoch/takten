@@ -27,6 +27,20 @@ async function makeProject(name: string, config: unknown) {
   return dir;
 }
 
+test("startScene accepts a layout or a definition with optional JSON parameters", async () => {
+  const parse = async (name: string, startScene: unknown) =>
+    (await loadProject(await makeProject(name, { name: "demo", startScene }))).config.startScene;
+  expect(await parse("legacy", undefined)).toBe("scenes/main.scene");
+  expect(await parse("layout", "./rooms/hall.scene")).toBe("rooms/hall.scene");
+  expect(await parse("title", { id: "title" })).toEqual({ id: "title" });
+  const mode = { id: "training", params: { difficulty: 2 } };
+  expect(await parse("mode", mode)).toEqual(mode);
+  await expect(parse("missing-mode", { id: " " })).rejects.toThrow(/startScene/);
+  await expect(parse("misplaced-file", { id: "title", file: "a.scene" })).rejects.toThrow(
+    /startScene/,
+  );
+});
+
 describe("takten.json i18n, tables, and subpackages config", () => {
   test("parses i18n, tables string shorthand, and pure tables/locales subpackages", async () => {
     const dir = await makeProject("valid-shorthand", {

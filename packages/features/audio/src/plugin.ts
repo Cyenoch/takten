@@ -1,6 +1,6 @@
 import { Read, type EntityId, type World } from "@takten/ecs";
 import type { Assets } from "@takten/assets";
-import { ROLLBACK_WINDOW, type App, type Plugin } from "@takten/core";
+import { ROLLBACK_WINDOW, type App, type AppExecutionPhase, type Plugin } from "@takten/core";
 import { GlobalTransform2D } from "@takten/transform";
 
 import { DEFAULT_BUSES, layoutOf, type BusId, type Buses } from "./buses";
@@ -79,6 +79,14 @@ export function audioPlugin<E = never, R = never>(
         let due: DueSound[] = [];
         let lastPhase = app.executionPhase;
         let stepAuditionRemaining = 0;
+        // The device can keep playing independently after the host stops requesting frames.
+        const suspend = (phase: AppExecutionPhase) => {
+          if (phase === "playing") return;
+          mixer.pauseTimelineMusic();
+          if (phase !== "stepping_once") mixer.setTimelineSuspended(true);
+          lastPhase = phase;
+        };
+        app.onExecutionPhaseChange(suspend);
         // Position, volume, pitch, bus, priority and end are not in the key: they only change how a sound is heard.
         app.onceEvent(
           PlaySound,
@@ -126,19 +134,16 @@ export function audioPlugin<E = never, R = never>(
 
         return ({ realDt }) => {
           const phase = app.executionPhase;
+          if (phase !== "playing") suspend(phase);
           if (phase === "paused_idle" || phase === "scrub_resim") {
             due = [];
             stepAuditionRemaining = 0;
             ending.stopAll(PAUSE_FADE_SECONDS);
             sources.stopAll(PAUSE_FADE_SECONDS);
-            mixer.pauseTimelineMusic();
-            mixer.setTimelineSuspended(true);
-            lastPhase = phase;
             return;
           }
 
           if (phase === "stepping_once") {
-            mixer.pauseTimelineMusic();
             const listener = locate();
             if (due.length > 0 || stepAuditionRemaining > 0) {
               mixer.setTimelineSuspended(false);
@@ -152,7 +157,6 @@ export function audioPlugin<E = never, R = never>(
               sources.stopAll(PAUSE_FADE_SECONDS);
             }
             mixer.update();
-            lastPhase = phase;
             return;
           }
 

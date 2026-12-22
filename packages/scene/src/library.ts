@@ -24,6 +24,7 @@ import {
   type SceneScreenHostApi,
   type SceneScreenMountRequest,
 } from "./defineScene";
+import { indexSceneDefinitions } from "./launch";
 import type { CompiledPrefab, CompiledScene, LoadOptions, SceneData, SceneUiRef } from "./load";
 import { SceneScoped, SceneState } from "./members";
 import {
@@ -471,22 +472,19 @@ export function createSceneLibrary(): SceneLibrary {
     definitions,
     register(scene) {
       const hash = scene.hash;
-      const existing = definitions.get(hash);
-      if (existing !== undefined && existing.id !== scene.id) {
-        throw new Error(
-          `[scene] "${scene.id}" and "${existing.id}" have the same hash; rename one`,
-        );
-      }
+      if (definitions.get(hash) === scene) return;
+      const delayed = library.notLoaded.get(hash);
+      if (delayed)
+        throw new Error(`[scene] definition "${scene.id}" collides with layout ${delayed}`);
+      indexSceneDefinitions(
+        [...definitions.values(), scene],
+        [...scenes.values()].map((s) => s.file),
+      );
       definitions.set(hash, scene);
       if (scene.layout !== undefined && isSceneDataLayout(scene.layout)) {
         const layoutHash = hashOf(scene.layout.file);
         const other = scenes.get(layoutHash)?.file;
-        if (other !== undefined && other !== scene.layout.file) {
-          throw new Error(
-            `[scene] ${scene.layout.file} and ${other} have the same hash; rename one`,
-          );
-        }
-        scenes.set(layoutHash, scene.layout);
+        if (!other) scenes.set(layoutHash, scene.layout);
       }
     },
     options: {

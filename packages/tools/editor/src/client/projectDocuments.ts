@@ -17,16 +17,34 @@ export const prefabFiles: Record<string, string> = {};
 
 /** Before every start of the game's app. A document with errors is left out; the problems panel shows them. */
 export function updateProjectDocuments(editor: EditorService, set: DocumentSet): void {
+  prepareProjectDocuments(editor, set, (file) =>
+    editor.problemsOf(file).every(({ severity }) => severity !== "error"),
+  ).publish();
+}
+
+/** Candidate games compile against their own set until the editor accepts the replacement. */
+export function prepareProjectDocuments(
+  editor: EditorService,
+  set: DocumentSet,
+  isValid?: (file: string) => boolean,
+) {
+  const compiled: Record<string, SceneData> = {};
+  const prefabs: Record<string, string> = {};
   const { registry } = editor;
-  const isValid = (file: string) =>
-    editor.problemsOf(file).every(({ severity }) => severity !== "error");
-  for (const object of [documents, prefabFiles]) {
-    for (const key of Object.keys(object)) delete object[key];
-  }
   for (const file of [...set.keys()].sort()) {
     const kind = documentKind(file);
-    if (kind === null || !isValid(file)) continue;
-    documents[file] = buildScene(file, { documents: set, registry });
-    if (kind === "prefab") prefabFiles[prefabName(file)] = file;
+    if (kind === null || isValid?.(file) === false) continue;
+    compiled[file] = buildScene(file, { documents: set, registry });
+    if (kind === "prefab") prefabs[prefabName(file)] = file;
   }
+  return {
+    documents: compiled,
+    publish() {
+      for (const object of [documents, prefabFiles]) {
+        for (const key of Object.keys(object)) delete object[key];
+      }
+      Object.assign(documents, compiled);
+      Object.assign(prefabFiles, prefabs);
+    },
+  };
 }

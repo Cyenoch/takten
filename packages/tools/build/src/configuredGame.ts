@@ -29,6 +29,8 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 
 /** What the game did while it was loaded for a target and its `configure` was called, which builds nothing. */
 export interface ConfiguredGame {
+  /** Read from the same target-specific module that provided configure. */
+  readonly entry?: NonNullable<Seen["entry"]>;
   readonly pixiRender: readonly (CodePlace & { readonly backend: string })[];
   readonly defineShader: readonly (CodePlace & {
     readonly name: string;
@@ -142,11 +144,38 @@ async function placesIn(
 
 const call = { stack: Schema.String };
 /** The game can find the channel as well, e.g. by a package for Node. */
+const origin = {
+  id: Schema.String,
+  layout: Schema.optionalKey(Schema.String),
+  embedded: Schema.optionalKey(Schema.Literal(true)),
+};
+const intent = Schema.Literals(["project", "direct"]);
 const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
   Schema.Struct({ type: Schema.Literal("read"), id: Schema.Finite, path: Schema.String }),
   Schema.Struct({
     type: Schema.Literal("result"),
     seen: Schema.Struct({
+      entry: Schema.optionalKey(
+        Schema.Struct({
+          launch: Schema.Union([
+            Schema.Struct({ kind: Schema.Literal("layout"), file: Schema.String, intent }),
+            Schema.Struct({
+              kind: Schema.Literal("definition"),
+              ...origin,
+              intent,
+              params: Schema.optionalKey(Schema.Json),
+              paramsJson: Schema.optionalKey(Schema.String),
+              inputJson: Schema.optionalKey(Schema.String),
+            }),
+          ]),
+          catalog: Schema.Array(
+            Schema.Struct({ ...origin, params: Schema.optionalKey(Schema.Json) }),
+          ),
+          embeddedAssets: Schema.Array(
+            Schema.Struct({ asset: Schema.String, path: Schema.String }),
+          ),
+        }),
+      ),
       pixiRender: Schema.Array(Schema.Struct({ ...call, backend: Schema.String })),
       defineShader: Schema.Array(
         Schema.Struct({ ...call, name: Schema.String, hasWgsl: Schema.Boolean }),
@@ -250,6 +279,7 @@ export async function configureGame(
   readerOf: (bundle: Bundle) => ReadFile,
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
+  layouts: readonly string[] | null = null,
 ): Promise<ConfiguredGame> {
   signal?.throwIfAborted();
   const platform = platformOf(target);
@@ -259,6 +289,16 @@ export async function configureGame(
 import { seen } from "@project/${SEEN_MODULE}";
 import { runtimeDefaults } from ${JSON.stringify(defaults)};
 import * as game from ${JSON.stringify(project.entry)};
+import { resolveSceneLaunch, sceneCatalog, sceneSource, sceneAssets } from "@takten/scene/runtime";
+const definitions = game.scenes ?? [];
+const files = ${JSON.stringify(layouts)};
+// A failed document compilation has already reported its errors. Other target checks still run.
+if (files !== null) {
+const launch = resolveSceneLaunch(definitions, files, ${JSON.stringify(project.config.startScene)}, "project");
+const layout = launch.kind === "definition" && launch.embedded && definitions.find(def => def.id === launch.id)?.layout;
+const embedded = layout && sceneSource(layout);
+seen.entry = { launch, catalog: sceneCatalog(definitions, files), embeddedAssets: embedded ? sceneAssets([embedded]) : [] };
+}
 export const { defaultPlugins } = runtimeDefaults(undefined, ${tableData});
 export { game, seen };`;
   const bundle = await bundleCode(project, target, source, {
@@ -298,6 +338,7 @@ export { game, seen };`;
       ({ file: at }) => !isAbsolute(at) && !/(?:^|\/)(?:node_modules|\.takten)\//.test(at),
     );
   return {
+    ...(seen.entry && { entry: seen.entry }),
     pixiRender: calls(seen.pixiRender),
     defineShader: calls(seen.defineShader),
     wechatServices: calls(seen.wechatServices),

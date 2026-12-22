@@ -1,3 +1,4 @@
+import type { SceneSelection } from "@takten/scene/runtime";
 import { basename } from "node:path";
 import {
   AssetsServiceKey,
@@ -82,7 +83,7 @@ export type RenderAuditReport = RenderAuditRun &
   );
 
 export interface AuditRenderOptions {
-  readonly scene?: string;
+  readonly scene?: SceneSelection;
   readonly steps?: number;
   readonly frames?: number;
   readonly seed?: number;
@@ -319,8 +320,9 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
   const sceneFiles = Object.keys(documents.data)
     .filter((file) => file.endsWith(".scene"))
     .sort();
-  const scene = yield* Effect.try({
-    try: () => resolveScenePath(sceneFiles, options.scene ?? project.config.startScene),
+  const target = options.scene ?? project.config.startScene;
+  const selection = yield* Effect.try({
+    try: () => (typeof target === "string" ? resolveScenePath(sceneFiles, target) : target),
     catch: (error) => error,
   });
 
@@ -384,7 +386,7 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
   };
 
   const viewSize = project.config.viewSize ?? DEFAULT_VIEW_SIZE;
-  const captured = yield* Effect.scoped(
+  const { captured, scene } = yield* Effect.scoped(
     Effect.gen(function* () {
       const baseLayer = headlessPlatform({
         readFile,
@@ -394,18 +396,19 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
       const basePlatform = Context.get(context, Headless);
       const platform = withAssetPaths(basePlatform, publishedAssets, codeLoaders);
 
-      const { app } = yield* createGameApp(game, {
+      const { app, launch } = yield* createGameApp(game, {
         app: { seed },
         documents: documents.data,
         names: documents.names,
-        startScene: scene,
-        asked: true,
+        startScene: selection,
+        asked: options.scene !== undefined,
         playedByCode: documents.playedByCode,
         ...(Object.keys(scenesInSubpackages).length > 0 ? { scenesInSubpackages } : {}),
         ...(mainTableData !== undefined ? { tablesData: mainTableData } : {}),
         loadAllScenes: true,
       }).pipe(Effect.provideService(Platform, platform), Effect.provide(context));
 
+      const scene = launch.kind === "layout" ? launch.file : launch.id;
       const render = app.tryGet(Render);
       if (!render) {
         return yield* Effect.fail(
@@ -440,7 +443,7 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
           } finally {
             app.setStepper(undefined);
           }
-          return samples;
+          return { captured: samples, scene };
         },
         catch: (error) => error,
       });

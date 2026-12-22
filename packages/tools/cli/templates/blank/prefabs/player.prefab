@@ -1,0 +1,12 @@
+{
+  "entities": {
+    "player": {
+      "Player": {},
+      "Sprite": {
+        "texture": "player.png"
+      },
+      "Transform2D": {}
+    }
+  },
+  "root": "player"
+}

@@ -27,6 +27,7 @@ import { toolchain, type Archive } from "../toolchain/digests";
 import { unpackDevkit } from "../toolchain/devkit";
 import { DigestError, sha256 } from "../toolchain/files";
 import {
+  ACTION_CLOSE_WINDOW,
   ACTION_OPEN_LAUNCHER,
   ACTION_RECENT_PREFIX,
   buildApplicationMenu,
@@ -526,7 +527,9 @@ test("end-to-end Launcher project lifecycle: CLI createProject, scan/import, pin
       // Verify @takten/cli createProject generated real project files on disk.
       expect(JSON.parse(await Bun.file(join(starRunnerDir, "takten.json")).text())).toEqual({
         name: "star-runner",
+        startScene: { id: "main" },
       });
+      expect(existsSync(join(starRunnerDir, "prefabs", "player.prefab"))).toBe(true);
       expect(existsSync(join(starRunnerDir, "scenes", "main.scene"))).toBe(true);
       expect(existsSync(join(starRunnerDir, "src", "main.ts"))).toBe(true);
       expect(existsSync(join(starRunnerDir, "src", "main.test.ts"))).toBe(true);
@@ -594,6 +597,11 @@ test("end-to-end Launcher project lifecycle: CLI createProject, scan/import, pin
       expect(shell.windows).toHaveLength(2);
       const editorWin = shell.windows[1]!;
       expect(editorWin.isOpen).toBe(true);
+      expect(editorWin.isVisible()).toBe(false);
+      editorWin.emitHostMessage({ _tag: "WorkspaceReady" });
+      await Effect.runPromise(settled);
+      expect(editorWin.isVisible()).toBe(true);
+      const priorFocus = editorWin.focusedCount;
 
       const openedSecond = await postLauncherRpc(origin, token, {
         _tag: "OpenProject",
@@ -603,7 +611,7 @@ test("end-to-end Launcher project lifecycle: CLI createProject, scan/import, pin
       expect(openedSecond.body.data.outcome).toBe("focused");
       expect(services.started).toHaveLength(1);
       expect(shell.windows).toHaveLength(2);
-      expect(editorWin.focusedCount).toBe(1);
+      expect(editorWin.focusedCount).toBe(priorFocus + 1);
 
       // Closing Launcher window leaves the opened project editor window running!
       launcherWin.requestClose();
@@ -924,6 +932,61 @@ test("scoped single-use directory grants reject cross-purpose reuse and unapprov
       expect(unsupportedEntries).toEqual([]);
       const stagedRuns = await readdir(join(unsupportedConfigDir, "staging"));
       expect(stagedRuns).toEqual([]);
+    },
+  );
+});
+
+test("Close Window targets the focused splash after switching away from another editor", async () => {
+  const projectA = await makeTaktenProject("focus-a");
+  const projectB = await makeTaktenProject("focus-b");
+  await withRunningShell(
+    { platform: "darwin", ask: () => true },
+    { stateFile: join(tmpRoot, "focus.json"), initialPaths: [projectA, projectB] },
+    async ({ shell }) => {
+      const editorA = shell.windows[0]!;
+      editorA.navigate();
+      editorA.emitHostMessage({ _tag: "WorkspaceReady" });
+      await Effect.runPromise(settled);
+      editorA.simulateFocus();
+      shell.splashes[1]!.simulateFocus();
+      shell.triggerMenu(ACTION_CLOSE_WINDOW);
+      await Effect.runPromise(settled);
+      expect(editorA.isOpen).toBe(true);
+      expect(editorA.isVisible()).toBe(true);
+      expect(shell.windows[1]!.isOpen).toBe(false);
+      expect(shell.splashes[1]!.isOpen).toBe(false);
+    },
+  );
+});
+
+test("Restart replaces a crashed editor and keeps the focused project active", async () => {
+  const project = await makeTaktenProject("restart-active");
+  const other = await makeTaktenProject("restart-other");
+  await withRunningShell(
+    { platform: "darwin", ask: () => true },
+    { stateFile: join(tmpRoot, "restart.json"), initialPaths: [project, other] },
+    async ({ shell, services }) => {
+      const original = shell.windows[0]!;
+      original.navigate();
+      original.emitHostMessage({ _tag: "WorkspaceReady" });
+      await Effect.runPromise(settled);
+      original.simulateFocus();
+      services.started[0]!.stop();
+      await Effect.runPromise(settled);
+      expect(shell.questions.at(-1)).toBe("The editor service stopped");
+      expect(shell.splashes).toHaveLength(3);
+      expect(shell.splashes[2]!.isOpen).toBe(true);
+      expect(services.started.map((service) => service.dir)).toEqual([project, other, project]);
+      expect(original.isOpen).toBe(false);
+      const replacement = shell.windows[2]!;
+      shell.triggerReopen();
+      await Effect.runPromise(settled);
+      expect(shell.splashes[2]!.focusedCount).toBeGreaterThan(0);
+      replacement.navigate();
+      replacement.emitHostMessage({ _tag: "WorkspaceReady" });
+      await Effect.runPromise(settled);
+      expect(replacement.isVisible()).toBe(true);
+      expect(shell.splashes[2]!.isOpen).toBe(false);
     },
   );
 });
@@ -1507,10 +1570,11 @@ test("RevokeTrust awaits full service process exit, blocks per-retry port restar
       await Bun.sleep(25);
       // Attempt 0 detected revoked trust immediately and aborted BEFORE spawning Attempt 1 or loading any service URL!
       expect(retryAttempt).toBe(1);
-      expect(shell.windows).toHaveLength(1);
-      expect(shell.windows[0]!.isOpen).toBe(false);
+      expect(shell.windows).toHaveLength(0);
+      expect(shell.splashes).toHaveLength(1);
+      expect(shell.splashes[0]!.isOpen).toBe(false);
       expect(
-        shell.windows[0]!.calls.some((call) => call.includes("8300") || call.includes("8301")),
+        shell.splashes[0]!.calls.some((call) => call.includes("8300") || call.includes("8301")),
       ).toBe(false);
     },
   );
@@ -2055,6 +2119,7 @@ test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/pre
     }
 
     const bridgedWindows: RealBridgedWindowRecord[] = [];
+    const allWindows: RealBridgedWindowRecord[] = [];
     // Stands in ONLY for native `WKScriptMessageHandler` (`eventBridgeHandler` in `proc/native.ts:3595`),
     // feeding raw strings from `Bun.WebView` straight into Electrobun's real `parseWebviewEventBridgeMessage`
     // + `electrobunEventEmitter` without relaxing the editor page's strict `connect-src 'self'` CSP.
@@ -2102,38 +2167,35 @@ test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/pre
 
       const realBridgedNative = Native.of({
         platform: "linux",
-        createWindow: ({ title, frame }) => {
+        createWindow: ({ title, frame, startup }) => {
           const windowId = ++nextWinId;
           const viewId = ++nextViewId;
-          let rawWebView: Bun.WebView | null = null;
-          const webViewReady = openWebView({ width: frame.width, height: frame.height }).then(
-            (v) => {
-              rawWebView = v;
-              return v;
-            },
-          );
+          let closed = false;
+          const webViewReady = openWebView({ width: frame.width, height: frame.height });
           const record: RealBridgedWindowRecord = {
             windowId,
             viewId,
             title,
             frame,
             minimized: false,
-            visible: true,
+            visible: startup !== "hidden",
             platformOps: [],
             webViewReady,
             chain: Promise.resolve(),
             evaluate: () => Promise.reject(new Error("uninitialized")),
             closeWebView: () => {
-              rawWebView?.close();
-              rawWebView = null;
+              if (closed) return;
+              closed = true;
+              record.chain = record.chain.then(async () => (await webViewReady).close());
             },
           };
-          bridgedWindows.push(record);
+          allWindows.push(record);
+          if (startup !== "splash") bridgedWindows.push(record);
 
           const evalSerial = <T = unknown>(scriptExpr: string): Promise<T> => {
             const next = record.chain.then(async () => {
               const v = await webViewReady;
-              if (rawWebView === null) throw new Error("webview closed");
+              if (closed) throw new Error("webview closed");
               return (await v.evaluate(scriptExpr)) as T;
             });
             record.chain = next.then(
@@ -2151,7 +2213,7 @@ test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/pre
             record.chain = record.chain
               .then(async () => {
                 const v = await webViewReady;
-                if (rawWebView === null) return;
+                if (closed) return;
                 await task(v);
               })
               .catch((err) => {
@@ -2166,6 +2228,10 @@ test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/pre
               record.platformOps.push("unminimize");
             },
             isVisible: () => record.visible,
+            showInactive: () => {
+              record.visible = true;
+              record.platformOps.push("showInactive");
+            },
             show: () => {
               record.visible = true;
               record.platformOps.push("show");
@@ -2419,9 +2485,10 @@ test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/pre
         ),
       );
     } finally {
-      for (const rec of bridgedWindows) {
+      for (const rec of allWindows) {
         rec.closeWebView();
       }
+      await Promise.all(allWindows.map((record) => record.chain));
     }
   });
 }, 45_000);

@@ -1,6 +1,7 @@
-import { t, useStore } from "../../client/api";
+import { t, useEditor, useDocument, useSession, useStore, useUi } from "../../client/api";
 import { IconButton, Separator } from "../../ui";
 import { ERASER, MODES, toggleErase } from "./actions";
+import { selectedTarget } from "./model";
 import type { ToolStore } from "./state";
 
 /** What the pointer does, in the bar of the viewport. */
@@ -9,6 +10,11 @@ export const toolOptions = (state: ToolStore) =>
     const mode = useStore(state, (s) => s.mode);
     const erase = useStore(state, (s) => s.erase);
     const words = t.tilemap;
+    const editor = useEditor();
+    useDocument();
+    useUi((s) => s.selection);
+    useSession((s) => s.data);
+    if (!selectedTarget(editor)) return null;
     return (
       <>
         {MODES.map(({ id, shortcut, icon }) => (

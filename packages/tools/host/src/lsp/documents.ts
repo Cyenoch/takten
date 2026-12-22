@@ -903,6 +903,15 @@ export class LspDocumentTable {
     return false;
   }
 
+  /** Accepted source overlays and the disk versions on which they are based. */
+  dirtySourceBuffers(): ReadonlyMap<string, Extract<LspDocState, { kind: "editor-open" }>> {
+    const buffers = new Map<string, Extract<LspDocState, { kind: "editor-open" }>>();
+    for (const [file, state] of this.states) {
+      if (state.kind === "editor-open" && state.dirty) buffers.set(file, state);
+    }
+    return buffers;
+  }
+
   /** Sorted project-relative paths of all `editor-open` TypeScript/JavaScript documents. */
   openTsEditorFiles(): string[] {
     const out: string[] = [];

@@ -17,6 +17,8 @@ export const problemSchema = Schema.Struct({
   /** What found it: a check, "types", "document", "project", or "internal" for an error that is no finding. */
   code: Schema.String,
   message: Schema.String,
+  /** Revision observed by the owner when a conditional project operation failed. */
+  currentRevision: Schema.optionalKey(Schema.NonEmptyString),
   /** Relative to the project, with "/"; absolute if it is not in there. */
   file: Schema.optionalKey(Schema.String),
   /** In a source file, from 1. */

@@ -1,4 +1,10 @@
-import { AssetsServiceKey, BuildServiceKey, runHeadless, syncTestHeadless } from "@takten/build";
+import {
+  AssetsServiceKey,
+  BuildServiceKey,
+  runHeadless,
+  syncTestHeadless,
+  type HeadlessRun,
+} from "@takten/build";
 import {
   CliExitError,
   CliRegistryService,
@@ -12,6 +18,9 @@ import {
 } from "@takten/tools-host";
 import { Effect, Layer, Option } from "effect";
 import { Command, Flag } from "effect/cli";
+
+import { openSnapshot, selectedInput, snapshotFlags, runReceipt } from "../snapshot";
+import { sceneFlag } from "../sceneSelection";
 
 import { answer, hashText, nextActionsForProblems } from "../answer";
 import { assertNoFolderEffect } from "../files";
@@ -27,6 +36,7 @@ export const runCommand = definePlugin({
         const command = Command.make(
           "run",
           {
+            ...snapshotFlags,
             dir: optionalDirArg(),
             steps: wholeNumberFlag("steps", {
               max: 0xffffffff,
@@ -36,10 +46,7 @@ export const runCommand = definePlugin({
               max: 0xffffffff,
               description: "Deterministic RNG seed",
             }).pipe(Flag.optional),
-            scene: Flag.String("scene").pipe(
-              Flag.withDescription("Start scene file"),
-              Flag.optional,
-            ),
+            scene: sceneFlag,
             record: Flag.String("record").pipe(
               Flag.withDescription("Write recording to file"),
               Flag.optional,
@@ -62,7 +69,18 @@ export const runCommand = definePlugin({
             ),
             json: jsonFlag,
           },
-          ({ dir, steps, seed, scene, record, synctest, inputScript, json }) =>
+          ({
+            source,
+            expectedRevision,
+            dir,
+            steps,
+            seed,
+            scene,
+            record,
+            synctest,
+            inputScript,
+            json,
+          }) =>
             Effect.gen(function* () {
               const depth = Option.getOrElse(synctest, () => 0);
               const recordPath = Option.getOrUndefined(record);
@@ -80,14 +98,21 @@ export const runCommand = definePlugin({
               }
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
+              const view = yield* openSnapshot(host, selectedInput(source, expectedRevision));
               const seedValue = Option.getOrUndefined(seed);
               const sceneValue = Option.getOrUndefined(scene);
 
               const finish = (
-                { steps: step, hash }: { steps: number; hash: number },
+                { steps: step, hash, launch, initialHash }: HeadlessRun,
                 fault?: string,
               ) => {
-                const result = { steps: step, hash: hashText(hash) };
+                const result = {
+                  ...runReceipt(view.receipt, "headless", seedValue),
+                  steps: step,
+                  hash: hashText(hash),
+                  initialHash: hashText(initialHash),
+                  launch,
+                };
                 if (fault === undefined) {
                   return answer(print, json, { problems: [], result }, [
                     `step ${step} hash ${result.hash}`,
@@ -105,7 +130,7 @@ export const runCommand = definePlugin({
               };
 
               if (depth > 0) {
-                const { fault, ...result } = yield* syncTestHeadless(host, {
+                const { fault, ...result } = yield* syncTestHeadless(view.host, {
                   steps,
                   depth,
                   seed: seedValue,
@@ -117,7 +142,7 @@ export const runCommand = definePlugin({
                 return;
               }
 
-              const result = yield* runHeadless(host, {
+              const result = yield* runHeadless(view.host, {
                 steps,
                 seed: seedValue,
                 scene: sceneValue,
@@ -131,7 +156,7 @@ export const runCommand = definePlugin({
               }
               const code = finish(result);
               if (code !== 0) return yield* new CliExitError({ code, message: "" });
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription("simulate N steps without a screen and print the state hash"),
         );

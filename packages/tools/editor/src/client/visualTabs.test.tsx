@@ -1066,8 +1066,7 @@ describe("Visual document tabs, document switcher, and Save All", () => {
       expect(editor.blocked(saveAllAction!)).not.toBeNull();
 
       // App mounts VisualDocTabs directly above <main data-canvas> in Visual mode,
-      // hides it in Code mode, flattens main top corners when visual tabs are visible,
-      // and docks CodeState directly under TopBar (not position:fixed).
+      // hides it in Code mode and flattens main top corners when visual tabs are visible.
       editor.open("scenes/main.scene");
       const shell = new mods.Shell();
       shell.set({ code: { error: "src/main.ts(1,1): error TS2304" } });
@@ -1087,17 +1086,11 @@ describe("Visual document tabs, document switcher, and Save All", () => {
         ),
       );
       const headerEnd = appVisualHtml.indexOf("</header>");
-      const alertStart = appVisualHtml.indexOf('role="alert"');
       const tabsStart = appVisualHtml.indexOf('data-visual-tabs=""');
       const mainStart = appVisualHtml.indexOf("<main");
       expect(headerEnd).toBeGreaterThan(-1);
-      expect(alertStart).toBeGreaterThan(headerEnd);
-      expect(tabsStart).toBeGreaterThan(alertStart);
+      expect(tabsStart).toBeGreaterThan(headerEnd);
       expect(mainStart).toBeGreaterThan(tabsStart);
-
-      const alertClass = /class="([^"]+)" role="alert"/.exec(appVisualHtml)?.[1] ?? "";
-      const alertCss = cssRulesForClasses(mods.css, alertClass);
-      expect(alertCss).not.toContain("position:fixed");
 
       const mainClass = /<main[^>]*class="([^"]+)"/.exec(appVisualHtml)?.[1] ?? "";
       const mainCss = cssRulesForClasses(mods.css, mainClass);

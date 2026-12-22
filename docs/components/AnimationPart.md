@@ -7,7 +7,7 @@ moves the descendant whose `AnimationPart.id` is `partId("arm")`.
 
 ## Fields
 
-- `id` (Part name): path of a part, or "" for none. Default: `""`.
+- `id` (Part name): path of a part, or "" for none. Default: `""`. Edit in the source document.
 
 ## Example
 

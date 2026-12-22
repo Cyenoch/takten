@@ -9,7 +9,10 @@ import {
   ToolHostKey,
 } from "@takten/tools-host";
 import { Effect, Layer, Option } from "effect";
-import { Argument, Command, Flag } from "effect/cli";
+import { Argument, Command } from "effect/cli";
+
+import { openSnapshot, selectedInput, snapshotFlags } from "../snapshot";
+import { sceneFlag } from "../sceneSelection";
 
 import { answer, nextActionsForProblems } from "../answer";
 import { readInputEffect } from "../files";
@@ -25,21 +28,24 @@ export const replayCommand = definePlugin({
         const command = Command.make(
           "replay",
           {
+            ...snapshotFlags,
             recording: Argument.String("recording").pipe(
-              Argument.withDescription("Recording or problem report file"),
+              Argument.withDescription("Recording, .takten-repro or problem report file"),
             ),
             dir: optionalDirArg(),
-            scene: Flag.String("scene").pipe(Flag.withDescription("Scene file"), Flag.optional),
+            scene: sceneFlag,
             json: jsonFlag,
           },
-          ({ recording, dir, scene, json }) =>
+          ({ recording, dir, scene, json, source, expectedRevision }) =>
             Effect.gen(function* () {
               const bytes = yield* readInputEffect(recording);
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
-              const { diverged, summary } = yield* replayHeadless(host, bytes, {
+              const view = yield* openSnapshot(host, selectedInput(source, expectedRevision));
+              const result = yield* replayHeadless(view.host, bytes, {
                 scene: Option.getOrUndefined(scene),
               });
+              const { diverged, summary } = result;
               if (!json) {
                 print(summary);
                 if (diverged) return yield* new CliExitError({ code: 1, message: "" });
@@ -53,11 +59,11 @@ export const replayCommand = definePlugin({
               );
               const code = answer(print, true, {
                 problems,
-                result: { diverged, summary },
+                result: { ...view.receipt, ...result },
                 ...(next_actions.length > 0 ? { next_actions } : {}),
               });
               if (code !== 0) return yield* new CliExitError({ code, message: "" });
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription(
             "play a recording or problem report and say where the game differs",

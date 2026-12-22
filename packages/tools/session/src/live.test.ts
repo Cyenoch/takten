@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { savedBuildInputs } from "@takten/build";
 import { defineComponent, i32, u32 } from "@takten/ecs";
 import { builtinCommands, defineCommand } from "@takten/commands";
 import { ComponentRegistry, type JsonObject } from "@takten/scene";
@@ -122,6 +123,330 @@ afterEach(async () => {
   await Effect.runPromise(server.stop());
   await Effect.runPromise(Scope.close(hostScope, Exit.void));
   await rm(temp, { recursive: true, force: true });
+});
+
+test("release output stays outside the authoring view and disk revision, including watcher updates", async () => {
+  const initial = await documents.snapshot();
+  const output = "releases/web/room.scene";
+  await Bun.write(join(root, output), ORIGINAL);
+  const files = await ProjectFiles.open(root);
+  expect(files.list()).not.toContain(output);
+  await documents.filesChanged([output]);
+  expect(documents.session.documents.has(output)).toBeFalse();
+  expect((await documents.snapshot()).diskRevision).toBe(initial.diskRevision);
+  expect(savedBuildInputs(server.project).receipt.revision).toBe(initial.diskRevision);
+  const authored = "scenes/releases/room.scene";
+  await writeOutside(authored, ORIGINAL);
+  expect(files.list()).toContain(authored);
+  expect(documents.session.documents.has(authored)).toBeTrue();
+  const updated = (await documents.snapshot()).diskRevision;
+  expect(updated).not.toBe(initial.diskRevision);
+  expect(savedBuildInputs(server.project).receipt.revision).toBe(updated);
+});
+
+test("one revision binds accepted files, history, external inputs and the authenticated owner", async () => {
+  const agent = await Effect.runPromise(openSession(host, { source: "session" }));
+  const snapshot = () => agent.client.request({ type: "snapshot" });
+  try {
+    const initial = await snapshot();
+    expect(initial.revision).toBeString();
+    expect(initial.diskRevision).toBe((await ProjectFiles.open(root)).revision());
+    await documents.run("component.set", move("key", 128).input, "user:artist");
+    const edited = await snapshot();
+    expect(JSON.parse(edited.files[ROOM]!).entities.key.Transform2D.x).toBe(128);
+    expect(edited.diskRevision).toBe(initial.diskRevision);
+    expect((await agent.client.read(ROOM)).revision).toBe(edited.revision);
+    await documents.undo("user:artist");
+    const undone = await snapshot();
+    await documents.redo("user:artist");
+    const redone = await snapshot();
+    await Bun.write(join(root, "src/main.ts"), "export const x=1");
+    const code = await snapshot();
+    await Bun.write(join(root, "src/main.ts"), "export const x=2");
+    const codeAgain = await snapshot();
+    await writeOutside("other.scene", scene({ door: {} }));
+    const external = await snapshot();
+    const seen = [initial, edited, undone, redone, code, codeAgain, external];
+    expect(new Set(seen.map((s) => s.revision)).size).toBe(seen.length);
+    for (const previous of seen.slice(0, -1)) {
+      await expect(
+        agent.client.request({
+          type: "edit",
+          label: "stale",
+          commands: [move("key", 42)],
+          expectedRevision: previous.revision,
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT", currentRevision: external.revision });
+    }
+    await documents.save();
+    const saved = await snapshot();
+    agent.close();
+    await Effect.runPromise(server.restart({ registry }));
+    const replacement = await Effect.runPromise(openSession(host, { source: "session" }));
+    try {
+      await expect(
+        replacement.client.request({
+          type: "edit",
+          label: "old owner",
+          commands: [move("key", 42)],
+          expectedRevision: saved.revision,
+        }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
+    } finally {
+      replacement.close();
+    }
+  } finally {
+    agent.close();
+  }
+});
+
+test("a disk view has a stable content revision and a copied live address cannot select a different project", async () => {
+  await writeOutside(ROOM, scene({ key: {} }));
+  await documents.run("entity.create", { file: ROOM, entity: "local" }, "user:artist");
+  const disk = await Effect.runPromise(openSession(host, { source: "disk" }));
+  try {
+    const { revision, source } = await disk.client.request({ type: "snapshot" });
+    expect(source).toBe("disk");
+    expect(revision).toBe((await ProjectFiles.open(root)).revision());
+    await expect(
+      disk.client.request({
+        type: "edit",
+        label: "bypass",
+        commands: [move("key", 123)],
+        expectedRevision: revision,
+      }),
+    ).rejects.toMatchObject({ code: "NOT_ALLOWED" });
+    expect(await onDisk(ROOM)).toBe(scene({ key: {} }));
+  } finally {
+    disk.close();
+  }
+  const other = join(temp, "another");
+  await Bun.write(join(other, "takten.json"), JSON.stringify({ name: "another" }));
+  await Bun.write(join(other, "src/main.ts"), "");
+  const second = await openTestHost(other);
+  try {
+    await expect(
+      Effect.runPromise(openSession(second.host, { source: "session" })),
+    ).rejects.toThrow("no live session");
+    await Bun.write(join(other, ".takten/session.json"), await onDisk(".takten/session.json"));
+    await expect(Effect.runPromise(openSession(second.host))).rejects.toThrow("different project");
+  } finally {
+    await second.dispose();
+  }
+});
+
+test("lost replies replay the original conditional receipt across clients and reject altered requests", async () => {
+  const first = await Effect.runPromise(openSession(host));
+  const other = await Effect.runPromise(openSession(host));
+  try {
+    const { revision } = await first.client.request({ type: "snapshot" });
+    const batch = {
+      label: "move",
+      idempotencyKey: "once",
+      expectedRevision: revision,
+      commands: [move("key", 128)],
+    };
+    const request = { type: "edit", ...batch } as const;
+    await expect(
+      first.client.request({ ...batch, type: "preview", commands: [move("missing", 128)] }),
+    ).rejects.toThrow("missing");
+    const plan = await first.client.request({ ...batch, type: "preview" });
+    // Drop the transport on the committed change broadcast, before the matching reply arrives.
+    const stop = first.client.subscribe(() => {
+      if (first.client.state.history.length === 0) return;
+      stop();
+      first.close();
+    });
+    await expect(first.client.request(request)).rejects.toMatchObject({ code: "CONNECTION_LOST" });
+    const retry = await other.client.request(request);
+    expect(retry).toMatchObject({
+      operation: plan.operation,
+      baseRevision: revision,
+      changed: [ROOM],
+      replay: true,
+    });
+    expect(await other.client.request(request)).toEqual(retry);
+    expect(retry.revision).not.toBe(revision);
+    for (const change of [
+      { commands: [move("key", 64)] },
+      { expectedRevision: retry.revision },
+      { label: "another operation" },
+    ]) {
+      await expect(other.client.request({ ...request, ...change })).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+    }
+    expect(other.client.state.history).toHaveLength(1);
+    expect(await other.client.read(ROOM)).toMatchObject({
+      content: { entities: { key: { Transform2D: { x: 128 } } } },
+    });
+    await other.client.request({ type: "undoStep", step: other.client.state.history[0]!.id });
+    expect(await other.client.read(ROOM)).toMatchObject({
+      content: { entities: { key: { Transform2D: { x: 5 } } } },
+    });
+  } finally {
+    first.close();
+    other.close();
+  }
+});
+
+test("reviewed saves preserve other authors' pending files and undo, and require shared contributor consent", async () => {
+  const prefab = "prefabs/key.prefab";
+  await writeOutside(prefab, '{"root":"key","entities":{"key":{"Transform2D":{"x":1}}}}');
+  const editor = await connect();
+  const agent = await Effect.runPromise(openSession(host));
+  const { client } = agent;
+  try {
+    await editor.send({ type: "run", ...move("key", 9) });
+    const initial = await client.request({ type: "list" });
+    await client.request({
+      type: "edit",
+      expectedRevision: initial.revision,
+      label: "edit prefab",
+      commands: [move("key", 20, prefab)],
+    });
+    const both = await client.request({ type: "list" });
+    expect(both.unsaved).toEqual([prefab, ROOM]);
+    expect(both.contributors[prefab]).toEqual([client.state.source!]);
+    const saved = await client.request({
+      type: "save",
+      expectedRevision: both.revision,
+      files: [prefab],
+    });
+    expect(saved.unsaved).toEqual([ROOM]);
+    expect(JSON.parse(await onDisk(prefab)).entities.key.Transform2D.x).toBe(20);
+    expect(await onDisk(ROOM)).toBe(ORIGINAL);
+    const reconnect = await Effect.runPromise(openSession(host));
+    try {
+      expect(reconnect.client.state.status.unsaved).toEqual([ROOM]);
+      expect(reconnect.client.state.history.at(-1)?.label).toBe("edit prefab");
+      expect((await reconnect.client.request({ type: "list" })).revision).toBe(saved.revision);
+    } finally {
+      reconnect.close();
+    }
+    await client.request({
+      type: "edit",
+      expectedRevision: saved.revision,
+      label: "edit wall",
+      commands: [move("wall", 7)],
+    });
+    const shared = await client.request({ type: "list" });
+    expect(shared.contributors[ROOM]).toHaveLength(2);
+    await expect(
+      client.request({ type: "save", files: [ROOM], expectedRevision: saved.revision }),
+    ).rejects.toThrow(ROOM);
+    await expect(
+      client.request({ type: "save", files: [ROOM], expectedRevision: shared.revision }),
+    ).rejects.toThrow("contributors");
+    expect(await onDisk(ROOM)).toBe(ORIGINAL);
+    await client.request({
+      type: "save",
+      files: [ROOM],
+      expectedRevision: shared.revision,
+      contributors: shared.contributors,
+    });
+    expect(JSON.parse(await onDisk(ROOM)).entities.wall.Transform2D.x).toBe(7);
+    await editor.send({ type: "undo" });
+    const undone = await client.request({ type: "list" });
+    expect(undone.contributors[ROOM]).toEqual(both.contributors[ROOM]!);
+    await writeOutside(
+      ROOM,
+      scene({ key: { Transform2D: { x: 90 } }, wall: { Transform2D: { x: 7, y: 2 } } }),
+    );
+    await expect(
+      client.request({ type: "save", files: [ROOM], expectedRevision: undone.revision }),
+    ).rejects.toThrow(ROOM);
+    expect(JSON.parse(await onDisk(ROOM)).entities.key.Transform2D.x).toBe(90);
+  } finally {
+    editor.close();
+    agent.close();
+  }
+});
+
+test("a reviewed save cannot split a prefab extraction or leave the first write published on failure", async () => {
+  const { client, close } = await Effect.runPromise(openSession(host));
+  const prefab = "prefabs/key.prefab";
+  try {
+    await documents.run(
+      "prefab.extract",
+      { file: ROOM, entity: "key", prefab: "prefabs/key" },
+      "user:editor",
+    );
+    const { revision } = await client.request({ type: "list" });
+    await expect(
+      client.request({ type: "save", files: [ROOM], expectedRevision: revision }),
+    ).rejects.toThrow(prefab);
+    expect(await onDisk(ROOM)).toBe(ORIGINAL);
+    const originalWrite = ProjectFiles.prototype.write;
+    const write = spyOn(ProjectFiles.prototype, "write").mockImplementation(async function (
+      this: ProjectFiles,
+      path,
+      text,
+      expected,
+      options,
+    ) {
+      if (path === ROOM) throw new Error("disk full");
+      return originalWrite.call(this, path, text, expected, options);
+    });
+    try {
+      await expect(
+        client.request({ type: "save", files: [ROOM, prefab], expectedRevision: revision }),
+      ).rejects.toThrow("disk full");
+    } finally {
+      write.mockRestore();
+    }
+    expect(await onDisk(ROOM)).toBe(ORIGINAL);
+    expect(await Bun.file(join(root, prefab)).exists()).toBeFalse();
+    const retry = await client.request({ type: "list" });
+    expect(retry.unsaved).toEqual([prefab, ROOM]);
+    await client.request({ type: "save", files: [ROOM, prefab], expectedRevision: retry.revision });
+    expect(JSON.parse(await onDisk(ROOM)).entities.key.prefab).toBe("prefabs/key");
+    expect(JSON.parse(await onDisk(prefab)).root).toBe("key");
+    expect(client.state.history.at(-1)?.label).toBe("prefab.extract");
+  } finally {
+    close();
+  }
+});
+
+test("a writer racing a failed save keeps its bytes and the recovery conflict names the affected path", async () => {
+  const second = "scenes/second.scene";
+  await writeOutside(second, ORIGINAL);
+  await documents.run("component.set", move("key", 8).input, "user:artist");
+  await documents.run("component.set", move("key", 3, second).input, "user:artist");
+  const { client, close } = await Effect.runPromise(openSession(host));
+  const external = scene({
+    key: { Transform2D: { x: 92 } },
+    wall: { Transform2D: { x: 1, y: 2 } },
+  });
+  try {
+    const { revision } = await client.request({ type: "list" });
+    const original = ProjectFiles.prototype.write;
+    using _ = spyOn(ProjectFiles.prototype, "write").mockImplementation(async function (
+      this: ProjectFiles,
+      path,
+      text,
+      expected,
+      options,
+    ) {
+      if (path === second) {
+        await Bun.write(join(root, ROOM), external);
+        throw new Error("write interrupted");
+      }
+      return original.call(this, path, text, expected, options);
+    });
+    await expect(
+      client.request({ type: "save", files: [ROOM, second], expectedRevision: revision }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: expect.stringContaining("recovery conflict"),
+      issues: [{ file: ROOM }],
+    });
+    expect(await onDisk(ROOM)).toBe(external);
+    expect(await onDisk(second)).toBe(ORIGINAL);
+    expect(client.state.status.conflicts.map(({ file }) => file)).toContain(ROOM);
+  } finally {
+    close();
+  }
 });
 
 test("only the editor's own page can connect", async () => {
@@ -258,7 +583,11 @@ test("a restart with a changed registry keeps unsaved edits from being lost, and
   const armor = { file: ROOM, entity: "key", component: "Armor" };
   await agent.client.run("component.set", move("key", 6).input);
   await expect(Effect.runPromise(server.restart({ registry: more }))).rejects.toThrow(ROOM);
-  await agent.client.request({ type: "save" });
+  await expect(agent.client.request({ type: "save" })).rejects.toMatchObject({
+    code: "NOT_ALLOWED",
+  });
+  const { revision } = await agent.client.request({ type: "list" });
+  await agent.client.request({ type: "save", files: [ROOM], expectedRevision: revision });
   await Effect.runPromise(server.restart({ registry: more }));
   const connection = () => agent.client.state.connection;
   while (connection() !== "lost") await Bun.sleep(1);
@@ -1146,6 +1475,70 @@ describe("renaming files", () => {
     input: { from, to },
   });
   const exists = (file: string) => Bun.file(join(root, file)).exists();
+  test("preview and commit share authority for prefab conflicts, exclusive moves and rejected batches", async () => {
+    const agent = await Effect.runPromise(openSession(host));
+    const editor = await connect();
+    try {
+      const { client } = agent;
+      const edit = (size: number) => ({
+        name: "component.set",
+        input: { file: PREFAB, entity: "body", component: "Look", fields: { size } },
+      });
+      const batch = { label: "resize", commands: [edit(2)] };
+      const plan = await client.request({ type: "preview", ...batch });
+      expect(plan.affectedFiles).toContain(PREFAB);
+      expect(plan.operation).toBeString();
+      const before = client.state.history.length;
+      expect(await editor.send({ type: "run", ...edit(3) })).toBeNull();
+      const { revision } = await client.request({ type: "snapshot" });
+      for (const type of ["preview", "edit"] as const) {
+        await expect(
+          client.request({ type, ...batch, expectedRevision: plan.revision }),
+        ).rejects.toMatchObject({ code: "CONFLICT", currentRevision: revision });
+        await expect(
+          client.request({
+            type,
+            label: "mixed",
+            commands: [
+              edit(4),
+              { name: "asset.rename", input: { from: PICTURE, to: "assets/new.png" } },
+            ],
+            expectedRevision: revision,
+          }),
+        ).rejects.toThrow(/asset.rename.*only command/);
+        await expect(
+          client.request({
+            type,
+            label: "refused",
+            commands: [edit(4), move("missing", 1)],
+            expectedRevision: revision,
+          }),
+        ).rejects.toThrow("missing");
+      }
+      expect(await exists(PICTURE)).toBeTrue();
+      expect(client.state.history).toHaveLength(before + 1);
+      expect(client.state.status.depth).toBe(0);
+      expect(await client.read(PREFAB)).toMatchObject({
+        content: { entities: { body: { Look: { size: 3 } } } },
+      });
+      expect(await onDisk(PREFAB)).toBe(SLIME);
+      const updated = await client.request({
+        type: "preview",
+        ...batch,
+        expectedRevision: revision,
+      });
+      const receipt = await client.request({ type: "edit", ...batch, expectedRevision: revision });
+      expect(receipt.operation).toBe(updated.operation);
+      expect(client.state.status.undoLabel).toBe("resize");
+      await client.request({ type: "undo" });
+      expect(await client.read(PREFAB)).toMatchObject({
+        content: { entities: { body: { Look: { size: 3 } } } },
+      });
+    } finally {
+      editor.close();
+      agent.close();
+    }
+  });
   /** Once the watcher has reported what happened. */
   const settle = async () => {
     await Bun.sleep(300);
@@ -1164,7 +1557,7 @@ describe("renaming files", () => {
     await client.catchUp();
     expect(client.status).toMatchObject({ unsaved: [], conflicts: [] });
     // Answered after everything that was sent before.
-    await other.client.request({ type: "save" });
+    await other.client.request({ type: "list" });
     const { documents: seen, history } = other.client.state;
     expect([...seen.keys()].sort()).toEqual(["prefabs/blob.prefab", ROOM]);
     expect(history.at(-1)?.moves).toEqual([{ from: PREFAB, to: "prefabs/blob.prefab" }]);

@@ -1,3 +1,4 @@
+import type { SceneSelection } from "@takten/scene/runtime";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -58,15 +59,16 @@ export const MINI_GAME_GLOBALS = ["prelude", "navigator"]
 export interface LooseRun {
   readonly hashes: RunHashes;
   readonly inputScript?: string | undefined;
+  readonly replayAuthoring?: string | undefined;
   /** To begin in, see `GameStart`. Undefined: like a player, in that of `takten.json`. */
-  readonly scene?: string | undefined;
+  readonly scene?: SceneSelection | undefined;
 }
 
 function entryPrelude(
   project: Project,
   target: BundleTarget,
   assetPaths: PublishedAssets,
-  scene?: string,
+  scene?: SceneSelection,
 ): { readonly imports: string; readonly wrapScope: string } {
   // Only games that need them contain the code that unpacks textures, and the code that downloads files.
   const { compressed, remote } = assetPaths;
@@ -120,12 +122,13 @@ export function entrySubpackages(assetPaths: PublishedAssets): readonly string[]
 export function webReplayEntry(
   project: Project,
   assetPaths: PublishedAssets,
-  { hashes = { contentHash: "", codeHash: "" }, scene }: Partial<LooseRun> = {},
+  { hashes = { contentHash: "", codeHash: "" }, scene, replayAuthoring }: Partial<LooseRun> = {},
 ): string {
   const { imports, wrapScope } = entryPrelude(project, "web-dev", assetPaths, scene);
   return `
 import { webPlatform } from "@takten/platform/web";
 import { runWebReplay } from ${JSON.stringify(WEB_REPLAY)};${imports}
+${replayAuthoring ?? ""}
 await runWebReplay(
   webPlatform({ container: document.getElementById("game") }),
   (platform${wrapScope}) => withAssetPaths(platform, published${wrapScope}),
@@ -133,6 +136,7 @@ await runWebReplay(
   start,
   ${JSON.stringify(hashes)},
   ${JSON.stringify(entrySubpackages(assetPaths))},
+  ${replayAuthoring ? "registry" : "undefined"},
 );
 `;
 }
@@ -142,7 +146,12 @@ export function gameEntry(
   project: Project,
   target: BundleTarget,
   assetPaths: PublishedAssets,
-  { hashes = { contentHash: "", codeHash: "" }, scene, inputScript }: Partial<LooseRun> = {},
+  {
+    hashes = { contentHash: "", codeHash: "" },
+    scene,
+    inputScript,
+    replayAuthoring,
+  }: Partial<LooseRun> = {},
 ): string {
   const { imports, wrapScope } = entryPrelude(project, target, assetPaths, scene);
   switch (target) {
@@ -196,6 +205,7 @@ await runNative(
 import { headlessPlatform } from "@takten/platform/headless";${imports}
 import { openHeadless } from ${JSON.stringify(HEADLESS)};
 ${inputScript === undefined ? "" : `import * as inputModule from ${JSON.stringify(inputScript)};`}
+${replayAuthoring ?? ""}
 export const { run, syncTest, replay, bakeNavigation } = openHeadless(
   game,
   (readFile) => headlessPlatform({ readFile }),
@@ -204,6 +214,7 @@ export const { run, syncTest, replay, bakeNavigation } = openHeadless(
   ${JSON.stringify(hashes)},
   ${inputScript === undefined ? "undefined" : "inputModule"},
   ${JSON.stringify(entrySubpackages(assetPaths))},
+  ${replayAuthoring ? "registry" : "undefined"},
 );
 `;
   }

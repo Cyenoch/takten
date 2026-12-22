@@ -1,4 +1,5 @@
 export {
+  actionsForResource,
   axis,
   button,
   defineActions,
@@ -43,6 +44,7 @@ export { doubleTap, longPress, pinch, rotate, swipe, tap, type GestureDef } from
 export { holdInput } from "./hold";
 export { joinPlayers, type JoinOptions, type PlayerJoin, type Seat } from "./join";
 export type { JoystickState } from "./joystick";
+export { POINTER_BUTTONS } from "./layout";
 export {
   LiveInput,
   playerBindings,
@@ -56,6 +58,7 @@ export { inputPlugin } from "./plugin";
 export {
   playerInput,
   readInput,
+  readInputBlock,
   type GestureValue,
   type InputReader,
   type PointerReader,

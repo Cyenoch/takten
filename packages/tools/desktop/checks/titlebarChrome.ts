@@ -173,19 +173,17 @@ startApp(
           win,
           \`return (() => {
             const titlebar = document.getElementById("loading-titlebar");
-            const meta = document.getElementById("loading-meta");
-            const name = document.getElementById("loading-titlebar-name");
+            const loading = document.getElementById("editor-loading");
+            const name = document.getElementById("loading-project");
             const tbRect = titlebar ? titlebar.getBoundingClientRect() : null;
-            const metaRect = meta ? meta.getBoundingClientRect() : null;
             const nameRect = name ? name.getBoundingClientRect() : null;
             return {
-              ready: Boolean(titlebar && globalThis.__taktenWindowChrome),
+              ready: Boolean(titlebar && loading && nameRect?.height && globalThis.__taktenWindowChrome),
               titlebarPadLeft: titlebar?.style.paddingLeft ?? null,
               hasDragAttr: titlebar?.hasAttribute("data-window-drag") ?? false,
-              bg: getComputedStyle(document.body).backgroundColor,
+              bg: loading ? getComputedStyle(loading).backgroundColor : null,
               chrome: globalThis.__taktenWindowChrome ?? null,
               tbRect,
-              metaRect,
               nameRect,
             };
           })();\`,
@@ -198,7 +196,7 @@ startApp(
       yield* Effect.sleep("25 millis");
     }
     const expectedPad = \`\${MACOS_TRAFFIC_LIGHT_INSET_LEFT}px\`;
-    assert("loading WKWebView rendered Neutral Carbon + calibrated inset", loadingProbe !== null, loadingProbe);
+    assert("loading WKWebView rendered the project and window chrome", loadingProbe !== null, loadingProbe);
     assert(
       "loading titlebar inset matches calibrated constant on darwin",
       native.platform !== "darwin" || loadingProbe?.titlebarPadLeft === expectedPad,

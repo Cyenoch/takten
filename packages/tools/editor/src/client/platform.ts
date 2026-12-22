@@ -8,6 +8,8 @@ const toUrl = (path: string) => path.split("/").map(encodeURIComponent).join("/"
 export const assetUrl = (path: string) => `/assets/${toUrl(path)}`;
 
 export interface EditorPlatformOptions {
+  /** Versioned asset URLs of a captured Play run. */
+  readonly assetUrls?: Readonly<Record<string, string>>;
   /**
    * Subpackage assignments (e.g. `@table/*.json`, `@locale/*.json`, asset subpackages).
    * Pass a static map for frozen `PlayRun` instances, or a getter for dynamic `EditView` hot-refresh.
@@ -73,7 +75,10 @@ export function withEditorDataFiles<P extends PlatformApi>(
           } as P)
         : base;
     const fileEntries: [string, string][] = [
-      ...assets.map((path): [string, string] => [path, assetUrl(path)]),
+      ...assets.map((path): [string, string] => [
+        path,
+        options.assetUrls?.[path] ?? assetUrl(path),
+      ]),
       ...generatedFiles.map((path): [string, string] => [path, `/code/${toUrl(path)}`]),
       ...Object.keys(dataFiles ?? {}).map((path): [string, string] => [path, path]),
     ];

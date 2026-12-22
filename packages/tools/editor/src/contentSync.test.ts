@@ -160,6 +160,7 @@ export const configure = (options) => Effect.succeed(createApp(options));
 
 test("pure cell value and display text edits hot-refresh atomically without reload, while row reorder reloads even without @project/tables import", async () => {
   const dir = join(root, "bridge-contract-reload");
+  await Bun.write(join(dir, "assets/note.txt"), "one");
   const files = makeProjectFiles({
     weaponsCsv: `id,name_key,damage,tiers,flags,note\npepper-mill,weapon.pepper.name,24,1|2,true|false,rapid\nfork,weapon.fork.name,38,,,melee\n`,
     bindWeaponsToNames: false,
@@ -285,6 +286,35 @@ test("pure cell value and display text edits hot-refresh atomically without relo
         path: ["fork", "damage"],
         value: 44,
       });
+      const play = async (source: "disk" | "session") => {
+        const response = await fetch(`${url.origin}/api/content/play`, {
+          method: "POST",
+          headers: { ...headers, Origin: url.origin, "Content-Type": "application/json" },
+          body: JSON.stringify({ source }),
+        });
+        if (!response.ok) throw new Error(await response.text());
+        return (await response.json()) as {
+          revision: string;
+          snapshot: EditorContentSnapshot;
+          assets: { path: string; version: string }[];
+        };
+      };
+      const accepted = await play("session");
+      const saved = await play("disk");
+      expect(accepted.revision).toBe((await client.request({ type: "snapshot" })).revision);
+      expect(
+        accepted.snapshot.runtimeTables["weapons"]?.find((row) => row["id"] === "fork")?.["damage"],
+      ).toBe(44);
+      expect(
+        saved.snapshot.runtimeTables["weapons"]?.find((row) => row["id"] === "fork")?.["damage"],
+      ).toBe(38);
+      const version = accepted.assets.find(({ path }) => path === "note.txt")!.version;
+      const asset = new URL("/assets/note.txt", url);
+      asset.searchParams.set("snapshot", version);
+      expect(await (await fetch(asset)).text()).toBe("one");
+      await Bun.write(join(dir, "assets/note.txt"), "two");
+      expect((await fetch(asset)).status).toBe(409);
+      expect(await (await fetch(new URL(asset.pathname, url))).text()).toBe("two");
       messages.length = 0;
       await Bun.write(
         join(dir, "src/main.ts"),
@@ -298,7 +328,12 @@ test("pure cell value and display text edits hot-refresh atomically without relo
 
       // Saving unsaved session edits releases the deferred reload immediately!
       messages.length = 0;
-      await client.request({ type: "save" });
+      const review = await client.request({ type: "list" });
+      await client.request({
+        type: "save",
+        files: ["tables/weapons.csv"],
+        expectedRevision: review.revision,
+      });
       await waitUntil(() => messages.includes("reload"));
     } finally {
       closeSession();
@@ -338,6 +373,9 @@ test("cold start with broken CSV or empty ComponentRegistry names enters isolate
     expect(repairRes.status).toBe(200);
     expect(repairRes.headers.get("content-security-policy")).toContain("img-src 'self' data:");
     const repairHtml = await repairRes.text();
+    expect(repairHtml).toContain("<title>content-sync-demo — Data Repair Mode</title>");
+    expect(repairHtml).toContain('role="status">Loading data repair…');
+    expect((await fetch(`${urlA.origin}/_editor/loading.js`)).status).toBe(200);
     expect(repairHtml).toContain('<link rel="icon" href="data:image/svg+xml,');
     expect(repairHtml).not.toContain('href="data:,"');
     expect(repairHtml).not.toContain("NOT_A_NUM");

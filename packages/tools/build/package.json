@@ -58,6 +58,10 @@
       "types": "./src/tsxPreload.ts",
       "default": "./src/tsxPreload.ts"
     },
+    "./reproduction": {
+      "types": "./src/runtime/repro.ts",
+      "default": "./src/runtime/repro.ts"
+    },
     "./runtime": {
       "types": "./src/runtime/index.ts",
       "default": "./src/runtime/index.ts"
@@ -72,12 +76,14 @@
     "@takten/assets": "workspace:*",
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
+    "@takten/debug": "workspace:*",
     "@takten/i18n": "workspace:*",
     "@takten/input": "workspace:*",
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/navigation": "workspace:*",
     "@takten/net": "workspace:*",
+    "@takten/physics2d": "workspace:*",
     "@takten/platform": "workspace:*",
     "@takten/procgen": "workspace:*",
     "@takten/render": "workspace:*",
@@ -87,6 +93,7 @@
     "@takten/scene": "workspace:*",
     "@takten/tables": "workspace:*",
     "@takten/tools-host": "workspace:*",
+    "@takten/transform": "workspace:*",
     "@types/bun": "1.5.0",
     "effect": "4.2.0",
     "esbuild": "0.28.2",
@@ -95,7 +102,6 @@
     "sharp": "0.35.6"
   },
   "devDependencies": {
-    "@takten/transform": "workspace:*",
     "@types/babel__traverse": "7.28.0"
   }
 }

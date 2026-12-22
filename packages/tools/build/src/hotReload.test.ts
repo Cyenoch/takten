@@ -121,7 +121,10 @@ test("after a change of a scene the game is where it was, as if it had been play
   })()`);
   const before = await game.step();
   await game.save("scenes/main.scene", (text) =>
-    text.replace('"Transform2D": {}', '"Transform2D": { "y": 50 }'),
+    text.replace(
+      '"prefab": "prefabs/player"',
+      '"prefab": "prefabs/player", "overrides": {"player": {"Transform2D": {"y": 50}}}',
+    ),
   );
   expect(await game.step()).toBeGreaterThanOrEqual(before);
   expect(await game.replay()).toMatchObject({ diverged: false });

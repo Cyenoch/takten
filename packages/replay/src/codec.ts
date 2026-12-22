@@ -34,10 +34,12 @@ function readHeader(raw: unknown): Header {
   };
   const { seed, stepRate, firstStep, initialHash, inputs } = raw;
   if (typeof seed !== "number" || !Number.isFinite(seed)) throw bad(`"seed" must be a number`);
-  if (typeof stepRate !== "number" || !(stepRate > 0)) throw bad(`"stepRate" must be positive`);
+  if (typeof stepRate !== "number" || !Number.isFinite(stepRate) || !(stepRate > 0))
+    throw bad(`"stepRate" must be positive`);
   if (!isUint(firstStep)) throw bad(`"firstStep" must be a number of steps`);
   if (!isUint(initialHash)) throw bad(`"initialHash" must be a 32-bit number`);
-  if (!Array.isArray(inputs)) throw bad(`"inputs" must be a list`);
+  if (!Array.isArray(inputs) || inputs.length > 1024)
+    throw bad(`"inputs" must be a list of at most 1024 resources`);
   return {
     formatVersion: FORMAT_VERSION,
     contentHash: text("contentHash"),
@@ -66,7 +68,12 @@ const toHex = (bytes: Uint8Array) =>
 
 function fromHex(text: unknown, what: string, byteLength?: number): Uint8Array {
   const length = byteLength ?? (typeof text === "string" ? text.length / 2 : NaN);
-  if (typeof text !== "string" || text.length !== length * 2 || /[^0-9a-f]/.test(text)) {
+  if (
+    !Number.isInteger(length) ||
+    typeof text !== "string" ||
+    text.length !== length * 2 ||
+    /[^0-9a-f]/.test(text)
+  ) {
     throw bad(`${what} must be ${byteLength ?? "whole"} bytes in hex`);
   }
   return Uint8Array.from({ length }, (_, i) => Number.parseInt(text.slice(i * 2, i * 2 + 2), 16));
@@ -99,16 +106,25 @@ export function recordingFromJson(text: string): Recording {
   } catch (error) {
     throw bad(`not valid JSON: ${String(error)}`);
   }
-  if (isRecord(raw) && isTaktenReproObject(raw)) {
-    return recordingFromReproRecord(raw);
-  }
   return recordingFromParsedJson(raw);
+}
+
+/** Decoded input history, including repeated frames and sparse deltas, is bounded independently of file size. */
+function checkSteps(header: Header, count: number): number {
+  if (header.inputs.length > 1024) throw bad("too many input resources");
+  const size = inputByteLength(header.inputs);
+  if (header.firstStep + count > 0xffffffff || count > 1_000_000)
+    throw bad("step count exceeds the recording limit");
+  if (size > 1024 * 1024 || size * count > 128 * 1024 * 1024)
+    throw bad("decoded inputs exceed the recording limit");
+  return size;
 }
 
 function recordingFromParsedJson(raw: unknown): Recording {
   const header = readHeader(raw);
   const { steps: list, state: rawState } = raw as Record<string, unknown>;
   if (!Array.isArray(list)) throw bad(`"steps" must be a list`);
+  const byteLength = checkSteps(header, list.length);
   let state: RecordedState | null = null;
   if (rawState !== null) {
     if (!isRecord(rawState) || !isUint(rawState["byteLength"])) {
@@ -118,7 +134,6 @@ function recordingFromParsedJson(raw: unknown): Recording {
     state = { byteLength: rawState["byteLength"], packed };
   }
   checkStart(header, state);
-  const byteLength = inputByteLength(header.inputs);
   let input: Uint8Array | null = null;
   const steps = list.map((step: unknown, i): RecordedStep => {
     if (!isRecord(step) || !isUint(step["hash"])) throw bad(`step ${i}: "hash" is missing`);
@@ -229,43 +244,6 @@ function computeSparseRuns(prev: Uint8Array, next: Uint8Array): SparseDeltaRun[]
   return runs;
 }
 
-function isTaktenReproObject(raw: Record<string, unknown>): boolean {
-  return raw["kind"] === "takten-repro";
-}
-
-function recordingFromReproRecord(raw: Record<string, unknown>): Recording {
-  if (raw["formatVersion"] !== 1 || raw["kind"] !== "takten-repro") {
-    throw bad(`repro format ${String(raw["formatVersion"])} is not supported`);
-  }
-  const mi = raw["masterInputs"];
-  if (!isRecord(mi)) throw bad(`.takten-repro is missing "masterInputs"`);
-  if (typeof mi["dataBase64"] === "string") {
-    return recordingFromBytes(base64ToBytes(mi["dataBase64"]));
-  }
-  const synth: Record<string, unknown> = {
-    formatVersion: FORMAT_VERSION,
-    contentHash: raw["contentHash"],
-    codeHash: raw["codeHash"],
-    layoutHash: raw["layoutHash"],
-    seed: raw["seed"],
-    stepRate: raw["stepRate"],
-    inputs: mi["inputs"],
-    firstStep: raw["firstStep"],
-    initialHash: mi["initialHash"],
-    state: null,
-    steps: Array.isArray(mi["steps"])
-      ? mi["steps"].map((entry: unknown) => {
-          if (!isRecord(entry)) return entry;
-          return {
-            hash: entry["hash"],
-            ...(typeof entry["inputHex"] === "string" ? { input: entry["inputHex"] } : {}),
-          };
-        })
-      : mi["steps"],
-  };
-  return recordingFromParsedJson(synth);
-}
-
 /**
  * Compact form, little-endian: magic u32, header length u32, header as ASCII JSON, size of the state u32 (0 =
  * none), size of the packed state u32 and its bytes, step count u32, then per step the hash u32, a flag u8 (0 =
@@ -280,6 +258,7 @@ export function recordingToBytes(recording: Recording): Uint8Array {
   const byteLength = inputByteLength(recording.inputs);
   const state = recording.state ?? { byteLength: 0, packed: new Uint8Array(0) };
 
+  checkSteps(recording, recording.steps.length);
   const encodedSteps: (
     | { readonly flag: typeof STEP_SAME; readonly hash: number; readonly input: Uint8Array }
     | { readonly flag: typeof STEP_FULL; readonly hash: number; readonly input: Uint8Array }
@@ -293,6 +272,10 @@ export function recordingToBytes(recording: Recording): Uint8Array {
   let payloadBytes = 0;
   let prev: Uint8Array | undefined;
   for (const step of recording.steps) {
+    if (step.input.length !== byteLength)
+      throw bad(
+        `step ${encodedSteps.length}: expected ${byteLength} input bytes, got ${step.input.length}`,
+      );
     const hash = step.hash >>> 0;
     if (prev !== undefined && bytesEqual(step.input, prev)) {
       encodedSteps.push({ flag: STEP_SAME, hash, input: step.input });
@@ -386,6 +369,7 @@ function binaryRecordingFromBytes(bytes: Uint8Array, view: DataView): Recording 
     return start;
   };
   const headerLength = view.getUint32(take(4), true);
+  if (headerLength > 1024 * 1024) throw bad("recording header exceeds 1 MiB");
   const headerStart = take(headerLength);
   let text = "";
   for (let i = 0; i < headerLength; i++)
@@ -400,11 +384,13 @@ function binaryRecordingFromBytes(bytes: Uint8Array, view: DataView): Recording 
   const stateBytes = view.getUint32(take(4), true);
   const packedBytes = view.getUint32(take(4), true);
   const packedStart = take(packedBytes);
+  if (stateBytes === 0 && packedBytes !== 0) throw bad("unexpected bytes for absent state");
   const packed = bytes.slice(packedStart, packedStart + packedBytes);
   const state = stateBytes === 0 ? null : { byteLength: stateBytes, packed };
   checkStart(header, state);
-  const byteLength = inputByteLength(header.inputs);
   const count = view.getUint32(take(4), true);
+  const byteLength = checkSteps(header, count);
+  if (count * 5 > bytes.length - at) throw bad("step data is cut off");
   const steps: RecordedStep[] = [];
   let input: Uint8Array | null = null;
   for (let i = 0; i < count; i++) {

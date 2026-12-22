@@ -16,12 +16,12 @@ Eyes, ears and the memory of where the target was last. Set the first part; the 
 - `hearAlongPaths` (Sound follows paths): true or false. Default: `false`. Noises travel along the paths of `Navigation` instead of through walls.
 - `memory` (Steps of memory): integer of at least 0. Default: `180`. Steps until a target that is neither seen nor heard is forgotten.
 - `every` (Steps between looks): integer from 1 to 65535. Default: `6`. Looks every this many steps, in turns with the others.
-- `known` (Noticed something): true or false. Default: `false`. Only systems write it. There is something to remember: the fields below mean something.
-- `target`: id of an entity, or null. Default: `null`. Only systems write it. Who it was; null when that is not known or it no longer exists.
-- `visible` (Sees the target): true or false. Default: `false`. Only systems write it. The target was in view at the last look.
-- `lastX` (Last noticed X): number in px. Default: `0`. Only systems write it. Where and in which step it was last seen or heard.
-- `lastY` (Last noticed Y): number in px. Default: `0`. Only systems write it.
-- `lastStep` (Last noticed in step): integer of at least 0. Default: `0`. Only systems write it.
+- `known` (Noticed something): true or false. Default: `false`. System state. Read only. There is something to remember: the fields below mean something.
+- `target`: id of an entity, or null. Default: `null`. System state. Read only. Who it was; null when that is not known or it no longer exists.
+- `visible` (Sees the target): true or false. Default: `false`. System state. Read only. The target was in view at the last look.
+- `lastX` (Last noticed X): number in px. Default: `0`. System state. Read only. Where and in which step it was last seen or heard.
+- `lastY` (Last noticed Y): number in px. Default: `0`. System state. Read only.
+- `lastStep` (Last noticed in step): integer of at least 0. Default: `0`. System state. Read only.
 
 ## Example
 

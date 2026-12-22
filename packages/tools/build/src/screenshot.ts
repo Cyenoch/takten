@@ -9,6 +9,7 @@ export type CapturedCheckpoint = CapturedShot;
 
 export interface ScreenshotResult {
   readonly bytes: Uint8Array;
+  readonly state: PlayedGame["state"];
   readonly step: number;
   readonly checkpoints: readonly CapturedCheckpoint[];
 }
@@ -63,7 +64,7 @@ export function captureScreenshot(
             currentStep = await advanceToStep(game, currentStep, targetStep);
           }
           const bytes = captureFinal ? await game.picture() : new Uint8Array(0);
-          return { bytes, step: currentStep, checkpoints: game.shots };
+          return { bytes, step: currentStep, checkpoints: game.shots, state: game.state };
         },
         catch: (cause) => cause,
       });

@@ -1,0 +1,14 @@
+{
+  "generator": "orchard",
+  "layers": [
+    {
+      "name": "grove",
+      "tileset": "country.tileset.json",
+      "ySort": true
+    }
+  ],
+  "options": {
+    "density": 0.65
+  },
+  "seed": 17
+}

@@ -1,4 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
+import { isObject } from "@takten/scene";
 import { useDebouncer } from "@tanstack/react-pacer";
 import { useEffect, useRef, useState } from "react";
 
@@ -13,11 +14,22 @@ import {
   useExtensions,
   useImageSize,
   useSession,
+  UserError,
   type EditorService,
 } from "../../client/api";
 import { ownedActionLabel } from "../../client/messages/assets";
 import { panelsUxText } from "../../client/messages/panelsUx";
-import { Badge, Button, FileIcon, Icon, IconButton, RowButton, shared, Tooltip } from "../../ui";
+import {
+  Badge,
+  Button,
+  FileIcon,
+  Icon,
+  IconButton,
+  RowButton,
+  shared,
+  TextArea,
+  Tooltip,
+} from "../../ui";
 import { color, font, radius, size, space } from "../../ui/tokens.stylex";
 import { AudioWaveformPreview } from "./audioPreview";
 import { FontSpecimenPreview } from "./fontPreview";
@@ -225,6 +237,77 @@ export interface Renamed {
 }
 
 /** What is known about the selected file or folder, and what can be done with it. */
+/** A project data kind can register file commands without shipping a dedicated inspector. */
+function AssetCommands({ file }: { readonly file: string }) {
+  const editor = useEditor();
+  const catalog = useSession((state) => state.catalog);
+  const source = catalog?.sources?.[file];
+  const [selected, setSelected] = useState("");
+  const [args, setArgs] = useState("{}");
+  const [busy, setBusy] = useState(false);
+  if (source?.kind !== "asset") return null;
+  const commands = catalog.commands.filter(
+    (command) =>
+      source.commands?.includes(command.name) &&
+      isObject(command.input.properties) &&
+      Object.hasOwn(command.input.properties, "file"),
+  );
+  if (!commands.length) return null;
+  const active = commands.find((command) => command.name === selected);
+  const input = active?.input;
+  const fields = Object.entries(isObject(input?.properties) ? input.properties : {})
+    .filter(([name]) => name !== "file")
+    .map(([name, schema]) => {
+      const required = Array.isArray(input?.required) && input.required.includes(name);
+      const type = isObject(schema) && typeof schema.type === "string" ? schema.type : null;
+      return `${name}${required ? "" : "?"}${type ? `: ${type}` : ""}`;
+    });
+  const apply = async () => {
+    if (!active || busy) return;
+    setBusy(true);
+    try {
+      const input: unknown = JSON.parse(args);
+      if (!isObject(input)) throw new UserError(t.assets.arguments);
+      if (await editor.run(active.name, { ...input, file })) setSelected("");
+    } catch (error) {
+      editor.report(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <details>
+      <summary>{t.assets.commands}</summary>
+      <div {...stylex.props(styles.actions)}>
+        {commands.map((command) => (
+          <Button
+            key={command.name}
+            disabled={busy}
+            onClick={() => {
+              setSelected(command.name);
+              setArgs("{}");
+            }}
+          >
+            {command.name}
+          </Button>
+        ))}
+      </div>
+      {active && (
+        <>
+          <div {...stylex.props(styles.line, shared.small)}>{active.description}</div>
+          {fields.length > 0 && (
+            <code {...stylex.props(styles.line, shared.small)}>{fields.join(", ")}</code>
+          )}
+          <TextArea key={active.name} label={t.assets.arguments} value={args} onCommit={setArgs} />
+          <Button disabled={busy} onClick={() => void apply()}>
+            {t.assets.runCommand}
+          </Button>
+        </>
+      )}
+    </details>
+  );
+}
+
 export function Details({
   file,
   isFolder,
@@ -380,6 +463,9 @@ export function Details({
               </div>
             );
           })()}
+        {!isFolder && !kind && !customInspectors.length && data.has(file) && (
+          <AssetCommands key={file} file={file} />
+        )}
         {!isFolder && (editor.canOpen(file) || canPlace(editor, [file])) && (
           <div {...stylex.props(styles.actions)}>
             {editor.canOpen(file) && (

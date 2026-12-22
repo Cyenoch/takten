@@ -207,13 +207,13 @@ export function collectEntityOverrides(
 }
 
 /** Applies all overridden field values of `id` (or the whole prefab instance) into its prefab. */
-export async function applyAllOverrides(
+export function applyAllOverrides(
   editor: EditorService,
   file: string,
   source: SourceDocument,
   resolved: ResolvedDocument,
   id: string,
-): Promise<boolean> {
+): void {
   const summary = collectEntityOverrides(source, resolved, id);
   const seen = new Set<string>();
   const commands: { readonly name: string; readonly input: Record<string, unknown> }[] = [];
@@ -227,8 +227,7 @@ export async function applyAllOverrides(
       input: { file, entity: change.entity, component: change.component },
     });
   }
-  if (commands.length === 0) return false;
-  return editor.runAll("override.apply", commands);
+  if (commands.length) editor.fieldReview.set({ request: { commands } });
 }
 
 /** Reverts all changes (overrides, added components, added child entities, removed entries) of `id` or the whole instance. */
@@ -469,7 +468,7 @@ export function entityActions(
           const open = editable();
           const [id] = open?.ids ?? [];
           if (open && id !== undefined) {
-            await applyAllOverrides(editor, open.file, open.source, open.resolved, id);
+            applyAllOverrides(editor, open.file, open.source, open.resolved, id);
           }
         },
       },

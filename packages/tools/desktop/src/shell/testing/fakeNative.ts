@@ -48,6 +48,7 @@ export class FakeWindow implements FocusablePlatformWindow {
     readonly windowId = 1,
     titleBarStyle: TitleBarStyle = options.titleBarStyle ?? "default",
   ) {
+    this.visible = options.startup !== "hidden";
     this.title = options.title;
     this.titleBarStyle = titleBarStyle;
     this.windowButtonPosition = options.trafficLightOffset ?? { x: 0, y: 0 };
@@ -138,6 +139,9 @@ export class FakeWindow implements FocusablePlatformWindow {
     if (!this.isOpen) return;
     this.visible = true;
     this.calls.push("show");
+  }
+  showInactive(): void {
+    this.show();
   }
   activate(): void {
     if (!this.isOpen) return;
@@ -251,6 +255,7 @@ export function fakeNative(
   const platform = options.platform ?? "darwin";
   const macDragAvailable = options.macDragAvailable ?? true;
   const windows: FakeWindow[] = [];
+  const splashes: FakeWindow[] = [];
   const questions: string[] = [];
   const choices: ChoiceQuestion[] = [];
   const revealedPaths: string[] = [];
@@ -283,7 +288,7 @@ export function fakeNative(
         nextWindowId++,
         effectiveStyle,
       );
-      windows.push(window);
+      (windowOptions.startup === "splash" ? splashes : windows).push(window);
       return window;
     },
     ask: ({ message }) =>
@@ -355,6 +360,7 @@ export function fakeNative(
   return {
     native,
     windows,
+    splashes,
     questions,
     choices,
     revealedPaths,

@@ -192,13 +192,14 @@ function rewriteAll(renamer: Renamer, documents: DocumentSet): DocumentSet {
 }
 
 export function renameEntity(
-  documents: DocumentSet,
-  registry: ComponentRegistry,
+  draft: Draft,
   file: string,
   path: readonly string[],
   to: string,
 ): DocumentSet {
+  const { documents, registry } = draft;
   const renamer = new Renamer(documents, registry, { file, path, to });
+  draft.trackRename?.((path, id) => renamer.idIn(path, id, "entity"));
   const next = rewriteAll(renamer, documents);
   if (renamer.collisions.length > 0) {
     const message = renamer.collisions.map((i) => `${i.file}: ${i.message}`).join("; ");
@@ -257,6 +258,7 @@ export function moveEntities(draft: Draft, file: string, id: ChangeId, edit: () 
   const files = dependentsOf([draft.documents], new Set([file]));
   const before = [...files].map((path) => draft.resolve(path));
   const renamer = new Renamer(draft.documents, draft.registry, { file, id });
+  draft.trackRename?.((path, id) => renamer.idIn(path, id, "entity"));
   draft.documents = rewriteAll(renamer, draft.documents);
   edit();
 

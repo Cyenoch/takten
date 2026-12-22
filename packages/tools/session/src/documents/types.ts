@@ -5,6 +5,7 @@ import {
   getData,
   parseData,
   type ContentTarget,
+  type ContentTargetGuard,
   type DataKind,
   type DataRoot,
   type DataValue,
@@ -152,6 +153,18 @@ export type OwnerOf = (file: string) => string | undefined;
 export const DEFAULT_MAX_UNDO_DEPTH = 100;
 
 export interface ProjectDocumentsOptions {
+  readonly source?: "disk" | "session";
+  /** A deliberate disk view alongside a live owner is for inspection only. */
+  readonly readOnly?: boolean;
+  readonly getLiveSourceBuffers?: () => ReadonlyMap<
+    string,
+    {
+      readonly text: string;
+      readonly baseHash: string;
+      readonly version: number;
+      readonly ownerSessionId: string;
+    }
+  >;
   /** Synchronous code-reference coverage and disk-freshness guard for destructive key/row removals. */
   readonly codeGuard?: CodeReferenceGuard;
   /** Optional async pre-hook invoked before destructive target checks so `ProjectLsp` can scan dirty live TS overlays. */
@@ -176,6 +189,8 @@ export const DISK: Source = "file:disk";
  */
 export interface FileRecord {
   readonly id: FileId;
+  /** History steps whose effect on this file differs from the last saved state. */
+  readonly pending: Map<number, Source>;
   sessionPath: string;
   diskPath: string;
   /** As last read or written; null if absent on disk; UNREAD + reason if unreadable. */
@@ -296,9 +311,11 @@ export interface DocumentsContext {
   readonly assetsDir: string;
   readonly session: EditSession;
   readonly sessionDisk: ProjectDisk;
+  readonly targetGuard: ContentTargetGuard;
   readonly codeGuard: CodeReferenceGuard | null;
   readonly prepareCodeGuard: (() => Promise<void>) | null;
   readonly getLiveManagedBuffers: (() => ReadonlyMap<string, string>) | null;
+  readonly getLiveSourceBuffers: ProjectDocumentsOptions["getLiveSourceBuffers"];
   readonly records: Map<FileId, FileRecord>;
   readonly bySession: Map<string, FileRecord>;
   readonly texts: WeakMap<Content, string>;
@@ -450,7 +467,8 @@ export const kindOf = ({ dataKinds = [] }: ProjectAuthoring, file: string): Data
   findDataKind(dataKinds, file);
 
 export const isAuthoringDocument = (authoring: ProjectAuthoring, file: string): boolean =>
-  SCENE_SUFFIXES.some((suffix) => file.endsWith(suffix)) || kindOf(authoring, file) !== undefined;
+  !file.startsWith("releases/") &&
+  (SCENE_SUFFIXES.some((suffix) => file.endsWith(suffix)) || kindOf(authoring, file) !== undefined);
 
 export const isDataFile = (authoring: ProjectAuthoring, file: string): boolean =>
   kindOf(authoring, file) !== undefined;

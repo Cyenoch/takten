@@ -112,3 +112,163 @@ The CLI SHALL write a recording when a headless run requests `--record` and veri
 - **GIVEN** a missing or invalid scenario module, a `shot(...)` path attempting `..` traversal, absolute path, NUL byte, or symlink escape, or a `waitUntil` condition that never becomes true within `maxSteps`
 - **WHEN** `takten screenshot` or `captureScreenshot` runs
 - **THEN** invalid script paths fail with usage diagnostics before launching a WebView, symlink/traversal escapes fail before writing outside the output directory, expired `waitUntil` throws a diagnostic naming `label`, elapsed steps, current scene, and UI summary, and all WebView and server resources are released cleanly via Effect `Scope`.
+
+### Requirement: Explicit project revision for interactive work
+
+An attached interactive tool SHALL default to the authenticated session's accepted documents and identify the selected source and revision on reads, spatial queries, edit previews, checks, runs and captures. Tools SHALL support explicit saved input. Offline invocations SHALL resolve saved input by default. A requested session or revision that cannot be read SHALL fail explicitly.
+
+#### Scenario: Read and run an unsaved position
+
+- **GIVEN** the saved X is 0 and an Editor command sets it to 128 without saving
+- **WHEN** an attached agent reads, queries, checks, runs five fixed steps and captures the stationary object
+- **THEN** all results identify the same session input and show the value or outcome for 128, disk stays at 0, and explicit disk execution agrees with the earlier saved run.
+- **AND** after saving, the same seed and launch on disk reproduce the prior session run's hashes.
+
+#### Scenario: Lose a selected session
+
+- **WHEN** a requested session closes, a different project responds or an old revision is unavailable
+- **THEN** the operation reports the specific selection problem without running on another input.
+
+### Requirement: Conditional edit and preview against one authority
+
+Preflight SHALL evaluate the exact batch on one revision with the same command decoders, permissions and file-operation restrictions as commit. A preview SHALL supply the revision required to apply it. An intervening change SHALL invalidate the conditional write. Identical retries of a committed operation SHALL return its original receipt within the documented deduplication scope.
+
+#### Scenario: A second client changes a previewed prefab
+
+- **WHEN** an agent previews an edit, the Editor changes the prefab, and the agent submits its earlier plan
+- **THEN** commit reports a conflict and the current revision, preserves the Editor change and creates no extra undo entry.
+
+#### Scenario: Retry after losing a successful reply
+
+- **WHEN** a client repeats a committed request with its original key and base revision, then reuses that key for a different batch
+- **THEN** the repeat reports the original commit once, the altered request conflicts, and history contains one entry.
+
+#### Scenario: Preview an exclusive operation
+
+- **WHEN** a batch mixes a disk-exclusive asset move with ordinary writes that cannot share its transaction
+- **THEN** preview and commit both identify the offending operation and leave disk, documents and undo untouched.
+
+### Requirement: Bounded provenance and impact queries
+
+CLI and MCP SHALL expose the same field explanations and batch impact as the editing session. Results SHALL include the inspected revision, stable locators, deterministic order, completeness and continuation when more data exists. A budget-limited scan SHALL identify partial totals. Stale continuation SHALL require a fresh query.
+
+#### Scenario: Page through many occurrences
+
+- **WHEN** an agent requests two occurrences per page across a nested prefab graph and reads every page at one revision
+- **THEN** each affected occurrence appears once in stable order and the completed totals agree with the Inspector.
+- **AND** after a source edit an earlier continuation returns a stale result without mixing revisions.
+
+#### Scenario: Stop a costly inspection
+
+- **WHEN** a caller cancels or exhausts its work budget before scanning every dependent
+- **THEN** the result distinguishes incomplete work from zero matches, releases temporary state and leaves content and undo history intact.
+
+### Requirement: Bounded read-only replay inspection
+
+CLI and MCP SHALL open a reproduction against an identified project snapshot, report available steps and verification coverage, seek to an exact retained step, compare two states, query events and entity history, and release the inspection. Each request SHALL be read-only, scoped to the authenticated project and limited by step work, result size and lifetime.
+
+#### Scenario: Inspect the same incident through two tools
+
+- **WHEN** an agent opens a recording, seeks to 12, compares 11 with 12 for one field and closes the inspection
+- **THEN** CLI and MCP return the same identities, values, range and confidence in the evidence, while a user's open game retains its cursor and pending edits.
+
+#### Scenario: Bound and cancel a large query
+
+- **WHEN** a request exceeds the available interval, budget or output limit, is cancelled, or uses an expired or foreign handle
+- **THEN** it reports bounds, partial coverage and continuation where applicable or a specific denial, releases abandoned resources, and exposes no data from another session.
+
+### Requirement: Verify a candidate fix against a recording
+
+Verification SHALL distinguish exact replay from testing a different build with the same compatible recorded inputs. A candidate run SHALL require an explicit bounded assertion and report baseline and candidate identities, covered steps, first difference and assertion result. It SHALL preserve the original evidence. A failed, unevaluated or inconclusive assertion SHALL never yield a passing exit status.
+
+#### Scenario: Verify a behavior-changing fix
+
+- **GIVEN** the original recording reproduces an entity fault at step 37
+- **WHEN** a compatible candidate changes state at 32 and meets an explicit entity-value assertion at 40 using available input through 40
+- **THEN** the report preserves the original fault, identifies the first changed boundary and the passing assertion, and labels the result as candidate verification.
+
+#### Scenario: Preserve a failing regression result
+
+- **WHEN** exact verification diverges or the requested assertion is false, outside captured input, or blocked by an incompatible input layout
+- **THEN** the structured result identifies the first failure or missing prerequisite, CLI returns nonzero, MCP returns the same outcome and the original file is unchanged.
+
+### Requirement: Reproduction verdict parity
+
+CLI and Editor SHALL use the same launch interpretation and verification result for the same artifact, project inputs, host and checked range. Results SHALL distinguish verified coverage, invalid input, incompatibility, incomplete evidence, reproduced faults and first observed simulation divergence. A mismatch before simulation SHALL identify the setup field. A plain replay SHALL succeed only for complete agreement over the requested range.
+
+#### Scenario: Compare launch and target selection
+
+- **WHEN** the CLI and Editor verify a normal title recording, an explicitly requested room recording and an edited recording with a web-specific module
+- **THEN** both use the matching target and agree on the initial state, covered range, final hash and result for each.
+
+#### Scenario: Distinguish setup mismatch and simulation divergence
+
+- **WHEN** verification receives an incompatible layout, a changed first state or an altered input producing a mismatch at step 23
+- **THEN** the first case reports the incompatible layout before execution, the second names the initial boundary and the third reports 23 with expected and actual evidence
+- **AND** machine output and exit status indicate failure without presenting setup as a negative simulation step.
+
+#### Scenario: Keep previous recording formats usable
+
+- **WHEN** an existing raw recording, problem report or version 1 reproduction is opened through its supported route
+- **THEN** compatible evidence remains playable, legacy requested-scene intent is honored, and missing proof for a legacy edit is disclosed instead of declaring a verified match.
+
+### Requirement: A playable authoring example from project creation
+
+The default game scaffold SHALL demonstrate an editable layout, a reusable prefab and a registered TypeScript scene whose system consumes authored initial values. It SHALL provide the project commands and real source paths needed to validate, run and edit the example. More specialized templates SHALL document the same conventions for the features they use.
+
+#### Scenario: Change the starter from two entry points
+
+- **WHEN** an author creates the default project, moves one instance in the Editor, saves, then uses the documented CLI command to change a field on another instance
+- **THEN** the project check passes, both edits appear in the first playable scene, and its lifecycle and system run once per expected entry and step respectively.
+
+#### Scenario: Rebuild generated files
+
+- **WHEN** an author regenerates the default project's derived files from a clean checkout twice
+- **THEN** the second generation produces the same content, the authored layout and TypeScript files retain the changes, and a fixed-seed run yields the same hashes.
+
+### Requirement: Project-aware authoring reference
+
+The project reference for humans and agents SHALL identify source ownership, registered components, available commands, supported play targets and the validation route from current project definitions. It SHALL distinguish project extensions from engine defaults and explain how to refresh stale derived outputs.
+
+#### Scenario: Discover a custom component and a data kind
+
+- **WHEN** a project exports a new component and registers a custom asset kind and command
+- **THEN** its refreshed reference identifies the declaring source, valid fields, editable asset and command schema, and the command in the example passes preflight.
+
+#### Scenario: Use a project with different capabilities
+
+- **WHEN** an agent inspects a minimal project with no tables, optional asset plugin or explicit authoring entry
+- **THEN** the project view lists only available actions, gives a working scene edit and run path, and identifies missing registrations for unavailable actions.
+
+### Requirement: Preview and apply a typed authoring script
+
+A trusted project-local TypeScript authoring script SHALL receive a read-only project view and explicit inputs and return a batch typed from the registered commands. Editor, CLI and MCP SHALL expose the same plan, diagnostics and conditional apply. Apply SHALL submit exactly the reviewed commands once, as one undoable transaction. An empty result SHALL be a no-op.
+
+#### Scenario: Place a group of reusable objects
+
+- **WHEN** an author previews a script that places twelve prefab instances and connects references, then applies that plan
+- **THEN** preview shows the intended targets and operations with no writes, apply produces the reviewed placements and references, and one undo restores the previous documents.
+
+#### Scenario: A plan becomes invalid
+
+- **WHEN** a script throws, an operation fails validation, an execution exceeds its budget, or a script input changes before apply
+- **THEN** the tool reports the script and failing operation or changed input, commits nothing and releases the materialized view.
+
+#### Scenario: Respect project trust and script location
+
+- **WHEN** a tool receives an untrusted project, inline executable text, or a script path resolving outside the approved project
+- **THEN** the script cannot start and no authoring command is submitted.
+
+### Requirement: One field contract for authors and agents
+
+Generated writable types, document schemas, command detail, CLI and MCP catalogs and the Inspector SHALL agree on defaults, constraints, role, visibility, debug permissions and promotion eligibility. Readable state SHALL remain discoverable with a reason for any denied operation. Preflight and commit SHALL enforce the same decisions.
+
+#### Scenario: Compare a live state field and an editable field
+
+- **WHEN** a user requests field detail for `Lamp.lit` and an authored range, inspects both during play and attempts edits from the CLI and MCP
+- **THEN** the catalogs describe state ownership for the first and numeric constraints for the second, writable schemas accept only the authored field, and preview and commit return matching field errors for rejected values.
+
+#### Scenario: Refresh after metadata changes
+
+- **WHEN** only a component permission or constraint changes
+- **THEN** freshness checks identify the declaring input and regenerated references, schema and a refreshed session expose the new decision together.

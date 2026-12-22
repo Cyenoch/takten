@@ -27,6 +27,7 @@ import {
 import { Effect, Layer, Option } from "effect";
 import { Command, Flag } from "effect/cli";
 
+import { savedInputs, selectedInput, snapshotFlags } from "../snapshot";
 import { answer, nextActionsForProblems } from "../answer";
 import { quoteShellArg } from "./new";
 
@@ -54,10 +55,14 @@ export const buildCommand = definePlugin({
       Effect.gen(function* () {
         const cli = yield* CliRegistryService;
         const host = yield* ToolHostKey;
-        const build = yield* BuildServiceKey;
         const command = Command.make(
           "build",
           {
+            source: Flag.Literals("source", ["disk"]).pipe(
+              Flag.withDescription("Build from saved project files."),
+              Flag.optional,
+            ),
+            expectedRevision: snapshotFlags.expectedRevision,
             dir: optionalDirArg(),
             target: Flag.Literals("target", BUILD_TARGETS).pipe(
               Flag.withDescription(`Build target (${BUILD_TARGETS.join(", ")})`),
@@ -73,7 +78,7 @@ export const buildCommand = definePlugin({
             ),
             json: jsonFlag,
           },
-          ({ dir, target, out, appid, remoteUrl, aot, json }) =>
+          ({ source, expectedRevision, dir, target, out, appid, remoteUrl, aot, json }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
               if (aot && !isServerTarget(target) && target !== "native") {
@@ -86,17 +91,23 @@ export const buildCommand = definePlugin({
                 Option.getOrElse(dir, () => "."),
                 overrides !== undefined ? { overrides } : undefined,
               );
+              const inputs = yield* savedInputs(host, selectedInput(source, expectedRevision));
+              const build = yield* host.service(BuildServiceKey);
               const outDirArg = Option.getOrUndefined(out);
               const serverReport = isServerTarget(target)
-                ? yield* build.runServer(target, outDirArg, aot ? { aot: true } : undefined)
+                ? yield* build.runServer(target, outDirArg, { aot, verifyInputs: inputs.verify })
                 : undefined;
               const clientReport = isServerTarget(target)
                 ? undefined
-                : yield* build.run(target, outDirArg);
+                : yield* build.run(target, outDirArg, {
+                    verifyInputs: inputs.verify,
+                    recordImport: inputs.recordImport,
+                  });
               const report = serverReport ?? clientReport!;
               const { files, outDir, buildId, warnings } = report;
               if (json) {
                 const result = {
+                  ...inputs.receipt,
                   target,
                   dir: outDir,
                   buildId,
@@ -140,7 +151,7 @@ export const buildCommand = definePlugin({
               );
               const remote = formatRemote(clientReport!);
               if (remote !== undefined) print(remote);
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(Command.withDescription("write a release build, by default to <dir>/dist/<target>"));
 
         yield* cli.register(command, "command-build");

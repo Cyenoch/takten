@@ -22,7 +22,7 @@ import {
   type SceneInstance,
 } from "@takten/scene";
 import { Debouncer } from "@tanstack/react-pacer";
-import { Effect, type Scope } from "effect";
+import { Effect, type Scope, SubscriptionRef } from "effect";
 
 import type { ConsoleLog } from "../console/log";
 import type { EditorService } from "../editor";
@@ -197,6 +197,8 @@ export class EditView implements Viewport {
   private isUnlit = false;
   /** The document was opened for the first time. */
   private toFrame = false;
+  /** Settles after the opening scene has been drawn at its final zoom. */
+  firstFrame: Promise<void> = Promise.resolve();
   readonly shapes: EntityShapes;
   private readonly stop = new AbortController();
   private frameRequest = 0;
@@ -272,6 +274,10 @@ export class EditView implements Viewport {
             }),
           },
         );
+        // The shell waits for the scene before showing the window. Let this preview's
+        // initial asset downloads exhaust their normal retry budget while hidden.
+        const openingHidden = document.hidden && document.getElementById("editor-loading") !== null;
+        if (openingHidden) yield* SubscriptionRef.set(platform.hidden, false);
         let view: EditView | undefined;
         let dataFiles!: AppDataFiles;
         const liveTablesPlugin = createEditorLiveTablesPlugin(editor);
@@ -317,6 +323,11 @@ export class EditView implements Viewport {
         log.configure();
         view = new EditView(options, app, scope, dataFiles);
         view.start(platform);
+        if (openingHidden) {
+          view.firstFrame = view.firstFrame.finally(() =>
+            runEditorPromise(SubscriptionRef.set(platform.hidden, document.hidden)),
+          );
+        }
         return view;
       }),
     );
@@ -470,23 +481,34 @@ export class EditView implements Viewport {
     );
   }
 
-  /** Again when everything is loaded, because only then is known how large it is. */
-  private async frameFirst(): Promise<void> {
+  /** A hidden window can suspend animation frames until the workspace is handed off. */
+  private async frameFirst(fit: boolean): Promise<void> {
+    const assets = this.app.tryGet(Assets);
+    const file = this.shown?.file;
+    // Bring the scene into view before measuring the parts visible to the renderer.
+    if (fit) this.fitDocument();
+    const { moves } = this.camera;
+    // Failed assets already have diagnostics. Draw what did load.
+    if (assets) await runEditorPromise(assets.whenLoaded().pipe(Effect.ignore));
+    if (this.stop.signal.aborted) return;
+    this.log.inEditView(() => {
+      this.markDirty(true);
+      this.frame();
+      // Bounds come from the renderer's last draw, including the loaded textures.
+      if (fit && this.shown?.file === file && this.camera.moves === moves) {
+        this.frameSelection();
+        this.markDirty(true);
+        this.frame();
+      }
+    });
+  }
+
+  private fitDocument(): void {
     const beforeMoves = this.camera.moves;
     this.frameSelection();
     if (this.camera.moves === beforeMoves) {
       this.camera.set({ x: 0, y: 0, zoom: 1 });
     }
-    const { moves } = this.camera;
-    // What could not be loaded is in the console.
-    const assets = this.app.tryGet(Assets);
-    if (assets) await runEditorPromise(assets.whenLoaded().pipe(Effect.ignore));
-    requestAnimationFrame(() => {
-      if (!this.stop.signal.aborted && this.camera.moves === moves) {
-        this.frameSelection();
-        this.markDirty(true);
-      }
-    });
   }
 
   private hasScreenLayerContent(): boolean {
@@ -764,10 +786,11 @@ export class EditView implements Viewport {
       this.frameRequest = requestAnimationFrame(tick);
       this.log.inEditView(() => this.frame());
     };
-    tick();
+    this.log.inEditView(() => this.frame(true));
+    this.frameRequest = requestAnimationFrame(tick);
   }
 
-  private frame(): void {
+  private frame(initial = false): void {
     try {
       this.camera.advance();
       this.dataFiles.sync();
@@ -776,8 +799,10 @@ export class EditView implements Viewport {
       this.dirty = false;
       this.app.frame(0);
       this.problem.set({ frame: null });
-      if (this.toFrame) void this.frameFirst();
+      const fit = this.toFrame;
       this.toFrame = false;
+      if (initial && this.instance) this.firstFrame = this.frameFirst(fit);
+      else if (fit) void this.frameFirst(true);
     } catch (error) {
       // It is the same in every frame until something changes.
       const frame = error instanceof Error ? error.message : String(error);

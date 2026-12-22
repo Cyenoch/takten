@@ -20,12 +20,23 @@ import { liveDocument } from "./live";
 import { spawnedName } from "./spawned";
 import { Timeline } from "./timeline";
 
-const Health = defineComponent("Health", { hp: i32(10), armor: i32(0) });
-const registry = new ComponentRegistry().register(Health);
+const Health = defineComponent("Health", {
+  hp: i32(10),
+  armor: i32(0),
+  hits: i32(0),
+  total: i32(0),
+});
+const registry = new ComponentRegistry().register(Health, {
+  fields: {
+    armor: { hidden: true },
+    hits: { state: true, debug: true },
+    total: { role: "derived" },
+  },
+});
 
 /** Something that loses one hp in each step. */
-async function game(list: readonly PlayEdit[] = []) {
-  const timeline = new Timeline({ inputs: [], contentHash: "a", codeHash: "b" });
+async function game(list: readonly PlayEdit[] = [], beforeEdit = () => {}, keepSteps = 1000) {
+  const timeline = new Timeline({ inputs: [], contentHash: "a", codeHash: "b", keepSteps });
   const builder = createApp()
     .use(transformPlugin)
     .component(Health)
@@ -48,6 +59,7 @@ async function game(list: readonly PlayEdit[] = []) {
     diagnostics: [],
   };
   const run = new RunEdits({
+    beforeEdit,
     world,
     registry,
     timeline,
@@ -68,6 +80,68 @@ async function game(list: readonly PlayEdit[] = []) {
 }
 
 type Game = Awaited<ReturnType<typeof game>>;
+
+test("a retained recording starting after zero blocks initial writes and entity operations before opening an attempt", async () => {
+  let attempts = 0;
+  const { timeline, run, set, edits, hp } = await game(
+    [],
+    () => {
+      attempts++;
+    },
+    10,
+  );
+  for (let i = 0; i < 25; i++) timeline.next();
+  expect(timeline.first).toBeGreaterThan(0);
+  const previous = hp();
+  const offset = new RegExp(`step 0.*${timeline.first}`);
+  expect(run.canSet("Health", "hp")).toBe(false);
+  expect(() => run.set(set({ hp: 8 }), { kind: "retroactive-initial" })).toThrow(offset);
+  expect(() =>
+    run.createInitialEntity({ file: "a.scene", entity: "extra", components: { Health: {} } }),
+  ).toThrow(offset);
+  expect(() => run.deleteInitialEntity({ file: "a.scene", entity: "hero" })).toThrow(offset);
+  expect(attempts).toBe(0);
+  expect(hp()).toBe(previous);
+  expect(edits.state.list).toEqual([]);
+  expect(timeline.initialEntityOps()).toEqual([]);
+  run.setScope("step-override");
+  expect(run.canSet("Health", "hp")).toBe(true);
+  run.set(set({ hp: 9 }));
+  expect(hp()).toBe(9);
+});
+
+test("only an explicit debug step can change state, and invalid gestures never open an attempt", async () => {
+  let attempts = 0;
+  const { timeline, world, run, set, entity, edits } = await game([], () => {
+    attempts++;
+  });
+  expect(run.canSet("Health", "hits")).toBe(false);
+  expect(run.canSet("Health", "armor")).toBe(true);
+  expect(() => run.set(set({ hits: 3 }), { kind: "retroactive-initial" })).toThrow(
+    /Health.hits.*state/,
+  );
+  expect(() =>
+    run.createInitialEntity({
+      file: "a.scene",
+      entity: "extra",
+      components: { Health: { hits: 0 } },
+    }),
+  ).toThrow(/hits.*state/);
+  run.setScope("step-override");
+  expect(run.canSet("Health", "hits")).toBe(true);
+  expect(run.canSet("Health", "total")).toBe(false);
+  expect(() => run.set(set({ hp: 8, total: 1 }))).toThrow(/Health.total.*derived/);
+  expect(world.get(entity, Health).hp).toBe(10);
+  expect(edits.state.list).toEqual([]);
+  expect(attempts).toBe(0);
+  timeline.next();
+  run.set(set({ hits: 7 }));
+  expect(attempts).toBe(1);
+  expect(world.get(entity, Health).hits).toBe(7);
+  expect(edits.state.list[0]?.scope).toEqual({ kind: "step-override", step: 1 });
+  run.undo();
+  expect(world.get(entity, Health).hits).toBe(0);
+});
 const steps = ({ timeline }: Game, count: number) => {
   for (let i = 0; i < count; i++) timeline.next();
 };
@@ -121,7 +195,7 @@ test("a value is still there to keep after the run went back to before it", asyn
   of.timeline.seek(5);
   expect(of.run.canUndo).toBe(false);
   expect(of.kept().map(([, value]) => value)).toEqual([3, 99]);
-  of.timeline.resume();
+  of.timeline.takeOver();
   expect(of.kept()).toEqual([
     ["armor", 1, false],
     ["hp", 99, true],
@@ -151,7 +225,7 @@ test("what an earlier run left is neither part of this one nor lost in it", asyn
   expect(of.run.isSet(edit?.entity ?? "", "Health", "hp")).toBe(false);
   steps(of, 4);
   of.timeline.seek(1);
-  of.timeline.resume();
+  of.timeline.takeOver();
   expect(of.kept()).toEqual([["hp", 50, false]]);
 });
 

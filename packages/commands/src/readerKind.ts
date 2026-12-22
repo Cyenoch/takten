@@ -56,6 +56,10 @@ function write(value: DataValue, indent = ""): string {
 }
 
 /** The `DataKind` of a format that the game reads with a function that takes a `DataReader`. */
+export function readerKind<C extends NonNullable<DataKind["commands"]>>(
+  options: ReaderKindOptions & { readonly commands: C },
+): DataKind & { readonly commands: C };
+export function readerKind(options: ReaderKindOptions): DataKind;
 export function readerKind({
   suffix,
   read,

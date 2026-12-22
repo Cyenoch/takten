@@ -163,6 +163,35 @@ requestSceneChange(app, BattleScene, { level: 3 });
 - `SceneScreenHost` (or `registerSceneScreenHost`, or `SceneUiHost.mountScreen`) mounts the typed `screen` component on scene enter/restore and unmounts it deterministically on leave, world dispose, and time-travel scrub via `SceneContext.scope`.
 - Scene parameters passed to `enterScene`, `requestScene`, and `requestSceneChange` are canonically serialized into Arena buffers (`SceneInput`, `SceneParams`, `NextSceneParams`) so `ReplayRecorder`, `ReplayPlayer`, and snapshot rollback reproduce typed transitions identically.
 
+### Public startup targets
+
+Export the same definition objects from the game entry. The host registers them before entry. A second registration of the same object is safe. Each distinct definition and layout needs a unique runtime key.
+
+```ts
+import { defineScene } from "@takten/scene/runtime";
+import { Schema } from "effect";
+
+const title = defineScene({ id: "title" });
+const battle = defineScene({
+  id: "battle",
+  layout: "scenes/arena.scene",
+  params: Schema.Struct({
+    difficulty: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
+  }),
+  onEnter(ctx) {
+    for (let i = 0; i < ctx.params.difficulty; i++) ctx.spawn();
+  },
+});
+const training = defineScene({ id: "training", layout: "scenes/arena.scene" });
+export const scenes = [title, battle, training] as const;
+```
+
+Include `SceneInput` in the game entry's `inputs` when UI actions can call `requestSceneChange`. The recorder then captures those transitions even in a game without keyboard input.
+
+Use `"startScene": { "id": "battle", "params": { "difficulty": 2 } }` in `takten.json`. A definition without a layout can launch in a project with zero scene files. To make an in-game transition, pass the definition object to `requestScene` or `requestSceneChange`. Passing a layout path instantiates only its entities and declared overlays.
+
+`sceneCatalog(scenes, files)` exposes the public IDs, layout origins and parameter schemas to tools. `resolveSceneLaunch(scenes, files, target, intent)` checks the selection before setup. External parameters require a decoder and must fit the 506-byte canonical UTF-8 JSON buffer. Keep private definitions local to the App with `registerScene`.
+
 ## Showing a document that is being edited
 
 ```ts
@@ -173,6 +202,22 @@ instance = patchScene(world, instance, compileChanges(shown, next, { registry, r
 With the previous result, `resolveDocument` only looks at what changed, and every other entity stays the same object. `patchScene` then changes only those entities in the World. It is for tools: ids of entities that stay do not change, but slots and the order of siblings can differ from a fresh spawn.
 
 ## Components and presets
+
+The registry combines inline ECS metadata and explicit authoring entries for the same definition. A field keeps every declared constraint. Equal bounds coalesce. Conflicting bounds, roles, asset kinds and representations fail at registration. An explicit title wins per locale, while an explicit unit, step, group, description or visibility replaces only that hint. Keep code-only components in the package's `internal` list so discovery excludes them.
+
+Field roles govern writes through documents, presets, commands and play mode.
+
+| Role                         | Source and promotion       | Initial sandbox edit    | Step override                              |
+| ---------------------------- | -------------------------- | ----------------------- | ------------------------------------------ |
+| `authored` (default)         | Allowed for a valid target | Supported scalar fields | Supported scalar fields                    |
+| `state` (also `state: true`) | Denied                     | Denied                  | Supported scalar fields with `debug: true` |
+| `derived`                    | Edit the owning input      | Denied                  | Denied                                     |
+
+`hidden: true` omits a field from the ordinary Inspector. Its role still controls writes. During play the Inspector can show every role. Use `fieldWriteError(type, field, operation)` to check permission and `normalizePlayField(type, field, value, operation, where)` to validate a sandbox scalar in document notation. Step overrides stay in the sandbox.
+
+A field that sets a legitimate starting condition stays authored even when simulation later changes it. Examples include a sleeping rigid body, a path follower's direction and its initial wait. Timer counters, animation playback caches, navigation paths, particle buffers, perception and query results belong to their systems. In Lampwright, set `PointLight2D.enabled` and `PointLight2D.energy` for the room setup that initializes `Lamp`. The action template initializes collection through gameplay.
+
+For `countOf: { field: "points", size: 2 }`, write only `points`. The compiler counts pairs after merging prefab overrides. Positional gaps use element defaults, and ordinary item IDs require complete groups. Version 2 of the built-in line, polygon, collider, shape cast, navigation obstacle and light occluder components migrates matching stored counts and preserves trailing positional defaults. An ambiguous old count, such as a count-only override, needs an explicit list edit or a project migration. Even an explicit system default is rejected after migration, before default omission.
 
 A package describes its components to the editor in `src/authoring.ts`; the convention is in the [Takten README](../../README.md#authoring-entries).
 
@@ -281,3 +326,19 @@ player.advance(1 / 60); // advances playback and fires markers/cues in timestamp
 | ------------------------------------------ | ------------------------------------------------------------------------ |
 | `generatePrefabTypes(documents, registry)` | A module with `prefabFiles`: wrong names in `spawnPrefab` do not compile |
 | `generateJsonSchema(kind, registry)`       | JSON Schema for completion and checks in text editors                    |
+
+## Field sources
+
+Tools can call `resolveWithSources(documents, registry, file)` to get the usual
+`resolved` document and a `field(entity, component, field)` lookup. An instance
+alias resolves to its full part ID. The result includes that location, the
+component's original `declaration`, the `effective` value and, for an inherited
+component, the value before the current layer as `inherited`. An absent key
+means there is no inheritance. A present `null` is an entity reference value.
+
+`sources` starts with the registry default (component and field), followed in
+precedence order by local definitions, variant assignments and instance
+overrides. Each assignment gives the file, entity ID within that file, JSON
+Pointer and written value. List contributions are sparse and entity references
+are relative to the source. The effective value includes list merges and
+reference remapping. Regular `resolveDocument` calls skip this bookkeeping.

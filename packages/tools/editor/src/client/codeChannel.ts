@@ -217,7 +217,7 @@ const MainTableEntrySchema = Schema.Union([
   Schema.Record(Schema.String, RowRecordSchema),
 ]);
 
-const EditorContentSnapshotSchema = Schema.Struct({
+export const EditorContentSnapshotSchema = Schema.Struct({
   bridgeContractHash: Schema.String,
   mainTables: Schema.Record(Schema.String, MainTableEntrySchema),
   subpackageTables: Schema.Record(Schema.String, Schema.String),

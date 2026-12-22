@@ -207,7 +207,9 @@ describe("inline component and field authoring metadata", () => {
         hp: f32(100, { authoring: { label: "HP", min: 0, max: 200, step: 1, unit: "pt" } }),
         tint: u32(0x112233, { authoring: { label: "Tint", color: true } }),
         mode: enumField(["a", "b"], "a", { authoring: { label: "Mode", group: "ai" } }),
-        label: shortString(12, "ok", { authoring: { label: "Label", hidden: true } }),
+        label: shortString(12, "ok", {
+          authoring: { label: "Label", hidden: true, role: "state", debug: true },
+        }),
         vals: fixedArray(i32(7), 3, { authoring: { min: 0, max: 100 } }),
       },
       {

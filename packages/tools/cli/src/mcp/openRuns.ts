@@ -1,7 +1,7 @@
 import { Cause, Deferred, Duration, Effect, Exit, Fiber, Scope } from "effect";
 
 /** Each is a page with the whole game in it. */
-const MAX_OPEN = 4;
+export const MAX_OPEN = 4;
 
 interface ScopedRunEntry<T> {
   readonly run: T;
@@ -22,7 +22,10 @@ export class ScopedRuns<T> {
   private started = 0;
   private closed = false;
 
-  constructor(private readonly idleMs: number) {}
+  constructor(
+    private readonly idleMs: number,
+    private readonly prefix = "run",
+  ) {}
 
   start(open: Effect.Effect<T, unknown, Scope.Scope>): Effect.Effect<string, unknown> {
     return Effect.gen({ self: this }, function* () {
@@ -53,7 +56,7 @@ export class ScopedRuns<T> {
             }
             return yield* Effect.fail(new Error("[run] server is closing"));
           }
-          const name = `run-${++this.started}`;
+          const name = `${this.prefix}-${++this.started}`;
           const timer = yield* this.scheduleIdleClose(name);
           this.runs.set(name, { run: exit.value, scope: runScope, timer });
           return name;
@@ -82,8 +85,9 @@ export class ScopedRuns<T> {
     });
   }
 
-  close(name: string): Effect.Effect<void, unknown> {
+  close(name: string, options?: { readonly ifOpen: true }): Effect.Effect<void, unknown> {
     return Effect.gen({ self: this }, function* () {
+      if (options?.ifOpen && !this.runs.has(name)) return;
       const entry = yield* this.find(name);
       this.runs.delete(name);
       const exit = yield* this.closeEntry(entry, true);
@@ -148,6 +152,8 @@ export class ScopedRuns<T> {
   }
 
   private missingError(name: string): Error {
+    if (this.prefix !== "run")
+      return new Error("[replay] unknown, closed or expired inspection handle");
     const open = [...this.runs.keys()].join(", ") || "none";
     return new Error(
       `[run] there is no ${name}; open: ${open}. Runs close after ${this.idleMs / 60_000} minutes without use`,

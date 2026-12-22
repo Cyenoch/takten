@@ -373,6 +373,7 @@ export function takeOver(ctx: DocumentsContext, changed: Changed): void {
     const record = ctx.records.get(id);
     if (!record) continue;
     ctx.remember(record, before.get(id));
+    if (!ctx.isUnsaved(record.sessionPath)) record.pending.clear();
     const editor = ctx.content(record.sessionPath);
     if (!ctx.isOnDisk(record)) continue;
     if (editor && record.text !== null) ctx.texts.set(editor, record.text);

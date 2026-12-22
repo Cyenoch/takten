@@ -8,6 +8,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { RecordImport } from "@takten/build";
 import {
   FileChangedError,
   formatProblem,
@@ -131,7 +132,11 @@ export function misspelt(assetsDir: string, path: string): string | undefined {
 }
 
 /** Gives it the right spelling. Do all checks of the import first. */
-export function takeSpelling(assetsDir: string, path: string): void {
+export function takeSpelling(assetsDir: string, path: string, record?: RecordImport): void {
   const found = misspelt(assetsDir, path);
-  if (found !== undefined) renameSync(join(assetsDir, found), join(assetsDir, path));
+  if (found === undefined) return;
+  const from = join(assetsDir, found);
+  const to = join(assetsDir, path);
+  renameSync(from, to);
+  record?.({ from, to });
 }

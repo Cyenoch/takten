@@ -18,6 +18,9 @@ import {
 import { Effect, Layer, Option, Queue, Stream } from "effect";
 import { Command, Flag } from "effect/cli";
 
+import { openSnapshot, resolveSource, selectedInput, snapshotFlags } from "../snapshot";
+import { sceneFlag } from "../sceneSelection";
+
 import { devChildPort, ENGINE_RESTART_EXIT } from "../devSupervisor";
 
 export const devCommand = definePlugin({
@@ -31,16 +34,14 @@ export const devCommand = definePlugin({
         const command = Command.make(
           "dev",
           {
+            ...snapshotFlags,
             dir: optionalDirArg(),
             port: portFlag({ default: 3100 }),
             host: Flag.String("host").pipe(
               Flag.withDescription("Hostname to listen on"),
               Flag.withDefault("localhost"),
             ),
-            scene: Flag.String("scene").pipe(
-              Flag.withDescription("Start scene file"),
-              Flag.optional,
-            ),
+            scene: sceneFlag,
             noServices: Flag.Boolean("no-services").pipe(
               Flag.withDescription("Skip starting local Docker services"),
               Flag.withDefault(false),
@@ -54,13 +55,33 @@ export const devCommand = definePlugin({
               Flag.withDefault(false),
             ),
           },
-          ({ dir, port, host: hostname, scene, noServices, noServer, approveServices }) =>
+          ({
+            source,
+            expectedRevision,
+            dir,
+            port,
+            host: hostname,
+            scene,
+            noServices,
+            noServer,
+            approveServices,
+          }) =>
             Effect.scoped(
               Effect.gen(function* () {
                 const childPort = devChildPort();
                 const changes = yield* Queue.sliding<boolean>(1);
                 const project = yield* toolHost.project.open(Option.getOrElse(dir, () => "."));
-                const server = yield* startDevServer(toolHost, {
+                // A plain offline dev server keeps its file watcher. A selected preview
+                // is pinned for the lifetime of this server, including lazy asset requests.
+                const selection = selectedInput(source, expectedRevision);
+                const selected = yield* resolveSource(project.root, selection.source);
+                const preview =
+                  selected === "session" ||
+                  selection.source !== undefined ||
+                  selection.expectedRevision !== undefined
+                    ? yield* openSnapshot(toolHost, { ...selection, source: selected })
+                    : undefined;
+                const server = yield* startDevServer(preview?.host ?? toolHost, {
                   port: childPort || port,
                   hostname,
                   noServices,
@@ -82,6 +103,7 @@ export const devCommand = definePlugin({
                 }).pipe(Effect.provide(DevServicesLive));
                 if (childPort !== undefined) process.send?.(server.port);
                 console.log(`${project.config.name}: ${server.url}`);
+                if (preview) console.log(preview.receipt.source, preview.receipt.revision);
                 if (childPort === undefined) return yield* Effect.never;
                 yield* Stream.fromQueue(changes).pipe(
                   Stream.debounce("750 millis"),
@@ -91,7 +113,11 @@ export const devCommand = definePlugin({
                 return yield* new CliExitError({ code: ENGINE_RESTART_EXIT, message: "" });
               }),
             ),
-        ).pipe(Command.withDescription("serve with live reload; add ?debug for globalThis.engine"));
+        ).pipe(
+          Command.withDescription(
+            "serve a pinned preview when attached or explicitly selected, with live reload for plain offline dev",
+          ),
+        );
 
         yield* cli.register(command, "command-dev");
       }),

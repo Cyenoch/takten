@@ -318,3 +318,44 @@ Server, API, and game-server targets SHALL support an opt-in ahead-of-time build
 - **WHEN** `takten build --target web` runs
 - **THEN** the web page inlines the custom `logo` and `favicon`, respects `title: ""`, `engineBadge: false`, and `minDisplayMs`, and preserves `[role="alertdialog"]` recovery actions
 - **AND** a missing, traversing, unsupported, or oversized (> 512 KiB) `startScreen` image fails explicitly with a `ProblemError` pointing to `/startScreen/<field>`
+
+### Requirement: Coherent build inputs for a selected project snapshot
+
+A selected snapshot SHALL bind accepted scene, prefab and asset documents, tables, relevant source modules, configuration, generated inputs and target-specific dependencies to one build. Its result SHALL identify reproducible content and code separately from the session revision. A run handle SHALL retain that snapshot until release. A snapshot build SHALL isolate derived output from the working project.
+
+#### Scenario: Change dependencies while building
+
+- **WHEN** a shared prefab, CSV, asset or imported TypeScript module changes while inputs are captured
+- **THEN** the result uses one coherent captured set or fails with a stale-input diagnostic naming the affected input
+- **AND** a check, screenshot and fresh run cannot claim the earlier identity for mixed inputs.
+
+#### Scenario: Keep a running inspection stable
+
+- **WHEN** a run starts on an unsaved document and a second client changes the document and code before more frames and a picture are requested
+- **THEN** the existing handle observes its original build, a fresh run observes the new input, and closing or cancelling releases temporary outputs and resources.
+
+#### Scenario: Preserve saved release inputs
+
+- **WHEN** a release build or frozen disk check runs while the Editor holds accepted unsaved edits
+- **THEN** it reports saved inputs and follows existing freshness rules without publishing or including the unsaved edits.
+
+### Requirement: Consistent launch intent across hosts
+
+Project builds, tests, Editor play, CLI and MCP SHALL distinguish normal project startup from an explicit target request. They SHALL resolve the same effective target, parameters and asset dependencies for equivalent requests and record both intent and effective identity. Existing project paths SHALL keep their layout semantics. A default definition SHALL support projects without a startup layout.
+
+#### Scenario: Normal startup and a direct request share a path
+
+- **GIVEN** Lampwright uses its cellar layout for startup and shows a title until a room is explicitly requested
+- **WHEN** the Editor, CLI and MCP run the project normally and then directly request the cellar
+- **THEN** all normal runs show the title, all direct runs begin in the room, and matching launches with equal build inputs, seed and steps have matching initial and step hashes.
+
+#### Scenario: Rename a layout used by a definition
+
+- **WHEN** an author moves a layout and updates its reference while retaining the definition ID
+- **THEN** the default definition still launches with its original parameters, the content identity reflects the move, and a stale explicit file request names the missing path.
+
+#### Scenario: Check bootstrap dependencies on a packaged target
+
+- **WHEN** a mini-game default definition requires a layout or simulation dependency assigned to an unavailable subpackage
+- **THEN** validation reports the entry and offending dependency before publishing
+- **AND** a code-only startup with all required inputs available passes without loading unrelated layouts.

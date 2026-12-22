@@ -47,8 +47,11 @@ export function stepAtPointer(
   first: number,
   end: number,
   inset: number,
+  lane: "input" | "ruler" = "ruler",
 ): number {
   const usable = Math.max(1, track.width - 2 * inset);
-  const ratio = Math.min(1, Math.max(0, (clientX - track.left - inset) / usable));
-  return Math.round(first + ratio * (end - first));
+  const pixels = Math.min(usable, Math.max(0, clientX - track.left - inset));
+  const at = first + (pixels * (end - first)) / usable;
+  // Input N spans (N − 1, N]. The ruler seeks to the nearest boundary.
+  return lane === "input" ? Math.ceil(at) : Math.round(at);
 }

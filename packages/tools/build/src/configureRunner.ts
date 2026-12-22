@@ -5,6 +5,7 @@ import { Worker } from "node:worker_threads";
 import type { AnyPlugin } from "@takten/core";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { headlessPlatform } from "@takten/platform/headless";
+import type { AssetValue, SceneLaunch } from "@takten/scene/runtime";
 import type { Target } from "@takten/tools-host";
 import { Cause, Context, Effect, Exit, Layer, Scope } from "effect";
 
@@ -26,6 +27,16 @@ export interface Failure {
 
 /** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
 export interface Seen {
+  readonly entry?: {
+    readonly launch: SceneLaunch;
+    readonly catalog: readonly {
+      readonly id: string;
+      readonly layout?: string;
+      readonly embedded?: true;
+      readonly params?: unknown;
+    }[];
+    readonly embeddedAssets: readonly AssetValue[];
+  };
   readonly pixiRender: readonly { readonly stack: string; readonly backend: string }[];
   readonly defineShader: readonly {
     readonly stack: string;

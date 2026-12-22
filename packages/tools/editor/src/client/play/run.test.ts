@@ -14,6 +14,7 @@ import {
 } from "@takten/core";
 import { Debug, FRAME_HISTORY } from "@takten/debug";
 import { defineComponent, i32 } from "@takten/ecs";
+import { button, defineActions, inputPlugin, vector, type Actions } from "@takten/input";
 import { mat2d } from "@takten/math";
 import {
   createSandboxClipboard,
@@ -52,10 +53,15 @@ import {
   type UiChild,
   type UiNode,
 } from "@takten/ui";
-import { Context, Effect, Layer, Scope } from "effect";
+import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { beforeAll, describe, expect, test } from "bun:test";
 
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
+import {
+  createSandboxServer,
+  StaleTimelineEpochError,
+  UnknownCheckpointError,
+} from "../../sandboxServer";
 import { EMPTY_CONTENT_SNAPSHOT, freezeRunDataSnapshot } from "../contentSnapshot";
 import { withEditorDataFiles } from "../platform";
 import { Store } from "../store";
@@ -69,12 +75,15 @@ import type {
 } from "./run";
 import { editorDebugPlugin } from "./debug";
 import { createLiveDevGuard } from "./liveDevGuard";
-import { decodeTaktenReproRecording } from "./reproExport";
+import { decodeTaktenReproRecording, parseTaktenRepro } from "./reproExport";
+import { resolveEntityByKey } from "./entityRef";
 import { PlaySession, transitionPlayLifecycle, type PlayRunLifecycle } from "./session";
 import { FakeServicesControl, fakeServices, Login } from "./sandboxDeps";
+import { createSandboxDbBridge } from "./sandboxDevtools";
 import { PlayRuntimeError } from "../userError";
 import { spawnedName } from "./spawned";
 import { Timeline } from "./timeline";
+import { playEvents } from "./replayEvents";
 
 const LAMPWRIGHT = resolve(import.meta.dir, "../../../../../../examples/lampwright");
 const LAMPWRIGHT_MAIN: string = resolve(LAMPWRIGHT, "src/main.ts");
@@ -176,6 +185,7 @@ test("debug recording reads the clock a fixed number of times a frame and keeps 
 
 async function createHeadlessPlayHarness(
   options: {
+    readonly actions?: Actions;
     readonly throwAtStepThreshold?: number;
     readonly delayStepMs?: number;
     readonly throwOnFrame?: () => boolean;
@@ -184,8 +194,14 @@ async function createHeadlessPlayHarness(
     readonly seekHookTimeoutMs?: number;
   } = {},
 ) {
-  const Config = defineComponent("Config", { threshold: i32(options.throwAtStepThreshold ?? 0) });
-  const registry = new ComponentRegistry().register(Transform2D).register(Config);
+  const Config = defineComponent("Config", {
+    threshold: i32(options.throwAtStepThreshold ?? 0),
+    hits: i32(0),
+    total: i32(0),
+  });
+  const registry = new ComponentRegistry().register(Transform2D).register(Config, {
+    fields: { hits: { state: true, debug: true }, total: { role: "derived" } },
+  });
   const documents = new Map([
     [
       "a.scene",
@@ -213,7 +229,7 @@ async function createHeadlessPlayHarness(
   const basePlatform = headlessForTests({}, scope);
   const sandboxed = wrapPlatformWithSandbox(basePlatform, { storage, fileStore, clipboard });
   const timeline = new Timeline({
-    inputs: [],
+    inputs: options.actions ? [options.actions.resource] : [],
     contentHash: "h1",
     codeHash: "h2",
     ...(options.steadyCheckpoints ? { checkpoints: { now: () => 0 } } : {}),
@@ -228,8 +244,9 @@ async function createHeadlessPlayHarness(
     .use(transformPlugin)
     .use(assetsPlugin)
     .use(fakeServices())
-    .component(Config)
-    .beforeStep("input.sample", () => () => {});
+    .component(Config);
+  if (options.actions) builder.use(inputPlugin(options.actions, basePlatform.input));
+  else builder.beforeStep("input.sample", () => () => {});
 
   for (const plugin of timeline.plugins) builder.use(plugin);
 
@@ -270,12 +287,12 @@ async function createHeadlessPlayHarness(
         }
       });
     })
-    .frame("gameplay.sideEffect", (app) => () => {
+    .frame("gameplay.sideEffect", () => () => {
       gameplayFrameCalls++;
       if (options.throwOnFrame?.()) {
         throw new Error("frame callback failed");
       }
-      Effect.runSync(app.get(Platform).storage.set("side-effect", String(gameplayFrameCalls)));
+      Effect.runSync(storage.set("side-effect", String(gameplayFrameCalls)));
     })
     .presentationFrame("viewport.gizmo", () => ({ alpha }) => {
       presentationFrameCalls++;
@@ -324,7 +341,9 @@ async function createHeadlessPlayHarness(
 
   return {
     run,
+    input: basePlatform.input,
     app,
+    scope,
     storage,
     reported,
     initialDoc,
@@ -335,6 +354,669 @@ async function createHeadlessPlayHarness(
 }
 
 describe("PlayRun runtime contracts", () => {
+  test("the input track follows recorded actions through import, seek, takeover and restore", async () => {
+    const actions = defineActions({
+      jump: button({ keys: ["Space"] }),
+      move: vector({ left: ["KeyA"], right: ["KeyD"] }),
+    });
+    const source = await createHeadlessPlayHarness({ actions });
+    const copy = await createHeadlessPlayHarness({ actions });
+    try {
+      const { run, input } = source;
+      run.pause();
+      expect(run.state.state.initialScene).toBe("a.scene");
+      run.stepOnce();
+      input.emit({ type: "keydown", code: "KeyD" });
+      run.stepBy(3);
+      input.emit({ type: "keyup", code: "KeyD" });
+      run.stepOnce();
+      input.emit({ type: "keydown", code: "Space" });
+      input.emit({ type: "keyup", code: "Space" });
+      run.stepBy(2);
+      const spans = [
+        { first: 2, end: 4, label: "move (1, 0)" },
+        { first: 6, end: 6, label: "jump" },
+      ];
+      expect(run.state.state.inputSpans).toEqual(spans);
+      run.seek(1);
+      const { bundle } = run.exportRepro();
+      await copy.run.importReproRecording(bundle, decodeTaktenReproRecording(bundle));
+      expect(copy.run.state.state.inputSpans).toEqual(spans);
+      copy.run.seek(3);
+      copy.run.takeOver();
+      copy.input.emit({ type: "keydown", code: "KeyA" });
+      copy.run.stepBy(2);
+      expect(copy.run.state.state.inputSpans).toEqual([
+        { first: 2, end: 3, label: "move (1, 0)" },
+        { first: 4, end: 5, label: "move (-1, 0)" },
+      ]);
+      copy.run.returnToOriginal();
+      expect(copy.run.state.state.inputSpans).toEqual(spans);
+    } finally {
+      source.run.dispose();
+      copy.run.dispose();
+    }
+  });
+
+  test("a divergent import has no writable tail and only an earlier verified frame permits takeover", async () => {
+    const h = await createHeadlessPlayHarness({ steadyCheckpoints: true });
+    try {
+      h.run.pause();
+      for (let i = 0; i < 80; i++) h.run.stepOnce();
+      h.run.seek(70);
+      const { bundle } = h.run.exportRepro();
+      const recorded = decodeTaktenReproRecording(bundle);
+      const steps = recorded.steps.map((step, i) =>
+        i === 50 ? { ...step, hash: step.hash ^ 1 } : step,
+      );
+      await h.run.importReproRecording(bundle, { ...recorded, steps });
+      expect(h.run.state.state.playback.phase).toBe("diverged");
+      expect(h.run.state.state.playback.canReturnLive).toBeFalse();
+      h.run.stepBy(10);
+      expect(h.run.timeline.step).toBe(70);
+      h.run.takeOver();
+      h.run.returnToLive();
+      expect(h.run.timeline.step).toBe(70);
+      expect(h.run.timeline.end).toBe(80);
+      expect(h.run.state.state.playback.canTakeOver).toBeFalse();
+      h.run.seek(30);
+      expect(h.run.state.state.divergedAt).toBe(51);
+      expect(playEvents(h.run, "mismatch")).toMatchObject([{ step: 51, target: 51 }]);
+      expect(h.run.state.state.playback.canTakeOver).toBeTrue();
+    } finally {
+      h.run.dispose();
+    }
+  });
+
+  test("a rejected initial hierarchy change preserves the paused world, cursor and source", async () => {
+    const { run, app } = await createHeadlessPlayHarness();
+    try {
+      run.pause();
+      run.stepBy(8);
+      run.seek(3);
+      const before = app.world.stateHash();
+      expect(() =>
+        run.edits.createInitialEntity({
+          file: "a.scene",
+          entity: "child",
+          parent: "missing",
+          components: { Transform2D: {} },
+        }),
+      ).toThrow(/missing/);
+      expect(run.timeline.step).toBe(3);
+      expect(app.world.stateHash()).toBe(before);
+      expect(run.timeline.inAttempt).toBeFalse();
+      expect(run.timeline.initialEntityOps()).toEqual([]);
+      run.seek(8);
+      expect(run.timeline.step).toBe(8);
+    } finally {
+      run.dispose();
+    }
+  });
+
+  test("editing the initial hierarchy after a live step override preserves recorded input", async () => {
+    const { run } = await createHeadlessPlayHarness();
+    try {
+      run.pause();
+      run.stepBy(8);
+      run.setEditScope("step-override");
+      run.edits.set([{ entity: "hero", component: "Transform2D", fields: { y: 42 } }]);
+      run.edits.createInitialEntity({
+        file: "a.scene",
+        entity: "child",
+        parent: "hero",
+        components: { Transform2D: {} },
+      });
+      expect(run.timeline.step).toBe(8);
+      expect(run.exportRepro().bundle.masterInputs.stepCount).toBe(8);
+      run.edits.deleteInitialEntity({ file: "a.scene", entity: "hero" });
+      expect(run.timeline.end).toBe(8);
+    } finally {
+      run.dispose();
+    }
+  });
+
+  test("deleting an edited subtree removes its initial and step overrides from the exported attempt", async () => {
+    const source = await createHeadlessPlayHarness();
+    const copy = await createHeadlessPlayHarness();
+    try {
+      const { run } = source;
+      run.pause();
+      run.stepBy(8);
+      run.seek(4);
+      run.edits.createInitialEntity({
+        file: "a.scene",
+        entity: "child",
+        parent: "hero",
+        components: { Transform2D: {} },
+      });
+      run.edits.set([{ entity: "child", component: "Transform2D", fields: { x: 321 } }]);
+      run.setEditScope("step-override");
+      run.edits.set(
+        ["hero", "child"].map((entity) => ({
+          entity,
+          component: "Transform2D",
+          fields: { y: 42 },
+        })),
+      );
+      const imported = run.exportRepro().bundle;
+      await copy.run.importReproRecording(imported, decodeTaktenReproRecording(imported));
+      copy.run.edits.deleteInitialEntity({ file: "a.scene", entity: "hero" });
+      const exported = copy.run.exportRepro().bundle;
+      expect(exported.initialScenePatch.entityOps).toEqual([
+        { kind: "delete", file: "a.scene", entity: "hero" },
+      ]);
+      expect(exported.stepOverrides).toEqual([]);
+      expect(exported.initialScenePatch.fieldEdits).toEqual([]);
+      copy.run.returnToOriginal();
+      expect(copy.run.exportRepro().bundle.stepOverrides).toEqual(imported.stepOverrides);
+      run.edits.deleteInitialEntity({ file: "a.scene", entity: "hero" });
+      const { bundle } = run.exportRepro();
+      expect(bundle.initialScenePatch.fieldEdits).toEqual([]);
+      expect(bundle.stepOverrides).toEqual([]);
+      expect(run.edits.canUndo).toBeFalse();
+      expect(bundle.initialScenePatch).toEqual(exported.initialScenePatch);
+      const fresh = await createHeadlessPlayHarness();
+      try {
+        const result = await fresh.run.verifyImport(
+          exported,
+          decodeTaktenReproRecording(exported),
+          new AbortController().signal,
+        );
+        expect(result.verdict).toBe("verified");
+      } finally {
+        fresh.run.dispose();
+      }
+    } finally {
+      source.run.dispose();
+      copy.run.dispose();
+    }
+  });
+
+  test("an imported creation keeps its edits across slot changes and can be removed independently", async () => {
+    const source = await createHeadlessPlayHarness();
+    const copy = await createHeadlessPlayHarness();
+    const fresh = await createHeadlessPlayHarness();
+    try {
+      const run = source.run;
+      run.pause();
+      run.stepBy(8);
+      run.seek(4);
+      run.edits.createInitialEntity({
+        file: "a.scene",
+        entity: "lamp",
+        components: { Transform2D: {} },
+      });
+      run.edits.set([{ entity: "lamp", component: "Transform2D", fields: { x: 321 } }]);
+      run.setEditScope("step-override");
+      run.edits.set([{ entity: "lamp", component: "Transform2D", fields: { y: 42 } }]);
+      const original = run.exportRepro().bundle;
+      await copy.run.importReproRecording(original, decodeTaktenReproRecording(original));
+      copy.run.timeline.setGhostWatchedEntities(["lamp"]);
+      copy.run.edits.deleteInitialEntity({ file: "a.scene", entity: "lamp" });
+      expect(copy.run.timeline.ghostTrajectory()?.tracks[0]?.points).toContainEqual(
+        expect.objectContaining({ step: 4, x: 321, y: 42 }),
+      );
+      expect(copy.run.timeline.divergence).toBeNull();
+      expect(copy.run.writeBackRestriction()).toBeNull();
+      expect(copy.run.exportRepro().bundle.initialScenePatch.entityOps).toEqual([]);
+      copy.run.returnToOriginal();
+      expect(copy.run.exportRepro().bundle.stepOverrides).toEqual(original.stepOverrides);
+      copy.run.edits.deleteInitialEntity({ file: "a.scene", entity: "hero" });
+      const exported = copy.run.exportRepro().bundle;
+      const recording = decodeTaktenReproRecording(exported);
+      const result = await fresh.run.verifyImport(
+        exported,
+        recording,
+        new AbortController().signal,
+      );
+      expect(result.verdict).toBe("verified");
+      await fresh.run.importReproRecording(exported, recording);
+      const before = fresh.app.world.stateHash();
+      expect(() =>
+        fresh.run.edits.createInitialEntity({
+          file: "a.scene",
+          entity: "hero",
+          components: { Transform2D: {} },
+        }),
+      ).toThrow(/reused lifetime/);
+      expect(fresh.app.world.stateHash()).toBe(before);
+    } finally {
+      source.run.dispose();
+      copy.run.dispose();
+      fresh.run.dispose();
+    }
+  });
+
+  test("exporting mid-edit verifies the unseen suffix and uses lifetimes after slot changes", async () => {
+    const source = await createHeadlessPlayHarness();
+    const copy = await createHeadlessPlayHarness();
+    try {
+      const { run } = source;
+      run.pause();
+      for (let i = 0; i < 12; i++) run.stepOnce();
+      run.seek(5);
+      run.edits.createInitialEntity({
+        file: "a.scene",
+        entity: "lamp",
+        components: { Transform2D: {} },
+      });
+      run.edits.set([{ entity: "lamp", component: "Transform2D", fields: { x: 321 } }]);
+      run.setEditScope("step-override");
+      run.edits.set([{ entity: "lamp", component: "Transform2D", fields: { y: 42 } }]);
+      run.edits.deleteInitialEntity({ file: "a.scene", entity: "hero" });
+      const before = source.app.world.stateHash();
+      const { bundle } = run.exportRepro();
+      expect(run.timeline.step).toBe(5);
+      expect(source.app.world.stateHash()).toBe(before);
+      expect(bundle.evidence.hashes).toHaveLength(13);
+      const recording = decodeTaktenReproRecording(bundle);
+      const result = await copy.run.verifyImport(bundle, recording, new AbortController().signal);
+      expect(result).toMatchObject({ verdict: "verified", checked: { from: 0, through: 12 } });
+      run.seek(12);
+      expect(result.finalHash).toBe(source.app.world.stateHash());
+    } finally {
+      source.run.dispose();
+      copy.run.dispose();
+    }
+  });
+
+  test("a re-export preserves the omitted suffix and explicit gaps", async () => {
+    const source = await createHeadlessPlayHarness();
+    const copy = await createHeadlessPlayHarness();
+    try {
+      source.run.pause();
+      source.run.stepBy(6);
+      source.run.seek(2);
+      const original = source.run.exportRepro().bundle;
+      const gap = { step: 5, reason: "missing service observation" };
+      const imported = {
+        ...original,
+        originalEndStep: 12,
+        truncation: ["suffix" as const],
+        masterInputs: { ...original.masterInputs, truncated: true },
+        evidence: { ...original.evidence, gaps: [gap] },
+      };
+      await copy.run.importReproRecording(imported, decodeTaktenReproRecording(imported));
+      const exported = copy.run.exportRepro().bundle;
+      expect(exported.originalEndStep).toBe(12);
+      expect(exported.truncation).toEqual(["suffix"]);
+      copy.run.edits.set([{ entity: "hero", component: "Transform2D", fields: { x: 321 } }]);
+      copy.run.seek(6);
+      expect(copy.run.writeBackRestriction()).toContain(gap.reason);
+      expect(copy.run.exportRepro().bundle.evidence.gaps).toContainEqual(gap);
+    } finally {
+      source.run.dispose();
+      copy.run.dispose();
+    }
+  });
+
+  test("a fault beyond the exported cursor belongs to the artifact, not the paused session", async () => {
+    const source = await createHeadlessPlayHarness();
+    const copy = await createHeadlessPlayHarness();
+    try {
+      const { run } = source;
+      run.pause();
+      run.stepBy(12);
+      run.seek(3);
+      run.edits.set([{ entity: "hero", component: "Config", fields: { threshold: 6 } }]);
+      const { bundle } = run.exportRepro();
+      expect(bundle.diagnostics.fault).toMatchObject({ step: 7, restoredStep: 6 });
+      expect(run.timeline.step).toBe(3);
+      expect(run.timeline.fault).toBeNull();
+      const recording = decodeTaktenReproRecording(bundle);
+      const result = await copy.run.verifyImport(bundle, recording, new AbortController().signal);
+      expect(result.verdict).toBe("reproduced-fault");
+      await copy.run.importReproRecording(bundle, recording);
+      copy.run.edits.set([{ entity: "hero", component: "Config", fields: { threshold: 99 } }]);
+      copy.run.seek(12);
+      expect(copy.run.writeBackRestriction()).toBeNull();
+      const fixed = copy.run.exportRepro().bundle;
+      expect(fixed.diagnostics.fault).toBeNull();
+      expect(fixed.evidence.gaps).toEqual([]);
+      const fresh = await createHeadlessPlayHarness();
+      try {
+        const healed = await fresh.run.verifyImport(
+          fixed,
+          decodeTaktenReproRecording(fixed),
+          new AbortController().signal,
+        );
+        expect(healed).toMatchObject({ verdict: "verified", checked: { from: 0, through: 12 } });
+      } finally {
+        fresh.run.dispose();
+      }
+    } finally {
+      source.run.dispose();
+      copy.run.dispose();
+    }
+  });
+
+  test("an exported attempt reopens with its hierarchy, effective hashes and step-local storage", async () => {
+    const source = await createHeadlessPlayHarness();
+    const copy = await createHeadlessPlayHarness();
+    try {
+      const { run } = source;
+      run.pause();
+      for (let i = 0; i < 71; i++) {
+        if (i === 20) source.storage.apply!(new Map([["choice", { from: null, to: "door" }]]));
+        run.stepOnce();
+      }
+      run.seek(12);
+      for (const entity of ["parent", "child"]) {
+        run.edits.createInitialEntity({
+          file: "a.scene",
+          entity,
+          components: { Transform2D: { x: 2 } },
+          ...(entity === "child" && { parent: "parent" }),
+        });
+      }
+      run.edits.set([{ entity: "hero", component: "Transform2D", fields: { x: 321 } }]);
+      run.setEditScope("step-override");
+      run.edits.set([{ entity: "hero", component: "Transform2D", fields: { y: 42 } }]);
+      run.seek(71);
+      const endHash = source.app.world.stateHash();
+      run.seek(66);
+      const bundle = parseTaktenRepro(run.exportRepro().json);
+      const recording = decodeTaktenReproRecording(bundle);
+      const result = await copy.run.verifyImport(bundle, recording, new AbortController().signal);
+      expect(result).toMatchObject({
+        verdict: "verified",
+        checked: { from: 0, through: 71 },
+        finalHash: endHash,
+      });
+      expect(await copy.run.importReproRecording(bundle, recording)).toBeNull();
+      expect(copy.run.timeline.step).toBe(66);
+      expect(copy.app.world.stateHash()).toBe(source.app.world.stateHash());
+      expect(copy.run.timeline.overrideSteps()).toEqual([12]);
+      for (const step of [0, 11, 12, 19, 20, 71, 12, 0, 71]) {
+        copy.run.seek(step);
+        const world = copy.app.world;
+        expect(copy.run.state.state.playback.restriction).toBeNull();
+        const hero = sceneEntity(world, "hero")!;
+        expect(world.getField(hero, Transform2D, "x")).toBe(321);
+        expect(world.getField(hero, Transform2D, "y")).toBe(step < 12 ? 0 : 42);
+        expect(resolveEntityByKey(world, "child")).toBeDefined();
+        expect(copy.storage.entries().get("choice")).toBe(step < 20 ? undefined : "door");
+        if (step === 71) expect(world.stateHash()).toBe(endHash);
+      }
+      expect(copy.run.timeline.firstDivergence).toBeNull();
+      copy.run.seek(11);
+      copy.run.takeOver();
+      copy.run.pause();
+      copy.run.stepOnce();
+      expect(copy.run.timeline.overrideSteps()).toEqual([]);
+      expect(parseTaktenRepro(copy.run.exportRepro().json).stepOverrides).toEqual([]);
+      copy.run.returnToOriginal();
+      copy.run.seek(71);
+      expect(copy.app.world.stateHash()).toBe(endHash);
+      run.returnToOriginal();
+      expect(resolveEntityByKey(source.app.world, "child")).toBeUndefined();
+    } finally {
+      copy.run.dispose();
+      source.run.dispose();
+    }
+  });
+
+  test("import enforces role permissions through the last step even when the cursor is earlier", async () => {
+    const source = await createHeadlessPlayHarness();
+    const candidate = await createHeadlessPlayHarness();
+    try {
+      source.run.pause();
+      source.run.stepBy(4);
+      source.run.seek(2);
+      source.run.setEditScope("step-override");
+      source.run.edits.set([{ entity: "hero", component: "Config", fields: { hits: 7 } }]);
+      source.run.seek(4);
+      source.run.seek(1);
+      const { bundle } = source.run.exportRepro();
+      const recording = decodeTaktenReproRecording(bundle);
+      const verify = (edited: typeof bundle) =>
+        candidate.run.verifyImport(edited, recording, new AbortController().signal);
+      const patch = bundle.stepOverrides[0]!;
+      expect(patch.field).toBe("hits");
+      await expect(
+        verify({ ...bundle, stepOverrides: [{ ...patch, field: "total" }] }),
+      ).rejects.toThrow(/Config.total.*derived/);
+    } finally {
+      candidate.run.dispose();
+      source.run.dispose();
+    }
+  });
+
+  test("editing history recomputes the attempt without changing the source or promoting a step", async () => {
+    const { run, app } = await createHeadlessPlayHarness();
+    try {
+      run.pause();
+      for (let step = 0; step < 80; step++) run.stepOnce();
+      const original = run.timeline.masterRecording();
+      const endHash = app.world.stateHash();
+      run.seek(30);
+      const cursorHash = app.world.stateHash();
+      run.edits.set([{ entity: "hero", component: "Transform2D", fields: { x: 321 } }]);
+      expect(run.state.state.playback.source).toBe("attempt");
+      expect(run.timeline.end).toBe(80);
+      run.setEditScope("step-override");
+      run.edits.set([{ entity: "hero", component: "Transform2D", fields: { x: 600 } }]);
+      const x = () => app.world.getField(sceneEntity(app.world, "hero")!, Transform2D, "x");
+      run.seek(29);
+      expect(x()).toBe(321);
+      run.seek(30);
+      expect(x()).toBe(600);
+      const evidence = run.timeline.exportReproHistory();
+      expect(evidence.selection).toBe("attempt");
+      expect(evidence.hashes[30]).toBe(app.world.stateHash());
+      expect(evidence.hashes).toHaveLength(81);
+      expect(run.timeline.step).toBe(30);
+      run.seek(80);
+      const complete = run.timeline.exportReproHistory();
+      expect(complete.hashes).toHaveLength(81);
+      expect(complete.hashes[80]).toBe(app.world.stateHash());
+      run.returnToOriginal();
+      expect(app.world.stateHash()).toBe(cursorHash);
+      expect(run.timeline.masterRecording()).toEqual(original);
+      expect(run.timeline.overrideSteps()).toEqual([]);
+      expect(run.timeline.exportReproHistory().selection).toBe("original");
+      expect(run.edits.canUndo).toBeFalse();
+      run.returnToLive();
+      expect(app.world.stateHash()).toBe(endHash);
+    } finally {
+      run.dispose();
+    }
+  });
+
+  test("the first rewind to zero follows the real sandbox and retries a lost acknowledgement with a fresh epoch", async () => {
+    const h = await createHeadlessPlayHarness();
+    const scope = Scope.makeUnsafe();
+    try {
+      const server = await Effect.runPromise(createSandboxServer().pipe(Scope.provide(scope)));
+      const bridge = createSandboxDbBridge({
+        postControl: (command) => Effect.runPromise(server.control(command)),
+      });
+      const initial = await bridge.resetRun("first", 1, h.app.timelineEpoch);
+      const followed: number[][] = [];
+      let loseReply = false;
+      h.run.registerSeekHook(async ({ targetStep, deltaSteps, timelineEpoch, signal }) => {
+        followed.push([targetStep, deltaSteps, timelineEpoch]);
+        await bridge.restoreForSeek(targetStep, timelineEpoch, signal);
+        if (loseReply) throw new Error("lost reply");
+      });
+      h.run.pause();
+      h.app.stepN(10);
+      h.run.seek(0);
+      h.run.stepOnce();
+      expect(h.app.stepIndex).toBe(0);
+      await h.run.whenSeekReady();
+      expect(followed).toEqual([[0, -10, 1]]);
+      expect(server.currentEpoch()).toBe(1);
+      h.run.stepFrame(0);
+      expect(h.app.stepIndex).toBe(1);
+      const stale = await Effect.runPromise(
+        Effect.flip(
+          server.control({ _tag: "RestoreCheckpoint", dbCheckpointId: initial, nextEpoch: 1 }),
+        ),
+      );
+      expect(stale).toBeInstanceOf(StaleTimelineEpochError);
+
+      loseReply = true;
+      h.run.seek(0);
+      h.run.stepOnce();
+      h.run.stepOnce();
+      await h.run.whenSeekReady();
+      expect(String(h.run.state.state.sandboxError)).toContain("lost reply");
+      expect(server.currentEpoch()).toBe(2);
+      loseReply = false;
+      h.run.stepOnce();
+      await h.run.whenSeekReady();
+      expect(followed.at(-1)).toEqual([0, 0, 3]);
+      expect(server.currentEpoch()).toBe(3);
+      h.run.stepFrame(0);
+      expect(h.app.stepIndex).toBe(1);
+      expect(h.run.state.state.sandboxError).toBeNull();
+
+      await bridge.resetRun("replacement", 1, 0);
+      const expired = await Effect.runPromise(
+        Effect.flip(
+          server.control({ _tag: "RestoreCheckpoint", dbCheckpointId: initial, nextEpoch: 4 }),
+        ),
+      );
+      expect(expired).toBeInstanceOf(UnknownCheckpointError);
+      expect(server.currentEpoch()).toBe(0);
+      expect(await bridge.restoreForSeek(0, 1)).toBe(true);
+    } finally {
+      h.run.dispose();
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+    }
+  });
+
+  test("an attempt keeps its own suffix and returns to the original cursor, storage and live tail", async () => {
+    const { run, storage, app } = await createHeadlessPlayHarness();
+    try {
+      run.pause();
+      for (let step = 0; step < 153; step++) {
+        if (step === 70) Effect.runSync(storage.set("choice", "original"));
+        run.stepOnce();
+      }
+      const source = run.timeline.masterRecording();
+      const endHash = app.world.stateHash();
+      run.seek(49);
+      const cursorHash = app.world.stateHash();
+      expect(run.state.state.playback.canTakeOver).toBeTrue();
+      run.takeOver();
+      run.pause();
+      Effect.runSync(storage.set("choice", "attempt"));
+      for (let i = 0; i < 5; i++) run.stepOnce();
+      expect([run.timeline.step, run.timeline.end]).toEqual([54, 54]);
+      expect(run.state.state.playback.source).toBe("attempt");
+      run.returnToOriginal();
+      expect(run.state.state.playback.phase).toBe("history");
+      expect(run.timeline.step).toBe(49);
+      expect(app.world.stateHash()).toBe(cursorHash);
+      expect(storage.entries().has("choice")).toBeFalse();
+      expect(run.timeline.masterRecording()).toEqual(source);
+      run.seek(90);
+      expect(storage.entries().get("choice")).toBe("original");
+      run.returnToLive();
+      expect(run.timeline.step).toBe(153);
+      expect(app.world.stateHash()).toBe(endHash);
+      run.stepOnce();
+      expect(run.timeline.end).toBe(154);
+    } finally {
+      run.dispose();
+    }
+  });
+
+  test("relative steps settle the latest request from 153 to 8 before moving", async () => {
+    for (const [delta, expected] of [
+      [-1, 7],
+      [1, 9],
+      [10, 18],
+      [-10, 0],
+    ] as const) {
+      const h = await createHeadlessPlayHarness();
+      try {
+        h.run.pause();
+        h.app.stepN(153);
+        h.run.requestSeek(8);
+        expect(h.run.stepBy(delta)).toBeNull();
+        expect(h.run.timeline.step).toBe(expected);
+        expect(h.run.state.state.step).toBe(expected);
+        expect(h.run.timeline.end).toBe(153);
+        h.run.stepBy(200);
+        h.run.stepOnce();
+        expect(h.run.timeline.step).toBe(153);
+      } finally {
+        h.run.dispose();
+      }
+    }
+  });
+
+  test("a sliced drag settles once at the replacement target with the full displacement", async () => {
+    const h = await createHeadlessPlayHarness({ steadyCheckpoints: true });
+    const originalNow = performance.now;
+    let clock = originalNow.call(performance);
+    try {
+      h.run.pause();
+      h.app.stepN(153);
+      const follows: number[][] = [];
+      h.run.registerSeekHook(({ targetStep, deltaSteps }) => {
+        follows.push([targetStep, deltaSteps]);
+      });
+      performance.now = () => clock;
+      h.app.onAfterStep(() => {
+        clock += 7;
+      });
+      const before = h.liveUpdates();
+      h.run.beginScrub();
+      h.run.requestSeek(80);
+      h.run.stepFrame(0);
+      expect(h.run.timeline.step).toBeLessThan(80);
+      expect(h.run.timeline.step).toBeGreaterThanOrEqual(60);
+      h.run.requestSeek(12);
+      h.run.endScrub();
+      for (let i = 0; i < 12 && h.run.timeline.step !== 12; i++) h.run.stepFrame(0);
+      expect(h.run.timeline.step).toBe(12);
+      expect(h.liveUpdates()).toBe(before + 1);
+      expect(follows).toEqual([[12, -141]]);
+      await h.run.whenSeekReady();
+    } finally {
+      performance.now = originalNow;
+      h.run.dispose();
+    }
+  });
+
+  test("watching a suffix twice preserves the original inputs and never advances beyond its end", async () => {
+    const h = await createHeadlessPlayHarness();
+    const { run, app } = h;
+    try {
+      run.pause();
+      for (let step = 0; step < 153; step++) run.stepOnce();
+      const original = run.timeline.masterRecording();
+      const lastHash = app.world.stateHash();
+      for (const speed of [1, 2]) {
+        run.seek(49);
+        run.resume();
+        expect(run.timeline.end).toBe(153);
+        for (let frame = 0; frame < 105 && run.state.state.mode === "running"; frame++) {
+          run.stepFrame(speed * app.stepDt);
+        }
+        expect(run.state.state.mode).toBe("paused");
+        expect(run.timeline.step).toBe(153);
+        expect(app.world.stateHash()).toBe(lastHash);
+        expect(run.timeline.masterRecording()).toEqual(original);
+        expect(h.counts().gameplayFrameCalls).toBe(0);
+      }
+      run.seek(149);
+      run.stepBy(10);
+      run.stepOnce();
+      expect([run.timeline.step, run.timeline.end]).toEqual([153, 153]);
+      expect(run.state.state.playback.canStepForward).toBeFalse();
+      run.resume();
+      expect(run.timeline.step).toBe(0);
+    } finally {
+      run.dispose();
+    }
+  });
+
   test("R-2 / Memo #4 / R-7 / R-9: paused_idle executes 0 steps and 0 gameplay callbacks while keeping alpha=1 & pinned assets", async () => {
     const h = await createHeadlessPlayHarness();
     try {
@@ -369,7 +1051,9 @@ describe("PlayRun runtime contracts", () => {
       expect(h.alphas().every((a) => a === 1)).toBe(true);
 
       // F10 single-step switches to stepping_once without running gameplay callbacks.
-      h.run.stepOnce();
+      expect(h.run.state.state.fault?.error).toBeUndefined();
+      expect(h.run.state.state.playback.phase).toBe("live-paused");
+      expect(h.run.stepOnce()).toBeNull();
       expect(h.run.timeline.step).toBe(stepsWhileRunning + 1);
       expect(h.counts().gameplayFrameCalls).toBe(1);
     } finally {
@@ -418,9 +1102,10 @@ describe("PlayRun runtime contracts", () => {
       expect(h.run.state.state.lifecycle.kind).toBe("paused");
       expect(h.run.state.state.fault).toBeNull();
       expect(h.storage.entries().has("step2")).toBe(false);
+      expect(playEvents(h.run, "fault")).toMatchObject([{ step: 5, target: 4, kind: "fault" }]);
 
-      // Trigger fault during live stepFrame(dt) up through step 5 as well.
-      h.run.resume();
+      // Only a takeover can run past the recorded boundary into the failed step.
+      h.run.takeOver();
       h.run.stepFrame(0.15);
       expect(h.run.state.state.lifecycle.kind).toBe("faulted");
       expect(h.run.state.state.fault?.restoredStep).toBe(4);
@@ -735,7 +1420,7 @@ describe("PlayRun runtime contracts", () => {
       expect(h.run.state.state.lifecycle.kind).toBe("scrub-slice");
       h.run.resume();
       expect(h.run.state.state.lifecycle.kind).toBe("running");
-      expect([h.run.timeline.step, h.run.timeline.end]).toEqual([14, 14]);
+      expect([h.run.timeline.step, h.run.timeline.end]).toEqual([14, 20]);
     } finally {
       h.run.dispose();
     }
@@ -830,11 +1515,15 @@ describe("PlayRun runtime contracts", () => {
       h.run.seek(5);
       expect(h.run.state.state.divergedAt).toBeNull();
       h.run.seek(15);
-      expect(h.run.state.state.divergedAt).toBe(10);
+      expect(h.run.state.state.divergedAt).toBe(11);
       expect(h.app.world.stateHash()).not.toBe(paused);
 
       h.run.resume();
-      expect(h.run.state.state.divergedAt).toBeNull();
+      h.run.takeOver();
+      expect(h.run.timeline.step).toBe(15);
+      expect(h.run.state.state.playback.phase).toBe("diverged");
+      h.run.returnToLive();
+      expect(h.run.state.state.divergedAt).toBe(11);
       expect([h.run.timeline.step, h.run.timeline.end]).toEqual([20, 20]);
       expect(h.app.world.stateHash()).toBe(paused);
     } finally {
@@ -858,7 +1547,7 @@ describe("PlayRun runtime contracts", () => {
       expect(h.run.seek(10)).toBeNull();
       cannotDraw = false;
       h.run.stepFrame(0);
-      h.run.resume();
+      h.run.returnToLive();
       expect(h.run.state.state.lifecycle.kind).toBe("running");
       expect([h.run.timeline.step, h.run.timeline.end]).toEqual([10, 10]);
     } finally {
@@ -866,7 +1555,7 @@ describe("PlayRun runtime contracts", () => {
     }
   });
 
-  test("resuming on a diverged frame tells the sandbox of the service where the game goes on", async () => {
+  test("returning to live from a diverged frame tells the sandbox of the service where the game goes on", async () => {
     const h = await createHeadlessPlayHarness({ steadyCheckpoints: true });
     try {
       const told: number[] = [];
@@ -882,7 +1571,8 @@ describe("PlayRun runtime contracts", () => {
 
       h.run.seek(15);
       expect(told.at(-1)).toBe(15);
-      h.run.resume();
+      await h.run.whenSeekReady();
+      h.run.returnToLive();
       expect(h.run.timeline.step).toBe(20);
       expect(told.at(-1)).toBe(20);
     } finally {
@@ -915,12 +1605,45 @@ describe("PlayRun runtime contracts", () => {
 
       // A drag that does not get before the fault leaves it as it is.
       await h.run.whenSeekReady();
-      for (let i = 0; i < 7; i++) h.run.stepOnce();
+      h.run.returnToLive();
+      await h.run.whenSeekReady();
+      h.run.stepOnce();
       expect(h.run.state.state.lifecycle.kind).toBe("faulted");
       h.run.beginScrub();
       h.run.requestSeek(9);
       h.run.endScrub();
       expect(h.run.state.state.lifecycle.kind).toBe("faulted");
+    } finally {
+      h.run.dispose();
+    }
+  });
+
+  test("a replaced target cancels its follow immediately and a late reply cannot unlock the next step", async () => {
+    const h = await createHeadlessPlayHarness();
+    try {
+      h.run.pause();
+      h.app.stepN(153);
+      const requests: { signal: AbortSignal; release: () => void }[] = [];
+      h.run.registerSeekHook(
+        ({ signal }) => new Promise<void>((release) => requests.push({ signal, release })),
+      );
+      h.run.seek(80);
+      h.run.stepOnce();
+      h.run.requestSeek(12);
+      expect(requests[0]?.signal.aborted).toBe(true);
+      const ready = h.run.whenSeekReady();
+      h.run.stepOnce();
+      expect(requests).toHaveLength(2);
+      requests[0]!.release();
+      await Promise.resolve();
+      h.run.stepFrame(0.1);
+      expect(h.app.stepIndex).toBe(12);
+      expect(h.counts().gameplayFrameCalls).toBe(0);
+      expect(h.run.state.state.playback.phase).toBe("waiting");
+      requests[1]!.release();
+      await ready;
+      h.run.stepFrame(0);
+      expect(h.app.stepIndex).toBe(13);
     } finally {
       h.run.dispose();
     }
@@ -984,7 +1707,8 @@ describe("PlayRun runtime contracts", () => {
       await h.run.whenSeekReady();
       h.run.stepFrame(0.05);
       expect(h.run.timeline.step).toBeGreaterThan(5);
-      expect(h.counts().gameplayFrameCalls).toBeGreaterThan(gameplayFrames);
+      expect(h.counts().gameplayFrameCalls).toBe(gameplayFrames);
+      expect(h.run.state.state.playback.phase).toBe("replaying");
     } finally {
       h.run.dispose();
     }
@@ -1038,11 +1762,14 @@ describe("PlayRun runtime contracts", () => {
         return answer === "hang" ? new Promise<void>(() => {}) : undefined;
       });
       const reason = () => String(h.run.state.state.sandboxError);
-      const settled = () => new Promise((resolve) => setTimeout(resolve, 60));
       h.run.pause();
       for (let i = 0; i < 10; i++) h.run.stepOnce();
       h.run.seek(5);
-      await settled();
+      h.run.stepOnce();
+      h.run.stepOnce();
+      expect(signals).toHaveLength(1);
+      const firstEpoch = h.app.timelineEpoch;
+      await h.run.whenSeekReady();
       // No step of the game failed: the run rests, it is not faulted, and the request was told to give up.
       expect([h.run.state.state.lifecycle.kind, h.run.timeline.step]).toEqual(["paused", 5]);
       expect(reason()).toContain("did not follow the jump to step 5 within 20 ms");
@@ -1052,6 +1779,7 @@ describe("PlayRun runtime contracts", () => {
       answer = "refuse";
       expect(h.run.stepOnce()).toBeNull();
       await h.run.whenSeekReady();
+      expect(h.app.timelineEpoch).toBeGreaterThan(firstEpoch);
       h.run.stepFrame(0);
       expect(h.run.timeline.step).toBe(5);
       expect(reason()).toContain("unknown checkpoint 7");
@@ -1075,12 +1803,30 @@ describe("PlayRun runtime contracts", () => {
       h.run.seek(2);
       h.run.resume();
       expect(h.run.state.state.mode).toBe("running");
-      await settled();
+      await h.run.whenSeekReady();
       expect([h.run.state.state.mode, h.run.timeline.step]).toEqual(["paused", 2]);
       expect(reason()).toContain("did not follow the jump to step 2");
     } finally {
       h.run.dispose();
     }
+  });
+
+  test("closing the App scope cancels the session's pending restore and releases its samplers", async () => {
+    const h = await createHeadlessPlayHarness();
+    let request: AbortSignal | undefined;
+    h.run.registerSeekHook(({ signal }) => {
+      request = signal;
+      return new Promise<void>(() => {});
+    });
+    h.run.pause();
+    h.app.stepN(3);
+    h.run.seek(0);
+    const ready = h.run.whenSeekReady();
+    await Effect.runPromise(Scope.close(h.scope, Exit.void));
+    expect(request?.aborted).toBe(true);
+    expect(h.run.isDisposed).toBe(true);
+    expect(h.app.stepHookEnabled("scenes.sample")).toBe(true);
+    await ready;
   });
 
   test("a run that was closed hears nothing more of a sandbox that fails late, and its request is called off", async () => {
@@ -1098,10 +1844,14 @@ describe("PlayRun runtime contracts", () => {
     for (let i = 0; i < 10; i++) h.run.stepOnce();
     h.run.seek(5);
     const [reported, revision] = [h.reported.length, h.run.state.state.revision];
+    const ready = h.run.whenSeekReady();
+    h.run.stepOnce();
     h.run.dispose();
     expect(signal.aborted).toBe(true);
     fail(new Error("unknown checkpoint 7"));
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await ready;
+    h.run.stepFrame(0.1);
+    expect(h.run.state.state.step).toBe(5);
     expect([h.reported.length, h.run.state.state.revision]).toEqual([reported, revision]);
     expect(h.run.state.state.sandboxError).toBeNull();
   });
@@ -1422,7 +2172,7 @@ describe("PlayRun runtime contracts", () => {
     const builtArena = buildScene("scenes/arena.scene", { documents: allDocs, registry });
 
     const TitleDef = defineScene({
-      id: "scenes/title.scene",
+      id: "title",
       layout: builtTitle,
       screen: () =>
         Box(
@@ -1435,7 +2185,7 @@ describe("PlayRun runtime contracts", () => {
         ),
     });
     const ArenaDef = defineScene({
-      id: "scenes/arena.scene",
+      id: "arena",
       layout: builtArena,
       screen: () =>
         Box(
@@ -1513,11 +2263,17 @@ describe("PlayRun runtime contracts", () => {
       expect(inspectText(ui.inspect())).toEqual(["Title Screen"]);
 
       // Transition to Arena at step 2.
-      requestScene(app.world, "scenes/arena.scene");
+      requestScene(app.world, ArenaDef);
       session.stepOnce();
       session.stepOnce();
       session.stepFrame(0.5);
       expect(inspectText(ui.inspect())).toEqual(["Arena HUD"]);
+      expect(session.exportRepro().bundle.evidence.transitions).toEqual([
+        { step: 2, file: "arena" },
+      ]);
+      expect(playEvents(session, "transition")).toMatchObject([
+        { step: 2, target: 2, file: "arena" },
+      ]);
 
       // Seek back to step 1 (Title) while paused (dt = 0): zero ghost Arena HUD, Title fully snapped visible.
       expect(session.seek(1)).toBeNull();
@@ -1559,7 +2315,7 @@ describe("PlayRun runtime contracts", () => {
     let sceneCHudBox: UiNode | undefined;
 
     const SceneA = defineScene({
-      id: "scenes/a.scene",
+      id: "a",
       layout: builtA,
       screen: () =>
         Box(
@@ -1572,7 +2328,7 @@ describe("PlayRun runtime contracts", () => {
         ),
     });
     const SceneB = defineScene({
-      id: "scenes/b.scene",
+      id: "b",
       layout: builtB,
       screen: () =>
         Box(
@@ -1585,7 +2341,7 @@ describe("PlayRun runtime contracts", () => {
         ),
     });
     const SceneC = defineScene({
-      id: "scenes/c.scene",
+      id: "c",
       layout: builtC,
       screen: () =>
         Show(
@@ -1620,8 +2376,8 @@ describe("PlayRun runtime contracts", () => {
       .use(uiPlugin({ platform: sandboxed.platform }))
       .beforeStep("input.sample", () => () => {})
       .system("update", "sceneSwitch", (app) => () => {
-        if (app.stepIndex === 1) requestScene(app.world, "scenes/b.scene");
-        if (app.stepIndex === 3) requestScene(app.world, "scenes/c.scene");
+        if (app.stepIndex === 1) requestScene(app.world, SceneB);
+        if (app.stepIndex === 3) requestScene(app.world, SceneC);
       });
     for (const p of timeline.plugins) builder.use(p);
     const app = Effect.runSync(
@@ -1727,7 +2483,7 @@ describe("PlayRun runtime contracts", () => {
       const h2 = await createHeadlessPlayHarness();
       try {
         const rec = decodeTaktenReproRecording(exported.bundle);
-        const fault = h2.run.importReproRecording(exported.bundle, rec);
+        const fault = await h2.run.importReproRecording(exported.bundle, rec);
         expect(fault).toBeNull();
         expect(h2.run.timeline.step).toBe(6);
         expect(h2.run.state.state.mode).toBe("paused");
@@ -1999,11 +2755,19 @@ describe("PlayRun runtime contracts", () => {
         expect(h2.run.edits.canUndo).toBe(true);
         expect(h2.run.edits.isSet("hero", "Transform2D", "x")).toBe(true);
 
-        const fault = h2.run.importReproRecording(truncatedBundle, truncatedRec);
+        const fault = await h2.run.importReproRecording(truncatedBundle, truncatedRec);
         expect(fault).toBeNull();
         expect(h2.run.timeline.first).toBe(60);
         expect(h2.run.timeline.step).toBe(95);
+        expect(h2.run.state.state.playback.phase).toBe("history");
+        expect(h2.run.state.state.playback.canReturnLive).toBeFalse();
         expect(h2.run.app.world.stateHash()).toBe(targetHash);
+        h2.run.seek(120);
+        h2.run.stepOnce();
+        expect(h2.run.timeline.end).toBe(120);
+        h2.run.resume();
+        expect(h2.run.timeline.step).toBe(60);
+        expect(h2.run.state.state.playback.phase).toBe("replaying");
         expect(h2.run.edits.isSet("hero", "Transform2D", "x")).toBe(false);
         expect(h2.run.timeline.initialEntityOps()).toEqual([]);
         expect(h2.run.edits.canUndo).toBe(false);
@@ -2024,11 +2788,11 @@ describe("PlayRun runtime contracts", () => {
       ["scenes/run.scene", runRaw],
     ]);
     const LobbyDef = defineScene({
-      id: "scenes/lobby.scene",
+      id: "lobby",
       layout: buildScene("scenes/lobby.scene", { documents: allDocs, registry }),
     });
     const RunDef = defineScene({
-      id: "scenes/run.scene",
+      id: "run",
       layout: buildScene("scenes/run.scene", { documents: allDocs, registry }),
     });
     const scope = Effect.runSync(Scope.make());
@@ -2079,8 +2843,10 @@ describe("PlayRun runtime contracts", () => {
     try {
       msSession.pause();
       msSession.stepOnce();
-      requestScene(app.world, "scenes/run.scene");
+      requestScene(app.world, RunDef);
       msSession.stepOnce();
+      expect(msSession.state.state.initialScene).toBe("scenes/lobby.scene");
+      expect(msSession.state.state.activeScene).toBe("scenes/run.scene");
       const exported = msSession.exportRepro();
       expect(exported.bundle.sceneFile).toBe("scenes/lobby.scene");
     } finally {

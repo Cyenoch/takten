@@ -8,6 +8,7 @@ import { dropAt, type Box, type Drop, type Places } from "./drop";
 import {
   arrange,
   CANVAS,
+  PLAY_CANVAS_WIDTH,
   close,
   complete,
   fold,
@@ -325,6 +326,10 @@ export class Workspace extends Store<WorkspaceState> {
     this.expand(side);
   }
 
+  private get canvasWidth(): number {
+    return this.editor.running.state.resolved ? PLAY_CANVAS_WIDTH : CANVAS.width;
+  }
+
   /** What the region can have without taking too much from the canvas. */
   limits(side: Side): readonly [number, number] {
     const [min, max] = LIMITS[side];
@@ -333,7 +338,7 @@ export class Workspace extends Store<WorkspaceState> {
     const room =
       side === "bottom"
         ? window.innerHeight - FRAME_HEIGHT - CANVAS.height
-        : window.innerWidth - CANVAS.width - taken(side === "left" ? "right" : "left");
+        : window.innerWidth - this.canvasWidth - taken(side === "left" ? "right" : "left");
     return [min, Math.max(min, Math.min(max, room))];
   }
 
@@ -459,6 +464,7 @@ export class Workspace extends Store<WorkspaceState> {
       empty: this.empty,
       away: new Set(away.keys()),
       choices,
+      canvasWidth: this.canvasWidth,
       width: window.innerWidth,
       height: window.innerHeight - FRAME_HEIGHT,
     });

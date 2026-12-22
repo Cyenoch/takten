@@ -13,6 +13,13 @@ import {
 import { Effect, Layer, Option } from "effect";
 import { Command, Flag } from "effect/cli";
 
+import {
+  openSnapshot,
+  resolveSource,
+  savedInputs,
+  selectedInput,
+  snapshotFlags,
+} from "../snapshot";
 import { answer, nextActionsForProblems, splitGlobPatterns, summarizeProblems } from "../answer";
 import { checkProject } from "../checkProject";
 import { quoteShellArg } from "./new";
@@ -28,11 +35,12 @@ export const checkCommand = definePlugin({
         const command = Command.make(
           "check",
           {
+            ...snapshotFlags,
             dir: optionalDirArg(),
             remoteUrl: remoteUrlFlag,
             frozen: Flag.Boolean("frozen").pipe(
               Flag.withDescription(
-                "Fail if .takten generated types are out of date instead of regenerating them",
+                "Check saved files only. Fail if .takten generated types are out of date.",
               ),
               Flag.withDefault(false),
             ),
@@ -43,18 +51,33 @@ export const checkCommand = definePlugin({
             ),
             json: jsonFlag,
           },
-          ({ dir, remoteUrl, frozen, ignoreUnusedAssets, json }) =>
+          ({ source, expectedRevision, dir, remoteUrl, frozen, ignoreUnusedAssets, json }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
               const overrides = yield* resolveCliProjectOverrides({ remoteUrl });
-              yield* host.project.open(
+              const project = yield* host.project.open(
                 Option.getOrElse(dir, () => "."),
                 overrides !== undefined ? { overrides } : undefined,
               );
-              const problems = yield* checkProject(host, {
+              const selection = selectedInput(source, expectedRevision);
+              const selected = frozen
+                ? selection
+                : { ...selection, source: yield* resolveSource(project.root, selection.source) };
+              // Standalone check also maintains local type declarations for subsequent tsc runs.
+              const localTypes =
+                !frozen &&
+                Option.isNone(source) &&
+                Option.isNone(expectedRevision) &&
+                selected.source === "disk";
+              const view = localTypes
+                ? { host, ...(yield* savedInputs(host, selected)) }
+                : yield* openSnapshot(host, selected, { frozen, overrides });
+              const problems = yield* checkProject(view.host, {
                 frozenTypes: frozen,
                 ignoreUnusedAssets: splitGlobPatterns(ignoreUnusedAssets),
               });
+              if ("verify" in view)
+                yield* Effect.try({ try: view.verify, catch: (cause) => cause });
               const projectDir = Option.getOrElse(dir, () => ".");
               const suffix = projectDir === "." ? "" : ` ${quoteShellArg(projectDir)}`;
               const next_actions = json
@@ -76,14 +99,16 @@ export const checkCommand = definePlugin({
                 json,
                 {
                   problems,
-                  ...(json ? { result: { summary: summarizeProblems(problems) } } : {}),
+                  ...(json
+                    ? { result: { ...view.receipt, frozen, summary: summarizeProblems(problems) } }
+                    : {}),
                   ...(next_actions !== undefined ? { next_actions } : {}),
                 },
                 [],
                 { structured: true },
               );
               if (code !== 0) return yield* new CliExitError({ code, message: "" });
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription(
             "types, scenes, assets, sizes and recordings, without writing a build",

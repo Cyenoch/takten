@@ -36,6 +36,7 @@ import type {
   createPlayServicePlugin as CreatePlayServicePluginType,
   PlayServiceKey as PlayServiceKeyType,
 } from "../play/plugin";
+import { playbackActions } from "../play/playback";
 import type { ServiceClient } from "../service";
 import type { runShortcut as RunShortcutType } from "../shortcuts";
 import type { Store as StoreType } from "../store";
@@ -847,7 +848,30 @@ describe("viewport camera shortcuts & canvas right-click menu", () => {
               const consoleBtn = buttons.find((b) => b.textContent?.trim() === "Console");
               expect(consoleBtn).toBeDefined();
               const fakeRun = {
-                state: new mods.Store({ mode: "running" }),
+                state: new mods.Store({
+                  mode: "running",
+                  step: 17,
+                  first: 0,
+                  end: 17,
+                  fault: null,
+                  divergedAt: null,
+                  overrideSteps: [],
+                  playback: playbackActions({
+                    lifecycle: { kind: "running" },
+                    source: "original",
+                    service: "ready",
+                    authority: "local",
+                    history: false,
+                    hasLiveTail: false,
+                    restriction: null,
+                    diverged: false,
+                    step: 17,
+                    first: 0,
+                    end: 17,
+                  }),
+                }),
+                stepRate: 60,
+                speedState: new mods.Store({ speed: 1 }),
                 uiPick: new mods.Store({ active: false, hoveredId: null }),
                 app: { tryGet: () => null },
               };
@@ -863,6 +887,7 @@ describe("viewport camera shortcuts & canvas right-click menu", () => {
               });
               expect(host.querySelector("[data-viewport-fatal-error]")).toBeNull();
               expect(host.querySelector("[data-viewport-fatal-chip]")).toBeNull();
+              expect(host.querySelector("[data-play-steps]")?.textContent).toBe("17 / 17");
               await act(async () => {
                 playSvc.state.set({ run: null });
               });

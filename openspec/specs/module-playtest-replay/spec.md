@@ -126,17 +126,22 @@ While the pointer holds the timeline scrubber, the system SHALL pause the run an
 
 ### Requirement: The last frame and replay divergence
 
-The system SHALL restore the exact state the run was paused on when the scrubber returns to the last step, whether or not replaying reproduces it. When replaying without edits ends a step in another state than the one recorded, the system SHALL report the first such step for every frame after it, and resuming on such a frame SHALL continue from the last frame without discarding recorded steps. Resuming on a reproduced earlier frame SHALL discard the later steps and say so beforehand.
+The system SHALL restore the exact captured paused state when returning to the original last frame. Unedited playback SHALL report the first mismatching step on every affected frame. Playing an earlier frame SHALL preserve all recorded steps. Continuing live from a divergent view SHALL require an explicit return to a captured live tail and service synchronization. Without that tail the system SHALL block live return and takeover from the unverified frame.
 
 #### Scenario: Returning to the last frame
 
 - **WHEN** state was changed outside of the steps at step 50, the run is paused at step 80, scrubbed to 30 and back to 80
-- **THEN** the state hash equals the one the run was paused on
+- **THEN** the state hash equals the one the run was paused on.
 
 #### Scenario: Resuming on a diverged frame
 
-- **WHEN** the same run is scrubbed to step 70 and resumed
-- **THEN** it continues from step 80 and the timeline still ends at 80
+- **WHEN** the same run is scrubbed to step 70 and the user explicitly chooses to return to live play
+- **THEN** the service sandbox follows to 80 before live execution continues, the timeline still ends at 80 at handoff and the earlier mismatch remains available.
+
+#### Scenario: An imported run has no saved live tail
+
+- **WHEN** playback diverges on an imported frame and a user requests live control there
+- **THEN** the first mismatch remains visible, the session offers inspection and navigation to trusted states, and neither a fabricated tail nor a writable divergent attempt is created.
 
 ### Requirement: Frames that cannot be drawn while paused
 
@@ -194,3 +199,210 @@ What a game writes to the sandbox storage between two steps is part of what was 
 
 - **WHEN** an edit makes a replayed step write a storage key that the earlier run wrote between steps afterwards
 - **THEN** the key holds what the replayed step wrote; a key that the replayed steps do not write holds what the earlier run wrote between steps, also where the edited game would not have written it
+
+### Requirement: Shared replay evidence and object lifetimes
+
+The Editor and replay tools SHALL expose a common ordered history of recorded inputs, scene transitions, edits, service observations, faults and mismatches when available. A selected object's history SHALL distinguish lifetimes, report changes within a requested field and step range, and link to an authored source where known. Missing evidence SHALL be distinguishable from a verified absence of changes.
+
+#### Scenario: Follow an entity across a reused slot
+
+- **WHEN** an entity is destroyed and a different entity later occupies its numeric slot
+- **THEN** the first history ends at destruction, the second has a separate identity, and a query by ambiguous slot requests a lifetime or step.
+
+#### Scenario: Navigate a recorded incident
+
+- **WHEN** a scene transition, an override and a fault occur at nearby boundaries and an author chooses an event in the Editor
+- **THEN** the timeline lands at the available observed or last restored boundary, the event names the requested step and the tool query returns matching ordered events and source links.
+
+### Requirement: Evidence-based divergence localization
+
+A comparison SHALL locate the earliest proven difference in the inspected interval, including expected and actual values where both states are available. Sparse checks SHALL report the last known matching and first known differing boundaries until a denser replay proves an exact step. An investigation SHALL preserve simulation hashes with observation enabled.
+
+#### Scenario: States diverge and later agree
+
+- **WHEN** two instrumented replays first differ at 12 and agree again at 14
+- **THEN** inspecting the full range reports 12 and the selected differing field even when the endpoints match.
+
+#### Scenario: Only sparse reference hashes exist
+
+- **WHEN** the reference has a matching hash at 10 and a mismatch at 20 with no intermediate reference states
+- **THEN** the result bounds the first observable difference to steps 11 through 20 and marks field attribution unavailable.
+
+### Requirement: Portable reproduction of the selected run
+
+A versioned reproduction SHALL identify the selected original or attempt, launch intent and effective target, parameters, content, code, layout, platform, simulation rate, seed, input layout, retained range, cursor and applicable edits. It SHALL include the evidence required to verify that run or explicitly report missing evidence. Normal startup SHALL remain distinguishable from direct entry into the same layout.
+
+#### Scenario: Reopen a title-screen recording
+
+- **WHEN** a normal Lampwright launch is recorded for 71 steps, paused on 66, exported and opened on matching inputs
+- **THEN** the Editor shows the title at 66 with the remaining five steps available, and verification through 71 agrees with the original.
+- **AND** repeating the flow with an explicit cellar launch reproduces the room instead.
+
+#### Scenario: Export unsaved content
+
+- **WHEN** a recording refers to a project revision with unpublished edits and only the earlier disk build is available
+- **THEN** import identifies the unavailable input revision before playback and can proceed faithfully when equivalent content and code become available under a different session identity.
+
+### Requirement: Reconstruct edits once at their recorded boundaries
+
+Reconstruction SHALL restore a complete starting state, apply initial entity operations and field changes in dependency order, consume recorded inputs and apply between-step sandbox changes and step overrides at their recorded positions. Stable entity references SHALL distinguish lifetimes and nested occurrences. Verification SHALL compare against the exported effective run, including intentionally changed values.
+
+#### Scenario: Reopen a modified run
+
+- **GIVEN** an attempt deletes an entity, adds a parent and child, sets an initial X from 10 to 321 and overrides another field at step 12
+- **WHEN** the exported attempt is replayed and seeks to 0, 11, 12 and the last step
+- **THEN** the new hierarchy appears once, the deletion persists, X starts at 321, the override first appears at 12 and every verified boundary matches the attempted run.
+- **AND** the original recording still reproduces its own values.
+
+#### Scenario: Retain sandbox writes and isolate services
+
+- **WHEN** a game writes between steps 20 and 21 and a later step depends on an external result
+- **THEN** the earlier state lacks that write, replay at 20 includes it under the existing sandbox precedence rules, and the recorded result is used without contacting a live service.
+- **AND** unavailable required evidence yields an incomplete result at the affected boundary.
+
+#### Scenario: Reject an ambiguous patch
+
+- **WHEN** a patch names a missing or reused entity lifetime, a forbidden field, or a parent cycle
+- **THEN** the failure identifies the operation, target and boundary, without applying a partial patch or reporting equality.
+
+### Requirement: Bounded and truthful reproduction files
+
+Export and import SHALL enforce documented byte and decoded resource limits. A shortened recording SHALL identify its retained interval, preserve the cursor and start from a complete matching checkpoint. The system SHALL redact sensitive diagnostics and refuse or label incomplete any artifact whose required state cannot be safely represented.
+
+#### Scenario: Trim a long edited recording
+
+- **WHEN** a small budget requires a recording with edits on both sides of step 40 to start at a retained checkpoint at 40
+- **THEN** restoring 40 applies earlier effects exactly once, later edits replay once, and seeking before 40 reports the available bounds.
+- **AND** if even the smallest complete representation exceeds the budget the exporter reports the limit and emits no oversized success.
+
+#### Scenario: Read old or damaged input
+
+- **WHEN** a version 1 bundle, an unknown version, a contradictory step count, malformed data or an excessive decoded allocation is supplied
+- **THEN** a supported legacy bundle uses its recoverable intent and operations with explicit verification coverage, and invalid or unsupported input fails before activation with a contextual reason.
+
+#### Scenario: Protect diagnostics and simulation evidence
+
+- **WHEN** logs, network records or required state contain protected values
+- **THEN** diagnostics omit secrets and local machine paths, and sanitizing required evidence cannot produce a verified result for an altered run.
+
+### Requirement: Transactional import of a reproduction
+
+All Editor import routes SHALL validate and prepare a candidate in isolation, honor the same pending-edit decision as other run replacements and activate only a prepared candidate. Cancellation, preparation failure or a stale completion SHALL preserve the active session. A successful replacement SHALL release the old resources exactly once.
+
+#### Scenario: Import from the command palette during play
+
+- **WHEN** a user imports while a run has pending edits and cancels, the candidate fails, or promotion fails
+- **THEN** the prior cursor, original, attempt and pending edits remain usable and candidate resources are released.
+
+#### Scenario: Complete a guarded import
+
+- **WHEN** a user resolves pending edits and accepts a valid candidate
+- **THEN** the new run opens paused at its recorded cursor, the old run is released once, and an older asynchronous import cannot replace the new one.
+
+### Requirement: Settle seek intents in input order
+
+Every relative step, including multi-step actions, SHALL use the latest requested absolute position after settlement. A newer absolute request SHALL supersede pending movement toward an older one. A completed jump SHALL publish the actual destination and signed movement from the pre-jump cursor exactly once to the synchronized session. Intermediate restore positions SHALL NOT become the basis of a user action.
+
+#### Scenario: First rewind lands directly on the first step
+
+- **GIVEN** a fresh run at step 10 with a service sandbox
+- **WHEN** the first seek goes directly to 0
+- **THEN** the synchronized jump reports 0 with delta -10 and a newer epoch, and after acknowledgement one forward step reaches 1.
+- **AND** for a retained range beginning at 40 a first jump from 50 to 40 has the same delta and does not require step 0.
+
+#### Scenario: Relative commands arrive during a sliced seek
+
+- **WHEN** a run at 153 is sent to 8 and a backward step arrives before settlement
+- **THEN** the final step is 7, and separate runs with a forward step, ten forward or ten backward end at 9, 18 or the lower bound 0 respectively.
+
+#### Scenario: A drag is superseded
+
+- **WHEN** a long restore towards 80 is superseded by a drag to 12 and released
+- **THEN** panels and service synchronization settle at 12, the total movement uses the pre-drag cursor, and a delayed completion for 80 cannot publish or advance the session.
+
+### Requirement: Recover service synchronization without reusing stale epochs
+
+A service restore SHALL be scoped to its run and a strictly increasing request epoch. Same-target requests in flight SHALL coalesce. A retry after failure SHALL use a fresh epoch, even for the same step. Only the current acknowledgement SHALL unlock waiting actions. Closing or replacing a run SHALL cancel queued work and ignore late results.
+
+#### Scenario: Wait, refuse and explicitly retry
+
+- **WHEN** a jump is waiting, a step is requested twice, and the service refuses or times out
+- **THEN** there is one in-flight restore, no live step or gameplay frame runs, the reason is visible and queued advances are cleared.
+- **AND** a subsequent single step requests synchronization again and advances exactly once after the new response.
+
+#### Scenario: Reject stale service replies
+
+- **WHEN** a delayed response or a duplicate epoch arrives after a later seek or disposal
+- **THEN** the server rejects stale epochs, the previous response cannot unlock the current run, and the current valid response still settles it.
+
+### Requirement: Reversible live input suspension
+
+Playback and temporary trajectory sampling SHALL suspend the applicable live samplers and restore each participating App's exact previous enabled set on exit, failure or disposal. Nested users SHALL keep samplers suspended until the last owner exits. Absent default hooks SHALL be safe. Missing explicitly requested hooks SHALL fail without leaving a partial suspension.
+
+#### Scenario: Scene changes after a rewind
+
+- **WHEN** a game with input and scene samplers replays a recorded transition, returns to live control and requests another scene
+- **THEN** the recorded transition occurs exactly once, the live request completes on the next fixed step and live controls respond.
+
+#### Scenario: Temporary or failed sampling
+
+- **WHEN** a baseline preview succeeds, fails or is cancelled inside playback, including a reference App with an initially disabled sampler
+- **THEN** no live sampler runs during playback, and each original enabled set is restored exactly when its final owner exits.
+
+#### Scenario: Minimal game and setup error
+
+- **WHEN** a game missing one or both default samplers rewinds and continues, then a caller requests an explicit list containing a missing hook
+- **THEN** normal return succeeds, the explicit request reports the missing name, and previously active samplers still work.
+
+### Requirement: Continuous non-destructive history playback
+
+Live play SHALL record fixed steps automatically. Starting playback in history SHALL consume recorded inputs only, at the chosen presentation speed, and pause at the recorded end. Seeking or stepping within history SHALL clamp to the retained range. Only a live paused session SHALL advance by new live steps through ordinary step controls.
+
+#### Scenario: Replay a suffix twice
+
+- **WHEN** a user records 153 steps, seeks to 49, starts playback, changes speed, pauses, seeks back to 49 and plays to the end
+- **THEN** both passes through matching positions reproduce their recorded hashes, no live input is sampled, all 153 steps remain available and playback rests at 153.
+
+#### Scenario: Step across an endpoint
+
+- **WHEN** history is at 149 of 153 and a user steps forward ten, then one more
+- **THEN** the cursor and end both remain 153 with no queued live steps, and replay from the end begins at the first retained step.
+
+#### Scenario: Pause a live recording
+
+- **WHEN** live play pauses without opening history and the user requests a single step
+- **THEN** one new live input is sampled and recorded, and the session remains paused.
+
+### Requirement: Explicit takeover and reversible experiments
+
+Taking control from a verified historical position SHALL start one separate attempt at that boundary, retaining the source inputs, checkpoints, sandbox state and original cursor. An explicit sandbox edit SHALL identify its scope and use an attempt. Returning to the original SHALL restore its own state and history. Replacing an attempt with pending work SHALL require an explicit disposition.
+
+#### Scenario: Try a different action and return
+
+- **WHEN** a user takes over at 49 of 153, plays five different steps and returns to the original
+- **THEN** the attempt has its own suffix through 54, the original reopens at 49 with all 153 steps, and its original tail, saved values and state hash are recoverable.
+
+#### Scenario: Change an initial value or one step
+
+- **WHEN** an author accepts an initial-value experiment or a step-40 override on history
+- **THEN** the initial edit recomputes the attempt from the start, a step edit preserves earlier checkpoints, and the source recording and project files remain intact in both cases.
+- **AND** only selected eligible initial changes can be promoted through an undoable authoring command.
+
+#### Scenario: Leave with pending work
+
+- **WHEN** a user starts a second attempt, returns, restarts, stops or requests a replacement run with unpromoted edits
+- **THEN** cancelling keeps the active run, cursor and edits, a failed promotion leaves them recoverable, and an explicit discard affects only the chosen pending work.
+
+### Requirement: Session permissions during playback
+
+All action routes SHALL enforce the same playback permissions. Seeking, waiting for services, fault recovery, divergence, remote observation, rollback multiplayer and detached live services SHALL constrain the same actions in commands, shortcuts and the view. Historical playback SHALL NOT issue live external writes.
+
+#### Scenario: Respect authority and recovery
+
+- **WHEN** a user requests local takeover, writeback or a live service write while observing a remote room or a synchronized multiplayer timeline
+- **THEN** the action is refused with its reason, the original network authority is preserved and available read-only navigation and remote catch-up still work.
+
+#### Scenario: Recover from a failed step
+
+- **WHEN** a step fails or service sync is pending and the user requests control
+- **THEN** execution cannot advance from a partial state, scrubbing to a valid earlier position remains possible and takeover requires a verified synchronized boundary.

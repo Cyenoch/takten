@@ -12,7 +12,6 @@ import {
   type SourceDocument,
 } from "./document";
 import { DocumentError, jsonPointer, type DocumentIssue } from "./errors";
-import { fixedArrayEntries } from "./fixedArray";
 import { prefabFile } from "./ids";
 import {
   compareKeys,
@@ -24,7 +23,15 @@ import {
   type JsonValue,
 } from "./json";
 import type { SceneUiRef } from "./load";
-import { unknownNames, type ComponentRegistry, type FieldType } from "./registry";
+import {
+  componentFieldValue,
+  fieldWriteError,
+  normalizeField,
+  validateList,
+  unknownNames,
+  type ComponentRegistry,
+  type FieldType,
+} from "./registry";
 
 export type DiagnosticCode =
   /** An instance changes something its prefab does not have (any more). The change is kept in the file. */
@@ -43,6 +50,7 @@ export type DiagnosticCode =
   | "id-collision"
   | "removed-root"
   | "invalid-array-slots"
+  | "invalid-field"
   /** A value names a layer, bus or other entry the project's list does not have (any more). */
   | "unknown-name";
 
@@ -60,6 +68,7 @@ const ERRORS: ReadonlySet<DiagnosticCode> = new Set<DiagnosticCode>([
   "id-collision",
   "removed-root",
   "invalid-array-slots",
+  "invalid-field",
   "unknown-name",
 ]);
 
@@ -88,6 +97,7 @@ export interface ResolvedDocument {
 }
 
 interface Node {
+  layers?: readonly SourceLayer[];
   readonly id: string;
   parent: string | null;
   components: ComponentMap;
@@ -194,6 +204,7 @@ class Resolver implements Memo {
     private readonly documents: DocumentSet,
     readonly registry: ComponentRegistry,
     private readonly memo: Memo | undefined,
+    private readonly trace = false,
   ) {
     this.unchanged = unchangedIn(memo, documents);
   }
@@ -203,6 +214,25 @@ class Resolver implements Memo {
       const type = this.registry.get(name);
       for (const [field, value] of Object.entries(fields)) {
         const fieldType = type?.fields.get(field);
+        if (type && fieldType) {
+          const denied = fieldWriteError(type, field, "source");
+          if (denied) {
+            this.report(file, [...path, field], "invalid-field", denied);
+            continue;
+          }
+          normalizeField(
+            fieldType,
+            value,
+            path.at(-3) === "overrides" ? "override" : "full",
+            (message, item) =>
+              this.report(
+                file,
+                [...path, field, ...(item ? [item] : [])],
+                "invalid-field",
+                message,
+              ),
+          );
+        }
         const unknown = fieldType ? unknownNames(fieldType, value) : [];
         if (unknown.length === 0) continue;
         const list = fieldType?.kind === "list" ? fieldType.item : fieldType;
@@ -298,7 +328,10 @@ class Resolver implements Memo {
       const ref = textOf(entity, "prefab");
       if (ref === undefined) {
         const components = componentsOf(entity);
-        scope.nodes.set(id, { id, parent, components, inherited: null, source });
+        const node: Node = { id, parent, components, inherited: null, source };
+        if (this.trace)
+          node.layers = [{ file, entity: id, path: source, kind: "local", components }];
+        scope.nodes.set(id, node);
         continue;
       }
       const inner = this.prefab(ref, file, [...source, "prefab"]);
@@ -315,6 +348,7 @@ class Resolver implements Memo {
           );
         }
         scope.nodes.set(inside + node.id, {
+          ...(node.layers && { layers: node.layers }),
           id: inside + node.id,
           parent: node.parent === null ? parent : inside + node.parent,
           components,
@@ -368,17 +402,17 @@ class Resolver implements Memo {
     for (const key of sortedKeys(overrides)) {
       const at = [...path, "overrides", key];
       const node = scope.nodes.get(prefix + key);
-      if (!node) {
-        const message = `overrides entity "${key}", which the prefab does not have`;
-        this.report(file, at, "orphan-override", message);
-        continue;
-      }
-      const components: Record<string, JsonObject> = { ...node.components };
+      const components: Record<string, JsonObject> = { ...node?.components };
       for (const [name, fields] of Object.entries(overrides[key] ?? {})) {
         const current = own(components, name);
         if (!current) {
-          const message = `overrides ${name} of "${key}", which the prefab does not have`;
-          this.report(file, [...at, name], "orphan-override", message);
+          const missing = node ? `${name} of "${key}"` : `entity "${key}"`;
+          const message = `overrides ${missing}, which the prefab does not have`;
+          for (const field of sortedKeys(fields)) {
+            this.report(file, [...at, name, field], "orphan-override", message);
+          }
+          if (!Object.keys(fields).length)
+            this.report(file, [...at, name], "orphan-override", message);
           continue;
         }
         const known: Record<string, JsonValue> = {};
@@ -399,7 +433,19 @@ class Resolver implements Memo {
         }
         components[name] = mergeFields(current, known);
       }
+      if (!node) continue;
       node.components = components;
+      if (this.trace)
+        node.layers = [
+          ...(node.layers ?? []),
+          {
+            file,
+            entity: node.id,
+            path: at,
+            kind: prefix ? "override" : "variant",
+            components: overrides[key] ?? {},
+          },
+        ];
     }
 
     const created: Record<string, EntitySource> = {};
@@ -427,6 +473,17 @@ class Resolver implements Memo {
         this.report(file, [...at, name], "shadowed-component", message);
       }
       node.components = { ...node.components, ...components };
+      if (this.trace)
+        node.layers = [
+          ...(node.layers ?? []),
+          {
+            file,
+            entity: node.id,
+            path: at,
+            kind: "local",
+            components,
+          },
+        ];
     }
     this.entities(scope, file, [...path, "added"], created, prefix);
   }
@@ -462,7 +519,7 @@ class Resolver implements Memo {
           const problem = isSelf ? "which is the same entity" : "which does not exist";
           const message = `${name}.${field} of "${node.id}" refers to "${id}", ${problem}`;
           const code = isRelation ? "missing-relation" : "dangling-reference";
-          this.report(file, node.source, code, message);
+          this.report(file, [...node.source, name, field], code, message);
           return null;
         });
       }
@@ -483,11 +540,10 @@ class Resolver implements Memo {
       }
       for (const [field, value] of Object.entries(fields)) {
         const list = type?.fields.get(field);
-        if (list?.kind !== "list" || !isObject(value)) continue;
-        const layout = fixedArrayEntries(list, value);
-        if (typeof layout === "string") {
-          this.report(file, [...source, name, field], "invalid-array-slots", `${id}: ${layout}`);
-        }
+        if (!type || list?.kind !== "list" || !isObject(value)) continue;
+        validateList(type, field, list, value, (key, message) =>
+          this.report(file, [...source, name, key], "invalid-array-slots", `${id}: ${message}`),
+        );
       }
     }
   }
@@ -699,6 +755,16 @@ export function resolveDocument(
   file: string,
   previous?: ResolvedDocument,
 ): ResolvedDocument {
+  return resolve(documents, registry, file, previous);
+}
+
+function resolve(
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  file: string,
+  previous?: ResolvedDocument,
+  traces?: Map<string, readonly SourceLayer[]>,
+): ResolvedDocument {
   const doc = documents.get(file);
   if (!doc)
     throw new DocumentError({
@@ -710,13 +776,15 @@ export function resolveDocument(
     const result = updated(previous, memo, documents, doc);
     if (result) return result;
   }
-  const resolver = new Resolver(documents, registry, memo);
+  const resolver = new Resolver(documents, registry, memo, traces !== undefined);
   resolver.sources.set(file, doc);
   const { nodes, instances, root } = resolver.document(file, doc);
   const entities = new Map<string, ResolvedEntity>();
   for (const id of [...nodes.keys()].sort(compareKeys)) {
     const before = memo && previous?.entities.get(id);
-    entities.set(id, resolvedEntity(nodes.get(id) as Node, before));
+    const node = nodes.get(id) as Node;
+    if (node.layers) traces?.set(id, node.layers);
+    entities.set(id, resolvedEntity(node, before));
   }
   const { sources, uses, prefabs, problems } = resolver;
   const ui = root === null ? resolveUi(doc) : undefined;
@@ -724,4 +792,100 @@ export function resolveDocument(
     { registry, sources, uses, prefabs, problems },
     { file, entities, instances, root, ...(ui && { ui }) },
   );
+}
+
+interface SourceLayer {
+  readonly file: string;
+  readonly entity: string;
+  readonly path: readonly string[];
+  readonly kind: "local" | "variant" | "override";
+  readonly components: ComponentMap;
+}
+
+export interface FieldLocation {
+  readonly file: string;
+  readonly entity: string;
+  readonly component: string;
+  readonly field: string;
+}
+
+export type FieldSource =
+  | {
+      readonly kind: "default";
+      readonly component: string;
+      readonly field: string;
+      readonly value: JsonValue;
+    }
+  | (FieldLocation & {
+      readonly kind: SourceLayer["kind"];
+      readonly path: string;
+      readonly value: JsonValue;
+    });
+
+export interface FieldTrace extends FieldLocation {
+  readonly effective: JsonValue;
+  readonly inherited?: JsonValue;
+  readonly declaration: FieldLocation;
+  readonly sources: readonly FieldSource[];
+}
+
+/** Tool-only resolution. Keep the sparse source layers, expanding only the requested fields. */
+export function resolveWithSources(
+  documents: DocumentSet,
+  registry: ComponentRegistry,
+  file: string,
+) {
+  const layers = new Map<string, readonly SourceLayer[]>();
+  const resolved = resolve(documents, registry, file, undefined, layers);
+  function field(id: string, component: string, field: string): FieldTrace {
+    const entity = resolved.instances.get(id) ?? id;
+    const node = resolved.entities.get(entity);
+    const definition = registry.get(component);
+    const type = definition?.fields.get(field);
+    const values = own(node?.components, component);
+    const chain = layers.get(entity);
+    if (!node || !values || !definition || !type || !chain) {
+      const message = !node
+        ? `cannot resolve entity "${id}"`
+        : !values
+          ? `"${entity}" has no ${component}`
+          : `unknown field ${component}.${field}`;
+      throw new DocumentError({
+        issues: [
+          ...resolved.diagnostics,
+          { file, path: jsonPointer(["entities", entity, component, field]), message },
+        ],
+      });
+    }
+    const location = { file, entity, component, field };
+    let declaration = location;
+    const sources: FieldSource[] = [{ kind: "default", component, field, value: type.default }];
+    for (const layer of chain) {
+      const fields = own(layer.components, component);
+      if (!fields) continue;
+      const at = { file: layer.file, entity: layer.entity, component, field };
+      if (layer.kind === "local") {
+        declaration = at;
+        sources.length = 1;
+      }
+      const value = own(fields, field);
+      if (value !== undefined)
+        sources.push({
+          ...at,
+          kind: layer.kind,
+          path: jsonPointer([...layer.path, component, field]),
+          value,
+        });
+    }
+    const inherited = own(node.inherited ?? undefined, component);
+    const read = (fields: JsonObject) => componentFieldValue(definition, fields, field);
+    return {
+      ...location,
+      declaration,
+      effective: read(values),
+      ...(inherited && declaration.file !== file && { inherited: read(inherited) }),
+      sources,
+    };
+  }
+  return { resolved, field };
 }

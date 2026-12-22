@@ -159,7 +159,8 @@ test("a save that fails right after an upload loses neither the file nor the ste
 
   for (const type of ["undo", "undo"] as const) expect(await send({ type })).toBeNull();
   expect([read(TORCH), documents.state.unsaved]).toEqual([null, []]);
-  for (const type of ["redo", "redo", "save"] as const) expect(await send({ type })).toBeNull();
+  for (const step of [{ type: "redo" }, { type: "redo" }, { type: "save" }] as const)
+    expect(await send(step)).toBeNull();
   expect(read(TORCH)).toBe("a torch");
   expect(read(ROOM)).toContain("torch.png");
 });

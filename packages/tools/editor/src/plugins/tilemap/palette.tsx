@@ -54,6 +54,7 @@ import {
   PIXELS,
 } from "./forms";
 import { Layers } from "./layers";
+import { GeneratedMapPanel } from "./generated";
 import {
   freeName,
   selectedTarget,
@@ -149,10 +150,13 @@ export const palette = (state: ToolStore, drafts: TilemapDrafts) =>
   function Palette() {
     const editor = useEditor();
     const open = useDocument();
-    useSession((s) => s.data);
+    const data = useSession((s) => s.data);
     useUi((s) => s.selection);
     const choices = useStore(editor.workspace, (s) => s.choices);
     const target = selectedTarget(editor);
+    const path = editor.selected.length === 1 && editor.selected[0]?.components.TileLayer?.map;
+    const file = typeof path === "string" ? editor.assetFileOf(path) : "";
+    const map = data.get(file) as unknown as TilemapDef | GeneratedMapDef | undefined;
     const prevChoicesRef = useRef<readonly string[] | null>(null);
     // Activate Tilemap tool only when workspace choices explicitly focus this panel, never fighting Select/Move.
     useEffect(() => {
@@ -173,6 +177,8 @@ export const palette = (state: ToolStore, drafts: TilemapDrafts) =>
         />
         {open.kind === "ok" && open.live ? null : target ? (
           <Brushes key={target.tilesetFile} state={state} target={target} />
+        ) : map && "generator" in map ? (
+          <GeneratedMapPanel key={file} file={file} map={map} />
         ) : (
           <div {...stylex.props(styles.start)}>
             <Problem />
@@ -194,7 +200,6 @@ function Problem() {
   if (!entity || typeof path !== "string" || path === "" || targetOf(editor, entity)) return null;
   const map = editor.connection.state.data.get(editor.assetFileOf(path)) as unknown as
     TilemapDef | GeneratedMapDef | undefined;
-  if (map && "generator" in map) return <p {...stylex.props(styles.problem)}>{words.generated}</p>;
   const layer = map?.layers[entity.components.TileLayer?.index as number];
   const message = layer && tilesetProblem(editor, editor.assetFileOf(layer.tileset));
   return <p {...stylex.props(styles.problem)}>{message ?? words.noLayer(path)}</p>;

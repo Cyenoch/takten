@@ -3,8 +3,11 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
+import { savedBuildInputs } from "@takten/build";
+import { loadProject } from "@takten/tools-host";
 import { transform } from "esbuild";
 
+import { drawing } from "../../media/tests/refusedImport";
 import { cliIn, configure, engineIn, finish, PIPES, typeErrors } from "./testbed";
 
 setDefaultTimeout(60_000);
@@ -18,12 +21,71 @@ afterAll(() => rm(temp, { recursive: true, force: true }));
 
 const { engine, succeed, newProject } = cliIn(() => temp);
 
+for (const command of ["build", "release"]) {
+  test(`${command} includes first-time Aseprite imports in the saved input receipt`, async () => {
+    const project = await newProject(`${command}-import`);
+    await configure(project, { plugins: [{ use: "@takten/media/aseprite" }] });
+    await Bun.write(join(project, "art/hero.aseprite"), drawing(50, 100));
+    const saved = await loadProject(project);
+    const { revision } = savedBuildInputs(saved).receipt;
+    const { code, stdout, stderr } = await engine(
+      command,
+      project,
+      "--target",
+      "web",
+      "--expected-revision",
+      revision,
+      "--json",
+    );
+    expect(code, stderr + stdout).toBe(0);
+    const { result } = JSON.parse(stdout);
+    const frames = await readdir(join(result.dir, "assets/hero.aseprite/run"));
+    expect(frames).toContainEqual(expect.stringMatching(/^0\.[0-9a-f]+\.png$/));
+    expect(result).toMatchObject(savedBuildInputs(saved).receipt);
+  });
+}
+
+test("release rejects a source edit during imports before replacing the previous build", async () => {
+  const project = await newProject("stale-import");
+  await configure(project, {
+    plugins: [{ use: "@takten/media/aseprite" }, { use: "./plugins/edit.ts" }],
+  });
+  await Bun.write(join(project, "art/hero.aseprite"), drawing(50, 100));
+  await Bun.write(
+    join(project, "plugins/edit.ts"),
+    `import { BuildServiceKey } from "@takten/build";
+import { definePlugin } from "@takten/tools-host";
+import { Effect, Layer } from "effect";
+
+export default definePlugin({
+  name: "edit",
+  requires: [BuildServiceKey],
+  layer: () => Layer.effectDiscard(Effect.gen(function* () {
+    const build = yield* BuildServiceKey;
+    yield* build.before("edit", async ({ root }) => {
+      await Bun.write(root + "/assets/note.txt", "edited");
+    });
+  })),
+});
+`,
+  );
+  await Bun.write(join(project, "assets/note.txt"), "original");
+  const output = join(project, "dist/web/index.html");
+  const previous = "<!-- Built with @takten/build for web -->previous";
+  await Bun.write(output, previous);
+  const { code, stdout } = await engine("release", project, "--target", "web", "--json");
+  expect(code).toBe(1);
+  expect(stdout).toContain("stale input: assets/note.txt");
+  expect(await Bun.file(output).text()).toBe(previous);
+});
+
 test("takten docs describes the components of the project next to those of the engine", async () => {
   const project = await newProject("docs");
+  const components = join(project, "src/components.ts");
   await Bun.write(
-    join(project, "src/components.ts"),
-    `import { defineComponent, defineTag, u32 } from "@takten/ecs";
-export const Player = defineTag("Player");
+    components,
+    `${await Bun.file(components).text()}
+import { defineComponent } from "@takten/ecs";
 /** Burns until it is out. */
 export const Torch = defineComponent("Torch", {
   /** Of the flame. */
@@ -46,6 +108,61 @@ export const Torch = defineComponent("Torch", {
   const page = await Bun.file(join(index, "../components/Torch.md")).text();
   expect(page).toContain("Burns until it is out.");
   expect(page).toContain('- `color`: color as "#rrggbb". Default: `"#ff8800"`. Of the flame.');
+});
+
+test("project docs follow available data commands and give an applicable layout edit without explicit authoring", async () => {
+  const project = await newProject("docs-minimal");
+  const authoring = join(project, "src/authoring.ts");
+  await Bun.write(
+    authoring,
+    `${await Bun.file(authoring).text()}
+import { defineCommand } from "@takten/commands";
+import { Schema } from "effect";
+export const dataKinds = [{
+  suffix: ".balance.json",
+  normalize: (value: unknown) => value,
+  serialize: JSON.stringify,
+  commands: [defineCommand("balance.reset","Reset difficulty.",Schema.Struct({file:Schema.String}),
+    (draft,{file})=>draft.replaceData(file,{difficulty:1}))],
+}];`,
+  );
+  await Bun.write(join(project, "assets/room.balance.json"), '{"difficulty":2}');
+  const index = (await succeed("docs", project)).trim();
+  const full = await Bun.file(index).text();
+  expect(full).toContain("assets/room.balance.json");
+  expect(full).toContain("[balance.reset](commands/balance.reset.md)");
+  expect(await Bun.file(join(index, "../commands/balance.reset.md")).text()).toContain("file");
+  const edit = join(temp, "docs-edit.json");
+  await Bun.write(
+    edit,
+    JSON.stringify({
+      commands: [{ name: "balance.reset", input: { file: "assets/room.balance.json" } }],
+    }),
+  );
+  await succeed("apply", edit, project, "--dry-run");
+  await rm(authoring);
+  await Bun.write(
+    join(project, "src/main.ts"),
+    `
+import { defineComponent, i32 } from "@takten/ecs";
+import { createApp } from "@takten/core";
+import { Effect } from "effect";
+export const Score = defineComponent("Score", { points:i32(0) });
+export const inputs = [];
+export const configure = (options) => Effect.succeed(createApp(options).component(Score));`,
+  );
+  await rm(join(project, "prefabs"), { force: true, recursive: true });
+  await configure(project, { startScene: "scenes/main.scene" });
+  await Bun.write(join(project, "scenes/main.scene"), '{"entities":{"marker":{"Score":{}}}}');
+  const minimal = await Bun.file((await succeed("docs", project)).trim()).text();
+  expect(minimal).toContain("src/main.ts");
+  expect(minimal).toContain("[Score]");
+  expect(minimal).not.toContain("balance.reset");
+  expect(minimal).not.toContain("table.patch");
+  const example = minimal.split("```json\n")[1]!.split("\n```")[0]!;
+  await Bun.write(edit, example);
+  await succeed("apply", edit, project, "--dry-run");
+  await succeed("run", project, "--steps", "1");
 });
 
 test("takten docs describes components that are written in .tsx files", async () => {

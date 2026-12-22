@@ -3,22 +3,30 @@ import { join, relative, resolve } from "node:path";
 import {
   loadAuthoring,
   runHeadless,
-  takeScreenshot,
+  captureScreenshot,
   withOneAuthoringEffect,
   type LoadedAuthoring,
 } from "@takten/build";
-import { emptyInput } from "@takten/commands";
 import { logger } from "@takten/log";
 import { explainTiles, generateTiles, wfcExplainInput } from "@takten/procgen/authoring";
-import { findSession, type SessionAddress, type SessionCatalog } from "@takten/session";
-import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
+import { findSession, saveScope, type SessionAddress, type SessionCatalog } from "@takten/session";
+import { contentCatalog, openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { loopbackOrigin } from "@takten/session/loopback";
 import { watchFolder, type Project, type ToolHost } from "@takten/tools-host";
 import { Effect, Fiber, Queue, Schema, Semaphore, Stream } from "effect";
 
 import { answerText, hashText } from "../answer";
 import { checkProject } from "../checkProject";
+import { sceneInput } from "../sceneSelection";
 import { auditRender } from "../renderAudit";
+import {
+  openSnapshot,
+  receiptFields,
+  runFields,
+  runReceipt,
+  snapshotFields,
+  sourceHelp,
+} from "../snapshot";
 import {
   formatRowsCsv,
   loadSpatialContext,
@@ -33,13 +41,30 @@ import {
   dryRunEdit,
   editInputOf,
   editSchema,
-  filesOf,
   importAgain,
   importProject,
   withSession,
 } from "../editing";
 import { playTools } from "./playTools";
-import { defineTool, json, listed, png, text, type ListedTool, type McpTool } from "./server";
+import { replayTools } from "./replayTools";
+import { scriptTools } from "./scriptTools";
+import { inspectionTools } from "./inspection";
+import {
+  defineTool,
+  json,
+  listed,
+  png,
+  structured,
+  text,
+  type ListedTool,
+  type McpTool,
+} from "./server";
+
+const projectIdentity = {
+  source: Schema.Literals(["session", "disk"]),
+  revision: Schema.NonEmptyString,
+};
+const paths = Schema.Array(Schema.String);
 
 const step = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100_000 }));
 const seedInt = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0xffffffff }));
@@ -49,7 +74,11 @@ const scene = Schema.optionalKey(
   Schema.String.annotate({ description: "Begins to play there, see run_start" }),
 );
 const side = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 4096 }));
-const ON_DISK = "Uses the files on disk: call save first if edits are not saved yet.";
+const spatialOutput = Schema.Struct({
+  source: Schema.Literals(["scene", "run"]),
+  revision: Schema.NonEmptyString,
+  snapshot: Schema.Struct(receiptFields),
+});
 
 const queryLimit = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 }))
   .annotate({ default: 50, description: "Max items per page (1-200)" })
@@ -81,10 +110,7 @@ const log = logger("mcp");
 const generates = ({ commands }: SessionCatalog) =>
   commands.some(({ name }) => name === generateTiles.name);
 
-const catalogSignature = ({
-  commands,
-  definitions,
-}: Pick<SessionCatalog, "commands" | "definitions">) => JSON.stringify({ commands, definitions });
+const catalogSignature = (catalog: SessionCatalog) => JSON.stringify(catalog);
 
 function openObserverSocket({ url, token }: SessionAddress) {
   const origin = loopbackOrigin(url);
@@ -423,7 +449,10 @@ export interface ProjectTools {
 }
 
 /** What agents can do with the open project. */
-export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknown> {
+export function projectTools(
+  host: ToolHost,
+  trustScripts = false,
+): Effect.Effect<ProjectTools, unknown> {
   return Effect.gen(function* () {
     const initialProject = yield* host.project.current;
     const isLive = (): Effect.Effect<boolean, unknown> =>
@@ -436,7 +465,7 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
         return Boolean(found);
       });
 
-    let refused: readonly unknown[] = (yield* isLive()) ? [] : yield* importProject(host);
+    let refused: readonly unknown[] = [];
 
     // The server outlives many changes of `takten.json` and of plugins.
     const refresh: Effect.Effect<void, unknown> = Effect.gen(function* () {
@@ -448,10 +477,11 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
     });
 
     const play = playTools(host);
+    const replay = replayTools(host);
     const explain = explainTool(host);
     const edit = defineTool(
       "edit",
-      "Changes scenes, prefabs, tables and other files: all commands together are one undo step. Supports dryRun preview and idempotencyKey deduplication. Saves, unless the project is open in the editor. asset.rename moves the files in any case. Edit through this tool rather than generated .takten/documents.ts.",
+      "Apply one undoable batch. Use dryRun to preview, then supply its revision as expectedRevision with the same commands. Keep idempotencyKey for retries. Attached edits stay in the session, offline edits save to disk. Asset moves are exclusive and immediate. The structured result identifies the source, revision and operation.",
       editSchema,
       (payload) =>
         Effect.gen(function* () {
@@ -462,57 +492,118 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
               : [
                   {
                     command: "edit",
-                    description: "Apply the previewed commands without dryRun",
+                    description: "Apply the same commands with this expectedRevision",
+                    source: preview.source,
+                    expectedRevision: preview.revision,
                   },
                   {
                     command: "scene.bounds",
                     description: "Inspect entity bounds after applying",
                   },
                 ];
-            return json({ ...preview, next_actions });
+            return structured({ ...preview, next_actions });
           }
           const result = yield* applyEdit(host, payload);
           if (result.replay) {
-            return json(result);
+            return structured(result);
           }
           const done = describeEdit(result);
-          return text(refused.length === 0 ? done : `${done}\n${yield* importAgain(host)}`);
+          return structured(
+            result,
+            refused.length === 0 ? done : `${done}\n${yield* importAgain(host)}`,
+          );
         }),
+      Schema.Struct({
+        ...projectIdentity,
+        operation: Schema.NonEmptyString,
+        changed: Schema.Union([Schema.Boolean, paths]),
+        dryRun: Schema.optionalKey(Schema.Literal(true)),
+        replay: Schema.optionalKey(Schema.Boolean),
+        baseRevision: Schema.optionalKey(Schema.String),
+        unsaved: Schema.optionalKey(paths),
+        affectedFiles: Schema.optionalKey(paths),
+      }),
     );
     const listFiles = defineTool(
       "list",
-      "Lists the scenes, prefabs, tables and other files that can be edited, the assets, and which files have unsaved or conflicting changes. Use list, read and components instead of reading generated .takten/scene.schema.json or .takten/documents.ts.",
-      emptyInput,
-      () =>
-        withSession(host, async ({ client, live }) => {
-          const { assets, startScene, status } = client.state;
-          return json({
-            startScene,
-            files: [...filesOf(client).keys()].sort(),
-            assets,
-            openInEditor: live,
-            unsaved: status.unsaved,
-            conflicts: status.conflicts,
-          });
-        }),
+      "Lists editable files, assets, conflicts, revision and contributors to each pending file. Review these before saving. Use list, read and components instead of reading generated .takten/scene.schema.json or .takten/documents.ts.",
+      Schema.Struct({
+        ...snapshotFields,
+        includeSources: Schema.optionalKey(
+          Schema.Boolean.annotate({
+            description:
+              "Include source owners, registered commands, prefab occurrences and regeneration routes.",
+          }),
+        ),
+      }),
+      ({ includeSources, ...selection }) =>
+        withSession(
+          host,
+          async ({ client, live }) => {
+            const { expectedRevision } = selection;
+            const listing = await client.request({
+              type: "list",
+              ...(expectedRevision !== undefined && { expectedRevision }),
+            });
+            const { assets, startTarget, startScene } = client.state;
+            return structured({
+              ...listing,
+              startScene: startTarget ?? startScene,
+              assets,
+              ...(includeSources && { sources: contentCatalog(client.state) }),
+              openInEditor: live,
+            });
+          },
+          { ...selection, pinUntilClose: true },
+        ),
+      Schema.Struct({
+        ...projectIdentity,
+        files: paths,
+        assets: paths,
+        sources: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+        unsaved: paths,
+        openInEditor: Schema.Boolean,
+        contributors: Schema.Record(Schema.String, paths),
+        conflicts: Schema.Array(Schema.Unknown),
+      }),
     );
     const read = defineTool(
       "read",
-      "Returns one of the files that can be edited, with its unsaved changes. Returns standard CSV (LF line endings) for managed .csv tables and JSON for scenes, prefabs and other files (in scenes, fields that have their default value are left out). Do not read generated .takten/documents.ts directly.",
+      "Read one editable file as CSV (LF) or JSON. The structured result includes source, revision, format and text or content. Select disk for the saved version.",
       Schema.Struct({
+        ...snapshotFields,
         file: Schema.String.annotate({
           description: "As in list, e.g. scenes/main.scene or tables/weapons.csv",
         }),
       }),
-      ({ file }) =>
-        withSession(host, async ({ client }) => {
-          const result = await client.read(file);
-          return result.format === "csv" ? text(result.text) : json(result.content);
-        }),
+      ({ file, ...selection }) =>
+        withSession(
+          host,
+          async ({ client }) => {
+            const { expectedRevision } = selection;
+            const result = await client.request({
+              type: "read",
+              file,
+              ...(expectedRevision !== undefined && { expectedRevision }),
+            });
+            return structured(
+              result,
+              result.format === "csv" ? result.text : JSON.stringify(result.content),
+            );
+          },
+          { ...selection, pinUntilClose: true },
+        ),
+      Schema.Struct({
+        ...projectIdentity,
+        format: Schema.Literals(["csv", "json"]),
+        conflicts: Schema.Array(Schema.Unknown),
+        text: Schema.optionalKey(Schema.String),
+        content: Schema.optionalKey(Schema.Json),
+      }),
     );
     const components = defineTool(
       "components",
-      "Describes the components that scenes may use, with the type and default of each field, and the presets. Use this instead of reading generated .takten/scene.schema.json.",
+      "Describes the components that scenes may use, with presets, field types, defaults, constraints, roles, visibility, permissions and denial reasons. Use this instead of reading generated .takten/scene.schema.json.",
       Schema.Struct({
         names: Schema.optionalKey(
           Schema.Array(Schema.String).annotate({ description: "Only these; all if left out" }),
@@ -529,17 +620,23 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
     );
     const save = defineTool(
       "save",
-      "Writes all unsaved documents, including the edits of people who have the project open.",
-      emptyInput,
-      () =>
-        withSession(host, async ({ client }) => {
-          const { unsaved } = client.state.status;
-          await client.request({ type: "save" });
-          return text(unsaved.length === 0 ? "nothing to save" : `saved: ${unsaved.join(", ")}`);
-        }),
+      "Save exactly the reviewed session files at expectedRevision from list. Include every file in a dependent batch. For shared files, pass their complete contributors lists to accept all pending authors.",
+      saveScope,
+      (scope) =>
+        withSession(
+          host,
+          async ({ client }) => structured(await client.request({ type: "save", ...scope })),
+          { source: "session" },
+        ),
+      Schema.Struct({ ...projectIdentity, saved: paths, unsaved: paths }),
     );
+    const scripts = trustScripts ? scriptTools(host) : [];
+    const inspections = inspectionTools(host);
     const tools: readonly McpTool[] = [
+      ...scripts,
+      ...inspections,
       ...play.tools,
+      ...replay.tools,
       explain,
       listFiles,
       read,
@@ -551,6 +648,7 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
         "Returns world bounds, layers, and coordinates for entities in a scene (or live run), with deterministic pagination and field projection.",
         Schema.Struct({
           scene,
+          ...snapshotFields,
           run: queryRun,
           ids: Schema.optionalKey(Schema.Array(Schema.String)),
           layer: Schema.optionalKey(Schema.String),
@@ -564,16 +662,21 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
         ({ run: runName, format, ...query }) =>
           Effect.gen(function* () {
             const activeRun = runName !== undefined ? yield* play.getRun(runName) : undefined;
-            const ctx = yield* loadSpatialContext(host, { scene: query.scene, run: activeRun });
+            const ctx = yield* loadSpatialContext(host, { ...query, run: activeRun });
             const result = querySceneBounds(ctx, query);
-            return format === "csv" ? text(formatRowsCsv(result.entities)) : json(result);
+            return structured(
+              result,
+              format === "csv" ? formatRowsCsv(result.entities) : undefined,
+            );
           }),
+        spatialOutput,
       ),
       defineTool(
         "camera.visible_entities",
         "Filters entities visible to the specified or active Camera2D (respecting layerMask and visible flag) and returns viewport-normalized positions.",
         Schema.Struct({
           scene,
+          ...snapshotFields,
           run: queryRun,
           camera: Schema.optionalKey(Schema.String),
           viewportWidth: Schema.optionalKey(side),
@@ -587,16 +690,21 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
         ({ run: runName, format, ...query }) =>
           Effect.gen(function* () {
             const activeRun = runName !== undefined ? yield* play.getRun(runName) : undefined;
-            const ctx = yield* loadSpatialContext(host, { scene: query.scene, run: activeRun });
+            const ctx = yield* loadSpatialContext(host, { ...query, run: activeRun });
             const result = queryCameraVisibleEntities(ctx, query);
-            return format === "csv" ? text(formatRowsCsv(result.entities)) : json(result);
+            return structured(
+              result,
+              format === "csv" ? formatRowsCsv(result.entities) : undefined,
+            );
           }),
+        spatialOutput,
       ),
       defineTool(
         "ui.layout_tree",
         "Outputs the retained @takten/ui runtime tree when a live run has UiApi, or falls back to declarative UI-layer scene entities (with depth, parent/children, and rects).",
         Schema.Struct({
           scene,
+          ...snapshotFields,
           run: queryRun,
           root: Schema.optionalKey(Schema.String),
           layer: Schema.optionalKey(Schema.String),
@@ -615,19 +723,21 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
           Effect.gen(function* () {
             const activeRun = runName !== undefined ? yield* play.getRun(runName) : undefined;
             const ctx = yield* loadSpatialContext(host, {
-              scene: query.scene,
+              ...query,
               run: activeRun,
               includeUiTree: true,
             });
             const result = queryUiLayoutTree(ctx, query);
-            return format === "csv" ? text(formatRowsCsv(result.nodes)) : json(result);
+            return structured(result, format === "csv" ? formatRowsCsv(result.nodes) : undefined);
           }),
+        spatialOutput,
       ),
       defineTool(
         "physics.overlaps",
         "Queries overlapping Collider2D shapes (or world bounds) in a scene or live run, respecting layer/mask bitmasks unless disabled.",
         Schema.Struct({
           scene,
+          ...snapshotFields,
           run: queryRun,
           entity: Schema.optionalKey(Schema.String),
           region: Schema.optionalKey(rectSchema),
@@ -642,29 +752,50 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
         ({ run: runName, format, ...query }) =>
           Effect.gen(function* () {
             const activeRun = runName !== undefined ? yield* play.getRun(runName) : undefined;
-            const ctx = yield* loadSpatialContext(host, { scene: query.scene, run: activeRun });
+            const ctx = yield* loadSpatialContext(host, { ...query, run: activeRun });
             const result = queryPhysicsOverlaps(ctx, query);
-            return format === "csv" ? text(formatRowsCsv(result.overlaps)) : json(result);
+            return structured(
+              result,
+              format === "csv" ? formatRowsCsv(result.overlaps) : undefined,
+            );
           }),
+        spatialOutput,
       ),
       defineTool(
         "run",
-        `Simulates the game without a screen or input and returns the hash of its state. ${ON_DISK}`,
-        Schema.Struct({ steps: step, seed, scene }),
+        `Simulates the game without a screen or input and returns the hash of its state. ${sourceHelp}`,
+        Schema.Struct({ ...snapshotFields, steps: step, seed, scene: sceneInput }),
         (options) =>
-          Effect.map(runHeadless(host, options), ({ steps, hash }) =>
-            json({ steps, hash: hashText(hash) }),
+          Effect.scoped(
+            Effect.gen(function* () {
+              const view = yield* openSnapshot(host, options);
+              const { steps, hash, initialHash, launch } = yield* runHeadless(view.host, options);
+              return structured({
+                ...runReceipt(view.receipt, "headless", options.seed),
+                steps,
+                hash: hashText(hash),
+                initialHash: hashText(initialHash),
+                launch,
+              });
+            }),
           ),
+        Schema.Struct({
+          ...runFields,
+          steps: Schema.Int,
+          hash: Schema.String,
+          initialHash: Schema.String,
+        }),
       ),
       defineTool(
         "screenshot",
-        `Shows the game after some steps without input. ${ON_DISK}`,
+        `Shows the game after some steps without input. ${sourceHelp}`,
         Schema.Struct({
+          ...snapshotFields,
           step: step
             .annotate({ default: 0 })
             .pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
           seed,
-          scene,
+          scene: sceneInput,
           width: side
             .annotate({ default: 1280 })
             .pipe(Schema.withDecodingDefaultKey(Effect.succeed(1280))),
@@ -672,23 +803,64 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
             .annotate({ default: 720 })
             .pipe(Schema.withDecodingDefaultKey(Effect.succeed(720))),
         }),
-        (options) => Effect.map(takeScreenshot(host, options), png),
+        (options) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const view = yield* openSnapshot(host, options);
+              const { bytes, step, state } = yield* captureScreenshot(view.host, options);
+              return [
+                ...png(bytes),
+                ...structured({
+                  ...runReceipt(view.receipt, "web-dev", options.seed),
+                  step,
+                  hash: state.hash,
+                  launch: state.launch,
+                }),
+              ];
+            }),
+          ),
+        Schema.Struct({ ...runFields, step: Schema.Int, hash: Schema.String }),
       ),
       defineTool(
         "check",
-        `Says what is wrong with the project: types, scenes and other files, assets, the checks of a build for every target, package sizes, and whether recordings still play the same. ${ON_DISK}`,
-        emptyInput,
-        () => Effect.map(checkProject(host), (problems) => text(answerText({ problems }))),
+        `Says what is wrong with the project: types, scenes and other files, assets, the checks of a build for every target, package sizes, and whether recordings still play the same. ${sourceHelp}`,
+        Schema.Struct({
+          ...snapshotFields,
+          frozen: Schema.optionalKey(
+            Schema.Boolean.annotate({
+              description: "Use saved files only and fail if generated types are out of date.",
+            }),
+          ),
+        }),
+        ({ frozen = false, ...selection }) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const view = yield* openSnapshot(host, selection, { frozen });
+              const problems = yield* checkProject(view.host, { frozenTypes: frozen });
+              const result = { ...view.receipt, frozen };
+              return structured(
+                {
+                  ...result,
+                  ok: !problems.some((problem) => problem.severity === "error"),
+                  problems,
+                },
+                answerText({ problems, result }),
+              );
+            }),
+          ),
+        Schema.Struct({
+          ...receiptFields,
+          frozen: Schema.Boolean,
+          ok: Schema.Boolean,
+          problems: Schema.Array(Schema.Unknown),
+        }),
       ),
       defineTool(
         "audit_render",
-        `Runs a deterministic headless render diagnostic for a scene and evaluates optional render budgets (returns diagnostic, summary, budgets, violations, ok). ${ON_DISK}`,
+        `Runs a deterministic headless render diagnostic for a scene and evaluates optional render budgets (returns diagnostic, summary, budgets, violations, ok). ${sourceHelp}`,
         Schema.Struct({
-          scene: Schema.optionalKey(
-            Schema.String.annotate({
-              description: "Scene file path or name (defaults to startScene in takten.json)",
-            }),
-          ),
+          ...snapshotFields,
+          scene: sceneInput,
           steps: step
             .annotate({
               default: 1,
@@ -711,34 +883,32 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
             nonNegativeInt.annotate({ description: "Maximum allowed >16 float shader fallbacks" }),
           ),
         }),
-        ({ scene: targetScene, steps, seed: targetSeed, ...budgets }) =>
-          Effect.map(
-            auditRender(host, {
-              scene: targetScene,
-              steps,
-              seed: targetSeed,
-              budgets,
+        ({ source, expectedRevision, scene, steps, seed, ...budgets }) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const view = yield* openSnapshot(host, { source, expectedRevision });
+              const report = yield* auditRender(view.host, { scene, steps, seed, budgets });
+              // Custom render backends may explicitly return undefined for unavailable GPU timings.
+              const display = JSON.stringify({ ...view.receipt, ...report });
+              return text(display, JSON.parse(display));
             }),
-            json,
           ),
+        Schema.Struct({ ...receiptFields, ok: Schema.Boolean, seed: Schema.Int }),
       ),
     ];
 
-    // Active runs stay with the project they started with; session tools skip disk imports when a live editor is running.
-    const started = new Set(play.tools.filter(({ name }) => name !== "run_start"));
-    const sessionToolNames = new Set([
-      explain.name,
-      listFiles.name,
-      read.name,
-      components.name,
-      edit.name,
-      save.name,
-      "scene.bounds",
-      "camera.visible_entities",
-      "ui.layout_tree",
-      "physics.overlaps",
+    // Snapshot operations own private hosts. Refreshing the working host here would write
+    // generated files and let a later broken edit block access to an older run.
+    const sessionTools = new Set([
+      explain,
+      listFiles,
+      read,
+      components,
+      edit,
+      save,
+      ...scripts,
+      ...inspections,
     ]);
-    const sessionTools = new Set<McpTool>(tools.filter((tool) => sessionToolNames.has(tool.name)));
     const projectTurn = yield* Semaphore.make(1);
     const inProjectTurn = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
       projectTurn.withPermits(1)(effect);
@@ -862,14 +1032,13 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
 
     return {
       tools: tools.map((tool) => {
-        if (started.has(tool)) return tool;
-        const prepare = sessionTools.has(tool) ? refreshIfOffline : refresh;
+        if (!sessionTools.has(tool)) return tool;
         return {
           ...tool,
           run: (input: unknown) =>
             inProjectTurn(
               Effect.gen(function* () {
-                yield* prepare;
+                yield* refreshIfOffline;
                 return yield* runTool(tool, input);
               }),
             ),
@@ -886,7 +1055,7 @@ export function projectTools(host: ToolHost): Effect.Effect<ProjectTools, unknow
             );
         }),
       changes,
-      close: () => play.close(),
+      close: () => play.close().pipe(Effect.ensuring(replay.close().pipe(Effect.orDie))),
     };
   });
 }

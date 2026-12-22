@@ -3,6 +3,7 @@ import { Schema, SchemaTransformation } from "effect";
 
 import {
   createWorld,
+  bool,
   defineComponent,
   defineRelation,
   defineTag,
@@ -16,10 +17,13 @@ import {
   compileScene,
   defineAuthoring,
   definePreset,
+  buildScene,
+  migrateListCounts,
   parseDocument,
   serializeDocument,
   spawnScene,
   type DocumentSet,
+  type SourceDocument,
 } from "@takten/scene";
 import { ChildOf, GlobalTransform2D, PrevGlobalTransform2D, Transform2D } from "@takten/transform";
 
@@ -112,6 +116,26 @@ const textsOf = (session: EditSession) =>
 
 const json = (session: EditSession, file = ROOM) => JSON.parse(textsOf(session)[file] ?? "null");
 
+test("a placement plan carries one scene for consecutive replacements and undoes them together", () => {
+  const session = newSession();
+  const targets = ["first", "second"].map((entity) => ({ file: ROOM, entity }));
+  for (const input of targets) session.run("entity.create", input, USER);
+  const before = textsOf(session);
+  const plan = session.planScript(
+    targets.map((target) => ({
+      name: "entity.create",
+      input: { ...target, components: { Health: { max: 35 } } },
+    })),
+    USER,
+    targets,
+  );
+  expect(plan.commands).toHaveLength(1);
+  session.runBatch(plan.commands, USER);
+  for (const { entity } of targets) expect(json(session).entities[entity].Health.max).toBe(35);
+  session.undo(USER);
+  expect(textsOf(session)).toEqual(before);
+});
+
 const errorOf = (fn: () => unknown): CommandError => {
   try {
     fn();
@@ -125,6 +149,99 @@ const codeOf = (fn: () => unknown): CommandErrorCode => errorOf(fn).code;
 
 const move = (entity: string, fields: Record<string, number>) =>
   ["component.set", { file: ROOM, entity, component: "Transform2D", fields }] as const;
+
+test("state assignments fail at their field in every command, even defaults after a valid change", () => {
+  const Lamp = defineComponent("Lamp", { lit: bool(false) });
+  const registry = new ComponentRegistry()
+    .register(Transform2D)
+    .register(Lamp, { fields: { lit: { state: true, debug: true } } });
+  const file = ROOM;
+  const document = { entities: { lamp: { Lamp: {}, Transform2D: {} }, spare: {} } };
+  const documents = new Map<string, SourceDocument>([
+    [file, document],
+    ["child.prefab", { root: "light", entities: { light: { Lamp: {} } } }],
+    [
+      "lamp.prefab",
+      { root: "body", entities: { body: {}, child: { parent: "body", prefab: "child" } } },
+    ],
+  ]);
+  const session = new EditSession({ registry, documents });
+  const source = { Lamp: { lit: false } };
+  const before = session.documents;
+  const cases = [
+    { name: "entity.create", input: { file, entity: "new", components: source } },
+    {
+      name: "component.add",
+      input: { file, entity: "spare", component: "Lamp", fields: source.Lamp },
+    },
+    {
+      name: "component.set",
+      input: { file, entity: "lamp", component: "Lamp", fields: source.Lamp },
+    },
+    {
+      name: "entity.paste",
+      input: { file, clipboard: { file, entities: [{ id: "copy", source }] } },
+    },
+    { name: "document.write", input: { file, document: { entities: { replacement: source } } } },
+    {
+      name: "prefab.instantiate",
+      input: { file, entity: "nested", prefab: "lamp", overrides: { "child/light": source } },
+    },
+  ];
+  for (const command of cases) {
+    const batch = [
+      {
+        name: "component.set",
+        input: { file, entity: "lamp", component: "Transform2D", fields: { x: 7 } },
+      },
+      command,
+    ];
+    const preview = errorOf(() => session.dryRunBatch(batch, USER));
+    const error = errorOf(() => session.runBatch(batch, USER));
+    expect(error.issues, command.name).toEqual(preview.issues);
+    expect(error.issues?.[0], command.name).toMatchObject({
+      file,
+      path: expect.stringMatching(/\/entities\/.+\/Lamp\/lit$/),
+      message: expect.stringContaining("system-owned state"),
+    });
+    expect(session.documents).toBe(before);
+    expect(session.history).toHaveLength(0);
+    expect(session.canUndo(USER)).toBe(false);
+  }
+});
+
+test("list edits derive counts after sparse overrides, migrate trailing default slots and reject independent counts", () => {
+  const Line = defineComponent("Line", { count: i32(0), points: fixedArray(f32(0), 8) });
+  const registry = new ComponentRegistry().register(Line, {
+    version: 2,
+    migrations: { 1: migrateListCounts },
+    fields: { count: { countOf: { field: "points", size: 2 } } },
+  });
+  const prefab = { root: "r", entities: { r: { Line: { count: 2, points: { p0x: 2 } } } } };
+  const scene = {
+    entities: { line: { prefab: "p", overrides: { r: { Line: { points: { p0y: 4 } } } } } },
+  };
+  const documents = new Map([
+    ["p.prefab", parseDocument(JSON.stringify(prefab), "p.prefab", registry)],
+    [ROOM, parseDocument(JSON.stringify(scene), ROOM, registry)],
+  ]);
+  const session = new EditSession({ registry, documents });
+  const compiled = () =>
+    buildScene(ROOM, { registry, documents: session.documents }).entities[0]?.components["Line"];
+  expect(compiled()).toMatchObject({ count: 2, points: [2, 4, 0, 0] });
+  const set = (fields: object) =>
+    session.run("component.set", { file: ROOM, entity: "line/r", component: "Line", fields }, USER);
+  set({ points: { p0x: 1, p2y: 6 } });
+  expect(compiled()).toMatchObject({ count: 3, points: [1, 0, 0, 0, 0, 6] });
+  const saved = serializeDocument(session.documents.get(ROOM)!, ROOM, registry);
+  expect(parseDocument(saved, ROOM, registry)).toEqual(session.documents.get(ROOM)!);
+  expect(errorOf(() => set({ count: 0 })).issues?.[0]?.path).toEndWith("/Line/count");
+  expect(errorOf(() => set({ points: { p0x: 4 }, count: 4 })).issues?.[0]?.path).toEndWith(
+    "/Line/count",
+  );
+  session.undo(USER);
+  expect(compiled()).toMatchObject({ count: 2, points: [2, 4, 0, 0] });
+});
 
 test("dragging a door: one undo step, only its override changes, undo restores the file, an agent reproduces it", () => {
   const session = newSession();
@@ -288,9 +405,9 @@ test("setting the prefab's value again drops the override; reverting an orphaned
   session.run(...move("door-2", { y: 3 }), USER);
   expect(json(session).entities["door-2"]).toEqual({ prefab: "prefabs/door" });
 
-  session.run("entity.delete", { file: DOOR, entity: "knob" }, USER);
+  session.run("entity.delete", { file: DOOR, entity: "knob" }, "file:external");
   const orphans = () => session.resolve(ROOM).diagnostics.map((d) => `${d.code} ${d.path}`);
-  expect(orphans()).toContain("orphan-override /entities/fort/overrides/gate~1knob");
+  expect(orphans()).toContain("orphan-override /entities/fort/overrides/gate~1knob/Transform2D/x");
   session.run("override.revert", { file: ROOM, entity: "fort/gate/knob" }, USER);
   expect(orphans().filter((d) => d.startsWith("orphan"))).toEqual([]);
 });
@@ -436,7 +553,15 @@ test("entities and components can be added to and removed from an instance witho
     removed: { body: { Solid: true } },
   });
   // Deleting the inherited parent takes the added child along.
-  session.run("entity.delete", { file: ROOM, entity: "door-1/knob" }, USER);
+  const drop = { file: ROOM, entity: "door-1/knob" };
+  expect(() => session.dryRun("entity.delete", drop, USER)).toThrow(/key\/Follow\/target/);
+  expect(() => session.run("entity.delete", drop, USER)).toThrow(/key\/Follow\/target/);
+  session.run(
+    "component.set",
+    { file: ROOM, entity: "key", component: "Follow", fields: { target: null } },
+    USER,
+  );
+  session.run("entity.delete", drop, USER);
   expect(
     [...session.resolve(ROOM).entities.keys()].filter((id) => id.startsWith("door-1")),
   ).toEqual(["door-1/body"]);

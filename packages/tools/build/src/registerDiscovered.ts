@@ -1,5 +1,5 @@
-import type { AnyComponentDef, FieldDef } from "@takten/ecs";
-import type { ComponentAuthoring, ComponentRegistry, FieldHints } from "@takten/scene";
+import type { AnyComponentDef } from "@takten/ecs";
+import type { ComponentRegistry } from "@takten/scene";
 
 /** Runtime entry evaluated from a discovered export inside the authoring bundle. */
 export interface DiscoveredComponentRuntimeEntry {
@@ -27,21 +27,6 @@ function isEcsDef(value: unknown): value is AnyComponentDef {
     typeof candidate.name === "string" &&
     (candidate.storage === "dense" || candidate.storage === "sparse" || candidate.storage === "tag")
   );
-}
-
-function toFieldHints(field: FieldDef): FieldHints | undefined {
-  const meta = field.authoring;
-  if (meta === undefined) return undefined;
-  const hints: Record<string, unknown> = {};
-  if (meta.label !== undefined) hints["title"] = { en: meta.label };
-  if (meta.group !== undefined) hints["group"] = meta.group;
-  if (meta.unit !== undefined) hints["unit"] = meta.unit;
-  if (meta.min !== undefined) hints["min"] = meta.min;
-  if (meta.max !== undefined) hints["max"] = meta.max;
-  if (meta.step !== undefined) hints["step"] = meta.step;
-  if (meta.color === true) hints["color"] = true;
-  if (meta.hidden === true) hints["state"] = true;
-  return Object.keys(hints).length > 0 ? (hints as FieldHints) : undefined;
 }
 
 /**
@@ -75,25 +60,8 @@ export function mergeDiscoveredComponents(
     }
 
     seen.set(def.name, { def, source: entry.relPath });
-    if (def.authoring?.hidden === true) continue;
-
     try {
-      if (def.storage === "tag") {
-        const tagAuthoring =
-          def.authoring?.label !== undefined ? { title: { en: def.authoring.label } } : undefined;
-        registry.register(def, tagAuthoring);
-        continue;
-      }
-      const fields: Record<string, FieldHints> = {};
-      for (const [fieldName, fieldDef] of Object.entries(def.schema)) {
-        const hints = toFieldHints(fieldDef);
-        if (hints !== undefined) fields[fieldName] = hints;
-      }
-      const compAuthoring: ComponentAuthoring = {
-        ...(def.authoring?.label !== undefined && { title: { en: def.authoring.label } }),
-        ...(Object.keys(fields).length > 0 && { fields }),
-      };
-      registry.register(def, compAuthoring);
+      registry.discover(def);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new DiscoveredComponentError(message, entry.relPath, undefined, { cause: error });

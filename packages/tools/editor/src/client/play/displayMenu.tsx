@@ -5,12 +5,13 @@ import { Fragment, useState } from "react";
 
 import { UI_DEBUG_OVERLAY_ITEMS } from "../../plugins/uiInspector/overlay";
 
-import { Button, CheckboxRow, Icon, Popover, shared, Toolbar } from "../../ui";
+import { Button, CheckboxRow, Icon, Popover, Select, shared, Toolbar } from "../../ui";
 import { color, radius, space } from "../../ui/tokens.stylex";
 import { useEditor } from "../hooks";
 import type { WorkspaceState } from "../layout/workspace";
 import { t } from "../messages";
 import { useStore } from "../store";
+import type { PlayService } from "./plugin";
 import type { PlayRun } from "./run";
 
 const styles = stylex.create({
@@ -108,16 +109,20 @@ export const displayMenuRight = (state: Pick<WorkspaceState, "floats" | "regions
   (state.floats.right === undefined ? 0 : Math.max(0, state.regions.right.size)) + TOOLBAR_EDGE_GAP;
 
 /** Switches for debug layers drawn over the running game, at the top-left of the canvas. */
-export function DisplayMenu({ run }: { readonly run: PlayRun }) {
+export function DisplayMenu({
+  run,
+  play,
+}: {
+  readonly run: PlayRun;
+  readonly play: Pick<PlayService, "viewportFit" | "setViewportFit">;
+}) {
   const editor = useEditor();
   const [, bump] = useState(0);
   const left = useStore(editor.workspace, displayMenuLeft);
   const right = useStore(editor.workspace, displayMenuRight);
   const debug = run.app.tryGet(Debug);
-  const render = run.app.tryGet(Render);
   const layers = debug ? debug.layers.filter((layer) => layer.parts.draw !== undefined) : [];
-  const channels = render ? [...render.debug.channels] : [];
-  if (layers.length === 0 && channels.length === 0) return null;
+  const fit = useStore(play.viewportFit, (state) => state.mode);
   const active = layers.filter((layer) => layer.enabled).length;
   return (
     <Toolbar label={t.play.display} style={[styles.bar, styles.from(left, right)]}>
@@ -131,7 +136,20 @@ export function DisplayMenu({ run }: { readonly run: PlayRun }) {
           </Button>
         }
       >
-        {() => <DisplayList run={run} onChange={() => bump((n) => n + 1)} />}
+        {() => (
+          <div {...stylex.props(styles.list)}>
+            <Select
+              label={t.play.viewportFit}
+              value={fit}
+              items={[
+                { value: "fit-16-9", title: t.play.fit16by9 },
+                { value: "fill", title: t.play.fill },
+              ]}
+              onChange={(next) => play.setViewportFit(next)}
+            />
+            <DisplayList run={run} onChange={() => bump((n) => n + 1)} />
+          </div>
+        )}
       </Popover>
     </Toolbar>
   );

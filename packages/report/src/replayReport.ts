@@ -1,6 +1,6 @@
 import type { RawResourceDef } from "@takten/ecs";
 import type { App } from "@takten/core";
-import { formatDivergence, ReplayPlayer } from "@takten/replay";
+import { formatDivergence, ReplayPlayer, resolveInputs, writeInputs } from "@takten/replay";
 
 import type { ProblemReport } from "./report";
 
@@ -33,19 +33,19 @@ export function replayReport(
     codeHash,
     ...(inputHooks && { inputHooks }),
   });
-  if (player.run({ stopAtDivergence: true })) {
-    return { divergence: formatDivergence(player) };
-  }
-  if (!failingInput) return {};
-  let at = 0;
-  for (const def of inputs) {
-    app.world.rawResource(def).set(failingInput.subarray(at, at + def.byteLength));
-    at += def.byteLength;
-  }
   try {
-    app.step();
-  } catch (error) {
-    return { error };
+    if (player.run({ stopAtDivergence: true })) {
+      return { divergence: formatDivergence(player) };
+    }
+    if (!failingInput) return {};
+    writeInputs(app.world, resolveInputs(app.world, inputs), failingInput);
+    try {
+      app.step();
+    } catch (error) {
+      return { error };
+    }
+    return {};
+  } finally {
+    player.dispose();
   }
-  return {};
 }

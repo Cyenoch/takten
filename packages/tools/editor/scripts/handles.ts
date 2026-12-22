@@ -27,10 +27,10 @@ const entities = {
   link: { ...place(800, 800), NavLink: { startX: -50, startY: -20, endX: 50, endY: 20 } },
   zone: { ...place(1600, 800), CameraZone: { width: 200, height: 120 } },
   sound: { ...place(2400, 800), AudioSource2D: { minDistance: 60, maxDistance: 160 } },
-  occluder: { ...place(0, 1600), LightOccluder2D: { pointCount: 4, points: SQUARE } },
+  occluder: { ...place(0, 1600), LightOccluder2D: { points: SQUARE } },
   stroke: {
     ...place(800, 1600),
-    LightOccluder2D: { closed: false, pointCount: 2, points: { a: -80, b: 0, c: 80, d: 0 } },
+    LightOccluder2D: { closed: false, points: { a: -80, b: 0, c: 80, d: 0 } },
   },
   ray: { ...place(1600, 1600), RayCast2D: { targetX: 80, targetY: 0 } },
   under: { ...place(2400, 1600), Collider2D: box },
@@ -148,23 +148,22 @@ await look("occluder");
 await drag([60, 60], [70, 70]);
 await expect("corner", "occluder", "LightOccluder2D", { points: { ...SQUARE, e: 70, f: 70 } });
 await page.click(spot([-60, -60]), { held: ["Alt"] });
-await expect("corner away", "occluder", "LightOccluder2D", { pointCount: 3 });
+await expect("corner away", "occluder", "LightOccluder2D", {
+  points: { c: 60, d: -60, e: 70, f: 70, g: -60, h: 60 },
+});
 
 await look("stroke");
 await drag([0, 0], [0, 60]);
 await expect("new corner", "stroke", "LightOccluder2D", {
-  pointCount: 3,
   points: { "001": -80, "002": 0, "003": 0, "004": 60, "005": 80, "006": 0 },
 });
 await page.click(spot([-40, 30]));
 const CLICKED = { "001": -80, "002": 0, "003": -40, "004": 30, "005": 0, "006": 60 };
 await expect("new corner by a click", "stroke", "LightOccluder2D", {
-  pointCount: 4,
   points: { ...CLICKED, "007": 80, "008": 0 },
 });
 await page.click(spot([2, 61]));
 await expect("a click on a corner", "stroke", "LightOccluder2D", {
-  pointCount: 4,
   points: { ...CLICKED, "007": 80, "008": 0 },
 });
 

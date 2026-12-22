@@ -172,6 +172,7 @@ export function createElectrobunNative(bindings: ElectrobunBindings = {}): Nativ
     title,
     frame,
     locked,
+    startup,
     rules,
     titleBarStyle,
     trafficLightOffset,
@@ -185,15 +186,26 @@ export function createElectrobunNative(bindings: ElectrobunBindings = {}): Nativ
       requestedStyle,
       dragBridge !== null,
     );
+    // AppKit can expose the empty WKWebView before the first local document arrives.
+    const waitForDocument = platform === "darwin" && locked && startup !== "hidden";
     const window = new WindowCtor({
       title,
       frame,
+      hidden: waitForDocument || startup === "hidden",
       url: null,
       sandbox: locked,
       allowedProtocols: { views: !locked, appData: false },
       navigationRules: JSON.stringify(rules),
       titleBarStyle: effectiveTitleBarStyle,
     });
+    if (waitForDocument) {
+      const navigation = `did-navigate-${window.webview.id}`;
+      const reveal = () => {
+        if (window.ptr && !window.isVisible()) window.show();
+      };
+      eventBus.once(navigation, reveal);
+      eventBus.once(`close-${window.id}`, () => eventBus.off(navigation, reveal));
+    }
     // Use absolute `setWindowButtonPosition(x, y)` instead of BrowserWindow's `trafficLightOffset`,
     // which Electrobun's native macOS wrapper adds on top of AppKit's default button origin.
     if (

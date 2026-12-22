@@ -130,6 +130,7 @@ test("the runtime entry brings no registry, parser or editor hints into a game",
   const own = inputs.filter((path) => path.includes("scene/src/")).map((p) => p.split("/").at(-1));
   expect(own.sort()).toEqual([
     "defineScene.ts",
+    "launch.ts",
     "library.ts",
     "load.ts",
     "loading.ts",

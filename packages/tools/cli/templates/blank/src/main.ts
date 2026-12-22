@@ -5,13 +5,24 @@ import { defineActions, floatingJoystick, inputPlugin, readInput, vector } from 
 import { Platform } from "@takten/platform";
 import { headlessRender } from "@takten/render";
 import { pixiRender } from "@takten/render-pixi";
+import { defineScene } from "@takten/scene/runtime";
 import { spritePlugin } from "@takten/sprite";
 import { Transform2D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 
-import { Player } from "./components";
+import { Player, Round } from "./components";
 
 const SPEED = 240;
+
+export const scenes = [
+  defineScene({
+    id: "main",
+    layout: "scenes/main.scene",
+    onEnter({ world }) {
+      world.resource(Round).number++;
+    },
+  }),
+] as const;
 
 const actions = defineActions({
   move: vector({
@@ -28,7 +39,7 @@ const playerPlugin: Plugin = {
   name: "player",
   requires: ["transform", "input"],
   build(b) {
-    b.component(Player);
+    b.component(Player).resource(Round);
     b.system("update", "player.move", (app) => {
       const input = readInput(app, actions);
       const players = app.world.query(Transform2D, With(Player));

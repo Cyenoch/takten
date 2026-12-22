@@ -16,9 +16,11 @@ export {
 } from "./subpackages";
 export { withCompressedTextures } from "./compressedTextures";
 export { withRemoteFiles } from "./remoteFiles";
+export { askedTarget, withLaunch, reproScene } from "./runHashes";
 export { startGame } from "./startGame";
 export {
   createGameApp,
+  resolveGameLaunch,
   type GameApp,
   type GameAppOptions,
   type GameModule,

@@ -1,5 +1,6 @@
 import { locate, type CommandCall } from "@takten/commands";
 import {
+  fieldWriteError,
   jsonEqual,
   own,
   prefabFile,
@@ -188,7 +189,13 @@ export function keepGroups(
     };
   });
 
-  const components = groupBy(latestEdits(list), (e) => [e.file, e.entity, e.component].join(" "));
+  // A later step override must never replace the promotable initial edit of that field.
+  const initial = latestEdits(list.filter((edit) => edit.scope?.kind !== "step-override"));
+  const steps = latestEdits(list.filter((edit) => edit.scope?.kind === "step-override"));
+  const components = groupBy([...initial, ...steps], (e) => {
+    const key = [e.file, e.entity, e.component].join(" ");
+    return e.scope?.kind === "step-override" ? `${key} step` : key;
+  });
   const editGroups = [...components].flatMap(([key, edits]): KeepGroup[] => {
     const { file, entity: id, component } = edits[0] as PlayEdit;
     const source = documents.get(file);
@@ -231,6 +238,9 @@ export function keepGroups(
     const createdTargets = new Set(createdByFile.get(file)?.keys() ?? []);
     const deletedTargets = deletedByFile.get(file);
     const lostOf = (edit: PlayEdit) => {
+      const denied = type && fieldWriteError(type, edit.field, "promotion");
+      if (denied) return denied;
+      if (edit.scope?.kind === "step-override") return t.play.stepOverrideTag;
       const target = refersTo(edit);
       return scene && target !== null
         ? lostReference(target, scene, into, createdTargets, deletedTargets)
@@ -321,13 +331,22 @@ export function prefabClashes(
  * (prefabs before the files that use them), then `entity.delete`.
  */
 export function keepCommands(
-  { connection }: Documents,
+  { connection, registry }: Documents,
   rows: readonly KeepRow[],
 ): readonly CommandCall[] {
   const { documents } = connection.state;
   const creates: CommandCall[] = [];
   const deletes: CommandCall[] = [];
   for (const row of rows) {
+    for (const edit of row.edits) {
+      const type = registry.get(edit.component);
+      const denied = type
+        ? fieldWriteError(type, edit.field, "promotion")
+        : `unknown component "${edit.component}"`;
+      const reason =
+        denied ?? (edit.scope?.kind === "step-override" ? t.play.stepOverrideTag : row.lost);
+      if (reason) throw new Error(`${edit.file}: entity "${edit.entity}": ${reason}`);
+    }
     if (!row.command) continue;
     if (row.command.name === "entity.create") creates.push(row.command);
     else if (row.command.name === "entity.delete") deletes.push(row.command);

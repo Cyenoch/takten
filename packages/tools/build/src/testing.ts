@@ -1,3 +1,4 @@
+import type { SceneSelection } from "@takten/scene/runtime";
 import type { Viewport } from "@takten/platform";
 import type { Target } from "@takten/tools-host";
 
@@ -13,7 +14,7 @@ export interface TestGameOptions {
    * To begin to play in, relative to the project: `configure` gets it. Default: like a player, in `startScene` of
    * `takten.json`.
    */
-  readonly scene?: string;
+  readonly scene?: SceneSelection;
   /** Instead of the one `src/main.ts` exports, e.g. to pass what the game reads from its address otherwise. */
   readonly configure?: GameModule["configure"];
   /**

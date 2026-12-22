@@ -17,6 +17,10 @@ export interface AgentSession {
 }
 
 export interface OpenSessionOptions {
+  /** Keep a short read on the same live project from the handshake through its reply. */
+  readonly pinUntilClose?: boolean;
+  readonly trustScripts?: boolean;
+  readonly source?: "disk" | "session";
   /** Resolves which build plugin owns a generated file. Defaults to querying `BuildServiceKey` on `host`. */
   readonly ownerOf?: (file: string) => string | undefined;
 }
@@ -50,8 +54,8 @@ function openInProcess(hub: SessionHub): OpenWire {
 /**
  * Connects to the open project as an agent: to its live session if there is one, and otherwise to a session
  * of its own in this process. That one keeps every other session of the project waiting until it is closed, so open
- * one for each piece of work. Nothing is written before `client.request({ type: "save" })`.
- * Only `asset.rename`, `asset.add` and `asset.delete` touch files at once; a rename also saves the documents that name them.
+ * one for each piece of work. Conditional edits persist automatically offline. In a shared session,
+ * use the reviewed files and revision from `list` to save. Asset operations move files immediately.
  */
 export function openSession(
   host: ToolHost,
@@ -86,7 +90,10 @@ export function openSession(
             catch: (cause) => cause,
           }),
         );
-        if (address) {
+        if (!address && options?.source === "session") {
+          return yield* Effect.fail(new Error("[session] no live session for this project"));
+        }
+        if (address && options?.source !== "disk") {
           const liveClient = new SessionClient(openLocalSocket(address));
           client = liveClient;
           yield* restore(
@@ -95,10 +102,19 @@ export function openSession(
               catch: (cause) => cause,
             }),
           );
-          const release = unlock;
-          unlock = undefined;
-          release();
-          return { client: liveClient, live: true, close: () => liveClient.dispose() };
+          const release = () => {
+            unlock?.();
+            unlock = undefined;
+          };
+          if (!options?.pinUntilClose) release();
+          return {
+            client: liveClient,
+            live: true,
+            close() {
+              liveClient.dispose();
+              release();
+            },
+          };
         }
 
         const buildServiceOption = yield* host.serviceOption(BuildServiceKey);
@@ -116,7 +132,11 @@ export function openSession(
         );
         const documents = yield* restore(
           Effect.tryPromise({
-            try: () => ProjectDocuments.open(project, authoring, ownerOf),
+            try: () =>
+              ProjectDocuments.open(project, authoring, ownerOf, {
+                source: "disk",
+                readOnly: address !== null,
+              }),
             catch: (cause) => cause,
           }),
         );
@@ -125,6 +145,7 @@ export function openSession(
           logFailure,
           scanAssets(project).map(({ path }) => path),
           () => projectInfoOf(project),
+          options?.trustScripts ? project : undefined,
         );
         hub = localHub;
         const localClient = new SessionClient(openInProcess(localHub));

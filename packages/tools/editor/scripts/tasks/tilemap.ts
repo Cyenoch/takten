@@ -349,18 +349,6 @@ export function tasks(_person: Person): readonly Task[] {
           const mapFile = copy.file("assets/crypt.tilemap.json");
           const sceneFile = copy.file("scenes/crypt.scene");
           const genMapFile = copy.file("assets/endless.tilemap.json");
-          const mainFile = copy.file("src/main.ts");
-
-          // Register a tiny generator in the temp copy's main.ts so the generated map renders cleanly.
-          const mainSource = await Bun.file(mainFile).text();
-          const withGenerator = mainSource.replace(
-            "tilemapPlugin({ files: platform })",
-            "tilemapPlugin({ files: platform, generators: { demo: { version: 1, options: () => ({}), create: () => () => undefined } } })",
-          );
-          if (withGenerator === mainSource) {
-            throw new Error("could not add demo generator to temp mapmaker src/main.ts");
-          }
-          await Bun.write(mainFile, withGenerator);
 
           // Two overlapping solid-colour layers (red at index 0, green at index 1) over 32x24 cells.
           const filledRows = Array.from({ length: 24 }, () => "32*1:1,0");
@@ -383,12 +371,12 @@ export function tasks(_person: Person): readonly Task[] {
           await Bun.write(mapFile, `${JSON.stringify(cryptMap, null, 2)}\n`);
 
           const generatedMap = {
-            generator: "demo",
+            generator: "orchard",
             seed: 1,
-            options: {},
+            options: { density: 0.5 },
             layers: [
-              { name: "gen-floor", tileset: "crypt.tileset.json" },
-              { name: "gen-walls", tileset: "crypt.tileset.json" },
+              { name: "gen-floor", tileset: "country.tileset.json", visible: false },
+              { name: "gen-walls", tileset: "country.tileset.json", visible: false },
             ],
           };
           await Bun.write(genMapFile, `${JSON.stringify(generatedMap, null, 2)}\n`);

@@ -53,7 +53,8 @@ function sceneOf(registry: ComponentRegistry): JsonObject {
       const values: Record<string, JsonValue> = {};
       let condition = type.labels.get(field)?.onlyFor;
       while (condition) {
-        values[condition.field] = condition.values[0] as JsonValue;
+        if (type.labels.get(condition.field)?.role === "authored")
+          values[condition.field] = condition.values[0] as JsonValue;
         condition = type.labels.get(condition.field)?.onlyFor;
       }
       variants.set(JSON.stringify(values), values);
@@ -171,14 +172,14 @@ for (const density of ["compact", "roomy"] as const) {
   }
   // It has labels with and without a unit.
   await editor.command("NavAgent-0");
-  const states = lines.filter(({ state }) => state);
+  const states = lines.filter(({ playOnly }) => playOnly);
   const running = await page.evaluate(
     readStates,
     states.map(({ key, label, unit }) => ({ key, label, unit })),
   );
   const seen = new Set([...measured.keys()].flatMap((key) => key.split("\n")));
   const missing = lines
-    .filter(({ state }) => !state)
+    .filter(({ playOnly }) => !playOnly)
     .flatMap(({ key }) => key.split("\n"))
     .filter((field) => !seen.has(field));
   const cut = [...measured.values(), ...running].filter(({ over }) => over > 0.5);

@@ -19,15 +19,19 @@ import {
 import { prefabFiles } from "./fixtures/prefabs.gen";
 import {
   ComponentRegistry,
+  buildScene,
   compilePrefabs,
   compileScene,
   defineAuthoring,
   definePreset,
   fieldApplies,
+  fieldWriteError,
+  normalizePlayField,
   generateJsonSchema,
   generatePrefabTypes,
   migrateDocuments,
   parseDocument,
+  serializeDocument,
   spawnPrefab,
   spawnScene,
   type ComponentAuthoring,
@@ -52,6 +56,109 @@ const makeWorld = () =>
   });
 
 const options = { documents: prefabDocuments, registry, resolveAsset: () => 7 };
+
+test("migrates only supplied settings before checking state, including sparse overrides and explicit defaults", async () => {
+  const Lamp = defineComponent("Lamp", { enabled: bool(true), lit: bool(false), watts: f32(10) });
+  const registry = new ComponentRegistry().register(Lamp, {
+    version: 2,
+    migrations: {
+      1: ({ wasOn, ...rest }) => (wasOn === undefined ? rest : { ...rest, enabled: wasOn }),
+    },
+    fields: { lit: { state: true } },
+  });
+  const source = { root: "lamp", entities: { lamp: { Lamp: { wasOn: false, watts: 12 } } } };
+  const instance = (fields: JsonObject) => ({
+    entities: { night: { prefab: "lamp", overrides: { lamp: { Lamp: fields } } } },
+  });
+  const prefab = parseDocument(JSON.stringify(source), "lamp.prefab", registry);
+  const scene = parseDocument(JSON.stringify(instance({ wasOn: true })), "room.scene", registry);
+  expect(scene).toEqual(instance({ enabled: true }));
+  const documents = new Map([
+    ["lamp.prefab", prefab],
+    ["room.scene", scene],
+  ]);
+  expect(buildScene("room.scene", { documents, registry }).entities[0]?.components["Lamp"]).toEqual(
+    { enabled: true, lit: false, watts: 12 },
+  );
+  const saved = serializeDocument(scene, "room.scene", registry);
+  expect(parseDocument(saved, "room.scene", registry)).toEqual(scene);
+  const disk: Record<string, string> = {
+    "lamp.prefab": JSON.stringify(source),
+    "room.scene": JSON.stringify(instance({ lit: false })),
+  };
+  const files = {
+    readText: async (file: string) => disk[file]!,
+    writeText: async (file: string, value: string) => {
+      disk[file] = value;
+    },
+  };
+  const before = { ...disk };
+  await expect(migrateDocuments(files, registry, Object.keys(disk))).rejects.toThrow(
+    /room.scene#\/entities\/night\/overrides\/lamp\/Lamp\/lit.*state.*migration/,
+  );
+  expect(disk).toEqual(before);
+  const bad = { entities: { desk: { Lamp: { lit: false } } } };
+  expect(() => parseDocument(JSON.stringify(bad), "desk.scene", registry)).toThrow(
+    /desk.scene#\/entities\/desk\/Lamp\/lit.*state/,
+  );
+  expect(() =>
+    buildScene("desk.scene", { documents: new Map([["desk.scene", bad]]), registry }),
+  ).toThrow(/desk.scene#\/entities\/desk\/Lamp\/lit.*state/);
+  expect(() =>
+    new ComponentRegistry().use(
+      defineAuthoring({
+        components: [[Lamp, { fields: { lit: { state: true } } }]],
+        presets: [
+          definePreset({
+            id: "lights/on",
+            category: "lights",
+            components: [[Lamp, { lit: false }]],
+          }),
+        ],
+      }),
+    ),
+  ).toThrow(/preset "lights\/on".*Lamp.lit.*state/);
+});
+
+test("visibility, system ownership, debug writes and internal definitions are independent", () => {
+  const Motor = defineComponent("Motor", {
+    speed: f32(5, { authoring: { hidden: true, min: 1, max: 50 } }),
+    started: bool(false, { authoring: { role: "state" } }),
+    output: f32(0, { authoring: { role: "derived" } }),
+  });
+  const registry = new ComponentRegistry().register(Motor, {
+    fields: { started: { state: true, debug: true } },
+  });
+  const type = registry.get("Motor")!;
+  expect(type.labels.get("speed")).toMatchObject({ hidden: true, role: "authored" });
+  const doc = { entities: { car: { Motor: { speed: 12 } } } };
+  expect(parseDocument(JSON.stringify(doc), "road.scene", registry)).toEqual(doc);
+  expect(normalizePlayField(type, "started", true, "step", "car")).toBe(true);
+  expect(() => normalizePlayField(type, "started", true, "initial", "car")).toThrow(
+    /car.*Motor.started.*state/,
+  );
+  expect(() => normalizePlayField(type, "speed", 51, "step", "car")).toThrow(/1 and 50/);
+  expect(fieldWriteError(type, "started", "promotion")).toContain("state");
+  expect(fieldWriteError(type, "output", "step")).toContain("derived");
+  expect(() => registry.register(Motor, { fields: { started: { role: "authored" } } })).toThrow(
+    /Motor.started.*roles/,
+  );
+  expect(() => registry.register(Motor, { fields: { speed: { max: 0 } } })).toThrow(
+    /Motor.speed.*50.*0/,
+  );
+  const Bounds = defineComponent("Bounds", { low: f32(8, { authoring: { min: 5 } }) });
+  expect(() => new ComponentRegistry().register(Bounds, { fields: { low: { max: 3 } } })).toThrow(
+    /Bounds.low.*inline.*explicit.*5.*3/,
+  );
+  const internal = defineAuthoring({ components: [], internal: ["Motor"] });
+  const excluded = new ComponentRegistry().use(internal);
+  excluded.discover(Motor);
+  expect(excluded.get("Motor")).toBeUndefined();
+  const early = new ComponentRegistry();
+  early.discover(Motor);
+  early.use(internal);
+  expect(early.get("Motor")).toBeUndefined();
+});
 
 test("generated types let overrides name only what the prefab has", async () => {
   const gen = new URL("./fixtures/prefabs.gen.ts", import.meta.url);
@@ -155,7 +262,10 @@ test("presets, fields and groups have names in both languages, also without hint
     group: null,
     unit: { en: "px/s", "zh-CN": "px/s" },
     advanced: true,
-    state: false,
+    role: "authored",
+    description: null,
+    debug: false,
+    hidden: false,
     countOf: null,
     enumTitles: new Map(),
     onlyFor: null,

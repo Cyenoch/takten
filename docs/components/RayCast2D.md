@@ -13,15 +13,15 @@ a child of a body it moves with it. The entities of a result can be destroyed la
 - `layers`: names from the project's `physics` list, separated by spaces. Default: all. Only colliders whose `layer` shares a bit with this.
 - `sensors` (Hit sensors): true or false. Default: `false`. Also hit sensors.
 - `hitOwnBody`: true or false. Default: `false`. Also hit the body that the entity belongs to.
-- `hit`: true or false. Default: `false`. Only systems write it.
-- `entity` (Hit entity): id of an entity, or null. Default: `null`. Only systems write it. The collider and its body.
-- `body` (Hit body): id of an entity, or null. Default: `null`. Only systems write it.
-- `tag` (Hit ground tag): integer from 0 to 255. Default: `0`. Only systems write it. Of static ground, whose owner is the entity.
-- `x` (Hit X): number in px. Default: `0`. Only systems write it.
-- `y` (Hit Y): number in px. Default: `0`. Only systems write it.
-- `nx` (Hit normal X): number. Default: `0`. Only systems write it.
-- `ny` (Hit normal Y): number. Default: `0`. Only systems write it.
-- `fraction` (Hit fraction): number. Default: `1`. Only systems write it. How far along the ray, 1 without a hit.
+- `hit`: true or false. Default: `false`. System state. Read only.
+- `entity` (Hit entity): id of an entity, or null. Default: `null`. System state. Read only. The collider and its body.
+- `body` (Hit body): id of an entity, or null. Default: `null`. System state. Read only.
+- `tag` (Hit ground tag): integer from 0 to 255. Default: `0`. System state. Read only. Of static ground, whose owner is the entity.
+- `x` (Hit X): number in px. Default: `0`. System state. Read only.
+- `y` (Hit Y): number in px. Default: `0`. System state. Read only.
+- `nx` (Hit normal X): number. Default: `0`. System state. Read only.
+- `ny` (Hit normal Y): number. Default: `0`. System state. Read only.
+- `fraction` (Hit fraction): number. Default: `1`. System state. Read only. How far along the ray, 1 without a hit.
 
 ## Example
 

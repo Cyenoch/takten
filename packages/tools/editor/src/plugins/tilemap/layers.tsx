@@ -219,7 +219,7 @@ export function Layers({
           <LayerRow
             key={entity.id}
             entity={entity}
-            selected={entity.id === target?.entity}
+            selected={editor.selected.some((selected) => selected.id === entity.id)}
             editable={editable}
             dragged={dragged}
             drop={drop?.entity === entity.id ? drop.place : null}

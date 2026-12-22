@@ -890,6 +890,7 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
       presentationComponents,
       new Map(this.resources.map((def) => [def.name, def])),
       this.pluginBaselines,
+      this.previewPresentationComponents,
     );
     const time = world.resource(Time);
     time.dt = 1 / (this.options.stepRate ?? 60);
@@ -1144,6 +1145,7 @@ export class App {
     readonly name: string;
     readonly hook: StepHook;
     enabled: boolean;
+    suspension?: { owners: number; enabled: boolean };
   }[] = [];
   private readonly frameRunners: {
     readonly kind: FrameCallbackKind;
@@ -1155,6 +1157,7 @@ export class App {
   private readonly afterSteps: (() => void)[] = [];
   private readonly stepEnds: (() => void)[] = [];
   private readonly timelineSeekHandlers: TimelineSeekHandler[] = [];
+  private readonly executionPhaseHandlers: ((phase: AppExecutionPhase) => void)[] = [];
   private presentationTimes: readonly [TimeView, TimeView] | undefined;
   private readonly pinBudgets: number[] = [];
   private readonly eventSinks: {
@@ -1203,6 +1206,8 @@ export class App {
     readonly presentationComponents: ReadonlyMap<string, AnyComponentDef> = components,
     resources: ReadonlyMap<string, AnyResourceDef> = new Map(),
     pluginBaselines?: ReadonlyMap<string, PluginBuildBaseline>,
+    /** Scene and UI authoring previews run startup and draw frames outside Play. */
+    readonly isEditorPreview = false,
   ) {
     this.world = world;
     this.schedule = schedule;
@@ -1356,6 +1361,12 @@ export class App {
     return this._executionPhase;
   }
 
+  /** Observes the current and subsequent persistent phases, even when the frame loop is stopped. */
+  onExecutionPhaseChange(fn: (phase: AppExecutionPhase) => void): void {
+    this.executionPhaseHandlers.push(fn);
+    fn(this._executionPhase);
+  }
+
   setExecutionPhase(phase: AppExecutionPhase): void {
     if (this._executionPhase === phase) return;
     const prev = this._executionPhase;
@@ -1363,6 +1374,7 @@ export class App {
     if (phase === "playing" && prev !== "playing") {
       this.accumulator = 0;
     }
+    for (const fn of this.executionPhaseHandlers) fn(phase);
   }
 
   withExecutionPhase<T>(phase: AppExecutionPhase, fn: () => T): T {
@@ -1530,11 +1542,38 @@ export class App {
     if (info) info.enabled = enabled;
   }
 
-  /** Disables step hooks by name (replay turns off live input this way). */
-  setStepHookEnabled(name: string, enabled: boolean): void {
+  /** Current effective state, or undefined when this App has no such hook. */
+  stepHookEnabled(name: string): boolean | undefined {
+    return this.stepHooks.find((h) => h.name === name)?.enabled;
+  }
+
+  private stepHook(name: string) {
     const hook = this.stepHooks.find((h) => h.name === name);
     if (!hook) throw new Error(`[app] no step hook named "${name}"`);
-    hook.enabled = enabled;
+    return hook;
+  }
+
+  setStepHookEnabled(name: string, enabled: boolean): void {
+    const hook = this.stepHook(name);
+    if (hook.suspension) hook.suspension.enabled = enabled;
+    else hook.enabled = enabled;
+  }
+
+  /** Keep a hook inactive until its last owner releases it, in any order. */
+  suspendStepHook(name: string): () => void {
+    const hook = this.stepHook(name);
+    const suspension = (hook.suspension ??= { owners: 0, enabled: hook.enabled });
+    suspension.owners++;
+    hook.enabled = false;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--suspension.owners === 0) {
+        hook.enabled = suspension.enabled;
+        delete hook.suspension;
+      }
+    };
   }
 
   /** Runs exactly one fixed simulation step. */

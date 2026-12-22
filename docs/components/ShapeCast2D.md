@@ -18,19 +18,19 @@ sensor for that.
 - `radius`: number of at least 0 in px. Default: `8`. Only has an effect if `shape` is `"circle"` or `"capsule"` or `"segment"`.
 - `halfWidth`: number of at least 0 in px. Default: `8`. Only has an effect if `shape` is `"box"`.
 - `halfHeight`: number of at least 0 in px. Default: `8`. Only has an effect if `shape` is `"box"` or `"capsule"`.
-- `vertexCount`: integer from 0 to 8. Default: `0`. Set it with `vertices`: one for every 2 items. Only has an effect if `shape` is `"polygon"` or `"segment"`.
-- `vertices`: object with up to 16 items in the order of their keys, each: number in px. Default: empty. Only has an effect if `shape` is `"polygon"` or `"segment"`.
+- `vertexCount`: integer from 0 to 8. Default: `0`. Derived from `vertices`, one per 2 items. Edit the list to change it. Only has an effect if `shape` is `"polygon"` or `"segment"`.
+- `vertices`: object with up to 16 items in the order of their keys, each: number in px. Default: empty. Only has an effect if `shape` is `"polygon"` or `"segment"`. Edit in the source document.
 - `margin`: number of at least 0 in px. Default: `0`. Distance to keep from what it hits.
-- `fraction` (Hit fraction): number. Default: `1`. Only systems write it. How far the shape can go before the first hit, 1 without one.
-- `hits` (Hit count): integer from 0 to 255. Default: `0`. Only systems write it. Number of colliders hit, at most `MAX_CAST_HITS`; the arrays below hold that many, the nearest first.
-- `entities` (Hit entities): object with up to 8 items in the order of their keys, each: id of an entity, or null. Default: empty. Only systems write it.
-- `bodies` (Hit bodies): object with up to 8 items in the order of their keys, each: id of an entity, or null. Default: empty. Only systems write it.
-- `tags` (Hit ground tags): object with up to 8 items in the order of their keys, each: integer from 0 to 255. Default: empty. Only systems write it.
-- `x` (Hit X): object with up to 8 items in the order of their keys, each: number in px. Default: empty. Only systems write it.
-- `y` (Hit Y): object with up to 8 items in the order of their keys, each: number in px. Default: empty. Only systems write it.
-- `nx` (Hit normal X): object with up to 8 items in the order of their keys, each: number. Default: empty. Only systems write it.
-- `ny` (Hit normal Y): object with up to 8 items in the order of their keys, each: number. Default: empty. Only systems write it.
-- `fractions` (Hit fractions): object with up to 8 items in the order of their keys, each: number. Default: empty. Only systems write it.
+- `fraction` (Hit fraction): number. Default: `1`. System state. Read only. How far the shape can go before the first hit, 1 without one.
+- `hits` (Hit count): integer from 0 to 255. Default: `0`. System state. Read only. Number of colliders hit, at most `MAX_CAST_HITS`; the arrays below hold that many, the nearest first.
+- `entities` (Hit entities): object with up to 8 items in the order of their keys, each: id of an entity, or null. Default: empty. System state. Read only.
+- `bodies` (Hit bodies): object with up to 8 items in the order of their keys, each: id of an entity, or null. Default: empty. System state. Read only.
+- `tags` (Hit ground tags): object with up to 8 items in the order of their keys, each: integer from 0 to 255. Default: empty. System state. Read only.
+- `x` (Hit X): object with up to 8 items in the order of their keys, each: number in px. Default: empty. System state. Read only.
+- `y` (Hit Y): object with up to 8 items in the order of their keys, each: number in px. Default: empty. System state. Read only.
+- `nx` (Hit normal X): object with up to 8 items in the order of their keys, each: number. Default: empty. System state. Read only.
+- `ny` (Hit normal Y): object with up to 8 items in the order of their keys, each: number. Default: empty. System state. Read only.
+- `fractions` (Hit fractions): object with up to 8 items in the order of their keys, each: number. Default: empty. System state. Read only.
 
 ## Example
 

@@ -141,6 +141,7 @@ export interface WindowDragOptions {
 export type NativeWindowEvent = "focus" | "blur" | "resize";
 
 export interface WindowOptions {
+  readonly startup?: "splash" | "hidden";
   readonly title: string;
   readonly frame: Frame;
   /** Without access to the shell or to packaged files. */
@@ -159,6 +160,8 @@ export interface NativeWindow {
   runScript(script: string): void;
   setTitle(title: string): void;
   focus(): void;
+  showInactive(): void;
+  isMinimized(): boolean;
   isFullScreen(): boolean;
   isMaximized(): boolean;
   minimize(): void;
@@ -633,6 +636,7 @@ export interface ElectrobunEventBus {
 }
 
 export interface ElectrobunWindowHandle extends FocusablePlatformWindow {
+  showInactive(): void;
   readonly id: number;
   setTitle(title: string): void;
   requestClose(): void;
@@ -723,6 +727,10 @@ export function bindElectrobunWindowBridge(
       if (!open) return;
       restoreAndFocusPlatformWindow(window);
     },
+    showInactive: () => {
+      if (isNativeAlive()) window.showInactive();
+    },
+    isMinimized: () => isNativeAlive() && window.isMinimized(),
     isFullScreen: () => (open ? window.isFullScreen() : false),
     isMaximized: () => (open ? window.isMaximized() : false),
     minimize: () => {

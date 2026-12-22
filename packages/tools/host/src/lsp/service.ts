@@ -234,6 +234,7 @@ export interface ProjectLspService {
   getLiveOverlayState(): LspLiveOverlayState;
   /** Synchronous snapshot of dirty non-TS source buffers (`file -> text`) currently open in `ProjectLsp`. */
   dirtyManagedBuffers(): ReadonlyMap<string, string>;
+  dirtySourceBuffers(): ReturnType<LspDocumentTable["dirtySourceBuffers"]>;
   /** Synchronous snapshot of all open non-TS source buffers (`editor-open`, dirty or clean) for commit-time re-validation. */
   activeManagedBuffers(): ReadonlyMap<
     string,
@@ -502,6 +503,7 @@ export class ProjectLsp extends Context.Service<ProjectLsp, ProjectLspService>()
           ensureLiveOverlayReferences: referenceScanner.ensureLiveOverlayReferences,
           getLiveOverlayState: referenceScanner.getLiveOverlayState,
           dirtyManagedBuffers: docSessions.dirtyManagedBuffers,
+          dirtySourceBuffers: () => docTable.dirtySourceBuffers(),
           activeManagedBuffers: docSessions.activeManagedBuffers,
           closeDocument: docSessions.closeDocument,
           closeSession: docSessions.closeSession,

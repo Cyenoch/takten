@@ -290,16 +290,15 @@ export function buildApplicationMenu(
     },
     { type: "separator" },
     {
-      label: "Pause / Resume",
+      // The page routes function keys according to focus and game capture.
+      label: "Play / Pause",
       action: formatCommandMenuAction("play.pause"),
-      accelerator: "F9",
-      enabled: isEditor,
+      enabled: isEditor && isEnabled("play.pause", false),
     },
     {
       label: "Step Forward",
       action: formatCommandMenuAction("play.step"),
-      accelerator: "F10",
-      enabled: isEditor,
+      enabled: isEditor && isEnabled("play.step", false),
     },
   ];
 
@@ -853,10 +852,11 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
               return cancelOpening();
             }
 
+            let knownName: string | undefined;
             if (trustedNow) {
               openingSlot.trustVerified = true;
               const meta = readSafeProjectMetadata(canonicalDir);
-              const knownName = meta.status === "ok" ? meta.name : undefined;
+              knownName = meta.status === "ok" ? meta.name : undefined;
               const openedAt = Date.now();
               yield* persistStateDelta((disk) =>
                 upsertLauncherProject(disk, {
@@ -877,7 +877,7 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
                 return cancelOpening();
               }
               const meta = readSafeProjectMetadata(canonicalDir);
-              const knownName = meta.status === "ok" ? meta.name : undefined;
+              knownName = meta.status === "ok" ? meta.name : undefined;
               const openedAt = Date.now();
               const persisted = yield* mutateStateStrict((disk) =>
                 upsertLauncherProject(withTrustedProject(disk, canonicalDir), {
@@ -922,6 +922,7 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
                 const fiber = yield* Effect.forkIn(
                   serviceWindow({
                     title: basename(canonicalDir),
+                    ...(knownName !== undefined && { projectName: knownName }),
                     frame,
                     projectKey: canonicalDir,
                     projectDir: canonicalDir,
@@ -934,14 +935,17 @@ export const runEditorShell = Effect.fn("runEditorShell")(function* (options: Ed
                         openingSlot.revoked ||
                         currentSlot === undefined ||
                         currentSlot.done !== done ||
-                        currentSlot.status !== "opening"
+                        currentSlot.status === "stopping"
                       ) {
                         loadingHandle.close();
                         return;
                       }
-                      currentSlot.loadingHandle = loadingHandle;
-                      if (currentSlot.pendingFocus) {
-                        currentSlot.pendingFocus = false;
+                      // Restart reuses the trusted session after the editor has taken focus.
+                      openingSlot.focusedAt = currentSlot.focusedAt;
+                      openingSlot.loadingHandle = loadingHandle;
+                      openWindows.set(canonicalDir, openingSlot);
+                      if (openingSlot.pendingFocus) {
+                        openingSlot.pendingFocus = false;
                         loadingHandle.focus();
                       }
                       syncApplicationMenu();

@@ -14,29 +14,38 @@ packages/tools/cli/src/main.ts <command>
 
 Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "workspace:*"` in a workspace, or `"@takten/cli": "link:<path-to-takten>/packages/tools/cli"` / `bun link @takten/cli` in a standalone project) and run `bun install` so `node_modules/.bin/takten` and `bunx takten` resolve locally with Bun. When running `src/main.ts` directly, execute the file itself rather than `bun main.ts`: its first line turns off Bun's habit of downloading packages that are missing.
 
-| Command                                                                                                                                                           | Does                                                                                                                                                                                    |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `takten new <dir> [--template empty]`                                                                                                                             | Creates a project in a new or empty folder.                                                                                                                                             |
-| `takten dev [dir] [--port 3100] [--host localhost] [--scene file]`                                                                                                | Serves the game. After a change it [goes on where it was](#changes-while-the-game-runs). `--host 0.0.0.0` opens it to phones on the network; otherwise it only answers for `localhost`. |
-| `takten editor [dir] [--port 4310]`                                                                                                                               | Edits scenes and prefabs in the browser.                                                                                                                                                |
-| `takten build [dir] --target web\|wechat\|douyin\|server\|api\|game-server [--out dir] [--aot]`                                                                   | Writes a release build to `<dir>/dist/<target>`. `--aot` (server targets only) writes a standalone executable for the build platform.                                                   |
-| `takten run [dir] --steps N [--seed S] [--scene file] [--record file \| --synctest D]`                                                                            | Simulates N steps without a screen or input and prints `step N hash xxxxxxxx`. `--synctest` checks rollback, see below.                                                                 |
-| `takten replay <recording \| report> [dir] [--scene file]`                                                                                                        | Plays a recording and reports the first step whose state differs, or a problem report and its error.                                                                                    |
-| `takten screenshot [dir \| script.ts] [--script file.ts] [--project dir] [--out file.png] [--out-dir dir] [--step N] [--seed S] [--scene file] [--size 1280x720]` | A picture after `N` steps or after running a strongly-typed TypeScript screenshot scenario. Needs nothing on macOS, and an installed Chrome elsewhere.                                  |
-| `takten check [dir] [--frozen] [--ignore-unused-assets <glob>]`                                                                                                   | Everything that can be checked: types, scenes and other files, all of `takten audit`, and whether recordings still play the same. Writes no build.                                      |
-| `takten apply <edit.json \| -> [dir]`                                                                                                                             | Runs editing commands on scenes and prefabs.                                                                                                                                            |
-| `takten mcp [dir]`                                                                                                                                                | Lets agents read, edit, run and look at the project, over stdio.                                                                                                                        |
-| `takten audit [dir] [--ignore-unused-assets <glob>]`                                                                                                              | Builds the web and the mini games in `takten.json`; reports failed checks, unreferenced assets and package sizes.                                                                       |
-| `takten release`, `symbolicate`, `preview`, `upload`                                                                                                              | See `@takten/release` in `tools/release`.                                                                                                                                               |
-| `takten docs [dir]`                                                                                                                                               | Writes `.takten/docs`: a page for each component that scenes may use, the project's own too, and for each command. Start with `llms.txt`.                                               |
-| `takten types [dir] [--check]`                                                                                                                                    | Writes `.takten/`, which `tsc` needs in a fresh clone. With `--check`, verifies `.takten/` matches current inputs without modifying files.                                              |
+| Command                                                                                                                                                             | Does                                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `takten new <dir> [--template empty]`                                                                                                                               | Creates a project in a new or empty folder.                                                                                                                                             |
+| `takten dev [dir] [--port 3100] [--host localhost] [--scene target]`                                                                                                | Serves the game. After a change it [goes on where it was](#changes-while-the-game-runs). `--host 0.0.0.0` opens it to phones on the network; otherwise it only answers for `localhost`. |
+| `takten editor [dir] [--port 4310]`                                                                                                                                 | Edits scenes and prefabs in the browser.                                                                                                                                                |
+| `takten build [dir] --target web\|wechat\|douyin\|server\|api\|game-server [--out dir] [--aot]`                                                                     | Writes a release build to `<dir>/dist/<target>`. `--aot` (server targets only) writes a standalone executable for the build platform.                                                   |
+| `takten run [dir] --steps N [--seed S] [--scene target] [--record file \| --synctest D]`                                                                            | Simulates N steps without a screen or input and prints `step N hash xxxxxxxx`. `--synctest` checks rollback, see below.                                                                 |
+| `takten replay <recording \| report \| .takten-repro> [dir] [--scene target] [--source disk\|session] [--expected-revision revision]`                               | Plays a recording and reports the first step whose state differs, or a problem report and its error.                                                                                    |
+| `takten screenshot [dir \| script.ts] [--script file.ts] [--project dir] [--out file.png] [--out-dir dir] [--step N] [--seed S] [--scene target] [--size 1280x720]` | A picture after `N` steps or after running a strongly-typed TypeScript screenshot scenario. Needs nothing on macOS, and an installed Chrome elsewhere.                                  |
+| `takten check [dir] [--frozen] [--ignore-unused-assets <glob>]`                                                                                                     | Everything that can be checked: types, scenes and other files, all of `takten audit`, and whether recordings still play the same. Writes no build.                                      |
+| `takten apply <edit.json \| -> [dir]`                                                                                                                               | Runs editing commands on scenes and prefabs.                                                                                                                                            |
+| `takten script <request.json \| -> [dir] --trust-scripts [--source disk\|session] [--expected-revision revision] [--apply]`                                         | Previews a trusted authoring script or commits its reviewed plan.                                                                                                                       |
+| `takten mcp [dir]`                                                                                                                                                  | Lets agents read, edit, run and look at the project, over stdio.                                                                                                                        |
+| `takten audit [dir] [--ignore-unused-assets <glob>]`                                                                                                                | Builds the web and the mini games in `takten.json`; reports failed checks, unreferenced assets and package sizes.                                                                       |
+| `takten release`, `symbolicate`, `preview`, `upload`                                                                                                                | See `@takten/release` in `tools/release`.                                                                                                                                               |
+| `takten docs [dir]`                                                                                                                                                 | Writes `.takten/docs`: a page for each component that scenes may use, the project's own too, and for each command. Start with `llms.txt`.                                               |
+| `takten types [dir] [--check]`                                                                                                                                      | Writes `.takten/`, which `tsc` needs in a fresh clone. With `--check`, verifies `.takten/` matches current inputs without modifying files.                                              |
 
 Results go to standard output, logs and errors to standard error.
 Exit codes: 0 success, 1 the project or the build failed, 2 wrong usage. A replay that differs is 1.
 
+### Selecting a project revision
+
+`dev`, `check`, `audit`, `query`, `run`, `replay` and `screenshot` use the authenticated Editor session's accepted changes when one is open. Otherwise they use saved files. Use `--source disk` to inspect saved files alongside pending edits, or `--source session` to require an open Editor. Add `--expected-revision <revision>` to require the revision from a previous result. A closed session, a changed revision or an unavailable source buffer fails the operation. Resolve the reported files or explicitly select disk.
+
+`takten dev` keeps live reload for plain offline use. Attaching to an Editor or selecting a source or revision pins that preview until the server closes. Start a fresh preview to pick up later edits. Plain offline `check` refreshes local generated types. Attached and explicitly selected checks use a private workspace.
+
+`build`, `release` and `check --frozen` always use saved inputs and accept `--source disk` and `--expected-revision <revision>`. Frozen checks verify the existing generated files. Builds verify the inputs again before replacing the previous output.
+
 ### For programs: `--json`
 
-`check`, `audit`, `build`, `run` and `replay` take `--json` and then print one JSON object, also when they fail:
+`check`, `audit`, `build`, `release`, `run`, `screenshot` and `replay` take `--json` and then print one JSON object, also when they fail:
 
 ```json
 {
@@ -62,28 +71,63 @@ Exit codes: 0 success, 1 the project or the build failed, 2 wrong usage. A repla
 }
 ```
 
-| Field            |                                                                                                                                                                                                                                                                    |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `severity`       | `error`, `warning` or `info`. `ok` is false, and the exit code not 0, if there is an error.                                                                                                                                                                        |
-| `code`           | What found it: `types`, `document` for scenes and other JSON files, `project` for `takten.json`, `bundle`, `recording`, `synctest`, `usage`, or the name of a check such as `sizes` or `scene-assets`. `internal` is an error of the game or of the engine itself. |
-| `message`        |                                                                                                                                                                                                                                                                    |
-| `file`           | Relative to the project; absolute for files outside of it.                                                                                                                                                                                                         |
-| `line`, `column` | In source files, from 1.                                                                                                                                                                                                                                           |
-| `path`, `entity` | In JSON files: a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), and the id of the entity.                                                                                                                                                                 |
-| `target`         | If it only concerns the build for that target.                                                                                                                                                                                                                     |
-| `fix`            | What to do, if that is known.                                                                                                                                                                                                                                      |
-| `stack`          | Of an `internal` error.                                                                                                                                                                                                                                            |
+| Field             |                                                                                                                                                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `severity`        | `error`, `warning` or `info`. `ok` is false, and the exit code not 0, if there is an error.                                                                                                                                                                        |
+| `code`            | What found it: `types`, `document` for scenes and other JSON files, `project` for `takten.json`, `bundle`, `recording`, `synctest`, `usage`, or the name of a check such as `sizes` or `scene-assets`. `internal` is an error of the game or of the engine itself. |
+| `message`         |                                                                                                                                                                                                                                                                    |
+| `currentRevision` | Project revision reported by the session on a stale request.                                                                                                                                                                                                       |
+| `file`            | Relative to the project; absolute for files outside of it.                                                                                                                                                                                                         |
+| `line`, `column`  | In source files, from 1.                                                                                                                                                                                                                                           |
+| `path`, `entity`  | In JSON files: a [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901), and the id of the entity.                                                                                                                                                                 |
+| `target`          | If it only concerns the build for that target.                                                                                                                                                                                                                     |
+| `fix`             | What to do, if that is known.                                                                                                                                                                                                                                      |
+| `stack`           | Of an `internal` error.                                                                                                                                                                                                                                            |
 
-All but the first three can be missing. The schema is `problemSchema` of `@takten/tools-host`. Some commands add a `result`:
+All but the first three can be missing. The schema is `problemSchema` of `@takten/tools-host`. The `result` of a snapshot operation identifies the input with `source`, `revision`, `codeHash`, `contentHash` and `assetHash`. Runs and captures also report `target`, `launch` and `seed`. To compare a session run with a run after saving, use the same launch and seed and compare the simulation hashes. The revision includes the session identity and can change on save.
 
 | Command  | `result`                                                                                                               |
 | -------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `build`  | `target`, `dir`, `buildId`, `files` (how many), `bytes`; server builds also `migrations`, and `aot: true` with `--aot` |
-| `run`    | `steps`, `hash`                                                                                                        |
-| `replay` | `diverged`, `summary`                                                                                                  |
+| `run`    | `steps`, `hash`, `initialHash`, `launch`                                                                               |
+| `replay` | `verdict`, `diverged`, `summary`, `checked`, available bounds, final hash or first discrepancy                         |
 
 `takten check` plays every file in the folder `recordings/` of the project, made with `takten run --record` or `recording()` in a test,
 and fails if one ends differently. Record them again when the game is meant to play differently.
+
+### Read-only replay inspection
+
+`takten replay-inspect <file> [dir] [--source disk|session] [--expected-revision revision] [--query JSON] [--json]` opens a private project snapshot, answers one query and releases it. The default operation is `open`. The file can be an Editor export, a binary recording or a problem report. Step K means the boundary after K completed inputs, including overrides at K.
+
+For MCP, call `replay_open` with `{file, source?, expectedRevision?}` using a project-relative path. Pass its opaque `handle` to `replay_query` with `{handle, query}`. The query is the same object as the CLI flag. `replay_close({handle})` is idempotent. Live `run_*` tools use separate handles. Changes made after open require another inspection.
+
+| Query                                                                                                             | Result                                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `{"op":"open"}`                                                                                                   | Artifact digest, project snapshot, original identity and outcome, retained interval, recorded cursor and initial setup check |
+| `{"op":"seek","step":12,"entity":"player","fields":["Transform2D.x"]}`                                            | Actual cursor, hash and optional field selection. Missing fields appear in `unavailable`.                                    |
+| `{"op":"compare","from":11,"to":12,"entity":"player","fields":["Transform2D.x"]}`                                 | Both states and the added, removed or changed fields                                                                         |
+| `{"op":"events","from":0,"to":40,"kinds":["transition","edit","fault"]}`                                          | Ordered events with requested steps and navigation targets. Omit `kinds` to include inputs, services and mismatches too.     |
+| `{"op":"history","from":0,"to":40,"entity":{"slot":1,"at":12},"fields":["Transform2D.x"]}`                        | Presence, creation, field changes and destruction of the lifetime occupying slot 1 at step 12                                |
+| `{"op":"verify","mode":"exact"}`                                                                                  | Match build identity, replay every retained input and check the recorded outcome                                             |
+| `{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"player","field":"Transform2D.x","equals":0}}` | Check the selected build against an explicit scalar expectation                                                              |
+
+Entity selection accepts a scene ID (including the instance path), a stable spawned reference, `{"lifetime":65537}` or `{"slot":1}`. Qualify a reused slot with `at`. The `source` on a state identifies the authored layout and entity when known. `observed` covers boundaries reached, `verified` covers matching evidence for the same build, and `missing` lists the first eight evidence gaps. Check `passed` and `verdict` before using a result.
+
+Each MCP server allows four inspections with a five-minute idle timeout. Inputs are capped at 16 MiB. Queries allow 3,600 steps from the retained start, 60 seconds, 16 selected fields, 4 MiB of sampled states and a 128 KiB response. Compare, events and history accept `limit` (default 50, maximum 100). Send `nextCursor` as `cursor` on the same query, artifact and snapshot until it is null. Cancellation and disconnection release inspection resources.
+
+For a second replay, supply `compare.reference` with up to 100 ordered samples. Each sample includes `step` and `hash`. Add the matching `lifetime` and `values` from a seek to attribute a difference to a field. A matching sample at 10 followed by a mismatch at 20 gives `firstDifference.from = 11` and `through = 20`. Consecutive observations can identify an exact boundary even if the final states agree.
+
+#### Replay regression in Lampwright
+
+Run these commands from the repository root. The last command can run again after editing the game. It tests a specific lamp's radius against the captured input, allowing earlier intentional changes.
+
+```sh
+bun packages/tools/cli/src/main.ts run examples/lampwright --scene scenes/cellar.scene --steps 40 --record cellar.replay
+bun packages/tools/cli/src/main.ts replay-inspect cellar.replay examples/lampwright --query '{"op":"verify","mode":"exact"}' --json
+bun packages/tools/cli/src/main.ts replay-inspect cellar.replay examples/lampwright --query '{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"lamp-1/lamp","field":"PointLight2D.range","equals":520}}' --json
+```
+
+Exact verification requires a matching build and stops at the original fault. Candidate verification uses a fresh launch with compatible input and layout, requires an assertion at or beyond the recorded fault, and reports the original outcome separately from the candidate. A false or unevaluated assertion, missing baseline evidence, incompatible setup or insufficient input returns `passed: false` and a nonzero CLI exit. A fault report ending at 37 needs additional captured inputs for an assertion at 40.
 
 ## Project
 
@@ -139,19 +183,24 @@ draws around what a camera sees. For `licenses` see `tools/release/README.md`.
 
 With `--aot`, the same build compiles the bundled server JavaScript into a standalone executable for the build machine (`server`, or `server.exe` on Windows) with Bun's ahead-of-time compiler instead of writing `server.js`. Bun currently marks AOT compilation experimental, so this is opt-in and the default build stays `server.js`. `server.json` then records `aot: true`, the platform and `script` pointing at the executable. The executable needs no Bun install on the target machine, loads `.env` from its working directory at runtime (while `process.env.NODE_ENV` stays fixed to `production` at build time), and does not read `bunfig.toml` by default; import any runtime setup from the server entry or keep using the default JavaScript build if you rely on a `bunfig.toml` preload. Because AOT compiles the bundled JavaScript, it neither type-checks nor uses TypeScript types for optimization; run `takten check` for types. Build on the platform and architecture you deploy to; runtime files read by path and dynamic imports that were not bundled are not embedded. AOT warnings and compilation failures are mapped back to source locations through the bundle source map.
 
+A string `startScene` selects a project-relative layout. Its default is `"scenes/main.scene"`.
+Use `"startScene": { "id": "title" }` for a code-only title, or
+`"startScene": { "id": "battle", "params": { "difficulty": 2 } }` to launch an exported definition with arguments.
+The entry layout and its required assets belong in the main package. Parameters must satisfy the definition's Effect Schema and fit the scene parameter buffer.
+
 ### `src/main.ts`
 
 ```ts
 export const inputs = [actions.resource];
 export const configure = (
   options: AppOptions,
-  start?: { readonly scene?: string },
+  start?: GameStart,
 ): Effect.Effect<AppBuilder, unknown, Platform>;
 ```
 
 `configure(options, start)` is an Effect that reads `Platform` (`const platform = yield* Platform;`) and returns the game with all its plugins, not built yet and without the entities of any scene. Everything that runs a
 game (releases, `dev`, `run`, `replay`, `screenshot`, the editor) does the rest with `createGameApp` of `@takten/build/runtime`:
-run `configure`, add its own plugins, build the `App` with `buildApp` inside a `Scope`, spawn the start scene and wait for its assets and shaders. The result is `{ app, scene }`. So the game:
+run `configure`, add its own plugins, build the `App` with `buildApp` inside a `Scope`, spawn the start scene and wait for its assets and shaders. The result is `{ app, scene, launch }`. So the game:
 
 - spreads `options` into `createApp` last, because `--seed` arrives there;
 - takes all input and files from `platform`, never from `window` or `wx`;
@@ -173,9 +222,16 @@ call `configure` as the release would, with a platform named like the target, wi
   apart: `const ask = ({ clipboard }) => clipboard.readText(); ask(navigator)` is an error although it works on a device. Do that in a `b.layer(...)` or `startup` callback, which only runs when the App is built. The process also has
   what mini games may lack, such as `fetch`, `URL` and `WebSocket`, so it does not find those; use `platform`.
 
-`start.scene` is set when the tools were asked to begin in a scene: by the play button of the editor, by `--scene` of `takten run`,
-`screenshot` and `dev`, or by `scene` in `createTestGame` and in the tools for agents. That scene is entered already, and a game with a title skips
-it and plays, also if the scene is its `startScene`. For players it is undefined. A recording knows the scene, so its replay begins in the same way.
+Normal startup calls `configure(options, {})` and enters the configured default. A direct layout request sets `start.scene`, even for the default path. A direct definition request sets `start.definition` with the ID, validated parameters and optional layout. The host enters the target after setup. Games can use the distinction to skip a title for direct play.
+
+```sh
+takten run --steps 60 --seed 1
+takten run --steps 60 --scene scenes/arena.scene
+takten run --steps 60 --scene '{"id":"battle","params":{"difficulty":2}}'
+takten run --steps 60 --scene '{"modeFor":"scenes/arena.scene","params":{"difficulty":2}}'
+```
+
+Use the same `scene` value as a string or JSON object in MCP `run`, `run_start`, `screenshot`, `audit_render` and test options. A file selects its entities and overlays. `modeFor` selects the single associated definition. For a shared layout the diagnostic lists the available IDs and layout-only play. In the Editor, Play offers the same choices, and Play from Start uses the configured default. Recordings retain the launch intent, mode and canonical parameters.
 
 ```ts
 export const configure = (options: AppOptions, start: { readonly scene?: string } = {}) =>
@@ -288,8 +344,29 @@ A long run takes longer to come back, and a counter in the corner shows how far 
 `engine.saveRecording()` in the console. `takten replay` then says whether the content (any scene, prefab or animation) or the code
 (what a headless run contains) changed since.
 
-`takten replay` also takes the problem reports of `@takten/report`. It prints the report, plays its input up to the step that failed
-for the player, and prints the error with its stack. It exits with 1 if the game diverges before that or the error does not come back.
+The same command verifies exported Editor attempts and binary problem reports. The default project input includes accepted Editor changes when a session is attached. Use `--source disk` to verify saved inputs, or `--source session --expected-revision <revision>` to require a particular live snapshot.
+
+```sh
+takten run examples/lampwright --steps 71 --record title.replay
+takten replay title.replay examples/lampwright --json
+takten run examples/lampwright --scene scenes/cellar.scene --steps 71 --record room.replay
+takten replay room.replay examples/lampwright --source disk
+takten replay edited.takten-repro examples/lampwright --json
+```
+
+`result.checked` gives inclusive boundaries `from` and `through`, or `null` if verification could not start. A cursor of 66 with an available end of 71 leaves five steps after the Editor's paused frame. The CLI checks the available end and reports a missing suffix. Raw step numbers identify the input consumed. Edited boundary numbers identify the state after applying edits on arrival.
+
+| Verdict            | Exit | Meaning                                                                                         |
+| ------------------ | ---- | ----------------------------------------------------------------------------------------------- |
+| `verified`         | 0    | The initial state and every checked hash agree.                                                 |
+| `reproduced-fault` | 0    | The recorded failing input reproduces the same fault at the expected step.                      |
+| `invalid`          | 1    | Decoding or patch validation failed.                                                            |
+| `incompatible`     | 1    | A setup field differs, such as the launch, code, content or layout.                             |
+| `incomplete`       | 1    | A required hash, service result, failed input or part of the requested interval is missing.     |
+| `initial-mismatch` | 1    | The first boundary already differs.                                                             |
+| `diverged`         | 1    | The first differing step has expected and actual evidence, or the expected fault did not recur. |
+
+The [report format](../../report/README.md#portable-reproductions) describes compatibility, budgets, evidence phases and permitted service observations.
 
 `takten run --steps 600 --synctest 8` runs the last 8 steps again after every step and names the first field that then differs: state
 outside the World, which a rollback does not undo. The game runs with `rollback: true` and without input.
@@ -346,7 +423,7 @@ Game code names a file by its path inside the assets folder: `assets.texture("ui
 The generated code maps that to the file of the build (content-hashed on the web). A name that is not in the folder is an error.
 Backends that load files on their own have to be given the platform's loader, e.g. `webAudio({ loadBytes })`.
 
-`.takten/assets.d.ts` lists every path per asset kind, so that a wrong one is a type error. `dev`, `build`, `run` and `types` update it.
+`.takten/assets.d.ts` lists every path per asset kind, so that a wrong one is a type error. Use `takten types` to refresh the project copy. Selected previews and runs generate private copies.
 Use `assets.byPath(kind, path)` for paths that come from data.
 Images, sounds and fonts go by their extension; `glow.shader.json` is of kind `shader`, and so on for every `<name>.<kind>.json`.
 
@@ -485,6 +562,64 @@ What the second one gets wrong:
 `src/authoring.ts` runs with the tools' own engine, so its commands and errors are theirs. A tool keeps the engine it started with: once a file of the engine that `src/authoring.ts` imports changes, `takten dev` and the editor say which and refuse to go on until they are started again.
 Projects inside this repository's workspace (`samples/`) also need a `package.json` that lists them, for the repository's own typecheck.
 
+## Field sources and edit impact
+
+From the repository root, inspect the first lamp in the cellar, then preview a shared change.
+
+```fish
+echo '{"file":"scenes/cellar.scene","entity":"lamp-1/lamp","component":"PointLight2D","field":"range"}' | bun run takten explain - examples/lampwright --json
+echo '{"commands":[{"name":"component.set","input":{"file":"prefabs/lamp.prefab","entity":"lamp","component":"PointLight2D","fields":{"range":560}}}],"limit":2}' | bun run takten impact - examples/lampwright --json
+```
+
+MCP tools `explain` and `impact` take the same JSON objects. Use `source` in MCP or
+`--source` on the CLI to select `disk` or `session`. The default follows an attached
+Editor. In the Inspector, open the field's source button to inspect contributions,
+preview a local value, revert an override or review a shared change. Each occurrence
+opens its owning layout and part.
+
+`explain` returns the effective and inherited values, sources in precedence order
+and applicable commands. `impact` lists direct file writes separately from changed,
+protected, added, removed and ownership-only scene items. Send the same request
+with `nextCursor` as `cursor` until it is absent. A page contains up to `limit`
+entries (default 50, maximum 100) and the response limit is 512 KiB. When the scan
+reaches `maxEntities` (default and maximum 100000), `complete: false` marks partial
+totals, even on an empty page. A changed revision or request invalidates the cursor.
+Start again and review the new results. To commit, pass the same commands with the
+reviewed `expectedRevision` to MCP `edit` or `takten apply`.
+
+## Authoring scripts
+
+Place a trusted TypeScript module under `scripts/` with the suffix `.author.ts`. Its default export takes a frozen view of editable file text (project-relative keys), the opaque revision, JSON arguments and an unsigned 32-bit seed. Return ordinary command calls. The type uses the wire inputs of the built-in commands, the project's commands and the commands of its data kinds. Preserve the inferred types of definitions in `src/authoring.ts` when registering custom commands.
+
+```ts
+import type { AuthoringScript } from "@takten/commands";
+import type * as project from "../src/authoring";
+
+const place: AuthoringScript<typeof project> = ({ seed }) => [
+  { name: "entity.create", input: { file: "scenes/main.scene", entity: "key-" + seed } },
+];
+export default place;
+```
+
+From the repository root, preview [Lampwright's twelve linked lights](../../../examples/lampwright/scripts/place-lamps.author.ts). Save the plan outside the project so writing it keeps the reviewed revision valid. Read the plan before applying it.
+
+```fish
+set plan (mktemp)
+echo '{"script":"scripts/place-lamps.author.ts","seed":7,"args":{"spacing":160}}' | bun run takten script - examples/lampwright --trust-scripts --json > $plan
+cat $plan
+bun run takten script $plan examples/lampwright --trust-scripts --apply --json
+```
+
+In the Editor, open **Preview Authoring Script** from the command palette, choose the module and seed, then inspect the plan. Start MCP with `takten mcp [dir] --trust-scripts` to enable `script_preview` (same JSON input) and `script_apply` (pass the result as `plan`). The host grants trust. A request can only name a module inside that project. Preview runs trusted project code with local privileges for up to two seconds. The limits are 1,024 commands and 1 MiB of result data. Keep the script free of side effects. Undo covers returned commands only.
+
+Preview uses the open Editor's accepted edits by default and saved files when offline. Select `--source disk` for a read-only preview alongside an open Editor, or `--source session` to require a live owner. Use `--expected-revision <revision>` to check the input before the script runs. Preview JSON and MCP accept `source` and `expectedRevision` alongside `script` and `seed`. CLI flags take precedence over preview JSON.
+
+Apply uses the plan's source and revision. Optional CLI flags or MCP fields alongside `plan` must match both. A disk plan requires a closed Editor. To commit while attached, preview again against the session. A session plan requires the same live owner. If the scene, script or an imported dependency changes, review a fresh plan. Stale requests report `CONFLICT` and `currentRevision` in CLI JSON `problems` and MCP `_meta["takten/sessionError"]`.
+
+The plan records `input`, `source`, `revision`, dependency identity (`sourceHash`), exact `commands`, `affectedFiles`, changed `paths`, `skipped` matches and `conflicts` with current and proposed values. Apply checks the plan ID, dependencies and revision and submits the reviewed batch once. Its receipt gives the operation, base and resulting revisions, changed files, pending saves, moves and `replay` on a retry. An open Editor keeps the changes unsaved as one undo step. Standalone edits save to disk. A failed command reports its zero-based index.
+
+For repeatable placement, use stable file and entity IDs with `entity.create` or `prefab.instantiate`. Apply once, adjust one light and add a decoration. Preview again with the same input. Eleven matches are skipped and the adjusted light stays protected. An empty plan creates no history. To restore that light, select it in the dialog or add `"replace":[{"file":"scenes/cellar.scene","entity":"hall-lamp-3"}]` to the preview input, inspect the new batch and apply. Undo restores the adjustment. Keys omitted by the script stay in the scene. Other commands, including explicit updates and deletes, follow their ordinary editing semantics.
+
 ## Editing from outside the editor
 
 `takten apply` takes the commands of [`@takten/commands`](../../commands/README.md). Together they are one undo step, and if one fails nothing changes:
@@ -503,6 +638,8 @@ Projects inside this repository's workspace (`samples/`) also need a `package.js
 
 If the project is open in the editor, the edit appears there, made by an agent, and stays unsaved. Otherwise the files are written.
 
+Preview with `takten apply edit.json --dry-run --json`. Apply the reviewed batch using the returned `--source session` or `--source disk` and `--expected-revision <revision>`. Disk input supports inspection while an Editor owns the project. Commit through the live session while attached. To retry a commit, keep the original label, commands, source, revision and `--idempotency-key <key>`. The project retains the 256 most recently used keys. Live retries require the same session owner.
+
 An import can be refused until somebody changes a document, e.g. a clip that shows a picture its drawing has lost. `takten build` and `takten release` fail then. `takten apply` and the tool `edit` still work: they run the import again after the edit, and say what is still refused.
 
 `asset.rename`, `asset.add` and `asset.delete` each have to be the only command of an edit, because they move files. They move them at once, also while the editor is open. A rename also saves the documents that name the files, but not what is unsaved in them. Undo in the editor only takes back what you did there yourself, so to take back the rename of an agent, rename the file again.
@@ -510,10 +647,11 @@ An import can be refused until somebody changes a document, e.g. a clip that sho
 `takten mcp` lets agents work on a project. To add it to Claude Code:
 `claude mcp add my-game -- <path to>/tools/cli/src/main.ts mcp <path to project>`.
 
-- `list`, `read`, `components`, `edit` and `save` are for scenes, prefabs, tables and other files (`read` returns standard CSV with LF line endings for managed `.csv` tables and JSON for other files). Use them and `llms.txt` instead of reading generated `.takten/scene.schema.json` or `.takten/documents.ts`. Edits follow the rule above, and `save` writes everything that is unsaved, including what people in the editor are working on.
+- `list`, `read` and `edit` default to accepted Editor edits while attached. Use `source: "disk"` to inspect saved files. Request `list` with `{"includeSources":true}` for file owners, editing commands, prefab occurrences and regeneration inputs. `read` returns CSV with LF line endings for managed tables and JSON for other files. Its MCP `structuredContent` includes the source, revision, conflicts and file content.
+- Preview an `edit` with `dryRun: true`, then send the same batch with `expectedRevision` from the preview. A stale commit reports the current revision. Review `list` and pass the exact `files` and `expectedRevision` to `save`. For files with multiple authors, include their complete `contributors` lists from the review. Saving a subset of an atomic update fails with the remaining required paths.
 - `explain_tiles` says why a cell of a tile map has its tile under the rules of a `*.wfc.json` file. Only projects with the command `wfc.generate` have it.
-- `check` returns what `takten check --json` prints.
-- `run` simulates steps without input, and `screenshot` shows the game after some.
+- `check`, `run`, `run_start`, `screenshot`, `audit_render` and spatial queries take `source` and `expectedRevision` with the same defaults as the CLI. `check` with `frozen: true` requires disk input.
+- `run` simulates steps without input. `screenshot` and `run_picture` return a PNG and identify the step, state hash and snapshot in `structuredContent`. Spatial queries retain `source` for `scene` or `run` and report the project input under `snapshot`. A query with a `run` handle uses that handle's revision.
 - `run_start` starts the game with its real renderer and returns a handle. Nothing moves until `run_frames`, which also holds actions by name and keys, and taps the screen. `run_entities` reads components, `run_picture` shows the screen, `run_back` goes back to an earlier step to try something else, and `run_close` ends it. Answers contain what the game logged since the last one, with positions in the source files.
 
 A run uses the files as they were at its start. At most four are open, and each closes after ten minutes without use. Pictures need nothing on macOS, and an installed Chrome elsewhere.

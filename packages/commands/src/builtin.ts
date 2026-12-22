@@ -4,6 +4,7 @@ import {
   isLocalId,
   isObject,
   jsonPointer,
+  fieldWriteError,
   layerOf,
   own,
   prefabFile,
@@ -17,7 +18,7 @@ import {
 import { Transform2D } from "@takten/transform";
 import { Schema } from "effect";
 
-import { defineCommand, type Command } from "./command";
+import { defineCommand } from "./command";
 import {
   expectedValueMatches,
   expectedValueOf,
@@ -276,7 +277,7 @@ const rename = defineCommand(
     if (prefix + input.to === input.entity) return;
     assertIdFree(draft, input.file, prefix + input.to);
     const before = draft.diagnoseAll();
-    draft.documents = renameEntity(draft.documents, draft.registry, input.file, at.path, input.to);
+    draft.documents = renameEntity(draft, input.file, at.path, input.to);
     // Elsewhere the new id may belong to an entity added to an instance, or to an orphaned override that
     // would now apply. Then some diagnostic appears or goes away; a plain rename changes none.
     const after = draft.diagnoseAll();
@@ -365,7 +366,9 @@ function addComponent(
   const removed = [...at.layer, "removed", at.key, name];
   if (draft.get(path, removed) === true) {
     // The prefab has it: bring it back, with every field as if it were newly added.
-    const all = [...type.fields].map(([field, t]) => [field, own(values, field) ?? t.default]);
+    const all = [...type.fields]
+      .filter(([field]) => fieldWriteError(type, field, "source") === null)
+      .map(([field, t]) => [field, own(values, field) ?? t.default]);
     draft.set(path, removed, undefined);
     setFields(draft, path, id, name, { ...values, ...Object.fromEntries(all) });
     return;
@@ -617,7 +620,7 @@ const setDataValue = defineCommand(
   },
 );
 
-export const basicCommands: readonly Command[] = [
+export const basicCommands = [
   create,
   instantiate,
   remove,

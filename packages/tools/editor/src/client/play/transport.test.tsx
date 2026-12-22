@@ -40,6 +40,7 @@ import type {
   countActivePlayEdits as CountActivePlayEditsType,
   createPlayServicePlugin as CreatePlayServicePluginType,
   PlayDebugControls as PlayDebugControlsType,
+  PlayInspector as PlayInspectorType,
   playPlugin as PlayPluginType,
   PlayService as PlayServiceType,
   PlayServiceKey as PlayServiceKeyType,
@@ -53,6 +54,7 @@ import type { Timeline } from "./timeline";
 interface CompiledPlayTransportMods {
   readonly Controls: typeof ControlsType;
   readonly PlayDebugControls: typeof PlayDebugControlsType;
+  readonly PlayInspector: typeof PlayInspectorType;
   readonly RunControls: typeof RunControlsType;
   readonly t: typeof TType;
   readonly PlayService: typeof PlayServiceType;
@@ -88,6 +90,7 @@ beforeAll(async () => {
 export {
   Controls,
   PlayDebugControls,
+  PlayInspector,
   RunControls,
   PlayService,
   countActivePlayEdits,
@@ -159,6 +162,7 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     };
 
     const editor = {
+      project: { startScene: "scenes/main.scene" },
       ui: new Store({ file: "scenes/main.scene", selection: [], propertySearch: "" }),
       connection: new Store({
         connection: "open",
@@ -202,11 +206,13 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     expect(codeStore.state.mode).toBe("code");
 
     // Calling play.start() switches back to visual mode immediately before opening PlayRun.
-    const startPromise = play.start().catch(() => {});
-    expect(codeStore.state.mode).toBe("visual");
-    expect(navCalls).toEqual(["visual"]);
-    play.end();
-    await startPromise;
+    await act(async () => {
+      const startPromise = play.start();
+      expect(codeStore.state.mode).toBe("visual");
+      expect(navCalls).toEqual(["visual"]);
+      play.end();
+      await startPromise;
+    });
     expect(handoffCalls).toBe(0);
   });
 
@@ -304,7 +310,6 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     const {
       PlayDebugControls,
       RunControls,
-      PlayService,
       PlayServiceKey,
       countActivePlayEdits,
       createPlayServicePlugin,
@@ -359,7 +364,7 @@ describe("Play transport polish and auto-switch to visual mode", () => {
 
     const actions = new Map<
       string,
-      { readonly id: string; readonly shortcut?: string; run(): void }
+      { readonly id: string; readonly shortcut?: string; blocked?(): string | null; run(): void }
     >();
     const editor = {
       ui: new Store({ file: "scenes/main.scene", selection: [], propertySearch: "" }),
@@ -409,8 +414,22 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     expect(actions.has("play.toggleRunEnv")).toBe(true);
     expect(actions.get("play.stepBackward")?.shortcut).toBe("Shift+F10");
 
-    const play = new PlayService(editor, log);
+    const play = playFromHost;
     const runState = new Store({
+      playback: {
+        phase: "history",
+        source: "original",
+        requestedStep: null as number | null,
+        canStepBackward: false,
+        canStepForward: true,
+        canPlay: true,
+        canTakeOver: true,
+        canReturnLive: true,
+        canReturnOriginal: false,
+        canChangeSpeed: true,
+        canSeek: true,
+        restriction: null,
+      },
       mode: "paused" as const,
       lifecycle: { kind: "paused" as const },
       runEnv: { mode: "sandbox" as const, rpcBackend: "schema-mock" as const },
@@ -419,7 +438,9 @@ describe("Play transport polish and auto-switch to visual mode", () => {
       scope: "retroactive-initial" as const,
       fault: null,
       divergedAt: null,
-      overrideSteps: [],
+      overrideSteps: [] as number[],
+      transitions: [] as { step: number; file: string }[],
+      recordedFault: null as { step: number; restoredStep: number } | null,
       step: 0,
       first: 0,
       end: 10,
@@ -428,11 +449,12 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     });
     const speedState = new Store<{ readonly speed: PlaySpeed }>({ speed: 1 });
     let stepBackCalls = 0;
+    const requested: number[] = [];
     const mockRun = {
       state: runState,
       speedState,
       setSpeed: (next: PlaySpeed) => speedState.set({ speed: next }),
-      stepRate: 60,
+      stepRate: 30,
       canStepBackward: () => runState.state.step > runState.state.first && runState.state.step > 0,
       stepBy: (count: number) => {
         stepBackCalls++;
@@ -442,7 +464,7 @@ describe("Play transport polish and auto-switch to visual mode", () => {
       stepOnce: () => null,
       pause: () => {},
       resume: () => {},
-      requestSeek: () => {},
+      requestSeek: (step: number) => requested.push(step),
       setEditScope: () => {},
       switchToLiveDev: () => {},
       switchToSandbox: () => {},
@@ -450,6 +472,7 @@ describe("Play transport polish and auto-switch to visual mode", () => {
       isOutdated: () => false,
     } as unknown as PlayRun;
 
+    play.state.set({ run: mockRun });
     const host = document.createElement("div");
     document.body.appendChild(host);
     await act(async () => {
@@ -464,7 +487,8 @@ describe("Play transport polish and auto-switch to visual mode", () => {
             createElement(
               "div",
               null,
-              createElement(RunControls, { play, run: mockRun }),
+              createElement(RunControls, { play }),
+              createElement(mods.PlayInspector, { play }),
               createElement(PlayDebugControls, { play, run: mockRun }),
             ),
           ),
@@ -472,19 +496,52 @@ describe("Play transport polish and auto-switch to visual mode", () => {
       );
     });
 
+    const footer = host.querySelector("[data-play-debug-bar]")!;
+    const toolbar = host.querySelector("[role=toolbar]")!;
+    expect(toolbar.querySelectorAll("button")).toHaveLength(2);
+    expect(footer.querySelector("input[aria-valuenow]")).not.toBeNull();
+    expect(footer.querySelector("[data-play-status]")?.textContent).toBe(t.play.phase.history);
+    for (const name of [
+      t.play.first,
+      t.play.stepBackward,
+      t.play.watch,
+      t.play.step,
+      t.play.last,
+      t.play.playSpeed,
+      t.play.takeOver,
+    ]) {
+      expect(
+        [...footer.querySelectorAll("button")].filter(
+          (button) => (button.getAttribute("aria-label") ?? button.textContent) === name,
+        ),
+      ).toHaveLength(1);
+    }
     const stepBackBtn = () =>
       [...host.querySelectorAll("button")].find(
         (b) => b.getAttribute("aria-label") === t.play.stepBackward,
       ) ?? null;
     expect(stepBackBtn()).not.toBeNull();
-    expect(stepBackBtn()!.disabled || stepBackBtn()!.getAttribute("aria-disabled") === "true").toBe(
-      true,
-    );
+    expect(stepBackBtn()!.hasAttribute("data-disabled")).toBe(true);
     expect(host.querySelector("[data-play-live-edits]")).toBeNull();
+
+    for (const patch of [
+      { transitions: [{ step: 2, file: "arena.scene" }] },
+      { transitions: [], overrideSteps: [9] },
+      { overrideSteps: [], recordedFault: { step: 11, restoredStep: 10 } },
+    ]) {
+      await act(async () => runState.set(patch));
+      const marker = host.querySelector<HTMLButtonElement>("[data-play-marker]")!;
+      expect(marker.getAttribute("aria-label")).toContain(
+        String(patch.recordedFault?.step ?? patch.transitions?.[0]?.step ?? 9),
+      );
+      await act(async () => marker.click());
+    }
+    expect(requested).toEqual([2, 9, 10]);
+    await act(async () => runState.set({ recordedFault: null }));
 
     // Advance step to 5 and apply 1 live edit -> Step Backward becomes enabled and live-edit badge appears.
     await act(async () => {
-      runState.set({ step: 5 });
+      runState.set({ step: 5, playback: { ...runState.state.playback, canStepBackward: true } });
       play.edits.set({
         list: [
           {
@@ -501,9 +558,7 @@ describe("Play transport polish and auto-switch to visual mode", () => {
       });
     });
 
-    expect(stepBackBtn()!.disabled || stepBackBtn()!.getAttribute("aria-disabled") === "true").toBe(
-      false,
-    );
+    expect(stepBackBtn()!.hasAttribute("data-disabled")).toBe(false);
     expect(host.querySelector("[data-play-live-edits]")?.textContent).toBe(t.play.liveEdits(1));
 
     await act(async () => {
@@ -517,6 +572,65 @@ describe("Play transport polish and auto-switch to visual mode", () => {
       (el) => el.getAttribute("aria-label") === t.play.playSpeed,
     );
     expect(speedTrigger).toBeDefined();
+    const range = host.querySelector("input[aria-valuenow]")!;
+    await act(async () =>
+      runState.set({
+        step: 153,
+        first: 0,
+        end: 153,
+        playback: { ...runState.state.playback, phase: "seeking", requestedStep: 8 },
+      }),
+    );
+    expect(host.querySelector("[data-play-target]")?.getAttribute("data-play-target")).toBe("8");
+    expect(range.getAttribute("aria-valuenow")).toBe("153");
+    expect(host.querySelector("[data-play-time]")?.textContent).toBe("0:05.10");
+    await act(async () =>
+      runState.set({
+        step: 49,
+        first: 40,
+        playback: {
+          ...runState.state.playback,
+          phase: "waiting",
+          requestedStep: null,
+          canChangeSpeed: false,
+          canSeek: false,
+          canPlay: false,
+          canTakeOver: false,
+          canStepForward: false,
+        },
+      }),
+    );
+    expect(range.getAttribute("min")).toBe("40");
+    expect(range.getAttribute("max")).toBe("153");
+    expect(range.getAttribute("aria-valuetext")).toContain("0:01.63");
+    expect(host.querySelector("[data-play-target]")).toBeNull();
+    expect(range.hasAttribute("disabled")).toBe(true);
+    expect(speedTrigger?.hasAttribute("data-disabled")).toBe(true);
+    expect(host.querySelector("[data-play-toggle]")?.hasAttribute("data-disabled")).toBe(true);
+
+    for (const id of [
+      "play.pause",
+      "play.pause.space",
+      "play.step",
+      "play.speed.1",
+      "play.first",
+      "play.last",
+    ]) {
+      expect(actions.get(id)?.blocked?.()).toBe(t.play.phase.waiting);
+    }
+    await act(async () =>
+      runState.set({
+        playback: {
+          ...runState.state.playback,
+          phase: "diverged",
+          canReturnLive: false,
+          canSeek: true,
+        },
+      }),
+    );
+    expect(actions.get("play.returnToLive")?.blocked?.()).toBe(t.play.noTail);
+    expect(actions.get("play.first")?.blocked?.()).toBeNull();
+    expect(actions.get("play.pause")?.blocked?.()).toBe(t.play.phase.diverged);
 
     // Clearing play.edits (as happens on stop / writeBack / discard) removes the live-edits badge.
     await act(async () => {

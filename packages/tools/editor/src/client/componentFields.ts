@@ -2,32 +2,10 @@ import {
   fixedArrayEntries,
   fixedArrayIndex,
   isObject,
-  own,
   type ComponentType,
   type JsonValue,
   type ListFieldType,
 } from "@takten/scene";
-
-/** With the fields that count the items of the lists among them. */
-export function withCounts(
-  type: ComponentType,
-  values: Readonly<Record<string, JsonValue>>,
-): Readonly<Record<string, JsonValue>> {
-  const fields: Record<string, JsonValue> = { ...values };
-  for (const [count, { countOf }] of type.labels) {
-    const list = countOf && own(values, countOf.field);
-    if (countOf && isObject(list)) {
-      const field = type.fields.get(countOf.field);
-      if (field?.kind !== "list") continue;
-      const entries = fixedArrayEntries(field, list);
-      if (typeof entries === "string") continue;
-      const rows = entries.length / countOf.size;
-      fields[count] =
-        fixedArrayIndex(entries[0]?.[0] ?? "") === undefined ? Math.floor(rows) : Math.ceil(rows);
-    }
-  }
-  return fields;
-}
 
 /** A list without these items. */
 export function withoutItems(
@@ -47,7 +25,7 @@ export function withoutItems(
   );
 }
 
-/** The authored count can include trailing default slots. */
+/** A sparse positional group can end with default slots. */
 export function countedLength(
   type: ComponentType,
   field: string,

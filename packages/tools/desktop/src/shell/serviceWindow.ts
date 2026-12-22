@@ -1,9 +1,14 @@
 import { logger } from "@takten/log";
+import {
+  editorLoading,
+  EDITOR_LOADING_SCRIPT,
+  EDITOR_LOADING_STYLES,
+} from "@takten/tools-host/editorLoading";
 import { LOOPBACK_SECURITY_HEADERS, refuseNonLoopbackHost } from "@takten/tools-host/loopbackHttp";
 import { Context, Deferred, Duration, Effect, Exit, Option, Queue, Redacted, Scope } from "effect";
 
 import type { NativeAction } from "../protocol";
-import { CATPPUCCIN_MOCHA, hexToRgba } from "./catppuccin";
+import { LOADING_TILES_SCRIPT, LOADING_TILES_STYLES } from "./loadingTiles";
 import { Native, type Frame } from "./native";
 import { ServiceError, type Service } from "./service";
 import { lockedWindow, type Session, trafficLightOffsetForBarHeight } from "./windows";
@@ -155,331 +160,24 @@ const sessionKeyOf = (ownerKey: string, token: Redacted.Redacted<string>): strin
 const LOADING_CSP =
   "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-/** Builds the Catppuccin Mocha (`#11111b` / `#1e1e2e`) cold-start loading page HTML (strict CSP, zero inline JS). */
 export function buildLoadingPageHtml(projectTitle: string): string {
-  const safeTitle = escapeHtml(projectTitle);
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${LOADING_CSP}">
-<title>${safeTitle} — Opening</title>
-<style>
-  :root {
-    color-scheme: dark;
-    --bg-canvas: ${CATPPUCCIN_MOCHA.crust};
-    --bg-surface: ${CATPPUCCIN_MOCHA.base};
-    --bg-titlebar: ${CATPPUCCIN_MOCHA.mantle};
-    --line: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.08)};
-    --ink: ${CATPPUCCIN_MOCHA.text};
-    --muted: ${CATPPUCCIN_MOCHA.subtext0};
-    --accent: ${CATPPUCCIN_MOCHA.blue};
-    --font-sans: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
-  }
-  * {
-    box-sizing: border-box;
-    -webkit-user-select: none;
-    user-select: none;
-  }
-  pre,
-  .diagnostic,
-  .error-detail {
-    -webkit-user-select: text;
-    user-select: text;
-  }
-  html, body {
-    margin: 0;
-    padding: 0;
-    height: 100%;
-    background: var(--bg-canvas);
-    color: var(--ink);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    -webkit-font-smoothing: antialiased;
-    -webkit-user-select: none;
-    user-select: none;
-    overflow: hidden;
-  }
-  .shell {
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    background: var(--bg-canvas);
-  }
-  .titlebar {
-    height: 36px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: var(--bg-titlebar);
-    border-bottom: 1px solid var(--line);
-    padding-left: 12px;
-    padding-right: 12px;
-    transition: opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-  html[data-window-controls="custom-right"] .titlebar {
-    padding-right: 0;
-  }
-  html[data-window-focused="false"] .titlebar-meta {
-    opacity: 0.68;
-  }
-  .titlebar-meta {
-    height: 100%;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    color: var(--muted);
-    font-size: 12px;
-    transition: opacity 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-  .titlebar-name {
-    line-height: 1.2;
-    color: var(--ink);
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .win-controls {
-    display: inline-flex;
-    align-items: stretch;
-    height: 100%;
-    flex-shrink: 0;
-  }
-  .win-controls[hidden] {
-    display: none !important;
-  }
-  html[data-window-focused="false"] .win-controls {
-    opacity: 0.62;
-  }
-  .win-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 46px;
-    height: 100%;
-    padding: 0;
-    margin: 0;
-    border: 0;
-    background: transparent;
-    color: var(--ink);
-    cursor: default;
-  }
-  .win-btn:hover { background: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.06)}; }
-  .win-btn:active { background: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.12)}; }
-  .win-btn-close:hover { background: #c42b1c; color: #ffffff; }
-  .win-btn-close:active { background: #b32417; color: #ffffff; }
-  .center {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-  }
-  .card {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 14px;
-    min-width: 240px;
-    max-width: 360px;
-    padding: 24px 28px;
-    border-radius: 10px;
-    background: var(--bg-surface);
-    border: 1px solid var(--line);
-    text-align: center;
-  }
-  .project-heading {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--ink);
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .status {
-    margin: 0;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .track {
-    width: 160px;
-    height: 2px;
-    border-radius: 999px;
-    background: ${hexToRgba(CATPPUCCIN_MOCHA.text, 0.08)};
-    overflow: hidden;
-  }
-  .bar {
-    width: 45%;
-    height: 100%;
-    border-radius: 999px;
-    background: var(--accent);
-    animation: takten-slide 1.15s ease-in-out infinite;
-  }
-  @keyframes takten-slide {
-    0% { transform: translateX(-110%); }
-    100% { transform: translateX(250%); }
-  }
+<title>${Bun.escapeHTML(projectTitle)} — Opening</title>
+<style>${EDITOR_LOADING_STYLES}
+${LOADING_TILES_STYLES}
 </style>
 </head>
 <body>
-<div class="shell">
-  <header id="loading-titlebar" class="titlebar" data-window-drag="">
-    <div id="loading-meta" class="titlebar-meta">
-      <span id="loading-titlebar-name" class="titlebar-name">${safeTitle}</span>
-    </div>
-    <div id="loading-window-controls" class="win-controls" role="group" aria-label="Window controls" data-window-no-drag="" hidden></div>
-  </header>
-  <main class="center">
-    <section class="card" aria-busy="true" aria-live="polite">
-      <div id="loading-mark" aria-hidden="true"></div>
-      <h1 class="project-heading">${safeTitle}</h1>
-      <div class="track" role="progressbar" aria-label="Starting editor"><div class="bar"></div></div>
-      <p class="status">Starting editor…</p>
-    </section>
-  </main>
-</div>
+${editorLoading(projectTitle, "Opening project…")}
 <script src="/loading.js"></script>
 </body>
 </html>`;
 }
-
-/** External script for the cold-start loading page (zero `innerHTML`, uses `createElementNS`). */
-export const LOADING_SCRIPT = `(() => {
-  const SVG_NS = "http://www.w3.org/2000/svg";
-  const el = (tag, attrs) => {
-    const node = document.createElement(tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-    }
-    return node;
-  };
-  const svg = (width, height, viewBox, children) => {
-    const node = document.createElementNS(SVG_NS, "svg");
-    node.setAttribute("width", String(width));
-    node.setAttribute("height", String(height));
-    node.setAttribute("viewBox", viewBox);
-    node.setAttribute("fill", "none");
-    node.setAttribute("aria-hidden", "true");
-    for (const child of children) node.appendChild(child);
-    return node;
-  };
-  const svgShape = (tag, attrs) => {
-    const node = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-    return node;
-  };
-
-  const markHost = document.getElementById("loading-mark");
-  if (markHost && markHost.childNodes.length === 0) {
-    markHost.appendChild(
-      svg(24, 24, "0 0 20 20", [
-        svgShape("rect", { x: "3", y: "3", width: "14", height: "14", rx: "3.5", stroke: "${CATPPUCCIN_MOCHA.blue}", "stroke-width": "1.5", opacity: "0.72" }),
-        svgShape("path", { d: "M6.5 7.5h7M10 7.5v6", stroke: "${CATPPUCCIN_MOCHA.text}", "stroke-width": "1.6", "stroke-linecap": "round" }),
-      ]),
-    );
-  }
-
-  const controlsHost = document.getElementById("loading-window-controls");
-  const titlebar = document.getElementById("loading-titlebar");
-  const buildWinIcon = (kind) => {
-    if (kind === "minimize") {
-      return svg(10, 10, "0 0 10 10", [
-        svgShape("line", { x1: "1", y1: "5", x2: "9", y2: "5", stroke: "currentColor", "stroke-width": "1" }),
-      ]);
-    }
-    if (kind === "restore") {
-      return svg(10, 10, "0 0 10 10", [
-        svgShape("path", { d: "M1.5 3.5h5v5h-5zM3.5 3.5v-2h5v5h-2", stroke: "currentColor", "stroke-width": "1" }),
-      ]);
-    }
-    if (kind === "maximize") {
-      return svg(10, 10, "0 0 10 10", [
-        svgShape("rect", { x: "1.5", y: "1.5", width: "7", height: "7", stroke: "currentColor", "stroke-width": "1" }),
-      ]);
-    }
-    return svg(10, 10, "0 0 10 10", [
-      svgShape("path", { d: "M1.5 1.5l7 7M8.5 1.5l-7 7", stroke: "currentColor", "stroke-width": "1" }),
-    ]);
-  };
-
-  let maxBtn = null;
-  if (controlsHost && controlsHost.childNodes.length === 0) {
-    const mkBtn = (label, action, extraClass) => {
-      const btn = el("button", {
-        type: "button",
-        class: extraClass ? "win-btn " + extraClass : "win-btn",
-        "aria-label": label,
-        title: label,
-        "data-window-no-drag": "",
-      });
-      btn.addEventListener("click", () => {
-        if (typeof globalThis.__taktenWindowControl === "function") {
-          globalThis.__taktenWindowControl(action);
-        }
-      });
-      return btn;
-    };
-    const minBtn = mkBtn("Minimize", "minimize");
-    minBtn.appendChild(buildWinIcon("minimize"));
-    maxBtn = mkBtn("Maximize", "toggleMaximize");
-    maxBtn.appendChild(buildWinIcon("maximize"));
-    const closeBtn = mkBtn("Close", "close", "win-btn-close");
-    closeBtn.appendChild(buildWinIcon("close"));
-    controlsHost.appendChild(minBtn);
-    controlsHost.appendChild(maxBtn);
-    controlsHost.appendChild(closeBtn);
-  }
-
-  let lastMaximized = null;
-  const applyChrome = (raw) => {
-    const chrome = raw && typeof raw === "object" ? raw : null;
-    const controls = chrome && typeof chrome.windowControls === "string" ? chrome.windowControls : "native-titlebar";
-    const focused = !chrome || chrome.focused !== false;
-    const fullScreen = Boolean(chrome && chrome.fullScreen);
-    const maximized = Boolean(chrome && chrome.maximized);
-    const insetLeft = !fullScreen && chrome && typeof chrome.trafficLightInsetLeft === "number" && Number.isFinite(chrome.trafficLightInsetLeft) && chrome.trafficLightInsetLeft > 0
-      ? chrome.trafficLightInsetLeft
-      : 0;
-
-    document.documentElement.dataset.windowControls = controls;
-    document.documentElement.dataset.windowFocused = String(focused);
-    if (titlebar) {
-      titlebar.style.paddingLeft = insetLeft > 0 ? insetLeft + "px" : "12px";
-      titlebar.style.paddingRight = controls === "custom-right" ? "0px" : "12px";
-    }
-    if (controlsHost) {
-      controlsHost.hidden = controls !== "custom-right";
-    }
-    if (maxBtn && lastMaximized !== maximized) {
-      lastMaximized = maximized;
-      const label = maximized ? "Restore" : "Maximize";
-      maxBtn.setAttribute("aria-label", label);
-      maxBtn.setAttribute("title", label);
-      while (maxBtn.firstChild) maxBtn.removeChild(maxBtn.firstChild);
-      maxBtn.appendChild(buildWinIcon(maximized ? "restore" : "maximize"));
-    }
-  };
-
-  applyChrome(globalThis.__taktenWindowChrome);
-  globalThis.addEventListener("takten:window-chrome", (event) => {
-    applyChrome(event && event.detail ? event.detail : globalThis.__taktenWindowChrome);
-  });
-})();`;
 
 const startLoadingServer = Effect.fnUntraced(function* (projectTitle: string) {
   const used = yield* UsedPorts;
@@ -524,7 +222,7 @@ const startLoadingServer = Effect.fnUntraced(function* (projectTitle: string) {
               });
             }
             if (request.method === "GET" && url.pathname === "/loading.js") {
-              return new Response(LOADING_SCRIPT, {
+              return new Response(EDITOR_LOADING_SCRIPT + LOADING_TILES_SCRIPT, {
                 status: 200,
                 headers: {
                   ...LOOPBACK_SECURITY_HEADERS,
@@ -603,12 +301,13 @@ const startOnAllowedPort = Effect.fnUntraced(function* <E, R>(
 });
 
 /**
- * Shows a service in a window until the user closes it. On cold start, mounts the Neutral Carbon
- * custom-titlebar loading window immediately while booting the service in parallel, then transitions
- * the locked window safely to the live editor URL once `Ready` arrives.
+ * Shows a service in a window until the user closes it. On cold start, mounts the
+ * compact loading window while booting the service. The separate editor window stays
+ * hidden until its first render or an explicit request to inspect a slow startup.
  */
 export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options: {
   readonly title: string;
+  readonly projectName?: string;
   readonly frame: Frame;
   /** Starts the service and ends it with its scope. */
   readonly start: Effect.Effect<Service, E, R>;
@@ -693,10 +392,9 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
         DEFAULT_TRAFFIC_LIGHT_OFFSET;
       const menuStates: Record<string, boolean> = {};
 
-      interface TransitionableWindow {
+      interface ProjectWindow {
         readonly window: Effect.Success<ReturnType<typeof lockedWindow>>;
         readonly scope: Scope.Closeable;
-        readonly transition: (nextSession: Session) => void;
         readonly setPageZoom: (zoom: number) => void;
         readonly getPageZoom: () => number;
         readonly isFullScreen: () => boolean;
@@ -704,7 +402,8 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
         readonly unload: () => void;
       }
 
-      let activeWindow!: TransitionableWindow;
+      let activeWindow!: ProjectWindow;
+      const revealWorkspace = yield* Deferred.make<void>();
 
       const updateTitle = () => {
         activeWindow.window.setTitle(unsaved ? `${baseTitle} •` : baseTitle);
@@ -720,16 +419,23 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
         }
       };
 
-      const mountLockedWindow = Effect.fnUntraced(function* (targetFrame: Frame, session: Session) {
+      const mountLockedWindow = Effect.fnUntraced(function* (
+        targetFrame: Frame,
+        session: Session,
+        initial = false,
+      ) {
         const winScope = yield* Scope.fork(scope);
 
         const mounted = yield* lockedWindow({
           title: unsaved ? `${baseTitle} •` : baseTitle,
           frame: targetFrame,
+          ...(initial && { startup: "hidden" as const }),
           session,
           titleBarStyle: native.platform === "linux" ? "default" : "hiddenInset",
           trafficLightOffset: lastTrafficLightOffset,
           onPageHostMessage: (msg) => {
+            if (initial && msg._tag === "WorkspaceReady")
+              Deferred.doneUnsafe(revealWorkspace, Effect.void);
             if (msg._tag === "OpenLauncher") {
               options.onAction?.({ _tag: "OpenLauncher" });
             }
@@ -788,13 +494,9 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
           winScope,
         );
 
-        const wrapper: TransitionableWindow = {
+        const wrapper: ProjectWindow = {
           window: mounted,
           scope: winScope,
-          transition: (nextSession) => {
-            if (isTerminalPhase()) return;
-            mounted.transition(nextSession);
-          },
           setPageZoom: (zoomLevel) => mounted.setPageZoom(clampPageZoom(zoomLevel)),
           getPageZoom: () => mounted.getPageZoom(),
           isFullScreen: () => mounted.isFullScreen(),
@@ -805,13 +507,50 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
       });
 
       const loadingScope = yield* Scope.fork(scope);
-      const loadingServer = yield* startLoadingServer(baseTitle).pipe(
+      const loadingServer = yield* startLoadingServer(options.projectName ?? baseTitle).pipe(
         Scope.provide(loadingScope),
         Effect.onError((cause) => Scope.close(loadingScope, Exit.failCause(cause))),
       );
 
-      activeWindow = yield* mountLockedWindow(lastNormalFrame, loadingServer.session);
-      refreshNormalFrame();
+      const display = native.primaryDisplay();
+      const width = Math.min(520, display.width);
+      const height = Math.min(320, display.height);
+      const splash = yield* lockedWindow({
+        title: baseTitle,
+        frame: {
+          width,
+          height,
+          x: Math.round(
+            (lastNormalFrame.x ?? display.x) +
+              ((lastNormalFrame.x === undefined ? display.width : lastNormalFrame.width) - width) /
+                2,
+          ),
+          y: Math.round(
+            (lastNormalFrame.y ?? display.y) +
+              ((lastNormalFrame.y === undefined ? display.height : lastNormalFrame.height) -
+                height) /
+                2,
+          ),
+        },
+        startup: "splash",
+        session: loadingServer.session,
+        titleBarStyle: native.platform === "linux" ? "default" : "hiddenInset",
+        trafficLightOffset: lastTrafficLightOffset,
+        onPageHostMessage: (msg) => {
+          if (msg._tag === "OpenLauncher") options.onAction?.(msg);
+          if (msg._tag === "ShowWorkspace" && activeWindow)
+            Deferred.doneUnsafe(revealWorkspace, Effect.void);
+        },
+      }).pipe(Scope.provide(loadingScope));
+      const detachFocus = splash.onFocused(() => options.onFocused?.());
+      yield* Scope.addFinalizer(loadingScope, Effect.sync(detachFocus));
+      // A close after the service starts still goes through the editor's unsaved-work guard.
+      const detachClose = splash.onWillClose(() => {
+        if (!activeWindow) return true;
+        activeWindow.window.requestClose();
+        return false;
+      });
+      yield* Scope.addFinalizer(loadingScope, Effect.sync(detachClose));
 
       const applyDockProgress = (value: number | null) => {
         (options.setDockProgress ?? native.setDockProgress)(value);
@@ -829,8 +568,9 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
         stepPhase({ _tag: "RevokeTrust" });
         clearWindowProgress();
         refreshNormalFrame();
-        activeWindow.unload();
-        activeWindow.window.close();
+        activeWindow?.unload();
+        activeWindow?.window.close();
+        splash.close();
         Deferred.doneUnsafe(stopped, Effect.void);
         Deferred.doneUnsafe(windowClosed, Effect.void);
       };
@@ -846,21 +586,18 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
       );
 
       options.onLoadingOpened?.({
-        focus: () => activeWindow.window.focus(),
-        requestClose: () => activeWindow.window.requestClose(),
-        close: () => {
-          refreshNormalFrame();
-          activeWindow.window.close();
-        },
-        setPageZoom: (zoomLevel) => activeWindow.setPageZoom(zoomLevel),
-        getPageZoom: () => activeWindow.getPageZoom(),
+        focus: splash.focus,
+        requestClose: splash.requestClose,
+        close: splash.close,
+        setPageZoom: (zoomLevel) => splash.setPageZoom(clampPageZoom(zoomLevel)),
+        getPageZoom: splash.getPageZoom,
       });
 
       const bootOutcome = yield* Effect.raceFirst(
         startOnAllowedPort(options.start, ownerKey, isCurrentlyTrusted).pipe(
           Effect.map((service) => ({ _tag: "ready" as const, service })),
         ),
-        Deferred.await(windowClosed).pipe(Effect.as({ _tag: "closed" as const })),
+        splash.closed.pipe(Effect.as({ _tag: "closed" as const })),
       ).pipe(
         Effect.onError(() =>
           Effect.sync(() => {
@@ -870,19 +607,57 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
         ),
       );
 
-      if (bootOutcome._tag === "closed" || isTerminalPhase()) {
+      if (bootOutcome._tag === "closed" || !splash.isActive() || isTerminalPhase()) {
         activeDockProgress = false;
         applyDockProgress(null);
-        yield* Scope.close(loadingScope, Exit.void);
+        yield* Scope.close(scope, Exit.void);
         return null;
       }
 
       const service = bootOutcome.service;
-      activeWindow.transition(service.session);
-      yield* Scope.close(loadingScope, Exit.void);
+      splash.runOriginScript(`
+        const status = document.getElementById("loading-status");
+        if (status) {
+          status.textContent = "Preparing workspace…";
+          status.dataset.stage = "workspace";
+        }
+      `);
+      activeWindow = yield* mountLockedWindow(lastNormalFrame, service.session, true);
+      if (!splash.isActive() || isTerminalPhase()) {
+        yield* Scope.close(scope, Exit.void);
+        return null;
+      }
+      activeWindow.setPageZoom(splash.getPageZoom());
+      // A missing client bundle must not strand an invisible editor and its diagnostic page.
+      yield* Effect.forkScoped(
+        Effect.gen(function* () {
+          yield* Deferred.await(revealWorkspace).pipe(Effect.timeoutOption("15 seconds"));
+          if (!Deferred.isDoneUnsafe(revealWorkspace)) {
+            splash.runOriginScript(`
+              const button = document.getElementById("loading-reload");
+              if (button) {
+                button.textContent = "Show editor";
+                button.hidden = false;
+                button.onclick = () => globalThis.__electrobunSendToHost({ _tag: "ShowWorkspace" });
+              }
+            `);
+            yield* Deferred.await(revealWorkspace);
+          }
+          if (!isTerminalPhase() && !Deferred.isDoneUnsafe(stopped)) {
+            const editor = activeWindow.window;
+            if (splash.isMinimized()) {
+              editor.showInactive();
+              editor.minimize();
+            } else if (splash.isFocused()) editor.focus();
+            else editor.showInactive();
+          }
+          yield* Scope.close(loadingScope, Exit.void);
+        }),
+      );
 
       service.onStopped(() => {
         stepPhase({ _tag: "ServiceStopped" });
+        Deferred.doneUnsafe(revealWorkspace, Effect.void);
         clearWindowProgress();
         refreshNormalFrame();
         activeWindow.unload();
@@ -1013,6 +788,7 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
                     token: report.token,
                   });
                   activeWindow = nextWindow;
+                  Deferred.doneUnsafe(revealWorkspace, Effect.void);
                   switched = true;
                 }).pipe(
                   Effect.ensuring(
@@ -1092,7 +868,8 @@ export const serviceWindow = Effect.fn("serviceWindow")(function* <E, R>(options
       );
 
       options.onOpened?.({
-        focus: () => activeWindow.window.focus(),
+        focus: () =>
+          Deferred.isDoneUnsafe(revealWorkspace) ? activeWindow.window.focus() : splash.focus(),
         requestClose: () => activeWindow.window.requestClose(),
         dirtyEpoch: () => dirtyEpoch,
         confirmClose: () => confirmClose,

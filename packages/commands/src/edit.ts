@@ -1,4 +1,5 @@
 import {
+  fieldWriteError,
   isObject,
   isOmittable,
   jsonEqual,
@@ -45,8 +46,9 @@ export function checkFields(
     issues.push({ file, path: jsonPointer([...path, ...keys]), message });
   for (const [name, value] of Object.entries(values)) {
     const field = type.fields.get(name);
-    if (!field) {
-      fail([name], `${type.name} has no field "${name}"`);
+    const denied = fieldWriteError(type, name, "source");
+    if (denied || !field) {
+      fail([name], denied ?? `${type.name} has no field "${name}"`);
       continue;
     }
     const checked = normalizeField(field, value, "full", (message, item) =>

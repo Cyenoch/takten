@@ -6,24 +6,24 @@ import type { PlatformApi } from "@takten/platform";
 import {
   base64ToBytes,
   bytesToBase64,
-  DEFAULT_INPUT_HOOKS,
   formatDivergence,
   layoutHash,
   recordingFromBytes,
   recordingToBytes,
   ReplayError,
   ReplayPlayer,
+  suspendInputHooks,
   type Divergence,
   type Recorder,
   type Recording,
   type ReplayCheckpoints,
   type ReplayErrorCode,
 } from "@takten/replay";
-import { Effect } from "effect";
+import { Effect, type Scope } from "effect";
 
 import type { GameModule } from "./createGameApp";
 import { writeInput } from "./gameRun";
-import { askedScene, type RunHashes } from "./runHashes";
+import { launchKey, type RunHashes } from "./runHashes";
 
 const log = logger("dev");
 
@@ -91,7 +91,7 @@ export function keptRun(hashes: RunHashes): Recording | undefined {
   }
   try {
     const recording = recordingFromBytes(base64ToBytes(run));
-    if (askedScene(recording.contentHash) === askedScene(hashes.contentHash)) return recording;
+    if (launchKey(recording.contentHash) === launchKey(hashes.contentHash)) return recording;
     startsOver("it begins in another scene now");
     return undefined;
   } catch (error) {
@@ -175,26 +175,6 @@ interface PreparedHotReplay {
   readonly inputHooks: readonly string[] | undefined;
   readonly contentChanged: boolean;
   readonly codeChanged: boolean;
-}
-
-function setInputHooksEnabled(
-  app: App,
-  inputHooks: readonly string[] | undefined,
-  enabled: boolean,
-): void {
-  if (inputHooks !== undefined) {
-    for (const hook of inputHooks) app.setStepHookEnabled(hook, enabled);
-    return;
-  }
-  for (const hook of DEFAULT_INPUT_HOOKS) {
-    try {
-      app.setStepHookEnabled(hook, enabled);
-    } catch (error) {
-      if (!(error instanceof Error && error.message === `[app] no step hook named "${hook}"`)) {
-        throw error;
-      }
-    }
-  }
 }
 
 const describeInputs = (list: readonly { readonly name: string; readonly byteLength: number }[]) =>
@@ -348,7 +328,7 @@ export function hotReplay(
         player.run();
       }
     } finally {
-      setInputHooksEnabled(app, prepared.inputHooks, true);
+      player.dispose();
     }
     return {
       kind: "snapshot-replay",
@@ -364,7 +344,7 @@ export function hotReplay(
 
   // Discard any snapshots from the previous layout before stepping or hooking input.
   checkpoints?.claim("");
-  setInputHooksEnabled(app, prepared.inputHooks, false);
+  const release = suspendInputHooks(app, prepared.inputHooks, reference);
   let replayedSteps = 0;
   try {
     app.withExecutionPhase("scrub_resim", () => {
@@ -378,7 +358,7 @@ export function hotReplay(
       app.notifyTimelineSeek(replayedSteps);
     }
   } finally {
-    setInputHooksEnabled(app, prepared.inputHooks, true);
+    release();
   }
   return {
     kind: "input-only-replay",
@@ -403,7 +383,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
   { inputs }: GameModule,
   hashes: RunHashes,
   options: GoOnWithOptions = {},
-): Effect.fn.Return<HotReplayResult | undefined> {
+): Effect.fn.Return<HotReplayResult | undefined, never, Scope.Scope> {
   let prepared: PreparedHotReplay;
   try {
     prepared = validateHotReplay(run, app, {
@@ -423,56 +403,59 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
   const masterInputs = cloneMasterInputs(run);
   let player: ReplayPlayer | undefined;
   if (prepared.mode === "snapshot") {
-    try {
-      player = new ReplayPlayer(app, masterInputs, {
-        inputs,
-        ...hashes,
-        ...(prepared.inputHooks !== undefined && { inputHooks: prepared.inputHooks }),
-      });
-    } catch (error) {
-      if (!(error instanceof ReplayError)) return yield* Effect.die(error);
-      startsOver(error.message);
-      return undefined;
-    }
+    player = yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        try {
+          return new ReplayPlayer(app, masterInputs, { inputs, ...hashes });
+        } catch (error) {
+          if (!(error instanceof ReplayError)) throw error;
+          startsOver(error.message);
+          return undefined;
+        }
+      }),
+      (active) => Effect.sync(() => active?.dispose()),
+    );
+    if (!player) return undefined;
   } else {
-    setInputHooksEnabled(app, prepared.inputHooks, false);
+    yield* Effect.acquireRelease(
+      Effect.sync(() => suspendInputHooks(app, prepared.inputHooks)),
+      (release) => Effect.sync(release),
+    );
   }
 
   const start = performance.now();
   let shown = start;
-  const progress = document.createElement("div");
+  const progress = yield* Effect.acquireRelease(
+    Effect.sync(() => document.createElement("div")),
+    (element) => Effect.sync(() => element.remove()),
+  );
   progress.style.cssText =
     "position:fixed;left:8px;bottom:8px;color:#f5d5c6;background:#18141c;font:12px monospace;padding:4px 8px;z-index:9998";
   logStepsFrom(app, prepared.end);
 
   let replayedSteps = 0;
-  try {
-    if (player) {
-      while (player.step()) {
-        if (performance.now() - shown < BUSY_MS) continue;
-        progress.textContent = `${player.position} / ${player.end}`;
-        document.body.append(progress);
-        // Not a frame: a tab in the background has none.
-        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
-        shown = performance.now();
-      }
-    } else {
-      for (let stepIndex = 0; stepIndex < prepared.targetStep; stepIndex++) {
-        app.withExecutionPhase("scrub_resim", () => {
-          writeInput(app, inputs, masterInputs.steps[stepIndex]!.input);
-          app.step();
-        });
-        replayedSteps++;
-        if (performance.now() - shown < BUSY_MS) continue;
-        progress.textContent = `${app.stepIndex} / ${prepared.end}`;
-        document.body.append(progress);
-        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
-        shown = performance.now();
-      }
+  if (player) {
+    while (player.step()) {
+      if (performance.now() - shown < BUSY_MS) continue;
+      progress.textContent = `${player.position} / ${player.end}`;
+      document.body.append(progress);
+      // Not a frame: a tab in the background has none.
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      shown = performance.now();
     }
-  } finally {
-    progress.remove();
-    setInputHooksEnabled(app, prepared.inputHooks, true);
+  } else {
+    for (let stepIndex = 0; stepIndex < prepared.targetStep; stepIndex++) {
+      app.withExecutionPhase("scrub_resim", () => {
+        writeInput(app, inputs, masterInputs.steps[stepIndex]!.input);
+        app.step();
+      });
+      replayedSteps++;
+      if (performance.now() - shown < BUSY_MS) continue;
+      progress.textContent = `${app.stepIndex} / ${prepared.end}`;
+      document.body.append(progress);
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      shown = performance.now();
+    }
   }
   const delta = app.stepIndex - origin;
   if (delta !== 0) app.notifyTimelineSeek(delta);
@@ -516,7 +499,7 @@ export const goOnWith = Effect.fn("Dev.goOnWith")(function* (
     contentChanged: prepared.contentChanged,
     codeChanged: prepared.codeChanged,
   };
-});
+}, Effect.scoped);
 
 /** Counts changes of pictures. A page gets the same image for the same URL, whatever the server says about caching. */
 let pictureVersion = 0;

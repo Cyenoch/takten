@@ -1,4 +1,4 @@
-import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import { defineBuiltinAuthoring, definePreset, migrateListCounts } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
 import { MAX_AREAS } from "./areas";
@@ -129,6 +129,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       NavObstacle,
       {
+        version: 2,
+        migrations: { 1: migrateListCounts },
         title: { "zh-CN": "导航障碍物" },
         fields: {
           radius: {
@@ -224,7 +226,6 @@ export const authoring = defineBuiltinAuthoring({
           NavObstacle,
           {
             carve: true,
-            pointCount: 4,
             // Items are stored in the order of their keys.
             points: {
               "a-x": -16,

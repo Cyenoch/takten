@@ -1,6 +1,13 @@
 import type { AnimationData } from "@takten/animation";
 import { hashString } from "@takten/math";
-import { contentHash, documentKind, type ComponentRegistry, type DocumentSet } from "@takten/scene";
+import {
+  contentHash,
+  documentKind,
+  type ComponentRegistry,
+  type DocumentSet,
+  type SceneTarget,
+  type SceneSelection,
+} from "@takten/scene";
 
 import { withAskedScene } from "./runtime/runHashes";
 
@@ -14,9 +21,9 @@ export interface RunContent {
   /** Effective source messages (with target overlay) + all effective translations, keyed by locale. */
   readonly messages?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** Of `takten.json`. */
-  readonly startScene: string;
+  readonly startScene: SceneTarget;
   /** If the run was asked to begin in one, see `GameStart`. The game starts in another way then, also in `startScene`. */
-  readonly scene?: string | undefined;
+  readonly scene?: SceneSelection | undefined;
 }
 
 const compareKeys = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -56,8 +63,9 @@ export function runContentHash({
             ];
           })
       : undefined;
+  const target = scene ?? startScene;
   const parts: unknown[] = [
-    scene ?? startScene,
+    typeof target === "string" ? target : null,
     files.map((file) => [file, contentHash(documents, registry, file)]),
     Object.keys(animations)
       .sort()
@@ -69,5 +77,5 @@ export function runContentHash({
   }
   const text = JSON.stringify(parts);
   const hash = [0, 1].map((seed) => hashString(text, seed).toString(16).padStart(8, "0")).join("");
-  return withAskedScene(hash, scene);
+  return withAskedScene(hash, typeof scene === "string" ? scene : undefined);
 }

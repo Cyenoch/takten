@@ -1,4 +1,4 @@
-import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import { defineBuiltinAuthoring, definePreset, migrateListCounts } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
 import { Area2D, AreaMode } from "./areas";
@@ -128,7 +128,7 @@ export const authoring = defineBuiltinAuthoring({
             title: { "zh-CN": "高速防穿透", en: "Bullet (no tunnelling)" },
           },
           canSleep: { ...dynamic, advanced: true, title: { "zh-CN": "允许休眠" } },
-          sleeping: { ...state, ...dynamic, title: { "zh-CN": "休眠中" } },
+          sleeping: { ...dynamic, advanced: true, title: { "zh-CN": "休眠中" } },
         },
       },
     ],
@@ -146,6 +146,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       Collider2D,
       {
+        version: 2,
+        migrations: { 1: migrateListCounts },
         title: { "zh-CN": "碰撞体" },
         fields: {
           shape: {
@@ -327,6 +329,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       ShapeCast2D,
       {
+        version: 2,
+        migrations: { 1: migrateListCounts },
         title: { "zh-CN": "形状检测" },
         fields: {
           ...cast,

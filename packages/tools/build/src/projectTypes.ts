@@ -255,6 +255,8 @@ async function writeWfcTypes(
 }
 
 export interface GeneratedDocuments extends CompiledDocuments {
+  /** Input paths of the registry bundle, for type freshness checks. */
+  readonly authoringSources: readonly string[];
   readonly playedByCode: readonly NamedAsset[];
   /** Immutable generated `@project/*` module texts produced by this batch. */
   readonly modules?: ReadonlyMap<string, string>;
@@ -281,7 +283,7 @@ import type { NameList, SceneData } from "@takten/scene/runtime";
 export { prefabFiles, type PrefabShapes } from "./prefabs";
 
 export const documents = ${JSON.stringify(data)} as unknown as Readonly<
-  Record<${names.join(" | ")}, SceneData>
+  Record<${names.join(" | ") || "never"}, SceneData>
 >;
 
 /** For the option \`names\` of \`loadScene\` and \`loadPrefabs\`. */

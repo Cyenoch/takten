@@ -1,7 +1,12 @@
 import type { AnimationEventDef } from "@takten/animation";
 import type { CodeSubpackageLoaders, GameModule, NamedAsset } from "@takten/build/runtime";
 import type { DataKind } from "@takten/commands";
-import type { ComponentRegistry } from "@takten/scene";
+import {
+  sceneCatalog,
+  type SceneCatalogEntry,
+  type ComponentRegistry,
+  type SceneTarget,
+} from "@takten/scene";
 
 /** What the generated entry of the page hands over. */
 export interface ProjectModules {
@@ -15,7 +20,7 @@ export interface ProjectModules {
   /** Exports of the project's entry module. */
   readonly game: Readonly<Record<string, unknown>>;
   /** Of `takten.json`. */
-  readonly startScene: string;
+  readonly startScene: SceneTarget;
   /** Of `@takten/build`, for recordings. */
   readonly codeHash: string;
   readonly playedByCode: readonly NamedAsset[];
@@ -37,8 +42,12 @@ export interface ProjectModules {
 
 export interface EditableProject extends Pick<
   ProjectModules,
-  "name" | "startScene" | "codeHash" | "assetsFolder" | "playedByCode" | "viewSize"
+  "name" | "codeHash" | "assetsFolder" | "playedByCode" | "viewSize"
 > {
+  /** Authored file to open, if the project entry has one. */
+  readonly startScene: string;
+  readonly startTarget?: SceneTarget;
+  readonly modes?: readonly SceneCatalogEntry[];
   /** What build plugins and packages with WASM add to the assets, by the names the game uses. */
   readonly generatedFiles: readonly string[];
   readonly registry: ComponentRegistry;
@@ -67,9 +76,15 @@ export function editableProject(
   const { name, startScene, codeHash, assetsFolder, playedByCode, viewSize, game, codeLoaders } =
     modules;
   const commands = new Set(modules.commands);
+  const modes = sceneCatalog((game as unknown as GameModule).scenes ?? [], []);
+  const entry =
+    typeof startScene === "string" ? undefined : modes.find((def) => def.id === startScene.id);
   const project = {
     name,
-    startScene,
+    modes,
+    startTarget: startScene,
+    startScene:
+      typeof startScene === "string" ? startScene : entry?.embedded ? "" : (entry?.layout ?? ""),
     codeHash,
     assetsFolder,
     playedByCode,

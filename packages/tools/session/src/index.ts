@@ -49,5 +49,24 @@ export { OutsideProjectError, ProjectFiles } from "./files";
 export { serveSession, UnsavedError, type LiveSession, type SessionOptions } from "./live";
 export { lockProject, lockProjectEffect } from "./lock";
 export { mergeTableOrder, type MergeMode, type TableOrderMergeResult } from "./merge";
-export { commandCall, type ReadResult, type SessionStatus, type UndoStatus } from "./protocol";
+export {
+  commandCall,
+  explainInput,
+  impactInput,
+  type ExplanationPage,
+  type ImpactPage,
+  scriptInput,
+  scriptPlan,
+  type ScriptPlan,
+  saveScope,
+  type ProjectIdentity,
+  type ProjectSnapshot,
+  type ProjectListing,
+  type EditPreview,
+  type EditReceipt,
+  type SaveReceipt,
+  type ReadResult,
+  type SessionStatus,
+  type UndoStatus,
+} from "./protocol";
 export type { ProjectAuthoring } from "./registry";

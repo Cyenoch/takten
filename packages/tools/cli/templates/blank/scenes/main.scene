@@ -1,11 +1,7 @@
 {
   "entities": {
     "player": {
-      "Player": {},
-      "Sprite": {
-        "texture": "player.png"
-      },
-      "Transform2D": {}
+      "prefab": "prefabs/player"
     }
   }
 }

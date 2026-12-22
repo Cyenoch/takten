@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { join, posix } from "node:path";
 import type { AnimationEventDef } from "@takten/animation";
 import { findDataKind, projectCommands, type Command, type DataKind } from "@takten/commands";
-import { ComponentRegistry } from "@takten/scene";
+import { ComponentRegistry, FieldContractError } from "@takten/scene";
 import {
   changedEngineSources,
   importCode,
@@ -319,7 +319,20 @@ async function readAuthoring(
         Pick<LoadedAuthoring, "registry" | "dataKinds" | "commands" | "animationEvents">
       >;
       readonly __discovered?: readonly DiscoveredComponentRuntimeEntry[];
-    }>(entryBlob);
+    }>(entryBlob).catch((error: unknown) => {
+      if (!(error instanceof FieldContractError)) throw error;
+      const inline = discovered.find(({ exports }) =>
+        exports.some(({ componentName }) => componentName === error.component),
+      );
+      const location = inline?.relPath ?? "src/authoring.ts";
+      const sources = hasAuthoringFile && inline ? `${location} and src/authoring.ts` : location;
+      const message = `${sources}: ${error.message}`;
+      throw new ProblemError(
+        message,
+        [{ severity: "error", code: "authoring", file: location, message }],
+        { cause: error },
+      );
+    });
     if (hasAuthoringFile) {
       const exported = imported.__authoring;
       if (!exported?.registry) throw new Error(`[authoring] ${file} does not export \`registry\``);

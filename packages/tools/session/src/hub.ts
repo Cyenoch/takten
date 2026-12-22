@@ -22,9 +22,11 @@ import {
   type ProjectDocuments,
 } from "./documents";
 import { assertProjectPath, OutsideProjectError } from "./files";
+import { StaleRevisionError } from "./documents/snapshot";
+import { inspectContent } from "./inspection";
 import {
   clientMessage,
-  type ReadResult,
+  type SessionResult,
   type SessionError,
   type SessionRequest,
   type HistoryItem,
@@ -38,7 +40,7 @@ export const logFailure = (error: unknown): void => {
   logger("session").error("an operation failed: {error}", { error });
 };
 
-export type ClientKind = "user" | "agent";
+export type ClientKind = "user" | "agent" | "editor-service";
 
 export interface HubClient {
   /** Handles one text frame. Never rejects: a problem goes back to the client as the reply. */
@@ -118,7 +120,7 @@ function filesReferencedInInput(input: unknown, out: Set<string>): void {
 }
 
 export interface SessionProjectInfo {
-  readonly startScene: string;
+  readonly startScene: Project["config"]["startScene"];
   readonly assetsFolder: string;
 }
 
@@ -147,6 +149,19 @@ export class SessionHub {
   private collecting: ChangeEvent[] | null = null;
   /** When each step happened, by its id. */
   private readonly times = new Map<number, number>();
+  private readonly lifetime = new AbortController();
+  private readonly reloads = new Set<Promise<void>>();
+
+  /** Preserve command order while a replacement is waiting for one-shot readers.
+   * After a successful swap the old documents refuse these queued writes. */
+  deferWrites(): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.reloads.add(promise);
+    return () => {
+      this.reloads.delete(promise);
+      resolve();
+    };
+  }
 
   constructor(
     private readonly documents: ProjectDocuments,
@@ -154,6 +169,7 @@ export class SessionHub {
     private readonly onInternalError: (error: unknown) => void,
     private assets: readonly string[] = [],
     private readonly projectInfo: () => SessionProjectInfo = () => EMPTY_PROJECT_INFO,
+    private readonly trustedProject?: Project,
   ) {
     this.unsubscribe = [
       documents.session.subscribe((event) => {
@@ -177,7 +193,8 @@ export class SessionHub {
    *   when no active client holds it.
    */
   private identify(kind: ClientKind, wanted: string | null): Source {
-    if (kind === "agent") {
+    // The desktop save-all bridge must never claim a disconnected editor's undo stack.
+    if (kind !== "user") {
       const source = `agent:${wanted}` as const;
       const timer = this.goneAgents.get(source);
       if (timer === undefined) return `agent:${crypto.randomUUID()}`;
@@ -231,6 +248,7 @@ export class SessionHub {
   }
 
   dispose(): void {
+    this.lifetime.abort();
     for (const stop of this.unsubscribe) stop();
     for (const timer of this.goneAgents.values()) clearTimeout(timer);
     this.goneAgents.clear();
@@ -245,6 +263,7 @@ export class SessionHub {
     { kind, id }: { readonly kind: ClientKind; readonly id: string | null },
   ): HubClient {
     const source = this.identify(kind, id);
+    const lifetime = new AbortController();
     const { documents } = this;
     const { session } = documents;
     let open: OpenTransaction | null = null;
@@ -273,11 +292,63 @@ export class SessionHub {
     };
 
     /** All session-mutating requests serialize through `documents` in the order received. */
-    const handle = (request: SessionRequest): Promise<unknown> => {
+    const handle = async (request: SessionRequest): Promise<SessionResult | void> => {
+      if (this.reloads.size && !["read", "list", "snapshot"].includes(request.type)) {
+        await Promise.all(this.reloads);
+      }
+      if (
+        documents.readOnly &&
+        !["read", "list", "snapshot", "preview", "scriptPreview", "explain", "impact"].includes(
+          request.type,
+        )
+      ) {
+        throw new CommandError({
+          code: "NOT_ALLOWED",
+          message: "disk edits require closing the live session or selecting session",
+        });
+      }
       switch (request.type) {
+        case "explain":
+        case "impact": {
+          if (request.type === "explain") assertProjectPath(request.file);
+          else
+            for (const { name, input } of request.commands)
+              assertInsideProject(input, FILE_COMMANDS.has(name));
+          const signal = AbortSignal.any([this.lifetime.signal, lifetime.signal]);
+          return documents.inspect(request.expectedRevision, (identity, _parsed, view) =>
+            inspectContent(identity, view, request, source, signal),
+          );
+        }
+        case "scriptPreview":
+        case "scriptApply": {
+          if (!this.trustedProject)
+            throw new CommandError({
+              code: "NOT_ALLOWED",
+              message: "Project scripts require explicit trust",
+            });
+          const signal = AbortSignal.any([this.lifetime.signal, lifetime.signal]);
+          return documents.script(
+            this.trustedProject,
+            request,
+            source,
+            assertInsideProject,
+            signal,
+          );
+        }
+        case "snapshot":
+          return documents.snapshot(request.expectedRevision);
+        case "list":
+          return documents.list(request.expectedRevision);
+        case "preview":
+        case "edit":
+          for (const { name, input } of request.commands) {
+            assertInsideProject(input, FILE_COMMANDS.has(name));
+          }
+          return documents.edit(request, source);
         case "run":
           assertInsideProject(request.input, FILE_COMMANDS.has(request.name));
-          return documents.run(request.name, request.input, source);
+          await documents.run(request.name, request.input, source);
+          return;
         case "begin":
           return documents.inSession(() => {
             const transaction = session.begin(source, request.label);
@@ -309,10 +380,20 @@ export class SessionHub {
             this.broadcastStatus();
           });
         case "save":
+          if ("files" in request) {
+            for (const file of request.files) assertProjectPath(file);
+            return documents.saveReviewed(request);
+          }
+          if (kind === "agent" && documents.source === "session") {
+            throw new CommandError({
+              code: "NOT_ALLOWED",
+              message: "shared saves require files and expectedRevision from list",
+            });
+          }
           return documents.save();
         case "read":
           assertProjectPath(request.file);
-          return documents.readFile(request.file);
+          return documents.readFile(request.file, request.expectedRevision);
         case "resolveConflict": {
           const { file, keep, seen } = request;
           return typeof seen === "string"
@@ -356,16 +437,18 @@ export class SessionHub {
         if (before) await before;
         let id = 0;
         let error: SessionError | null = null;
-        let result: ReadResult | undefined;
+        let result: SessionResult | void;
         try {
-          const message = Schema.decodeUnknownSync(clientMessage)(JSON.parse(text), {
+          const raw = JSON.parse(text);
+          if (Number.isSafeInteger(raw?.id) && raw.id >= 0) id = raw.id;
+          const message = Schema.decodeUnknownSync(clientMessage)(raw, {
             onExcessProperty: "error",
           });
           id = message.id;
-          const value = await handle(message.request);
-          if (message.request.type === "read") result = value as ReadResult;
+          result = await handle(message.request);
         } catch (cause) {
           error = this.describe(cause);
+          result = undefined;
         }
         if (last === promise) last = null;
         resolve();
@@ -374,6 +457,7 @@ export class SessionHub {
       close: () => {
         if (closed) return;
         closed = true;
+        lifetime.abort();
         this.clients.delete(source);
         this.forgetLater(source);
         void leave();
@@ -388,6 +472,18 @@ export class SessionHub {
   }
 
   private describe(cause: unknown): SessionError {
+    if (cause instanceof StaleRevisionError) {
+      return {
+        code: "CONFLICT",
+        message: cause.message,
+        currentRevision: cause.currentRevision,
+        issues: cause.files.map((file) => ({
+          file,
+          path: "",
+          message: "reviewed revision changed",
+        })),
+      };
+    }
     if (cause instanceof CommandError) return cause.toJSON();
     if (cause instanceof ManagedInSourceEditError) {
       return {
@@ -450,11 +546,24 @@ export class SessionHub {
     ops: readonly DocumentOp[],
   ): void {
     const changes = ops.map(({ file, path, after }) => ({ file, path, after }));
+    const sources =
+      moves.length || ops.some((op) => op.path.length === 0)
+        ? this.documents.catalog.sources
+        : undefined;
     const entry = event.entry ? historyItem(event.entry, this.timeOf(event.entry)) : null;
     for (const [client, send] of this.clients) {
       const { kind, source } = event;
       const status = this.status(client);
-      send({ type: "changed", kind, source, moves, ops: changes, entry, status });
+      send({
+        type: "changed",
+        kind,
+        source,
+        moves,
+        ops: changes,
+        entry,
+        status,
+        ...(sources && { sources }),
+      });
     }
   }
 

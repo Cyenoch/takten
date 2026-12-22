@@ -7,6 +7,7 @@ export function listProjectFiles(
   root: string,
   suffix = /\.(?:json|csv|scene|prefab|messages)$/,
   onUnreadable: (problems: readonly Problem[]) => void = failUnreadable,
+  capture?: { onDirectory(path: string): void },
 ): string[] {
   const files: string[] = [];
   const problems: Problem[] = [];
@@ -26,10 +27,12 @@ export function listProjectFiles(
       return;
     }
     for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith(".") && (!capture || entry.isDirectory())) continue;
       const path = folder + entry.name;
       if (entry.isDirectory()) {
-        if (entry.name !== "node_modules" && entry.name !== "dist") visit(`${path}/`);
+        if (path === "releases" || entry.name === "node_modules" || entry.name === "dist") continue;
+        capture?.onDirectory(path);
+        visit(`${path}/`);
       } else if (entry.isFile() && suffix.test(path)) {
         files.push(path);
       }

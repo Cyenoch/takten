@@ -12,6 +12,7 @@ const InToolbar = createContext(false);
 const styles = stylex.create({
   bar: { display: "flex", alignItems: "center", gap: space.xs, minWidth: 0 },
   separator: {
+    display: { default: "block", ":last-child": "none" },
     flexShrink: 0,
     width: 1,
     height: 16,

@@ -2,7 +2,13 @@ import { documentKind, PREFAB_SUFFIX } from "./ids";
 import type { DocumentSet } from "./document";
 import { DocumentError } from "./errors";
 import { compareKeys, sortedKeys } from "./json";
-import type { ComponentRegistry, ComponentType, FieldType, ScalarFieldType } from "./registry";
+import {
+  fieldWriteError,
+  type ComponentRegistry,
+  type ComponentType,
+  type FieldType,
+  type ScalarFieldType,
+} from "./registry";
 import { resolveDocument } from "./resolve";
 
 const HEADER = "// Generated from *.prefab. Do not edit.";
@@ -32,7 +38,8 @@ function field(type: FieldType): string {
 }
 
 const hasFields = (type: ComponentType | undefined): type is ComponentType =>
-  type !== undefined && type.fields.size > 0;
+  type !== undefined &&
+  [...type.fields.keys()].some((field) => fieldWriteError(type, field, "source") === null);
 
 /** `prefabs/enemies/bat.prefab` is `prefabs["enemies/bat"]`. */
 export function prefabName(file: string): string {
@@ -72,9 +79,10 @@ export function generatePrefabTypes(documents: DocumentSet, registry: ComponentR
     shapes.push(`  ${key(name)}: {\n${lines.join("\n")}\n  };`);
   }
   const components = sortedKeys(Object.fromEntries(used)).map((name) => {
-    const fields = [...(used.get(name) as ComponentType).fields].map(
-      ([f, type]) => `    ${key(f)}: ${field(type)};`,
-    );
+    const component = used.get(name)!;
+    const fields = [...component.fields]
+      .filter(([field]) => fieldWriteError(component, field, "source") === null)
+      .map(([f, type]) => `    ${key(f)}: ${field(type)};`);
     return `  ${key(name)}: {\n${fields.join("\n")}\n  };`;
   });
   const block = (lines: readonly string[]) =>

@@ -1,9 +1,11 @@
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import {
   encodeScalarValue,
+  fieldWriteError,
+  normalizeDocument,
+  normalizePlayField,
   own,
   type ComponentRegistry,
-  type FieldType,
   type JsonValue,
   type ResolvedDocument,
   type ResolveAsset,
@@ -68,16 +70,6 @@ interface Change {
 
 type Gesture = readonly Change[];
 
-/** Lists and texts are kept in tables that only a step may change, and what steps read has to be loaded first. */
-const isWritable = (type: FieldType): type is ScalarFieldType =>
-  type.kind !== "list" &&
-  !(
-    type.kind === "asset" &&
-    (type.inSteps === true ||
-      (type.asset === "string" && type.maxBytes === undefined) ||
-      type.asset === "part")
-  );
-
 export interface RunEditsOptions {
   readonly world: World;
   readonly registry: ComponentRegistry;
@@ -89,6 +81,8 @@ export interface RunEditsOptions {
   /** What is in the World now, as a document. */
   live(): ResolvedDocument;
   isPaused(): boolean;
+  /** Open an attempt only after the edit has passed validation, before the first timeline mutation. */
+  readonly beforeEdit?: () => void;
   /** After every change. */
   changed(): void;
   /** Called if a retroactive replay write encounters a step fault. */
@@ -103,7 +97,7 @@ export class RunEdits {
   private undone: readonly Gesture[] = [];
   private _scope: EditScopeMode = "retroactive-initial";
 
-  constructor(private readonly options: RunEditsOptions) {
+  constructor(private options: RunEditsOptions) {
     const { edits, timeline } = options;
     edits.set({
       list: edits.state.list.map((edit) => ({ ...edit, step: -1 })),
@@ -112,10 +106,30 @@ export class RunEdits {
     timeline.onRewind = (step) => this.rewind(step);
   }
 
+  /** Publish a prepared run's edits to the store shared by writeback and reload persistence. */
+  publishTo(edits: PlayEdits): void {
+    const { list, ops } = this.options.edits.state;
+    this.options = { ...this.options, edits };
+    edits.set({ list, ops: ops ?? [] });
+  }
+
+  private requireInitialStep(): void {
+    const { first } = this.options.timeline;
+    if (first > 0)
+      throw new Error(`[editor] initial edits require step 0, recording starts at step ${first}`);
+  }
+
   createInitialEntity(op: Omit<Extract<InitialEntityOp, { kind: "create" }>, "kind">): void {
     const lock = this.options.readOnlyReason?.();
     if (lock) throw new Error(lock);
+    this.requireInitialStep();
+    const { registry } = this.options;
+    if (op.preset !== undefined && !registry.preset(op.preset)) {
+      throw new Error(`${op.file}: ${op.entity}: unknown preset "${op.preset}"`);
+    }
+    normalizeDocument({ entities: { [op.entity]: op.components } }, op.file, registry);
     const fault = this.options.timeline.createInitialEntity(op, {
+      beforeEdit: this.options.beforeEdit,
       paused: this.options.isPaused(),
     });
     if (fault) this.options.onFault?.(fault);
@@ -126,15 +140,28 @@ export class RunEdits {
   deleteInitialEntity(op: Omit<Extract<InitialEntityOp, { kind: "delete" }>, "kind">): void {
     const lock = this.options.readOnlyReason?.();
     if (lock) throw new Error(lock);
-    const fault = this.options.timeline.deleteInitialEntity(op, {
+    this.requireInitialStep();
+    const { fault, removed } = this.options.timeline.deleteInitialEntity(op, {
+      beforeEdit: this.options.beforeEdit,
       paused: this.options.isPaused(),
     });
     if (fault) this.options.onFault?.(fault);
+    const keep = (edit: PlayEdit) => {
+      const ref = parseEntityRef(edit.entity);
+      return (
+        edit.file !== op.file ||
+        !removed.has(ref?.kind === "spawned" ? ref.spawnerSceneId : edit.entity)
+      );
+    };
+    const remaining = (gestures: readonly Gesture[]) =>
+      gestures
+        .map((gesture) => gesture.filter((change) => keep(change.edit)))
+        .filter((gesture) => gesture.length);
+    this.done = remaining(this.done);
+    this.undone = remaining(this.undone);
     this.options.edits.set({
       ops: this.options.timeline.initialEntityOps(),
-      list: this.options.edits.state.list.filter(
-        (edit) => !(edit.file === op.file && edit.entity === op.entity),
-      ),
+      list: this.options.edits.state.list.filter(keep),
     });
     this.options.changed();
   }
@@ -154,12 +181,13 @@ export class RunEdits {
     this.options.edits.set({ list: [], ops: [] });
   }
 
-  /** Systems write the state themselves, and remote room replay blocks all writes. */
+  /** Field access for the active sandbox scope. */
   canSet(component: string, field: string): boolean {
     if (this.options.readOnlyReason?.() != null) return false;
     const type = this.options.registry.get(component);
-    const of = type?.fields.get(field);
-    return of !== undefined && isWritable(of) && type?.labels.get(field)?.state !== true;
+    const operation = this._scope === "step-override" ? "step" : "initial";
+    if (operation === "initial" && this.options.timeline.first > 0) return false;
+    return type !== undefined && fieldWriteError(type, field, operation) === null;
   }
 
   /** The fields that have been set in this run, and not been taken back. */
@@ -180,16 +208,24 @@ export class RunEdits {
     const last = this.done.at(-1);
     return (
       last !== undefined &&
-      last.every(
-        ({ edit }) =>
-          edit.scope?.kind === "retroactive-initial" || edit.step <= this.options.timeline.step,
+      last.every(({ edit }) =>
+        edit.scope?.kind === "retroactive-initial"
+          ? this.options.timeline.first === 0
+          : edit.step <= this.options.timeline.step,
       )
     );
   }
 
   get canRedo(): boolean {
     if (this.options.readOnlyReason?.() != null) return false;
-    return this.undone.length > 0;
+    return (
+      this.undone
+        .at(-1)
+        ?.every(
+          ({ edit }) =>
+            edit.scope?.kind !== "retroactive-initial" || this.options.timeline.first === 0,
+        ) ?? false
+    );
   }
 
   set(values: readonly FieldValues[], scopeOverride?: PlayEditScope): void {
@@ -241,7 +277,7 @@ export class RunEdits {
   redo(): void {
     if (this.options.readOnlyReason?.() != null) return;
     const gesture = this.undone.at(-1);
-    if (!gesture) return;
+    if (!gesture || !this.canRedo) return;
     const { step } = this.options.timeline;
     const again = gesture.map((change) => {
       const nextScope: PlayEditScope =
@@ -280,12 +316,21 @@ export class RunEdits {
   ): Gesture {
     const initialDoc = this.options.initialDocument?.();
     return values.flatMap(({ entity, component, fields }) =>
-      Object.entries(fields).flatMap(([field, value]): Change[] => {
+      Object.entries(fields).flatMap(([field, raw]): Change[] => {
         const first = known.find(
           ({ edit: of }) =>
             of.entity === entity && of.component === component && of.field === field,
         );
         const scope = first?.edit.scope ?? this.resolveScope(entity, scopeOverride);
+        const type = this.options.registry.get(component);
+        const where = `${liveDoc.file}: entity "${entity}"`;
+        if (!type) throw new Error(`${where}: unknown component "${component}"`);
+        const operation = scope.kind === "step-override" ? "step" : "initial";
+        if (operation === "initial") this.requireInitialStep();
+        const value = normalizePlayField(type, field, raw, operation, where);
+        if (operation === "initial" && isSpawned(entity)) {
+          throw new Error(`${where}: ${component}.${field} requires an initial entity`);
+        }
         const step =
           scope.kind === "retroactive-initial" ? this.options.timeline.first : scope.step;
         const edit: PlayEdit = {
@@ -323,9 +368,7 @@ export class RunEdits {
         const componentValues = own(docForBefore.entities.get(entity)?.components, component);
         const rawBefore =
           latestRetro ??
-          (componentValues !== undefined
-            ? fieldValue(this.options.registry.get(component), componentValues, field)
-            : undefined);
+          (componentValues !== undefined ? fieldValue(type, componentValues, field) : undefined);
         const before = rawBefore ?? undefined;
         // The game goes on while somebody types: it can be gone by now.
         return before === undefined ? [] : [{ edit, target, before }];
@@ -386,7 +429,7 @@ export class RunEdits {
     const writes = values.flatMap(({ edit, target, value }): Write[] => {
       const type = registry.get(edit.component);
       const of = type?.fields.get(edit.field);
-      if (!type || !of || !isWritable(of)) {
+      if (!type || !of || of.kind === "list") {
         throw new Error(`[editor] ${edit.component}.${edit.field} cannot be set while playing`);
       }
       // The type is that of a component with fields, because the field is one of them.
@@ -400,11 +443,14 @@ export class RunEdits {
           component,
           field: edit.field,
           value: this.encode(of, value),
+          documentValue: value,
+          file: edit.file,
           ...(edit.scope ? { scope: edit.scope } : {}),
         },
       ];
     });
     if (writes.length > 0) {
+      this.options.beforeEdit?.();
       const fault = timeline.write(writes, { paused: isPaused() });
       if (fault) this.options.onFault?.(fault);
     }

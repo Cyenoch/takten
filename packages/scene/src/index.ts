@@ -9,7 +9,7 @@ export {
   type JsonObject,
   type JsonValue,
 } from "./json";
-export { fixedArrayEntries, fixedArrayIndex } from "./fixedArray";
+export { fixedArrayEntries, fixedArrayIndex, migrateListCounts } from "./fixedArray";
 export {
   DocumentError,
   DocumentIssueSchema,
@@ -37,18 +37,23 @@ export {
   type PresetComponents,
   type PresetEntry,
 } from "./authoring";
+export { FieldContractError } from "./metadata";
 export type { Title, TitleHint } from "./titles";
 export {
   ComponentRegistry,
+  componentFieldValue,
   fieldApplies,
+  fieldWriteError,
   isOmittable,
   normalizeField,
+  normalizePlayField,
   unknownNames,
   type ComponentAuthoring,
   type ComponentType,
   type FieldCondition,
   type FieldHints,
   type FieldLabel,
+  type FieldOperation,
   type FieldType,
   type ListFieldType,
   type Migration,
@@ -81,6 +86,10 @@ export {
   mapComponentReferences,
   prefabsUsedBy,
   resolveDocument,
+  resolveWithSources,
+  type FieldLocation,
+  type FieldSource,
+  type FieldTrace,
   type Diagnostic,
   type DiagnosticCode,
   type ResolvedDocument,

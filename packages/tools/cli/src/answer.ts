@@ -166,6 +166,9 @@ const VALUE_TAKING_FLAGS: ReadonlySet<string> = new Set([
   "--max-target-bytes",
   "--max-over16-fallbacks",
   "--idempotency-key",
+  "--source",
+  "--expected-revision",
+  "--query",
   "--limit",
   "--cursor",
   "--fields",
@@ -289,7 +292,14 @@ function projectTargetFromArgs(args: readonly string[], positionals: readonly st
   if (projectFlag !== undefined) return projectFlag;
   const [cmd, first, second] = positionals;
   if (cmd === "audit" && first === "render") return ".";
-  if (cmd === "apply" || cmd === "replay") return second ?? ".";
+  if (
+    cmd === "apply" ||
+    cmd === "replay" ||
+    cmd === "replay-inspect" ||
+    cmd === "explain" ||
+    cmd === "impact"
+  )
+    return second ?? ".";
   if (cmd === "query") return second ?? ".";
   return first ?? ".";
 }

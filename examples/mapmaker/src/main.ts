@@ -11,6 +11,8 @@ import { TileLayer, Tilemaps, tilemapPlugin } from "@takten/tilemap";
 import { transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 
+import { generators } from "./orchard";
+
 const actions = defineActions({
   next: button({ keys: ["Space"], gamepadButtons: [0], pointerButtons: ["primary"] }),
 });
@@ -64,7 +66,7 @@ export const configure = Effect.fn("Mapmaker.configure")(function* (options: App
     .use(inputPlugin(actions, platform.input))
     .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
     .use(cameraPlugin)
-    .use(tilemapPlugin({ files: platform }))
+    .use(tilemapPlugin({ files: platform, generators }))
     .use(wfcPlugin({ files: platform }))
     .use(mapmakerPlugin);
   if (platform.name !== "headless") app.use(pixiTilemap());

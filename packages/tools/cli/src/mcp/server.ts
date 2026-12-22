@@ -1,4 +1,5 @@
 import { rejectBareEmptyStruct } from "@takten/commands";
+import { RequestError } from "@takten/session/client";
 import {
   Cause,
   Effect,
@@ -23,11 +24,15 @@ const PROTOCOLS = [
 ] as const;
 
 export type Content =
-  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "text"; readonly text: string; readonly structuredContent?: object }
   | { readonly type: "image"; readonly data: Uint8Array; readonly mimeType: string };
 
-export const text = (value: string): Content[] => [{ type: "text", text: value }];
+export const text = (value: string, structuredContent?: object): Content[] => [
+  { type: "text", text: value, ...(structuredContent !== undefined && { structuredContent }) },
+];
 export const json = (value: unknown): Content[] => text(JSON.stringify(value));
+export const structured = (value: object, display = JSON.stringify(value)): Content[] =>
+  text(display, value);
 export const png = (bytes: Uint8Array): Content[] => [
   { type: "image", data: bytes, mimeType: "image/png" },
 ];
@@ -43,6 +48,7 @@ export interface McpTool {
   readonly description: string;
   /** Checks what a call brings, before `run` gets it. */
   readonly input: Schema.Decoder<unknown>;
+  readonly output?: Schema.Decoder<unknown>;
   run(input: unknown): McpToolResult;
 }
 
@@ -52,14 +58,22 @@ export interface ListedTool {
   readonly description: string;
   /** JSON Schema. */
   readonly inputSchema: object;
+  readonly outputSchema?: object;
 }
 
 /** With everything that `input` checks. */
-export const listed = ({ name, description, input }: McpTool): ListedTool => {
+export const listed = ({ name, description, input, output }: McpTool): ListedTool => {
   const doc = Schema.toJsonSchemaDocument(input, { onExcessProperty: "error" });
+  const response = output && Schema.toJsonSchemaDocument(output);
   return {
     name,
     description,
+    ...(response && {
+      outputSchema: {
+        ...response.schema,
+        ...(Object.keys(response.definitions).length > 0 && { $defs: response.definitions }),
+      },
+    }),
     inputSchema: {
       $schema: JsonSchema.META_SCHEMA_URI_DRAFT_2020_12,
       ...doc.schema,
@@ -74,9 +88,16 @@ export function defineTool<S extends Schema.Decoder<unknown>>(
   description: string,
   input: S,
   run: (input: S["Type"]) => McpToolResult,
+  output?: Schema.Decoder<unknown>,
 ): McpTool {
   rejectBareEmptyStruct(`[mcp] ${name}`, input);
-  return { name, description, input, run: (value) => run(value as S["Type"]) };
+  return {
+    name,
+    description,
+    input,
+    ...(output && { output }),
+    run: (value) => run(value as S["Type"]),
+  };
 }
 
 const decodeTool = Schema.decodeUnknownEffect(McpSchema.Tool);
@@ -89,11 +110,16 @@ function toContentBlocks(blocks: readonly Content[]): McpSchema.ContentBlock[] {
   );
 }
 
-const failedToolResult = (message: string) =>
-  new McpSchema.CallToolResult({
+function failedToolResult(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const cause = error instanceof Error && error.cause instanceof RequestError ? error.cause : error;
+  return new McpSchema.CallToolResult({
     content: [McpSchema.TextContent.make({ text: message })],
+    // The SDK validates structuredContent against the success schema even on isError.
+    ...(cause instanceof RequestError && { _meta: { "takten/sessionError": cause.detail } }),
     isError: true,
   });
+}
 
 function makeStdioLayer(
   input: ReadableStream<Uint8Array>,
@@ -153,8 +179,7 @@ export function serveMcpEffect(
   const turn = Semaphore.makeUnsafe(1);
 
   // Per MCP spec, `tools/call` `arguments` must be a JSON object (non-object shapes are rejected with -32602
-  // before reaching the tool source). Waiting for `turn` stays interruptible, while an already-running tool
-  // finishes uninterruptibly so cancellation or stdin EOF cannot overlap mutations or exit before cleanup.
+  // before reaching the tool source). Isolated builds and read-only inspections remain cancellable.
   const call = Effect.fnUntraced(function* (
     name: string,
     payload: Readonly<Record<string, unknown>>,
@@ -162,7 +187,7 @@ export function serveMcpEffect(
     const tool = byName.get(name);
     if (!tool) return yield* new Cause.NoSuchElementError(`there is no tool "${name}"`);
     return yield* turn.withPermits(1)(
-      Effect.uninterruptible(
+      Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           // The agent can act on invalid arguments or tool failures, so return them as tool results, not protocol errors.
           const decoded = Schema.decodeUnknownResult(tool.input)(payload, {
@@ -170,13 +195,30 @@ export function serveMcpEffect(
             onExcessProperty: "error",
           });
           if (Result.isFailure(decoded)) return failedToolResult(decoded.failure.message);
-          const executed = yield* Effect.result(
-            Effect.suspend(() => toEffect(tool.run(decoded.success))).pipe(
-              Effect.mapError((error) => (error instanceof Error ? error.message : String(error))),
-            ),
-          );
+          const work = Effect.suspend(() => toEffect(tool.run(decoded.success)));
+          const isolated = [
+            "explain",
+            "impact",
+            "run",
+            "run_start",
+            "screenshot",
+            "check",
+            "audit_render",
+            "replay_open",
+            "replay_query",
+          ].includes(name);
+          const executed = yield* Effect.result(isolated ? restore(work) : work);
           if (Result.isFailure(executed)) return failedToolResult(executed.failure);
-          return new McpSchema.CallToolResult({ content: toContentBlocks(executed.success) });
+          const first = executed.success.find(
+            (part) => part.type === "text" && part.structuredContent !== undefined,
+          );
+          return new McpSchema.CallToolResult({
+            content: toContentBlocks(executed.success),
+            ...(first?.type === "text" &&
+              first.structuredContent !== undefined && {
+                structuredContent: first.structuredContent,
+              }),
+          });
         }),
       ),
     );

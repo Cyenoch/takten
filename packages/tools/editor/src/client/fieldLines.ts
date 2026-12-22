@@ -11,8 +11,8 @@ export interface FieldLine {
   readonly unit: string | null;
   readonly group: string | null;
   readonly advanced: boolean;
-  /** Only systems write it. */
-  readonly state: boolean;
+  /** Shown only in the live Inspector. */
+  readonly playOnly: boolean;
   /** Everything it can be found by, in lower case. */
   readonly text: string;
 }
@@ -40,7 +40,9 @@ function partnerOf({ fields, labels }: ComponentType, name: string) {
       fields.get(name)?.kind === fields.get(other)?.kind &&
       a?.group === b?.group &&
       a?.advanced === b?.advanced &&
-      a?.state === b?.state;
+      a?.role === b?.role &&
+      a?.hidden === b?.hidden &&
+      a?.debug === b?.debug;
     if (fits) return { other, axes };
   }
   return null;
@@ -72,9 +74,9 @@ function lineOf(
   const both = axes === "size" ? sizePairName(first, second) : commonName(first, second);
   const english = fields.map((field) => type.labels.get(field)?.title.en ?? "");
   const label = type.labels.get(fields[0]);
-  const state = label?.state ?? false;
+  const playOnly = label?.role !== "authored" || label.hidden;
   // Numbers without names say little, and there can be many.
-  const isRaw = state && type.fields.get(fields[0])?.kind === "list";
+  const isRaw = playOnly && type.fields.get(fields[0])?.kind === "list";
   const resolvedLabel = axes ? both || `${first} / ${second}` : first;
   return {
     fields,
@@ -83,7 +85,7 @@ function lineOf(
     unit: label?.unit?.en ?? null,
     group: label?.group ?? null,
     advanced: isRaw || (label?.advanced ?? false),
-    state,
+    playOnly,
     text: [...fields, ...titles, ...english, resolvedLabel].join(" ").toLowerCase(),
   };
 }
@@ -93,8 +95,7 @@ function linesOf(type: ComponentType): readonly FieldLine[] {
   const taken = new Set<string>();
   for (const name of type.fields.keys()) {
     const label = type.labels.get(name);
-    // The editor writes a count together with the list.
-    if (!label || label.countOf || taken.has(name)) continue;
+    if (!label || taken.has(name)) continue;
     const pair = partnerOf(type, name);
     const fields = pair ? ([name, pair.other] as const) : ([name] as const);
     for (const field of fields) taken.add(field);

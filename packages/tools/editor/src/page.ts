@@ -20,6 +20,13 @@ import {
   type TypeGenTarget,
 } from "@takten/build";
 import { logger } from "@takten/log";
+import {
+  editorLoading,
+  EDITOR_FAVICON_HREF,
+  EDITOR_LOADING_SCRIPT,
+  EDITOR_LOADING_STYLES,
+  EDITOR_READY_SCRIPT,
+} from "@takten/tools-host/editorLoading";
 import { CONTROLLED_TSCONFIG_NAME } from "@takten/tools-host/contentMapper";
 import { builtinCommands } from "@takten/commands";
 import { UnsavedError, type LiveSession } from "@takten/session";
@@ -35,6 +42,7 @@ import {
   mergeFileChanges,
   ProjectServiceKey,
   ServerServiceKey,
+  sha256Hex,
   watchFolder,
   type ChangedPaths,
   type DuplicateRegistrationError,
@@ -73,6 +81,7 @@ import { mountSandboxRoutes, type CreateSandboxServerOptions } from "./sandboxSe
 import { mountSourceRoutes } from "./sources";
 import { workerCode as buildWfcWorkerCode } from "./plugins/wfc/bundle";
 import { SaveReceiptRegistry } from "./saveReceipts";
+import { captureEditorPlay, playSelection } from "./playSnapshot";
 import { editorStyles } from "./styles";
 import { transformTsxWithJsxDebugSource } from "./uiRoutes";
 
@@ -357,10 +366,7 @@ import { startEditor } from ${JSON.stringify(CLIENT)};
     commands: ${JSON.stringify([...builtinCommands, ...commands].map(({ name }) => name))},
     game,${codeLoaders}${editorFields}
   });
-})().catch((error) => {
-  document.getElementById("editor").textContent = String(error?.stack ?? error);
-  throw error;
-});
+})();
 `;
 }
 
@@ -453,6 +459,7 @@ export function buildEditorCsp(origin: string): {
 const FAILURE_CSS = `body { margin: 0; padding: 16px; }\n#failure-message { white-space: pre-wrap; margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }\n`;
 
 const FAILURE_JS = `(() => {
+  ${EDITOR_READY_SCRIPT}
   const protocol = ${JSON.stringify(CODE_WS_PROTOCOL)};
   let connected = false;
   function connect(tok) {
@@ -498,30 +505,48 @@ const EmptyBody = Schema.Struct({}).check(
   Schema.makeFilter((body) => Object.keys(body).length === 0),
 );
 
-const TAKTEN_FAVICON_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="b" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0C1118"/><stop offset="100%" stop-color="#1D2B3B"/></linearGradient><linearGradient id="t" x1="27" y1="14" x2="51" y2="23" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#F5FEFF"/><stop offset="50%" stop-color="#9BEBF5"/><stop offset="100%" stop-color="#25BDD4"/></linearGradient><linearGradient id="s" x1="32" y1="26" x2="32" y2="50" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7AE5F2"/><stop offset="100%" stop-color="#0F899E"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="15" fill="url(#b)" stroke="#7AE5F2" stroke-opacity="0.24" stroke-width="1.5"/><rect x="13.5" y="14.5" width="10.5" height="8.5" rx="2.2" fill="#22B8CF"/><rect x="27" y="14.5" width="23.5" height="8.5" rx="2.2" fill="url(#t)"/><rect x="27" y="26" width="10" height="23.5" rx="2.2" fill="url(#s)"/></svg>';
-
-export const EDITOR_FAVICON_HREF = `data:image/svg+xml,${encodeURIComponent(TAKTEN_FAVICON_SVG)}`;
-
-const page = (
+// Keep the loader above the workspace while React mounts and the first scene draws.
+export function editorPage(
   name: string,
-  { buildId, script, styles, files }: Code,
+  page: Code | Pick<Code, "script" | "styles">,
   cspMeta: string,
-) => `<!doctype html>
+): string {
+  const workspace = "buildId" in page;
+  const data = workspace
+    ? ` data-files="${Bun.escapeHTML(page.files)}" data-build-id="${Bun.escapeHTML(page.buildId)}"`
+    : "";
+  const status = workspace ? "Loading editor…" : "Loading data repair…";
+  return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta http-equiv="Content-Security-Policy" content="${Bun.escapeHTML(cspMeta)}" />
-    <title>${Bun.escapeHTML(name)}</title>
+    <title>${Bun.escapeHTML(name)}${workspace ? "" : " — Data Repair Mode"}</title>
     <link rel="icon" href="${EDITOR_FAVICON_HREF}" />
-    <link rel="stylesheet" href="/code/${styles}" />
+    <style>${EDITOR_LOADING_STYLES}</style>
   </head>
   <body>
-    <div id="editor" data-files="${Bun.escapeHTML(files)}" data-build-id="${Bun.escapeHTML(buildId)}"></div>
-    <script type="module" src="/code/${script}"></script>
+    <div id="editor"${data}></div>
+    ${editorLoading(name, status)}
+    <script src="/_editor/loading.js"></script>
+    <link rel="stylesheet" href="/code/${page.styles}" />
+    <script type="module" src="/code/${page.script}"></script>
   </body>
 </html>
 `;
+}
+
+export function loadingScriptResponse(): Response {
+  return new Response(EDITOR_LOADING_SCRIPT, {
+    headers: {
+      ...NO_STORE,
+      "Content-Type": "text/javascript; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    },
+  });
+}
 
 const failurePage = (error: string, cspMeta: string) => `<!doctype html>
 <html lang="en">
@@ -767,6 +792,16 @@ export const mountEditorPage = ({
         if (hostRefusal) return hostRefusal;
         const content = await assetsService.read(session.project, path);
         if (!content) return new Response(`Not found: ${path}`, { status: 404 });
+        const version = new URL(request.url).searchParams.get("snapshot");
+        if (version !== null) {
+          const bytes = new Uint8Array(await content.arrayBuffer());
+          if (sha256Hex(bytes) !== version) {
+            return new Response(`[play] stale asset: ${path}`, { status: 409, headers: NO_STORE });
+          }
+          return new Response(new Blob([bytes], { type: content.type }), {
+            headers: ASSET_SECURITY_HEADERS,
+          });
+        }
         return new Response(content, { headers: ASSET_SECURITY_HEADERS });
       },
       owner,
@@ -878,7 +913,8 @@ export const mountEditorPage = ({
         const isOther =
           next.codeHash !== session.authoring.codeHash ||
           project.assetsDir !== session.project.assetsDir ||
-          project.config.startScene !== session.project.config.startScene;
+          JSON.stringify(project.config.startScene) !==
+            JSON.stringify(session.project.config.startScene);
         const bridgeChanged =
           shownBridgeContractHash !== null &&
           nextContent.bridgeContractHash !== shownBridgeContractHash;
@@ -1187,6 +1223,11 @@ export const mountEditorPage = ({
     const saveReceipts = new SaveReceiptRegistry();
 
     yield* server.route(
+      "/_editor/loading.js",
+      (request) => refuseNonLoopbackHost(request, sessionOrigin) ?? loadingScriptResponse(),
+      owner,
+    );
+    yield* server.route(
       "/_editor/failure.css",
       (request) => {
         const hostRefusal = refuseNonLoopbackHost(request, sessionOrigin);
@@ -1380,7 +1421,7 @@ export const mountEditorPage = ({
           return new Response(failurePage(told?.error ?? "", csp.meta), { status: 500, headers });
         }
         const project = await currentProject();
-        return new Response(page(project.config.name, shown, csp.meta), { headers });
+        return new Response(editorPage(project.config.name, shown, csp.meta), { headers });
       },
       owner,
     );
@@ -1432,6 +1473,24 @@ export const mountEditorPage = ({
 
     const authOnly = (request: Request): Response | null => refuseBearerRequest(request, auth);
 
+    yield* server.route(
+      "/api/content/play",
+      async (request) => {
+        const refused = refusePostRequest(request, auth);
+        if (refused) return refused;
+        const selection = await decodeStrictJsonBody(request, playSelection);
+        if (Result.isFailure(selection)) return selection.failure;
+        const result = await runPromise(
+          Effect.result(captureEditorPlay(session, selection.success, lastCodeHash)),
+          { signal: request.signal },
+        );
+        if (Result.isFailure(result)) {
+          return new Response(String(result.failure), { status: 409, headers: NO_STORE });
+        }
+        return Response.json(result.success, { headers: NO_STORE });
+      },
+      owner,
+    );
     yield* server.route(
       "/api/content/state",
       (request) => {

@@ -68,7 +68,7 @@ export function processTransport(): ServiceTransport {
 function openLocalSessionWire(origin: string, token: string) {
   const address = new URL(SOCKET_PATH, origin);
   address.protocol = "ws:";
-  address.search = new URLSearchParams({ kind: "agent" }).toString();
+  address.search = new URLSearchParams({ kind: "editor-service" }).toString();
   const headers = { Origin: origin };
   return openWebSocket(
     address,

@@ -63,6 +63,7 @@ interface BuildHarnessOptions {
   readonly stepRate?: number;
   readonly maxEntities?: number;
   readonly recorder?: Recorder;
+  readonly noInputHook?: boolean;
   readonly inputDef?: typeof Input | typeof AltInput;
   readonly pattern?: (step: number) => readonly [number, number];
   readonly onStep?: (stepIndex: number) => void;
@@ -101,7 +102,7 @@ function createHarness(options: BuildHarnessOptions = {}): {
   if (extraComponent) {
     builder.component(Shield);
   }
-  builder.use(liveInputPlugin(pattern, inputDef));
+  if (!options.noInputHook) builder.use(liveInputPlugin(pattern, inputDef));
   if (recorder) {
     builder.use(recorder.plugin);
   }
@@ -151,6 +152,36 @@ function recordSession(
   };
 }
 
+test("hot reload restores the previous sampler states after success and failure on either layout", () => {
+  const { recording } = recordSession(4);
+  const options = {
+    inputs: [Input],
+    contentHash: CONTENT,
+    codeHash: CODE,
+    allowLayoutChange: true,
+  };
+  for (const extraComponent of [false, true]) {
+    const { app } = createHarness({ extraComponent, noInputHook: true });
+    app.registerStepHook("scenes.sample", () => {
+      throw new Error("unexpected live sample");
+    });
+    app.setStepHookEnabled("scenes.sample", false);
+    expect(hotReplay(recording, app, options).step).toBe(4);
+    expect(app.stepHookEnabled("scenes.sample")).toBe(false);
+    const { app: failing } = createHarness({
+      extraComponent,
+      onStep: () => {
+        throw new Error("reload failed");
+      },
+    });
+    const { app: reference } = createHarness();
+    failing.setStepHookEnabled("input.sample", false);
+    expect(() => hotReplay(recording, failing, { ...options, reference })).toThrow("reload failed");
+    expect(failing.stepHookEnabled("input.sample")).toBe(false);
+    expect(reference.stepHookEnabled("input.sample")).toBe(true);
+  }
+});
+
 test("dev snapshot resume notifies listeners once at the final step", async () => {
   const { recording, finalHash } = recordSession(15, { keepSteps: 5 });
   expect(recording.firstStep).toBeGreaterThan(0);
@@ -164,6 +195,7 @@ test("dev snapshot resume notifies listeners once at the final step", async () =
     },
   });
   app.onTimelineSeek((delta) => before.push([app.stepIndex, delta]));
+  app.setStepHookEnabled("input.sample", false);
 
   const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
   Object.defineProperty(globalThis, "document", {
@@ -175,11 +207,37 @@ test("dev snapshot resume notifies listeners once at the final step", async () =
     await Effect.runPromise(
       goOnWith(recording, app, game, { contentHash: CONTENT, codeHash: CODE }),
     );
+    const short = recordSession(3).recording;
+    for (const extraComponent of [false, true]) {
+      const { app: broken } = createHarness({
+        extraComponent,
+        noInputHook: true,
+        onStep: () => {
+          throw new Error("dev resume failed");
+        },
+      });
+      broken.registerStepHook("scenes.sample", () => {
+        throw new Error("live sampler ran");
+      });
+      await expect(
+        Effect.runPromise(
+          goOnWith(
+            short,
+            broken,
+            game,
+            { contentHash: CONTENT, codeHash: CODE },
+            { allowLayoutChange: true },
+          ),
+        ),
+      ).rejects.toThrow("dev resume failed");
+      expect(broken.stepHookEnabled("scenes.sample")).toBe(true);
+    }
   } finally {
     if (previous) Object.defineProperty(globalThis, "document", previous);
     else Reflect.deleteProperty(globalThis, "document");
   }
 
+  expect(app.stepHookEnabled("input.sample")).toBe(false);
   expect(app.world.stateHash()).toBe(finalHash);
   expect(before).toEqual([[15, 15]]);
   expect(during).toEqual([[15, 15]]);

@@ -302,6 +302,10 @@ export interface LspController {
   readonly dirtyManagedBuffers: () => ReadonlyMap<string, string>;
   /** Synchronous map of all active (`dirty` or `source`-locked) non-TS managed source buffers (`file -> rawText`). */
   readonly activeManagedBuffers: () => ReadonlyMap<string, string>;
+  readonly dirtySourceBuffers: () => ReadonlyMap<
+    string,
+    Extract<LspDocState, { kind: "editor-open" }>
+  >;
   /** Shared server-minted save receipt registry for HTTP + WS saves. */
   readonly saveReceipts: SaveReceiptRegistry;
   /** Current language server child PID if running. */
@@ -575,6 +579,7 @@ export const mountLspRoutes = ({
       getLiveOverlayState: () => lsp.getLiveOverlayState(),
       dirtyManagedBuffers: () => lsp.dirtyManagedBuffers(),
       activeManagedBuffers,
+      dirtySourceBuffers: () => lsp.dirtySourceBuffers(),
       saveReceipts,
       currentPid,
     };

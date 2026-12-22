@@ -5,17 +5,30 @@ The edit session of a project: loads scenes, prefabs and data files, owns the on
 ## Using it
 
 ```ts
-await ctx.project.open(dir);
-const { client, close } = await openSession(ctx);
+yield * host.project.open(dir);
+const { client, close } = yield * openSession(host);
 try {
-  await client.run("component.set", { file, entity, component, fields });
-  await client.request({ type: "save" });
+  const batch = {
+    label: "Move lamp",
+    commands: [{ name: "component.set", input: { file, entity, component, fields } }],
+  };
+  const plan = yield * Effect.promise(() => client.request({ type: "preview", ...batch }));
+  yield *
+    Effect.promise(() =>
+      client.request({ type: "edit", ...batch, expectedRevision: plan.revision }),
+    );
 } finally {
   close();
 }
 ```
 
 `openSession` connects to the live session if an editor has the project open, and otherwise loads the files in this process. Open one for each piece of work: an editor that starts later cannot see a session in another process. `serveSession` starts the live one; there is at most one per project.
+
+Pass `{ source: "session" }` to require the authenticated live owner or `{ source: "disk" }` for saved input. Disk inspection alongside a live owner is read-only. A standalone `edit` also saves its changes.
+
+`snapshot` returns the selected `source`, project `revision`, `diskRevision`, project-relative text overrides in `files` and removed paths in `deleted`. Build the view over matching disk bytes. The project revision includes the live owner, history, accepted source buffers, disk content and conflict state. The numeric undo status revision tracks history only.
+
+Use the same label, commands, original `expectedRevision` and `idempotencyKey` to retry a commit. The project ledger retains the 256 most recently used committed keys. Session retries require the same live owner. A matching retry returns the original receipt with `replay: true`. A conflicting key or stale base fails with `CONFLICT`.
 
 The project's `src/authoring.ts` exports `registry`, and optionally `dataKinds` (formats of other files that are edited, see `DataKind` in `@takten/commands`) and `commands` (besides the built-in ones).
 
@@ -46,27 +59,31 @@ The project's `src/authoring.ts` exports `registry`, and optionally `dataKinds` 
 
 ## Who may connect
 
-The server listens on localhost only. A connection needs the `Origin` of the server itself and the token of this run, sent in `Sec-WebSocket-Protocol: engine-session, token.<token>` (protocol first, never in the URL) and validated before the WebSocket upgrade. The token is in `.takten/session.json`, which only the user can read and which Git ignores. A record left by a crash is recognized because nothing at its address knows its token.
+The server listens on localhost only. A connection needs the `Origin` of the server itself and the token of this run, sent in `Sec-WebSocket-Protocol: engine-session-v2, token.<token>` and validated before the WebSocket upgrade. The token lives in the user-only `.takten/session.json`. Discovery checks the authenticated server's project identity before attaching.
 
 Paths outside the project are refused, also through links (including `.takten/.gitignore` creation via `ensureSafeEngineDir`). `ProjectFiles` is the only code that touches files, reading raw snapshots atomically so UTF-8 BOM files match disk hashes during conflict checks.
 
 ## Protocol
 
-WebSocket at `/_session/socket[?kind=agent][&client=<id>]` with subprotocols `["engine-session", "token.<token>"]`, JSON text frames. The types are in `src/protocol.ts`.
+WebSocket at `/_session/socket[?kind=agent][&client=<id>]` with subprotocols `["engine-session-v2", "token.<token>"]`, JSON text frames. The types are in `src/protocol.ts`.
 
 A client sends `{ id, request }` and gets one `{ type: "reply", id, error }`, where `error` is null or `{ code, message, issues }`.
 
-| Request                                | Does                                                                                                                                                                                                                                                              |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `run { name, input }`                  | One command as one undo step.                                                                                                                                                                                                                                     |
-| `begin { label }`                      | Opens this client's transaction. Other edits are refused until it ends.                                                                                                                                                                                           |
-| `update { commands }`                  | Replaces everything the transaction did so far, so a drag only sends its latest state.                                                                                                                                                                            |
-| `commit`, `bail`                       | Ends it as one undo step, or takes it back.                                                                                                                                                                                                                       |
-| `undo`, `redo`                         | The client's own steps only.                                                                                                                                                                                                                                      |
-| `undoStep { step }`                    | Takes one older step back, as a new step. Refused with `CONFLICT` if a later one wrote to the same place or needs it.                                                                                                                                             |
-| `discardUndo`                          | Gives up on a step that a later change by someone else depends on.                                                                                                                                                                                                |
-| `save`                                 | Writes all changed documents that are not in conflict.                                                                                                                                                                                                            |
-| `resolveConflict { file, keep, seen }` | `disk` drops the unsaved edits, `editor` lets the next save overwrite the file. `seen` is the `version` of the conflict, for the whole file, or the places to decide, both as the status has them. Refused with `OUTDATED` if that is not what there is any more. |
+| Request                                           | Does                                                                                                                                                                                                                                                              |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `run { name, input }`                             | One command as one undo step.                                                                                                                                                                                                                                     |
+| `begin { label }`                                 | Opens this client's transaction. Other edits are refused until it ends.                                                                                                                                                                                           |
+| `update { commands }`                             | Replaces everything the transaction did so far, so a drag only sends its latest state.                                                                                                                                                                            |
+| `commit`, `bail`                                  | Ends it as one undo step, or takes it back.                                                                                                                                                                                                                       |
+| `undo`, `redo`                                    | The client's own steps only.                                                                                                                                                                                                                                      |
+| `undoStep { step }`                               | Takes one older step back, as a new step. Refused with `CONFLICT` if a later one wrote to the same place or needs it.                                                                                                                                             |
+| `discardUndo`                                     | Gives up on a step that a later change by someone else depends on.                                                                                                                                                                                                |
+| `snapshot`, `list`, `read { file }`               | Return the selected revision. Supply `expectedRevision` to reject stale input. List and read include unresolved conflicts.                                                                                                                                        |
+| `preview { label, commands }`                     | Evaluate a draft and return its revision and operation identity.                                                                                                                                                                                                  |
+| `edit { label, commands, expectedRevision }`      | Commit one conditional batch. Asset operations must run alone.                                                                                                                                                                                                    |
+| `save { files, expectedRevision, contributors? }` | Save the reviewed files together. For shared files, pass the complete contributor lists from `list`. Include every pending file of each selected operation.                                                                                                       |
+| `save`                                            | Editor save-all writes all changed documents outside conflicts.                                                                                                                                                                                                   |
+| `resolveConflict { file, keep, seen }`            | `disk` drops the unsaved edits, `editor` lets the next save overwrite the file. `seen` is the `version` of the conflict, for the whole file, or the places to decide, both as the status has them. Refused with `OUTDATED` if that is not what there is any more. |
 
 The service sends:
 

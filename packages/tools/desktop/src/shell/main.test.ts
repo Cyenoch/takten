@@ -1126,6 +1126,10 @@ test("menus, macOS Dock menu, SetMenu, page zoom, Cmd+W/Shift+W, reopen -> Launc
       Effect.gen(function* () {
         expect(shell.windows).toHaveLength(1);
         const editorWin = shell.windows[0]!;
+        editorWin.emitHostMessage({ _tag: "WorkspaceReady" });
+        yield* settled;
+        expect(editorWin.isVisible()).toBe(true);
+        const initialFocusCount = editorWin.focusedCount;
         const editorSvc = services.started[0]!;
         const appMenu = shell.applicationMenus.at(-1)!;
         const dockMenu = shell.dockMenus.at(-1)!;
@@ -1192,19 +1196,19 @@ test("menus, macOS Dock menu, SetMenu, page zoom, Cmd+W/Shift+W, reopen -> Launc
         shell.triggerMenu("recent:0");
         shell.triggerMenu("open-recent:g1:i0");
         yield* settled;
-        expect(editorWin.focusedCount).toBe(0);
+        expect(editorWin.focusedCount).toBe(initialFocusCount);
 
         shell.triggerMenu("open-recent:g2:i0");
         yield* settled;
         expect(services.started).toHaveLength(1);
-        expect(editorWin.focusedCount).toBe(1);
+        expect(editorWin.focusedCount).toBe(initialFocusCount + 1);
 
         // macOS reopen with an open window focuses it instead of popping folder dialog.
         const beforeCalls = shell.chooseDirectoryCalls;
         shell.triggerReopen();
         yield* settled;
         expect(shell.chooseDirectoryCalls).toBe(beforeCalls);
-        expect(editorWin.focusedCount).toBe(2);
+        expect(editorWin.focusedCount).toBe(initialFocusCount + 2);
 
         // Close last window on macOS (Cmd+Shift+W / file:close): quits cleanly!
         shell.triggerMenu(ACTION_CLOSE_WINDOW);

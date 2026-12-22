@@ -16,6 +16,7 @@ import { DISK, ManagedInSourceEditError, ManagedVisualDirtyError } from "./types
  * Mutex serialization is owned by `ProjectDocuments`.
  */
 export class ManagedOwnership {
+  revision = 0;
   private readonly managedOwners = new Map<string, ManagedEditOwner>();
   private visualOwnerRev = 0;
 
@@ -119,6 +120,7 @@ export class ManagedOwnership {
         issues: [{ file, path: "", message: "locked by another source session" }],
       });
     }
+    this.revision++;
     this.managedOwners.set(file, trans.owner);
     return trans.owner;
   }
@@ -135,6 +137,7 @@ export class ManagedOwnership {
     }
     const trans = transitionAcquireSourceLock(current, ownerSessionId, docVersion);
     if (!trans.ok) return null;
+    if (trans.owner.docVersion !== current.docVersion) this.revision++;
     this.managedOwners.set(file, trans.owner);
     return trans.owner;
   }
@@ -160,6 +163,7 @@ export class ManagedOwnership {
     if (!trans.ok) {
       throw new ManagedVisualDirtyError(file);
     }
+    this.revision++;
     this.managedOwners.set(file, trans.owner);
     return trans.owner;
   }
@@ -167,6 +171,7 @@ export class ManagedOwnership {
   handoffSourceEdit(file: string, ownerSessionId?: string): ManagedEditOwner {
     const current = this.managedOwners.get(file) ?? CLEAN_MANAGED_OWNER;
     const next = transitionReleaseSourceLock(current, ownerSessionId);
+    if (current.mode === "source" && next.mode === "clean") this.revision++;
     if (next.mode === "clean") this.managedOwners.delete(file);
     else this.managedOwners.set(file, next);
     return next;
@@ -190,6 +195,7 @@ export class ManagedOwnership {
         moved.push(file);
       }
     }
+    if (moved.length) this.revision++;
     return moved.sort();
   }
 

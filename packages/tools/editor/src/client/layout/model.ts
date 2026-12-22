@@ -49,6 +49,8 @@ export type Target =
 
 /** The canvas never gets smaller than this, as long as there is something to fold. */
 export const CANVAS = { width: 480, height: 320 };
+// The compact transport needs 390px between the panel gaps.
+export const PLAY_CANVAS_WIDTH = 390 + 16;
 export const LIMITS = { left: [220, 560], right: [240, 640], bottom: [140, 700] } as const;
 export const DEFAULT_PANE_SIZES: Readonly<Record<Side, number>> = {
   left: 256,
@@ -220,6 +222,7 @@ export interface Situation {
   readonly away: ReadonlySet<string>;
   /** Panels the user has opened, the latest first. They stay, whatever is selected and also without content. */
   readonly choices: readonly string[];
+  readonly canvasWidth?: number;
   readonly width: number;
   readonly height: number;
 }
@@ -303,7 +306,8 @@ export function arrange(layout: Layout, now: Situation): Readonly<Record<Side, S
       0,
     );
     const region = regions[side];
-    if (region.groups.length === 0 || now.width - taken >= CANVAS.width) return;
+    if (region.groups.length === 0 || now.width - taken >= (now.canvasWidth ?? CANVAS.width))
+      return;
     const strip = region.groups.flatMap((group) => group.tabs);
     regions[side] = { ...region, groups: [], strip, squeezed: true };
   };

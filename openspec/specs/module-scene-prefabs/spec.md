@@ -237,3 +237,94 @@ Each active scene instance SHALL own a `SceneContext` with a deterministic clean
 - **GIVEN** two `defineScene` modules with typed `params`, direct TSX-style `screen` components, `screenProps`, `onEnter`/`onLeave`, `ctx.spawn`, `ctx.resource`, and `SceneContext.scope` finalizers registered alongside a `SceneScreenHost`
 - **WHEN** the simulation enters scene A with typed params, transitions to scene B via `requestSceneChange` (while paused then single-stepping), re-enters scene A, scrubs snapshots across the boundary, and disposes the World
 - **THEN** `ctx.spawn` entities are marked `SceneScoped` and despawned on leave, `screen` mounts on enter and remounts with restored `params` on scrub, `onLeave` runs on leave, re-entry, and dispose while `SceneContext.scope` finalizers execute deterministically on leave, re-entry, scrub, and dispose (scrub/restore reconciles `SceneContext.scope` and screens without firing gameplay `onLeave` side effects), and replaying the `SceneInput` recording reproduces the typed transition and per-step state hashes identically.
+
+### Requirement: Explain a resolved field by stable identity
+
+A field query SHALL identify the document, stable instance and nested part path, effective value, inherited value, contributing sources in precedence order and permitted edit targets. Each contribution SHALL identify its source field or component default. Reverting a local override SHALL reveal the next applicable value. Unresolvable links SHALL identify the broken path.
+
+#### Scenario: Follow a nested override
+
+- **GIVEN** a component default, a prefab, a variant and a scene instance each supply a value for the same part
+- **WHEN** an author inspects the field, reverts the local override and inspects it again
+- **THEN** the first query identifies all contributors and the variant as the inherited source, the second resolves the variant value, and the instance and part retain their identities.
+
+#### Scenario: Remove a referenced part
+
+- **WHEN** a proposed change removes a part used by a nested override or reference
+- **THEN** preview locates the referring instance, missing part and affected field, and applying the invalid batch cannot leave a dangling reference.
+
+### Requirement: Report actual consequences of a command batch
+
+Preview SHALL distinguish canonical writes from changes to resolved instances and unchanged values protected by overrides. It SHALL compare the full batch's before and after states on the same revision, including additions, removals and changes of inheritance. Potential references alone SHALL NOT count as changed values.
+
+#### Scenario: Tune eight lights through one prefab
+
+- **GIVEN** two scenes share eight lamp instances with a default range of 520 and one local override of 600
+- **WHEN** an author previews changing the prefab range to 560
+- **THEN** the report identifies one written prefab, seven changed instance fields and one protected override retaining 600, with no mutation or history entry
+- **AND** applying the preview yields the predicted values, and undo restores the previous canonical bytes.
+
+#### Scenario: Change ownership without changing a value
+
+- **WHEN** a batch makes a prefab occurrence local at the same values or changes a field twice back to its original value
+- **THEN** preview reports the ownership change separately and counts zero effective field changes for unchanged final values.
+
+### Requirement: Field ownership at every content boundary
+
+Each registered field SHALL have an authored initial value, system-owned state or a derived value as its role. Only authored fields SHALL accept direct persistent values. System-owned and derived fields SHALL remain inspectable at runtime. A step-only debug permission SHALL grant no source write access. An owner-defined coupled edit SHALL recompute dependent fields from the validated input.
+
+#### Scenario: Reject state writes through alternate paths
+
+- **GIVEN** Lampwright registers `Lamp.lit` as system state
+- **WHEN** an author supplies it via entity creation, component addition, field edit, preset, prefab override, paste, document replacement, direct file import or promotion
+- **THEN** each attempt identifies the source, entity or preset, component, field and ownership rule, and a batch containing it changes neither content nor history.
+
+#### Scenario: Distinguish a debug override from persistent data
+
+- **WHEN** a paused attempt overrides an explicitly debug-writable state value and requests promotion alongside a valid position edit
+- **THEN** only the sandbox accepts the override, the mixed promotion fails atomically, and a separate promotion of the position succeeds as one edit.
+
+#### Scenario: Preserve legitimate coupled values
+
+- **WHEN** a user changes a points list with a declared item count or tries to supply a contradictory count independently
+- **THEN** the supported list operation produces the correct count and round-trips, while the contradictory input is rejected at the count field.
+
+### Requirement: Explicit migration of stored runtime fields
+
+Validation SHALL apply registered version migrations to old components and partial overrides before checking permissions and before omitting default values. It SHALL report any remaining forbidden assignment, including an explicit default. Inspection SHALL preserve original bytes until an authorized save. Compiling invalid data SHALL fail.
+
+#### Scenario: Load an existing project with mixed versions
+
+- **WHEN** an old scene contains a migrated initial setting and a prefab override still supplies a system-owned default without a valid migration
+- **THEN** the scene's intended initial behavior survives, the prefab reports its field and required migration, and validation leaves both source files intact.
+
+### Requirement: Distinct scene definitions and layout targets
+
+A launch target SHALL identify either a registered scene definition by ID with validated serializable parameters or a layout by project-relative path. Definitions MAY omit the layout or share one. Entering by definition SHALL apply its layout once and run the matching lifecycle. An explicit layout target SHALL instantiate the layout and its declared overlays without selecting a definition by file association.
+
+#### Scenario: Select between two modes on the same layout
+
+- **GIVEN** Battle and Training share the room layout and declare different screens and entry effects
+- **WHEN** a user asks to play from the layout without choosing among the advertised modes
+- **THEN** the selector offers both definitions and layout-only play, and a noninteractive ambiguous request returns those choices without launching.
+- **WHEN** the user selects Training
+- **THEN** Training receives its parameters, its screen mounts, and the room entities and entry effects appear exactly once.
+
+#### Scenario: Run without a layout or without a definition
+
+- **WHEN** a code-only title scene launches and then transitions to an explicit room layout
+- **THEN** the title runs its hooks without a placeholder file, its scope closes once on transition, and the room loads without invoking either associated mode.
+
+#### Scenario: Restore across shared-layout modes
+
+- **WHEN** a recorded transition changes Battle to Training on the same layout and playback seeks to either side
+- **THEN** the intended definition, parameters, screen, overlays and scoped resources follow the restored state, persistent entities survive, and restore repeats no gameplay entry or leave effects.
+
+### Requirement: Validate externally selected scene targets
+
+The system SHALL reject missing or duplicate definition identities, ambiguous runtime identifiers, unavailable layouts and invalid parameters before activating a target. Diagnostics SHALL identify the requested target and offending declaration or parameter path. A failed selection SHALL preserve the active scene.
+
+#### Scenario: Reject invalid parameters and registration
+
+- **WHEN** two definitions claim the same identity, a referenced file is absent or a direct request supplies an invalid difficulty
+- **THEN** the corresponding error identifies both registrations, the missing path or the difficulty field respectively, with no partial entry or disposal of the active scene.

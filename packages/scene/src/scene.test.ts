@@ -371,8 +371,8 @@ test("changes to things a prefab no longer has are reported and kept in the file
   const { diagnostics } = compileScene("a.scene", { documents: docs, registry, resolveAsset });
   expect(diagnostics.map((d) => `${d.code} ${d.path}`).sort()).toEqual([
     "orphan-added /entities/s/added/tail",
-    "orphan-override /entities/s/overrides/body/Follow",
-    "orphan-override /entities/s/overrides/tail",
+    "orphan-override /entities/s/overrides/body/Follow/speed",
+    "orphan-override /entities/s/overrides/tail/Transform2D/x",
     "orphan-removed /entities/s/removed/body/Solid",
     "orphan-removed /entities/s/removed/wing",
   ]);

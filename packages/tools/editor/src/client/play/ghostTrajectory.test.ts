@@ -5,10 +5,14 @@ import { DebugDraw } from "@takten/render";
 import {
   buildScene,
   ComponentRegistry,
+  currentScene,
   enterScene,
+  onSceneEnter,
   parseDocument,
   provideScenes,
+  requestSceneChange,
   sceneEntity,
+  SceneInput,
   scenesPlugin,
 } from "@takten/scene";
 import { Transform2D, transformPlugin } from "@takten/transform";
@@ -20,7 +24,7 @@ import { Timeline, type Write } from "./timeline";
 const Input = defineRawResource("GhostInput", 4);
 const Mover = defineComponent("Mover", { vx: f32(2), vy: f32(0) });
 
-function createGhostTestGame() {
+function createGhostTestGame(withInputSampler = true) {
   const registry = new ComponentRegistry().register(Transform2D).register(Mover);
   const documents = new Map([
     [
@@ -37,32 +41,36 @@ function createGhostTestGame() {
     ],
   ]);
   const builtScene = buildScene("a.scene", { documents, registry });
-  const timeline = new Timeline({ inputs: [Input], contentHash: "h1", codeHash: "h2" });
+  documents.set("b.scene", parseDocument('{"entities":{}}', "b.scene", registry));
+  const otherScene = buildScene("b.scene", { documents, registry });
+  const timeline = new Timeline({ inputs: [Input, SceneInput], contentHash: "h1", codeHash: "h2" });
 
   const builder = createApp()
     .use(scenesPlugin)
     .use(transformPlugin)
     .component(Mover)
-    .resource(Input)
-    .beforeStep("input.sample", ({ world }) => {
+    .resource(Input);
+  if (withInputSampler) {
+    builder.beforeStep("input.sample", ({ world }) => {
       const bytes = world.rawResource(Input);
       return ({ stepIndex }) => {
         bytes[0] = stepIndex % 3;
       };
-    })
-    .system("update", "move", ({ world }) => () => {
-      const boost = world.rawResource(Input)[0] ?? 0;
-      world.query(Mover, Transform2D).each((eid) => {
-        const { vx, vy } = world.get(eid, Mover);
-        const t = world.get(eid, Transform2D);
-        world.setField(eid, Transform2D, "x", t.x + vx + boost);
-        world.setField(eid, Transform2D, "y", t.y + vy);
-      });
     });
+  }
+  builder.system("update", "move", ({ world }) => () => {
+    const boost = world.rawResource(Input)[0] ?? 0;
+    world.query(Mover, Transform2D).each((eid) => {
+      const { vx, vy } = world.get(eid, Mover);
+      const t = world.get(eid, Transform2D);
+      world.setField(eid, Transform2D, "x", t.x + vx + boost);
+      world.setField(eid, Transform2D, "y", t.y + vy);
+    });
+  });
 
   for (const plugin of timeline.plugins) builder.use(plugin);
   const app = buildTestApp(builder);
-  provideScenes(app, [builtScene], { resolveAsset: () => 0 });
+  provideScenes(app, [builtScene, otherScene], { resolveAsset: () => 0 });
   enterScene(app.world, "a.scene");
   app.world.flush();
   timeline.begin(app);
@@ -70,6 +78,91 @@ function createGhostTestGame() {
   const hero = sceneEntity(app.world, "hero")!;
   return { app, timeline, hero };
 }
+
+test("returning to live without an input plugin restores the scene sampler", () => {
+  const { app, timeline } = createGhostTestGame(false);
+  app.stepN(4);
+  timeline.seek(0);
+  timeline.returnToLive();
+  const handle = requestSceneChange(app, "b.scene");
+  expect(timeline.next()).toBeNull();
+  expect(handle.status).toBe("completed");
+  expect(currentScene(app.world).file).toBe("b.scene");
+});
+
+test("a recorded scene change replays once and live samplers work after baseline sampling", () => {
+  const { app, timeline, hero } = createGhostTestGame();
+  timeline.next();
+  const original = requestSceneChange(app, "b.scene");
+  timeline.next();
+  expect(original.status).toBe("completed");
+  timeline.next();
+  timeline.next();
+  timeline.seek(0);
+  const entered: string[] = [];
+  const stop = onSceneEnter(app, ({ file }) => entered.push(file));
+  timeline.next();
+  timeline.next();
+  expect(entered).toEqual(["b.scene"]);
+  stop();
+  timeline.seek(1);
+  expect(currentScene(app.world).file).toBe("a.scene");
+  timeline.setGhostWatchedEntities(["hero"]);
+  expect(
+    timeline.write(
+      [
+        {
+          entity: hero,
+          component: Mover,
+          field: "vx",
+          value: 8,
+          scope: { kind: "retroactive-initial" },
+        } as unknown as Write,
+      ],
+      { paused: true },
+    ),
+  ).toBeNull();
+  expect(timeline.ghostTrajectory()).not.toBeNull();
+  expect(app.stepHookEnabled("scenes.sample")).toBe(false);
+  timeline.takeOver();
+  const live = requestSceneChange(app, "b.scene");
+  expect(timeline.next()).toBeNull();
+  expect(live.status).toBe("completed");
+  expect(currentScene(app.world).file).toBe("b.scene");
+  expect(app.world.rawResource(Input)[0]).toBe(1);
+});
+
+test("a fault in a temporary baseline releases its sampler before the edited game continues", () => {
+  const { app, timeline, hero } = createGhostTestGame();
+  app.stepN(4);
+  let fail = true;
+  app.registerStepHook("fail-baseline", () => {
+    if (fail && app.executionPhase === "scrub_resim" && app.stepIndex === 2) {
+      fail = false;
+      throw new Error("baseline stopped");
+    }
+  });
+  timeline.setGhostWatchedEntities(["hero"]);
+  expect(
+    timeline.write(
+      [
+        {
+          entity: hero,
+          component: Mover,
+          field: "vx",
+          value: 8,
+          scope: { kind: "retroactive-initial" },
+        } as unknown as Write,
+      ],
+      { paused: false },
+    ),
+  ).toBeNull();
+  expect(timeline.ghostTrajectory()?.tracks[0]?.points.at(-1)?.step).toBe(2);
+  const live = requestSceneChange(app, "b.scene");
+  app.step();
+  expect(live.status).toBe("completed");
+  expect(app.world.rawResource(Input)[0]).toBe(1);
+});
 
 describe("Deliverable 1: Ghost Trajectory branch comparison", () => {
   test("captures bounded pre-edit baseline trajectory and fork step on retroactive-initial & step-override edits, renders dashed overlay, and cleans up on clear/resume", () => {
@@ -162,8 +255,8 @@ describe("Deliverable 1: Ghost Trajectory branch comparison", () => {
     expect(stepGhost!.forkStep).toBe(25);
     expect(stepGhost!.tracks[0]!.points[0]!.step).toBe(25);
 
-    // Resuming branches the future and clears ghost cleanly.
-    timeline.resume();
+    // Taking control branches the future and clears ghost cleanly.
+    timeline.takeOver();
     expect(timeline.ghostTrajectory()).toBeNull();
   });
 
@@ -216,7 +309,7 @@ describe("Deliverable 1: Ghost Trajectory branch comparison", () => {
 
     // Record 10 live steps, inject a step-override at step 8, then edit retroactively while still live (paused: false).
     timeline.seek(6);
-    timeline.resume();
+    timeline.takeOver();
     expect(timeline.end).toBe(6);
     for (let i = 0; i < 4; i++) app.step(); // live advances to step 10 (this.replay === null).
     expect(timeline.step).toBe(10);

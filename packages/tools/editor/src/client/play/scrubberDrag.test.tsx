@@ -9,14 +9,14 @@ import { EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
 
 interface DragSample {
   readonly x: number;
-  readonly ariaNow: number;
+  readonly requested: number;
   readonly stepsText: string;
   readonly statusText: string;
   readonly mode: "running" | "paused";
   readonly lifecycleKind: string;
   readonly trackLeft: number;
   readonly trackWidth: number;
-  readonly thumbLeft: number;
+  readonly targetLeft: number;
 }
 
 describe("Play-mode step scrubber real Chromium pointer drag behavior", () => {
@@ -176,23 +176,13 @@ const runProxy: any = {
   setSpeed: (speed: any) => speedState.set({ speed }),
   stepRate: 60,
   canStepBackward: () => session.timeline.step > session.timeline.first && session.timeline.step > 0,
-  stepBy: (count: number) =>
-    count < 0
-      ? session.seek(Math.max(session.timeline.first, session.timeline.step + count))
-      : session.stepOnce(),
+  stepBy: (count: number) => session.stepBy(count),
   beginScrub: () => session.beginScrub(),
   endScrub: () => session.endScrub(),
   stepOnce: () => session.stepOnce(),
-  appendUncachedSteps: (count: number) => {
-    const savedDelay = delayPerStepMs;
-    delayPerStepMs = 0;
-    session.seek(session.timeline.end);
-    for (let i = 0; i < count; i++) session.stepOnce();
-    session.seek(0);
-    delayPerStepMs = savedDelay;
-  },
   pause: () => session.pause(),
   resume: () => session.resume(),
+  returnToLive: () => session.returnToLive(),
   requestSeek: (s: number) => session.requestSeek(s),
   setEditScope: (m: any) => session.setEditScope(m),
   switchToLiveDev: () => session.switchToLiveDev(),
@@ -284,7 +274,8 @@ const services = new ServicesController({
   appendUncachedSteps: (count: number) => {
     const savedDelay = delayPerStepMs;
     delayPerStepMs = 0;
-    session.seek(session.timeline.end);
+    session.returnToLive();
+    session.pause();
     for (let i = 0; i < count; i++) session.stepOnce();
     session.seek(0);
     delayPerStepMs = savedDelay;
@@ -301,15 +292,15 @@ const services = new ServicesController({
     (session as any).show();
     delayPerStepMs = savedDelay;
   },
-  resume: () => session.resume(),
+  returnToLive: () => session.returnToLive(),
   pause: () => session.pause(),
   seek: (step: number) => session.seek(step),
   requestSeek: (step: number) => session.requestSeek(step),
   registerDelayedHook: () => {
     let release!: () => void;
     const p = new Promise<void>((r) => { release = r; });
-    session.registerSeekHook(() => p);
-    return () => release();
+    const unregister = session.registerSeekHook(() => p);
+    return () => { unregister(); release(); };
   },
   snapshot: () => {
     const input = document.querySelector('input[type="range"]') as HTMLInputElement;
@@ -318,12 +309,14 @@ const services = new ServicesController({
     const track = control.firstElementChild as HTMLElement;
     const stepsEl = document.querySelector('[data-play-steps]') as HTMLElement;
     const statusEl = document.querySelector('[data-play-status]') as HTMLElement;
-    const markerBtn = document.querySelector('[data-play-debug-bar] button[title^="◆ 60"]') as HTMLElement | null;
+    const markerBtn = document.querySelector('[data-play-debug-bar] button[data-play-marker][aria-label*="60"]') as HTMLElement | null;
     const tr = track.getBoundingClientRect();
     const th = thumb.getBoundingClientRect();
     const cr = control.getBoundingClientRect();
     return {
       ariaNow: Number(input.getAttribute("aria-valuenow")),
+      requested: Number(document.querySelector("[data-play-target]")?.getAttribute("data-play-target") ?? input.getAttribute("aria-valuenow")),
+      targetLeft: (document.querySelector("[data-play-target]") ?? thumb).getBoundingClientRect().x + (document.querySelector("[data-play-target]") ?? thumb).getBoundingClientRect().width/2,
       disabled: input.disabled,
       stepsText: stepsEl.textContent || "",
       statusText: statusEl.textContent || "",
@@ -366,7 +359,7 @@ function Harness() {
             <TooltipProvider>
               <div style={{ display: "flex", flexDirection: "column", height: "100%", paddingInline: 4 }}>
                 <TopBar shell={shell} running={true} services={services} />
-                <PlayDebugControls play={play} run={runProxy} />
+                <div style={{width:"70%",marginInline:"auto"}}><PlayDebugControls play={play} run={runProxy} /></div>
               </div>
             </TooltipProvider>
           </NavigationProvider>
@@ -433,7 +426,9 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           if (await view.evaluate(expr)) return;
           await Bun.sleep(20);
         }
-        throw new Error(`Timed out waiting for: ${label}`);
+        throw new Error(
+          `Timed out waiting for ${label}. ${await view.evaluate("JSON.stringify(window.__testApi?.snapshot())")}`,
+        );
       };
 
       const snap = async (view: Awaited<ReturnType<typeof openWebView>>) =>
@@ -454,7 +449,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
         await Bun.sleep(40);
 
         // 2. Paused drag across slow scrub-slice simulation (2ms/step):
-        // Must have ZERO step reversals, ZERO thumb reversals, and ZERO track left/width shift.
+        // Must have ZERO target reversals, actual readout follows the drawn step, and ZERO track left/width shift.
         await view.evaluate("window.__testApi.setDelay(2)");
         const s0 = await snap(view);
         expect(s0.disabled).toBe(false);
@@ -484,16 +479,18 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           });
           await Bun.sleep(18);
           const s = await snap(view);
+          expect(s.ariaNow).toBe(s.committedStep);
+          expect(s.stepsText).toContain(String(s.committedStep) + " /");
           dragLeftSamples.push({
             x,
-            ariaNow: s.ariaNow,
+            requested: s.requested,
             stepsText: s.stepsText,
             statusText: s.statusText,
             mode: s.mode,
             lifecycleKind: s.lifecycleKind,
             trackLeft: s.trackLeft,
             trackWidth: s.trackWidth,
-            thumbLeft: s.thumbLeft,
+            targetLeft: s.targetLeft,
           });
         }
 
@@ -511,20 +508,22 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           expect(Math.abs(sample.trackWidth - s0.trackWidth)).toBeLessThanOrEqual(0.5);
         }
 
-        // Verify strictly monotonic non-increasing ariaNow and thumbLeft while dragging left
+        // Verify strictly monotonic non-increasing requested step and marker position while dragging left
         for (let i = 1; i < dragLeftSamples.length; i++) {
-          expect(dragLeftSamples[i]!.ariaNow).toBeLessThanOrEqual(dragLeftSamples[i - 1]!.ariaNow);
-          expect(dragLeftSamples[i]!.thumbLeft).toBeLessThanOrEqual(
-            dragLeftSamples[i - 1]!.thumbLeft + 0.5,
+          expect(dragLeftSamples[i]!.requested).toBeLessThanOrEqual(
+            dragLeftSamples[i - 1]!.requested,
+          );
+          expect(dragLeftSamples[i]!.targetLeft).toBeLessThanOrEqual(
+            dragLeftSamples[i - 1]!.targetLeft + 0.5,
           );
         }
-        const releasedTarget = dragLeftSamples[dragLeftSamples.length - 1]!.ariaNow;
+        const releasedTarget = dragLeftSamples[dragLeftSamples.length - 1]!.requested;
         expect(releasedTarget).toBeGreaterThanOrEqual(12);
         expect(releasedTarget).toBeLessThanOrEqual(24);
 
-        // Immediately after release, thumb must NOT snap back while scrub-slice finishes.
+        // The requested position survives release until the matching frame arrives.
         const rightAfterRelease = await snap(view);
-        expect(rightAfterRelease.ariaNow).toBe(releasedTarget);
+        expect(rightAfterRelease.requested).toBe(releasedTarget);
         await waitFor(
           view,
           `window.__testApi.snapshot().lifecycleKind === "paused"`,
@@ -566,7 +565,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
 
         // 4. Dragging while RUNNING:
         // Pressing on the thumb pauses live ticks immediately so end & thumb do not run away.
-        await view.evaluate("window.__testApi.resume()");
+        await view.evaluate("window.__testApi.returnToLive()");
         await waitFor(view, `window.__testApi.snapshot().end > 125`, "live play advances");
         const sRunBefore = await snap(view);
         expect(sRunBefore.mode).toBe("running");
@@ -671,6 +670,8 @@ createRoot(document.getElementById("root")!).render(<Harness />);
 
         // Drag far past right edge and release outside slider
         const sRight = await snap(view);
+        expect(sRight.ariaNow).toBe(0);
+        expect(sRight.lifecycleKind).toBe("paused");
         await view.cdp("Input.dispatchMouseEvent", {
           type: "mousePressed",
           x: sRight.thumbLeft + sRight.thumbWidth / 2,
@@ -699,7 +700,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
         );
 
         // 6. Rapid back-and-forth coalescing (120 -> 20 -> 105 -> 30 -> 85) + delayed async seek hook + marker traversal:
-        // Slider counter & thumb must follow each target immediately without snapping back to stale targets.
+        // The destination follows the pointer even when frames take several slices to arrive.
         await view.evaluate(`(() => {
           window.__testApi.setDelay(2);
           window.__releaseHook = window.__testApi.registerDelayedHook();
@@ -729,7 +730,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           const cur = await snap(view);
           expect(Math.abs(cur.trackLeft - sRapid.trackLeft)).toBeLessThanOrEqual(0.5);
           expect(Math.abs(cur.trackWidth - sRapid.trackWidth)).toBeLessThanOrEqual(0.5);
-          rapidObserved.push(cur.ariaNow);
+          rapidObserved.push(cur.requested);
         }
         // Verify all 4 directional swings actually moved across the marker boundary (60)
         expect(rapidObserved[0]!).toBeLessThan(30);
@@ -746,7 +747,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
         });
         // Even while delayed seek hook is still pending, releasing stays at finalRapidTarget (no snap-back).
         await Bun.sleep(40);
-        expect((await snap(view)).ariaNow).toBe(finalRapidTarget);
+        expect((await snap(view)).requested).toBe(finalRapidTarget);
         await view.evaluate("window.__releaseHook()");
         await waitFor(
           view,

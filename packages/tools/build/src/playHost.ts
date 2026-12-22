@@ -1,9 +1,9 @@
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { configFile, createHostEffect } from "@takten/tools-host";
+import { configFile } from "@takten/tools-host";
 import { Effect, type Scope } from "effect";
 
-import { buildTools } from "./index";
+import { captureBuildInputs } from "./snapshot";
 import { resolveDevServerServices, type DevServerServices } from "./services";
 
 function findProjectRoot(dir: string): string {
@@ -26,8 +26,6 @@ export const openPlayHost = Effect.fn("Play.openHost")(function* (
     try: () => findProjectRoot(dir),
     catch: (cause) => cause,
   });
-  const host = yield* createHostEffect();
-  yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
-  yield* host.project.open(root);
+  const { host } = yield* captureBuildInputs(root);
   return yield* resolveDevServerServices(host);
 });

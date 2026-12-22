@@ -188,7 +188,13 @@ describe("DisplayMenu viewport overlay clearance", () => {
       createElement(
         EditorProvider,
         { value: editorStub },
-        createElement(DisplayMenu, { run: makeRun() }),
+        createElement(DisplayMenu, {
+          run: makeRun(),
+          play: {
+            viewportFit: new Store<{ mode: "fit-16-9" | "fill" }>({ mode: "fit-16-9" }),
+            setViewportFit: () => {},
+          },
+        }),
       ),
     );
     expect(html).toContain('role="toolbar"');

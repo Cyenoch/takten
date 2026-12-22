@@ -7,6 +7,7 @@ import { buildTools } from "@takten/build";
 import { openEditor } from "@takten/editor";
 import { createHostEffect, ENGINE_ROOT, openWebView } from "@takten/tools-host";
 import { Effect, Exit, Scope } from "effect";
+import { engineIn } from "../tests/testbed";
 
 setDefaultTimeout(120_000);
 
@@ -163,12 +164,13 @@ export const configure = (options: AppOptions) => configureApp(options);
       `document.querySelector('[data-play-scrubber] input[type="range"]')?.getAttribute("max") && Number(document.querySelector('[data-play-scrubber] input[type="range"]').getAttribute("max")) >= 12`,
       "at least 12 Play steps",
     );
-    await waitForExpr(
-      view,
-      `document.querySelector('[data-play-export-repro]')`,
-      "Export .takten-repro button",
-    );
-    await view.evaluate(`document.querySelector('[data-play-export-repro]').click()`);
+    await view.evaluate(`document.querySelector("[data-play-toggle]").click()`);
+    const cursor = `document.querySelector('[data-play-scrubber] input[type="range"]').getAttribute("aria-valuenow")`;
+    const paused = await view.evaluate(cursor);
+    await view.evaluate(`document.querySelector('[aria-label="Recording"]').click()`);
+    const exportItem = `[...document.querySelectorAll('[role="menuitem"]')].find(item=>item.textContent.includes('Export .takten-repro'))`;
+    await waitForExpr(view, exportItem, "Export .takten-repro menu item");
+    await view.evaluate(`${exportItem}.click()`);
 
     const dlDeadline = Date.now() + 10_000;
     let reproFile = "";
@@ -188,6 +190,34 @@ export const configure = (options: AppOptions) => configureApp(options);
     expect(reproJson.environment?.platformTarget).toBe("web-editor");
     expect(reproJson.masterInputs?.truncated).toBe(false);
 
+    const compared = await engineIn(
+      projectDir,
+      "replay-inspect",
+      reproFile,
+      "--source",
+      "disk",
+      "--json",
+      "--query",
+      JSON.stringify({
+        op: "compare",
+        from: 11,
+        to: 12,
+        entity: "player/player",
+        fields: ["Transform2D.x"],
+      }),
+    );
+    expect(JSON.parse(compared.stdout)).toMatchObject({
+      ok: true,
+      result: {
+        recordedCursor: Number(paused),
+        cursor: 12,
+        before: { step: 11, values: { "Transform2D.x": 0 } },
+        after: { step: 12, values: { "Transform2D.x": 0 } },
+        verified: { from: 0, through: 12 },
+      },
+    });
+    expect(await view.evaluate(cursor)).toBe(paused);
+
     // Close Editor & WebView before invoking CLI replay cleanly.
     view.close();
     await stopEditor();
@@ -201,6 +231,20 @@ export const configure = (options: AppOptions) => configureApp(options);
     const stderr = cliRes.stderr.toString();
     expect({ exitCode: cliRes.exitCode, stdout, stderr }).toMatchObject({ exitCode: 0 });
     expect(stdout).toContain("no divergence in ");
+
+    const webFile = join(projectDir, "src/appConfig.web.ts");
+    const webSource = await Bun.file(webFile).text();
+    await Bun.write(webFile, webSource.replace('name: "web-fx"', 'name: "web-fx-updated"'));
+    const changed = Bun.spawnSync(["bun", CLI_MAIN, "replay", reproFile, projectDir, "--json"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(changed.exitCode).toBe(1);
+    expect(JSON.parse(changed.stdout.toString()).result).toMatchObject({
+      verdict: "incompatible",
+      field: "codeHash",
+      checked: null,
+    });
 
     // If web component layout genuinely diverges too, `takten replay` MUST still fail explicitly with LAYOUT_MISMATCH.
     await Bun.write(

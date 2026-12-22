@@ -116,6 +116,7 @@ import { authoring as transformAuthoring } from "@takten/transform/authoring";
 import { Effect, Scope } from "effect";
 import { EntitiesPanel } from ${JSON.stringify(join(clientDir, "panels", "entities.tsx"))};
 import { ComponentsPanel } from ${JSON.stringify(join(clientDir, "panels", "components.tsx"))};
+import { FieldReviewDialog } from ${JSON.stringify(join(clientDir, "fieldReview.tsx"))};
 import { AssetsPanel } from ${JSON.stringify(join(clientDir, "..", "plugins", "assets", "panel.tsx"))};
 import { EditorService } from ${JSON.stringify(join(clientDir, "editor.ts"))};
 import { entityActions } from ${JSON.stringify(join(clientDir, "entityActions.ts"))};
@@ -278,7 +279,17 @@ const connection = {
       bail: async () => { tx.bail(); },
     };
   },
-  request: async () => {},
+  request: async ({type,commands,label}) => {
+    if (type === "impact") {
+      const report = session.dryRunBatch(commands, "user:test");
+      return { revision: String(session.history.length), affectedFiles: report.affectedFiles, ...report.impact };
+    }
+    if (type === "edit") {
+      session.runBatch(commands, "user:test", {label});
+      cachedConnState = buildConnState();
+      notify();
+    }
+  },
   settled: async () => {},
   dispose: () => {},
 };
@@ -456,6 +467,7 @@ function UxRoot() {
           </div>
           <div id="inspector-wrap" style={{ minWidth: 0, height: "540px" }}>
             <ComponentsPanel />
+            <FieldReviewDialog />
           </div>
           <div id="assets-wrap" style={{ minWidth: 0, height: "540px" }}>
             <AssetsPanel />
@@ -1305,6 +1317,10 @@ describe("Hierarchy, inspector, and content browser behavior", () => {
         const btns = [...row.querySelectorAll('button')];
         btns.at(-1).click();
       })()`);
+      const confirmApply = `[...document.querySelectorAll('[role="dialog"] button')].find(button => button.textContent === "Apply to prefab")`;
+      await waitFor(confirmApply, "per-field apply opens an impact preview");
+      expect(await view.evaluate(`window.__testApi.getPrefabHp()`)).toBe(50);
+      await view.evaluate(`${confirmApply}.click()`);
       await waitFor(`window.__testApi.getPrefabHp() === 77`, "per-field apply updated prefab hp");
       await waitFor(
         `document.querySelector('#inspector-wrap [data-prefab-overrides-bar]')?.textContent?.includes(${JSON.stringify(panelsUxText.inspector.overridesCount(1))})`,

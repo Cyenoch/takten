@@ -3,6 +3,7 @@ import { sortedKeys } from "./json";
 import {
   F32_MAX,
   colorPattern,
+  fieldWriteError,
   type ComponentRegistry,
   type ComponentType,
   type FieldType,
@@ -79,7 +80,19 @@ function component(type: ComponentType, mode: "full" | "override"): Schema {
   if (type.relation && !type.relation.optional) {
     return object({ target: ENTITY }, mode === "full" ? ["target"] : []);
   }
-  return object(Object.fromEntries([...type.fields].map(([name, f]) => [name, field(f, mode)])));
+  const properties: Record<string, Schema> = {};
+  for (const [name, of] of type.fields) {
+    if (fieldWriteError(type, name, "source")) continue;
+    const label = type.labels.get(name)!;
+    properties[name] = {
+      ...field(of, mode),
+      ...(label.description && { description: label.description }),
+      ...(label.hidden && { "x-takten-hidden": true }),
+      ...(label.unit && { "x-takten-unit": label.unit.en }),
+      ...("step" in of && { "x-takten-step": of.step }),
+    };
+  }
+  return object(properties);
 }
 
 /**

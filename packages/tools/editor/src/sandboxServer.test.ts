@@ -652,7 +652,21 @@ describe("Sandbox server: epoch-first rollback, lazy checkpoints & InspectStep",
         expect(res.status).toBe(200);
         const body = (await res.json()) as { _tag: string; dbCheckpointId: number };
         expect(body._tag).toBe("ResetRun");
-        expect(body.dbCheckpointId).toBe(1);
+        expect(body.dbCheckpointId).toBeGreaterThan(0);
+        const inspect = await fetch(`${origin}/_sandbox/ctl`, {
+          method: "POST",
+          headers: {
+            Origin: origin,
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ _tag: "InspectStep", dbCheckpointId: body.dbCheckpointId }),
+        });
+        expect(await inspect.json()).toMatchObject({
+          _tag: "InspectStep",
+          step: 0,
+          dbCheckpointId: body.dbCheckpointId,
+        });
       } finally {
         await stop?.();
         await env.dispose();

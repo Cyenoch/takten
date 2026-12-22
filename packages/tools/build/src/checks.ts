@@ -228,11 +228,37 @@ const SCHEME = /^[a-z][\w-]*:/;
  * before.
  */
 function sceneAssetsThere(
-  { project, scenes, namedByData, files }: BuildOutput,
+  { project, scenes, namedByData, files, configured }: BuildOutput,
   fileKinds: ReadonlySet<string>,
 ): CheckResult[] {
-  const { startScene } = project.config;
+  const entry = configured.entry;
+  const launch = entry?.launch;
+  const mode = launch?.kind === "definition" ? launch : undefined;
+  const startScene = mode ? mode.layout : project.config.startScene;
   const inSubpackages = scenesInSubpackages(project);
+  const startup: CheckResult[] = [];
+  const entryError = (message: string) => {
+    startup.push({
+      severity: "error",
+      file: "takten.json",
+      path: "/startScene",
+      message: `definition "${mode?.id}" ${message}`,
+    });
+  };
+  if (mode?.layout && !mode.embedded && inSubpackages[mode.layout]) {
+    entryError(
+      `requires "${mode.layout}" in the main package, but it is in "${inSubpackages[mode.layout]}"`,
+    );
+  }
+  for (const item of entry?.catalog ?? []) {
+    if (item.layout && !item.embedded && !Object.hasOwn(scenes, item.layout)) {
+      startup.push({
+        severity: "error",
+        file: problemFile(project, project.entry),
+        message: `definition "${item.id}" needs missing layout "${item.layout}"`,
+      });
+    }
+  }
   const shipped = new Set([
     ...scanAssets(project).map(({ path }) => path),
     // Plugins can make some.
@@ -242,7 +268,11 @@ function sceneAssetsThere(
   const fileOf = (name: string) => name.replace(/#.*$/, "");
   const notThere = (path: string) =>
     `${path}, which is not in ${problemFile(project, project.assetsDir)}`;
-  const problemOf = (file: string, { asset: kind, path: name }: AssetValue): string | undefined => {
+  const problemOf = (
+    file: string,
+    { asset: kind, path: name }: AssetValue,
+    embedded = false,
+  ): string | undefined => {
     if (SCHEME.test(name)) return undefined;
     const path = fileOf(name);
     if (!shipped.has(path)) {
@@ -250,13 +280,19 @@ function sceneAssetsThere(
       const isFile = fileKinds.has(kind) || path.endsWith(".json");
       return isFile ? notThere(path) : undefined;
     }
-    const own = inSubpackages[file];
-    if (own === undefined && file !== startScene) return undefined;
+    const own = embedded ? undefined : inSubpackages[file];
+    if (own === undefined && !embedded && (file !== startScene || mode?.embedded)) return undefined;
     const there = subpackageOf(project, path);
     if (there === null || there === own) return undefined;
     const where = own === undefined ? "starts the game" : `is in the subpackage "${own}"`;
     return `${path} of the subpackage "${there}", which may not be loaded then, because the scene ${where}`;
   };
+  if (mode?.embedded && mode.layout) {
+    for (const asset of entry?.embeddedAssets ?? []) {
+      const message = problemOf(mode.layout, asset, true);
+      if (message) entryError(`uses ${message}`);
+    }
+  }
   const inData = namedByData.flatMap(({ file, path, asset, projectRelative }): CheckResult[] => {
     if (projectRelative) {
       if (Object.hasOwn(scenes, asset) && scenes[asset]?.root !== undefined) return [];
@@ -277,12 +313,13 @@ function sceneAssetsThere(
       sceneAssets([{ ...scene, entities: [entity] }]).flatMap((asset) => {
         const problem = problemOf(scene.file, asset);
         if (problem === undefined) return [];
-        const message = `entity "${entity.id}" uses ${problem}`;
+        const prefix = mode && scene.file === startScene ? `definition "${mode.id}" ` : "";
+        const message = `${prefix}entity "${entity.id}" uses ${problem}`;
         return [{ severity: "error" as const, file: scene.file, entity: entity.id, message }];
       }),
     ),
   );
-  return [...inScenes, ...inData];
+  return [...startup, ...inScenes, ...inData];
 }
 
 /** The hosts refuse them on phones, where nobody sees why. */
@@ -599,6 +636,8 @@ export function serverLeakCheck({
   const isAllowedNativeBuiltinEdge = (importer: string | undefined, spec: string): boolean => {
     if (target !== "native") return false;
     if (spec === "bun:wrap") return true;
+    if (spec === "node:process")
+      return importer !== undefined && realOf(importer) === nativePlatformFile;
     if (!allowedNativeBuiltins.has(spec)) return false;
     if (importer === undefined) return false;
     const realImporter = realOf(importer);

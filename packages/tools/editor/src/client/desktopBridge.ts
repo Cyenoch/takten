@@ -9,6 +9,8 @@ const MENU_COMMANDS = [
   "edit.redo",
   "navigate.back",
   "navigate.forward",
+  "play.pause",
+  "play.step",
 ] as const;
 
 export type DesktopMenuCommand = (typeof MENU_COMMANDS)[number];
@@ -110,6 +112,8 @@ function normalizeMenuState(state: DesktopMenuState): DesktopMenuState {
     "edit.redo": Boolean(state["edit.redo"]),
     "navigate.back": Boolean(state["navigate.back"]),
     "navigate.forward": Boolean(state["navigate.forward"]),
+    "play.pause": Boolean(state["play.pause"]),
+    "play.step": Boolean(state["play.step"]),
   };
 }
 
@@ -209,6 +213,7 @@ export function createDesktopBridge(deps: DesktopBridgeDeps): DesktopBridge {
       windowControl("close");
       return;
     }
+    if (command.startsWith("play.") && hasOpenModal()) return;
     if (PERFORM_COMMANDS.has(command)) {
       deps.perform(command);
     }
@@ -292,6 +297,7 @@ export function createDesktopBridge(deps: DesktopBridgeDeps): DesktopBridge {
       if (disposed || !resolveIsDesktop()) return;
       const next = state ?? deps.getMenuState?.();
       if (!next) return;
+      if (pendingMenu && menuStatesEqual(pendingMenu, next)) return;
       pendingMenu = normalizeMenuState(next);
       if (menuTimer !== null) clearTimeout(menuTimer);
       menuTimer = setTimeout(flushMenu, debounceMs);

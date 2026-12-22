@@ -86,7 +86,8 @@ test("takten check: what ships only uses what old phones have, and tests use all
   );
   await Bun.write(join(project, "src/last.ts"), `export const last = 1;`);
   await configure(project, { entry: "src/main.js" });
-  expect((await engine("check", project)).code).toBe(0);
+  const checked = await engine("check", project);
+  expect(checked.code, checked.stdout + checked.stderr).toBe(0);
   await Bun.write(join(project, "src/last.ts"), `export const last = [1].findLast(Boolean);`);
   await Bun.write(join(project, "src/share.wechat.ts"), code("share"));
   const { code: exit, stdout } = await engine("check", project);

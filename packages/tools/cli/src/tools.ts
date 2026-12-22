@@ -15,12 +15,15 @@ import { buildCommand } from "./commands/build";
 import { checkCommand } from "./commands/check";
 import { devCommand } from "./commands/dev";
 import { docsCommand } from "./commands/docs";
+import { inspectionCommand } from "./commands/inspection";
 import { mcpCommand } from "./commands/mcp";
 import { newCommand } from "./commands/new";
 import { queryCommand } from "./commands/query";
 import { replayCommand } from "./commands/replay";
+import { replayInspectCommand } from "./commands/replayInspect";
 import { runCommand } from "./commands/run";
 import { screenshotCommand } from "./commands/screenshot";
+import { scriptCommand } from "./commands/script";
 import { servicesCommand } from "./commands/services";
 import { typesCommand } from "./commands/types";
 
@@ -33,12 +36,15 @@ export const builtinTools: readonly AnyToolPlugin[] = [
   buildCommand,
   runCommand,
   replayCommand,
+  replayInspectCommand,
   screenshotCommand,
   checkCommand,
   auditCommand,
   typesCommand,
   docsCommand,
   applyCommand,
+  inspectionCommand,
+  scriptCommand,
   queryCommand,
   mcpCommand,
   servicesCommand,

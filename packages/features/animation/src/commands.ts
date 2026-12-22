@@ -1,10 +1,4 @@
-import {
-  CommandError,
-  defineCommand,
-  type Command,
-  type DataRoot,
-  type Draft,
-} from "@takten/commands";
+import { CommandError, defineCommand, type DataRoot, type Draft } from "@takten/commands";
 import type { JsonValue } from "@takten/scene";
 import { Schema } from "effect";
 
@@ -49,7 +43,7 @@ const ofClips = { kinds: [CLIP_SUFFIX] };
 const ofMachines = { kinds: [MACHINE_SUFFIX] };
 
 /** Spread it into the `commands` of the project. What these do not do is set with `data.set`. */
-export const animationCommands: readonly Command[] = [
+export const animationCommands = [
   defineCommand(
     "clip.insertKey",
     "Sets the key of a track at a time. A property track is created if the clip does not have it.",

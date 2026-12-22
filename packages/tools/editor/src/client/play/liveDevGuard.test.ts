@@ -278,6 +278,19 @@ describe("R-13: EditorRunEnvState & Live Dev diverged-dry-run circuit breaker", 
       );
       expect(externalWrites).toHaveLength(1);
 
+      // A delayed service restore must keep the external transport detached.
+      const ready = Promise.withResolvers<void>();
+      const unregister = session.registerSeekHook(() => ready.promise);
+      session.seek(1);
+      expect(session.reconnectLiveDev()).toBeTrue();
+      expect(session.liveDevGuard.isWriteBlocked()).toBeTrue();
+      expect(reconnectCalls).toBe(1);
+      ready.resolve();
+      await session.whenSeekReady();
+      expect(reconnectCalls).toBe(2);
+      expect(session.liveDevGuard.isWriteBlocked()).toBeFalse();
+      unregister();
+
       // Parameter edit while live-attached also trips diverged-dry-run
       session.edits.set([{ entity: "hero", component: "Config", fields: { speed: 42 } }]);
       expect(session.state.state.runEnv).toEqual({

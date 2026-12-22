@@ -170,7 +170,13 @@ test("one change loads the page once, also in a project that is opened through a
   await next();
   const scene = Bun.file(join(link, "scenes/main.scene"));
   const text = await scene.text();
-  await Bun.write(scene, text.replace('"Transform2D": {}', '"Transform2D": { "y": 50 }'));
+  await Bun.write(
+    scene,
+    text.replace(
+      '"prefab": "prefabs/player"',
+      '"prefab": "prefabs/player", "overrides": {"player": {"Transform2D": {"y": 50}}}',
+    ),
+  );
   expect(await next()).toBe(RELOAD);
   // Writes the scene into `.takten`.
   const loaded = await server.listen(await server.page());

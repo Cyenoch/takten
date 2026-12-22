@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { relative, sep } from "node:path";
+import { dirname, relative, sep } from "node:path";
 import { ENGINE_ROOT, type Project } from "@takten/tools-host";
 
 import { bundleCode, gameEntry } from "./bundle";
@@ -88,10 +88,19 @@ function portableName(project: Project, file: string): string {
   return name.replaceAll(sep, "/");
 }
 
+/** True when `project` has `.web.{ts,tsx}` platform override files alongside its source tree. */
+export function hasWebPlatformOverrides(project: Project): boolean {
+  const sourceDir = dirname(project.entry);
+  for (const _ of new Bun.Glob("**/*.web.{ts,tsx}").scanSync({ cwd: sourceDir })) {
+    return true;
+  }
+  return false;
+}
+
 export interface HashedCode {
   /**
    * Identifies the code a game runs, so that a replay can say whether it changed: the sources of a
-   * headless run. Recordings made in the browser have the same hash, because replays are headless.
+   * headless run and any additional sources selected by web overrides.
    */
   readonly hash: string;
   /**
@@ -130,14 +139,26 @@ export async function hashCode(
     files,
     keepRead: true,
   };
-  const { inputs, read } = await bundleCode(project, "headless", source, options);
-  const hashed = new Map([...files, ...read]);
+  const headless = await bundleCode(project, "headless", source, options);
+  const hashed = new Map([...files, ...headless.read]);
+  const inputs = new Set(headless.inputs);
+  // Bind the browser's actual import graph as well. An override can change behavior without changing the Arena layout.
+  if (hasWebPlatformOverrides(project)) {
+    const web = await bundleCode(
+      project,
+      "web-dev",
+      gameEntry(project, "web-dev", { files: {}, regions: {}, subpackages: {} }),
+      { ...options, files: hashed },
+    );
+    for (const file of web.inputs) inputs.add(file);
+    for (const [path, bytes] of web.read) hashed.set(path, bytes);
+  }
   const generated = [
     generatedEntry(project),
     ...[...noContent.keys()].map((name) => generatedModule(project, name)),
   ];
   const hashes = await Promise.all(
-    inputs
+    [...inputs]
       .filter((file) => !generated.includes(file))
       .map(async (file) => {
         // Prefer in-memory effective modules (batch modules and cold-start generated modules) over disk so concurrent and cold-start runs never read missing or stale `.takten/*` files.

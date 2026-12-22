@@ -401,6 +401,7 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
     };
 
     let currentEpoch = 0;
+    // Never recycle an id across ResetRun: a delayed restore must not address the next run.
     let nextCheckpointId = 1;
     let nextRequestSeq = 1;
     let baselineCheckpointId: number | undefined;
@@ -815,7 +816,6 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
                 lastCheckpoint = undefined;
                 currentSqliteBytes = undefined;
                 currentSqliteTablesCache = undefined;
-                nextCheckpointId = 1;
                 const fresh = createMemorySqliteSnapshotController();
                 const freshBytes = fresh.controller.capture();
                 fresh.controller.database().close(false);

@@ -11,8 +11,10 @@ import {
   type JsonValue,
 } from "./json";
 import {
+  fieldWriteError,
   isOmittable,
   normalizeField,
+  validateList,
   type ComponentRegistry,
   type ComponentType,
 } from "./registry";
@@ -110,7 +112,7 @@ class Reader {
     for (let v = own(this.versions ?? undefined, type.name) ?? 1; this.versions; v++) {
       const migrate = type.migrations[v];
       if (v >= type.version || !migrate) break;
-      written = migrate(written);
+      written = migrate(written, type, mode);
     }
     const out: Record<string, JsonValue> = {};
     for (const name of sortedKeys(written)) {
@@ -126,10 +128,20 @@ class Reader {
         this.fail(at, `${type.name} has no field "${name}"`);
         continue;
       }
+      const denied = fieldWriteError(type, name, "source");
+      if (denied) {
+        this.fail(at, `${denied}. Remove the assignment or supply a versioned migration.`);
+        continue;
+      }
       const value = normalizeField(field, written[name], mode, (message, item) =>
         this.fail(item === undefined ? at : [...at, item], message),
       );
       if (value === undefined) continue;
+      if (mode === "full" && field.kind === "list" && isObject(value)) {
+        validateList(type, name, field, value, (field, reason) =>
+          this.fail([...path, field], reason),
+        );
+      }
       // An override equal to the default still overrides a different value in the prefab.
       if (mode === "full" && isOmittable(field, value)) continue;
       if (mode === "override" && isObject(value) && Object.keys(value).length === 0) continue;

@@ -13,8 +13,8 @@ A line of any width through points.
 - `zIndex`: integer. Default: `0`.
 - `visible`: true or false. Default: `true`.
 - `outline` (Outline file): path of a shape, or "" for none. Default: `""`. Handle from `Shapes.outlines`; 0 uses `points`.
-- `pointCount`: integer from 0 to 32. Default: `0`. Set it with `points`: one for every 2 items.
-- `points`: object with up to 64 items in the order of their keys, each: number in px. Default: empty. x0, y0, x1, y1, ... in local units.
+- `pointCount`: integer from 0 to 32. Default: `0`. Derived from `points`, one per 2 items. Edit the list to change it.
+- `points`: object with up to 64 items in the order of their keys, each: number in px. Default: empty. Edit in the source document. x0, y0, x1, y1, ... in local units.
 - `closed`: true or false. Default: `false`.
 - `width`: number of at least 0 in px. Default: `10`.
 - `widthCurve`: path of a curve, or "" for none. Default: `""`. Handle from `Shapes.curves`: factor for the width along the line.
@@ -35,7 +35,6 @@ From the preset Line (`shapes/line`):
 {
   "Transform2D": {},
   "Line2D": {
-    "pointCount": 2,
     "points": {
       "p0x": -50,
       "p0y": 0,

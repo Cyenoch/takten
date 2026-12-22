@@ -29,9 +29,14 @@ const TYPE_ERROR = /^(?:(.+?)\((\d+),(\d+)\): )?error (TS\d+): (.*)$/;
 /** "Do you need to change your target library?" */
 const NEWER_LIBRARY = "TS2550";
 
-async function typeProblems(project: Project, config: string): Promise<Problem[]> {
+async function typeProblems(
+  project: Project,
+  config: string,
+  signal: AbortSignal,
+): Promise<Problem[]> {
   const child = Bun.spawn([process.execPath, TSC, "-p", config, "--noEmit", "--pretty", "false"], {
     cwd: project.root,
+    signal,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -273,7 +278,8 @@ export function checkProject(
       });
     } else {
       const types = yield* Effect.tryPromise({
-        try: () => Promise.all(typeConfigs(project).map((config) => typeProblems(project, config))),
+        try: (signal) =>
+          Promise.all(typeConfigs(project).map((config) => typeProblems(project, config, signal))),
         catch: (error) => error,
       });
       // What ships is in two of them.

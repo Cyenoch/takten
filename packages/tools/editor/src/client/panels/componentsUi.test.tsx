@@ -39,7 +39,12 @@ interface CompiledMods {
 
 let mods: CompiledMods;
 
-const HeroTag = defineComponent("HeroTag", { hp: f32(100) });
+const HeroTag = defineComponent("HeroTag", {
+  hp: f32(100),
+  secret: f32(0, { authoring: { hidden: true } }),
+  hits: f32(0, { authoring: { role: "state" } }),
+  total: f32(0, { authoring: { role: "derived" } }),
+});
 const SizeDemo = defineComponent("SizeDemo", {
   displayWidth: f32(64),
   displayHeight: f32(32),
@@ -294,6 +299,25 @@ describe("Track C Inspector & Assets UI", () => {
     expect(authoredGrouped[0]?.group).toBe("Project");
   });
 
+  test("the ordinary Inspector omits hidden and owned fields that remain inspectable in play", () => {
+    const { ComponentsPanel, EditorProvider } = mods;
+    const editor = makeEditorWithEntity({ components: { HeroTag: { hp: 12 } } });
+    const render = () =>
+      renderToStaticMarkup(
+        createElement(EditorProvider, { value: editor }, createElement(ComponentsPanel)),
+      );
+    const source = render();
+    expect(source).toContain('data-field-row="HeroTag.hp"');
+    for (const key of ["secret", "hits", "total"])
+      expect(source).not.toContain(`data-field-row="HeroTag.${key}"`);
+    Object.assign(editor.document, { live: true });
+    const live = render();
+    for (const key of ["secret", "hits", "total"])
+      expect(live).toContain(`data-field-row="HeroTag.${key}"`);
+    expect(live).toContain("system-owned state");
+    expect(live).toContain("derived value");
+  });
+
   test("fieldLines collapses size-pair labels into compact names like Display size", () => {
     const { fieldLines } = mods;
     const lines = fieldLines(testRegistry.get("SizeDemo")!);
@@ -417,7 +441,12 @@ import { EditorProvider } from ${JSON.stringify(join(clientDir, "hooks.ts"))};
 import { applyTheme, FieldList, IconButton, TooltipProvider } from ${JSON.stringify(join(clientDir, "..", "ui", "index.ts"))};
 import { Store } from ${JSON.stringify(join(clientDir, "store.ts"))};
 
-const HeroTag = defineComponent("HeroTag", { hp: f32(100) });
+const HeroTag = defineComponent("HeroTag", {
+  hp: f32(100),
+  secret: f32(0, { authoring: { hidden: true } }),
+  hits: f32(0, { authoring: { role: "state" } }),
+  total: f32(0, { authoring: { role: "derived" } }),
+});
 const registry = new ComponentRegistry({ names: { layer: ["ground"] } }).use(
   transformAuthoring,
   spriteAuthoring,

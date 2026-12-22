@@ -71,11 +71,13 @@ function scanRelativeFiles(absDir: string, globPattern: string): string[] {
 function collectGroupInputs(
   project: Project,
   group: FreshnessGroup,
+  authoringInputs: readonly string[] = [],
 ): { readonly hashes: Record<string, string>; readonly files: readonly string[] } {
   const hashes: Record<string, string> = {};
   const files: string[] = [];
 
   const addFile = (relPath: string) => {
+    if (Object.hasOwn(hashes, relPath)) return;
     const abs = resolve(project.root, relPath);
     const digest = hashFileIfExists(abs);
     if (digest !== undefined) {
@@ -124,6 +126,11 @@ function collectGroupInputs(
       }
       const authoringRel = projectRel(project, authoringFile(project));
       addFile(authoringRel);
+      // A project can put hints and permission declarations in modules imported by the registry.
+      for (const path of authoringInputs) {
+        if (path.startsWith("src/") && projectRel(project, resolve(project.root, path)) === path)
+          addFile(path);
+      }
       try {
         for (const discovered of discoverComponentFiles(project)) {
           addFile(discovered.relPath);
@@ -268,12 +275,13 @@ function readManifest(project: Project): TypesManifest | undefined {
 export async function writeTypesManifest(
   project: Project,
   groupsToUpdate: Iterable<FreshnessGroup> = ALL_FRESHNESS_GROUPS,
+  authoringSources: readonly string[] = [],
 ): Promise<void> {
   const existing = readManifest(project);
   const groups: Partial<Record<FreshnessGroup, GroupManifest>> = { ...existing?.groups };
   for (const group of groupsToUpdate) {
     groups[group] = {
-      inputs: collectGroupInputs(project, group).hashes,
+      inputs: collectGroupInputs(project, group, authoringSources).hashes,
       outputs: collectGroupOutputs(project, group),
     };
   }
@@ -321,7 +329,11 @@ export function detectStaleTypes(project: Project): TypesFreshnessResult {
   if (manifest) {
     for (const group of ALL_FRESHNESS_GROUPS) {
       const recorded = manifest.groups[group];
-      const currentInputs = collectGroupInputs(project, group).hashes;
+      const currentInputs = collectGroupInputs(
+        project,
+        group,
+        Object.keys(recorded?.inputs ?? {}),
+      ).hashes;
       if (!recorded) {
         for (const key of Object.keys(currentInputs)) {
           staleInputs.add(syntheticInputLabel(key, project));

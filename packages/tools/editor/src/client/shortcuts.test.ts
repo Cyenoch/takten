@@ -638,7 +638,7 @@ describe("navigation shortcuts & cross-platform matching", () => {
     expect(filtered[0]!.items[0]!.tool).toBe("tiles");
   });
 
-  test("routes Shift+F10 in code mode, on [data-game] and range sliders, and avoids obstructing Monaco when blocked", () => {
+  test("routes Shift+F10 to code mode and ranges, respecting captured game input and Monaco", () => {
     withDocument(false, () => {
       let playBlocked: string | null = null;
       const editor = makeActionsEditor(
@@ -683,13 +683,11 @@ describe("navigation shortcuts & cross-platform matching", () => {
       const panel = makeTarget(false);
       const monaco = makeTarget(true, "textarea");
 
-      // Shift+F10 fires Step Backward in code mode as well as on [data-game] and range sliders.
+      // Shift+F10 fires Step Backward on panels and ranges, with game capture taking precedence.
       expect(runShortcut(makeKeyEvent("Shift+F10", panel).event, editor, "code")?.id).toBe(
         "play.stepBackward",
       );
-      expect(runShortcut(makeKeyEvent("Shift+F10", gameCanvas).event, editor, "visual")?.id).toBe(
-        "play.stepBackward",
-      );
+      expect(runShortcut(makeKeyEvent("Shift+F10", gameCanvas).event, editor)).toBeNull();
       expect(runShortcut(makeKeyEvent("Shift+F10", rangeSlider).event, editor, "visual")?.id).toBe(
         "play.stepBackward",
       );
@@ -775,4 +773,60 @@ describe("navigation shortcuts & cross-platform matching", () => {
       }),
     );
   });
+});
+
+test("physical punctuation works across layouts and playback yields to text, menus and IME", () => {
+  withDocument(false, () => {
+    const editor = makeActionsEditor([
+      { id: "play.pause", shortcut: "F9" },
+      { id: "play.step10", shortcut: "Shift+Period" },
+    ]);
+    const panel = makeTarget(false);
+    const period = makeKeyEvent("Shift+Period", panel, { key: ":", code: "Period" });
+    expect(runShortcut(period.event, editor)?.id).toBe("play.step10");
+    expect(shortcutLabel("Shift+Period")).toEndWith(".");
+    for (const target of [
+      makeTarget(false, "input"),
+      makeTarget(false, "textarea"),
+      makeTarget(false, "contenteditable"),
+      {
+        closest: (selector: string) => (selector.includes("[role=menu]") ? {} : null),
+      } as unknown as EventTarget,
+    ]) {
+      expect(runShortcut(makeKeyEvent("F9", target).event, editor)).toBeNull();
+    }
+    expect(runShortcut(makeKeyEvent("F9", panel, { isComposing: true }).event, editor)).toBeNull();
+    expect(runShortcut(makeKeyEvent("F9", panel).event, editor)?.id).toBe("play.pause");
+  });
+});
+
+test("Space belongs to a focused timeline and respects native activation and modal ownership", () => {
+  const editor = makeActionsEditor([{ id: "play.pause.space", shortcut: "Space" }]);
+  const slider = {
+    tagName: "INPUT",
+    type: "range",
+    closest: (selector: string) =>
+      selector.includes("[data-play-scrubber]") || selector.includes("input") ? {} : null,
+  } as unknown as EventTarget;
+  const space = (target: EventTarget) => makeKeyEvent("Space", target, { key: " " }).event;
+  withDocument(false, () => {
+    expect(runShortcut(space(slider), editor)?.id).toBe("play.pause.space");
+    expect(runShortcut(space(makeTarget(false, "button")), editor)).toBeNull();
+    expect(runShortcut(space(makeTarget(false)), editor)).toBeNull();
+  });
+  withDocument(true, () => expect(runShortcut(space(slider), editor)).toBeNull());
+});
+
+test("an open menu owns playback keys before moving focus into the menu", () => {
+  const editor = makeActionsEditor([{ id: "play.pause", shortcut: "F9" }]);
+  withPatchedGlobals(
+    {
+      document: {
+        querySelector: (s: string) => (s.includes("[role=menu][data-open]") ? {} : null),
+      },
+    },
+    () => {
+      expect(runShortcut(makeKeyEvent("F9", makeTarget(false, "button")).event, editor)).toBeNull();
+    },
+  );
 });

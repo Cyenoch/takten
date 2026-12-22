@@ -1,7 +1,7 @@
 import { existsSync, lstatSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, posix, relative, resolve } from "node:path";
-import { BuildServiceKey, type OwnedFileInfo } from "@takten/build";
+import { BuildServiceKey, type OwnedFileInfo, type RecordImport } from "@takten/build";
 import { isObject, stringifyCanonical, type JsonObject } from "@takten/scene";
 import {
   assertWritable,
@@ -84,6 +84,7 @@ async function writeDrawing(
   source: string,
   drawing: Drawing,
   isGone: (picture: string) => boolean,
+  record?: RecordImport,
 ): Promise<void> {
   const { assetsDir } = project;
   const { folder, pictures, clips } = drawing;
@@ -127,16 +128,28 @@ async function writeDrawing(
   for (const [path, png] of pictures) await assertWritable(join(assetsDir, path), png);
 
   const folders = new Set([...pictures.keys()].flatMap((path) => foldersOf(path, folder)));
-  for (const path of [...folders, ...clips.keys()]) takeSpelling(assetsDir, path);
-  for (const { file, text, expected } of documents) await writeIfChanged(file, text, { expected });
+  for (const path of [...folders, ...clips.keys()]) takeSpelling(assetsDir, path, record);
+  for (const { file, text, expected } of documents) {
+    if ((await writeIfChanged(file, text, { expected })) !== "unchanged") {
+      record?.({ file, content: text, expected });
+    }
+  }
   for (const { file, text, linkTarget } of gone) {
     if (linkTarget !== undefined) unlinkConfinedSymlink(assetsDir, file, linkTarget);
-    else removeUnchanged(file, text);
+    else {
+      removeUnchanged(file, text);
+      record?.({ file, content: null, expected: text });
+    }
   }
-  for (const [path, png] of pictures) await writeIfChanged(join(assetsDir, path), png);
+  for (const [path, png] of pictures) {
+    const file = join(assetsDir, path);
+    if ((await writeIfChanged(file, png)) !== "unchanged") record?.({ file, content: png });
+  }
   for (const picture of filesIn(dir, "**/*.png")) {
     if (OWN_PICTURE.test(picture) && !pictures.has(`${folder}/${picture}`)) {
-      await rm(join(dir, picture));
+      const file = join(dir, picture);
+      await rm(file);
+      record?.({ file, content: null });
     }
   }
 }
@@ -173,7 +186,7 @@ export const asepritePlugin = definePlugin({
 
         yield* build.before(
           "aseprite",
-          async (project) => {
+          async (project, record) => {
             const dir = resolve(project.root, from);
             if (!existsSync(dir)) {
               throw new Error(
@@ -240,7 +253,9 @@ export const asepritePlugin = definePlugin({
             for (const [source, { drawing }] of known) {
               const file = join(dir, source);
               try {
-                await untilUnchanged(() => writeDrawing(project, inProject(file), drawing, isGone));
+                await untilUnchanged(() =>
+                  writeDrawing(project, inProject(file), drawing, isGone, record),
+                );
               } catch (cause) {
                 if (!(cause instanceof ProblemError)) {
                   throw new Error(`[aseprite] ${file}: ${(cause as Error).message}`, { cause });

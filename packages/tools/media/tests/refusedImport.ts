@@ -4,7 +4,7 @@ import { AsepriteFile, createPixels } from "aseprite-io";
 const CLIP = "assets/hero.aseprite/run.clip.json";
 
 /** One frame per shade of red, as the tag `run`. */
-function drawing(...shades: readonly number[]): Uint8Array {
+export function drawing(...shades: readonly number[]): Uint8Array {
   const file = new AsepriteFile(4, 4, "rgba");
   const layer = file.addLayer("body");
   for (const red of shades) {

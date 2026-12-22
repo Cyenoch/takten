@@ -4,12 +4,18 @@ import type { App, AppOptions, Plugin } from "@takten/core";
 import { logStepsFrom } from "@takten/log";
 import { Platform, type PlatformApi } from "@takten/platform";
 import type { HeadlessPlatform } from "@takten/platform/headless";
-import { createRecorder, recordingToBytes, type Recorder } from "@takten/replay";
+import { createRecorder, recordingToBytes, suspendInputHooks, type Recorder } from "@takten/replay";
+import type { SceneLaunch } from "@takten/scene/runtime";
 import { Effect, type Scope } from "effect";
 
-import { createGameApp, type GameModule, type StartOptions } from "./createGameApp";
+import {
+  createGameApp,
+  resolveGameLaunch,
+  type GameModule,
+  type StartOptions,
+} from "./createGameApp";
 import { HeldActions } from "./holdAction";
-import type { RunHashes } from "./runHashes";
+import { withLaunch, type RunHashes } from "./runHashes";
 
 /** Steps between the states that `goTo` starts from, and how many are kept besides the first. */
 const STATE_EVERY = 300;
@@ -138,6 +144,7 @@ interface Past {
 interface GameRunParts<P> {
   readonly app: App;
   readonly platform: P;
+  readonly launch: SceneLaunch;
   /** With plugins that are part of the app. Undefined if nothing is recorded. */
   readonly past: Past | undefined;
   readonly inputs: Inputs;
@@ -152,14 +159,16 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
   readonly app: App;
   /** With `input.emit` and `setGamepads` for single devices, `setViewport` and more. */
   readonly platform: P;
+  readonly launch: SceneLaunch;
   private readonly recorded: Past | undefined;
   private readonly inputs: Inputs;
   private readonly actions: HeldActions;
   private readonly onClose: (() => Promise<void> | void) | undefined;
 
   /** @internal */
-  constructor({ app, platform, past, inputs, onClose }: GameRunParts<P>) {
+  constructor({ app, platform, past, inputs, onClose, launch }: GameRunParts<P>) {
     this.app = app;
+    this.launch = launch;
     this.platform = platform;
     this.recorded = past;
     this.inputs = inputs;
@@ -227,9 +236,7 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
       );
     }
     const steps = history.restore(app, step);
-    // Without input there is no plugin that samples it.
-    const sampled = inputs.length > 0;
-    if (sampled) app.setStepHookEnabled("input.sample", false);
+    const resume = suspendInputHooks(app);
     try {
       for (const { input, hash } of steps) {
         writeInput(app, inputs, input);
@@ -240,7 +247,7 @@ export class GameRun<P extends SteppedPlatform = HeadlessPlatform> {
         );
       }
     } finally {
-      if (sampled) app.setStepHookEnabled("input.sample", true);
+      resume();
     }
     logStepsFrom(app, step);
   }
@@ -276,15 +283,22 @@ export const openRun = Effect.fn("Run.open")(function* <P extends SteppedPlatfor
   }: AppOptions & { readonly record?: boolean; readonly onClose?: () => Promise<void> | void } = {},
 ): Effect.fn.Return<GameRun<P>, unknown, Scope.Scope> {
   const { inputs } = game;
+  const launch = yield* Effect.try({
+    try: () => resolveGameLaunch(game, start),
+    catch: (error) => error,
+  });
   const past = record
-    ? { recorder: createRecorder({ inputs, ...hashes }), history: new StateHistory(inputs) }
+    ? {
+        recorder: createRecorder({ inputs, ...withLaunch(hashes, launch) }),
+        history: new StateHistory(inputs),
+      }
     : undefined;
   const plugins = past ? [past.recorder.plugin, past.history.plugin] : [];
-  const { app } = yield* createGameApp(game, { ...start, app: options, plugins }).pipe(
+  const { app } = yield* createGameApp(game, { ...start, app: options, plugins }, launch).pipe(
     Effect.provideService(Platform, platform),
   );
   // Players can do without an image that did not load; here it is a mistake in the project.
   const assets = app.tryGet(Assets);
   if (assets) yield* assets.whenLoaded();
-  return new GameRun({ app, platform, past, inputs, onClose });
+  return new GameRun({ app, platform, past, inputs, onClose, launch });
 });

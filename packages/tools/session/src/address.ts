@@ -1,6 +1,6 @@
-import { link, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { ensureSafeEngineDir } from "@takten/tools-host";
+import { ensureSafeEngineDir, sha256Hex } from "@takten/tools-host";
 import { Schema } from "effect";
 
 import { ProjectFiles } from "./files";
@@ -47,29 +47,33 @@ async function readRecord(root: string): Promise<SessionAddress | null> {
   return Schema.decodeUnknownSync(addressSchema)(JSON.parse(text));
 }
 
-async function isAlive({ url, token, pid }: SessionAddress): Promise<boolean> {
+async function isAlive(root: string, { url, token, pid }: SessionAddress): Promise<boolean> {
+  let response: Response;
   try {
-    const response = await fetch(new URL(ALIVE_PATH, loopbackOrigin(url)), {
+    response = await fetch(new URL(ALIVE_PATH, loopbackOrigin(url)), {
       headers: { Authorization: `Bearer ${token}` },
       redirect: "manual",
       signal: AbortSignal.timeout(ANSWER_MS),
     });
-    // Something else may listen on that port by now; only the live session answers 204 without redirecting.
-    if (response.status === 204) return true;
-    await response.body?.cancel().catch(() => {});
-    return false;
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "TimeoutError")) return false;
     const message = `[session] process ${pid} has this project open but does not answer`;
     throw new Error(message, { cause: error });
   }
+  await response.body?.cancel();
+  if (response.status === 403) throw new Error("[session] authentication refused");
+  if (response.status !== 204) return false;
+  if (response.headers.get("X-Takten-Project") !== sha256Hex(await realpath(root))) {
+    throw new Error("[session] incompatible session or different project");
+  }
+  return true;
 }
 
 /** The live session of the project, or null. A record that a crash left behind is removed. */
 export async function findSession(root: string): Promise<SessionAddress | null> {
   const address = await readRecord(root);
   if (!address) return null;
-  if (await isAlive(address)) return address;
+  if (await isAlive(root, address)) return address;
   await removeRecord(root, address);
   return null;
 }

@@ -18,6 +18,7 @@ import {
   type ComponentType,
   type DocumentIssue,
   type DocumentSet,
+  type FieldLocation,
   type ResolvedDocument,
   type ResolvedEntity,
   type SourceDocument,
@@ -496,6 +497,10 @@ export class EditorService {
     "ui writeback",
   );
   private nextEntryId = 0;
+  readonly scriptDialog = new Store({ open: false });
+  readonly fieldReview = new Store<{
+    request: { target: FieldLocation } | { commands: readonly CommandCall[] } | null;
+  }>({ request: null });
   readonly ui = new Store<UiState>({
     file: null,
     openTabs: [],
@@ -1659,9 +1664,24 @@ export class EditorService {
   }
 
   /** Like `runAll`, but always to the documents, for values that are not those on the screen. */
-  async sendAll(label: string, commands: readonly CommandCall[]): Promise<boolean> {
+  async sendAll(
+    label: string,
+    commands: readonly CommandCall[],
+    expectedRevision?: string,
+  ): Promise<boolean> {
     const [only] = commands;
     if (!only) return true;
+    if (expectedRevision !== undefined) {
+      const json = Schema.decodeUnknownSync(Schema.Json);
+      return this.attempt(
+        this.connection.request({
+          type: "edit",
+          label,
+          expectedRevision,
+          commands: commands.map(({ name, input }) => ({ name, input: json(input) })),
+        }),
+      );
+    }
     // A step of one command is named like it; any other label needs a group.
     if (commands.length === 1 && only.name === label) {
       return this.attempt(this.connection.run(only.name, only.input));

@@ -5,22 +5,102 @@ import type {
   DataRoot,
   DataValue,
   DocumentOp,
+  DryRunReport,
+  EditImpact,
+  FieldExplanation,
   ExpectedValue,
   FileMove,
   Source,
 } from "@takten/commands";
-import type { DocumentIssue, SourceDocument } from "@takten/scene";
+import type { DocumentIssue, SourceDocument, SceneTarget } from "@takten/scene";
 import { Schema } from "effect";
 
 import type { SessionCatalog } from "./catalog";
 import type { DocumentsState } from "./documents";
+import { authoringScriptName } from "./scriptName";
 
 /** A command by its name, with what it takes. The session that runs it knows the commands and checks the input. */
 export const commandCall = Schema.Struct({ name: Schema.String, input: Schema.Json });
 
+export const maxScriptCommands = 1024;
+export const scriptCommands = Schema.Array(commandCall).check(
+  Schema.isMaxLength(maxScriptCommands),
+);
+const target = Schema.Struct({ file: Schema.NonEmptyString, entity: Schema.NonEmptyString });
+export const scriptInput = Schema.Struct({
+  script: Schema.String.check(Schema.isPattern(authoringScriptName)),
+  seed: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 0xffffffff })),
+  args: Schema.optionalKey(Schema.JsonObject),
+  replace: Schema.optionalKey(Schema.Array(target).check(Schema.isMaxLength(maxScriptCommands))),
+});
+export const scriptPlan = Schema.Struct({
+  input: scriptInput,
+  revision: Schema.NonEmptyString,
+  source: Schema.Literals(["disk", "session"]),
+  sourceHash: Schema.NonEmptyString,
+  id: Schema.NonEmptyString,
+  commands: scriptCommands,
+  affectedFiles: Schema.Array(Schema.String),
+  paths: Schema.Array(Schema.Struct({ file: Schema.String, path: Schema.Array(Schema.String) })),
+  skipped: Schema.Array(target),
+  conflicts: Schema.Array(
+    Schema.Struct({
+      ...target.fields,
+      current: Schema.Json,
+      proposed: Schema.Json,
+      replace: Schema.Boolean,
+    }),
+  ),
+});
+export type ScriptPlan = typeof scriptPlan.Type;
+
 const dataValue: Schema.Codec<DataValue> = Schema.Json;
+const revision = Schema.NonEmptyString;
+const expectedRevision = Schema.optionalKey(revision);
+const page = {
+  expectedRevision,
+  limit: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
+  cursor: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(1024))),
+};
+export const explainInput = Schema.Struct({
+  ...page,
+  ...target.fields,
+  component: Schema.NonEmptyString,
+  field: Schema.NonEmptyString,
+});
+export const impactInput = Schema.Struct({
+  ...page,
+  commands: Schema.Array(commandCall).check(Schema.isMinLength(1)),
+  maxEntities: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100000 })),
+  ),
+});
+const batch = {
+  label: Schema.NonEmptyString,
+  commands: Schema.Array(commandCall).check(Schema.isMinLength(1)),
+  idempotencyKey: Schema.optionalKey(
+    Schema.String.check(
+      Schema.makeFilter((key) => key.trim().length > 0 || "empty idempotencyKey"),
+    ),
+  ),
+};
+
+export const saveScope = Schema.Struct({
+  files: Schema.Array(Schema.NonEmptyString).check(Schema.isMinLength(1)),
+  expectedRevision: revision,
+  contributors: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+});
 
 const request = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("explain"), ...explainInput.fields }),
+  Schema.Struct({ type: Schema.Literal("impact"), ...impactInput.fields }),
+  Schema.Struct({ type: Schema.Literal("scriptPreview"), input: scriptInput, expectedRevision }),
+  Schema.Struct({ type: Schema.Literal("scriptApply"), plan: scriptPlan }),
+  Schema.Struct({ type: Schema.Literal("snapshot"), expectedRevision }),
+  Schema.Struct({ type: Schema.Literal("list"), expectedRevision }),
+  Schema.Struct({ type: Schema.Literal("preview"), ...batch, expectedRevision }),
+  Schema.Struct({ type: Schema.Literal("edit"), ...batch, expectedRevision: revision }),
+  Schema.Struct({ type: Schema.Literal("save"), ...saveScope.fields }),
   /** One command as its own undo step. */
   Schema.Struct({ type: Schema.Literal("run"), ...commandCall.fields }),
   /** Opens this client's transaction, e.g. when a drag starts. */
@@ -41,7 +121,7 @@ const request = Schema.Union([
   /** Writes every changed document that is not in conflict; the error `NOT_SAVED` names those that are. */
   Schema.Struct({ type: Schema.Literal("save") }),
   /** Reads one editable document or data file using this session's current `DataKind` generation. */
-  Schema.Struct({ type: Schema.Literal("read"), file: Schema.String }),
+  Schema.Struct({ type: Schema.Literal("read"), file: Schema.String, expectedRevision }),
   Schema.Struct({
     type: Schema.Literal("resolveConflict"),
     file: Schema.String,
@@ -89,6 +169,7 @@ export interface HistoryItem {
 }
 
 export interface SessionError {
+  readonly currentRevision?: string;
   readonly code:
     | CommandErrorCode
     | "MANAGED_IN_SOURCE_EDIT"
@@ -126,9 +207,80 @@ export interface SessionStatus extends DocumentsState, UndoStatus {
   readonly busy: { readonly source: Source; readonly label: string } | null;
 }
 
-export type ReadResult =
-  | { readonly format: "csv"; readonly text: string }
-  | { readonly format: "json"; readonly content: DataRoot };
+export interface ProjectIdentity {
+  readonly source: "session" | "disk";
+  readonly revision: string;
+}
+
+export interface ProjectSnapshot extends ProjectIdentity {
+  readonly diskRevision: string;
+  readonly files: Record<string, string>;
+  readonly deleted: readonly string[];
+}
+
+export interface ProjectListing extends ProjectIdentity, DocumentsState {
+  readonly files: readonly string[];
+  readonly contributors: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface EditPreview extends DryRunReport, ProjectIdentity {
+  readonly dryRun: true;
+  readonly operation: string;
+}
+
+export interface EditReceipt extends ProjectIdentity {
+  readonly baseRevision: string;
+  readonly operation: string;
+  readonly changed: readonly string[];
+  readonly unsaved: readonly string[];
+  readonly moved: readonly FileMove[];
+  readonly replay?: boolean;
+}
+
+export interface SaveReceipt extends ProjectIdentity {
+  readonly saved: readonly string[];
+  readonly unsaved: readonly string[];
+}
+
+export type ReadResult = ProjectIdentity &
+  Pick<DocumentsState, "conflicts"> &
+  (
+    | { readonly format: "csv"; readonly text: string }
+    | { readonly format: "json"; readonly content: DataRoot }
+  );
+
+export interface ImpactPage
+  extends ProjectIdentity, Pick<EditImpact, "items" | "totals" | "complete"> {
+  readonly affectedFiles: readonly string[];
+  readonly nextCursor?: string;
+}
+
+export interface ExplanationPage extends ProjectIdentity, FieldExplanation {
+  readonly complete: boolean;
+  readonly nextCursor?: string;
+}
+
+export interface SessionResults {
+  explain: ExplanationPage;
+  impact: ImpactPage;
+  scriptPreview: ScriptPlan;
+  scriptApply: EditReceipt;
+  read: ReadResult;
+  snapshot: ProjectSnapshot;
+  list: ProjectListing;
+  preview: EditPreview;
+  edit: EditReceipt;
+  save: SaveReceipt;
+}
+
+export type SessionResult = SessionResults[keyof SessionResults];
+export type ReplyFor<R extends SessionRequest> = R extends { type: "save" }
+  ? R extends { files: readonly string[] }
+    ? SaveReceipt
+    : void
+  : R["type"] extends keyof SessionResults
+    ? SessionResults[R["type"]]
+    : void;
 
 export type ServerMessage =
   | {
@@ -136,7 +288,7 @@ export type ServerMessage =
       /** Who this client is. Sent again when it reconnects, it gets its undo steps back. */
       readonly source: Source;
       /** Current `startScene` of the project served by this session. */
-      readonly startScene: string;
+      readonly startScene: SceneTarget;
       /** Project-relative path of the assets folder (POSIX separators, e.g. `"assets"`). */
       readonly assetsFolder: string;
       /** Every file of the assets folder, by the name documents use. */
@@ -150,6 +302,7 @@ export type ServerMessage =
     }
   | {
       readonly type: "changed";
+      readonly sources?: SessionCatalog["sources"];
       readonly kind: ChangeEvent["kind"];
       readonly source: Source;
       /** Files that got another name; for `applyMoves`, before `ops`. */
@@ -166,5 +319,5 @@ export type ServerMessage =
       readonly type: "reply";
       readonly id: number;
       readonly error: SessionError | null;
-      readonly result?: ReadResult;
+      readonly result?: SessionResult;
     };

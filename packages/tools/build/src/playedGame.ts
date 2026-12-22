@@ -1,3 +1,4 @@
+import type { SceneSelection } from "@takten/scene/runtime";
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { openWebView, type ToolHost } from "@takten/tools-host";
@@ -16,7 +17,7 @@ export type { UiClickTarget };
 export interface PlayOptions {
   readonly seed?: number | undefined;
   /** See `StartFrom`. */
-  readonly scene?: string | undefined;
+  readonly scene?: SceneSelection | undefined;
   /** In CSS pixels; pictures have the same size. */
   readonly width: number;
   readonly height: number;

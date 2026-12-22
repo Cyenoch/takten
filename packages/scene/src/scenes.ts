@@ -51,6 +51,7 @@ import {
   type SceneTransitionOutcome,
   type SceneUiHost,
 } from "./library";
+import { indexSceneDefinitions } from "./launch";
 import { loadScene, type CompiledScene, type LoadOptions, type SceneData } from "./load";
 import { assertLoaded, createSceneLoading } from "./loading";
 import {
@@ -674,6 +675,11 @@ export function provideScenes(
   const { notLoaded = new Map(), ...loadOptions } = options;
   const library = app.world.getResource(Library);
   ensureLibraryHandlers(library, app);
+  const entries = [...scenes];
+  indexSceneDefinitions(
+    [...library.definitions.values(), ...entries.filter(isSceneDefinition)],
+    [...notLoaded.keys(), ...entries.flatMap((s) => (isSceneDefinition(s) ? [] : [s.file]))],
+  );
   library.scenes.clear();
   library.spawned.clear();
   library.prepared.clear();
@@ -687,15 +693,23 @@ export function provideScenes(
       return;
     }
     const hash = hashOf(scene.file);
+    const definition = library.definitions.get(hash);
+    if (definition) {
+      throw new Error(`[scene] layout "${scene.file}" collides with definition "${definition.id}"`);
+    }
     const other = library.scenes.get(hash)?.file;
     if (other !== undefined && other !== scene.file) {
       throw new Error(`[scene] ${scene.file} and ${other} have the same hash; rename one`);
     }
     library.scenes.set(hash, scene);
   };
-  for (const scene of scenes) add(scene);
+  for (const scene of entries) add(scene);
   for (const def of library.definitions.values()) {
-    if (def.layout !== undefined && isSceneDataLayout(def.layout)) {
+    if (
+      def.layout !== undefined &&
+      isSceneDataLayout(def.layout) &&
+      !library.scenes.has(hashOf(def.layout.file))
+    ) {
       add(def.layout);
     }
   }
@@ -757,12 +771,12 @@ function enter(
   }
   const resolvedFile = definition?.id ?? data!.file;
   const state = world.resource(SceneState);
-  // Before the first scene, plugins may have set up cameras and the like.
-  if (state.current !== 0 || library.active !== null) leave(world);
-
   // Every time, not once ahead: `resolveAsset` may write to the World (texts are part of the state), and a
   // restored World has not seen what was written after the snapshot.
   const layoutToSpawn = data ? loadScene(data, library.options) : compiled;
+  // Resolve the layout and params before disposing the previous scope.
+  const params = decodeSceneParams(resolvedFile, paramsBytes);
+  if (state.current !== 0 || library.active !== null) leave(world);
   const instance = layoutToSpawn
     ? spawnScene(world, layoutToSpawn, { ownership: "scene" })
     : undefined;
@@ -777,7 +791,6 @@ function enter(
       world.add(entity, SceneOrigin, { scene: hash, index, visit: state.switches });
     });
   }
-  const params = decodeSceneParams(resolvedFile, paramsBytes);
   activateScene(
     library,
     world,
@@ -801,12 +814,13 @@ function assertRegisteredTarget(
   params: unknown,
 ): { readonly hash: number; readonly file: string; readonly paramsBytes: Uint8Array } {
   if (!isSceneDefinition(target)) {
-    providedScene(world, target);
+    const provided = providedScene(world, target);
+    if (provided.file !== target) throw new Error(`[scene] layout "${target}" was not provided`);
     return { hash: hashOf(target), file: target, paramsBytes: EMPTY_PARAM_BYTES };
   }
   const library = world.getResource(Library);
   const registered = library.definitions.get(target.hash);
-  if (!registered) {
+  if (registered !== target) {
     throw new Error(
       `[scene] scene "${target.id}" was not registered; call registerScene(app, scene) first`,
     );
@@ -835,9 +849,7 @@ export function enterScene(
 ): SceneInstance {
   const world = resolveWorld(target);
   const library = world.getResource(Library);
-  const resolved = isSceneDefinition(scene)
-    ? assertRegisteredTarget(world, scene, params)
-    : { hash: hashOf(scene), file: scene, paramsBytes: EMPTY_PARAM_BYTES };
+  const resolved = assertRegisteredTarget(world, scene, params);
   if (library.pendingTransition) {
     const pending = library.pendingTransition;
     library.pendingTransition = null;
@@ -1097,6 +1109,15 @@ export function sceneIdOf(world: World, entity: EntityId): string | undefined {
   if (!world.has(entity, SceneOrigin)) return undefined;
   const { scene, index } = world.get(entity, SceneOrigin);
   return sceneEntityIdAt(world.getResource(Library), scene, index);
+}
+
+/** The layout and instance-qualified id that spawned this lifetime, even after a scene switch. */
+export function sceneSourceOf(world: World, entity: EntityId) {
+  const id = sceneIdOf(world, entity);
+  if (id === undefined) return;
+  const { scene } = world.get(entity, SceneOrigin);
+  const layout = findSceneData(world.getResource(Library), scene);
+  return layout && { file: layout.file, entity: id };
 }
 
 /**

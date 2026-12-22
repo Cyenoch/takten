@@ -2,24 +2,34 @@ import { Assets } from "@takten/assets";
 import type { App, AppOptions, Plugin } from "@takten/core";
 import { NavigationMesh } from "@takten/navigation";
 import { formatSyncFault, syncTest, type SyncTestOptions } from "@takten/net/synctest";
-import { Platform } from "@takten/platform";
-import {
-  createRecorder,
-  formatDivergence,
-  recordingFromBytes,
-  recordingToBytes,
-  ReplayPlayer,
-  replayPlugin,
-  type Recording,
-} from "@takten/replay";
-import { describeReport, isReport, replayReport, reportFromBytes } from "@takten/report";
-import { prepareScene, requestScene } from "@takten/scene/runtime";
+import { createSandboxFileStore, Platform, wrapPlatformWithSandbox } from "@takten/platform";
+import { createRecorder, recordingToBytes, replayPlugin } from "@takten/replay";
+import { readReplaySource } from "@takten/report";
+import type { InspectionRequest, PlaybackResult } from "./inspectionQuery";
+import { inspectReplay } from "./inspectReplay";
+import { savesPlugin } from "@takten/save";
+import type { ComponentRegistry } from "@takten/scene";
+import { createReproServices } from "./reproServices";
+import { verifyReproduction } from "./reproduction";
+import { prepareScene, requestScene, type SceneLaunch } from "@takten/scene/runtime";
 import { Effect, type Scope } from "effect";
 
-import { createGameApp, type GameModule, type StartOptions } from "./createGameApp";
-import type { RunHashes } from "./runHashes";
+import {
+  createGameApp,
+  resolveGameLaunch,
+  type GameModule,
+  type StartOptions,
+} from "./createGameApp";
+import { withLaunch, type RunHashes } from "./runHashes";
 
 export type ReadFile = (path: string) => Promise<Uint8Array<ArrayBuffer>>;
+
+export interface RunResult {
+  readonly steps: number;
+  readonly hash: number;
+  readonly initialHash: number;
+  readonly launch: SceneLaunch;
+}
 
 export interface HeadlessGame {
   run(options: {
@@ -27,14 +37,14 @@ export interface HeadlessGame {
     readonly options: AppOptions;
     readonly readFile: ReadFile;
     readonly record: boolean;
-  }): Promise<{ steps: number; hash: number; recording?: Uint8Array }>;
+  }): Promise<RunResult & { recording?: Uint8Array }>;
   /** Runs every step again after going back `depth` steps. `fault` names the first one that then differs. */
   syncTest(options: {
     readonly steps: number;
     readonly depth: number;
     readonly options: AppOptions;
     readonly readFile: ReadFile;
-  }): Promise<{ steps: number; hash: number; fault?: string }>;
+  }): Promise<RunResult & { fault?: string }>;
   /**
    * Stops at the first step that does not end as recorded. `bytes` can also be a problem report, whose error then has
    * to come back.
@@ -42,46 +52,14 @@ export interface HeadlessGame {
   replay(options: {
     readonly bytes: Uint8Array;
     readonly readFile: ReadFile;
-  }): Promise<{ diverged: boolean; summary: string }>;
+    readonly inspection?: InspectionRequest;
+    readonly signal?: AbortSignal;
+  }): Promise<PlaybackResult>;
   /** What `NavigationMesh.saveBaked` gives for each scene after its first step. */
   bakeNavigation(options: {
     readonly scenes: readonly string[];
     readonly readFile: ReadFile;
   }): Promise<string[]>;
-}
-
-/** Runs a parsed recording or problem report against an already constructed replay App. */
-export function executeReplay(
-  app: App,
-  game: GameModule,
-  parsed:
-    | { readonly kind: "report"; readonly report: ReturnType<typeof reportFromBytes> }
-    | { readonly kind: "recording"; readonly recording: Recording },
-  hashes: RunHashes,
-): { readonly diverged: boolean; readonly summary: string } {
-  // Without input there is no plugin that samples it.
-  const inputHooks = game.inputs.length === 0 ? { inputHooks: [] } : {};
-  if (parsed.kind === "report") {
-    const { report } = parsed;
-    const { error, divergence } = replayReport(app, report, {
-      inputs: game.inputs,
-      ...inputHooks,
-    });
-    const outcome =
-      divergence ??
-      (error !== undefined
-        ? `the error came back: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`
-        : `no error in ${app.stepIndex} steps`);
-    const diverged = divergence !== undefined || (report.error !== null && error === undefined);
-    return { diverged, summary: `${describeReport(report)}\n\n${outcome}` };
-  }
-  const player = new ReplayPlayer(app, parsed.recording, {
-    inputs: game.inputs,
-    ...hashes,
-    ...inputHooks,
-  });
-  const diverged = player.run({ stopAtDivergence: true }) !== null;
-  return { diverged, summary: formatDivergence(player) };
 }
 
 export function headlessGame(
@@ -90,14 +68,21 @@ export function headlessGame(
   hashes: RunHashes,
   inputModule?: { readonly default?: unknown },
   subpackages: readonly string[] = [],
+  registry?: ComponentRegistry,
 ) {
+  const launch = resolveGameLaunch(game, start);
+  hashes = withLaunch(hashes, launch);
   const open = (app: AppOptions, plugins: readonly Plugin[]) =>
-    createGameApp(game, {
-      ...start,
-      app,
-      plugins,
-      loadAllScenes: true,
-    });
+    createGameApp(
+      game,
+      {
+        ...start,
+        app,
+        plugins,
+        loadAllScenes: true,
+      },
+      launch,
+    );
   return {
     run: ({
       steps,
@@ -107,16 +92,13 @@ export function headlessGame(
       readonly steps: number;
       readonly options: AppOptions;
       readonly record: boolean;
-    }): Effect.Effect<
-      { steps: number; hash: number; recording?: Uint8Array },
-      unknown,
-      Scope.Scope | Platform
-    > =>
+    }): Effect.Effect<RunResult & { recording?: Uint8Array }, unknown, Scope.Scope | Platform> =>
       Effect.gen(function* () {
         const recorder = record ? createRecorder({ inputs: game.inputs, ...hashes }) : undefined;
         const { app } = yield* open(options, recorder ? [recorder.plugin] : []);
+        const initialHash = app.world.stateHash();
         app.stepN(steps);
-        const result = { steps: app.stepIndex, hash: app.world.stateHash() };
+        const result = { steps: app.stepIndex, hash: app.world.stateHash(), initialHash, launch };
         return recorder ? { ...result, recording: recordingToBytes(recorder.recording()) } : result;
       }),
     syncTest: ({
@@ -127,11 +109,7 @@ export function headlessGame(
       readonly steps: number;
       readonly depth: number;
       readonly options: AppOptions;
-    }): Effect.Effect<
-      { steps: number; hash: number; fault?: string },
-      unknown,
-      Scope.Scope | Platform
-    > =>
+    }): Effect.Effect<RunResult & { fault?: string }, unknown, Scope.Scope | Platform> =>
       Effect.gen(function* () {
         const { app } = yield* open({ ...options, rollback: true }, []);
         let input: SyncTestOptions["input"];
@@ -144,7 +122,7 @@ export function headlessGame(
               ),
             );
           }
-          if (game.inputs.length > 0) app.setStepHookEnabled("input.sample", false);
+          if (app.stepHookEnabled("input.sample")) app.setStepHookEnabled("input.sample", false);
           input = (app, step) => {
             if (callback(app, step) !== undefined) {
               throw new Error(
@@ -153,15 +131,18 @@ export function headlessGame(
             }
           };
         }
+        const initialHash = app.world.stateHash();
         const fault = syncTest(app, { steps, depth, ...(input && { input }) });
-        const result = { steps: app.stepIndex, hash: app.world.stateHash() };
+        const result = { steps: app.stepIndex, hash: app.world.stateHash(), initialHash, launch };
         return fault ? { ...result, fault: formatSyncFault(fault) } : result;
       }),
     replay: ({
       bytes,
+      inspection,
     }: {
       readonly bytes: Uint8Array;
-    }): Effect.Effect<{ diverged: boolean; summary: string }, unknown, Scope.Scope | Platform> =>
+      readonly inspection?: InspectionRequest;
+    }): Effect.Effect<PlaybackResult, unknown, Scope.Scope | Platform> =>
       Effect.gen(function* () {
         if (subpackages.length > 0) {
           const platform = yield* Platform;
@@ -169,16 +150,41 @@ export function headlessGame(
             yield* platform.loadSubpackage(name);
           }
         }
-        const report = isReport(bytes) ? reportFromBytes(bytes) : undefined;
-        const recording = report ? report.recording : recordingFromBytes(bytes);
-        const { seed, stepRate } = recording;
-        const { app } = yield* open({ seed, stepRate }, [replayPlugin]);
-        return executeReplay(
-          app,
-          game,
-          report ? { kind: "report", report } : { kind: "recording", recording },
-          hashes,
-        );
+        const parsed = readReplaySource(bytes);
+        const bundle = parsed.kind === "repro" ? parsed.bundle : undefined;
+        const { seed, stepRate } = parsed.recording;
+        let active: App | undefined;
+        const services = createReproServices(bundle, () => active?.stepIndex ?? 0);
+        const sandbox = wrapPlatformWithSandbox(yield* Platform, {
+          ...services,
+          fileStore: createSandboxFileStore(),
+        });
+        const { app } = yield* open(
+          { seed, stepRate, ...(bundle && { defaultPlugins: [savesPlugin({ sandbox: true })] }) },
+          [replayPlugin],
+        ).pipe(Effect.provideService(Platform, sandbox.platform));
+        active = app;
+        app.sandbox.register(sandbox.storage);
+        app.sandbox.register(services.participant);
+        const options = {
+          launch,
+          storage: sandbox.storage,
+          serviceGap: services.gap,
+          ...(registry && { registry }),
+          ...(game.resolveAsset && { resolveAsset: game.resolveAsset(app) }),
+        };
+        if (inspection) {
+          return yield* inspectReplay(
+            app,
+            game,
+            parsed,
+            hashes,
+            options,
+            inspection,
+            sandbox.platform.name,
+          );
+        }
+        return verifyReproduction(app, game, parsed, hashes, options);
       }),
     bakeNavigation: ({
       scenes,

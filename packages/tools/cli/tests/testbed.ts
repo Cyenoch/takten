@@ -1,4 +1,5 @@
 import { constants, cpSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import { BuildServiceKey, buildTools, startDevServer, type DevServerOptions } from "@takten/build";
@@ -32,6 +33,15 @@ export async function openTestTools(project: string) {
       const live = await Effect.runPromise(serveSession(host, options));
       return {
         ...live,
+        get documents() {
+          return live.documents;
+        },
+        get authoring() {
+          return live.authoring;
+        },
+        get project() {
+          return live.project;
+        },
         stop: () => Effect.runPromise(live.stop()),
       };
     },
@@ -64,9 +74,14 @@ export async function engineIn(cwd: string, ...args: string[]) {
   return finish(Bun.spawn([join(import.meta.dir, "../src/main.ts"), ...args], { cwd, ...PIPES }));
 }
 
-/** What `takten new` makes, without a process of its own: for the tests of what comes after. */
+/** CLI command fixtures edit a local player and often replace the entry module entirely. */
 async function scaffoldBlank(root: string): Promise<string> {
   await createProject(root, "blank");
+  const prefab = join(root, "prefabs/player.prefab");
+  const { entities } = await Bun.file(prefab).json();
+  await Bun.write(join(root, SCENE), JSON.stringify({ entities }, null, 2) + "\n");
+  await rm(prefab);
+  await Bun.write(join(root, "takten.json"), JSON.stringify({ name: basename(root) }));
   const scope = Scope.makeUnsafe();
   try {
     await Effect.runPromise(
@@ -175,14 +190,14 @@ export const createLamp = (entity: string) => ({
 });
 
 /** The official client, connected to `takten mcp`. `errors` gets what it could not understand. */
-export async function connectAgent(project: string) {
+export async function connectAgent(project: string, ...flags: string[]) {
   const client = new Client({ name: "test", version: "1.0.0" });
   const errors: unknown[] = [];
   client.onerror = (error) => errors.push(error);
   await client.connect(
     new StdioClientTransport({
       command: join(import.meta.dir, "../src/main.ts"),
-      args: ["mcp", project],
+      args: ["mcp", project, ...flags],
       env: process.env as Record<string, string>,
       stderr: "ignore",
     }),

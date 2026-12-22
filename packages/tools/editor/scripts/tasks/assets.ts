@@ -291,7 +291,7 @@ export function tasks(person: Person): readonly Task[] {
         const hint = t.assets.undoHintPlaying;
         await until("a notice says how to undo it", async () => (await notices()).includes(hint));
 
-        const steps = async () => Number(/\/ (\d+) steps/.exec(await textOf("header"))?.[1]);
+        const steps = async () => Number((await textOf("[data-play-steps]")).split("/")[1]);
         const before = await steps();
         await until("the game goes on", async () => (await steps()) > before);
         // That is a step of the game, which goes back to the picture from before.

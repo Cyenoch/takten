@@ -59,7 +59,7 @@ test("a page has what the code says about a component, and the index links every
     "- `heat`: number from 0 to 90. Default: `20`. Degrees above the room, not `kelvin`.",
   );
   expect(ember).toContain(
-    '### Burn time\n\n- `life` (Steps left): integer from 0 to 255 in steps. Default: `60`. Only has an effect if `kind` is `"hard"`. Only systems write it. Steps until it is ash.',
+    '### Burn time\n\n- `life` (Steps left): integer from 0 to 255 in steps. Default: `60`. Only has an effect if `kind` is `"hard"`. System state. Read only. Steps until it is ash.',
   );
 
   expect(ember).toContain('- `kind`: one of `"brown"`, `"hard"` (Anthracite). Default: `"brown"`.');

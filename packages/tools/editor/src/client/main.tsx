@@ -40,7 +40,7 @@ import { ComponentsPanel } from "./panels/components";
 import { EntitiesPanel } from "./panels/entities";
 import { HistoryPanel } from "./panels/history";
 import { hasNoProblems, ProblemsBadge, ProblemsPanel } from "./panels/problems";
-import { createPlayServicePlugin, playPlugin, PlayServiceKey } from "./play/plugin";
+import { createPlayServicePlugin, PlayInspector, playPlugin, PlayServiceKey } from "./play/plugin";
 import { loadProjectEditorPlugins } from "./projectPlugins";
 import { plugins } from "../plugins";
 import { closeEditorScope, openScopedEditor } from "./runtime";
@@ -105,6 +105,7 @@ export const createDocumentPlugin = (
   codeBridge: CodeLspBridge,
   nav: NavigationController | null = null,
   shortcutGuide: ShortcutGuideStore = createShortcutGuide(),
+  playControls?: React.ReactNode,
 ) =>
   definePlugin({
     name: "editor-documents",
@@ -181,7 +182,7 @@ export const createDocumentPlugin = (
               ownScroll: true,
               when: showComponents,
               empty: () => !showComponents(),
-              render: ComponentsPanel,
+              render: () => <ComponentsPanel playControls={playControls} />,
             },
             owner,
           );
@@ -385,6 +386,18 @@ export const createDocumentPlugin = (
               shortcut: "Mod+K",
               hidden: true,
               run: () => commandDialog.toggleCommand(),
+            },
+            owner,
+          );
+          yield* editor.action(
+            {
+              id: "project.authoringScript",
+              title: "Preview Authoring Script",
+              icon: "code",
+              async run() {
+                await codeBridge.refreshTree();
+                editor.scriptDialog.set({ open: true });
+              },
             },
             owner,
           );
@@ -629,6 +642,8 @@ export function createEditorCloseTabOrDiffHandler(
 export async function startEditor(modules: ProjectModules): Promise<void> {
   document.title = t.app.title(modules.name);
   const root = document.getElementById("editor") as HTMLElement;
+  const status = document.getElementById("loading-status");
+  if (status) status.textContent = "Connecting to project…";
 
   // The calls of the logger itself would fill the usual ten.
   Error.stackTraceLimit = 40;
@@ -723,6 +738,7 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
       if (liveCodeReferences.state.snapshot !== null) {
         editor.codeRefSnapshot.set({ current: liveCodeReferences.state.snapshot });
       }
+      if (status) status.textContent = "Preparing workspace…";
       yield* Effect.promise(() => editor.refreshContentState());
       yield* scopedStop(() =>
         remember(sessionStorage, KEY.ui, editor.ui, ["file", "selection", "folds"]),
@@ -749,28 +765,6 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
       yield* scopedStop(() => uiPreviewModeStore.subscribe(() => editor.workspace.look()));
       yield* scopedStop(() => bindEditorTasks(editor.tasks, { editor, shell }));
       yield* scopedStop(() => editor.tasks.subscribe(() => editor.workspace.look()));
-      let initializedDefaultDocument = false;
-      yield* scopedStop(() =>
-        connection.subscribe(() => {
-          if (connection.state.connection !== "open") return;
-          editor.syncOpenDocuments();
-          if (initializedDefaultDocument) return;
-          initializedDefaultDocument = true;
-          const { documents } = connection.state;
-          if (editor.ui.state.file !== null && editor.canOpen(editor.ui.state.file)) return;
-          const restored = editor.ui.state.openTabs.find((path) => editor.canOpen(path));
-          if (restored !== undefined) {
-            editor.open(restored, { recordHistory: false });
-            return;
-          }
-          const start = connection.state.startScene || editor.project.startScene;
-          const first =
-            start !== "" && documents.has(start)
-              ? start
-              : [...documents.keys()].find((path) => path.endsWith(".scene"));
-          if (first !== undefined) editor.open(first, { recordHistory: false });
-        }),
-      );
       const commandDialog = createCommandDialogStore();
       const frecency = createFrecencyStore({
         storage: localStorage,
@@ -788,7 +782,15 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
       const play = Option.getOrThrow(yield* host.getService(PlayServiceKey));
       yield* scopedStop(() => remember(sessionStorage, KEY.edits, play.edits, ["list"]));
       yield* host.loadAll([
-        { plugin: createDocumentPlugin(commandDialog, codeBridge, nav, shortcutGuide) },
+        {
+          plugin: createDocumentPlugin(
+            commandDialog,
+            codeBridge,
+            nav,
+            shortcutGuide,
+            <PlayInspector play={play} />,
+          ),
+        },
         { plugin: createNavigationPlugin(nav) },
         { plugin: createConsolePlugin(consoleLog) },
         { plugin: createViewportPlugin(consoleLog) },
@@ -805,7 +807,26 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
         });
       }
 
-      editor.syncOpenDocuments();
+      let initializedDefaultDocument = false;
+      const syncDocuments = () => {
+        if (connection.state.connection !== "open") return;
+        editor.syncOpenDocuments();
+        if (initializedDefaultDocument) return;
+        initializedDefaultDocument = true;
+        const { documents } = connection.state;
+        if (editor.ui.state.file !== null && editor.canOpen(editor.ui.state.file)) return;
+        const restored = editor.ui.state.openTabs.find((path) => editor.canOpen(path));
+        const start = connection.state.startScene || editor.project.startScene;
+        const first =
+          restored ??
+          (documents.has(start)
+            ? start
+            : [...documents.keys()].find((path) => path.endsWith(".scene")));
+        if (first !== undefined) editor.open(first, { recordHistory: false });
+      };
+      yield* scopedStop(() => connection.subscribe(syncDocuments));
+      // The session hello can arrive while project content and plugins are loading.
+      syncDocuments();
       editor.workspace.rejoin();
 
       const computeDesktopMenuState = (): DesktopMenuState => {
@@ -819,6 +840,8 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
           "edit.redo": isActionEnabled("redo"),
           "navigate.back": nav.store.state.canGoBack,
           "navigate.forward": nav.store.state.canGoForward,
+          "play.pause": isActionEnabled("play.pause"),
+          "play.step": isActionEnabled("play.step"),
         };
       };
 
@@ -849,6 +872,20 @@ export async function startEditor(modules: ProjectModules): Promise<void> {
       yield* scopedStop(() => editor.ui.subscribe(() => desktopBridge.syncMenu()));
       yield* scopedStop(() => connection.subscribe(() => desktopBridge.syncMenu()));
       yield* scopedStop(() => editor.unfinished.subscribe(() => desktopBridge.syncMenu()));
+      yield* scopedStop(() => {
+        let stop: (() => void) | undefined;
+        const subscribeRun = () => {
+          stop?.();
+          stop = play.state.state.run?.state.subscribe(() => desktopBridge.syncMenu());
+          desktopBridge.syncMenu();
+        };
+        subscribeRun();
+        const unsubscribe = play.state.subscribe(subscribeRun);
+        return () => {
+          unsubscribe();
+          stop?.();
+        };
+      });
       yield* scopedStop(() => editor.running.subscribe(() => desktopBridge.syncMenu()));
       yield* scopedStop(() => codeStore.subscribe(() => desktopBridge.syncMenu()));
       yield* scopedStop(() => nav.store.subscribe(() => desktopBridge.syncMenu()));

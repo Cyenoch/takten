@@ -93,6 +93,7 @@ export function tileActions(
 ): Effect.Effect<void, DuplicateRegistrationError | EditorRegistrationError, Scope.Scope> {
   return Effect.gen(function* () {
     const words = t.tilemap;
+    const needsLayer = () => (selectedTarget(editor) ? null : words.selectEditable);
     for (const { id, shortcut, icon } of MODES) {
       yield* editor.action(
         {
@@ -101,6 +102,7 @@ export function tileActions(
           title: words.mode[id],
           shortcut,
           tool: TOOL,
+          blocked: needsLayer,
           run: () => state.set({ mode: id }),
         },
         owner,
@@ -114,6 +116,7 @@ export function tileActions(
           title: words[id],
           shortcut,
           tool: TOOL,
+          blocked: needsLayer,
           run: () => turnBrush(state, by),
         },
         owner,
@@ -126,6 +129,7 @@ export function tileActions(
         title: words.erase,
         shortcut: ERASER.shortcut,
         tool: TOOL,
+        blocked: needsLayer,
         run: () => toggleErase(state),
       },
       owner,
@@ -184,7 +188,7 @@ export function tileActions(
         title: words.paste,
         shortcut: "Mod+V",
         tool: TOOL,
-        blocked: () => (state.state.clipboard ? null : t.blocked.copied),
+        blocked: () => (state.state.clipboard ? needsLayer() : t.blocked.copied),
         // The pasted tiles are on the pointer, like any other brush.
         run: () =>
           state.set({

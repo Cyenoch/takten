@@ -1,6 +1,6 @@
 import { readerKind } from "@takten/commands";
 import { TextureWrap } from "@takten/render";
-import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import { defineBuiltinAuthoring, definePreset, migrateListCounts } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
 import { readMesh, readOutline } from "./assets";
@@ -58,6 +58,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       Polygon2D,
       {
+        version: 2,
+        migrations: { 1: migrateListCounts },
         title: { "zh-CN": "多边形" },
         fields: {
           ...draw,
@@ -86,6 +88,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       Line2D,
       {
+        version: 2,
+        migrations: { 1: migrateListCounts },
         title: { "zh-CN": "线条" },
         fields: {
           ...draw,
@@ -196,10 +200,7 @@ export const authoring = defineBuiltinAuthoring({
       category: "shapes",
       components: [
         [Transform2D, {}],
-        [
-          Polygon2D,
-          { pointCount: 3, points: { p0x: 0, p0y: -32, p1x: 32, p1y: 32, p2x: -32, p2y: 32 } },
-        ],
+        [Polygon2D, { points: { p0x: 0, p0y: -32, p1x: 32, p1y: 32, p2x: -32, p2y: 32 } }],
       ],
     }),
     definePreset({
@@ -208,7 +209,7 @@ export const authoring = defineBuiltinAuthoring({
       category: "shapes",
       components: [
         [Transform2D, {}],
-        [Line2D, { pointCount: 2, points: { p0x: -50, p0y: 0, p1x: 50, p1y: 0 } }],
+        [Line2D, { points: { p0x: -50, p0y: 0, p1x: 50, p1y: 0 } }],
       ],
     }),
     definePreset({

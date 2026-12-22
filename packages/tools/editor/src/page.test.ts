@@ -3,13 +3,14 @@ import { chmodSync } from "node:fs";
 import { copyFile, cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { runInNewContext } from "node:vm";
 import { hashCode } from "@takten/build";
 import { findSession } from "@takten/session";
 import { ENGINE_ROOT, openWebView, type Problem } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { refuseImport } from "../../media/tests/refusedImport";
-import type { PageAction } from "@takten/session/desktop-protocol";
+import { decodeLockedPageHostMessage, type PageAction } from "@takten/session/desktop-protocol";
 import { codeWsProtocols } from "./authGuard";
 import type { EditorContentStateResponse } from "./contentTypes";
 import { buildEditorCsp, bundleScriptDigest } from "./page";
@@ -99,7 +100,8 @@ test("a project with a refused import opens, and the page knows the place until 
     const { name, input } = show(1);
     await client.run(name, input);
     expect(refused).toHaveLength(1);
-    await client.request({ type: "save" });
+    const review = await client.request({ type: "list" });
+    await client.request({ type: "save", files: [file], expectedRevision: review.revision });
     await until(() => refused?.length === 0);
     expect(Object.keys((await clip()).tracks["Sprite.texture"].keys)).toEqual(["0", "0.1"]);
   } finally {
@@ -627,6 +629,126 @@ const CLICK_HELPER = `(() => {
   return true;
 })()`;
 
+test("Editor script preview and apply share the live project revision and the user's undo step", async () => {
+  const project = join(root, "script-plan");
+  const script = "scripts/place-lamps.author.ts";
+  await cp(resolve(ENGINE_ROOT, "../examples/lampwright"), project, {
+    recursive: true,
+    filter: (src) =>
+      !src.includes("/node_modules") && !src.includes("/.takten") && !src.includes("/dist"),
+  });
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const observer = await env.openSession();
+  await using view = await openWebView({ width: 1280, height: 800 });
+  try {
+    await view.navigate(`${url}#${token}`);
+    await waitInView(view, `document.querySelectorAll("[role=tab]").length >= 2`);
+    await view.evaluate(CLICK_HELPER);
+    const mac = process.platform === "darwin";
+    await view.evaluate(
+      `document.dispatchEvent(new KeyboardEvent("keydown",{key:"k",metaKey:${mac},ctrlKey:${!mac},bubbles:true}))`,
+    );
+    await waitInView(view, `Boolean(document.querySelector('[role=dialog] input'))`);
+    await view.evaluate(`(() => {
+      const input = document.querySelector('[role=dialog] input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"Preview Authoring Script");
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+      return true;
+    })()`);
+    await waitInView(
+      view,
+      `[...document.querySelectorAll('[role=dialog] [role=option]')].some(el=>el.textContent.includes("Authoring Script"))`,
+    );
+    await view.evaluate(
+      `document.querySelector('[role=dialog] input').dispatchEvent(new KeyboardEvent("keydown", {key:"Enter",bubbles:true}))`,
+    );
+    await waitInView(view, `window.__clickByLabel("Preview","[role=dialog]")`);
+    await waitInView(view, `window.__hasVisibleLabel("Apply","[role=dialog]")`);
+    const review = await observer.client.request({
+      type: "scriptPreview",
+      input: { script, seed: 0, args: {}, replace: [] },
+    });
+    expect(
+      await view.evaluate(`(() => {
+      const dialog = document.querySelector('[role=dialog]');
+      return dialog.scrollWidth <= dialog.clientWidth && dialog.scrollHeight <= dialog.clientHeight;
+    })()`),
+    ).toBe(true);
+    expect(await view.evaluate(`document.querySelector('[role=dialog] pre').textContent`)).toBe(
+      JSON.stringify(review, null, 2),
+    );
+    expect(observer.client.state.history).toHaveLength(0);
+    await view.evaluate(`window.__clickByLabel("Apply","[role=dialog]")`);
+    await waitInView(view, `window.__hasVisibleLabel("Done","[role=dialog]")`);
+    expect(observer.client.state.history).toHaveLength(1);
+    expect(observer.client.state.history[0]?.source).toMatch(/^user:/);
+    expect(observer.client.state.documents.get("scenes/cellar.scene")?.entities).toMatchObject({
+      "hall-lamp-12": { parent: "hall-lamp-1", prefab: "prefabs/lamp" },
+    });
+  } finally {
+    observer.close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("the orchard stays generated until the reviewed crop is converted and undo restores its generator", async () => {
+  const project = join(root, "orchard-crop");
+  await copyMapmaker(project);
+  await Bun.write(
+    join(project, "takten.json"),
+    JSON.stringify({
+      name: "mapmaker",
+      startScene: "scenes/orchard.scene",
+    }),
+  );
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  const observer = await env.openSession();
+  await using view = await openWebView({ width: 1440, height: 960 });
+  try {
+    const file = "assets/orchard.tilemap.json";
+    const map = () => observer.client.state.data.get(file);
+    const initial = map();
+    await view.navigate(`${url}#${token}`);
+    await waitInView(view, 'document.querySelectorAll("[role=tab]").length >= 2');
+    await view.evaluate(CLICK_HELPER);
+    await waitInView(view, 'window.__clickByLabel("grove")');
+    await waitInView(view, 'window.__clickByLabel("Tiles")');
+    await waitInView(view, 'window.__clickByLabel("Preview crop")');
+    await waitInView(view, 'window.__hasVisibleLabel("Convert crop to editable tiles")');
+    expect(await view.evaluate('window.__hasVisibleLabel("Erase")')).toBe(false);
+    expect(observer.client.state.history).toHaveLength(0);
+    await view.evaluate('window.__clickByLabel("Convert crop to editable tiles")');
+    await waitInView(view, 'window.__hasVisibleLabel("Erase")');
+    const converted = map();
+    expect(converted).not.toHaveProperty("generator");
+    expect(observer.client.state.history).toHaveLength(1);
+    await observer.client.request({
+      type: "edit",
+      label: "paint",
+      expectedRevision: (await observer.client.request({ type: "list" })).revision,
+      commands: [
+        {
+          name: "tilemap.paint",
+          input: { file, layer: "grove", rows: [{ x: 0, y: 0, tiles: "." }] },
+        },
+      ],
+    });
+    expect(map()).not.toEqual(converted);
+    await observer.client.request({ type: "undo" });
+    expect(map()).toEqual(converted);
+    await view.evaluate('window.__clickByLabel("^Undo")');
+    await waitInView(view, 'window.__hasVisibleLabel("Preview crop")');
+    expect(map()).toEqual(initial);
+  } finally {
+    observer.close();
+    await stop?.();
+    await env.dispose();
+  }
+});
+
 test("WFC panel hides Apply and never sends tilemap.paint when the session lacks tilemap commands", async () => {
   const project = join(root, "wfc-no-paint");
   await copyMapmaker(project);
@@ -1092,12 +1214,132 @@ function assertBrandSvgFaviconHtml(html: string, cspHeader: string | null): stri
   return match![1]!;
 }
 
-test("normal, failure, and overview editor HTML pages share the Scheme A vector favicon allowed by CSP", async () => {
+async function openHiddenWorkspace(view: Bun.WebView, url: string, token: string, setup = "") {
+  await view.navigate(url);
+  await waitInView(view, 'typeof globalThis.engineToken?.arrived === "function"');
+  await view.evaluate(`(() => {
+    globalThis.requestAnimationFrame = () => 0;
+    globalThis.handoffs = [];
+    globalThis.__electrobunSendToHost = message => globalThis.handoffs.push(message);
+    ${setup}
+    globalThis.engineToken.arrived(${JSON.stringify(token)});
+  })()`);
+}
+
+test("the hidden workspace draws and fits the first scene before handing off without animation frames", async () => {
+  const project = join(root, "scene-startup");
+  await cp(resolve(ENGINE_ROOT, "../examples/lampwright"), project, {
+    recursive: true,
+    filter: (src) =>
+      !src.includes("/node_modules") && !src.includes("/.takten") && !src.includes("/dist"),
+  });
+  const env = await createEditorTestHost(project);
+  const { url, token, stop } = await openEditor(env.host, 0);
+  try {
+    await using view = await openWebView({ width: 1280, height: 800 });
+    await openHiddenWorkspace(
+      view,
+      url,
+      token,
+      `
+      Object.defineProperty(document, "hidden", { value: true });
+      const fetchAsset = globalThis.fetch;
+      globalThis.floorAttempts = 0;
+      globalThis.fetch = (url, options) => {
+        if (String(url).endsWith("/cellar.png")) return Promise.resolve(new Response(null, { status: 503 }));
+        return fetchAsset(url, options);
+      };
+      const decode = HTMLImageElement.prototype.decode;
+      HTMLImageElement.prototype.decode = async function () {
+        if (this.src.endsWith("/cellar.png")) {
+          if (++globalThis.floorAttempts === 1) throw new Error("Temporary image failure");
+          await new Promise(resolve => { globalThis.releaseFloor = resolve; });
+        }
+        return decode.call(this);
+      };
+      globalThis.zoom = () => document.querySelector('main [aria-label^="Zoom "][aria-label$="%"]')?.textContent;
+      globalThis.__electrobunSendToHost = message => globalThis.handoffs.push({ message, zoom: globalThis.zoom() });
+    `,
+    );
+    await waitInView(view, 'typeof globalThis.releaseFloor === "function"');
+    expect(await view.evaluate("globalThis.floorAttempts")).toBe(2);
+    expect(await view.evaluate("globalThis.handoffs")).toEqual([]);
+    expect(await view.evaluate('!!document.getElementById("editor-loading")')).toBe(true);
+    await view.evaluate("globalThis.releaseFloor()");
+    await waitInView(view, "globalThis.handoffs.length");
+    expect(await view.evaluate('!!document.getElementById("editor-loading")')).toBe(false);
+    const mac = process.platform === "darwin";
+    await view.evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "0", metaKey: ${mac}, ctrlKey: ${!mac}, bubbles: true
+    }))`);
+    await waitInView(view, 'globalThis.zoom() === "100%"');
+    await view.evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "F", shiftKey: true, bubbles: true
+    }))`);
+    const fitted = await waitInView(view, 'globalThis.zoom() !== "100%" && globalThis.zoom()');
+    expect(await view.evaluate("globalThis.handoffs")).toEqual([
+      { message: { _tag: "WorkspaceReady" }, zoom: fitted },
+    ]);
+  } finally {
+    await stop?.();
+    await env.dispose();
+  }
+});
+
+test("empty projects and data repair hand off without a scene or animation frames", async () => {
+  for (const repair of [false, true]) {
+    const name = repair ? "repair-startup" : "empty-startup";
+    const project = join(root, name);
+    const i18n = repair ? { dir: "locales", source: "en", locales: [] } : undefined;
+    const startScene = { id: "title" };
+    await Bun.write(join(project, "takten.json"), JSON.stringify({ name, i18n, startScene }));
+    await Bun.write(
+      join(project, "src/main.ts"),
+      `${FILES["src/main.ts"]}
+import { defineScene } from "@takten/scene/runtime";
+export const scenes = [defineScene({ id: "title" })];`,
+    );
+    await Bun.write(join(project, "src/authoring.ts"), FILES["src/authoring.ts"]);
+    if (repair) await Bun.write(join(project, "locales/en.messages"), "{");
+    const env = await createEditorTestHost(project);
+    const { url, token, stop } = await openEditor(env.host, 0);
+    try {
+      await using view = await openWebView({ width: 800, height: 600 });
+      await openHiddenWorkspace(view, url, token);
+      await waitInView(view, "globalThis.handoffs.length");
+      expect(await view.evaluate("globalThis.handoffs")).toEqual([{ _tag: "WorkspaceReady" }]);
+      expect(
+        await view.evaluate(
+          '!!document.querySelector("#editor > *") && !document.getElementById("editor-loading")',
+        ),
+      ).toBe(true);
+      expect(await view.evaluate("document.title")).toContain(
+        repair ? "Data Repair Mode" : "Editor",
+      );
+    } finally {
+      await stop?.();
+      await env.dispose();
+    }
+  }
+});
+
+test("the editor keeps its branded opening page until the workspace or an error is visible", async () => {
   const overviewHref = assertBrandSvgFaviconHtml(OVERVIEW_HTML, null);
   const normalProject = join(root, "favicon-normal");
   for (const [path, text] of Object.entries({
     ...FILES,
     "takten.json": JSON.stringify({ name: "favicon-normal" }),
+    "src/main.ts": `${FILES["src/main.ts"]}
+if (typeof document !== "undefined") {
+  globalThis.requestAnimationFrame = () => 0;
+  globalThis.handoffs = [];
+  globalThis.__electrobunSendToHost = message => globalThis.handoffs.push({
+    message,
+    workspace: !!document.querySelector("#editor main"),
+    error: !!document.querySelector("#loading-status[role=alert]"),
+  });
+  if (location.search === "?startup-error") throw new Error("Cannot initialize the project");
+}`,
   })) {
     await Bun.write(join(normalProject, path), text);
   }
@@ -1107,11 +1349,64 @@ test("normal, failure, and overview editor HTML pages share the Scheme A vector 
   try {
     const res = await fetch(new URL(normalOpened.url).origin);
     expect(res.status).toBe(200);
-    normalHref = assertBrandSvgFaviconHtml(
-      await res.text(),
-      res.headers.get("content-security-policy"),
-    );
+    const html = await res.text();
+    normalHref = assertBrandSvgFaviconHtml(html, res.headers.get("content-security-policy"));
     expect(normalHref).toBe(overviewHref);
+    expect(html).toContain("<title>favicon-normal</title>");
+    expect(html).toContain('role="status"');
+    expect(html).toContain("Loading editor…");
+    await using view = await openWebView({ width: 800, height: 600 });
+    await view.navigate(normalOpened.url);
+    // Hold the desktop token until the client is running, then observe every DOM handoff.
+    await waitInView(view, 'typeof globalThis.engineToken?.arrived === "function"');
+    expect(await view.evaluate("document.title")).toBe("favicon-normal - Editor");
+    expect(await view.evaluate("globalThis.handoffs")).toEqual([]);
+    expect(
+      await view.evaluate(`(() => {
+      const status = document.querySelector('[role="status"]');
+      const root = document.getElementById("editor");
+      const controls = document.querySelector('[aria-label="Window controls"]');
+      const commands = [];
+      globalThis.__taktenWindowControl = action => commands.push(action);
+      dispatchEvent(new CustomEvent("takten:window-chrome", {
+        detail: { windowControls: "custom-right", maximized: true }
+      }));
+      if (controls.hidden) return false;
+      for (const label of ["Minimize", "Restore", "Close"]) {
+        controls.querySelector('[aria-label="' + label + '"]').click();
+      }
+      delete globalThis.__taktenWindowControl;
+      if (commands.join(",") !== "minimize,toggleMaximize,close") return false;
+      globalThis.blankDuringStartup = false;
+      const observer = new MutationObserver(() => {
+        if (!status.isConnected) {
+          globalThis.blankDuringStartup = !root.querySelector("main");
+          observer.disconnect();
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      return status.textContent === "Connecting to project…" && status.getBoundingClientRect().height > 0 &&
+        document.body.innerText.includes("Takten") && document.body.innerText.includes("favicon-normal");
+    })()`),
+    ).toBe(true);
+    await view.evaluate(`globalThis.engineToken.arrived(${JSON.stringify(normalOpened.token)})`);
+    await waitInView(view, "globalThis.handoffs.length");
+    const message = { _tag: "WorkspaceReady" };
+    expect(await view.evaluate("globalThis.handoffs")).toEqual([
+      { message, workspace: true, error: false },
+    ]);
+    expect(decodeLockedPageHostMessage(message)._tag).toBe("Success");
+    expect(decodeLockedPageHostMessage({ ...message, extra: true })._tag).toBe("Failure");
+    expect(await view.evaluate("globalThis.blankDuringStartup")).toBe(false);
+    expect(await view.evaluate('document.getElementById("loading-titlebar") === null')).toBe(true);
+    await view.navigate(`${normalOpened.url}?startup-error`);
+    expect(
+      await waitInView(view, 'document.querySelector("[role=alert]")?.textContent', 2000),
+    ).toContain("Cannot initialize the project");
+    expect(await view.evaluate('document.querySelector("#loading-reload")?.hidden')).toBe(false);
+    expect(await view.evaluate("globalThis.handoffs")).toEqual([
+      { message, workspace: false, error: true },
+    ]);
   } finally {
     await normalOpened.stop?.();
     await normalEnv.dispose();
@@ -1130,11 +1425,20 @@ test("normal, failure, and overview editor HTML pages share the Scheme A vector 
   try {
     const res = await fetch(new URL(brokenOpened.url).origin);
     expect(res.status).toBe(500);
-    const failureHref = assertBrandSvgFaviconHtml(
-      await res.text(),
-      res.headers.get("content-security-policy"),
-    );
+    const html = await res.text();
+    const failureHref = assertBrandSvgFaviconHtml(html, res.headers.get("content-security-policy"));
     expect(failureHref).toBe(normalHref);
+    expect(html).toContain("<title>Build failed</title>");
+    expect(html).toContain('id="failure-message"');
+    expect(html).not.toContain('role="status"');
+    const script = await fetch(new URL("/_editor/failure.js", brokenOpened.url));
+    const handoffs: unknown[] = [];
+    runInNewContext(await script.text(), {
+      location: { hash: "" },
+      sessionStorage: { getItem: () => null },
+      __electrobunSendToHost: (message: unknown) => handoffs.push(message),
+    });
+    expect(handoffs).toEqual([{ _tag: "WorkspaceReady" }]);
   } finally {
     await brokenOpened.stop?.();
     await brokenEnv.dispose();
@@ -1574,7 +1878,12 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
     expect(assetMsgOnPending["clearError"]).toBeUndefined();
 
     messages.length = 0;
-    await client.request({ type: "save" });
+    const review = await client.request({ type: "list" });
+    await client.request({
+      type: "save",
+      files: ["scenes/main.scene"],
+      expectedRevision: review.revision,
+    });
     await until(() => messages.some((m) => m["raw"] === "reload"));
 
     // 3. Managed i18n edit (`needsCodeHashCheck === true`) verifies code hash and sends `clearError: true`.

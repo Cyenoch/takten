@@ -3,12 +3,17 @@ import { Platform, type PlatformApi } from "@takten/platform";
 import { createRecorder, recordingToBytes } from "@takten/replay";
 import { Effect, type Scope } from "effect";
 
-import { createGameApp, type GameModule, type StartOptions } from "./createGameApp";
+import {
+  createGameApp,
+  resolveGameLaunch,
+  type GameModule,
+  type StartOptions,
+} from "./createGameApp";
 import { goOnWith, hotPage, keptRun } from "./hotReload";
 import { play } from "./play";
 import type { Start } from "./start/start";
 import { startBehindScreen } from "./startGame";
-import type { RunHashes } from "./runHashes";
+import { withLaunch, type RunHashes } from "./runHashes";
 
 export { withFreshPictures } from "./hotReload";
 
@@ -36,18 +41,24 @@ export const runDev = Effect.fn("Dev.run")(function* (
     return yield* play(game, start, hashes, seed === null ? undefined : Number(seed));
   }
   const platform = yield* Platform;
+  const launch = resolveGameLaunch(game, start);
+  hashes = withLaunch(hashes, launch);
   const kept = keptRun(hashes);
   const recorder = createRecorder({ inputs: game.inputs, ...hashes });
-  const app = yield* startBehindScreen(start.startScene, screen, (on) =>
+  const app = yield* startBehindScreen(screen, (on) =>
     Effect.gen(function* () {
-      const created = yield* createGameApp(game, {
-        ...start,
-        ...on,
-        app: kept ? { seed: kept.seed } : seed === null ? {} : { seed: Number(seed) },
-        plugins: [recorder.plugin],
-        // Nothing waits for them between the steps of the replay.
-        loadAllScenes: kept !== undefined,
-      });
+      const created = yield* createGameApp(
+        game,
+        {
+          ...start,
+          ...on,
+          app: kept ? { seed: kept.seed } : seed === null ? {} : { seed: Number(seed) },
+          plugins: [recorder.plugin],
+          // Nothing waits for them between the steps of the replay.
+          loadAllScenes: kept !== undefined,
+        },
+        launch,
+      );
       if (kept) yield* goOnWith(kept, created.app, game, hashes);
       return created;
     }),

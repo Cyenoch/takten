@@ -1,5 +1,5 @@
 import { Assets } from "@takten/assets";
-import type { AppBuilder, Capabilities } from "@takten/core";
+import { CurrentApp, type AppBuilder, type Capabilities } from "@takten/core";
 import { Context, Effect, Layer, type Scope } from "effect";
 
 import type { BusLayout } from "./buses";
@@ -50,6 +50,7 @@ export function provideAudio<BA extends AppBuilder<any, any>, E, R>(
           new SoundTable(assets, sounds, groups),
           levels,
           maxVoices,
+          (yield* CurrentApp).isEditorPreview,
         );
         yield* Effect.addFinalizer(() => Effect.sync(() => mixer.dispose()));
         return mixer;

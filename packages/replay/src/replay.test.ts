@@ -110,6 +110,52 @@ function record(recorderFirst = false): { recording: Recording; hashes: number[]
 
 const same = { inputs: [Input], contentHash: CONTENT, codeHash: CODE };
 
+test("a missing explicit sampler on the reference leaves both Apps' live input intact", () => {
+  const { recording } = record();
+  const app = game();
+  const reference = game();
+  app.registerStepHook("custom.sample", () => {});
+  expect(
+    () =>
+      new ReplayPlayer(app, recording, {
+        ...same,
+        reference,
+        inputHooks: ["input.sample", "custom.sample"],
+      }),
+  ).toThrow(/no step hook named "custom.sample"/);
+  for (const target of [app, reference]) {
+    target.step();
+    expect(target.world.rawResource(Input)[0]).toBe(1);
+  }
+});
+
+test("overlapping players and failed setup release only their own input suspensions", () => {
+  const { recording } = record();
+  const app = game();
+  const reference = game();
+  reference.setStepHookEnabled("input.sample", false);
+  expect(reference.stepHookEnabled("scenes.sample")).toBeUndefined();
+  expect(
+    () =>
+      new ReplayPlayer(app, recording, {
+        ...same,
+        reference: game({ speed: IntSpeed }),
+      }),
+  ).toThrow(/LAYOUT_MISMATCH/);
+  expect(app.stepHookEnabled("input.sample")).toBe(true);
+
+  const first = new ReplayPlayer(app, recording, { ...same, reference });
+  const replacement = new ReplayPlayer(app, recording, { ...same, reference });
+  first.dispose();
+  first.dispose();
+  expect(app.stepHookEnabled("input.sample")).toBe(false);
+  expect(reference.stepHookEnabled("input.sample")).toBe(false);
+  replacement.dispose();
+  for (const target of [app, reference]) target.step();
+  expect(app.world.rawResource(Input)[0]).toBe(1);
+  expect(reference.world.rawResource(Input)[0]).toBe(0);
+});
+
 test("a recording holds the hash after every step and replays without live input", () => {
   for (const recorderFirst of [false, true]) {
     const { recording, hashes } = record(recorderFirst);
@@ -131,6 +177,7 @@ test("a recording continues from the step the World was restored to", () => {
   app.stepN(20);
   app.world.restore(snapshot);
   expect(recorder.length).toBe(40);
+  expect(recorder.lastStepHash).toBe(app.world.stateHash());
   expect(recorder.recording().steps).toHaveLength(40);
   right = false;
   app.stepN(5);

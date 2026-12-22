@@ -42,6 +42,8 @@ import {
   type FrecencyStore,
 } from "./commandDialog";
 import { CodeUsagesDialog } from "./codeUsages";
+import { ScriptDialog } from "./scriptDialog";
+import { FieldReviewDialog } from "./fieldReview";
 import type { DesktopBridge } from "./desktopBridge";
 import { PluginErrorBoundary } from "./errorBoundary";
 import { useDocument, useEditor, useExtensions, useSession, useUi, useUnsaved } from "./hooks";
@@ -352,32 +354,6 @@ const styles = stylex.create({
   },
   documentScroll: { flex: "1 1 0", minHeight: 0, height: "100%", overflow: "auto" },
   covered: { visibility: "hidden" },
-  code: {
-    flexShrink: 0,
-    display: "flex",
-    flexDirection: "column",
-    maxHeight: "28vh",
-    marginBottom: size.gap,
-    overflow: "hidden",
-    borderRadius: radius.panel,
-    borderWidth: 1,
-    borderStyle: "solid",
-    borderColor: color.lineStrong,
-    backgroundColor: color.raised,
-  },
-  codeScroll: {
-    flex: "1 1 auto",
-    minHeight: 0,
-    display: "flex",
-    alignItems: "center",
-    gap: space.m,
-    paddingInline: space.l,
-    paddingBlock: space.s,
-    overflow: "auto",
-    fontSize: size.small,
-  },
-  codeText: { whiteSpace: "pre-wrap", userSelect: "text", cursor: "text" },
-  warning: { color: color.warning },
   viewSwitch: {
     flexShrink: 0,
     display: "inline-flex",
@@ -967,47 +943,47 @@ export function TopBar({
   );
 }
 
-function CodeState({ shell }: { readonly shell: Shell }) {
+/** The Tasks panel retains diagnostics after the transient notice is dismissed. */
+export function WorkspaceNotices({ shell }: { readonly shell: Shell }) {
   const editor = useEditor();
-  const code = useStore(shell, (state) => state.code);
-  const pendingReload = useStore(editor.pendingReload, (state) => state.pending);
-  const contentState = useStore(editor.contentState, (state) => state);
-  const contentError = contentState.status === "error" ? contentState.error : null;
-  if (code === null && !pendingReload && contentError === null) return null;
-  return (
-    <div {...stylex.props(styles.code)} role="alert">
-      {code !== null && (
-        <ScrollFade style={styles.codeScroll}>
-          <Icon name="problem" style={styles.warning} />
-          {code.error === null ? (
-            t.app.codeWaits
-          ) : (
-            <pre {...stylex.props(shared.code, styles.codeText)}>{code.error}</pre>
-          )}
-        </ScrollFade>
-      )}
-      {pendingReload && (
-        <div {...stylex.props(styles.codeScroll)}>
-          <Icon name="problem" style={styles.warning} />
-          <span>Project updated; will refresh after committing or cancelling the current edit</span>
-          <Button look="quiet" onClick={() => editor.reloadNow()}>
-            Refresh now
-          </Button>
-        </div>
-      )}
-      {contentError !== null && (
-        <div {...stylex.props(styles.codeScroll)}>
-          <Icon name="problem" style={styles.warning} />
-          <span
-            {...stylex.props(styles.codeText)}
-          >{`Content snapshot sync failed: ${contentError}`}</span>
-          <Button look="quiet" onClick={() => void editor.refreshContentState()}>
-            Retry
-          </Button>
-        </div>
-      )}
-    </div>
+  const error = useStore(shell, (state) => state.code?.error);
+  const pending = useStore(editor.pendingReload, (state) => state.pending);
+  const contentError = useStore(editor.contentState, (state) =>
+    state.status === "error" ? state.error : null,
   );
+
+  useEffect(() => {
+    if (error === undefined) return;
+    const id = editor.notices.add({
+      type: error === null ? "warning" : "error",
+      title: t.tasks.names.codeBuild,
+      description: error ?? t.app.codeWaits,
+    });
+    return () => editor.notices.close(id);
+  }, [editor, error]);
+
+  useEffect(() => {
+    if (!pending) return;
+    const id = editor.notices.add({
+      type: "warning",
+      title: t.app.projectUpdated,
+      description: t.app.refreshAfterEdit,
+      actionProps: { children: t.app.refreshNow, onClick: () => editor.reloadNow() },
+    });
+    return () => editor.notices.close(id);
+  }, [editor, pending]);
+
+  useEffect(() => {
+    if (contentError === null) return;
+    const id = editor.notices.add({
+      type: "error",
+      title: t.tasks.names.contentState,
+      description: contentError,
+      actionProps: { children: t.tasks.retry, onClick: () => void editor.refreshContentState() },
+    });
+    return () => editor.notices.close(id);
+  }, [editor, contentError]);
+  return null;
 }
 
 /** Renders all registered `area: "subtop"` plugin panels behind per-panel error boundaries. */
@@ -1254,7 +1230,6 @@ export function App({
           <div {...stylex.props(styles.app)}>
             <TopBar shell={shell} running={running} services={servicesController} />
             <SubtopPanels />
-            <CodeState shell={shell} />
             <div {...stylex.props(styles.columns)}>
               <div {...stylex.props(styles.rows)}>
                 <div {...stylex.props(styles.columns)}>
@@ -1352,6 +1327,8 @@ export function App({
             <ShortcutGuide guide={shortcutGuide} />
             <NameLayout naming={naming} />
             <CodeUsagesDialog />
+            <ScriptDialog />
+            <FieldReviewDialog />
             <NoticeList
               notices={editor.notices}
               label={t.app.notices}
@@ -1362,6 +1339,7 @@ export function App({
                 focusPanel(editor.workspace, "console");
               }}
             />
+            <WorkspaceNotices shell={shell} />
             {hasServices && <ServicesDrawer controller={servicesController} />}
           </div>
         </UsedColors>

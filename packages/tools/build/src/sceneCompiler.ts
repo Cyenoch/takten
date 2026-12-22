@@ -16,6 +16,8 @@ import {
   type DocumentIssue,
   type NameList,
   type SceneData,
+  type SceneSelection,
+  type SceneTarget,
 } from "@takten/scene";
 
 import { runContentHash } from "./content";
@@ -60,7 +62,7 @@ export interface CompiledDocuments {
   readonly warnings: readonly DocumentIssue[];
   readonly namedByData: readonly NamedByData[];
   /** For recordings; see `runContentHash`. */
-  contentHashFrom(startScene: string, scene?: string): string;
+  contentHashFrom(startScene: SceneTarget, scene?: SceneSelection): string;
 }
 
 /** Checks the files of these formats, e.g. tile sets, CSV tables, and message catalogs, and returns the files that they name. */

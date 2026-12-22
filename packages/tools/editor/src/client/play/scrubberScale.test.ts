@@ -33,3 +33,10 @@ test("the pointer is on the step that the thumb would be dragged to", () => {
     0, 0, 200, 400, 400,
   ]);
 });
+
+test("input hover includes the right edge of the completed step", () => {
+  const track = { left: 100, width: 1012 };
+  expect([175, 176, 177].map((x) => stepAtPointer(x, track, 0, 100, 6, "input"))).toEqual([
+    7, 7, 8,
+  ]);
+});

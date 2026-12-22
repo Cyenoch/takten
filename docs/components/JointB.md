@@ -8,7 +8,7 @@ The target may be left out.
 
 ## Fields
 
-- `target`: id of an entity, or null. Default: `null`.
+- `target`: id of an entity, or null. Default: `null`. Edit in the source document.
 
 ## Example
 

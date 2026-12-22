@@ -2,6 +2,11 @@ import { realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  editorLoading,
+  EDITOR_LOADING_SCRIPT,
+  EDITOR_LOADING_STYLES,
+} from "@takten/tools-host/editorLoading";
 import type { ResolvedRelease } from "@takten/tools-host/publish";
 import { Effect, FileSystem, Result, Schema } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -197,6 +202,10 @@ export const computeEditorDesktopFingerprint = Effect.fn("computeEditorDesktopFi
     const encoder = new TextEncoder();
     addRecord("meta:env", encoder.encode(env));
     addRecord("meta:platform", encoder.encode(`${process.platform}-${process.arch}`));
+    // The native splash is bundled, while the next page reads the shared design at startup.
+    addRecord("loading:html", encoder.encode(editorLoading("", "")));
+    addRecord("loading:css", encoder.encode(EDITOR_LOADING_STYLES));
+    addRecord("loading:js", encoder.encode(EDITOR_LOADING_SCRIPT));
 
     const staticFiles = [DESKTOP_MANIFEST, "hutch-digests.json", "package.json"];
     const sourceFiles = yield* Effect.promise(() =>

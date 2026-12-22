@@ -1,9 +1,9 @@
 import type { EntityId } from "@takten/ecs";
 import type { CommandCall } from "@takten/commands";
 import { rectContains, type Vec2 } from "@takten/math";
-import { own, type JsonValue } from "@takten/scene";
+import { fieldWriteError, own, type JsonValue } from "@takten/scene";
 
-import { countedLength, withCounts, withoutItems } from "../componentFields";
+import { countedLength, withoutItems } from "../componentFields";
 import { isViewportEditable } from "../tree";
 import { fieldValue } from "../values";
 import { canvasColor } from "./colors";
@@ -82,11 +82,16 @@ export const fieldHandles = (
     if (!type) return [];
     const commandsFor = (fields: Fields): readonly CommandCall[] => {
       const { file } = editor.ui.state;
-      const input = { file, entity: place.id, component, fields: withCounts(type, fields) };
+      const input = { file, entity: place.id, component, fields };
       return [{ name: "component.set", input: input as CommandCall["input"] }];
     };
     const isFree = ({ shows }: FieldHandle) =>
-      shows.fields.every((field) => editor.lockOf(place.id, component, field) === null);
+      shows.fields.every(
+        (field) =>
+          fieldWriteError(type, field, "source") === null &&
+          !type.labels.get(field)?.hidden &&
+          editor.lockOf(place.id, component, field) === null,
+      );
     return handlesOf(place)
       .filter(isFree)
       .map(({ shows, fieldsAt, ...look }): Handle => {

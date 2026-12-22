@@ -2,6 +2,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { BunFileSystem, BunServices } from "@effect/platform-bun";
 import {
   BuildServiceKey,
+  savedBuildInputs,
   formatBytes,
   formatRemote,
   remoteFolder,
@@ -16,6 +17,7 @@ import {
   configFile,
   definePlugin,
   formatProblem,
+  jsonFlag,
   MINI_GAME_APPID_ENV,
   MINI_GAME_TARGETS,
   miniGameConfig,
@@ -210,27 +212,52 @@ const releaseCliPlugin = definePlugin({
       Effect.gen(function* () {
         const cli = yield* CliRegistryService;
         const host = yield* ToolHostKey;
-        const build = yield* BuildServiceKey;
 
         const releaseCommand = Command.make(
           "release",
           {
             dir: optionalDirArg(),
+            source: Flag.Literals("source", ["disk"]).pipe(
+              Flag.withDefault("disk"),
+              Flag.withDescription("Build a release from saved project files"),
+            ),
+            expectedRevision: Flag.String("expected-revision").pipe(
+              Flag.withDescription("Require this exact saved project revision"),
+              Flag.optional,
+            ),
+            json: jsonFlag,
             target: Flag.String("target").pipe(Flag.optional),
             archive: Flag.String("archive").pipe(Flag.optional),
             appid: appidFlag,
             remoteUrl: remoteUrlFlag,
           },
-          ({ dir, target: rawTarget, archive: rawArchive, appid, remoteUrl }) =>
+          ({
+            dir,
+            target: rawTarget,
+            archive: rawArchive,
+            appid,
+            remoteUrl,
+            json,
+            expectedRevision,
+          }) =>
             Effect.gen(function* () {
               const target = yield* targetOf(Option.getOrUndefined(rawTarget), TARGETS);
               const overrides = yield* resolveCliProjectOverrides({ target, appid, remoteUrl });
               const print = reserveStdout();
-              yield* host.project.open(
+              const project = yield* host.project.open(
                 Option.getOrElse(dir, () => "."),
                 overrides !== undefined ? { overrides } : undefined,
               );
-              const report = yield* build.run(target, undefined, { release: true });
+              const inputs = yield* Effect.try({
+                try: () => savedBuildInputs(project, Option.getOrUndefined(expectedRevision)),
+                catch: (cause) => cause,
+              });
+              const build = yield* host.service(BuildServiceKey);
+              const report = yield* build.run(target, undefined, {
+                release: true,
+                verifyInputs: inputs.verify,
+                recordImport: inputs.recordImport,
+              });
               // The log writes line breaks inside a value as "\n".
               for (const line of report.warnings.flatMap((warning) =>
                 formatProblem(warning).split("\n"),
@@ -250,6 +277,22 @@ const releaseCliPlugin = definePlugin({
                   "There are uncommitted changes, so the commit is not exactly this release",
                 );
               }
+              if (json) {
+                print(
+                  JSON.stringify({
+                    ok: true,
+                    result: {
+                      ...inputs.receipt,
+                      target,
+                      buildId: manifest.buildId,
+                      dir: report.outDir,
+                      archive,
+                    },
+                    problems: report.warnings,
+                  }),
+                );
+                return;
+              }
               const notice = manifest.files.find(({ path }) => path === LICENSES_FILE);
               print(
                 `build ${manifest.buildId}, ${formatBytes(totalBytes(report.files))}, of which ${formatBytes(notice?.bytes ?? 0)} are ${LICENSES_FILE}`,
@@ -257,7 +300,7 @@ const releaseCliPlugin = definePlugin({
               print(`${target} build: ${report.outDir}\narchive: ${archive}`);
               const remote = formatRemote(report);
               if (remote !== undefined) print(remote);
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription(
             "build, and keep source maps, hashes and licences in <dir>/releases",

@@ -95,6 +95,7 @@
       },
       "devDependencies": {
         "@takten/build": "workspace:*",
+        "@takten/commands": "workspace:*",
         "@takten/net": "workspace:*",
         "@takten/replay": "workspace:*",
       },
@@ -927,6 +928,7 @@
         "@takten/ecs": "workspace:*",
         "@takten/log": "workspace:*",
         "@takten/replay": "workspace:*",
+        "effect": "4.2.0",
       },
       "devDependencies": {
         "@takten/input": "workspace:*",
@@ -988,6 +990,7 @@
         "@takten/atlas": "workspace:*",
         "@takten/commands": "workspace:*",
         "@takten/core": "workspace:*",
+        "@takten/debug": "workspace:*",
         "@takten/ecs": "workspace:*",
         "@takten/i18n": "workspace:*",
         "@takten/input": "workspace:*",
@@ -995,6 +998,7 @@
         "@takten/math": "workspace:*",
         "@takten/navigation": "workspace:*",
         "@takten/net": "workspace:*",
+        "@takten/physics2d": "workspace:*",
         "@takten/platform": "workspace:*",
         "@takten/procgen": "workspace:*",
         "@takten/render": "workspace:*",
@@ -1004,6 +1008,7 @@
         "@takten/scene": "workspace:*",
         "@takten/tables": "workspace:*",
         "@takten/tools-host": "workspace:*",
+        "@takten/transform": "workspace:*",
         "@types/bun": "1.5.0",
         "effect": "4.2.0",
         "esbuild": "0.28.2",
@@ -1012,7 +1017,6 @@
         "sharp": "0.35.6",
       },
       "devDependencies": {
-        "@takten/transform": "workspace:*",
         "@types/babel__traverse": "7.28.0",
       },
     },
@@ -1113,6 +1117,7 @@
         "@takten/render": "workspace:*",
         "@takten/render-pixi": "workspace:*",
         "@takten/replay": "workspace:*",
+        "@takten/report": "workspace:*",
         "@takten/save": "workspace:*",
         "@takten/scene": "workspace:*",
         "@takten/server": "workspace:*",
@@ -1139,6 +1144,7 @@
         "react-dom": "19.3.1",
       },
       "devDependencies": {
+        "@takten/audio-silent": "workspace:*",
         "@takten/desktop": "workspace:*",
         "@types/babel__core": "7.20.5",
         "@types/react": "19.3.3",

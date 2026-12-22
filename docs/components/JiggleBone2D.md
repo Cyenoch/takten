@@ -12,13 +12,13 @@ tails, ears and ribbons; put it on every bone of the strand. Runs after the clip
 - `gravityX`: number in px/s². Default: `0`. World units per second squared.
 - `gravityY`: number in px/s². Default: `0`.
 - `weight`: number from 0 to 1. Default: `1`. 0 keeps the animated pose.
-- `running`: true or false. Default: `false`. Only systems write it. Everything from here on is written by the engine: where the end of the bone is in the world, and its velocity.
-- `x` (End position X): number. Default: `0`. Only systems write it.
-- `y` (End position Y): number. Default: `0`. Only systems write it.
-- `vx` (End velocity X): number. Default: `0`. Only systems write it.
-- `vy` (End velocity Y): number. Default: `0`. Only systems write it.
-- `posed`: number. Default: `0`. Only systems write it. Rotation before and after the last step, to tell whether something else has set it since.
-- `written`: number. Default: `0`. Only systems write it.
+- `running`: true or false. Default: `false`. System state. Read only. Everything from here on is written by the engine: where the end of the bone is in the world, and its velocity.
+- `x` (End position X): number. Default: `0`. System state. Read only.
+- `y` (End position Y): number. Default: `0`. System state. Read only.
+- `vx` (End velocity X): number. Default: `0`. System state. Read only.
+- `vy` (End velocity Y): number. Default: `0`. System state. Read only.
+- `posed`: number. Default: `0`. System state. Read only. Rotation before and after the last step, to tell whether something else has set it since.
+- `written`: number. Default: `0`. System state. Read only.
 
 ## Example
 

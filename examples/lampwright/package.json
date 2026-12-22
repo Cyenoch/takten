@@ -46,6 +46,7 @@
   },
   "devDependencies": {
     "@takten/build": "workspace:*",
+    "@takten/commands": "workspace:*",
     "@takten/net": "workspace:*",
     "@takten/replay": "workspace:*"
   }

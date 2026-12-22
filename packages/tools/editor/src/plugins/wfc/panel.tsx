@@ -14,7 +14,6 @@ import {
   type Action,
 } from "../../client/api";
 import {
-  AxisField,
   Button,
   Empty,
   Icon,
@@ -45,6 +44,7 @@ import {
   wordsOf,
 } from "./model";
 import { addSamples, canLearn, SampleForm } from "./sample";
+import { RegionFields } from "../tilemap/regionFields";
 import { wfcCapabilities } from "./sampleModel";
 import { Sentence } from "./sentence";
 
@@ -82,7 +82,6 @@ const styles = stylex.create({
   group: { display: "flex", alignItems: "center", gap: space.s },
   label: { flexShrink: 0, color: color.muted },
   rules: { width: 150 },
-  axis: { width: 64 },
   seed: { width: 96 },
   content: {
     flexGrow: 1,
@@ -313,11 +312,7 @@ function Settings({
       <Separator />
       <span role="group" aria-label={words.region} {...stylex.props(styles.group)}>
         <span {...stylex.props(styles.label)}>{words.region}</span>
-        {region ? (
-          <RegionFields generator={generator} target={target} region={region} />
-        ) : (
-          words.empty
-        )}
+        {region ? <WfcRegion generator={generator} target={target} region={region} /> : words.empty}
         {isPart && (
           <IconButton
             small
@@ -366,7 +361,7 @@ function Settings({
 }
 
 /** Where the region is and how large, in cells. */
-function RegionFields({
+function WfcRegion({
   generator,
   target,
   region,
@@ -381,33 +376,7 @@ function RegionFields({
     const isWhole = map !== null && JSON.stringify(next) === JSON.stringify(map);
     generator.change({ region: isWhole ? null : next });
   };
-  const field = (key: keyof Rect, least: number) => (
-    <span key={key} {...stylex.props(styles.axis)}>
-      <AxisField
-        axis={words.axes[key]}
-        label={`${words.region} ${words.axes[key]}`}
-        value={region[key]}
-        min={least}
-        max={1e6}
-        step={1}
-        integer
-        onChange={(value) => set({ [key]: value })}
-        onDrag={() => ({
-          update: (value) => set({ [key]: value }),
-          commit() {},
-          bail: () => set(region),
-        })}
-      />
-    </span>
-  );
-  return (
-    <>
-      {field("x", -1e6)}
-      {field("y", -1e6)}
-      {field("width", 1)}
-      {field("height", 1)}
-    </>
-  );
+  return <RegionFields region={region} set={set} />;
 }
 
 /** The seed of the result on the canvas. Another one makes that result. */

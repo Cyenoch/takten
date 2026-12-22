@@ -9,6 +9,7 @@ import {
 } from "@takten/tools-host";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { Command } from "effect/cli";
+import { trustScriptsFlag } from "./script";
 
 export const mcpCommand = definePlugin({
   name: "command-mcp",
@@ -29,8 +30,9 @@ export const mcpCommand = definePlugin({
           "mcp",
           {
             dir: optionalDirArg(),
+            trustScripts: trustScriptsFlag,
           },
-          ({ dir }) =>
+          ({ dir, trustScripts }) =>
             Effect.gen(function* () {
               // Standard output is the protocol, and plugins and the game run in this process.
               const print = reserveStdout();
@@ -39,7 +41,7 @@ export const mcpCommand = definePlugin({
                 try: () => Promise.all([import("../mcp/server"), import("../mcp/tools")]),
                 catch: (error) => error,
               });
-              const { tools, list, changes, close } = yield* projectTools(host);
+              const { tools, list, changes, close } = yield* projectTools(host, trustScripts);
               yield* Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
                   const serverExit = yield* Effect.exit(

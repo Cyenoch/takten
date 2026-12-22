@@ -15,7 +15,8 @@
     "@takten/ecs": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/log": "workspace:*",
-    "@takten/replay": "workspace:*"
+    "@takten/replay": "workspace:*",
+    "effect": "4.2.0"
   },
   "devDependencies": {
     "@takten/input": "workspace:*",

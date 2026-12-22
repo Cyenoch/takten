@@ -15,6 +15,7 @@ import { Argument, Command, Flag } from "effect/cli";
 
 import { answer, answerText, nextActionsForProblems, type NextAction } from "../answer";
 import { readInputEffect } from "../files";
+import { selectedInput, snapshotFlags } from "../snapshot";
 import { quoteShellArg } from "./new";
 
 function buildApplyNextActions(
@@ -22,6 +23,8 @@ function buildApplyNextActions(
   dir: Option.Option<string>,
   options: {
     readonly dryRun: boolean;
+    readonly source?: "disk" | "session";
+    readonly revision?: string;
     readonly idempotencyKey?: string;
     readonly replay?: boolean;
   },
@@ -34,8 +37,11 @@ function buildApplyNextActions(
       : "";
   const actions: NextAction[] = [];
   if (options.dryRun && !options.replay) {
+    const condition = options.revision
+      ? ` --source ${options.source} --expected-revision ${quoteShellArg(options.revision)}`
+      : "";
     actions.push({
-      command: `takten apply ${quoteShellArg(editArg)}${suffix}${keyArg} --json`,
+      command: `takten apply ${quoteShellArg(editArg)}${suffix}${keyArg}${condition} --json`,
       description: "Commit the previewed edit atomically",
     });
   }
@@ -61,6 +67,7 @@ export const applyCommand = definePlugin({
         const command = Command.make(
           "apply",
           {
+            ...snapshotFlags,
             edit: Argument.String("edit").pipe(
               Argument.withDescription("Edit JSON file path or - for standard input"),
             ),
@@ -79,7 +86,7 @@ export const applyCommand = definePlugin({
             ),
             json: jsonFlag,
           },
-          ({ edit, dir, dryRun, idempotencyKey, json }) =>
+          ({ edit, dir, dryRun, idempotencyKey, json, source, expectedRevision }) =>
             Effect.gen(function* () {
               const {
                 applyEdit,
@@ -139,6 +146,7 @@ export const applyCommand = definePlugin({
                 }
                 const editPayload = {
                   ...decoded.success,
+                  ...selectedInput(source, expectedRevision),
                   dryRun: effectiveDryRun,
                   ...(effectiveKey !== undefined ? { idempotencyKey: effectiveKey } : {}),
                 };
@@ -148,12 +156,14 @@ export const applyCommand = definePlugin({
                   const preview = yield* dryRunEdit(host, editPayload);
                   const next_actions = buildApplyNextActions(edit, dir, {
                     dryRun: true,
+                    revision: preview.revision,
+                    source: preview.source,
                     idempotencyKey: effectiveKey,
                     replay: preview.replay,
                   });
                   const summary = preview.replay
                     ? "dry-run: idempotent replay (0 changes)"
-                    : `dry-run: ${preview.entities.length} entities, ${preview.ops.length} ops`;
+                    : `dry-run: ${preview.entities.length} entities, ${preview.ops.length} ops (${preview.source} ${preview.revision})`;
                   answer(print, emitJson, { problems: [], result: preview, next_actions }, [
                     summary,
                   ]);

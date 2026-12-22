@@ -14,6 +14,7 @@ import {
 import { Effect, Layer, Option } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
+import { openSnapshot, selectedInput, snapshotFlags } from "../snapshot";
 import {
   answer,
   nextActionsForProblems,
@@ -21,6 +22,7 @@ import {
   splitGlobPatterns,
   summarizeProblems,
 } from "../answer";
+import { invalidScene, parseScene, sceneHelp } from "../sceneSelection";
 import { auditRender, formatRenderAuditReport } from "../renderAudit";
 
 export const auditCommand = definePlugin({
@@ -31,13 +33,14 @@ export const auditCommand = definePlugin({
       Effect.gen(function* () {
         const cli = yield* CliRegistryService;
         const host = yield* ToolHostKey;
-        const audit = yield* AuditServiceKey;
 
         const renderSubcommand = Command.make(
           "render",
           {
+            ...snapshotFlags,
             scene: Argument.String("scene").pipe(
-              Argument.withDescription("Scene file path or name (defaults to startScene)"),
+              Argument.withDescription(sceneHelp),
+              Argument.mapTryCatch(parseScene, invalidScene),
               Argument.optional,
             ),
             project: Flag.String("project").pipe(
@@ -82,6 +85,8 @@ export const auditCommand = definePlugin({
             json: jsonFlag,
           },
           ({
+            source,
+            expectedRevision,
             scene,
             project,
             steps,
@@ -101,7 +106,10 @@ export const auditCommand = definePlugin({
                 project,
                 overrides !== undefined ? { overrides } : undefined,
               );
-              const report = yield* auditRender(host, {
+              const view = yield* openSnapshot(host, selectedInput(source, expectedRevision), {
+                overrides,
+              });
+              const report = yield* auditRender(view.host, {
                 scene: Option.getOrUndefined(scene),
                 steps,
                 frames,
@@ -114,12 +122,12 @@ export const auditCommand = definePlugin({
                 },
               });
               if (json) {
-                print(JSON.stringify(report));
+                print(JSON.stringify({ ...view.receipt, ...report }));
               } else {
                 for (const line of formatRenderAuditReport(report)) print(line);
               }
               if (!report.ok) return yield* new CliExitError({ code: 1, message: "" });
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription(
             "capture frame diagnostics in headless mode and check optional render budgets",
@@ -129,6 +137,7 @@ export const auditCommand = definePlugin({
         const command = Command.make(
           "audit",
           {
+            ...snapshotFlags,
             dir: optionalDirArg(),
             remoteUrl: remoteUrlFlag,
             ignoreUnusedAssets: Flag.atLeast(Flag.String("ignore-unused-assets"), 0).pipe(
@@ -138,7 +147,7 @@ export const auditCommand = definePlugin({
             ),
             json: jsonFlag,
           },
-          ({ dir, remoteUrl, ignoreUnusedAssets, json }) =>
+          ({ source, expectedRevision, dir, remoteUrl, ignoreUnusedAssets, json }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
               const overrides = yield* resolveCliProjectOverrides({ remoteUrl });
@@ -146,6 +155,10 @@ export const auditCommand = definePlugin({
                 Option.getOrElse(dir, () => "."),
                 overrides !== undefined ? { overrides } : undefined,
               );
+              const view = yield* openSnapshot(host, selectedInput(source, expectedRevision), {
+                overrides,
+              });
+              const audit = yield* view.host.service(AuditServiceKey);
               const globs = splitGlobPatterns(ignoreUnusedAssets);
               const problems = sortProblemsBySeverity(
                 yield* audit.run(globs.length > 0 ? { ignoreUnusedAssets: globs } : undefined),
@@ -158,14 +171,16 @@ export const auditCommand = definePlugin({
                 json,
                 {
                   problems,
-                  ...(json ? { result: { summary: summarizeProblems(problems) } } : {}),
+                  ...(json
+                    ? { result: { ...view.receipt, summary: summarizeProblems(problems) } }
+                    : {}),
                   ...(next_actions !== undefined ? { next_actions } : {}),
                 },
                 [],
                 { structured: true },
               );
               if (code !== 0) return yield* new CliExitError({ code, message: "" });
-            }),
+            }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription("failed build checks, unreferenced assets and package sizes"),
           Command.withSubcommands([renderSubcommand]),

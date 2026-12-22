@@ -12,6 +12,10 @@ import { Platform } from "@takten/platform";
 import { Render } from "@takten/render";
 import {
   enterScene,
+  resolveSceneLaunch,
+  type AnySceneDefinition,
+  type SceneLaunch,
+  type SceneSelection,
   prepareScene,
   provideScenes,
   scenesPlugin,
@@ -34,10 +38,14 @@ export interface GameStart {
    * game starts in it anyway. It is entered already.
    */
   readonly scene?: string;
+  /** Explicit definition launch, with schema-validated parameters. */
+  readonly definition?: Extract<SceneLaunch, { kind: "definition" }>;
 }
 
 /** What `src/main.ts` of a project exports. */
 export interface GameModule {
+  /** Public entry points. Private in-game transitions can register additional definitions. */
+  readonly scenes?: readonly AnySceneDefinition[];
   /** The game with all its plugins, not built yet and without the entities of any scene. */
   configure(options: AppOptions, start: GameStart): Effect.Effect<AnyAppBuilder, any, any>;
   /** The raw resources the game reads as input, so that a run can be recorded and replayed. */
@@ -57,7 +65,7 @@ export interface GameAppOptions {
   readonly plugins?: readonly Plugin[];
   /** All compiled scenes and prefabs, by file. The game can switch to any of the scenes. */
   readonly documents: Readonly<Record<string, SceneData>>;
-  readonly startScene: string;
+  readonly startScene: SceneSelection;
   /** The tools were asked to begin in `startScene`, see `GameStart`. */
   readonly asked?: boolean;
   /** `nameLists` of the registry the scene was built with. */
@@ -102,8 +110,23 @@ export type StartOptions = Pick<
 
 export interface GameApp {
   readonly app: App;
+  readonly launch: SceneLaunch;
   /** The start scene. */
   readonly scene: SceneInstance;
+}
+
+/** Resolve before configure so invalid direct selections have no side effects. */
+export function resolveGameLaunch(
+  game: Pick<GameModule, "scenes">,
+  { startScene, asked, documents, scenesInSubpackages = {} }: StartOptions,
+): SceneLaunch {
+  const files = Object.keys(documents).filter((file) => file.endsWith(".scene"));
+  return resolveSceneLaunch(
+    game.scenes ?? [],
+    [...files, ...Object.keys(scenesInSubpackages)],
+    startScene,
+    asked ? "direct" : "project",
+  );
 }
 
 const TEXT_SERVICE = Context.Service<{ readonly pin?: (text: string) => number }>(
@@ -111,7 +134,7 @@ const TEXT_SERVICE = Context.Service<{ readonly pin?: (text: string) => number }
 );
 
 /** Scenes name sequences, which code defines, and files. */
-function resolveWithAssets(app: App): ResolveAsset {
+export function resolveWithAssets(app: App): ResolveAsset {
   return (kind, path) => {
     if (kind === "string") {
       const text = app.tryGet(TEXT_SERVICE);
@@ -147,12 +170,33 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     onSceneRequested,
     onPrepareProgress,
   }: GameAppOptions,
+  resolved?: SceneLaunch,
 ): Effect.fn.Return<GameApp, unknown, Scope.Scope | Platform> {
   if (typeof game.configure !== "function") {
     return yield* Effect.fail(
       new Error("[game] the entry module of the project does not export `configure`"),
     );
   }
+  const launch =
+    resolved ??
+    (yield* Effect.try({
+      try: () =>
+        resolveGameLaunch(game, {
+          startScene,
+          asked,
+          documents,
+          names,
+          scenesInSubpackages: later,
+        }),
+      catch: (error) => error,
+    }));
+  const layout = launch.kind === "layout" ? launch.file : launch.layout;
+  const start: GameStart =
+    launch.intent === "project"
+      ? {}
+      : launch.kind === "layout"
+        ? { scene: launch.file }
+        : { definition: launch };
   const host = yield* Platform;
   const scenes = Object.values(documents).filter(({ file }) => file.endsWith(".scene"));
   // Until the app is there, e.g. if `configure` loads a subpackage.
@@ -166,7 +210,7 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
   return yield* Effect.gen(function* () {
     const { defaultPlugins, saves } = runtimeDefaults(options.defaultPlugins, tablesData);
     const configureOptions: AppOptions = { ...options, defaultPlugins };
-    const builder = yield* game.configure(configureOptions, asked ? { scene: startScene } : {});
+    const builder = yield* game.configure(configureOptions, start);
     // A game with systems in the phase `first` adds it before them, and then this does nothing.
     builder.use(scenesPlugin);
     // Fallback for `configure()` implementations that omit forwarding `options` to `createApp(options)`.
@@ -192,8 +236,16 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
       }
     }
     const resolveAsset = (game.resolveAsset ?? resolveWithAssets)(app);
-    add = provideScenes(app, scenes, { resolveAsset, names, notLoaded: notLoaded(later) });
-    const before = loadAllScenes ? Object.values(later) : [later[startScene] ?? []].flat();
+    add = provideScenes(app, [...scenes, ...(game.scenes ?? [])], {
+      resolveAsset,
+      names,
+      notLoaded: notLoaded(later),
+    });
+    const pack =
+      layout === undefined || (launch.kind === "definition" && launch.embedded)
+        ? undefined
+        : later[layout];
+    const before = loadAllScenes ? Object.values(later) : pack === undefined ? [] : [pack];
     yield* Effect.forEach(new Set(before), (name) => platform.loadSubpackage(name), {
       discard: true,
     });
@@ -204,14 +256,19 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
       if (app.plugins.includes(plugin)) app.get(Assets).byPath(kind, path);
     }
     const scene = yield* Effect.try({
-      try: () => enterScene(app.world, startScene),
+      try: () => {
+        if (launch.kind === "layout") return enterScene(app, launch.file);
+        const definition = game.scenes?.find((scene) => scene.id === launch.id);
+        if (!definition) throw new Error(`[game] missing scene definition "${launch.id}"`);
+        return enterScene<unknown, unknown, unknown>(app, definition, launch.params);
+      },
       catch: (error) => error,
     });
     if (loadAllScenes && app.tryGet(Assets)) {
       app.pinSceneAssets();
       const allSceneFiles = new Set([...scenes.map((s) => s.file), ...Object.keys(later)]);
       for (const file of allSceneFiles) {
-        if (file === startScene) continue;
+        if (file === layout) continue;
         yield* prepareScene(app, file).pipe(Effect.catch(() => Effect.void));
       }
     }
@@ -219,7 +276,7 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     yield* loadFiles(app);
     const render = app.tryGet(Render);
     if (render) yield* render.prepare(onPrepareProgress);
-    return { app, scene };
+    return { app, scene, launch };
   }).pipe(
     Effect.provideService(Platform, platform),
     // Provide `@takten/i18n/SourceOverride` (`I18nSourceOverride`) BEFORE `game.configure` & `buildApp`

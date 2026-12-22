@@ -261,19 +261,21 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
   readonly title: string;
   readonly frame: Frame;
   readonly session: Session;
+  readonly startup?: "splash" | "hidden";
   readonly titleBarStyle?: TitleBarStyle;
   readonly trafficLightOffset?: TrafficLightOffset;
   readonly enableLauncherShortcut?: boolean;
   readonly onPageHostMessage?: (message: LockedPageHostMessage) => void;
 }) {
   const { title, frame } = options;
-  let currentOrigin = options.session.origin;
+  const currentOrigin = options.session.origin;
   const { window, closed, platform } = yield* open((native) =>
     native.createWindow({
       title,
       frame,
       locked: true,
       rules: rulesFor(currentOrigin),
+      ...(options.startup && { startup: options.startup }),
       ...(options.titleBarStyle !== undefined && { titleBarStyle: options.titleBarStyle }),
       ...(options.trafficLightOffset !== undefined && {
         trafficLightOffset: options.trafficLightOffset,
@@ -283,7 +285,7 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
 
   let active = true;
   let hasNavigated = false;
-  let focused = true;
+  let focused = options.startup !== "hidden";
   let chromeState = resolveWindowChromeState({
     platform,
     titleBarStyle: window.titleBarStyle,
@@ -325,7 +327,7 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
       { enableLauncherShortcut: options.enableLauncherShortcut !== false },
     );
 
-  let stopToken = attachTokenHandoff(options.session);
+  const stopToken = attachTokenHandoff(options.session);
 
   const stopFocus = window.on("focus", () => {
     focused = true;
@@ -373,6 +375,8 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
       case "WindowClose":
         window.requestClose();
         return;
+      case "ShowWorkspace":
+      case "WorkspaceReady":
       case "OpenLauncher":
         options.onPageHostMessage?.(msg);
         return;
@@ -398,6 +402,11 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
       if (!active) return;
       window.runScript(`if (location.origin === ${JSON.stringify(currentOrigin)}) {\n${body}\n}`);
     },
+    isActive: () => active,
+    isFocused: () => focused,
+    isMinimized: () => window.isMinimized(),
+    minimize: () => window.minimize(),
+    showInactive: () => window.showInactive(),
     focus: () => window.focus(),
     requestClose: () => window.requestClose(),
     close: () => window.close(),
@@ -410,16 +419,6 @@ export const lockedWindow = Effect.fn("lockedWindow")(function* (options: {
     onFocused: (listener: () => void) => window.onFocused(listener),
     onBlurred: (listener: () => void) => window.on("blur", listener),
     onResize: (listener: () => void) => window.on("resize", listener),
-    /** Replaces the active session origin in place while preserving window focus, chrome state, and listeners. */
-    transition: (nextSession: Session) => {
-      if (!active) return;
-      stopToken();
-      hasNavigated = false;
-      currentOrigin = nextSession.origin;
-      stopToken = attachTokenHandoff(nextSession);
-      window.setRules(rulesFor(currentOrigin));
-      window.load(`${currentOrigin}/`);
-    },
     /** For when the service is gone, at once: whoever listens on its port next must get neither token nor page. */
     unload: () => {
       stop();

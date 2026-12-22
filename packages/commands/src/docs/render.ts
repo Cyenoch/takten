@@ -1,4 +1,5 @@
 import {
+  fieldWriteError,
   sortedKeys,
   type ComponentRegistry,
   type ComponentType,
@@ -16,6 +17,7 @@ import { commandExamples, sampleFiles } from "./examples";
 
 export interface DocsInput {
   readonly title: string;
+  readonly projectGuide?: string;
   readonly registry: ComponentRegistry;
   /** The components of one package or of the project, under a heading of their own in the index. */
   readonly groups: readonly { readonly title: string; readonly components: readonly string[] }[];
@@ -99,19 +101,42 @@ function conditionText({ field, values }: FieldCondition): string {
   return `Only has an effect if \`${field}\` is ${values.map(code).join(" or ")}.`;
 }
 
-function fieldText(name: string, type: FieldType, label: FieldLabel, description: string): string {
+function fieldText(
+  component: ComponentType,
+  name: string,
+  type: FieldType,
+  label: FieldLabel,
+  description: string,
+): string {
   const value =
     type.kind === "list"
       ? `object with up to ${type.capacity} items in the order of their keys, each: ${valueText(type.item, label.enumTitles)}`
       : valueText(type, label.enumTitles);
-  const { title, unit, state, countOf, onlyFor } = label;
+  const { title, unit, role, hidden, countOf, onlyFor } = label;
+  const stepOnly = role === "state" && fieldWriteError(component, name, "step") === null;
+  const detail = label.description ?? description;
   return [
     `- \`${name}\`${titleText(name, title)}: ${value}${unit === null ? "" : ` in ${unit.en}`}.`,
     `Default: ${defaultText(type)}.`,
-    ...(countOf ? [`Set it with \`${countOf.field}\`: one for every ${countOf.size} items.`] : []),
+    ...(countOf
+      ? [
+          `Derived from \`${countOf.field}\`, one per ${countOf.size} items. Edit the list to change it.`,
+        ]
+      : []),
+    ...(role === "derived" && !countOf ? ["Derived value. Read only."] : []),
+    ...(hidden ? ["Hidden in the ordinary Inspector."] : []),
     ...(onlyFor ? [conditionText(onlyFor)] : []),
-    ...(state ? ["Only systems write it."] : []),
-    ...(description ? [oneLine(description)] : []),
+    ...(role === "state"
+      ? [
+          stepOnly
+            ? "System state. Only a debug step override is allowed."
+            : "System state. Read only.",
+        ]
+      : []),
+    ...(role === "authored" && fieldWriteError(component, name, "step")
+      ? ["Edit in the source document."]
+      : []),
+    ...(detail ? [oneLine(detail)] : []),
   ].join(" ");
 }
 
@@ -143,7 +168,7 @@ function fieldList(type: ComponentType, input: DocsInput): string {
     const { group } = label;
     const lines = groups.get(group) ?? [];
     groups.set(group, lines);
-    lines.push(fieldText(name, field, label, text?.fields.get(name) ?? ""));
+    lines.push(fieldText(type, name, field, label, text?.fields.get(name) ?? ""));
   }
   return [...groups]
     .filter(([, lines]) => lines.length > 0)
@@ -297,6 +322,8 @@ export function renderDocs(input: DocsInput): ReadonlyMap<string, string> {
     page(
       `# ${title}`,
       "> Components are what scenes and prefabs consist of. Commands are the only way to change those files. Do not read generated `.takten/scene.schema.json` or `.takten/documents.ts` directly (they are large files for editor completion and TypeScript checking); use this `llms.txt` index and the MCP tools (`components`, `list`, `read`, `edit`) instead.",
+      input.projectGuide ??
+        "For project-specific sources, commands and launch targets, run `takten docs` in the game project and open `.takten/docs/llms.txt`.",
       `## Commands\n\n${commandLinks.join("\n")}`,
       ...sections,
     ),

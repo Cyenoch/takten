@@ -1,7 +1,8 @@
 import type { EntityId } from "@takten/ecs";
 import { AssetLoadError, Assets, NoLoaderError } from "@takten/assets";
-import { createGameApp, type CodeSubpackageLoaders } from "@takten/build/runtime";
-import { SandboxRegistry, type App, type Plugin } from "@takten/core";
+import { checkReproSetup, createReproServices } from "@takten/build/reproduction";
+import { createGameApp, withLaunch, type CodeSubpackageLoaders } from "@takten/build/runtime";
+import { CurrentApp, SandboxRegistry, type App, type Plugin } from "@takten/core";
 import { logPlugin } from "@takten/log";
 import type { Vec2 } from "@takten/math";
 import {
@@ -18,6 +19,11 @@ import {
 import { Render } from "@takten/render";
 import {
   currentScene,
+  documentKind,
+  Library,
+  resolveSceneLaunch,
+  type SceneLaunch,
+  type SceneTarget,
   DocumentError,
   resolveDocument,
   type ResolvedDocument,
@@ -37,11 +43,12 @@ import {
 
 import type { SandboxControlResult } from "../../sandboxServer";
 import { stepOf, type ConsoleLog } from "../console/log";
+import { playInput, type PlaySelection } from "./playInput";
 import { freezeRunDataSnapshot, type RunDataSnapshot } from "../contentSnapshot";
 import type { EditorService } from "../editor";
 import { t } from "../messages";
 import { createPlatform, type EditorPlatformOptions } from "../platform";
-import { documents, updateProjectDocuments } from "../projectDocuments";
+import { prepareProjectDocuments } from "../projectDocuments";
 import { closeEditorScopeAsync, openScopedEditor, runEditorPromise } from "../runtime";
 import { Store } from "../store";
 import { PlayRuntimeError, UserError } from "../userError";
@@ -94,6 +101,13 @@ export {
 } from "./session";
 
 type Content = Pick<ClientState, "documents" | "data">;
+
+interface PreparedImport {
+  readonly mount: HTMLElement;
+  readonly publishDocuments: () => void;
+  readonly services: ReturnType<typeof createReproServices>;
+  view?: EditorService["running"]["state"];
+}
 
 /** Supported playback speed multipliers for Editor Play mode. */
 export const PLAY_SPEEDS = [0.25, 0.5, 1, 2] as const;
@@ -341,6 +355,7 @@ export function createSandboxHttpInterceptor(options: {
 interface SandboxFetchEntry {
   readonly id: number;
   readonly interceptor: ReturnType<typeof createSandboxHttpInterceptor>;
+  readonly replay?: PlatformApi["httpSend"] | undefined;
 }
 
 interface SandboxFetchDispatcher {
@@ -364,19 +379,37 @@ let nextFetchGuardId = 1;
 export function installSandboxFetchGuard(
   sandboxHttp: ReturnType<typeof createSandboxHttpInterceptor>,
   target: { fetch: typeof globalThis.fetch } = globalThis,
+  replay?: PlatformApi["httpSend"],
 ): () => void {
   let dispatcher = activeFetchDispatchers.get(target);
   if (!dispatcher) {
     const origFetch = target.fetch;
     const stack: SandboxFetchEntry[] = [];
     const wrapper = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const current = stack[stack.length - 1]?.interceptor;
+      const entry = stack.at(-1);
+      const current = entry?.interceptor;
       if (current) {
         const reqUrl =
           typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
         const method = (
           init?.method ?? (input instanceof Request ? input.method : "GET")
         ).toUpperCase();
+        if (entry.replay) {
+          const base = globalThis.location?.origin ?? "http://localhost";
+          const url = new URL(reqUrl, base);
+          if (
+            url.protocol === "data:" ||
+            url.protocol === "blob:" ||
+            (url.origin === base && isEditorInternalHttpPath(url.pathname))
+          ) {
+            return origFetch.call(target, input, init);
+          }
+          if (method !== "GET" && method !== "POST" && method !== "DELETE" && method !== "PUT") {
+            throw new Error(`[repro] no recorded response for ${method} ${url.pathname}`);
+          }
+          const result = await runEditorPromise(entry.replay({ method, url: reqUrl }));
+          return new Response(result.data, { status: result.statusCode, headers: result.header });
+        }
         if (current.shouldInterceptUrl(reqUrl, method)) {
           let bodyData: string | undefined;
           if (typeof init?.body === "string") bodyData = init.body;
@@ -409,7 +442,7 @@ export function installSandboxFetchGuard(
   }
 
   const id = nextFetchGuardId++;
-  dispatcher.stack.push({ id, interceptor: sandboxHttp });
+  dispatcher.stack.push({ id, interceptor: sandboxHttp, replay });
   let restored = false;
 
   return () => {
@@ -616,6 +649,7 @@ export function createPlaySubpackageDataFiles(
   editor: EditorService,
   basePlatform: PlatformApi,
   assetSubpackages: Readonly<Record<string, string>>,
+  input?: Pick<ClientState, "data" | "status">,
 ): { readonly platform: PlatformApi; readonly plugin: Plugin } {
   const loadedSubpackages = new Set<string>();
   let dataFilesSync: AppDataFiles | null = null;
@@ -639,7 +673,7 @@ export function createPlaySubpackageDataFiles(
             Object.hasOwn(assetSubpackages, assetPath) ? assetSubpackages[assetPath] : undefined,
           isSubpackageLoaded: (pkg) => loadedSubpackages.has(pkg),
         });
-        dataFilesSync.sync();
+        dataFilesSync.sync(input);
       });
       b.layer(
         Layer.effectDiscard(
@@ -677,7 +711,8 @@ export class PlayRun {
     timeline: Timeline,
     private readonly log: ConsoleLog,
     editsStore: PlayEdits,
-    private readonly file: string,
+    readonly launch: SceneLaunch,
+    readonly revision: string,
     readonly from: string | null,
     private readonly content: Content,
     readonly snapshot: RunDataSnapshot,
@@ -689,6 +724,7 @@ export class PlayRun {
     initialRunEnv?: EditorRunEnvState,
     uiDebug?: UiDebugController,
     uiPick?: Store<UiPickState>,
+    private prepared?: PreparedImport,
   ) {
     this.uiDebug = uiDebug ?? createUiDebug();
     this.uiPick = uiPick ?? createUiPickStore();
@@ -718,18 +754,36 @@ export class PlayRun {
     this.scope = scope;
     this.session = new PlaySession(
       {
+        launch: this.launch,
+        revision: this.revision,
+        ...(prepared && { reproServiceGap: prepared.services.gap }),
         registry: editor.registry,
         resolveAsset: assetResolver(editor.project, app),
         ...(hasProjectServer !== undefined ? { hasProjectServer } : {}),
         ...(initialRunEnv !== undefined ? { initialRunEnv } : {}),
         sceneAtStart: (f) => this.sceneAtStart(f),
-        currentSceneFile: () => currentScene(this.app.world).file ?? this.file,
+        currentSceneFile: () => {
+          const { active } = app.world.getResource(Library);
+          const layout = active?.definition?.layout;
+          if (typeof layout === "string") return layout;
+          return (
+            currentScene(app.world).file ??
+            (this.launch.kind === "layout" ? this.launch.file : this.launch.id)
+          );
+        },
         onLiveUpdated: (resolved, before, edits, entities) => {
           this.entities = entities;
-          editor.running.set({ resolved, from, before, edits });
+          const view = { resolved, from, before, edits };
+          if (this.prepared) this.prepared.view = view;
+          else if (!this.isDisposed) editor.running.set(view);
         },
-        onRewindLog: (step) => log.rewinds(step),
-        onReportError: (error) => editor.report(toPlayRuntimeError(error)),
+        onRewindLog: (step) => {
+          if (!this.prepared) log.rewinds(step);
+        },
+        onReportError: (error) => {
+          if (this.prepared) throw toPlayRuntimeError(error);
+          editor.report(toPlayRuntimeError(error));
+        },
         onDrawPaused: () => this.drawSelection(),
         watchedEntities: () => this.editor.ui.state.selection,
         ...(onReconnectLive ? { onReconnectLive } : {}),
@@ -759,6 +813,28 @@ export class PlayRun {
 
   get timeline(): Timeline {
     return this.session.timeline;
+  }
+
+  get importedRepro(): TaktenRepro | null {
+    return this.session.importedRepro;
+  }
+
+  get reproResult() {
+    return this.session.reproResult;
+  }
+
+  takeOver(): void {
+    this.lastTickMs = nowMs();
+    this.session.takeOver();
+  }
+
+  returnToOriginal(): void {
+    this.session.returnToOriginal();
+  }
+
+  returnToLive(): void {
+    this.lastTickMs = nowMs();
+    this.session.returnToLive();
   }
 
   get sandboxStorage() {
@@ -817,6 +893,10 @@ export class PlayRun {
     this.session.attachRemoteRoomObserver(observer);
   }
 
+  writeBackRestriction(): string | null {
+    return this.session.writeBackRestriction();
+  }
+
   isRemoteReadOnly(): boolean {
     return this.session.isRemoteReadOnly();
   }
@@ -834,7 +914,7 @@ export class PlayRun {
   }
 
   exportRepro(): {
-    readonly bundle: TaktenRepro;
+    readonly bundle: import("@takten/report").ReproV2;
     readonly json: string;
     readonly filename: string;
   } {
@@ -868,32 +948,78 @@ export class PlayRun {
   static async open(
     editor: EditorService,
     container: HTMLElement,
-    scene: string | undefined,
+    scene: SceneTarget | undefined,
     log: ConsoleLog,
     edits: PlayEdits,
-    options?: { readonly initialRunEnv?: EditorRunEnvState; readonly repro?: TaktenRepro },
+    options?: PlaySelection & {
+      readonly initialRunEnv?: EditorRunEnvState;
+      readonly repro?: TaktenRepro;
+    },
   ): Promise<PlayRun> {
-    const { project, registry, connection } = editor;
-    const { documents: set, data, assets } = connection.state;
-    const file = scene ?? project.startScene;
-    editor.validDocument(file);
-    updateProjectDocuments(editor, set);
-    const verifiedContent = editor.requireContent();
+    const { project, registry } = editor;
+    const input = await playInput(editor, options);
+    options?.signal?.throwIfAborted();
+    const { documents: set, data, assets } = input;
+    const target = scene ?? project.startTarget ?? project.startScene;
+    const launch = resolveSceneLaunch(
+      project.game.scenes ?? [],
+      [...set.keys()].filter((file) => documentKind(file) === "scene"),
+      target,
+      scene === undefined ? "project" : "direct",
+    );
+    const file =
+      launch.kind === "layout" ? launch.file : launch.embedded ? undefined : launch.layout;
+    const { repro } = options ?? {};
+    const compiled = prepareProjectDocuments(editor, set);
+    if (!repro) compiled.publish();
+    const { documents } = compiled;
+    const verifiedContent = input;
     const frozen = freezeRunDataSnapshot(verifiedContent.snapshot);
     try {
-      return await openScopedEditor((scope) =>
+      const prepare = (scope: Scope.Closeable) =>
         Effect.gen(function* () {
+          const hashes = withLaunch(
+            yield* Effect.promise(() =>
+              runHashes(
+                {
+                  registry,
+                  project,
+                  connection: { state: input },
+                  assetFileOf: (path) => editor.assetFileOf(path),
+                },
+                scene,
+                frozen,
+              ),
+            ),
+            launch,
+          );
+          let appRef: App | null = null;
+          let prepared: PreparedImport | undefined;
+          if (repro) {
+            const mount = document.createElement("div");
+            Object.assign(mount.style, {
+              position: "absolute",
+              inset: "0",
+              visibility: "hidden",
+            });
+            container.appendChild(mount);
+            yield* Effect.addFinalizer(() => Effect.sync(() => mount.remove()));
+            prepared = {
+              mount,
+              publishDocuments: compiled.publish,
+              services: createReproServices(repro, () => appRef?.stepIndex ?? 0),
+            };
+          }
           const wiring = buildPlaySubpackageWiring(frozen, documents, project.codeLoaders);
           const basePlatform = yield* createPlatform(
-            container,
+            prepared?.mount ?? container,
             assets,
             project.generatedFiles,
-            wiring.platformOptions,
+            { ...wiring.platformOptions, assetUrls: input.assetUrls },
           );
           const sandboxStorage = createSandboxStorage();
           const sandboxFileStore = createSandboxFileStore();
           const sandboxClipboard = createSandboxClipboard();
-          const hashes = yield* Effect.promise(() => runHashes(editor, scene, frozen));
           const timeline = new Timeline({
             inputs: project.game.inputs,
             ...hashes,
@@ -903,11 +1029,18 @@ export class PlayRun {
             (f) => f === ".takten/migrations.gen.ts" || f.endsWith("server.ts"),
           );
 
-          let appRef: App | null = null;
           let runRef: PlayRun | null = null;
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (!runRef?.isDisposed) timeline.dispose();
+            }),
+          );
+          const initialRunEnv: EditorRunEnvState = repro
+            ? { mode: "sandbox", rpcBackend: "schema-mock" }
+            : (options?.initialRunEnv ?? defaultRunEnvState(hasProjectServer));
           const liveDevGuard = createLiveDevGuard({
-            initialState: options?.initialRunEnv ?? defaultRunEnvState(hasProjectServer),
-            currentStep: () => timeline.step,
+            initialState: initialRunEnv,
+            currentStep: () => appRef?.stepIndex ?? 0,
             currentEpoch: () => appRef?.timelineEpoch ?? 0,
             onRecord: () => runRef?.bumpRevision(),
             onStateChange: () => runRef?.bumpRevision(),
@@ -926,21 +1059,32 @@ export class PlayRun {
             storage: sandboxStorage,
             fileStore: sandboxFileStore,
             clipboard: sandboxClipboard,
-            httpSend: guardedHttpSend,
-            connectSocket: guardedConnectSocket,
+            httpSend: prepared?.services.httpSend ?? guardedHttpSend,
+            connectSocket: prepared?.services.connectSocket ?? guardedConnectSocket,
           });
+          if (prepared && typeof globalThis.fetch === "function") {
+            const restore = installSandboxFetchGuard(
+              sandboxHttp,
+              globalThis,
+              prepared.services.httpSend,
+            );
+            yield* Effect.addFinalizer(() => Effect.sync(restore));
+          }
           const dbBridge = createSandboxDbBridge({
             postControl: (cmd, signal) =>
               editor.service.post("/_sandbox/ctl", cmd, signal) as Promise<SandboxControlResult>,
-            onSnapshot: () => runRef?.bumpRevision(),
+            onSnapshot: () => {
+              if (runRef && !runRef.isDisposed) runRef.bumpRevision();
+            },
           });
           const { platform: playPlatform, plugin: dataFiles } = createPlaySubpackageDataFiles(
             editor,
             sandboxed.platform,
             frozen.assetSubpackages,
+            input,
           );
           const loaded = new Set<string>();
-          if (scene !== undefined) {
+          if (scene !== undefined && file !== undefined) {
             const visitedScenes = new Set<string>([file]);
             const { subpackages: directPkgs, jsonAssets } = collectRequiredSubpackagesForScene(
               file,
@@ -955,7 +1099,7 @@ export class PlayRun {
                 const pkg = pendingPkgs.pop()!;
                 if (!loaded.has(pkg)) {
                   loaded.add(pkg);
-                  yield* playPlatform.loadSubpackage(pkg).pipe(Effect.ignore);
+                  yield* playPlatform.loadSubpackage(pkg);
                 }
                 continue;
               }
@@ -1024,6 +1168,7 @@ export class PlayRun {
               b.layer(
                 Layer.effectDiscard(
                   Effect.gen(function* () {
+                    if (repro) (yield* CurrentApp).setExecutionPhase("paused_idle");
                     const regOpt = yield* Effect.serviceOption(SandboxRegistry);
                     if (Option.isSome(regOpt)) {
                       const reg = regOpt.value;
@@ -1031,6 +1176,7 @@ export class PlayRun {
                         reg.register(sandboxStorage),
                         reg.register(sandboxFileStore),
                         reg.register(sandboxClipboard),
+                        ...(prepared ? [reg.register(prepared.services.participant)] : []),
                       ];
                       yield* Effect.addFinalizer(() =>
                         Effect.sync(() => {
@@ -1038,7 +1184,7 @@ export class PlayRun {
                         }),
                       );
                     }
-                    if (typeof globalThis.fetch === "function") {
+                    if (!repro && typeof globalThis.fetch === "function") {
                       const restoreFetch = installSandboxFetchGuard(sandboxHttp, globalThis);
                       yield* Effect.addFinalizer(() => Effect.sync(restoreFetch));
                     }
@@ -1050,44 +1196,53 @@ export class PlayRun {
 
           const uiDebug = createUiDebug();
           const uiPick = createUiPickStore();
-          const game = yield* createGameApp(project.game, {
-            app: {
-              ...(options?.repro !== undefined ? { seed: options.repro.seed } : {}),
-              defaultPlugins: [savesPlugin({ sandbox: true })],
+          const game = yield* createGameApp(
+            project.game,
+            {
+              app: {
+                ...(options?.repro !== undefined
+                  ? { seed: options.repro.seed, stepRate: options.repro.stepRate }
+                  : {}),
+                defaultPlugins: [savesPlugin({ sandbox: true })],
+              },
+              plugins: [
+                logPlugin,
+                dataFiles,
+                ...timeline.plugins,
+                editorDebugPlugin(playPlatform, { uiDebug }),
+                uiPickOverlayPlugin(uiDebug, uiPick),
+                sandboxPlugin,
+              ],
+              documents: effectiveWiring.playDocuments,
+              ...(effectiveWiring.scenesInSubpackages
+                ? { scenesInSubpackages: effectiveWiring.scenesInSubpackages }
+                : {}),
+              startScene: target,
+              asked: scene !== undefined,
+              names: registry.nameLists,
+              playedByCode: project.playedByCode,
+              ...(verifiedContent.meta.tables.length > 0 ||
+              Object.keys(frozen.mainTables).length > 0
+                ? { tablesData: frozen.mainTables }
+                : {}),
+              ...(frozen.sourceLocale !== null && frozen.sourceCatalog !== null
+                ? {
+                    i18nSourceCatalog: {
+                      locale: frozen.sourceLocale,
+                      catalog: frozen.sourceCatalog,
+                    },
+                  }
+                : {}),
             },
-            plugins: [
-              logPlugin,
-              dataFiles,
-              ...timeline.plugins,
-              editorDebugPlugin(playPlatform, { uiDebug }),
-              uiPickOverlayPlugin(uiDebug, uiPick),
-              sandboxPlugin,
-            ],
-            documents: effectiveWiring.playDocuments,
-            ...(effectiveWiring.scenesInSubpackages
-              ? { scenesInSubpackages: effectiveWiring.scenesInSubpackages }
-              : {}),
-            startScene: file,
-            asked: scene !== undefined,
-            names: registry.nameLists,
-            playedByCode: project.playedByCode,
-            ...(verifiedContent.meta.tables.length > 0 || Object.keys(frozen.mainTables).length > 0
-              ? { tablesData: frozen.mainTables }
-              : {}),
-            ...(frozen.sourceLocale !== null && frozen.sourceCatalog !== null
-              ? {
-                  i18nSourceCatalog: {
-                    locale: frozen.sourceLocale,
-                    catalog: frozen.sourceCatalog,
-                  },
-                }
-              : {}),
-          }).pipe(Effect.provideService(Platform, playPlatform));
+            launch,
+          ).pipe(Effect.provideService(Platform, playPlatform));
 
-          log.configure();
+          if (repro) checkReproSetup(game.app, repro, hashes, game.launch);
+          else log.configure();
           appRef = game.app;
           const appAssets = game.app.tryGet(Assets);
-          if (appAssets) {
+          if (appAssets && repro) yield* appAssets.whenLoaded();
+          else if (appAssets) {
             yield* appAssets
               .whenLoaded()
               .pipe(
@@ -1212,7 +1367,9 @@ export class PlayRun {
               ...(rpcRes.sqlDurationMs !== undefined && { sqlDurationMs: rpcRes.sqlDurationMs }),
               ...(rpcRes.errorTag !== undefined && { errorTag: rpcRes.errorTag }),
               ...(rpcRes.errorMessage !== undefined && { errorMessage: rpcRes.errorMessage }),
-              ...(record.idempotencyKey !== undefined && { idempotencyKey: record.idempotencyKey }),
+              ...(record.idempotencyKey !== undefined && {
+                idempotencyKey: record.idempotencyKey,
+              }),
             });
           };
 
@@ -1222,8 +1379,9 @@ export class PlayRun {
             scope,
             timeline,
             log,
-            edits,
-            file,
+            repro ? new Store<PlayEdits["state"]>({ list: [] }) : edits,
+            game.launch,
+            input.revision,
             from,
             content,
             frozen,
@@ -1232,29 +1390,38 @@ export class PlayRun {
               fileStore: sandboxFileStore,
               clipboard: sandboxClipboard,
               liveDevGuard,
-              dbBridge,
+              ...(!repro && { dbBridge }),
             },
             undefined,
             undefined,
-            replayNetworkCall,
-            hasProjectServer,
-            options?.initialRunEnv,
+            repro ? undefined : replayNetworkCall,
+            !repro && hasProjectServer,
+            initialRunEnv,
             uiDebug,
             uiPick,
+            prepared,
           );
           runRef = run;
-          if (options?.repro) {
-            const repro = options.repro;
-            if (repro.contentHash !== hashes.contentHash || repro.codeHash !== hashes.codeHash) {
-              editor.notices.add({
-                type: "warning",
-                title: t.play.reproMismatchTitle,
-                description: t.play.reproMismatchDetail(repro.sceneFile),
-              });
-            }
+          if (repro) {
             const recording = decodeTaktenReproRecording(repro);
-            run.session.importReproRecording(repro, recording);
+            yield* Effect.promise((signal) => run.session.verifyImport(repro, recording, signal));
+            yield* Effect.promise((signal) =>
+              run.session.importReproRecording(repro, recording, signal),
+            );
           } else {
+            yield* Effect.promise((signal) =>
+              dbBridge.resetRun(
+                crypto.randomUUID(),
+                game.app.options.seed ?? 1,
+                game.app.timelineEpoch,
+                signal,
+              ),
+            );
+            const inspect = (step: number) => {
+              void dbBridge.inspectStep(step).catch((error) => {
+                if (!run.isDisposed) editor.report(error);
+              });
+            };
             run.registerSeekHook(async (ctx) => {
               const restored = await dbBridge.restoreForSeek(
                 ctx.targetStep,
@@ -1262,28 +1429,43 @@ export class PlayRun {
                 ctx.signal,
               );
               // What the devtools show of it follows when it comes: the run does not wait for a view.
-              if (restored) {
-                void dbBridge.inspectStep(ctx.targetStep).catch((error) => {
-                  if (!run.isDisposed) editor.report(error);
-                });
-              }
+              if (!restored)
+                throw new Error(`[sandbox] no current checkpoint for step ${ctx.targetStep}`);
+              inspect(ctx.targetStep);
             });
-            void dbBridge
-              .resetRun(crypto.randomUUID(), 1, game.app.timelineEpoch)
-              .then(() => dbBridge.inspectStep(0))
-              .catch((error) => {
-                if (!run.isDisposed) {
-                  editor.report(error);
-                }
-              });
+            inspect(0);
+            run.tick();
           }
-          run.tick();
           return run;
-        }),
-      );
+        });
+      return await openScopedEditor(prepare, options?.signal);
     } catch (error) {
       throw toPlayRuntimeError(error);
     }
+  }
+
+  /** Freeze the frame pump without changing history, play mode or the current cursor. */
+  suspendFrames(): () => void {
+    cancelAnimationFrame(this.frameRequest);
+    this.frameRequest = 0;
+    this.app.setExecutionPhase("paused_idle");
+    return () => {
+      if (this.isDisposed) return;
+      this.lastTickMs = nowMs();
+      this.frameRequest = requestAnimationFrame(this.tick);
+    };
+  }
+
+  activateImport(edits: PlayEdits): void {
+    const stage = this.prepared;
+    if (!stage?.view || this.isDisposed) throw new Error("[repro] missing prepared frame");
+    this.frameRequest = requestAnimationFrame(this.tick);
+    this.log.configure();
+    stage.publishDocuments();
+    this.prepared = undefined;
+    this.edits.publishTo(edits);
+    this.editor.running.set(stage.view);
+    stage.mount.style.visibility = "";
   }
 
   registerSeekHook(hook: PrepareSeekHook): () => void {
@@ -1383,7 +1565,12 @@ export class PlayRun {
 
   canStepBackward(): boolean {
     if (this.isRemoteReadOnly()) return false;
-    const { step, first, end } = this.timeline;
+    const lifecycle = this.state.state.lifecycle;
+    const { first, end } = this.timeline;
+    const step =
+      lifecycle?.kind === "scrubbing" || lifecycle?.kind === "scrub-slice"
+        ? lifecycle.target
+        : this.timeline.step;
     return end > first && step > first && step > 0;
   }
 
@@ -1392,18 +1579,7 @@ export class PlayRun {
    * them are jumped over as far as they are recorded, and played from there.
    */
   stepBy(count: number): StepFault | null {
-    const { step, first, end } = this.timeline;
-    if (count < 0) return this.canStepBackward() ? this.seek(Math.max(first, step + count)) : null;
-    const recorded = count > 1 ? Math.min(count, end - step) : 0;
-    if (recorded > 0) {
-      const fault = this.seek(step + recorded);
-      if (fault) return fault;
-    }
-    for (let played = recorded; played < count; played++) {
-      const fault = this.stepOnce();
-      if (fault) return fault;
-    }
-    return null;
+    return this.session.stepBy(count);
   }
 
   stepFrame(dtSeconds?: number): void {
@@ -1447,12 +1623,15 @@ export class PlayRun {
   }
 
   dispose(): Promise<void> {
+    if (this.disposedPromise) return this.disposedPromise;
     if (typeof cancelAnimationFrame === "function" && this.frameRequest !== 0) {
       cancelAnimationFrame(this.frameRequest);
     }
     this.uiPick.set({ active: false, hoveredId: null, selectedId: null });
     this.uiDebug.setTarget(undefined, undefined);
-    this.editor.running.set({ resolved: null, from: null, before: null, edits: null });
+    if (this.editor.running.state.edits === this.edits) {
+      this.editor.running.set({ resolved: null, from: null, before: null, edits: null });
+    }
     this.session.dispose();
     this.disposedPromise ??= closeEditorScopeAsync(this.scope);
     return this.disposedPromise;
@@ -1485,7 +1664,9 @@ export class PlayRun {
   private sceneAtStart(file: string): ResolvedDocument {
     let scene = this.scenes.get(file);
     if (!scene) {
-      scene = resolveDocument(this.content.documents, this.editor.registry, file);
+      scene = this.content.documents.has(file)
+        ? resolveDocument(this.content.documents, this.editor.registry, file)
+        : { file, entities: new Map(), instances: new Map(), root: null, diagnostics: [] };
       this.scenes.set(file, scene);
     }
     return scene;

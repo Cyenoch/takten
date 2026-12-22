@@ -49,6 +49,7 @@ export {
   type Cursor,
   type DenseComponentDef,
   type FieldAuthoringMetadata,
+  type FieldRole,
   type FieldDef,
   type FieldInitValue,
   type FieldOptions,

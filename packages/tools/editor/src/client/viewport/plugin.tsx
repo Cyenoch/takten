@@ -18,6 +18,7 @@ import {
   Button,
   Icon,
   IconButton,
+  isComposing,
   Menu,
   MenuAt,
   MenuChoice,
@@ -42,7 +43,7 @@ import { focusPanel } from "../layout/actions";
 import type { WorkspaceState } from "../layout/workspace";
 import { t } from "../messages";
 import { DisplayMenu } from "../play/displayMenu";
-import { PlayServiceKey, type PlayService } from "../play/plugin";
+import { PlayDebugControls, PlayServiceKey, type PlayService } from "../play/plugin";
 import type { PlayRun } from "../play/run";
 import { pickUiNodeAt, syncUiDebugTargets } from "../../plugins/uiInspector/overlay";
 import { shortcutLabel } from "../shortcuts";
@@ -95,7 +96,11 @@ type WheelStore = Store<{ readonly behavior: WheelBehavior }>;
 const styles = stylex.create({
   fill: { position: "absolute", inset: 0, overflow: "hidden" },
   edit: { backgroundColor: color.canvas },
+  workspace: { display: "flex", flexDirection: "column" },
   gameHost: {
+    position: "relative",
+    flex: "1 1 auto",
+    minHeight: 0,
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
@@ -108,8 +113,8 @@ const styles = stylex.create({
   pinnedBanner: {
     position: "absolute",
     top: space.l,
-    left: "50%",
-    transform: "translateX(-50%)",
+    right: space.l,
+    maxWidth: "calc(100% - 150px)",
     display: "inline-flex",
     alignItems: "center",
     gap: space.m,
@@ -123,14 +128,6 @@ const styles = stylex.create({
     color: color.ink,
     whiteSpace: "nowrap",
     zIndex: 4,
-  },
-  /** Around the running game, above its canvas. */
-  running: {
-    borderWidth: 2,
-    borderStyle: "solid",
-    borderColor: color.run,
-    borderRadius: radius.panel,
-    pointerEvents: "none",
   },
   uiPickOverlay: {
     cursor: "crosshair",
@@ -555,12 +552,12 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
   const editor = useEditor();
   const assets = useSession((state) => state.assets);
   const sessionReady = useSession((state) => state.source !== null);
-  const contentReady = useStore(
-    editor.contentState,
-    (state) =>
-      state.status === "ready" || (state.status === "error" && state.lastValid !== undefined),
-  );
-  const ready = sessionReady && contentReady;
+  const connection = useSession((state) => state.connection);
+  const content = useStore(editor.contentState, (state) => state);
+  const ready =
+    sessionReady &&
+    (content.status === "ready" || (content.status === "error" && content.lastValid !== undefined));
+  const hasScene = useDocument().kind === "ok";
   const run = useStore(play.state, (state) => state.run);
   const viewportFit = useStore(play.viewportFit, (state) => state.mode);
   const view = useStore(editor.view, (state) => state.current);
@@ -618,18 +615,21 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
       camera,
       log,
       wheelBehavior: () => wheel.state.behavior,
-    }).then(
-      (next) => {
+    })
+      .then(async (next) => {
         if (disposed) return next.dispose();
         opened = next;
-        editor.view.set({ current: next });
-      },
-      (error: unknown) => {
+        await next.firstFrame;
         if (disposed) return;
+        editor.view.set({ current: next });
+      })
+      .catch((error: unknown) => {
+        if (disposed) return;
+        opened?.dispose();
+        opened = null;
         viewportLog.error("{error}", { error });
         setFailure(error instanceof Error ? error.message : String(error));
-      },
-    );
+      });
     return () => {
       disposed = true;
       editor.view.set({ current: null });
@@ -676,7 +676,16 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
     return () => observer.disconnect();
   }, [viewportFit]);
   // The keyboard goes to whichever of the two is visible now.
-  useEffect(() => (run ? game : edit).current?.focus(), [run]);
+  const releaseInput = () => {
+    const footer = gameHost.current?.nextElementSibling;
+    footer
+      ?.querySelector<HTMLElement>('input[type="range"]:enabled, button:enabled')
+      ?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (run) releaseInput();
+    else edit.current?.focus();
+  }, [run]);
 
   const logicalView = {
     width: editor.project.viewSize?.width > 0 ? editor.project.viewSize.width : 1280,
@@ -687,14 +696,21 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
       ? Math.min(fitSize.width / logicalView.width, fitSize.height / logicalView.height)
       : 1;
 
+  const waitingForScene =
+    !view &&
+    failure === null &&
+    content.status !== "error" &&
+    (connection === "connecting" || (connection === "open" && hasScene));
   return (
-    <div {...stylex.props(styles.fill)}>
+    <div {...stylex.props(styles.fill, styles.workspace)}>
       <ViewportContextMenu
         target={menuTarget}
         trigger={
           <div
             {...stylex.props(styles.fill)}
             aria-hidden={run !== null}
+            inert={run !== null}
+            style={run ? { visibility: "hidden" } : undefined}
             onDragOver={(event: DragEvent) =>
               dropPreview.dragOver(event, edit.current?.getBoundingClientRect())
             }
@@ -709,6 +725,7 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
           >
             <div
               ref={edit}
+              data-viewport-loading={waitingForScene ? "" : undefined}
               {...stylex.props(styles.fill, styles.edit, shared.focus)}
               tabIndex={0}
               role="application"
@@ -733,7 +750,7 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
       />
       <div
         ref={gameHost}
-        {...stylex.props(styles.fill, styles.gameHost, run && styles.visible)}
+        {...stylex.props(styles.gameHost, run && styles.visible)}
         aria-hidden={!run}
       >
         <div
@@ -761,6 +778,13 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
                 : undefined
             }
             data-game
+            onPointerDownCapture={() => game.current?.focus({ preventScroll: true })}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || isComposing(event) || event.defaultPrevented) return;
+              event.preventDefault();
+              event.stopPropagation();
+              releaseInput();
+            }}
             data-viewport-fit={viewportFit}
             tabIndex={-1}
           />
@@ -768,11 +792,11 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
           {run && <UiPickOverlay run={run} game={game} />}
         </div>
       </div>
+      {run && <PlayDebugControls play={play} run={run} />}
       {run && <PlayPinnedBanner run={run} />}
-      {run && <div {...stylex.props(styles.fill, styles.running)} />}
       {dropActive && <div {...stylex.props(styles.fill, styles.drop)} />}
       {!run && <ToolBar camera={camera} wheel={wheel} />}
-      {run && <DisplayMenu run={run} />}
+      {run && <DisplayMenu run={run} play={play} />}
       <SelectionName />
       {!run && failure !== null && !failureDismissed && (
         <div data-viewport-fatal-error="" {...stylex.props(styles.fatalWrap)}>
@@ -837,16 +861,20 @@ function PlayPinnedBanner({ run }: { readonly run: PlayRun }) {
   const editor = useEditor();
   const openFile = useUi((state) => state.file);
   const activeScene = useStore(run.state, (state) => state.activeScene ?? run.from ?? "");
-  if (!openFile || !activeScene || openFile === activeScene || openFile === run.from) return null;
+  if (!activeScene || openFile === activeScene) return null;
   const labelScene = activeScene.split("/").pop() ?? activeScene;
   const returnTarget = editor.canOpen(activeScene) ? activeScene : run.from;
   return (
-    <div role="status" data-play-pinned-banner="" {...stylex.props(styles.pinnedBanner)}>
-      <span>{t.play.livePlayBanner(labelScene)}</span>
+    <div data-play-pinned-banner="" {...stylex.props(styles.pinnedBanner)}>
+      <span title={activeScene} {...stylex.props(shared.ellipsis)}>
+        {labelScene}
+      </span>
       {returnTarget && (
-        <Button look="quiet" onClick={() => editor.open(returnTarget, { recordHistory: false })}>
-          {t.play.returnToPlay}
-        </Button>
+        <IconButton
+          icon="file"
+          label={t.play.returnToPlay}
+          onClick={() => editor.open(returnTarget, { recordHistory: false })}
+        />
       )}
     </div>
   );
@@ -993,10 +1021,6 @@ function Paused({
   readonly game: RefObject<HTMLElement | null>;
 }) {
   const paused = useStore(run.state, (state) => state.mode === "paused");
-  // The keys are for the game again, also after somebody has typed a value.
-  useEffect(() => {
-    if (!paused) game.current?.focus();
-  }, [game, paused]);
   if (!paused) return null;
   return (
     <div

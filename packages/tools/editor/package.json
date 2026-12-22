@@ -65,6 +65,7 @@
     "@takten/render": "workspace:*",
     "@takten/render-pixi": "workspace:*",
     "@takten/replay": "workspace:*",
+    "@takten/report": "workspace:*",
     "@takten/save": "workspace:*",
     "@takten/scene": "workspace:*",
     "@takten/server": "workspace:*",
@@ -93,6 +94,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@takten/audio-silent": "workspace:*",
     "@takten/desktop": "workspace:*",
     "@types/babel__core": "7.20.5",
     "@types/react": "19.3.3",

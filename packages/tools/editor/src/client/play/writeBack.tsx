@@ -8,6 +8,8 @@ import { useSession } from "../hooks";
 import { t } from "../messages";
 import { useStore } from "../store";
 import { prefabClashes, type KeepGroup } from "./keep";
+import type { PlayService } from "./plugin";
+import type { PlayRun } from "./run";
 import { canGoBack, type Offer, type WriteBack } from "./offer";
 
 const styles = stylex.create({
@@ -44,8 +46,15 @@ const styles = stylex.create({
   off: { color: color.muted },
   value: { textAlign: "end" },
   clash: { color: color.error },
-  actions: { display: "flex", justifyContent: "flex-end", gap: space.l, padding: space.xl },
+  actions: {
+    display: "flex",
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
+    gap: space.l,
+    padding: space.xl,
+  },
   back: { marginInlineEnd: "auto" },
+  hint: { paddingInline: space.xl, paddingTop: space.l, color: color.muted },
 });
 
 function Group({
@@ -66,7 +75,7 @@ function Group({
           {title}
         </h3>
         {lost !== null && <span {...stylex.props(shared.muted)}>{lost}</span>}
-        {prefab !== null && (
+        {prefab !== null && rows.some((row) => row.lost === null) && (
           <Select
             label={`${title}: ${t.play.into.label}`}
             style={styles.into}
@@ -96,10 +105,6 @@ function Group({
               {row.label}
               {row.lost !== null && <span {...stylex.props(shared.muted)}> ({row.lost})</span>}
               {row.rewound && <span {...stylex.props(shared.muted)}> ({t.play.rewound})</span>}
-              {row.edits.length > 0 &&
-                row.edits.every((edit) => edit.scope?.kind === "step-override") && (
-                  <span {...stylex.props(shared.muted)}> ({t.play.stepOverrideTag})</span>
-                )}
               {others && (
                 <span {...stylex.props(styles.clash)}> {t.play.clash(others.join(", "))}</span>
               )}
@@ -118,7 +123,9 @@ function Offered({
   writing,
   offer,
   primary,
+  exportRun,
 }: {
+  readonly exportRun: (() => void) | null;
   readonly writing: WriteBack;
   readonly offer: Offer;
   readonly primary: RefObject<HTMLButtonElement | null>;
@@ -132,7 +139,15 @@ function Offered({
   const clashes = prefabClashes(chosen);
   const isOwn = offer.changes === null;
   const { leaving } = offer;
-  const next = leaving?.to === "stop" || leaving?.to === "restart" ? leaving.to : "nothing";
+  const next = leaving?.to ?? "inspect";
+  const hasStepEdits =
+    isOwn &&
+    groups.some((group) =>
+      group.rows.some((row) => row.edits.some((edit) => edit.scope?.kind === "step-override")),
+    );
+  const promotable = groups.some(
+    (group) => group.lost === null && group.rows.some((row) => row.lost === null),
+  );
   return (
     <>
       <ScrollFade style={styles.list}>
@@ -140,31 +155,55 @@ function Offered({
           <Group key={group.key} group={group} clashes={clashes} writing={writing} />
         ))}
       </ScrollFade>
+      {hasStepEdits && <div {...stylex.props(styles.hint)}>{t.play.stepOnly}</div>}
       <div {...stylex.props(styles.actions)}>
         {canGoBack(offer) && (
-          <Button style={styles.back} disabled={isWriting} onClick={() => writing.back()}>
+          <Button
+            ref={promotable ? undefined : primary}
+            style={styles.back}
+            disabled={isWriting}
+            onClick={() => writing.back()}
+          >
             {leaving ? t.play.back[leaving.back] : t.play.cancel}
+          </Button>
+        )}
+        {hasStepEdits && exportRun && (
+          <Button disabled={isWriting} onClick={exportRun} title={t.play.exportRepro}>
+            {t.play.export}
           </Button>
         )}
         {isOwn && (
           <Button look="danger" disabled={isWriting} onClick={() => writing.finish()}>
-            {t.play.discard[next]}
+            {next === "inspect" && groups.length === 0
+              ? t.play.returnOriginal
+              : t.play.discard[next]}
           </Button>
         )}
-        <Button
-          look="primary"
-          ref={primary}
-          disabled={count === 0 || clashes.size > 0 || isWriting}
-          onClick={() => void writing.write()}
-        >
-          {isOwn ? t.play.keep[next](count) : t.play.write(count)}
-        </Button>
+        {promotable && (
+          <Button
+            look="primary"
+            ref={primary}
+            disabled={count === 0 || clashes.size > 0 || isWriting}
+            onClick={() => void writing.write()}
+          >
+            {isOwn ? t.play.keep[next](count) : t.play.write(count)}
+          </Button>
+        )}
       </div>
     </>
   );
 }
 
-export function WriteBackDialog({ writing }: { readonly writing: WriteBack }) {
+export function WriteBackDialog({
+  writing,
+  play,
+  onExport,
+}: {
+  readonly writing: WriteBack;
+  readonly play: PlayService;
+  onExport(run: PlayRun): void;
+}) {
+  const run = useStore(play.state, (state) => state.run);
   const { offer } = useStore(writing, (state) => state);
   const primary = useRef<HTMLButtonElement>(null);
   const files = writing.groups(offer?.changes ?? null).flatMap(({ rows }) =>
@@ -177,13 +216,26 @@ export function WriteBackDialog({ writing }: { readonly writing: WriteBack }) {
   const names = [...new Set(files)].join(", ");
   return (
     <Dialog
-      label={offer?.changes ? t.play.writeBackTo(names) : t.play.keepIn(names)}
+      label={
+        offer?.changes
+          ? t.play.writeBackTo(names)
+          : names
+            ? t.play.keepIn(names)
+            : t.play.matchesProject
+      }
       titled
       open={offer !== null}
       focus={primary}
       onClose={() => writing.back()}
     >
-      {offer && <Offered writing={writing} offer={offer} primary={primary} />}
+      {offer && (
+        <Offered
+          writing={writing}
+          offer={offer}
+          primary={primary}
+          exportRun={run ? () => onExport(run) : null}
+        />
+      )}
     </Dialog>
   );
 }

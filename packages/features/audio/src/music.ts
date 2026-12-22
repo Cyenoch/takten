@@ -80,13 +80,15 @@ interface Session {
   section: string;
 }
 
-interface MusicLedgerEntry {
-  readonly step: number;
-  readonly source: string | Music;
-  readonly options: MusicOptions & MusicSectionsOptions;
-  readonly section: string;
-  readonly startedAtStep: number;
-}
+type MusicLedgerEntry =
+  | { readonly step: number; readonly source: null }
+  | {
+      readonly step: number;
+      readonly source: string | Music;
+      readonly options: MusicOptions & MusicSectionsOptions;
+      readonly section: string;
+      readonly startedAtStep: number;
+    };
 
 interface Playing {
   readonly session: Session;
@@ -123,7 +125,11 @@ export class MusicPlayer {
   private requestGen = 0;
   private resyncGen = 0;
 
-  constructor(device: AudioDevice, levels: SoundLevels) {
+  constructor(
+    device: AudioDevice,
+    levels: SoundLevels,
+    private readonly isEditorPreview: boolean,
+  ) {
     this.device = device;
     this.levels = levels;
   }
@@ -249,13 +255,18 @@ export class MusicPlayer {
   }
 
   stop(fadeSeconds: number): void {
+    if (this.stepOf) this.pushLedger({ step: this.stepOf(), source: null });
+    this.stopTrack(fadeSeconds);
+  }
+
+  private stopTrack(fadeSeconds: number): void {
     this.requestGen++;
     this.resyncGen++;
     this.dropChange();
     this.playing?.track.stop(fadeSeconds, 0);
     this.playing = undefined;
     this.session = undefined;
-    this.timelinePaused = false;
+    this.timelinePaused = this.isNonPlayingPhase();
   }
 
   /** @internal Pauses current music track in place during `paused_idle` / `stepping_once` / `scrub_resim`. */
@@ -270,17 +281,12 @@ export class MusicPlayer {
     const resyncToken = ++this.resyncGen;
     const resyncEpoch = this.currentEpoch();
 
-    let targetEntry: MusicLedgerEntry | undefined;
-    for (let i = this.ledger.length - 1; i >= 0; i--) {
-      if ((this.ledger[i] as MusicLedgerEntry).step <= step) {
-        targetEntry = this.ledger[i];
-        break;
-      }
-    }
-
-    if (!targetEntry) {
+    let index = this.ledger.length - 1;
+    while (index >= 0 && this.ledger[index]!.step > step) index--;
+    const targetEntry = this.ledger[index];
+    if (!targetEntry || targetEntry.source === null) {
       if (this.ledger.length > 0) {
-        if (this.session) this.stop(0);
+        this.stopTrack(0);
       } else if (!this.isNonPlayingPhase() && this.timelinePaused) {
         this.timelinePaused = false;
         this.playing?.track.resume?.();
@@ -345,9 +351,13 @@ export class MusicPlayer {
       );
       return;
     }
-    if (typeof targetEntry.source !== "string" && this.playing?.section !== targetEntry.section) {
+    if (this.playing?.session !== this.session || this.playing?.section !== targetEntry.section) {
       if (!this.isNonPlayingPhase()) this.timelinePaused = false;
-      const started = this.setSection(targetEntry.section, { at: "now", fade: 0 }, false);
+      // A single file may still be decoding when playback resumes.
+      const started =
+        typeof targetEntry.source === "string"
+          ? this.started
+          : this.setSection(targetEntry.section, { at: "now", fade: 0 }, false);
       const expectedGen = this.requestGen;
       void started.then(
         () => applyPhase(expectedGen),
@@ -380,6 +390,12 @@ export class MusicPlayer {
   }
 
   private request(session: Session, section: string, at: MusicCut, fade: number): Promise<void> {
+    // A paused startup records its score above. The first live frame opens it at the resumed step.
+    if (
+      this.isEditorPreview ||
+      (this.timelinePaused && this.isNonPlayingPhase() && !this.playing && !this.change)
+    )
+      return Promise.resolve();
     const started = this.open(session, section, at, fade);
     this.started = started;
     return started;

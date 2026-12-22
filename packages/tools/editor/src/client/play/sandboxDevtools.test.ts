@@ -481,6 +481,11 @@ describe("Sandbox DevTools Tab 3: Virtual DB & Cache", () => {
 
     // Resuming from step 0 discards that future. A fork on step 20 (cp 4) then follows cp 1, NOT cp 3!
     await bridge.restoreForSeek(0, 4);
+    bridge.beginAttempt();
+    bridge.discardAfter(0);
+    expect(bridge.checkpointForStep(80)).toBe(1);
+    bridge.returnToOriginal();
+    expect([bridge.checkpointForStep(40), bridge.checkpointForStep(80)]).toEqual([2, 3]);
     bridge.discardAfter(0);
     expect([bridge.checkpointForStep(40), bridge.checkpointForStep(80)]).toEqual([1, 1]);
     await bridge.captureStep(20, 4); // cp 4

@@ -90,6 +90,46 @@ describe("ManagedEditOwner pure state machine", () => {
 });
 
 describe("ProjectDocuments ManagedEditOwner + saveManagedSource", () => {
+  test("snapshots resolve source text and reject absent, invalid or externally changed drafts", async () => {
+    const root = join(tempDir, "snapshot");
+    mkdirSync(root);
+    const file = "game.scene";
+    const code = "game.ts";
+    writeFileSync(join(root, file), '{"entities":{}}');
+    writeFileSync(join(root, code), "let x=0");
+    const managed = new Map<string, string>();
+    const source = new Map([
+      [
+        code,
+        { text: "let x=1", version: 2, ownerSessionId: "code", baseHash: hashSha256("let x=0") },
+      ],
+    ]);
+    const docs = await ProjectDocuments.open(
+      { root, assetsDir: join(root, "assets") },
+      { registry: new ComponentRegistry() },
+      () => undefined,
+      { getLiveManagedBuffers: () => managed, getLiveSourceBuffers: () => source },
+    );
+    const before = await docs.snapshot();
+    expect(before.files[code]).toBe("let x=1");
+    await docs.acquireSourceEdit(file, "editor", 1);
+    await expect(docs.snapshot()).rejects.toThrow(/game.scene.*unavailable/);
+    managed.set(file, "invalid");
+    await expect(docs.snapshot()).rejects.toThrow(/game.scene/);
+    managed.set(file, '{"entities":{"accepted":{}}}');
+    const captured = await docs.snapshot();
+    expect(captured.files[file]).toBe(managed.get(file)!);
+    expect(await docs.readFile(file, captured.revision)).toMatchObject({
+      content: { entities: { accepted: {} } },
+    });
+    await docs.handoffSourceEdit(file);
+    managed.clear();
+    await expect(docs.snapshot(before.revision)).rejects.toThrow("revision changed");
+    await docs.run("document.write", { file, document: null }, "user:a");
+    expect((await docs.snapshot()).deleted).toEqual([file]);
+    writeFileSync(join(root, code), "let x=2");
+    await expect(docs.snapshot()).rejects.toThrow(/game.ts.*changed on disk/);
+  });
   test("blocks source writes on visual dirty, blocks visual/MCP writes with MANAGED_IN_SOURCE_EDIT, saves only target file, and retains lock until handoff", async () => {
     const root = join(tempDir, "mutual-exclusion");
     mkdirSync(join(root, "assets"), { recursive: true });

@@ -6,6 +6,28 @@ import { describeWith, type LayerSwitch } from "./layers";
 /** Items of a list that are written out. */
 const SHOWN_ITEMS = 8;
 
+/** Preserve scalar precision and the entity generation for machine-readable history. */
+export function inspectFields(world: World, entity: EntityId, fields: readonly string[]) {
+  const seen = world.inspect(entity);
+  if (!seen) return null;
+  const values: Record<string, string | number | boolean> = {};
+  const unavailable: string[] = [];
+  for (const path of fields) {
+    const dot = path.lastIndexOf(".");
+    const component = seen.components[path.slice(0, dot)];
+    const field = path.slice(dot + 1);
+    const value = component && Object.hasOwn(component, field) ? component[field] : undefined;
+    if (
+      typeof value === "string" ||
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value))
+    )
+      values[path] = value;
+    else unavailable.push(path);
+  }
+  return { lifetime: seen.eid, slot: seen.slot, generation: seen.generation, values, unavailable };
+}
+
 export interface DescribedComponent {
   readonly name: string;
   /** Empty for tags. */

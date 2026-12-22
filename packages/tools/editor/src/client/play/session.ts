@@ -3,13 +3,27 @@ import type { App } from "@takten/core";
 import { Physics2D } from "@takten/physics2d";
 import { Debug } from "@takten/debug";
 import type { SandboxClipboard, SandboxFileStore, SandboxStorage } from "@takten/platform";
+import {
+  applyReproInitial,
+  applyReproBoundary,
+  reproductionSteps,
+} from "@takten/build/reproduction";
+import {
+  reproExpectedHash,
+  reproGaps,
+  type ReplayResult,
+  type ReproGap,
+  type ReproV2,
+} from "@takten/report";
 import type { Recording } from "@takten/replay";
 import type { ComponentRegistry, ResolveAsset, ResolvedDocument } from "@takten/scene";
+import type { SceneLaunch } from "@takten/scene/runtime";
 import type { Scope } from "effect";
 
 import { Store } from "../store";
 import { isSpawned } from "../tree";
 import { RunEdits, type EditScopeMode, type PlayEdits } from "./edits";
+import { playbackActions, type PlaybackActions } from "./playback";
 import { liveDocument, sceneNames } from "./live";
 import {
   createLiveDevGuard,
@@ -55,6 +69,7 @@ import {
   type MtvPushOutResult,
   type PausedOverlapReport,
 } from "./physicsOverlap";
+import type { InputSpan } from "./inputTrack";
 import { Timeline, type StepFault } from "./timeline";
 
 /** How often live play state snapshots are published to inspector stores, in ms. */
@@ -154,12 +169,19 @@ export function transitionPlayLifecycle(
 
 type SandboxSync =
   | { readonly kind: "ready"; readonly epoch: number }
-  | { readonly kind: "following"; readonly epoch: number; readonly abort: AbortController }
+  | {
+      readonly kind: "following";
+      readonly epoch: number;
+      readonly targetStep: number;
+      readonly abort: AbortController;
+    }
   | { readonly kind: "failed"; readonly epoch: number; readonly error: unknown };
 
 /** Async seek readiness context for `/_sandbox/ctl` sync hooks. */
 export interface SeekPreparationContext {
   readonly targetStep: number;
+  /** Movement since the last committed position, excluding intermediate scrub previews. */
+  readonly deltaSteps: number;
   readonly timelineEpoch: number;
   readonly checkpointReady: boolean;
   /** Aborted when the hooks ran out of time, or a later jump made this one pointless. */
@@ -169,6 +191,8 @@ export interface SeekPreparationContext {
 export type PrepareSeekHook = (context: SeekPreparationContext) => Promise<void> | void;
 
 export interface PlayState {
+  readonly playback: PlaybackActions;
+  readonly drawError: unknown;
   readonly mode: "running" | "paused";
   readonly lifecycle: PlayRunLifecycle;
   readonly runEnv: EditorRunEnvState;
@@ -181,6 +205,11 @@ export interface PlayState {
   /** Why the sandbox of the service is not where the game is, while that keeps the run from going on. */
   readonly sandboxError: unknown;
   readonly overrideSteps: readonly number[];
+  readonly initialScene?: string;
+  /** Live read-only view. Follow `end` as well as the array reference while recording. */
+  readonly inputSpans?: readonly InputSpan[];
+  readonly transitions?: readonly { readonly step: number; readonly file: string }[];
+  readonly recordedFault?: Pick<StepFault, "step" | "restoredStep"> | null;
   readonly step: number;
   readonly first: number;
   readonly end: number;
@@ -198,6 +227,9 @@ export interface SandboxHandles {
 }
 
 export interface PlaySessionHost {
+  readonly launch?: SceneLaunch;
+  readonly revision?: string;
+  readonly reproServiceGap?: () => ReproGap | undefined;
   readonly registry: ComponentRegistry;
   readonly resolveAsset: ResolveAsset;
   readonly hasProjectServer?: boolean;
@@ -253,10 +285,10 @@ export class PlaySession {
   private readonly seekHooks = new Set<PrepareSeekHook>();
   private last = nowMs();
   private shownAt = 0;
-  /** The step that panels show, and when the scrubber was last sent somewhere. */
-  private shownStep = -1;
+  /** When the scrubber was last sent somewhere. */
   private requestedAt = 0;
   private stepAuditionUntil = 0;
+  private replaySeconds = 0;
 
   /** Where the game is on its way to, if it is: said by the lifecycle alone. */
   private get pendingSeekTarget(): number | null {
@@ -264,17 +296,17 @@ export class PlaySession {
     if (state.kind === "scrub-slice") return state.target;
     return state.kind === "scrubbing" && state.current !== state.target ? state.target : null;
   }
-  /** The jump that the seek hooks last ran for, and the generation of those that still run. */
+  /** Preserved across replaced targets and partial restores until panels and services follow. */
+  private seekFrom: number | null = null;
   /** Single steps asked for while the seek hooks run, taken once they have finished. */
   private stepsOwed = 0;
   /**
    * Whether the sandbox of the service is where the game is. It follows every jump through the seek hooks; until it
    * has, no step and no gameplay frame callback runs, because either could ask it for something.
    */
-  private sandbox: SandboxSync = { kind: "ready", epoch: -1 };
+  private sandbox: SandboxSync;
   private seekDeferred: { readonly promise: Promise<void>; readonly resolve: () => void } | null =
     null;
-  private seekReadyPromise: Promise<void> = Promise.resolve();
   private lifecycle: PlayRunLifecycle = { kind: "running" };
   private serviceDefaults: OutcomeDefaults | null = null;
   private servicePresets: Readonly<Partial<Record<PlatformContractId, ServiceOutcomePreset>>> = {};
@@ -283,6 +315,12 @@ export class PlaySession {
   private twoPlayerSandbox: TwoPlayerRollbackSandbox | null = null;
   private disposed = false;
   private readonly frameErrors = new Set<string>();
+  private gaps: readonly ReproGap[] = [];
+  private verification: ReplayResult | null = null;
+
+  get reproResult(): ReplayResult | null {
+    return this.verification;
+  }
   private readonly startScene: string;
 
   constructor(
@@ -297,6 +335,7 @@ export class PlaySession {
     this.sandboxFileStore = sandbox.fileStore;
     this.sandboxClipboard = sandbox.clipboard;
     this.dbBridge = sandbox.dbBridge;
+    this.sandbox = { kind: "ready", epoch: app.timelineEpoch };
     this.defaultSandboxBackend = host.hasProjectServer ? "inproc-fullstack" : "schema-mock";
     this.liveDevGuard =
       sandbox.liveDevGuard ??
@@ -304,7 +343,7 @@ export class PlaySession {
         initialState: host.initialRunEnv ?? defaultRunEnvState(Boolean(host.hasProjectServer)),
         currentStep: () => this.timeline.step,
         currentEpoch: () => this.app.timelineEpoch,
-        externalWriteBlocker: () => this.remoteRoomObserver?.readOnlyReason() ?? null,
+        externalWriteBlocker: () => this.externalWriteRestriction(),
         onRecord: () => {
           if (!this.disposed) this.bumpRevision();
         },
@@ -312,12 +351,15 @@ export class PlaySession {
           if (!this.disposed) this.show();
         },
       });
+    this.liveDevGuard.setExternalWriteBlocker?.(() => this.externalWriteRestriction());
     this.serviceDefaults = this.fakeServices ? snapshotOutcomeDefaults(this.fakeServices) : null;
     this.startScene = host.currentSceneFile();
-    timeline.begin(app);
-    app.setExecutionPhase("playing");
+    timeline.begin(app, host);
+    app.onDispose(() => this.release());
 
     this.state = new Store<PlayState>({
+      playback: this.playback(),
+      drawError: null,
       mode: "running",
       lifecycle: this.lifecycle,
       runEnv: this.liveDevGuard.getState(),
@@ -328,6 +370,8 @@ export class PlaySession {
       divergedAt: null,
       sandboxError: null,
       overrideSteps: [],
+      initialScene: this.startScene,
+      inputSpans: timeline.inputSpans,
       step: timeline.step,
       first: timeline.first,
       end: timeline.end,
@@ -355,7 +399,8 @@ export class PlaySession {
         this.show();
       },
       onFault: (fault) => this.enterFaulted(fault),
-      readOnlyReason: () => this.remoteRoomObserver?.readOnlyReason() ?? null,
+      readOnlyReason: () => this.editRestriction(),
+      beforeEdit: () => this.beginAttempt(),
     });
 
     const onEditsRewind = timeline.onRewind;
@@ -381,12 +426,113 @@ export class PlaySession {
 
   attachRemoteRoomObserver(observer: RemoteRoomReplayController | null): void {
     this.remoteRoomObserver = observer;
-    this.liveDevGuard.setExternalWriteBlocker?.(observer ? () => observer.readOnlyReason() : null);
     this.show();
   }
 
   isRemoteReadOnly(): boolean {
     return this.remoteRoomObserver?.readOnlyReason() != null;
+  }
+
+  get importedRepro(): TaktenRepro | null {
+    return this.timeline.importedRepro;
+  }
+
+  private externalWriteRestriction(): string | null {
+    if (this.twoPlayerSandbox) return "Synchronized multiplayer owns the simulation";
+    if (this.remoteRoomObserver) return this.remoteRoomObserver.readOnlyReason();
+    if (this.sandbox.kind !== "ready") return "Service synchronization pending";
+    if (this.timeline.inHistory || this.timeline.inAttempt || this.importedRepro) {
+      return "Playback and experiments use isolated services";
+    }
+    return null;
+  }
+
+  writeBackRestriction(): string | null {
+    if (this.twoPlayerSandbox) return "Synchronized multiplayer owns the simulation";
+    if (this.isRemoteReadOnly()) return this.remoteRoomObserver!.readOnlyReason();
+    if (this.importedRepro && this.importedRepro.environment.multiplayerMode !== "solo")
+      return "Multiplayer recordings are read-only";
+    const service = this.host.reproServiceGap?.();
+    const imported = this.importedRepro;
+    const gapInRecording = this.gaps.find(
+      (gap) =>
+        imported?.formatVersion !== 2 ||
+        imported.evidence.gaps.includes(gap) ||
+        gap.reason !== "missing effective boundary hash" ||
+        !this.timeline.hasRecomputedBoundary(gap.step),
+    );
+    const gap =
+      service && (!gapInRecording || service.step < gapInRecording.step) ? service : gapInRecording;
+    if (gap && gap.step <= Math.min(this.timeline.step, this.timeline.retainedImportEnd))
+      return `Incomplete replay at step ${gap.step}: ${gap.reason}`;
+    if (this.pendingSeekTarget !== null || this.sandbox.kind !== "ready") return "Seek pending";
+    if (this.timeline.divergence) return "This frame differs from the recording";
+    if (!this.timeline.canRetainOriginal)
+      return "Insufficient memory to retain the original recording";
+    return null;
+  }
+
+  private editRestriction(): string | null {
+    const restriction = this.writeBackRestriction();
+    if (restriction) return restriction;
+    if (this.timeline.inHistory && this.lifecycle.kind === "running")
+      return "Pause playback to edit";
+    return null;
+  }
+
+  private playback(): PlaybackActions {
+    const { timeline, lifecycle, remoteRoomObserver, twoPlayerSandbox } = this;
+    const remote = remoteRoomObserver?.state;
+    return playbackActions({
+      source: timeline.inAttempt ? "attempt" : "original",
+      lifecycle,
+      service: this.sandbox.kind,
+      authority: remote ? "remote" : twoPlayerSandbox ? "rollback" : "local",
+      history: timeline.inHistory || remote?.kind === "local-readonly-replay",
+      hasLiveTail: timeline.hasLiveTail,
+      restriction: this.writeBackRestriction(),
+      diverged: timeline.divergence !== null,
+      first: remote ? 0 : timeline.first,
+      step: remote?.localStep ?? timeline.step,
+      end: remote?.remoteStep ?? timeline.end,
+    });
+  }
+
+  private beginAttempt(): void {
+    if (this.timeline.inAttempt) return;
+    this.timeline.beginAttempt();
+    this.dbBridge?.beginAttempt();
+  }
+
+  takeOver(): void {
+    if (!this.playback().canTakeOver) return;
+    this.beginAttempt();
+    this.timeline.takeOver();
+    this.app.notifyTimelineSeek(0);
+    this.settle();
+    this.resume();
+  }
+
+  returnToOriginal(): void {
+    if (!this.playback().canReturnOriginal) return;
+    this.pause();
+    this.stepsOwed = 0;
+    this.seekFrom = this.timeline.step;
+    this.timeline.returnToOriginal();
+    this.dbBridge?.returnToOriginal();
+    this.edits.reset();
+    this.transition({ type: "PARAMETER_EDITED" });
+    this.settle();
+  }
+
+  returnToLive(): void {
+    if (!this.playback().canReturnLive) return;
+    this.pause();
+    this.seekFrom = this.timeline.step;
+    this.timeline.returnToLive();
+    this.transition({ type: "PARAMETER_EDITED" });
+    this.settle();
+    this.resume();
   }
 
   catchUpRemoteRoom(): boolean {
@@ -412,7 +558,7 @@ export class PlaySession {
   }
 
   exportRepro(logs: readonly ReproLogInput[] = []): {
-    readonly bundle: TaktenRepro;
+    readonly bundle: ReproV2;
     readonly json: string;
     readonly filename: string;
   } {
@@ -423,6 +569,9 @@ export class PlaySession {
         ? "remote-room-replay"
         : "solo";
     const bundle = buildTaktenRepro({
+      ...(this.host.launch && { launch: this.host.launch }),
+      ...(this.importedRepro && { imported: this.importedRepro }),
+      ...(this.host.revision && { revision: this.host.revision }),
       app: this.app,
       timeline: this.timeline,
       sceneFile,
@@ -444,18 +593,93 @@ export class PlaySession {
     };
   }
 
+  /** Run only on the isolated import candidate. The CLI uses the same verifier. */
+  async verifyImport(
+    repro: TaktenRepro,
+    recording: Recording,
+    signal: AbortSignal,
+  ): Promise<ReplayResult> {
+    signal.throwIfAborted();
+    this.pause();
+    const { registry, resolveAsset, launch, reproServiceGap } = this.host;
+    const { inputs, contentHash, codeHash } = this.timeline.recordingOptions;
+    const steps = reproductionSteps(
+      this.app,
+      { inputs },
+      { kind: "repro", bundle: repro, recording },
+      { contentHash, codeHash },
+      {
+        registry,
+        resolveAsset,
+        storage: this.sandboxStorage,
+        ...(launch && { launch }),
+        ...(reproServiceGap && { serviceGap: reproServiceGap }),
+        continueAfterDivergence: true,
+      },
+    );
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const until = nowMs() + 8;
+        const result = this.app.withExecutionPhase("scrub_resim", () => {
+          let next = steps.next();
+          while (!next.done && nowMs() < until) next = steps.next();
+          return next;
+        });
+        if (result.done) {
+          const verdict = result.value;
+          if (verdict.verdict === "invalid" || verdict.verdict === "incompatible")
+            throw new Error(verdict.summary);
+          this.verification = verdict;
+          return verdict;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    } finally {
+      steps.return?.(
+        this.verification ?? {
+          verdict: "invalid",
+          diverged: true,
+          checked: null,
+          summary: "Import interrupted",
+        },
+      );
+    }
+  }
+
   /** Loads an imported `.takten-repro` recording and seeks paused to the bundle's `currentStep`. */
-  importReproRecording(repro: TaktenRepro, recording: Recording): StepFault | null {
+  async importReproRecording(
+    repro: TaktenRepro,
+    recording: Recording,
+    signal?: AbortSignal,
+  ): Promise<StepFault | null> {
+    signal?.throwIfAborted();
     this.pause();
     this.edits.reset();
-    this.timeline.loadReplayRecording(recording);
-    const target = Math.max(
-      recording.firstStep,
-      Math.min(recording.firstStep + recording.steps.length, Math.round(repro.currentStep)),
-    );
-    const fault = this.seek(target);
-    this.show();
-    return fault;
+
+    this.gaps = reproGaps(repro, recording);
+    const { registry, resolveAsset } = this.host;
+    this.timeline.loadReplayRecording(recording, {
+      bundle: repro,
+      ...(repro.formatVersion === 2 &&
+        repro.evidence.transitions && { transitions: repro.evidence.transitions }),
+      expectedHash: (step) => reproExpectedHash(repro, recording, step),
+      onBoundary: (step, active) => {
+        if (step === recording.firstStep)
+          applyReproInitial(this.app, active, registry, resolveAsset, this.sandboxStorage);
+        applyReproBoundary(this.app, active, step, registry, this.sandboxStorage, resolveAsset);
+      },
+    });
+    // The candidate has no frame loop until activated. Drive the normal scrub slices here.
+    this.requestSeek(repro.currentStep);
+    if (this.pendingSeekTarget === null) this.settle();
+    while (this.pendingSeekTarget !== null) {
+      signal?.throwIfAborted();
+      this.advanceSeek(this.pendingSeekTarget);
+      if (this.pendingSeekTarget !== null)
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+    return this.lifecycle.kind === "faulted" ? this.lifecycle.fault : null;
   }
 
   setGhostWatchedEntities(keys: readonly string[]): void {
@@ -490,6 +714,8 @@ export class PlaySession {
     if (!physics) return [];
     const report = this.pausedOverlaps();
     if (report.items.length === 0) return [];
+    if (this.editRestriction()) return [];
+    this.beginAttempt();
     const keyByEntity = new Map<EntityId, string>();
     const { world } = this.app;
     for (const key of this.host.watchedEntities?.() ?? []) {
@@ -529,7 +755,7 @@ export class PlaySession {
   }
 
   whenSeekReady(): Promise<void> {
-    return this.seekReadyPromise;
+    return this.seekDeferred?.promise ?? Promise.resolve();
   }
 
   setEditScope(mode: EditScopeMode): void {
@@ -538,6 +764,7 @@ export class PlaySession {
   }
 
   switchToLiveDev(): void {
+    if (this.externalWriteRestriction()) return;
     this.liveDevGuard.transition({ type: "ATTACH_LIVE_DEV" });
     this.show();
   }
@@ -548,12 +775,24 @@ export class PlaySession {
   }
 
   reconnectLiveDev(): boolean {
-    if (this.lifecycle.kind === "faulted") {
+    if (
+      this.lifecycle.kind === "faulted" ||
+      this.importedRepro ||
+      this.remoteRoomObserver ||
+      this.twoPlayerSandbox
+    ) {
       return false;
     }
-    this.resolveSeekDeferred();
+    const from = this.seekFrom ?? this.timeline.step;
+    this.seekFrom = null;
+    this.stepsOwed = 0;
     // What was on its way somewhere stays where it is; from there it goes to the end below.
     this.transition({ type: "SLICE_DONE", step: this.timeline.step });
+    if (this.timeline.inAttempt) {
+      this.timeline.returnToOriginal();
+      this.dbBridge?.returnToOriginal();
+      this.edits.reset();
+    }
     const hadEdits = this.timeline.clearEditsForLiveReconnect();
     if (hadEdits) {
       this.edits.clearActiveEdits();
@@ -572,19 +811,33 @@ export class PlaySession {
     if (this.lifecycle.kind !== "running") {
       this.app.setExecutionPhase("paused_idle");
     }
-    this.liveDevGuard.transition({ type: "RECONNECT_LIVE" });
-    this.host.onReconnectLive?.();
+    if (this.timeline.hasLiveTail) this.timeline.returnToLive();
+    if (this.timeline.inHistory) return false;
+    this.scheduleSeekHooks(this.timeline.step, true, this.timeline.step - from);
+    const epoch = this.app.timelineEpoch;
+    const attach = () => {
+      if (this.disposed || this.app.timelineEpoch !== epoch || this.externalWriteRestriction())
+        return;
+      if (this.liveDevGuard.getState().mode !== "live-dev") return;
+      this.liveDevGuard.transition({ type: "RECONNECT_LIVE" });
+      this.host.onReconnectLive?.();
+    };
+    if (this.sandbox.kind === "following") void this.whenSeekReady().then(attach);
+    else attach();
     this.show();
     return true;
   }
 
   restartLiveDev(): void {
+    if (this.importedRepro || this.twoPlayerSandbox || this.remoteRoomObserver) return;
     this.liveDevGuard.transition({ type: "RESTART_LIVE" });
     this.host.onRestartLive?.();
     this.show();
   }
 
   async replayNetworkCall(record: NetworkCallRecord): Promise<void> {
+    const reason = this.externalWriteRestriction();
+    if (reason) throw new Error(reason);
     if (this.host.onReplayNetworkCall) {
       await this.host.onReplayNetworkCall(record);
     }
@@ -650,7 +903,13 @@ export class PlaySession {
   }
 
   pause(): void {
-    if (this.lifecycle.kind === "paused" || this.lifecycle.kind === "faulted") return;
+    if (this.disposed || this.lifecycle.kind === "paused" || this.lifecycle.kind === "faulted")
+      return;
+    if (this.lifecycle.kind === "scrubbing" || this.lifecycle.kind === "scrub-slice") {
+      this.endScrub();
+      this.finishPendingSeek();
+      return;
+    }
     if (this.sandbox.kind !== "following") this.resolveSeekDeferred();
     this.stepAuditionUntil = 0;
     const debug = this.app.tryGet(Debug);
@@ -665,6 +924,7 @@ export class PlaySession {
   }
 
   resume(): void {
+    if (this.disposed) return;
     this.finishPendingSeek();
     this.stepsOwed = 0;
     if (this.lifecycle.kind === "faulted") return;
@@ -676,35 +936,63 @@ export class PlaySession {
     if (this.sandbox.kind !== "following") this.resolveSeekDeferred();
     this.stepAuditionUntil = 0;
     this.frameErrors.clear();
-    const from = this.timeline.step;
-    this.timeline.resume();
-    // From a frame that replaying could not reproduce the game goes on at its last frame: the sandbox of the service
-    // has to be there too.
-    // The same after it failed to follow: to resume is to ask it again.
-    if (this.timeline.step !== from || this.sandbox.kind === "failed") {
+    this.state.set({ drawError: null });
+    this.replaySeconds = 0;
+    if (this.timeline.inHistory && this.timeline.step === this.timeline.end) {
+      if (this.timeline.first === this.timeline.end || this.seek(this.timeline.first)) return;
+    }
+    if (this.timeline.divergence) return;
+    if (this.sandbox.kind === "failed") {
       this.scheduleSeekHooks(this.timeline.step, true);
+      if (this.sandbox.kind === "failed") return;
     }
     const debug = this.app.tryGet(Debug);
-    if (debug) debug.timings.recording = true;
+    if (debug) debug.timings.recording = !this.timeline.inHistory;
     this.last = nowMs();
-    this.app.setExecutionPhase("playing");
+    this.app.setExecutionPhase(
+      this.timeline.inHistory || this.sandbox.kind !== "ready" ? "paused_idle" : "playing",
+    );
     this.transition({ type: "RESUME" });
     this.show();
   }
 
-  stepOnce(): StepFault | null {
-    if (this.isRemoteReadOnly()) {
-      return null;
+  stepBy(count: number): StepFault | null {
+    if (this.disposed || this.isRemoteReadOnly() || count === 0) return null;
+    if (count === 1) return this.stepOnce();
+    const pendingFault = this.finishPendingSeek();
+    if (pendingFault) return pendingFault;
+    const { step, first, end } = this.timeline;
+    if (count < 0) return step > first ? this.seek(Math.max(first, step + count)) : null;
+    if (this.timeline.divergence) return null;
+    if (this.timeline.inHistory) return this.seek(Math.min(end, step + count));
+    for (let played = 0; played < count; played++) {
+      const fault = this.stepOnce();
+      if (fault) return fault;
     }
-    this.finishPendingSeek();
+    return null;
+  }
+
+  stepOnce(): StepFault | null {
+    if (this.disposed || this.isRemoteReadOnly()) return null;
+    const pendingFault = this.finishPendingSeek();
+    if (pendingFault) return pendingFault;
     if (this.lifecycle.kind === "running") {
       this.pause();
     }
+    if (this.lifecycle.kind === "faulted") return this.lifecycle.fault;
+    if (
+      this.timeline.divergence ||
+      (this.timeline.inHistory && this.timeline.step === this.timeline.end)
+    )
+      return null;
     // Like a run that goes on: not before the sandbox of the service is where the game is.
     if (this.sandbox.kind !== "ready") {
       this.stepsOwed++;
       // What failed is tried again: a step that is asked for is the wish to go on.
-      if (this.sandbox.kind === "failed") this.scheduleSeekHooks(this.timeline.step, true);
+      if (this.sandbox.kind === "failed") {
+        this.scheduleSeekHooks(this.timeline.step, true);
+        this.publishTransport();
+      }
       return null;
     }
     this.resolveSeekDeferred();
@@ -717,9 +1005,6 @@ export class PlaySession {
       return fault;
     }
 
-    if (this.lifecycle.kind === "faulted") {
-      this.transition({ type: "PARAMETER_EDITED" });
-    }
     this.transition({ type: "SLICE_DONE", step: this.timeline.step });
     this.stepAuditionUntil = nowMs() + STEP_AUDITION_MS;
     this.app.setExecutionPhase("stepping_once");
@@ -728,8 +1013,9 @@ export class PlaySession {
   }
 
   seek(step: number): StepFault | null {
-    this.stepsOwed = 0;
+    if (this.disposed) return null;
     if (this.remoteRoomObserver) {
+      this.stepsOwed = 0;
       this.resolveSeekDeferred();
       this.stepAuditionUntil = 0;
       const debug = this.app.tryGet(Debug);
@@ -744,6 +1030,7 @@ export class PlaySession {
     }
     const rounded = Math.round(step);
     const clamped = Math.max(this.timeline.first, Math.min(this.timeline.end, rounded));
+    if (clamped !== this.timeline.step) this.stepsOwed = 0;
     if (this.lifecycle.kind === "faulted") {
       if (rounded >= this.lifecycle.fault.step || clamped >= this.lifecycle.fault.step) {
         return this.lifecycle.fault;
@@ -760,6 +1047,7 @@ export class PlaySession {
       this.liveDevGuard.transition({ type: "DIVERGE_AT_STEP", step: clamped });
     }
 
+    this.seekFrom ??= this.timeline.step;
     let fault: StepFault | null = null;
     this.app.withExecutionPhase("scrub_resim", () => {
       fault = this.timeline.seek(clamped);
@@ -798,12 +1086,12 @@ export class PlaySession {
     if (this.lifecycle.kind !== "scrubbing") return;
     const arrived = this.lifecycle.current === this.lifecycle.target;
     this.transition({ type: "END_SCRUB" });
-    if (arrived && this.shownStep !== this.timeline.step) this.settle();
+    if (arrived && this.seekFrom !== null) this.settle();
     else this.publishTransport();
   }
 
   requestSeek(step: number): void {
-    this.stepsOwed = 0;
+    if (this.disposed) return;
     if (this.remoteRoomObserver) {
       this.seek(step);
       return;
@@ -820,7 +1108,16 @@ export class PlaySession {
       this.transition({ type: "SCRUB_BEFORE_FAULT", step: clamped });
     }
     if (this.pendingSeekTarget === clamped) return;
-    if (!wasFaulted && this.pendingSeekTarget === null && clamped === this.timeline.step) return;
+    if (!wasFaulted && this.pendingSeekTarget === null && clamped === this.timeline.step) {
+      if (this.sandbox.kind === "failed") {
+        this.scheduleSeekHooks(clamped, true);
+        this.publishTransport();
+      }
+      return;
+    }
+    this.stepsOwed = 0;
+    this.seekFrom ??= this.timeline.step;
+    if (this.sandbox.kind === "following") this.sandbox.abort.abort();
     if (this.liveDevGuard.getState().mode === "live-dev" && clamped < this.timeline.end) {
       this.liveDevGuard.transition({ type: "DIVERGE_AT_STEP", step: clamped });
     }
@@ -835,32 +1132,33 @@ export class PlaySession {
     this.publishTransport();
   }
 
+  private advanceSeek(target: number): void {
+    let slice!: ReturnType<Timeline["seekSlice"]>;
+    this.app.withExecutionPhase("scrub_resim", () => {
+      slice = this.timeline.seekSlice(target, SCRUB_SLICE_BUDGET_MS);
+    });
+    if (slice.fault) {
+      this.enterFaulted(slice.fault);
+    } else if (!slice.done) {
+      this.transition({ type: "SLICE_PROGRESS", current: slice.current });
+      this.publishTransport();
+    } else {
+      this.transition({ type: "SLICE_DONE", step: slice.current });
+      if (this.lifecycle.kind === "scrubbing") this.publishTransport();
+      else this.settle();
+    }
+  }
+
   stepFrame(dtSeconds?: number): void {
     if (this.disposed) return;
     const now = nowMs();
 
-    if (this.pendingSeekTarget !== null) {
-      const target = this.pendingSeekTarget;
-      let slice!: ReturnType<Timeline["seekSlice"]>;
-      this.app.withExecutionPhase("scrub_resim", () => {
-        slice = this.timeline.seekSlice(target, SCRUB_SLICE_BUDGET_MS);
-      });
-      if (slice.fault) {
-        this.enterFaulted(slice.fault);
-      } else if (!slice.done) {
-        this.transition({ type: "SLICE_PROGRESS", current: slice.current });
-        this.publishTransport();
-      } else {
-        this.transition({ type: "SLICE_DONE", step: slice.current });
-        if (this.lifecycle.kind === "scrubbing") this.publishTransport();
-        else this.settle();
-      }
-    }
+    if (this.pendingSeekTarget !== null) this.advanceSeek(this.pendingSeekTarget);
     // While the pointer moves the scrubber only the game follows. Panels do once it rests, or lets go.
     if (
       this.lifecycle.kind === "scrubbing" &&
       this.pendingSeekTarget === null &&
-      this.shownStep !== this.timeline.step &&
+      this.seekFrom !== null &&
       now - this.requestedAt >= SHOW_EVERY
     ) {
       this.settle();
@@ -873,7 +1171,10 @@ export class PlaySession {
     }
     // After a jump the game does not go on before the sandbox of the service is where the game is: a step could
     // ask it for something, and would be answered from the time before the jump.
-    const isRunning = this.lifecycle.kind === "running" && this.sandbox.kind === "ready";
+    const realDt = dtSeconds ?? Math.min(0.25, Math.max(0, (now - this.last) / 1000));
+    const advancing = this.lifecycle.kind === "running" && this.sandbox.kind === "ready";
+    if (advancing && this.timeline.inHistory) this.playHistory(realDt);
+    const isRunning = advancing && !this.timeline.inHistory;
     if (isRunning) {
       this.app.setExecutionPhase("playing");
     } else if (this.app.executionPhase === "stepping_once" && now >= this.stepAuditionUntil) {
@@ -886,8 +1187,8 @@ export class PlaySession {
       if (!isRunning) {
         this.host.onDrawPaused?.();
       }
-      const realDt = dtSeconds ?? Math.min(0.25, Math.max(0, (now - this.last) / 1000));
       this.app.frame(isRunning ? realDt : 0);
+      if (this.state.state.drawError !== null) this.state.set({ drawError: null });
     } catch (error) {
       if (isRunning) {
         const fault = this.timeline.recoverFromUncaughtStep(error);
@@ -906,9 +1207,29 @@ export class PlaySession {
     }
 
     this.last = now;
-    if (isRunning && now - this.shownAt >= SHOW_EVERY) {
+    if (advancing && now - this.shownAt >= SHOW_EVERY) {
       this.show();
     }
+  }
+
+  private playHistory(seconds: number): void {
+    const dt = this.app.stepDt;
+    this.replaySeconds += seconds;
+    const budget = this.app.options.maxStepsPerFrame ?? 5;
+    let steps = 0;
+    while (this.replaySeconds >= dt && steps < budget && this.timeline.step < this.timeline.end) {
+      const fault = this.app.withExecutionPhase("scrub_resim", () => this.timeline.next());
+      if (fault) {
+        this.enterFaulted(fault);
+        return;
+      }
+      this.replaySeconds -= dt;
+      steps++;
+      if (this.timeline.divergence) break;
+    }
+    if (this.replaySeconds >= dt) this.replaySeconds %= dt;
+    if (this.timeline.step === this.timeline.end || this.timeline.divergence) this.pause();
+    else if (steps > 0) this.publishTransport();
   }
 
   live(): ResolvedDocument {
@@ -917,14 +1238,21 @@ export class PlaySession {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.release();
+    this.host.closeScope(this.scope);
+  }
+
+  private release(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    this.app.setExecutionPhase("paused_idle");
     // What the sandbox of the service is still asked for is of no use to anyone any more.
     if (this.sandbox.kind === "following") this.sandbox.abort.abort();
     this.stepsOwed = 0;
     this.resolveSeekDeferred();
     this.liveDevGuard.setExternalWriteBlocker?.(null);
-    this.timeline.clearGhostTrajectory();
-    this.host.closeScope(this.scope);
+    this.timeline.dispose();
   }
 
   /** Once for each kind of failure until the game goes on: the same frame is drawn again and again. */
@@ -932,18 +1260,24 @@ export class PlaySession {
     const kind = (error instanceof Error ? error.message : String(error)).replace(/\d+/g, "#");
     if (this.frameErrors.has(kind)) return;
     this.frameErrors.add(kind);
+    this.state.set({ drawError: error });
     this.host.onReportError(error);
   }
 
   /** A jump that was asked for arrives before anything else is done with the game. */
-  private finishPendingSeek(): void {
-    if (this.pendingSeekTarget !== null) this.seek(this.pendingSeekTarget);
+  private finishPendingSeek(): StepFault | null {
+    if (this.pendingSeekTarget !== null) return this.seek(this.pendingSeekTarget);
+    if (this.seekFrom !== null) this.settle();
+    return null;
   }
 
   /** The game arrived where it was sent: panels and the sandbox of the service follow. */
   private settle(): void {
     this.app.setExecutionPhase("paused_idle");
-    this.scheduleSeekHooks(this.timeline.step, true);
+    const target = this.timeline.step;
+    const from = this.seekFrom ?? target;
+    this.seekFrom = null;
+    this.scheduleSeekHooks(target, true, target - from);
     this.show();
   }
 
@@ -952,27 +1286,27 @@ export class PlaySession {
   }
 
   private enterFaulted(fault: StepFault): void {
+    const from = this.seekFrom;
+    this.seekFrom = null;
     this.stepsOwed = 0;
-    this.resolveSeekDeferred();
     this.stepAuditionUntil = 0;
     const debug = this.app.tryGet(Debug);
     if (debug) debug.timings.recording = false;
     this.app.setExecutionPhase("paused_idle");
     this.transition({ type: "STEP_FAULT", fault });
+    if (from === null) this.resolveSeekDeferred();
+    else this.scheduleSeekHooks(fault.restoredStep, true, fault.restoredStep - from);
     this.host.onReportError(fault.error);
     this.show();
   }
 
-  private replaceSeekDeferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  private replaceSeekDeferred(): void {
     this.resolveSeekDeferred();
     let resolve!: () => void;
     const promise = new Promise<void>((res) => {
       resolve = res;
     });
-    const deferred = { promise, resolve };
-    this.seekDeferred = deferred;
-    this.seekReadyPromise = promise;
-    return deferred;
+    this.seekDeferred = { promise, resolve };
   }
 
   private resolveSeekDeferred(): void {
@@ -981,22 +1315,26 @@ export class PlaySession {
       this.seekDeferred = null;
       active.resolve();
     }
-    this.seekReadyPromise = Promise.resolve();
   }
 
-  private scheduleSeekHooks(targetStep: number, checkpointReady: boolean): void {
+  private scheduleSeekHooks(targetStep: number, checkpointReady: boolean, deltaSteps = 0): void {
     // The game did not jump since they ran: the sandbox of the service is there already, and takes no jump twice.
-    const epoch = this.app.timelineEpoch;
     const before = this.sandbox;
-    if (before.kind === "ready" && before.epoch === epoch) {
-      this.resolveSeekDeferred();
-      return;
+    if (before.epoch === this.app.timelineEpoch) {
+      if (before.kind === "ready") {
+        this.resolveSeekDeferred();
+        return;
+      }
+      if (
+        before.kind === "following" &&
+        before.targetStep === targetStep &&
+        !before.abort.signal.aborted
+      )
+        return;
+      // The server may have committed a restore even if its reply never arrived.
+      this.app.notifyTimelineSeek(0);
     }
-    // Nor while they still run for this jump: whoever asks again waits for those.
-    if (before.kind === "following" && before.epoch === epoch) {
-      this.seekReadyPromise = (this.seekDeferred ?? this.replaceSeekDeferred()).promise;
-      return;
-    }
+    const epoch = this.app.timelineEpoch;
     // What still runs for an earlier jump is for a place the game is not at any more.
     if (before.kind === "following") before.abort.abort();
     if (this.seekHooks.size === 0) {
@@ -1007,43 +1345,51 @@ export class PlaySession {
     const run: SandboxSync & { kind: "following" } = {
       kind: "following",
       epoch,
+      targetStep,
       abort: new AbortController(),
     };
     this.sandbox = run;
-    const deferred = this.seekDeferred ?? this.replaceSeekDeferred();
+    if (!this.seekDeferred) this.replaceSeekDeferred();
     const context: SeekPreparationContext = {
       targetStep,
+      deltaSteps,
       timelineEpoch: epoch,
       checkpointReady,
       signal: run.abort.signal,
     };
-    this.seekReadyPromise = deferred.promise;
-    const isCurrent = () => !this.disposed && this.sandbox === run;
+    const isCurrent = () =>
+      !this.disposed &&
+      this.sandbox === run &&
+      !context.signal.aborted &&
+      this.app.timelineEpoch === epoch;
+    const fail = (error: unknown) => {
+      if (!isCurrent()) return;
+      this.sandbox = { kind: "failed", epoch, error };
+      this.resolveSeekDeferred();
+      run.abort.abort();
+      this.sandboxFailed(error);
+    };
+    const ms = this.host.seekHookTimeoutMs ?? SEEK_HOOK_TIMEOUT_MS;
+    const timer = setTimeout(() => fail(new SeekHookTimeout(targetStep, ms)), ms);
+    const clearTimer = () => clearTimeout(timer);
+    context.signal.addEventListener("abort", clearTimer, { once: true });
     void (async () => {
-      let after: SandboxSync = { kind: "ready", epoch };
       try {
         for (const hook of this.seekHooks) {
           if (!isCurrent()) return;
-          await this.withinSeekTimeout(hook(context), targetStep);
+          await hook(context);
         }
       } catch (error) {
-        // Of a jump that was given up nobody needs to hear, least of all that its request was called off.
-        if (!isCurrent() && !run.abort.signal.aborted) this.host.onReportError(error);
-        after = { kind: "failed", epoch, error };
+        fail(error);
+        return;
       } finally {
-        const wasCurrent = this.sandbox === run;
-        if (wasCurrent && !this.disposed) this.sandbox = after;
-        if (wasCurrent || this.disposed) {
-          deferred.resolve();
-          // Also who asked while they ran.
-          if (this.seekDeferred) this.resolveSeekDeferred();
-        }
-        // A run that was closed hears nothing of it: there is nobody to tell, and nothing to rest.
-        if (wasCurrent && after.kind === "failed" && !this.disposed) {
-          run.abort.abort();
-          this.sandboxFailed(after.error);
-        }
+        clearTimer();
+        context.signal.removeEventListener("abort", clearTimer);
       }
+      if (!isCurrent()) return;
+      this.sandbox = { kind: "ready", epoch };
+      this.resolveSeekDeferred();
+      this.publishTransport();
     })();
   }
 
@@ -1066,33 +1412,21 @@ export class PlaySession {
     this.show();
   }
 
-  private async withinSeekTimeout(hooked: Promise<void> | void, targetStep: number): Promise<void> {
-    const ms = this.host.seekHookTimeoutMs ?? SEEK_HOOK_TIMEOUT_MS;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new SeekHookTimeout(targetStep, ms)), ms);
-    });
-    try {
-      await Promise.race([hooked, late]);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   /** What the transport controls show. Cheap enough for every pointer move and every frame. */
   private publishTransport(): void {
     const remoteState = this.remoteRoomObserver?.state ?? null;
     const step = remoteState ? remoteState.localStep : this.timeline.step;
-    const divergence = this.timeline.divergence;
     this.state.set({
+      playback: this.playback(),
       mode: this.lifecycle.kind === "running" ? "running" : "paused",
       lifecycle: this.lifecycle,
       fault: this.lifecycle.kind === "faulted" ? this.lifecycle.fault : this.timeline.fault,
-      divergedAt: divergence && divergence.step < step ? divergence.step : null,
+      divergedAt: this.timeline.firstDivergence,
       sandboxError: this.sandbox.kind === "failed" ? this.sandbox.error : null,
       step,
       first: remoteState ? 0 : this.timeline.first,
       end: remoteState ? remoteState.remoteStep : this.timeline.end,
+      inputSpans: remoteState ? undefined : this.timeline.inputSpans,
       activeScene: this.host.currentSceneFile(),
     });
   }
@@ -1100,7 +1434,6 @@ export class PlaySession {
   /** Everything that is shown of the game, with the entities and values of the step it is at. */
   private show(): void {
     this.shownAt = nowMs();
-    this.shownStep = this.timeline.step;
     if (this.host.watchedEntities) {
       this.timeline.setGhostWatchedEntities(this.host.watchedEntities());
     }
@@ -1113,6 +1446,10 @@ export class PlaySession {
       twoPlayer: this.twoPlayerSandbox?.snapshot() ?? null,
       scope: this.edits.scope,
       overrideSteps: this.timeline.overrideSteps(),
+      transitions: this.timeline.transitions(),
+      recordedFault:
+        this.timeline.recordedFault ??
+        (this.timeline.inAttempt ? null : (this.importedRepro?.diagnostics.fault ?? null)),
       overlapCount,
       revision: this.state.state.revision + 1,
     });

@@ -22,6 +22,7 @@ export {
   ReplayCheckpoints,
   ReplayPlayer,
   formatDivergence,
+  suspendInputHooks,
   type Divergence,
   type ReplayCheckpointsOptions,
   type ReplayOptions,
@@ -30,6 +31,9 @@ export {
 export { createRecorder, type Recorder, type RecorderOptions } from "./recorder";
 export { layoutHash, replayPlugin } from "./layout";
 export {
+  FORMAT_VERSION,
+  resolveInputs,
+  writeInputs,
   ReplayError,
   type RecordedResource,
   type RecordedState,

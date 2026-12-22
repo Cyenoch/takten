@@ -20,7 +20,7 @@ a body of its own: it moves freely and not with its parent.
 - `fixedRotation`: true or false. Default: `false`. Only has an effect if `type` is `"dynamic"`.
 - `bullet` (Bullet (no tunnelling)): true or false. Default: `false`. Only has an effect if `type` is `"dynamic"`. Every dynamic body is kept from tunnelling through static colliders. A bullet is also kept from tunnelling through kinematic and dynamic ones.
 - `canSleep`: true or false. Default: `true`. Only has an effect if `type` is `"dynamic"`.
-- `sleeping`: true or false. Default: `false`. Only has an effect if `type` is `"dynamic"`. Only systems write it. A dynamic body at rest stops being simulated, together with everything it touches, until something disturbs the group: a hit, an impulse, a write to its velocity or transform, or a change to what carries it. Physics sets and clears this; setting it yourself (with zero velocity) puts the body to sleep at once, e.g. in a level's start state.
+- `sleeping`: true or false. Default: `false`. Only has an effect if `type` is `"dynamic"`. A dynamic body at rest stops being simulated, together with everything it touches, until something disturbs the group: a hit, an impulse, a write to its velocity or transform, or a change to what carries it. Physics sets and clears this; setting it yourself (with zero velocity) puts the body to sleep at once, e.g. in a level's start state.
 
 ## Example
 

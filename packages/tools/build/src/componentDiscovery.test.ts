@@ -11,6 +11,8 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { defineComponent, f32 } from "@takten/ecs";
+import { ComponentRegistry, defineAuthoring, normalizeDocument } from "@takten/scene";
 import { createHostEffect, ProblemError } from "@takten/tools-host";
 import { Effect, Exit, Scope } from "effect";
 
@@ -21,6 +23,7 @@ import {
   discoverComponentFiles,
   loadAuthoring,
   parseComponentExports,
+  registerDiscoveredComponents,
 } from "./index";
 import { createTestGame } from "./testing";
 
@@ -148,6 +151,53 @@ export default (defineTag("WrappedCall")) as TagDef;
 });
 
 describe("build-time component auto-discovery", () => {
+  test("enriches inline fields in either registration order and in explicit-only projects", () => {
+    const Hero = defineComponent("Hero", {
+      speed: f32(10, {
+        authoring: { label: "Pace", min: 1, max: 50, step: 2, description: "Movement" },
+      }),
+    });
+    const entry = defineAuthoring({
+      components: [
+        [Hero, { fields: { speed: { min: 1, title: { "zh-CN": "速度" }, unit: "px/s" } } }],
+      ],
+    });
+    const discover = (registry: ComponentRegistry) =>
+      registerDiscoveredComponents(registry, [
+        { relPath: "src/hero.ts", exportName: "Hero", def: Hero },
+      ]);
+    for (const order of ["discovered-first", "explicit-first", "explicit-only"]) {
+      const registry = new ComponentRegistry();
+      if (order === "discovered-first") discover(registry);
+      registry.use(entry);
+      if (order === "explicit-first") discover(registry);
+      const type = registry.get("Hero")!;
+      expect(type.fields.get("speed")).toMatchObject({ default: 10, min: 1, max: 50, step: 2 });
+      expect(type.labels.get("speed")).toMatchObject({
+        title: { en: "Pace", "zh-CN": "速度" },
+        unit: { en: "px/s" },
+        description: "Movement",
+      });
+      expect(() =>
+        normalizeDocument({ entities: { hero: { Hero: { speed: 51 } } } }, "a.scene", registry),
+      ).toThrow(/Hero\/speed.*between 1 and 50/);
+    }
+  });
+
+  test("names both files and limits before generating with conflicting metadata", async () => {
+    const { project, root } = await createTempProject("conflicting-bounds", {
+      "src/hero.ts": `import { defineComponent, f32 } from "@takten/ecs";
+        export const Hero = defineComponent("Hero", { speed: f32(10, {authoring: {min: 1}}) });`,
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+        import { Hero } from "./hero";
+        export const registry = new ComponentRegistry().register(Hero, {fields:{speed:{min: 2}}});`,
+    });
+    await expect(loadAuthoring(project)).rejects.toThrow(
+      /src\/hero.ts.*src\/authoring.ts.*Hero\.speed.*1.*2/,
+    );
+    expect(existsSync(join(root, ".takten/scene.schema.json"))).toBe(false);
+  });
+
   test("discovers multi-file defineComponent exports with inline metadata in a project without src/authoring.ts", async () => {
     const { project, build, root } = await createTempProject("no-authoring-multi", {
       "src/components/vitals.ts": `
@@ -273,7 +323,7 @@ export const configure = (options: Parameters<typeof createApp>[0]) => {
     expect(health.labels.get("hp")?.title.en).toBe("Hit Points");
     expect(health.labels.get("hp")?.unit?.en).toBe("hp");
     expect(health.labels.get("hp")?.group).toBe("combat");
-    expect(health.labels.get("invulnerable")?.state).toBe(true);
+    expect(health.labels.get("invulnerable")).toMatchObject({ role: "authored", hidden: true });
     expect(health.fields.get("tint")?.kind).toBe("color");
     expect(authoring.registry.get("PlayerTag")?.title.en).toBe("Player");
     expect(authoring.registry.get("Status")?.title.en).toBe("Status Effect");
@@ -403,6 +453,27 @@ export const OtherHero = defineComponent("Hero", { speed: f32(99) });
 `,
     );
     await expect(loadAuthoring(project)).rejects.toThrow(/Conflicting component "Hero"/);
+  });
+
+  test("an imported permission alone invalidates the registry and both schemas", async () => {
+    const { project, build, root } = await createTempProject("imported-permissions", {
+      "src/permissions.ts": 'export const role = "authored";',
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { defineComponent, bool } from "@takten/ecs";
+import { role } from "./permissions";
+const Lamp = defineComponent("Lamp", {lit:bool(false)});
+export const registry = new ComponentRegistry().register(Lamp, { fields: { lit: { role } } });`,
+    });
+    await Effect.runPromise(build.ensureTypes());
+    expect(detectStaleTypes(project).fresh).toBe(true);
+    await Bun.write(join(root, "src/permissions.ts"), 'export const role = "state";');
+    expect(detectStaleTypes(project).staleInputs).toEqual(["src/permissions.ts"]);
+    await Effect.runPromise(build.ensureTypes());
+    expect(detectStaleTypes(project).fresh).toBe(true);
+    for (const kind of ["scene", "prefab"]) {
+      const schema = await Bun.file(join(root, `.takten/${kind}.schema.json`)).json();
+      expect(schema.$defs["full.Lamp"].properties).toEqual({});
+    }
   });
 
   test("marks generated types stale when discovered component metadata changes or a component file is added", async () => {

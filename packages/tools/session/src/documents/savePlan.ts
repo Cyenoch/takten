@@ -11,10 +11,11 @@ import {
   resolveDocument,
   type SourceDocument,
 } from "@takten/scene";
-import { FileChangedError } from "@takten/tools-host";
+import { FileChangedError, hashLogicalTextAsDiskBytes } from "@takten/tools-host";
 
 import { planSafeSave } from "../contentReferences";
-import { UnreadableError } from "../files";
+import { UnreadableError, type StagedVersion } from "../files";
+import type { ProjectListing, saveScope } from "../protocol";
 import { changesBetween, withWritten, type Content } from "../merge";
 import {
   assertNoLiveUncommittedReferences,
@@ -146,9 +147,134 @@ export async function saveAllCore(ctx: DocumentsContext): Promise<void> {
   }
 }
 
-/**
- * Single-file managed source commit core.
- */
+interface SaveJournal {
+  readonly versions: Map<string, StagedVersion>;
+  readonly restore: Map<FileRecord, { readonly bom: boolean; text: string | null }>;
+  readonly finish: Array<() => void>;
+  readonly verify: (staged: ReadonlyMap<string, StagedVersion>) => void;
+}
+
+function scopeConflict(files: readonly string[], message: string): never {
+  throw new CommandError({
+    code: "CONFLICT",
+    message: `${files.join(", ")}: ${message}`,
+    issues: files.map((file) => ({ file, path: "", message })),
+  });
+}
+
+/** Reverse only our own writes. An intervening external edit is a recovery conflict. */
+async function restoreReviewed(
+  ctx: DocumentsContext,
+  journal: SaveJournal,
+  cause: unknown,
+): Promise<never> {
+  const issues = [];
+  for (const [record, { bom, text }] of [...journal.restore].reverse()) {
+    const { diskPath, sessionPath } = record;
+    try {
+      const version = journal.versions.get(diskPath)!;
+      if ((ctx.project.rawMetaOf(diskPath)?.rawSha256 ?? null) !== version.after) {
+        throw new FileChangedError(diskPath);
+      }
+      const original =
+        bom && text === null && record.text !== null ? "\ufeff" + record.text : record.text;
+      await ctx.project.write(diskPath, original, text);
+      record.identity = ctx.project.identityOf(diskPath);
+    } catch (error) {
+      issues.push({ file: sessionPath, path: "", message: messageOf(error) });
+    }
+  }
+  if (issues.length > 0) {
+    takeOver(ctx, readDisk(ctx, everyFile(ctx)));
+    throw new CommandError({
+      code: "CONFLICT",
+      message: `save failed (${messageOf(cause)}), recovery conflict: ${issues.map((issue) => issue.file).join(", ")}`,
+      issues,
+    });
+  }
+  throw cause;
+}
+
+/** Commit one reviewed subset without advancing any save or undo metadata before the final swap. */
+export async function saveReviewedCore(
+  ctx: DocumentsContext,
+  scope: typeof saveScope.Type,
+  contributors: ProjectListing["contributors"],
+  verify: SaveJournal["verify"],
+): Promise<void> {
+  const selected = new Set(scope.files);
+  const steps = new Set<number>();
+  const pendingWrites = new Map<string, Content | undefined>();
+  const removedFiles = [];
+  for (const file of scope.files) {
+    if (!ctx.isUnsaved(file) || pendingWrites.has(file))
+      scopeConflict([file], "expected one pending file");
+    const pending = contributors[file]!;
+    const reviewed = scope.contributors?.[file];
+    if (
+      (pending.length > 1 || reviewed) &&
+      JSON.stringify(pending) !== JSON.stringify(reviewed?.toSorted())
+    ) {
+      scopeConflict([file], `review all contributors: ${pending.join(", ")}`);
+    }
+    const record = ctx.bySession.get(file)!;
+    for (const step of record.pending.keys()) steps.add(step);
+    const content = ctx.content(file);
+    pendingWrites.set(file, content);
+    if (content === undefined) removedFiles.push(file);
+    ctx.project.assertWritable(record.diskPath, file);
+  }
+  const missing = ctx
+    .getState()
+    .unsaved.filter(
+      (file) =>
+        !selected.has(file) &&
+        [...ctx.bySession.get(file)!.pending.keys()].some((id) => steps.has(id)),
+    );
+  if (missing.length) scopeConflict(missing, "include all files of the same atomic edit");
+  assertNoLiveUncommittedReferences(ctx, pendingWrites, removedFiles, {
+    checkOrphanPrefabOverrides: true,
+  });
+  const plan = planSafeSave({
+    diskSnapshot: ctx.saved(),
+    pendingWrites,
+    registry: ctx.authoring.registry,
+    kindOf: (file) => kindOf(ctx.authoring, file),
+  });
+  if (plan.removedTargets.length) {
+    if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
+    const decision = checkTargetsRemovable(
+      ctx,
+      "cannot save",
+      plan.removedTargets,
+      plan.removedTargets,
+      ctx.allowedIncompleteTargets,
+    );
+    if (!decision.ok)
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: decision.reason ?? "cannot save removed targets",
+        issues: decision.issues ?? [],
+      });
+  }
+  const applied = new Map([...ctx.records.values()].map((r) => [r.diskPath, r.text]));
+  const journal: SaveJournal = { versions: new Map(), restore: new Map(), finish: [], verify };
+  try {
+    await executeSavePlan(
+      ctx,
+      plan,
+      applied,
+      { pendingWrites, removedFiles, actionLabel: "cannot save", checkOrphanPrefabOverrides: true },
+      journal,
+    );
+    verify(journal.versions);
+  } catch (cause) {
+    return restoreReviewed(ctx, journal, cause);
+  }
+  for (const finish of journal.finish) finish();
+}
+
+/** Single-file managed source commit core. */
 export async function saveManagedSourceCore(
   ctx: DocumentsContext,
   file: string,
@@ -522,6 +648,7 @@ export async function executeSavePlan(
   plan: ReturnType<typeof planSafeSave>,
   appliedDisk: Map<string, string | null>,
   commitGuard?: SaveCommitGuard,
+  journal?: SaveJournal,
 ): Promise<void> {
   const last = ctx.session.history.at(-1)?.id ?? -1;
   const steppedDiskPaths = new Set<string>();
@@ -537,7 +664,7 @@ export async function executeSavePlan(
   for (const step of plan.steps) {
     if (origMeta.has(step.file)) continue;
     const record = ctx.ensureRecord(step.file);
-    ctx.agree(record, record.disk);
+    if (!journal) ctx.agree(record, record.disk);
     origMeta.set(step.file, {
       record,
       origDisk: record.disk,
@@ -607,7 +734,7 @@ export async function executeSavePlan(
         new Map<string, Content | undefined>([[step.file, step.content]]);
       const liveDisk = readLiveDiskSnapshotForCommit(ctx, effectivePending, {
         currentTargetFile: step.file,
-        ...(step.isDeletion ? { expectedDiskTexts: appliedDisk } : {}),
+        ...(step.isDeletion || journal ? { expectedDiskTexts: appliedDisk } : {}),
         steppedDiskPaths,
         touchesRemovedOrPrefab: true,
       });
@@ -628,18 +755,29 @@ export async function executeSavePlan(
           },
         );
       }
+      journal?.verify(journal.versions);
     };
 
     try {
       if (nextText !== expectedText) {
+        const prior = journal ? ctx.project.rawMetaOf(record.diskPath) : null;
         await ctx.project.write(
           record.diskPath,
           nextText,
           expectedText,
-          step.isDeletion || (commitGuard && step.isFinal)
+          journal || step.isDeletion || (commitGuard && step.isFinal)
             ? { beforeSwap: stepBeforeSwap }
             : undefined,
         );
+        if (journal) {
+          const bom = prior?.hasBom ?? false;
+          const staged = journal.versions.get(record.diskPath);
+          journal.versions.set(record.diskPath, {
+            before: staged ? staged.before : (prior?.rawSha256 ?? null),
+            after: nextText === null ? null : hashLogicalTextAsDiskBytes(nextText, bom),
+          });
+          journal.restore.set(record, { bom, text: nextText });
+        }
       } else if (step.isDeletion || (commitGuard && step.isFinal)) {
         await stepBeforeSwap();
       }
@@ -655,6 +793,13 @@ export async function executeSavePlan(
       if (error instanceof CommandError) throw error;
       record.failure = messageOf(error);
       ctx.invalidateState();
+      if (journal) {
+        throw new CommandError({
+          code: "NOT_ALLOWED",
+          message: `cannot write ${step.file}: ${record.failure}`,
+          issues: [{ file: step.file, path: "", message: record.failure }],
+        });
+      }
       throw error;
     }
 
@@ -667,10 +812,15 @@ export async function executeSavePlan(
         meta.origDisk,
         step.content,
       );
-      const noteSaved = ctx.session.prepareSave(step.file, fullChanges);
-      markWritten(ctx, record, step.content, nextText, meta.step, fullChanges);
-      noteSaved();
-    } else {
+      const finish = () => {
+        if (journal) ctx.agree(record, record.disk);
+        const noteSaved = ctx.session.prepareSave(step.file, fullChanges);
+        markWritten(ctx, record, step.content, nextText, meta.step, fullChanges);
+        noteSaved();
+      };
+      if (journal) journal.finish.push(finish);
+      else finish();
+    } else if (!journal) {
       if (step.content && nextText !== null) ctx.texts.set(step.content, nextText);
       record.text = nextText;
       record.identity = nextText === null ? null : ctx.project.identityOf(record.diskPath);
@@ -768,6 +918,7 @@ export function markWritten(
   record.disk = disk;
   record.base = base;
   record.step = step;
+  if (!ctx.isUnsaved(file)) record.pending.clear();
   record.issues = [];
   record.failure = undefined;
   if (isSettled) record.gone = undefined;

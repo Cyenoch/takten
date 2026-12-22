@@ -1,6 +1,7 @@
 import { utf8ByteLength } from "@takten/ecs";
 import {
   fieldApplies,
+  fieldWriteError,
   jsonEqual,
   own,
   type ComponentMap,
@@ -54,7 +55,7 @@ import { color, font, size, space } from "../../ui/tokens.stylex";
 import { assetNames, isPictureFieldType } from "../assets/kinds";
 import { formatFieldHover, openCodeLocation, useComponentCodeInfo } from "../codeIntel";
 import { showComponentUsages } from "../codeUsages";
-import { countedLength, withCounts } from "../componentFields";
+import { countedLength } from "../componentFields";
 import { groupedComponents } from "../componentGroups";
 import type { OpenDocument, Problem } from "../editor";
 import { PluginErrorBoundary } from "../errorBoundary";
@@ -484,13 +485,17 @@ const Card = memo(function Card({
 
   const on = (name: string, input: (entity: string) => object, of: readonly Target[] = targets) =>
     of.map((target) => ({ name, input: { file, ...input(target.id) } }));
+  const dispatch = (name: string, commands: readonly CommandCall[]) => {
+    if (name === "override.apply") editor.fieldReview.set({ request: { commands } });
+    else void editor.runAll(name, commands);
+  };
   const all = (name: string, input: (entity: string) => object, of: readonly Target[] = targets) =>
-    void editor.runAll(name, on(name, input, of));
+    dispatch(name, on(name, input, of));
   const setAll = (values: Readonly<Record<string, JsonValue>>) =>
     on("component.set", (entity) => ({
       entity,
       component: type.name,
-      fields: withCounts(type, values),
+      fields: values,
     }));
   const collectPerTarget = <T,>(
     build: (target: Target, fields: Readonly<Record<string, JsonValue>>) => T,
@@ -515,7 +520,7 @@ const Card = memo(function Card({
             file,
             entity: target.id,
             component: type.name,
-            fields: withCounts(type, fields),
+            fields,
           },
         }) as CommandCall,
       valuesFor,
@@ -538,8 +543,9 @@ const Card = memo(function Card({
   /** Why the field can't be changed now, for one of the entities. */
   const lockOf = (field: string) =>
     live
-      ? null
-      : (targets.map(({ id }) => editor.lockOf(id, type.name, field)).find((why) => why !== null) ??
+      ? fieldWriteError(type, field, edits?.scope === "step-override" ? "step" : "initial")
+      : (fieldWriteError(type, field, "source") ??
+        targets.map(({ id }) => editor.lockOf(id, type.name, field)).find((why) => why !== null) ??
         null);
 
   const defaultValueOf = (target: Target, field: string): JsonValue => {
@@ -558,7 +564,7 @@ const Card = memo(function Card({
     for (const target of targets) {
       const next: Record<string, JsonValue> = {};
       for (const fieldName of fieldNames) {
-        if (type.labels.get(fieldName)?.state === true || lockOf(fieldName) !== null) continue;
+        if (lockOf(fieldName) !== null) continue;
         const def = defaultValueOf(target, fieldName);
         if (!jsonEqual(valueOf(target, fieldName), def)) {
           next[fieldName] = def;
@@ -567,7 +573,7 @@ const Card = memo(function Card({
       if (Object.keys(next).length > 0) {
         commands.push({
           name: "component.set",
-          input: { file, entity: target.id, component: type.name, fields: withCounts(type, next) },
+          input: { file, entity: target.id, component: type.name, fields: next },
         } as CommandCall);
       }
     }
@@ -586,7 +592,7 @@ const Card = memo(function Card({
   ): FieldBinding => {
     const value = valueOf(targets[0] as Target, field);
     const mixed = targets.some((target) => !jsonEqual(valueOf(target, field), value));
-    const canReset = !live && lockOf(field) === null && type.labels.get(field)?.state !== true;
+    const canReset = !live && lockOf(field) === null;
     return {
       label,
       titles: type.labels.get(field)?.enumTitles,
@@ -634,10 +640,9 @@ const Card = memo(function Card({
       ...(canReset && { reset: () => resetFields([field]) }),
     };
   };
-  const overriding = (field: string) =>
-    targets.filter((target) =>
-      Object.hasOwn(own(target.changes.overrides, type.name) ?? {}, field),
-    );
+  const overridesField = (target: Target, field: string) =>
+    Object.hasOwn(own(target.changes.overrides, type.name) ?? {}, field);
+  const isOverridden = (field: string) => targets.some((target) => overridesField(target, field));
   const changed = targets.filter(
     ({ changes }) =>
       Object.hasOwn(changes.overrides, type.name) || Object.hasOwn(changes.added, type.name),
@@ -648,7 +653,7 @@ const Card = memo(function Card({
     const firstTarget = targets[0] as Target;
     const copiedFields: Record<string, JsonValue> = {};
     for (const [fieldName] of type.fields) {
-      if (type.labels.get(fieldName)?.state === true) continue;
+      if (fieldWriteError(type, fieldName, "source")) continue;
       copiedFields[fieldName] = structuredClone(valueOf(firstTarget, fieldName));
     }
     const payload: ComponentClipboardPayload = {
@@ -682,9 +687,10 @@ const Card = memo(function Card({
         const next: Record<string, JsonValue> = {};
         for (const [fieldName, rawValue] of Object.entries(rawFields)) {
           const ft = type.fields.get(fieldName);
-          if (!ft || type.labels.get(fieldName)?.state === true || lockOf(fieldName) !== null) {
-            continue;
-          }
+          const denied = fieldWriteError(type, fieldName, "source");
+          if (!ft || denied)
+            throw new UserError(panelsUxText.inspector.invalidClipboard, denied ?? fieldName);
+          if (lockOf(fieldName) !== null) continue;
           const coerced = coerceFieldValue(ft, rawValue);
           if (coerced === undefined) {
             throw new UserError(panelsUxText.inspector.invalidClipboard, fieldName);
@@ -700,7 +706,7 @@ const Card = memo(function Card({
   };
 
   const editableComponentFields = [...type.fields.keys()].filter(
-    (fieldName) => type.labels.get(fieldName)?.state !== true && lockOf(fieldName) === null,
+    (fieldName) => lockOf(fieldName) === null,
   );
   const canResetComponent = editableComponentFields.some((fieldName) =>
     fieldDiffersFromDefault(fieldName),
@@ -794,13 +800,13 @@ const Card = memo(function Card({
       over: readonly Target[],
     ) =>
     () =>
-      void editor.runAll(
+      dispatch(
         name,
         fields.flatMap((field) =>
           on(
             name,
             (entity) => ({ entity, component: type.name, field }),
-            over.filter((target) => overriding(field).includes(target)),
+            over.filter((target) => overridesField(target, field)),
           ),
         ),
       );
@@ -822,12 +828,11 @@ const Card = memo(function Card({
   const startValue = (field: string) => own(byGame, field) ?? valueOf(targets[0] as Target, field);
   const isFound = (line: FieldLine) =>
     focused && focus?.field !== undefined && line.fields.includes(focus.field);
-  // Systems write the state of a running game: nobody has changed it.
-  const isChanged = ({ fields, state }: FieldLine) =>
-    !state &&
+  const isChanged = ({ fields, playOnly }: FieldLine) =>
+    !playOnly &&
     fields.some(
       (field) =>
-        overriding(field).length > 0 ||
+        isOverridden(field) ||
         targets.some((target) => !jsonEqual(valueOf(target, field), typeOf(field).default)),
     );
   const named = search !== "" && searchText(type).includes(search);
@@ -835,23 +840,20 @@ const Card = memo(function Card({
   const hasEffect = (field: string) =>
     targets.some(({ components }) => fieldApplies(type, field, own(components, type.name) ?? {}));
   const isWanted = (field: string) =>
-    search !== "" ||
-    (focused && focus?.field === field) ||
-    overriding(field).length > 0 ||
-    hasEffect(field);
+    search !== "" || (focused && focus?.field === field) || isOverridden(field) || hasEffect(field);
   const lines = fieldLines(type)
     .filter(
-      (line) => (live || !line.state) && (search === "" || named || line.text.includes(search)),
+      (line) => (live || !line.playOnly) && (search === "" || named || line.text.includes(search)),
     )
     .flatMap((line) => partOf(type, line, isWanted) ?? []);
   const row = (line: FieldLine) => {
-    const { unit, axes, fields, state } = line;
+    const { unit, axes, fields, playOnly } = line;
     const { label } = line;
     const shownLabel =
       type.name === "Camera2D" && fields[0] === "clearColor" && label === "Background color"
         ? "Background"
         : label;
-    const over = targets.filter((t) => fields.some((f) => overriding(f).includes(t)));
+    const over = targets.filter((target) => fields.some((name) => overridesField(target, name)));
     const isIdle = !fields.some(hasEffect);
     const problem = fields.map((name) => problems.get(name)).find((found) => found !== undefined);
     const changedInGame = fields.filter((name) => Object.hasOwn(byGame, name));
@@ -861,7 +863,10 @@ const Card = memo(function Card({
     const note = targets
       .flatMap((target) => fields.map((name) => fieldNote(target, type.name, name)))
       .find((text) => text !== null);
-    const hint = formatFieldHover(type.name, fields, codeInfo?.fieldTypes);
+    const hint = [
+      formatFieldHover(type.name, fields, codeInfo?.fieldTypes),
+      ...fields.map((name) => type.labels.get(name)?.description).filter(Boolean),
+    ].join("\n");
     const shown = { label: shownLabel, hint, unit, changed: over.length > 0 };
     const [field] = fields;
     const first = valueOf(targets[0] as Target, field);
@@ -962,7 +967,7 @@ const Card = memo(function Card({
     };
 
     const differsFromDefault =
-      !live && !state && fields.some((name) => fieldDiffersFromDefault(name));
+      !live && !playOnly && fields.some((name) => fieldDiffersFromDefault(name));
     const resetFieldLine = () => {
       if (!differsFromDefault) return;
       resetFields(fields);
@@ -1015,6 +1020,35 @@ const Card = memo(function Card({
             fields.map((name) => valueText(type, name, startValue(name))).join(", "),
           )
         : null;
+    const inspect = (name: string) =>
+      editor.fieldReview.set({
+        request: {
+          target: {
+            file,
+            entity: targets[0]!.id,
+            component: type.name,
+            field: name,
+          },
+        },
+      });
+    const origin = lock
+      ? "Read-only"
+      : over.length
+        ? "Overridden"
+        : own(targets[0]?.inherited ?? undefined, type.name)
+          ? "Inherited"
+          : "Local";
+    const inspectItems: MenuEntry[] =
+      !live && targets.length === 1
+        ? fields.map((name) => ({
+            id: `field-source-${name}`,
+            title: `Inspect ${type.name}.${name}`,
+            icon: "info",
+            run: () => inspect(name),
+          }))
+        : [];
+    const overriddenFields = targets.length === 1 ? fields.filter(isOverridden) : [];
+    const sourceField = overriddenFields[0] ?? field;
     const notes = [
       problem && (
         <FieldNote
@@ -1065,7 +1099,34 @@ const Card = memo(function Card({
                 set={set}
               />
             ))),
-      !live && over.length > 0 && lineOverride(line, over),
+      inspectItems.length > 0 &&
+        !lock &&
+        (inspectItems.length > 1 && overriddenFields.length !== 1 ? (
+          <Menu
+            key="origin"
+            trigger={
+              <IconButton
+                small
+                icon="prefab"
+                label={`${origin} · ${shownLabel}`}
+                {...(over.length > 0 && { style: styles.prefab })}
+              />
+            }
+          >
+            <MenuItems items={inspectItems} />
+          </Menu>
+        ) : (
+          <IconButton
+            key="origin"
+            small
+            icon={origin === "Local" ? "info" : "prefab"}
+            label={`${origin} · ${type.name}.${sourceField}`}
+            tooltip={axes ? undefined : `${origin} · Inspect sources and edit impact`}
+            {...(over.length > 0 && { style: styles.prefab })}
+            onClick={() => inspect(sourceField)}
+          />
+        )),
+      !live && targets.length > 1 && over.length > 0 && lineOverride(line, over),
     ].filter(Boolean);
     const fieldType = typeOf(field);
     const isPictureAsset = !axes && isPictureFieldType(fileKinds, fieldType);
@@ -1087,6 +1148,7 @@ const Card = memo(function Card({
     const names = !axes ? itemNames(field) : null;
 
     const fieldMenu: MenuEntry[] = [
+      ...inspectItems,
       {
         id: "field-copy",
         title: panelsUxText.inspector.copyValue,
@@ -1113,7 +1175,11 @@ const Card = memo(function Card({
       <ContextMenu
         key={field}
         trigger={
-          <div data-field-row={`${type.name}.${field}`} {...stylex.props(styles.fieldContextWrap)}>
+          <div
+            data-field-row={`${type.name}.${field}`}
+            data-field-origin={!live ? origin : undefined}
+            {...stylex.props(styles.fieldContextWrap)}
+          >
             <FieldRow
               found={isFound(line)}
               dim={isIdle}
@@ -1298,7 +1364,7 @@ const searchText = ({ name, title }: ComponentType) =>
 
 const isMatch = (type: ComponentType, search: string, live: boolean) =>
   searchText(type).includes(search) ||
-  fieldLines(type).some((line) => (live || !line.state) && line.text.includes(search));
+  fieldLines(type).some((line) => (live || !line.playOnly) && line.text.includes(search));
 
 /** Where something is comes first, then the rest as the registry has it. */
 const placeFirst = (a: ComponentType, b: ComponentType) =>
@@ -1336,7 +1402,7 @@ function EmptyInspector({ hint }: { readonly hint: string }) {
   );
 }
 
-export function ComponentsPanel() {
+export function ComponentsPanel({ playControls }: { readonly playControls?: ReactNode } = {}) {
   const editor = useEditor();
   const selection = useUi((state) => state.selection);
   const currentFile = useUi((state) => state.file);
@@ -1464,7 +1530,7 @@ export function ComponentsPanel() {
     const changed = Object.keys(changedFields(editor.registry, type.name, now, scene));
     return Object.fromEntries(
       changed
-        .filter((field) => type.labels.get(field)?.state !== true)
+        .filter((field) => fieldWriteError(type, field, "promotion") === null)
         .map((field) => [field, fieldValue(type, before, field)]),
     );
   };
@@ -1496,6 +1562,7 @@ export function ComponentsPanel() {
 
   return (
     <div {...stylex.props(styles.panel)}>
+      {live && playControls}
       <div
         data-inspector-locked={activePinned || undefined}
         {...stylex.props(styles.entityBar, activePinned && styles.entityBarLocked)}
@@ -1630,17 +1697,22 @@ export function ComponentsPanel() {
                                 label={t.components.apply(overrideSummary.prefab ?? "")}
                                 tooltip={`${t.components.apply(overrideSummary.prefab ?? "")} (${compLabel}.${fieldLabel})`}
                                 onClick={() => {
-                                  void editor.runAll("override.apply", [
-                                    {
-                                      name: "override.apply",
-                                      input: {
-                                        file,
-                                        entity: entry.entity,
-                                        component: entry.component,
-                                        field: entry.field,
-                                      },
+                                  close();
+                                  editor.fieldReview.set({
+                                    request: {
+                                      commands: [
+                                        {
+                                          name: "override.apply",
+                                          input: {
+                                            file,
+                                            entity: entry.entity,
+                                            component: entry.component,
+                                            field: entry.field,
+                                          },
+                                        },
+                                      ],
                                     },
-                                  ]);
+                                  });
                                 }}
                               />
                             </span>

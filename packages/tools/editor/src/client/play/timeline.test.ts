@@ -1,6 +1,7 @@
 import { defineComponent, defineRawResource, f32 } from "@takten/ecs";
 import { createApp, type App } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
+import { button, defineActions, inputPlugin } from "@takten/input";
 import { BodyType, Collider2D, physics2dPlugin, RigidBody2D, Velocity2D } from "@takten/physics2d";
 import {
   addTransform,
@@ -11,6 +12,7 @@ import {
   transformPlugin,
 } from "@takten/transform";
 import { createSandboxStorage } from "@takten/platform";
+import { headlessForTests } from "@takten/platform/testing";
 import { expect, test } from "bun:test";
 import { Effect } from "effect";
 
@@ -22,13 +24,13 @@ const Input = defineRawResource("TestInput", 4);
 const Mover = defineComponent("Mover", { x: f32(0), speed: f32(1) });
 
 /** Something that moves with its speed and the player's input, and a child that hangs on it. */
-async function game(prepare: (app: App) => void = () => {}) {
+async function game(prepare: (app: App) => void = () => {}, maxBytes?: number) {
   // A clock that stands still: states are kept every 60 steps, however loaded the machine is.
   const timeline = new Timeline({
     inputs: [Input],
     contentHash: "a",
     codeHash: "b",
-    checkpoints: { now: () => 0 },
+    checkpoints: { now: () => 0, ...(maxBytes !== undefined && { maxBytes }) },
   });
   const app = createApp()
     .use(transformPlugin)
@@ -73,12 +75,107 @@ const look = ({ world, entity, app }: Game) => ({
 /** Plays to `end` and remembers every state on the way. */
 function play(of: Game, end: number) {
   const states = [];
-  while (of.app.stepIndex < end) {
+  for (let step = of.app.stepIndex; step < end; step++) {
     of.timeline.next();
+    if (of.app.stepIndex !== step + 1)
+      throw new Error(`Playback stopped at step ${step} before ${end}`);
     states.push(look(of));
   }
   return states;
 }
+
+test("first jumps publish one signed delta from the live cursor, including a retained start", () => {
+  for (const end of [10, 50]) {
+    const timeline = new Timeline({ inputs: [], contentHash: "a", codeHash: "b", keepSteps: 10 });
+    const builder = createApp();
+    for (const plugin of timeline.plugins) builder.use(plugin);
+    const app = buildTestApp(builder);
+    timeline.begin(app);
+    app.stepN(end);
+    const start = end - 10;
+    expect(timeline.first).toBe(start);
+    const movements: number[][] = [];
+    app.onTimelineSeek((delta) => movements.push([app.stepIndex, delta]));
+    const epoch = app.timelineEpoch;
+    timeline.seek(start);
+    expect(movements).toEqual([[start, -10]]);
+    expect(app.timelineEpoch).toBe(epoch + 1);
+    timeline.seek(start);
+    timeline.seek(end);
+    timeline.seek(end);
+    expect(movements).toEqual([
+      [start, -10],
+      [end, 10],
+    ]);
+    timeline.seek(end - 2);
+    timeline.seek(end - 3);
+    expect(movements.slice(2)).toEqual([
+      [end - 2, -2],
+      [end - 3, -1],
+    ]);
+  }
+});
+
+test("an input-free App can rewind and return to live play", () => {
+  const timeline = new Timeline({ inputs: [], contentHash: "a", codeHash: "b" });
+  const builder = createApp();
+  for (const plugin of timeline.plugins) builder.use(plugin);
+  const app = buildTestApp(builder);
+  timeline.begin(app);
+  app.stepN(3);
+  timeline.seek(1);
+  timeline.returnToLive();
+  expect(timeline.next()).toBeNull();
+  expect(timeline.step).toBe(4);
+  expect(timeline.inputSpans).toBeUndefined();
+});
+
+test("retained input spans use player blocks and ignore unrelated recorded resources", () => {
+  const actions = defineActions(
+    { jump: button({ keys: ["Space"] }) },
+    { players: 2, defaults: [{}, { jump: ["KeyJ"] }] },
+  );
+  const missing = defineRawResource("Absent", 8);
+  const { input } = headlessForTests();
+  const timeline = new Timeline({
+    inputs: [missing, Input, actions.resource],
+    contentHash: "a",
+    codeHash: "b",
+    keepSteps: 3,
+  });
+  const builder = createApp().resource(Input).use(inputPlugin(actions, input));
+  for (const plugin of timeline.plugins) builder.use(plugin);
+  const app = buildTestApp(builder);
+  timeline.begin(app);
+  app.world.rawResource(Input).fill(255);
+  app.step();
+  expect(timeline.inputSpans).toEqual([]);
+  input.emit({ type: "keydown", code: "KeyJ" });
+  app.stepN(3);
+  input.emit({ type: "keydown", code: "Space" });
+  app.stepN(2);
+  expect(timeline.first).toBe(3);
+  const kept = [
+    { first: 4, end: 4, label: "P2 · jump" },
+    { first: 5, end: 6, label: "P1 · jump / P2 · jump" },
+  ];
+  expect(timeline.inputSpans).toEqual(kept);
+  timeline.loadReplayRecording(timeline.masterRecording());
+  timeline.seek(4);
+  expect(timeline.inputSpans).toEqual(kept);
+});
+
+test("disposing a timeline in replay releases only previously active samplers", async () => {
+  const { timeline, app } = await game();
+  app.registerStepHook("scenes.sample", () => {});
+  app.setStepHookEnabled("scenes.sample", false);
+  app.stepN(3);
+  timeline.seek(1);
+  timeline.dispose();
+  timeline.dispose();
+  expect(app.stepHookEnabled("input.sample")).toBe(true);
+  expect(app.stepHookEnabled("scenes.sample")).toBe(false);
+});
 
 test("scrubbing shows what was played, with the values that were written on the way", async () => {
   const of = await game();
@@ -95,7 +192,7 @@ test("scrubbing shows what was played, with the values that were written on the 
   expect([timeline.first, timeline.end]).toEqual([0, 200]);
 });
 
-test("R-6: paused writes keep masterInputs intact, and only resume() branches recorded future", async () => {
+test("R-6: paused writes keep masterInputs intact, and only explicit takeover branches recorded future", async () => {
   const of = await game();
   const { timeline, speed, world, entity } = of;
   play(of, 20);
@@ -110,9 +207,9 @@ test("R-6: paused writes keep masterInputs intact, and only resume() branches re
   timeline.next();
   expect(world.get(entity, Mover).speed).toBe(2);
   expect(timeline.end).toBe(40);
-  // Resuming live play from step 10 branches the future at 10.
+  // Taking over from step 10 branches the future at 10.
   timeline.seek(10);
-  timeline.resume();
+  timeline.takeOver();
   expect(timeline.end).toBe(10);
   const states = play(of, 40);
   expect(states.map((state) => state.speed)).toEqual(states.map(() => 2));
@@ -168,7 +265,7 @@ test("R-7: paused Transform2D write updates GlobalTransform2D immediately withou
   timeline.seek(0);
   timeline.seek(1);
   expect(world.get(child, GlobalTransform2D).tx).toBe(105);
-  timeline.resume();
+  timeline.takeOver();
   timeline.next();
   for (const matrix of [GlobalTransform2D, PrevGlobalTransform2D]) {
     expect(world.get(child, matrix).tx).toBe(105);
@@ -198,7 +295,7 @@ test("the beginning is still there after scrubbing back and forth and resuming l
   for (const step of [130, 1, 150]) timeline.seek(step);
   timeline.write([speed(4)], { paused: true });
   expect(timeline.end).toBe(200);
-  timeline.resume();
+  timeline.takeOver();
   states.splice(150, 50, ...play(of, 190));
   expect([timeline.first, timeline.end]).toEqual([0, 190]);
   for (const step of [3, 125, 190, 151]) {
@@ -284,7 +381,7 @@ test("going back to the last frame shows what the game was paused on, also when 
   timeline.seek(30);
   expect(timeline.divergence).toBeNull();
   timeline.seek(70);
-  expect(timeline.divergence?.step).toBe(50);
+  expect(timeline.divergence?.step).toBe(51);
   expect(look(of).x).toBeLessThan(1000);
 
   timeline.seek(80);
@@ -297,7 +394,7 @@ test("going back to the last frame shows what the game was paused on, also when 
   expect(look(of)).toEqual(paused);
 });
 
-test("resuming on a frame that the replay could not reproduce goes on from the last frame and keeps the recording", async () => {
+test("returning to live play restores the captured tail after divergence", async () => {
   const of = await game();
   const { timeline } = of;
   const paused = playWithOutsideChange(of, 80, 50);
@@ -305,13 +402,13 @@ test("resuming on a frame that the replay could not reproduce goes on from the l
   timeline.onRewind = (step) => rewinds.push(step);
 
   timeline.seek(70);
-  timeline.resume();
+  timeline.returnToLive();
   expect(look(of)).toEqual(paused);
   expect([timeline.end, rewinds]).toEqual([80, []]);
 
-  // Before the divergence the frame is real, and resuming there branches as always.
+  // Before the divergence the frame is real, and taking over there can start an attempt.
   timeline.seek(30);
-  timeline.resume();
+  timeline.takeOver();
   expect([timeline.step, timeline.end, rewinds]).toEqual([30, 30, [30]]);
 });
 
@@ -345,12 +442,12 @@ test("scrubbing back in a long game replays from a state that was kept while it 
 
   // Playing on only adds steps; what was kept of the ones before still holds.
   timeline.seek(600);
-  timeline.resume();
+  timeline.returnToLive();
   states.push(...play(of, 700));
   expect(replayedFor(450)).toBeLessThan(120);
 
   // Branching drops only what came after the branch.
-  timeline.resume();
+  timeline.takeOver();
   states.splice(450, 250, ...play(of, 500));
   expect(replayedFor(440)).toBeLessThan(120);
   expect(replayedFor(480)).toBeLessThan(120);
@@ -365,6 +462,35 @@ test("following the pointer onto a step whose state was kept while playing shows
     while (!timeline.seekSlice(step, 0).done);
     expect(look(of)).toEqual(states[step - 1] as (typeof states)[0]);
   }
+});
+
+test("a constrained attempt leaves the original cursor and inputs available", async () => {
+  const of = await game(undefined, 1);
+  const { timeline } = of;
+  play(of, 80);
+  timeline.seek(20);
+  const source = timeline.masterRecording();
+  const cursor = look(of);
+  expect(timeline.canRetainOriginal).toBeFalse();
+  expect(() => timeline.takeOver()).toThrow(/retain the original/);
+  expect(timeline.inAttempt).toBeFalse();
+  expect(look(of)).toEqual(cursor);
+  expect(timeline.masterRecording()).toEqual(source);
+});
+
+test("an attempt can drop its own suffix without evicting the original checkpoints", async () => {
+  const of = await game();
+  const states = play(of, 600);
+  of.timeline.seek(101);
+  of.timeline.takeOver();
+  play(of, 141);
+  expect(of.timeline.end).toBe(141);
+  of.timeline.returnToOriginal();
+  let replayed = 0;
+  of.app.onAfterStep(() => replayed++);
+  of.timeline.seek(480);
+  expect(look(of)).toEqual(states[479]!);
+  expect(replayed).toBeLessThan(120);
 });
 
 test("an edit of one step keeps the states that were kept before it", async () => {
@@ -406,7 +532,7 @@ test("what the game stored between two steps is stored again when an edit replay
   expect(stored()).toEqual({});
   timeline.seek(40);
   expect(stored()).toEqual({ progress: "level 2", settings: "loud" });
-  timeline.resume();
+  timeline.takeOver();
   play(of, 45);
   expect(stored()).toEqual({ progress: "level 2", settings: "loud" });
 });

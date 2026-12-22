@@ -1,5 +1,6 @@
 import type { DataValue } from "@takten/commands";
 import {
+  componentFieldValue,
   own,
   type ComponentRegistry,
   type ComponentType,
@@ -16,7 +17,8 @@ export const fieldValue = (
   type: ComponentType | undefined,
   values: JsonObject | undefined,
   field: string,
-): JsonValue => own(values, field) ?? type?.fields.get(field)?.default ?? null;
+): JsonValue =>
+  type ? componentFieldValue(type, values ?? {}, field) : (own(values, field) ?? null);
 
 export const numberText = (value: number, digits: number) => String(Number(value.toFixed(digits)));
 

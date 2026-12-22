@@ -4,6 +4,7 @@ export { MAX_SOURCES } from "../cell";
 export { boxOf, unionBox } from "../map";
 export { nextSourceOf, withSources } from "../tileset";
 export { paintCommand } from "./commands";
+export type { GeneratedMapPreview } from "./conversion";
 export { layerEntityId } from "./create";
 export { generatedMapOf, tilemapOf } from "./kinds";
 export {

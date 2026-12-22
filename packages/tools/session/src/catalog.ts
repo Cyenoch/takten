@@ -1,5 +1,11 @@
+import type { ContentSources } from "./contentCatalog";
 import type { Command } from "@takten/commands";
-import type { ComponentRegistry, FieldType } from "@takten/scene";
+import {
+  fieldWriteError,
+  type ComponentRegistry,
+  type ComponentType,
+  type FieldType,
+} from "@takten/scene";
 import { JsonPointer, SchemaRepresentation, type JsonSchema, type SchemaAST } from "effect";
 
 /** A command, for whoever does not have its code. */
@@ -15,6 +21,7 @@ export interface CommandInfo {
  * restart: agents have no other way to know, and what is on disk may be code that the session has not taken yet.
  */
 export interface SessionCatalog {
+  readonly sources?: ContentSources;
   /** The built-in commands and the project's. */
   readonly commands: readonly CommandInfo[];
   /** Shared JSON Schema `$defs` referenced by `commands`. */
@@ -24,19 +31,31 @@ export interface SessionCatalog {
   readonly presets: readonly string[];
 }
 
-/** Numbers without a limit of their own have that of their storage type, which says nothing. */
-function describeField(type: FieldType): object {
-  if (type.kind === "list") {
-    return { kind: type.kind, capacity: type.capacity, item: describeField(type.item) };
-  }
+function describeType(type: FieldType): object {
+  if (type.kind === "list") return { ...type, item: describeType(type.item) };
   if (type.kind === "enum" || type.kind === "flags") {
-    return { kind: type.kind, default: type.default, values: Object.keys(type.values) };
+    return { ...type, values: Object.keys(type.values) };
   }
-  if (type.kind !== "number" && type.kind !== "integer") return type;
-  const { min, max, ...rest } = type;
-  const limit = (key: string, value: number) =>
-    Math.abs(value) < 2 ** 31 - 1 ? { [key]: value } : {};
-  return { ...rest, ...limit("min", min), ...limit("max", max) };
+  return type;
+}
+
+/** Retain read-only fields and give clients the same denial reason as the corresponding write. */
+function describeField(component: ComponentType, field: string, type: FieldType): object {
+  const { enumTitles, ...label } = component.labels.get(field)!;
+  const permissions: Record<string, boolean> = {};
+  const denied: Record<string, string> = {};
+  for (const operation of ["source", "initial", "step", "promotion"] as const) {
+    const reason = fieldWriteError(component, field, operation);
+    permissions[operation] = reason === null;
+    if (reason) denied[operation] = reason;
+  }
+  return {
+    ...describeType(type),
+    ...label,
+    enumTitles: Object.fromEntries(enumTitles),
+    permissions,
+    denied,
+  };
 }
 
 /** Effect already emits `{}` for opaque declarations; add a note only when the leaf is not JSON itself. */
@@ -631,9 +650,14 @@ export function describeCatalog(
     components: Object.fromEntries(
       registry
         .list()
-        .map(({ name, fields }) => [
-          name,
-          Object.fromEntries([...fields].map(([field, type]) => [field, describeField(type)])),
+        .map((component) => [
+          component.name,
+          Object.fromEntries(
+            [...component.fields].map(([field, type]) => [
+              field,
+              describeField(component, field, type),
+            ]),
+          ),
         ]),
     ),
     presets: registry.presets().map((preset) => preset.id),

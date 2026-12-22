@@ -912,6 +912,7 @@ export const projectIntegrityRule = defineLintRule({
     if (
       context.rawConfig !== undefined &&
       Object.hasOwn(context.rawConfig, "startScene") &&
+      typeof context.project.config.startScene === "string" &&
       !context.scenes.has(context.project.config.startScene)
     ) {
       findings.push({

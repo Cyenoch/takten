@@ -1,6 +1,6 @@
 import { Assets, type NoLoaderError } from "@takten/assets";
 import type { App } from "@takten/core";
-import { currentScene, providedScene } from "@takten/scene/runtime";
+import { Library } from "@takten/scene/runtime";
 import { Effect } from "effect";
 
 const ANIMATION = "animationPlugin of @takten/animation";
@@ -34,9 +34,10 @@ type Unloadable = NoLoaderError["files"][number];
 
 /** The first field of the current scene that names the file. */
 function placeOf({ world }: App, { kind, path }: Unloadable): string | undefined {
-  const { file } = currentScene(world);
-  if (file === null) return undefined;
-  for (const { id, components } of providedScene(world, file).entities) {
+  const data = world.getResource(Library).active?.data;
+  if (!data) return undefined;
+  const { file } = data;
+  for (const { id, components } of data.entities) {
     for (const [component, fields] of Object.entries(components)) {
       for (const [field, value] of Object.entries(fields)) {
         const names = [value].flat().some((item) => {

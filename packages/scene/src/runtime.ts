@@ -4,6 +4,7 @@ export {
   loadPrefab,
   loadPrefabs,
   loadScene,
+  sceneSource,
   nameIndices,
   type AssetValue,
   type CompiledEntity,
@@ -59,6 +60,16 @@ export {
   SceneScoped,
 } from "./members";
 export {
+  resolveSceneLaunch,
+  sceneCatalog,
+  sceneLayout,
+  sceneRequest,
+  type SceneLaunch,
+  type SceneTarget,
+  type SceneSelection,
+  type SceneCatalogEntry,
+} from "./launch";
+export {
   SceneScreenHost,
   defineScene,
   isSceneDefinition,
@@ -111,6 +122,7 @@ export {
   requestSceneChange,
   sceneEntity,
   sceneIdOf,
+  sceneSourceOf,
   sceneRegistryPlugin,
   scenesPlugin,
   type ProvideOptions,

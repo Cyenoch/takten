@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   AssetsServiceKey,
   BuildServiceKey,
@@ -12,6 +12,7 @@ import {
   CliRegistryService,
   CliUsageError,
   definePlugin,
+  jsonFlag,
   reserveStdout,
   ServerServiceKey,
   ToolHostKey,
@@ -20,6 +21,10 @@ import {
 import { Effect, Layer, Option } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 
+import { openSnapshot, selectedInput, snapshotFlags, runReceipt } from "../snapshot";
+import { sceneFlag } from "../sceneSelection";
+
+import { answerText } from "../answer";
 import { assertNoFolderEffect } from "../files";
 
 function assertNoNul(flag: string, value: string | undefined): Effect.Effect<void, CliUsageError> {
@@ -136,6 +141,8 @@ export const screenshotCommand = definePlugin({
         const command = Command.make(
           "screenshot",
           {
+            ...snapshotFlags,
+            json: jsonFlag,
             target: Argument.String("target").pipe(
               Argument.withDescription(
                 "Project directory or TypeScript/JavaScript scenario script (.ts/.mts/.js/.mjs)",
@@ -176,16 +183,27 @@ export const screenshotCommand = definePlugin({
               max: 0xffffffff,
               description: "Deterministic RNG seed",
             }).pipe(Flag.optional),
-            scene: Flag.String("scene").pipe(
-              Flag.withDescription("Start scene file"),
-              Flag.optional,
-            ),
+            scene: sceneFlag,
             size: Flag.String("size").pipe(
               Flag.withDescription("Viewport size as WxH"),
               Flag.withDefault("1280x720"),
             ),
           },
-          ({ target, dir, project, script, out, outDir, step, seed, scene, size }) =>
+          ({
+            source,
+            expectedRevision,
+            json,
+            target,
+            dir,
+            project,
+            script,
+            out,
+            outDir,
+            step,
+            seed,
+            scene,
+            size,
+          }) =>
             Effect.gen(function* () {
               const targetArg = Option.getOrUndefined(target);
               const dirArg = Option.getOrUndefined(dir);
@@ -235,18 +253,24 @@ export const screenshotCommand = definePlugin({
                     ? dirname(resolvedOut)
                     : process.cwd();
 
-              const scenario =
-                scenarioPath === undefined
-                  ? undefined
-                  : yield* Effect.tryPromise({
-                      try: () => loadScreenshotScenario(scenarioPath),
-                      catch: (error) => error,
-                    });
-
               const print = reserveStdout();
-              yield* host.project.open(projectDir);
+              const opened = yield* host.project.open(projectDir);
+              const view = yield* openSnapshot(host, selectedInput(source, expectedRevision));
+              let scenario;
+              if (scenarioPath !== undefined) {
+                const local = relative(opened.root, resolve(scenarioPath));
+                const snapshot = yield* view.host.project.current;
+                const file =
+                  isAbsolute(local) || local.startsWith("..")
+                    ? scenarioPath
+                    : join(snapshot.root, local);
+                scenario = yield* Effect.tryPromise({
+                  try: () => loadScreenshotScenario(file),
+                  catch: (error) => error,
+                });
+              }
               const [width, height] = [Number(matched[1]), Number(matched[2])];
-              const result = yield* captureScreenshot(host, {
+              const result = yield* captureScreenshot(view.host, {
                 step: Option.getOrUndefined(step),
                 seed: Option.getOrUndefined(seed),
                 scene: Option.getOrUndefined(scene),
@@ -265,16 +289,31 @@ export const screenshotCommand = definePlugin({
               }
 
               for (const checkpoint of result.checkpoints) {
-                print(`step ${checkpoint.step} in ${checkpoint.path}`);
+                if (!json) print(`step ${checkpoint.step} in ${checkpoint.path}`);
               }
               if (resolvedOut !== undefined && outFlag !== undefined) {
                 yield* Effect.tryPromise({
                   try: () => Bun.write(resolvedOut, result.bytes),
                   catch: (error) => error,
                 });
-                print(`step ${result.step} in ${outFlag}`);
+                if (!json) print(`step ${result.step} in ${outFlag}`);
               }
-            }),
+              if (json) {
+                print(
+                  answerText({
+                    problems: [],
+                    result: {
+                      ...runReceipt(view.receipt, "web-dev", Option.getOrUndefined(seed)),
+                      launch: result.state.launch,
+                      hash: result.state.hash,
+                      step: result.step,
+                      out: outFlag,
+                      checkpoints: result.checkpoints.map(({ step, path }) => ({ step, path })),
+                    },
+                  }),
+                );
+              }
+            }).pipe(Effect.scoped),
         ).pipe(Command.withDescription("save a picture of the game or run a scenario script"));
 
         yield* cli.register(command, "command-screenshot");

@@ -1,3 +1,4 @@
+import type { SceneSelection } from "@takten/scene/runtime";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -148,7 +149,7 @@ export interface DevServerOptions extends EffectListenOptions {
   /** Called when a build fails, and again only if the error is another one or a build has worked since. The browser shows it too. */
   readonly onError: (error: unknown) => void;
   /** See `StartFrom`. */
-  readonly scene?: string;
+  readonly scene?: SceneSelection;
   /** Whether changes of the engine load the page again. Default true. Tests turn it off: somebody may be working on it. */
   readonly watchEngine?: boolean;
   /** Receives the current restart diagnostic, or undefined after restoring the startup sources. */

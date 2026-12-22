@@ -107,10 +107,33 @@ export function readInput<D extends ActionDefs, C extends string>(
   player = 0,
 ): InputReader<D, C> {
   const bytes = playerInput(app, actions, player);
-  const view = viewOf(bytes);
-  const { bitBytes, bits, presses, strengths, values, gestures, deltas } = actions.layout;
+  const { bits } = actions.layout;
   const { stride, combos } = actions.historyLayout;
   const history = historyWords(app, actions).subarray(player * stride, (player + 1) * stride);
+  const wordOf = (name: string) =>
+    bits.get(name) ?? lookup(combos, "button, gesture or combo", name);
+  const buffered = (name: string, within: number) => {
+    const last = history[wordOf(name)] as number;
+    return last > 0 && app.stepIndex + 1 - last <= within;
+  };
+  return {
+    ...readInputBlock(actions, bytes),
+    buffered,
+    consume(name) {
+      history[wordOf(name)] = 0;
+    },
+    combo: (name) => buffered(name, 0),
+  };
+}
+
+/** Reads a single player's step directly from its byte block, including recorded input outside a World. */
+export function readInputBlock(actions: Actions, bytes: Uint8Array) {
+  if (bytes.length !== actions.layout.stride)
+    throw new RangeError(
+      `[input] expected ${actions.layout.stride} bytes for one player, got ${bytes.length}`,
+    );
+  const view = viewOf(bytes);
+  const { bitBytes, bits, presses, strengths, values, gestures, deltas } = actions.layout;
   const HELD = OFFSET.bits;
   const DOWN = HELD + bitBytes;
   const UP = DOWN + bitBytes;
@@ -122,33 +145,27 @@ export function readInput<D extends ActionDefs, C extends string>(
     (name: PointerButton = "primary") =>
       getBit(bytes, set, POINTER_BUTTONS.indexOf(name));
   const value = (offset: number) => view.getInt16(offset, true) / VALUE_SCALE;
-  const wordOf = (name: string) =>
-    bits.get(name) ?? lookup(combos, "button, gesture or combo", name);
-  const buffered = (name: string, within: number) => {
-    const last = history[wordOf(name)] as number;
-    return last > 0 && app.stepIndex + 1 - last <= within;
-  };
-
   return {
     pressed: action(HELD),
     justPressed: action(DOWN),
     justReleased: action(UP),
-    presses: (name) => bytes[lookup(presses, "button", name)] as number,
-    strength: (name) => (bytes[lookup(strengths, "trigger", name)] as number) / STRENGTH_SCALE,
-    delta(name, out = { x: 0, y: 0 }) {
+    presses: (name: string) => bytes[lookup(presses, "button", name)] as number,
+    strength: (name: string) =>
+      (bytes[lookup(strengths, "trigger", name)] as number) / STRENGTH_SCALE,
+    delta(name: string, out = { x: 0, y: 0 }) {
       const offset = lookup(deltas, "delta", name);
       out.x = view.getInt32(offset, true) / PIXEL_SCALE;
       out.y = view.getInt32(offset + 4, true) / PIXEL_SCALE;
       return out;
     },
-    axis: (name) => value(lookup(values, "axis", name)),
-    vector(name, out = { x: 0, y: 0 }) {
+    axis: (name: string) => value(lookup(values, "axis", name)),
+    vector(name: string, out = { x: 0, y: 0 }) {
       const offset = lookup(values, "vector", name);
       out.x = value(offset);
       out.y = value(offset + 2);
       return out;
     },
-    gesture(name, out = { x: 0, y: 0, dx: 0, dy: 0, scale: 1, angle: 0 }) {
+    gesture(name: string, out = { x: 0, y: 0, dx: 0, dy: 0, scale: 1, angle: 0 }) {
       const offset = lookup(gestures, "gesture", name);
       const def = actions.defs[name];
       const kind = def?.kind === "gesture" ? def.gesture : undefined;
@@ -161,11 +178,6 @@ export function readInput<D extends ActionDefs, C extends string>(
       out.angle = kind === "rotate" ? a / GESTURE_SCALE : 0;
       return out;
     },
-    buffered,
-    consume(name) {
-      history[wordOf(name)] = 0;
-    },
-    combo: (name) => buffered(name, 0),
     pointer: {
       get x() {
         return view.getInt32(OFFSET.pointerX, true) / PIXEL_SCALE;

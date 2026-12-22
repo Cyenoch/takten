@@ -18,22 +18,22 @@ State of a character moved by `moveAndSlide`. Put it next to `Transform2D`, `Col
 - `dropThrough`: true or false. Default: `false`. While true, one-way platforms are ignored. Keep it on until the character is clear of the platform's top.
 - `pushForce`: number of at least 0. Default: `0`. Strongest force on dynamic bodies it walks into, never making them faster than itself. 0: they are like walls.
 - `platformLeave` (Velocity on leaving a platform): one of `"add-upward"` (Add it, except downward), `"add-velocity"` (Add the platform's), `"nothing"`. Default: `"add-velocity"`. One of `PlatformLeave`.
-- `grounded`: true or false. Default: `false`. Only systems write it.
-- `onWall`: true or false. Default: `false`. Only systems write it.
-- `onCeiling`: true or false. Default: `false`. Only systems write it.
-- `ground`: id of an entity, or null. Default: `null`. Only systems write it. The collider, or the owner of the static ground, whose tag is in `groundTag`.
-- `groundTag`: integer from 0 to 255. Default: `0`. Only systems write it.
-- `groundNormalX`: number. Default: `0`. Only systems write it.
-- `groundNormalY`: number. Default: `0`. Only systems write it.
-- `platformVx` (Platform velocity X): number in px/s. Default: `0`. Only systems write it. Velocity of the ground under it. `vx` and `vy` are relative to this while grounded.
-- `platformVy` (Platform velocity Y): number in px/s. Default: `0`. Only systems write it.
-- `beltVx` (Belt velocity X): number in px/s. Default: `0`. Only systems write it. The part of it that comes from a belt.
-- `beltVy` (Belt velocity Y): number in px/s. Default: `0`. Only systems write it.
-- `expectedX`: number in px. Default: `0`. Only systems write it. Where the character and the body of `ground` should be after the physics step.
-- `expectedY`: number in px. Default: `0`. Only systems write it.
-- `groundX`: number in px. Default: `0`. Only systems write it.
-- `groundY`: number in px. Default: `0`. Only systems write it.
-- `groundRotation`: angle in radians. Default: `0`. Only systems write it.
+- `grounded`: true or false. Default: `false`. System state. Read only.
+- `onWall`: true or false. Default: `false`. System state. Read only.
+- `onCeiling`: true or false. Default: `false`. System state. Read only.
+- `ground`: id of an entity, or null. Default: `null`. System state. Read only. The collider, or the owner of the static ground, whose tag is in `groundTag`.
+- `groundTag`: integer from 0 to 255. Default: `0`. System state. Read only.
+- `groundNormalX`: number. Default: `0`. System state. Read only.
+- `groundNormalY`: number. Default: `0`. System state. Read only.
+- `platformVx` (Platform velocity X): number in px/s. Default: `0`. System state. Read only. Velocity of the ground under it. `vx` and `vy` are relative to this while grounded.
+- `platformVy` (Platform velocity Y): number in px/s. Default: `0`. System state. Read only.
+- `beltVx` (Belt velocity X): number in px/s. Default: `0`. System state. Read only. The part of it that comes from a belt.
+- `beltVy` (Belt velocity Y): number in px/s. Default: `0`. System state. Read only.
+- `expectedX`: number in px. Default: `0`. System state. Read only. Where the character and the body of `ground` should be after the physics step.
+- `expectedY`: number in px. Default: `0`. System state. Read only.
+- `groundX`: number in px. Default: `0`. System state. Read only.
+- `groundY`: number in px. Default: `0`. System state. Read only.
+- `groundRotation`: angle in radians. Default: `0`. System state. Read only.
 
 ## Example
 

@@ -220,15 +220,7 @@ const pluginEntry = Schema.Struct({
   ),
 });
 
-const scenePath = Schema.String.check(Schema.isEndingWith(".scene")).pipe(
-  Schema.decodeTo(
-    Schema.String,
-    SchemaTransformation.transform({
-      decode: (path) => posix.normalize(path),
-      encode: (path) => path,
-    }),
-  ),
-);
+const scenePath = projectRelPath.check(Schema.isEndingWith(".scene"));
 
 const tableName = Schema.String.check(
   Schema.isPattern(/^[a-zA-Z][a-zA-Z0-9_]*$/, {
@@ -954,8 +946,14 @@ const configSchema = Schema.Struct({
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   /** The folder on the game's own server with the files of remote subpackages. */
   remoteUrl: Schema.optionalKey(remoteUrlSchema),
-  /** Relative to the project, like every scene and prefab. */
-  startScene: scenePath.pipe(Schema.withDecodingDefaultKey(Effect.succeed("scenes/main.scene"))),
+  /** A project-relative layout or a definition exported by the game entry. */
+  startScene: Schema.Union([
+    scenePath,
+    Schema.Struct({
+      id: nonEmpty.check(Schema.isTrimmed()),
+      params: Schema.optionalKey(Schema.Json),
+    }),
+  ]).pipe(Schema.withDecodingDefaultKey(Effect.succeed("scenes/main.scene"))),
   orientation: Schema.Literals(["landscape", "portrait"]).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed("landscape" as const)),
   ),
@@ -1073,9 +1071,10 @@ const configSchema = Schema.Struct({
         });
       }
     }
-    const takenScenes = new Map([
-      [startScene, "starts the game, so it has to be in the main package"],
-    ]);
+    const takenScenes = new Map<string, string>();
+    if (typeof startScene === "string") {
+      takenScenes.set(startScene, "starts the game, so it has to be in the main package");
+    }
     const takenTables = new Map<string, string>();
     const takenLocales = new Map<string, string>();
     if (i18n) {

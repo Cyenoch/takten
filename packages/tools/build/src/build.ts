@@ -163,6 +163,15 @@ export interface ImportStepOptions {
   readonly inputs?: readonly GeneratorInput[];
 }
 
+/** Report completed changes using absolute paths and the exact bytes written by the importer. */
+export type RecordImport = (
+  change:
+    | { file: string; content: string | Uint8Array | null; expected?: string | null }
+    | { from: string; to: string },
+) => void;
+
+type ImportStep = (project: Project, record?: RecordImport) => Promise<void>;
+
 export interface TypeChangeInput {
   readonly paths: ReadonlySet<string>;
   readonly fileChanges: readonly FileChange[];
@@ -221,12 +230,19 @@ export interface ServerBuildReport {
 }
 
 export interface ServerBuildOptions {
+  readonly verifyInputs?: () => void;
   /** Compile the bundled server entry to a standalone executable for the current platform with Bun AOT. */
   readonly aot?: boolean;
 }
 
 /** Gets what a refused import says, and the rest goes on with the files as they are. Without it, that is an error. */
 export type OnRefused = (problems: readonly Problem[]) => void;
+
+interface BuildRunOptions {
+  readonly release?: boolean;
+  readonly verifyInputs?: () => void;
+  readonly recordImport?: RecordImport;
+}
 
 export interface StageOptions {
   /** Of the mini-game build that is replaced. */
@@ -347,7 +363,7 @@ export interface BuildServiceShape {
    */
   readonly before: (
     name: string,
-    run: (project: Project) => Promise<void>,
+    run: ImportStep,
     options?: ImportStepOptions,
     owner?: string,
   ) => Effect.Effect<void, DuplicateRegistrationError, Scope.Scope>;
@@ -426,7 +442,7 @@ export interface BuildServiceShape {
   readonly run: <T extends Target>(
     target: T,
     out?: string,
-    options?: Pick<StageOptions, "release">,
+    options?: BuildRunOptions,
   ) => Effect.Effect<BuildReport<T>, unknown>;
   /** Bundles a standalone server target (`server`, `api`, `game-server`) into `dist/<target>`. */
   readonly runServer: (
@@ -454,7 +470,7 @@ const createBuildService = (
     const imports = new ScopedRegistry<
       string,
       {
-        readonly run: (project: Project) => Promise<void>;
+        readonly run: ImportStep;
         readonly inputs: readonly GeneratorInput[];
       }
     >("import");
@@ -595,11 +611,15 @@ const createBuildService = (
       }
     };
 
-    const runImports = (project: Project, onRefused: OnRefused | undefined): Promise<void> => {
+    const runImports = (
+      project: Project,
+      onRefused: OnRefused | undefined,
+      recordImport?: RecordImport,
+    ): Promise<void> => {
       const run = async () => {
         for (const [, each] of imports.entries()) {
           try {
-            await each.run(project);
+            await each.run(project, recordImport);
           } catch (error) {
             if (!onRefused || !(error instanceof ProblemError)) throw error;
             onRefused(error.problems);
@@ -618,6 +638,7 @@ const createBuildService = (
       onRefused?: OnRefused,
       record: RecordChange = () => {},
       target: Target | "dev" = "dev",
+      recordImport?: RecordImport,
     ): Promise<{
       readonly i18n: CompiledProjectI18n | undefined;
       readonly tables: CompiledProjectTables | undefined;
@@ -680,7 +701,7 @@ const createBuildService = (
       }
 
       // Run plugin imports before validating table `col.asset` references and generating Batch-2 modules.
-      await runImports(project, onRefused);
+      await runImports(project, onRefused, recordImport);
 
       if (tables) {
         const postImportAssets = Object.fromEntries(
@@ -828,7 +849,8 @@ const createBuildService = (
             compiledShaders ?? null,
           );
           yield* Effect.tryPromise({
-            try: () => writeTypesManifest(project, ALL_FRESHNESS_GROUPS),
+            try: () =>
+              writeTypesManifest(project, ALL_FRESHNESS_GROUPS, documents.authoringSources),
             catch: (cause) => cause,
           });
         }
@@ -959,6 +981,7 @@ const createBuildService = (
       target: T,
       dir: string,
       { previousAppid, release = false, signal }: StageOptions = {},
+      recordImport?: RecordImport,
     ): Effect.Effect<StagedBuild<T>, unknown> =>
       Effect.gen(function* () {
         const project = yield* currentProject();
@@ -985,6 +1008,7 @@ const createBuildService = (
             withExclusive(async () => {
               abortSignal.throwIfAborted();
               let scenesData: BuildOutput["scenes"] = {};
+              let compiledLayouts: readonly string[] | null = null;
               let named: BuildOutput["namedByData"] = [];
               const cfMode = target === "cloudflare" ? resolveCloudflareMode(project) : undefined;
               const isWorkerOnly = cfMode === "worker";
@@ -993,7 +1017,13 @@ const createBuildService = (
                 tables,
                 modules: baseModules,
                 compiledData,
-              } = await generateModulesUnlocked(project, undefined, undefined, target);
+              } = await generateModulesUnlocked(
+                project,
+                undefined,
+                undefined,
+                target,
+                recordImport,
+              );
               abortSignal.throwIfAborted();
               const batchModMap = new Map<string, string>(baseModules);
               const batchCompiled = new Map<string, string>(compiledData);
@@ -1024,6 +1054,7 @@ const createBuildService = (
                   );
                 }
                 ({ data: scenesData, namedByData: named } = documents);
+                compiledLayouts = Object.keys(scenesData).filter((file) => file.endsWith(".scene"));
                 for (const [k, v] of documents.animations) batchCompiled.set(k, v);
                 for (const file of inSubpackages) {
                   batchCompiled.set(sceneDataPath(file), JSON.stringify(documents.data[file]));
@@ -1121,6 +1152,7 @@ const createBuildService = (
                   (bundle) => looseFiles({ assets: assetsService }, project, bundle, batchCompiled),
                   batchModMap,
                   abortSignal,
+                  compiledLayouts,
                 );
                 abortSignal.throwIfAborted();
                 const renderResult = await renderChoice(
@@ -1198,6 +1230,7 @@ const createBuildService = (
                 (bundle) => looseFiles({ assets: assetsService }, project, bundle, batchCompiled),
                 batchModMap,
                 abortSignal,
+                compiledLayouts,
               );
               abortSignal.throwIfAborted();
               const renderResult = await renderChoice(
@@ -1513,6 +1546,7 @@ const createBuildService = (
               }
 
               let documentsCompiled = true;
+              let authoringSources: readonly string[] = [];
               if (targets.has("documents")) {
                 let documents: GeneratedDocuments | undefined;
                 const compiledExit = yield* Effect.exit(
@@ -1526,6 +1560,7 @@ const createBuildService = (
                 );
                 if (compiledExit._tag === "Success") {
                   documents = compiledExit.value;
+                  authoringSources = documents.authoringSources;
                 } else {
                   const error = Cause.squash(compiledExit.cause);
                   if (!(error instanceof DocumentError) && !(error instanceof ProblemError)) {
@@ -1550,7 +1585,7 @@ const createBuildService = (
               );
               if (manifestGroups.length > 0) {
                 yield* Effect.tryPromise({
-                  try: () => writeTypesManifest(project, manifestGroups),
+                  try: () => writeTypesManifest(project, manifestGroups, authoringSources),
                   catch: (cause) => cause,
                 });
               }
@@ -1572,7 +1607,7 @@ const createBuildService = (
       run: <T extends Target>(
         target: T,
         out?: string,
-        { release = false }: Pick<StageOptions, "release"> = {},
+        { release = false, verifyInputs, recordImport }: BuildRunOptions = {},
       ) =>
         Effect.gen(function* () {
           const { root } = yield* currentProject();
@@ -1589,11 +1624,7 @@ const createBuildService = (
                 dir: stagedDir,
                 problems,
                 ...report
-              } = yield* stage(target, staging, {
-                previousAppid,
-                release,
-                signal,
-              });
+              } = yield* stage(target, staging, { previousAppid, release, signal }, recordImport);
               if (problems.length > 0) {
                 const list = problems.map(formatProblem).join("\n");
                 return yield* Effect.fail(
@@ -1618,6 +1649,7 @@ const createBuildService = (
                   signal,
                 );
               }
+              if (verifyInputs) yield* Effect.try({ try: verifyInputs, catch: (cause) => cause });
               return { ...report, outDir } as BuildReport<T>;
             }),
           );
@@ -1754,6 +1786,7 @@ const createBuildService = (
                     )}\n`,
                   );
                   const { files } = await listFiles(staging, { origins: new Map() });
+                  options?.verifyInputs?.();
                   return {
                     target,
                     outDir,

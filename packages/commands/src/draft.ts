@@ -69,6 +69,7 @@ export class Draft {
       ProjectDisk,
       "list" | "unsaved" | "saved" | "spelling" | "sameName" | "diskPathOf"
     > | null,
+    readonly trackRename?: (map: (file: string, id: string) => string) => void,
   ) {}
 
   /** Files that get another name with this command. */
