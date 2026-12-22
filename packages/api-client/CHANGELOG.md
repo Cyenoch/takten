@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/api-client@0.1.0-alpha.3...@takten/api-client@0.1.0-alpha.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **admin:** preserve the request origin for WebKit writes ([40043b8](https://github.com/Cyenoch/takten/commit/40043b8f57e95891242f39eb68a754f30ae4231d))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/api-client@0.1.0-alpha.2...@takten/api-client@0.1.0-alpha.3) (2026-12-22)
 
 

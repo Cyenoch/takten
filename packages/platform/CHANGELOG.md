@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.5...@takten/platform@0.1.0-alpha.6) (2026-12-22)
+
+
+### Bug Fixes
+
+* **admin:** preserve the request origin for WebKit writes ([40043b8](https://github.com/Cyenoch/takten/commit/40043b8f57e95891242f39eb68a754f30ae4231d))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.4...@takten/platform@0.1.0-alpha.5) (2026-12-22)
 
 

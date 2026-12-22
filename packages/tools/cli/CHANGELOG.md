@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.7...@takten/cli@0.1.0-alpha.8) (2026-12-22)
+
+
+### Bug Fixes
+
+* **admin:** preserve the request origin for WebKit writes ([40043b8](https://github.com/Cyenoch/takten/commit/40043b8f57e95891242f39eb68a754f30ae4231d))
+* **cli:** pin admin packages from the CLI dependency tree ([a671203](https://github.com/Cyenoch/takten/commit/a6712034d63c4c80cb46c98f53f74eb9f97185e6))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.6...@takten/cli@0.1.0-alpha.7) (2026-12-22)
 
 
