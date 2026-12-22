@@ -226,8 +226,11 @@ describe("@takten/server runtime portability & Web Crypto parity", () => {
       expect(webVerified.payload.seat).toBe(0);
     }
 
-    // Tampered token fails Web Crypto verification
-    const tampered = `${issued.token.slice(0, -1)}${issued.token.endsWith("A") ? "B" : "A"}`;
+    // Change a signature byte so the negative case always checks a different MAC.
+    const [payload, signature] = issued.token.split(".");
+    const bytes = Buffer.from(signature!, "base64url");
+    bytes[0] = bytes[0]! ^ 1;
+    const tampered = `${payload}.${bytes.toString("base64url")}`;
     const badVerified = await verifyRoomTicket({
       token: tampered,
       secret,

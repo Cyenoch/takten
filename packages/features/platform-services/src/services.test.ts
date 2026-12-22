@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { buildApp, createApp, type Plugin } from "@takten/core";
 import { buildTestApp, runTest } from "@takten/core/testing";
-import { Cause, type Context, Deferred, Effect, Exit, Fiber, Result, Scope } from "effect";
+import { Cause, type Context, Deferred, Effect, Exit, Fiber, Queue, Result, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
 import { douyinServices, type DouyinServicesApi } from "./douyin";
@@ -1040,7 +1040,8 @@ describe("privacy on WeChat", () => {
   type Resolve = (answer: { readonly event: string }) => void;
 
   /** A player who has not agreed yet; the host asks the game's dialog, as WeChat documents it. */
-  function start() {
+  const start = Effect.gen(function* () {
+    const prompts = yield* Queue.unbounded<PrivacyRequest>();
     const host = fakeHost("wechat");
     const seen = { prompts: [] as PrivacyRequest[], events: [] as string[], agreed: false };
     let listener: ((resolve: Resolve) => void) | undefined;
@@ -1063,20 +1064,32 @@ describe("privacy on WeChat", () => {
       requirePrivacyAuthorize: require,
       onNeedPrivacyAuthorization: (next: typeof listener) => void (listener = next),
     });
-    app.get(Privacy).setPrompt((request) => void seen.prompts.push(request));
-    return { app, host, seen, board: app.get(Leaderboard), privacy: app.get(Privacy), require };
-  }
+    app.get(Privacy).setPrompt((request) => {
+      seen.prompts.push(request);
+      // Let the host finish reporting exposure before the test can answer.
+      queueMicrotask(() => Queue.offerUnsafe(prompts, request));
+    });
+    return {
+      app,
+      host,
+      seen,
+      nextPrompt: Queue.take(prompts),
+      board: app.get(Leaderboard),
+      privacy: app.get(Privacy),
+      require,
+    };
+  });
   const SIZE = { width: 100, height: 100 };
 
   test("who refuses gets PrivacyDenied, is not asked again, and may change their mind", async () => {
     await runTest(
       Effect.gen(function* () {
-        const { host, seen, board, privacy } = start();
+        const { host, seen, board, privacy, nextPrompt } = yield* start;
         expect(yield* privacy.status()).toBe("undecided");
 
         const first = yield* board.submit("depth", 3).pipe(Effect.forkScoped);
         const second = yield* board.show("depth", SIZE).pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         expect(seen.prompts.map((p) => p.reason)).toEqual(["friends"]);
 
         seen.prompts[0]?.answer(false);
@@ -1093,7 +1106,7 @@ describe("privacy on WeChat", () => {
         expect(host.state.posted).toEqual([]);
 
         const again = yield* privacy.ensure("friends", { again: true }).pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         seen.prompts[1]?.answer(true);
         expect(yield* Fiber.join(again)).toBe("granted");
         yield* board.submit("depth", 5);
@@ -1104,9 +1117,9 @@ describe("privacy on WeChat", () => {
   test("a score that waited for the answer is stored when the player agrees", async () => {
     await runTest(
       Effect.gen(function* () {
-        const { host, seen, board } = start();
+        const { host, seen, board, nextPrompt } = yield* start;
         const submit = yield* board.submit("depth", 3).pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         expect(host.state.requests).toEqual([]);
         seen.prompts[0]?.answer(true);
         yield* Fiber.join(submit);
@@ -1119,9 +1132,9 @@ describe("privacy on WeChat", () => {
   test("a list closed while the dialog was open fails with Superseded and is not drawn", async () => {
     await runTest(
       Effect.gen(function* () {
-        const { host, seen, board } = start();
+        const { host, seen, board, nextPrompt } = yield* start;
         const view = yield* board.show("depth", SIZE).pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         board.hide();
         seen.prompts[0]?.answer(true);
         const err = yield* failReasonOf(Fiber.join(view));
@@ -1134,9 +1147,9 @@ describe("privacy on WeChat", () => {
   test("after a refusal, a call past the services opens no dialog either", async () => {
     await runTest(
       Effect.gen(function* () {
-        const { seen, privacy, require } = start();
+        const { seen, privacy, require, nextPrompt } = yield* start;
         const asked = yield* privacy.ensure("friends").pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         seen.prompts[0]?.answer(false);
         yield* Effect.exit(Fiber.join(asked));
         const own = yield* Effect.promise(
@@ -1165,10 +1178,10 @@ describe("privacy on WeChat", () => {
   test("cancelling a privacy prompt invalidates it so a late answer cannot alter status or a new ask", async () => {
     await runTest(
       Effect.gen(function* () {
-        const { seen, privacy } = start();
+        const { seen, privacy, nextPrompt } = yield* start;
 
         const first = yield* privacy.ensure("friends").pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         expect(seen.prompts).toHaveLength(1);
         const stalePrompt = seen.prompts[0]!;
 
@@ -1182,7 +1195,7 @@ describe("privacy on WeChat", () => {
 
         // A second ask opens a new prompt; stale answers must not affect it either.
         const second = yield* privacy.ensure("friends").pipe(Effect.forkScoped);
-        yield* settle();
+        yield* nextPrompt;
         expect(seen.prompts).toHaveLength(2);
         stalePrompt.answer(false);
         stalePrompt.answer(true);
@@ -1230,10 +1243,14 @@ describe("privacy on WeChat", () => {
           onNeedPrivacyAuthorization: (next: typeof listener) => void (listener = next),
         });
         const privacy = app.get(Privacy);
-        privacy.setPrompt((request) => void prompts.push(request));
+        const both = yield* Deferred.make<void>();
+        privacy.setPrompt((request) => {
+          prompts.push(request);
+          if (prompts.length === 2) queueMicrotask(() => Deferred.doneUnsafe(both, Effect.void));
+        });
 
         const asking = yield* privacy.ensure("friends").pipe(Effect.forkScoped);
-        yield* settle();
+        yield* Deferred.await(both);
         expect(prompts).toHaveLength(2);
 
         // Answering the superseded first prompt must not refuse or resolve either host resolver.
