@@ -3,7 +3,7 @@ import { Effect, Exit, Fiber } from "effect";
 
 import { DownloadError } from "./downloadError";
 import { PlatformError } from "./errors";
-import { createFetchHttpSend } from "./fetchHttp";
+import { createFetchHttpSend } from "./index";
 import { headlessPlatform } from "./headless";
 import { Platform, type PlatformHttpRequest } from "./types";
 

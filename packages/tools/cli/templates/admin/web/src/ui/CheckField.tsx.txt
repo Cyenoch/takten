@@ -1,0 +1,52 @@
+import { Checkbox } from "@base-ui/react/checkbox";
+import * as stylex from "@stylexjs/stylex";
+import { Check } from "lucide-react";
+
+const styles = stylex.create({
+  field: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    minHeight: 41,
+    cursor: { default: "pointer", ":has([data-disabled])": "default" },
+    opacity: { default: null, ":has([data-disabled])": 0.62 },
+  },
+  box: {
+    display: "grid",
+    placeItems: "center",
+    width: 17,
+    height: 17,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: { default: "#a1a3b2", "[data-checked]": "var(--accent)" },
+    backgroundColor: { default: null, "[data-checked]": "var(--accent)" },
+    color: "white",
+  },
+  indicator: { display: "flex" },
+});
+
+type Props = {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+};
+
+export function CheckField({ label, checked, disabled, onChange }: Props) {
+  return (
+    <label {...stylex.props(styles.field)}>
+      <Checkbox.Root
+        {...stylex.props(styles.box)}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onChange}
+      >
+        <Checkbox.Indicator {...stylex.props(styles.indicator)}>
+          <Check size={13} strokeWidth={2.5} />
+        </Checkbox.Indicator>
+      </Checkbox.Root>
+      {label}
+    </label>
+  );
+}

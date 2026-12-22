@@ -2,7 +2,7 @@ import { Effect } from "effect";
 
 import { DownloadError, downloadError } from "./downloadError";
 import { PlatformError } from "./errors";
-import type { PlatformHttpMethod, PlatformHttpResponse, PlatformHttpSend } from "./types";
+import type { PlatformHttpMethod, PlatformHttpResponse, PlatformHttpSend } from "./http";
 
 const SUPPORTED_METHODS: ReadonlySet<string> = new Set<PlatformHttpMethod>([
   "GET",
@@ -23,7 +23,11 @@ function readHeaders(headers: Headers): Record<string, string> {
  * Builds the constrained HTTP sender backed by standard `fetch` + `AbortController`
  * for web and headless targets, matching the exact method/body restrictions of mini games.
  */
-export function createFetchHttpSend(tag: string, fetchImpl?: typeof fetch): PlatformHttpSend {
+export function createFetchHttpSend(
+  tag: string,
+  fetchImpl?: typeof fetch,
+  policy?: Pick<RequestInit, "mode" | "redirect">,
+): PlatformHttpSend {
   return Effect.fn("Platform.httpSend")(function* (req) {
     const method = req.method ?? "GET";
     if (!SUPPORTED_METHODS.has(method)) {
@@ -65,6 +69,7 @@ export function createFetchHttpSend(tag: string, fetchImpl?: typeof fetch): Plat
       };
 
       const init: RequestInit = {
+        ...policy,
         method,
         signal: controller.signal,
         ...(req.header !== undefined && { headers: req.header }),

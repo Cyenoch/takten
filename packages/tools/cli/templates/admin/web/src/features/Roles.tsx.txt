@@ -1,0 +1,405 @@
+import * as stylex from "@stylexjs/stylex";
+import { useRef, useState } from "react";
+import { Check, Plus, RefreshCw, Shield, ShieldCheck } from "lucide-react";
+import { CopyButton } from "../ui/CopyButton";
+import { useForm } from "@tanstack/react-form";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Schema } from "effect";
+import { isAdminError, RoleInput, type AdminClient, type AdminRole } from "@project/admin-api";
+import { Button } from "../ui/Button";
+import { CheckField } from "../ui/CheckField";
+import { layout } from "../ui/layout";
+import { shared } from "../ui/shared";
+import { SidePanel } from "../ui/SidePanel";
+import { TextField } from "../ui/TextField";
+import { useAdmin } from "./session";
+
+const compact = "@container (max-width: 685px)";
+const styles = stylex.create({
+  catalog: { containerType: "inline-size" },
+  title: { fontSize: 23, letterSpacing: "-.035em" },
+  refresh: { width: 36, paddingInline: 0 },
+  actions: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "end",
+    gap: 10,
+    marginLeft: "auto",
+  },
+  matrix: {
+    width: "100%",
+    tableLayout: "fixed",
+    borderSpacing: 0,
+    textAlign: "left",
+    fontSize: 13,
+  },
+  compactBlock: { display: { default: null, [compact]: "block" } },
+  head: { display: { default: null, [compact]: "none" } },
+  row: {
+    backgroundColor: { default: null, ":hover": "var(--subtle)" },
+    display: { default: null, [compact]: "grid" },
+    gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+    alignItems: "center",
+    paddingBlock: { default: null, [compact]: 16 },
+    paddingInline: { default: null, [compact]: 0 },
+    rowGap: 9,
+    columnGap: 14,
+    borderRadius: { default: null, "@media (max-width: 740px)": 6 },
+  },
+  cell: {
+    textAlign: { default: "center", [compact]: "left" },
+    paddingBlock: { default: 14, [compact]: 0 },
+    paddingLeft: { default: 7, [compact]: 0 },
+    paddingRight: { default: 7, [compact]: 0 },
+  },
+  heading: {
+    fontSize: 12.5,
+    color: "var(--muted)",
+    fontWeight: 530,
+    backgroundColor: "var(--subtle)",
+    paddingBlock: { default: 10, [compact]: 0 },
+  },
+  role: {
+    width: { default: "21%", [compact]: "auto" },
+    textAlign: "left",
+    paddingLeft: { default: 14, [compact]: 0 },
+    borderRadius: "8px 0 0 8px",
+  },
+  permission: { width: { default: null, ":nth-child(5)": "15%" } },
+  editHeading: { width: { default: 74, [compact]: "auto" }, borderRadius: "0 8px 8px 0" },
+  rowHeading: {
+    backgroundColor: "transparent",
+    fontWeight: "normal",
+    gridArea: "1 / 1 / 2 / -1",
+    paddingInlineEnd: { default: 6, [compact]: 74 },
+  },
+  identity: { display: "flex", alignItems: "center", gap: 11 },
+  roleIcon: {
+    display: "grid",
+    placeItems: "center",
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: "var(--subtle)",
+    flexShrink: 0,
+  },
+  custom: { color: "var(--accent)", backgroundColor: "var(--tint)" },
+  name: { display: "block", fontSize: 14, color: "var(--ink)", fontWeight: 600 },
+  detail: { fontSize: 12, color: "var(--muted)" },
+  granted: {
+    color: "var(--positive)",
+    display: { default: null, [compact]: "flex" },
+    gap: 8,
+    alignItems: "center",
+    flexDirection: "row-reverse",
+    justifyContent: "start",
+  },
+  denied: { color: "var(--muted)", display: { default: null, [compact]: "none" } },
+  compactLabel: {
+    display: { default: "none", [compact]: "block" },
+    color: "var(--ink)",
+    fontSize: 13,
+  },
+  check: {
+    verticalAlign: "middle",
+    padding: 3,
+    width: 21,
+    height: 21,
+    borderRadius: "50%",
+    backgroundColor: "#e0f6ee",
+  },
+  edit: { gridArea: "1 / 2", justifySelf: "end", zIndex: 1 },
+  id: {
+    display: "flex",
+    alignItems: "center",
+    gap: 7,
+    color: "var(--muted)",
+    marginTop: 10,
+    fontSize: 13,
+  },
+  form: { display: "grid", gap: 22, marginTop: 24 },
+  fieldset: { margin: 0, padding: 0, borderWidth: 0, minWidth: 0 },
+  legend: { fontSize: 13, fontWeight: 600, padding: 0, marginBottom: 4 },
+  error: { color: "var(--danger)", fontSize: 13, marginTop: 14 },
+});
+
+type Catalog = Awaited<ReturnType<AdminClient["roles"]["list"]>>;
+type Editor = { mode: "create" } | { mode: "edit"; role: AdminRole };
+const validator = Schema.toStandardSchemaV1(RoleInput, { parseOptions: { errors: "all" } });
+
+export function Roles() {
+  const admin = useAdmin();
+  const cache = useQueryClient();
+  const [editor, setEditor] = useState<Editor>();
+  const nameInput = useRef<HTMLElement>(null);
+  const queryKey = [admin.session.target, "roles"];
+  const catalog = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => admin.roles.list(undefined, { signal }),
+  });
+  const save = useMutation({
+    mutationFn: ({ editor: active, payload }: { editor: Editor; payload: RoleInput }) =>
+      active.mode === "edit"
+        ? admin.roles.update({
+            params: { roleId: active.role.id },
+            payload: { ...payload, version: active.role.version },
+          })
+        : admin.roles.create({ payload }),
+    onSuccess: (_data, { editor: active }) => {
+      setEditor((current) => (current === active ? undefined : current));
+      void cache.invalidateQueries({ queryKey });
+    },
+  });
+  function open(next: Editor) {
+    save.reset();
+    setEditor(next);
+  }
+  const { data } = catalog;
+  if (!data) {
+    return (
+      <>
+        <div {...stylex.props(layout.pageHeading)}>
+          <h2 {...stylex.props(styles.title)}>Roles</h2>
+        </div>
+        {catalog.isPending ? (
+          <p role="status">Loading roles…</p>
+        ) : (
+          <div {...stylex.props(layout.message)} role="alert">
+            Roles unavailable. <Button onClick={() => void catalog.refetch()}>Retry</Button>
+          </div>
+        )}
+      </>
+    );
+  }
+  const role = editor?.mode === "edit" ? editor.role : undefined;
+  const error = save.error;
+  const conflict = isAdminError(error) && error._tag === "RoleConflict";
+  const stale = conflict && error.code === "version";
+  return (
+    <section {...stylex.props(styles.catalog)} aria-label="Role management">
+      <div {...stylex.props(layout.pageHeading)}>
+        <h2 {...stylex.props(styles.title)}>Roles</h2>
+        <div {...stylex.props(styles.actions)}>
+          <Button
+            xstyle={styles.refresh}
+            aria-label="Refresh"
+            title="Refresh roles"
+            pending={catalog.isFetching}
+            onClick={() => void catalog.refetch()}
+          >
+            <RefreshCw size={16} />
+          </Button>
+          <Button tone="primary" onClick={() => open({ mode: "create" })}>
+            <Plus size={16} /> New role
+          </Button>
+        </div>
+      </div>
+      <table {...stylex.props(styles.matrix, styles.compactBlock)} aria-label="Role permissions">
+        <thead {...stylex.props(styles.head)}>
+          <tr>
+            <th {...stylex.props(styles.cell, styles.heading, styles.role)}>Role</th>
+            {data.permissions.map((p) => (
+              <th key={p.id} {...stylex.props(styles.cell, styles.heading, styles.permission)}>
+                {p.label}
+              </th>
+            ))}
+            <th {...stylex.props(styles.cell, styles.heading, styles.editHeading)}>
+              <span {...stylex.props(shared.visuallyHidden)}>Actions</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody {...stylex.props(styles.compactBlock)}>
+          {data.roles.map((item) => (
+            <tr key={item.id} {...stylex.props(styles.row)}>
+              <th
+                scope="row"
+                {...stylex.props(styles.cell, styles.heading, styles.role, styles.rowHeading)}
+              >
+                <div {...stylex.props(styles.identity)}>
+                  <span {...stylex.props(styles.roleIcon, !item.builtIn && styles.custom)}>
+                    {item.builtIn ? <ShieldCheck size={18} /> : <Shield size={18} />}
+                  </span>
+                  <div>
+                    <strong {...stylex.props(styles.name)}>
+                      <bdi>{item.name}</bdi>
+                    </strong>
+                    <small {...stylex.props(styles.detail)}>
+                      {item.builtIn ? "Built-in" : "Custom"}
+                      {!item.permissions.length && " · No permissions"}
+                    </small>
+                  </div>
+                </div>
+              </th>
+              {data.permissions.map((p) => {
+                const granted = item.permissions.includes(p.id);
+                return (
+                  <td
+                    key={p.id}
+                    {...stylex.props(styles.cell, granted ? styles.granted : styles.denied)}
+                  >
+                    <span {...stylex.props(styles.compactLabel)}>{p.label}</span>
+                    <span {...stylex.props(shared.visuallyHidden)}>
+                      {granted ? "Granted" : "Denied"}
+                    </span>
+                    {granted ? (
+                      <Check size={15} strokeWidth={2.5} {...stylex.props(styles.check)} />
+                    ) : (
+                      <span aria-hidden="true">–</span>
+                    )}
+                  </td>
+                );
+              })}
+              <td {...stylex.props(styles.cell, styles.edit)}>
+                {!item.builtIn && (
+                  <Button
+                    aria-label={"Edit " + item.name}
+                    onClick={() => open({ mode: "edit", role: item })}
+                  >
+                    Edit
+                  </Button>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <SidePanel
+        title={role ? "Edit role" : "New role"}
+        open={!!editor}
+        initialFocus={nameInput}
+        busy={save.isPending}
+        onOpenChange={() => setEditor(undefined)}
+      >
+        {role && (
+          <p {...stylex.props(styles.id)}>
+            Role ID <code>{role.id}</code> <CopyButton value={role.id} label="Copy role ID" />
+          </p>
+        )}
+        {editor && (
+          <RoleForm
+            role={role}
+            permissions={data.permissions}
+            nameInput={nameInput}
+            pending={save.isPending}
+            stale={stale}
+            onChange={save.reset}
+            onSave={(payload) => save.mutate({ editor, payload })}
+          />
+        )}
+        {save.isError && (
+          <div role="alert" {...stylex.props(styles.error)}>
+            {stale ? (
+              <>
+                {catalog.isRefetchError
+                  ? "Couldn’t reload the latest roles. Try again."
+                  : "Another administrator edited this role."}{" "}
+                <Button
+                  onClick={async () => {
+                    const active = editor;
+                    const latest = await catalog.refetch();
+                    if (latest.isSuccess) {
+                      setEditor((current) => (current === active ? undefined : current));
+                    }
+                  }}
+                  pending={catalog.isFetching}
+                >
+                  Reload roles
+                </Button>
+              </>
+            ) : conflict ? (
+              "That role name is already in use."
+            ) : isAdminError(error) && error._tag === "InvalidRole" ? (
+              error.code === "name" ? (
+                "Choose a valid name distinct from the built-in roles."
+              ) : (
+                "Check the selected permissions."
+              )
+            ) : (
+              "Couldn’t confirm the change. Refresh roles before trying again."
+            )}
+          </div>
+        )}
+      </SidePanel>
+    </section>
+  );
+}
+
+type FormProps = Pick<Catalog, "permissions"> & {
+  role?: AdminRole;
+  nameInput: React.RefObject<HTMLElement | null>;
+  pending: boolean;
+  stale: boolean;
+  onChange: () => void;
+  onSave: (payload: RoleInput) => void;
+};
+
+function RoleForm({ role, permissions, nameInput, pending, stale, onSave, onChange }: FormProps) {
+  const form = useForm({
+    defaultValues: { name: role?.name ?? "", permissions: role?.permissions ?? [] },
+    validators: { onSubmit: validator },
+    onSubmitInvalid: () => nameInput.current?.focus(),
+    onSubmit: ({ value }) => onSave(Schema.decodeSync(RoleInput)(value)),
+  });
+  return (
+    <form
+      {...stylex.props(styles.form)}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!pending && !stale) void form.handleSubmit();
+      }}
+    >
+      <form.Field name="name">
+        {(field) => (
+          <TextField
+            name="name"
+            label="Role name"
+            ref={nameInput}
+            value={field.state.value}
+            onChange={(name) => {
+              onChange();
+              field.handleChange(name);
+            }}
+            disabled={pending || stale}
+            error={field.state.meta.errors.length ? "Enter 1–80 characters" : undefined}
+          />
+        )}
+      </form.Field>
+      <form.Field name="permissions">
+        {(field) => {
+          const current = field.state.value;
+          return (
+            <fieldset {...stylex.props(styles.fieldset)}>
+              <legend {...stylex.props(styles.legend)}>Permissions</legend>
+              {permissions
+                .filter((p) => p.assignable)
+                .map((p) => (
+                  <CheckField
+                    key={p.id}
+                    label={p.label}
+                    checked={current.includes(p.id)}
+                    disabled={pending || stale}
+                    onChange={(checked) => {
+                      onChange();
+                      const selected = new Set(current);
+                      if (checked) {
+                        selected.add(p.id);
+                        for (const id of p.requires) selected.add(id);
+                      } else {
+                        selected.delete(p.id);
+                        for (const other of permissions)
+                          if (other.requires.includes(p.id)) selected.delete(other.id);
+                      }
+                      field.handleChange([...selected]);
+                    }}
+                  />
+                ))}
+            </fieldset>
+          );
+        }}
+      </form.Field>
+      <Button type="submit" tone="primary" pending={pending} disabled={stale}>
+        {role ? "Save changes" : "Create role"}
+      </Button>
+    </form>
+  );
+}

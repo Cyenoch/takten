@@ -15,7 +15,7 @@ import {
 import { Context, Effect, FileSystem, Path, Scope } from "effect";
 
 import { buildTools } from "./index";
-import { listProjectFiles } from "./projectFiles";
+import { isAdminOnlyPath, listProjectFiles } from "./projectFiles";
 import { TYPE_GENERATORS } from "./projectTypes";
 import { dependencyScanner, SOURCE_FILE } from "./snapshotDependencies";
 
@@ -88,7 +88,11 @@ function scan(root: string, frozen: boolean) {
 /** Stable across workspace aliases, private staging paths and generated outputs. */
 export function projectInputRevision(root: string, inputs: ReadonlyMap<string, string>): string {
   const files = [...inputs.keys()].filter(
-    (path) => !path.endsWith("/") && !path.startsWith(".takten/") && !path.startsWith("releases/"),
+    (path) =>
+      !path.endsWith("/") &&
+      !path.startsWith(".takten/") &&
+      !path.startsWith("releases/") &&
+      !isAdminOnlyPath(path),
   );
   return sha256Hex(
     JSON.stringify([realpathSync(root), files.sort().map((file) => [file, inputs.get(file)])]),
@@ -98,6 +102,7 @@ export function projectInputRevision(root: string, inputs: ReadonlyMap<string, s
 export function installedInputHashes(root: string): Map<string, string> {
   const hashes = new Map<string, string>();
   const addSource = dependencyScanner(root, hashes);
+  // Use the same capture policy as scanProject, including the shared admin API.
   const files = listProjectFiles(root, SOURCE_FILE, undefined, { onDirectory: () => undefined });
   for (const path of files) {
     addSource(path, readContainedFileBytes(resolveContainedFile(root, path).realPath));
@@ -264,6 +269,7 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
   });
   for (const path of selected.deleted) {
     const file = yield* validateProjectPath(destination, path, "write");
+    if (isAdminOnlyPath(path)) continue;
     yield* Effect.try({
       try: () => rmSync(file.absPath, { force: true }),
       catch: (cause) => cause,
@@ -272,6 +278,7 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
   const modified: string[] = [];
   for (const [path, text] of Object.entries(selected.files)) {
     const file = yield* validateProjectPath(destination, path, "write");
+    if (isAdminOnlyPath(path)) continue;
     yield* Effect.try({
       try: () => {
         mkdirSync(dirname(file.absPath), { recursive: true });

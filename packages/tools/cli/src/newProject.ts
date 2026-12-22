@@ -94,14 +94,46 @@ async function collectTemplateDirFiles(
       continue;
     }
     if (entry.isFile()) {
-      // Template TypeScript files are stored as `*.ts.txt` so repo-level `tsc`/`bun test` ignore project scaffolds.
-      const finalRel = relChild.endsWith(".ts.txt") ? relChild.replace(/\.txt$/, "") : relChild;
+      // Hide source files, package manifests and lockfiles from workspace tooling.
+      const masked =
+        /\.tsx?\.txt$/.test(entry.name) ||
+        [
+          "package.json.txt",
+          "tsconfig.json.txt",
+          "bun.lock.txt",
+          "bunfig.toml.txt",
+          ".gitignore.txt",
+        ].includes(entry.name);
       out.push({
-        relativePath: finalRel,
+        relativePath: masked ? relChild.slice(0, -4) : relChild,
         content: await Bun.file(absChild).bytes(),
       });
+    } else {
+      throw new Error(`[template] expected a regular file at ${absChild}`);
     }
   }
+}
+
+export async function readAdminTemplate(): Promise<readonly ProjectTemplateFile[]> {
+  const files: ProjectTemplateFile[] = [];
+  await collectTemplateDirFiles(join(TEMPLATES_DIR, "admin"), "", files);
+  for (const entry of [
+    "api/src/index.ts",
+    "api/src/contract.ts",
+    "bunfig.toml",
+    "styles.ts",
+    "build.ts",
+    "web/src/ui/controls.css",
+    "web/index.html",
+    "web/src/main.tsx",
+    "demo/main.ts",
+    "README.md",
+  ]) {
+    if (!files.some((file) => file.relativePath === entry)) {
+      throw new Error(`[admin init] missing template asset admin/${entry}`);
+    }
+  }
+  return files;
 }
 
 /** Builds the pure in-memory file list for a new project without touching any target directory. */

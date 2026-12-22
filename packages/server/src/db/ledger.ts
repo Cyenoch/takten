@@ -242,6 +242,11 @@ export const createLedgerAccount = Effect.fn("TaktenLedger.createAccount")(funct
       detail: "accountId and currency must be non-empty",
     });
   }
+  if (input.currency !== input.currency.trim()) {
+    return yield* new LedgerValidationError({
+      detail: "currency must not have leading or trailing whitespace",
+    });
+  }
   if (initialBalance < MIN_PG_BIGINT || initialBalance > MAX_PG_BIGINT) {
     return yield* new LedgerOverflowError({
       accountId: input.accountId,
@@ -460,6 +465,16 @@ export const postTransfer = Effect.fn("TaktenLedger.postTransfer")(function* (
   ) {
     return yield* new LedgerValidationError({
       detail: "idempotencyKey, currency, and kind must be non-empty",
+    });
+  }
+  if (input.currency !== input.currency.trim()) {
+    return yield* new LedgerValidationError({
+      detail: "currency must not have leading or trailing whitespace",
+    });
+  }
+  if (input.txId !== undefined && input.txId.trim().length === 0) {
+    return yield* new LedgerValidationError({
+      detail: "txId must be non-empty when provided",
     });
   }
   yield* validateTransferLegs(input.legs);

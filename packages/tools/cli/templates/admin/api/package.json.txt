@@ -1,0 +1,12 @@
+{
+  "name": "@project/admin-api",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@takten/api-client": "0.1.0-alpha.2",
+    "effect": "4.2.0"
+  }
+}

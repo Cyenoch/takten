@@ -308,8 +308,9 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
     const StaticApi = HttpApi.make("static").add(
       HttpApiGroup.make("info")
         .add(
-          HttpApiEndpoint.get("get", "/info", {
-            success: Schema.Struct({ status: Schema.String }),
+          HttpApiEndpoint.get("get", "/info/:id", {
+            params: { id: Schema.String },
+            success: Schema.Struct({ id: Schema.String, status: Schema.String }),
           }),
         )
         .prefix("/api"),
@@ -318,7 +319,9 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
     const staticLayer = HttpApiBuilder.layer(StaticApi).pipe(
       Layer.provide(
         HttpApiBuilder.group(StaticApi, "info", (handlers) =>
-          handlers.handle("get", () => Effect.map(StaticRes, (status) => ({ status }))),
+          handlers.handle("get", ({ params }) =>
+            Effect.map(StaticRes, (status) => ({ id: params.id, status })),
+          ),
         ),
       ),
       Layer.provideMerge(staticResourceLayer),
@@ -327,9 +330,11 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
     const worker = createWorkerHandler({ apiLayer: staticLayer });
     const { ctx } = makeCtx();
 
-    const res = await worker.fetch(new Request("https://game.example.com/api/info"), {}, ctx);
+    // A ticket or opaque player ID can exceed the router's default 100 characters.
+    const id = "case-".padEnd(128, "7");
+    const res = await worker.fetch(new Request("https://game.example.com/api/info/" + id), {}, ctx);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: "static-ok" });
+    expect(await res.json()).toEqual({ id, status: "static-ok" });
     expect(acquired).toBe(1);
     expect(released).toBe(0);
 

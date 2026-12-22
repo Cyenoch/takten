@@ -1,0 +1,482 @@
+import * as stylex from "@stylexjs/stylex";
+import { Fragment, useState } from "react";
+import {
+  ArrowLeftRight,
+  BadgeCheck,
+  CalendarCheck,
+  ChevronRight,
+  Gift,
+  ShoppingBag,
+  Swords,
+  TicketCheck,
+  Wrench,
+} from "lucide-react";
+import type { CreditReceipt, LedgerEntry } from "@project/admin-api";
+import { Button } from "../ui/Button";
+import { CopyButton } from "../ui/CopyButton";
+import { amountText, timeText } from "./format";
+import { walletStyles } from "./walletStyles";
+
+const activities = new Map([
+  ["welcome", { label: "Welcome bonus", icon: Gift }],
+  ["quest", { label: "Quest reward", icon: BadgeCheck }],
+  ["shop", { label: "Shop purchase", icon: ShoppingBag }],
+  ["daily", { label: "Daily reward", icon: CalendarCheck }],
+  ["upgrade", { label: "Equipment upgrade", icon: Wrench }],
+  ["match_settlement", { label: "Match settlement", icon: Swords }],
+  ["admin.credit", { label: "Support credit", icon: TicketCheck }],
+]);
+
+const compact = "@container (max-width: 580px)";
+const styles = stylex.create({
+  container: { containerType: "inline-size" },
+  table: {
+    width: "100%",
+    tableLayout: "fixed",
+    borderSpacing: 0,
+    textAlign: "left",
+    fontSize: 14,
+  },
+  block: { display: { default: null, [compact]: "block" } },
+  head: {
+    position: { default: null, [compact]: "absolute" },
+    clipPath: { default: null, [compact]: "inset(50%)" },
+    width: { default: null, [compact]: 1 },
+    height: { default: null, [compact]: 1 },
+    overflow: { default: null, [compact]: "hidden" },
+    whiteSpace: { default: null, [compact]: "nowrap" },
+  },
+  th: {
+    padding: "9px 12px",
+    backgroundColor: "var(--subtle)",
+    fontSize: 12.5,
+    fontWeight: 520,
+    color: "var(--muted)",
+  },
+  first: { borderStartStartRadius: 8, borderEndStartRadius: 8 },
+  last: { borderStartEndRadius: 8, borderEndEndRadius: 8 },
+  activityWidth: { width: "39%" },
+  activityDetailed: { width: "29%" },
+  txColumn: { display: { default: null, [compact]: "none" }, width: "23%" },
+  shortId: { textOverflow: "ellipsis", whiteSpace: "nowrap", overflow: "hidden", maxWidth: "16ch" },
+  smallTableGlyph: { display: { default: "grid", "@container (max-width: 815px)": "none" } },
+  ticketWidth: { width: "24%" },
+  operatorWidth: { width: "15%" },
+  amountWidth: { width: "17%" },
+  row: {
+    display: { default: null, [compact]: "grid" },
+    gridTemplateColumns: "minmax(0,1fr) minmax(0, 38%)",
+    alignItems: "start",
+    gridTemplateRows: "auto 1fr",
+    columnGap: 6,
+    paddingInline: { default: null, [compact]: 8 },
+    rowGap: 3,
+    paddingBlock: { default: null, [compact]: 10 },
+    borderRadius: 8,
+    backgroundColor: { default: "transparent", ":hover": "var(--subtle)" },
+  },
+  cell: { padding: { default: "11px 12px", [compact]: 0 } },
+  active: { backgroundColor: "var(--subtle)", borderRadius: "8px 8px 0 0" },
+  openDetail: { backgroundColor: "var(--subtle)", borderRadius: "0 0 8px 8px" },
+  amount: { textAlign: "right", textWrap: "balance" },
+  number: { overflowWrap: "normal" },
+  secondary: { fontSize: 12.5, color: "var(--muted)", fontWeight: 420 },
+  activity: { gridArea: "1 / 1 / 3 / 2" },
+  toggle: {
+    maxWidth: "100%",
+    whiteSpace: "normal",
+    textAlign: "left",
+    justifyContent: "start",
+    gap: 10,
+    padding: 0,
+    color: { default: "var(--ink)", ":not([data-disabled]):hover": "var(--accent)" },
+    backgroundColor: "transparent",
+    fontSize: 14,
+    fontWeight: 540,
+    lineHeight: 1.45,
+  },
+  glyph: {
+    display: { default: "grid", "@container (max-width: 390px)": "none" },
+    placeItems: "center",
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    flex: "none",
+    color: "var(--secondary)",
+    backgroundColor: "var(--subtle)",
+  },
+  creditIcon: { backgroundColor: "var(--tint)", color: "var(--accent)" },
+  label: { display: "flex", alignItems: "center", gap: 4 },
+  caret: { color: "var(--muted)", transition: "transform 140ms ease-out" },
+  rotated: { transform: "rotate(90deg)" },
+  matchingTicket: {
+    display: { default: "inline", "@container (max-width: 680px)": "none" },
+    color: "var(--accent)",
+    fontSize: 12.5,
+    fontWeight: 500,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    maxWidth: 90,
+    marginInlineStart: 3,
+  },
+  ticket: { minWidth: 0, fontWeight: 580, color: "var(--accent)", fontSize: 13.5 },
+  clipped: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 },
+  preview: {
+    display: "-webkit-box",
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: "vertical",
+    overflow: "hidden",
+  },
+  activityText: { minWidth: 0 },
+  reason: { gridColumn: "1 / -1", marginTop: { default: null, [compact]: 5 } },
+  operator: {
+    gridColumn: "1 / -1",
+    fontSize: { default: 14, [compact]: 12 },
+    color: { default: "var(--secondary)", [compact]: "var(--muted)" },
+    "::before": { content: { default: null, [compact]: '"By "' } },
+  },
+  before: {
+    display: { default: null, [compact]: "none" },
+    color: "var(--secondary)",
+  },
+  change: { gridArea: "1 / 2" },
+  debit: { fontWeight: 560, color: "var(--debit)" },
+  after: {
+    gridArea: "2 / 2",
+    padding: { default: "11px 12px", [compact]: 0 },
+    fontWeight: { default: 520, [compact]: 440 },
+    fontSize: { default: 14, [compact]: 12.5 },
+    color: { default: "var(--ink)", [compact]: "var(--muted)" },
+    "::before": { content: { default: null, [compact]: '"After "' } },
+  },
+  detail: { padding: { default: "0 12px 12px", [compact]: "6px 8px 10px" } },
+  reference: { display: "flex", alignItems: "center", gap: 6, color: "var(--secondary)" },
+  details: {
+    fontSize: 13,
+    display: "flex",
+    alignItems: "start",
+    columnGap: 26,
+    rowGap: 8,
+    flexWrap: "wrap",
+  },
+  field: { display: "grid", gap: 3, minWidth: 0 },
+  note: { flexBasis: "100%" },
+  timestamp: { minHeight: 25, display: "flex", alignItems: "center", fontSize: 13 },
+  mobileReference: { display: { default: "none", [compact]: "grid" } },
+  beforeMobile: { display: { default: "none", [compact]: "block" } },
+  recent: { display: "flex", flexDirection: "column", gap: 8 },
+  credit: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    paddingBlock: 8,
+    fontSize: 13.5,
+  },
+  ticketButton: {
+    width: "100%",
+    padding: 0,
+    minHeight: 26,
+    justifyContent: "space-between",
+    backgroundColor: "transparent",
+    whiteSpace: "normal",
+    textAlign: "left",
+  },
+  ticketTotal: {
+    flexShrink: 0,
+    maxWidth: "56%",
+    fontSize: 14,
+    fontWeight: 580,
+    color: "var(--positive)",
+    textAlign: "right",
+  },
+  meta: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "2px 6px" },
+  receiptInfo: {
+    backgroundColor: "var(--subtle)",
+    borderRadius: 8,
+    padding: "9px 11px",
+    marginTop: 4,
+    fontSize: 13,
+  },
+});
+
+// Long values can wrap at grouping separators without breaking a group of digits.
+function Amount({ value, signed = false }: { value: string; signed?: boolean }) {
+  const groups = amountText(value, signed).split(",");
+  return (
+    <span {...stylex.props(styles.number)}>
+      {groups.map((group, index) => (
+        <Fragment key={index}>
+          {index > 0 && (
+            <>
+              ,<wbr />
+            </>
+          )}
+          {group}
+        </Fragment>
+      ))}
+    </span>
+  );
+}
+
+function Recorded({ at }: { at: number }) {
+  return (
+    <time {...stylex.props(styles.secondary)} dateTime={new Date(at).toISOString()}>
+      {timeText(at)}
+    </time>
+  );
+}
+
+function Reference({
+  id,
+  label = "Copy transaction ID",
+  compact = false,
+}: {
+  id: string;
+  label?: string;
+  compact?: boolean;
+}) {
+  return (
+    <span {...stylex.props(styles.reference)}>
+      <code title={compact ? id : undefined} {...stylex.props(compact && styles.shortId)}>
+        <bdi>{id}</bdi>
+      </code>
+      <CopyButton label={label} value={id} />
+    </span>
+  );
+}
+
+function Ticket({ value, expanded }: { value: string; expanded: boolean }) {
+  return (
+    <span {...stylex.props(styles.label, styles.ticket)}>
+      <bdi {...stylex.props(!expanded && styles.clipped)}>{value}</bdi>
+      <ChevronRight {...stylex.props(styles.caret, expanded && styles.rotated)} size={14} />
+    </span>
+  );
+}
+
+type HistoryProps = {
+  entries: readonly LedgerEntry[] | readonly CreditReceipt[];
+  receipts?: readonly CreditReceipt[];
+  detailed?: boolean;
+};
+
+export function HistoryTable({ entries, receipts, detailed }: HistoryProps) {
+  const ledger = entries[0] && "kind" in entries[0];
+  return (
+    <div {...stylex.props(styles.container)}>
+      <table
+        aria-label={ledger ? "Transactions" : "Credit history"}
+        {...stylex.props(styles.table, styles.block)}
+      >
+        <thead {...stylex.props(styles.head, styles.block)}>
+          <tr>
+            {ledger ? (
+              <>
+                <th
+                  {...stylex.props(
+                    styles.th,
+                    styles.first,
+                    detailed ? styles.activityDetailed : styles.activityWidth,
+                  )}
+                >
+                  Activity
+                </th>
+                {detailed && <th {...stylex.props(styles.th, styles.txColumn)}>Transaction ID</th>}
+                <th {...stylex.props(styles.th, styles.amount)}>Before</th>
+              </>
+            ) : (
+              <>
+                <th {...stylex.props(styles.th, styles.first, styles.ticketWidth)}>Ticket</th>
+                <th {...stylex.props(styles.th)}>Reason</th>
+                <th {...stylex.props(styles.th, styles.operatorWidth)}>Operator</th>
+              </>
+            )}
+            <th {...stylex.props(styles.th, styles.amount, styles.amountWidth)}>Change</th>
+            <th {...stylex.props(styles.th, styles.amount, styles.last)}>After</th>
+          </tr>
+        </thead>
+        <tbody {...stylex.props(styles.block)}>
+          {entries.map((item) => (
+            <HistoryRow
+              key={"id" in item ? item.id : item.txId}
+              item={item}
+              detailed={detailed}
+              receipt={receipts?.find((credit) => credit.txId === item.txId)}
+            />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function HistoryRow({
+  item,
+  receipt,
+  detailed,
+}: {
+  item: LedgerEntry | CreditReceipt;
+  receipt?: CreditReceipt;
+  detailed?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const ledger = "kind" in item;
+  const activity = ledger ? activities.get(item.kind) : undefined;
+  const Glyph = activity?.icon ?? ArrowLeftRight;
+  const timestamp = new Date(item.createdAtMs).toISOString();
+  const before = (BigInt(item.balanceAfter) - BigInt(item.amount)).toString();
+  return (
+    <>
+      <tr {...stylex.props(styles.row, expanded && styles.active)}>
+        <td {...stylex.props(styles.cell, styles.activity)}>
+          <Button
+            tone="quiet"
+            xstyle={styles.toggle}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {ledger && (
+              <span
+                {...stylex.props(
+                  styles.glyph,
+                  detailed && styles.smallTableGlyph,
+                  item.kind === "admin.credit" && styles.creditIcon,
+                )}
+              >
+                <Glyph size={17} strokeWidth={1.8} />
+              </span>
+            )}
+            <span {...stylex.props(styles.activityText)}>
+              {ledger ? (
+                <span {...stylex.props(styles.label)}>
+                  <bdi>{activity?.label ?? item.kind}</bdi>
+                  {receipt && <bdi {...stylex.props(styles.matchingTicket)}>{receipt.ticket}</bdi>}
+                  <ChevronRight
+                    size={14}
+                    {...stylex.props(styles.caret, expanded && styles.rotated)}
+                  />
+                </span>
+              ) : (
+                <Ticket value={item.ticket} expanded={expanded} />
+              )}
+              <Recorded at={item.createdAtMs} />
+            </span>
+          </Button>
+        </td>
+        {detailed && (
+          <td {...stylex.props(styles.cell, styles.txColumn)}>
+            <Reference id={item.txId} compact={!expanded} />
+          </td>
+        )}
+        {ledger ? (
+          <td {...stylex.props(styles.cell, styles.before, styles.amount)}>
+            <Amount value={before} />
+          </td>
+        ) : (
+          <>
+            <td {...stylex.props(styles.cell, styles.reason)}>
+              <bdi {...stylex.props(!expanded && styles.preview)}>{item.reason}</bdi>
+            </td>
+            <td {...stylex.props(styles.cell, styles.operator)}>
+              <bdi>{item.operatorId}</bdi>
+            </td>
+          </>
+        )}
+        <td
+          {...stylex.props(
+            styles.cell,
+            styles.amount,
+            styles.change,
+            item.amount.startsWith("-") ? styles.debit : walletStyles.credit,
+          )}
+        >
+          <Amount value={item.amount} signed />
+        </td>
+        <td {...stylex.props(styles.amount, styles.after)}>
+          <Amount value={item.balanceAfter} />{" "}
+          <small {...stylex.props(styles.secondary)}>{item.currency}</small>
+        </td>
+      </tr>
+      {expanded && (
+        <tr {...stylex.props(styles.block, styles.openDetail)}>
+          <td {...stylex.props(styles.block, styles.detail)} colSpan={ledger && !detailed ? 4 : 5}>
+            <div {...stylex.props(styles.details)}>
+              {ledger && (
+                <span {...stylex.props(styles.beforeMobile)}>
+                  Before <Amount value={before} /> {item.currency}
+                </span>
+              )}
+              {receipt && (
+                <p {...stylex.props(styles.note)}>
+                  <bdi>{receipt.ticket}</bdi> · <bdi>{receipt.reason}</bdi> ·{" "}
+                  <bdi>{receipt.operatorId}</bdi>
+                </p>
+              )}
+              <div {...stylex.props(styles.field, detailed && styles.mobileReference)}>
+                <span {...stylex.props(styles.secondary)}>Transaction ID</span>
+                <Reference id={item.txId} />
+              </div>
+              {ledger && (
+                <div {...stylex.props(styles.field)}>
+                  <span {...stylex.props(styles.secondary)}>Entry ID</span>
+                  <Reference id={item.id} label="Copy entry ID" />
+                </div>
+              )}
+              <div {...stylex.props(styles.field)}>
+                <span {...stylex.props(styles.secondary)}>Recorded (UTC)</span>
+                <time {...stylex.props(styles.timestamp)} dateTime={timestamp}>
+                  {timestamp.replace("T", " ").slice(0, -1)}
+                </time>
+              </div>
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+export function RecentCredits({ entries }: { entries: readonly CreditReceipt[] }) {
+  return (
+    <div {...stylex.props(styles.recent)}>
+      {entries.map((entry) => (
+        <Credit key={entry.txId} entry={entry} />
+      ))}
+    </div>
+  );
+}
+
+function Credit({ entry }: { entry: CreditReceipt }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <article {...stylex.props(styles.credit)}>
+      <Button
+        tone="quiet"
+        xstyle={styles.ticketButton}
+        aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <Ticket value={entry.ticket} expanded={expanded} />
+        <span {...stylex.props(styles.ticketTotal)}>
+          <Amount value={entry.amount} signed /> {entry.currency}
+        </span>
+      </Button>
+      <p {...stylex.props(!expanded && styles.preview)}>
+        <bdi>{entry.reason}</bdi>
+      </p>
+      <div {...stylex.props(styles.meta, styles.secondary)}>
+        <bdi>{entry.operatorId}</bdi> · <Recorded at={entry.createdAtMs} />
+      </div>
+      {expanded && (
+        <div {...stylex.props(styles.receiptInfo)}>
+          <p>
+            Balance after {amountText(entry.balanceAfter)} {entry.currency}
+          </p>
+          <p {...stylex.props(styles.secondary)}>Transaction ID</p>
+          <Reference id={entry.txId} />
+        </div>
+      )}
+    </article>
+  );
+}

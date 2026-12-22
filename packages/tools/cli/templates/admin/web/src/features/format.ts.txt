@@ -1,0 +1,18 @@
+export function amountText(amount: string, signed = false) {
+  return (signed ? signedAmount : balanceAmount).format(BigInt(amount));
+}
+
+const signedAmount = new Intl.NumberFormat("en-US", { signDisplay: "exceptZero" });
+const balanceAmount = new Intl.NumberFormat("en-US");
+const timeFormat = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+export function timeText(createdAtMs: number) {
+  return timeFormat.format(createdAtMs);
+}

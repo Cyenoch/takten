@@ -14,6 +14,9 @@ import { BadRequestError, PayloadTooLargeError } from "./errors";
 /** Default maximum HTTP request body size (256 KiB). */
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 
+/** Allow opaque player IDs and 128-character credit tickets past Effect's 100-character default. */
+export const DEFAULT_MAX_PARAM_LENGTH = 1024;
+
 export type ServerLifecycle = "serving" | "draining" | "stopped";
 
 export interface ServerReadinessApi {

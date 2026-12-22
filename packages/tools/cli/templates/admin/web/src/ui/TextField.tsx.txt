@@ -1,0 +1,145 @@
+import { Field } from "@base-ui/react/field";
+import * as stylex from "@stylexjs/stylex";
+import type { ReactNode, Ref } from "react";
+import { shared } from "./shared";
+
+const styles = stylex.create({
+  field: {
+    position: "relative",
+    minWidth: 0,
+    opacity: { default: null, "[data-disabled]": 0.72 },
+  },
+  labelRow: {
+    fontSize: 13,
+    lineHeight: "20px",
+    fontWeight: 540,
+    display: "flex",
+    gap: 4,
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 6,
+  },
+  label: { flexShrink: 0 },
+  error: {
+    color: "var(--danger)",
+    fontSize: 12,
+    fontWeight: 500,
+    textAlign: "right",
+  },
+  floatingError: {
+    position: "absolute",
+    zIndex: 1,
+    top: "calc(100% + 5px)",
+    left: 0,
+    padding: "5px 10px",
+    backgroundColor: "var(--paper)",
+    boxShadow: "var(--shadow)",
+    borderRadius: "var(--radius)",
+  },
+  control: {
+    display: "flex",
+    alignItems: "center",
+    gap: "var(--step)",
+    minHeight: 40,
+    padding: "0 12px",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: { default: "var(--line)", ":focus-within": "var(--accent)" },
+    boxShadow: { default: null, ":focus-within": "var(--focus)" },
+    backgroundColor: "var(--paper)",
+    borderRadius: "var(--radius)",
+    transition: "box-shadow 120ms ease, border-color 120ms ease",
+  },
+  invalid: { borderColor: "var(--danger)" },
+  input: {
+    borderStyle: "none",
+    width: "100%",
+    outline: "none",
+    backgroundColor: "transparent",
+    minWidth: 0,
+    flex: "1 1 0",
+    padding: "7px 0",
+    margin: 0,
+    fontSize: { default: "inherit", "@media (max-width: 740px)": 16 },
+    "::placeholder": { color: "var(--muted)", opacity: 1 },
+  },
+  multiline: { resize: "vertical", minHeight: 78 },
+});
+
+type Props = {
+  id?: string;
+  name: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  onBlur?: () => void;
+  ref?: Ref<HTMLElement>;
+  description?: string;
+  error?: string;
+  placeholder?: string;
+  disabled?: boolean;
+  multiline?: boolean;
+  numeric?: boolean;
+  hideLabel?: boolean;
+  prefix?: ReactNode;
+  suffix?: ReactNode;
+  controlStyle?: stylex.StyleXStyles;
+  inputStyle?: stylex.StyleXStyles;
+};
+
+export function TextField({
+  id,
+  name,
+  label,
+  value,
+  onChange,
+  onBlur,
+  ref,
+  description,
+  error,
+  placeholder,
+  disabled,
+  multiline,
+  numeric,
+  hideLabel,
+  prefix,
+  suffix,
+  controlStyle,
+  inputStyle,
+}: Props) {
+  return (
+    <Field.Root name={name} {...stylex.props(styles.field)} disabled={disabled} invalid={!!error}>
+      <div {...stylex.props(hideLabel ? shared.visuallyHidden : styles.labelRow)}>
+        <Field.Label {...stylex.props(styles.label)}>{label}</Field.Label>
+        {error && !hideLabel && (
+          <Field.Error match role="alert" {...stylex.props(styles.error)}>
+            {error}
+          </Field.Error>
+        )}
+      </div>
+      <div {...stylex.props(styles.control, controlStyle, !!error && styles.invalid)}>
+        {prefix}
+        <Field.Control
+          {...stylex.props(styles.input, multiline && styles.multiline, inputStyle)}
+          id={id}
+          ref={ref}
+          render={multiline ? <textarea rows={3} /> : undefined}
+          autoComplete="off"
+          spellCheck={false}
+          inputMode={numeric ? "numeric" : undefined}
+          value={value}
+          placeholder={placeholder}
+          onValueChange={onChange}
+          onBlur={onBlur}
+        />
+        {suffix}
+      </div>
+      {description && <Field.Description>{description}</Field.Description>}
+      {error && hideLabel && (
+        <Field.Error match {...stylex.props(styles.error, styles.floatingError)} role="alert">
+          {error}
+        </Field.Error>
+      )}
+    </Field.Root>
+  );
+}

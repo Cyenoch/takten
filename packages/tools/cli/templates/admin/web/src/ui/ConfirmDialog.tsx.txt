@@ -1,0 +1,92 @@
+import { AlertDialog } from "@base-ui/react/alert-dialog";
+import * as stylex from "@stylexjs/stylex";
+import { useRef, type ReactNode, type RefObject } from "react";
+import { Button } from "./Button";
+import { shared } from "./shared";
+
+const styles = stylex.create({
+  dialog: {
+    zIndex: 12,
+    position: "fixed",
+    top: "50%",
+    left: "50%",
+    transform: "translate(-50%, -50%)",
+    width: "min(430px, calc(100% - 32px))",
+    maxHeight: "calc(100dvh - 32px)",
+    display: "grid",
+    gridTemplateRows: "auto minmax(0, 1fr) auto",
+    gridTemplateColumns: "minmax(0,1fr)",
+    overflowWrap: "anywhere",
+    padding: { default: 26, "@media (max-width: 380px)": 18 },
+    borderRadius: 13,
+    backgroundColor: "var(--paper)",
+    boxShadow: "0 24px 74px #1c14352e",
+  },
+  title: { margin: 0, fontSize: 21, letterSpacing: "-0.03em" },
+  body: { overflowY: "auto", overscrollBehavior: "contain" },
+  description: { color: "var(--muted)", margin: "4px 0 18px" },
+  actions: {
+    display: "flex",
+    justifyContent: "end",
+    flexWrap: "wrap",
+    gap: 10,
+    marginTop: 24,
+  },
+});
+
+type Props = {
+  open: boolean;
+  title: string;
+  description: string;
+  children: ReactNode;
+  confirmLabel: string;
+  returnFocus: RefObject<HTMLElement | null>;
+  onCancel: () => void;
+  onConfirm: () => void;
+};
+
+export function ConfirmDialog({
+  open,
+  title,
+  description,
+  children,
+  confirmLabel,
+  returnFocus,
+  onCancel,
+  onConfirm,
+}: Props) {
+  const cancel = useRef<HTMLButtonElement>(null);
+  return (
+    <AlertDialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onCancel();
+      }}
+    >
+      <AlertDialog.Portal>
+        <AlertDialog.Backdrop {...stylex.props(shared.backdrop)} />
+        <AlertDialog.Popup
+          {...stylex.props(styles.dialog)}
+          initialFocus={cancel}
+          finalFocus={() => returnFocus.current ?? false}
+        >
+          <AlertDialog.Title {...stylex.props(styles.title)}>{title}</AlertDialog.Title>
+          <div {...stylex.props(styles.body)}>
+            <AlertDialog.Description {...stylex.props(styles.description)}>
+              {description}
+            </AlertDialog.Description>
+            {children}
+          </div>
+          <div {...stylex.props(styles.actions)}>
+            <Button ref={cancel} onClick={onCancel}>
+              Cancel
+            </Button>
+            <Button tone="primary" onClick={onConfirm}>
+              {confirmLabel}
+            </Button>
+          </div>
+        </AlertDialog.Popup>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}

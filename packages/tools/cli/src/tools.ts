@@ -9,6 +9,7 @@ import {
 } from "@takten/tools-host";
 import { Effect, type Scope } from "effect";
 
+import { adminCommand } from "./commands/admin";
 import { applyCommand } from "./commands/apply";
 import { auditCommand } from "./commands/audit";
 import { buildCommand } from "./commands/build";
@@ -31,6 +32,7 @@ import { typesCommand } from "./commands/types";
 export const builtinTools: readonly AnyToolPlugin[] = [
   ...buildTools,
   newCommand,
+  adminCommand,
   devCommand,
   editorCommand,
   buildCommand,

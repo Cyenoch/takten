@@ -1,4 +1,4 @@
-import type { DownloadError, PlatformError } from "@takten/platform";
+import type { DownloadError, PlatformError } from "@takten/platform/http";
 import { Schema } from "effect";
 
 /** Raised when an `HttpApi` declares a method or content type outside the cross-platform mini-game subset. */

@@ -2,6 +2,11 @@ import { readdirSync, type Dirent } from "node:fs";
 import { join } from "node:path";
 import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
 
+/** Only the shared API can be a project server dependency. */
+export function isAdminOnlyPath(path: string): boolean {
+  return path.startsWith("admin/") && path !== "admin/api" && !path.startsWith("admin/api/");
+}
+
 /** Project files matching `suffix`, excluding links, generated files, and unreadable child directories. */
 export function listProjectFiles(
   root: string,
@@ -29,7 +34,12 @@ export function listProjectFiles(
     for (const entry of entries) {
       if (entry.name.startsWith(".") && (!capture || entry.isDirectory())) continue;
       const path = folder + entry.name;
+      if (isAdminOnlyPath(path)) continue;
       if (entry.isDirectory()) {
+        if (path === "admin") {
+          if (capture) visit("admin/");
+          continue;
+        }
         if (path === "releases" || entry.name === "node_modules" || entry.name === "dist") continue;
         capture?.onDirectory(path);
         visit(`${path}/`);

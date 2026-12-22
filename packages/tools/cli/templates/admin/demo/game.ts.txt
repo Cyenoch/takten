@@ -1,0 +1,137 @@
+import { adminCreditMigration, adminRoleMigration } from "@takten/server/admin";
+import {
+  composeMigrations,
+  createLedgerAccount,
+  getAccountBalance,
+  ledgerMigration,
+  postTransfer,
+  runMigrations,
+} from "@takten/server/db";
+import { drizzleSqlite } from "@takten/server/db/drizzle/sqlite";
+import { eq } from "drizzle-orm";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Effect, Schema } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { SqlClient } from "effect/sql";
+
+export const sampleId = "9007199254740993";
+export const wallet = {
+  accountId: (id: string) => "player:" + id,
+  fundingAccountId: "support",
+  currency: "gold",
+  maxAmount: 100_000n,
+};
+
+const players = sqliteTable("demo_players", {
+  id: text().primaryKey(),
+  name: text().notNull(),
+  checkpoint: text().notNull().default(""),
+});
+
+const samplePlayers = [
+  { id: sampleId, name: "Mira Chen" },
+  { id: "10086", name: "Alex Rivera" },
+];
+
+export const prepareGame = Effect.fn("Demo.prepareGame")(function* (playerSession: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const db = yield* drizzleSqlite();
+  yield* runMigrations(
+    composeMigrations(
+      {
+        version: 1,
+        name: "demo_players",
+        sql: "CREATE TABLE demo_players (id TEXT PRIMARY KEY, name TEXT NOT NULL, checkpoint TEXT NOT NULL DEFAULT '')",
+      },
+      ledgerMigration,
+      adminCreditMigration,
+      adminRoleMigration,
+    ),
+  );
+
+  const { currency, fundingAccountId, accountId } = wallet;
+  yield* createLedgerAccount({
+    accountId: fundingAccountId,
+    currency,
+    initialBalance: 10_000_000n,
+  });
+  yield* db.insert(players).values(samplePlayers).onConflictDoNothing({ target: players.id });
+  for (const player of samplePlayers) {
+    yield* createLedgerAccount({ accountId: accountId(player.id), currency });
+  }
+  for (const [kind, amount] of [
+    ["welcome", 12000n],
+    ["quest", 480n],
+    ["shop", -250n],
+    ["daily", 120n],
+    ["match_settlement", 610n],
+    ["upgrade", -730n],
+  ] as const) {
+    yield* postTransfer({
+      idempotencyKey: "demo:" + kind,
+      kind,
+      currency,
+      legs: [
+        { accountId: fundingAccountId, amount: -amount },
+        { accountId: accountId(sampleId), amount },
+      ],
+    });
+  }
+
+  const getPlayer = (id: string) =>
+    db.select({ id: players.id, name: players.name }).from(players).where(eq(players.id, id)).get();
+
+  const balance = getAccountBalance(accountId(sampleId)).pipe(
+    Effect.provideService(SqlClient.SqlClient, sql),
+  );
+
+  // Player sessions can save progress but only the ledger supplies the balance.
+  const gameRoutes = HttpRouter.use((router) =>
+    Effect.gen(function* () {
+      const progress = Schema.Struct({ checkpoint: Schema.String.check(Schema.isMaxLength(80)) });
+      const unauthorized = HttpServerResponse.empty({ status: 401 });
+
+      yield* router.add(
+        "GET",
+        "/api/me",
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          if (request.cookies.player_session !== playerSession) return unauthorized;
+          const account = yield* balance;
+          const row = yield* db
+            .select({ checkpoint: players.checkpoint })
+            .from(players)
+            .where(eq(players.id, sampleId))
+            .get();
+          if (!row) return HttpServerResponse.empty({ status: 404 });
+          return HttpServerResponse.jsonUnsafe({
+            id: sampleId,
+            checkpoint: row.checkpoint,
+            currency: account.currency,
+            balance: String(account.balance),
+            version: String(account.version),
+          });
+        }),
+      );
+
+      yield* router.add(
+        "PUT",
+        "/api/me/save",
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          if (request.cookies.player_session !== playerSession) return unauthorized;
+          const save = yield* HttpServerRequest.schemaBodyJson(progress).pipe(Effect.result);
+          if (save._tag === "Failure") return HttpServerResponse.empty({ status: 400 });
+          const saved = yield* db
+            .update(players)
+            .set({ checkpoint: save.success.checkpoint })
+            .where(eq(players.id, sampleId))
+            .returning({ id: players.id })
+            .get();
+          return HttpServerResponse.empty({ status: saved ? 204 : 404 });
+        }),
+      );
+    }),
+  );
+  return { getPlayer, gameRoutes };
+});

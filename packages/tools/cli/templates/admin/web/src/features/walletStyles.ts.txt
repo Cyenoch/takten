@@ -1,0 +1,29 @@
+import * as stylex from "@stylexjs/stylex";
+
+const compact = "@media (max-width: 740px)";
+
+export const walletStyles = stylex.create({
+  actions: {
+    display: "flex",
+    alignItems: "center",
+    gap: { default: 9, [compact]: 6 },
+    flexWrap: "wrap",
+  },
+  creditButtons: { flexGrow: { default: 0, [compact]: 1 } },
+  actionButton: {
+    flexGrow: { default: 0, [compact]: 1 },
+    minHeight: { default: 36, [compact]: 38 },
+    paddingInline: { default: 13, [compact]: 9 },
+  },
+  credit: {
+    color: "var(--positive)",
+    fontWeight: 580,
+  },
+  feedback: {
+    padding: "10px 14px",
+    backgroundColor: "#fff2e6",
+    color: "#814311",
+    borderRadius: "var(--radius)",
+    fontSize: 13,
+  },
+});

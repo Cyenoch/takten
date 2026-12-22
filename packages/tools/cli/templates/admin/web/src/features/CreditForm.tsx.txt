@@ -1,0 +1,454 @@
+import * as stylex from "@stylexjs/stylex";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useForm, useStore } from "@tanstack/react-form";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Schema } from "effect";
+import { CreditInput, isAdminError, type CreditReceipt } from "@project/admin-api";
+import { SidePanel } from "../ui/SidePanel";
+import { ArrowRight, CircleCheck, Plus, ReceiptText } from "lucide-react";
+import { CopyButton } from "../ui/CopyButton";
+import { Button } from "../ui/Button";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { TextField } from "../ui/TextField";
+import { isForbidden, useAdmin } from "./session";
+import { amountText, timeText } from "./format";
+import { walletStyles } from "./walletStyles";
+
+const shortScreen = "@media (max-height: 620px)";
+const styles = stylex.create({
+  context: {
+    whiteSpace: "break-spaces",
+    color: "var(--muted)",
+    margin: { default: "8px 0 26px", [shortScreen]: "2px 0 14px" },
+    fontSize: 13,
+  },
+  panel: { position: "relative" },
+  receiptTitle: { display: "flex", alignItems: "center", gap: 8, marginBottom: 21 },
+  form: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    gap: { default: 18, [shortScreen]: 14 },
+  },
+  unit: {
+    flex: "none",
+    fontSize: 13,
+    color: "var(--muted)",
+    maxWidth: "50%",
+  },
+  primary: { fontSize: 14, minHeight: 43, marginTop: 3 },
+  checkReceipt: {
+    margin: "-10px 0 -9px",
+    color: { default: "var(--accent)", ":not([data-disabled]):hover": "var(--ink)" },
+  },
+  details: { display: "grid", gap: 12, marginBottom: 24 },
+  detail: { display: "grid", gridTemplateColumns: "32% minmax(0, 1fr)", gap: 8 },
+  label: { color: "var(--muted)", fontSize: 13 },
+  value: { whiteSpace: "pre-wrap", fontWeight: 530 },
+  reference: { display: "flex", alignItems: "center", gap: 6 },
+  review: {
+    marginBottom: 0,
+    padding: "15px 16px",
+    backgroundColor: "var(--subtle)",
+    borderRadius: 12,
+  },
+  notice: {
+    position: "absolute",
+    top: "calc(100% + 12px)",
+    left: 0,
+    width: "100%",
+    display: { default: "block", ":empty": "none" },
+  },
+});
+
+function Detail({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div {...stylex.props(styles.detail)}>
+      <dt {...stylex.props(styles.label)}>{label}</dt>
+      <dd {...stylex.props(styles.value)}>{children}</dd>
+    </div>
+  );
+}
+
+const validator = Schema.toStandardSchemaV1(CreditInput, { parseOptions: { errors: "all" } });
+const validTicket = Schema.is(CreditInput.fields.ticket);
+
+type Review = {
+  readonly playerId: string;
+  readonly target: string;
+  readonly context: string;
+  readonly payload: CreditInput;
+};
+
+type CreditState =
+  | { status: "editing" }
+  | { status: "reviewing"; review: Review }
+  | { status: "rejected"; message: string; field?: string }
+  | { status: "uncertain"; message: string }
+  | { status: "confirmed"; receipt: CreditReceipt };
+
+const conflict = "This ticket was used for a different credit.";
+function outcome(error: unknown): CreditState {
+  if (isForbidden(error))
+    return { status: "rejected", message: "You can’t issue credits for this player." };
+  if (isAdminError(error)) {
+    switch (error._tag) {
+      case "TicketConflict":
+        return { status: "rejected", message: conflict + " Check the receipt." };
+      case "InvalidCredit":
+        return {
+          status: "rejected",
+          field: error.field,
+          message:
+            error.code === "insufficient_funds"
+              ? "Insufficient funds for this credit."
+              : "Credit declined. Check the wallet and amount.",
+        };
+      case "PlayerNotFound":
+        return { status: "rejected", message: "This player is unavailable." };
+      case "InvalidRequest":
+        return { status: "rejected", message: "Check the ticket and credit details." };
+    }
+  }
+  return {
+    status: "uncertain",
+    message: "Credit unconfirmed. Check the receipt with this ticket before repeating.",
+  };
+}
+
+type ReceiptIntent = Pick<CreditInput, "ticket"> & Partial<CreditInput>;
+
+function matches(receipt: CreditReceipt, draft: ReceiptIntent) {
+  return (
+    receipt.ticket === draft.ticket &&
+    (!draft.amount || receipt.amount === draft.amount) &&
+    (!draft.currency || receipt.currency === draft.currency) &&
+    (!draft.reason?.trim() || receipt.reason === draft.reason.trim())
+  );
+}
+
+type Props = {
+  playerId: string;
+  currency?: string;
+  refresh?: () => Promise<void>;
+};
+
+export function CreditForm({ playerId, currency, refresh }: Props) {
+  const admin = useAdmin();
+  const { target, context, permissions } = admin.session;
+  const canAudit = permissions.includes("audit.read");
+  const cache = useQueryClient();
+  const updateWallet = useMutation({
+    mutationFn: async () => {
+      if (refresh) await refresh();
+    },
+  });
+  const mutationKey = [target, playerId, "issue"];
+  const submitting = useIsMutating({ mutationKey }) > 0;
+  const [mode, setMode] = useState<"issue" | "lookup" | "closed">("closed");
+  const issuing = mode === "issue";
+  const [state, setState] = useState<CreditState>({ status: "editing" });
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const ticketInput = useRef<HTMLElement>(null);
+  const formElement = useRef<HTMLFormElement>(null);
+  const receiptTitle = useRef<HTMLHeadingElement>(null);
+
+  function focusError() {
+    requestAnimationFrame(() =>
+      formElement.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(),
+    );
+  }
+
+  const form = useForm({
+    defaultValues: { ticket: "", currency: currency ?? "", amount: "", reason: "" },
+    validators: { onSubmit: validator },
+    onSubmitInvalid: focusError,
+    onSubmit: ({ value }) => {
+      if (!currency) return;
+      const payload = Schema.decodeSync(CreditInput)(value);
+      setState({ status: "reviewing", review: { playerId, target, context, payload } });
+    },
+  });
+
+  const ticket = useStore(form.store, (data) => data.values.ticket);
+  const receipt = useQuery({
+    queryKey: [target, playerId, "receipt", ticket],
+    enabled: false,
+    gcTime: 0,
+    queryFn: ({ signal }) => admin.credits.get({ params: { ticket } }, { signal }),
+  });
+  const busy = submitting || receipt.isFetching;
+
+  function verify(result: CreditReceipt, draft: ReceiptIntent) {
+    if (result.playerId !== playerId || result.target !== target || !matches(result, draft)) {
+      setState({ status: "rejected", message: conflict });
+      return;
+    }
+    setState({ status: "confirmed", receipt: result });
+    if (refresh) updateWallet.mutate();
+  }
+
+  const issue = useMutation({
+    mutationKey,
+    mutationFn: (review: Review) =>
+      admin.credits.issue({ params: { playerId: review.playerId }, payload: review.payload }),
+    onSuccess: (result, review) => verify(result, review.payload),
+    onError: (error) => {
+      setState(outcome(error));
+      focusError();
+    },
+  });
+
+  function confirm() {
+    if (state.status !== "reviewing" || cache.isMutating({ mutationKey })) return;
+    const { review } = state;
+    setState({ status: "editing" });
+    if (
+      context !== review.context ||
+      target !== review.target ||
+      playerId !== review.playerId ||
+      review.payload.currency !== currency ||
+      !matchesDraft(review.payload, form.state.values)
+    )
+      return;
+    issue.mutate(review);
+  }
+
+  async function recover() {
+    if (busy) return;
+    if (!validTicket(ticket)) {
+      setState({ status: "rejected", field: "ticket", message: "Enter a valid ticket ID." });
+      ticketInput.current?.focus();
+      return;
+    }
+    const result = await receipt.refetch({ cancelRefetch: false });
+    if (result.isSuccess) verify(result.data, issuing ? form.state.values : { ticket });
+    else if (isForbidden(result.error)) {
+      setState({ status: "rejected", message: "You can’t access this receipt." });
+    } else
+      setState({
+        status: "uncertain",
+        message:
+          isAdminError(result.error) && result.error._tag === "ReceiptNotFound"
+            ? "No receipt yet. A credit may still be processing. Check again with the same ticket."
+            : "Couldn’t check this receipt. The outcome is still unconfirmed.",
+      });
+  }
+
+  useEffect(() => {
+    if (state.status === "confirmed") receiptTitle.current?.focus();
+  }, [state.status]);
+
+  const title = issuing ? "Issue credit" : "Find receipt";
+  const review = state.status === "reviewing" ? state.review : undefined;
+  const edit = () => setState({ status: "editing" });
+  if (review && review.payload.currency !== currency) edit();
+
+  function show(next: "issue" | "lookup") {
+    form.reset({ ticket: "", currency: currency ?? "", amount: "", reason: "" });
+    edit();
+    setMode(next);
+  }
+
+  function close() {
+    setMode("closed");
+  }
+
+  const result = state.status === "confirmed" ? state.receipt : undefined;
+  return (
+    <div {...stylex.props(walletStyles.actions, walletStyles.creditButtons)}>
+      <Button xstyle={walletStyles.actionButton} onClick={() => show("lookup")}>
+        <ReceiptText size={16} />
+        Find receipt
+      </Button>
+      {currency && (
+        <Button tone="primary" xstyle={walletStyles.actionButton} onClick={() => show("issue")}>
+          <Plus size={17} />
+          Issue credit
+        </Button>
+      )}
+      <SidePanel
+        title={result ? "Receipt" : title}
+        open={mode !== "closed"}
+        busy={busy}
+        onOpenChange={close}
+        initialFocus={review ? false : result ? receiptTitle : ticketInput}
+      >
+        <p {...stylex.props(styles.context)}>
+          {target} · Player <bdi>{playerId}</bdi>
+        </p>
+        {result ? (
+          <section {...stylex.props(styles.panel)}>
+            <h2
+              {...stylex.props(walletStyles.credit, styles.receiptTitle)}
+              tabIndex={-1}
+              ref={receiptTitle}
+            >
+              <CircleCheck size={20} /> Credit confirmed
+            </h2>
+            <dl {...stylex.props(styles.details)}>
+              <Detail label="Ticket">{result.ticket}</Detail>
+              <Detail label="Credit">
+                {amountText(result.amount, true)} {result.currency}
+              </Detail>
+              <Detail label="Balance after">
+                {amountText(result.balanceAfter)} {result.currency}
+              </Detail>
+              <Detail label="Transaction">
+                <div {...stylex.props(styles.reference)}>
+                  <code>{result.txId}</code>
+                  <CopyButton label="Copy transaction ID" value={result.txId} />
+                </div>
+              </Detail>
+              {canAudit && <Detail label="Operator">{result.operatorId}</Detail>}
+              <Detail label="Recorded">{timeText(result.createdAtMs)}</Detail>
+              {canAudit && <Detail label="Reason">{result.reason}</Detail>}
+            </dl>
+            <Button onClick={close}>Done</Button>
+            {refresh && (updateWallet.isError || updateWallet.isPending) && (
+              <div role="status" {...stylex.props(walletStyles.feedback, styles.notice)}>
+                {updateWallet.isPending
+                  ? "Refreshing wallet and history…"
+                  : "Wallet or history out of date."}{" "}
+                <Button pending={updateWallet.isPending} onClick={() => updateWallet.mutate()}>
+                  Refresh
+                </Button>
+              </div>
+            )}
+          </section>
+        ) : (
+          <section {...stylex.props(styles.panel)}>
+            <form
+              {...stylex.props(styles.form)}
+              ref={formElement}
+              noValidate
+              onSubmit={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (busy || review) return;
+                if (!issuing) return void recover();
+                if (!currency) return;
+                // A touched form keeps its old defaults across wallet refreshes.
+                if (form.state.values.currency !== currency)
+                  form.setFieldValue("currency", currency);
+                void form.handleSubmit();
+              }}
+            >
+              {(["ticket", "amount", "reason"] as const).map((name) => {
+                if (name !== "ticket" && !issuing) return null;
+                const fieldInfo = fields[name];
+                return (
+                  <form.Field key={name} name={name}>
+                    {(field) => (
+                      <TextField
+                        name={name}
+                        label={fieldInfo.label}
+                        value={field.state.value}
+                        ref={name === "ticket" ? ticketInput : undefined}
+                        onChange={(next) => {
+                          edit();
+                          field.handleChange(next);
+                        }}
+                        onBlur={field.handleBlur}
+                        disabled={busy}
+                        placeholder={fieldInfo.placeholder}
+                        multiline={name === "reason"}
+                        numeric={name === "amount"}
+                        suffix={
+                          name === "amount" && currency ? (
+                            <span {...stylex.props(styles.unit)}>{currency}</span>
+                          ) : undefined
+                        }
+                        error={
+                          field.state.meta.errors.length
+                            ? fieldInfo.error
+                            : state.status === "rejected" && state.field === name
+                              ? name === "amount"
+                                ? "Amount declined"
+                                : fieldInfo.error
+                              : undefined
+                        }
+                      />
+                    )}
+                  </form.Field>
+                );
+              })}
+              {issuing && (
+                <Button
+                  tone="primary"
+                  xstyle={styles.primary}
+                  type="submit"
+                  ref={reviewButton}
+                  pending={submitting}
+                  disabled={receipt.isFetching || !currency}
+                >
+                  Review credit
+                  <ArrowRight size={16} />
+                </Button>
+              )}
+              <Button
+                tone={issuing ? "quiet" : "primary"}
+                xstyle={issuing ? styles.checkReceipt : styles.primary}
+                disabled={submitting}
+                pending={receipt.isFetching}
+                onClick={() => void recover()}
+              >
+                Check receipt
+              </Button>
+            </form>
+            <div role="status" {...stylex.props(walletStyles.feedback, styles.notice)}>
+              {submitting
+                ? "Submitting credit…"
+                : receipt.isFetching
+                  ? "Checking ticket…"
+                  : state.status === "uncertain" || state.status === "rejected"
+                    ? state.message
+                    : issuing && !currency
+                      ? "Player or wallet unavailable. You can still check a receipt."
+                      : null}
+            </div>
+            <ConfirmDialog
+              open={!!review}
+              title="Review credit"
+              description="This will add funds to the player’s wallet."
+              confirmLabel="Confirm credit"
+              returnFocus={currency ? reviewButton : ticketInput}
+              onCancel={edit}
+              onConfirm={confirm}
+            >
+              {review && (
+                <dl {...stylex.props(styles.details, styles.review)}>
+                  <Detail label="Target">{review.target}</Detail>
+                  <Detail label="Player ID">{review.playerId}</Detail>
+                  <Detail label="Credit">
+                    {amountText(review.payload.amount, true)} {review.payload.currency}
+                  </Detail>
+                  <Detail label="Ticket">{review.payload.ticket}</Detail>
+                  <Detail label="Reason">{review.payload.reason}</Detail>
+                </dl>
+              )}
+            </ConfirmDialog>
+          </section>
+        )}
+      </SidePanel>
+    </div>
+  );
+}
+
+function matchesDraft(review: CreditInput, draft: CreditInput) {
+  return (
+    review.ticket === draft.ticket &&
+    review.amount === draft.amount &&
+    review.currency === draft.currency &&
+    review.reason === draft.reason.trim()
+  );
+}
+
+const fields = {
+  ticket: { label: "Ticket ID", placeholder: "Support ticket", error: "Invalid ticket ID" },
+  amount: { label: "Amount", placeholder: "Whole units", error: "Use positive whole units" },
+  reason: {
+    label: "Reason",
+    placeholder: "Why is this credit needed?",
+    error: "Enter 1–512 characters",
+  },
+};

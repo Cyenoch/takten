@@ -1,7 +1,12 @@
 import { Context, Effect, Layer, type Scope } from "effect";
 import { HttpEffect, HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
 
-import { DEFAULT_MAX_BODY_BYTES, NoStoreMiddleware, maxBodySizeMiddleware } from "../http";
+import {
+  DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_PARAM_LENGTH,
+  NoStoreMiddleware,
+  maxBodySizeMiddleware,
+} from "../http";
 import { matchRoomRoutePath } from "../roomRuntime";
 import {
   type BunRpcSocketLike,
@@ -464,7 +469,10 @@ export function createWorkerHandler<Env = CfWorkerEnv>(
     const fullLayer = Layer.mergeAll(baseMiddlewareLayer, layer).pipe(
       Layer.provideMerge(HttpServer.layerServices),
     );
-    return HttpRouter.toWebHandler(fullLayer, { disableLogger });
+    return HttpRouter.toWebHandler(fullLayer, {
+      disableLogger,
+      routerConfig: { maxParamLength: DEFAULT_MAX_PARAM_LENGTH },
+    });
   };
 
   let cachedStaticApi: ReturnType<typeof buildApiWebHandler> | undefined =

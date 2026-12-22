@@ -1,0 +1,139 @@
+import * as stylex from "@stylexjs/stylex";
+import { ArrowRight, Search } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { isForbidden, useAdmin } from "./session";
+import { Button } from "../ui/Button";
+import { TextField } from "../ui/TextField";
+
+const mobile = "@media (max-width: 740px)";
+const styles = stylex.create({
+  lookup: { width: { default: "min(38vw, 360px)", [mobile]: "100%" }, minWidth: 0 },
+  home: { width: "100%", marginTop: 20 },
+  search: {
+    color: "var(--muted)",
+    padding: "0 6px 0 11px",
+    minHeight: 37,
+    backgroundColor: { default: "var(--subtle)", ":focus-within": "var(--paper)" },
+    borderColor: { default: "transparent", ":focus-within": "var(--accent)" },
+    borderRadius: 9,
+  },
+  homeSearch: {
+    minHeight: 48,
+    paddingInline: "14px 7px",
+    backgroundColor: "var(--paper)",
+    borderColor: { default: "var(--line)", ":focus-within": "var(--accent)" },
+    boxShadow: { default: "var(--shadow)", ":focus-within": "var(--focus)" },
+    borderRadius: 12,
+  },
+  input: { color: "var(--ink)", paddingBlock: 6, fontSize: { default: 13.5, [mobile]: 16 } },
+  homeInput: { fontSize: 16 },
+  key: {
+    width: 26,
+    height: 25,
+    display: { default: "grid", "@media (pointer: coarse)": "none" },
+    placeItems: "center",
+    backgroundColor: "var(--paper)",
+    borderRadius: 5,
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "var(--line)",
+    flexShrink: 0,
+  },
+  submit: { minHeight: 26, padding: 5, borderRadius: 6 },
+  submitHome: { minHeight: 34, paddingInline: 12 },
+});
+
+type Props = {
+  currentId?: string;
+  onOpen: (playerId: string) => void;
+};
+
+export function PlayerLookup({ currentId, onOpen }: Props) {
+  const home = currentId === undefined;
+  const { session } = useAdmin();
+  const queries = useQueryClient();
+  const [value, setValue] = useState("");
+  const [error, setError] = useState<string>();
+  const input = useRef<HTMLElement>(null);
+  useEffect(() => {
+    function focusLookup(event: KeyboardEvent) {
+      if (
+        event.key !== "/" ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey ||
+        document.querySelector('[role="dialog"],[role="alertdialog"]') ||
+        document.activeElement?.matches("input, textarea, select, [contenteditable]")
+      )
+        return;
+      event.preventDefault();
+      input.current?.focus();
+    }
+    window.addEventListener("keydown", focusLookup);
+    return () => window.removeEventListener("keydown", focusLookup);
+  }, []);
+  return (
+    <form
+      {...stylex.props(styles.lookup, home && styles.home)}
+      role="search"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const playerId = value;
+        if (!playerId || playerId === "." || playerId === "..") {
+          setError("Enter a player ID");
+          input.current?.focus();
+          return;
+        }
+        const queryKey = [session.target, playerId];
+        if (playerId === currentId) {
+          const active = { queryKey, type: "active" as const };
+          void queries.cancelQueries(active).then(() => queries.refetchQueries(active));
+        } else {
+          // An explicit lookup can retry access that was denied on a prior visit.
+          queries.removeQueries({
+            queryKey,
+            type: "inactive",
+            predicate: (query) => isForbidden(query.state.error),
+          });
+          onOpen(playerId);
+        }
+        setValue("");
+      }}
+    >
+      <TextField
+        id="player-lookup"
+        controlStyle={[styles.search, home && styles.homeSearch]}
+        inputStyle={[styles.input, home && styles.homeInput]}
+        name="playerId"
+        label="Player ID"
+        hideLabel
+        ref={input}
+        value={value}
+        onChange={(next) => {
+          setError(undefined);
+          setValue(next);
+        }}
+        placeholder="Search by player ID"
+        error={error}
+        prefix={<Search size={home ? 19 : 16} />}
+        suffix={
+          home || value ? (
+            <Button
+              xstyle={[styles.submit, home && styles.submitHome]}
+              type="submit"
+              tone="primary"
+              aria-label="Find player"
+            >
+              {home && "Search"} <ArrowRight size={16} />
+            </Button>
+          ) : (
+            <kbd {...stylex.props(styles.key)} aria-hidden="true">
+              /
+            </kbd>
+          )
+        }
+      />
+    </form>
+  );
+}

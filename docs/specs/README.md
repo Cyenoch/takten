@@ -16,6 +16,7 @@ List specifications with `openspec list --specs`. Propose changes under [`opensp
 | [Playtest, Replay & Sandbox Debugger](../../openspec/specs/module-playtest-replay/spec.md) | `module-playtest-replay`     |
 | [Server, RPC & Storage](../../openspec/specs/module-server-rpc-storage/spec.md)            | `module-server-rpc-storage`  |
 | [Localization & Data Tables](../../openspec/specs/module-localization-tables/spec.md)      | `module-localization-tables` |
+| [Game Admin Console](../../openspec/specs/module-game-admin/spec.md)                       | `module-game-admin`          |
 
 ## Engine Components & Systems
 

@@ -5,6 +5,7 @@ Standalone authoritative game server and bundled Effect `HttpApi` server for Tak
 ## Entry Points
 
 - `@takten/server` — Authoritative room simulation host and `createBundledServer`.
+- `@takten/server/admin` — Opt-in operator routes, project group integration, role resolution and migrations for roles and credits.
 - `@takten/server/auth`, `@takten/server/cache`, `@takten/server/db`, `@takten/server/redis`, `@takten/server/rpc`, `@takten/server/split`, `@takten/server/storage`, `@takten/server/testing` — Server subsystems and test helpers.
 
 ## Typed server queries with Drizzle
@@ -146,3 +147,131 @@ bun run drizzle-kit generate --dialect postgresql --schema ./src/server/schema.p
 4. Verify both a fresh database and an upgrade from the previous version on each target. The server build bundles the reviewed migrations. Deploy schema changes compatible with running servers and use a new forward migration for corrections.
 
 See the [Drizzle release notes](https://github.com/drizzle-team/drizzle-orm/releases/tag/v1.0.0-rc.6), [Kit generation guide](https://orm.drizzle.team/docs/drizzle-kit-generate) and [D1 batch contract](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch).
+
+## Mount an operator API
+
+Route `/api/admin/*` from the dedicated console origin to your server. Validate the intended host at ingress and serve the game and user content on separate origins. Keep the demo host and its fixture sessions local to development. Production uses the project's own operator sign-in, expiry and revocation checks.
+
+Use `ReadOnlyAdminApi` from `@takten/api-client/admin` for the browser contract when the server supplies session discovery and player lookup. In the server's scoped startup effect, merge the management layer with the game's existing HTTP layer.
+
+```ts
+import { createBundledServer } from "@takten/server";
+import { type AdminOptions, makeAdminLayer } from "@takten/server/admin";
+import { Effect, Layer } from "effect";
+
+const options = {
+  target: "arena/production/east",
+  origin: "https://support.example.com",
+  resolveOperator: (request) => operatorSessions.verify(request.cookies.admin_session),
+  authorizePlayer: (operator, permission, id) => policy.allows(operator, permission, id),
+  getPlayer: (id) =>
+    profiles.get(id).pipe(Effect.map((row) => row && { id: row.id, name: row.displayName })),
+} satisfies AdminOptions;
+
+const apiLayer = Layer.merge(gameRoutes, makeAdminLayer(options));
+const server = yield * createBundledServer({ rooms, rpcServer, staticDir, apiLayer });
+```
+
+The host supplies the session store, policy and profile lookup in this example. Verify a separate short-lived operator cookie with `Secure`, `HttpOnly` and `SameSite=Strict`. Return `Effect.succeed(undefined)` for an expired, unknown or player session. A valid session supplies `{ operatorId, target, permissions, context }`. Bind the opaque context to the session, target and current grant revision. Rotate it on changes. Keep the credential in the cookie and the context in memory. The resolver runs on every operation. Each permission covers the entire mounted target unless `authorizePlayer` narrows it to specific players.
+
+| Route under `/api/admin`                                          | Required grants                                                |
+| ----------------------------------------------------------------- | -------------------------------------------------------------- |
+| `GET /session`                                                    | Verified operator for this target                              |
+| `GET /players/:playerId`                                          | `players.read`                                                 |
+| `GET /players/:playerId/wallet`, `GET /players/:playerId/entries` | `wallet.read`                                                  |
+| `POST /players/:playerId/credits`                                 | `credits.issue`, `players.read`, `wallet.read`, `credits.read` |
+| `GET /credits/:ticket`                                            | `credits.read` on the recorded player                          |
+| `GET /players/:playerId/credits`                                  | `audit.read`                                                   |
+| `GET /roles`, `POST /roles`, `PUT /roles/:roleId`                 | Built-in `admin` with `roles.manage`                           |
+
+Discover the session with `GET /api/admin/session`. The Web SDK sends its context as `X-Admin-Context` on subsequent calls. Writes require the exact configured `Origin`. Endpoints with a request body require `application/json`. Missing identity returns 401, denied access returns 403 and an outdated or missing context returns 409 `StaleContext`. Discard protected state and reconnect after any of these responses. Admin responses use `Cache-Control: no-store`. Route failures log the operation, target, verified operator ID when available and HTTP status.
+
+### Add a project operation
+
+In the shared contract, declare a group with full paths under `/api/admin/`, apply `.middleware(AdminAuth)` after adding its endpoints and export `ReadOnlyAdminApi.add(SavesGroup)`. For player data, use a `:playerId` path parameter with `Player.fields.id`. This lets the middleware check the exact player before the handler runs. Give each endpoint an explicit permission and implement only the fields declared by its success schema.
+
+```ts
+import { makeAdminGroupLayer } from "@takten/server/admin";
+
+const saves = makeAdminGroupLayer(options, SavesGroup, { list: "saves.read" }, (handlers) =>
+  handlers.handle("list", ({ params }) => listSaveMetadata(params.playerId)),
+);
+const apiLayer = Layer.mergeAll(gameRoutes, makeAdminLayer(options), saves);
+```
+
+For resources resolved inside a handler, read `yield* CurrentOperator` from `@takten/api-client/admin` and check access to the resolved resource before returning data. Use the same validated ID for authorization and storage. Return declared errors for missing records and map storage failures to `ServiceUnavailable`.
+
+## Use the built-in roles
+
+The optional role service uses SQLite or PostgreSQL. Run `runMigrations([adminRoleMigration])` on a new roles-only database. To add roles to a game, append the migration to its complete ordered list. Use the same SQL client for the resolver and routes. Select `ReadOnlyAdminApi.add(RolesGroup)` or `AdminApi.add(RolesGroup)` in the [client contract](../api-client/README.md#manage-roles).
+
+```ts
+import {
+  type AdminOptions,
+  adminRoleMigration,
+  makeAdminLayer,
+  makeAdminRolesLayer,
+  resolveAdminRole,
+} from "@takten/server/admin";
+import { composeMigrations, runMigrations } from "@takten/server/db";
+import { Effect, Layer } from "effect";
+import type { SqlClient } from "effect/sql";
+
+yield *
+  runMigrations(composeMigrations(existingMigrations, adminRoleMigration)).pipe(
+    Effect.provideContext(database),
+  );
+const withRoles = {
+  ...options,
+  resolveOperator(request) {
+    return operatorSessions
+      .verifyAssignment(request.cookies.admin_session, options.target)
+      .pipe(
+        Effect.flatMap((assignment) =>
+          assignment ? resolveAdminRole(assignment) : Effect.succeed(undefined),
+        ),
+      );
+  },
+} satisfies AdminOptions<SqlClient.SqlClient>;
+const admin = Layer.merge(makeAdminLayer(withRoles), makeAdminRolesLayer(withRoles)).pipe(
+  Layer.provide(Layer.succeedContext(database)),
+);
+```
+
+In this example the host's `verifyAssignment` checks the login and looks up one `{ operatorId, target, context, roleId }` per request. Supply a session-specific, opaque binding as `context` and rotate it on login or changes to the host policy. Keep credentials and assignments server-side. Bind a custom role by the ID returned when creating it. `resolveAdminRole` returns `undefined` for an unknown assignment. A resolved session includes `roleId`, `roleName`, the current permissions and a context bound to the operator, target, host binding, role ID and version. Editing a role invalidates prior contexts on the next protected request.
+
+The immutable `viewer` can read players, wallets, receipts and audit history. `support` can also issue credits. Only `admin` can manage roles. Custom roles may include any subset of the five assignable permissions that meets all prerequisites. Every read beyond `players.read` requires it. Issuing credits also requires `wallet.read` and `credits.read`. The host manages operator accounts and assignments. Projects using external grants can supply their existing `resolveOperator` directly to `makeAdminLayer` and omit the role layer and migration.
+
+Names use Unicode NFKC normalization, trimmed and collapsed spaces and a limit of 80 UTF-16 code units. Names must be visible and unique within the target after lowercasing. The built-in names and `Administrator` are reserved, including spacing and case variants. An invalid name, duplicate or unassignable permission, missing prerequisite, invalid version or attempt to edit a built-in role returns 422 `InvalidRole`. Missing roles return 404 `RoleNotFound`. Duplicate names and stale edit versions return 409 `RoleConflict` with code `name` or `version`. A successful edit increments the numeric version atomically.
+
+Run `bun test ./packages/server/src/admin/roles.test.ts` for SQLite coverage. The optional PostgreSQL test uses the same disposable database setup as the credit tests below.
+
+## Admin credit database
+
+Use the same Bun SQLite or PostgreSQL client for the game wallet and support credits. Map each authorized player to an account scoped to that deployment and realm. Configure a separate funding account, its currency and the maximum whole-unit credit. Reserve the `takten:admin.credit:` ledger key prefix for the admin service.
+
+Import `adminCreditMigration` from `@takten/server/admin` and the ledger and migration helpers from `@takten/server/db`. For a new database, run `runMigrations(composeMigrations(ledgerMigration, adminCreditMigration))`. For an existing game, keep the full ordered migration list, including `ledgerMigration`, and append the receipt migration with `composeMigrations(existingMigrations, adminCreditMigration)`. Run it before mounting credits.
+
+Use the full `AdminApi` browser contract and provide the same scoped SQL services used by the game. For example, given a context from `yield* Layer.build(bunSqlClientLayer(config))` and provisioned accounts, mount the following layer.
+
+```ts
+const admin = makeAdminLayer({
+  ...options,
+  wallet: {
+    accountId: (id) => options.target + "/player/" + id,
+    fundingAccountId: options.target + "/support",
+    currency: "gold",
+    maxAmount: 100_000n,
+  },
+}).pipe(Layer.provide(Layer.succeedContext(database)));
+```
+
+Startup checks interactive transaction support, the migrated tables and the funding account currency before listening. Keep player IDs, amounts, balances and versions as strings on the wire. Use the page's `nextCursor` with the same player, target and history endpoint.
+
+The bundled host and Worker accept route parameters up to 1,024 characters. For a custom Effect host, import `DEFAULT_MAX_PARAM_LENGTH` from `@takten/server` and use `HttpRouter.toWebHandler(routes, { routerConfig: { maxParamLength: DEFAULT_MAX_PARAM_LENGTH } })`. Effect's default limit of 100 characters would reject lookups for longer tickets, which can contain up to 128 characters. Await `ready()` and register `dispose()` for scope cleanup.
+
+The database records one immutable receipt per target and case-sensitive ticket. Recover an uncertain result with `GET /api/admin/credits/:ticket`. An absent receipt can mean the original transaction is still running.
+
+To roll back, disable credit routes and revert the console while keeping the full migration list and committed receipts in the server build. The migrator rejects binaries missing applied versions. Use the game's accounting process for adjustments.
+
+`bun test packages/server/src/db/adminCredit.test.ts` uses temporary SQLite files. Set `TAKTEN_ADMIN_TEST_PG_URL` to a disposable PostgreSQL instance to run the same tests there. Its test role needs permission to create databases. Each case creates and drops its own database.

@@ -1,6 +1,6 @@
 import type { SceneSelection } from "@takten/scene/runtime";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   buildLogProblem,
   ENGINE_ROOT,
@@ -634,6 +634,7 @@ export async function bundleCodeEntries(
   const isBuiltinModuleId = (p: string): boolean =>
     p === "bun" || p.startsWith("bun:") || p.startsWith("node:");
   const normalizeModulePath = (p: string): string => (isBuiltinModuleId(p) ? p : resolve(p));
+  const adminRoot = realOf(join(project.root, "admin")) + sep;
 
   for (const [importerPath, input] of Object.entries(result.metafile.inputs)) {
     if (isBuiltinModuleId(importerPath)) continue;
@@ -645,8 +646,12 @@ export async function bundleCodeEntries(
       if ((external && !isAbsolute(targetPath)) || isBuiltinModuleId(targetPath)) continue;
       const absTarget = resolve(targetPath);
       const realTarget = realOf(absTarget);
-      if (inToolPackage(realTarget)) {
-        const message = `"${original ?? targetPath}" (${realTarget}) belongs to the tools and cannot be part of a game`;
+      const admin =
+        realTarget.startsWith(adminRoot) ||
+        original === "@takten/api-client/admin" ||
+        original === "@takten/api-client/web";
+      if (admin || inToolPackage(realTarget)) {
+        const message = `"${original ?? targetPath}" (${realTarget}) belongs to ${admin ? "the admin console" : "the tools"} and cannot be part of a game`;
         throw new ProblemError(
           `[build] bundling ${project.root} for ${target} failed:\n${absImporter}: ${message}`,
           [

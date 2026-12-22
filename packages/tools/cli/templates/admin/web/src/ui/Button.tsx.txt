@@ -1,0 +1,78 @@
+import { Button as BaseButton } from "@base-ui/react/button";
+import * as stylex from "@stylexjs/stylex";
+import type { ComponentProps } from "react";
+
+export const buttonStyles = stylex.create({
+  base: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "var(--step)",
+    cursor: { default: "pointer", "[data-disabled]": "default" },
+    opacity: { default: null, "[data-disabled]": 0.56 },
+    minHeight: 36,
+    padding: "7px 13px",
+    borderWidth: 0,
+    borderRadius: "var(--radius)",
+    fontSize: 13,
+    fontWeight: 550,
+    whiteSpace: "nowrap",
+    transition: "background-color 120ms ease, box-shadow 120ms ease",
+  },
+  neutral: {
+    backgroundColor: { default: "var(--paper)", ":not([data-disabled]):hover": "var(--hover)" },
+    color: { default: "var(--ink)", ":not([data-disabled]):hover": "var(--ink)" },
+    boxShadow: "inset 0 0 0 1px var(--line), 0 1px 2px #221f3910",
+  },
+  quiet: {
+    backgroundColor: { default: "transparent", ":not([data-disabled]):hover": "var(--hover)" },
+    color: { default: "var(--muted)", ":not([data-disabled]):hover": "var(--ink)" },
+    boxShadow: "none",
+  },
+  primary: {
+    color: "white",
+    backgroundColor: {
+      default: "var(--accent)",
+      ":not([data-disabled]):hover": "var(--accent-pressed)",
+    },
+    boxShadow: "0 2px 4px #30249321, inset 0 1px 0 #ffffff1f",
+  },
+  pending: { cursor: "progress" },
+});
+
+type Props = Pick<
+  ComponentProps<"button">,
+  "ref" | "children" | "disabled" | "onClick" | "aria-label" | "aria-expanded" | "title"
+> & {
+  type?: "button" | "submit";
+  tone?: "primary" | "quiet" | "neutral";
+  pending?: boolean;
+  focusableWhenDisabled?: boolean;
+  xstyle?: stylex.StyleXStyles;
+};
+
+export function Button({
+  type = "button",
+  tone = "neutral",
+  pending = false,
+  focusableWhenDisabled = false,
+  disabled,
+  xstyle,
+  ...props
+}: Props) {
+  return (
+    <BaseButton
+      {...props}
+      type={type}
+      {...stylex.props(
+        buttonStyles.base,
+        buttonStyles[tone],
+        pending && buttonStyles.pending,
+        xstyle,
+      )}
+      disabled={disabled || pending}
+      focusableWhenDisabled={pending || focusableWhenDisabled}
+      aria-busy={pending || undefined}
+    />
+  );
+}

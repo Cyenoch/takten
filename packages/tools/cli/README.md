@@ -17,6 +17,8 @@ Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "
 | Command                                                                                                                                                             | Does                                                                                                                                                                                    |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `takten new <dir> [--template empty]`                                                                                                                               | Creates a project in a new or empty folder.                                                                                                                                             |
+| `takten admin init [dir] [--json]`                                                                                                                                  | Creates the editable [admin console](#game-administration) and its local demo in `admin/`.                                                                                              |
+| `takten admin export [dir] [--json]`                                                                                                                                | Packs the project's browser client, TypeScript declarations and OpenAPI 3.1 document into `dist/admin-api/`.                                                                            |
 | `takten dev [dir] [--port 3100] [--host localhost] [--scene target]`                                                                                                | Serves the game. After a change it [goes on where it was](#changes-while-the-game-runs). `--host 0.0.0.0` opens it to phones on the network; otherwise it only answers for `localhost`. |
 | `takten editor [dir] [--port 4310]`                                                                                                                                 | Edits scenes and prefabs in the browser.                                                                                                                                                |
 | `takten build [dir] --target web\|wechat\|douyin\|server\|api\|game-server [--out dir] [--aot]`                                                                     | Writes a release build to `<dir>/dist/<target>`. `--aot` (server targets only) writes a standalone executable for the build platform.                                                   |
@@ -176,6 +178,69 @@ my-game/
 
 Without an `appid` a build keeps the one in the `project.config.json` it replaces. Budgets are in bytes. `viewSize` is in logical pixels; only the editor reads it, for the frame it
 draws around what a camera sees. For `licenses` see `tools/release/README.md`.
+
+### Game administration
+
+Run these commands at the game root with Bun 1.5.0 or later.
+
+```sh
+takten admin init
+cd admin
+bun install
+bun run dev
+```
+
+Open the sample player URL printed by the demo. Use `/demo/admin` for the role matrix and `/demo/viewer` for read-only access. Stop it before running `bun run check` and `bun run build` in `admin/`. Follow the [starter guide](templates/admin/README.md) to mount the selected operations on your server and deploy the web files. The project owns this copy. Initialization requires an unused `admin/` path and preserves the game's package, lockfile and server configuration.
+
+The installed CLI pins the Takten versions it ships. Running the CLI from engine source adds local package links to the private starter's `overrides` for testing unreleased changes. Remove those overrides when switching to registry releases.
+
+#### Export a standalone client
+
+Set the package name and version in `admin/api/package.json`. Renaming `name` keeps the local `admin/` console working via `workspace:./api`, while independent consumers import by that chosen package name. Assemble the protected groups in `admin/api/src/contract.ts` and bind that `AdminApi` to the Web SDK in `admin/api/src/index.ts`. Keep the contract in static TypeScript modules under `src/` using Effect schemas and the public `@takten/api-client/admin` and `@takten/api-client/web` entries. Export runs trusted project code after checking its imports. It requires the exact API dependencies installed. A custom console team can keep just `admin/api/`, install its dependencies there and export from the game root.
+
+```sh
+takten admin export
+```
+
+The default archive is `dist/admin-api/project-admin-api-0.1.0.tgz`. The command prints the package identity and absolute archive path. For scripts, read `result.name`, `result.version` and `result.path` from `--json`. A failed export preserves the previous archive. Your release team owns version increments, distribution and deployment order. Re-export after contract edits and upgrade the consuming app to check it against the new types.
+
+In an independent browser project, install the archive with `bun add /path/to/project-admin-api-0.1.0.tgz`. The package root exports the Promise client, its types and the shared credit schema. The API description is available at `@project/admin-api/openapi.json`. The host supplies the operator cookie on the same origin. The client discovers the session and sends its context on subsequent calls. Custom hosts supplying `session.context` directly must use visible ASCII without whitespace (`^[!-~]+$`, for example a UUID or hex digest).
+
+```ts
+import { connectAdmin, isAdminError } from "@project/admin-api";
+
+const admin = await connectAdmin();
+const params = { playerId: "9007199254740993" };
+try {
+  const player = await admin.players.get({ params });
+  console.log(player.name);
+} catch (error) {
+  if (!isAdminError(error)) throw error;
+  console.log(error._tag);
+}
+```
+
+For example, to expose a save revision, add this group to the contract, implement `saves.inspect` in the game host and require a save-read permission. Selecting the read-only groups drops wallet and credit calls. Remove corresponding UI actions and unused schema exports when making that change.
+
+```ts
+import { AdminAuth, ReadOnlyAdminApi } from "@takten/api-client/admin";
+import { Schema } from "effect";
+import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+
+const saves = HttpApiGroup.make("saves")
+  .add(
+    HttpApiEndpoint.get("inspect", "/api/admin/players/:playerId/saves", {
+      params: { playerId: Schema.NonEmptyString },
+      query: { saveSlot: Schema.NonEmptyString },
+      success: Schema.Struct({ revision: Schema.NonEmptyString }),
+    }),
+  )
+  .middleware(AdminAuth);
+
+export const AdminApi = ReadOnlyAdminApi.add(saves);
+```
+
+After upgrading the package, the consumer can call `await admin.saves.inspect({ params, query: { saveSlot: "cloud" } })`. TypeScript catches calls using the previous field name or a removed group.
 
 ### Server builds
 

@@ -243,6 +243,10 @@ function readAssets(project: Project): { assets: Asset[]; closed: string[]; leak
     }
   };
   if (existsSync(assetsDir)) {
+    const admin = join(project.root, "admin");
+    if (existsSync(admin) && realPathsOverlap(realpathSync(assetsDir), realpathSync(admin))) {
+      throw new Error(`[build] assets folder ${assetsDir} overlaps the admin console at ${admin}`);
+    }
     checkManagedLeak(assetsDir, ".");
     visit("");
   }

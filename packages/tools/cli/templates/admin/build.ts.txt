@@ -1,0 +1,19 @@
+import { adminStyles } from "./styles";
+
+await Bun.build({
+  entrypoints: ["web/index.html"],
+  target: "browser",
+  outdir: "dist",
+  minify: true,
+  legalComments: "eof",
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  plugins: [adminStyles(true)],
+});
+
+const notices = await Promise.all(
+  ["@fontsource-variable/geist", "lucide-react"].map(async (name) => {
+    const license = new URL("LICENSE", import.meta.resolve(name + "/package.json"));
+    return name + "\n\n" + (await Bun.file(license).text());
+  }),
+);
+await Bun.write("dist/licenses.txt", notices.join("\n\n"));

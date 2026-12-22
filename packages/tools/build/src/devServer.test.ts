@@ -184,12 +184,17 @@ test("one change loads the page once, also in a project that is opened through a
   expect(await Promise.race([loaded(), Bun.sleep(600)])).toBeUndefined();
 });
 
-test("a changed picture arrives, also next to a folder that is called like a font", async () => {
-  const root = await newProject("folder", { "assets/frames.json/a.txt": "egg" });
+test("a changed picture arrives alongside console edits and a folder named like a font", async () => {
+  const root = await newProject("folder", {
+    "assets/frames.json/a.txt": "egg",
+    "admin/demo.sqlite": "old",
+  });
   await using server = await serve(root);
   const next = await server.listen(await server.page());
   await next();
   const picture = join(root, "assets/player.png");
+  await Bun.write(join(root, "admin/demo.sqlite"), "new");
+  await Bun.write(join(root, "admin/web/main.tsx"), "unfinished");
   await Bun.write(picture, await Bun.file(picture).bytes());
   expect(await next()).toBe(`data: {"pictures":["player.png"]}`);
 });

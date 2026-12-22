@@ -1,0 +1,560 @@
+import * as stylex from "@stylexjs/stylex";
+import {
+  ArrowDownLeft,
+  ArrowRight,
+  ArrowUpRight,
+  RefreshCw,
+  Wallet as WalletIcon,
+} from "lucide-react";
+import {
+  type InfiniteQueryPageParamsOptions,
+  useInfiniteQuery,
+  useIsFetching,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
+import type { CreditReceipt, LedgerEntry, Wallet as PlayerWallet } from "@project/admin-api";
+import { Button } from "../ui/Button";
+import { isForbidden, useAdmin } from "./session";
+import { CreditForm } from "./CreditForm";
+import { HistoryTable, RecentCredits } from "./History";
+import { amountText } from "./format";
+import { walletStyles } from "./walletStyles";
+
+const stacked = "@container (max-width: 860px)";
+const inlineBalance = "@container (min-width: 330px) and (max-width: 609px)";
+const wide = "@container (min-width: 610px)";
+const mobile = "@media (max-width: 740px)";
+
+const styles = stylex.create({
+  actions: { justifyContent: { default: "end", [mobile]: "start" }, minWidth: 0 },
+  centered: { justifyContent: "center" },
+  refresh: { width: 36, paddingInline: 0 },
+  area: { gridColumn: "1 / -1", minWidth: 0, containerType: "inline-size" },
+  grid: {
+    display: "grid",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    gap: 24,
+    alignItems: "start",
+  },
+  split: {
+    gridTemplateColumns: {
+      default: "minmax(0, 1fr) minmax(270px, 29%)",
+      [stacked]: "minmax(0, 1fr)",
+    },
+    columnGap: "clamp(28px, 3.4vw, 52px)",
+    gridTemplateRows: { default: "auto 1fr", [stacked]: "auto" },
+  },
+  ledger: {
+    gridColumn: 1,
+    gridRow: { default: "1 / span 2", [stacked]: "auto" },
+    minWidth: 0,
+  },
+  summary: { minWidth: 0, containerType: "inline-size" },
+  balance: {
+    minWidth: 0,
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: { default: "center", [wide]: "start" },
+    gap: { default: 17, [mobile]: 12 },
+    padding: { default: "19px 21px", [mobile]: "14px 15px" },
+    borderRadius: 15,
+    backgroundColor: "#f6f6fb",
+  },
+  side: { gridColumn: { default: 2, [stacked]: 1 } },
+
+  funds: {
+    flex: { default: "1 1 100%", [inlineBalance]: "1 0 0", [wide]: "1 0 0" },
+    maxWidth: "100%",
+  },
+  balanceOnly: { display: "block", padding: 0, backgroundColor: "transparent" },
+  balanceSolo: { display: "flex", alignItems: "baseline", gap: "8px 15px", flexWrap: "wrap" },
+  valueSolo: { fontSize: 20 },
+  wideUnit: {
+    display: { default: "none", [wide]: "inline" },
+    color: "var(--secondary)",
+    fontSize: 14,
+    fontWeight: 450,
+    letterSpacing: 0,
+  },
+  pageScope: { display: { default: "none", [wide]: "inline" } },
+  entryCount: {
+    display: { default: "none", [wide]: "inline" },
+    color: "var(--muted)",
+    fontSize: 13,
+  },
+  heading: { display: "flex", gap: 12, alignItems: "baseline", flexWrap: "wrap" },
+  balanceLine: {
+    display: "flex",
+    alignItems: "center",
+    gap: 7,
+    color: "var(--secondary)",
+    fontSize: 13,
+    fontWeight: 510,
+  },
+  balanceValue: {
+    display: "flex",
+    alignItems: "baseline",
+    gap: "2px 7px",
+    marginTop: 4,
+    flexWrap: "wrap",
+    fontSize: 14,
+    color: "var(--secondary)",
+  },
+  balanceAmount: {
+    color: "var(--ink)",
+    fontSize: { default: 29, [mobile]: 23 },
+    fontWeight: 620,
+    whiteSpace: "nowrap",
+    letterSpacing: "-.035em",
+    lineHeight: 1.25,
+  },
+  flows: {
+    display: { default: "grid", [wide]: "contents" },
+    gap: { default: 8, [mobile]: 5 },
+    flex: { default: "1 1 100%", [inlineBalance]: "1.28 0 0" },
+    maxWidth: "100%",
+  },
+  flowHeader: {
+    display: { default: "block", [wide]: "none" },
+    color: "var(--muted)",
+    fontSize: { default: 12.5, [mobile]: 12 },
+    marginBottom: 2,
+  },
+  flow: {
+    display: "flex",
+    flexWrap: "wrap",
+    flexDirection: { default: "row", [wide]: "column" },
+    flex: { default: null, [wide]: "1 0 0" },
+    maxWidth: "100%",
+    alignItems: { default: "center", [wide]: "start" },
+    justifyContent: "space-between",
+    gap: { default: 6, [wide]: 4 },
+  },
+  direction: {
+    display: "flex",
+    alignItems: "center",
+    gap: 4,
+    fontSize: 13,
+    color: "var(--secondary)",
+  },
+  incoming: { color: "var(--positive)" },
+  outgoing: { color: "var(--debit)" },
+  total: {
+    fontWeight: 560,
+    fontSize: { default: 14, [wide]: 25 },
+    letterSpacing: { default: null, [wide]: "-.025em" },
+    lineHeight: 1.4,
+    textAlign: { default: "right", [wide]: "left" },
+  },
+  figure: { whiteSpace: "nowrap" },
+  longAmount: { fontSize: { default: 15, [wide]: 18 }, letterSpacing: "-.02em" },
+  header: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    marginBottom: 12,
+  },
+  viewAll: {
+    minHeight: 30,
+    padding: "5px 7px",
+    fontSize: 13,
+    gap: 5,
+    color: { default: "var(--accent)", ":not([data-disabled]):hover": "var(--accent-pressed)" },
+    backgroundColor: { default: "transparent", ":not([data-disabled]):hover": "var(--tint)" },
+  },
+  pageError: { position: "absolute", bottom: -26, right: 0, color: "var(--danger)", fontSize: 13 },
+  pager: {
+    position: "relative",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: { default: "end", [mobile]: "space-between" },
+    marginTop: 18,
+    gap: 14,
+    fontSize: 13,
+    color: "var(--muted)",
+  },
+  muted: { color: "var(--muted)", fontSize: 14 },
+  empty: {
+    backgroundColor: "var(--subtle)",
+    borderRadius: 12,
+    padding: "22px 16px",
+    textAlign: "center",
+  },
+});
+
+export type WalletView = "transactions" | "credits";
+
+type WalletProps = {
+  playerId: string;
+  playerReady: boolean;
+  view?: WalletView;
+  onView: (view: WalletView) => void;
+};
+
+export function Wallet({ playerId, playerReady, view, onView }: WalletProps) {
+  const admin = useAdmin();
+  const cache = useQueryClient();
+  const { target, permissions } = admin.session;
+  const walletKey = [target, playerId, "wallet"];
+  const canRead = permissions.includes("wallet.read");
+  const canAudit = permissions.includes("audit.read");
+  const canRecover = permissions.includes("credits.read");
+  const wallet = useQuery({
+    enabled: playerReady && canRead,
+    queryKey: [...walletKey, "balance"],
+    queryFn: ({ signal }) => admin.wallet.get({ params: { playerId } }, { signal }),
+  });
+  async function refresh(throwOnError: boolean) {
+    await cache.cancelQueries({ queryKey: walletKey });
+    await cache.invalidateQueries({ queryKey: walletKey }, { throwOnError });
+  }
+  const refreshing = useIsFetching({ queryKey: walletKey }) > 0;
+  const currency =
+    playerReady && canRead && permissions.includes("credits.issue")
+      ? wallet.data?.currency
+      : undefined;
+  return (
+    <>
+      {(canRecover || (playerReady && (canRead || canAudit))) && (
+        <div
+          {...stylex.props(walletStyles.actions, styles.actions, !playerReady && styles.centered)}
+        >
+          {playerReady && (canRead || canAudit) && (
+            <Button
+              xstyle={styles.refresh}
+              pending={refreshing}
+              onClick={() => void refresh(false)}
+              aria-label="Refresh wallet and history"
+              title="Refresh wallet and history"
+            >
+              <RefreshCw size={16} />
+            </Button>
+          )}
+          {canRecover && (
+            <CreditForm
+              playerId={playerId}
+              currency={currency}
+              refresh={playerReady ? () => refresh(true) : undefined}
+            />
+          )}
+        </div>
+      )}
+      {playerReady && (
+        <div {...stylex.props(styles.area)}>
+          <WalletData
+            key={view ?? "overview"}
+            playerId={playerId}
+            view={view}
+            onView={onView}
+            wallet={canRead ? wallet : undefined}
+          />
+        </div>
+      )}
+    </>
+  );
+}
+
+// Keep one page of rows. A stack of opaque cursors lets Previous fetch the correct page.
+// TanStack Query commits the rows and cursor together only when the request succeeds.
+const historyPages = {
+  initialPageParam: [],
+  getNextPageParam: (last, _pages, cursors) =>
+    last.nextCursor ? [...cursors, last.nextCursor] : undefined,
+  getPreviousPageParam: (_first, _pages, cursors) =>
+    cursors.length ? cursors.slice(0, -1) : undefined,
+} satisfies InfiniteQueryPageParamsOptions<{ readonly nextCursor?: string }, readonly string[]>;
+function WalletData({
+  playerId,
+  view,
+  onView,
+  wallet,
+}: Omit<WalletProps, "playerReady"> & { wallet?: UseQueryResult<PlayerWallet> }) {
+  const admin = useAdmin();
+  const { target, permissions } = admin.session;
+  const key = [target, playerId, "wallet"];
+  const scope = view ? "history" : "overview";
+  function request(cursors: readonly string[]) {
+    const cursor = cursors.at(-1);
+    return { params: { playerId }, query: cursor ? { cursor } : {} };
+  }
+  const showLedger =
+    permissions.includes("wallet.read") && !isForbidden(wallet?.error) && view !== "credits";
+  const showCredits = permissions.includes("audit.read") && view !== "transactions";
+  const ledger = useInfiniteQuery({
+    ...historyPages,
+    maxPages: 1,
+    enabled: showLedger,
+    queryKey: [...key, "transactions", scope],
+    queryFn: ({ signal, pageParam }) => admin.wallet.entries(request(pageParam), { signal }),
+  });
+  const credits = useInfiniteQuery({
+    ...historyPages,
+    maxPages: 1,
+    enabled: showCredits,
+    queryKey: [...key, "credits", scope],
+    queryFn: ({ signal, pageParam }) => admin.credits.list(request(pageParam), { signal }),
+  });
+  const active = view === "credits" ? credits : ledger;
+  const page = (active.data?.pageParams[0]?.length ?? 0) + 1;
+  const entries = showLedger
+    ? (ledger.data?.pages[0]?.items.slice(0, view ? undefined : 6) ?? [])
+    : [];
+  const receipts = showCredits ? (credits.data?.pages[0]?.items ?? []) : [];
+  const split = !view && showLedger;
+  const shown = view === "credits" ? receipts : entries;
+  const singleCurrency =
+    shown.length > 0 && shown.every((item) => item.currency === wallet?.data?.currency);
+  return (
+    <div {...stylex.props(styles.grid, split && styles.split)}>
+      {wallet ? (
+        <section {...stylex.props(styles.summary, split && styles.side)} aria-label="Wallet">
+          <div {...stylex.props(styles.balance, !singleCurrency && styles.balanceOnly)}>
+            <Balance wallet={wallet} compact={!singleCurrency} />
+            {singleCurrency && <FlowSummary entries={shown} credits={view === "credits"} />}
+          </div>
+        </section>
+      ) : (
+        !view && <p {...stylex.props(styles.muted)}>Wallet access restricted</p>
+      )}
+      {showLedger && (
+        <section {...stylex.props(split && styles.ledger)} aria-label="Transactions">
+          <HistoryHeader
+            label="transactions"
+            title={view ? "Wallet activity" : "Recent transactions"}
+            count={view ? entries.length : undefined}
+            onView={split && entries.length ? () => onView("transactions") : undefined}
+          />
+          {ledger.isPending || ledger.isLoadingError ? (
+            <HistoryStatus
+              loading={ledger.isPending}
+              error={ledger.error}
+              page={page}
+              onRetry={() => void ledger.refetch()}
+            />
+          ) : entries.length ? (
+            <HistoryTable entries={entries} receipts={receipts} detailed={!!view} />
+          ) : (
+            <p {...stylex.props(styles.muted, styles.empty)} role="status">
+              No transactions yet.
+            </p>
+          )}
+        </section>
+      )}
+      {showCredits && (
+        <section {...stylex.props(split && styles.side)} aria-label="Credit history">
+          <HistoryHeader
+            label="credits"
+            title={split ? "Recent credits" : "Support tickets"}
+            onView={!view && receipts.length ? () => onView("credits") : undefined}
+          />
+          {credits.isPending || credits.isLoadingError ? (
+            <HistoryStatus
+              loading={credits.isPending}
+              error={credits.error}
+              page={page}
+              onRetry={() => void credits.refetch()}
+            />
+          ) : receipts.length ? (
+            split ? (
+              <RecentCredits entries={receipts.slice(0, 3)} />
+            ) : (
+              <HistoryTable entries={receipts} />
+            )
+          ) : (
+            <p {...stylex.props(styles.muted, styles.empty)} role="status">
+              No credits yet.
+            </p>
+          )}
+        </section>
+      )}
+      {view && (active.hasNextPage || active.hasPreviousPage) && (
+        <div {...stylex.props(styles.pager)}>
+          <Button
+            pending={active.isFetching}
+            focusableWhenDisabled
+            disabled={!active.hasPreviousPage}
+            onClick={() => void active.fetchPreviousPage({ cancelRefetch: false })}
+          >
+            Previous
+          </Button>
+          <span aria-live="polite">Page {page}</span>
+          <Button
+            pending={active.isFetching}
+            focusableWhenDisabled
+            disabled={!active.hasNextPage}
+            onClick={() => void active.fetchNextPage({ cancelRefetch: false })}
+          >
+            Next
+          </Button>
+          {(active.isFetchNextPageError || active.isFetchPreviousPageError) &&
+            !active.isFetching && (
+              <span role="alert" {...stylex.props(styles.pageError)}>
+                Couldn’t load page {active.isFetchNextPageError ? page + 1 : page - 1}. Try again.
+              </span>
+            )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HistoryHeader({
+  title,
+  label,
+  count,
+  onView,
+}: {
+  title: string;
+  label: WalletView;
+  count?: number;
+  onView?: () => void;
+}) {
+  return (
+    <div {...stylex.props(styles.header)}>
+      <div {...stylex.props(styles.heading)}>
+        <h2>{title}</h2>
+        {!!count && (
+          <span {...stylex.props(styles.entryCount)}>
+            {count === 1 ? "1 entry" : count + " entries"} shown
+          </span>
+        )}
+      </div>
+      {onView && (
+        <Button
+          tone="quiet"
+          xstyle={styles.viewAll}
+          onClick={onView}
+          aria-label={"View all " + label}
+        >
+          View all <ArrowRight size={15} />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function HistoryStatus({
+  loading,
+  error,
+  page,
+  onRetry,
+}: {
+  loading: boolean;
+  error: unknown;
+  page: number;
+  onRetry: () => void;
+}) {
+  if (isForbidden(error))
+    return (
+      <p {...stylex.props(styles.muted)} role="status">
+        History access restricted for this player.
+      </p>
+    );
+  return loading ? (
+    <p {...stylex.props(styles.muted)} role="status">
+      Loading history…
+    </p>
+  ) : (
+    <div {...stylex.props(walletStyles.feedback)} role="alert">
+      Couldn’t load history page {page}. <Button onClick={onRetry}>Retry</Button>
+    </div>
+  );
+}
+
+function Balance({ wallet, compact }: { wallet: UseQueryResult<PlayerWallet>; compact: boolean }) {
+  if (isForbidden(wallet.error))
+    return (
+      <p {...stylex.props(styles.muted)} role="status">
+        Wallet access restricted for this player.
+      </p>
+    );
+  if (!wallet.data)
+    return wallet.isPending ? (
+      <span {...stylex.props(styles.balanceLine)} role="status">
+        Loading balance…
+      </span>
+    ) : (
+      <span role="alert" {...stylex.props(styles.balanceLine)}>
+        Balance unavailable.
+        <Button onClick={() => void wallet.refetch()} pending={wallet.isFetching}>
+          Retry
+        </Button>
+      </span>
+    );
+  return (
+    <div {...stylex.props(styles.funds, compact && styles.balanceSolo)}>
+      <h2 {...stylex.props(styles.balanceLine)}>
+        <WalletIcon size={16} /> Wallet balance
+      </h2>
+      <p {...stylex.props(styles.balanceValue)}>
+        <strong
+          {...stylex.props(
+            styles.balanceAmount,
+            compact && styles.valueSolo,
+            wallet.data.balance.length > 12 && styles.longAmount,
+          )}
+        >
+          {amountText(wallet.data.balance)}
+        </strong>
+        <bdi>{wallet.data.currency}</bdi>
+      </p>
+    </div>
+  );
+}
+
+function FlowSummary({
+  entries,
+  credits,
+}: {
+  entries: readonly (LedgerEntry | CreditReceipt)[];
+  credits: boolean;
+}) {
+  const currency = entries[0]?.currency;
+  let incoming = 0n;
+  let outgoing = 0n;
+  for (const item of entries) {
+    const amount = BigInt(item.amount);
+    if (amount > 0n) incoming += amount;
+    else outgoing -= amount;
+  }
+  const scope = <span {...stylex.props(styles.pageScope)}>this page</span>;
+  function total(amount: bigint) {
+    const value = String(amount);
+    return (
+      <dd {...stylex.props(styles.total, value.length > 12 && styles.longAmount)}>
+        <span {...stylex.props(styles.figure)}>{amountText(value)}</span>
+        <small {...stylex.props(styles.wideUnit)}> {currency}</small>
+      </dd>
+    );
+  }
+  return (
+    <div {...stylex.props(styles.flows)}>
+      {!credits && (
+        <div {...stylex.props(styles.flowHeader)}>
+          {entries.length === 1 ? "1 entry shown" : entries.length + " entries shown"}
+        </div>
+      )}
+      <dl {...stylex.props(styles.flow)}>
+        <dt {...stylex.props(styles.direction)}>
+          {!credits && <ArrowDownLeft size={16} {...stylex.props(styles.incoming)} />}
+          {credits ? "Credits shown" : <>Received {scope}</>}
+        </dt>
+        {credits ? <dd {...stylex.props(styles.total)}>{entries.length}</dd> : total(incoming)}
+      </dl>
+      <dl {...stylex.props(styles.flow)}>
+        <dt {...stylex.props(styles.direction)}>
+          {credits ? (
+            <ArrowDownLeft size={16} {...stylex.props(styles.incoming)} />
+          ) : (
+            <ArrowUpRight size={16} {...stylex.props(styles.outgoing)} />
+          )}
+          {credits ? "Credited" : "Spent"} {scope}
+        </dt>
+        {total(credits ? incoming : outgoing)}
+      </dl>
+    </div>
+  );
+}

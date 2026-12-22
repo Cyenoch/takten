@@ -16,6 +16,7 @@ export const buildTools: readonly AnyToolPlugin[] = [
   auditChecks,
 ];
 
+export { exportAdminApi } from "./adminExport";
 export {
   AssetsServiceKey,
   assetsServicePlugin,

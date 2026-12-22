@@ -10,6 +10,7 @@ import {
   BuildServiceKey,
   captureBuildInputs,
   installedInputHashes,
+  projectInputRevision,
   savedBuildInputs,
 } from "./index";
 
@@ -141,6 +142,65 @@ test("an editor buffer can introduce a shared module and a previously unused dir
     ),
   );
   expect(saved.verify).toThrow(/stale.*direct\/value.js/);
+});
+
+test("console edits and demo writes do not invalidate saved or staged game inputs", async () => {
+  const project = await loadProject(root);
+  const saved = savedBuildInputs(project);
+  await Bun.write(join(root, "admin/web/main.tsx"), "unfinished");
+  await Bun.write(join(root, "admin/demo.sqlite"), "old");
+  const select = Effect.promise(async () => {
+    await Bun.write(join(root, "admin/demo.sqlite"), "new");
+    await Bun.write(join(root, "admin/demo.sqlite-wal"), "wal");
+    await Bun.write(join(root, "admin/bun.lock"), "lock");
+    return {
+      source: "session" as const,
+      revision: "r1",
+      diskRevision: saved.receipt.revision,
+      files: { "admin/web/main.tsx": "unsaved" },
+      deleted: ["admin/demo.sqlite"],
+    };
+  });
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const view = yield* captureBuildInputs(root, select);
+        const staged = yield* view.host.project.current;
+        expect(existsSync(join(staged.root, "admin"))).toBeFalse();
+        expect(view.modified).toEqual([]);
+        expect(view.receipt).toEqual({ ...saved.receipt, source: "session", revision: "r1" });
+      }),
+    ),
+  );
+  saved.verify();
+  expect(savedBuildInputs(project).receipt).toEqual(saved.receipt);
+  expect(projectInputRevision(root, new Map([["admin/web/main.tsx", "edit"]]))).toBe(
+    projectInputRevision(root, new Map()),
+  );
+});
+
+test("a staged server can import the shared admin contract and detects stale contract bytes", async () => {
+  await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "server", server: {} }));
+  await Bun.write(
+    join(root, "src/server/main.ts"),
+    'import { version } from "../../admin/api/src/contract"; console.log(version);',
+  );
+  const contract = join(root, "admin/api/src/contract.ts");
+  await Bun.write(contract, 'export const version = "contract-v1";');
+  const saved = savedBuildInputs(await loadProject(root));
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const view = yield* captureBuildInputs(root);
+        const build = yield* view.host.service(BuildServiceKey);
+        yield* Effect.promise(() => Bun.write(contract, 'export const version = "contract-v2";'));
+        const report = yield* build.runServer("server");
+        const code = yield* Effect.promise(() => Bun.file(join(report.outDir, "server.js")).text());
+        expect(code).toContain("contract-v1");
+      }),
+    ),
+  );
+  expect(saved.verify).toThrow(/stale.*admin\/api\/src\/contract/);
 });
 
 test("capture rejects a dependency replaced with equal length bytes while selecting the session", async () => {

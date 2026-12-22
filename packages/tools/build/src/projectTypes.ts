@@ -666,6 +666,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
       exclude: [
         "../**/node_modules",
         "../dist",
+        "../admin",
         "../plugins",
         "../scripts",
         "../**/*.test.ts",
@@ -709,6 +710,7 @@ export const writeGenerated = Effect.fn("Build.writeGenerated")(function* (
         exclude: [
           "../**/node_modules",
           "../dist",
+          "../admin",
           "../plugins",
           "../**/*.web.d.ts",
           "../**/*.wechat.d.ts",

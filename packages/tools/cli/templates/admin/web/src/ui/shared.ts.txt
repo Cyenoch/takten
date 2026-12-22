@@ -1,0 +1,20 @@
+import * as stylex from "@stylexjs/stylex";
+
+export const shared = stylex.create({
+  visuallyHidden: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    overflow: "hidden",
+    clipPath: "inset(50%)",
+    whiteSpace: "nowrap",
+  },
+  backdrop: {
+    zIndex: 10,
+    position: "fixed",
+    inset: 0,
+    backgroundColor: "#171625",
+    opacity: { default: 0.29, "[data-starting-style]": 0, "[data-ending-style]": 0 },
+    transition: { default: "opacity 160ms", "@media (prefers-reduced-motion: reduce)": "none" },
+  },
+});

@@ -1,0 +1,110 @@
+@import "@fontsource-variable/geist";
+
+:root {
+  --paper: #fff;
+  --ink: #1b1c25;
+  --secondary: #454858;
+  --muted: #676a79;
+  --line: #dfe0e7;
+  --subtle: #f6f6f9;
+  --hover: #f0f1f6;
+  --accent: #5343d5;
+  --accent-pressed: #4433bf;
+  --tint: #efedff;
+  --positive: #087951;
+  --debit: #bd493c;
+  --danger: #b52643;
+  --focus: 0 0 0 3px #5846e21f;
+  --radius: 8px;
+  --step: 7px;
+  --shadow: 0 4px 14px #18163612, 0 1px 4px #18163615;
+  --gutter: clamp(24px, 4.2vw, 76px);
+  font-family: "Geist Variable", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+  line-height: 1.5;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  overflow-wrap: anywhere;
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+  scrollbar-color: #d3d3de transparent;
+}
+* {
+  box-sizing: border-box;
+}
+body,
+h1,
+h2,
+h3,
+p,
+dl,
+dd {
+  margin: 0;
+}
+#root {
+  isolation: isolate;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+h1,
+h2,
+h3 {
+  line-height: 1.3;
+  font-weight: 620;
+  font-size: 17px;
+  letter-spacing: -0.024em;
+}
+h1 {
+  font-size: 25px;
+  letter-spacing: -0.035em;
+}
+code,
+kbd {
+  font:
+    12px/1.5 ui-monospace,
+    "SFMono-Regular",
+    Menlo,
+    monospace;
+}
+code {
+  user-select: all;
+}
+svg {
+  flex: none;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+  text-underline-offset: 3px;
+}
+::selection {
+  background: #dedaff;
+  color: var(--ink);
+}
+@media (max-width: 740px) {
+  :root {
+    --gutter: 18px;
+  }
+}
+@media (max-width: 360px) {
+  :root {
+    --gutter: 13px;
+  }
+}

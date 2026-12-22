@@ -1,0 +1,3 @@
+import { CreditsGroup, ReadOnlyAdminApi, RolesGroup, WalletGroup } from "@takten/api-client/admin";
+
+export const AdminApi = ReadOnlyAdminApi.add(WalletGroup, CreditsGroup, RolesGroup);

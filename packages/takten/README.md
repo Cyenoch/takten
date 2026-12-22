@@ -22,3 +22,16 @@ Or install in a workspace/project:
 bun add -d takten@alpha
 bunx takten --help
 ```
+
+## Game administration
+
+From a game project, scaffold the editable React console and run its local SQLite demo.
+
+```bash
+bunx takten@alpha admin init
+cd admin
+bun install
+bun run dev
+```
+
+Open the printed operator URL. The generated `admin/README.md` covers mounting the API on your server, managing roles and building the static site. To build a custom console, run `bunx takten@alpha admin export` from the game root and install the browser client archive from `dist/admin-api/`.

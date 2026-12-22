@@ -3,8 +3,17 @@ import type { Rect } from "@takten/math";
 import { Context, type Effect, type Scope, type SubscriptionRef } from "effect";
 
 import type { DownloadError } from "./downloadError";
+import type { PlatformHttpSend } from "./http";
 import type { Unsubscribe } from "./emitter";
 import type { FontError, PlatformError, WasmError } from "./errors";
+
+export type {
+  PlatformHttpMethod,
+  PlatformHttpRequest,
+  PlatformHttpRequestBase,
+  PlatformHttpResponse,
+  PlatformHttpSend,
+} from "./http";
 
 /** Insets in CSS px from each canvas edge that notches or system bars may cover. */
 export interface SafeArea {
@@ -446,36 +455,6 @@ export interface PlatformSocket {
   close(code?: number, reason?: string): void;
   onEvent(listener: (event: SocketEvent) => void): Unsubscribe;
 }
-
-export type PlatformHttpMethod = "GET" | "POST" | "PUT" | "DELETE";
-
-export interface PlatformHttpRequestBase {
-  readonly url: string;
-  readonly header?: Readonly<Record<string, string>>;
-  readonly timeout?: number;
-  readonly responseType?: "arraybuffer" | "text";
-}
-
-export type PlatformHttpRequest =
-  | (PlatformHttpRequestBase & {
-      readonly method?: "GET" | "DELETE";
-      readonly data?: undefined;
-    })
-  | (PlatformHttpRequestBase & {
-      readonly method: "POST" | "PUT";
-      /** Only allowed on `POST` and `PUT`; `DELETE` must not carry a body (Douyin puts `DELETE` `data` into query). */
-      readonly data?: string;
-    });
-
-export interface PlatformHttpResponse {
-  readonly statusCode: number;
-  readonly data: ArrayBuffer | string;
-  readonly header: Readonly<Record<string, string>>;
-}
-
-export type PlatformHttpSend = (
-  request: PlatformHttpRequest,
-) => Effect.Effect<PlatformHttpResponse, DownloadError | PlatformError>;
 
 /** "unknown": the host does not say. Start like "mid" and watch the first seconds. */
 export type DeviceTier = "low" | "mid" | "high" | "unknown";

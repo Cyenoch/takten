@@ -7,6 +7,7 @@ import type { DbPoolHealthService } from "./db/bunSqlClient";
 import {
   createServerReadiness,
   DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_MAX_PARAM_LENGTH,
   healthRoutesLayer,
   maxBodySizeMiddleware,
   NoStoreMiddleware,
@@ -187,8 +188,17 @@ export function createBundledServer<O extends BundledServerOptions>(
       ? Layer.mergeAll(baseRoutes, options.apiLayer)
       : baseRoutes;
     const fullHttpLayer = mergedRoutes.pipe(Layer.provideMerge(HttpServer.layerServices));
-    const { handler: apiWebHandler, dispose: disposeWebHandler } =
-      HttpRouter.toWebHandler(fullHttpLayer);
+    // Build every route before binding the port. The Effect handler's dispose is
+    // idempotent, so the scope also covers startup failures before drain exists.
+    const http = yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        HttpRouter.toWebHandler(fullHttpLayer, {
+          routerConfig: { maxParamLength: DEFAULT_MAX_PARAM_LENGTH },
+        }),
+      ),
+      (handler) => Effect.promise(handler.dispose),
+    );
+    yield* Effect.promise(http.ready);
 
     const unifiedHttpHandler = async (request: Request): Promise<Response> => {
       let parsedUrl: URL;
@@ -207,7 +217,7 @@ export function createBundledServer<O extends BundledServerOptions>(
         return await staticHandler.handle(request, rawPathname);
       }
 
-      return await apiWebHandler(request);
+      return await http.handler(request);
     };
 
     const wsLimits = options.wsLimits ?? {};
@@ -339,7 +349,7 @@ export function createBundledServer<O extends BundledServerOptions>(
           lifecycle = "stopped";
           readiness.markStopped();
           yield* Effect.promise(() => bunServer.stop(true));
-          yield* Effect.promise(() => disposeWebHandler());
+          yield* Effect.promise(http.dispose);
         }
       }).pipe(
         Effect.ensuring(Deferred.succeed(drainDeferred, undefined)),

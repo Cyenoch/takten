@@ -995,6 +995,7 @@
         "@babel/parser": "7.29.17",
         "@babel/traverse": "7.29.17",
         "@takten/animation": "workspace:*",
+        "@takten/api-client": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/atlas": "workspace:*",
         "@takten/commands": "workspace:*",

@@ -1,0 +1,121 @@
+import { BunRuntime } from "@effect/platform-bun";
+import { DEFAULT_MAX_PARAM_LENGTH, maxBodySizeMiddleware, NoStoreMiddleware } from "@takten/server";
+import {
+  makeAdminLayer,
+  makeAdminRolesLayer,
+  resolveAdminRole,
+  type AdminOptions,
+} from "@takten/server/admin";
+import { bunSqlClientLayer } from "@takten/server/db/bun";
+import { Config, Effect, Layer } from "effect";
+import { HttpRouter, HttpServer } from "effect/http";
+import type { SqlClient } from "effect/sql";
+import page from "../web/index.html";
+import { prepareGame, sampleId, wallet } from "./game";
+
+const target = "Local demo";
+
+const main = Effect.gen(function* () {
+  const port = yield* Config.Int("ADMIN_PORT").pipe(Config.withDefault(3400));
+  if (port < 1 || port > 65535) return yield* Effect.die(new Error("Invalid ADMIN_PORT"));
+  const host = "127.0.0.1:" + port;
+  const origin = "http://" + host;
+  const playerSession = crypto.randomUUID();
+  const demoRole = yield* Config.String("ADMIN_DEMO_ROLE").pipe(Config.withDefault("viewer"));
+  const operators = ["admin", "support", "viewer", "agent"].map((id) => ({
+    id,
+    sessionId: crypto.randomUUID(),
+    identity: {
+      operatorId: id,
+      roleId: id === "agent" ? demoRole : id,
+      target,
+      context: crypto.randomUUID(),
+    },
+  }));
+
+  const database = yield* Layer.build(
+    bunSqlClientLayer({ dialect: "sqlite", url: "./demo.sqlite" }),
+  );
+  const { getPlayer, gameRoutes } = yield* prepareGame(playerSession).pipe(
+    Effect.provideContext(database),
+  );
+  const options: AdminOptions<SqlClient.SqlClient> = {
+    target,
+    origin,
+    wallet,
+    getPlayer,
+    resolveOperator(request) {
+      const operator = operators.find(
+        ({ sessionId }) => sessionId === request.cookies.admin_session,
+      );
+      return operator ? resolveAdminRole(operator.identity) : Effect.succeed(undefined);
+    },
+  };
+  const routes = Layer.mergeAll(
+    makeAdminLayer(options),
+    makeAdminRolesLayer(options),
+    gameRoutes,
+    NoStoreMiddleware,
+    maxBodySizeMiddleware(),
+  ).pipe(
+    Layer.provide(Layer.succeedContext(database)),
+    Layer.provideMerge(HttpServer.layerServices),
+  );
+  const api = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      HttpRouter.toWebHandler(routes, {
+        disableLogger: true,
+        routerConfig: { maxParamLength: DEFAULT_MAX_PARAM_LENGTH },
+      }),
+    ),
+    (handler) => Effect.promise(handler.dispose),
+  );
+  yield* Effect.promise(api.ready);
+
+  yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      Bun.serve({
+        hostname: "127.0.0.1",
+        port,
+        development: { hmr: true },
+        routes: { "/": page, "/players/:playerId": page },
+        fetch(request) {
+          const source = request.headers.get("origin");
+          if (request.headers.get("host") !== host || (source && source !== origin)) {
+            return new Response(null, { status: 403 });
+          }
+          const { pathname } = new URL(request.url);
+          if (request.method === "GET" && pathname.startsWith("/demo/")) {
+            const site = request.headers.get("sec-fetch-site");
+            if (site && site !== "none" && site !== "same-origin") {
+              return new Response(null, { status: 403 });
+            }
+            const operator = operators.find(({ id }) => pathname === "/demo/" + id);
+            if (!operator && pathname !== "/demo/player")
+              return new Response(null, { status: 404 });
+            const sessionCookie = operator
+              ? "admin_session=" + operator.sessionId + "; Path=/api/admin"
+              : "player_session=" + playerSession + "; Path=/api/me";
+            return new Response(null, {
+              status: 303,
+              headers: {
+                "Cache-Control": "no-store",
+                "Set-Cookie": sessionCookie + "; HttpOnly; SameSite=Strict",
+                Location: operator ? "/players/" + sampleId : "/api/me",
+              },
+            });
+          }
+          return api.handler(request);
+        },
+      }),
+    ),
+    (server) => Effect.promise(() => server.stop(true)),
+  );
+  yield* Effect.logInfo("Role management · " + origin + "/demo/admin");
+  yield* Effect.logInfo("Sample player " + sampleId + " · " + origin + "/demo/support");
+  yield* Effect.logInfo("Read-only operator · " + origin + "/demo/viewer");
+  yield* Effect.logInfo("Player wallet · " + origin + "/demo/player");
+  return yield* Effect.never;
+});
+
+BunRuntime.runMain(Effect.scoped(main));

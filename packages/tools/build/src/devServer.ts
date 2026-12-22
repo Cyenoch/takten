@@ -49,6 +49,7 @@ import { assertEngineCurrent, EngineRestartRequired } from "./authoring";
 import { buildDevPage, type DevBuild } from "./devPage";
 import { bundleIncrementalUiModules, type DevUiHmrPlan } from "./hmrUi";
 import { runCancellablePromise } from "./output";
+import { isAdminOnlyPath } from "./projectFiles";
 import { RESUME, type HotSystemModuleChange, type HotUiModuleChange } from "./runtime/hotReload";
 import { resolveDevServerServices, type DevServerServices } from "./services";
 import { bundleIncrementalSystemModules, type DevSystemHmrPlan } from "./systemHmr";
@@ -535,7 +536,7 @@ function registerGameRoutes(
       });
 
     const inspectBatchEffect = ({
-      paths,
+      paths: changed,
       seenReload,
     }: {
       readonly paths: ChangedPaths;
@@ -543,20 +544,23 @@ function registerGameRoutes(
     }): Effect.Effect<void, unknown> =>
       Effect.gen(function* () {
         if (restartRequired || reloadVersion !== seenReload) return;
+        // The backend may watch admin/api, but it never belongs to a game page.
+        const paths = new Set([...changed].filter((path) => !path.startsWith("admin/")));
+        if (paths.size === 0) return;
         const project = yield* services.project.current;
         const built = yield* Effect.tryPromise({
           try: () => isBuilt(project, paths),
           catch: (cause) => cause,
         });
         if (built || reloadVersion !== seenReload) return;
-        if (paths.size > 0 && [...paths].every((p) => isServerOnlyPath(project, p))) return;
+        if ([...paths].every((p) => isServerOnlyPath(project, p))) return;
         const files = yield* Effect.tryPromise({
           try: () => onlyPictures(project, paths),
           catch: (cause) => cause,
         });
         if (reloadVersion !== seenReload) return;
         if (!files) {
-          if (paths.size > 0 && currentHmr !== undefined) {
+          if (currentHmr !== undefined) {
             const hmrPlan = currentHmr;
             const changedAbs = [...paths].map((path) => join(project.root, path));
             const hmrResult = yield* Effect.tryPromise({
@@ -588,7 +592,7 @@ function registerGameRoutes(
               return;
             }
           }
-          if (paths.size > 0 && currentSystemHmr !== undefined) {
+          if (currentSystemHmr !== undefined) {
             const sysPlan = currentSystemHmr;
             const changedAbs = [...paths].map((path) => join(project.root, path));
             const sysExit = yield* Effect.exit(
@@ -645,13 +649,15 @@ function registerGameRoutes(
     const subscription = yield* services.project.subscribe();
     yield* FiberSet.run(watchers)(
       subscription.stream.pipe(
-        Stream.filterMapEffect((batch) =>
-          refreshBatchEffect(batch.paths).pipe(
+        Stream.map((batch) => new Set([...batch.paths].filter((path) => !isAdminOnlyPath(path)))),
+        Stream.filter((paths) => paths.size > 0),
+        Stream.filterMapEffect((paths) =>
+          refreshBatchEffect(paths).pipe(
             Effect.tap((res) =>
               Effect.gen(function* () {
                 if (!onWatchSettled) return;
                 const project = yield* services.project.current;
-                const outcome = onWatchSettled(project, batch.paths, Result.isFailure(res));
+                const outcome = onWatchSettled(project, paths, Result.isFailure(res));
                 if (Effect.isEffect(outcome)) yield* outcome;
               }),
             ),

@@ -1,9 +1,8 @@
-import {
-  Platform,
-  type PlatformHttpMethod,
-  type PlatformHttpRequest,
-  type PlatformHttpSend,
-} from "@takten/platform";
+import type {
+  PlatformHttpMethod,
+  PlatformHttpRequest,
+  PlatformHttpSend,
+} from "@takten/platform/http";
 import type { Brand } from "effect/Brand";
 import { Duration, Effect, Option, Predicate, Schema, SchemaAST } from "effect";
 import {
@@ -206,7 +205,7 @@ type TopLevelClient<Groups extends HttpApiGroup.Constraint, R> = {
   ]: EndpointCall<Endpoint, R>;
 };
 
-export type ApiClient<Api extends HttpApi.Constraint, R = Platform> =
+export type ApiClient<Api extends HttpApi.Constraint, R> =
   Api extends HttpApi.HttpApi<infer _Id, infer Groups>
     ? Simplify<
         {
@@ -736,7 +735,11 @@ function encodePayload(
   });
 }
 
-function makeEndpointCaller<RAuth>(compiled: CompiledEndpoint, options: ApiClientOptions<RAuth>) {
+type BoundOptions<RAuth, R> = Omit<ApiClientOptions<RAuth>, "httpSend"> & {
+  readonly httpSend: PlatformHttpSend<R>;
+};
+
+function makeEndpointCaller<RAuth, R>(compiled: CompiledEndpoint, options: BoundOptions<RAuth, R>) {
   const defaultTimeout = options.timeoutMs ?? DEFAULT_API_TIMEOUT_MS;
   const baseHeaders = normalizeHeaders(options.headers);
 
@@ -837,10 +840,6 @@ function makeEndpointCaller<RAuth>(compiled: CompiledEndpoint, options: ApiClien
           }),
       });
 
-      const send: PlatformHttpSend = options.httpSend
-        ? options.httpSend
-        : (yield* Platform).httpSend;
-
       const timeoutMs = req?.timeoutMs ?? defaultTimeout;
       const httpRequest: PlatformHttpRequest =
         compiled.method === "POST" || compiled.method === "PUT"
@@ -858,9 +857,9 @@ function makeEndpointCaller<RAuth>(compiled: CompiledEndpoint, options: ApiClien
               responseType: "text",
             };
 
-      const maybeResponse = yield* send(httpRequest).pipe(
-        Effect.timeoutOption(Duration.millis(timeoutMs)),
-      );
+      const maybeResponse = yield* options
+        .httpSend(httpRequest)
+        .pipe(Effect.timeoutOption(Duration.millis(timeoutMs)));
       if (Option.isNone(maybeResponse)) {
         return yield* new ApiTimeoutError({
           method: compiled.method,
@@ -921,64 +920,13 @@ export function validateApiContract(
   });
 }
 
-/**
- * Builds a typed `HttpApi` client backed by `@takten/platform`'s `Platform.httpSend`
- * (or an injected `options.httpSend`), returning an `Effect` that fails with `ApiContractError`
- * if any endpoint uses an unsupported method (`PATCH`), a `GET`/`DELETE` body, multipart, binary, or streaming.
- */
-export function makeApiClient<
-  Api extends HttpApi.Constraint,
-  RAuth = never,
-  HasSend extends boolean = false,
->(
+/** Compile the same endpoint callers for both the game and browser entry points. */
+export function compileClient<Api extends HttpApi.Constraint, RAuth, R>(
   api: SupportedApi<Api>,
-  options: ApiClientOptions<RAuth> &
-    (HasSend extends true ? { readonly httpSend: PlatformHttpSend } : {}),
-): Effect.Effect<
-  ApiClient<Api, HasSend extends true ? RAuth : Platform | RAuth>,
-  ApiContractError
-> {
-  return Effect.suspend(() => {
-    const collected = collectCompiledEndpoints(api as HttpApi.Constraint);
-    if (!collected.ok) return Effect.fail(collected.error);
-
-    const root: Record<string, unknown> = {};
-    for (const { group, compiled } of collected.entries) {
-      const caller = makeEndpointCaller(compiled, options);
-      if (group.topLevel) {
-        root[compiled.name] = caller;
-      } else {
-        let target = root[group.identifier] as Record<string, unknown> | undefined;
-        if (!target) {
-          target = {};
-          root[group.identifier] = target;
-        }
-        target[compiled.name] = caller;
-      }
-    }
-    return Effect.succeed(root as ApiClient<Api, HasSend extends true ? RAuth : Platform | RAuth>);
-  });
-}
-
-/**
- * Synchronous convenience constructor for `createApiClient(api, options)`:
- * validates the contract eagerly at both compile time and runtime, throwing `ApiContractError`
- * if any endpoint violates the four-platform HTTP subset.
- */
-export function createApiClient<Api extends HttpApi.Constraint, RAuth = never>(
-  api: SupportedApi<Api>,
-  options: ApiClientOptions<RAuth> & { readonly httpSend: PlatformHttpSend },
-): ApiClient<Api, RAuth>;
-export function createApiClient<Api extends HttpApi.Constraint, RAuth = never>(
-  api: SupportedApi<Api>,
-  options: ApiClientOptions<RAuth>,
-): ApiClient<Api, Platform | RAuth>;
-export function createApiClient<Api extends HttpApi.Constraint, RAuth = never>(
-  api: SupportedApi<Api>,
-  options: ApiClientOptions<RAuth>,
-): ApiClient<Api, Platform | RAuth> {
+  options: BoundOptions<RAuth, R>,
+): ApiClient<Api, RAuth | R> | ApiContractError {
   const collected = collectCompiledEndpoints(api as HttpApi.Constraint);
-  if (!collected.ok) throw collected.error;
+  if (!collected.ok) return collected.error;
 
   const root: Record<string, unknown> = {};
   for (const { group, compiled } of collected.entries) {
@@ -994,5 +942,5 @@ export function createApiClient<Api extends HttpApi.Constraint, RAuth = never>(
       target[compiled.name] = caller;
     }
   }
-  return root as ApiClient<Api, Platform | RAuth>;
+  return root as ApiClient<Api, RAuth | R>;
 }

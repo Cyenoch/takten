@@ -73,6 +73,7 @@
     "@takten/atlas": "workspace:*",
     "@takten/ecs": "workspace:*",
     "@takten/animation": "workspace:*",
+    "@takten/api-client": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",

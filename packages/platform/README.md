@@ -13,6 +13,8 @@ yield * listenScoped(platform.lifecycle.onHide, save);
 
 Sharing, ads, payment and the like are in [`@takten/platform-services`](../features/platform-services/README.md), sound in [`@takten/audio`](../features/audio/README.md).
 
+Browser tools can import `createFetchHttpSend` from `@takten/platform/http` to use the same GET, POST, PUT and DELETE transport without starting a game. It accepts a diagnostic label, an optional fetch implementation and optional fetch `mode` and `redirect` settings. Interrupting the Effect aborts the underlying request. Games normally use the configured `Platform.httpSend` service.
+
 ## What each host has
 
 |                        | Web                                  | WeChat                                             | Douyin                                         |

@@ -1,0 +1,257 @@
+import * as stylex from "@stylexjs/stylex";
+import { layout } from "../ui/layout";
+import {
+  Activity,
+  createContext,
+  use,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import {
+  MutationCache,
+  QueryCache,
+  QueryClient,
+  QueryClientProvider,
+  type QueryFilters,
+  type QueryKey,
+  useIsFetching,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { connectAdmin, isAdminError, type AdminClient } from "@project/admin-api";
+import { Button } from "../ui/Button";
+
+const Session = createContext<AdminClient | null>(null);
+
+export function useAdmin() {
+  const admin = use(Session);
+  if (!admin) throw new Error("Missing operator session");
+  return admin;
+}
+
+export function isForbidden(error: unknown) {
+  return (
+    isAdminError(error) &&
+    (error._tag === "Forbidden" || (error._tag === "HttpError" && error.status === 403))
+  );
+}
+
+function sessionExpired(error: unknown) {
+  if (!isAdminError(error)) return false;
+  return (
+    error._tag === "Unauthorized" ||
+    error._tag === "StaleContext" ||
+    (error._tag === "HttpError" && error.status === 401)
+  );
+}
+
+function markPlayerMissing(client: QueryClient, [target, playerId]: QueryKey, error: unknown) {
+  // A wallet read or credit can confirm deletion before a profile refresh settles.
+  const profile = client.getQueryCache().find<unknown, unknown>({
+    queryKey: [target, playerId, "profile"],
+  });
+  if (profile) {
+    void profile.cancel({ silent: true });
+    profile.setState({
+      status: "error",
+      fetchStatus: "idle",
+      error,
+      errorUpdatedAt: Date.now(),
+      data: undefined,
+      dataUpdatedAt: 0,
+    });
+  }
+  client.removeQueries({ queryKey: [target, playerId, "wallet"] });
+}
+
+type Workspace = { admin: AdminClient; queries: QueryClient };
+type Access =
+  | { status: "checking"; workspace?: Workspace }
+  | { status: "ready"; workspace: Workspace }
+  | { status: "blocked"; message: string };
+
+const staleQueries = {
+  type: "active",
+  predicate: ({ state }) =>
+    state.status === "error" && state.data !== undefined && !state.fetchMeta?.fetchMore,
+} satisfies QueryFilters;
+
+const styles = stylex.create({
+  notice: {
+    position: "fixed",
+    bottom: 14,
+    right: 14,
+    zIndex: 5,
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    maxWidth: "calc(100% - 28px)",
+    backgroundColor: "#fff2e6",
+    color: "#814311",
+    boxShadow: "var(--shadow)",
+    padding: "8px 12px",
+    borderRadius: "var(--radius)",
+    fontSize: 13,
+  },
+  lookup: { marginInline: 12 },
+});
+
+function RefreshNotice() {
+  const client = useQueryClient();
+  const cache = client.getQueryCache();
+  const [dismissed, setDismissed] = useState(0);
+  const failure = useSyncExternalStore(cache.subscribe, () =>
+    cache
+      .findAll(staleQueries)
+      .reduce((latest, query) => Math.max(latest, query.state.errorUpdatedAt), 0),
+  );
+  const pending = useIsFetching(staleQueries);
+  if (!failure || failure === dismissed) return null;
+  return (
+    <div role="alert" {...stylex.props(styles.notice)}>
+      Some data may be out of date.
+      <Button pending={pending > 0} onClick={() => void client.refetchQueries(staleQueries)}>
+        Retry
+      </Button>
+      <Button tone="quiet" onClick={() => setDismissed(failure)}>
+        Dismiss
+      </Button>
+    </div>
+  );
+}
+
+export function SessionBoundary({ children }: { children: ReactNode }) {
+  const [access, setAccess] = useState<Access>({ status: "checking" });
+
+  useEffect(() => {
+    let current: Workspace | undefined;
+    let verification: AbortController | undefined;
+
+    function retire() {
+      verification?.abort();
+      verification = undefined;
+      current?.queries.clear();
+      current = undefined;
+    }
+
+    function block(error: unknown) {
+      retire();
+      setAccess({
+        status: "blocked",
+        message:
+          sessionExpired(error) || isForbidden(error)
+            ? "Access changed. Verify your operator session to continue."
+            : "Couldn’t verify your operator session.",
+      });
+    }
+
+    function verify() {
+      // Only the most recent activation may reveal a protected workspace.
+      verification?.abort();
+      verification = undefined;
+      setAccess({ status: "checking", workspace: current });
+      if (document.hidden) return;
+      const controller = new AbortController();
+      verification = controller;
+      connectAdmin({ signal: controller.signal }).then(
+        (admin) => {
+          if (controller.signal.aborted) return;
+          verification = undefined;
+          if (!current || JSON.stringify(current.admin.session) !== JSON.stringify(admin.session)) {
+            current?.queries.clear();
+            function onError(error: unknown, key?: QueryKey) {
+              if (current?.admin !== admin) return;
+              if (sessionExpired(error)) return block(error);
+              if (isForbidden(error)) {
+                if (key?.[2] === "profile") {
+                  current.queries.removeQueries({ queryKey: [key[0], key[1], "wallet"] });
+                }
+                return verify();
+              }
+              if (key && isAdminError(error) && error._tag === "PlayerNotFound") {
+                markPlayerMissing(current.queries, key, error);
+              }
+            }
+            current = {
+              admin,
+              queries: new QueryClient({
+                queryCache: new QueryCache({
+                  onError(error, query) {
+                    if (isForbidden(error)) query.setState({ data: undefined, dataUpdatedAt: 0 });
+                    onError(error, query.queryKey);
+                  },
+                }),
+                mutationCache: new MutationCache({
+                  onError: (error, _variables, _result, mutation) =>
+                    onError(error, mutation.options.mutationKey),
+                }),
+                defaultOptions: {
+                  queries: {
+                    retry: false,
+                    // Restoring an unchanged session must not replay a denied read.
+                    retryOnMount: (query) => !isForbidden(query.state.error),
+                    refetchOnWindowFocus: false,
+                    networkMode: "always",
+                  },
+                  mutations: { retry: false, networkMode: "always", gcTime: 0 },
+                },
+              }),
+            };
+          }
+          setAccess({ status: "ready", workspace: current });
+        },
+        (error) => {
+          if (!controller.signal.aborted) block(error);
+        },
+      );
+    }
+
+    function restore(event: PageTransitionEvent) {
+      if (event.persisted) verify();
+    }
+
+    verify();
+    document.addEventListener("visibilitychange", verify);
+    window.addEventListener("pageshow", restore);
+    window.addEventListener("focus", verify);
+    return () => {
+      document.removeEventListener("visibilitychange", verify);
+      window.removeEventListener("pageshow", restore);
+      window.removeEventListener("focus", verify);
+      retire();
+    };
+  }, []);
+
+  if (access.status === "blocked")
+    return (
+      <main {...stylex.props(layout.message)} tabIndex={-1}>
+        <p {...stylex.props(layout.messageBody)} role="alert">
+          {access.message}
+        </p>
+        <Button onClick={() => window.location.reload()}>Reconnect</Button>
+        {location.pathname !== "/" && (
+          <a href="/" {...stylex.props(styles.lookup)}>
+            Find another player
+          </a>
+        )}
+      </main>
+    );
+  const { workspace } = access;
+  if (!workspace)
+    return (
+      <p {...stylex.props(layout.message)} role="status">
+        Verifying session…
+      </p>
+    );
+  return (
+    <Activity mode={access.status === "ready" ? "visible" : "hidden"}>
+      <Session key={JSON.stringify(workspace.admin.session)} value={workspace.admin}>
+        <QueryClientProvider client={workspace.queries}>
+          {children}
+          <RefreshNotice />
+        </QueryClientProvider>
+      </Session>
+    </Activity>
+  );
+}

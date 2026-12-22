@@ -1,0 +1,25 @@
+import {
+  makeAdminClient,
+  type AdminError as ProjectError,
+  type AdminSdk,
+} from "@takten/api-client/web";
+import { Effect } from "effect";
+import { AdminApi } from "./contract.js";
+
+export {
+  CreditInput,
+  RoleInput,
+  type AdminRole,
+  type AdminSession,
+  type CreditReceipt,
+  type LedgerEntry,
+  type Player,
+  type Wallet,
+} from "@takten/api-client/admin";
+
+export const { connectAdmin, isAdminError }: AdminSdk<typeof AdminApi> = makeAdminClient(
+  AdminApi,
+  Effect.runPromiseExit,
+);
+export type AdminClient = Awaited<ReturnType<typeof connectAdmin>>;
+export type AdminError = ProjectError<typeof AdminApi>;

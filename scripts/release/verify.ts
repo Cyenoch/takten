@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { join, resolve } from "node:path";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
@@ -11,6 +11,7 @@ import {
   ReleaseValidationError,
   defaultConcurrency,
   parseConcurrencyArg,
+  runCommandCapture,
   runCommandOrFail,
   withTempDir,
 } from "./exec";
@@ -485,6 +486,456 @@ const verifyIsolatedEditorBundle = Effect.fn("release.verify.isolatedEditor")(fu
   );
 });
 
+const ADMIN_API_PACKAGE = "@studio/arena-admin-api";
+const ADMIN_API_ARCHIVE_V1 = "studio-arena-admin-api-0.2.0.tgz";
+const ADMIN_API_ARCHIVE_V2 = "studio-arena-admin-api-0.3.0.tgz";
+
+const parseExportResult = (stdout: string, expectedVersion: string, expectedArchive: string) => {
+  const { result } = JSON.parse(stdout) as {
+    readonly result: { readonly name: string; readonly version: string; readonly path: string };
+  };
+  if (
+    result.name !== ADMIN_API_PACKAGE ||
+    result.version !== expectedVersion ||
+    !result.path.endsWith(expectedArchive) ||
+    !existsSync(result.path)
+  ) {
+    throw new Error(
+      `Unexpected admin export result for ${expectedVersion}: ${JSON.stringify(result)}`,
+    );
+  }
+  return result;
+};
+
+const verifyAdminConsumerProbe = Effect.fn("release.verify.adminConsumerProbe")(function* (
+  adminDir: string,
+  consumerDir: string,
+) {
+  const serverScript = join(adminDir, ".probe-server.ts");
+  const probeScript = join(consumerDir, "probe.mjs");
+  writeFileSync(
+    serverScript,
+    `import { makeAdminGroupLayer, makeAdminLayer } from "@takten/server/admin";
+import { Effect, Layer } from "effect";
+import { HttpRouter, HttpServer } from "effect/http";
+import { saves } from "./api/src/contract";
+
+const target = "verify/admin";
+const origin = "http://127.0.0.1";
+const session = {
+  operatorId: "support-1",
+  target,
+  permissions: ["players.read", "saves.read"],
+  context: "ctx-7f9a2b1c",
+};
+const options = {
+  target,
+  origin,
+  resolveOperator: (request: { readonly cookies: Readonly<Record<string, string | undefined>> }) =>
+    Effect.succeed(request.cookies.staff === "verified" ? session : undefined),
+  getPlayer: (id: string) =>
+    Effect.succeed(id === "9007199254740993" ? { id, name: "Mira Chen" } : undefined),
+};
+const savesLayer = makeAdminGroupLayer(options, saves, { inspect: "saves.read" }, (handlers) =>
+  handlers.handle("inspect", ({ params, query }) =>
+    Effect.succeed({ revision: \`\${params.playerId}:\${query.saveSlot}:rev-42\` }),
+  ),
+);
+const http = HttpRouter.toWebHandler(
+  Layer.mergeAll(makeAdminLayer(options), savesLayer).pipe(
+    Layer.provideMerge(HttpServer.layerServices),
+  ),
+  { disableLogger: true },
+);
+await http.ready();
+const server = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: (request) => http.handler(request),
+});
+console.log(server.url.origin);
+const shutdown = async () => {
+  await server.stop(true);
+  await http.dispose();
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+`,
+  );
+  writeFileSync(
+    probeScript,
+    `import { connectAdmin, isAdminError } from "${ADMIN_API_PACKAGE}";
+
+const origin = new URL(process.env.ADMIN_ORIGIN);
+const originalFetch = globalThis.fetch;
+globalThis.fetch = Object.assign(
+  (url, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("cookie", "staff=verified");
+    return originalFetch(new URL(String(url), origin), { ...init, headers });
+  },
+  { preconnect: originalFetch.preconnect },
+);
+
+const admin = await connectAdmin();
+const player = await admin.players.get({ params: { playerId: "9007199254740993" } });
+if (player.id !== "9007199254740993" || player.name !== "Mira Chen") {
+  throw new Error(\`Unexpected player: \${JSON.stringify(player)}\`);
+}
+const inspected = await admin.saves.inspect({
+  params: { playerId: "9007199254740993" },
+  query: { saveSlot: "cloud" },
+});
+if (inspected.revision !== "9007199254740993:cloud:rev-42") {
+  throw new Error(\`Unexpected saves: \${JSON.stringify(inspected)}\`);
+}
+let missingTag;
+try {
+  await admin.players.get({ params: { playerId: "missing" } });
+} catch (error) {
+  if (!isAdminError(error)) throw error;
+  missingTag = error._tag;
+}
+if (missingTag !== "PlayerNotFound") {
+  throw new Error(\`Expected PlayerNotFound, got \${String(missingTag)}\`);
+}
+console.log("ADMIN_CONSUMER_OK");
+`,
+  );
+
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  yield* Effect.scoped(
+    Effect.gen(function* () {
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          rmSync(serverScript, { force: true });
+          rmSync(probeScript, { force: true });
+        }),
+      );
+      const handle = yield* spawner
+        .spawn(
+          ChildProcess.make("bun", [serverScript], {
+            cwd: adminDir,
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+            forceKillAfter: "3 seconds",
+          }),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ReleaseValidationError({
+                detail: `Failed to spawn admin probe server: ${cause.message}`,
+              }),
+          ),
+        );
+
+      const stdoutRef = yield* Ref.make("");
+      const stderrRef = yield* Ref.make("");
+      const urlDeferred = yield* Deferred.make<string, ReleaseValidationError>();
+
+      yield* Effect.forkScoped(
+        handle.stderr.pipe(
+          Stream.decodeText(),
+          Stream.runForEach((chunk) => Ref.update(stderrRef, (s) => s + chunk)),
+          Effect.ignore,
+        ),
+      );
+      yield* Effect.forkScoped(
+        handle.stdout.pipe(
+          Stream.decodeText(),
+          Stream.runForEach((chunk) =>
+            Effect.gen(function* () {
+              const next = yield* Ref.updateAndGet(stdoutRef, (s) => s + chunk);
+              const match = next.match(/http:\/\/127\.0\.0\.1:\d+/);
+              if (match) yield* Deferred.succeed(urlDeferred, match[0]);
+            }),
+          ),
+          Effect.andThen(
+            Effect.gen(function* () {
+              const [out, err] = yield* Effect.all([Ref.get(stdoutRef), Ref.get(stderrRef)]);
+              yield* Deferred.fail(
+                urlDeferred,
+                new ReleaseValidationError({
+                  detail: `Admin probe server exited before printing URL.\nstdout: ${out}\nstderr: ${err}`,
+                }),
+              );
+            }),
+          ),
+          Effect.catch((cause) =>
+            Deferred.fail(
+              urlDeferred,
+              new ReleaseValidationError({
+                detail: `Admin probe server stdout stream failed: ${String(cause)}`,
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const serverOrigin = yield* Deferred.await(urlDeferred).pipe(
+        Effect.timeoutOption(Duration.seconds(15)),
+        Effect.flatMap((opt) =>
+          opt._tag === "Some"
+            ? Effect.succeed(opt.value)
+            : Effect.gen(function* () {
+                const [out, err] = yield* Effect.all([Ref.get(stdoutRef), Ref.get(stderrRef)]);
+                return yield* new ReleaseValidationError({
+                  detail: `Timed out waiting for admin probe server URL.\nstdout: ${out}\nstderr: ${err}`,
+                });
+              }),
+        ),
+      );
+
+      const probe = yield* runCommandOrFail(
+        ["bun", probeScript],
+        "Standalone admin consumer live probe failed",
+        { cwd: consumerDir, env: { ADMIN_ORIGIN: serverOrigin } },
+      );
+      if (!probe.stdout.includes("ADMIN_CONSUMER_OK")) {
+        return yield* new ReleaseValidationError({
+          detail: `Standalone admin consumer probe missing ADMIN_CONSUMER_OK:\n${probe.stdout}\n${probe.stderr}`,
+        });
+      }
+    }),
+  );
+});
+
+const verifyAdminStandaloneConsumer = Effect.fn("release.verify.adminStandaloneConsumer")(
+  function* (
+    taktenBin: string,
+    tempDir: string,
+    projectDir: string,
+    overrides: Record<string, string>,
+  ) {
+    yield* runCommandOrFail([taktenBin, "admin", "init"], "Admin scaffold failed", {
+      cwd: projectDir,
+    });
+    const adminDir = join(projectDir, "admin");
+    const apiDir = join(adminDir, "api");
+    const apiManifestPath = join(apiDir, "package.json");
+    const apiManifest = JSON.parse(readFileSync(apiManifestPath, "utf8")) as {
+      readonly name: string;
+      readonly version: string;
+      readonly dependencies: { readonly effect: string; readonly "@takten/api-client": string };
+    };
+    writeFileSync(
+      apiManifestPath,
+      JSON.stringify({ ...apiManifest, name: ADMIN_API_PACKAGE, version: "0.2.0" }, null, 2),
+    );
+    const adminManifestPath = join(adminDir, "package.json");
+    const adminManifest = JSON.parse(readFileSync(adminManifestPath, "utf8"));
+    writeFileSync(adminManifestPath, JSON.stringify({ ...adminManifest, overrides }, null, 2));
+
+    yield* runCommandOrFail(["bun", "install"], "Admin install failed", { cwd: adminDir });
+    yield* runCommandOrFail(["bun", "run", "check"], "Admin type check failed", { cwd: adminDir });
+    yield* runCommandOrFail(["bun", "run", "build"], "Admin build failed", { cwd: adminDir });
+
+    const exportedV1 = yield* runCommandOrFail(
+      [taktenBin, "admin", "export", "--json"],
+      "Admin API v0.2.0 export failed",
+      { cwd: projectDir },
+    );
+    const resultV1 = yield* Effect.try({
+      try: () => parseExportResult(exportedV1.stdout, "0.2.0", ADMIN_API_ARCHIVE_V1),
+      catch: (cause) =>
+        new ReleaseValidationError({
+          detail: cause instanceof Error ? cause.message : String(cause),
+        }),
+    });
+    if (!existsSync(join(adminDir, "dist/index.html"))) {
+      return yield* new ReleaseValidationError({
+        detail: "Missing admin dist/index.html after build",
+      });
+    }
+
+    const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      readonly devDependencies: { readonly typescript: string };
+    };
+    const consumerDir = join(tempDir, "admin-consumer");
+    mkdirSync(join(consumerDir, "src"), { recursive: true });
+    const writeConsumerManifest = (archivePath: string) =>
+      writeFileSync(
+        join(consumerDir, "package.json"),
+        `${JSON.stringify(
+          {
+            name: "admin-standalone-consumer",
+            private: true,
+            type: "module",
+            dependencies: {
+              [ADMIN_API_PACKAGE]: `file:${archivePath}`,
+              effect: apiManifest.dependencies.effect,
+            },
+            devDependencies: {
+              typescript: rootPkg.devDependencies.typescript,
+            },
+            overrides,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    writeFileSync(
+      join(consumerDir, "tsconfig.json"),
+      `${JSON.stringify(
+        {
+          compilerOptions: {
+            target: "ES2022",
+            lib: ["ESNext", "DOM", "DOM.Iterable"],
+            module: "ESNext",
+            moduleResolution: "Bundler",
+            strict: true,
+            noEmit: true,
+            skipLibCheck: true,
+            types: [],
+          },
+          include: ["src"],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const clientPath = join(consumerDir, "src/client.ts");
+    writeFileSync(
+      clientPath,
+      `import { connectAdmin, isAdminError } from "${ADMIN_API_PACKAGE}";
+
+export async function runV1() {
+  const admin = await connectAdmin();
+  const params = { playerId: "9007199254740993" };
+  try {
+    const player = await admin.players.get({ params });
+    const wallet = await admin.wallet.get({ params });
+    const receipt = await admin.credits.issue({
+      params,
+      payload: {
+        ticket: "CASE-1",
+        currency: "gold",
+        amount: "100",
+        reason: "Compensation",
+      },
+    });
+    return { player, wallet, receipt };
+  } catch (error) {
+    if (!isAdminError(error)) throw error;
+    return { tag: error._tag };
+  }
+}
+`,
+    );
+
+    writeConsumerManifest(resultV1.path);
+    yield* runCommandOrFail(["bun", "install"], "Standalone admin consumer install failed", {
+      cwd: consumerDir,
+    });
+    yield* runCommandOrFail(
+      ["bun", "check", "--no-script", "-p", "tsconfig.json"],
+      "Standalone admin consumer v0.2.0 typecheck failed",
+      { cwd: consumerDir },
+    );
+    yield* runCommandOrFail(
+      ["bun", "build", "src/client.ts", "--target", "browser", "--outdir", "dist"],
+      "Standalone admin consumer v0.2.0 browser build failed",
+      { cwd: consumerDir },
+    );
+    if (!existsSync(join(consumerDir, "dist/client.js"))) {
+      return yield* new ReleaseValidationError({
+        detail: "Missing standalone admin consumer dist/client.js after v0.2.0 build",
+      });
+    }
+
+    writeFileSync(
+      join(apiDir, "src/contract.ts"),
+      `import { AdminAuth, ReadOnlyAdminApi } from "@takten/api-client/admin";
+import { Schema } from "effect";
+import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+
+export const saves = HttpApiGroup.make("saves")
+  .add(
+    HttpApiEndpoint.get("inspect", "/api/admin/players/:playerId/saves", {
+      params: { playerId: Schema.NonEmptyString },
+      query: { saveSlot: Schema.NonEmptyString },
+      success: Schema.Struct({ revision: Schema.NonEmptyString }),
+    }),
+  )
+  .middleware(AdminAuth);
+
+export const AdminApi = ReadOnlyAdminApi.add(saves);
+`,
+    );
+    writeFileSync(
+      apiManifestPath,
+      JSON.stringify({ ...apiManifest, name: ADMIN_API_PACKAGE, version: "0.3.0" }, null, 2),
+    );
+    const exportedV2 = yield* runCommandOrFail(
+      [taktenBin, "admin", "export", "--json"],
+      "Admin API v0.3.0 export failed",
+      { cwd: projectDir },
+    );
+    const resultV2 = yield* Effect.try({
+      try: () => parseExportResult(exportedV2.stdout, "0.3.0", ADMIN_API_ARCHIVE_V2),
+      catch: (cause) =>
+        new ReleaseValidationError({
+          detail: cause instanceof Error ? cause.message : String(cause),
+        }),
+    });
+
+    writeConsumerManifest(resultV2.path);
+    yield* runCommandOrFail(["bun", "install"], "Standalone admin consumer upgrade failed", {
+      cwd: consumerDir,
+    });
+    const staleCheck = yield* runCommandCapture(
+      ["bun", "check", "--no-script", "-p", "tsconfig.json"],
+      { cwd: consumerDir },
+    );
+    const staleOutput = `${staleCheck.stdout}\n${staleCheck.stderr}`;
+    if (staleCheck.code === 0 || !/(?:wallet|credits)/.test(staleOutput)) {
+      return yield* new ReleaseValidationError({
+        detail: `Expected stale v0.2.0 consumer to fail typecheck after upgrading to v0.3.0 (exit ${staleCheck.code}):\n${staleOutput}`,
+      });
+    }
+
+    writeFileSync(
+      clientPath,
+      `import { connectAdmin, isAdminError } from "${ADMIN_API_PACKAGE}";
+
+export async function runV2() {
+  const admin = await connectAdmin();
+  const params = { playerId: "9007199254740993" };
+  try {
+    const player = await admin.players.get({ params });
+    const inspected = await admin.saves.inspect({ params, query: { saveSlot: "cloud" } });
+    return { player, inspected };
+  } catch (error) {
+    if (!isAdminError(error)) throw error;
+    return { tag: error._tag };
+  }
+}
+`,
+    );
+    yield* runCommandOrFail(
+      ["bun", "check", "--no-script", "-p", "tsconfig.json"],
+      "Standalone admin consumer v0.3.0 typecheck failed",
+      { cwd: consumerDir },
+    );
+    rmSync(join(consumerDir, "dist"), { recursive: true, force: true });
+    yield* runCommandOrFail(
+      ["bun", "build", "src/client.ts", "--target", "browser", "--outdir", "dist"],
+      "Standalone admin consumer v0.3.0 browser build failed",
+      { cwd: consumerDir },
+    );
+    if (!existsSync(join(consumerDir, "dist/client.js"))) {
+      return yield* new ReleaseValidationError({
+        detail: "Missing standalone admin consumer dist/client.js after v0.3.0 build",
+      });
+    }
+
+    yield* verifyAdminConsumerProbe(adminDir, consumerDir);
+  },
+);
+
 const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplates")(function* (
   entries: readonly ReleaseManifestEntry[],
 ) {
@@ -563,6 +1014,9 @@ const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplate
           if (template === "action-2d") {
             yield* verifyIsolatedEditorBundle(taktenBin, cliHostDir, projectDir);
           }
+          if (template === "fullstack-rpc") {
+            yield* verifyAdminStandaloneConsumer(taktenBin, tempDir, projectDir, overrides);
+          }
         }),
         { concurrency: 3 },
       );
@@ -632,7 +1086,7 @@ const runVerify = Effect.fn("release.verify")(function* (argv: readonly string[]
         Effect.tap(() =>
           Effect.sync(() =>
             console.log(
-              "Verified isolated /tmp takten CLI (new/types/check/build across 3 templates + @takten/editor client/CSS server boot).",
+              "Verified isolated takten CLI (3 game templates, editor boot, admin build and API export).",
             ),
           ),
         ),

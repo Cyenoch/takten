@@ -1,0 +1,174 @@
+import * as stylex from "@stylexjs/stylex";
+import type { ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { isAdminError } from "@project/admin-api";
+import { isForbidden, useAdmin } from "./session";
+import { Button } from "../ui/Button";
+import { CopyButton } from "../ui/CopyButton";
+import { layout } from "../ui/layout";
+
+const mobile = "@media (max-width: 740px)";
+const styles = stylex.create({
+  operator: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    marginTop: "auto",
+    padding: "28px 10px 6px",
+  },
+  operatorId: { display: "block", fontWeight: 560, fontSize: 14 },
+  role: { display: "block", color: "var(--muted)", fontSize: 12 },
+  avatar: {
+    flexShrink: 0,
+    display: "grid",
+    placeItems: "center",
+    width: 34,
+    height: 34,
+    borderRadius: "50%",
+    fontSize: 14,
+    fontWeight: 600,
+    backgroundColor: "#eeeff3",
+    color: "var(--secondary)",
+  },
+  portrait: {
+    width: { default: 56, [mobile]: 44 },
+    height: { default: 56, [mobile]: 44 },
+    fontSize: { default: 21, [mobile]: 17 },
+    letterSpacing: "-.025em",
+    backgroundColor: "#e8e5ff",
+    color: "#5041bb",
+  },
+  workspace: {
+    display: "grid",
+    gridTemplateColumns: { default: "minmax(0, 1fr) auto", [mobile]: "minmax(0, 1fr)" },
+    alignItems: "center",
+    gap: { default: "30px 18px", [mobile]: 17 },
+    marginTop: { default: 28, [mobile]: 15 },
+  },
+  unavailable: { gridTemplateColumns: "minmax(0,1fr)", justifyItems: "center", rowGap: 0 },
+  status: { marginBlock: 0, paddingTop: 40, paddingBottom: 14 },
+  identity: {
+    display: "flex",
+    alignItems: "center",
+    minWidth: 0,
+    gap: { default: 15, [mobile]: 11 },
+  },
+  name: { fontSize: { default: 26, [mobile]: 21 }, letterSpacing: "-.035em", lineHeight: 1.22 },
+  identifier: {
+    display: "flex",
+    alignItems: "center",
+    minWidth: 0,
+    color: "var(--muted)",
+    gap: 5,
+    marginTop: 2,
+    fontSize: 13,
+  },
+  id: {
+    whiteSpace: "break-spaces",
+    color: "var(--secondary)",
+    fontSize: { default: 13, [mobile]: 12 },
+  },
+});
+
+export function Operator() {
+  const { operatorId, roleName } = useAdmin().session;
+  return (
+    <div {...stylex.props(styles.operator)}>
+      <span {...stylex.props(styles.avatar)} aria-hidden="true">
+        {Array.from(operatorId)[0]?.toUpperCase()}
+      </span>
+      <div>
+        <bdi {...stylex.props(styles.operatorId)}>{operatorId}</bdi>
+        <small {...stylex.props(styles.role)}>
+          {roleName && roleName.toLowerCase() !== operatorId.toLowerCase() ? roleName : "Operator"}
+        </small>
+      </div>
+    </div>
+  );
+}
+
+export function PlayerProfile({
+  playerId,
+  children,
+}: {
+  playerId: string;
+  children?: (playerReady: boolean) => ReactNode;
+}) {
+  const admin = useAdmin();
+  const canRead = admin.session.permissions.includes("players.read");
+  const player = useQuery({
+    enabled: canRead,
+    queryKey: [admin.session.target, playerId, "profile"],
+    queryFn: ({ signal }) => admin.players.get({ params: { playerId } }, { signal }),
+  });
+  const missing =
+    player.isError && isAdminError(player.error) && player.error._tag === "PlayerNotFound";
+  const mismatch = player.data !== undefined && player.data.id !== playerId;
+  const restricted = !canRead || isForbidden(player.error);
+  const playerReady = player.data !== undefined && !restricted && !missing && !mismatch;
+  return (
+    <div {...stylex.props(styles.workspace, !playerReady && styles.unavailable)}>
+      {playerReady ? (
+        <section {...stylex.props(styles.identity)} aria-label="Player">
+          <span {...stylex.props(styles.avatar, styles.portrait)} aria-hidden="true">
+            {player.data.name
+              .trim()
+              .split(/\s+/)
+              .slice(0, 2)
+              .map((word) => Array.from(word)[0])
+              .join("")
+              .toUpperCase() || "?"}
+          </span>
+          <div>
+            <h2 {...stylex.props(styles.name)}>
+              <bdi>{player.data.name || "Unnamed player"}</bdi>
+            </h2>
+            <p {...stylex.props(styles.identifier)}>
+              ID{" "}
+              <code {...stylex.props(styles.id)}>
+                <bdi>{player.data.id}</bdi>
+              </code>
+              <CopyButton label="Copy player ID" value={player.data.id} />
+            </p>
+          </div>
+        </section>
+      ) : restricted ? (
+        <section {...stylex.props(layout.message, styles.status)}>
+          <h2 {...stylex.props(layout.messageTitle)}>Player details restricted</h2>
+          <p {...stylex.props(layout.messageBody)}>
+            <bdi {...stylex.props(styles.id)}>{playerId}</bdi>
+          </p>
+        </section>
+      ) : missing ? (
+        <section {...stylex.props(layout.message, styles.status)}>
+          <h2 {...stylex.props(layout.messageTitle)} role="alert">
+            Player not found
+          </h2>
+          <p {...stylex.props(layout.messageBody)}>{playerId}</p>
+          <Button pending={player.isFetching} onClick={() => void player.refetch()}>
+            Check again
+          </Button>
+        </section>
+      ) : mismatch ? (
+        <p {...stylex.props(layout.message, styles.status)} role="alert">
+          The returned ID doesn’t match this player.
+        </p>
+      ) : player.data === undefined && player.isError ? (
+        <section {...stylex.props(layout.message, styles.status)}>
+          <h2 {...stylex.props(layout.messageTitle)} role="alert">
+            Couldn’t load player
+          </h2>
+          <p {...stylex.props(layout.messageBody)}>{playerId}</p>
+          <Button pending={player.isFetching} onClick={() => void player.refetch()}>
+            Retry
+          </Button>
+        </section>
+      ) : (
+        <p {...stylex.props(layout.message, styles.status)} role="status">
+          Looking up {playerId}…
+        </p>
+      )}
+      {children?.(playerReady)}
+    </div>
+  );
+}

@@ -8,6 +8,7 @@ export {
 } from "./downloadError";
 export { Emitter, type Unsubscribe } from "./emitter";
 export { FontError, PlatformError, WasmError } from "./errors";
+export { createFetchHttpSend } from "./fetchHttp";
 export { WebGL2Error, type WebGL2Problem } from "./graphics";
 export { DOWNLOAD_PAUSES, listenScoped, retryDownload, type RetrySignals } from "./retries";
 export { cloneCapabilities, readInputCapabilities } from "./shared";

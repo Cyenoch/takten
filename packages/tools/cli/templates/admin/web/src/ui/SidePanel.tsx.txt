@@ -1,0 +1,105 @@
+import { Dialog } from "@base-ui/react/dialog";
+import * as stylex from "@stylexjs/stylex";
+import type { ReactNode, RefObject } from "react";
+import { buttonStyles } from "./Button";
+import { X } from "lucide-react";
+import { shared } from "./shared";
+
+const styles = stylex.create({
+  panel: {
+    zIndex: 11,
+    position: "fixed",
+    insetBlock: 0,
+    display: "flex",
+    flexDirection: "column",
+    maxHeight: "100dvh",
+    boxShadow: "0 10px 54px #1c143522",
+    overflow: "auto",
+    overscrollBehavior: "contain",
+    opacity: { default: null, "[data-nested-dialog-open]": 0 },
+    transition: {
+      default: "transform 180ms ease-out",
+      "@media (prefers-reduced-motion: reduce)": "none",
+    },
+  },
+  right: {
+    right: 0,
+    width: "min(428px, 100vw)",
+    padding: { default: 28, "@media (max-width: 480px)": 20 },
+    backgroundColor: "var(--paper)",
+    transform: {
+      default: "none",
+      "[data-starting-style]": "translateX(100%)",
+      "[data-ending-style]": "translateX(100%)",
+    },
+  },
+  left: {
+    left: 0,
+    width: "min(272px, 90vw)",
+    padding: "18px 16px",
+    backgroundColor: "var(--paper)",
+    transform: {
+      default: "none",
+      "[data-starting-style]": "translateX(-100%)",
+      "[data-ending-style]": "translateX(-100%)",
+    },
+  },
+  heading: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 16,
+  },
+  navigationHeading: { position: "absolute", top: 18, right: 16 },
+  title: { fontSize: 20 },
+  close: { padding: 10 },
+});
+
+interface Props {
+  title: string;
+  children: ReactNode;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  side?: "left" | "right";
+  busy?: boolean;
+  initialFocus?: RefObject<HTMLElement | null> | false;
+}
+
+export function SidePanel({
+  title,
+  children,
+  open,
+  onOpenChange,
+  side = "right",
+  busy,
+  initialFocus,
+}: Props) {
+  const navigation = side === "left";
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next);
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop {...stylex.props(shared.backdrop)} />
+        <Dialog.Popup initialFocus={initialFocus} {...stylex.props(styles.panel, styles[side])}>
+          <div {...stylex.props(styles.heading, navigation && styles.navigationHeading)}>
+            <Dialog.Title {...stylex.props(navigation ? shared.visuallyHidden : styles.title)}>
+              {title}
+            </Dialog.Title>
+            <Dialog.Close
+              disabled={busy}
+              {...stylex.props(buttonStyles.base, buttonStyles.quiet, styles.close)}
+              aria-label="Close"
+            >
+              <X size={18} />
+            </Dialog.Close>
+          </div>
+          {children}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}

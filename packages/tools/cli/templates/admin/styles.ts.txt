@@ -1,0 +1,39 @@
+import { transformAsync } from "@babel/core";
+import stylex, { type Rule } from "@stylexjs/babel-plugin";
+import type { BunPlugin } from "bun";
+
+export function adminStyles(extract: boolean): BunPlugin {
+  return {
+    name: "admin-stylex",
+    setup(build) {
+      const rules: Rule[] = [];
+      build.onLoad({ filter: /\/web\/src\/.*\.tsx?$/ }, async ({ path, loader }) => {
+        const text = await Bun.file(path).text();
+        if (!text.includes("@stylexjs/stylex")) return;
+        const output = await transformAsync(text, {
+          filename: path,
+          babelrc: false,
+          configFile: false,
+          parserOpts: { plugins: ["typescript", "jsx"] },
+          plugins: [stylex.withOptions({ dev: !extract, runtimeInjection: !extract })],
+        });
+        if (!output?.code) throw new Error("StyleX compilation failed for " + path);
+        const metadata = output.metadata as { stylex?: Rule[] };
+        if (extract && metadata.stylex) rules.push(...metadata.stylex);
+        return { contents: output.code, loader };
+      });
+      if (extract) {
+        build.onLoad({ filter: /\/web\/src\/ui\/controls\.css$/ }, async ({ path, defer }) => {
+          await defer();
+          const reset = await Bun.file(path).text();
+          return {
+            contents: reset + "\n" + stylex.processStylexRules(rules, { useLayers: false }),
+            loader: "css",
+          };
+        });
+      }
+    },
+  };
+}
+
+export default adminStyles(false);

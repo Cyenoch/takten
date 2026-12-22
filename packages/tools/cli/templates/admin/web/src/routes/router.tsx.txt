@@ -1,0 +1,287 @@
+import * as stylex from "@stylexjs/stylex";
+import { useState } from "react";
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  Outlet,
+  useNavigate,
+  useParams,
+} from "@tanstack/react-router";
+import { SessionBoundary, useAdmin } from "../features/session";
+import { Operator, PlayerProfile } from "../features/Player";
+import { Wallet, type WalletView } from "../features/Wallet";
+import { Roles } from "../features/Roles";
+import { Button } from "../ui/Button";
+import { SidePanel } from "../ui/SidePanel";
+import {
+  ArrowLeftRight,
+  ChevronRight,
+  Layers,
+  LayoutGrid,
+  Menu,
+  PanelLeft,
+  ReceiptText,
+  ShieldCheck,
+  UserSearch,
+} from "lucide-react";
+import { PlayerLookup } from "../features/PlayerLookup";
+import { NavGroup } from "../ui/NavGroup";
+
+import { layout } from "../ui/layout";
+import logo from "../takten.png";
+
+const mobile = "@media (max-width: 740px)";
+const styles = stylex.create({
+  lookup: { marginInlineStart: "auto", width: { default: "auto", [mobile]: "100%" } },
+  title: { fontSize: 14, fontWeight: 560, letterSpacing: "-.01em" },
+  trail: {
+    display: { default: "flex", [mobile]: "none" },
+    alignItems: "center",
+    gap: 10,
+    color: "var(--muted)",
+    fontSize: 14,
+  },
+  home: { width: "min(100%, 470px)", margin: "clamp(44px, 16vh, 170px) auto", textAlign: "center" },
+  lookupIcon: { color: "var(--accent)", marginBottom: 12 },
+});
+const groups = [
+  {
+    label: "Players",
+    pages: [
+      { label: "Overview", icon: LayoutGrid, view: undefined, permission: "players.read" },
+      {
+        label: "Transactions",
+        icon: ArrowLeftRight,
+        view: "transactions",
+        permission: "wallet.read",
+      },
+      { label: "Credit history", icon: ReceiptText, view: "credits", permission: "audit.read" },
+    ],
+  },
+  {
+    label: "Access control",
+    pages: [
+      {
+        label: "Roles & permissions",
+        icon: ShieldCheck,
+        view: "roles",
+        permission: "roles.manage",
+      },
+    ],
+  },
+] as const;
+
+type Page = (typeof groups)[number]["pages"][number];
+const pages = groups.flatMap<Page>((group) => group.pages);
+
+function canOpen(page: Page, permissions: readonly string[]) {
+  if (page.view === undefined && permissions.includes("credits.read")) return true;
+  return (
+    permissions.includes(page.permission) &&
+    (page.view === "roles" || permissions.includes("players.read"))
+  );
+}
+
+function Navigation({ onSelect }: { onSelect?: () => void }) {
+  const { session } = useAdmin();
+  const { playerId } = useParams({ strict: false });
+  const { view } = root.useSearch();
+  const destination = playerId
+    ? ({ to: "/players/$playerId", params: { playerId } } as const)
+    : ({ to: "/" } as const);
+  return (
+    <>
+      <Link {...stylex.props(layout.brand)} to="/" onClick={onSelect}>
+        <img {...stylex.props(layout.logo)} alt="" src={logo} />
+        Takten
+      </Link>
+      <div {...stylex.props(layout.target)} aria-label="Environment">
+        <Layers size={14} />
+        <bdi>{session.target}</bdi>
+      </div>
+      <nav {...stylex.props(layout.navigation)} aria-label="Main navigation">
+        {groups.map((group) => {
+          const visible = group.pages.filter((page) => canOpen(page, session.permissions));
+          if (!visible.length) return null;
+          return (
+            <NavGroup
+              key={group.label}
+              label={group.label}
+              activePage={visible.find((page) => page.view === view)?.label}
+            >
+              {visible.map((page) => (
+                <Link
+                  key={page.label}
+                  {...destination}
+                  search={page.view ? { view: page.view } : {}}
+                  activeOptions={{ exact: true }}
+                  {...stylex.props(layout.link, view === page.view && layout.selected)}
+                  onClick={onSelect}
+                >
+                  <page.icon size={17} strokeWidth={1.8} />
+                  {page.label}
+                </Link>
+              ))}
+            </NavGroup>
+          );
+        })}
+      </nav>
+      <Operator />
+    </>
+  );
+}
+
+function Workspace() {
+  const { session } = useAdmin();
+  const { playerId } = useParams({ strict: false });
+  const [menu, setMenu] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const { view } = root.useSearch();
+  const selection = pages.find((page) => page.view === view) ?? groups[0].pages[0];
+  const authorized = canOpen(selection, session.permissions);
+  const canLookup =
+    session.permissions.includes("players.read") || session.permissions.includes("credits.read");
+  return (
+    <div {...stylex.props(layout.shell, collapsed && layout.collapsed)}>
+      <aside {...stylex.props(layout.sidebar, collapsed && layout.hidden)}>
+        <Navigation />
+      </aside>
+      <SidePanel title="Navigation" side="left" open={menu} onOpenChange={setMenu}>
+        <Navigation onSelect={() => setMenu(false)} />
+      </SidePanel>
+      <main {...stylex.props(layout.main)} tabIndex={-1}>
+        <header {...stylex.props(layout.header)}>
+          <Button
+            xstyle={[layout.toggle, layout.mobileToggle]}
+            tone="quiet"
+            aria-label="Open navigation"
+            onClick={() => setMenu(true)}
+          >
+            <Menu size={19} />
+          </Button>
+          <Button
+            xstyle={[layout.toggle, layout.desktopToggle]}
+            tone="quiet"
+            aria-label={collapsed ? "Show sidebar" : "Hide sidebar"}
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed(!collapsed)}
+          >
+            <PanelLeft size={18} />
+          </Button>
+          <span {...stylex.props(styles.trail)}>
+            {view === "roles" ? "Access control" : "Players"}
+            <ChevronRight size={14} />
+          </span>
+          <h1 {...stylex.props(styles.title)}>{selection.label}</h1>
+          <span
+            {...stylex.props(layout.target, layout.compactTarget, collapsed && layout.showTarget)}
+          >
+            <Layers size={14} />
+            <bdi>{session.target}</bdi>
+          </span>
+          {canLookup && playerId && view !== "roles" && (
+            <div {...stylex.props(styles.lookup)}>
+              <Lookup />
+            </div>
+          )}
+        </header>
+        {!authorized ? (
+          <p {...stylex.props(layout.message)} role="status">
+            Access restricted for this operator.
+          </p>
+        ) : view === "roles" ? (
+          <Roles />
+        ) : (
+          <Outlet />
+        )}
+      </main>
+    </div>
+  );
+}
+
+const root = createRootRoute({
+  validateSearch: (search: Record<string, unknown>): { view?: WalletView | "roles" } =>
+    search.view === "transactions" || search.view === "credits" || search.view === "roles"
+      ? { view: search.view }
+      : {},
+  component: () => (
+    <SessionBoundary>
+      <Workspace />
+    </SessionBoundary>
+  ),
+  notFoundComponent: () => (
+    <p {...stylex.props(layout.message)} role="alert">
+      Page not found. <Link to="/">Find a player</Link>
+    </p>
+  ),
+});
+
+function Lookup() {
+  const navigate = useNavigate();
+  const { view } = root.useSearch();
+  const { playerId: currentPlayerId } = useParams({ strict: false });
+  return (
+    <PlayerLookup
+      currentId={currentPlayerId}
+      onOpen={(playerId) => {
+        void navigate({
+          to: "/players/$playerId",
+          params: { playerId },
+          search: { view },
+        });
+      }}
+    />
+  );
+}
+
+const home = createRoute({
+  getParentRoute: () => root,
+  path: "/",
+  component: () => (
+    <section {...stylex.props(styles.home)}>
+      <UserSearch size={34} strokeWidth={1.7} {...stylex.props(styles.lookupIcon)} />
+      <h2 {...stylex.props(layout.messageTitle)}>Find a player</h2>
+      <Lookup />
+    </section>
+  ),
+});
+
+const player = createRoute({
+  getParentRoute: () => root,
+  path: "/players/$playerId",
+  component: PlayerPage,
+});
+
+function PlayerPage() {
+  const { playerId } = player.useParams();
+  const { view } = root.useSearch();
+  const navigate = useNavigate();
+  return (
+    <PlayerProfile key={playerId} playerId={playerId}>
+      {(playerReady) => (
+        <Wallet
+          playerId={playerId}
+          playerReady={playerReady}
+          view={view === "roles" ? undefined : view}
+          onView={(next) =>
+            void navigate({
+              to: "/players/$playerId",
+              params: { playerId },
+              search: { view: next },
+            })
+          }
+        />
+      )}
+    </PlayerProfile>
+  );
+}
+
+export const router = createRouter({ routeTree: root.addChildren([home, player]) });
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router;
+  }
+}

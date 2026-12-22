@@ -1,0 +1,47 @@
+import { Collapsible } from "@base-ui/react/collapsible";
+import * as stylex from "@stylexjs/stylex";
+import { ChevronDown } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+
+const styles = stylex.create({
+  trigger: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    width: "100%",
+    padding: "7px 10px",
+    fontSize: 12.5,
+    fontWeight: 560,
+    borderRadius: "var(--radius)",
+    color: { default: "var(--muted)", ":hover": "var(--ink)" },
+    backgroundColor: { default: "transparent", ":hover": "var(--subtle)" },
+  },
+  active: { color: "var(--accent)" },
+  caret: { transition: "transform 150ms ease-out" },
+  folded: { transform: "rotate(-90deg)" },
+  panel: { marginTop: 4 },
+});
+
+type Props = {
+  label: string;
+  activePage?: string;
+  children: ReactNode;
+};
+
+export function NavGroup({ label, activePage, children }: Props) {
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    if (activePage) setOpen(true);
+  }, [activePage]);
+  return (
+    <Collapsible.Root open={open} onOpenChange={setOpen}>
+      <Collapsible.Trigger
+        {...stylex.props(styles.trigger, !open && !!activePage && styles.active)}
+      >
+        {label}
+        <ChevronDown size={14} {...stylex.props(styles.caret, !open && styles.folded)} />
+      </Collapsible.Trigger>
+      <Collapsible.Panel {...stylex.props(styles.panel)}>{children}</Collapsible.Panel>
+    </Collapsible.Root>
+  );
+}
