@@ -4,6 +4,7 @@ import { Effect, Exit, Layer, Option, Redacted, Scope, Semaphore, Stream } from 
 import { Reactivity } from "effect/reactivity";
 import { SqlClient, SqlConnection, SqlError, Statement } from "effect/sql";
 
+import { bunDrivers } from "./bunDrivers";
 import { type DbDialect, toSqlError } from "./classifyError";
 import { decodePgNonNegSafeIntMs } from "./int8";
 import {
@@ -374,6 +375,7 @@ export const createBunSqlClient = (
         );
       });
 
+    let postgres: SQL | undefined;
     const driver: BunSqlDriverAdapter = yield* Effect.try({
       try: () => {
         if (config.driverOverride !== undefined) {
@@ -404,6 +406,7 @@ export const createBunSqlClient = (
           connectionTimeout: config.connectionTimeoutSeconds ?? 5,
           ...(config.bigint !== undefined && { bigint: config.bigint }),
         });
+        postgres = instance;
         return {
           unsafe: (sqlText, params) =>
             params !== undefined
@@ -476,10 +479,9 @@ export const createBunSqlClient = (
         [],
         undefined,
       );
-      const fkEnabled = decodePgNonNegSafeIntMs(
-        (fkRows[0] as { readonly foreign_keys?: unknown } | undefined)?.foreign_keys ?? 0,
-        "foreign_keys",
-      );
+      const foreignKeys = (fkRows[0] as { readonly foreign_keys?: unknown } | undefined)
+        ?.foreign_keys;
+      const fkEnabled = decodePgNonNegSafeIntMs(foreignKeys ?? 0, "foreign_keys");
       const rtEnabled = decodePgNonNegSafeIntMs(
         (rtRows[0] as { readonly recursive_triggers?: unknown } | undefined)?.recursive_triggers ??
           0,
@@ -594,6 +596,11 @@ export const createBunSqlClient = (
         transformRows,
       });
 
+      // The existing integer PRAGMA also reports the active driver's read mode, including snapshots.
+      bunDrivers.set(sql.transactionService, {
+        dialect,
+        safeIntegers: typeof foreignKeys === "bigint",
+      });
       return { sql, meta, health };
     }
 
@@ -787,6 +794,7 @@ export const createBunSqlClient = (
       transformRows,
     });
 
+    if (postgres) bunDrivers.set(sql.transactionService, { dialect, pool: postgres });
     return { sql, meta, health };
   });
 

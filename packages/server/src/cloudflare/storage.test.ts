@@ -1,5 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { sql } from "drizzle-orm";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { Deferred, Effect, Exit, Fiber, Layer, Redacted, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 
@@ -12,6 +14,7 @@ import {
 import { CacheError, KeyValueStore } from "../cache/contracts";
 import { sha256Hex } from "../crypto";
 import { CasConflictError, casIncrementVersion, casRevisionToken } from "../db/cas";
+import { d1Batch, drizzleSqlite } from "../db/drizzle/sqlite";
 import {
   IdempotencyInFlightError,
   executeIdempotent,
@@ -353,6 +356,38 @@ const accountSavesMigration: MigrationDefinition = {
 };
 
 describe("@takten/server/cloudflare D1, R2, and KV storage adapters", () => {
+  test("D1 executes Drizzle batches atomically and rejects interactive transactions before the callback", async () => {
+    const { db: binding, close } = createMockD1Database();
+    const players = sqliteTable("players", {
+      name: text().primaryKey(),
+      active: integer({ mode: "boolean" }).notNull(),
+    });
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const client = yield* SqlClient.SqlClient;
+          yield* client`CREATE TABLE players(name TEXT PRIMARY KEY, active INTEGER)`;
+          const db = yield* drizzleSqlite();
+          const failure = yield* Effect.flip(
+            db.transaction((): Effect.Effect<void> => {
+              throw new Error("unexpected transaction callback");
+            }),
+          );
+          expect(failure.message).toContain("D1");
+          const insert = db.insert(players).values({ name: sql.placeholder("name"), active: true });
+          const failed = yield* Effect.flip(d1Batch([insert, insert], { name: "Ada's" }));
+          expect(failed._tag).toBe("SqlError");
+          expect(yield* db.select().from(players)).toEqual([]);
+          const rows = yield* d1Batch([insert, db.select().from(players)], { name: "Ada's" });
+          expect(rows[1]).toEqual([{ name: "Ada's", active: 1 }]);
+          expect(yield* db.select().from(players)).toEqual([{ name: "Ada's", active: true }]);
+        }).pipe(Effect.provide(d1SqlClientLayer(binding))),
+      );
+    } finally {
+      close();
+    }
+  });
+
   test("D1 compare-and-swap account saves allow exactly one winner under concurrent writes with same expected revision", async () => {
     const nowMs = 1_700_000_000_000;
     const { db, close } = createMockD1Database();

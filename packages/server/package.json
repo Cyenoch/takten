@@ -34,6 +34,14 @@
       "types": "./src/db/bun.ts",
       "default": "./src/db/bun.ts"
     },
+    "./db/drizzle/sqlite": {
+      "types": "./src/db/drizzle/sqlite.ts",
+      "default": "./src/db/drizzle/sqlite.ts"
+    },
+    "./db/drizzle/postgres": {
+      "types": "./src/db/drizzle/postgres.ts",
+      "default": "./src/db/drizzle/postgres.ts"
+    },
     "./redis": {
       "types": "./src/redis/index.ts",
       "default": "./src/redis/index.ts"
@@ -67,5 +75,16 @@
     "@takten/net": "workspace:*",
     "@takten/platform": "workspace:*",
     "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "drizzle-orm": "1.0.0-rc.6"
+  },
+  "peerDependencies": {
+    "drizzle-orm": "1.0.0-rc.6"
+  },
+  "peerDependenciesMeta": {
+    "drizzle-orm": {
+      "optional": true
+    }
   }
 }

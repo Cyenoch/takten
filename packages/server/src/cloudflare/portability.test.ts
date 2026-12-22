@@ -117,6 +117,7 @@ describe("@takten/server runtime portability & Web Crypto parity", () => {
       "auth/index.ts",
       "cache/index.ts",
       "db/index.ts",
+      "db/drizzle/sqlite.ts",
       "rpc/index.ts",
       "storage/index.ts",
       "http.ts",
@@ -140,6 +141,7 @@ describe("@takten/server runtime portability & Web Crypto parity", () => {
           export * as auth from "@takten/server/auth";
           export * as cache from "@takten/server/cache";
           export * as db from "@takten/server/db";
+          export * as drizzle from "@takten/server/db/drizzle/sqlite";
           export * as rpc from "@takten/server/rpc";
           export * as storage from "@takten/server/storage";
           export * as cloudflare from "@takten/server/cloudflare";

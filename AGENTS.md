@@ -20,6 +20,8 @@
 - **No compatibility glue, explicit failures, structured logging.** Refactor design issues cleanly in place without leaving legacy forwarding wrappers or compatibility branches. Place validation at trust boundaries, fail explicitly with contextual location details (entity, component, file, field), and never swallow errors with catch-all handlers. Runtime packages log structured entries through `@takten/log`; `console.*` is forbidden.
 - **Test observable behavior only.** Tests should only guard observable behavior contracts (e.g., "same seed yields identical state hash", "invalid scene document returns accurate path error"), not implementation details.
 
+- **Server data access.** Follow the [server query and migration conventions](packages/server/README.md#typed-server-queries-with-drizzle). Keep Drizzle schemas and builders server-only. Prefer typed projections for application queries. Use the existing Effect SQL layer and Takten migration history. Use single-statement conditional writes or native batches on D1. Keep portable request schemas independent of storage.
+
 ## OpenSpec Workflow
 
 For engine feature or architecture changes, propose under `openspec/changes/`, write spec deltas, design and tasks, then apply the change. Run `openspec validate --all --strict --no-interactive` and archive the change through OpenSpec after review.
