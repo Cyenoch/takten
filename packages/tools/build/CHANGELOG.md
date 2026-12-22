@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.6...@takten/build@0.1.0-alpha.7) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **render:** Narrow View by kind before using planar helpers. Custom RenderApi implementations must declare their spatial capability.
+
+### Features
+
+* **render:** add opt-in 3D rendering with Three.js and PixiJS ([e2816f2](https://github.com/Cyenoch/takten/commit/e2816f2e2220e25db262455369b33ed6c3945bd8))
+
+
+### Bug Fixes
+
+* preserve 3D scene startup and package metadata across release builds ([16516d7](https://github.com/Cyenoch/takten/commit/16516d774019cd671d9a39573b192a478611e8d3))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.5...@takten/build@0.1.0-alpha.6) (2026-12-22)
 
 
