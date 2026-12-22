@@ -151,7 +151,7 @@ export const makeDbSessionAuthority = (
   options: DbSessionAuthorityOptions,
 ): Effect.Effect<SessionAuthorityService, never, SqlClient.SqlClient | TaktenDbMeta> =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const sql = (yield* SqlClient.SqlClient).withoutTransforms();
     const meta = yield* TaktenDbMeta;
     const accessTtlMs = options.accessTokenTtlMs ?? 5 * 60 * 1_000;
     const refreshTtlMs = options.refreshTokenTtlMs ?? 30 * 24 * 60 * 60 * 1_000;

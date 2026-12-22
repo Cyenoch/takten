@@ -474,10 +474,16 @@ export function createSandboxServer<Rpcs extends Rpc.Any = never, E = never, R =
 
     const captureCheckpointInternal = (
       step: number,
-    ): Effect.Effect<{ readonly checkpoint: StoredCheckpoint; readonly deduplicated: boolean }> =>
+    ): Effect.Effect<
+      { readonly checkpoint: StoredCheckpoint; readonly deduplicated: boolean },
+      Error
+    > =>
       Effect.gen(function* () {
         const beforeCount = sqlite.serializeCount();
-        const captured = sqlite.capture();
+        const captured = yield* Effect.try({
+          try: () => sqlite.capture(),
+          catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+        });
         const afterCount = sqlite.serializeCount();
         const sqliteUnchanged = afterCount === beforeCount && currentSqliteBytes !== undefined;
         const sqliteBytes = sqliteUnchanged ? currentSqliteBytes! : captured;

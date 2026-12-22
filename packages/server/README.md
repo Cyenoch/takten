@@ -100,6 +100,10 @@ export const register = (name: string) =>
 
 Query execution failures carry `EffectDrizzleQueryError`. Both entry points export `drizzleSqlError` for `Effect.mapError(drizzleSqlError)` on individual queries when the store contract uses `SqlError`. Transaction control can itself fail with `SqlError`. Bound parameters are omitted from the Drizzle error's params field. A custom logger receives values, so restrict its output to safe fields. Keep codec and programming defects visible. Interruption propagates through Effect SQL. Cancellation of work already submitted to a remote database depends on the driver.
 
+Bun SQLite and PostgreSQL execute multi-statement batches atomically on the current connection. Inside an existing transaction, each batch uses a savepoint. To recover from a statement failure and continue, wrap the fallible operation in a nested transaction and handle the failure outside that savepoint. Catching it inside the aborted transaction leaves PostgreSQL unable to commit. Takten reports the rollback as a `SqlError` and discards `afterCommit` callbacks.
+
+For partial profile changes, pass only supplied fields to Drizzle `.set()` or Effect SQL `sql.update()`. Use one `UPDATE ... RETURNING` statement. Omit unchanged fields and bind `null` to clear a nullable field. Engine queries use physical names even when applications configure name transforms.
+
 D1 rejects interactive Drizzle transactions before the callback runs. Use a single conditional statement for dependent updates. For a fixed set of operations, import `d1Batch` from the SQLite entry point and run it under the same D1 layer.
 
 ```ts
@@ -112,9 +116,23 @@ yield *
 
 The optional second argument binds named placeholders across the batch. Each result contains raw rows keyed by database column names. Use separate typed selects for mapped results or duplicate join column names. A failed statement rolls back the entire D1 batch. Local serialization with `sql.withTransaction` on D1 cannot roll back earlier statements.
 
+### Publishing objects and business records
+
+Pass `insertBusinessPointer: { table: "posters", values: { id, player_id: playerId, object_key: id } }` to `putStream` or `commitUploadWithBusinessPointerInTx`. Use trusted physical table and column names and bind the row values. The server claims a verification lease, checks the immutable bytes and publishes the object and row together. A rejected or skipped insert preserves the previous object. On D1, the business row is inserted first. Use a deferred foreign key if it references the new logical object.
+
+After checking ownership, call ``deleteLogicalObject(id, { table: "posters", where: sql`object_key = ${id} AND player_id = ${playerId}` })`` to remove the pointer alongside the tombstone. On Bun SQLite and PostgreSQL, `updateBusinessPointer` can run arbitrary Effect SQL within the publishing transaction. D1 rejects this callback before claiming the attempt. Match a unique business row. A skipped delete returns `false` and leaves the object active.
+
+Use a dedicated `objects/` prefix per database. Cleanup removes expired uploads and unindexed objects after the grace period. Failed multipart aborts retain their upload ID for the next sweep. Run `startStorageSweepersScoped()` in the Bun server scope or run `runMultipartSweepOnce` and `runObjectOrphanSweepOnce` in a Worker [scheduled handler](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/) with a Cron Trigger. For a scheduled Worker, set `singlePage: true` on both passes and persist the object scan’s `nextStartAfter` as the next invocation’s `startAfter`. Clear the cursor at the end of the prefix. Size the pages for the [D1 invocation budget](https://developers.cloudflare.com/d1/platform/limits/).
+
+### Leases and editor checkpoints
+
+A pending idempotency lease belongs to one execution. Completion after its deadline or after signed-key retention expires fails with `IdempotencyLeaseLostError`. Keep external effects independently idempotent. Permanent keys retain their archival tombstones.
+
+Capture and restore editor checkpoints between SQLite transactions. Both operations fail while a transaction is open. For portable write results, use `.returning()`. The editor snapshot driver exposes the SQLite change count and last inserted row ID on plain writes. Driver-specific command tags vary by runtime.
+
 ### Generate and apply migrations
 
-Takten owns the ordered SQL history and checksums. Drizzle Kit can generate candidate SQL offline. Install it locally so the CLI resolves the project's ORM.
+Takten owns the ordered SQL history and checksums. Build and runtime share the scanner and checksum algorithm. Each dialect branch must contain executable statements. Leave transaction control and isolation settings to the migrator. Concurrent D1 starters accept a competing migration only after verifying the complete ordered history. Drizzle Kit can generate candidate SQL offline. Install it locally so the CLI resolves the project's ORM.
 
 ```sh
 bun add --dev drizzle-kit@1.0.0-rc.6 --exact

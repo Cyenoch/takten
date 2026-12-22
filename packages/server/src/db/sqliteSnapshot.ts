@@ -121,31 +121,13 @@ function makeLazyQuery(
     }
     const db = getDb();
     const bindings = (params ?? []) as ReadonlyArray<SQLQueryBindings>;
-    if (bindings.length === 0) {
-      if (sqlText.trim().length === 0) {
-        return [];
-      }
-      const stmt = db.prepare(sqlText);
-      let hasResultCols = false;
-      try {
-        hasResultCols = stmt.columnNames.length > 0;
-        if (hasResultCols) {
-          return stmt.all();
-        }
-      } finally {
-        stmt.finalize();
-      }
-      db.run(sqlText);
-      return [];
-    }
-
+    if (!sqlText.trim()) return [];
     const stmt = db.prepare(sqlText);
     try {
-      if (stmt.columnNames.length > 0) {
-        return stmt.all(...bindings);
-      }
-      stmt.run(...bindings);
-      return [];
+      if (stmt.reader) return stmt.all(...bindings);
+      // Database.run accepts unbound scripts containing multiple statements.
+      const result = bindings.length ? stmt.run(...bindings) : db.run(sqlText);
+      return Object.assign([], { count: result.changes, lastInsertRowid: result.lastInsertRowid });
     } finally {
       stmt.finalize();
     }
@@ -202,9 +184,18 @@ export function createMemorySqliteSnapshotController(
     }
   };
 
+  const assertIdle = (): void => {
+    assertOpen();
+    if (currentDb.inTransaction) {
+      throw new Error(
+        "[server/db/sqliteSnapshot] Cannot capture or restore during an open transaction",
+      );
+    }
+  };
+
   const controller: SqliteSnapshotControllerService = {
     capture(): Uint8Array {
-      assertOpen();
+      assertIdle();
       const fp = readDbFingerprint(currentDb);
       if (
         lastCapturedBytes !== undefined &&
@@ -223,7 +214,7 @@ export function createMemorySqliteSnapshotController(
     },
 
     restore(bytes: Uint8Array): void {
-      assertOpen();
+      assertIdle();
       if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
         throw new Error(
           "[server/db/sqliteSnapshot] restore requires a non-empty Uint8Array SQLite snapshot",

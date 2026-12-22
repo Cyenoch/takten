@@ -30,7 +30,13 @@ import {
 } from "../db/ledger";
 import { TaktenDbMeta } from "../db/meta";
 import { type MigrationDefinition, runMigrations } from "../db/migrator";
-import { putStream, storageMigration } from "../storage/repository";
+import {
+  commitUploadWithBusinessPointerInTx,
+  deleteLogicalObject,
+  putStream,
+  storageMigration,
+} from "../storage/repository";
+import { runMultipartSweepOnce } from "../storage/sweepers";
 import { S3StorageDriver, StorageError } from "../storage/s3Contract";
 import { d1SqlClientLayer, kvCacheLayer, r2StorageDriverLayer } from "./storage";
 import type {
@@ -356,6 +362,31 @@ const accountSavesMigration: MigrationDefinition = {
 };
 
 describe("@takten/server/cloudflare D1, R2, and KV storage adapters", () => {
+  test("D1 accepts an identical migration committed between discovery and the batch", async () => {
+    const { db, close } = createMockD1Database();
+    const migrations = [idempotencyMigration];
+    let applied: readonly number[] | undefined;
+    const competing = d1SqlClientLayer({
+      ...db,
+      async batch<T>(statements: ReadonlyArray<CfD1PreparedStatement>) {
+        const first = await Effect.runPromise(
+          runMigrations(migrations).pipe(Effect.provide(d1SqlClientLayer(db))),
+        );
+        applied = first.appliedVersions;
+        return db.batch<T>(statements);
+      },
+    });
+    try {
+      const result = await Effect.runPromise(
+        runMigrations(migrations).pipe(Effect.provide(competing)),
+      );
+      expect(applied).toEqual([1]);
+      expect(result).toEqual({ appliedVersions: [], totalVersions: 1 });
+    } finally {
+      close();
+    }
+  });
+
   test("D1 executes Drizzle batches atomically and rejects interactive transactions before the callback", async () => {
     const { db: binding, close } = createMockD1Database();
     const players = sqliteTable("players", {
@@ -581,7 +612,7 @@ describe("@takten/server/cloudflare D1, R2, and KV storage adapters", () => {
           expect(Exit.isFailure(afterDeleteHead)).toBe(true);
 
           // Full repository putStream multipart upload backed by D1 + R2!
-          const committed = yield* putStream({
+          const upload = {
             ownerScope: "plr_1",
             logicalObjectId: "replay_001",
             contentType: "application/octet-stream",
@@ -591,11 +622,107 @@ describe("@takten/server/cloudflare D1, R2, and KV storage adapters", () => {
               new Uint8Array([1, 2, 3, 4, 5]),
               new Uint8Array([6, 7, 8, 9, 10]),
             ]),
-          });
+          };
+          yield* sql`CREATE TABLE replays (id TEXT PRIMARY KEY ON CONFLICT IGNORE, name TEXT NOT NULL)`;
+          const pointer = {
+            table: "replays",
+            values: { id: upload.logicalObjectId, name: "first" },
+          };
+          const committed = yield* putStream({ ...upload, insertBusinessPointer: pointer });
           expect(committed.byteLength).toBe(10);
           expect(committed.objectLeaseEpoch).toBe(1n);
+          expect(yield* sql`SELECT name FROM replays`).toEqual([{ name: "first" }]);
+
+          yield* sql`CREATE TRIGGER ignore_replay BEFORE INSERT ON replays BEGIN SELECT RAISE(IGNORE); END`;
+          yield* Effect.flip(putStream({ ...upload, insertBusinessPointer: pointer }));
+          yield* sql`DROP TRIGGER ignore_replay`;
+          const duplicate = yield* Effect.flip(
+            putStream({ ...upload, insertBusinessPointer: pointer }),
+          );
+          expect(duplicate._tag).toBe("SqlError");
+          expect(
+            yield* sql`SELECT current_attempt_id FROM takten_objects WHERE state = 'active'`,
+          ).toEqual([{ current_attempt_id: committed.attemptId }]);
+          expect(
+            yield* sql`SELECT attempt_id FROM takten_uploads WHERE state = 'committed'`,
+          ).toEqual([{ attempt_id: committed.attemptId }]);
+
+          const unsupported = yield* Effect.flip(
+            commitUploadWithBusinessPointerInTx({
+              attemptId: committed.attemptId,
+              updateBusinessPointer: () => Effect.die("unexpected callback"),
+            }),
+          );
+          expect(unsupported.message).toContain("interactive");
+          const replacement = yield* putStream(upload);
+          expect(replacement.objectLeaseEpoch).toBe(2n);
+          const remove = { table: "replays", where: sql`id = ${upload.logicalObjectId}` };
+          const wrongOwner = { table: "replays", where: sql`id = 'someone-else'` };
+          expect(yield* deleteLogicalObject(upload.logicalObjectId, wrongOwner)).toBe(false);
+          yield* sql`CREATE TRIGGER ignore_delete BEFORE DELETE ON replays BEGIN SELECT RAISE(IGNORE); END`;
+          expect(yield* deleteLogicalObject(upload.logicalObjectId, remove)).toBe(false);
+          yield* sql`DROP TRIGGER ignore_delete`;
+          yield* sql`CREATE TRIGGER keep_replay BEFORE DELETE ON replays BEGIN SELECT RAISE(ABORT, 'keep'); END`;
+          yield* Effect.flip(deleteLogicalObject(upload.logicalObjectId, remove));
+          expect(yield* sql`SELECT state FROM takten_objects`).toEqual([{ state: "active" }]);
+          expect(
+            yield* sql`SELECT attempt_id FROM takten_uploads WHERE state = 'committed'`,
+          ).toEqual([{ attempt_id: replacement.attemptId }]);
+          yield* sql`DROP TRIGGER keep_replay`;
+          expect(yield* deleteLogicalObject(upload.logicalObjectId, remove)).toBe(true);
+          expect(yield* sql`SELECT * FROM replays`).toEqual([]);
+          yield* Effect.flip(putStream({ ...upload, insertBusinessPointer: pointer }));
+          expect(yield* sql`SELECT * FROM replays`).toEqual([]);
+          expect(yield* sql`SELECT state FROM takten_objects`).toEqual([{ state: "deleted" }]);
         }).pipe(Effect.provide(fullLayer)),
       );
+    } finally {
+      close();
+    }
+  });
+
+  test("a fresh Worker can finish a failed R2 multipart abort from its durable intent", async () => {
+    const { db, close } = createMockD1Database();
+    const bucket = createMockR2Bucket();
+    let aborts = 0;
+    const resume = bucket.resumeMultipartUpload.bind(bucket);
+    const shared = {
+      ...bucket,
+      resumeMultipartUpload(key: string, uploadId: string) {
+        const upload = resume(key, uploadId);
+        return {
+          ...upload,
+          async abort() {
+            aborts++;
+            if (aborts === 1) throw new Error("temporary R2 outage");
+            return upload.abort();
+          },
+        };
+      },
+    };
+    const worker = () => Layer.merge(d1SqlClientLayer(db), r2StorageDriverLayer(shared));
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* runMigrations([storageMigration]);
+          const failure = yield* Effect.flip(
+            putStream({
+              ownerScope: "p1",
+              logicalObjectId: "too_large",
+              contentType: "image/png",
+              maxBytes: 1,
+              stream: Stream.make(new Uint8Array(2)),
+            }),
+          );
+          expect(failure).toMatchObject({ reason: "SIZE_EXCEEDED" });
+        }).pipe(Effect.provide(worker())),
+      );
+      const swept = await Effect.runPromise(runMultipartSweepOnce().pipe(Effect.provide(worker())));
+      expect(swept.dbAbortedIntents).toBe(1);
+      expect(aborts).toBe(2);
+      expect(
+        await db.prepare("SELECT state FROM takten_multipart_intents").first<string>("state"),
+      ).toBe("aborted");
     } finally {
       close();
     }

@@ -117,21 +117,27 @@ describe("Sandbox server: epoch-first rollback, lazy checkpoints & InspectStep",
                     events.push("finalizer:settled");
                   }),
                 );
-                events.push("slow:started");
-                yield* Deferred.done(slowStarted, Exit.void);
-                yield* Deferred.await(releaseSlow);
-                // Must NEVER reach here after RestoreCheckpoint interrupts epoch < nextEpoch!
-                events.push("slow:committed-after-wait");
-                yield* postTransfer({
-                  idempotencyKey: `slow-${id}`,
-                  currency: "coins",
-                  kind: "stale_write",
-                  legs: [
-                    { accountId: "treasury", amount: -BigInt(amount) },
-                    { accountId: "player:1", amount: BigInt(amount) },
-                  ],
-                });
-                return { written: true };
+                const sql = yield* SqlClient.SqlClient;
+                return yield* sql.withTransaction(
+                  Effect.gen(function* () {
+                    yield* sql`CREATE TABLE tentative (id INTEGER)`;
+                    events.push("slow:started");
+                    yield* Deferred.done(slowStarted, Exit.void);
+                    yield* Deferred.await(releaseSlow);
+                    // Must NEVER reach here after RestoreCheckpoint interrupts epoch < nextEpoch!
+                    events.push("slow:committed-after-wait");
+                    yield* postTransfer({
+                      idempotencyKey: `slow-${id}`,
+                      currency: "coins",
+                      kind: "stale_write",
+                      legs: [
+                        { accountId: "treasury", amount: -BigInt(amount) },
+                        { accountId: "player:1", amount: BigInt(amount) },
+                      ],
+                    });
+                    return { written: true };
+                  }),
+                );
               }),
             );
           }).pipe(Effect.orDie),
@@ -205,6 +211,11 @@ describe("Sandbox server: epoch-first rollback, lazy checkpoints & InspectStep",
       );
       await Effect.runPromise(Deferred.await(slowStarted));
       expect(server.activeInFlightCount()).toBe(1);
+
+      const busy = await Effect.runPromise(
+        Effect.flip(server.control({ _tag: "CaptureCheckpoint", step: 81, epoch: 1 })),
+      );
+      expect(busy.message).toContain("transaction");
 
       // Nonlinear seek back to cp20 with nextEpoch = 2 -> Step 1 interrupts slow fiber & awaits finalizer BEFORE Step 2 restores DB!
       await Effect.runPromise(

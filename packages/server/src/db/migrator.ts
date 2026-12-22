@@ -1,27 +1,18 @@
 import { Effect, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { sha256Hex } from "../crypto";
 import { TaktenDbMeta, dbNowMsFragment } from "./meta";
 import type { DbDialect } from "./classifyError";
 import { decodePgPositiveSafeIntMs } from "./int8";
 import {
+  type MigrationDefinition,
   type MigrationDialect,
+  computeMigrationChecksum,
   MigrationSyntaxError,
   scanAndSplitSqlMigration,
 } from "./sqlScanner";
 
-export interface MigrationDefinition {
-  readonly version: number;
-  readonly name: string;
-  readonly sql:
-    | string
-    | {
-        readonly pg: string;
-        readonly sqlite: string;
-      };
-  readonly dialect?: MigrationDialect;
-}
+export type { MigrationDefinition } from "./sqlScanner";
 
 export class MigrationTamperedError extends Schema.TaggedError<MigrationTamperedError>()(
   "MigrationTamperedError",
@@ -76,10 +67,6 @@ export interface MigrationRunResult {
 // Fixed deterministic int8 key for PostgreSQL advisory lock ('TAKT_MIG').
 const PG_MIGRATION_ADVISORY_LOCK_KEY = 6_072_886_718_259_544_391n;
 
-function normalizeLineEndings(s: string): string {
-  return s.replace(/\r\n/g, "\n").trim();
-}
-
 /**
  * Composes subsystem `MigrationDefinition` items into a contiguous `1..N` sequence
  * preserving deterministic declaration order.
@@ -99,14 +86,6 @@ export function composeMigrations(
     ...m,
     version: idx + 1,
   }));
-}
-
-export function computeMigrationChecksum(migration: MigrationDefinition): string {
-  const body =
-    typeof migration.sql === "string"
-      ? `portable:\n${normalizeLineEndings(migration.sql)}`
-      : `pg:\n${normalizeLineEndings(migration.sql.pg)}\n---\nsqlite:\n${normalizeLineEndings(migration.sql.sqlite)}`;
-  return sha256Hex(`v${migration.version}:${migration.name}\n${body}`);
 }
 
 interface PreparedMigration {
@@ -172,14 +151,6 @@ function prepareMigrationsForDialect(
           statements = activeDialect === "pg" ? pgStatements : sqliteStatements;
         }
 
-        if (statements.length === 0) {
-          throw new MigrationSyntaxError({
-            version: m.version,
-            name: m.name,
-            reason: "Migration contains zero executable SQL statements",
-          });
-        }
-
         prepared.push({
           version: m.version,
           name: m.name,
@@ -220,7 +191,7 @@ interface ChecksumRow {
 export const runMigrations = Effect.fn("TaktenDb.runMigrations")(function* (
   migrations: ReadonlyArray<MigrationDefinition>,
 ): Effect.fn.Return<MigrationRunResult, MigrationError, SqlClient.SqlClient | TaktenDbMeta> {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
   const prepared = yield* prepareMigrationsForDialect(migrations, meta.dialect);
 
@@ -239,105 +210,74 @@ export const runMigrations = Effect.fn("TaktenDb.runMigrations")(function* (
         )
       `);
 
-      const existingRows = yield* sql<ChecksumRow>`
-        SELECT version, name, checksum, applied_at_ms
-        FROM takten_migration_checksums
-        ORDER BY version ASC
-      `;
+      const readHistory = Effect.gen(function* () {
+        const rows = yield* sql<ChecksumRow>`
+          SELECT version, name, checksum, applied_at_ms
+          FROM takten_migration_checksums
+          ORDER BY version ASC
+        `;
 
-      if (existingRows.length > prepared.length) {
-        return yield* new MigrationBadStateError({
-          detail: `Database has ${existingRows.length} applied migrations, binary only knows ${prepared.length}`,
-        });
-      }
-
-      for (let i = 0; i < existingRows.length; i += 1) {
-        const row = existingRows[i]!;
-        const expected = prepared[i]!;
-        const rowVersion = decodePgPositiveSafeIntMs(row.version, "version");
-        // Also validate applied_at_ms is a valid positive timestamp
-        decodePgPositiveSafeIntMs(row.applied_at_ms, "applied_at_ms");
-
-        if (rowVersion !== expected.version) {
-          return yield* new MigrationGapError({
-            expectedVersion: expected.version,
-            actualVersion: rowVersion,
-            detail: "Applied migration table has missing or out-of-order version rows",
+        if (rows.length > prepared.length) {
+          return yield* new MigrationBadStateError({
+            detail: `Database has ${rows.length} applied migrations, binary only knows ${prepared.length}`,
           });
         }
-        if (row.checksum !== expected.checksum || row.name !== expected.name) {
-          return yield* new MigrationTamperedError({
-            version: expected.version,
-            name: expected.name,
-            expectedChecksum: expected.checksum,
-            actualChecksum: `${row.name}:${row.checksum}`,
-          });
-        }
-      }
 
-      const appliedVersions: Array<number> = [];
-      if (!meta.supportsInteractiveTransactions) {
-        if (existingRows.length < prepared.length) {
-          const batchStatements: Array<ReturnType<typeof sql.unsafe>> = [];
-          for (let i = existingRows.length; i < prepared.length; i += 1) {
-            const m = prepared[i]!;
-            for (const stmtText of m.statements) {
-              batchStatements.push(sql.unsafe(stmtText));
-            }
-            batchStatements.push(
-              sql`
-                INSERT INTO takten_migration_checksums (version, name, checksum, applied_at_ms)
-                VALUES (${m.version}, ${m.name}, ${m.checksum}, ${dbNowMsFragment(sql, meta)})
-              `,
-            );
-            appliedVersions.push(m.version);
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i]!;
+          const expected = prepared[i]!;
+          const rowVersion = decodePgPositiveSafeIntMs(row.version, "version");
+          // Also validate applied_at_ms is a valid positive timestamp
+          decodePgPositiveSafeIntMs(row.applied_at_ms, "applied_at_ms");
+
+          if (rowVersion !== expected.version) {
+            return yield* new MigrationGapError({
+              expectedVersion: expected.version,
+              actualVersion: rowVersion,
+              detail: "Applied migration table has missing or out-of-order version rows",
+            });
           }
-          // Execute all pending DDL + checksum inserts in one atomic D1 db.batch([...]) transaction
-          // so any mid-migration failure rolls back completely instead of leaving half-applied DDL.
-          yield* sql.batch(batchStatements);
-        }
-      } else {
-        for (let i = existingRows.length; i < prepared.length; i += 1) {
-          const m = prepared[i]!;
-          for (const stmtText of m.statements) {
-            yield* sql.unsafe(stmtText);
+          if (row.checksum !== expected.checksum || row.name !== expected.name) {
+            return yield* new MigrationTamperedError({
+              version: expected.version,
+              name: expected.name,
+              expectedChecksum: expected.checksum,
+              actualChecksum: `${row.name}:${row.checksum}`,
+            });
           }
-          yield* sql`
-            INSERT INTO takten_migration_checksums (version, name, checksum, applied_at_ms)
-            VALUES (${m.version}, ${m.name}, ${m.checksum}, ${dbNowMsFragment(sql, meta)})
-          `;
-          appliedVersions.push(m.version);
         }
+
+        return rows.length;
+      });
+      const appliedCount = yield* readHistory;
+      const pending = prepared.slice(appliedCount);
+      if (!pending.length) return { appliedVersions: [], totalVersions: appliedCount };
+      const statements = pending.flatMap((migration) => [
+        ...migration.statements.map((text) => sql.unsafe(text)),
+        sql`
+          INSERT INTO takten_migration_checksums (version, name, checksum, applied_at_ms)
+          VALUES (${migration.version}, ${migration.name}, ${migration.checksum}, ${dbNowMsFragment(sql, meta)})
+        `,
+      ]);
+      const batch = yield* Effect.result(sql.batch(statements));
+      if (batch._tag === "Failure") {
+        // Another D1 isolate may have won after our read. Never replay pending DDL.
+        if (meta.supportsInteractiveTransactions || (yield* readHistory) !== prepared.length) {
+          return yield* batch.failure;
+        }
+        return { appliedVersions: [], totalVersions: prepared.length };
       }
 
       // Post-check alignment before COMMIT
-      const finalRows = yield* sql<ChecksumRow>`
-        SELECT version, name, checksum, applied_at_ms
-        FROM takten_migration_checksums
-        ORDER BY version ASC
-      `;
-      if (finalRows.length !== prepared.length) {
+      const finalCount = yield* readHistory;
+      if (finalCount !== prepared.length) {
         return yield* new MigrationBadStateError({
-          detail: `Post-migration count mismatch: expected ${prepared.length}, got ${finalRows.length}`,
+          detail: `Post-migration count mismatch: expected ${prepared.length}, got ${finalCount}`,
         });
-      }
-      for (let i = 0; i < prepared.length; i += 1) {
-        const row = finalRows[i]!;
-        const expected = prepared[i]!;
-        const rowVersion = decodePgPositiveSafeIntMs(row.version, "version");
-        if (
-          rowVersion !== expected.version ||
-          row.checksum !== expected.checksum ||
-          row.name !== expected.name
-        ) {
-          return yield* new MigrationBadStateError({
-            detail: `Post-migration verification failed at version ${expected.version}`,
-          });
-        }
       }
 
       return {
-        appliedVersions,
+        appliedVersions: pending.map((migration) => migration.version),
         totalVersions: prepared.length,
       };
     }),

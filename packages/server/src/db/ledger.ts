@@ -232,7 +232,7 @@ export interface CreateLedgerAccountInput {
 export const createLedgerAccount = Effect.fn("TaktenLedger.createAccount")(function* (
   input: CreateLedgerAccountInput,
 ): Effect.fn.Return<void, LedgerError, SqlClient.SqlClient | TaktenDbMeta> {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
   const allowNeg = input.allowNegative === true ? 1 : 0;
   const initialBalance = input.initialBalance ?? 0n;
@@ -464,7 +464,7 @@ export const postTransfer = Effect.fn("TaktenLedger.postTransfer")(function* (
   }
   yield* validateTransferLegs(input.legs);
 
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
 
   if (!meta.supportsInteractiveTransactions) {
@@ -600,7 +600,7 @@ export const getAccountBalance = Effect.fn("TaktenLedger.getAccountBalance")(fun
   LedgerError,
   SqlClient.SqlClient
 > {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const rows = yield* sql<{
     readonly currency: string;
     readonly balance: unknown;
@@ -648,7 +648,7 @@ export const settleMatch = Effect.fn("TaktenLedger.settleMatch")(function* (
   if (input.matchId.trim().length === 0) {
     return yield* new LedgerValidationError({ detail: "matchId must be non-empty" });
   }
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
 
   if (!meta.supportsInteractiveTransactions) {

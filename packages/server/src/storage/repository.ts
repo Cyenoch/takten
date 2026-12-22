@@ -1,13 +1,10 @@
+import { logger } from "@takten/log";
 import { Effect, Exit, Stream } from "effect";
-import { SqlClient, SqlError } from "effect/sql";
+import { SqlClient, SqlError, type Statement } from "effect/sql";
 
 import { bytesToHex, randomBytes } from "../crypto";
-import { TaktenDbMeta, selectDbNowMs } from "../db/meta";
-import {
-  decodePgNonNegSafeIntMs,
-  decodePgPositiveBigInt,
-  decodePgPositiveSafeIntMs,
-} from "../db/int8";
+import { TaktenDbMeta, dbNowMsFragment, selectDbNowMs } from "../db/meta";
+import { decodePgNonNegSafeIntMs, decodePgPositiveBigInt } from "../db/int8";
 import type { MigrationDefinition } from "../db/migrator";
 import { assertPositivePgBigInt } from "../u64Codec";
 import {
@@ -16,6 +13,8 @@ import {
   StorageError,
   buildImmutableAttemptObjectKey,
 } from "./s3Contract";
+
+const log = logger("server");
 
 export const storageMigration: MigrationDefinition = {
   version: 1,
@@ -168,7 +167,7 @@ export const issueUpload = Effect.fn("TaktenStorage.issueUpload")(function* (
           }),
   });
 
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
   const driver = yield* S3StorageDriver;
   const expiresInMs = input.expiresInMs ?? 15 * 60 * 1_000;
@@ -225,6 +224,12 @@ export const issueUpload = Effect.fn("TaktenStorage.issueUpload")(function* (
   };
 });
 
+/** A single row inserted only when publication wins its lease. */
+export interface BusinessPointerInsert {
+  readonly table: string;
+  readonly values: Readonly<Record<string, unknown>>;
+}
+
 /**
  * Verifies an uploaded S3 object (`HeadObject`) and atomically promotes BOTH `takten_uploads`
  * (Statement 3A) and `takten_objects` (Statement 3B) PLUS an optional caller business-table
@@ -233,6 +238,7 @@ export const issueUpload = Effect.fn("TaktenStorage.issueUpload")(function* (
 export const commitUploadWithBusinessPointerInTx = <R = never, E = never>(input: {
   readonly attemptId: string;
   readonly verifyLeaseMs?: number;
+  readonly insertBusinessPointer?: BusinessPointerInsert;
   readonly updateBusinessPointer?: (
     sql: SqlClient.SqlClient,
     committed: CommittedObjectMetadata,
@@ -243,280 +249,198 @@ export const commitUploadWithBusinessPointerInTx = <R = never, E = never>(input:
   R | SqlClient.SqlClient | TaktenDbMeta | S3StorageDriver
 > =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const client = yield* SqlClient.SqlClient;
+    const sql = client.withoutTransforms();
     const meta = yield* TaktenDbMeta;
     const driver = yield* S3StorageDriver;
     const verifyLeaseMs = input.verifyLeaseMs ?? 15_000;
+    if (input.updateBusinessPointer && !meta.supportsInteractiveTransactions) {
+      return yield* new StorageError({
+        operation: "commitUpload",
+        reason: "UNSUPPORTED_TRANSACTION",
+        detail:
+          "Business callbacks require interactive transactions. Use insertBusinessPointer on D1.",
+      });
+    }
 
     // Phase 1: Claim `verifying` lease in DB
-    const claim = yield* sql.withTransaction(
-      Effect.gen(function* () {
-        const lockClause = meta.dialect === "pg" ? sql.unsafe(" FOR UPDATE") : sql.unsafe("");
-        const rows = yield* sql<{
-          readonly logical_object_id: string;
-          readonly owner_scope: string;
-          readonly s3_key: string;
-          readonly state: string;
-          readonly lease_epoch: unknown;
-          readonly expected_bytes: unknown;
-          readonly max_bytes: unknown;
-          readonly content_type: string;
-          readonly expires_at_ms: unknown;
-          readonly verify_deadline_ms: unknown;
-        }>`
-          SELECT logical_object_id, owner_scope, s3_key, state, lease_epoch,
-                 expected_bytes, max_bytes, content_type, expires_at_ms, verify_deadline_ms
-          FROM takten_uploads
-          WHERE attempt_id = ${input.attemptId}${lockClause}
-        `;
-        const row = rows[0];
-        if (!row) {
-          return yield* new StorageError({
-            operation: "commitUpload",
-            reason: "NOT_FOUND",
-            detail: `Upload attempt "${input.attemptId}" not found`,
-          });
-        }
-
-        const nowMs = yield* selectDbNowMs(sql, meta);
-        const curEpoch = decodePgPositiveBigInt(row.lease_epoch, "lease_epoch");
-        const expiresAtMs = decodePgPositiveSafeIntMs(row.expires_at_ms, "expires_at_ms");
-
-        if (row.state === "issued") {
-          if (nowMs >= expiresAtMs) {
-            return yield* new StorageError({
-              operation: "commitUpload",
-              reason: "LEASE_CONFLICT",
-              detail: `Upload attempt "${input.attemptId}" has expired`,
-            });
-          }
-        } else if (row.state === "verifying") {
-          const vDeadline = decodePgPositiveSafeIntMs(row.verify_deadline_ms, "verify_deadline_ms");
-          if (nowMs < vDeadline) {
-            return yield* new StorageError({
-              operation: "commitUpload",
-              reason: "LEASE_CONFLICT",
-              detail: `Upload attempt "${input.attemptId}" is currently being verified by another worker`,
-            });
-          }
-        } else {
-          return yield* new StorageError({
-            operation: "commitUpload",
-            reason: "LEASE_CONFLICT",
-            detail: `Upload attempt "${input.attemptId}" cannot commit from state="${row.state}"`,
-          });
-        }
-
-        const nextEpoch = assertPositivePgBigInt(curEpoch + 1n, "lease_epoch");
-        const verifyDeadlineMs = nowMs + verifyLeaseMs;
-
-        yield* sql`
-          UPDATE takten_uploads
-          SET state = 'verifying',
-              lease_epoch = ${nextEpoch},
-              verify_deadline_ms = ${verifyDeadlineMs},
-              updated_at_ms = ${nowMs}
-          WHERE attempt_id = ${input.attemptId}
-            AND lease_epoch = ${curEpoch}
-        `;
-
-        return {
-          logicalObjectId: row.logical_object_id,
-          ownerScope: row.owner_scope,
-          s3Key: row.s3_key,
-          verifyEpoch: nextEpoch,
-          maxBytes: decodePgPositiveSafeIntMs(row.max_bytes, "max_bytes"),
-          expectedBytes:
-            row.expected_bytes !== null && row.expected_bytes !== undefined
-              ? decodePgNonNegSafeIntMs(row.expected_bytes, "expected_bytes")
-              : undefined,
-          contentType: row.content_type,
-        };
-      }),
-    );
+    const claimTime = dbNowMsFragment(sql, meta);
+    const [row] = yield* sql<{
+      readonly logical_object_id: string;
+      readonly owner_scope: string;
+      readonly s3_key: string;
+      readonly lease_epoch: unknown;
+      readonly expected_bytes: unknown;
+      readonly max_bytes: unknown;
+      readonly content_type: string;
+    }>`
+      UPDATE takten_uploads
+      SET state = 'verifying', lease_epoch = lease_epoch + 1,
+          verify_deadline_ms = ${claimTime} + ${verifyLeaseMs}, updated_at_ms = ${claimTime}
+      WHERE attempt_id = ${input.attemptId} AND (
+        (state = 'issued' AND expires_at_ms > ${claimTime}) OR
+        (state = 'verifying' AND verify_deadline_ms <= ${claimTime})
+      )
+      RETURNING logical_object_id, owner_scope, s3_key, lease_epoch, expected_bytes, max_bytes, content_type
+    `;
+    if (!row) {
+      const [attempt] =
+        yield* sql`SELECT state FROM takten_uploads WHERE attempt_id = ${input.attemptId}`;
+      return yield* new StorageError({
+        operation: "commitUpload",
+        reason: attempt ? "LEASE_CONFLICT" : "NOT_FOUND",
+        detail: attempt
+          ? `Upload attempt "${input.attemptId}" cannot claim verification from state="${attempt.state}"`
+          : `Upload attempt "${input.attemptId}" not found`,
+      });
+    }
+    const claim = {
+      logicalObjectId: row.logical_object_id,
+      ownerScope: row.owner_scope,
+      s3Key: row.s3_key,
+      verifyEpoch: decodePgPositiveBigInt(row.lease_epoch, "lease_epoch"),
+      maxBytes: decodePgNonNegSafeIntMs(row.max_bytes, "max_bytes"),
+      expectedBytes:
+        row.expected_bytes === null
+          ? undefined
+          : decodePgNonNegSafeIntMs(row.expected_bytes, "expected_bytes"),
+      contentType: row.content_type,
+    };
 
     // Phase 2: HeadObject verification on S3 outside DB lock
     const head = yield* driver.headObject(claim.s3Key);
-    if (head.byteLength > claim.maxBytes) {
-      // Condemn oversized object for orphan deletion
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
-          const nowMs = yield* selectDbNowMs(sql, meta);
-          yield* sql`
-            UPDATE takten_uploads
-            SET state = 'orphan_deleting',
-                lease_epoch = lease_epoch + 1,
-                verify_deadline_ms = NULL,
-                updated_at_ms = ${nowMs}
-            WHERE attempt_id = ${input.attemptId}
-              AND state = 'verifying'
-              AND lease_epoch = ${claim.verifyEpoch}
-          `;
-        }),
-      );
+    const oversized = head.byteLength > claim.maxBytes;
+    if (
+      oversized ||
+      (claim.expectedBytes !== undefined && head.byteLength !== claim.expectedBytes)
+    ) {
+      yield* sql`
+        UPDATE takten_uploads
+        SET state = 'orphan_deleting', lease_epoch = lease_epoch + 1,
+            verify_deadline_ms = NULL, updated_at_ms = ${dbNowMsFragment(sql, meta)}
+        WHERE attempt_id = ${input.attemptId}
+          AND state = 'verifying' AND lease_epoch = ${claim.verifyEpoch}
+      `;
       return yield* new StorageError({
         operation: "commitUpload",
-        reason: "SIZE_EXCEEDED",
-        detail: `Uploaded object size ${head.byteLength} exceeds maxBytes ${claim.maxBytes}`,
+        reason: oversized ? "SIZE_EXCEEDED" : "SIZE_MISMATCH",
+        detail: oversized
+          ? `Uploaded object size ${head.byteLength} exceeds maxBytes ${claim.maxBytes}`
+          : `Uploaded object size ${head.byteLength} !== expectedBytes ${claim.expectedBytes}`,
       });
     }
 
-    if (claim.expectedBytes !== undefined && head.byteLength !== claim.expectedBytes) {
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
-          const nowMs = yield* selectDbNowMs(sql, meta);
-          yield* sql`
-            UPDATE takten_uploads
-            SET state = 'orphan_deleting',
-                lease_epoch = lease_epoch + 1,
-                verify_deadline_ms = NULL,
-                updated_at_ms = ${nowMs}
-            WHERE attempt_id = ${input.attemptId}
-              AND state = 'verifying'
-              AND lease_epoch = ${claim.verifyEpoch}
-          `;
-        }),
-      );
-      return yield* new StorageError({
-        operation: "commitUpload",
-        reason: "SIZE_MISMATCH",
-        detail: `Uploaded object size ${head.byteLength} !== expectedBytes ${claim.expectedBytes}`,
-      });
-    }
-
-    // Phase 3: Atomic promotion in global lock order `takten_objects -> takten_uploads` + post-lock `db_now_ms()`
+    // Lock objects before uploads on PostgreSQL. SQLite and D1 serialize the
+    // entire write batch. Every dependent statement checks the winning epoch.
     return yield* sql.withTransaction(
       Effect.gen(function* () {
-        const lockClause = meta.dialect === "pg" ? sql.unsafe(" FOR UPDATE") : sql.unsafe("");
-
-        const objRows = yield* sql<{
-          readonly state: string;
-          readonly lease_epoch: unknown;
-          readonly current_attempt_id: string;
-        }>`
-          SELECT state, lease_epoch, current_attempt_id
-          FROM takten_objects
-          WHERE logical_object_id = ${claim.logicalObjectId}${lockClause}
+        const objectId = claim.logicalObjectId;
+        const attempt = input.attemptId;
+        const epoch = assertPositivePgBigInt(claim.verifyEpoch + 1n, "lease_epoch");
+        const existing =
+          meta.dialect === "pg"
+            ? yield* sql`SELECT logical_object_id FROM takten_objects WHERE logical_object_id = ${objectId} FOR UPDATE`
+            : undefined;
+        const now = dbNowMsFragment(sql, meta);
+        const pointer = input.insertBusinessPointer;
+        const eligible = sql`
+          attempt_id = ${attempt} AND state = 'verifying'
+          AND lease_epoch = ${claim.verifyEpoch} AND verify_deadline_ms > ${now}
+          AND NOT EXISTS (
+            SELECT 1 FROM takten_objects WHERE logical_object_id = ${objectId}
+              AND (state IN ('deleted', 'deleting') OR owner_scope <> ${claim.ownerScope})
+          )
         `;
-        const existingObj = objRows[0];
-
-        const uploadRows = yield* sql<{
-          readonly state: string;
-          readonly lease_epoch: unknown;
-          readonly verify_deadline_ms: unknown;
-        }>`
-          SELECT state, lease_epoch, verify_deadline_ms
-          FROM takten_uploads
-          WHERE attempt_id = ${input.attemptId}${lockClause}
-        `;
-        const lockedUpload = uploadRows[0];
-        const dbNowMs = yield* selectDbNowMs(sql, meta);
-
-        if (!lockedUpload || lockedUpload.state !== "verifying") {
-          return yield* new StorageError({
-            operation: "commitUpload",
-            reason: "LEASE_CONFLICT",
-            detail: `Upload "${input.attemptId}" is no longer in verifying state`,
-          });
+        // D1 serializes the batch. Check expiry once, at the first write, and
+        // advance only if that statement actually inserted the business row.
+        const beforePublish = [];
+        if (pointer && !meta.supportsInteractiveTransactions) {
+          const columns = Object.keys(pointer.values).map((name) => sql`${sql(name)}`);
+          const values = Object.values(pointer.values).map((value) => sql`${value}`);
+          beforePublish.push(sql`
+            INSERT OR ABORT INTO ${sql(pointer.table)} (${sql.csv(columns)})
+            SELECT ${sql.csv(values)} FROM takten_uploads WHERE ${eligible}
+          `);
         }
-        const lockedEpoch = decodePgPositiveBigInt(lockedUpload.lease_epoch, "lease_epoch");
-        const lockedDeadline = decodePgPositiveSafeIntMs(
-          lockedUpload.verify_deadline_ms,
-          "verify_deadline_ms",
-        );
-        if (lockedEpoch !== claim.verifyEpoch || dbNowMs >= lockedDeadline) {
-          return yield* new StorageError({
-            operation: "commitUpload",
-            reason: "LEASE_CONFLICT",
-            detail: `Verify lease expired or stolen before commit (epoch=${lockedEpoch}, dbNowMs=${dbNowMs})`,
-          });
-        }
-
-        if (existingObj?.state === "deleted" || existingObj?.state === "deleting") {
-          return yield* new StorageError({
-            operation: "commitUpload",
-            reason: "LEASE_CONFLICT",
-            detail: `Logical object "${claim.logicalObjectId}" was deleted before upload committed`,
-          });
-        }
-
-        // Statement 3(A): Transition takten_uploads -> 'committed' (verify_deadline_ms = NULL)
-        const nextUploadEpoch = assertPositivePgBigInt(lockedEpoch + 1n, "lease_epoch");
-        const updatedUpload = yield* sql<{ readonly attempt_id: string }>`
+        const canPublish = beforePublish.length
+          ? sql`attempt_id = ${attempt} AND changes() = 1`
+          : eligible;
+        const publish = sql`
           UPDATE takten_uploads
-          SET state = 'committed',
-              lease_epoch = ${nextUploadEpoch},
-              verify_deadline_ms = NULL,
-              etag = ${head.etag},
-              actual_bytes = ${head.byteLength},
-              updated_at_ms = ${dbNowMs}
-          WHERE attempt_id = ${input.attemptId}
-            AND state = 'verifying'
-            AND lease_epoch = ${claim.verifyEpoch}
-          RETURNING attempt_id
+          SET state = 'committed', lease_epoch = ${epoch}, verify_deadline_ms = NULL,
+              etag = ${head.etag}, actual_bytes = ${head.byteLength}, updated_at_ms = ${now}
+          WHERE ${canPublish}
         `;
-        if (updatedUpload.length === 0) {
+        const published = sql`EXISTS (
+          SELECT 1 FROM takten_uploads
+          WHERE attempt_id = ${attempt} AND state = 'committed' AND lease_epoch = ${epoch}
+        )`;
+        const retire = sql`
+          UPDATE takten_uploads
+          SET state = 'orphan_deleting', lease_epoch = lease_epoch + 1, updated_at_ms = ${now}
+          WHERE attempt_id = (
+            SELECT current_attempt_id FROM takten_objects WHERE logical_object_id = ${objectId}
+          ) AND state = 'committed' AND attempt_id <> ${attempt} AND ${published}
+        `;
+        // If two PostgreSQL writers both saw an absent row, the loser must
+        // roll back on the unique key instead of replacing an unlocked object.
+        const replace =
+          existing?.length === 0
+            ? sql``
+            : sql`
+          ON CONFLICT (logical_object_id) DO UPDATE SET
+            state = 'active', lease_epoch = takten_objects.lease_epoch + 1,
+            current_attempt_id = excluded.current_attempt_id, current_s3_key = excluded.current_s3_key,
+            etag = excluded.etag, byte_size = excluded.byte_size, content_type = excluded.content_type,
+            updated_at_ms = excluded.updated_at_ms
+        `;
+        const activate = sql<{ readonly lease_epoch: unknown }>`
+          INSERT INTO takten_objects (
+            logical_object_id, owner_scope, state, lease_epoch, current_attempt_id,
+            current_s3_key, etag, byte_size, content_type, created_at_ms, updated_at_ms
+          )
+          SELECT ${objectId}, ${claim.ownerScope}, 'active', 1, ${attempt},
+                 ${claim.s3Key}, ${head.etag}, ${head.byteLength}, ${claim.contentType}, ${now}, ${now}
+          WHERE ${published}
+          ${replace}
+          RETURNING lease_epoch
+        `;
+        const results = yield* sql.batch([...beforePublish, publish, retire, activate]);
+        const object = results.at(-1)![0];
+        if (!object) {
           return yield* new StorageError({
             operation: "commitUpload",
             reason: "LEASE_CONFLICT",
-            detail: "Failed CAS on takten_uploads -> committed",
+            detail: `Could not publish upload "${attempt}" with its verification lease and business pointer`,
           });
         }
-
-        // Statement 3(B): Upsert / CAS-promote takten_objects -> 'active' and mark superseded attempt for orphan sweep
-        let nextObjectEpoch = 1n;
-        if (existingObj === undefined) {
-          yield* sql`
-            INSERT INTO takten_objects (
-              logical_object_id, owner_scope, state, lease_epoch, current_attempt_id,
-              current_s3_key, etag, byte_size, content_type, created_at_ms, updated_at_ms
-            ) VALUES (
-              ${claim.logicalObjectId}, ${claim.ownerScope}, 'active', 1, ${input.attemptId},
-              ${claim.s3Key}, ${head.etag}, ${head.byteLength}, ${claim.contentType}, ${dbNowMs}, ${dbNowMs}
-            )
+        if (pointer && meta.supportsInteractiveTransactions) {
+          const insert = meta.dialect === "sqlite" ? sql`INSERT OR ABORT` : sql`INSERT`;
+          const inserted = yield* sql`
+            ${insert} INTO ${sql(pointer.table)} ${sql.insert(pointer.values)} RETURNING 1
           `;
-        } else {
-          const prevObjEpoch = decodePgPositiveBigInt(existingObj.lease_epoch, "lease_epoch");
-          nextObjectEpoch = assertPositivePgBigInt(prevObjEpoch + 1n, "lease_epoch");
-          if (existingObj.current_attempt_id !== input.attemptId) {
-            yield* sql`
-              UPDATE takten_uploads
-              SET state = 'orphan_deleting',
-                  lease_epoch = lease_epoch + 1,
-                  verify_deadline_ms = NULL,
-                  updated_at_ms = ${dbNowMs}
-              WHERE attempt_id = ${existingObj.current_attempt_id}
-                AND state = 'committed'
-            `;
+          if (!inserted.length) {
+            return yield* new StorageError({
+              operation: "commitUpload",
+              reason: "POINTER_CONFLICT",
+              detail: `Business table "${pointer.table}" skipped insertion for "${attempt}"`,
+            });
           }
-          yield* sql`
-            UPDATE takten_objects
-            SET state = 'active',
-                lease_epoch = ${nextObjectEpoch},
-                current_attempt_id = ${input.attemptId},
-                current_s3_key = ${claim.s3Key},
-                etag = ${head.etag},
-                byte_size = ${head.byteLength},
-                content_type = ${claim.contentType},
-                updated_at_ms = ${dbNowMs}
-            WHERE logical_object_id = ${claim.logicalObjectId}
-              AND lease_epoch = ${prevObjEpoch}
-          `;
         }
 
         const committed: CommittedObjectMetadata = {
-          logicalObjectId: claim.logicalObjectId,
+          logicalObjectId: objectId,
           ownerScope: claim.ownerScope,
-          attemptId: input.attemptId,
+          attemptId: attempt,
           s3Key: claim.s3Key,
           etag: head.etag,
           byteLength: head.byteLength,
           contentType: claim.contentType,
-          objectLeaseEpoch: nextObjectEpoch,
+          objectLeaseEpoch: decodePgPositiveBigInt(object.lease_epoch, "lease_epoch"),
         };
 
         if (input.updateBusinessPointer !== undefined) {
-          yield* input.updateBusinessPointer(sql, committed);
+          yield* input.updateBusinessPointer(client, committed);
         }
 
         return committed;
@@ -535,6 +459,7 @@ export interface PutStreamInput<E, R> {
   /** Minimum S3 multipart part size (default `5 MiB`; configurable smaller in tests). */
   readonly partSizeBytes?: number;
   readonly multipartLeaseMs?: number;
+  readonly insertBusinessPointer?: BusinessPointerInsert;
   readonly stream: Stream.Stream<Uint8Array, E, R>;
 }
 
@@ -544,7 +469,7 @@ const DEFAULT_PART_SIZE_BYTES = 5 * 1024 * 1024;
  * Controlled server-side streaming Multipart upload:
  * - Writes `takten_uploads` + `takten_multipart_intents(state='initiating')` BEFORE `CreateMultipartUpload`;
  * - Buffers chunks into `partSizeBytes` parts, strictly enforcing `maxBytes` BEFORE uploading excess data;
- * - Aborts the multipart upload on S3 AND transitions the DB intent to `'aborted'` on ANY error, size breach, or fiber interruption;
+ * - Retains an immediately eligible cleanup intent when a multipart abort fails;
  * - Atomically commits `takten_objects` + `takten_uploads` upon `CompleteMultipartUpload`.
  */
 export const putStream = <E, R>(
@@ -578,73 +503,77 @@ export const putStream = <E, R>(
               }),
       });
 
-      const sql = yield* SqlClient.SqlClient;
+      const sql = (yield* SqlClient.SqlClient).withoutTransforms();
       const meta = yield* TaktenDbMeta;
       const driver = yield* S3StorageDriver;
 
       // Record durable intent BEFORE calling S3 CreateMultipartUpload
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
-          const nowMs = yield* selectDbNowMs(sql, meta);
-          const deadlineMs = nowMs + multipartLeaseMs;
-          yield* sql`
-            INSERT INTO takten_uploads (
-              attempt_id, logical_object_id, owner_scope, s3_key, state, lease_epoch,
-              expected_bytes, max_bytes, content_type, expires_at_ms, verify_deadline_ms,
-              etag, actual_bytes, created_at_ms, updated_at_ms
-            ) VALUES (
-              ${attemptId}, ${input.logicalObjectId}, ${input.ownerScope}, ${s3Key}, 'issued', 1,
-              NULL, ${input.maxBytes}, ${input.contentType}, ${deadlineMs}, NULL,
-              NULL, NULL, ${nowMs}, ${nowMs}
-            )
-          `;
-          yield* sql`
-            INSERT INTO takten_multipart_intents (
-              intent_id, attempt_id, s3_key, s3_upload_id, state, lease_epoch,
-              deadline_at_ms, created_at_ms, updated_at_ms
-            ) VALUES (
-              ${intentId}, ${attemptId}, ${s3Key}, NULL, 'initiating', 1,
-              ${deadlineMs}, ${nowMs}, ${nowMs}
-            )
-          `;
-        }),
-      );
+      const nowMs = yield* selectDbNowMs(sql, meta);
+      const deadlineMs = nowMs + multipartLeaseMs;
+      yield* sql.batch([
+        sql`
+          INSERT INTO takten_uploads (
+            attempt_id, logical_object_id, owner_scope, s3_key, state, lease_epoch,
+            expected_bytes, max_bytes, content_type, expires_at_ms, verify_deadline_ms,
+            etag, actual_bytes, created_at_ms, updated_at_ms
+          ) VALUES (
+            ${attemptId}, ${input.logicalObjectId}, ${input.ownerScope}, ${s3Key}, 'issued', 1,
+            NULL, ${input.maxBytes}, ${input.contentType}, ${deadlineMs}, NULL,
+            NULL, NULL, ${nowMs}, ${nowMs}
+          )
+        `,
+        sql`
+          INSERT INTO takten_multipart_intents (
+            intent_id, attempt_id, s3_key, s3_upload_id, state, lease_epoch,
+            deadline_at_ms, created_at_ms, updated_at_ms
+          ) VALUES (
+            ${intentId}, ${attemptId}, ${s3Key}, NULL, 'initiating', 1,
+            ${deadlineMs}, ${nowMs}, ${nowMs}
+          )
+        `,
+      ]);
 
       let uploadId: string | undefined;
       let intentEpoch = 1n;
-      let completeAttempted = false;
+      let completion: "pending" | "completing" | "completed" = "pending";
 
       const abortAndCleanup = Effect.gen(function* () {
-        if (uploadId !== undefined) {
-          yield* Effect.ignore(driver.abortMultipartUpload({ key: s3Key, uploadId }));
+        let intentState = completion === "completed" ? "completed" : "aborted";
+        if (uploadId !== undefined && completion !== "completed") {
+          const aborted = yield* Effect.result(
+            driver.abortMultipartUpload({ key: s3Key, uploadId }),
+          );
+          if (aborted._tag === "Failure") {
+            intentState = "aborting";
+            log.warn("multipart abort deferred to sweeper", {
+              intentId,
+              reason: aborted.failure.reason,
+            });
+          }
         }
-        const postCleanupUploadState = completeAttempted ? "orphan_deleting" : "aborted";
-        yield* Effect.ignore(
-          sql.withTransaction(
-            Effect.gen(function* () {
-              const nowMs = yield* selectDbNowMs(sql, meta);
-              yield* sql`
-                UPDATE takten_multipart_intents
-                SET state = 'aborted',
-                    lease_epoch = ${intentEpoch + 1n},
-                    updated_at_ms = ${nowMs}
-                WHERE intent_id = ${intentId}
-                  AND state <> 'completed'
-                  AND lease_epoch = ${intentEpoch}
-              `;
-              yield* sql`
-                UPDATE takten_uploads
-                SET state = ${postCleanupUploadState},
-                    lease_epoch = lease_epoch + 1,
-                    verify_deadline_ms = NULL,
-                    updated_at_ms = ${nowMs}
-                WHERE attempt_id = ${attemptId}
-                  AND state IN ('issued', 'verifying')
-              `;
-            }),
-          ),
-        );
-      });
+        const uploadState = completion === "pending" ? "aborted" : "orphan_deleting";
+        const now = dbNowMsFragment(sql, meta);
+        yield* sql.batch([
+          sql`
+            UPDATE takten_uploads
+            SET state = ${uploadState}, lease_epoch = lease_epoch + 1,
+                verify_deadline_ms = NULL, updated_at_ms = ${now}
+            WHERE attempt_id = ${attemptId} AND state IN ('issued', 'verifying')
+          `,
+          sql`
+            UPDATE takten_multipart_intents
+            SET state = ${intentState}, s3_upload_id = ${uploadId ?? null},
+                lease_epoch = lease_epoch + 1, deadline_at_ms = ${now}, updated_at_ms = ${now}
+            WHERE intent_id = ${intentId} AND state <> 'completed' AND lease_epoch = ${intentEpoch}
+          `,
+        ]);
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            log.warn("could not record multipart cleanup", { intentId, reason: error.message });
+          }),
+        ),
+      );
 
       const uploadExit = yield* Effect.exit(
         restore(
@@ -655,31 +584,31 @@ export const putStream = <E, R>(
             });
             uploadId = created.uploadId;
 
-            const nextUploadingEpoch = assertPositivePgBigInt(intentEpoch + 1n, "lease_epoch");
-            yield* sql.withTransaction(
+            const advanceIntent = (from: "initiating" | "uploading" | "completing") =>
               Effect.gen(function* () {
-                const nowMs = yield* selectDbNowMs(sql, meta);
-                const updated = yield* sql<{ readonly intent_id: string }>`
+                const state = {
+                  initiating: "uploading",
+                  uploading: "completing",
+                  completing: "completed",
+                }[from];
+                const nextEpoch = assertPositivePgBigInt(intentEpoch + 1n, "lease_epoch");
+                const updated = yield* sql`
                   UPDATE takten_multipart_intents
-                  SET s3_upload_id = ${created.uploadId},
-                      state = 'uploading',
-                      lease_epoch = ${nextUploadingEpoch},
-                      updated_at_ms = ${nowMs}
-                  WHERE intent_id = ${intentId}
-                    AND state = 'initiating'
-                    AND lease_epoch = ${intentEpoch}
+                  SET s3_upload_id = ${created.uploadId}, state = ${state},
+                      lease_epoch = ${nextEpoch}, updated_at_ms = ${dbNowMsFragment(sql, meta)}
+                  WHERE intent_id = ${intentId} AND state = ${from} AND lease_epoch = ${intentEpoch}
                   RETURNING intent_id
                 `;
-                if (updated.length === 0) {
+                if (!updated.length) {
                   return yield* new StorageError({
                     operation: "putStream",
                     reason: "LEASE_CONFLICT",
-                    detail: "Multipart intent lease lost before uploading",
+                    detail: `Multipart intent lease lost while moving from ${from} to ${state}`,
                   });
                 }
-              }),
-            );
-            intentEpoch = nextUploadingEpoch;
+                intentEpoch = nextEpoch;
+              });
+            yield* advanceIntent("initiating");
 
             let totalBytes = 0;
             let partNumber = 1;
@@ -750,64 +679,23 @@ export const putStream = <E, R>(
               yield* flushPart(true);
             }
 
-            const nextCompletingEpoch = assertPositivePgBigInt(intentEpoch + 1n, "lease_epoch");
-            yield* sql.withTransaction(
-              Effect.gen(function* () {
-                const nowMs = yield* selectDbNowMs(sql, meta);
-                const updated = yield* sql<{ readonly intent_id: string }>`
-                  UPDATE takten_multipart_intents
-                  SET state = 'completing',
-                      lease_epoch = ${nextCompletingEpoch},
-                      updated_at_ms = ${nowMs}
-                  WHERE intent_id = ${intentId}
-                    AND state = 'uploading'
-                    AND lease_epoch = ${intentEpoch}
-                  RETURNING intent_id
-                `;
-                if (updated.length === 0) {
-                  return yield* new StorageError({
-                    operation: "putStream",
-                    reason: "LEASE_CONFLICT",
-                    detail: "Multipart intent lease lost before completing",
-                  });
-                }
-              }),
-            );
-            intentEpoch = nextCompletingEpoch;
-
-            completeAttempted = true;
+            yield* advanceIntent("uploading");
+            completion = "completing";
             yield* driver.completeMultipartUpload({
               key: s3Key,
               uploadId: created.uploadId,
               parts: uploadedParts,
             });
 
-            const nextCompletedEpoch = assertPositivePgBigInt(intentEpoch + 1n, "lease_epoch");
-            yield* sql.withTransaction(
-              Effect.gen(function* () {
-                const nowMs = yield* selectDbNowMs(sql, meta);
-                const updated = yield* sql<{ readonly intent_id: string }>`
-                  UPDATE takten_multipart_intents
-                  SET state = 'completed',
-                      lease_epoch = ${nextCompletedEpoch},
-                      updated_at_ms = ${nowMs}
-                  WHERE intent_id = ${intentId}
-                    AND state = 'completing'
-                    AND lease_epoch = ${intentEpoch}
-                  RETURNING intent_id
-                `;
-                if (updated.length === 0) {
-                  return yield* new StorageError({
-                    operation: "putStream",
-                    reason: "LEASE_CONFLICT",
-                    detail: "Multipart intent lease lost after CompleteMultipartUpload",
-                  });
-                }
-              }),
-            );
-            intentEpoch = nextCompletedEpoch;
+            completion = "completed";
+            yield* advanceIntent("completing");
 
-            return yield* commitUploadWithBusinessPointerInTx({ attemptId });
+            return yield* commitUploadWithBusinessPointerInTx({
+              attemptId,
+              ...(input.insertBusinessPointer && {
+                insertBusinessPointer: input.insertBusinessPointer,
+              }),
+            });
           }),
         ),
       );
@@ -827,50 +715,55 @@ export const putStream = <E, R>(
  */
 export const deleteLogicalObject = Effect.fn("TaktenStorage.deleteLogicalObject")(function* (
   logicalObjectId: string,
+  removeBusinessPointer?: { readonly table: string; readonly where: Statement.Fragment },
 ): Effect.fn.Return<boolean, SqlError.SqlError, SqlClient.SqlClient | TaktenDbMeta> {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
 
   return yield* sql.withTransaction(
     Effect.gen(function* () {
-      const lockClause = meta.dialect === "pg" ? sql.unsafe(" FOR UPDATE") : sql.unsafe("");
-      const rows = yield* sql<{
-        readonly state: string;
-        readonly lease_epoch: unknown;
-        readonly current_attempt_id: string;
-      }>`
-        SELECT state, lease_epoch, current_attempt_id
-        FROM takten_objects
-        WHERE logical_object_id = ${logicalObjectId}${lockClause}
-      `;
-      const row = rows[0];
-      if (!row || row.state === "deleted") {
-        return false;
+      const now = dbNowMsFragment(sql, meta);
+      const pointer = removeBusinessPointer;
+      const beforeClaim = [];
+      if (pointer) {
+        const lock = meta.dialect === "pg" ? sql`FOR UPDATE` : sql``;
+        const remove = sql`
+          DELETE FROM ${sql(pointer.table)}
+          WHERE (${pointer.where}) AND EXISTS (
+            SELECT 1 FROM takten_objects
+            WHERE logical_object_id = ${logicalObjectId} AND state = 'active' ${lock}
+          )
+          RETURNING 1
+        `;
+        if (meta.supportsInteractiveTransactions) {
+          if (!(yield* remove).length) return false;
+        } else {
+          beforeClaim.push(remove);
+        }
       }
-      const nowMs = yield* selectDbNowMs(sql, meta);
-      const prevEpoch = decodePgPositiveBigInt(row.lease_epoch, "lease_epoch");
-      const nextEpoch = assertPositivePgBigInt(prevEpoch + 1n, "lease_epoch");
-
-      yield* sql`
-        UPDATE takten_objects
-        SET state = 'deleted',
-            lease_epoch = ${nextEpoch},
-            updated_at_ms = ${nowMs}
-        WHERE logical_object_id = ${logicalObjectId}
-          AND lease_epoch = ${prevEpoch}
+      const claim = sql`
+        UPDATE takten_objects SET state = 'deleting'
+        WHERE logical_object_id = ${logicalObjectId} AND state = 'active'
+          ${beforeClaim.length ? sql`AND changes() > 0` : sql``}
       `;
-
-      yield* sql`
+      const deleting = sql`
+        SELECT current_attempt_id FROM takten_objects
+        WHERE logical_object_id = ${logicalObjectId} AND state = 'deleting'
+      `;
+      const retire = sql`
         UPDATE takten_uploads
-        SET state = 'orphan_deleting',
-            lease_epoch = lease_epoch + 1,
-            verify_deadline_ms = NULL,
-            updated_at_ms = ${nowMs}
-        WHERE attempt_id = ${row.current_attempt_id}
-          AND state <> 'deleted'
+        SET state = 'orphan_deleting', lease_epoch = lease_epoch + 1,
+            verify_deadline_ms = NULL, updated_at_ms = ${now}
+        WHERE attempt_id = (${deleting}) AND state <> 'deleted'
       `;
-
-      return true;
+      const tombstone = sql`
+        UPDATE takten_objects
+        SET state = 'deleted', lease_epoch = lease_epoch + 1, updated_at_ms = ${now}
+        WHERE logical_object_id = ${logicalObjectId} AND state = 'deleting'
+        RETURNING logical_object_id
+      `;
+      const results = yield* sql.batch([...beforeClaim, claim, retire, tombstone]);
+      return results.at(-1)!.length > 0;
     }),
   );
 });

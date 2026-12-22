@@ -14,6 +14,7 @@ export {
   memoryObjectStoreLayer,
 } from "./objectStore";
 export {
+  type BusinessPointerInsert,
   type CommittedObjectMetadata,
   type IssueUploadInput,
   type IssuedUploadTicket,

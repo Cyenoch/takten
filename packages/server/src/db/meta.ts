@@ -153,7 +153,8 @@ export const selectDbNowMs = (
   meta: TaktenDbMetaService,
 ): Effect.Effect<number, SqlError.SqlError> =>
   Effect.flatMap(
-    sql<{ readonly now_ms: unknown }>`SELECT ${dbNowMsFragment(sql, meta)} AS now_ms`,
+    sql<{ readonly now_ms: unknown }>`SELECT ${dbNowMsFragment(sql, meta)} AS now_ms`
+      .withoutTransform,
     (rows) => {
       const row = rows[0];
       if (!row) {

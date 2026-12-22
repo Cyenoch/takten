@@ -93,13 +93,13 @@ export {
   type MigrationRunResult,
   MigrationTamperedError,
   composeMigrations,
-  computeMigrationChecksum,
   runMigrations,
 } from "./migrator";
 export { runNonBlockingDeadline, runPgBudgetedConn } from "./pgBudgetedConn";
 export { makeCompilerPg } from "./pgCompiler";
 export {
   type MigrationDialect,
+  computeMigrationChecksum,
   MigrationSyntaxError,
   type ScannedSqlStatement,
   scanAndSplitSqlMigration,

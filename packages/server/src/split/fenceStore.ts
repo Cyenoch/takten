@@ -110,9 +110,10 @@ function mapPgFenceError<A, E>(
  * isolates PostgreSQL stored-procedure / budgeted-connection execution from SQLite transactional equivalents.
  */
 export function createSplitFenceStore(
-  sql: SqlClient.SqlClient,
+  client: SqlClient.SqlClient,
   meta: TaktenDbMetaService,
 ): SplitFenceStore {
+  const sql = client.withoutTransforms();
   const lockClause = meta.dialect === "pg" ? sql.unsafe(" FOR UPDATE") : sql.unsafe("");
 
   const precheck: SplitFenceStore["precheck"] = (roomId) =>

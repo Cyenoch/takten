@@ -1,8 +1,8 @@
 import { Effect, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
-import { sha256Hex } from "../crypto";
-import { TaktenDbMeta, selectDbNowMs } from "./meta";
+import { randomUUID, sha256Hex } from "../crypto";
+import { TaktenDbMeta, dbNowMsFragment, selectDbNowMs } from "./meta";
 import { isUniqueViolation } from "./classifyError";
 import { decodePgPositiveBigInt, decodePgPositiveSafeIntMs } from "./int8";
 import type { MigrationDefinition } from "./migrator";
@@ -185,6 +185,7 @@ interface IdempotencyRow {
   readonly mode: IdempotencyMode;
   readonly state: "pending" | "completed" | "archived";
   readonly request_hash: string;
+  readonly owner_id: string;
   readonly lease_epoch: unknown;
   readonly pending_expires_at_ms: unknown;
   readonly retention_until_ms: unknown;
@@ -227,8 +228,10 @@ export const executeIdempotent = <A, E, R>(
       });
     }
 
-    const sql = yield* SqlClient.SqlClient;
+    const sql = (yield* SqlClient.SqlClient).withoutTransforms();
     const meta = yield* TaktenDbMeta;
+    // Epochs restart at 1 after TTL cleanup, even on the same worker.
+    const executionId = `${input.ownerId}:${randomUUID()}`;
     const pendingLeaseMs = input.pendingLeaseMs ?? 30_000;
     const requestHash = hashIdempotencyPayload(
       input.scope,
@@ -240,7 +243,7 @@ export const executeIdempotent = <A, E, R>(
       Effect.gen(function* () {
         const lockClause = meta.dialect === "pg" ? sql.unsafe(" FOR UPDATE") : sql.unsafe("");
         const existingRows = yield* sql<IdempotencyRow>`
-          SELECT mode, state, request_hash, lease_epoch, pending_expires_at_ms, retention_until_ms, response_json
+          SELECT mode, state, request_hash, owner_id, lease_epoch, pending_expires_at_ms, retention_until_ms, response_json
           FROM takten_idempotency
           WHERE scope = ${input.scope} AND idem_key = ${input.key}${lockClause}
         `;
@@ -283,7 +286,7 @@ export const executeIdempotent = <A, E, R>(
               SET state = 'pending',
                   request_hash = ${requestHash},
                   lease_epoch = ${nextEpoch},
-                  owner_id = ${input.ownerId},
+                  owner_id = ${executionId},
                   pending_expires_at_ms = ${nowMs + pendingLeaseMs},
                   retention_until_ms = ${nextRetention},
                   response_json = NULL,
@@ -291,6 +294,8 @@ export const executeIdempotent = <A, E, R>(
               WHERE scope = ${input.scope}
                 AND idem_key = ${input.key}
                 AND lease_epoch = ${existingEpoch}
+                AND owner_id = ${existing.owner_id}
+                AND mode = 'signed_envelope_ttl' AND retention_until_ms <= ${nowMs}
               RETURNING lease_epoch
             `;
             if (reclaimed.length === 0) {
@@ -354,13 +359,14 @@ export const executeIdempotent = <A, E, R>(
           const stolen = yield* sql<{ readonly lease_epoch: unknown }>`
             UPDATE takten_idempotency
             SET lease_epoch = ${nextEpoch},
-                owner_id = ${input.ownerId},
+                owner_id = ${executionId},
                 pending_expires_at_ms = ${nowMs + pendingLeaseMs},
                 updated_at_ms = ${nowMs}
             WHERE scope = ${input.scope}
               AND idem_key = ${input.key}
               AND state = 'pending'
               AND lease_epoch = ${existingEpoch}
+              AND owner_id = ${existing.owner_id}
             RETURNING lease_epoch
           `;
           if (stolen.length === 0) {
@@ -386,7 +392,7 @@ export const executeIdempotent = <A, E, R>(
             pending_expires_at_ms, retention_until_ms, response_json, created_at_ms, updated_at_ms
           ) VALUES (
             ${input.scope}, ${input.key}, ${input.mode}, 'pending', ${requestHash}, 1,
-            ${input.ownerId}, ${nowMs + pendingLeaseMs}, ${retentionUntilMs}, NULL, ${nowMs}, ${nowMs}
+            ${executionId}, ${nowMs + pendingLeaseMs}, ${retentionUntilMs}, NULL, ${nowMs}, ${nowMs}
           )
         `.pipe(
           Effect.catchIf(isUniqueViolation, () =>
@@ -415,29 +421,24 @@ export const executeIdempotent = <A, E, R>(
     const value = yield* input.effect;
     const encoded = input.encodeResult(value);
 
-    yield* sql.withTransaction(
-      Effect.gen(function* () {
-        const nowMs = yield* selectDbNowMs(sql, meta);
-        const updated = yield* sql<{ readonly lease_epoch: unknown }>`
-          UPDATE takten_idempotency
-          SET state = 'completed',
-              response_json = ${encoded},
-              updated_at_ms = ${nowMs}
-          WHERE scope = ${input.scope}
-            AND idem_key = ${input.key}
-            AND state = 'pending'
-            AND lease_epoch = ${claimOutcome.leaseEpoch}
-          RETURNING lease_epoch
-        `;
-        if (updated.length === 0) {
-          return yield* new IdempotencyLeaseLostError({
-            scope: input.scope,
-            key: input.key,
-            leaseEpoch: claimOutcome.leaseEpoch,
-          });
-        }
-      }),
-    );
+    const now = dbNowMsFragment(sql, meta);
+    const updated = yield* sql`
+      UPDATE takten_idempotency
+      SET state = 'completed', owner_id = ${input.ownerId},
+          response_json = ${encoded}, updated_at_ms = ${now}
+      WHERE scope = ${input.scope} AND idem_key = ${input.key}
+        AND state = 'pending' AND lease_epoch = ${claimOutcome.leaseEpoch}
+        AND owner_id = ${executionId} AND pending_expires_at_ms > ${now}
+        AND (mode = 'permanent_key' OR retention_until_ms > ${now})
+      RETURNING lease_epoch
+    `;
+    if (!updated.length) {
+      return yield* new IdempotencyLeaseLostError({
+        scope: input.scope,
+        key: input.key,
+        leaseEpoch: claimOutcome.leaseEpoch,
+      });
+    }
 
     return {
       value,
@@ -457,7 +458,7 @@ export const sweepIdempotencyRecords = Effect.fn("TaktenDb.sweepIdempotencyRecor
   SqlError.SqlError,
   SqlClient.SqlClient | TaktenDbMeta
 > {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
 
   return yield* sql.withTransaction(
@@ -483,7 +484,8 @@ export const sweepIdempotencyRecords = Effect.fn("TaktenDb.sweepIdempotencyRecor
 
       const deletedRows = yield* sql<{ readonly idem_key: string }>`
         DELETE FROM takten_idempotency
-        WHERE (scope, idem_key) IN (
+        WHERE mode = 'signed_envelope_ttl' AND retention_until_ms <= ${nowMs}
+          AND (scope, idem_key) IN (
           SELECT scope, idem_key
           FROM takten_idempotency
           WHERE mode = 'signed_envelope_ttl'

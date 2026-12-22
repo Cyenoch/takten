@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 import { SqlClient, SqlError, Statement } from "effect/sql";
 
-import { decodePgPositiveBigInt } from "./int8";
+import { decodePgPositiveBigInt, MAX_PG_BIGINT } from "./int8";
 
 const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -77,13 +77,13 @@ export const casIncrementVersion = Effect.fn("TaktenDb.casIncrementVersion")(fun
   CasConflictError | CasInvalidInputError | SqlError.SqlError,
   SqlClient.SqlClient
 > {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const idColumn = input.idColumn ?? "id";
   const versionColumn = input.versionColumn ?? "version";
 
-  if (input.expectedVersion < 1n) {
+  if (input.expectedVersion < 1n || input.expectedVersion >= MAX_PG_BIGINT) {
     return yield* new CasInvalidInputError({
-      detail: `expectedVersion must be >= 1n, got ${input.expectedVersion}`,
+      detail: `expectedVersion must be positive and incrementable as a signed BIGINT, got ${input.expectedVersion}`,
     });
   }
 
@@ -108,7 +108,7 @@ export const casIncrementVersion = Effect.fn("TaktenDb.casIncrementVersion")(fun
     SET ${Statement.csv(fragments)}
     WHERE ${sql(idColumn)} = ${input.id}
       AND ${sql(versionColumn)} = ${input.expectedVersion}
-    RETURNING ${sql(versionColumn)} AS next_version
+    RETURNING CAST(${sql(versionColumn)} AS TEXT) AS next_version
   `;
 
   const row = rows[0];
@@ -150,7 +150,7 @@ export const casRevisionToken = Effect.fn("TaktenDb.casRevisionToken")(function*
   CasConflictError | CasInvalidInputError | SqlError.SqlError,
   SqlClient.SqlClient
 > {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const idColumn = input.idColumn ?? "id";
   const revisionColumn = input.revisionColumn ?? "revision";
 

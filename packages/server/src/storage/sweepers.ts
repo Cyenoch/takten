@@ -1,3 +1,4 @@
+import { logger } from "@takten/log";
 import { type Duration, Effect, Exit, Schedule, type Scope, Stream } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
@@ -17,7 +18,7 @@ export const withSweeperPgLockBudget = <A, E, R>(
   options?: { readonly clientTimeoutMs?: number },
 ): Effect.Effect<A, E | StorageError | SqlError.SqlError, R | SqlClient.SqlClient | TaktenDbMeta> =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const sql = (yield* SqlClient.SqlClient).withoutTransforms();
     const meta = yield* TaktenDbMeta;
     const clientTimeoutMs = options?.clientTimeoutMs ?? 1_500;
     let bodyCompletedReachedCommit = false;
@@ -82,13 +83,14 @@ export interface MultipartSweepStats {
 export const runMultipartSweepOnce = (options?: {
   readonly batchSize?: number;
   readonly unindexedMultipartGraceMs?: number;
+  readonly singlePage?: boolean;
 }): Effect.Effect<
   MultipartSweepStats,
   StorageError | SqlError.SqlError,
   SqlClient.SqlClient | TaktenDbMeta | S3StorageDriver
 > =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const sql = (yield* SqlClient.SqlClient).withoutTransforms();
     const meta = yield* TaktenDbMeta;
     const driver = yield* S3StorageDriver;
     const batchSize = options?.batchSize ?? 50;
@@ -176,7 +178,8 @@ export const runMultipartSweepOnce = (options?: {
           Effect.gen(function* () {
             const txNowMs = yield* selectDbNowMs(sql, meta);
             // Global lock order: takten_uploads -> takten_multipart_intents
-            yield* sql`
+            yield* sql.batch([
+              sql`
               UPDATE takten_uploads
               SET state = 'aborted',
                   lease_epoch = lease_epoch + 1,
@@ -184,8 +187,8 @@ export const runMultipartSweepOnce = (options?: {
                   updated_at_ms = ${txNowMs}
               WHERE attempt_id = ${cand.attempt_id}
                 AND state IN ('issued', 'verifying')
-            `;
-            yield* sql`
+            `,
+              sql`
               UPDATE takten_multipart_intents
               SET state = 'aborted',
                   lease_epoch = ${nextEpoch + 1n},
@@ -193,13 +196,14 @@ export const runMultipartSweepOnce = (options?: {
               WHERE intent_id = ${cand.intent_id}
                 AND state = 'aborting'
                 AND lease_epoch = ${nextEpoch}
-            `;
+            `,
+            ]);
           }),
         );
         dbAbortedIntents += 1;
       }
 
-      if (candidates.length < batchSize) {
+      if (options?.singlePage || candidates.length < batchSize) {
         break;
       }
     }
@@ -235,7 +239,7 @@ export const runMultipartSweepOnce = (options?: {
         }
       }
 
-      if (!page.isTruncated || page.nextKeyMarker === undefined) {
+      if (options?.singlePage || !page.isTruncated || page.nextKeyMarker === undefined) {
         break;
       }
       keyMarker = page.nextKeyMarker;
@@ -251,6 +255,7 @@ export const runMultipartSweepOnce = (options?: {
 export interface ObjectOrphanSweepStats {
   readonly phaseADeletedUploads: number;
   readonly phaseBDeletedUnindexedKeys: number;
+  readonly nextStartAfter?: string;
 }
 
 /**
@@ -263,13 +268,15 @@ export interface ObjectOrphanSweepStats {
 export const runObjectOrphanSweepOnce = (options?: {
   readonly batchSize?: number;
   readonly unindexedObjectGraceMs?: number;
+  readonly singlePage?: boolean;
+  readonly startAfter?: string;
 }): Effect.Effect<
   ObjectOrphanSweepStats,
   StorageError | SqlError.SqlError,
   SqlClient.SqlClient | TaktenDbMeta | S3StorageDriver
 > =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const sql = (yield* SqlClient.SqlClient).withoutTransforms();
     const meta = yield* TaktenDbMeta;
     const driver = yield* S3StorageDriver;
     const batchSize = options?.batchSize ?? 50;
@@ -389,14 +396,14 @@ export const runObjectOrphanSweepOnce = (options?: {
         phaseADeletedUploads += 1;
       }
 
-      if (candidates.length < batchSize) {
+      if (options?.singlePage || candidates.length < batchSize) {
         break;
       }
     }
 
     // Phase B: S3 prefix scan for completely unindexed orphan keys
     let phaseBDeletedUnindexedKeys = 0;
-    let startAfter: string | undefined;
+    let startAfter = options?.startAfter;
 
     while (true) {
       const page = yield* driver.listObjectsV2({
@@ -406,37 +413,50 @@ export const runObjectOrphanSweepOnce = (options?: {
       });
 
       const nowMs = yield* selectDbNowMs(sql, meta);
-      for (const obj of page.contents) {
-        if (nowMs - obj.lastModifiedMs < unindexedGraceMs) {
-          continue;
+      const keys = page.contents
+        .filter((object) => nowMs - object.lastModifiedMs >= unindexedGraceMs)
+        .map((object) => sql`(${object.key})`);
+      // Check both ownership tables in a single snapshot. D1 allows 100 bindings per query.
+      for (let offset = 0; offset < keys.length; offset += 100) {
+        const orphans = yield* sql<{ readonly object_key: string }>`
+          WITH listed(object_key) AS (VALUES ${sql.csv(keys.slice(offset, offset + 100))})
+          SELECT object_key FROM listed
+          WHERE NOT EXISTS (
+            SELECT 1 FROM takten_objects WHERE current_s3_key = object_key AND state <> 'deleted'
+          ) AND NOT EXISTS (
+            SELECT 1 FROM takten_uploads
+            WHERE s3_key = object_key AND state IN ('issued', 'verifying', 'committed')
+          )
+        `;
+        for (const orphan of orphans) {
+          yield* driver.deleteObject(orphan.object_key);
+          phaseBDeletedUnindexedKeys += 1;
         }
-        const inObjects = yield* sql<{ readonly logical_object_id: string }>`
-          SELECT logical_object_id FROM takten_objects
-          WHERE current_s3_key = ${obj.key} AND state <> 'deleted'
-        `;
-        if (inObjects.length > 0) continue;
-
-        const inUploads = yield* sql<{ readonly attempt_id: string }>`
-          SELECT attempt_id FROM takten_uploads
-          WHERE s3_key = ${obj.key} AND state IN ('issued', 'verifying', 'committed')
-        `;
-        if (inUploads.length > 0) continue;
-
-        yield* driver.deleteObject(obj.key);
-        phaseBDeletedUnindexedKeys += 1;
       }
 
-      if (!page.isTruncated || page.nextStartAfter === undefined) {
-        break;
-      }
-      startAfter = page.nextStartAfter;
+      startAfter = page.isTruncated ? page.nextStartAfter : undefined;
+      if (options?.singlePage || startAfter === undefined) break;
     }
 
     return {
       phaseADeletedUploads,
       phaseBDeletedUnindexedKeys,
+      ...(startAfter !== undefined && { nextStartAfter: startAfter }),
     };
   });
+
+const log = logger("server");
+
+/** Run both cleanup passes even if a storage backend fails one of them. */
+const runStorageSweepOnce = (options?: { readonly batchSize?: number }) =>
+  Effect.validate(
+    [
+      Effect.asVoid(runMultipartSweepOnce(options)),
+      Effect.asVoid(runObjectOrphanSweepOnce(options)),
+    ],
+    (sweep) => sweep,
+    { discard: true },
+  );
 
 export const startStorageSweepersScoped = (options?: {
   readonly interval?: Duration.Input;
@@ -448,15 +468,12 @@ export const startStorageSweepersScoped = (options?: {
 > =>
   Stream.fromSchedule(Schedule.fixed(options?.interval ?? "60 seconds")).pipe(
     Stream.runForEach(() =>
-      Effect.ignore(
-        Effect.all([
-          runMultipartSweepOnce({
-            ...(options?.batchSize !== undefined && { batchSize: options.batchSize }),
+      runStorageSweepOnce(options).pipe(
+        Effect.catch((errors) =>
+          Effect.sync(() => {
+            log.warn("storage sweep failed", { reasons: errors.map((error) => error.message) });
           }),
-          runObjectOrphanSweepOnce({
-            ...(options?.batchSize !== undefined && { batchSize: options.batchSize }),
-          }),
-        ]),
+        ),
       ),
     ),
     Effect.forkScoped,

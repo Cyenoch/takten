@@ -243,6 +243,8 @@ describe("@takten/server/db SqliteSnapshotController", () => {
           .withTransaction(
             Effect.gen(function* () {
               yield* sql`UPDATE items SET qty = 99 WHERE id = 'sword'`;
+              expect(() => snapshots.capture()).toThrow("transaction");
+              expect(() => snapshots.restore(snap4)).toThrow("transaction");
               return yield* Effect.fail("rollback");
             }),
           )

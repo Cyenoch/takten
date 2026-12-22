@@ -34,6 +34,10 @@
       "types": "./src/db/bun.ts",
       "default": "./src/db/bun.ts"
     },
+    "./db/migrations": {
+      "types": "./src/db/sqlScanner.ts",
+      "default": "./src/db/sqlScanner.ts"
+    },
     "./db/drizzle/sqlite": {
       "types": "./src/db/drizzle/sqlite.ts",
       "default": "./src/db/drizzle/sqlite.ts"

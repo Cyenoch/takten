@@ -1015,6 +1015,7 @@
         "@takten/report": "workspace:*",
         "@takten/save": "workspace:*",
         "@takten/scene": "workspace:*",
+        "@takten/server": "workspace:*",
         "@takten/tables": "workspace:*",
         "@takten/tools-host": "workspace:*",
         "@takten/transform": "workspace:*",

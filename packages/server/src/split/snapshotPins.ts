@@ -34,7 +34,7 @@ export const acquireSnapshotPin = (input: {
   SqlClient.SqlClient | TaktenDbMeta
 > =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
+    const sql = (yield* SqlClient.SqlClient).withoutTransforms();
     const meta = yield* TaktenDbMeta;
     const ttlMs = input.ttlMs ?? 30_000;
     const monoNowMs = input.monoNowMs ?? (() => performance.now());
@@ -185,7 +185,7 @@ export const markUnpinnedSupersededSnapshotsForGc = Effect.fn(
   limit = 50,
   options?: { readonly graceWindowMs?: number },
 ): Effect.fn.Return<ReadonlyArray<string>, SqlError.SqlError, SqlClient.SqlClient | TaktenDbMeta> {
-  const sql = yield* SqlClient.SqlClient;
+  const sql = (yield* SqlClient.SqlClient).withoutTransforms();
   const meta = yield* TaktenDbMeta;
   const graceWindowMs = Math.max(0, options?.graceWindowMs ?? DEFAULT_SNAPSHOT_GC_GRACE_MS);
 

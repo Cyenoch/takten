@@ -42,7 +42,11 @@ test("SQLite maps declared columns, prepared joins and relations on the migrated
         id: 1,
         name: "Mira's",
       });
-      yield* client`INSERT INTO players VALUES (${player.id}, ${player.name})`;
+      const insert = client`INSERT INTO players VALUES (${player.id}, ${player.name})`;
+      yield* Effect.flip(client.batch([insert, insert]));
+      yield* client.withTransaction(Effect.flip(client.batch([insert, insert])));
+      expect(yield* db.select().from(players)).toEqual([]);
+      yield* insert;
       const save = {
         playerId: 1,
         active: true,
@@ -74,6 +78,18 @@ test("SQLite maps declared columns, prepared joins and relations on the migrated
       expect((yield* Effect.flip(d1Batch([])))._tag).toBe("SqlError");
       expect((yield* Effect.flip(drizzlePostgres()))._tag).toBe("SqlError");
     }).pipe(Effect.provide(bunSqlClientLayer())),
+  );
+});
+
+test("snapshot writes retain the SQLite change count and exact inserted row ID", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const client = yield* SqlClient.SqlClient;
+      yield* client`CREATE TABLE players(id INTEGER PRIMARY KEY, name TEXT NOT NULL)`;
+      const db = yield* drizzleSqlite();
+      const result = yield* db.insert(players).values({ id: 42, name: "Mira" });
+      expect(result).toMatchObject({ count: 1, lastInsertRowid: 42n });
+    }).pipe(Effect.provide(sqliteMemorySnapshotLayer())),
   );
 });
 
@@ -169,10 +185,32 @@ test.skipIf(!pgUrl)(
             { isolationLevel: "serializable" },
           );
           expect(yield* db.query.items.findFirst()).toEqual(item);
+          let notified = false;
+          const failedCommit = yield* Effect.result(
+            db.transaction((tx) =>
+              Effect.gen(function* () {
+                yield* client.afterCommit(
+                  Effect.sync(() => {
+                    notified = true;
+                  }),
+                );
+                yield* tx.delete(items);
+                yield* client`INSERT INTO items (id) VALUES (1)`;
+                yield* Effect.flip(client`INSERT INTO items (id) VALUES (1)`);
+              }),
+            ),
+          );
+          expect(notified).toBe(false);
+          expect(failedCommit._tag).toBe("Failure");
+          expect(yield* db.select().from(items)).toEqual([item]);
+
+          const insert = client`INSERT INTO items (id) VALUES (2)`;
+          yield* Effect.flip(client.batch([insert, insert]));
+          expect(yield* db.select().from(items)).toEqual([item]);
           const aborted = yield* Effect.exit(
             client.withTransaction(
               Effect.gen(function* () {
-                yield* db.delete(items);
+                yield* client.batch([insert, client`DELETE FROM items`]);
                 return yield* Effect.interrupt;
               }),
             ),

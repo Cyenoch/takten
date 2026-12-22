@@ -12,7 +12,9 @@ export class StorageError extends Schema.TaggedError<StorageError>()("StorageErr
     "MULTIPART_XML_ERROR",
     "UPSTREAM_ERROR",
     "LEASE_CONFLICT",
+    "POINTER_CONFLICT",
     "UNKNOWN_COMMIT",
+    "UNSUPPORTED_TRANSACTION",
   ]),
   detail: Schema.String,
 }) {

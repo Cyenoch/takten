@@ -1,6 +1,32 @@
 import { Schema } from "effect";
 
-export type MigrationDialect = "pg" | "sqlite" | "portable";
+import { sha256Hex } from "../crypto";
+
+export type MigrationDialect = "portable" | "pg" | "sqlite";
+
+export interface MigrationDefinition {
+  readonly version: number;
+  readonly name: string;
+  readonly sql:
+    | string
+    | {
+        readonly pg: string;
+        readonly sqlite: string;
+      };
+  readonly dialect?: MigrationDialect;
+}
+
+function normalizeLineEndings(s: string): string {
+  return s.replace(/\r\n/g, "\n").trim();
+}
+
+export function computeMigrationChecksum(migration: MigrationDefinition): string {
+  const body =
+    typeof migration.sql === "string"
+      ? `portable:\n${normalizeLineEndings(migration.sql)}`
+      : `pg:\n${normalizeLineEndings(migration.sql.pg)}\n---\nsqlite:\n${normalizeLineEndings(migration.sql.sqlite)}`;
+  return sha256Hex(`v${migration.version}:${migration.name}\n${body}`);
+}
 
 export class MigrationSyntaxError extends Schema.TaggedError<MigrationSyntaxError>()(
   "MigrationSyntaxError",
@@ -15,6 +41,42 @@ export class MigrationSyntaxError extends Schema.TaggedError<MigrationSyntaxErro
   }
 }
 
+export class MigrationSqlForbiddenError extends Schema.TaggedError<MigrationSqlForbiddenError>()(
+  "MigrationSqlForbiddenError",
+  {
+    id: Schema.Int,
+    name: Schema.String,
+    file: Schema.String,
+    statementIndex: Schema.Int,
+    keyword: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `[migrations] ${this.file} (#${this.id} ${this.name}, statement ${this.statementIndex}, keyword "${this.keyword}"): ${this.reason}`;
+  }
+}
+
+export class MigrationSqlSyntaxError extends Schema.TaggedError<MigrationSqlSyntaxError>()(
+  "MigrationSqlSyntaxError",
+  {
+    id: Schema.Int,
+    name: Schema.String,
+    file: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `[migrations] ${this.file} (#${this.id} ${this.name}): ${this.reason}`;
+  }
+}
+
+export type MigrationScanMeta = {
+  readonly id: number;
+  readonly name: string;
+  readonly file: string;
+};
+
 interface SqlToken {
   readonly kind: "word" | "symbol";
   readonly upper: string;
@@ -25,82 +87,155 @@ export interface ScannedSqlStatement {
   readonly tokens: ReadonlyArray<SqlToken>;
 }
 
-const ASCII_IDENT_START = /[A-Za-z_\x80-\xff]/;
-const ASCII_IDENT_CONT = /[A-Za-z0-9_$\x80-\xff]/;
-const PG_DOLLAR_TAG_RE = /^\$(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?\$/;
+interface MigrationStatement extends ScannedSqlStatement {
+  readonly triggerSubStatements: ReadonlyArray<ReadonlyArray<SqlToken>>;
+}
+
+type TriggerBlockState =
+  | { readonly kind: "none" }
+  | { readonly kind: "trigger_header"; caseDepth: number }
+  | { readonly kind: "trigger_body"; caseDepth: number };
+
+/** Matches PostgreSQL `scan.l` `dolq_start` / `ident_start` (`A-Z`, `a-z`, `_`, and UTF-8 bytes >= `0x80`). */
+function isIdentStartCodePoint(cp: number): boolean {
+  return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp === 0x5f || cp >= 0x80;
+}
+
+function isDolqContCodePoint(cp: number): boolean {
+  return isIdentStartCodePoint(cp) || (cp >= 0x30 && cp <= 0x39);
+}
+
+function isIdentContCodePoint(cp: number): boolean {
+  return isDolqContCodePoint(cp) || cp === 0x24;
+}
 
 function matchPgDollarTag(source: string, index: number): string | undefined {
   if (source[index] !== "$") return undefined;
-  const slice = source.slice(index, index + 64);
-  const match = PG_DOLLAR_TAG_RE.exec(slice);
-  return match ? match[0] : undefined;
+  let pos = index + 1;
+  if (source[pos] === "$") return "$$";
+  const first = source.codePointAt(pos);
+  if (first === undefined || !isIdentStartCodePoint(first)) return undefined;
+  pos += first > 0xffff ? 2 : 1;
+  while (pos < source.length) {
+    if (source[pos] === "$") {
+      return source.slice(index, pos + 1);
+    }
+    const cp = source.codePointAt(pos);
+    if (cp === undefined || !isDolqContCodePoint(cp)) return undefined;
+    pos += cp > 0xffff ? 2 : 1;
+  }
+  return undefined;
 }
 
 function scanSingleDialect(
   rawSql: string,
   mode: "pg" | "sqlite",
   forbidNonPortable: boolean,
-  meta: { readonly version: number; readonly name: string },
-): ReadonlyArray<ScannedSqlStatement> {
-  const fail = (reason: string): never => {
-    throw new MigrationSyntaxError({
-      version: meta.version,
+  meta: MigrationScanMeta,
+): ReadonlyArray<MigrationStatement> {
+  const failSyntax = (reason: string): never => {
+    throw new MigrationSqlSyntaxError({
+      id: meta.id,
       name: meta.name,
+      file: meta.file,
+      reason,
+    });
+  };
+  const failForbidden = (statementIndex: number, keyword: string, reason: string): never => {
+    throw new MigrationSqlForbiddenError({
+      id: meta.id,
+      name: meta.name,
+      file: meta.file,
+      statementIndex,
+      keyword,
       reason,
     });
   };
 
+  if (rawSql.includes("\0")) failSyntax("Migration SQL contains a null character");
   const len = rawSql.length;
   let i = 0;
 
-  const statements: Array<ScannedSqlStatement> = [];
+  const statements: Array<MigrationStatement> = [];
   let stmtStart = 0;
   let currentTokens: Array<SqlToken> = [];
+  let triggerSubStatements: Array<Array<SqlToken>> = [];
+  let currentTriggerSubTokens: Array<SqlToken> = [];
+  let parenDepth = 0;
+  let topCaseDepth = 0;
+  let triggerState: TriggerBlockState = { kind: "none" };
 
-  // Compound CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END; tracking
-  let inCreateTriggerHeader = false;
-  let triggerBlockDepth = 0;
-  let caseDepth = 0;
+  const pushSymbolToken = (upper: string) => {
+    const tok: SqlToken = { kind: "symbol", upper };
+    currentTokens.push(tok);
+    if (triggerState.kind === "trigger_body") {
+      currentTriggerSubTokens.push(tok);
+    }
+    if (upper === "(") {
+      parenDepth += 1;
+    } else if (upper === ")") {
+      if (parenDepth === 0) failSyntax("Unexpected closing parenthesis ')'");
+      parenDepth -= 1;
+    }
+  };
 
   const pushWordToken = (rawWord: string) => {
     const upper = rawWord.toUpperCase();
     const prev1 = currentTokens.at(-1)?.upper;
     const prev2 = currentTokens.at(-2)?.upper;
-    const prev3 = currentTokens.at(-3)?.upper;
-
     currentTokens.push({ kind: "word", upper });
 
-    // Detect CREATE [TEMP|TEMPORARY] TRIGGER at start of statement (SQLite / portable)
-    if (mode === "sqlite" && triggerBlockDepth === 0 && !inCreateTriggerHeader) {
+    if (triggerState.kind === "none") {
       if (
         (currentTokens.length === 2 && prev1 === "CREATE" && upper === "TRIGGER") ||
         (currentTokens.length === 3 &&
           prev2 === "CREATE" &&
           (prev1 === "TEMP" || prev1 === "TEMPORARY") &&
-          upper === "TRIGGER") ||
-        (prev3 === "CREATE" && (prev2 === "TEMP" || prev2 === "TEMPORARY") && prev1 === "TRIGGER")
+          upper === "TRIGGER")
       ) {
-        inCreateTriggerHeader = true;
+        triggerState = { kind: "trigger_header", caseDepth: 0 };
+      } else if (upper === "CASE") {
+        topCaseDepth += 1;
+      } else if (upper === "END" && topCaseDepth > 0) {
+        topCaseDepth -= 1;
       }
-    } else if (inCreateTriggerHeader && triggerBlockDepth === 0) {
-      if (upper === "BEGIN") {
-        inCreateTriggerHeader = false;
-        triggerBlockDepth = 1;
-        caseDepth = 0;
-      }
-    } else if (triggerBlockDepth > 0) {
-      if (upper === "CASE") {
-        caseDepth += 1;
-      } else if (upper === "BEGIN") {
-        triggerBlockDepth += 1;
-      } else if (upper === "END") {
-        if (caseDepth > 0) {
-          caseDepth -= 1;
-        } else {
-          triggerBlockDepth -= 1;
-        }
-      }
+      return;
     }
+
+    if (triggerState.kind === "trigger_header") {
+      if (upper === "CASE") {
+        triggerState.caseDepth += 1;
+      } else if (upper === "END") {
+        if (triggerState.caseDepth > 0) triggerState.caseDepth -= 1;
+      } else if (upper === "BEGIN" && parenDepth === 0 && triggerState.caseDepth === 0) {
+        triggerState = { kind: "trigger_body", caseDepth: 0 };
+        currentTriggerSubTokens = [];
+      }
+      return;
+    }
+
+    // `triggerState.kind === "trigger_body"`
+    if (upper === "CASE") {
+      triggerState.caseDepth += 1;
+      currentTriggerSubTokens.push({ kind: "word", upper });
+      return;
+    }
+    if (upper === "END") {
+      if (triggerState.caseDepth > 0) {
+        triggerState.caseDepth -= 1;
+        currentTriggerSubTokens.push({ kind: "word", upper });
+      } else if (parenDepth === 0) {
+        if (currentTriggerSubTokens.length > 0) {
+          triggerSubStatements.push(currentTriggerSubTokens);
+          currentTriggerSubTokens = [];
+        }
+        triggerState = { kind: "none" };
+      } else {
+        currentTriggerSubTokens.push({ kind: "word", upper });
+      }
+      return;
+    }
+    currentTriggerSubTokens.push({ kind: "word", upper });
   };
 
   const flushStatement = (endExclusive: number) => {
@@ -109,22 +244,25 @@ function scanSingleDialect(
       statements.push({
         sql: slice,
         tokens: currentTokens,
+        triggerSubStatements,
       });
     }
     currentTokens = [];
-    inCreateTriggerHeader = false;
-    triggerBlockDepth = 0;
-    caseDepth = 0;
+    triggerSubStatements = [];
+    currentTriggerSubTokens = [];
+    parenDepth = 0;
+    topCaseDepth = 0;
+    triggerState = { kind: "none" };
   };
 
   while (i < len) {
     const ch = rawSql[i]!;
     const next = rawSql[i + 1];
 
-    // 1. Line comment `-- ... \n`
+    // PostgreSQL also ends line comments at a bare carriage return.
     if (ch === "-" && next === "-") {
       i += 2;
-      while (i < len && rawSql[i] !== "\n") {
+      while (i < len && rawSql[i] !== "\n" && !(mode === "pg" && rawSql[i] === "\r")) {
         i += 1;
       }
       continue;
@@ -132,13 +270,16 @@ function scanSingleDialect(
 
     // 2. Block comment `/* ... */`
     if (ch === "/" && next === "*") {
+      const stmtIdx = statements.length + 1;
       i += 2;
       if (mode === "pg") {
         let depth = 1;
         while (i < len && depth > 0) {
           if (rawSql[i] === "/" && rawSql[i + 1] === "*") {
             if (forbidNonPortable) {
-              fail(
+              failForbidden(
+                stmtIdx,
+                "non_portable_comment_or_literal",
                 "Nested block comments /* /* ... */ */ are non-portable between PostgreSQL and SQLite",
               );
             }
@@ -152,14 +293,15 @@ function scanSingleDialect(
           }
         }
         if (depth > 0) {
-          fail("Unclosed block comment /* ... */");
+          failSyntax("Unclosed block comment /* ... */");
         }
       } else {
-        // SQLite non-nested block comment
         let closed = false;
         while (i < len) {
           if (forbidNonPortable && rawSql[i] === "/" && rawSql[i + 1] === "*") {
-            fail(
+            failForbidden(
+              stmtIdx,
+              "non_portable_comment_or_literal",
               "Nested block comments /* /* ... */ */ are non-portable between PostgreSQL and SQLite",
             );
           }
@@ -171,20 +313,24 @@ function scanSingleDialect(
           i += 1;
         }
         if (!closed) {
-          fail("Unclosed block comment /* ... */");
+          failSyntax("Unclosed block comment /* ... */");
         }
       }
       continue;
     }
 
     // 3. PostgreSQL E'...' / e'...' escape string literal
+    const prevUnit = i === 0 ? undefined : rawSql.charCodeAt(i - 1);
     if (
       (ch === "E" || ch === "e") &&
       next === "'" &&
-      (i === 0 || !ASCII_IDENT_CONT.test(rawSql[i - 1]!))
+      (prevUnit === undefined || !isIdentContCodePoint(prevUnit))
     ) {
+      const stmtIdx = statements.length + 1;
       if (forbidNonPortable || mode === "sqlite") {
-        fail(
+        failForbidden(
+          stmtIdx,
+          forbidNonPortable ? "non_portable_comment_or_literal" : "E'...'",
           "PostgreSQL escape string literal E'...' is not allowed in SQLite/portable migrations",
         );
       }
@@ -207,9 +353,9 @@ function scanSingleDialect(
         i += 1;
       }
       if (!closed) {
-        fail("Unclosed E'...' string literal");
+        failSyntax("Unclosed E'...' string literal");
       }
-      currentTokens.push({ kind: "symbol", upper: "<STR>" });
+      pushSymbolToken("<STR>");
       continue;
     }
 
@@ -230,14 +376,15 @@ function scanSingleDialect(
         i += 1;
       }
       if (!closed) {
-        fail("Unclosed single-quoted string literal");
+        failSyntax("Unclosed single-quoted string literal");
       }
-      currentTokens.push({ kind: "symbol", upper: "<STR>" });
+      pushSymbolToken("<STR>");
       continue;
     }
 
     // 5. Double-quoted identifier `"..."`
     if (ch === '"') {
+      const start = i;
       i += 1;
       let closed = false;
       while (i < len) {
@@ -253,16 +400,20 @@ function scanSingleDialect(
         i += 1;
       }
       if (!closed) {
-        fail('Unclosed double-quoted identifier "..."');
+        failSyntax('Unclosed double-quoted identifier "..."');
       }
-      currentTokens.push({ kind: "symbol", upper: "<IDENT>" });
+      pushSymbolToken(rawSql.slice(start, i).toUpperCase());
       continue;
     }
 
     // 6. SQLite backtick or bracket identifier
     if (mode === "sqlite" && (ch === "`" || ch === "[")) {
       if (forbidNonPortable) {
-        fail(`Non-portable identifier quoting '${ch}' is not allowed in portable migrations`);
+        failForbidden(
+          statements.length + 1,
+          "non_portable_comment_or_literal",
+          `Non-portable identifier quoting '${ch}' is not allowed in portable migrations`,
+        );
       }
       if (ch === "`") {
         i += 1;
@@ -279,16 +430,16 @@ function scanSingleDialect(
           }
           i += 1;
         }
-        if (!closed) fail("Unclosed backtick identifier");
+        if (!closed) failSyntax("Unclosed backtick identifier");
       } else {
         i += 1;
         while (i < len && rawSql[i] !== "]") {
           i += 1;
         }
-        if (i >= len) fail("Unclosed bracket identifier [...]");
+        if (i >= len) failSyntax("Unclosed bracket identifier [...]");
         i += 1;
       }
-      currentTokens.push({ kind: "symbol", upper: "<IDENT>" });
+      pushSymbolToken("<IDENT>");
       continue;
     }
 
@@ -296,47 +447,64 @@ function scanSingleDialect(
     if (ch === "$") {
       const tag = matchPgDollarTag(rawSql, i);
       if (tag !== undefined) {
+        const stmtIdx = statements.length + 1;
         if (forbidNonPortable || mode === "sqlite") {
-          fail(
+          failForbidden(
+            stmtIdx,
+            forbidNonPortable ? "non_portable_comment_or_literal" : tag,
             `Dollar-quoted string ${tag} is PostgreSQL-only and not allowed in ${forbidNonPortable ? "portable" : "SQLite"} migrations`,
           );
         }
         i += tag.length;
         const closeIdx = rawSql.indexOf(tag, i);
         if (closeIdx === -1) {
-          fail(`Unclosed dollar-quoted string ${tag}`);
+          failSyntax(`Unclosed dollar-quoted string ${tag}`);
         }
         i = closeIdx + tag.length;
-        currentTokens.push({ kind: "symbol", upper: "<DOLLAR_STR>" });
+        pushSymbolToken("<DOLLAR_STR>");
         continue;
       }
     }
 
-    // 8. Statement separator `;` (split only when outside trigger BEGIN ... END)
+    // 8. Statement separator `;`
     if (ch === ";") {
-      if (triggerBlockDepth > 0 || inCreateTriggerHeader) {
+      if ((triggerState as TriggerBlockState).kind === "trigger_body") {
+        if (currentTriggerSubTokens.length > 0) {
+          triggerSubStatements.push(currentTriggerSubTokens);
+          currentTriggerSubTokens = [];
+        }
         currentTokens.push({ kind: "symbol", upper: ";" });
         i += 1;
         continue;
       }
+      if (parenDepth > 0) {
+        failSyntax("Unexpected ';' inside parenthesized expression");
+      }
+      if (topCaseDepth > 0) {
+        failSyntax("Unexpected ';' inside CASE ... END expression");
+      }
+      // A PG-style `CREATE TRIGGER ... EXECUTE FUNCTION ...;` never entered `trigger_body`, so `;` ends it.
       flushStatement(i);
       i += 1;
       stmtStart = i;
       continue;
     }
 
-    // 9. Whitespace
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
+    // Match the whitespace removed by flushStatement, including a file BOM.
+    if (ch.trim() === "") {
       i += 1;
       continue;
     }
 
     // 10. Identifier / keyword word
-    if (ASCII_IDENT_START.test(ch)) {
+    const identStartCp = rawSql.codePointAt(i);
+    if (identStartCp !== undefined && isIdentStartCodePoint(identStartCp)) {
       const start = i;
-      i += 1;
-      while (i < len && ASCII_IDENT_CONT.test(rawSql[i]!)) {
-        i += 1;
+      i += identStartCp > 0xffff ? 2 : 1;
+      while (i < len) {
+        const cp = rawSql.codePointAt(i);
+        if (cp === undefined || !isIdentContCodePoint(cp) || rawSql[i]!.trim() === "") break;
+        i += cp > 0xffff ? 2 : 1;
       }
       pushWordToken(rawSql.slice(start, i));
       continue;
@@ -349,94 +517,159 @@ function scanSingleDialect(
       while (i < len && /[0-9A-Za-z_.]/.test(rawSql[i]!)) {
         i += 1;
       }
-      currentTokens.push({ kind: "symbol", upper: rawSql.slice(start, i).toUpperCase() });
+      pushSymbolToken(rawSql.slice(start, i).toUpperCase());
       continue;
     }
 
-    currentTokens.push({ kind: "symbol", upper: ch });
+    pushSymbolToken(ch);
     i += 1;
   }
 
-  if (triggerBlockDepth > 0 || inCreateTriggerHeader) {
-    fail("Unclosed CREATE TRIGGER ... BEGIN ... END; compound statement");
+  if ((triggerState as TriggerBlockState).kind === "trigger_body") {
+    failSyntax("Unclosed CREATE TRIGGER ... BEGIN ... END; compound statement");
+  }
+  if (parenDepth > 0) {
+    failSyntax("Unclosed '(' in migration SQL");
+  }
+  if (topCaseDepth > 0) {
+    failSyntax("Unclosed CASE ... END in migration SQL");
   }
 
   flushStatement(len);
+  if (statements.length === 0) failSyntax("Migration contains zero executable SQL statements");
   return statements;
 }
 
-function validateForbiddenTokens(
-  statements: ReadonlyArray<ScannedSqlStatement>,
+function validateTokenSequence(
+  words: ReadonlyArray<SqlToken>,
   dialect: MigrationDialect,
-  meta: { readonly version: number; readonly name: string },
+  statementIndex: number,
+  meta: MigrationScanMeta,
 ): void {
-  const fail = (reason: string): never => {
-    throw new MigrationSyntaxError({
-      version: meta.version,
+  const fail = (keyword: string, reason: string): never => {
+    throw new MigrationSqlForbiddenError({
+      id: meta.id,
       name: meta.name,
+      file: meta.file,
+      statementIndex,
+      keyword,
       reason,
     });
   };
 
-  for (const stmt of statements) {
-    const words = stmt.tokens;
-    const first = words[0]?.upper;
-    const second = words[1]?.upper;
+  const first = words[0]?.upper;
+  const second = words[1]?.upper;
+  const third = words[2]?.upper;
+  if (first === undefined) return;
 
-    if (first === undefined) continue;
-
-    // 1. Forbidden explicit transaction control statements
+  // 1. Transaction lifecycle control statements
+  if (
+    first === "BEGIN" ||
+    first === "COMMIT" ||
+    first === "ROLLBACK" ||
+    first === "SAVEPOINT" ||
+    first === "RELEASE" ||
+    first === "ABORT" ||
+    first === "END"
+  ) {
+    if ((first === "COMMIT" || first === "ROLLBACK") && second === "PREPARED") {
+      fail(`${first} PREPARED`, `Two-phase commit statement "${first} PREPARED" is forbidden`);
+    }
+    fail(first, `Explicit transaction control statement "${first}" is forbidden inside migrations`);
+  }
+  if (first === "START" && second === "TRANSACTION") {
+    fail("START TRANSACTION", 'Explicit "START TRANSACTION" is forbidden inside migrations');
+  }
+  if (first === "PREPARE" && second === "TRANSACTION") {
+    fail("PREPARE TRANSACTION", 'Two-phase commit "PREPARE TRANSACTION" is forbidden');
+  }
+  if (first === "SET" || first === "RESET") {
+    const setting = second === "LOCAL" || second === "SESSION" ? third : second;
     if (
-      first === "BEGIN" ||
-      first === "COMMIT" ||
-      first === "ROLLBACK" ||
-      first === "SAVEPOINT" ||
-      first === "RELEASE" ||
-      first === "ABORT" ||
-      (first === "START" && second === "TRANSACTION") ||
-      first === "END"
+      setting === "TRANSACTION" ||
+      (second === "SESSION" && third === "CHARACTERISTICS") ||
+      /^(DEFAULT_)?TRANSACTION_(READ_ONLY|ISOLATION|DEFERRABLE)$/.test(
+        setting?.replace(/^"|"$/g, "") ?? "",
+      )
     ) {
+      fail(first, "Changing transaction characteristics is forbidden inside migrations");
+    }
+  }
+
+  // 2. Non-transactional / session-lock-breaking DDL & commands
+  if (
+    first === "VACUUM" ||
+    first === "CLUSTER" ||
+    first === "DISCARD" ||
+    first === "ATTACH" ||
+    first === "DETACH" ||
+    first === "PRAGMA"
+  ) {
+    fail(first, `Statement "${first}" is forbidden inside transactional migrations`);
+  }
+  if (first === "ALTER" && second === "SYSTEM") {
+    fail("ALTER SYSTEM", 'Statement "ALTER SYSTEM" is forbidden inside migrations');
+  }
+  if (
+    (first === "CREATE" || first === "DROP") &&
+    (second === "DATABASE" || second === "TABLESPACE")
+  ) {
+    fail(`${first} ${second}`, `Statement "${first} ${second}" is forbidden inside migrations`);
+  }
+
+  // 3. Token stream scan for CONCURRENTLY, ALTER TYPE ... ADD VALUE, pg_advisory_unlock*, and SQLite ROLLBACK traps
+  for (let idx = 0; idx < words.length; idx += 1) {
+    const t0 = words[idx]!.upper;
+    const t1 = words[idx + 1]?.upper;
+    const t2 = words[idx + 2]?.upper;
+
+    if (t0 === "CONCURRENTLY") {
+      fail("CONCURRENTLY", "CONCURRENTLY DDL cannot run inside a migration transaction");
+    }
+    if (first === "ALTER" && second === "TYPE" && t0 === "ADD" && t1 === "VALUE") {
       fail(
-        `Explicit transaction control statement "${first}" is forbidden inside managed migrations`,
+        "ALTER TYPE ... ADD VALUE",
+        "ALTER TYPE ... ADD VALUE is forbidden inside transactional migrations",
       );
     }
-
-    // 2. Forbidden non-transactional / unsafe DDL & PRAGMAs
-    if (first === "VACUUM" || first === "CLUSTER" || first === "PRAGMA") {
-      fail(`Statement "${first}" is forbidden inside transactional migrations`);
+    if (t0 === "PG_ADVISORY_UNLOCK" || t0 === "PG_ADVISORY_UNLOCK_ALL") {
+      fail(t0, `"${t0}" cannot be called inside managed migrations`);
     }
 
-    // 3. Scan token stream for CONCURRENTLY, ALTER TYPE ... ADD VALUE, and SQLite ROLLBACK traps
-    for (let idx = 0; idx < words.length; idx += 1) {
-      const t0 = words[idx]!.upper;
-      const t1 = words[idx + 1]?.upper;
-      const t2 = words[idx + 2]?.upper;
-
-      if (t0 === "CONCURRENTLY") {
-        fail("CONCURRENTLY DDL cannot run inside a migration transaction");
+    if (dialect === "sqlite" || dialect === "portable") {
+      if (t0 === "OR" && t1 === "ROLLBACK") {
+        fail(
+          "OR ROLLBACK",
+          "SQLite 'OR ROLLBACK' aborts the enclosing migration transaction; use 'OR ABORT' or 'OR FAIL'",
+        );
       }
-
-      if (first === "ALTER" && second === "TYPE" && t0 === "ADD" && t1 === "VALUE") {
-        fail("ALTER TYPE ... ADD VALUE is forbidden inside portable/transactional migrations");
+      if (t0 === "ON" && t1 === "CONFLICT" && t2 === "ROLLBACK") {
+        fail(
+          "ON CONFLICT ROLLBACK",
+          "SQLite 'ON CONFLICT ROLLBACK' aborts the enclosing migration transaction; use 'ON CONFLICT ABORT'",
+        );
       }
-
-      if (dialect === "sqlite" || dialect === "portable") {
-        if (t0 === "OR" && t1 === "ROLLBACK") {
-          fail(
-            "SQLite 'OR ROLLBACK' aborts the enclosing migration transaction; use 'OR ABORT' or 'OR FAIL'",
-          );
-        }
-        if (t0 === "ON" && t1 === "CONFLICT" && t2 === "ROLLBACK") {
-          fail(
-            "SQLite 'ON CONFLICT ROLLBACK' aborts the enclosing migration transaction; use 'ON CONFLICT ABORT'",
-          );
-        }
-        if (t0 === "RAISE" && t1 === "(" && t2 === "ROLLBACK") {
-          fail(
-            "SQLite 'RAISE(ROLLBACK, ...)' aborts the enclosing transaction; use 'RAISE(ABORT, ...)'",
-          );
-        }
+      if (t0 === "RAISE" && t1 === "(" && t2 === "ROLLBACK") {
+        fail(
+          "RAISE(ROLLBACK)",
+          "SQLite 'RAISE(ROLLBACK, ...)' aborts the enclosing transaction; use 'RAISE(ABORT, ...)'",
+        );
       }
+    }
+  }
+}
+
+function validateStatements(
+  statements: ReadonlyArray<MigrationStatement>,
+  dialect: MigrationDialect,
+  meta: MigrationScanMeta,
+): void {
+  for (let i = 0; i < statements.length; i += 1) {
+    const stmt = statements[i]!;
+    const stmtIndex = i + 1;
+    validateTokenSequence(stmt.tokens, dialect, stmtIndex, meta);
+    for (const subTokens of stmt.triggerSubStatements) {
+      validateTokenSequence(subTokens, dialect, stmtIndex, meta);
     }
   }
 }
@@ -444,35 +677,64 @@ function validateForbiddenTokens(
 /**
  * Deterministically lexes, splits, and validates a SQL migration script for the target dialect.
  */
+export function scanMigrationFile(
+  rawSql: string,
+  dialect: MigrationDialect,
+  meta: MigrationScanMeta = { id: 0, name: "inline", file: "inline.sql" },
+): ReadonlyArray<string> {
+  if (dialect === "portable") {
+    const pgStmts = scanSingleDialect(rawSql, "pg", true, meta);
+    const sqliteStmts = scanSingleDialect(rawSql, "sqlite", true, meta);
+    validateStatements(pgStmts, "pg", meta);
+    if (pgStmts.length !== sqliteStmts.length) {
+      throw new MigrationSqlSyntaxError({
+        id: meta.id,
+        name: meta.name,
+        file: meta.file,
+        reason: `Portable migration produced ${pgStmts.length} PG statements vs ${sqliteStmts.length} SQLite statements`,
+      });
+    }
+    for (let i = 0; i < pgStmts.length; i += 1) {
+      const pg = pgStmts[i]!;
+      const sqlite = sqliteStmts[i]!;
+      if (
+        pg.sql !== sqlite.sql ||
+        pg.tokens.length !== sqlite.tokens.length ||
+        pg.tokens.some((token, index) => token.upper !== sqlite.tokens[index]!.upper)
+      ) {
+        throw new MigrationSqlSyntaxError({
+          id: meta.id,
+          name: meta.name,
+          file: meta.file,
+          reason: `Portable migration statement #${i + 1} diverges between PG and SQLite lexers`,
+        });
+      }
+    }
+    validateStatements(sqliteStmts, "portable", meta);
+    return sqliteStmts.map((s) => s.sql);
+  }
+
+  const scanned = scanSingleDialect(rawSql, dialect, false, meta);
+  validateStatements(scanned, dialect, meta);
+  return scanned.map((s) => s.sql);
+}
+
+/** Runtime migrations carry a version and name instead of a source path. */
 export function scanAndSplitSqlMigration(
   rawSql: string,
   dialect: MigrationDialect,
   meta: { readonly version: number; readonly name: string } = { version: 0, name: "inline" },
 ): ReadonlyArray<string> {
-  if (dialect === "portable") {
-    const pgStmts = scanSingleDialect(rawSql, "pg", true, meta);
-    const sqliteStmts = scanSingleDialect(rawSql, "sqlite", true, meta);
-    if (pgStmts.length !== sqliteStmts.length) {
-      throw new MigrationSyntaxError({
-        version: meta.version,
-        name: meta.name,
-        reason: `Portable migration produced ${pgStmts.length} PG statements vs ${sqliteStmts.length} SQLite statements`,
-      });
+  try {
+    return scanMigrationFile(rawSql, dialect, {
+      id: meta.version,
+      name: meta.name,
+      file: meta.name,
+    });
+  } catch (error) {
+    if (error instanceof MigrationSqlSyntaxError || error instanceof MigrationSqlForbiddenError) {
+      throw new MigrationSyntaxError({ ...meta, reason: error.reason });
     }
-    for (let i = 0; i < pgStmts.length; i += 1) {
-      if (pgStmts[i]!.sql !== sqliteStmts[i]!.sql) {
-        throw new MigrationSyntaxError({
-          version: meta.version,
-          name: meta.name,
-          reason: `Portable migration statement #${i + 1} diverges between PG and SQLite lexers`,
-        });
-      }
-    }
-    validateForbiddenTokens(sqliteStmts, "portable", meta);
-    return sqliteStmts.map((s) => s.sql);
+    throw error;
   }
-
-  const scanned = scanSingleDialect(rawSql, dialect, false, meta);
-  validateForbiddenTokens(scanned, dialect, meta);
-  return scanned.map((s) => s.sql);
 }

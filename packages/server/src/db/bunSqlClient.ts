@@ -1,6 +1,6 @@
 import { logger } from "@takten/log";
 import { SQL } from "bun";
-import { Effect, Exit, Layer, Option, Redacted, Scope, Semaphore, Stream } from "effect";
+import { Effect, Exit, Layer, Option, Predicate, Redacted, Scope, Semaphore, Stream } from "effect";
 import { Reactivity } from "effect/reactivity";
 import { SqlClient, SqlConnection, SqlError, Statement } from "effect/sql";
 
@@ -283,6 +283,17 @@ export interface BunSqlBundle {
   readonly sql: SqlClient.SqlClient;
   readonly meta: TaktenDbMetaService;
   readonly health: DbPoolHealthService;
+}
+
+// Effect executes a Bun batch one statement at a time. A nested transaction
+// gives the batch its own savepoint even if the caller handles the error.
+function useAtomicBatches(sql: SqlClient.SqlClient): void {
+  const execute = sql.batch;
+  const batch: SqlClient.SqlClient["batch"] = (statements) => {
+    const run = execute(statements);
+    return statements.length < 2 ? run : sql.withTransaction(run);
+  };
+  Object.assign(sql, { batch });
 }
 
 const MAX_DEFECT_ENTRIES = 64;
@@ -596,6 +607,7 @@ export const createBunSqlClient = (
         transformRows,
       });
 
+      useAtomicBatches(sql);
       // The existing integer PRAGMA also reports the active driver's read mode, including snapshots.
       bunDrivers.set(sql.transactionService, {
         dialect,
@@ -787,13 +799,28 @@ export const createBunSqlClient = (
       savepoint: (name) => `SAVEPOINT ${name}`,
       releaseSavepoint: (name) => `RELEASE SAVEPOINT ${name}`,
       rollbackSavepoint: (name) => `ROLLBACK TO SAVEPOINT ${name}`,
-      onCommitFailure: (conn) =>
-        Effect.sync(() => {
-          markConnCondemnedSync(conn);
+      commit: (conn) =>
+        Effect.gen(function* () {
+          const result = yield* conn.executeRaw("COMMIT", []).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                markConnCondemnedSync(conn);
+              }),
+            ),
+          );
+          // PostgreSQL accepts COMMIT on an aborted transaction but reports ROLLBACK.
+          if (Predicate.hasProperty(result, "command") && result.command === "ROLLBACK") {
+            return yield* toSqlError(
+              "pg",
+              new Error("PostgreSQL rolled back an aborted transaction"),
+              "commit",
+            );
+          }
         }),
       transformRows,
     });
 
+    useAtomicBatches(sql);
     if (postgres) bunDrivers.set(sql.transactionService, { dialect, pool: postgres });
     return { sql, meta, health };
   });

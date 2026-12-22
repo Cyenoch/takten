@@ -2,10 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  computeMigrationChecksum,
-  type MigrationDefinition,
-} from "../../../server/src/db/migrator";
+import type { MigrationDefinition } from "@takten/server/db/migrations";
 import { createHostEffect, loadProject } from "@takten/tools-host";
 import { Effect, Exit, Scope } from "effect";
 
@@ -51,7 +48,14 @@ async function createServerProject(
 }
 
 test("SQL scanner distinguishes PG nested comments / $tag$ vs SQLite non-nested comments and rejects smuggling", () => {
-  // 1. PG allows nested block comments and $tag$ dollar-quoted bodies.
+  expect(() => scanAndSplitSqlMigration("-- note\rCOMMIT\nWORK;", "pg")).toThrow(
+    MigrationSqlForbiddenError,
+  );
+  expect(() => scanAndSplitSqlMigration("-- note\rCOMMIT\nWORK;", "portable")).toThrow(
+    MigrationSqlForbiddenError,
+  );
+  expect(scanAndSplitSqlMigration("-- note\rCOMMIT\nSELECT 1;", "sqlite")).toHaveLength(1);
+  // PG allows nested block comments and $tag$ dollar-quoted bodies.
   const pgStmts = scanAndSplitSqlMigration(
     `/* outer /* nested COMMIT; */ still comment */
 CREATE FUNCTION fn() RETURNS void AS $body$ BEGIN NULL; END; $body$ LANGUAGE plpgsql;`,
@@ -132,6 +136,10 @@ END;
   ).toThrow(MigrationSqlSyntaxError);
 
   // Forbidden clauses inside trigger body or statements (OR ROLLBACK, ON CONFLICT ROLLBACK, RAISE(ROLLBACK), DETACH, PRAGMA, CONCURRENTLY, etc.).
+  for (const space of ["\u00a0", "\ufeff", "\v", "\u2003"]) {
+    expect(() => scanAndSplitSqlMigration("SELECT 1;" + space + "COMMIT;", "portable")).toThrow();
+    expect(() => scanAndSplitSqlMigration("COMMIT" + space + ";", "portable")).toThrow();
+  }
   const forbiddenCases = [
     "CREATE TRIGGER tr AFTER INSERT ON items BEGIN SELECT RAISE(ROLLBACK, 'boom'); END;",
     "INSERT OR ROLLBACK INTO items VALUES (1, 1);",
@@ -144,6 +152,10 @@ END;
     "ATTACH DATABASE 'other.db' AS other;",
     "CREATE INDEX CONCURRENTLY idx_x ON items(qty);",
     "SELECT pg_advisory_unlock_all();",
+    "SET LOCAL \"transaction_isolation\" = 'serializable';",
+    "RESET default_transaction_deferrable;",
+    "SET LOCAL transaction_read_only = on;",
+    "SET SESSION default_transaction_read_only = on;",
   ];
   for (const sql of forbiddenCases) {
     expect(() =>
@@ -171,10 +183,14 @@ test("compileProjectMigrations enforces realpath symlink containment and produce
   expect(compiled.manifest).toHaveLength(2);
   expect(compiled.entries[0]?.version).toBe(1);
   expect(compiled.entries[0]?.dialect).toBe("portable");
-  expect(compiled.entries[0]?.sha256).toBe(computeMigrationChecksum(compiled.entries[0]!));
+  expect(compiled.entries[0]?.sha256).toBe(
+    "8f10ecfc5417cfdbc5bdfe6581602bc78835ab3b12b84a2e8ed8de017b74ee04",
+  );
   expect(compiled.entries[1]?.version).toBe(2);
   expect(compiled.entries[1]?.dialect).toBe("portable");
-  expect(compiled.entries[1]?.sha256).toBe(computeMigrationChecksum(compiled.entries[1]!));
+  expect(compiled.entries[1]?.sha256).toBe(
+    "b2a83b9bfc78cabd9977823a67aee6806801026a137ac86931ae2e261ba27e9a",
+  );
 
   // Verify generated code matches runMigrations from @takten/server/db when imported.
   const genPath = join(root, ".takten/migrations.gen.ts");

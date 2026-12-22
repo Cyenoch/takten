@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Context, Effect, Exit, Fiber, Layer, Scope, Schema } from "effect";
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Schema } from "effect";
 import { SqlClient, SqlError } from "effect/sql";
 
 import {
@@ -96,6 +96,9 @@ describe("@takten/server/db & u64/int8 codecs", () => {
   });
 
   test("sqlScanner blocks comment-smuggled COMMIT, non-portable constructs, and SQLite ROLLBACK traps while preserving compound triggers", () => {
+    expect(() => scanAndSplitSqlMigration("SET TRANSACTION READ ONLY", "pg")).toThrow(
+      MigrationSyntaxError,
+    );
     // Smuggled COMMIT via PG-vs-SQLite nested block comment mismatch
     const smuggled = "/* outer /* inner */ COMMIT; -- */ CREATE TABLE x (id INT);";
     expect(() => scanAndSplitSqlMigration(smuggled, "portable")).toThrow(MigrationSyntaxError);
@@ -149,6 +152,20 @@ describe("@takten/server/db & u64/int8 codecs", () => {
     };
 
     const program = Effect.gen(function* () {
+      for (const space of ["\u00a0", "\ufeff"]) {
+        const script = v1.sql + space + "COMMIT; INSERT INTO missing_table VALUES (1);";
+        const error = yield* Effect.flip(runMigrations([{ ...v1, sql: script }]));
+        expect(error).toBeInstanceOf(MigrationSyntaxError);
+      }
+      for (const pg of [
+        "SET LOCAL transaction_read_only = on;",
+        "SET SESSION default_transaction_read_only = on;",
+        "-- note\rCOMMIT\nWORK;",
+        "-- empty",
+      ]) {
+        const error = yield* Effect.flip(runMigrations([{ ...v1, sql: { pg, sqlite: v1.sql } }]));
+        expect(error).toBeInstanceOf(MigrationSyntaxError);
+      }
       const first = yield* runMigrations([v1, v2]);
       expect(first).toEqual({ appliedVersions: [1, 2], totalVersions: 2 });
 
@@ -331,6 +348,7 @@ describe("@takten/server/db & u64/int8 codecs", () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         yield* runMigrations([setupMigration]);
+        yield* runMigrations([setupMigration]);
         const sql = yield* SqlClient.SqlClient;
         yield* sql`
           INSERT INTO cas_docs (id, version, revision, payload)
@@ -386,7 +404,66 @@ describe("@takten/server/db & u64/int8 codecs", () => {
           updates: { payload: "rev2-body" },
         });
         expect(revRes.nextRevision).toBe("rev-2");
-      }).pipe(Effect.provide(bunSqlClientLayer({ dialect: "sqlite" }))),
+        yield* sql`UPDATE cas_docs SET version = ${MAX_PG_BIGINT}`;
+        const overflow = yield* Effect.flip(
+          casIncrementVersion({
+            table: "cas_docs",
+            id: "doc-1",
+            expectedVersion: MAX_PG_BIGINT,
+          }),
+        );
+        expect(overflow).toBeInstanceOf(CasInvalidInputError);
+        expect(yield* sql`SELECT version AS stored_version FROM cas_docs`).toEqual([
+          { STORED_VERSION: MAX_PG_BIGINT },
+        ]);
+      }).pipe(
+        Effect.provide(
+          bunSqlClientLayer({
+            dialect: "sqlite",
+            transformResultNames: (name) => name.toUpperCase(),
+          }),
+        ),
+      ),
+    );
+  });
+
+  test("a purged key cannot be completed by its previous execution on the same worker", async () => {
+    let now = 1_700_000_000_000;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* runMigrations([idempotencyMigration]);
+        const run = <E>(effect: Effect.Effect<string, E>) =>
+          executeIdempotent({
+            mode: "signed_envelope_ttl",
+            scope: "webhook",
+            key: "k",
+            ownerId: "worker",
+            principal: "player",
+            payloadCanonical: "{}",
+            envelopeIssuedAtMs: now,
+            policy: { idempotencyTtlMs: 20_000, maxSignedEnvelopeAgeMs: 10_000, maxClockSkewMs: 0 },
+            encodeResult: (s) => s,
+            decodeResult: (s) => s,
+            effect,
+          });
+        const started = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<string>();
+        const first = yield* run(
+          Effect.andThen(Deferred.succeed(started, undefined), Deferred.await(resume)),
+        ).pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(started);
+        now += 21_000;
+        expect((yield* sweepIdempotencyRecords()).purgedSignedTtl).toBe(1);
+        const second = yield* run(
+          Effect.gen(function* () {
+            yield* Deferred.succeed(resume, "first");
+            expect((yield* Fiber.join(first))._tag).toBe("IdempotencyLeaseLostError");
+            return "second";
+          }),
+        );
+        expect(second.value).toBe("second");
+        expect((yield* run(Effect.die("unexpected execution"))).value).toBe("second");
+      }).pipe(Effect.provide(bunSqlClientLayer({ testDbNowMs: () => now }))),
     );
   });
 
