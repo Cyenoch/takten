@@ -10,7 +10,7 @@ export async function remainingChromeTempEntries(
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const { name } = entry;
     if (
-      platform === "darwin" &&
+      (platform === "darwin" || platform === "linux") &&
       entry.isFile() &&
       /^\.(?:com\.google\.Chrome|org\.chromium\.Chromium)\./.test(name)
     )

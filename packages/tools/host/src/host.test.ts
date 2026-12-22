@@ -952,14 +952,22 @@ test("a server on this machine does not answer for the name of a website that po
 
 const chromeTempModule = JSON.stringify(join(import.meta.dir, "../tests/chromeTemp.ts"));
 
-test("Chrome cleanup distinguishes Linux helper directories from profiles and socket folders", async () => {
+test("Chrome cleanup distinguishes Linux scratch files and directories from profiles, sockets and links", async () => {
   const root = await mkdtemp(join(temp, "chrome-filter-"));
   const helper = "com.google.Chrome.scoped_dir.Gkez8L";
   const socket = "com.google.Chrome.scoped_dir.Abc123";
   const profile = "engine-chrome-Abc123";
   for (const name of [helper, socket, profile]) await mkdir(join(root, name));
   await Bun.write(join(root, socket, "SingletonSocket"), "");
-  expect((await remainingChromeTempEntries(root, "linux")).sort()).toEqual([socket, profile]);
+  await Bun.write(join(root, ".com.google.Chrome.LQTboS"), "");
+  const hiddenSocket = ".org.chromium.Chromium.Abc123";
+  const link = ".com.google.Chrome.SK981K";
+  await mkdir(join(root, hiddenSocket));
+  await Bun.write(join(root, hiddenSocket, "SingletonSocket"), "");
+  await symlink(profile, join(root, link));
+  expect((await remainingChromeTempEntries(root, "linux")).sort()).toEqual(
+    [socket, profile, hiddenSocket, link].sort(),
+  );
 });
 
 test("the browser and its profile are gone once the last view is closed, and a later view gets new ones", async () => {
