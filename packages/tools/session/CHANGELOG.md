@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/session@0.1.0-alpha.4...@takten/session@0.1.0-alpha.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* **build:** match editor configuration edits by on-disk spelling ([a6cc7a5](https://github.com/Cyenoch/takten/commit/a6cc7a5be07c68f1df688fe0e01de81870684112))
+* pin inherited compiler settings to the selected editor snapshot ([d067603](https://github.com/Cyenoch/takten/commit/d0676033b3b3d63bb2de40816233ddd2a12e15a0))
+* track inherited console build inputs and validate wallet currency before issuing credits ([1b1f6b7](https://github.com/Cyenoch/takten/commit/1b1f6b708f2a32abe46216de126b77419879a51d))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/session@0.1.0-alpha.3...@takten/session@0.1.0-alpha.4) (2026-12-22)
 
 

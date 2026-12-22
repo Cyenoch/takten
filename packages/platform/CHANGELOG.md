@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.4...@takten/platform@0.1.0-alpha.5) (2026-12-22)
+
+
+### Features
+
+* ship a project-owned game admin console and standalone web client ([d695afb](https://github.com/Cyenoch/takten/commit/d695afb5cfe98eb4edeab752f75369b6def81a36))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/platform@0.1.0-alpha.3...@takten/platform@0.1.0-alpha.4) (2026-12-21)
 
 

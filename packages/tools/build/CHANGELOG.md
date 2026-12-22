@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.5...@takten/build@0.1.0-alpha.6) (2026-12-22)
+
+
+### Features
+
+* ship a project-owned game admin console and standalone web client ([d695afb](https://github.com/Cyenoch/takten/commit/d695afb5cfe98eb4edeab752f75369b6def81a36))
+
+
+### Bug Fixes
+
+* **build:** match editor configuration edits by on-disk spelling ([a6cc7a5](https://github.com/Cyenoch/takten/commit/a6cc7a5be07c68f1df688fe0e01de81870684112))
+* pin inherited compiler settings to the selected editor snapshot ([d067603](https://github.com/Cyenoch/takten/commit/d0676033b3b3d63bb2de40816233ddd2a12e15a0))
+* preserve ledger history and enforce admin contract boundaries ([464ceed](https://github.com/Cyenoch/takten/commit/464ceedf2482905fdd55c462b803557804e7329e))
+* **server:** enforce atomic database and object storage operations ([a5f3091](https://github.com/Cyenoch/takten/commit/a5f309154d1c0a407049dcd38926b63df6155a8f))
+* track inherited console build inputs and validate wallet currency before issuing credits ([1b1f6b7](https://github.com/Cyenoch/takten/commit/1b1f6b708f2a32abe46216de126b77419879a51d))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/build@0.1.0-alpha.4...@takten/build@0.1.0-alpha.5) (2026-12-22)
 
 

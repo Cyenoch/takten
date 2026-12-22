@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.5...@takten/editor@0.1.0-alpha.6) (2026-12-22)
+
+
+### Bug Fixes
+
+* **server:** enforce atomic database and object storage operations ([a5f3091](https://github.com/Cyenoch/takten/commit/a5f309154d1c0a407049dcd38926b63df6155a8f))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/editor@0.1.0-alpha.4...@takten/editor@0.1.0-alpha.5) (2026-12-22)
 
 

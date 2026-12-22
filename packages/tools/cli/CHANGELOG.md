@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.6...@takten/cli@0.1.0-alpha.7) (2026-12-22)
+
+
+### Features
+
+* ship a project-owned game admin console and standalone web client ([d695afb](https://github.com/Cyenoch/takten/commit/d695afb5cfe98eb4edeab752f75369b6def81a36))
+
+
+### Bug Fixes
+
+* pin inherited compiler settings to the selected editor snapshot ([d067603](https://github.com/Cyenoch/takten/commit/d0676033b3b3d63bb2de40816233ddd2a12e15a0))
+* preserve ledger history and enforce admin contract boundaries ([464ceed](https://github.com/Cyenoch/takten/commit/464ceedf2482905fdd55c462b803557804e7329e))
+* track inherited console build inputs and validate wallet currency before issuing credits ([1b1f6b7](https://github.com/Cyenoch/takten/commit/1b1f6b708f2a32abe46216de126b77419879a51d))
+
 ## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/cli@0.1.0-alpha.5...@takten/cli@0.1.0-alpha.6) (2026-12-22)
 
 
