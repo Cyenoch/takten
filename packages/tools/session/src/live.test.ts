@@ -144,6 +144,28 @@ test("release output stays outside the authoring view and disk revision, includi
   expect(savedBuildInputs(server.project).receipt.revision).toBe(updated);
 });
 
+test("editor and build revisions agree on the console inputs used by the shared API", async () => {
+  const revision = async () => {
+    const { diskRevision } = await documents.snapshot();
+    expect(diskRevision).toBe(savedBuildInputs(server.project).receipt.revision);
+    return diskRevision;
+  };
+  await writeOutside("admin/api/src/contract.ts", "export const version = 1;");
+  await writeOutside("admin/jsconfig.json", '{"extends":"./settings.json"}');
+  await writeOutside("admin/settings.json", "{}");
+  const inherited = await revision();
+  await writeOutside("admin/web/main.tsx", "unfinished");
+  expect(await revision()).toBe(inherited);
+  await writeOutside("admin/settings.json", '{"compilerOptions":{"strict":true}}');
+  expect(await revision()).not.toBe(inherited);
+
+  await writeOutside("admin/api/tsconfig.json", "{}");
+  const standalone = await revision();
+  await writeOutside("admin/jsconfig.json", "unfinished");
+  await writeOutside("admin/settings.json", "{}");
+  expect(await revision()).toBe(standalone);
+});
+
 test("one revision binds accepted files, history, external inputs and the authenticated owner", async () => {
   const agent = await Effect.runPromise(openSession(host, { source: "session" }));
   const snapshot = () => agent.client.request({ type: "snapshot" });

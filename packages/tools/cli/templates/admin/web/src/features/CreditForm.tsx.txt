@@ -71,6 +71,7 @@ function Detail({ label, children }: { label: string; children: ReactNode }) {
 
 const validator = Schema.toStandardSchemaV1(CreditInput, { parseOptions: { errors: "all" } });
 const validTicket = Schema.is(CreditInput.fields.ticket);
+const validCurrency = Schema.is(CreditInput.fields.currency);
 
 type Review = {
   readonly playerId: string;
@@ -132,7 +133,8 @@ type Props = {
   refresh?: () => Promise<void>;
 };
 
-export function CreditForm({ playerId, currency, refresh }: Props) {
+export function CreditForm({ playerId, currency: walletCurrency, refresh }: Props) {
+  const currency = validCurrency(walletCurrency) ? walletCurrency : undefined;
   const admin = useAdmin();
   const { target, context, permissions } = admin.session;
   const canAudit = permissions.includes("audit.read");

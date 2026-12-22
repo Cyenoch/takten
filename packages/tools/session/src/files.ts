@@ -134,7 +134,7 @@ export class ProjectFiles {
     const { files, closed } = this.scan();
     if (closed.length) throw refused(closed[0]!, "may not be read");
     const remaining = new Map(accepted);
-    const inputs = installedInputHashes(this.root);
+    const inputs = new Map<string, string>();
     for (const file of files) {
       const read = readRegularFileWithMeta(join(this.root, file), Number.MAX_SAFE_INTEGER, file, {
         boundaryRoot: this.root,
@@ -156,7 +156,7 @@ export class ProjectFiles {
     for (const [file, text] of remaining) {
       if (text !== null) throw new FileChangedError(file);
     }
-    return projectInputRevision(this.root, inputs);
+    return projectInputRevision(this.root, inputs, installedInputHashes(this.root));
   }
 
   /** The same text for every way to write one path on this disk: in other case if it ignores that, and for both kinds of `é`. */

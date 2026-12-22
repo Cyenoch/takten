@@ -120,6 +120,40 @@ test("only the server can use the shared admin contract and its revision tracks 
   expect(client.stderr).toMatch(/src\/client\/main\.ts.*admin\/api\/src\/contract/);
 });
 
+test("a server revision includes the path mappings inherited by the shared API", async () => {
+  const project = await fullstack("api-config");
+  const admin = join(project, "admin");
+  const selectRealm = (realm: string) =>
+    Bun.write(
+      join(admin, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { paths: { "@settings/target": ["./api/src/" + realm] } },
+      }),
+    );
+  await Bun.write(join(admin, "api/tsconfig.json"), '{"extends":"../tsconfig.json"}');
+  await Bun.write(join(admin, "api/src/east.ts"), 'export const realm = "realm-east";');
+  await Bun.write(join(admin, "api/src/west.ts"), 'export const realm = "realm-west";');
+  await Bun.write(join(admin, "api/src/settings.ts"), 'export { realm } from "@settings/target";');
+  await Bun.write(
+    join(project, "src/server/main.ts"),
+    'import { realm } from "../../admin/api/src/settings"; console.log(realm);',
+  );
+  const build = ["build", project, "--target", "server", "--json"];
+  await selectRealm("east");
+  const { result } = JSON.parse(await succeed(...build));
+  const output = join(result.dir, "server.js");
+  expect(await Bun.file(output).text()).toContain("realm-east");
+
+  await selectRealm("west");
+  const stale = await engine(...build, "--expected-revision", result.revision);
+  expect(stale.code).toBe(1);
+  expect(stale.stdout).toContain("stale disk revision");
+  expect(await Bun.file(output).text()).toContain("realm-east");
+  const updated = JSON.parse(await succeed(...build)).result;
+  expect(updated.codeHash).not.toBe(result.codeHash);
+  expect(await Bun.file(output).text()).toContain("realm-west");
+});
+
 test("a shared contract's isolated dependency is pinned without allowing unrelated installed files", async () => {
   const project = await fullstack("api-deps");
   const admin = join(project, "admin");

@@ -11,7 +11,7 @@ const session = {
   operatorId: "support",
   target: "test",
   context: "test-operator",
-  permissions: ["players.read", "wallet.read", "audit.read"],
+  permissions: ["players.read", "wallet.read", "audit.read", "credits.read", "credits.issue"],
 };
 const assets = new Map(readdirSync("dist").map((name) => ["/" + name, Bun.file("dist/" + name)]));
 await using view = await openWebView({ width: 1280, height: 800 });
@@ -25,7 +25,10 @@ const read = () =>
     error: document.querySelector('[role="alert"]')?.innerText ?? "",
   })`);
 
-for (const history of ["transactions", "credits"]) {
+for (const { history, currency, canIssue } of [
+  { history: "transactions", currency: " gold ", canIssue: false },
+  { history: "credits", currency: "gold", canIssue: true },
+]) {
   const ledger = history === "transactions";
   const path = player + (ledger ? "/entries" : "/credits");
   const delayed = Promise.withResolvers<Response>();
@@ -40,7 +43,7 @@ for (const history of ["transactions", "credits"]) {
       if (pathname === "/api/admin/session") return Response.json(session);
       if (pathname === player) return Response.json({ id, name: "Mira" });
       if (pathname === player + "/wallet") {
-        return Response.json({ currency: "gold", balance: "2", version: "2" });
+        return Response.json({ currency, balance: "2", version: "2" });
       }
       if (pathname !== path) return new Response(null, { status: 404 });
       const cursor = searchParams.get("cursor");
@@ -49,7 +52,7 @@ for (const history of ["transactions", "credits"]) {
       const marker = cursor ? "OLDER" : "NEWER";
       const common = {
         txId: marker,
-        currency: "gold",
+        currency,
         amount: "1",
         balanceAfter: cursor ? "1" : "2",
         createdAtMs: cursor ? 1000 : 2000,
@@ -70,6 +73,12 @@ for (const history of ["transactions", "credits"]) {
   try {
     await view.navigate(new URL("/players/" + id + "?view=" + history, server.url).href);
     await eventually(read, (state) => state.page === "Page 1" && state.rows.includes("NEWER"));
+    const page = await eventually(
+      () => view.evaluate<string>("document.body.innerText"),
+      (text) => text.includes("Wallet balance"),
+    );
+    assert.match(page, /Find receipt/);
+    assert.equal(page.includes("Issue credit"), canIssue, `Credit availability for "${currency}"`);
     await view.evaluate(next + ".click()");
     const pending = await eventually(read, (state) => attempts === 1 && state.busy);
     assert.equal(pending.page, "Page 1");

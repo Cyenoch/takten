@@ -46,6 +46,8 @@ Open `http://127.0.0.1:3400/demo/support` to inspect Mira Chen (`900719925474099
 
 Select **Issue credit**, enter a ticket, amount and reason, then review the target and player before confirming. If the response is lost, use **Find receipt** with the original ticket. **Find receipt** remains available on `/players/:playerId` for operators with `credits.read` even while the player profile is loading, unavailable, or deleted (`PlayerNotFound`). A missing receipt can mean the write is still pending. A repeat must use the same values and ticket.
 
+Legacy wallets can have currency codes with leading or trailing spaces. The console preserves those codes and shows balances, history and receipt lookup. **Issue credit** requires a currency accepted by the current credit contract.
+
 Open `/demo/player` to see the game's own wallet read. A save updates the checkpoint only. Restarting the demo preserves the ledger and receipts in `admin/demo.sqlite` and creates new sessions. Open `/demo/viewer` to check read-only access. Demo identities are loopback-only. Stop the process before running the remaining commands in the same terminal.
 
 The local demo uses Drizzle in `demo/game.ts` for player lookups and checkpoint updates. Its SQLite queries and the ledger share one Effect SQL connection layer. Takten runs the migrations and owns the ledger transactions. The demo pins the server adapter's Drizzle peer as a development dependency. Keep database tables and drivers on the server.

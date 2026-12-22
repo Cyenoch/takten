@@ -44,7 +44,7 @@ export interface ProjectSnapshot {
 
 function scanProject(root: string, frozen: boolean, destination?: string) {
   const hashes = new Map<string, string>();
-  const addSource = dependencyScanner(root, hashes, destination);
+  const { addSource, compilerInputs } = dependencyScanner(root, hashes, destination);
   const files = listProjectFiles(root, /./, undefined, {
     onDirectory(folder) {
       hashes.set(folder + "/", "");
@@ -69,6 +69,7 @@ function scanProject(root: string, frozen: boolean, destination?: string) {
     }
   }
   for (const file of files) {
+    if (compilerInputs.has(file)) continue;
     const bytes = readContainedFileBytes(resolveContainedFile(root, file).realPath);
     if (!file.startsWith(".takten/")) addSource(file, bytes);
     hashes.set(file, sha256Hex(bytes));
@@ -78,21 +79,28 @@ function scanProject(root: string, frozen: boolean, destination?: string) {
       writeFileSync(target, bytes);
     }
   }
-  return { hashes, addSource };
+  return { hashes, addSource, compilerInputs };
 }
 
-function scan(root: string, frozen: boolean) {
-  return scanProject(root, frozen).hashes;
+/** The editor sees the entire console. Only its shared sources and resolved dependencies participate. */
+export function projectInputRevision(
+  root: string,
+  files: ReadonlyMap<string, string>,
+  dependencies: ReadonlyMap<string, string> = new Map(),
+): string {
+  const inputs = new Map(dependencies);
+  for (const [path, hash] of files) {
+    if (!isAdminOnlyPath(path) || isAdminDependency(path) || dependencies.has(path)) {
+      inputs.set(path, hash);
+    }
+  }
+  return snapshotRevision(root, inputs);
 }
 
-/** Stable across workspace aliases, private staging paths and generated outputs. */
-export function projectInputRevision(root: string, inputs: ReadonlyMap<string, string>): string {
+/** Disk captures already contain only selected files and their dependencies. */
+function snapshotRevision(root: string, inputs: ReadonlyMap<string, string>): string {
   const files = [...inputs.keys()].filter(
-    (path) =>
-      !path.endsWith("/") &&
-      !path.startsWith(".takten/") &&
-      !path.startsWith("releases/") &&
-      (!isAdminOnlyPath(path) || isAdminDependency(path)),
+    (path) => !path.endsWith("/") && !path.startsWith(".takten/") && !path.startsWith("releases/"),
   );
   return sha256Hex(
     JSON.stringify([realpathSync(root), files.sort().map((file) => [file, inputs.get(file)])]),
@@ -104,7 +112,7 @@ function diskSelection(
   hashes: ReadonlyMap<string, string>,
   expectedRevision?: string,
 ): BuildInputSelection {
-  const revision = projectInputRevision(root, hashes);
+  const revision = snapshotRevision(root, hashes);
   if (expectedRevision !== undefined && expectedRevision !== revision) {
     throw new Error(
       `[snapshot] stale disk revision: expected ${expectedRevision}, current ${revision}`,
@@ -117,6 +125,7 @@ function receiptOf(
   project: Project,
   { source, revision }: BuildInputSelection,
   hashes: ReadonlyMap<string, string>,
+  compilerInputs: ReadonlySet<string>,
 ): SnapshotReceipt {
   const assets = relative(project.root, project.assetsDir).replaceAll("\\", "/") + "/";
   const code: string[] = [];
@@ -125,7 +134,12 @@ function receiptOf(
   for (const path of [...hashes.keys()].sort()) {
     if (path.startsWith(".takten/") || path.endsWith("/")) continue;
     const item = JSON.stringify([path, hashes.get(path)]);
-    if (path.startsWith("node_modules/") || path.startsWith("../")) {
+    if (
+      path.startsWith("node_modules/") ||
+      path.startsWith("../") ||
+      path.startsWith("admin/") ||
+      compilerInputs.has(path)
+    ) {
       code.push(item);
       continue;
     }
@@ -164,7 +178,7 @@ function assertSameInputs(
 /** Releases use the original project paths and installed build plugins. Validate all
  * inputs again before publishing the staged output, while replacement can still abort. */
 export function savedBuildInputs(project: Project, expectedRevision?: string) {
-  const hashes = scan(project.root, false);
+  const { hashes, compilerInputs } = scanProject(project.root, false);
   const selected = diskSelection(project.root, hashes, expectedRevision);
   const pathOf = (file: string) => relative(project.root, file).replaceAll("\\", "/");
   let imported = false;
@@ -201,10 +215,15 @@ export function savedBuildInputs(project: Project, expectedRevision?: string) {
   };
   return {
     get receipt() {
-      return receiptOf(project, imported ? diskSelection(project.root, hashes) : selected, hashes);
+      return receiptOf(
+        project,
+        imported ? diskSelection(project.root, hashes) : selected,
+        hashes,
+        compilerInputs,
+      );
     },
     recordImport,
-    verify: () => assertSameInputs(hashes, scan(project.root, false)),
+    verify: () => assertSameInputs(hashes, scanProject(project.root, false).hashes),
   };
 }
 
@@ -228,7 +247,7 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
     (folder) => Effect.promise(() => folder[Symbol.asyncDispose]()),
   );
   // Mirror the original ancestry so even deep relative imports stay inside the scope.
-  const { hashes, addSource, destination } = yield* Effect.try({
+  const { hashes, addSource, compilerInputs, destination } = yield* Effect.try({
     try: () => {
       const real = realpathSync(root);
       const destination = join(realpathSync(workspace.path), relative(parse(real).root, real));
@@ -243,7 +262,7 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
       assertSameInputs(hashes, current.hashes);
       if (
         session?.diskRevision !== undefined &&
-        session.diskRevision !== projectInputRevision(root, hashes)
+        session.diskRevision !== snapshotRevision(root, hashes)
       ) {
         throw new Error(
           "[snapshot] stale input: project changed while reading the Editor revision",
@@ -258,7 +277,7 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
   });
   for (const path of selected.deleted) {
     const file = yield* validateProjectPath(destination, path, "write");
-    if (isAdminOnlyPath(path)) continue;
+    if (isAdminOnlyPath(path) && !hashes.has(path)) continue;
     yield* Effect.try({
       try: () => rmSync(file.absPath, { force: true }),
       catch: (cause) => cause,
@@ -267,7 +286,7 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
   const modified: string[] = [];
   for (const [path, text] of Object.entries(selected.files)) {
     const file = yield* validateProjectPath(destination, path, "write");
-    if (isAdminOnlyPath(path)) continue;
+    if (isAdminOnlyPath(path) && !hashes.has(path)) continue;
     yield* Effect.try({
       try: () => {
         mkdirSync(dirname(file.absPath), { recursive: true });
@@ -307,6 +326,6 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
   return {
     host,
     modified,
-    receipt: receiptOf(project, selected, hashes),
+    receipt: receiptOf(project, selected, hashes, compilerInputs),
   };
 });
