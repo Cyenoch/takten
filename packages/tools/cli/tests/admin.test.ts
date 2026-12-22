@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { enginePackageDir } from "@takten/tools-host";
+import { enginePackageDir, openWebView } from "@takten/tools-host";
 
 import { createProject } from "../src/newProject";
 import { cliIn, engineIn, finish, PIPES } from "./testbed";
@@ -100,6 +100,62 @@ async function apiOnly(name: string) {
   );
   return { project, api, contract: join(api, "src/contract.ts") };
 }
+
+test("admin writes retain the site origin without sending the player URL", async () => {
+  const { api } = await apiOnly("browser");
+  const build = await Bun.build({ entrypoints: [join(api, "src/index.ts")], target: "browser" });
+  const writes: { origin: string | null; referer: string | null }[] = [];
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname, searchParams } = new URL(request.url);
+      if (pathname === "/client.js") return new Response(build.outputs[0]);
+      if (pathname === "/api/admin/session") {
+        return Response.json({
+          operatorId: "admin",
+          target: "test",
+          context: "test-operator",
+          permissions: ["roles.manage"],
+        });
+      }
+      if (pathname === "/api/admin/roles" && request.method === "POST") {
+        writes.push({
+          origin: request.headers.get("origin"),
+          referer: request.headers.get("referer"),
+        });
+        return Response.json({
+          id: "staff",
+          name: "Staff",
+          permissions: [],
+          builtIn: false,
+          version: 1,
+        });
+      }
+      if (pathname !== "/players/123") return new Response(null, { status: 404 });
+      return new Response("<!doctype html><title>Admin</title>", {
+        headers: {
+          "Content-Type": "text/html",
+          "Referrer-Policy": searchParams.get("policy")!,
+        },
+      });
+    },
+  });
+  await using view = await openWebView({ width: 400, height: 300 });
+  for (const policy of ["no-referrer", "same-origin"]) {
+    await view.navigate(new URL("/players/123?policy=" + policy, server.url).href);
+    await view.evaluate(`(async () => {
+      const { connectAdmin } = await import("/client.js");
+      const admin = await connectAdmin();
+      await admin.roles.create({ payload: { name: "Staff", permissions: [] } });
+    })()`);
+  }
+  expect(writes).toHaveLength(2);
+  for (const write of writes) {
+    expect(write.origin).toBe(server.url.origin);
+    expect([null, server.url.href]).toContain(write.referer);
+  }
+});
 
 test("admin export produces an installable browser package and rejects invalid revisions before replacement", async () => {
   const { project, api, contract } = await apiOnly("portable");

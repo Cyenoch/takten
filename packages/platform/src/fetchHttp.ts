@@ -26,7 +26,7 @@ function readHeaders(headers: Headers): Record<string, string> {
 export function createFetchHttpSend(
   tag: string,
   fetchImpl?: typeof fetch,
-  policy?: Pick<RequestInit, "mode" | "redirect">,
+  policy?: Pick<RequestInit, "mode" | "redirect" | "referrerPolicy">,
 ): PlatformHttpSend {
   return Effect.fn("Platform.httpSend")(function* (req) {
     const method = req.method ?? "GET";

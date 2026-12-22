@@ -122,6 +122,8 @@ export function makeAdminClient<
     const send = createFetchHttpSend("[admin]", undefined, {
       mode: "same-origin",
       redirect: "error",
+      // WebKit can send Origin: null under no-referrer. Keep the origin without the player URL.
+      referrerPolicy: "strict-origin",
     });
     const compiled = compileClient<Api, never, never>(api, {
       baseUrl: "",
