@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.3...takten@0.1.0-alpha.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* preserve 3D scene startup and package metadata across release builds ([16516d7](https://github.com/Cyenoch/takten/commit/16516d774019cd671d9a39573b192a478611e8d3))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.2...takten@0.1.0-alpha.3) (2026-12-22)
 
 
