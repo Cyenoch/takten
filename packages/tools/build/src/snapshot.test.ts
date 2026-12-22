@@ -205,53 +205,58 @@ test("a staged server can import the shared admin contract and detects stale con
   expect(saved.verify).toThrow(/stale.*admin\/api\/src\/contract/);
 });
 
-test("the staged server keeps the exact compiler settings inherited by its shared contract", async () => {
-  await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "server", server: {} }));
-  await Bun.write(
-    join(root, "src/server/main.ts"),
-    'import { realm } from "../../admin/api/src/contract"; console.log(realm);',
-  );
-  await Bun.write(
-    join(root, "admin/api/src/contract.ts"),
-    'export { realm } from "@settings/target";',
-  );
-  await Bun.write(join(root, "admin/api/src/east.ts"), 'export const realm = "realm-east";');
-  await Bun.write(join(root, "admin/api/src/west.ts"), 'export const realm = "realm-west";');
-  await Bun.write(join(root, "admin/api/tsconfig.json"), '{"extends":"../tsconfig.json"}');
-  const settings = join(root, "admin/base.json");
-  await Bun.write(
-    join(root, "admin/tsconfig.json"),
-    `{ /* shared */ "extends":${JSON.stringify(settings)}, }`,
-  );
-  const select = (realm: string) =>
-    Bun.write(
-      settings,
-      JSON.stringify({
-        compilerOptions: { paths: { "@settings/target": ["./api/src/" + realm] } },
-      }),
+test.each(["../tsconfig.json", "..\\tsconfig.json"])(
+  "the staged server keeps the compiler settings inherited from %s",
+  async (parent) => {
+    await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "server", server: {} }));
+    await Bun.write(
+      join(root, "src/server/main.ts"),
+      'import { realm } from "../../admin/api/src/contract"; console.log(realm);',
     );
-  await select("east");
-  const project = await loadProject(root);
-  const saved = savedBuildInputs(project);
-  await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const view = yield* captureBuildInputs(root);
-        expect(view.receipt).toEqual(saved.receipt);
-        const build = yield* view.host.service(BuildServiceKey);
-        yield* Effect.promise(() => select("west"));
-        const report = yield* build.runServer("server");
-        const code = yield* Effect.promise(() => Bun.file(join(report.outDir, "server.js")).text());
-        expect(code).toContain("realm-east");
-      }),
-    ),
-  );
-  expect(saved.verify).toThrow(/stale.*admin\/base.json/);
-  const next = savedBuildInputs(project).receipt;
-  expect(next.revision).not.toBe(saved.receipt.revision);
-  expect(next.codeHash).not.toBe(saved.receipt.codeHash);
-  expect(next.contentHash).toBe(saved.receipt.contentHash);
-});
+    await Bun.write(
+      join(root, "admin/api/src/contract.ts"),
+      'export { realm } from "@settings/target";',
+    );
+    await Bun.write(join(root, "admin/api/src/east.ts"), 'export const realm = "realm-east";');
+    await Bun.write(join(root, "admin/api/src/west.ts"), 'export const realm = "realm-west";');
+    await Bun.write(join(root, "admin/api/tsconfig.json"), JSON.stringify({ extends: parent }));
+    const settings = join(root, "admin/base.json");
+    await Bun.write(
+      join(root, "admin/tsconfig.json"),
+      `{ /* shared */ "extends":${JSON.stringify(settings)}, }`,
+    );
+    const select = (realm: string) =>
+      Bun.write(
+        settings,
+        JSON.stringify({
+          compilerOptions: { paths: { "@settings/target": ["./api/src/" + realm] } },
+        }),
+      );
+    await select("east");
+    const project = await loadProject(root);
+    const saved = savedBuildInputs(project);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const view = yield* captureBuildInputs(root);
+          expect(view.receipt).toEqual(saved.receipt);
+          const build = yield* view.host.service(BuildServiceKey);
+          yield* Effect.promise(() => select("west"));
+          const report = yield* build.runServer("server");
+          const code = yield* Effect.promise(() =>
+            Bun.file(join(report.outDir, "server.js")).text(),
+          );
+          expect(code).toContain("realm-east");
+        }),
+      ),
+    );
+    expect(saved.verify).toThrow(/stale.*admin\/base.json/);
+    const next = savedBuildInputs(project).receipt;
+    expect(next.revision).not.toBe(saved.receipt.revision);
+    expect(next.codeHash).not.toBe(saved.receipt.codeHash);
+    expect(next.contentHash).toBe(saved.receipt.contentHash);
+  },
+);
 
 test("package imports in an unbundled shared contract use the closest manifest", async () => {
   await Bun.write(join(root, "src/main.ts"), 'export { realm } from "../admin/api/contract";');

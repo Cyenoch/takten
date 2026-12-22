@@ -1,3 +1,4 @@
+import { compilerInputRevision } from "@takten/build";
 import { CommandError, EditSession, type DataRoot } from "@takten/commands";
 import { compareKeys, DocumentError, type SourceDocument } from "@takten/scene";
 import { FileChangedError, sha256Hex } from "@takten/tools-host";
@@ -124,12 +125,16 @@ export function capture(
     throw cause;
   }
   const files = Object.fromEntries([...overlays].sort(([a], [b]) => compareKeys(a, b)));
+  const edits = new Map<string, string | null>(overlays);
+  for (const path of deleted) edits.set(path, null);
+  const compilerRevision = edits.size ? compilerInputRevision(ctx.project.root, edits) : undefined;
   const revision =
     source === "disk" && !overlays.size && !deleted.length
       ? diskRevision
       : sha256Hex(
           JSON.stringify([
             diskRevision,
+            compilerRevision,
             generation,
             external,
             [...locked],
@@ -139,7 +144,17 @@ export function capture(
             conflicts.map((c) => c.version),
           ]),
         );
-  return { snapshot: { source, revision, diskRevision, files, deleted }, parsed };
+  return {
+    snapshot: {
+      source,
+      revision,
+      diskRevision,
+      ...(compilerRevision && { compilerRevision }),
+      files,
+      deleted,
+    },
+    parsed,
+  };
 }
 
 /** Use the active registry and command set even if project authoring code has changed on disk. */

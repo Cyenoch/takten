@@ -214,6 +214,7 @@ export interface ProjectIdentity {
 
 export interface ProjectSnapshot extends ProjectIdentity {
   readonly diskRevision: string;
+  readonly compilerRevision?: string;
   readonly files: Record<string, string>;
   readonly deleted: readonly string[];
 }

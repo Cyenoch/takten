@@ -26,7 +26,7 @@ try {
 
 Pass `{ source: "session" }` to require the authenticated live owner or `{ source: "disk" }` for saved input. Disk inspection alongside a live owner is read-only. A standalone `edit` also saves its changes.
 
-`snapshot` returns the selected `source`, project `revision`, `diskRevision`, project-relative text overrides in `files` and removed paths in `deleted`. Build the view over matching disk bytes. The project revision includes the live owner, history, accepted source buffers, disk content and conflict state. The numeric undo status revision tracks history only.
+`snapshot` returns the selected `source`, project `revision`, `diskRevision`, project-relative text overrides in `files` and removed paths in `deleted`. When the editor has pending changes, `compilerRevision` pins the compiler settings and package scopes selected by those changes. Pass the complete snapshot to `captureBuildInputs` so it can verify both the saved files and any newly inherited settings. The project revision includes the live owner, history, accepted source buffers, disk content and conflict state. The numeric undo status revision tracks history only.
 
 Use the same label, commands, original `expectedRevision` and `idempotencyKey` to retry a commit. The project ledger retains the 256 most recently used committed keys. Session retries require the same live owner. A matching retry returns the original receipt with `replay: true`. A conflicting key or stale base fails with `CONFLICT`.
 

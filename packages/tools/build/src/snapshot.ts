@@ -17,12 +17,13 @@ import { Context, Effect, FileSystem, Path, Scope } from "effect";
 import { buildTools } from "./index";
 import { isAdminDependency, isAdminOnlyPath, listProjectFiles } from "./projectFiles";
 import { TYPE_GENERATORS } from "./projectTypes";
-import { dependencyScanner, SOURCE_FILE } from "./snapshotDependencies";
+import { compilerInputs, dependencyScanner, SOURCE_FILE } from "./snapshotDependencies";
 
 export interface BuildInputSelection {
   readonly source: "session" | "disk";
   readonly revision: string;
   readonly diskRevision?: string;
+  readonly compilerRevision?: string;
   readonly files: Readonly<Record<string, string>>;
   readonly deleted: readonly string[];
 }
@@ -42,9 +43,15 @@ export interface ProjectSnapshot {
   readonly receipt: SnapshotReceipt;
 }
 
+function stageFile(destination: string, path: string, bytes: string | Buffer) {
+  const target = join(destination, path);
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, bytes);
+}
+
 function scanProject(root: string, frozen: boolean, destination?: string) {
   const hashes = new Map<string, string>();
-  const { addSource, compilerInputs } = dependencyScanner(root, hashes, destination);
+  const { addSource } = dependencyScanner(root, hashes, destination);
   const files = listProjectFiles(root, /./, undefined, {
     onDirectory(folder) {
       hashes.set(folder + "/", "");
@@ -69,17 +76,19 @@ function scanProject(root: string, frozen: boolean, destination?: string) {
     }
   }
   for (const file of files) {
-    if (compilerInputs.has(file)) continue;
     const bytes = readContainedFileBytes(resolveContainedFile(root, file).realPath);
     if (!file.startsWith(".takten/")) addSource(file, bytes);
     hashes.set(file, sha256Hex(bytes));
-    if (destination) {
-      const target = join(destination, file);
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, bytes);
-    }
+    if (destination) stageFile(destination, file, bytes);
   }
-  return { hashes, addSource, compilerInputs };
+  const settings = compilerInputs(root, files);
+  return { hashes, addSource, files, settings };
+}
+
+/** An accepted editor buffer can select parents outside the saved project inputs. */
+export function compilerInputRevision(root: string, edits: ReadonlyMap<string, string | null>) {
+  const sources = listProjectFiles(root, SOURCE_FILE, undefined, { onDirectory: () => undefined });
+  return snapshotRevision(root, compilerInputs(root, sources, edits).hashes);
 }
 
 /** The editor sees the entire console. Only its shared sources and resolved dependencies participate. */
@@ -125,7 +134,7 @@ function receiptOf(
   project: Project,
   { source, revision }: BuildInputSelection,
   hashes: ReadonlyMap<string, string>,
-  compilerInputs: ReadonlySet<string>,
+  settings: ReadonlyMap<string, string>,
 ): SnapshotReceipt {
   const assets = relative(project.root, project.assetsDir).replaceAll("\\", "/") + "/";
   const code: string[] = [];
@@ -138,7 +147,7 @@ function receiptOf(
       path.startsWith("node_modules/") ||
       path.startsWith("../") ||
       path.startsWith("admin/") ||
-      compilerInputs.has(path)
+      settings.has(path)
     ) {
       code.push(item);
       continue;
@@ -178,7 +187,12 @@ function assertSameInputs(
 /** Releases use the original project paths and installed build plugins. Validate all
  * inputs again before publishing the staged output, while replacement can still abort. */
 export function savedBuildInputs(project: Project, expectedRevision?: string) {
-  const { hashes, compilerInputs } = scanProject(project.root, false);
+  const scan = () => {
+    const { hashes, settings } = scanProject(project.root, false);
+    for (const [path, hash] of settings.hashes) hashes.set(path, hash);
+    return { hashes, settings: settings.hashes };
+  };
+  const { hashes, settings } = scan();
   const selected = diskSelection(project.root, hashes, expectedRevision);
   const pathOf = (file: string) => relative(project.root, file).replaceAll("\\", "/");
   let imported = false;
@@ -219,11 +233,11 @@ export function savedBuildInputs(project: Project, expectedRevision?: string) {
         project,
         imported ? diskSelection(project.root, hashes) : selected,
         hashes,
-        compilerInputs,
+        settings,
       );
     },
     recordImport,
-    verify: () => assertSameInputs(hashes, scanProject(project.root, false).hashes),
+    verify: () => assertSameInputs(hashes, scan().hashes),
   };
 }
 
@@ -247,7 +261,13 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
     (folder) => Effect.promise(() => folder[Symbol.asyncDispose]()),
   );
   // Mirror the original ancestry so even deep relative imports stay inside the scope.
-  const { hashes, addSource, compilerInputs, destination } = yield* Effect.try({
+  const {
+    hashes,
+    addSource,
+    files,
+    settings: diskSettings,
+    destination,
+  } = yield* Effect.try({
     try: () => {
       const real = realpathSync(root);
       const destination = join(realpathSync(workspace.path), relative(parse(real).root, real));
@@ -260,56 +280,72 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
     try: () => {
       const current = scanProject(root, options.frozen === true);
       assertSameInputs(hashes, current.hashes);
+      assertSameInputs(diskSettings.hashes, current.settings.hashes);
+      const disk = new Map([...hashes, ...diskSettings.hashes]);
       if (
         session?.diskRevision !== undefined &&
-        session.diskRevision !== snapshotRevision(root, hashes)
+        session.diskRevision !== snapshotRevision(root, disk)
       ) {
         throw new Error(
           "[snapshot] stale input: project changed while reading the Editor revision",
         );
       }
       return {
-        selected: session ?? diskSelection(root, hashes, options.expectedRevision),
+        selected: session ?? diskSelection(root, disk, options.expectedRevision),
         current,
       };
     },
     catch: (cause) => cause,
   });
+  const edits = new Map<string, string | null>();
   for (const path of selected.deleted) {
     const file = yield* validateProjectPath(destination, path, "write");
-    if (isAdminOnlyPath(path) && !hashes.has(path)) continue;
-    yield* Effect.try({
-      try: () => rmSync(file.absPath, { force: true }),
-      catch: (cause) => cause,
-    });
+    edits.set(file.path, null);
   }
-  const modified: string[] = [];
   for (const [path, text] of Object.entries(selected.files)) {
     const file = yield* validateProjectPath(destination, path, "write");
-    if (isAdminOnlyPath(path) && !hashes.has(path)) continue;
-    yield* Effect.try({
-      try: () => {
-        mkdirSync(dirname(file.absPath), { recursive: true });
-        writeFileSync(file.absPath, text);
-      },
-      catch: (cause) => cause,
-    });
-    modified.push(path);
+    edits.set(file.path, text);
   }
-  const sources = modified.filter((path) => SOURCE_FILE.test(path));
-  if (sources.length) {
-    yield* Effect.try({
-      try: () => {
-        // An accepted buffer can be the first importer of a shared module.
-        for (const path of sources) addSource(path, selected.files[path]!);
-        for (const path of sources) current.addSource(path, selected.files[path]!);
-        assertSameInputs(hashes, current.hashes);
-      },
-      catch: (cause) => cause,
-    });
-  }
-  for (const path of selected.deleted) hashes.delete(path);
-  for (const path of modified) hashes.set(path, sha256Hex(selected.files[path]!));
+  const { modified, settings } = yield* Effect.try({
+    try: () => {
+      // Resolve the accepted text before staging. Only the selected chain should
+      // enter the build, including parents outside the shared API.
+      const settings = edits.size ? compilerInputs(root, files, edits) : diskSettings;
+      if (
+        selected.compilerRevision !== undefined &&
+        selected.compilerRevision !== snapshotRevision(root, settings.hashes)
+      ) {
+        throw new Error("[snapshot] stale input: compiler settings changed after Editor selection");
+      }
+      const staged = new Map<string, string | Buffer | null>(settings.staged);
+      const modified: string[] = [];
+      for (const [path, text] of edits) {
+        if (isAdminOnlyPath(path) && !hashes.has(path) && !staged.has(path)) continue;
+        if (!staged.has(path)) staged.set(path, text);
+        if (text === null) continue;
+        modified.push(path);
+        if (SOURCE_FILE.test(path)) {
+          // An accepted buffer can be the first importer of a shared module.
+          addSource(path, text);
+          current.addSource(path, text);
+        }
+      }
+      assertSameInputs(hashes, current.hashes);
+      if (edits.size)
+        assertSameInputs(settings.hashes, compilerInputs(root, current.files, edits).hashes);
+      for (const [path, bytes] of staged) {
+        if (bytes === null) {
+          rmSync(join(destination, path), { force: true });
+          hashes.delete(path);
+        } else {
+          stageFile(destination, path, bytes);
+          hashes.set(path, settings.hashes.get(path) ?? sha256Hex(bytes));
+        }
+      }
+      return { modified, settings };
+    },
+    catch: (cause) => cause,
+  });
   // The Editor's ambient plugin services belong to its live project.
   const host = yield* createHostEffect().pipe(
     Effect.updateContext((context: Context.Context<Scope.Scope>) =>
@@ -326,6 +362,6 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
   return {
     host,
     modified,
-    receipt: receiptOf(project, selected, hashes, compilerInputs),
+    receipt: receiptOf(project, selected, hashes, settings.hashes),
   };
 });

@@ -2,14 +2,14 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { savedBuildInputs } from "@takten/build";
+import { BuildServiceKey, captureBuildInputs, savedBuildInputs } from "@takten/build";
 import { defineComponent, i32, u32 } from "@takten/ecs";
 import { builtinCommands, defineCommand } from "@takten/commands";
 import { ComponentRegistry, type JsonObject } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 import { Deferred, Effect, Exit, Fiber, Schema, Scope } from "effect";
 
-import { connectTcp, createHostEffect, type ToolHost } from "@takten/tools-host";
+import { connectTcp, createHostEffect, sha256Hex, type ToolHost } from "@takten/tools-host";
 import { wsAuthProtocols } from "@takten/tools-host/wsAuth";
 
 import { ALIVE_PATH, findSession, publishSession } from "./address";
@@ -17,7 +17,7 @@ import * as addressModule from "./address";
 import { describeCatalog } from "./catalog";
 import { openWebSocket, SESSION_WS_PROTOCOL, SessionClient, SOCKET_PATH } from "./client";
 import { openSession } from "./connect";
-import { SessionEndedError, type ProjectDocuments } from "./documents";
+import { ProjectDocuments, SessionEndedError } from "./documents";
 import { ProjectFiles } from "./files";
 import { lockProject, lockProjectEffect } from "./lock";
 import { serveSession, type LiveSession } from "./live";
@@ -165,6 +165,69 @@ test("editor and build revisions agree on the console inputs used by the shared 
   await writeOutside("admin/settings.json", "{}");
   expect(await revision()).toBe(standalone);
 });
+
+test.each(["relative", "absolute"])(
+  "a session pins the %s parent selected by an unsaved compiler configuration",
+  async (kind) => {
+    await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "game", server: {} }));
+    await Bun.write(
+      join(root, "src/server/main.ts"),
+      'import { realm } from "../../admin/api/contract"; console.log(realm);',
+    );
+    await Bun.write(
+      join(root, "admin/api/contract.ts"),
+      'export { realm } from "@settings/target";',
+    );
+    await Bun.write(join(root, "admin/api/east.ts"), 'export const realm = "realm-east";');
+    await Bun.write(join(root, "admin/api/west.ts"), 'export const realm = "realm-west";');
+    await Bun.write(join(root, "admin/api/tsconfig.json"), '{"extends":"../tsconfig.json"}');
+    const settings = (realm: string) =>
+      JSON.stringify({
+        compilerOptions: { paths: { "@settings/target": ["./api/" + realm] } },
+      });
+    const config = "admin/tsconfig.json";
+    const disk = '{"extends":"./east.json"}';
+    const target = join(root, "admin/west.json");
+    await Bun.write(join(root, config), disk);
+    await Bun.write(join(root, "admin/east.json"), settings("east"));
+    await Bun.write(target, settings("west"));
+    const buffer = {
+      text: JSON.stringify({ extends: kind === "absolute" ? target : "./west.json" }),
+      ownerSessionId: "code",
+      version: 1,
+      baseHash: sha256Hex(disk),
+    };
+    const editor = await ProjectDocuments.open(server.project, { registry }, () => undefined, {
+      getLiveSourceBuffers: () => new Map([[config, buffer]]),
+    });
+    const selected = await editor.snapshot();
+    const capture = () => captureBuildInputs(root, Effect.succeed(selected));
+    const first = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const view = yield* capture();
+          const build = yield* view.host.service(BuildServiceKey);
+          yield* Effect.promise(() => Bun.write(target, settings("east")));
+          const report = yield* build.runServer("server");
+          const code = yield* Effect.promise(() =>
+            Bun.file(join(report.outDir, "server.js")).text(),
+          );
+          expect(code).toContain("realm-west");
+          return view.receipt;
+        }),
+      ),
+    );
+    const updated = await editor.snapshot();
+    expect(updated.diskRevision).toBe(selected.diskRevision);
+    expect(updated.revision).not.toBe(selected.revision);
+    await expect(Effect.runPromise(Effect.scoped(capture()))).rejects.toThrow(/stale input/);
+    const next = await Effect.runPromise(
+      Effect.scoped(captureBuildInputs(root, Effect.succeed(updated))),
+    );
+    expect(next.receipt.codeHash).not.toBe(first.codeHash);
+    expect(next.receipt.contentHash).toBe(first.contentHash);
+  },
+);
 
 test("one revision binds accepted files, history, external inputs and the authenticated owner", async () => {
   const agent = await Effect.runPromise(openSession(host, { source: "session" }));

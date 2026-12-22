@@ -18,7 +18,7 @@ import {
 import { updateJsoncTopLevelString } from "@takten/tools-host/jsonc";
 import { Schema } from "effect";
 
-import { isSharedAdminSource, listProjectFiles } from "./projectFiles";
+import { isAdminOnlyPath, isSharedAdminSource, listProjectFiles } from "./projectFiles";
 
 export const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
 const ts = new Bun.Transpiler({ loader: "ts" });
@@ -36,6 +36,90 @@ const decodePackage = Schema.decodeUnknownSync(
   ),
 );
 
+/** Resolve Bun's compiler and package scopes against the same project view as the build. */
+export function compilerInputs(
+  project: string,
+  sources: Iterable<string>,
+  edits: ReadonlyMap<string, string | null> = new Map(),
+) {
+  const root = realpathSync(project);
+  const key = (file: string) => relative(root, file).replaceAll("\\", "/");
+  const hashes = new Map<string, string>();
+  const staged = new Map<string, string | Buffer>();
+
+  function hasInput(file: string) {
+    const edit = edits.get(key(file));
+    return edit === undefined ? statSync(file, { throwIfNoEntry: false })?.isFile() : edit !== null;
+  }
+
+  function capture(file: string) {
+    const path = key(file);
+    const bytes = edits.get(path) ?? readContainedFileBytes(file);
+    hashes.set(path, sha256Hex(bytes));
+    staged.set(path, bytes);
+    return bytes.toString();
+  }
+
+  // Bun's metafile omits the settings that selected each resolved module. The
+  // compiler follows one exact "extends" path, accepting either separator.
+  function visitConfig(file: string): void {
+    const path = key(file);
+    if (hashes.has(path) || path.startsWith(".takten/") || path.startsWith("node_modules/")) return;
+    const text = capture(file);
+    let config: unknown;
+    try {
+      config = parseJsonc(text);
+    } catch (cause) {
+      throw new Error(`[snapshot] invalid compiler configuration: ${path}`, { cause });
+    }
+    if (!inheritsConfig(config)) return;
+    const specifier = config.extends.replaceAll("\\", "/");
+    const target = resolve(dirname(file), specifier);
+    const absolute = isAbsolute(specifier);
+    const parent = absolute && existsSync(target) ? realpathSync(target) : target;
+    if (absolute) {
+      // Even a missing parent must stay missing if it appears after capture.
+      const local = "./" + relative(dirname(file), parent).replaceAll("\\", "/");
+      staged.set(path, updateJsoncTopLevelString(text, "extends", local));
+    }
+    if (hasInput(parent)) visitConfig(parent);
+  }
+
+  // An ancestor scope only needs visiting once, even when several files share it.
+  function visitNearest(names: readonly string[], visit: (file: string) => void) {
+    const checked = new Set<string>();
+    return function search(dir: string): void {
+      if (checked.has(dir)) return;
+      checked.add(dir);
+      for (const name of names) {
+        const file = join(dir, name);
+        if (hasInput(file)) return visit(file);
+      }
+      if (dir !== root) search(dirname(dir));
+    };
+  }
+
+  const visitCompilerScope = visitNearest(["tsconfig.json", "jsconfig.json"], visitConfig);
+  const visitPackageScope = visitNearest(["package.json"], (file) => {
+    // A #import can belong to the workspace when the shared API has no manifest.
+    if (key(file) === "admin/package.json") capture(file);
+  });
+  function visitSource(path: string) {
+    if (!SOURCE_FILE.test(path) || /\.d\.[cm]?ts$/.test(path) || path.startsWith(".takten/"))
+      return;
+    const dir = dirname(join(root, path));
+    visitCompilerScope(dir);
+    if (isSharedAdminSource(path)) visitPackageScope(dir);
+  }
+  for (const path of sources) {
+    if (!edits.has(path)) visitSource(path);
+  }
+  for (const [path, edit] of edits) {
+    if (edit !== null && !isAdminOnlyPath(path)) visitSource(path);
+  }
+  return { hashes, staged };
+}
+
 export function installedInputHashes(root: string): Map<string, string> {
   const hashes = new Map<string, string>();
   const { addSource } = dependencyScanner(root, hashes);
@@ -44,6 +128,7 @@ export function installedInputHashes(root: string): Map<string, string> {
   for (const path of files) {
     addSource(path, readContainedFileBytes(resolveContainedFile(root, path).realPath));
   }
+  for (const [path, hash] of compilerInputs(root, files).hashes) hashes.set(path, hash);
   return hashes;
 }
 
@@ -125,65 +210,8 @@ export function dependencyScanner(
     }
   }
 
-  // The metafile omits the configs that selected the resolved modules. Bun follows
-  // a single exact path in "extends", including paths outside the shared API.
-  const compilerInputs = new Set<string>();
-  function visitConfig(file: string): void {
-    const path = key(file);
-    if (compilerInputs.has(path) || path.startsWith(".takten/") || path.startsWith("node_modules/"))
-      return;
-    compilerInputs.add(path);
-    const bytes = hashes.has(path) ? readContainedFileBytes(file) : capture(file);
-    let config: unknown;
-    try {
-      config = parseJsonc(bytes.toString());
-    } catch (cause) {
-      throw new Error(`[snapshot] invalid compiler configuration: ${path}`, { cause });
-    }
-    if (!inheritsConfig(config)) return;
-    const target = resolve(dirname(file), config.extends);
-    if (!statSync(target, { throwIfNoEntry: false })?.isFile()) return;
-    const absolute = isAbsolute(config.extends);
-    const parent = absolute ? realpathSync(target) : target;
-    if (destination && absolute) {
-      // The staging tree mirrors the original ancestry. Keep absolute references
-      // inside that tree, while the receipt continues to hash the original bytes.
-      const local = "./" + relative(dirname(file), parent).replaceAll("\\", "/");
-      writeFileSync(
-        join(destination, path),
-        updateJsoncTopLevelString(bytes.toString(), "extends", local),
-      );
-    }
-    visitConfig(parent);
-  }
-
-  // An ancestor scope only needs visiting once, even when several files share it.
-  function visitNearest(names: readonly string[], visit: (file: string) => void) {
-    const checked = new Set<string>();
-    return function search(dir: string): void {
-      if (checked.has(dir)) return;
-      checked.add(dir);
-      for (const name of names) {
-        const file = join(dir, name);
-        if (existsSync(file)) return visit(file);
-      }
-      if (dir !== root) search(dirname(dir));
-    };
-  }
-
-  const visitCompilerScope = visitNearest(["tsconfig.json", "jsconfig.json"], visitConfig);
-  const visitPackageScope = visitNearest(["package.json"], (file) => {
-    // A #import can belong to the workspace when the shared API has no manifest.
-    if (key(file) === "admin/package.json") capture(file);
-  });
-
   function imports(file: string, bytes: string | Buffer) {
     if (!SOURCE_FILE.test(file) || /\.d\.[cm]?ts$/.test(file)) return;
-    const path = key(file);
-    if (!path.startsWith("../")) {
-      visitCompilerScope(dirname(file));
-      if (isSharedAdminSource(path)) visitPackageScope(dirname(file));
-    }
     let entries;
     try {
       entries = (file.endsWith("x") ? tsx : ts).scanImports(bytes);
@@ -239,5 +267,5 @@ export function dependencyScanner(
   const installed = join(root, "node_modules");
   if (existsSync(installed)) installedPackages(installed);
   const addSource = (path: string, bytes: string | Buffer) => imports(join(root, path), bytes);
-  return { addSource, compilerInputs };
+  return { addSource };
 }

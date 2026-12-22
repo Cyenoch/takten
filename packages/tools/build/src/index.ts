@@ -277,6 +277,7 @@ export {
 export { openPlayHost } from "./playHost";
 export {
   captureBuildInputs,
+  compilerInputRevision,
   projectInputRevision,
   savedBuildInputs,
   type BuildInputSelection,
