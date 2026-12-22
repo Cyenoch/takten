@@ -1,66 +1,109 @@
-# Takten
+<p align="center">
+  <img src="packages/tools/desktop/assets/takten.iconset/icon_256x256.png" width="96" alt="">
+</p>
 
-A 2D-first, deterministic TypeScript game engine and editor toolchain built on `@takten/ecs`.
+<h1 align="center">Takten</h1>
 
-> **Pre-release (`0.1.0-alpha.1`)**: Public alpha release under active development. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+<p align="center">
+  <strong>A deterministic 2D game engine and visual editor for TypeScript.</strong><br>
+  Build for the web, WeChat Mini Games, and Douyin Mini Games.
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#examples">Examples</a> ·
+  <a href="packages/tools/cli/README.md">CLI</a> ·
+  <a href="docs/llms.txt">Reference</a>
+</p>
+
+![Lampwright paused in the Takten editor, with the entity tree in light mode, the Inspector in dark mode, and recorded movement on the timeline.](docs/images/editor.png)
 
 ## Quickstart
 
-Create a new game project with [Bun](https://bun.sh) (`>=1.5.0`):
+Use [Bun](https://bun.sh) 1.5.0 or later to create a game with the [public alpha](CHANGELOG.md) and start the development server.
 
-```bash
+```sh
 bunx takten@alpha new my-game
 cd my-game
-takten dev
-takten check
-takten build --target web
+bunx takten@alpha dev
 ```
 
-Or install standalone runtime packages (compiled ESM + `.d.ts`, compatible with Bun, Node.js, Vite, and TypeScript):
+Open the URL printed in the terminal. Move the player with **WASD** or the **arrow keys**. Try changing `SPEED` in `src/main.ts` and move again.
 
-```bash
-bun add @takten/ecs@alpha
-# or
-npm install @takten/ecs@alpha
+Stop the server with **Ctrl+C**, then run any of these commands from `my-game`.
+
+| Command                                | Result                                        |
+| -------------------------------------- | --------------------------------------------- |
+| `bunx takten@alpha editor`             | Open the scene editor in your browser.        |
+| `bunx takten@alpha check`              | Check types, scenes, assets, and build sizes. |
+| `bunx takten@alpha build --target web` | Write a web build to `dist/web/`.             |
+
+You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `bun add @takten/ecs@alpha` or `npm install @takten/ecs@alpha`.
+
+## How Takten works
+
+- **Build a scene.** Place a prefab in the [editor](packages/tools/editor/README.md), then override its position or appearance for that instance. The editor, CLI, and MCP server use the same [editing commands](packages/commands/README.md).
+- **Write the rules in TypeScript.** An entity is an ID. Components hold its data, and systems update matching entities at fixed time steps. Rendering, audio, and UI read the result between steps.
+- **Replay a bug.** Record inputs and run them again with the same starting state and seed. [Replay](packages/replay/README.md) compares state hashes to find the first step where two runs disagree. [Rollback multiplayer](packages/net/README.md) uses the same ability to restore a snapshot and simulate forward.
+
+## Examples
+
+To try the game pictured above, run these commands from the repository root with Bun 1.5.0.
+
+```sh
+bun install
+bun run takten editor examples/lampwright
 ```
 
-- Engine specifications: [Takten specification catalog](docs/specs/README.md). Use OpenSpec to propose and validate feature and architecture changes.
-- Component and command reference index: [docs/llms.txt](docs/llms.txt)
+Open the editor URL and press **Play**. Pause the game and scrub the timeline to inspect an earlier step.
 
-## Layout
+| Project                                         | What to try                                                                                  |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| [Lampwright](examples/lampwright/README.md)     | Carry a flame through a cellar. Watch how walls cast shadows and enemies coordinate attacks. |
+| [Tether](examples/tether/README.md)             | Swing a weight at another player. Play on one keyboard or over the network with rollback.    |
+| [Mapmaker](examples/mapmaker/README.md)         | Press Space to generate another tilemap from a painted sample.                               |
+| [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                              |
 
-```text
-packages/
-  ecs/         deterministic Single-Arena TypeScript ECS + optional @takten/ecs/effect adapter
-  atlas/       sprite atlas packer, Bun build plugin, and optional PixiJS v8 adapter
-  core/        App, plugins, fixed-step loop, contracts and backends, Time
-  math/        deterministic math, RNG, Vec2, Mat2d
-  platform/    canvas, clock, storage, lifecycle, raw input events; web / headless / wechat / douyin targets
-  input/       action maps sampled into the Arena before each step
-  assets/      asset handles, loading, caching
-  log/         structured logging (LogTape), sinks, redaction
-  signals/     reactive values for UI and localization
-  render/      render contract (layers, cameras, textures)
-  scene/       source documents, prefabs, overrides, canonical serialization, compile to ECS
-  commands/    commands, transactions, undo/redo
-  replay/      input recording, replay, per-step hash comparison
-  report/      problem reports that replay to the failing step
-  net/         multiplayer: transports, rollback, lockstep, state replication
-  server/      standalone authoritative game server and bundled Effect HttpApi server
-  api-client/  typed Effect HttpApi client over @takten/platform httpSend
-  features/    one package per feature contract (transform, sprite, camera, physics2d, tilemap, tables, i18n, ...)
-  backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
-  tools/       host, build, session, cli, editor, desktop, media, release, relay, save-server
-examples/      device-check, lampwright, mapmaker, tether
-docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
-openspec/      canonical specifications (specs/) and change proposals (changes/)
-```
+## Source ownership
 
-Package names are `@takten/<dir>`; features, backends, and tools drop the parent folder (`@takten/sprite`, `@takten/render-pixi`, `@takten/cli`), with `packages/tools/host` named `@takten/tools-host`.
+In Lampwright, where would you change a lamp?
+
+- **Every lamp** inherits a light range of `520` from the [lamp prefab](examples/lampwright/prefabs/lamp.prefab).
+- **One lamp** gets its position from the [cellar scene](examples/lampwright/scenes/cellar.scene). Select `lamp-2` to see its overrides at `x = 2352`, `y = 344`.
+- **Whether a lamp is lit** changes during play. The [room systems](examples/lampwright/src/rooms.ts) update the [Lamp component](examples/lampwright/src/components.ts). Stopping play leaves the prefab intact.
+
+<details>
+<summary>How defaults, variants, and overrides resolve</summary>
+
+Every editable value has one authoritative source at each override level. Editor, CLI, MCP, and project scripts edit structured content through the same validated commands, and builds compile equivalent inputs for previews, tests, and shipped games.
+
+| Author's intent                                                    | Authoritative input                                                      | How a change reaches the game                                                                             |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| Define a component, system, rule, transition or scene lifecycle    | TypeScript declarations and plugin composition                           | Register the definitions and run deterministic systems on the fixed step                                  |
+| Design a screen or reusable UI behavior                            | TSX and its typed props                                                  | Mount via the screen or overlay host. Inspection can write supported static styles back to the TSX source |
+| Place initial entities, assign parents or choose a prefab instance | `.scene` with stable IDs                                                 | Resolve the layout and compile to ECS data                                                                |
+| Share a group of components or a subtree                           | `.prefab` and declared variants                                          | Resolve references. A preset supplies initial values when creating a free-form entity                     |
+| Vary an occurrence                                                 | Explicit override on that instance or nested part                        | Revert reveals the next inherited value. Applying to a prefab is a reviewed shared edit                   |
+| Tune repeated data or translate text                               | Typed CSV tables and message catalogs                                    | Consume generated bindings through the registered runtime services                                        |
+| Author clips, cues, maps, paths, particles or other assets         | The owning module's document or source media                             | Use its registered data kind, validator and asset loader                                                  |
+| Generate content                                                   | A reviewed one-time command result, or a generator with seed and options | Once materialized, editable content owns the result. A live generator owns its output until conversion    |
+| Inspect a running game                                             | World, Arena and restorable services                                     | A sandbox edit becomes source only after explicit, eligible promotion                                     |
+| Regenerate types, compiled documents or packed media               | The corresponding project inputs                                         | Regenerate derived outputs. Keep the authored inputs authoritative                                        |
+
+**Defaults, variants, and overrides.** Values resolve in order: component defaults, base prefab, successive variant layers, then explicit instance or part overrides. References use stable IDs, and an explicit override keeps its intent even if a shared edit later matches its value. Cycles and contradictory assignments at the same level are rejected with a located error. Each property has one declared binding (for example, a table reference rather than a cached literal), and derived files under `.takten/` are regenerated from inputs instead of edited directly.
+
+For example, set the range on one lamp to `600`, then change the prefab range to `560`. That lamp keeps its range of `600`. Revert its override to inherit `560`.
+
+The [authoring registry](examples/lampwright/src/authoring.ts) marks `lit`, `glow`, and `energy` as runtime state. The [hero](examples/lampwright/src/hero.ts) can light a lamp and [enemies](examples/lampwright/src/foes.ts) can put it out.
+
+</details>
 
 ## Ownership
 
-Each capability has exactly one owner. Use it; never write a private copy. If the owner lacks something you need, add it to the owner package instead of duplicating.
+Each capability belongs to one package. Extend its owner when adding behavior. See the [specification catalog](docs/specs/README.md) for expected behavior and the [contribution guide](CONTRIBUTING.md) for the change process.
+
+<details>
+<summary>Find the package that owns a capability</summary>
 
 | Capability                                                                                                                                                                                                     | Owner                                                             |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
@@ -115,7 +158,46 @@ Each capability has exactly one owner. Use it; never write a private copy. If th
 | Editor UI, viewport tools and panels, the editor's plugin API                                                                                                                                                  | `@takten/editor`                                                  |
 | Desktop windows, menus and dialogs, desktop builds with Electrobun                                                                                                                                             | `@takten/desktop`                                                 |
 
-## Rules
+</details>
+
+<a name="layout"></a>
+<details>
+<summary>Repository structure and package names</summary>
+
+```text
+packages/
+  ecs/         deterministic Single-Arena TypeScript ECS + optional @takten/ecs/effect adapter
+  atlas/       sprite atlas packer, Bun build plugin, and optional PixiJS v8 adapter
+  core/        App, plugins, fixed-step loop, contracts and backends, Time
+  math/        deterministic math, RNG, Vec2, Mat2d
+  platform/    canvas, clock, storage, lifecycle, raw input events; web / headless / wechat / douyin targets
+  input/       action maps sampled into the Arena before each step
+  assets/      asset handles, loading, caching
+  log/         structured logging (LogTape), sinks, redaction
+  signals/     reactive values for UI and localization
+  render/      render contract (layers, cameras, textures)
+  scene/       source documents, prefabs, overrides, canonical serialization, compile to ECS
+  commands/    commands, transactions, undo/redo
+  replay/      input recording, replay, per-step hash comparison
+  report/      problem reports that replay to the failing step
+  net/         multiplayer: transports, rollback, lockstep, state replication
+  server/      standalone authoritative game server and bundled Effect HttpApi server
+  api-client/  typed Effect HttpApi client over @takten/platform httpSend
+  features/    one package per feature contract (transform, sprite, camera, physics2d, tilemap, tables, i18n, ...)
+  backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
+  tools/       host, build, session, cli, editor, desktop, media, release, relay, save-server
+examples/      device-check, lampwright, mapmaker, tether
+docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
+openspec/      canonical specifications (specs/) and change proposals (changes/)
+```
+
+Package names are `@takten/<dir>`; features, backends, and tools drop the parent folder (`@takten/sprite`, `@takten/render-pixi`, `@takten/cli`), with `packages/tools/host` named `@takten/tools-host`.
+
+</details>
+
+<a name="rules"></a>
+<details>
+<summary>Simulation, platform, and testing conventions</summary>
 
 - **ECS only.** Entities are ids, components are data, systems are logic. No node classes, no inheritance trees, no per-entity scripts.
 - **Contracts and backends.** A feature exposes components, events and a service API (`Context.Service` from `effect`). A backend implements the service in a `Layer` and declares `Capabilities` via `b.provide(Service, { backend, capabilities, layer })`. Game code depends on the service key only (`app.get(Service)`). What depends on the device is decided when `buildApp(builder)` builds the layers inside an Effect `Scope`, never in `configure()` or `Plugin.build`: those also run in builds, without a device. If a backend layer resolves to `Layer.empty` (via `Layer.unwrap`), the service is not there: `app.tryGet` gives undefined, and `app.get` throws with the name of the plugin.
@@ -131,7 +213,14 @@ Each capability has exactly one owner. Use it; never write a private copy. If th
 - **Presets, not node types.** Common component combinations ship as presets (built-in prefabs) for the editor's add menu; an entity created from one stays free-form. See [Authoring entries](#authoring-entries).
 - **Tests guard observable behavior** (same seed gives same hash, a bad document is rejected with its path), not implementation details.
 
+</details>
+
 ## Authoring entries
+
+The [sprite package](packages/features/sprite/src/authoring.ts) shows how to expose components and presets to the editor. After changing an entry, run `bun run docs` to refresh the [reference](docs/llms.txt).
+
+<details>
+<summary>Register components, field hints, and presets with the editor</summary>
 
 A package whose components may appear in scenes describes them to the editor in `src/authoring.ts`, exported as `@takten/<name>/authoring`. The main entry never imports it, so it stays out of games that do not ask for it.
 
@@ -203,6 +292,8 @@ A package with a JSON format of its own (tile sets, clips, particle effects, pat
 
 The pages in [docs](docs/llms.txt) come from these entries and the doc comments on components and fields. After a change, run `bun run docs` (`bun packages/commands/scripts/docs.ts`).
 
+</details>
+
 ## Commands
 
 ```bash
@@ -213,3 +304,5 @@ bun packages/tools/cli/src/main.ts dev examples/lampwright
 bun packages/tools/cli/src/main.ts editor examples/mapmaker
 bun packages/tools/cli/src/main.ts check examples/lampwright
 ```
+
+[Apache 2.0 license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Security](SECURITY.md)
