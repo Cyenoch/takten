@@ -4,7 +4,6 @@ import { exportAdminApi } from "@takten/build";
 import {
   CliRegistryService,
   definePlugin,
-  enginePackageDir,
   jsonFlag,
   loadProject,
   optionalDirArg,
@@ -26,12 +25,13 @@ async function pinEnginePackages(starter: string): Promise<void> {
     for (const dependencies of [manifest.dependencies, manifest.devDependencies]) {
       for (const name of Object.keys(dependencies ?? {})) {
         if (!name.startsWith("@takten/")) continue;
-        const dir = enginePackageDir(name);
-        if (!dir) throw new Error(`[admin init] ${file}: missing CLI package ${name}`);
-        const { version, peerDependencies } = await Bun.file(join(dir, "package.json")).json();
+        // A game may pin a different SDK at the top level. Use the CLI's own dependency.
+        const packagePath = Bun.resolveSync(name + "/package.json", import.meta.dir);
+        const { version, peerDependencies } = await Bun.file(packagePath).json();
         dependencies[name] = version;
         // Source checkouts can contain entry points that have not reached the registry yet.
         if (!import.meta.path.endsWith(".ts")) continue;
+        const dir = dirname(packagePath);
         overrides[name] = `link:${dir}`;
         // Linked adapters and their schemas must share one instance of nominal types like Drizzle's.
         for (const peer of Object.keys(peerDependencies ?? {})) {

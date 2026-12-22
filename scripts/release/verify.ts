@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { builtinModules } from "node:module";
 import { join, resolve } from "node:path";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
@@ -993,9 +1001,13 @@ const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplate
         )}\n`,
       );
 
-      yield* runCommandOrFail(["bun", "install"], "Isolated CLI bun install failed", {
-        cwd: cliHostDir,
-      });
+      yield* runCommandOrFail(
+        ["bun", "install", "--linker", "hoisted"],
+        "Isolated CLI bun install failed",
+        {
+          cwd: cliHostDir,
+        },
+      );
 
       const taktenBin = join(cliHostDir, "node_modules/.bin/takten");
       if (!existsSync(taktenBin)) {
@@ -1007,6 +1019,16 @@ const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplate
       yield* runCommandOrFail([taktenBin, "--version"], "takten --version failed", {
         cwd: cliHostDir,
       });
+
+      // Simulate an existing game pinning an older SDK above the CLI's own dependency.
+      const scope = join(cliHostDir, "node_modules/@takten");
+      const sdk = join(scope, "api-client");
+      const sdkManifest = join(sdk, "package.json");
+      const current = JSON.parse(readFileSync(sdkManifest, "utf8"));
+      cpSync(sdk, join(scope, "cli/node_modules/@takten/api-client"), { recursive: true });
+      // Bun can hardlink installed manifests to its global cache.
+      unlinkSync(sdkManifest);
+      writeFileSync(sdkManifest, JSON.stringify({ ...current, version: "0.0.0" }));
 
       // Verify all 3 isolated templates in parallel.
       yield* Effect.forEach(
