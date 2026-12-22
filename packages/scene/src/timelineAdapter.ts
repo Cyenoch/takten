@@ -1,3 +1,4 @@
+import { validateModelSelection3D, type ModelDescriptor3D } from "@takten/assets";
 import {
   isNullEntity,
   utf8ByteLength,
@@ -8,12 +9,20 @@ import {
   type ScalarLogicalValue,
   type World,
 } from "@takten/ecs";
-import { GlobalTransform2D, Transform2D } from "@takten/transform";
+import { affine3D, type Pose3D } from "@takten/math";
+import { GlobalTransform2D, Transform2D, Transform3D } from "@takten/transform";
 
 import { Library } from "./library";
 import { nameIndices, type NameList, type ResolveAsset } from "./load";
 import { sceneEntity } from "./scenes";
-import { refreshTransformTrees, type SceneInstance } from "./spawn";
+import {
+  refreshSpatialTrees,
+  refreshTransformTrees,
+  registeredComponents,
+  type SceneInstance,
+} from "./spawn";
+
+declare const ENGINE_SPATIAL_SCENE: boolean;
 
 export type SceneTimelineTargetResolver =
   | SceneInstance
@@ -52,6 +61,8 @@ export interface EntityTimelineAdapterOptions {
   readonly fieldAssetKinds?: Readonly<Record<string, string>>;
   readonly flagFields?: ReadonlySet<string> | readonly string[];
   readonly resolveAsset?: ResolveAsset;
+  /** Model metadata for validating scene and clip selectors against the sampled source. */
+  readonly model?: (handle: number) => ModelDescriptor3D | undefined;
   readonly missingTarget?: "error" | "ignore";
 }
 
@@ -60,7 +71,13 @@ const COMPONENT_FIELD_RE = /^([^:.]+)\.([^:.]+)$/;
 function buildComponentMap(
   input: ReadonlyMap<string, AnyComponentDef> | readonly AnyComponentDef[] | undefined,
 ): ReadonlyMap<string, AnyComponentDef> {
-  if (!input) return new Map([[Transform2D.name, Transform2D]]);
+  if (!input) {
+    const defaults = new Map<string, AnyComponentDef>([[Transform2D.name, Transform2D]]);
+    if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+      defaults.set(Transform3D.name, Transform3D);
+    }
+    return defaults;
+  }
   if (input instanceof Map) return input;
   const map = new Map<string, AnyComponentDef>();
   for (const def of input as readonly AnyComponentDef[]) map.set(def.name, def);
@@ -107,10 +124,59 @@ function isIntegerStorageKind(kind: AnyScalarFieldDef["kind"]): boolean {
   );
 }
 
+interface SpatialEdit {
+  readonly location: string;
+  pose?: Pose3D;
+  readonly fields: Map<AnyDataComponentDef, Record<string, ScalarLogicalValue>>;
+}
+
+function applySpatialEdits(
+  world: World,
+  components: ReadonlyMap<string, AnyComponentDef>,
+  edits: ReadonlyMap<EntityId, SpatialEdit>,
+  model: EntityTimelineAdapterOptions["model"],
+): void {
+  const transforms: EntityId[] = [];
+  for (const [id, edit] of edits) {
+    if (edit.pose) {
+      try {
+        affine3D.normalizeRotation(edit.pose);
+      } catch (cause) {
+        throw new Error(`${edit.location} Transform3D: ${String(cause)}`, { cause });
+      }
+      transforms.push(id);
+    }
+    if (!model || !edit.fields.size) continue;
+    const sampled = (name: string) => {
+      const def = components.get(name);
+      if (!def || def.storage === "tag" || !world.has(id, def)) return undefined;
+      return { ...world.get(id, def), ...edit.fields.get(def) };
+    };
+    const selected = sampled("Model3D");
+    if (!selected) throw new Error(`${edit.location} requires Model3D`);
+    const descriptor = model(selected.source as number);
+    if (!descriptor) continue;
+    const scene = selected.scene as string;
+    const playback = sampled("ModelAnimation3D");
+    validateModelSelection3D(edit.location, descriptor, { scene, clip: playback?.clip as string });
+    if (playback?.clip2) {
+      validateModelSelection3D(edit.location + " ModelAnimation3D.clip2", descriptor, {
+        scene,
+        clip: playback.clip2 as string,
+      });
+    }
+  }
+  for (const [id, edit] of edits) {
+    if (edit.pose) world.set(id, Transform3D, edit.pose);
+    for (const [def, fields] of edit.fields) world.set(id, def, fields);
+  }
+  refreshSpatialTrees(world, transforms);
+}
+
 /**
  * Thin Entity Component target adapter plugging into `@takten/animation`'s unified timeline kernel.
  * Resolves entities by stable scene/prefab name or part ref, validates `enumField`/`shortString`/component
- * fields, writes directly to ECS fields, and refreshes `GlobalTransform2D` hierarchies cleanly.
+ * fields, and refreshes the affected hierarchies once all tracks have been sampled.
  */
 export function createEntityTimelineAdapter(options: EntityTimelineAdapterOptions) {
   const world = options.world ?? options.app?.world;
@@ -121,15 +187,22 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
   const missingTarget = options.missingTarget ?? "error";
   const flagFields =
     options.flagFields instanceof Set ? options.flagFields : new Set(options.flagFields ?? []);
-  const canRefreshTransforms = Object.hasOwn(world.stats().componentCounts, GlobalTransform2D.name);
+  const canRefreshTransforms = registeredComponents(world).has(GlobalTransform2D.name);
   const touchedTransforms: EntityId[] = [];
   const seenTransforms = new Set<EntityId>();
+  const spatial =
+    typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE
+      ? new Map<EntityId, SpatialEdit>()
+      : undefined;
+
+  function reset(): void {
+    touchedTransforms.length = 0;
+    seenTransforms.clear();
+    spatial?.clear();
+  }
 
   return {
-    beginApply(): void {
-      touchedTransforms.length = 0;
-      seenTransforms.clear();
-    },
+    beginApply: reset,
 
     apply(
       target: EntityTimelineTargetRef,
@@ -248,6 +321,33 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
         writeVal = value as ScalarLogicalValue;
       }
 
+      if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+        if (
+          dataDef === Transform3D ||
+          componentName === "Model3D" ||
+          componentName === "ModelAnimation3D"
+        ) {
+          let edit = spatial!.get(eid);
+          if (!edit) {
+            edit = {
+              location: `[scene] ${context.timeline} entity "${target.id}"`,
+              fields: new Map(),
+            };
+            spatial!.set(eid, edit);
+          }
+          if (dataDef === Transform3D) {
+            if (typeof writeVal !== "number" || !Number.isFinite(writeVal))
+              return fail("expected a finite number");
+            edit.pose ??= world.get(eid, Transform3D);
+            edit.pose[fieldName as keyof Pose3D] = writeVal;
+          } else {
+            const fields = edit.fields.get(dataDef) ?? {};
+            fields[fieldName] = writeVal;
+            edit.fields.set(dataDef, fields);
+          }
+          return;
+        }
+      }
       world.setField(eid, dataDef, fieldName as never, writeVal as never);
       if (dataDef.id === Transform2D.id && !seenTransforms.has(eid)) {
         seenTransforms.add(eid);
@@ -256,16 +356,15 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
     },
 
     endApply(context: EntityTimelineApplyContext): void {
+      if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+        if (spatial?.size) applySpatialEdits(world, components, spatial, options.model);
+      }
       if (canRefreshTransforms && touchedTransforms.length > 0) {
         refreshTransformTrees(world, touchedTransforms, context.scrub);
       }
-      touchedTransforms.length = 0;
-      seenTransforms.clear();
+      reset();
     },
 
-    reset(): void {
-      touchedTransforms.length = 0;
-      seenTransforms.clear();
-    },
+    reset,
   };
 }

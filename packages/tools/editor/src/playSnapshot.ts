@@ -62,24 +62,30 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
       const docs = await ProjectDocuments.open(project, authoring, (file) => build.ownerOf(file));
       const changed = new Set(modified);
       const assets = [];
+      const assetSubpackages = { ...content.snapshot.assetSubpackages };
       for (const { path, file } of scanAssets(project)) {
-        const asset = await assetsService.read(project, path);
+        const asset = await assetsService.readImport(project, path);
         if (!asset) throw new Error(`[play] missing asset: ${path}`);
-        const bytes = new Uint8Array(await asset.arrayBuffer());
         // Accepted asset buffers may have no matching bytes on disk.
         const inline = changed.has(relative(project.root, file).replaceAll("\\", "/"));
-        assets.push({
-          path,
+        const capture = (key: string, bytes: Uint8Array, type: string) => ({
+          path: key,
           version: sha256Hex(bytes),
           ...(inline && {
-            url: `data:${asset.type};base64,${Buffer.from(bytes).toString("base64")}`,
+            url: `data:${type};base64,${Buffer.from(bytes).toString("base64")}`,
           }),
         });
+        assets.push(capture(path, await asset.content.bytes(), asset.content.type));
+        for (const part of asset.siblings ?? []) {
+          assets.push(capture(part.path, part.bytes, Bun.file(part.path).type));
+          const owner = assetSubpackages[path];
+          if (owner) assetSubpackages[part.path] = owner;
+        }
       }
       return {
         ...receipt,
         modified,
-        snapshot: content.snapshot,
+        snapshot: { ...content.snapshot, assetSubpackages },
         documents: Object.fromEntries(docs.session.documents),
         data: Object.fromEntries(docs.session.data),
         assets,

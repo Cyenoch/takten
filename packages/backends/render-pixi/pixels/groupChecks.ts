@@ -8,6 +8,7 @@ import {
   defineLayers,
   Material,
   RenderTarget2D,
+  requireView2D,
   SortGroup,
   targetTexture,
   type DrawnPart,
@@ -314,7 +315,9 @@ function boxOfPart({ render }: Scene, part: DrawnPart): Box {
   const [view] = render.views;
   const onScreen = render.layers.defs[part.layer]?.space === "screen";
   const m =
-    onScreen || !view ? part.matrix : mat2d.multiply(mat2d.identity(), view.matrix, part.matrix);
+    onScreen || !view
+      ? part.matrix
+      : mat2d.multiply(mat2d.identity(), requireView2D(view).matrix, part.matrix);
   const points = [
     [x, y],
     [x + width, y],

@@ -160,7 +160,7 @@ function FlagsField({
   );
 }
 
-function ChoiceField({
+export function ChoiceField({
   field,
   items,
   isPath = false,

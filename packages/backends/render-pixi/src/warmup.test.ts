@@ -529,23 +529,22 @@ test("WebGL2 warmup isolates depth/stencil/colorMask during draw and preserves c
   });
 });
 
-test("WebGL2 warmup discards in-flight parallelLink after reset() without adopting stale program", async () => {
+test("restored WebGL2 contexts never adopt or delete a previous context's pending program", async () => {
   await withHeadlessDomAdapter(async () => {
     const mock = createMockWebGL2({ parallelPolls: 2 });
     const warmup = createWebGL2Warmup(mock.renderer, mock.gl);
     const drawable = makeDrawable();
 
     const pending = warmup.compile(drawable);
-    // Reset while KHR parallel poll is mid-await
-    warmup.reset();
+    warmup.contextChange();
     await pending;
 
     const hash = (mock.renderer.shader as unknown as { _programDataHash: Record<number, unknown> })
       ._programDataHash;
     expect(hash[drawable.shader.glProgram._key]).toBeUndefined();
     expect(mock.calls).not.toContain("drawArrays:4:0:3");
-    expect(mock.deletedPrograms).toHaveLength(1);
-    expect(mock.deletedShaders).toHaveLength(2);
+    expect(mock.deletedPrograms).toHaveLength(0);
+    expect(mock.deletedShaders).toHaveLength(0);
 
     // Subsequent compile after reset proceeds cleanly on the new generation
     const nextDrawable = makeDrawable();

@@ -1,6 +1,6 @@
 import { mat2d, type Mat2d } from "@takten/math";
 import type { PlatformApi as Platform } from "@takten/platform";
-import type { DebugShape, View } from "@takten/render";
+import type { DebugShape, View2D } from "@takten/render";
 import {
   CanvasSource,
   Container,
@@ -273,7 +273,7 @@ export class DebugPicture {
 
   drawView(
     renderer: Renderer,
-    { matrix, viewport }: View,
+    { matrix, viewport }: View2D,
     target: Texture,
     alignedViewport: { readonly x: number; readonly y: number } = viewport,
   ): void {
@@ -282,7 +282,7 @@ export class DebugPicture {
   }
 
   drawScreen(renderer: Renderer): void {
-    this.screen.draw(renderer, PIXELS);
+    this.screen.draw(renderer, PIXELS, renderer.view.texture);
   }
 
   destroy(): void {

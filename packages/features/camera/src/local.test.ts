@@ -3,7 +3,7 @@ import { Read, defineComponent, f64, type EntityId } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { MemoryNetwork, blockInput, hostGame, joinGame, netPlugin } from "@takten/net";
-import { headlessRender, Render } from "@takten/render";
+import { headlessRender, requireView2D, Render } from "@takten/render";
 import { addTransform, DrawnOffsets, Transform2D, transformPlugin } from "@takten/transform";
 import { Effect, Scope } from "effect";
 
@@ -62,7 +62,7 @@ function machine() {
   const centre = () => {
     const [view] = app.get(Render).views;
     if (!view) throw new Error("no view");
-    const { matrix, viewport } = view;
+    const { matrix, viewport } = requireView2D(view);
     return (viewport.x + viewport.width / 2 - matrix.tx) / matrix.a;
   };
   return { app, players, camera, hashes, centre };
@@ -198,22 +198,22 @@ describe("LocalCamera", () => {
     expect(render.views).toHaveLength(4);
 
     // cam[0] viewport [0,0,400,300]: canvas top=20 + local bottom=40, left=20 -> free center is x=(20+400)/2=210, y=(20+260)/2=140.
-    const p0 = render.worldToScreen(100, 100, render.views[0]);
+    const p0 = render.worldToScreen(100, 100, requireView2D(render.views[0]!));
     expect(p0.x).toBeCloseTo(210, 6);
     expect(p0.y).toBeCloseTo(140, 6);
 
     // cam[1] viewport [400,0,400,300]: canvas top=20 + local right=40 -> free center is x=(400+760)/2=580, y=(20+300)/2=160.
-    const p1 = render.worldToScreen(500, 100, render.views[1]);
+    const p1 = render.worldToScreen(500, 100, requireView2D(render.views[1]!));
     expect(p1.x).toBeCloseTo(580, 6);
     expect(p1.y).toBeCloseTo(160, 6);
 
     // cam[2] viewport [0,300,400,300]: canvas top=20 does not reach y>=300 -> center at (200, 450).
-    const p2 = render.worldToScreen(100, 500, render.views[2]);
+    const p2 = render.worldToScreen(100, 500, requireView2D(render.views[2]!));
     expect(p2.x).toBeCloseTo(200, 6);
     expect(p2.y).toBeCloseTo(450, 6);
 
     // cam[3] viewport [400,300,400,300] -> center at (600, 450).
-    const p3 = render.worldToScreen(500, 500, render.views[3]);
+    const p3 = render.worldToScreen(500, 500, requireView2D(render.views[3]!));
     expect(p3.x).toBeCloseTo(600, 6);
     expect(p3.y).toBeCloseTo(450, 6);
 
@@ -221,7 +221,7 @@ describe("LocalCamera", () => {
     local.impact(SHAKES.heavyHit, { direction: { x: 1, y: 0 }, camera: cams[1]! });
     app.frame(1 / 60);
     const viewCentreWorld = (idx: number) => {
-      const view = render.views[idx]!;
+      const view = requireView2D(render.views[idx]!);
       return render.screenToWorld(
         view.viewport.x + view.viewport.width / 2,
         view.viewport.y + view.viewport.height / 2,
@@ -279,16 +279,16 @@ describe("LocalCamera", () => {
 
     // Advance several frames so smoothed cameras settle away from (0, 0).
     for (let i = 0; i < 60; i++) app.frame(1 / 60);
-    const c1Before = render.screenToWorld(400, 300, render.views[0]);
-    const c2Before = render.screenToWorld(400, 300, render.views[1]);
+    const c1Before = render.screenToWorld(400, 300, requireView2D(render.views[0]!));
+    const c2Before = render.screenToWorld(400, 300, requireView2D(render.views[1]!));
     expect(c1Before.x).toBeGreaterThan(700);
     expect(c2Before.x).toBeLessThan(-500);
 
     // P3 joins (or resize re-invokes show): c1 and c2 keep their smoothed centre instead of snapping to (0, 0).
     local.show([c1, c2, c3]);
     app.frame(0);
-    const c1After = render.screenToWorld(400, 300, render.views[0]);
-    const c2After = render.screenToWorld(400, 300, render.views[1]);
+    const c1After = render.screenToWorld(400, 300, requireView2D(render.views[0]!));
+    const c2After = render.screenToWorld(400, 300, requireView2D(render.views[1]!));
     expect(c1After.x).toBeCloseTo(c1Before.x, 6);
     expect(c2After.x).toBeCloseTo(c2Before.x, 6);
 
@@ -298,8 +298,8 @@ describe("LocalCamera", () => {
     expect(local.getInsets(c1)).toEqual({ top: 0, right: 0, bottom: 0, left: 0 });
     expect(local.getInsets(c2)).toEqual({ top: 0, right: 0, bottom: 20, left: 0 });
     app.frame(0);
-    const c1Reset = render.screenToWorld(400, 300, render.views[0]);
-    const c2Kept = render.screenToWorld(400, 300, render.views[1]);
+    const c1Reset = render.screenToWorld(400, 300, requireView2D(render.views[0]!));
+    const c2Kept = render.screenToWorld(400, 300, requireView2D(render.views[1]!));
     expect(c1Reset.x).toBeCloseTo(0, 6);
     expect(c2Kept.x).toBeCloseTo(c2Before.x, 6);
   });

@@ -1,7 +1,7 @@
 import type { EntityId } from "@takten/ecs";
 import type { App } from "@takten/core";
 import { mat2d, rectContains, type Mat2d, type Rect, type Vec2 } from "@takten/math";
-import { Render, type DrawnPart } from "@takten/render";
+import { Render, showsLayer, type DrawnPart, type View2D } from "@takten/render";
 import type { ResolvedDocument } from "@takten/scene";
 import { GlobalTransform2D } from "@takten/transform";
 
@@ -131,7 +131,23 @@ export class EntityShapes {
       readonly outlines: readonly EntityOutline[];
       readonly icons: readonly EntityIcon[];
     },
+    private readonly canvasView?: View2D,
   ) {}
+
+  /** A paused inset can have a different scale or a spatial primary camera. */
+  forView(camera: View2D): EntityShapes {
+    if (camera === this.render.views[0]) return this;
+    const { editor, app, selection } = this.view;
+    const pixel = 1 / Math.hypot(camera.matrix.a, camera.matrix.b);
+    return new EntityShapes(
+      { editor, app, selection, pixel },
+      app,
+      this.instance,
+      this.document,
+      this.known,
+      camera,
+    );
+  }
 
   /** Layer-to-viewport projection of the entity without inverting its own pose. */
   projection(id: string, drawnLike = id): Readonly<Mat2d> {
@@ -232,9 +248,16 @@ export class EntityShapes {
     const marker = this.markerAt(x, y);
     if (marker && marker.ids.length > 1) return [];
     const ids = new Map([...(this.instance()?.entities ?? [])].map(([id, entity]) => [entity, id]));
+    const camera = this.canvasView ?? this.render.views[0];
     const below = this.render
       .drawnParts()
       .filter((part) => {
+        if (
+          camera?.kind === "2d" &&
+          !this.isOnScreen(part.layer) &&
+          !showsLayer(camera, part.layer)
+        )
+          return false;
         const id = ids.get(part.entity);
         return id !== undefined && this.isEligible(id) && this.isOn(part, x, y);
       })
@@ -451,8 +474,10 @@ export class EntityShapes {
   }
 
   private fromCanvas(): Mat2d {
-    const [view] = this.render.views;
+    const view = this.canvasView ?? this.render.views[0];
     if (!view) throw new Error("[editor] nothing is on the screen");
+    if (view.kind === "3d")
+      throw new Error(`[editor] camera ${view.camera} requires a spatial ray`);
     return mat2d.invert(mat2d.identity(), view.matrix);
   }
 
@@ -462,8 +487,8 @@ export class EntityShapes {
     if (!screenTransform) {
       return mat2d.multiply(mat2d.identity(), this.fromCanvas(), matrix);
     }
-    const [view] = this.render.views;
-    if (view && screenTransform === view.matrix) return matrix;
+    const view = this.canvasView ?? this.render.views[0];
+    if (view?.kind === "2d" && screenTransform === view.matrix) return matrix;
     const stageToWorld = mat2d.multiply(mat2d.identity(), this.fromCanvas(), screenTransform);
     return mat2d.multiply(mat2d.identity(), stageToWorld, matrix);
   }

@@ -94,10 +94,12 @@ async function miniGameScript(
   file: string,
   source: string,
   buildId: string,
+  graphics3D: boolean,
   batchModules?: ReadonlyMap<string, string>,
 ) {
   const bundle = await bundleCode(project, target, source, {
     buildId,
+    graphics3D,
     sourceMaps: true,
     ...(batchModules !== undefined && { modules: batchModules }),
   });
@@ -142,6 +144,7 @@ async function miniGameSplitScripts(
   mainSource: string,
   codeEntries: Readonly<Record<string, string>>,
   buildId: string,
+  graphics3D: boolean,
   batchModules?: ReadonlyMap<string, string>,
 ): Promise<{
   readonly scripts: ReadonlyMap<string, string>;
@@ -162,6 +165,7 @@ async function miniGameSplitScripts(
   ];
   const multi = await bundleCodeEntries(project, target, entrySpecs, {
     buildId,
+    graphics3D,
     sourceMaps: true,
     splitting: true,
     ...(batchModules !== undefined && { modules: batchModules }),
@@ -373,6 +377,7 @@ function writeJson(dir: string, name: string, value: unknown): Promise<number> {
 }
 
 export interface MiniGameOptions {
+  readonly graphics3D?: boolean;
   /** From the build being replaced, for projects that set it in the host's developer tools. */
   readonly previousAppid: string | undefined;
   /** Immutable in-memory `@project/*` modules for this release batch (never touches disk `.takten/`). */
@@ -385,7 +390,7 @@ export async function packageMiniGame(
   target: MiniGameTarget,
   dir: string,
   assets: PublishedAssets,
-  { previousAppid, modules: batchModules }: MiniGameOptions,
+  { previousAppid, modules: batchModules, graphics3D = false }: MiniGameOptions,
 ): Promise<PackagedCode> {
   const { config } = project;
   const codeEntries = resolveCodeSubpackages(project).entries;
@@ -398,7 +403,7 @@ export async function packageMiniGame(
     project,
     target,
     [...Object.values(sources), ...subpkgSources],
-    false,
+    { graphics3D },
     batchModules,
   );
   const modules = new Set<string>();
@@ -407,7 +412,13 @@ export async function packageMiniGame(
   const warnings: Problem[] = [];
   const sourceMaps: Record<string, string> = {};
 
-  const utf8Prelude = await getMiniGameUtf8Prelude();
+  let utf8Prelude = await getMiniGameUtf8Prelude();
+  if (graphics3D) {
+    // Some dependencies allocate weak references during module evaluation, before configure().
+    for (const feature of ["WeakRef", "FinalizationRegistry"]) {
+      utf8Prelude += `\nif (typeof ${feature} !== "function") throw new Error("[render-pixi] ${target} graphics3D requires ${feature}");`;
+    }
+  }
   if (subpkgNames.length > 0) {
     const split = await miniGameSplitScripts(
       project,
@@ -415,6 +426,7 @@ export async function packageMiniGame(
       sources["game.js"]!,
       codeEntries,
       buildId,
+      graphics3D,
       batchModules,
     );
     for (const [file, code] of split.scripts) {
@@ -440,6 +452,7 @@ export async function packageMiniGame(
         openDataFile,
         sources[openDataFile]!,
         buildId,
+        false,
         batchModules,
       );
       await Bun.write(join(dir, openDataFile), script.code);
@@ -451,7 +464,15 @@ export async function packageMiniGame(
     }
   } else {
     for (const [file, source] of Object.entries(sources)) {
-      const script = await miniGameScript(project, target, file, source, buildId, batchModules);
+      const script = await miniGameScript(
+        project,
+        target,
+        file,
+        source,
+        buildId,
+        file === "game.js" && graphics3D,
+        batchModules,
+      );
       if (file === "game.js") {
         const injected = prependUtf8Prelude(script.code, script.map, utf8Prelude);
         await Bun.write(join(dir, file), injected.code);

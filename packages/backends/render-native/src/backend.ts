@@ -33,7 +33,9 @@ import {
   type Layers,
   type ShaderDef,
   type TextureSize,
+  type View2D,
   type View,
+  type TargetView,
 } from "@takten/render";
 import type { CompiledPrefab, PrefabShape } from "@takten/scene/runtime";
 import {
@@ -124,7 +126,7 @@ export interface NativeDrawItem {
   zIndex: number;
   ySort: number;
   tie: number;
-  emit: (batch: NativeBatchBuffer, render: NativeRender, view: View | undefined) => void;
+  emit: (batch: NativeBatchBuffer, render: NativeRender, view: View2D | undefined) => void;
 }
 
 export interface NativeContributor {
@@ -1347,6 +1349,21 @@ export class NativeRender extends RenderBase {
       slot.height = ph;
     }
     return slot.entry;
+  }
+
+  override setViews(views: readonly View[], targets: readonly TargetView[] = []): void {
+    const spatial =
+      views.find((v) => v.kind === "3d") ?? targets.find((t) => t.view.kind === "3d")?.view;
+    if (spatial)
+      throw new Error(
+        `[render-native] camera ${spatial.camera}: 3D views require a spatial renderer`,
+      );
+    super.setViews(views, targets);
+  }
+
+  override get views(): readonly View2D[] {
+    // setViews rejects spatial views, and the default view is always planar.
+    return super.views as readonly View2D[];
   }
 
   frame(alpha: number, realDt: number): void {

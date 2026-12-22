@@ -1,6 +1,6 @@
 import type { EntityId, World } from "@takten/ecs";
 
-import { Camera2D } from "./components";
+import { Camera2D, SpatialCameras } from "./components";
 
 /** Normalized `[x, y, width, height]` rectangle in `[0, 1]` canvas fractions. */
 export type NormalizedRect = readonly [x: number, y: number, width: number, height: number];
@@ -143,7 +143,7 @@ export function computeSplitScreenLayout(
   };
 }
 
-/** Writes normalized viewport rectangles from a `SplitScreenLayout` or rect list onto `Camera2D` entities. */
+/** Writes normalized viewport rectangles from a `SplitScreenLayout` or rect list onto 2D and 3D cameras. */
 export function applySplitScreenLayout(
   world: World,
   cameras: readonly EntityId[],
@@ -155,11 +155,13 @@ export function applySplitScreenLayout(
       `[camera] applySplitScreenLayout expected ${viewports.length} cameras, got ${cameras.length}`,
     );
   }
+  const spatial = world.hasResource(SpatialCameras) ? world.getResource(SpatialCameras) : undefined;
+  const components = cameras.map((camera) => {
+    if (world.has(camera, Camera2D)) return Camera2D;
+    if (spatial && world.has(camera, spatial.component)) return spatial.component;
+    throw new Error(`[camera] entity ${camera} has no Camera2D or spatial camera`);
+  });
   for (let i = 0; i < cameras.length; i++) {
-    const camera = cameras[i]!;
-    if (!world.has(camera, Camera2D)) {
-      throw new Error(`[camera] entity ${camera} has no Camera2D`);
-    }
     const [viewportX, viewportY, viewportWidth, viewportHeight] = viewports[i]!;
     if (!Number.isFinite(viewportX) || !Number.isFinite(viewportY)) {
       throw new Error(`[camera] viewport ${i} position must be finite`);
@@ -174,6 +176,8 @@ export function applySplitScreenLayout(
   }
   for (let i = 0; i < cameras.length; i++) {
     const [viewportX, viewportY, viewportWidth, viewportHeight] = viewports[i]!;
-    world.set(cameras[i]!, Camera2D, { viewportX, viewportY, viewportWidth, viewportHeight });
+    const component = components[i]!;
+    const viewport = { viewportX, viewportY, viewportWidth, viewportHeight };
+    world.set<typeof component.schema>(cameras[i]!, component, viewport);
   }
 }

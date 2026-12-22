@@ -23,8 +23,15 @@ import {
 
 export type CodeSubpackageLoaders = Readonly<Record<string, () => Promise<unknown>>>;
 
+/** Only development servers can resolve new generations without rebuilding the file map. */
+export function siblingSource(path: string): string | undefined {
+  return /^(.+)\.parts\/[a-f0-9]+\/[\w-]+\.[\w-]+$/.exec(path)?.[1];
+}
+
 /** Logical paths (relative to the assets folder) to where the build put them. */
 export interface PublishedAssets {
+  /** The asset server verifies sibling membership against the source import on every request. */
+  readonly loose?: boolean;
   readonly files: Readonly<Record<string, string>>;
   /** Images that are part of a bigger one. `page` is a key of `files`. */
   readonly regions: Readonly<Record<string, TextureRegion & { readonly page: string }>>;
@@ -46,7 +53,7 @@ export interface PublishedAssets {
  */
 export function withAssetPaths<P extends PlatformApi>(
   platform: P,
-  { files, regions, subpackages = {}, codeSubpackages = [] }: PublishedAssets,
+  { files, regions, subpackages = {}, codeSubpackages = [], loose }: PublishedAssets,
   codeLoaders?: CodeSubpackageLoaders,
 ): P {
   const published = new Map(Object.entries(files));
@@ -75,6 +82,14 @@ export function withAssetPaths<P extends PlatformApi>(
     if (file !== undefined) {
       assertLoaded(path, path);
       return file;
+    }
+    if (loose) {
+      const source = siblingSource(path);
+      const owner = source && published.get(source);
+      if (source && owner) {
+        assertLoaded(source, path);
+        return owner + path.slice(source.length);
+      }
     }
     throw new Error(
       packed.has(path)

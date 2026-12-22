@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { defineComponent, defineEvent, f64, type EntityId } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { headlessRender, Render } from "@takten/render";
+import { headlessRender, requireView2D, Render } from "@takten/render";
 import {
   addTransform,
   PrevGlobalTransform2D,
@@ -110,7 +110,7 @@ describe("framing a group", () => {
     const zooms: number[] = [];
     for (let i = 0; i < 90; i++) {
       app.frame(1 / 60);
-      zooms.push(render.views[0]?.matrix.a ?? 0);
+      zooms.push(requireView2D(render.views[0]!).matrix.a);
     }
     const settled = zooms.at(-1) as number;
     // Smooth: no frame closes more than a quarter of the gap, where a cut would close all of it; after 1 s within 2 %.
@@ -315,7 +315,8 @@ describe("shake and kick", () => {
     app.frame(0);
     const hold = app.time.hold(0);
     local.kick(0, 10);
-    const centres = () => render.views.map((view) => render.screenToWorld(200, 150, view));
+    const centres = () =>
+      render.views.map(requireView2D).map((view) => render.screenToWorld(200, 150, view));
     app.frame(0.025);
     const [firstReal, firstScaled] = centres();
     expect(firstReal!.x).toBeGreaterThan(0);
@@ -339,9 +340,9 @@ describe("shake and kick", () => {
     app.frame(1 / 60);
     local.kick(6, 0, other);
     app.frame(1 / 60);
-    const [left, right] = render.views.map((view) =>
-      render.screenToWorld(view.viewport.x + 100, 150, view),
-    );
+    const [left, right] = render.views
+      .map(requireView2D)
+      .map((view) => render.screenToWorld(view.viewport.x + 100, 150, view));
     expect(left?.x).toBeCloseTo(0, 9);
     expect(right?.x).toBeGreaterThan(5);
   });

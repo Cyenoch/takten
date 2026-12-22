@@ -4,7 +4,8 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Camera2D: follow, bounds, zoom, split-screen viewports and screen shake.",
+  "description": "2D and 3D cameras, split-screen viewports, follow, framing and shake.",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./src/index.ts",

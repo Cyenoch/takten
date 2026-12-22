@@ -1,0 +1,31 @@
+{
+  "name": "@takten/graphics3d",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "3D drawables, surfaces, lighting and model playback for Takten.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/assets": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/transform": "workspace:*"
+  },
+  "devDependencies": {
+    "@takten/commands": "workspace:*",
+    "@takten/sprite": "workspace:*"
+  }
+}

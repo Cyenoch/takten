@@ -1,5 +1,5 @@
 import type { PlatformApi as Platform } from "@takten/platform";
-import { DOMAdapter, type Adapter } from "pixi.js";
+import { DOMAdapter, EventEmitter, type Adapter } from "pixi.js";
 
 /** Their hosts have no DOM, only canvases and images of their own. */
 export const isMiniGame = (platform: Platform["name"]): boolean =>
@@ -34,25 +34,30 @@ function probedCanvas(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext): HT
   });
 }
 
-/** Pixi waits for a restored context with an event of the canvas, which is no event target on all hosts. */
+/** Both renderers listen on the canvas, which is not an event target on all hosts. */
 function addContextEvents(
   canvas: HTMLCanvasElement,
   gl: WebGL2RenderingContext,
   { watchContext }: Host,
 ): void {
   if (typeof canvas.addEventListener === "function") return;
-  const stops = new Map<() => void, (() => void) | undefined>();
+  type Listener = (event: { preventDefault(): void }) => void;
+  const listeners = new EventEmitter();
+  let stop: (() => void) | undefined;
   Object.assign(canvas, {
-    addEventListener(type: string, listener: () => void) {
-      if (type !== "webglcontextrestored") return;
-      const stop = watchContext?.(gl, (state) => {
-        if (state === "restored") listener();
+    addEventListener(type: string, listener: Listener) {
+      if (type !== "webglcontextrestored" && type !== "webglcontextlost") return;
+      listeners.on(type, listener);
+      stop ??= watchContext?.(gl, (state) => {
+        listeners.emit(`webglcontext${state}`, { preventDefault() {} });
       });
-      stops.set(listener, stop);
     },
-    removeEventListener(_type: string, listener: () => void) {
-      stops.get(listener)?.();
-      stops.delete(listener);
+    removeEventListener(type: string, listener: Listener) {
+      listeners.off(type, listener);
+      if (!listeners.eventNames().length) {
+        stop?.();
+        stop = undefined;
+      }
     },
   });
 }

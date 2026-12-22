@@ -304,8 +304,11 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
       for (const def of this.presentationOnly) base.priorComponents.add(def.name);
       for (const def of this.relations) base.priorRelations.add(def.name);
       for (const p of this.provides) {
-        if (p.service && p.backend !== undefined) {
-          base.priorServices.set(p.service.key, p.backend);
+        if (p.service && p.backend !== undefined && p.capabilities) {
+          base.priorServices.set(p.service.key, {
+            backend: p.backend,
+            capabilities: p.capabilities,
+          });
         }
       }
     }
@@ -491,6 +494,11 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
   /** Returns the backend identifier registered for `service` on this builder, if any. */
   serviceBackend(service: Context.Key<any, any>): string | undefined {
     return this.provides.find((p) => p.service?.key === service.key)?.backend;
+  }
+
+  /** Inspect the selected provider without constructing its Layer or opening a device. */
+  serviceCapabilities(service: Context.Key<any, any>): Capabilities | undefined {
+    return this.provides.find((p) => p.service?.key === service.key)?.capabilities;
   }
 
   /** Replaces an existing service backend registered on this builder (or provides it if absent). */

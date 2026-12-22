@@ -662,7 +662,11 @@ export function projectTools(
         ({ run: runName, format, ...query }) =>
           Effect.gen(function* () {
             const activeRun = runName !== undefined ? yield* play.getRun(runName) : undefined;
-            const ctx = yield* loadSpatialContext(host, { ...query, run: activeRun });
+            const ctx = yield* loadSpatialContext(host, {
+              ...query,
+              run: activeRun,
+              spatial: true,
+            });
             const result = querySceneBounds(ctx, query);
             return structured(
               result,
@@ -673,7 +677,7 @@ export function projectTools(
       ),
       defineTool(
         "camera.visible_entities",
-        "Filters entities visible to the specified or active Camera2D (respecting layerMask and visible flag) and returns viewport-normalized positions.",
+        "Returns normalized positions for Camera2D or projected origins and conservative frustum evidence for Camera3D. Respects layer masks and visibility.",
         Schema.Struct({
           scene,
           ...snapshotFields,
@@ -681,6 +685,12 @@ export function projectTools(
           camera: Schema.optionalKey(Schema.String),
           viewportWidth: Schema.optionalKey(side),
           viewportHeight: Schema.optionalKey(side),
+          pickX: Schema.optionalKey(
+            nonNegativeInt.annotate({
+              description: "Logical pixel X for a measured Camera3D hit. Supply run and pickY.",
+            }),
+          ),
+          pickY: Schema.optionalKey(nonNegativeInt),
           includeInvisible: Schema.optionalKey(Schema.Boolean),
           limit: queryLimit,
           cursor: queryCursor,
@@ -690,7 +700,11 @@ export function projectTools(
         ({ run: runName, format, ...query }) =>
           Effect.gen(function* () {
             const activeRun = runName !== undefined ? yield* play.getRun(runName) : undefined;
-            const ctx = yield* loadSpatialContext(host, { ...query, run: activeRun });
+            const ctx = yield* loadSpatialContext(host, {
+              ...query,
+              run: activeRun,
+              spatial: true,
+            });
             const result = queryCameraVisibleEntities(ctx, query);
             return structured(
               result,
@@ -807,19 +821,25 @@ export function projectTools(
           Effect.scoped(
             Effect.gen(function* () {
               const view = yield* openSnapshot(host, options);
-              const { bytes, step, state } = yield* captureScreenshot(view.host, options);
+              const { bytes, step, state, cameras } = yield* captureScreenshot(view.host, options);
               return [
                 ...png(bytes),
                 ...structured({
                   ...runReceipt(view.receipt, "web-dev", options.seed),
                   step,
                   hash: state.hash,
+                  cameras,
                   launch: state.launch,
                 }),
               ];
             }),
           ),
-        Schema.Struct({ ...runFields, step: Schema.Int, hash: Schema.String }),
+        Schema.Struct({
+          ...runFields,
+          step: Schema.Int,
+          hash: Schema.String,
+          cameras: Schema.Array(Schema.Unknown),
+        }),
       ),
       defineTool(
         "check",
@@ -857,7 +877,7 @@ export function projectTools(
       ),
       defineTool(
         "audit_render",
-        `Runs a deterministic headless render diagnostic for a scene and evaluates optional render budgets (returns diagnostic, summary, budgets, violations, ok). ${sourceHelp}`,
+        `Audits consecutive frames, headless by default. Set rendered to measure the web renderer and inspect per-camera draws and shared spatial resources. ${sourceHelp}`,
         Schema.Struct({
           ...snapshotFields,
           scene: sceneInput,
@@ -870,6 +890,15 @@ export function projectTools(
           seed: seedInt
             .annotate({ default: 0, description: "Deterministic RNG seed" })
             .pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+          frames: Schema.optionalKey(
+            Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100_000 })),
+          ),
+          rendered: Schema.optionalKey(Schema.Boolean),
+          maxGpuMs: Schema.optionalKey(
+            nonNegativeInt.annotate({
+              description: "Maximum measured GPU milliseconds per frame (fails if unavailable)",
+            }),
+          ),
           maxDraws: Schema.optionalKey(
             nonNegativeInt.annotate({ description: "Maximum allowed draw calls" }),
           ),
@@ -883,11 +912,18 @@ export function projectTools(
             nonNegativeInt.annotate({ description: "Maximum allowed >16 float shader fallbacks" }),
           ),
         }),
-        ({ source, expectedRevision, scene, steps, seed, ...budgets }) =>
+        ({ source, expectedRevision, scene, steps, frames, rendered, seed, ...budgets }) =>
           Effect.scoped(
             Effect.gen(function* () {
               const view = yield* openSnapshot(host, { source, expectedRevision });
-              const report = yield* auditRender(view.host, { scene, steps, seed, budgets });
+              const report = yield* auditRender(view.host, {
+                scene,
+                steps,
+                frames,
+                rendered,
+                seed,
+                budgets,
+              });
               // Custom render backends may explicitly return undefined for unavailable GPU timings.
               const display = JSON.stringify({ ...view.receipt, ...report });
               return text(display, JSON.parse(display));

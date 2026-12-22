@@ -29,7 +29,9 @@ const isPairable = (type: FieldType | undefined) =>
   type?.kind === "number" || type?.kind === "integer" || type?.kind === "boolean";
 
 /** The field that stands on the same line. */
-function partnerOf({ fields, labels }: ComponentType, name: string) {
+function partnerOf({ fields, labels, name: component }: ComponentType, name: string) {
+  // Keep each axis of a 3D pose independent of the two-axis aspect lock.
+  if (component === "Transform3D") return null;
   for (const [first, second, axes] of PAIRS) {
     const stem = first.exec(name)?.[1];
     if (stem === undefined) continue;

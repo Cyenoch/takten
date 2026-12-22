@@ -62,6 +62,40 @@ const prefabs = loadPrefabs(prefabFiles, builtPrefabsByFile, options);
 - `compileScene` is `buildScene` plus `loadScene`, so the editor and a shipped game spawn the same World.
 - A component the App does not have, or a field of another type, is an error that names the scene and the entity. Build again after changing components.
 
+## Spatial prefabs
+
+Register `graphics3D()` after the transform, assets, sprite and camera plugins and before the renderer. Use the transform, camera and graphics3d authoring entries in the document registry. Save the following files side by side, with both model files in the asset directory.
+
+`actor.prefab`
+
+```json
+{
+  "root": "body",
+  "entities": {
+    "body": { "Transform3D": { "x": 2 }, "Model3D": { "source": "actor.glb" } }
+  }
+}
+```
+
+`stage.scene`
+
+```json
+{
+  "entities": {
+    "stand": { "Transform3D": { "x": 3 } },
+    "fox": {
+      "parent": "stand",
+      "prefab": "actor",
+      "overrides": { "body": { "Model3D": { "source": "Fox.glb" } } }
+    }
+  }
+}
+```
+
+Build `stage.scene` with both documents in the map and pass the result to `provideScenes`. Await `prepareScene(app, "stage.scene")` and call `enterScene(app, "stage.scene")`. The scene loads only `Fox.glb`. Its stable part `fox/body` already has world X = 5 in `GlobalTransform3D.m03` before the first frame.
+
+To spawn the original actor separately, include the built prefab in the third argument to `prepareScene` and load it with `loadPrefab`. Pass numeric asset handles for runtime overrides. After the next flush, `spawnPrefab` and `spawnPrefabPart` have initialized both the current and previous poses, including through parents without transforms. A persistent actor or a presentation World still using a model keeps it through scene cleanup.
+
 ## High-frequency prefab spawns
 
 For a single transformless entity with no authored relations or entity references, prepare a spawner once in the system factory. It returns the reserved `EntityId` and queues the components in blueprint order.
@@ -106,7 +140,7 @@ await prepareScene(app, "cave.scene", [batPrefab]); // with the prefabs that cod
 - `prepareScene` loads what the scene names and what those files need, and rejects with every file that failed. The World does not change. A picture that was not prepared appears late. Without a file that steps read, such as a tile map or a clip, the switch throws, names the file, and the old scene stays as it is. Which files these are is said by the hint `inSteps`, which every field with a file has to have: `SimParticles.effect` is one, `ParticleEmitter.effect` is not. An effect that only a clip puts into `SimParticles.effect` is not checked: without `prepareScene`, which loads it too, the step that plays it can throw. `enterScene` does not check: it is for setup, before the first step.
 - `missingInSteps(app, file)` lists what such a switch would throw about, e.g. to say it before the player opens the door. For setup and presentation: a step must not decide anything by it.
 - What was prepared stays until the next switch, so the way back can be prepared at any time. In a `ready` callback `prepareScene` waits until the scenes are provided, so the first scene can be prepared there.
-- **The old scene is freed by itself,** `ROLLBACK_WINDOW` steps after the switch, when no rollback can undo it. What the new scene, its prefabs from `prepareScene` or a kept entity names stays, and so does what was used in the last frame. For a kept entity that is what its scene gave it: a picture that code gave it later only stays while it is shown. This needs `@takten/assets` in the App and `app.frame`.
+- **Scene cleanup** runs `ROLLBACK_WINDOW` steps after the switch. The next scene, its prepared prefabs and assets used in the last frame stay loaded. Kept entities retain their authored dependencies. For `Model3D.source`, cleanup checks the current handle on live entities in both Worlds, including spawned prefabs. It checks retained models again at the next scene cleanup. This needs `@takten/assets` in the App and `app.frame`.
 - `sceneAssets` lists what the fields name, for checks and loading of your own. `expand` replaces an asset by what is really loaded: the frames of a sequence, a tile map with its pictures, nothing for a text (`asset === "string" ? [] : undefined`). Prefabs that code spawns have to be in the list of scenes.
 - `requestScene` and `enterScene` throw for a scene that is not there yet. Give `provideScenes` the option `notLoaded`, a map from file to what is missing, and the error says that too. `providedScene(world, file)` gives the data of a scene that is there, e.g. for `sceneAssets`.
 - `sceneEntity(world, "lamp-1")` finds an entity by its id in the scene, also after a switch or in a restored World, and `sceneIdOf(world, entity)` is the way back. If a kept entity and one of the current scene have the same id, the name is that of the one spawned last, and of the kept one once that is gone. It looks through all entities of the scene, so use it in tests, tools and setup, not every step.
@@ -318,7 +352,8 @@ player.advance(1 / 60); // advances playback and fires markers/cues in timestamp
 ```
 
 - `compileTimelineDoc` (in `@takten/animation/documents`) validates `TimelineDocSchema` with JSON Pointer `DocumentError` issues and encodes `enumField`, `shortString`, `color`, and `angle` (`shortest: true`) entity tracks via `@takten/scene`'s `encodeScalarValue`.
-- `createEntityTimelineAdapter` resolves entities by stable name or prefab part ref, writes scalar/`enumField`/`shortString`/`color` fields directly, and refreshes `GlobalTransform2D` hierarchies via `refreshTransformTrees` on `endApply`.
+- `createEntityTimelineAdapter` resolves stable scene and prefab part IDs. It refreshes affected transform hierarchies after all tracks have been sampled. Animate `Transform3D.qx`, `qy`, `qz` and `qw` together. The adapter normalizes the complete quaternion once per sample and rejects a zero quaternion.
+- For timeline-controlled playback set `ModelAnimation3D.playing` to `false` and animate `clip` and `seconds`. Use `playing2: false`, `clip2`, `seconds2` and `weight` for a blend. Pass `model: spatial.model` when `const spatial = app.get(Render).spatial` has an enabled backend. Once metadata is available, the adapter checks the selected scene and both clips against the sampled source before publishing the batch. Use `player.seek(time, { scrub: true })` for a silent preview.
 
 ## Generated files
 

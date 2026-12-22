@@ -451,6 +451,7 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     let stepBackCalls = 0;
     const requested: number[] = [];
     const mockRun = {
+      app: { tryGet: () => undefined },
       state: runState,
       speedState,
       setSpeed: (next: PlaySpeed) => speedState.set({ speed: next }),

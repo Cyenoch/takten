@@ -49,6 +49,7 @@
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/debug": "workspace:*",
+    "@takten/graphics3d": "workspace:*",
     "@takten/i18n": "workspace:*",
     "@takten/input": "workspace:*",
     "@takten/light2d": "workspace:*",
@@ -91,7 +92,8 @@
     "launch-editor": "2.14.2",
     "monaco-editor": "0.58.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "three": "0.188.0"
   },
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
@@ -99,6 +101,7 @@
     "@types/babel__core": "7.20.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
+    "@types/three": "0.188.0",
     "pixi.js": "8.23.0",
     "typescript": "7.1.2"
   }

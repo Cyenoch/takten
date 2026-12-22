@@ -30,6 +30,7 @@ import {
   ContextMenu,
   createInlineRename,
   FieldDot,
+  FieldLabel,
   FieldList,
   FieldNote,
   FieldRow,
@@ -68,7 +69,7 @@ import {
 } from "../entityActions";
 import { fieldLines, partOf, type FieldLine } from "../fieldLines";
 import { fieldNote } from "../fieldNotes";
-import { Field, FieldPair, type FieldBinding } from "../fields";
+import { ChoiceField, Field, FieldPair, type FieldBinding } from "../fields";
 import { entityRenameSchema } from "../forms";
 import { useEditor, useExtensions, useSession, useUi } from "../hooks";
 import { issueReason, problemPlace } from "../issues";
@@ -76,10 +77,59 @@ import { t, titleText } from "../messages";
 import { panelsUxText } from "../messages/panelsUx";
 import { changedFields } from "../play/live";
 import { useStore } from "../store";
+import { modelChoices } from "../viewport/modelChoices";
+import type { SpatialView } from "../viewport/spatialView";
 import { entityName, instanceRoots, ownChanges } from "../tree";
 import { UserError } from "../userError";
 import { fieldValue, valueText } from "../values";
 import { problemsIn } from "./problems";
+
+type ModelSelectorProps = { target: Target; name: string; field: FieldBinding; type: FieldType };
+function ModelSelector(props: ModelSelectorProps) {
+  const editor = useEditor();
+  const spatial = useStore(editor.view, (state) => state.current?.spatial);
+  return spatial ? (
+    <ModelChoices {...props} spatial={spatial} />
+  ) : (
+    <Field field={props.field} type={props.type} />
+  );
+}
+
+function ModelChoices({
+  target,
+  name,
+  field,
+  type,
+  spatial,
+}: ModelSelectorProps & { spatial: SpatialView }) {
+  const { descriptor, id } = useStore(spatial.model, (s) => s);
+  const scene = String(target.components.Model3D?.scene ?? "");
+  const blend = target.components.Surface3D?.alphaMode === "blend";
+  const choices = useMemo(
+    () => descriptor && modelChoices(descriptor, scene, blend),
+    [descriptor, scene, blend],
+  );
+  if (!descriptor || !choices || id !== target.id) return <Field field={field} type={type} />;
+  const items =
+    name === "scene"
+      ? descriptor.scenes
+      : name === "slot"
+        ? choices.materials
+        : choices.clips.map((clip) => clip.name);
+  const none = name === "scene" ? "Default (" + descriptor.defaultScene + ")" : "None";
+  return (
+    <>
+      <FieldLabel hint={field.hint} changed={field.changed}>
+        {field.label}
+      </FieldLabel>
+      <ChoiceField
+        items={items}
+        field={field}
+        {...(name !== "slot" && { none: { title: none, value: "" } })}
+      />
+    </>
+  );
+}
 
 interface Target {
   readonly id: string;
@@ -1129,6 +1179,13 @@ const Card = memo(function Card({
       !live && targets.length > 1 && over.length > 0 && lineOverride(line, over),
     ].filter(Boolean);
     const fieldType = typeOf(field);
+    const selector =
+      targets.length === 1 &&
+      !live &&
+      targets[0]?.components.Model3D &&
+      ((type.name === "Model3D" && field === "scene") ||
+        (type.name === "Surface3D" && field === "slot") ||
+        (type.name === "ModelAnimation3D" && (field === "clip" || field === "clip2")));
     const isPictureAsset = !axes && isPictureFieldType(fileKinds, fieldType);
     const asset =
       !axes &&
@@ -1184,7 +1241,7 @@ const Card = memo(function Card({
               found={isFound(line)}
               dim={isIdle}
               spaced={names !== null}
-              stacked={isPictureAsset}
+              stacked={isPictureAsset || (type.name === "Model3D" && field === "source")}
               problem={problem?.severity}
               mark={
                 playChange !== null && byPerson && <FieldDot tone="running" text={playChange} />
@@ -1234,6 +1291,13 @@ const Card = memo(function Card({
                         : binding(name, partLabel),
                     };
                   })}
+                />
+              ) : selector ? (
+                <ModelSelector
+                  target={targets[0]!}
+                  name={field}
+                  field={{ ...binding(field, shownLabel), ...shown }}
+                  type={fieldType}
                 />
               ) : (
                 <Field

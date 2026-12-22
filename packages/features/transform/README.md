@@ -19,3 +19,37 @@ world.add(tip, CopyTransform, { target: marker, rotation: false, scale: false })
 - `CopyTransform` is on the source and writes `Transform2D` of its target, in `last` after everything that moves entities. Copies of copies arrive in the same step. A circle of copies is an error.
 - `Inherit2D` lets a child ignore the position, rotation or scale of what is above it, e.g. a health bar that stays level above a turning tank: `world.add(bar, Inherit2D, { rotation: false })`. Its `Transform2D` is then relative to the world in that respect, or to `within`, an entity above it that it follows in everything. Without `scale` it also loses the skew. Without `rotation` it is still mirrored with its parent, unless `scale` is off too.
 - Physics computes its own frames and does not know `Inherit2D`: keep bodies and colliders off such entities and what is below them.
+
+## Spatial transforms
+
+Use `builder.use(transform3D())` for simulation, including a headless server. A game using `graphics3D()` gets this registration automatically. For visual entities only, use `transform3D({ storage: "presentation" })` with `presentationEntities` or the editor preview. The existing 2D `ChildOf` hierarchy is shared. A transform-free parent passes the nearest transformed ancestor through. Each chain uses one dimension.
+
+```ts
+import {
+  addTransform3D,
+  refreshTransform3D,
+  reparent3D,
+  sampleTransform3D,
+  Transform3D,
+} from "@takten/transform";
+
+const platform = world.spawn();
+const actor = world.spawn();
+addTransform3D(world, platform, { x: 8 });
+addTransform3D(world, actor, { y: 1 });
+reparent3D(world, actor, platform, false);
+
+// Teleport the whole branch.
+world.set(platform, Transform3D, { z: -10 });
+refreshTransform3D(world, platform);
+
+// In a frame callback, use the frame's interpolation alpha.
+const displayed = sampleTransform3D(world, actor, alpha);
+```
+
+- `addTransform3D(world, entity, init?: Partial<Pose3D>)` creates the local, previous and global components. Positions default to zero, rotation to the identity quaternion and scales to one. Supply all four quaternion fields together for a rotation. A zero quaternion is invalid.
+- Systems write `Transform3D`. The first phase saves the local pose in `PrevTransform3D`. The last phase propagates the full `GlobalTransform3D` affine matrix with parents first, retaining shear. Deleting a parent cascades through the branch.
+- `reparent3D(world, entity, parent, keepGlobal)` uses `NULL_ENTITY` to detach. A bare ID addresses the given World. IDs can have the same numeric value in two Worlds, so pass `{ world: parentWorld, entity: parentId }` when the source World can vary. With `keepGlobal` the entity needs a local transform. The operation checks `inverse(newParent) × oldGlobal` against the [TRS tolerances](../../math/README.md#spatial-math) before changing the hierarchy or history.
+- `refreshTransform3D(world, entity)` snaps the branch after a discontinuous edit. Creation and reparenting do this automatically. `sampleTransform3D(world, entity, alpha): Affine3D` interpolates local poses before composition. A restore displays the restored step immediately and the next step starts interpolation there. The presentation World updates before views and again before drawing, always using current poses.
+
+Run `bun packages/features/transform/testing/hostParity.ts` from the repository root to compare Bun JIT, a Bun AOT executable and headless Chrome. The probe compares 128 step hashes and interpolated samples, restores the midpoint snapshot byte for byte and replays the final 64 steps.

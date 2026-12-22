@@ -5,6 +5,9 @@ import { LIGHT_BLEND } from "./blend";
 import { commonOptions, type OpenRenderer, type RendererOptions } from "./device";
 import { FrameSubmit } from "./gpuFrame";
 import { GpuPipelines } from "./gpuPipelines";
+import type { SpatialDevice } from "./three/device";
+
+declare const ENGINE_GRAPHICS3D: boolean | undefined;
 
 replaceBatcherPipe();
 
@@ -25,8 +28,13 @@ function installBlendModes(): void {
   };
 }
 
-async function openDevice(gpu: GPU): Promise<{ adapter: GPUAdapter; device: GPUDevice }> {
+async function openDevice(
+  gpu: GPU,
+  signal?: AbortSignal,
+): Promise<{ adapter: GPUAdapter; device: GPUDevice }> {
+  signal?.throwIfAborted();
   const adapter = await gpu.requestAdapter();
+  signal?.throwIfAborted();
   if (!adapter) throw new Error("there is no adapter");
   if (adapter.info.isFallbackAdapter) throw new Error("the adapter draws in software");
   const { maxSampledTexturesPerShaderStage, maxSamplersPerShaderStage } = adapter.limits;
@@ -46,19 +54,24 @@ async function openDevice(gpu: GPU): Promise<{ adapter: GPUAdapter; device: GPUD
 }
 
 /** Draws with the batcher and reads the pixel back: some devices open without errors and then draw nothing. */
-async function testDraw(renderer: WebGPURenderer, device: GPUDevice): Promise<void> {
-  const container = new Sprite({ texture: Texture.WHITE, tint: 0x3366cc, width: 4, height: 4 });
+function testDraw(renderer: WebGPURenderer, texture?: Texture): void {
+  const container = new Sprite({
+    texture: texture ?? Texture.WHITE,
+    tint: texture ? 0xffffff : 0x3366cc,
+    width: 4,
+    height: 4,
+  });
   const target = RenderTexture.create({ width: 4, height: 4 });
-  device.pushErrorScope("validation");
-  renderer.render({ container, target, clear: true, clearColor: [0, 0, 0, 0] });
-  const { pixels } = renderer.extract.pixels({ target });
-  const error = await device.popErrorScope();
-  container.destroy();
-  target.destroy(true);
-  if (error) throw new Error(`the test draw failed: ${error.message}`);
-  const drawn = [...pixels.subarray(0, 4)];
-  if ([0x33, 0x66, 0xcc, 0xff].some((v, i) => Math.abs(v - (drawn[i] as number)) > 2)) {
-    throw new Error(`the test draw gave ${drawn.join(", ")}`);
+  try {
+    renderer.render({ container, target, clear: true, clearColor: [0, 0, 0, 0] });
+    const { pixels } = renderer.extract.pixels({ target });
+    const drawn = [...pixels.subarray(0, 4)];
+    if ([0x33, 0x66, 0xcc, 0xff].some((v, i) => Math.abs(v - (drawn[i] as number)) > 2)) {
+      throw new Error(`the test draw gave ${drawn.join(", ")}`);
+    }
+  } finally {
+    container.destroy();
+    target.destroy(true);
   }
 }
 
@@ -66,26 +79,52 @@ async function testDraw(renderer: WebGPURenderer, device: GPUDevice): Promise<vo
  * Rejects with the reason where WebGPU cannot be used. The canvas is only asked for its WebGPU context after everything
  * else worked, so until then it can still give WebGL2.
  */
-export async function openWebGPU(options: RendererOptions): Promise<OpenRenderer> {
+export async function openWebGPU(
+  options: RendererOptions,
+  signal?: AbortSignal,
+): Promise<OpenRenderer> {
   const { webGPU } = options.platform;
   if (!webGPU) throw new Error("the platform has no WebGPU");
-  const gpu = await openDevice(webGPU.gpu);
+  const gpu = await openDevice(webGPU.gpu, signal);
   const { device } = gpu;
-  const renderer = new WebGPURenderer();
-  try {
-    // With a device of its own, Pixi would replace a lost one without the rest of the engine knowing.
-    await renderer.init({ ...commonOptions(options), gpu });
-    installBlendModes();
-    await testDraw(renderer, device);
-    webGPU.createContext();
-  } catch (error) {
-    renderer.destroy();
-    device.destroy();
-    throw error;
-  }
   device.addEventListener("uncapturederror", ({ error }) => {
     reportError(new Error(`[render-pixi] WebGPU: ${error.message}`));
   });
+  const renderer = new WebGPURenderer();
+  let spatial: SpatialDevice | undefined;
+  try {
+    signal?.throwIfAborted();
+    // With a device of its own, Pixi would replace a lost one without the rest of the engine knowing.
+    await renderer.init({ ...commonOptions(options), gpu });
+    installBlendModes();
+    signal?.throwIfAborted();
+    let validation: GPUError | null;
+    device.pushErrorScope("validation");
+    try {
+      testDraw(renderer);
+      if ((typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) && options.graphics3D) {
+        const { openSpatialGPU, probeMesh } = await import("./three/deviceGPU");
+        signal?.throwIfAborted();
+        spatial = await openSpatialGPU(renderer, options.platform, device, options.antialias);
+        signal?.throwIfAborted();
+        testDraw(renderer, probeMesh(spatial));
+        spatial.release(spatial);
+      }
+    } finally {
+      validation = await device.popErrorScope();
+    }
+    if (validation) throw new Error(`the test draw failed: ${validation.message}`);
+    signal?.throwIfAborted();
+    webGPU.createContext();
+  } catch (error) {
+    try {
+      await spatial?.dispose();
+    } finally {
+      renderer.destroy();
+      device.destroy();
+    }
+    throw error;
+  }
   const readsAstc = device.features.has("texture-compression-astc");
   const pipelines = new GpuPipelines(renderer, device);
   return {
@@ -94,6 +133,6 @@ export async function openWebGPU(options: RendererOptions): Promise<OpenRenderer
     readsAstc,
     compile: (what) => pipelines.compile(what),
     device,
-    frameScope: new FrameSubmit(device),
+    ...(spatial ? { spatial } : { frameScope: new FrameSubmit(device) }),
   };
 }

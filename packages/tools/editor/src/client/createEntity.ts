@@ -1,5 +1,6 @@
 import { freeName, type CommandCall } from "@takten/commands";
-import { mat2d, type Vec2 } from "@takten/math";
+import { GlobalTransform3D } from "@takten/transform";
+import { affine3D, mat2d, type Vec2, type Vec3 } from "@takten/math";
 import {
   isLocalId,
   prefabFile,
@@ -26,6 +27,7 @@ export interface NewEntity {
 export interface Place {
   /** In the world. By default the middle of the view, or where `parent` is. */
   readonly at?: Vec2;
+  readonly spatialAt?: Vec3;
   /** As commands take it. By default the root of a prefab, and nothing in a scene. */
   readonly parent?: string;
   /** When set, cancels placement if the open document changed before commands are dispatched. */
@@ -85,9 +87,26 @@ export async function createEntities(
   if (place.file !== undefined && file !== place.file) return;
   const view = editor.view.state.current;
   const parent = place.parent ?? resolved.root;
-  const at = place.at ?? (parent === null ? view?.center : undefined);
+  const at = place.spatialAt
+    ? undefined
+    : (place.at ?? (parent === null ? view?.center : undefined));
+  let spatialAt = place.spatialAt;
+  if (spatialAt && parent !== null) {
+    const root = resolved.instances.get(parent) ?? parent;
+    const entity = view?.entity(root);
+    if (view && entity !== undefined && resolved.entities.get(root)?.components.Transform3D) {
+      const inverse = affine3D.invert(
+        affine3D.identity(),
+        view.app.world.get(entity, GlobalTransform3D),
+      );
+      spatialAt = affine3D.transformPoint({ x: 0, y: 0, z: 0 }, inverse, spatialAt);
+    }
+  }
   const matrix =
-    (parent !== null && view?.matrix(resolved.instances.get(parent) ?? parent)) || null;
+    (!place.spatialAt &&
+      parent !== null &&
+      view?.matrix(resolved.instances.get(parent) ?? parent)) ||
+    null;
   // Below a parent without an extent there is no way to a point of the world.
   const toParent = matrix && !mat2d.isFlat(matrix) ? mat2d.invert(mat2d.identity(), matrix) : null;
 
@@ -126,6 +145,7 @@ export async function createEntities(
         components: merged(
           components,
           "Transform2D" in parts ? transform : {},
+          spatialAt && "Transform3D" in parts ? { Transform3D: { ...spatialAt } } : {},
           drawnAt ? inFront(editor, parts, drawnAt) : {},
         ),
       },

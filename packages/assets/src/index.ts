@@ -91,6 +91,13 @@ export {
 export { DataError, DataReader, type DataPath } from "./dataReader";
 export { imageSize, type ImageSize } from "./imageSize";
 export {
+  MODEL_SELECTOR_BYTES,
+  readModelDescriptor3D,
+  validateModelSelection3D,
+  type ModelDescriptor3D,
+  type ModelSelection3D,
+} from "./model3d";
+export {
   AssetLoadError,
   NO_ASSET,
   NoLoaderError,

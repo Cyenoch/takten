@@ -12,7 +12,7 @@ import {
 } from "@takten/render";
 import { DrawnTransforms, GlobalTransform2D, PrevGlobalTransform2D } from "@takten/transform";
 
-import { Camera2D, CameraShake, CameraTarget, CameraZone } from "./components";
+import { Camera2D, CameraShake, CameraTarget, CameraZone, SpatialCameras } from "./components";
 import {
   KICK_STIFFNESS,
   LocalCamera,
@@ -184,7 +184,7 @@ const sameBounds = (a: Bounds | undefined, b: Bounds | undefined): boolean =>
   a === b ||
   (!!a && !!b && a.minX === b.minX && a.minY === b.minY && a.maxX === b.maxX && a.maxY === b.maxY);
 
-interface Found {
+export interface Found {
   readonly order: number;
   readonly slot: number;
   readonly view: View;
@@ -192,6 +192,15 @@ interface Found {
 }
 
 const inOrder = (a: Found, b: Found): number => a.order - b.order || a.slot - b.slot;
+
+export function cameraTarget(world: World, e: EntityId) {
+  if (!world.has(e, RenderTarget2D)) return undefined;
+  const target = world.get(e, RenderTarget2D);
+  if (target.texture === 0 || target.width === 0 || target.height === 0) {
+    throw new Error(`[camera] entity ${e}: RenderTarget2D needs a texture and a size`);
+  }
+  return target;
+}
 
 /**
  * The views of this frame. Cameras that draw into a texture do so whichever World they are in. The canvas shows the
@@ -230,6 +239,7 @@ function viewsOf(app: App, render: RenderApi, world: World) {
   const inWorld = isGame ? {} : { cameraWorld: world };
   const choices = app.get(LocalCamera) as LocalChoice;
   const local = isGame ? choices : choices.presentation;
+  const spatial = world.hasResource(SpatialCameras) ? world.getResource(SpatialCameras) : undefined;
   const q = world.query(Read(Camera2D), Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
   const [cam, global, prev] = q.cursors;
   const targets = world.query(
@@ -512,8 +522,8 @@ function viewsOf(app: App, render: RenderApi, world: World) {
     for (let i = 0, n = q.count(); i < n; i++) {
       const e = q.seek(i);
       if (!cam.active) continue;
-      const shown = shownCameras === null || shownCameras.includes(e);
-      if (!shown && !world.has(e, RenderTarget2D)) continue;
+      const target = cameraTarget(world, e);
+      if (!target && shownCameras && !shownCameras.includes(e)) continue;
       if (!(cam.zoom > 0 && cam.viewportWidth > 0 && cam.viewportHeight > 0)) {
         throw new Error(`[camera] entity ${e}: zoom and viewport size must be > 0`);
       }
@@ -525,11 +535,8 @@ function viewsOf(app: App, render: RenderApi, world: World) {
       const maxTrauma = motion?.maxTrauma ?? 1;
       drawn.between(m, e, prev, global, frame.alpha);
       const order = { order: cam.order, slot: entitySlot(e) };
-      if (world.has(e, RenderTarget2D)) {
-        const { texture, width, height, clearAlpha, everyFrames } = world.get(e, RenderTarget2D);
-        if (texture === 0 || width === 0 || height === 0) {
-          throw new Error(`[camera] entity ${e}: RenderTarget2D needs a texture and a size`);
-        }
+      if (target) {
+        const { texture, width, height, clearAlpha, everyFrames } = target;
         const { pose, bounds } = poseOf(
           e,
           rig,
@@ -559,7 +566,7 @@ function viewsOf(app: App, render: RenderApi, world: World) {
         local.insets,
         viewportInsets,
       );
-      if (shownCameras !== null && shown) {
+      if (shownCameras !== null) {
         const state = local.stateFor(e);
         const { blend } = state;
         if (blend) {
@@ -588,6 +595,7 @@ function viewsOf(app: App, render: RenderApi, world: World) {
       }
       const shake = shaking(e, rig, motionFrame, reducedMotion, maxTrauma, angular);
       const view = cameraView(cam, pose, size, {
+        seat: local.stateOf(e)?.seat,
         shake,
         camera: e,
         ...inWorld,
@@ -598,13 +606,14 @@ function viewsOf(app: App, render: RenderApi, world: World) {
       });
       found.push({ ...order, view });
     }
+    spatial?.collect(found, frame.alpha, size, local);
     if (shownCameras === null) {
       local.clearShown();
     } else {
       for (const camId of shownCameras) {
-        if (!world.has(camId, Camera2D)) {
+        if (!world.has(camId, Camera2D) && !(spatial && world.has(camId, spatial.component))) {
           throw new Error(
-            `[camera] entity ${camId}, chosen with LocalCamera.show(), has no Camera2D`,
+            `[camera] entity ${camId}, chosen with LocalCamera.show(), has no registered camera`,
           );
         }
       }

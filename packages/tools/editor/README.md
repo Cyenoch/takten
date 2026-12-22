@@ -263,6 +263,14 @@ editor.viewportHandles(
 - `content` reads the file again whenever it is drawn, and shows nothing if its point is gone. Keep the same component while the handle is dragged. A button in it that removes the point calls `viewport.showValues(null)` first, because the next point gets its index.
 - The session only has data files of the kinds in `dataKinds` of the project (`src/authoring.ts`). For paths that is `pathKind` of `@takten/path/authoring`, which no example has yet.
 
+### Spatial editing
+
+Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB files, add `@takten/media/models` to the project plugins. See `examples/spatial`.
+
+- Choose **3D** or **2D** in the viewport. Drag to orbit, right-drag to pan and scroll to dolly. Press **F** to frame the selection or **Shift+F** to frame everything. Switch between perspective and orthographic projection. Select an active game camera and toggle the camera button to preview its view and return to the inspection pose.
+- Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
+- Drag a GLB from Assets onto the XZ plane at Y = 0. Drops outside the camera's clip range or beyond the horizon create nothing. Open the GLB to choose a scene, scrub two clips and blend their poses without starting the game. The Inspector offers clips and material slots for the selected model scene. Set the environment image on the camera's Environment 3D component.
+
 ## Poses
 
 A pose is what a scene or prefab shows instead of its document for a while, e.g. a moment of an animation:

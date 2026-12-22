@@ -17,6 +17,8 @@ export {
   Render,
   RenderBase,
   type RenderApi,
+  type SpatialPick,
+  type SpatialRender,
   type RenderSize,
   type TextureSize,
   type GpuBackend,
@@ -194,6 +196,8 @@ export { SmoothMesh } from "./smooth";
 export { createGroupOf, DrawOrder, SortGroup, SortOrigin } from "./sorting";
 export { emptyStats, type RenderStats } from "./stats";
 export {
+  requireView2D,
+  viewAt,
   screenToWorld,
   showsLayer,
   worldOfCamera,
@@ -202,4 +206,15 @@ export {
   type View,
   type View2D,
   type View2DInit,
+  type View3D,
+  type Projection3D,
 } from "./view";
+export {
+  view3D,
+  project3D,
+  screenRay3D,
+  intersectPlane3D,
+  type Projected3D,
+  type ScreenRay3D,
+  type View3DInit,
+} from "./view3D";

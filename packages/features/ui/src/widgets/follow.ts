@@ -1,6 +1,6 @@
 import type { EntityId } from "@takten/ecs";
 import { v2, type Rect, type Vec2 } from "@takten/math";
-import { worldToScreen, type View } from "@takten/render";
+import { requireView2D, worldToScreen, type View2D } from "@takten/render";
 
 import { Box, type BoxProps } from "../box";
 import { wayOut } from "../clearance";
@@ -20,11 +20,11 @@ interface FollowBase {
   /** World units from there, such as up to the top of a head. */
   readonly offset?: Readonly<Vec2>;
   /** One of `render.views`, for split screens. Default: the main one. */
-  readonly view?: () => View;
+  readonly view?: () => View2D;
 }
 
 /** Where it is on the screen, in UI units. */
-function screenPoint(ui: Ui, { at, offset }: FollowBase, view: View): Vec2 | undefined {
+function screenPoint(ui: Ui, { at, offset }: FollowBase, view: View2D): Vec2 | undefined {
   const world = typeof at === "function" ? at() : ui.services.positionOf(at);
   if (!world) return undefined;
   const p = worldToScreen(view, world.x + (offset?.x ?? 0), world.y + (offset?.y ?? 0));
@@ -67,7 +67,7 @@ export function Follow(props: FollowProps, children?: UiChild): UiNode {
   const ui = useUi();
   const node = Box({ ...box, position: "absolute", left: 0, top: 0 }, children);
   const place = () => {
-    const p = screenPoint(ui, props, view?.() ?? ui.services.mainView());
+    const p = screenPoint(ui, props, view?.() ?? requireView2D(ui.services.mainView()));
     show(node, p !== undefined);
     if (p) moveTo(node, p, origin);
   };
@@ -119,7 +119,7 @@ export function Offscreen(
     ),
   );
   const place = () => {
-    const through = view?.() ?? ui.services.mainView();
+    const through = view?.() ?? requireView2D(ui.services.mainView());
     const p = screenPoint(ui, props, through);
     const { scale, width, height, safeArea, occluded } = ui.viewport.peek();
     const r = through.viewport;

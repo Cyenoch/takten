@@ -996,7 +996,7 @@ describe("Multi-view mobile GPU budget clamping", () => {
       });
       const resizeCalls: number[] = [];
       const stageRenderTargets: Array<{
-        hasTarget: boolean;
+        canvas: boolean;
         isRenderTexture: boolean;
       }> = [];
       const fake = createMockOpenWebGPU({
@@ -1004,7 +1004,7 @@ describe("Multi-view mobile GPU budget clamping", () => {
           const c = opts.container as Container | undefined;
           if (c?.label !== "world" && c?.label !== "backdrop" && c?.label !== "splitDividers") {
             stageRenderTargets.push({
-              hasTarget: opts.target !== undefined,
+              canvas: opts.target === fake.renderer.view.texture,
               isRenderTexture: opts.target instanceof RenderTexture,
             });
           }
@@ -1079,7 +1079,7 @@ describe("Multi-view mobile GPU budget clamping", () => {
             stageRenderTargets.length = 0;
             render.frame(1, 1 / 60);
             expect(stageRenderTargets.some((t) => t.isRenderTexture)).toBe(false);
-            expect(stageRenderTargets.some((t) => !t.hasTarget)).toBe(true);
+            expect(stageRenderTargets.some((t) => t.canvas)).toBe(true);
 
             // 4P: DPR clamped to 1.25.
             render.setViews(makeSplitViews(4));

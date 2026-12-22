@@ -29,6 +29,7 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 
 /** What the game did while it was loaded for a target and its `configure` was called, which builds nothing. */
 export interface ConfiguredGame {
+  readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
   readonly entry?: NonNullable<Seen["entry"]>;
   readonly pixiRender: readonly (CodePlace & { readonly backend: string })[];
@@ -155,6 +156,7 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("result"),
     seen: Schema.Struct({
+      graphics3D: Schema.optionalKey(Schema.Boolean),
       entry: Schema.optionalKey(
         Schema.Struct({
           launch: Schema.Union([
@@ -280,6 +282,7 @@ export async function configureGame(
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
   layouts: readonly string[] | null = null,
+  devFiles?: ReadonlyMap<string, Uint8Array>,
 ): Promise<ConfiguredGame> {
   signal?.throwIfAborted();
   const platform = platformOf(target);
@@ -301,12 +304,13 @@ seen.entry = { launch, catalog: sceneCatalog(definitions, files), embeddedAssets
 }
 export const { defaultPlugins } = runtimeDefaults(undefined, ${tableData});
 export { game, seen };`;
-  const bundle = await bundleCode(project, target, source, {
+  const bundle = await bundleCode(project, devFiles ? "web-dev" : target, source, {
     buildId: NO_BUILD_ID,
     minify: false,
     splitting: false,
     sourceMaps: true,
     webGPU: true,
+    ...(devFiles && { files: devFiles }),
     modules: new Map([...(modules ?? []), [SEEN_MODULE, SEEN]]),
     strictModules: modules !== undefined,
     plugins: [watchCalls()],
@@ -321,8 +325,14 @@ export { game, seen };`;
   // Stacks have the real path.
   const file = join(realpathSync(dir.path), "game.mjs");
   await Bun.write(file, bundle.entry);
-  const { seen, failure } = await run(file, target, readerOf(bundle), signal);
+  // The static client of a Cloudflare deployment sees the same Platform as a web release.
+  const { seen, failure } = await run(file, platform, readerOf(bundle), signal);
   signal?.throwIfAborted();
+  if (seen.graphics3D === false) {
+    throw new Error(
+      `[build] ${problemFile(project, project.entry)} selects graphics3D() for ${target}, but the selected Render provider cannot draw 3D`,
+    );
+  }
   const places = await placesIn(project, bundle, file);
   const entry = { file: problemFile(project, project.entry) };
   const calls = <T extends { readonly stack: string }>(list: readonly T[]) =>
@@ -338,6 +348,7 @@ export { game, seen };`;
       ({ file: at }) => !isAbsolute(at) && !/(?:^|\/)(?:node_modules|\.takten)\//.test(at),
     );
   return {
+    ...(seen.graphics3D && { graphics3D: true }),
     ...(seen.entry && { entry: seen.entry }),
     pixiRender: calls(seen.pixiRender),
     defineShader: calls(seen.defineShader),

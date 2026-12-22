@@ -1,8 +1,9 @@
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
-import { Transform2D } from "@takten/transform";
+import { Transform2D, Transform3D } from "@takten/transform";
 
 import {
   Camera2D,
+  Camera3D,
   CameraShake,
   CameraTarget,
   CameraZone,
@@ -12,6 +13,31 @@ import {
 
 const length = { min: 0, unit: "px" };
 const fraction = { min: 0, max: 1, step: 0.01 };
+
+const cameraFields = {
+  active: { title: { "zh-CN": "启用", en: "Active" } },
+  order: { title: { "zh-CN": "绘制顺序", en: "Drawing order" } },
+  clearColor: { color: true, title: { "zh-CN": "背景颜色", en: "Background color" } },
+  layerMask: {
+    names: "layer",
+    bits: true,
+    title: { "zh-CN": "显示的图层", en: "Layers shown" },
+  },
+  viewportX: { ...fraction, group: "viewport", title: { "zh-CN": "视口 X" } },
+  viewportY: { ...fraction, group: "viewport", title: { "zh-CN": "视口 Y" } },
+  viewportWidth: {
+    ...fraction,
+    min: 0.001,
+    group: "viewport",
+    title: { "zh-CN": "视口宽度" },
+  },
+  viewportHeight: {
+    ...fraction,
+    min: 0.001,
+    group: "viewport",
+    title: { "zh-CN": "视口高度" },
+  },
+} as const;
 
 const bound = {
   unit: "px",
@@ -31,8 +57,7 @@ export const authoring = defineBuiltinAuthoring({
       {
         title: { "zh-CN": "相机" },
         fields: {
-          active: { title: { "zh-CN": "启用", en: "Active" } },
-          order: { title: { "zh-CN": "绘制顺序", en: "Drawing order" } },
+          ...cameraFields,
           zoom: { min: 0.001, step: 0.1, title: { "zh-CN": "缩放" } },
           viewHeight: { ...length, title: { "zh-CN": "可见高度" } },
           fovMode: {
@@ -64,12 +89,6 @@ export const authoring = defineBuiltinAuthoring({
           pixelSize: { ...length, advanced: true, title: { "zh-CN": "像素大小" } },
           pixelSnap: { advanced: true, title: { "zh-CN": "对齐像素", en: "Snap to pixels" } },
           rotation: { angle: true },
-          clearColor: { color: true, title: { "zh-CN": "背景颜色", en: "Background color" } },
-          layerMask: {
-            names: "layer",
-            bits: true,
-            title: { "zh-CN": "显示的图层", en: "Layers shown" },
-          },
           offsetX: { unit: "px", group: "follow" },
           offsetY: { unit: "px", group: "follow" },
           follow: { group: "follow", title: { "zh-CN": "跟随目标" } },
@@ -122,20 +141,37 @@ export const authoring = defineBuiltinAuthoring({
           minY: { ...bound, title: { "zh-CN": "最小 Y" } },
           maxX: { ...bound, title: { "zh-CN": "最大 X" } },
           maxY: { ...bound, title: { "zh-CN": "最大 Y" } },
-          viewportX: { ...fraction, group: "viewport", title: { "zh-CN": "视口 X" } },
-          viewportY: { ...fraction, group: "viewport", title: { "zh-CN": "视口 Y" } },
-          viewportWidth: {
-            ...fraction,
-            min: 0.001,
-            group: "viewport",
-            title: { "zh-CN": "视口宽度" },
+        },
+      },
+    ],
+    [
+      Camera3D,
+      {
+        title: { en: "3D camera", "zh-CN": "3D 相机" },
+        fields: {
+          ...cameraFields,
+          projection: {
+            title: { "zh-CN": "投影方式" },
+            enumTitles: {
+              perspective: { en: "Perspective", "zh-CN": "透视" },
+              orthographic: { en: "Orthographic", "zh-CN": "正交" },
+            },
           },
-          viewportHeight: {
-            ...fraction,
-            min: 0.001,
-            group: "viewport",
-            title: { "zh-CN": "视口高度" },
+          fovY: {
+            title: { en: "Vertical field of view", "zh-CN": "垂直视野角" },
+            angle: true,
+            min: 0,
+            max: Math.PI,
+            onlyFor: { field: "projection", values: ["perspective"] },
           },
+          height: {
+            title: { en: "Vertical span", "zh-CN": "可见高度" },
+            min: 0,
+            unit: "m",
+            onlyFor: { field: "projection", values: ["orthographic"] },
+          },
+          near: { title: { en: "Near plane", "zh-CN": "近裁剪面" }, min: 0, unit: "m" },
+          far: { title: { en: "Far plane", "zh-CN": "远裁剪面" }, min: 0, unit: "m" },
         },
       },
     ],
@@ -194,6 +230,15 @@ export const authoring = defineBuiltinAuthoring({
       components: [
         [Transform2D, {}],
         [Camera2D, {}],
+      ],
+    }),
+    definePreset({
+      id: "camera/camera-3d",
+      title: { en: "3D camera", "zh-CN": "3D 相机" },
+      category: "cameras",
+      components: [
+        [Transform3D, { z: 5 }],
+        [Camera3D, {}],
       ],
     }),
     definePreset({

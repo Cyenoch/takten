@@ -2,7 +2,14 @@ import { join } from "node:path";
 import type { Problem, Project } from "@takten/tools-host";
 
 import { toUrl } from "./assets";
-import { buildIdOf, bundleCode, gameEntry, type Bundle, type BundleOptions } from "./bundle";
+import {
+  buildIdOf,
+  bundleCode,
+  gameEntry,
+  type Bundle,
+  type BundleOptions,
+  type RendererModules,
+} from "./bundle";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import { GAME_SCRIPT } from "./runtime/start/web";
@@ -104,7 +111,7 @@ export async function packageWeb(
   project: Project,
   dir: string,
   assets: PublishedAssets,
-  webGPU: boolean,
+  renderer: RendererModules,
   batchModules?: ReadonlyMap<string, string>,
 ): Promise<PackagedCode> {
   const source = gameEntry(project, "web", withUrls(assets));
@@ -112,13 +119,13 @@ export async function packageWeb(
     project,
     "web",
     [source, webStart(project)],
-    webGPU,
+    renderer,
     batchModules,
   );
   const options = {
     buildId,
     sourceMaps: true,
-    webGPU,
+    ...renderer,
     ...(batchModules !== undefined && { modules: batchModules }),
   };
   const {

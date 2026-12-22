@@ -104,6 +104,7 @@ export function withEditorDataFiles<P extends PlatformApi>(
     ...generatedFiles.map((path): [string, string] => [path, `/code/${toUrl(path)}`]),
   ];
   const assetPlatform = withAssetPaths(base, {
+    loose: true,
     files: Object.fromEntries(fileEntries),
     regions: {},
   });

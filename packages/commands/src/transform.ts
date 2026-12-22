@@ -1,8 +1,9 @@
-import { decomposeTRS, mat2d, type Mat2d, type Trs } from "@takten/math";
+import { affine3D, decomposeTRS, mat2d, type Affine3D, type Mat2d, type Trs } from "@takten/math";
 import { own, type ComponentRegistry, type ResolvedDocument } from "@takten/scene";
-import { Inherit2D, Transform2D, inheritedMatrix } from "@takten/transform";
+import { Inherit2D, Transform2D, Transform3D, inheritedMatrix } from "@takten/transform";
 
 import { CommandError } from "./errors";
+import { notAllowed } from "./locate";
 
 const FIELDS = ["x", "y", "rotation", "scaleX", "scaleY"] as const;
 
@@ -77,18 +78,66 @@ function worldMatrix(
   return parent ? mat2d.multiply(m, parent, m) : m;
 }
 
-/**
- * `Transform2D` values that keep `id` where it is in the world once it hangs under `parent`, or null if
- * it has no transform. Throws `NOT_ALLOWED` when the new parent has a zero scale or the result would be skewed.
- */
+function spatialMatrix({ entities }: ResolvedDocument, id: string | null): Affine3D {
+  const chain = [];
+  for (let at = id; at !== null;) {
+    const entity = entities.get(at);
+    if (!entity) break;
+    const pose = entity.components.Transform3D;
+    if (pose) chain.push(pose);
+    at = entity.parent;
+  }
+  const world = affine3D.identity();
+  for (const fields of chain.reverse()) {
+    const pose = affine3D.normalizeRotation({
+      x: 0,
+      y: 0,
+      z: 0,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+      qw: 1,
+      scaleX: 1,
+      scaleY: 1,
+      scaleZ: 1,
+      ...fields,
+    });
+    affine3D.multiply(world, world, affine3D.fromTRS(affine3D.identity(), pose));
+  }
+  return world;
+}
+
+/** Compute the complete local pose before changing the parent or any overrides. */
 export function localUnder(
   resolved: ResolvedDocument,
   registry: ComponentRegistry,
   id: string,
   parent: string | null,
-): Record<string, number> | null {
+  path: readonly string[],
+): { component: string; fields: Record<string, number> } | null {
+  if (resolved.entities.get(id)?.components.Transform3D) {
+    try {
+      const inverse = affine3D.invert(affine3D.identity(), spatialMatrix(resolved, parent));
+      const local = affine3D.multiply(inverse, inverse, spatialMatrix(resolved, id));
+      return { component: Transform3D.name, fields: { ...affine3D.decompose(local) } };
+    } catch (cause) {
+      const message = `Cannot keep "${id}" under "${parent}" in ${resolved.file}: ${String(cause)}`;
+      throw notAllowed(resolved.file, [...path, "parent"], message);
+    }
+  }
   const world = worldMatrix(resolved, registry, id);
-  if (!world) return null;
+  if (!world) {
+    for (const child of resolved.entities.values()) {
+      if (child.components.Transform3D && isAbove(resolved, id, child.id)) {
+        throw notAllowed(
+          resolved.file,
+          path,
+          `Keeping the world pose of "${id}" requires Transform3D on the moved root`,
+        );
+      }
+    }
+    return null;
+  }
   const inverseOf = (m: Mat2d) => {
     if (m.a * m.d - m.b * m.c === 0) {
       throw new CommandError({
@@ -112,5 +161,8 @@ export function localUnder(
       message: `"${id}" would be skewed under "${parent}", whose scale is uneven; keep its local transform instead`,
     });
   }
-  return Object.fromEntries(FIELDS.map((f) => [f, trs[f]]));
+  return {
+    component: Transform2D.name,
+    fields: Object.fromEntries(FIELDS.map((f) => [f, trs[f]])),
+  };
 }

@@ -57,6 +57,10 @@ export const auditCommand = definePlugin({
               default: 1,
               description: "Simulation steps before the first diagnostic capture",
             }),
+            rendered: Flag.Boolean("rendered").pipe(
+              Flag.withDescription("Measure frames in the project's web renderer"),
+              Flag.withDefault(false),
+            ),
             frames: wholeNumberFlag("frames", {
               min: 1,
               max: 0xffffffff,
@@ -69,6 +73,9 @@ export const auditCommand = definePlugin({
               default: 0,
               description: "Deterministic RNG seed",
             }),
+            maxGpuMs: wholeNumberFlag("max-gpu-ms", {
+              description: "Maximum measured GPU milliseconds per frame (fails if unavailable)",
+            }).pipe(Flag.optional),
             maxDraws: wholeNumberFlag("max-draws", {
               description: "Maximum allowed draw calls",
             }).pipe(Flag.optional),
@@ -91,7 +98,9 @@ export const auditCommand = definePlugin({
             project,
             steps,
             frames,
+            rendered,
             seed,
+            maxGpuMs,
             maxDraws,
             maxBatchBreaks,
             maxTargetBytes,
@@ -113,8 +122,10 @@ export const auditCommand = definePlugin({
                 scene: Option.getOrUndefined(scene),
                 steps,
                 frames,
+                rendered,
                 seed,
                 budgets: {
+                  maxGpuMs: Option.getOrUndefined(maxGpuMs),
                   maxDraws: Option.getOrUndefined(maxDraws),
                   maxBatchBreaks: Option.getOrUndefined(maxBatchBreaks),
                   maxTargetBytes: Option.getOrUndefined(maxTargetBytes),
@@ -130,7 +141,7 @@ export const auditCommand = definePlugin({
             }).pipe(Effect.scoped),
         ).pipe(
           Command.withDescription(
-            "capture frame diagnostics in headless mode and check optional render budgets",
+            "capture headless or rendered frame diagnostics and check optional render budgets",
           ),
         );
 

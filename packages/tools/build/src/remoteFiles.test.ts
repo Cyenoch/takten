@@ -218,21 +218,26 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
       const code = await Bun.file(join(root, "dist/wechat/game.js")).text();
       // The delays between attempts are not what is tested.
       const soon = (run: () => void) => setTimeout(run, 1);
-      let frames = 0;
-      // The first picture, and then the loop of the game, which is not what is tested.
+      let first = true;
+      // Draw the first picture. Leave subsequent display requests idle while testing downloads.
       const draw = (run: () => void) => {
-        if (frames++ === 0) soon(run);
-        else started();
-        return frames;
+        if (first) {
+          first = false;
+          return Number(soon(run));
+        }
+        started();
+        return 0;
       };
       try {
         // eslint-disable-next-line no-new-func, typescript/no-implied-eval
-        new Function("wx", "play", "setTimeout", "requestAnimationFrame", code)(
-          wx,
-          play,
-          soon,
-          draw,
-        );
+        new Function(
+          "wx",
+          "play",
+          "setTimeout",
+          "requestAnimationFrame",
+          "cancelAnimationFrame",
+          code,
+        )(wx, play, soon, draw, clearTimeout);
       } catch (error) {
         for (const listener of errors) listener(error as Error);
       }

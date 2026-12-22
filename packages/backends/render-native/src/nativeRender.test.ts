@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { AssetLoadError, Assets, type AssetStatus } from "@takten/assets";
 import { CurrentApp, Time, type App } from "@takten/core";
 import { defineBlueprint, entry, World } from "@takten/ecs";
+import { affine3D } from "@takten/math";
 import type { NativeHostBindings, NativeHostHandle } from "@takten/platform/native";
 import {
   BlendMode,
@@ -15,6 +16,7 @@ import {
   ShaderParamData,
   SortOrigin,
   view2D,
+  view3D,
 } from "@takten/render";
 import type { CompiledPrefab } from "@takten/scene/runtime";
 import { Flash2D, NineSlice, SliceFill, Sprite, TilingSprite } from "@takten/sprite";
@@ -372,6 +374,17 @@ describe("NativeRender", () => {
     const fakeApp = { world, hasPresentation: false } as unknown as App;
     const render = new NativeRender(fakeApp, fake.bindings, 1, { layers: DEFAULT_LAYERS });
     render.resize(800, 600, 2);
+    const spatial = view3D({
+      camera: e1,
+      pose: affine3D.identity(),
+      clearColor: 0,
+      viewport: render.views[0]!.viewport,
+      projection: { kind: "orthographic", height: 10, near: 1, far: 100 },
+    });
+    expect(() => render.setViews([spatial])).toThrow(`camera ${e1}`);
+    expect(() =>
+      render.setViews([], [{ view: spatial, texture: 2, clearAlpha: 1, everyFrames: 1 }]),
+    ).toThrow(`camera ${e1}`);
     render.registerBuiltinShaders();
 
     expect(fake.shaders.map((s) => s.id)).toEqual([

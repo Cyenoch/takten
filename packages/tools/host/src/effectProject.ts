@@ -170,8 +170,16 @@ export function findInstalled(specifier: string, fromDir: string): string | unde
   }
 }
 
+/** Three and its addons share the installation owned by the rendering backend. */
+export function resolveThree(specifier: string): string {
+  const entry = enginePackages("game").get("@takten/render-pixi");
+  if (!entry) throw new Error(`[build] "${specifier}" requires @takten/render-pixi`);
+  return realpathSync(Bun.resolveSync(specifier, dirname(realpathSync(entry))));
+}
+
 function resolveHostPackage(specifier: string): string | undefined {
   const pkgName = specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
+  if (pkgName === "three") return resolveThree(specifier);
   if (HOST_PACKAGES.has(pkgName)) {
     return realpathSync(Bun.resolveSync(specifier, import.meta.dir));
   }
@@ -254,7 +262,7 @@ const importBundledBlob = (blob: Blob): Effect.Effect<unknown, unknown> =>
 
 /**
  * Bundles and imports an arbitrary TypeScript/JS module inside `project` while pinning engine
- * packages (`@takten/*`, `effect`, `pixi.js`) to the host process's canonical instances.
+ * packages (`@takten/*`, `effect`, `pixi.js`, `three`) to the host process's canonical instances.
  */
 export function bundleProjectModule(
   filePath: string,

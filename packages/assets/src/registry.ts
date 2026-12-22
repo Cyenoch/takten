@@ -168,6 +168,8 @@ export interface AssetLoader<T, E = unknown> {
    * old one.
    */
   fileChanged?(file: string): void;
+  /** At the frame boundary, before publishing a reload. Throw to retain the current value. */
+  validateReplacement?(handle: number, value: T): void;
   /** What values have in common and can only be freed together: the image of several regions. Default: nothing. */
   shared?(value: T): unknown;
   /** Optional resident byte estimate for soft memory ceilings such as Editor Play scene asset pinning. */
@@ -660,9 +662,19 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         swaps = [];
         for (const { entry, load, value, needs, loader } of ready) {
           // It was released meanwhile, or changed once more.
-          const isCurrent = entry.status === LOADED && entry.load === load;
-          const old = isCurrent ? entry.value : value;
-          if (isCurrent) install(entry, value, needs);
+          if (entry.status !== LOADED || entry.load !== load) {
+            loader.unload(value);
+            continue;
+          }
+          try {
+            loader.validateReplacement?.(entry.handle, value);
+          } catch (cause) {
+            loader.unload(value);
+            log.error("{error}", { error: singleAssetError(entry, cause) });
+            continue;
+          }
+          const old = entry.value;
+          install(entry, value, needs);
           loader.unload(old);
         }
         leaving = leaving.filter(({ handles, keep, since }) => {
@@ -819,7 +831,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
               Effect.matchCauseEffect({
                 onSuccess: ({ value, needs }) =>
                   Effect.sync(() => {
-                    if (released) loader.unload(value);
+                    if (released || entry.load !== load) loader.unload(value);
                     else {
                       swaps.push({
                         entry,

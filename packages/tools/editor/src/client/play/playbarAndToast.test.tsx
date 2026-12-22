@@ -226,6 +226,7 @@ const playState = new Store({
 const speedState = new Store({ speed: 1 as const });
 
 const mockRun = {
+  app: { tryGet: () => undefined },
   state: playState,
   speedState,
   defaultSandboxBackend: "schema-mock" as const,
@@ -626,7 +627,9 @@ createRoot(document.getElementById("root")!).render(<Harness />);
 
       try {
         const viewports = [
+          [1478, 900, "en"], // 900px playback bar, all controls in one row
           [1440, 900, "en"],
+          [1358, 800, "en"], // 780px with long attempt and service status labels
           [1280, 800, "en"],
           [1024, 720, "en"],
           [950, 720, "en"],
@@ -823,6 +826,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
               }
               if (mode.startsWith("play-")) {
                 expect(report.debugBarRect).not.toBeNull();
+                expect(
+                  report.controls.filter(
+                    (control) => control.id === "debug:" + PLAY_BAR_COPY[lang].display,
+                  ),
+                ).toHaveLength(1);
                 if (width === 950) expect(report.debugBarRect!.width).toBe(390);
                 if (mode === "play-wait") {
                   expect(

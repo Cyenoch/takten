@@ -71,6 +71,9 @@
     "packages/features/debug": {
       "component": "@takten/debug"
     },
+    "packages/features/graphics3d": {
+      "component": "@takten/graphics3d"
+    },
     "packages/features/i18n": {
       "component": "@takten/i18n"
     },

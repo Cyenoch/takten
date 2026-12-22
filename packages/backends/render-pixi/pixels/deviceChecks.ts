@@ -1,4 +1,7 @@
+import { Camera2D, Camera3D } from "@takten/camera";
+import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import { defineShader, Material, shaderHandle, type ShaderDef } from "@takten/render";
+import { addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
 
 import type { PixiRender } from "../src/index";
@@ -105,13 +108,72 @@ const nextError = (): Promise<string> =>
     const listener = (event: ErrorEvent) => {
       event.preventDefault();
       event.stopImmediatePropagation();
-      resolve(event.message);
+      // WebKit can reduce the event message to "Error" for a reported typed failure.
+      resolve(String(event.error ?? event.message));
     };
     addEventListener("error", listener, { once: true, capture: true });
   });
 
+async function withPlane(options: SceneOptions) {
+  const s = await makeApp(400, 300, { ...options, graphics3D: true });
+  const { world } = s;
+  world.remove(s.camera, Camera2D);
+  const camera = world.spawn();
+  addTransform3D(world, camera, { z: 3 });
+  world.add(camera, Camera3D);
+  const plane = world.spawn();
+  addTransform3D(world, plane);
+  world.add(plane, Primitive3D, { kind: "plane" });
+  world.add(plane, Surface3D, { kind: "basic", color: GREEN });
+  return { s, render: s.render as PixiRender };
+}
+
+async function refusedProbe() {
+  const reason = "offscreen canvas unavailable";
+  const options: SceneOptions = {
+    backend: "webgpu",
+    platform: {
+      createCanvas() {
+        throw new Error(reason);
+      },
+    },
+  };
+  const error = await errorOf(withPlane(options));
+  check(
+    "strict mixed startup reports a failed offscreen probe",
+    error?.includes(reason) === true,
+    error,
+  );
+  let original: HTMLCanvasElement | undefined;
+  const { s, render } = await withPlane({
+    ...options,
+    fallback: true,
+    early: (canvas) => {
+      original = canvas;
+    },
+  });
+  try {
+    check(
+      "mixed startup failure leaves the original canvas for WebGL2",
+      s.canvas === original &&
+        render.backend === "webgl2" &&
+        render.fallbackReason?.includes(reason) === true &&
+        (await green(s)),
+      render.fallbackReason,
+    );
+    await s.loseGpu();
+    check(
+      "a mixed WebGL2 restore redraws the current scene on the same canvas",
+      s.canvas === original && (await green(s)),
+      render.backend,
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 /** The device goes while the game runs: the first time there is a new one, the second time WebGL2 on a new canvas. */
-async function lost() {
+async function lost(graphics3D = false) {
   const adapter = await (navigator.gpu as GPU | undefined)?.requestAdapter();
   if (!adapter || adapter.info.isFallbackAdapter) {
     check(
@@ -121,7 +183,9 @@ async function lost() {
     );
     return;
   }
-  const { s, render } = await withSprite({ backend: "webgpu", fallback: true });
+  if (graphics3D) await refusedProbe();
+  const open = graphics3D ? withPlane : withSprite;
+  const { s, render } = await open({ backend: "webgpu", fallback: true });
   const { canvas } = s;
   const seen: object[] = [];
   const look = async () => {
@@ -144,7 +208,7 @@ async function lost() {
   );
   s.dispose();
 
-  const strict = await withSprite({ backend: "webgpu" });
+  const strict = await open({ backend: "webgpu" });
   await strict.s.loseGpu();
   const again = await green(strict.s);
   const error = nextError();
@@ -157,6 +221,7 @@ async function lost() {
     { again, message, backend: strict.render.backend },
   );
   strict.s.dispose();
+  if (graphics3D) return;
 
   const taken = await errorOf(
     makeApp(400, 300, {
@@ -172,6 +237,8 @@ async function lost() {
 }
 
 export const DEVICE_SUITES: Record<string, () => Promise<unknown>> = {
+  "spatial-device": async () => (await import("./spatialDeviceChecks")).spatialDeviceChecks(),
+  "spatial-device-recovery": () => lost(true),
   "webgpu-refused": refused,
   "webgpu-not-asked": notAsked,
   "webgpu-without-wgsl": withoutWgsl,

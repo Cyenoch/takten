@@ -1,25 +1,74 @@
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
-import { mat2d, type Mat2d, type Rect, type Vec2 } from "@takten/math";
+import { mat2d, rectContains, type Affine3D, type Mat2d, type Rect, type Vec2 } from "@takten/math";
 
 /** What one camera shows this frame, already interpolated. */
-export interface View2D {
-  readonly kind: "2d";
-  /** World to logical canvas pixels. */
-  readonly matrix: Readonly<Mat2d>;
+interface CameraView {
   readonly viewport: Rect;
   readonly clearColor: number;
   /** The entity whose post effects apply; the null entity for the default view. */
   readonly camera: EntityId;
   /** The World that `camera` is an entity of, where that is not the one of the game: see `worldOfCamera`. */
   readonly cameraWorld?: World;
+  /** Local player allowed to receive pointer input. Omit to share the view. */
+  readonly seat?: number;
   /** Bit `i` shows world layer `i`. Layers from 32 on are always shown. */
   readonly layerMask: number;
+}
+
+export interface View2D extends CameraView {
+  readonly kind: "2d";
+  /** World to logical canvas pixels. */
+  readonly matrix: Readonly<Mat2d>;
   /** World units per pixel of the picture, whose pixels are then all the same size; 0 draws with those of the device. */
   readonly pixelSize: number;
 }
 
-/** A 3D view joins this union once there is a 3D pass. */
-export type View = View2D;
+export type Projection3D =
+  | {
+      readonly kind: "perspective";
+      readonly fovY: number;
+      readonly near: number;
+      readonly far: number;
+    }
+  | {
+      readonly kind: "orthographic";
+      readonly height: number;
+      readonly near: number;
+      readonly far: number;
+    };
+
+export interface View3D extends CameraView {
+  readonly kind: "3d";
+  /** Rigid camera-to-world transform. The camera looks along local −Z with +Y up. */
+  readonly pose: Readonly<Affine3D>;
+  readonly projection: Projection3D;
+}
+
+export type View = View2D | View3D;
+
+/** Topmost eligible canvas view under a logical pixel. Pass Render.views after UI routing. */
+export function viewAt(
+  views: readonly View[],
+  x: number,
+  y: number,
+  seat?: number,
+): View | undefined {
+  for (let i = views.length - 1; i >= 0; i--) {
+    const view = views[i]!;
+    if (seat !== undefined && view.seat !== undefined && view.seat !== seat) continue;
+    if (rectContains(view.viewport, x, y)) return view;
+  }
+  return undefined;
+}
+
+export function requireView2D(view: View): View2D {
+  if (view.kind === "3d") {
+    throw new Error(
+      `[render] camera ${view.camera} is 3D. Use screenRay3D or project3D, or select a 2D view.`,
+    );
+  }
+  return view;
+}
 
 export interface View2DInit {
   /** World point at the centre of the viewport. */
@@ -32,6 +81,7 @@ export interface View2DInit {
   readonly viewport: Rect;
   readonly clearColor: number;
   readonly camera?: EntityId;
+  readonly seat?: number;
   readonly cameraWorld?: World;
   readonly layerMask?: number;
   readonly pixelSize?: number;
@@ -57,6 +107,7 @@ export function view2D(init: View2DInit): View2D {
     viewport,
     clearColor,
     camera,
+    ...(init.seat !== undefined && { seat: init.seat }),
     ...(cameraWorld && { cameraWorld }),
     layerMask,
     pixelSize,
@@ -72,7 +123,7 @@ export const showsLayer = (view: View, layer: number): boolean =>
 const apply = (m: Readonly<Mat2d>, x: number, y: number): Vec2 =>
   mat2d.transformPoint({ x: 0, y: 0 }, m, x, y);
 
-export const worldToScreen = (view: View, x: number, y: number): Vec2 => apply(view.matrix, x, y);
+export const worldToScreen = (view: View2D, x: number, y: number): Vec2 => apply(view.matrix, x, y);
 
-export const screenToWorld = (view: View, x: number, y: number): Vec2 =>
+export const screenToWorld = (view: View2D, x: number, y: number): Vec2 =>
   apply(mat2d.invert(mat2d.identity(), view.matrix), x, y);

@@ -3,7 +3,7 @@ import { defineComponent, f64, NULL_ENTITY } from "@takten/ecs";
 import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { headlessRender, Render } from "@takten/render";
+import { headlessRender, requireView2D, Render } from "@takten/render";
 import { spawnTilemap, Tilemaps, tilemapPlugin } from "@takten/tilemap";
 import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
 
@@ -232,7 +232,7 @@ test("the target is in the middle of what the insets leave free, in each half of
   addTransform(world, second);
   world.add(second, Camera2D, { follow: target, order: 1, viewportX: 0.5, viewportWidth: 0.5 });
   app.frame(1 / 60);
-  const [a, b] = render.views.map((view) => render.worldToScreen(0, 0, view));
+  const [a, b] = render.views.map((view) => render.worldToScreen(0, 0, requireView2D(view)));
   expect(a?.x).toBeCloseTo((60 + 200) / 2, 9);
   expect(a?.y).toBeCloseTo((20 + 300) / 2, 9);
   // The notch on the left does not reach the right half.

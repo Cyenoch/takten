@@ -7,7 +7,7 @@ const GENERATORS: Readonly<Record<string, string>> = {
 };
 
 /**
- * Mini-game hosts have no `eval` or `new Function`. Pixi ships static replacements in `pixi.js/unsafe-eval`;
+ * Mini games and strict-CSP WebViews forbid `eval` and `new Function`. Pixi ships static replacements in `pixi.js/unsafe-eval`;
  * this installs them wherever Pixi is bundled and drops the generators they replace.
  */
 export function pixiStaticCode(): Bun.BunPlugin {

@@ -10,7 +10,7 @@ import {
   SortOrigin,
   type DrawnPart,
   type RenderApi,
-  type View,
+  type View2D,
 } from "@takten/render";
 import {
   createFlashOf,
@@ -193,7 +193,7 @@ interface Layer extends Nodes {
 /** A view in the form that asking "is it in there" needs, or the canvas for screen layers. */
 interface Seer {
   readonly matrix: Readonly<Mat2d>;
-  readonly viewport: View["viewport"];
+  readonly viewport: View2D["viewport"];
   readonly scale: number;
   readonly pixelSize: number;
 }
@@ -222,7 +222,7 @@ export class DrawList {
   private readonly shift = { x: 0, y: 0 };
   private places: Map<EntityId, Place[]> | undefined;
   /** The view that the places of `shifted` are right for. */
-  private shiftedFor: View | undefined;
+  private shiftedFor: View2D | undefined;
   private readonly rootAt: (root: EntityId, out: Vec2) => boolean;
   private readonly off: Vec2 = { x: 0, y: 0 };
   private readonly pixel = mat2d.identity();
@@ -302,7 +302,7 @@ export class DrawList {
     this.places = undefined;
     this.shiftedFor = undefined;
     const { size, views, targetViews } = this.render;
-    const seen = (pixelRatio: number) => (view: View) => ({
+    const seen = (pixelRatio: number) => (view: View2D) => ({
       view,
       seer: {
         ...view,
@@ -311,8 +311,11 @@ export class DrawList {
       },
     });
     const seers = [
-      ...views.map(seen(size.pixelRatio)),
-      ...targetViews.map(({ view }) => view).map(seen(1)),
+      ...views.filter((v) => v.kind === "2d").map(seen(size.pixelRatio)),
+      ...targetViews
+        .map(({ view }) => view)
+        .filter((v) => v.kind === "2d")
+        .map(seen(1)),
     ];
     const { width, height } = size;
     const screenMatrix = this.render.screenLayerTransform ?? CANVAS;
@@ -510,7 +513,7 @@ export class DrawList {
   }
 
   /** Moves what has a `Parallax`, because every camera sees it somewhere else. */
-  beforeView(view: View): void {
+  beforeView(view: View2D): void {
     this.shiftedFor = view;
     const { shift, shifts } = this;
     shifts?.show(view);
@@ -523,7 +526,7 @@ export class DrawList {
   }
 
   /** The views as `entity` is seen from them: with its shift in their matrix. */
-  seenBy(entity: EntityId, views: readonly View[]): readonly View[] {
+  seenBy(entity: EntityId, views: readonly View2D[]): readonly View2D[] {
     const { shift, shifts } = this;
     if (!shifts?.moves(entity)) return views;
     return views.map((view) => {
@@ -562,7 +565,7 @@ export class DrawList {
   }
 
   private showMainView(): void {
-    const view = this.render?.views[0];
+    const view = this.render?.views.find((v) => v.kind === "2d");
     if (!view || this.shiftedFor === view) return;
     this.beforeView(view);
   }

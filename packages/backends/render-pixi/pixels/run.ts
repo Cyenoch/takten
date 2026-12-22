@@ -12,6 +12,7 @@ import { createHostEffect, openWebView, temporaryFolder } from "@takten/tools-ho
 import { Effect } from "effect";
 import sharp from "sharp";
 
+import { pixiStaticCode } from "../../../tools/build/src/pixiStatic";
 import { IMAGES, PACKED, SWAP_SHADER } from "./images";
 import type { Report } from "./page";
 
@@ -31,14 +32,22 @@ const print = (line: string) => process.stdout.write(`${line}\n`);
 
 /** Publishes the `PACKED` images the way a game's are, onto an atlas page, which can have an ASTC form. */
 async function publishAtlas(root: string, out: string, astc: boolean) {
+  const fox = !astc && !options.compare && "spatial-pick-model-fox".includes(positionals[0] ?? "");
   const plugins = [
     { use: "@takten/build/atlas" },
+    ...(fox ? [{ use: "@takten/media/models" }] : []),
     ...(astc
       ? [{ use: "@takten/media/textures", config: { astc: [{ include: ["atlas/**"] }] } }]
       : []),
   ];
   await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "pixels", plugins }));
   await Bun.write(join(root, "src/main.ts"), "");
+  if (fox) {
+    await Bun.write(
+      join(root, "assets/Fox.glb"),
+      Bun.file(join(import.meta.dir, "../../../../examples/spatial/assets/Fox.glb")),
+    );
+  }
   for (const name of PACKED) {
     const { width, height, data } = IMAGES[name]();
     const png = sharp(data, { raw: { width, height, channels: 4 } }).png();
@@ -76,13 +85,14 @@ const watch = (running: string) => {
   );
 };
 const { promise: report, resolve } = Promise.withResolvers<Report>();
+const release = options.compare || positionals[0]?.startsWith("spatial") === true;
 const built = await Bun.build({
   entrypoints: [join(import.meta.dir, "page.ts")],
   target: "browser",
   define: {
-    "process.env.NODE_ENV": JSON.stringify("development"),
+    "process.env.NODE_ENV": JSON.stringify(release ? "production" : "development"),
   },
-  sourcemap: "inline",
+  ...(release ? { minify: true, plugins: [pixiStaticCode()] } : { sourcemap: "inline" as const }),
   // As in a release: the code of WebGPU runs after everything else.
   splitting: true,
   naming: { entry: "page.js", chunk: "[name]-[hash].js" },

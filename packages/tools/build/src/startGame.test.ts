@@ -13,6 +13,7 @@ import {
   type StartText,
 } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
+import { NATIVE_EVENT, nativePlatform, type NativeHostBindings } from "@takten/platform/native";
 import { DEFAULT_LAYERS, Render, RenderBase, WebGPUError } from "@takten/render";
 import { buildScene, ComponentRegistry, parseDocument } from "@takten/scene";
 import { Transform2D, transformPlugin } from "@takten/transform";
@@ -20,6 +21,7 @@ import { Context, Duration, Effect, Exit, Fiber, Layer, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
 import { runDev } from "./runtime/dev";
+import { runNative } from "./runtime/start/native";
 import type { Start } from "./runtime/start/start";
 import { startGame } from "./runtime/startGame";
 
@@ -116,7 +118,7 @@ function play(
   );
   const ctx = Effect.runSync(Layer.buildWithScope(layer, scope));
   const platform = Context.get(ctx, Headless);
-  const counts = { configured: 0, drawn: 0, disposed: 0 };
+  const counts = { configured: 0, drawn: 0, disposed: 0, step: 0 };
   let files: PlatformApi = platform;
   const game = {
     inputs: [],
@@ -147,9 +149,10 @@ function play(
               });
             }
           })
-          .frame("draw", () => () => {
+          .frame("draw", (app) => () => {
             draw();
             counts.drawn++;
+            counts.step = app.stepIndex;
           });
         if (render) {
           builder.provide(Render, {
@@ -448,6 +451,71 @@ test.each([
   );
   await expect(result).rejects.toThrow(refusal.message);
   expect(states.at(-1)).toEqual({ status: "failed", problem: { reason: "graphics", text } });
+});
+
+test("a hidden game ignores host frames and resumes without simulating background time", async () => {
+  const release = play();
+  await release.wait(1);
+  const { platform, counts } = release;
+  platform.clock.advance(20);
+  expect(counts.drawn).toBeGreaterThan(1);
+  const { drawn, step } = counts;
+  platform.hide();
+  platform.clock.advance(5_000);
+  expect(counts).toMatchObject({ drawn, step });
+  platform.show();
+  platform.clock.advance(20);
+  expect(counts).toMatchObject({ drawn: drawn + 1, step: step + 1 });
+  platform.hide();
+  await release.close();
+  platform.show();
+  platform.clock.advance(20);
+  expect(counts.drawn).toBe(drawn + 1);
+});
+
+test("a native window keeps polling for focus and quit after losing focus", async () => {
+  const events = [
+    [NATIVE_EVENT.Focus, 0, 0, 0],
+    [NATIVE_EVENT.Focus, 1, 0, 0],
+    [NATIVE_EVENT.Quit, 0, 0, 0],
+  ];
+  const seen: string[] = [];
+  let started = false;
+  const bindings: Pick<NativeHostBindings, "init" | "windowInfo" | "pollEvents" | "free"> = {
+    init: () => 1,
+    windowInfo: (_, out) => out.set([640, 360, 640, 360, 60]),
+    pollEvents(_, out) {
+      const event = started && events.shift();
+      if (!event) return 0;
+      out.set(event);
+      return 1;
+    },
+    free: () => seen.push("closed"),
+  };
+  const game = {
+    inputs: [],
+    configure: (options: AppOptions) => Effect.succeed(createApp(options).use(transformPlugin)),
+  };
+  await runNative(
+    nativePlatform({ bindings: bindings as NativeHostBindings }),
+    (platform) => {
+      platform.lifecycle.onHide(() => seen.push("hidden"));
+      platform.lifecycle.onShow(() => seen.push("shown"));
+      return platform;
+    },
+    startGame(
+      game,
+      { ...options, documents: { [FILE]: { ...scene, entities: [] } } },
+      {
+        texts,
+        takeOver() {},
+        show(state) {
+          if (state.status === "started") started = true;
+        },
+      },
+    ),
+  );
+  expect(seen).toEqual(["hidden", "shown", "closed"]);
 });
 
 test("closing the scope of a running game stops its frame loop before disposing the World", async () => {

@@ -23,6 +23,7 @@ import {
   type Layers,
   type QualityTier,
   type ShaderDef,
+  type SpatialRender,
   type TargetView,
   type TextureSize,
   type View,
@@ -47,6 +48,7 @@ import { clearColor, Compositor, type ViewOutput } from "./compositor";
 import { DebugPicture } from "./debug";
 import {
   openWebGL2,
+  WebGLContextLost,
   type Drawable,
   type FrameScope,
   type OpenRenderer,
@@ -79,6 +81,9 @@ import { GlFrameCounter, type FrameCounter } from "./stats";
 import { createTextureLoader, type TextureFilter } from "./textures";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
 import { alignLogicalViewport } from "./viewport";
+import type { SpatialFrame, SpatialOverlay } from "./three/frame";
+
+declare const ENGINE_GRAPHICS3D: boolean | undefined;
 
 export type PixiPlatform = Pick<
   Platform,
@@ -94,6 +99,7 @@ export type PixiPlatform = Pick<
   | "texturePath"
   | "compressedTexture"
   | "fetchText"
+  | "fetchBytes"
   | "createCanvas"
 >;
 
@@ -228,7 +234,9 @@ export class PixiRender extends RenderBase {
   private shaders: LoaderBinding<ShaderDef> | undefined;
   private readonly loadedShaders = new Set<ShaderDef>();
   /** Frames since each render target was drawn. */
-  private readonly targetAges = new Map<number, number>();
+  private readonly targetAges = new Map<number, { view: View; age: number; texture: Texture }>();
+  private spatialFrame: SpatialFrame | undefined;
+  override readonly spatial: SpatialRender;
   private compositor: Compositor | undefined;
   private counter: FrameCounter | undefined;
   private textures: LoaderBinding<Texture> | undefined;
@@ -254,7 +262,6 @@ export class PixiRender extends RenderBase {
   private drawing = false;
   private disposed = false;
   private sceneDestroyed = false;
-  private targetsNeedFullClear = false;
   private stopSeekListener: (() => void) | undefined;
   private recoveryFiber: Fiber.Fiber<void, never> | undefined;
   private readonly openWebGPUOverride:
@@ -271,20 +278,34 @@ export class PixiRender extends RenderBase {
     layers: Layers,
     options: PixiRenderOptions,
     openWebGPUOverride?: (options: RendererOptions) => Promise<OpenRenderer>,
+    graphics3D = false,
   ): Effect.Effect<PixiRender, WebGL2Error | WebGPUError, Scope.Scope> {
     return Effect.gen(function* () {
-      const render = new PixiRender(app, platform, layers, options, openWebGPUOverride);
-      yield* render.openAndUse().pipe(
-        Effect.onError(() => Effect.sync(() => render.destroyScene())),
-        Effect.onInterrupt(() => Effect.sync(() => render.destroyScene())),
-      );
+      const render = new PixiRender(app, platform, layers, options, openWebGPUOverride, graphics3D);
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           const fiber = render.takeRecoveryFiber();
-          render.dispose();
+          const closing = render.dispose();
+          if (closing) yield* Effect.promise(() => closing);
           if (fiber) yield* Fiber.interrupt(fiber);
         }),
       );
+      if (graphics3D) {
+        if (typeof ENGINE_GRAPHICS3D !== "undefined" && !ENGINE_GRAPHICS3D) {
+          throw new Error("[render-pixi] graphics3D() was excluded by this build");
+        }
+        if (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) {
+          const { SpatialFrame } = yield* Effect.promise(() => import("./three/frame"));
+          render.spatialFrame = new SpatialFrame(
+            app,
+            assets,
+            platform,
+            render.syncContext.textureOf,
+            (entity, of) => render.isEntityVisible(entity, of),
+          );
+        }
+      }
+      yield* render.openAndUse();
       const filter = options.textureFilter ?? "linear";
       const textureLoader = yield* createTextureLoader(
         platform,
@@ -308,6 +329,7 @@ export class PixiRender extends RenderBase {
     layers: Layers,
     options: PixiRenderOptions,
     openWebGPUOverride?: (options: RendererOptions) => Promise<OpenRenderer>,
+    graphics3D = false,
   ) {
     const viewport = platform.getViewport();
     super(
@@ -316,6 +338,15 @@ export class PixiRender extends RenderBase {
       options.maxPixelRatio ?? 2,
     );
     this.openWebGPUOverride = openWebGPUOverride;
+    this.spatial = graphics3D
+      ? {
+          kind: "rendered",
+          model: (handle) => this.spatialFrame?.model(handle),
+          pick: (view, x, y) =>
+            this.spatialFrame?.pick(view, x, y) ??
+            Promise.resolve({ kind: "unavailable", reason: "renderer closed" }),
+        }
+      : { kind: "disabled" };
     this.multiViewBudgetMode = options.multiViewBudget ?? "auto";
     this.app = app;
     this.platform = platform;
@@ -376,7 +407,7 @@ export class PixiRender extends RenderBase {
     this.stopSeekListener = app.onTimelineSeek((deltaSteps) => {
       if (deltaSteps !== 1 || app.executionPhase !== "stepping_once") {
         this.targetAges.clear();
-        this.targetsNeedFullClear = true;
+        this.spatialFrame?.invalidate();
       }
       for (const sync of this.syncs) sync.onTimelineSeek?.(deltaSteps);
       for (const sync of this.visualSyncs) sync.onTimelineSeek?.(deltaSteps);
@@ -419,18 +450,43 @@ export class PixiRender extends RenderBase {
   }
 
   override setViews(views: readonly View[], targetViews: readonly TargetView[] = []): void {
+    for (const [handle, prior] of this.targetAges) {
+      const next = targetViews.find((target) => target.texture === handle)?.view;
+      if (
+        !next ||
+        next.kind !== prior.view.kind ||
+        next.camera !== prior.view.camera ||
+        next.cameraWorld !== prior.view.cameraWorld
+      )
+        this.targetAges.delete(handle);
+    }
     super.setViews(views, targetViews);
     this.syncBudgetSize();
   }
 
   protected override resizeSurface(width: number, height: number): void {
     const budget = this.currentBudget(width, height);
+    const prior = this.size;
     super.resizeSurface(width, height, budget.effectivePixelRatio);
+    if (
+      this.spatialFrame &&
+      (prior.width !== width ||
+        prior.height !== height ||
+        prior.pixelRatio !== this.size.pixelRatio)
+    ) {
+      this.targetAges.clear();
+      this.spatialFrame.invalidate();
+    }
     this.applySize();
   }
 
   get pixiRenderer(): Renderer | undefined {
     return this.renderer;
+  }
+
+  /** Editor helpers belong to the viewport and are detached when it closes. */
+  setSpatialOverlay(overlay: SpatialOverlay | undefined): void {
+    if (this.spatialFrame) this.spatialFrame.overlay = overlay;
   }
 
   get multiViewBudget(): MultiViewBudget {
@@ -476,8 +532,29 @@ export class PixiRender extends RenderBase {
     return this.prefabPortraits.invalidateByPrefab(prefabOrFile);
   }
 
+  private get contextLost(): boolean {
+    if (this.spatialFrame) return !this.spatialFrame.available;
+    const renderer = this.renderer;
+    return renderer?.name === "webgl" && (renderer as WebGLRenderer).context.isLost;
+  }
+
   screenshot(): Effect.Effect<string, PlatformError> {
     return Effect.suspend(() => {
+      if (!this.renderer || this.disposed || this.contextLost) {
+        return Effect.fail(
+          new PlatformError({
+            detail: "[render-pixi] frame unavailable during recovery or after disposal",
+          }),
+        );
+      }
+      if (this.spatialFrame && !this.spatialFrame.canCapture) {
+        return Effect.fail(
+          new PlatformError({
+            detail:
+              "[render-pixi] spatial frame unavailable: draw a complete frame at the requested step after loading or recovery",
+          }),
+        );
+      }
       const canvas = this.platform.getCanvas();
       if (!canvas.toDataURL) {
         return Effect.fail(
@@ -485,8 +562,16 @@ export class PixiRender extends RenderBase {
         );
       }
       // The drawing buffer is only readable in the same task that drew it.
-      this.draw();
-      return Effect.succeed(canvas.toDataURL("image/png"));
+      try {
+        this.draw(true);
+        if (!this.contextLost) return Effect.succeed(canvas.toDataURL("image/png"));
+      } catch (cause) {
+        if (!(cause instanceof WebGLContextLost)) throw cause;
+      }
+      this.spatialFrame?.invalidate();
+      return Effect.fail(
+        new PlatformError({ detail: "[render-pixi] frame unavailable during context loss" }),
+      );
     });
   }
 
@@ -506,18 +591,41 @@ export class PixiRender extends RenderBase {
     }
   }
 
-  override prepare(onProgress?: (fraction: number) => void): Effect.Effect<void> {
+  override prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError> {
     return Effect.suspend(() => {
       const { compositor, compile } = this;
       // Without a renderer there is a new device on its way, and then frames wait as they do without this.
-      if (!compositor || !compile) return Effect.void;
+      if (!compositor || !compile || this.contextLost) return Effect.void;
       this.syncGlobalUbo();
       // The app can be disposed and the device lost between two of them.
       const compileIfUsed = (what: Drawable): Effect.Effect<void> =>
-        this.compositor === compositor && !this.disposed
+        this.compositor === compositor && !this.disposed && !this.contextLost
           ? Effect.promise(() => compile(what))
           : Effect.void;
-      return compositor.prepare(compileIfUsed, this.loadedShaders, this.quality, onProgress);
+      const frame = this.spatialFrame;
+      if (!frame)
+        return compositor.prepare(compileIfUsed, this.loadedShaders, this.quality, onProgress);
+      return Effect.gen({ self: this }, function* () {
+        yield* compositor.prepare(compileIfUsed, this.loadedShaders, this.quality, (n) =>
+          onProgress?.(n / 2),
+        );
+        if (this.compositor !== compositor || this.contextLost) return;
+        yield* Effect.tryPromise({
+          try: (signal) =>
+            frame.prepare(
+              this.size,
+              this.quality,
+              signal,
+              (n) => onProgress?.((1 + n) / 2),
+              this.device,
+            ),
+          catch: (cause) =>
+            new PlatformError({
+              detail: `[render-pixi] ${this.backend} preparation: ${String(cause)}`,
+              cause,
+            }),
+        });
+      });
     });
   }
 
@@ -542,7 +650,7 @@ export class PixiRender extends RenderBase {
 
   /** `seconds` is the real time since the last frame. */
   frame(alpha: number, seconds: number): void {
-    if (!this.disposed && this.renderer) {
+    if (!this.disposed && this.renderer && !this.contextLost) {
       const capture = this.consumeDiagnosticRequest();
       // Nobody has seen the debug shapes of frames before this.
       this.debug.age(seconds);
@@ -554,11 +662,14 @@ export class PixiRender extends RenderBase {
       try {
         try {
           this.drawFrame(alpha, seconds);
+          if (this.spatialFrame && !this.spatialFrame.available)
+            throw new WebGLContextLost("WebGL2 context lost before frame publication");
           if (capture) this.counter?.finishTimestamps?.();
         } finally {
           frameScope?.end();
         }
         this.compositor?.endFrame();
+        if (this.size.width > 0 && this.size.height > 0) this.spatialFrame?.complete();
         if (session) {
           const diagStats = emptyStats();
           this.counter?.write(diagStats, this.syncContext.drawList);
@@ -575,10 +686,14 @@ export class PixiRender extends RenderBase {
             uiSyncMs: session.uiSyncMs,
           };
           this.counter?.readTimestamps?.(session.passes, session.passTimestampRanges);
-          this.setFrameDiagnostic(diagnostic);
+          const spatial = this.spatialFrame?.measure();
+          this.setFrameDiagnostic(spatial ? { ...diagnostic, spatial } : diagnostic);
         } else if (this.collecting) {
           this.counter?.write(this.stats, this.syncContext.drawList);
         }
+      } catch (cause) {
+        if (!(cause instanceof WebGLContextLost)) throw cause;
+        this.spatialFrame?.invalidate();
       } finally {
         session?.dispose();
         if (capture) {
@@ -616,6 +731,10 @@ export class PixiRender extends RenderBase {
     if (shapes.length > 0) this.debugPicture ??= new DebugPicture(this.platform);
     this.debugPicture?.update(shapes);
     this.compositor?.update(alpha, this.quality);
+    if (this.spatialFrame?.resetTimelineIfChanged()) this.targetAges.clear();
+    this.spatialFrame?.begin(alpha, seconds, this.quality, this.views, this.targetViews, (view) =>
+      this.targetReads(view),
+    );
     if (this.canvasTextures.count > 0) {
       this.pixiCanvases.beginSync();
       this.markVisibleCanvasTextures();
@@ -686,11 +805,7 @@ export class PixiRender extends RenderBase {
     for (const target of this.targetViews) {
       const texture = this.textures?.get(target.texture);
       if (!(texture instanceof RenderTexture)) continue;
-      const { width, height } = target.view.viewport;
-      const hasAge = this.targetAges.has(target.texture);
-      const age = (this.targetAges.get(target.texture) ?? Infinity) + 1;
-      const resized = texture.width !== width || texture.height !== height;
-      if (!resized && hasAge && (target.everyFrames === 0 || age < target.everyFrames)) continue;
+      if (this.heldTarget(target, texture)) continue;
       activeViews.push(target.view);
     }
 
@@ -729,7 +844,7 @@ export class PixiRender extends RenderBase {
       const shown =
         def.space === "screen"
           ? canvasVisible
-          : activeViews.some((view) => showsLayer(view, index));
+          : activeViews.some((view) => view.kind === "2d" && showsLayer(view, index));
       if (!shown) return;
       const container = this.layerContainers[index];
       if (container) {
@@ -738,6 +853,9 @@ export class PixiRender extends RenderBase {
     });
 
     for (const view of activeViews) {
+      if (view.kind === "3d" && this.spatialFrame) {
+        for (const handle of this.spatialFrame.reads(view)) this.canvasTextures.touch(handle);
+      }
       for (const pass of postChain(
         worldOfCamera(view, this.app.world),
         view.camera,
@@ -792,9 +910,11 @@ export class PixiRender extends RenderBase {
         }
         const opened = exit.value;
         if (this.disposed) {
-          this.close(opened.renderer, opened.device);
+          yield* Effect.promise(() => this.closeOpened(opened));
           this.destroyScene();
         } else {
+          this.renderer = opened.renderer;
+          this.device = opened.device;
           this.use(opened);
         }
       }),
@@ -803,7 +923,7 @@ export class PixiRender extends RenderBase {
 
   private open(): Effect.Effect<OpenRenderer, WebGL2Error | WebGPUError> {
     const { platform, antialias, wanted } = this;
-    const options = { platform, antialias, ...this.size };
+    const options = { platform, antialias, ...this.size, graphics3D: !!this.spatialFrame };
     const countAlive = (opened: OpenRenderer): Effect.Effect<OpenRenderer> =>
       Effect.sync(() => {
         alive++;
@@ -825,7 +945,7 @@ export class PixiRender extends RenderBase {
               settled = true;
               this.discardOpened(late);
             };
-            const pending = openWebGPU(options);
+            const pending = openWebGPU(options, signal);
             const onAbort = () => {
               void pending.then(discardOnce, () => {
                 this.freeCanvas();
@@ -875,13 +995,29 @@ export class PixiRender extends RenderBase {
   private discardOpened(opened: OpenRenderer): void {
     alive++;
     if (opened.backend === "webgpu") this.canvasTaken = true;
-    this.close(opened.renderer, opened.device);
+    void this.closeOpened(opened);
+  }
+
+  private async closeOpened(opened: OpenRenderer) {
+    try {
+      if (opened.spatial) await opened.spatial.dispose();
+    } finally {
+      this.close(opened.renderer, opened.device);
+    }
   }
 
   /** Starts to draw with this renderer. */
-  private use({ renderer, backend, readsAstc, compile, device, frameScope }: OpenRenderer): void {
+  private use({
+    renderer,
+    backend,
+    readsAstc,
+    compile,
+    device,
+    frameScope,
+    spatial,
+  }: OpenRenderer): void {
+    if (spatial) this.spatialFrame?.connect(renderer, spatial);
     this.backend = backend;
-    this.device = device;
     this.frameScope = frameScope;
     this.compile = compile;
     this.readsAstc = readsAstc;
@@ -895,6 +1031,7 @@ export class PixiRender extends RenderBase {
         // Extensions are per context, and the pictures in render targets are gone.
         this.mobile = gpuCaps(renderer, this.platform.name).mobile;
         this.targetAges.clear();
+        this.spatialFrame?.restore();
         this.pixiCanvases.invalidateForRenderer();
         this.canvasTextures.invalidateAllUploads();
         this.prefabPortraits.invalidateRenderTargets();
@@ -904,6 +1041,7 @@ export class PixiRender extends RenderBase {
     attachGlobalUbo(renderer, this.globalUbo);
     this.syncGlobalUbo();
     this.compositor = new Compositor(renderer, {
+      ...(this.spatialFrame && { drawSpatial: this.spatialFrame.draw }),
       app: this.app,
       layers: this.layers,
       world: this.world,
@@ -917,7 +1055,6 @@ export class PixiRender extends RenderBase {
       featureVersion: () => this.featureVersion,
       globalGroup: (def) => this.globalUbo.groupFor(def),
     });
-    this.renderer = renderer;
     this.syncBudgetSize();
     this.applySize();
     void device?.lost.then(() => {
@@ -952,14 +1089,27 @@ export class PixiRender extends RenderBase {
       this.backdropSlotTarget = undefined;
       this.slots.length = 0;
       this.targetAges.clear();
-      if (renderer) this.close(renderer, undefined, false);
+      const closing = this.spatialFrame?.disconnect();
       this.pixiCanvases.invalidateForRenderer();
       this.canvasTextures.invalidateAllUploads();
       this.prefabPortraits.invalidateRenderTargets();
       for (const root of [this.world, this.stage, this.backdrop, this.blank]) forgetDrawCalls(root);
       if (this.splitDividerOverlay) forgetDrawCalls(this.splitDividerOverlay.container);
       this.deviceLosses++;
-      return this.openAndUse().pipe(
+      return Effect.gen({ self: this }, function* () {
+        if (closing)
+          yield* Effect.uninterruptible(
+            Effect.promise(() => closing).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (renderer) this.close(renderer, undefined, false);
+                }),
+              ),
+            ),
+          );
+        else if (renderer) this.close(renderer, undefined, false);
+        if (!this.disposed) yield* this.openAndUse();
+      }).pipe(
         Effect.catch((error) =>
           Effect.sync(() => {
             if (this.disposed) return;
@@ -1019,10 +1169,39 @@ export class PixiRender extends RenderBase {
     return budget;
   }
 
+  private *targetReads(view: View): Iterable<number> {
+    if (view.kind === "3d") {
+      if (this.spatialFrame) yield* this.spatialFrame.reads(view);
+    } else {
+      for (const { texture: handle } of this.targetViews) {
+        const texture = this.textures?.get(handle);
+        if (!texture) continue;
+        for (const [index, layer] of this.layerContainers.entries()) {
+          if (layer.parent !== this.world || !showsLayer(view, index)) continue;
+          if (layer.children.some((child) => child.visible && reads(child, texture))) {
+            yield handle;
+            break;
+          }
+        }
+      }
+    }
+    for (const pass of postChain(worldOfCamera(view, this.app.world), view.camera, this.quality)) {
+      if (pass.kind === "shader" && pass.map) yield pass.map;
+      if (pass.kind === "color" && pass.lutStrength > 0 && pass.lut) yield pass.lut;
+    }
+  }
+
+  private heldTarget(target: TargetView, texture: Texture) {
+    const last = this.targetAges.get(target.texture);
+    const { width, height } = target.view.viewport;
+    if (!last || last.texture !== texture || texture.width !== width || texture.height !== height)
+      return;
+    return target.everyFrames === 0 || last.age + 1 < target.everyFrames ? last : undefined;
+  }
+
   /** Cameras that draw into a texture, in order, so that a later one can show what an earlier one drew. */
   private drawTargets(): void {
-    const forceFullClear = this.targetsNeedFullClear;
-    this.targetsNeedFullClear = false;
+    const diagnostic = this.renderer && activeDiagnostic(this.renderer);
     for (const target of this.targetViews) {
       const texture = this.textures?.get(target.texture);
       if (!texture) continue;
@@ -1032,43 +1211,64 @@ export class PixiRender extends RenderBase {
         );
       }
       const { width, height } = target.view.viewport;
-      const hasAge = this.targetAges.has(target.texture);
-      const age = (this.targetAges.get(target.texture) ?? Infinity) + 1;
-      const resized = texture.width !== width || texture.height !== height;
-      if (!resized && hasAge && (target.everyFrames === 0 || age < target.everyFrames)) {
-        this.targetAges.set(target.texture, age);
+      diagnostic?.recordOutput(texture.source, target.texture);
+      const held = this.heldTarget(target, texture);
+      if (held) {
+        if (target.view.kind === "3d" && this.counter) {
+          this.spatialFrame?.record(target.view, target.texture, this.counter);
+        }
+        held.age++;
         continue;
       }
-      if (resized) texture.resize(width, height);
-      this.targetAges.set(target.texture, 0);
-      this.drawTarget(forceFullClear ? { ...target, clearAlpha: 1 } : target, texture);
+      if (texture.width !== width || texture.height !== height) texture.resize(width, height);
+      this.drawTarget(target, texture);
+      this.spatialFrame?.refresh(texture);
+      const last = this.targetAges.get(target.texture);
+      if (last && last.texture === texture) last.age = 0;
+      else this.targetAges.set(target.texture, { texture, age: 0, view: target.view });
     }
   }
 
-  private drawTarget({ view, clearAlpha }: TargetView, texture: RenderTexture): void {
+  private drawTarget(
+    { view, clearAlpha, texture: destination }: TargetView,
+    texture: RenderTexture,
+  ): void {
     // A picture cannot contain itself while it is being drawn.
-    const hidden = this.layerContainers.flatMap((layer) =>
-      layer.children
-        .flatMap((c) => (c instanceof FadingGroup ? c.children : c))
-        .filter((c) => c.visible && reads(c, texture)),
-    );
+    const hidden =
+      view.kind === "3d"
+        ? []
+        : this.layerContainers.flatMap((layer) =>
+            layer.children
+              .flatMap((c) => (c instanceof FadingGroup ? c.children : c))
+              .filter((c) => c.visible && reads(c, texture)),
+          );
     for (const c of hidden) c.visible = false;
-    this.drawView(view, {
-      target: texture,
-      clear: clearColor(view.clearColor, clearAlpha),
-      pixelRatio: 1,
-    });
-    for (const c of hidden) c.visible = true;
+    try {
+      this.drawView(view, {
+        target: texture,
+        destination,
+        clear: clearColor(view.clearColor, clearAlpha),
+        pixelRatio: 1,
+      });
+    } finally {
+      for (const c of hidden) c.visible = true;
+    }
   }
 
   private drawView(view: View, out: ViewOutput): void {
-    this.syncContext.drawList.beforeView(view);
+    if (view.kind === "2d") this.syncContext.drawList.beforeView(view);
     for (const sync of this.syncs) sync.beforeView?.(view);
     for (const sync of this.visualSyncs) sync.beforeView?.(view);
-    this.compositor?.draw(view, out);
+    if (view.kind === "3d" && this.counter && this.spatialFrame && !out.capture) {
+      this.spatialFrame.record(view, out.destination, this.counter, () =>
+        this.compositor?.draw(view, out),
+      );
+    } else {
+      this.compositor?.draw(view, out);
+    }
   }
 
-  private draw(): void {
+  private draw(capture = false): void {
     const { renderer, views, compositor } = this;
     if (!renderer) return;
     const budget = this.syncBudgetSize();
@@ -1091,6 +1291,9 @@ export class PixiRender extends RenderBase {
         })
       : undefined;
     try {
+      // All canvas passes must resolve through the same TextureSource as the view slots.
+      // Pixi creates a second WebGPU canvas configuration for the implicit root RenderTarget.
+      const screen = sceneRt ?? renderer.view.texture;
       const covered = views.length > 0 && this.coversCanvas(views[0] as View);
       renderer.background.color = covered ? (views[0] as View).clearColor : this.clearColor;
       if (!covered) {
@@ -1098,7 +1301,7 @@ export class PixiRender extends RenderBase {
         const clearBg = renderer.background.colorRgba;
         renderer.render({
           container: this.blank,
-          ...(sceneRt ? { target: sceneRt } : {}),
+          target: screen,
           clear: true,
           clearColor: clearBg,
         });
@@ -1108,6 +1311,7 @@ export class PixiRender extends RenderBase {
         if (activeSlot.viewport.width <= 0 || activeSlot.viewport.height <= 0) return;
         if (i === 0 && covered) {
           this.drawView(view, {
+            capture,
             target: activeSlot.target,
             clear: clearColor(view.clearColor),
             pixelRatio,
@@ -1119,6 +1323,7 @@ export class PixiRender extends RenderBase {
         this.backdropFill.setSize(activeSlot.viewport.width, activeSlot.viewport.height);
         renderer.render({ container: this.backdrop, target: activeSlot.target, clear: false });
         this.drawView(view, {
+          capture,
           target: activeSlot.target,
           clear: undefined,
           pixelRatio,
@@ -1131,7 +1336,7 @@ export class PixiRender extends RenderBase {
         place(this.stage, this.screenLayerTransform ?? IDENTITY_MATRIX);
         renderer.render({
           container: this.stage,
-          ...(sceneRt ? { target: sceneRt } : {}),
+          target: screen,
           clear: false,
         });
       };
@@ -1206,7 +1411,8 @@ export class PixiRender extends RenderBase {
       views.forEach((view, i) => {
         const viewSlot = this.slot(i, view);
         if (viewSlot.viewport.width <= 0 || viewSlot.viewport.height <= 0) return;
-        this.debugPicture?.drawView(renderer, view, viewSlot.target, viewSlot.viewport);
+        if (view.kind === "2d")
+          this.debugPicture?.drawView(renderer, view, viewSlot.target, viewSlot.viewport);
       });
       this.debugPicture?.drawScreen(renderer);
     } finally {
@@ -1223,7 +1429,7 @@ export class PixiRender extends RenderBase {
     if (!this.splitDividersConfig) return;
     this.splitDividerOverlay ??= new SplitDividerOverlay();
     if (this.splitDividerOverlay.update(this.splitDividersConfig, width, height, pixelRatio)) {
-      this.splitDividerOverlay.draw(renderer);
+      this.splitDividerOverlay.draw(renderer, renderer.view.texture);
     }
   }
 
@@ -1284,7 +1490,7 @@ export class PixiRender extends RenderBase {
     return slot;
   }
 
-  private dispose(): void {
+  private dispose(): void | Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.stopSeekListener?.();
@@ -1296,6 +1502,8 @@ export class PixiRender extends RenderBase {
     this.consumeDiagnosticRequest();
     this.setFrameDiagnostic(undefined);
     // What reads textures goes before the textures.
+    const closing = this.spatialFrame?.dispose();
+    this.spatialFrame = undefined;
     for (const sync of this.syncs) sync.dispose();
     for (const sync of this.visualSyncs) sync.dispose();
     for (const feature of this.renderFeatures) feature.dispose?.();
@@ -1318,6 +1526,7 @@ export class PixiRender extends RenderBase {
     this.destroyScene();
     const { device } = this;
     this.device = undefined;
+    if (closing) return closing.finally(() => this.close(renderer, device));
     this.close(renderer, device);
   }
 

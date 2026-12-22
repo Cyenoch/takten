@@ -97,6 +97,24 @@ All but the first three can be missing. The schema is `problemSchema` of `@takte
 `takten check` plays every file in the folder `recordings/` of the project, made with `takten run --record` or `recording()` in a test,
 and fails if one ends differently. Record them again when the game is meant to play differently.
 
+### Spatial queries and render audits
+
+```sh
+takten query scene.bounds ./game --ids player,crate --json
+takten query camera.visible_entities ./game --camera lens --step 30 --seed 12 --json
+takten audit render --project ./game --steps 30 --frames 3 --rendered --json
+```
+
+Both queries read the resolved scene by default. Add `--step` to inspect a fresh run at a simulation step, or pass a live `run` handle to the corresponding MCP tool. Use `--fields`, `--limit` and `--cursor` to page through the same selection. Pass the returned revision to `--expected-revision` when comparing results.
+
+`scene.bounds` reports planar bounds separately from `sceneBounds3D`. The 3D aggregate includes known boxes only. A model with no reliable extent has `bounds3D: null`. For a 3D camera, `camera.visible_entities` projects entity origins into logical pixels and marks clipped origins. A box crossing the near plane can still be a `frustum-candidate`. Rows marked `unknown-bounds` survive frustum filtering. Neither label establishes pixel coverage. Select a texture camera by ID to query its own viewport.
+
+To measure a surface in a displayed 3D view, pass `--step 30 --pick-x 110 --pick-y 70` or supply `run`, `pickX` and `pickY` in MCP. The separate `surface` result reports a hit, miss, stale frame or unavailable view. A hit includes the World and entity ID. Live queries use `presentation:<entity>` for spatial entities in the presentation World.
+
+`audit render` samples consecutive steps from `--steps`. The default headless run reports available estimates. Use `--rendered` for per-camera work, including held targets, and inspect `diagnostic.spatial` for shared geometry and texture bytes counted once across views. `diagnostic.stats.uploadBytes` covers the frame's transfers. Each sample identifies the step, state hash, cameras and evidence for each metric. A frame with `pending: true` still has content queued for later frames, such as text glyphs. A requested budget such as `--max-gpu-ms 16` fails with `actual: null` when the measurement is unavailable. MCP `audit_render` accepts `steps`, `frames`, `rendered` and `maxGpuMs`.
+
+`screenshot --json` includes the displayed step, hash and cameras for each script checkpoint and final image. Each camera identifies its World, viewport, layer mask and optional texture target. A lost device or incomplete model can make the requested frame unavailable.
+
 ### Read-only replay inspection
 
 `takten replay-inspect <file> [dir] [--source disk|session] [--expected-revision revision] [--query JSON] [--json]` opens a private project snapshot, answers one query and releases it. The default operation is `open`. The file can be an Editor export, a binary recording or a problem report. Step K means the boundary after K completed inputs, including overrides at K.
@@ -716,7 +734,7 @@ An import can be refused until somebody changes a document, e.g. a clip that sho
 - Preview an `edit` with `dryRun: true`, then send the same batch with `expectedRevision` from the preview. A stale commit reports the current revision. Review `list` and pass the exact `files` and `expectedRevision` to `save`. For files with multiple authors, include their complete `contributors` lists from the review. Saving a subset of an atomic update fails with the remaining required paths.
 - `explain_tiles` says why a cell of a tile map has its tile under the rules of a `*.wfc.json` file. Only projects with the command `wfc.generate` have it.
 - `check`, `run`, `run_start`, `screenshot`, `audit_render` and spatial queries take `source` and `expectedRevision` with the same defaults as the CLI. `check` with `frozen: true` requires disk input.
-- `run` simulates steps without input. `screenshot` and `run_picture` return a PNG and identify the step, state hash and snapshot in `structuredContent`. Spatial queries retain `source` for `scene` or `run` and report the project input under `snapshot`. A query with a `run` handle uses that handle's revision.
+- `run` simulates steps without input. `screenshot` and `run_picture` return a PNG and identify the step, state hash, cameras and snapshot in `structuredContent`. Spatial queries retain `source` for `scene` or `run` and report the project input under `snapshot`. A query with a `run` handle uses that handle's revision.
 - `run_start` starts the game with its real renderer and returns a handle. Nothing moves until `run_frames`, which also holds actions by name and keys, and taps the screen. `run_entities` reads components, `run_picture` shows the screen, `run_back` goes back to an earlier step to try something else, and `run_close` ends it. Answers contain what the game logged since the last one, with positions in the source files.
 
 A run uses the files as they were at its start. At most four are open, and each closes after ten minutes without use. Pictures need nothing on macOS, and an installed Chrome elsewhere.

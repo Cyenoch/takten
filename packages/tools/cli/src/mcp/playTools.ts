@@ -138,16 +138,13 @@ export function playTools(host: ToolHost): {
       ({ run: name }) =>
         Effect.gen(function* () {
           const { game, receipt } = yield* runs.get(name);
-          const bytes = yield* Effect.tryPromise({
-            try: () => game.picture(),
+          const { bytes, ...frame } = yield* Effect.tryPromise({
+            try: () => game.capture(),
             catch: (error) => error,
           });
-          return [
-            ...png(bytes),
-            ...structured({ ...receipt, step: game.state.step, hash: game.state.hash }),
-          ];
+          return [...png(bytes), ...structured({ ...receipt, ...frame })];
         }),
-      Schema.Struct({ ...stateFields }),
+      Schema.Struct({ ...stateFields, cameras: Schema.Array(Schema.Unknown) }),
     ),
     defineTool(
       "run_back",

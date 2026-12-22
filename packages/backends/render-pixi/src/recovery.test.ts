@@ -133,7 +133,7 @@ test("late WebGPU renderer completing after initial open interruption is destroy
   );
 });
 
-test("R-9: timeline seek clears AfterImages history and forces RenderTarget2D full clear redraw", async () => {
+test("timeline seek clears AfterImages and redraws a frozen RenderTarget2D with its authored alpha", async () => {
   await withHeadlessDomAdapter(async () => {
     const { platform } = createMockWebGPUPlatform();
     const renders: {
@@ -231,7 +231,7 @@ test("R-9: timeline seek clears AfterImages history and forces RenderTarget2D fu
           // Now notify a timeline jump (-15 steps) and hide hero sprite so no new after-image is emitted this frame:
           // 1) custom PixiSync receives deltaSteps
           // 2) AfterImages clears stale clones immediately
-          // 3) RenderTarget2D invalidates targetAges and redraws with full clearAlpha === 1!
+          // The old contents are discarded, including their alpha channel.
           app.world.setField(hero, Sprite, "visible", false);
           app.notifyTimelineSeek(-15);
           expect(syncSeekDeltas).toEqual([-15]);
@@ -241,7 +241,7 @@ test("R-9: timeline seek clears AfterImages history and forces RenderTarget2D fu
           expect(defaultLayer.children).toHaveLength(0);
           const seekTargetDraws = renders.filter((r) => r.target === rtTex);
           expect(seekTargetDraws).toHaveLength(1);
-          expect(seekTargetDraws[0]?.clearColor?.[3]).toBe(1);
+          expect(seekTargetDraws[0]?.clearColor?.[3]).toBeCloseTo(0.1, 5);
         }),
       ),
     );

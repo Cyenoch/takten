@@ -1,5 +1,6 @@
 import { FRAME_ORDER } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
+import type { EntityId, World } from "@takten/ecs";
+import type { ModelDescriptor3D } from "@takten/assets";
 import type { Mat2d, Vec2 } from "@takten/math";
 import type { PlatformError } from "@takten/platform";
 import { Context, Effect, Schema } from "effect";
@@ -28,7 +29,15 @@ import {
 import { validateSplitDividerConfig, type SplitDividerConfig } from "./splitDivider";
 import { emptyStats, type RenderStats } from "./stats";
 import type { TargetView } from "./target";
-import { screenToWorld, view2D, worldToScreen, type View } from "./view";
+import {
+  requireView2D,
+  screenToWorld,
+  view2D,
+  worldToScreen,
+  type View,
+  type View2D,
+  type View3D,
+} from "./view";
 
 /** Order of the render frame callbacks. Callbacks in between (0 by default) see this frame's views. */
 export { FRAME_ORDER };
@@ -61,7 +70,27 @@ export interface TextureSize {
   readonly height: number;
 }
 
+/** The identity belongs to the displayed World. A replacement never inherits a pending hit. */
+export type SpatialPick =
+  | { readonly kind: "hit"; readonly world: World; readonly entity: EntityId }
+  | { readonly kind: "miss" | "stale" }
+  | { readonly kind: "unavailable"; readonly reason: string };
+
+interface ModelInspection {
+  model(handle: number): ModelDescriptor3D | undefined;
+}
+
+export type SpatialRender =
+  | { readonly kind: "disabled" }
+  | (ModelInspection & { readonly kind: "inspection" })
+  | (ModelInspection & {
+      readonly kind: "rendered";
+      /** Logical viewport coordinates, before camera post processing. */
+      pick(view: View3D, x: number, y: number): Promise<SpatialPick>;
+    });
+
 export interface RenderApi {
+  readonly spatial: SpatialRender;
   /** What it draws with. Known once built, and can change later when a WebGPU device is lost. */
   readonly backend: GpuBackend | "none";
   readonly layers: Layers;
@@ -88,8 +117,8 @@ export interface RenderApi {
   /** Sets a positive finite cap on canvas resolution now and for future resizes. */
   setMaxPixelRatio(max: number): void;
   /** Logical canvas pixels to world, through the main view unless another is given. */
-  screenToWorld(x: number, y: number, view?: View): Vec2;
-  worldToScreen(x: number, y: number, view?: View): Vec2;
+  screenToWorld(x: number, y: number, view?: View2D): Vec2;
+  worldToScreen(x: number, y: number, view?: View2D): Vec2;
   /** Size in pixels of a loaded texture, undefined until then. */
   textureSize(handle: number): TextureSize | undefined;
   /**
@@ -106,7 +135,7 @@ export interface RenderApi {
    * `Assets.whenLoaded`. `onProgress` reports the fraction of warmup work completed, if there is work to do.
    * A shader that does not compile is reported as an error, as when it is drawn.
    */
-  prepare(onProgress?: (fraction: number) => void): Effect.Effect<void>;
+  prepare(onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError>;
   /**
    * Whether the last frame left something out that the next ones will bring, like characters, which are drawn a few per
    * frame. Files that are still loading are not part of it, see `Assets.whenLoaded`.
@@ -193,6 +222,7 @@ const isValidScreenTransform = (m: Readonly<Mat2d>): boolean =>
 
 /** The part of `RenderApi` that does not touch a GPU. Backends extend it. */
 export abstract class RenderBase implements RenderApi {
+  readonly spatial: SpatialRender = { kind: "disabled" };
   backend: GpuBackend | "none" = "none";
   readonly layers: Layers;
   readonly debug = new DebugDraw();
@@ -322,12 +352,12 @@ export abstract class RenderBase implements RenderApi {
     this.defaultViews = undefined;
   }
 
-  screenToWorld(x: number, y: number, view: View = this.mainView): Vec2 {
-    return screenToWorld(view, x, y);
+  screenToWorld(x: number, y: number, view?: View2D): Vec2 {
+    return screenToWorld(requireView2D(view ?? this.views[0]!), x, y);
   }
 
-  worldToScreen(x: number, y: number, view: View = this.mainView): Vec2 {
-    return worldToScreen(view, x, y);
+  worldToScreen(x: number, y: number, view?: View2D): Vec2 {
+    return worldToScreen(requireView2D(view ?? this.views[0]!), x, y);
   }
 
   collectStats(): () => void {
@@ -532,7 +562,7 @@ export abstract class RenderBase implements RenderApi {
     return readGlobalShaderParamValue(def, field, this._globalParamsBuffer, 0);
   }
 
-  prepare(_onProgress?: (fraction: number) => void): Effect.Effect<void> {
+  prepare(_onProgress?: (fraction: number) => void): Effect.Effect<void, PlatformError> {
     return Effect.void;
   }
 
@@ -546,8 +576,4 @@ export abstract class RenderBase implements RenderApi {
 
   abstract textureSize(handle: number): TextureSize | undefined;
   abstract screenshot(): Effect.Effect<string, PlatformError>;
-
-  private get mainView(): View {
-    return this.views[0] as View;
-  }
 }

@@ -76,7 +76,7 @@ import {
   type TypeGenTarget,
 } from "./projectTypes";
 import { playedByCode } from "./references";
-import { renderChoice, type RenderChoice } from "./renderChoice";
+import { renderChoice, rendererModules, type RenderChoice } from "./renderChoice";
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
@@ -272,7 +272,7 @@ async function listFiles(
     paths.map(async (path) => {
       const content = await Bun.file(join(dir, path)).bytes();
       if (path === HOST_CONFIG) hostConfig = content;
-      const asset = origins.get(path);
+      const asset = origins.get(path.replace(/^public\//, ""));
       const file: OutputFile = { path, bytes: content.length, sha256: sha256(content) };
       return asset === undefined ? file : { ...file, asset };
     }),
@@ -1091,7 +1091,7 @@ const createBuildService = (
                 if (isWorkerOnly) {
                   const cfCode = await packageCloudflare(project, dir, {
                     mode: "worker",
-                    webGPU: false,
+                    renderer: {},
                     workerModules: workerModMap,
                     provideDocuments: async () => {
                       await compileProjectDocuments();
@@ -1163,7 +1163,9 @@ const createBuildService = (
                 );
                 abortSignal.throwIfAborted();
                 const publicDir = join(dir, "public");
+                const renderer = rendererModules(configuredResult);
                 const assetsResult = await assetsService.publish(project, "web", publicDir, {
+                  graphics3D: renderer.graphics3D,
                   hashNames: true,
                   scenes: scenesData,
                   wasm,
@@ -1176,7 +1178,7 @@ const createBuildService = (
                 const cfCode = await packageCloudflare(project, dir, {
                   mode: cfMode!,
                   webAssets: published,
-                  webGPU: renderResult.webGPU !== undefined,
+                  renderer,
                   batchModules: batchModMap,
                   workerModules: workerModMap,
                 });
@@ -1241,7 +1243,9 @@ const createBuildService = (
               );
               abortSignal.throwIfAborted();
               const platform = platformOf(target);
+              const renderer = rendererModules(configuredResult);
               const assetsResult = await assetsService.publish(project, platform, dir, {
+                graphics3D: renderer.graphics3D,
                 hashNames: platform === "web",
                 scenes: scenesData,
                 wasm,
@@ -1268,13 +1272,7 @@ const createBuildService = (
                   : undefined;
               const codeResult =
                 platform === "web"
-                  ? await packageWeb(
-                      project,
-                      dir,
-                      published,
-                      renderResult.webGPU !== undefined,
-                      batchModMap,
-                    )
+                  ? await packageWeb(project, dir, published, renderer, batchModMap)
                   : platform === "native"
                     ? {
                         modules: nativeStaged!.modules,
@@ -1285,6 +1283,7 @@ const createBuildService = (
                         sourceMaps: nativeStaged!.sourceMaps,
                       }
                     : await packageMiniGame(project, platform, dir, published, {
+                        graphics3D: renderer.graphics3D,
                         previousAppid,
                         modules: batchModMap,
                       });

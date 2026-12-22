@@ -3,7 +3,7 @@ import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { polygonArea } from "@takten/math";
 import { box, capsule, chain, circle, Collider2D, polygon, segment } from "@takten/physics2d";
-import { defineLayers, view2D, type View } from "@takten/render";
+import { defineLayers, view2D, type View2D } from "@takten/render";
 import { addTransform, GlobalTransform2D, Transform2D, transformPlugin } from "@takten/transform";
 
 import { createEdgeCollector } from "./edges";
@@ -33,7 +33,7 @@ const layers = defineLayers("ground", "actors", { name: "hud", space: "screen" }
 const GROUND = 1;
 const ACTORS = 2;
 
-const viewAt = (x: number, y: number): View =>
+const viewAt = (x: number, y: number): View2D =>
   view2D({
     x,
     y,
@@ -396,7 +396,7 @@ describe("spatial grid and zero-allocation batching", () => {
       shadowMask: 0b11,
     });
 
-    const assertBitExact = (view: View) => {
+    const assertBitExact = (view: View2D) => {
       const result = groups(view)!;
       const { edges } = edgeCollector(1);
       const brute = new Float32Array(atlas.bins);

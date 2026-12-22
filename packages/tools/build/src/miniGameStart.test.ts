@@ -16,7 +16,7 @@ beforeAll(async () => {
 });
 afterAll(() => rm(temp, { recursive: true, force: true }));
 
-const MAIN = `import { Assets, assetsPlugin } from "@takten/assets";
+const main = (spatial: boolean) => `import { Assets, assetsPlugin } from "@takten/assets";
 import { Camera2D, cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
 import { Platform } from "@takten/platform";
@@ -25,9 +25,26 @@ import { pixiRender } from "@takten/render-pixi";
 import { Sprite, spritePlugin } from "@takten/sprite";
 import { addTransform, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
+${
+  spatial
+    ? `import { graphics3D, Primitive3D } from "@takten/graphics3d";
+import { Camera3D } from "@takten/camera";
+import { addTransform3D } from "@takten/transform";`
+    : ""
+}
 
 const spawn = (app) => {
   const { world } = app;
+  ${
+    spatial
+      ? `const eye = world.spawn();
+  addTransform3D(world, eye, { z: 5 });
+  world.add(eye, Camera3D, {});
+  const box = world.spawn();
+  addTransform3D(world, box);
+  world.add(box, Primitive3D, {});`
+      : ""
+  }
   const camera = world.spawn();
   addTransform(world, camera);
   world.add(camera, Camera2D, {});
@@ -43,9 +60,14 @@ export const configure = (options) =>
       .use(transformPlugin)
       .use(assetsPlugin)
       .use(spritePlugin)
-      .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
       .use(cameraPlugin)
-      .startup(spawn);
+      ${spatial ? ".use(graphics3D())" : ""}
+      .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
+      .startup((app) => {
+        const handle = platform.clock.requestFrame(() => { throw new Error("cancelled frame ran"); });
+        platform.clock.cancelFrame(handle);
+        spawn(app);
+      });
   });
 `;
 
@@ -62,7 +84,7 @@ interface Gpu {
   lost: boolean;
 }
 
-/** What a WebGL2 context answers to Pixi. `onScreen` is called when the screen itself is drawn to. */
+/** What a WebGL2 context answers to Pixi and Three. `onScreen` reports a draw to the screen. */
 function fakeGl(gpu: Gpu, onScreen: () => void) {
   let framebuffer: unknown = null;
   const draw = () => {
@@ -80,7 +102,17 @@ function fakeGl(gpu: Gpu, onScreen: () => void) {
     texSubImage2D: (...args: unknown[]) => void gpu.images.push(args.at(-1)),
     getContextAttributes: () => ({ alpha: false, antialias: false, stencil: true }),
     getExtension: () => null,
-    getParameter: () => 16,
+    getParameter: (key: number) => {
+      if (key === constants.get("VERSION")) return "WebGL 2.0";
+      if (key === constants.get("SCISSOR_BOX") || key === constants.get("VIEWPORT"))
+        return [0, 0, 300, 150];
+      return 16;
+    },
+    getFramebufferAttachmentParameter: () => ({}),
+    isTexture: () => true,
+    getProgramInfoLog: () => "",
+    getShaderInfoLog: () => "",
+    getError: () => 0,
     getShaderPrecisionFormat: () => ({ precision: 23 }),
     getShaderParameter: () => true,
     // Compiled and linked, without attributes and uniforms.
@@ -101,15 +133,24 @@ function fakeGl(gpu: Gpu, onScreen: () => void) {
 }
 
 /**
- * Runs `game.js` with the globals that the hosts document and nothing else of a browser. Resolves once the
- * screen is drawn to, and rejects with what the player is told otherwise.
+ * Runs `game.js` with the globals that the hosts document and nothing else of a browser.
+ * Drive display frames independently of the game's timers and image loads.
  */
-function play(code: string, name: "wx" | "tt"): Promise<Gpu & Disposable> {
-  let ended = false;
-  const end = () => void (ended = true);
-  const gpu = { images: [], shaders: [], lost: false, [Symbol.dispose]: end };
-  const { promise, resolve, reject } = Promise.withResolvers<typeof gpu>();
-  const gl = fakeGl(gpu, () => resolve(gpu));
+async function play(code: string, name: "wx" | "tt") {
+  let handle = 0;
+  let draws = 0;
+  let failure: Error | undefined;
+  const frames = new Map<number, FrameRequestCallback>();
+  const advance = (reverse = false) => {
+    const entries = [...frames];
+    if (reverse) entries.reverse();
+    for (const [id, callback] of entries) {
+      if (frames.delete(id)) callback(performance.now());
+    }
+    if (failure) throw failure;
+  };
+  const gpu: Gpu = { images: [], shaders: [], lost: false };
+  const gl = fakeGl(gpu, () => draws++);
   const canvases: object[] = [];
   const createCanvas = () => {
     const main = canvases.length === 0;
@@ -145,69 +186,118 @@ function play(code: string, name: "wx" | "tt"): Promise<Gpu & Disposable> {
     getAppBaseInfo: () => ({ language: "zh_CN" }),
     createCanvas,
     createImage: () => new HostImage(),
-    showModal: ({ content }: { content: string }) => reject(new Error(content)),
+    showModal: ({ content }: { content: string }) => {
+      failure = new Error(content);
+    },
   };
   const host = new Proxy(known, { get: (o, key) => Reflect.get(o, key) ?? (() => ({})) });
   const quiet = { log() {}, info() {}, debug() {}, warn() {}, error() {} };
-  const globals = createContext({
-    [name]: host,
-    console: quiet,
-    setTimeout,
-    clearTimeout,
-    requestAnimationFrame: (draw: (time: number) => void) =>
-      ended ? 0 : Number(setTimeout(draw, 1, performance.now())),
-    cancelAnimationFrame: clearTimeout,
-  });
+  const globals = createContext(
+    {
+      [name]: host,
+      console: quiet,
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame(draw: FrameRequestCallback) {
+        frames.set(++handle, draw);
+        return handle;
+      },
+      cancelAnimationFrame: (id: number) => frames.delete(id),
+    },
+    { codeGeneration: { strings: false, wasm: false } },
+  );
   runInContext(code, globals);
-  return promise;
+  const deadline = performance.now() + 10_000;
+  while (!draws) {
+    if (performance.now() > deadline) throw new Error(`${name} did not draw a first frame`);
+    await Bun.sleep(1);
+    advance();
+  }
+  return { gpu, advance, draws: () => draws };
 }
 
-test("a mini game draws on a host without the globals of a browser", async () => {
-  const root = join(temp, "game");
-  const files = {
-    "takten.json": JSON.stringify({ name: "game" }),
-    "src/main.ts": MAIN,
-    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+test.each(["2D", "spatial"])(
+  "a %s mini game draws on a host without the globals of a browser",
+  async (mode) => {
+    const spatial = mode === "spatial";
+    const root = join(temp, mode);
+    const files = {
+      "takten.json": JSON.stringify({ name: "game" }),
+      "src/main.ts": main(spatial),
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
 export const registry = new ComponentRegistry();
 `,
-    "scenes/main.scene": `{"entities":{}}`,
-    "assets/egg.png": PNG,
-  };
-  for (const [path, data] of Object.entries(files)) await Bun.write(join(root, path), data);
-  await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const host = yield* createHostEffect();
-        yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
-        yield* host.project.open(root);
-        const build = yield* host.service(BuildServiceKey);
-        for (const [target, name] of [
-          ["wechat", "wx"],
-          ["douyin", "tt"],
-        ] as const) {
-          const { dir, problems } = yield* build.stage(target, join(temp, target));
-          expect(problems).toEqual([]);
-          yield* Effect.tryPromise({
-            try: async () => {
-              using gpu = await play(await Bun.file(join(dir, "game.js")).text(), name);
-              const hasEgg = () =>
-                gpu.images.some((image) => image?.constructor.name === "HostImage");
-              expect(hasEgg()).toBe(true);
-              // Phones take it literally, and distances above 256 px overflow. The others only test the driver.
-              const drawing = gpu.shaders.filter((source) => source.startsWith("#version 300 es"));
-              expect(drawing.filter((source) => source.includes("precision mediump"))).toEqual([]);
+      "scenes/main.scene": `{"entities":{}}`,
+      "assets/egg.png": PNG,
+    };
+    for (const [path, data] of Object.entries(files)) await Bun.write(join(root, path), data);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* createHostEffect();
+          yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+          yield* host.project.open(root);
+          const build = yield* host.service(BuildServiceKey);
+          for (const [target, name] of [
+            ["wechat", "wx"],
+            ["douyin", "tt"],
+          ] as const) {
+            const { dir, problems, modules } = yield* build.stage(
+              target,
+              join(temp, mode + "-" + target),
+            );
+            expect(problems).toEqual([]);
+            expect(
+              modules.filter((path) => path.endsWith("/three/build/three.core.js")),
+            ).toHaveLength(spatial ? 1 : 0);
+            expect(modules.join("\n")).not.toMatch(
+              /three\.webgpu|\/controls\/|gltf-validator|@gltf-transform/,
+            );
+            yield* Effect.tryPromise({
+              try: async () => {
+                const script = await Bun.file(join(dir, "game.js")).text();
+                expect(script).toStartWith("// @takten/utf8-prelude:start");
+                expect(script).not.toMatch(/\bimport\s*\(/);
+                if (spatial) {
+                  for (const missing of ["WeakRef", "FinalizationRegistry"]) {
+                    expect(() =>
+                      runInContext(script, createContext({ [missing]: undefined })),
+                    ).toThrow(`${target} graphics3D requires ${missing}`);
+                  }
+                }
+                const { gpu, advance, draws } = await play(script, name);
+                const hasEgg = () =>
+                  gpu.images.some((image) => image?.constructor.name === "HostImage");
+                expect(hasEgg()).toBe(true);
+                // Phones take it literally, and distances above 256 px overflow. The others only test the driver.
+                const drawing = gpu.shaders.filter((source) =>
+                  source.startsWith("#version 300 es"),
+                );
+                expect(drawing.filter((source) => source.includes("precision mediump"))).toEqual(
+                  [],
+                );
+                expect(
+                  drawing.some((source) => source.includes("uniform mat4 modelViewMatrix")),
+                ).toBe(spatial);
 
-              // The host takes the GPU away and gives it back, e.g. while the game is in the background.
-              gpu.lost = true;
-              await Bun.sleep(50);
-              gpu.images.length = 0;
-              gpu.lost = false;
-              while (!hasEgg()) await Bun.sleep(5);
-            },
-            catch: (cause) => cause,
-          });
-        }
-      }),
-    ),
-  );
-});
+                // The host takes the GPU away and gives it back, e.g. while the game is in the background.
+                gpu.lost = true;
+                const before = draws();
+                advance();
+                expect(draws()).toBe(before);
+                gpu.images.length = 0;
+                gpu.lost = false;
+                // A game frame may see a live context before the platform signals restoration.
+                advance(true);
+                advance();
+                expect(draws()).toBeGreaterThan(before);
+                expect(hasEgg()).toBe(true);
+              },
+              catch: (cause) => cause,
+            });
+          }
+        }),
+      ),
+    );
+  },
+);

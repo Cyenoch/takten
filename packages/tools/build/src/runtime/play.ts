@@ -1,14 +1,20 @@
 import { configureLogging } from "@takten/log";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
-import { Render } from "@takten/render";
+import {
+  Render,
+  type RenderApi,
+  type RenderFrameDiagnostic,
+  type SpatialPick,
+} from "@takten/render";
 import { currentScene, type SceneLaunch } from "@takten/scene/runtime";
 import { Context, Effect, FiberSet, Layer, type Scope } from "effect";
 
+import { capturedCameras, type DisplayedFrame } from "./capturedCameras";
 import type { GameModule, StartOptions } from "./createGameApp";
 import { openRun } from "./gameRun";
 import { loadFiles } from "./loadFiles";
-import { seeEntities, type EntityQuery, type SeenEntity } from "./seeEntities";
+import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
 import type { RunHashes } from "./runHashes";
 
 export interface PointerPlayEvent {
@@ -93,15 +99,39 @@ const UiApiService = Context.Service<UiApiShape>("@takten/ui/UiApi");
 export interface PlayCalls {
   frames(input: PlayInput, frames: number): Promise<PlayState>;
   goTo(step: number): PlayState;
-  entities(query: EntityQuery): { total: number; entities: readonly SeenEntity[] };
+  entities(query: EntityQuery): {
+    total: number;
+    entities: readonly SeenEntity[];
+    defaultCamera?: string;
+  };
   /** Returns the live retained UI inspection tree, or `null` when the game has no `@takten/ui`. */
   uiTree(): unknown | null;
+  pick(
+    camera: string,
+    x: number,
+    y: number,
+  ): Promise<
+    | Exclude<SpatialPick, { kind: "hit" }>
+    | {
+        readonly kind: "hit";
+        readonly world: "game" | "presentation";
+        readonly id: string;
+        readonly entity: number;
+      }
+  >;
   /** Focuses a UI node by `focusId` and optionally runs frames. */
   uiFocus(focusId: string, frames: number): Promise<PlayState>;
   /** Clicks a UI node by `focusId` or `label` and runs frames. */
   uiClick(target: UiClickTarget, frames: number): Promise<PlayState>;
   /** Draws the state as it is now. */
-  show(): Promise<void>;
+  show(): Promise<DisplayedFrame & { readonly png?: string }>;
+  measure(advance: boolean): Promise<
+    PlayState & {
+      readonly cameras: DisplayedFrame["cameras"];
+      readonly pending: boolean;
+      readonly diagnostic: RenderFrameDiagnostic;
+    }
+  >;
 }
 
 /** JSON, because an error would arrive without its stack. */
@@ -178,6 +208,12 @@ export const play = Effect.fn("Dev.play")(function* (
   const opened = yield* openRun(game, platform, start, hashes, seed === undefined ? {} : { seed });
   run = opened;
   const { app } = opened;
+
+  const displayed = (render: RenderApi | undefined): DisplayedFrame => ({
+    step: app.stepIndex,
+    hash: opened.stateHash.toString(16).padStart(8, "0"),
+    cameras: render ? capturedCameras(render) : [],
+  });
 
   const state = (): PlayState => ({
     step: app.stepIndex,
@@ -320,7 +356,47 @@ export const play = Effect.fn("Dev.play")(function* (
       opened.goTo(step);
       return state();
     },
-    entities: (query) => seeEntities(app, query),
+    entities(query) {
+      const render = query.spatial ? app.tryGet(Render) : undefined;
+      // A newly opened run has loaded its files but has not drawn the initial state.
+      if (
+        app.stepIndex === 0 &&
+        render?.spatial.kind === "rendered" &&
+        !render.views.some((view) => view.kind === "3d") &&
+        !render.targetViews.length
+      ) {
+        settleUiLayout();
+      }
+      const result = seeEntities(app, query);
+      const first = render?.views[0];
+      if (!first?.camera || first.kind !== "3d") return result;
+      return {
+        ...result,
+        defaultCamera: spatialId(app, first.cameraWorld ?? app.world, first.camera),
+      };
+    },
+    async pick(camera, x, y) {
+      const render = app.get(Render);
+      if (render.spatial.kind !== "rendered") {
+        return { kind: "unavailable", reason: "no spatial renderer" };
+      }
+      const views = [...render.views, ...render.targetViews.map((target) => target.view)];
+      const view = views.find(
+        (view) =>
+          view.kind === "3d" &&
+          spatialId(app, view.cameraWorld ?? app.world, view.camera) === camera,
+      );
+      if (view?.kind !== "3d")
+        return { kind: "unavailable", reason: `no displayed view for ${camera}` };
+      const result = await render.spatial.pick(view, x, y);
+      if (result.kind !== "hit") return result;
+      return {
+        kind: "hit",
+        entity: result.entity,
+        id: spatialId(app, result.world, result.entity),
+        world: result.world === app.world ? "game" : "presentation",
+      };
+    },
     uiTree() {
       const ui = app.tryGet(UiApiService);
       if (!ui || typeof ui.inspect !== "function") return null;
@@ -383,18 +459,36 @@ export const play = Effect.fn("Dev.play")(function* (
       const y = (rect.y + rect.height / 2) * scale;
       return calls.frames({ pointer: [{ type: "click", x, y, pointerType }] }, frames);
     },
+    async measure(advance) {
+      const render = app.get(Render);
+      await runEffect(loadFiles(app));
+      render.requestFrameDiagnostic();
+      if (advance) opened.frame();
+      else settleUiLayout();
+      const diagnostic = render.consumeFrameDiagnostic();
+      if (!diagnostic) {
+        throw new Error(`[run] diagnostic unavailable at step ${app.stepIndex}`);
+      }
+      // Report the work submitted by this frame, including incremental glyph uploads.
+      return { ...state(), cameras: capturedCameras(render), pending: render.pending, diagnostic };
+    },
     async show() {
       await runEffect(loadFiles(app));
       const render = app.tryGet(Render);
-      app.setStepper(() => ({ steps: 0, alpha: 1 }));
       let draws = 0;
-      do app.frame(0);
+      do settleUiLayout();
       while (render?.pending && ++draws < MAX_DRAWS);
-      app.setStepper(undefined);
       if (render?.pending) {
         throw new Error(`[run] the picture is not complete after ${MAX_DRAWS} frames`);
       }
+      const frame = displayed(render);
+      if (render?.spatial.kind === "rendered") {
+        // The renderer owns the displayed model generation and can reject a lost device.
+        const png = await runEffect(render.screenshot());
+        return { ...frame, png };
+      }
       await onScreen();
+      return frame;
     },
   };
   const call = async (name: keyof PlayCalls, args: readonly unknown[]): Promise<string> => {

@@ -1,4 +1,10 @@
-import { bool, defineComponent, eid, f64, i32, u32, u8 } from "@takten/ecs";
+import { bool, defineComponent, defineRuntimeResource, eid, f64, i32, u32, u8 } from "@takten/ecs";
+import type { SpatialCameraSource } from "./camera3d";
+
+/** Installed only in Worlds where the spatial camera plugin registers its component. */
+export const SpatialCameras = defineRuntimeResource<"SpatialCameras", SpatialCameraSource>(
+  "SpatialCameras",
+);
 
 /** How a `Camera2D` maps `viewHeight` to pixels per world unit across viewport aspect ratios. */
 export const FovMode = {

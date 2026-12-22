@@ -1,4 +1,4 @@
-import { startLoop, type App } from "@takten/core";
+import type { App } from "@takten/core";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { createRecorder, recordingToBytes } from "@takten/replay";
 import { Effect, type Scope } from "effect";
@@ -12,7 +12,7 @@ import {
 import { goOnWith, hotPage, keptRun } from "./hotReload";
 import { play } from "./play";
 import type { Start } from "./start/start";
-import { startBehindScreen } from "./startGame";
+import { startBehindScreen, startGameLoop } from "./startGame";
 import { withLaunch, type RunHashes } from "./runHashes";
 
 export { withFreshPictures } from "./hotReload";
@@ -78,6 +78,6 @@ export const runDev = Effect.fn("Dev.run")(function* (
     };
     Object.assign(globalThis, { engine });
   }
-  const stop = startLoop(app, platform.clock);
+  const stop = startGameLoop(app, platform);
   yield* Effect.addFinalizer(() => Effect.sync(stop));
 });

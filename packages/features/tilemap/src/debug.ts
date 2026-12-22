@@ -1,7 +1,13 @@
 import { Read, type EntityId } from "@takten/ecs";
 import type { App } from "@takten/core";
 import { mat2d, type Rect } from "@takten/math";
-import { Render, screenToWorld, type DebugDraw, type DebugLayer, type View } from "@takten/render";
+import {
+  Render,
+  screenToWorld,
+  type DebugDraw,
+  type DebugLayer,
+  type View2D,
+} from "@takten/render";
 
 import { TileLayer } from "./components";
 import { terrainZones } from "./editing/tiles";
@@ -19,7 +25,7 @@ const colorOf = (i: number): number => COLORS[i % COLORS.length] as number;
 const MAX_CELLS = 8192;
 
 /** The cells that a view shows of a layer, and a few around them. */
-function cellsInView(view: View, layer: LiveLayer): Rect {
+function cellsInView(view: View2D, layer: LiveLayer): Rect {
   const { x, y, width, height } = view.viewport;
   const corners = [
     [x, y],
@@ -69,7 +75,8 @@ function tilesLayer(
       const drawLayer = create(app);
       return {
         draw(out) {
-          const view = render.views[0] as View;
+          const view = render.views.find((v) => v.kind === "2d");
+          if (!view) return;
           for (let i = 0, n = layers.count(); i < n; i++) {
             const entity = layers.seek(i);
             const layer = shown.visible ? tilemaps.tryLayer(entity) : undefined;

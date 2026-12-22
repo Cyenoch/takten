@@ -32,6 +32,19 @@ const splitList = (value: Option.Option<string>): readonly string[] | undefined 
   return items.length > 0 ? items : undefined;
 };
 
+const liveFlags = {
+  step: wholeNumberFlag("step", {
+    min: 0,
+    max: 0xffffffff,
+    description: "Inspect a rendered run after this many steps",
+  }).pipe(Flag.optional),
+  seed: wholeNumberFlag("seed", {
+    min: 0,
+    max: 0xffffffff,
+    description: "Run seed (selects step 0 when used alone)",
+  }).pipe(Flag.optional),
+};
+
 const commonFlags = {
   ...snapshotFlags,
   dir: optionalDirArg(),
@@ -116,6 +129,7 @@ export const queryCommand = definePlugin({
           "scene.bounds",
           {
             ...commonFlags,
+            ...liveFlags,
             ids: Flag.String("ids").pipe(
               Flag.withDescription("Comma-separated entity ids"),
               Flag.optional,
@@ -132,6 +146,8 @@ export const queryCommand = definePlugin({
           ({
             source,
             expectedRevision,
+            step,
+            seed,
             dir,
             scene,
             limit,
@@ -148,6 +164,9 @@ export const queryCommand = definePlugin({
               yield* host.project.open(Option.getOrElse(dir, () => "."));
               const ctx = yield* loadSpatialContext(host, {
                 ...selectedInput(source, expectedRevision),
+                spatial: true,
+                step: Option.getOrUndefined(step) ?? (Option.isSome(seed) ? 0 : undefined),
+                seed: Option.getOrUndefined(seed),
                 scene: Option.getOrUndefined(scene),
               });
               const result = querySceneBounds(ctx, {
@@ -165,6 +184,8 @@ export const queryCommand = definePlugin({
                 "--expected-revision",
                 quoteShellArg(ctx.snapshot.revision),
               ];
+              pushOptFlag(extraFlags, "step", step);
+              pushOptFlag(extraFlags, "seed", seed);
               pushOptFlag(extraFlags, "ids", ids);
               pushOptFlag(extraFlags, "layer", layer);
               pushOptFlag(extraFlags, "components", components);
@@ -185,8 +206,11 @@ export const queryCommand = definePlugin({
           "camera.visible_entities",
           {
             ...commonFlags,
+            ...liveFlags,
             camera: Flag.String("camera").pipe(
-              Flag.withDescription("Camera entity id (defaults to lowest-order active Camera2D)"),
+              Flag.withDescription(
+                "Camera entity id (defaults to lowest-order active canvas camera)",
+              ),
               Flag.optional,
             ),
             width: wholeNumberFlag("width", {
@@ -199,14 +223,25 @@ export const queryCommand = definePlugin({
               max: 16384,
               description: "Override viewport height in logical pixels",
             }).pipe(Flag.optional),
+            pickX: wholeNumberFlag("pick-x", {
+              description:
+                "Measure a 3D surface at this logical pixel X (requires --step and --pick-y)",
+            }).pipe(Flag.optional),
+            pickY: wholeNumberFlag("pick-y", {
+              description: "Logical pixel Y for the surface pick",
+            }).pipe(Flag.optional),
             includeInvisible: Flag.Boolean("include-invisible").pipe(
-              Flag.withDescription("Include hidden entities and layers outside Camera2D.layerMask"),
+              Flag.withDescription(
+                "Include hidden entities and layers outside the camera layer mask",
+              ),
               Flag.withDefault(false),
             ),
           },
           ({
             source,
             expectedRevision,
+            step,
+            seed,
             dir,
             scene,
             limit,
@@ -217,20 +252,30 @@ export const queryCommand = definePlugin({
             camera,
             width,
             height,
+            pickX,
+            pickY,
             includeInvisible,
           }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
               yield* host.project.open(Option.getOrElse(dir, () => "."));
-              const ctx = yield* loadSpatialContext(host, {
-                ...selectedInput(source, expectedRevision),
-                scene: Option.getOrUndefined(scene),
-              });
-              const result = queryCameraVisibleEntities(ctx, {
-                scene: Option.getOrUndefined(scene),
+              const view = {
                 camera: Option.getOrUndefined(camera),
                 viewportWidth: Option.getOrUndefined(width),
                 viewportHeight: Option.getOrUndefined(height),
+              };
+              const ctx = yield* loadSpatialContext(host, {
+                ...selectedInput(source, expectedRevision),
+                spatial: true,
+                step: Option.getOrUndefined(step) ?? (Option.isSome(seed) ? 0 : undefined),
+                seed: Option.getOrUndefined(seed),
+                scene: Option.getOrUndefined(scene),
+                ...view,
+                pickX: Option.getOrUndefined(pickX),
+                pickY: Option.getOrUndefined(pickY),
+              });
+              const result = queryCameraVisibleEntities(ctx, {
+                ...view,
                 includeInvisible,
                 limit,
                 cursor: Option.getOrUndefined(cursor),
@@ -242,9 +287,13 @@ export const queryCommand = definePlugin({
                 "--expected-revision",
                 quoteShellArg(ctx.snapshot.revision),
               ];
+              pushOptFlag(extraFlags, "step", step);
+              pushOptFlag(extraFlags, "seed", seed);
               pushOptFlag(extraFlags, "camera", camera);
               pushOptFlag(extraFlags, "width", width);
               pushOptFlag(extraFlags, "height", height);
+              pushOptFlag(extraFlags, "pick-x", pickX);
+              pushOptFlag(extraFlags, "pick-y", pickY);
               if (includeInvisible) extraFlags.push("--include-invisible");
               emitQueryResult(
                 print,
@@ -257,7 +306,7 @@ export const queryCommand = definePlugin({
         ).pipe(
           Command.withAlias("visible"),
           Command.withDescription(
-            "filter entities visible to a camera and project normalized viewport coordinates",
+            "query 2D visibility or 3D frustum candidates and projected origins",
           ),
         );
 

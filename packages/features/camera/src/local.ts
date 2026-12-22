@@ -66,6 +66,8 @@ export interface LocalCameraApi {
    * going on is picked up where it is.
    */
   show(camera: EntityId | readonly EntityId[] | null, blend?: Blend): void;
+  /** Route pointer input to a single zero-based local player, or null for every player. */
+  setSeat(camera: EntityId, seat: number | null): void;
   /** The sole camera selected with `show()`, or null when showing all or multiple cameras. */
   readonly camera: EntityId | null;
   /** The cameras selected with `show()`, or null when drawing every active camera. */
@@ -140,6 +142,7 @@ export const KICK_STIFFNESS = 40;
 
 /** Per-camera presentation state maintained outside the simulation World. */
 export interface CameraLocalState {
+  seat?: number;
   target: EntityId | null;
   motion: CameraMotionOptions | undefined;
   insets: Insets | undefined;
@@ -238,6 +241,13 @@ export class LocalChoice implements LocalCameraApi {
       state.last = undefined;
     }
     this.pending.clear();
+  }
+
+  setSeat(camera: EntityId, seat: number | null): void {
+    if (seat !== null && (!Number.isInteger(seat) || seat < 0)) {
+      throw new Error(`[camera] entity ${camera}: seat must be a nonnegative integer or null`);
+    }
+    this.stateFor(camera).seat = seat ?? undefined;
   }
 
   show(camera: EntityId | readonly EntityId[] | null, blend?: Blend): void {

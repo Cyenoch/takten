@@ -2,7 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { defineComponent, f64 } from "@takten/ecs";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { headlessRender, Render, RenderTarget2D, type RenderSize } from "@takten/render";
+import {
+  headlessRender,
+  requireView2D,
+  Render,
+  RenderTarget2D,
+  type RenderSize,
+} from "@takten/render";
 import { addTransform, ChildOf, Transform2D, transformPlugin } from "@takten/transform";
 
 import { Camera2D, cameraPlugin, CameraShake, LocalCamera } from "./index";
@@ -167,6 +173,6 @@ test("a camera that draws into a texture is never the main view and is framed by
   const [target] = render.targetViews;
   expect(target?.texture).toBe(7);
   expect(target?.view.viewport).toEqual({ x: 0, y: 0, width: 200, height: 100 });
-  expect(render.worldToScreen(500, 0, target?.view)).toEqual({ x: 100, y: 50 });
-  expect(render.worldToScreen(500, 200, target?.view).y).toBeCloseTo(100, 9);
+  expect(render.worldToScreen(500, 0, requireView2D(target!.view))).toEqual({ x: 100, y: 50 });
+  expect(render.worldToScreen(500, 200, requireView2D(target!.view)).y).toBeCloseTo(100, 9);
 });

@@ -77,7 +77,7 @@ platform.input.onEvent((e) => {
 
 ### Aiming at a place
 
-With `defineActions(defs, { worldPointer: true })`, `input.pointer.world()` is the point in the world under the pointer, as the player saw it in the last frame, through the camera with its smoothing, look-ahead and shake. Where views overlap, the lowest one under the pointer counts, so a split screen works and an overlay or minimap does not get in the way. The point is part of the input, so replays and other machines need no camera. It needs a render plugin. Leave the option out if nothing aims: the point also changes when only the camera moves, and network games send every change.
+With `defineActions(defs, { worldPointer: true })`, `input.pointer.world()` is the point in the world under the pointer, as the player saw it in the last frame, through the camera with its smoothing, look-ahead and shake. The topmost canvas view containing the pointer and assigned to that player (or shared) wins. The left and top edges are inclusive, the right and bottom exclusive. Outside all eligible views the stored point is (0, 0). This option requires a 2D view. For a spatial game, route logical pointer coordinates through `viewAt(render.views, x, y, seat)` and `screenRay3D` after UI input handling. The point is part of the input, so replays and other machines need no camera. It needs a render plugin. Leave the option out if nothing aims: the point also changes when only the camera moves, and network games send every change.
 
 Pointer and view are the newest ones when the step runs, which shows in three cases:
 

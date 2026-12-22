@@ -3,6 +3,7 @@ import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
 import { decomposeTRS, mat2d, v2, type Mat2d, type Trs, type Vec2 } from "@takten/math";
 
 import {
+  checkPlanar,
   ChildOf,
   CopyTransform,
   GlobalTransform2D,
@@ -13,7 +14,15 @@ import {
 import { DrawnOffsets, DrawnTransformMode } from "./drawn";
 import { parentSeenBy } from "./inherit";
 
-export * from "./components";
+export { ChildOf, CopyTransform, GlobalTransform2D, Inherit2D, PrevGlobalTransform2D, Transform2D };
+export * from "./components3d";
+export {
+  addTransform3D,
+  refreshTransform3D,
+  reparent3D,
+  sampleTransform3D,
+  transform3D,
+} from "./transform3d";
 export { DrawnOffsets, DrawnTransforms, type DrawnOffset } from "./drawn";
 export { inheritedMatrix, parentSeenBy, type Inheritance } from "./inherit";
 
@@ -26,6 +35,7 @@ export function addTransform(
   e: EntityId,
   init?: { x?: number; y?: number; rotation?: number; scaleX?: number; scaleY?: number },
 ): void {
+  checkPlanar.get(world)?.(e);
   world.add(e, Transform2D, init);
   const m = mat2d.fromTRS(
     mat2d.identity(),

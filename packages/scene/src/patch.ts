@@ -5,15 +5,25 @@ import {
   type EntityId,
   type World,
 } from "@takten/ecs";
+import {
+  GlobalTransform2D,
+  GlobalTransform3D,
+  PrevTransform3D,
+  Transform3D,
+} from "@takten/transform";
 
 import type { ScenePatch } from "./compile";
 import {
+  refreshSpatialTrees,
   refreshTransformTrees,
+  registeredComponents,
   relationsOf,
   sceneInstance,
   writeComponents,
   type SceneInstance,
 } from "./spawn";
+
+declare const ENGINE_SPATIAL_SCENE: boolean;
 
 /** A compiled entity leaves out references that are null, which is what a new component has anyway. */
 function clearReferences(world: World, id: EntityId, def: AnyDataComponentDef): void {
@@ -53,7 +63,16 @@ export function patchScene(
   const own = changed.map((entity) => ids[index.get(entity.id) as number] as EntityId);
   changed.forEach((entity, i) => {
     const id = own[i] as EntityId;
-    for (const def of entity.dropped) world.remove(id, def);
+    for (const def of entity.dropped) {
+      world.remove(id, def);
+      if (
+        (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
+        def === Transform3D
+      ) {
+        world.remove(id, GlobalTransform3D);
+        world.remove(id, PrevTransform3D);
+      }
+    }
     for (const { kind, def } of entity.blueprint.entries) {
       if (kind === "data") clearReferences(world, id, def);
     }
@@ -68,7 +87,11 @@ export function patchScene(
   });
 
   // Parents first: an entity is computed from the matrix above it.
-  refreshTransformTrees(world, own, true);
+  const components = registeredComponents(world);
+  if (components.has(GlobalTransform2D.name)) refreshTransformTrees(world, own, true);
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    if (components.has(GlobalTransform3D.name)) refreshSpatialTrees(world, own);
+  }
 
   const sameIds = removed.length === 0 && ids.length === instance.entities.size;
   return sameIds ? instance : sceneInstance(world, file, patch.ids, ids);

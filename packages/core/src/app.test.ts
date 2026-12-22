@@ -1307,7 +1307,7 @@ describe("App system snapshot HMR", () => {
     if (skipped.swapped) expect(skipped.swappedSystems).toEqual([]);
   });
 
-  test("hotSwapPlugin supports AppBuilder introspection methods (hasService/serviceBackend/override/hasComponent/hasRelation)", () => {
+  test("hotSwapPlugin sees the selected service capabilities before and after overrides", () => {
     class SvcA extends Context.Service<SvcA, { readonly tag: string }>()("hmr/SvcA") {}
     class SvcB extends Context.Service<SvcB, { readonly tag: string }>()("hmr/SvcB") {}
     const BaseComp = defineComponent("HmrIntroBase", { v: f32(0) });
@@ -1319,7 +1319,7 @@ describe("App system snapshot HMR", () => {
       build(b) {
         b.component(BaseComp).provide(SvcA, {
           backend: "base-a",
-          capabilities: { deterministic: true, rollback: true },
+          capabilities: { deterministic: true, rollback: true, extra: { base: true } },
           layer: Layer.succeed(SvcA, { tag: "base-a" }),
         });
       },
@@ -1329,6 +1329,7 @@ describe("App system snapshot HMR", () => {
       name: "consumer",
       build(b) {
         if (b.serviceBackend(SvcA) === "base-a") {
+          expect(b.serviceCapabilities(SvcA)?.extra).toEqual({ base: true });
           b.override(SvcA, {
             backend: overrideBackend,
             capabilities: { deterministic: true, rollback: true },
@@ -1342,6 +1343,8 @@ describe("App system snapshot HMR", () => {
             layer: Layer.succeed(SvcB, { tag: "own-b" }),
           });
         }
+        expect(b.serviceCapabilities(SvcA)?.extra).toBeUndefined();
+        expect(b.serviceCapabilities(SvcB)?.deterministic).toBeTrue();
         if (!b.hasComponent(BaseComp.name)) b.component(BaseComp);
         if (!b.hasComponent(OwnComp.name)) b.component(OwnComp);
         if (!b.hasRelation(OwnRel.name)) b.relation(OwnRel);

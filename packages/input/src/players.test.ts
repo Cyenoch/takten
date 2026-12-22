@@ -569,9 +569,15 @@ test("the pointer's point in the world is what the player saw there, in either h
     viewport: { x: 0, y: 0, width: 800, height: 400 },
     clearColor: 0,
   });
-  app.get(Render).setViews([half(0, 1000, 2), half(400, -200, 4), overlay]);
+  const views = [half(0, 1000, 2), half(400, -200, 4)];
+  app.get(Render).setViews([...views, overlay]);
+  app.step();
+  expect(pointer.world()).toEqual({ x: 200, y: 40 });
+  app.get(Render).setViews([...views, { ...overlay, seat: 1 }]);
   app.step();
   expect(pointer.world()).toEqual({ x: -200, y: 60 });
+  expect(move(400, 200)).toEqual({ x: -250, y: 50 });
+  expect(move(800, 200)).toEqual({ x: 0, y: 0 });
   expect(isValidInput(aim, block)).toBe(true);
   // From another machine.
   new DataView(block.buffer, block.byteOffset).setFloat32(aim.layout.worldPointer, NaN, true);

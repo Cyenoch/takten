@@ -5,29 +5,14 @@ import { Fragment, useState } from "react";
 
 import { UI_DEBUG_OVERLAY_ITEMS } from "../../plugins/uiInspector/overlay";
 
-import { Button, CheckboxRow, Icon, Popover, Select, shared, Toolbar } from "../../ui";
-import { color, radius, space } from "../../ui/tokens.stylex";
-import { useEditor } from "../hooks";
-import type { WorkspaceState } from "../layout/workspace";
+import { CheckboxRow, IconButton, Popover, Select, shared } from "../../ui";
+import { color, space } from "../../ui/tokens.stylex";
 import { t } from "../messages";
 import { useStore } from "../store";
 import type { PlayService } from "./plugin";
 import type { PlayRun } from "./run";
 
 const styles = stylex.create({
-  bar: {
-    position: "absolute",
-    top: space.l,
-    padding: space.xs,
-    borderRadius: radius.panel,
-    backgroundColor: color.panel,
-    boxShadow: color.shadow,
-  },
-  from: (left: number, right: number) => ({
-    insetInlineStart: left,
-    maxWidth: `calc(100% - ${left + right}px)`,
-  }),
-  button: { paddingInline: space.m },
   popup: { minWidth: 160, padding: space.l },
   list: { display: "grid", gap: space.xs },
   divider: { height: 1, marginBlock: space.s, backgroundColor: color.line },
@@ -96,19 +81,6 @@ function DisplayList({ run, onChange }: { readonly run: PlayRun; onChange(): voi
   );
 }
 
-const TOOLBAR_EDGE_GAP = 8;
-
-/**
- * Horizontal inset and trailing clearance for `DisplayMenu`.
- * Uses scaled `regions[side].size` to match `<Float>` in `client/layout/regions.tsx`.
- */
-export const displayMenuLeft = (state: Pick<WorkspaceState, "floats" | "regions">): number =>
-  (state.floats.left === undefined ? 0 : Math.max(0, state.regions.left.size)) + TOOLBAR_EDGE_GAP;
-
-export const displayMenuRight = (state: Pick<WorkspaceState, "floats" | "regions">): number =>
-  (state.floats.right === undefined ? 0 : Math.max(0, state.regions.right.size)) + TOOLBAR_EDGE_GAP;
-
-/** Switches for debug layers drawn over the running game, at the top-left of the canvas. */
 export function DisplayMenu({
   run,
   play,
@@ -116,41 +88,33 @@ export function DisplayMenu({
   readonly run: PlayRun;
   readonly play: Pick<PlayService, "viewportFit" | "setViewportFit">;
 }) {
-  const editor = useEditor();
   const [, bump] = useState(0);
-  const left = useStore(editor.workspace, displayMenuLeft);
-  const right = useStore(editor.workspace, displayMenuRight);
-  const debug = run.app.tryGet(Debug);
-  const layers = debug ? debug.layers.filter((layer) => layer.parts.draw !== undefined) : [];
   const fit = useStore(play.viewportFit, (state) => state.mode);
-  const active = layers.filter((layer) => layer.enabled).length;
+  const active =
+    run.app
+      .tryGet(Debug)
+      ?.layers.some((layer) => layer.parts.draw !== undefined && layer.enabled) ?? false;
   return (
-    <Toolbar label={t.play.display} style={[styles.bar, styles.from(left, right)]}>
-      <Popover
-        label={t.play.display}
-        style={styles.popup}
-        trigger={
-          <Button look="quiet" icon="visibility" pressed={active > 0} style={styles.button}>
-            {t.play.display}
-            <Icon name="down" size={12} />
-          </Button>
-        }
-      >
-        {() => (
-          <div {...stylex.props(styles.list)}>
-            <Select
-              label={t.play.viewportFit}
-              value={fit}
-              items={[
-                { value: "fit-16-9", title: t.play.fit16by9 },
-                { value: "fill", title: t.play.fill },
-              ]}
-              onChange={(next) => play.setViewportFit(next)}
-            />
-            <DisplayList run={run} onChange={() => bump((n) => n + 1)} />
-          </div>
-        )}
-      </Popover>
-    </Toolbar>
+    <Popover
+      label={t.play.display}
+      align="end"
+      style={styles.popup}
+      trigger={<IconButton icon="visibility" label={t.play.display} pressed={active} />}
+    >
+      {() => (
+        <div {...stylex.props(styles.list)}>
+          <Select
+            label={t.play.viewportFit}
+            value={fit}
+            items={[
+              { value: "fit-16-9", title: t.play.fit16by9 },
+              { value: "fill", title: t.play.fill },
+            ]}
+            onChange={(next) => play.setViewportFit(next)}
+          />
+          <DisplayList run={run} onChange={() => bump((n) => n + 1)} />
+        </div>
+      )}
+    </Popover>
   );
 }

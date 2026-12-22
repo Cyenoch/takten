@@ -1,0 +1,117 @@
+import {
+  bool,
+  defineComponent,
+  entitySlot,
+  enumField,
+  f64,
+  i32,
+  Read,
+  u32,
+  type World,
+} from "@takten/ecs";
+import type { App, Plugin } from "@takten/core";
+import { view3D, type RenderSize } from "@takten/render";
+import { sampleTransform3D } from "@takten/transform";
+import { provideSpatialCameras } from "./layer";
+import { LocalCamera, type LocalChoice } from "./local";
+import { SpatialCameras } from "./components";
+import { viewportOf } from "./view";
+import { cameraTarget, type Found } from "./views";
+
+/** Looks down the local −Z axis of a rigid Transform3D, with +Y up. */
+export const Camera3D = defineComponent(
+  "Camera3D",
+  {
+    active: bool(true),
+    /** Cameras draw in ascending order, then entity slot. */
+    order: i32(0),
+    projection: enumField(["perspective", "orthographic"]),
+    /** Vertical perspective field of view in radians, strictly between zero and π. */
+    fovY: f64(Math.PI / 3),
+    /** Full vertical span in world units for orthographic projection. */
+    height: f64(10),
+    /** Positive forward depth of the near clip plane. */
+    near: f64(0.1),
+    /** Forward depth of the far clip plane, greater than near. */
+    far: f64(1000),
+    /** Fractions of the canvas or texture size. */
+    viewportX: f64(0),
+    viewportY: f64(0),
+    viewportWidth: f64(1),
+    viewportHeight: f64(1),
+    /** 0xRRGGBB. */
+    clearColor: u32(0),
+    /** Bit i shows world layer i. Layers from 32 on are always visible. */
+    layerMask: u32(0xffffffff),
+  },
+  { storage: "sparse", capacity: 16 },
+);
+
+function spatialCameras(world: World, presentation: boolean) {
+  const query = world.query(Read(Camera3D));
+  const [cam] = query.cursors;
+  return {
+    component: Camera3D,
+    collect(found: Found[], alpha: number, size: RenderSize, local: LocalChoice) {
+      for (let i = 0, count = query.count(); i < count; i++) {
+        const camera = query.seek(i);
+        if (!cam.active) continue;
+        const target = cameraTarget(world, camera);
+        if (!target && local.cameras && !local.cameras.includes(camera)) continue;
+        const { projection: kind, near, far, clearColor, layerMask } = cam;
+        const view = view3D({
+          camera,
+          ...(presentation && { cameraWorld: world }),
+          seat: local.stateOf(camera)?.seat,
+          viewport: viewportOf(cam, target ?? size),
+          clearColor,
+          layerMask,
+          pose: sampleTransform3D(world, camera, alpha),
+          projection:
+            kind === "perspective"
+              ? { kind, near, far, fovY: cam.fovY }
+              : { kind, near, far, height: cam.height },
+        });
+        const entry = { order: cam.order, slot: entitySlot(camera), view };
+        if (target) {
+          const { texture, clearAlpha, everyFrames } = target;
+          found.push({ ...entry, target: { view, texture, clearAlpha, everyFrames } });
+        } else {
+          found.push(entry);
+        }
+      }
+    },
+  };
+}
+
+export type SpatialCameraSource = ReturnType<typeof spatialCameras>;
+
+/** Collect requested variants before the first frame, without advancing a rig or consuming input. */
+export function spatialViewsForPreparation(app: App, size: RenderSize) {
+  const found: Found[] = [];
+  const local = app.get(LocalCamera) as LocalChoice;
+  if (app.world.hasResource(SpatialCameras)) {
+    app.world.getResource(SpatialCameras).collect(found, 1, size, local);
+  }
+  if (app.hasPresentation && app.presentation.hasResource(SpatialCameras)) {
+    app.presentation.getResource(SpatialCameras).collect(found, 1, size, local.presentation);
+  }
+  return found.flatMap(({ view, target }) =>
+    view.kind === "3d" ? [{ view, destination: target?.texture }] : [],
+  );
+}
+
+/** Adds spatial cameras to the existing camera frame, including its presentation-World priority. */
+export function camera3D({
+  storage = "simulation",
+}: { storage?: "simulation" | "presentation" } = {}): Plugin {
+  return {
+    name: "camera3D",
+    requires: ["camera", "transform3D"],
+    build(b) {
+      if (storage === "simulation") b.component(Camera3D);
+      else b.presentationComponent(Camera3D);
+      provideSpatialCameras(b, Camera3D.name, spatialCameras);
+    },
+  };
+}

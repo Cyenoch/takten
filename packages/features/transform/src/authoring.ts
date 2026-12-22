@@ -1,10 +1,9 @@
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 
-import { CopyTransform, Inherit2D, Transform2D } from "./index";
+import { CopyTransform, Inherit2D, Transform2D, Transform3D } from "./index";
 
 export const authoring = defineBuiltinAuthoring({
-  // `transform.propagate` computes them.
-  internal: ["GlobalTransform2D", "PrevGlobalTransform2D"],
+  internal: ["GlobalTransform2D", "PrevGlobalTransform2D", "GlobalTransform3D", "PrevTransform3D"],
   components: [
     [
       Transform2D,
@@ -14,6 +13,22 @@ export const authoring = defineBuiltinAuthoring({
           x: { unit: "px", title: { "zh-CN": "位置 X", en: "Position X" } },
           y: { unit: "px", title: { "zh-CN": "位置 Y", en: "Position Y" } },
           rotation: { angle: true },
+        },
+      },
+    ],
+    [
+      Transform3D,
+      {
+        title: { "zh-CN": "三维变换" },
+        fields: {
+          x: { unit: "m", title: { "zh-CN": "位置 X", en: "Position X" } },
+          y: { unit: "m", title: { "zh-CN": "位置 Y", en: "Position Y" } },
+          z: { unit: "m", title: { "zh-CN": "位置 Z", en: "Position Z" } },
+          qx: { title: { "zh-CN": "四元数 X", en: "Quaternion X" } },
+          qy: { title: { "zh-CN": "四元数 Y", en: "Quaternion Y" } },
+          qz: { title: { "zh-CN": "四元数 Z", en: "Quaternion Z" } },
+          qw: { title: { "zh-CN": "四元数 W", en: "Quaternion W" } },
+          scaleZ: { title: { "zh-CN": "缩放 Z", en: "Scale Z" } },
         },
       },
     ],

@@ -3,7 +3,7 @@ import { buildApp, createApp } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import { Platform, type DisplayMetrics } from "@takten/platform";
 import { headlessPlatform } from "@takten/platform/headless";
-import { headlessRender, Render, type View } from "@takten/render";
+import { headlessRender, requireView2D, Render, type View } from "@takten/render";
 import { addTransform, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 
@@ -24,7 +24,10 @@ const build = buildApp(
     .use(cameraPlugin),
 );
 
-const offsetX = ({ viewport, matrix }: View): number => viewport.x + viewport.width / 2 - matrix.tx;
+const offsetX = (view: View): number => {
+  const { viewport, matrix } = requireView2D(view);
+  return viewport.x + viewport.width / 2 - matrix.tx;
+};
 
 const withDisplay = <A, E, R>(metrics: () => DisplayMetrics, body: Effect.Effect<A, E, R>) =>
   body.pipe(
@@ -179,7 +182,10 @@ test("split-screen roll moves each viewport corner by the same visual angle", as
         local.shake(1);
         app.frame(0);
         const [large, small] = app.get(Render).views as readonly [View, View];
-        const rotation = ({ matrix }: View) => Math.abs(Math.atan2(matrix.b, matrix.a));
+        const rotation = (view: View) => {
+          const { matrix } = requireView2D(view);
+          return Math.abs(Math.atan2(matrix.b, matrix.a));
+        };
         const cornerDisplacement = (view: View) =>
           Math.hypot(view.viewport.width, view.viewport.height) * Math.sin(rotation(view) / 2);
         expect(rotation(small)).toBeGreaterThan(rotation(large));

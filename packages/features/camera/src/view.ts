@@ -118,7 +118,10 @@ export function shakeOffset(
 }
 
 /** The viewport of a camera on a canvas of this size, in logical pixels. */
-export const viewportOf = (cam: CameraCursor, size: Pick<RenderSize, "width" | "height">) => ({
+export const viewportOf = (
+  cam: Pick<CameraCursor, "viewportX" | "viewportY" | "viewportWidth" | "viewportHeight">,
+  size: Pick<RenderSize, "width" | "height">,
+) => ({
   x: cam.viewportX * size.width,
   y: cam.viewportY * size.height,
   width: cam.viewportWidth * size.width,
@@ -226,6 +229,7 @@ export function freeEdges(
 }
 
 export interface ViewOptions {
+  readonly seat?: number;
   readonly shake?: ShakeOffset;
   readonly camera?: EntityId;
   /** The World of `camera`, where that is not the one of the game. */
@@ -259,6 +263,7 @@ export function cameraView(
   {
     shake = NO_SHAKE,
     camera = NULL_ENTITY,
+    seat,
     cameraWorld,
     insets = NO_INSETS,
     viewportInsets = NO_INSETS,
@@ -326,6 +331,7 @@ export function cameraView(
     rotation,
     viewport,
     clearColor: cam.clearColor,
+    seat,
     camera,
     ...(cameraWorld && { cameraWorld }),
     layerMask: cam.layerMask,

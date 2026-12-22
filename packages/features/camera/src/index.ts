@@ -1,7 +1,7 @@
 import { isNullEntity, Read, type EntityId, type World } from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
 import { mat2d, v2, type Mat2d, type Rect, type Vec2 } from "@takten/math";
-import { FRAME_ORDER, Render, type RenderSize } from "@takten/render";
+import { FRAME_ORDER, Render, requireView2D, type RenderSize } from "@takten/render";
 import { ChildOf, Transform2D, worldPositionNow } from "@takten/transform";
 
 import { Camera2D, CameraShake, CameraTarget, CameraZone } from "./components";
@@ -25,6 +25,7 @@ import { viewsFrame } from "./views";
 import { visibilityFrame, VisibilityNotifier, VisibilityTracker } from "./visibility";
 
 export { Camera2D, CameraShake, CameraTarget, CameraZone, FovMode } from "./components";
+export { Camera3D, camera3D, spatialViewsForPreparation } from "./camera3d";
 export {
   LocalCamera,
   SHAKES,
@@ -160,7 +161,7 @@ export function renderedViewWorldRect(
         )
       : extraViewportInsets
     : NO_INSETS;
-  return viewWorldRect(view, {
+  return viewWorldRect(requireView2D(view), {
     insets,
     viewportInsets,
     canvasSize: render.size,

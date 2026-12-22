@@ -32,10 +32,12 @@ import {
 import { Effect, Exit, Scope } from "effect";
 import sharp from "sharp";
 
+import { looseAssets } from "./assets";
 import { bundleCode, gameEntry } from "./bundle";
+import { buildDevPage } from "./devPage";
 import { hashCode } from "./codeHash";
 import { engineSourceInputs } from "./engineResolver";
-import { replayHeadless, runHeadless } from "./headless";
+import { looseFiles, replayHeadless, runHeadless } from "./headless";
 import { askedTarget } from "./runtime/runHashes";
 import {
   AssetsServiceKey,
@@ -272,6 +274,96 @@ describe("atlas", () => {
 });
 
 describe("subpackages", () => {
+  test("private outputs follow the source package and replace one complete generation", async () => {
+    const source = "actors.v2/prop.bundle";
+    const imageBytes = await image(2, 2, RED).png().toBuffer();
+    const ctx = await newProject(
+      "private-outputs",
+      [{ use: "@takten/build/atlas" }],
+      { [source]: new Uint8Array([1]) },
+      { subpackages: { actors: [source] } },
+    );
+    const project = ctx.project.current;
+    const scope = scopes.at(-1)!;
+    await Effect.runPromise(
+      ctx.assets
+        .importer("bundle", {
+          extensions: ["bundle"],
+          async convert({ path, content }) {
+            const bytes = await content.bytes();
+            const prefix = path + ".parts/" + bytes[0];
+            const siblings = [
+              { path: prefix + "/0.bin", bytes },
+              { path: prefix + "/1.png", bytes: imageBytes },
+            ];
+            return {
+              name: path + ".json",
+              content: new Blob([JSON.stringify(siblings.map((part) => part.path))]),
+              siblings,
+            };
+          },
+        })
+        .pipe(Scope.provide(scope)),
+    );
+
+    const bin = source + ".parts/1/0.bin";
+    const png = source + ".parts/1/1.png";
+    const folder = join(temp, "private-published");
+    const result = await ctx.assets.publish(project, "web", folder, { hashNames: true });
+    expect(result.published.regions).toEqual({});
+    expect(result.published.files[png]).toMatch(/\/1\.[a-f0-9]+\.png$/);
+    expect(scanAssets(project).map(({ path }) => path)).toEqual([source]);
+    const loose = withAssetPaths(
+      headlessForTests({ readFile: looseFiles(ctx, project, { wasm: new Map() }) }, scope),
+      looseAssets(project, (path) => path),
+    );
+    const release = withAssetPaths(
+      headlessForTests({ readFile: (path) => Bun.file(join(folder, path)).bytes() }, scope),
+      result.published,
+    );
+    for (const platform of [loose, release]) {
+      for (const path of [source, bin, png]) {
+        await expect(Effect.runPromise(platform.fetchBytes(path))).rejects.toThrow(
+          'loadSubpackage("actors")',
+        );
+      }
+      await Effect.runPromise(platform.loadSubpackage("actors"));
+      expect(JSON.parse(await Effect.runPromise(platform.fetchText(source)))).toEqual([bin, png]);
+      expect(await Effect.runPromise(platform.fetchBytes(bin))).toEqual(new Uint8Array([1]));
+      expect(await Effect.runPromise(platform.fetchBytes(png))).toEqual(new Uint8Array(imageBytes));
+    }
+
+    const first = await ctx.build.run("wechat");
+    const parts = first.packageSizes
+      .find((size) => size.package === "actors")!
+      .files.filter((file) => file.asset === source);
+    expect(parts).toHaveLength(3);
+    expect(first.assetChanges.find(({ by }) => by === "bundle")?.bytesAfter).toBe(
+      parts.reduce((size, file) => size + file.bytes, 0),
+    );
+    // WeChat's package reader cannot descend into directories containing dots.
+    for (const { path } of parts) {
+      expect(path).toStartWith("subpackages/actors/");
+      expect(path.slice(0, path.lastIndexOf("/"))).not.toContain(".");
+    }
+    const old = join(first.outDir, parts.find(({ path }) => path.endsWith(".bin"))!.path);
+    const collision = join(project.assetsDir, source + ".parts/2/0.bin");
+    await Bun.write(join(project.assetsDir, source), new Uint8Array([2]));
+    expect(await ctx.assets.read(project, bin)).toBeUndefined();
+    await Bun.write(collision, "conflict");
+    await expect(ctx.build.run("wechat")).rejects.toThrow("duplicate private output");
+    expect(await Bun.file(old).bytes()).toEqual(new Uint8Array([1]));
+    await rm(collision);
+    const second = await ctx.build.run("wechat");
+    expect(await Bun.file(old).exists()).toBeFalse();
+    const replacement = second.packageSizes
+      .find((size) => size.package === "actors")!
+      .files.find((file) => file.asset === source && file.path.endsWith(".bin"))!;
+    expect(await Bun.file(join(second.outDir, replacement.path)).bytes()).toEqual(
+      new Uint8Array([2]),
+    );
+  });
+
   const SUBPACKAGES = { levels: ["levels/*"], boss: ["boss/*"] };
   const assets = async () => ({
     "hero.png": await image(8, 8, RED).png().toBuffer(),
@@ -1351,7 +1443,8 @@ export const glow = defineShader({
   wgsl: "fn effect(uv: vec2<f32>) -> vec4<f32> { return source(uv); }",`;
 
   async function staged(ctx: TestBuildHost, target: Target, out: string) {
-    const { dir, problems, warnings } = await ctx.build.stage(target, join(temp, out));
+    const { dir, modules, problems, warnings } = await ctx.build.stage(target, join(temp, out));
+    expect(modules.some((path) => path.includes("/three/"))).toBeFalse();
     const scripts = [...new Bun.Glob("**/*.js").scanSync(dir)];
     const code = await Promise.all(scripts.map((path) => Bun.file(join(dir, path)).text()));
     return {
@@ -2061,7 +2154,105 @@ test("incremental type generation updates only outputs whose inputs changed, inc
   expect(await Bun.file(join(richRoot, ".takten/tsconfig.json")).exists()).toBe(false);
 });
 
-test("external projects resolve effect and pixi.js to the engine's single canonical copy even with local node_modules", async () => {
+const SPATIAL_GAME = `import { createApp } from "@takten/core";
+import { assetsPlugin } from "@takten/assets";
+import { spritePlugin } from "@takten/sprite";
+import { transformPlugin } from "@takten/transform";
+import { cameraPlugin } from "@takten/camera";
+import { graphics3D } from "@takten/graphics3d";
+import { Effect } from "effect";
+export const inputs = [];
+export const base = options => createApp(options).use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin);
+`;
+
+test("inspection is available headlessly but cannot draw a native spatial client", async () => {
+  const ctx = await newProject(
+    "spatial-inspect",
+    [],
+    {},
+    {},
+    {
+      "scenes/main.scene": JSON.stringify({
+        entities: {
+          parent: { Transform3D: { x: 3 } },
+          child: { parent: "parent", Transform3D: { x: 4 } },
+        },
+      }),
+      "src/authoring.ts":
+        AUTHORING +
+        `
+import { authoring } from "@takten/transform/authoring";
+registry.use(authoring);`,
+      "src/main.ts":
+        SPATIAL_GAME +
+        `
+import { Platform } from "@takten/platform";
+import { headlessRender } from "@takten/render";
+import { onSceneEnter, scenesPlugin } from "@takten/scene/runtime";
+import { GlobalTransform3D } from "@takten/transform";
+export const configure = options => Effect.gen(function* () {
+  const platform = yield* Platform;
+  return base(options).use(scenesPlugin).use(graphics3D()).use(headlessRender({ platform }))
+    .beforeStep("input.sample", app => {
+      let position;
+      onSceneEnter(app, event => {
+        position = app.world.get(event.instance.entities.get("child"), GlobalTransform3D).m03;
+      });
+      return () => {
+        if (position !== 7) throw new Error("incorrect initial headless position " + position);
+      };
+    });
+});`,
+    },
+  );
+  await Effect.runPromise(runHeadless(ctx.host, { steps: 1 }));
+  await expect(ctx.build.stage("native", join(temp, "spatial-native"))).rejects.toThrow(
+    /src\/main\.ts.*graphics3D.*native/,
+  );
+});
+
+test("the configured renderer selects the Three graph in development and web releases", async () => {
+  const entry = (spatial: boolean, backend: string) =>
+    SPATIAL_GAME +
+    `
+import { pixiRender } from "@takten/render-pixi";
+import { Platform } from "@takten/platform";
+export const configure = options => Effect.gen(function* () {
+  const platform = yield* Platform;
+  const builder = base(options);
+  if (${spatial} && platform.name === "web") builder.use(graphics3D());
+  return builder.use(pixiRender({ backend: "${backend}" }));
+});`;
+  const ctx = await newProject(
+    "spatial-graphs",
+    [],
+    {},
+    {},
+    {
+      "src/main.ts": entry(false, "webgl2"),
+    },
+  );
+  const dev = await Effect.runPromise(buildDevPage(ctx.host, ""));
+  expect(dev.modules.some((path) => path.includes("/three/"))).toBeFalse();
+  for (const [target, backend] of [
+    ["cloudflare", "webgl2"],
+    ["web", "webgpu"],
+  ] as const) {
+    await Bun.write(ctx.project.current.entry, entry(true, backend));
+    const staged = await ctx.build.stage(target, join(temp, "spatial-" + backend));
+    expect(staged.problems).toEqual([]);
+    const page = await Effect.runPromise(buildDevPage(ctx.host, ""));
+    for (const { modules } of [staged, page]) {
+      expect(modules.filter((path) => path.endsWith("/three/build/three.core.js"))).toHaveLength(1);
+      expect(modules.some((path) => path.endsWith("/three/build/three.webgpu.js"))).toBe(
+        backend === "webgpu",
+      );
+      expect(modules.join("\n")).not.toMatch(/\/controls\/|gltf-validator|@gltf-transform/);
+    }
+  }
+});
+
+test("external projects resolve effect, pixi.js and Three to the engine's single canonical copy even with local node_modules", async () => {
   const ctx = await newProject(
     "external-singletons",
     [],
@@ -2069,6 +2260,9 @@ test("external projects resolve effect and pixi.js to the engine's single canoni
     {},
     {
       "src/main.ts": `import { Container } from "pixi.js";
+import { Vector3 } from "three";
+import { Pass } from "three/addons/postprocessing/Pass.js";
+export const keepThree = [Vector3, Pass];
 import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { Platform } from "@takten/platform";
@@ -2105,6 +2299,10 @@ export const configure = (options) =>
   await mkdir(join(project.root, "node_modules"), { recursive: true });
   await cp(canonicalEffectDir, join(project.root, "node_modules/effect"), { recursive: true });
   await cp(canonicalPixiDir, join(project.root, "node_modules/pixi.js"), { recursive: true });
+  await Bun.write(
+    join(project.root, "node_modules/three/package.json"),
+    JSON.stringify({ name: "three", exports: { ".": "./absent.js", "./*": "./absent.js" } }),
+  );
   await Bun.write(
     join(project.root, "package.json"),
     JSON.stringify({ name: "external-singletons", type: "module" }),
@@ -2184,6 +2382,9 @@ export const configure = (options) =>
       .map((file) => realpathSync(file));
     expect([...new Set(effectEntries)]).toEqual([canonicalEffect]);
     expect([...new Set(pixiEntries)]).toEqual([canonicalPixi]);
+    const three = bundled.inputs.filter((file) => file.includes("/node_modules/three/"));
+    expect(three.some((file) => file.endsWith("/examples/jsm/postprocessing/Pass.js"))).toBeTrue();
+    expect(new Set(three.map((file) => file.split("/node_modules/three/")[0])).size).toBe(1);
   }
 });
 

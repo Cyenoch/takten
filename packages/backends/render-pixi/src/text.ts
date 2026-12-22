@@ -178,10 +178,13 @@ function createLabelSync(
         ? Math.hypot(render.screenLayerTransform.a, render.screenLayerTransform.b)
         : 1;
       // Drawn once for all views, so the closest one decides how sharp.
+      const views = render.views.filter((v) => v.kind === "2d");
       const zooms = render.layers.defs.map((def) =>
         def.space === "screen"
           ? screenZoom
-          : Math.max(...render.views.map((v) => densityOf(v, def, pixelRatio) / pixelRatio)),
+          : !views.length
+            ? 1
+            : Math.max(...views.map((v) => densityOf(v, def, pixelRatio) / pixelRatio)),
       );
       for (let i = 0, n = q.count(); i < n; i++) {
         const e = q.seek(i);

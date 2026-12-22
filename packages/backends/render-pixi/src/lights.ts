@@ -7,7 +7,7 @@ import {
   type LightBatch,
   type LightGroup,
 } from "@takten/light2d";
-import { qualityRenderProfile, type Layers, type QualityTier, type View } from "@takten/render";
+import { qualityRenderProfile, type Layers, type QualityTier, type View2D } from "@takten/render";
 import {
   BufferImageSource,
   Container,
@@ -107,7 +107,7 @@ export class LightRenderer {
   }
 
   /** Call it before drawing the view: uploads to textures end what is being sent to the GPU. */
-  forView(view: View): LightGroup[] | undefined {
+  forView(view: View2D): LightGroup[] | undefined {
     const groups = this.lighting.forView(view);
     if (groups) this.uploadShadows();
     return groups;

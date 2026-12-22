@@ -102,7 +102,9 @@ export function createSliceSync(context: PixiSyncContext): PixiSync {
   const updateTilings = (alpha: number) => {
     const render = app.get(Render);
     const { width, height } = render.size;
-    const cameras = [...render.views, ...render.targetViews.map(({ view }) => view)];
+    const cameras = [...render.views, ...render.targetViews.map(({ view }) => view)].filter(
+      (v) => v.kind === "2d",
+    );
     const canvas = [
       {
         matrix: render.screenLayerTransform ?? mat2d.identity(),
@@ -120,6 +122,7 @@ export function createSliceSync(context: PixiSyncContext): PixiSync {
       if (!texture || !look) continue;
       const onScreen = render.layers.defs[s.layer]?.space === "screen";
       const views = onScreen ? canvas : drawList.seenBy(e, cameras);
+      if (!views.length) continue;
       const shown = shownRect(views, drawList.squashed.of(e, m));
       const endless = t.width === 0 || t.height === 0;
       const node = nodes.get(entitySlot(e));

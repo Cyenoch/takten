@@ -874,10 +874,12 @@ function Status({
 export function Transport({
   play,
   run,
+  display,
   recording,
 }: {
   play: PlayService;
   run: PlayRun;
+  display: React.ReactNode;
   recording: React.ReactNode;
 }) {
   const editor = useEditor();
@@ -888,7 +890,8 @@ export function Transport({
   const input = useRef<HTMLInputElement>(null);
   const { width } = useSize(host);
   const compact = width > 0 && width < 510;
-  const stacked = width > 0 && width < 780;
+  const stacked = width > 0 && width < 900;
+  const separatePosition = width > 0 && width < 430;
   const narrow = width > 0 && width < 375;
   const time = formatStepTime(step, run.stepRate);
   useEffect(() => {
@@ -913,7 +916,8 @@ export function Transport({
         shared.number,
         styles.row,
         styles.position,
-        width > 0 && width < 458 && styles.compactPosition,
+        compact && !separatePosition && styles.compactPosition,
+        separatePosition && styles.apart,
       )}
     >
       <span data-play-steps="" title={t.play.position}>
@@ -948,7 +952,7 @@ export function Transport({
           {...stylex.props(styles.row, styles.apart, !stacked && styles.grow)}
         >
           <Status state={state} play={play} compact={compact} />
-          {stacked && !narrow && position}
+          {stacked && !separatePosition && position}
           <div {...stylex.props(styles.row)}>
             {!stacked && position}
             {compact && (
@@ -980,10 +984,11 @@ export function Transport({
                 />
               </Menu>
             )}
+            {display}
             {recording}
           </div>
         </div>
-        {narrow && position}
+        {separatePosition && position}
         <div
           data-play-transport=""
           {...stylex.props(

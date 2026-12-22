@@ -16,7 +16,7 @@ import {
   type PlatformHttpResponse,
   wrapPlatformWithSandbox,
 } from "@takten/platform";
-import { Render } from "@takten/render";
+import { Render, viewAt } from "@takten/render";
 import {
   currentScene,
   documentKind,
@@ -57,6 +57,7 @@ import { AppDataFiles } from "../viewport/dataFiles";
 import { assetResolver } from "../viewport/editView";
 import { EntityShapes } from "../viewport/entityShapes";
 import { CLICK_RANGE, selectAt } from "../viewport/select";
+import { SpatialSelection } from "../viewport/spatialPick";
 import type { ShownWorld } from "../viewport/types";
 import { drawGhostTrajectory, type GhostTrajectorySnapshot } from "./ghostTrajectory";
 import {
@@ -698,6 +699,7 @@ export class PlayRun {
   private readonly scope: Scope.Closeable;
   private disposedPromise: Promise<void> | null = null;
   private readonly shapes: EntityShapes;
+  private readonly spatialSelection: SpatialSelection;
   private entities: ReadonlyMap<string, EntityId> = new Map();
   private lastClick: Vec2 | null = null;
   private lastTickMs = nowMs();
@@ -726,12 +728,13 @@ export class PlayRun {
     uiPick?: Store<UiPickState>,
     private prepared?: PreparedImport,
   ) {
+    this.spatialSelection = new SpatialSelection(editor);
     this.uiDebug = uiDebug ?? createUiDebug();
     this.uiPick = uiPick ?? createUiPickStore();
     const pixel = () => {
       const render = this.app.tryGet(Render);
       const [view] = render?.views ?? [];
-      return view ? 1 / Math.hypot(view.matrix.a, view.matrix.b) : 1;
+      return view?.kind === "2d" ? 1 / Math.hypot(view.matrix.a, view.matrix.b) : 1;
     };
     const shown: ShownWorld = {
       editor,
@@ -1550,6 +1553,7 @@ export class PlayRun {
   }
 
   resume(): void {
+    this.spatialSelection.cancel();
     this.lastTickMs = nowMs();
     this.session.resume();
   }
@@ -1614,11 +1618,39 @@ export class PlayRun {
     const render = this.app.tryGet(Render);
     if (!render) return;
     if (from !== null) editor.open(from, { recordHistory: false });
+    this.spatialSelection.cancel();
+    const view = viewAt(render.views, x, y);
+    if (!view) return;
+    if (view.kind === "3d") {
+      this.lastClick = null;
+      void editor.attempt(
+        this.spatialSelection.pick(
+          render.spatial,
+          view,
+          this.app.world,
+          x,
+          y,
+          click.add,
+          (entity) => {
+            if (this.state.state.mode !== "paused") return;
+            for (const [id, current] of this.entities) {
+              if (current === entity && shapes.isEligible(id)) return id;
+            }
+            return undefined;
+          },
+        ),
+      );
+      return;
+    }
     const isSamePlace =
       lastClick !== null && Math.hypot(x - lastClick.x, y - lastClick.y) <= CLICK_RANGE;
     this.lastClick = { x, y };
-    const at = render.screenToWorld(x, y);
-    selectAt({ editor, shapes }, { ...at, ...click, isSamePlace }, editor.ui.state.selection);
+    const at = render.screenToWorld(x, y, view);
+    selectAt(
+      { editor, shapes: shapes.forView(view) },
+      { ...at, ...click, isSamePlace },
+      editor.ui.state.selection,
+    );
     this.session.setGhostWatchedEntities(editor.ui.state.selection);
   }
 
@@ -1632,6 +1664,7 @@ export class PlayRun {
     if (this.editor.running.state.edits === this.edits) {
       this.editor.running.set({ resolved: null, from: null, before: null, edits: null });
     }
+    this.spatialSelection.cancel();
     this.session.dispose();
     this.disposedPromise ??= closeEditorScopeAsync(this.scope);
     return this.disposedPromise;
@@ -1648,6 +1681,7 @@ export class PlayRun {
     if (!render) return;
     this.session.setGhostWatchedEntities(this.editor.ui.state.selection);
     const [view] = render.views;
+    if (view?.kind === "3d") return;
     const pixel = view ? 1 / Math.hypot(view.matrix.a, view.matrix.b) : 1;
     drawGhostTrajectory(render.debug, this.session.ghostTrajectory(), pixel);
     drawPhysicsOverlaps(render.debug, this.session.pausedOverlaps(), pixel);

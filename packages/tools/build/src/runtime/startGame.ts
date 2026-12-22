@@ -220,6 +220,28 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
   );
 });
 
+/** Event-driven hosts can stop the clock while hidden and resume without a time jump. */
+export function startGameLoop(app: App, { name, clock, lifecycle }: PlatformApi) {
+  // SDL delivers focus and quit events only while polling for a requested frame.
+  if (name === "native") return startLoop(app, clock);
+  let stop: (() => void) | undefined;
+  const hide = () => {
+    stop?.();
+    stop = undefined;
+  };
+  const show = () => {
+    stop ??= startLoop(app, clock);
+  };
+  if (!lifecycle.hidden) show();
+  const offHide = lifecycle.onHide(hide);
+  const offShow = lifecycle.onShow(show);
+  return () => {
+    offShow();
+    offHide();
+    hide();
+  };
+}
+
 /** How releases start: the game runs until the page or the mini game is closed. */
 export const startGame = Effect.fn("Game.start")(function* (
   game: GameModule,
@@ -230,6 +252,6 @@ export const startGame = Effect.fn("Game.start")(function* (
   const app = yield* startBehindScreen(start, (on) =>
     createGameApp(game, { ...options, ...on, app: {} }),
   );
-  const stop = startLoop(app, platform.clock);
+  const stop = startGameLoop(app, platform);
   yield* Effect.addFinalizer(() => Effect.sync(stop));
 });

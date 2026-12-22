@@ -228,7 +228,7 @@ const SCHEME = /^[a-z][\w-]*:/;
  * before.
  */
 function sceneAssetsThere(
-  { project, scenes, namedByData, files, configured }: BuildOutput,
+  { project, scenes, namedByData, files, configured, target }: BuildOutput,
   fileKinds: ReadonlySet<string>,
 ): CheckResult[] {
   const entry = configured.entry;
@@ -273,6 +273,10 @@ function sceneAssetsThere(
     { asset: kind, path: name }: AssetValue,
     embedded = false,
   ): string | undefined => {
+    if (kind === "model3d") {
+      if (!configured.graphics3D) return `${name}, which requires graphics3D() for ${target}`;
+      if (!fileKinds.has(kind)) return `${name}, which requires @takten/media/models for ${target}`;
+    }
     if (SCHEME.test(name)) return undefined;
     const path = fileOf(name);
     if (!shipped.has(path)) {

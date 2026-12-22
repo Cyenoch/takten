@@ -23,13 +23,13 @@ test("release-please config, manifest, and publishable package.json versions are
   const result = validateReleaseMetadataSync();
   expect(result.errors).toEqual([]);
   expect(result.ok).toBe(true);
-  expect(result.packageCount).toBe(59);
+  expect(result.packageCount).toBe(60);
 });
 
 test("topological ordering places dependencies before dependents and takten last", () => {
   const ordered = sortTopologically(discoverPublishablePackages());
-  expect(ordered).toHaveLength(59);
   const indexOf = new Map(ordered.map((p, i) => [p.name, i]));
+  expect(indexOf.get("@takten/graphics3d")!).toBeLessThan(indexOf.get("@takten/render-pixi")!);
   expect(indexOf.get("@takten/ecs")!).toBeLessThan(indexOf.get("@takten/core")!);
   expect(indexOf.get("@takten/core")!).toBeLessThan(indexOf.get("@takten/cli")!);
   expect(indexOf.get("@takten/cli")!).toBeLessThan(indexOf.get("takten")!);
@@ -230,7 +230,7 @@ test("parseTrustListJson handles 0, 1, and 2+ concatenated JSON objects from npm
   expect(hasMatchingTrust(multiParsed, { file: "stage.yml", repo: "Cyenoch/takten" })).toBe(false);
 });
 
-test("groupByDependencyWaves partitions all 59 packages into valid parallel topological waves", () => {
+test("groupByDependencyWaves partitions all packages into valid parallel topological waves", () => {
   const ordered = sortTopologically(discoverPublishablePackages());
   const names = new Set(ordered.map((p) => p.name));
   const items = ordered.map((p) => ({
@@ -247,7 +247,7 @@ test("groupByDependencyWaves partitions all 59 packages into valid parallel topo
       waveOf.set(item.name, waveIndex);
     }
   });
-  expect(waveOf.size).toBe(59);
+  expect(waveOf.size).toBe(ordered.length);
 
   for (const item of items) {
     const myWave = waveOf.get(item.name)!;

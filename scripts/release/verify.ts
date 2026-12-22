@@ -1111,7 +1111,8 @@ const runVerify = Effect.fn("release.verify")(function* (argv: readonly string[]
     "@takten/core",
     "@takten/ui",
   ].every((name) => manifestByName.has(name));
-  const runIsolatedCli = manifest.packages.length === 59 && selection === undefined;
+  const runIsolatedCli =
+    selection === undefined && allPackages.every((pkg) => manifestByName.has(pkg.name));
 
   const consumerTasks: Array<
     Effect.Effect<void, unknown, ChildProcessSpawner.ChildProcessSpawner>

@@ -1139,18 +1139,30 @@ export class EditorService {
     this.navigationRecorder = recorder;
   }
 
+  private canPreviewModel(file: string) {
+    if (this.kindOf(file)?.asset !== "model3d" || !this.registry.get("Model3D")) return false;
+    const path = this.assetPathOf(file);
+    return path !== null && this.connection.state.assets.includes(path);
+  }
+
   /** Whether it exists and something can show it. */
   canOpen(file: string): boolean {
     const { documents, data } = this.connection.state;
     return (
       documents.has(file) ||
+      this.canPreviewModel(file) ||
       (data.has(file) &&
         (this.kindOf(file)?.view !== undefined || this.viewInspectorFor(file) !== undefined))
     );
   }
 
   open(file: string, options?: { readonly recordHistory?: boolean }): void {
-    if (documentKind(file) === null && !this.kindOf(file)?.view && !this.viewInspectorFor(file)) {
+    if (
+      documentKind(file) === null &&
+      !this.canPreviewModel(file) &&
+      !this.kindOf(file)?.view &&
+      !this.viewInspectorFor(file)
+    ) {
       throw new Error(`[editor] nothing shows files like ${file}`);
     }
     setUiPreviewWorkspaceActive(false);
@@ -1217,7 +1229,12 @@ export class EditorService {
     path: string,
     options?: { readonly activate?: boolean; readonly recordHistory?: boolean },
   ): void {
-    if (documentKind(path) === null && !this.kindOf(path)?.view && !this.viewInspectorFor(path)) {
+    if (
+      documentKind(path) === null &&
+      !this.canPreviewModel(path) &&
+      !this.kindOf(path)?.view &&
+      !this.viewInspectorFor(path)
+    ) {
       throw new Error(`[editor] nothing shows files like ${path}`);
     }
     if (options?.activate === false) {

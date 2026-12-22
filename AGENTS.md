@@ -41,6 +41,8 @@ bun packages/tools/cli/src/main.ts <cmd>   # Run takten CLI (new / dev / editor 
 
 Dependency versions must be pinned exactly (no `^` or `~`); add new dependencies with `bun add <pkg>@<version> --exact`.
 
+`pixi.js`, `@pixi/3d`, `three` and `@types/three` are exempt from the 24-hour release waiting period. Review their changelogs and pin exact versions for each upgrade.
+
 ## Skills
 
 Project-level skills live in `.agents/skills/` (read directly by Codex and Antigravity), with relative symlinks under `.claude/skills/`, and sources tracked in `skills-lock.json`.

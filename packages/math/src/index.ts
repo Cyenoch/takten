@@ -4,6 +4,8 @@ export * as v2 from "./vec2";
 export type { Vec2 } from "./vec2";
 export * as mat2d from "./mat2d";
 export type { Mat2d } from "./mat2d";
+export * as affine3D from "./affine3d";
+export type { Affine3D, Pose3D, Quaternion, Vec3 } from "./affine3d";
 export { hashString, xxHash32Words } from "./hash";
 export { rectContains, type Rect } from "./rect";
 export { gridOutlines } from "./gridOutline";

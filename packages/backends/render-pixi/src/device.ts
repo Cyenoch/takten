@@ -13,7 +13,13 @@ import {
 
 import { installBlendModes } from "./blend";
 import { adaptToMiniGame, isMiniGame } from "./miniGame";
+import type { SpatialDevice } from "./three/device";
 import { yieldWarmupTask } from "./warmupTask";
+
+declare const ENGINE_GRAPHICS3D: boolean | undefined;
+
+/** The context disappeared inside a draw, before the browser dispatched its loss event. */
+export class WebGLContextLost extends Error {}
 
 interface ParallelShaderCompile {
   readonly COMPLETION_STATUS_KHR: number;
@@ -21,7 +27,7 @@ interface ParallelShaderCompile {
 
 export interface WebGL2Warmup {
   compile(what: Drawable): Promise<void>;
-  reset(): void;
+  contextChange(): void;
   dispose(): void;
 }
 
@@ -34,10 +40,11 @@ export function createWebGL2Warmup(
   renderer: WebGLRenderer,
   gl: WebGL2RenderingContext,
 ): WebGL2Warmup {
-  const parallel =
+  const parallelExtension = () =>
     typeof gl.getExtension === "function"
       ? (gl.getExtension("KHR_parallel_shader_compile") as ParallelShaderCompile | null)
       : null;
+  let parallel = parallelExtension();
 
   let fbo: WebGLFramebuffer | null = null;
   let rb: WebGLRenderbuffer | null = null;
@@ -174,7 +181,9 @@ export function createWebGL2Warmup(
       await yieldWarmupTask();
     }
 
-    if (isUnavailable() || gen !== generation || shaderSys._programDataHash?.[program._key]) {
+    // The restored context cannot delete objects from a prior generation.
+    if (gen !== generation) return;
+    if (isUnavailable() || shaderSys._programDataHash?.[program._key]) {
       gl.deleteProgram?.(prog);
       gl.deleteShader?.(vert);
       gl.deleteShader?.(frag);
@@ -446,12 +455,7 @@ export function createWebGL2Warmup(
     }
   };
 
-  const releaseTargets = (): void => {
-    if (fbo) gl.deleteFramebuffer?.(fbo);
-    if (rb) gl.deleteRenderbuffer?.(rb);
-    if (vao) gl.deleteVertexArray?.(vao);
-    if (vbo) gl.deleteBuffer?.(vbo);
-    if (ubo) gl.deleteBuffer?.(ubo);
+  const forgetTargets = (): void => {
     fbo = null;
     rb = null;
     vao = null;
@@ -463,32 +467,43 @@ export function createWebGL2Warmup(
   return {
     async compile(what: Drawable): Promise<void> {
       const gen = generation;
-      if (isUnavailable() || gen !== generation) return;
-      await parallelLink(what.shader.glProgram, gen);
-      if (isUnavailable() || gen !== generation) return;
-      const prevProg = gl.getParameter?.(gl.CURRENT_PROGRAM) ?? null;
+      if (isUnavailable()) return;
       try {
-        renderer.shader.bind(what.shader, true);
-      } finally {
-        gl.useProgram?.(prevProg);
-        renderer.shader?.resetState?.();
+        await parallelLink(what.shader.glProgram, gen);
+        if (isUnavailable() || gen !== generation) return;
+        const prevProg = gl.getParameter?.(gl.CURRENT_PROGRAM) ?? null;
+        try {
+          renderer.shader.bind(what.shader, true);
+        } finally {
+          gl.useProgram?.(prevProg);
+          renderer.shader?.resetState?.();
+        }
+        drawOneByOne(what);
+      } catch (cause) {
+        // The restored context will compile its own programs.
+        if (!(cause instanceof WebGLContextLost)) throw cause;
       }
-      drawOneByOne(what);
     },
-    reset(): void {
+    contextChange(): void {
       generation++;
-      releaseTargets();
+      forgetTargets();
+      parallel = parallelExtension();
       warmupReady = true;
     },
     dispose(): void {
-      generation++;
       disposed = true;
-      releaseTargets();
+      if (fbo) gl.deleteFramebuffer?.(fbo);
+      if (rb) gl.deleteRenderbuffer?.(rb);
+      if (vao) gl.deleteVertexArray?.(vao);
+      if (vbo) gl.deleteBuffer?.(vbo);
+      if (ubo) gl.deleteBuffer?.(ubo);
+      forgetTargets();
     },
   };
 }
 
 export interface RendererOptions {
+  readonly graphics3D?: boolean;
   readonly platform: Pick<
     Platform,
     "name" | "clock" | "getCanvas" | "createWebGL2" | "webGPU" | "createCanvas" | "watchContext"
@@ -515,6 +530,7 @@ export interface Drawable {
 }
 
 export interface OpenRenderer {
+  readonly spatial?: SpatialDevice;
   readonly renderer: Renderer;
   readonly backend: GpuBackend;
   readonly readsAstc: boolean;
@@ -549,11 +565,16 @@ export const openWebGL2 = (options: RendererOptions): Effect.Effect<OpenRenderer
     GlProgram.defaultOptions.preferredFragmentPrecision = "highp";
     // The platform knows why a device cannot draw. The attributes are those Pixi would ask for.
     const { platform } = options;
+    let three: typeof import("./three/deviceGL") | undefined;
+    if ((typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) && options.graphics3D) {
+      three = yield* Effect.promise(() => import("./three/deviceGL"));
+    }
     const context = yield* Effect.try({
       try: () =>
         platform.createWebGL2({
           alpha: false,
           antialias: options.antialias,
+          depth: true,
           premultipliedAlpha: true,
           stencil: true,
         }),
@@ -565,19 +586,32 @@ export const openWebGL2 = (options: RendererOptions): Effect.Effect<OpenRenderer
     if (isMiniGame(platform.name)) adaptToMiniGame(platform, platform.getCanvas(), context);
     const readsAstc = context.getExtension("WEBGL_compressed_texture_astc") != null;
     const renderer = new WebGLRenderer();
-    yield* Effect.promise(() =>
-      renderer.init({ ...commonOptions(options), context, preferWebGLVersion: 2 }),
-    ).pipe(
-      Effect.onInterrupt(() =>
+    const spatial = three?.openSpatialGL(renderer, platform, context, options.antialias);
+    const warmup = yield* Effect.gen(function* () {
+      yield* Effect.uninterruptible(
+        Effect.promise(() =>
+          renderer.init({ ...commonOptions(options), context, preferWebGLVersion: 2 }),
+        ),
+      );
+      installBlendModes(renderer);
+      const warmup = createWebGL2Warmup(renderer, context);
+      renderer.runners.contextChange?.add(warmup);
+      renderer.runners.destroy?.add({ destroy: () => warmup.dispose() });
+      return warmup;
+    }).pipe(
+      Effect.onError(() =>
         Effect.sync(() => {
-          renderer.context.extensions.loseContext = null as unknown as WEBGL_lose_context;
+          spatial?.dispose();
+          if (renderer.context) delete renderer.context.extensions.loseContext;
           renderer.destroy({ removeView: false });
         }),
       ),
     );
-    installBlendModes(renderer);
-    const warmup = createWebGL2Warmup(renderer, context);
-    renderer.runners.contextChange?.add({ contextChange: () => warmup.reset() });
-    renderer.runners.destroy?.add({ destroy: () => warmup.dispose() });
-    return { renderer, backend: "webgl2", readsAstc, compile: (what) => warmup.compile(what) };
+    return {
+      renderer,
+      backend: "webgl2",
+      readsAstc,
+      compile: (what) => warmup.compile(what),
+      ...(spatial && { spatial }),
+    };
   });

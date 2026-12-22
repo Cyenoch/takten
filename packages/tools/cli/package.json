@@ -32,6 +32,7 @@
     "@takten/editor": "workspace:*",
     "@takten/input": "workspace:*",
     "@takten/log": "workspace:*",
+    "@takten/math": "workspace:*",
     "@takten/media": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
     "@takten/physics2d-rapier": "workspace:*",

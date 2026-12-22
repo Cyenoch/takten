@@ -64,6 +64,23 @@ app.get(Visibility).onChange(({ entity, visible }) => setWaterfallSound(entity, 
 
 Use `local.raiseShake(trauma, camera?)` to maintain a minimum trauma level across repeated hits. `local.shake` adds trauma. `local.setMotion(camera, { maxTrauma: 0.45, clock: "real" })` caps trauma and lets local follow, framing, and shake continue during a hold. Without an override, the cap is 1 and motion uses scaled time. Pass `null` to reset the options.
 
+## Spatial and mixed views
+
+Install `graphics3D()` after the camera, sprite, asset and transform plugins, before the renderer. It adds `transform3D()` and `camera3D()`. Use `graphics3D({ storage: "presentation" })` for cameras and models that live only in `app.presentation`.
+
+```ts
+const eye = world.spawn();
+addTransform3D(world, eye, { z: 5 });
+world.add(eye, Camera3D, { projection: "perspective", fovY: Math.PI / 3, near: 0.1, far: 100 });
+app.get(LocalCamera).setSeat(eye, 0);
+```
+
+The camera looks along local −Z with +Y up. Its sampled world pose must be rigid, including all inherited transforms. Scale must be within 1e−9 of one on each axis. Use a vertical angle in radians between 0 and π, or `{ projection: "orthographic", height: 3.6 }` for a full vertical span in world units. Both modes require finite `0 < near < far`.
+
+Both camera kinds use the same viewport fractions, `applySplitScreenLayout`, layer mask, `active`, `order` and `LocalCamera.show`. Follow, shake, parallax and camera blends use planar views. Bind a camera to a player with `setSeat(camera, index)` and share it again with `setSeat(camera, null)`. For presentation cameras use `app.get(LocalCamera).presentation`.
+
+Canvas cameras draw in ascending order and then by entity slot. Active presentation views take priority over game views. The first canvas view is primary, with a full-canvas 2D fallback. Cameras with `RenderTarget2D` in either World draw to textures first, including when another camera is selected locally. For equal order and slot, the game target precedes the presentation target. Look up effects through `worldOfCamera(view, app.world)`.
+
 ## Visual-angle shake
 
 Set `local.visualShake` to author positional shake and the corner displacement caused by roll in visual degrees. Keep `CameraShake` on the camera and call `local.shake(trauma)` as before. Use `kickDegrees(dx, dy, camera?)` for directional impulses measured in visual degrees along the world axes.

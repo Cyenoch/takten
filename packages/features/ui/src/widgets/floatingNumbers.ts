@@ -1,4 +1,4 @@
-import type { View } from "@takten/render";
+import { requireView2D, type View2D } from "@takten/render";
 import { easings } from "@takten/tween";
 
 import { bindBox, type BoxProps } from "../box";
@@ -186,7 +186,7 @@ export class FloatingNumbers<K extends string = never> {
   }
 
   /** @internal Once per frame. */
-  update(dt: number, view: View): void {
+  update(dt: number, view: View2D): void {
     const node = this.node as UiNode;
     const { scale } = node.ui.viewport.peek();
     const { a, b, c, d, tx, ty } = view.matrix;
@@ -319,7 +319,7 @@ export class FloatingNumbers<K extends string = never> {
 
 export interface FloatingNumberLayerProps extends BoxProps {
   /** One of `render.views`. Default: the main one. */
-  readonly view?: () => View;
+  readonly view?: () => View2D;
 }
 
 /** Shows a pool of numbers. Mount it once with `safeArea: false`, above the game and below the rest of the interface. */
@@ -335,6 +335,8 @@ export function FloatingNumberLayer<K extends string>(
   onCleanup(() => numbers.detach());
   let dt = 0;
   onCleanup(ui.onFrame((seconds) => void (dt = seconds)));
-  onCleanup(ui.onPlace(() => numbers.update(dt, view?.() ?? ui.services.mainView())));
+  onCleanup(
+    ui.onPlace(() => numbers.update(dt, view?.() ?? requireView2D(ui.services.mainView()))),
+  );
   return node;
 }

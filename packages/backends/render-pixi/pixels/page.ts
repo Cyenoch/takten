@@ -13,6 +13,10 @@ import { PIXEL_CAMERA_SUITES, pixelCameraCost } from "./pixelCameraChecks";
 import { PROCGEN_SUITES } from "./procgenChecks";
 import { RELEASE_SUITES } from "./releaseChecks";
 import { check, results, shots } from "./report";
+import { SPATIAL_SCENE_SUITES } from "./spatialSceneChecks";
+import { SPATIAL_PICK_SUITES } from "./spatialPickChecks";
+import { SPATIAL_MODEL_PICK_SUITES } from "./spatialModelPickChecks";
+import { SPATIAL_COMPOSITION_SUITES } from "./spatialCompositionChecks";
 import { STATS_SUITES } from "./statsChecks";
 import { UI_SUITES } from "./uiChecks";
 import { batching, firstUses, gpuWork, WORK_SUITES } from "./workChecks";
@@ -58,6 +62,10 @@ const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...ASTC_SUITES,
   ...STATS_SUITES,
   ...DEVICE_SUITES,
+  ...SPATIAL_SCENE_SUITES,
+  ...SPATIAL_PICK_SUITES,
+  ...SPATIAL_MODEL_PICK_SUITES,
+  ...SPATIAL_COMPOSITION_SUITES,
   ...ORDER_SUITES,
   ...NORMAL_SUITES,
   ...GROUP_SUITES,

@@ -6,6 +6,7 @@ import { logger } from "@takten/log";
 import { mat2d, type Mat2d, type Rect, type Vec2 } from "@takten/math";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { FRAME_ORDER, Render, type DebugDraw, type RenderApi, type View2D } from "@takten/render";
+import { PixiRender } from "@takten/render-pixi";
 import { UiApi } from "@takten/ui";
 import {
   compileChanges,
@@ -52,6 +53,7 @@ import { lightsOff } from "./lighting";
 import { Nudge } from "./nudge";
 import { bindViewportResizeRedraw } from "./resizeSync";
 import { CLICK_RANGE, entitiesAt, holds, selectGesture } from "./select";
+import type { SpatialView } from "./spatialView";
 import type {
   Gesture,
   ValueTag,
@@ -62,6 +64,7 @@ import type {
   ViewportTool,
 } from "./types";
 
+declare const ENGINE_GRAPHICS3D: boolean;
 const log = logger("editor");
 
 const isMac = /Mac|iP(?:hone|ad|od)/.test(navigator.platform);
@@ -164,6 +167,14 @@ export class EditView implements Viewport {
   /** What was clicked last, in pixels of the canvas. Another click there takes what is below it. */
   lastClick: Vec2 | null = null;
   private render!: RenderApi;
+  spatial?: SpatialView;
+  get planar() {
+    return this.spatial?.planar ?? true;
+  }
+  authorable(entity: EntityId) {
+    const id = this.entityToDocId.get(entity);
+    return id && this.shapes.isEligible(id) ? id : undefined;
+  }
   /** The world as the game's own startup leaves it. */
   private empty!: Uint8Array;
   private instance: SceneInstance | null = null;
@@ -322,6 +333,16 @@ export class EditView implements Viewport {
         );
         log.configure();
         view = new EditView(options, app, scope, dataFiles);
+        const render = app.get(Render);
+        if (
+          (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) &&
+          render instanceof PixiRender &&
+          render.spatial.kind === "rendered"
+        ) {
+          const { SpatialView } = yield* Effect.promise(() => import("./spatialView"));
+          const opened = view;
+          view.spatial = new SpatialView(opened, render, container, () => opened.markDirty(false));
+        }
         view.start(platform);
         if (openingHidden) {
           view.firstFrame = view.firstFrame.finally(() =>
@@ -416,6 +437,7 @@ export class EditView implements Viewport {
 
   /** Moves the view to the selection, or to everything if nothing is selected. */
   frameSelection(): void {
+    if (this.spatial && !this.planar) return this.spatial.frame(this.editor.ui.state.selection);
     const visibleSelected = this.editor.ui.state.selection.filter(
       (id) => this.instance?.entities.has(id) && this.shapes.isVisible(id),
     );
@@ -464,7 +486,7 @@ export class EditView implements Viewport {
   }
 
   private uncover(): void {
-    if (this.stop.signal.aborted) return;
+    if (this.stop.signal.aborted || !this.planar) return;
     const points = this.selection.flatMap((id) => this.shapes.extent(id));
     if (points.length === 0) return;
     const object = around(points.map(({ x, y }) => this.render.worldToScreen(x, y)));
@@ -488,6 +510,8 @@ export class EditView implements Viewport {
     // Bring the scene into view before measuring the parts visible to the renderer.
     if (fit) this.fitDocument();
     const { moves } = this.camera;
+    const spatialMoves = this.spatial?.moves;
+    const planar = this.planar;
     // Failed assets already have diagnostics. Draw what did load.
     if (assets) await runEditorPromise(assets.whenLoaded().pipe(Effect.ignore));
     if (this.stop.signal.aborted) return;
@@ -495,7 +519,13 @@ export class EditView implements Viewport {
       this.markDirty(true);
       this.frame();
       // Bounds come from the renderer's last draw, including the loaded textures.
-      if (fit && this.shown?.file === file && this.camera.moves === moves) {
+      if (
+        fit &&
+        this.shown?.file === file &&
+        this.camera.moves === moves &&
+        this.spatial?.moves === spatialMoves &&
+        this.planar === planar
+      ) {
         this.frameSelection();
         this.markDirty(true);
         this.frame();
@@ -504,6 +534,7 @@ export class EditView implements Viewport {
   }
 
   private fitDocument(): void {
+    if (this.spatial && !this.planar) return this.frameSelection();
     const beforeMoves = this.camera.moves;
     this.frameSelection();
     if (this.camera.moves === beforeMoves) {
@@ -547,6 +578,7 @@ export class EditView implements Viewport {
 
   /** Moves the view to everything there is. */
   frameAll(): void {
+    if (this.spatial && !this.planar) return this.spatial.frame([]);
     const points = [...(this.instance?.entities.keys() ?? [])].flatMap((id) =>
       this.shapes.extent(id),
     );
@@ -561,6 +593,7 @@ export class EditView implements Viewport {
    * what is there already, or the next one if that layer has an order of its own.
    */
   layerAbove({ x, y }: Vec2): string | null {
+    if (!this.planar) return null;
     const { defs } = this.render.layers;
     const at = this.shapes.frontLayerAt(x, y);
     const below = defs[at ?? 0];
@@ -577,13 +610,14 @@ export class EditView implements Viewport {
 
   /** Takes back what the pointer is doing. False if it was doing nothing. */
   cancelGesture(): boolean {
+    const spatial = this.spatial?.cancel() ?? false;
     const { gesture } = this;
     this.gesture = null;
     this.values.set({ shown: null, dragging: false });
     clearDragHud(this);
     this.container.style.cursor = "";
     gesture?.cancel();
-    return this.nudge.cancel() || gesture !== null;
+    return this.nudge.cancel() || gesture !== null || spatial;
   }
 
   /** Layered Escape: cancels active gesture/nudge, else returns non-`select` tool to `select`. */
@@ -597,6 +631,7 @@ export class EditView implements Viewport {
 
   /** False while a viewport drag is active or after a right-button drag past `CLICK_RANGE`. */
   canOpenContextMenu(at: { readonly clientX: number; readonly clientY: number }): boolean {
+    if (!this.planar) return false;
     const right = this.rightPressed;
     this.rightPressed = null;
     if (this.gesture !== null) return false;
@@ -651,6 +686,7 @@ export class EditView implements Viewport {
   dispose(): void {
     this.cancelGesture();
     this.nudge.cancel();
+    this.spatial?.dispose();
     this.revealing.cancel();
     this.stop.abort();
     cancelAnimationFrame(this.frameRequest);
@@ -766,6 +802,7 @@ export class EditView implements Viewport {
       }),
       editor.marks.subscribe(redraw),
       editor.running.subscribe(() => {
+        this.spatial?.running();
         if (this.gesture !== null && editor.running.state.resolved !== null) {
           this.cancelGesture();
         }
@@ -797,6 +834,7 @@ export class EditView implements Viewport {
       this.sync();
       if (!this.shouldDraw()) return;
       this.dirty = false;
+      this.spatial?.syncGesture();
       this.app.frame(0);
       this.problem.set({ frame: null });
       const fit = this.toFrame;
@@ -805,7 +843,8 @@ export class EditView implements Viewport {
       else if (fit) void this.frameFirst(true);
     } catch (error) {
       // It is the same in every frame until something changes.
-      const frame = error instanceof Error ? error.message : String(error);
+      const frame =
+        this.spatial?.modelProblem() ?? (error instanceof Error ? error.message : String(error));
       if (frame === this.problem.state.frame) return;
       this.problem.set({ frame });
       log.error("{error}", { error });
@@ -824,14 +863,31 @@ export class EditView implements Viewport {
     // Its values can be from a data file.
     const samePose = shown?.pose === pose && (!pose || shown?.data === data);
     if (sameDocument && samePose) return;
+    this.spatial?.cancel();
     this.shown = { documents, file, lighting, pose, data };
     this.leavePose(sameDocument && pose !== null);
     if (!sameFile) {
+      if (shown?.file) this.spatial?.remember(shown.file);
       this.cancelGesture();
       this.clear();
     }
     if (file === null || !documents.has(file)) {
-      this.clear();
+      if (sameFile && this.spatial?.settings.state.mode === "model") return;
+      if (sameFile) this.clear();
+      if (file && this.spatial && this.editor.kindOf(file)?.asset === "model3d") {
+        const path = this.editor.assetPathOf(file);
+        if (path !== null) {
+          this.spatial.openModel(path);
+          this.watchAssets();
+          this.toFrame = this.spatial.open(file, "model");
+        }
+      } else {
+        this.spatial?.setMode("2d");
+        if (file && this.editor.kindOf(file)?.asset === "model3d") {
+          this.problem.set({ document: `${file} requires graphics3D and a spatial renderer` });
+          return;
+        }
+      }
       this.problem.set({ document: null });
       return;
     }
@@ -847,7 +903,14 @@ export class EditView implements Viewport {
       }
       this.markDirty(!sameDocument);
       this.problem.set({ document: null });
-      if (!sameFile) this.toFrame = !this.camera.open(file);
+      if (!sameFile) {
+        this.toFrame = !this.camera.open(file);
+        if (this.spatial) {
+          const has3D = [...next.entities.values()].some((item) => item.components.Transform3D);
+          const first = this.spatial.open(file, has3D ? "3d" : "2d");
+          if (!this.planar) this.toFrame = first;
+        }
+      }
     } catch (error) {
       this.leavePose(false);
       this.editor.pose.set({ shown: null, values: NO_VALUES });
@@ -924,6 +987,7 @@ export class EditView implements Viewport {
 
   /** Also removes what a document that failed halfway has left, and makes the next one use the same slots. */
   private clear(): void {
+    this.spatial?.closeDocument();
     this.entityToDocId.clear();
     this.app.world.restore(this.empty);
     this.instance = null;
@@ -943,10 +1007,14 @@ export class EditView implements Viewport {
   /** Looks from the edit camera, at the background of the game's main camera. */
   private setView(): void {
     // Still the game's own camera, set just before: the editor's view replaces it below.
-    const [shown] = this.render.views;
+    if (this.spatial?.setView()) {
+      if (this.emptyHintEl) this.emptyHintEl.style.display = "none";
+      return;
+    }
+    const shown = this.render.views.find((v) => v.kind === "2d");
     this.background = shown?.clearColor ?? 0;
     const view = this.camera.view(this.render.size, this.background);
-    this.render.setViews([view]);
+    this.render.setViews([view], this.render.targetViews);
     this.render.setScreenLayersHidden?.(!this.editor.viewport.state.ui);
     // Like the game view in other editors: the screen is laid out at the size the game runs at (see `start`) and
     // shown where the game's camera puts it. Without a camera, the screen's corner is the world's origin.
@@ -1012,6 +1080,7 @@ export class EditView implements Viewport {
   }
 
   private draw(): void {
+    if (!this.planar) return;
     const { debug, size } = this.render;
     const { grid, gridSize } = this.editor.viewport.state;
     this.shapes.look(performance.now());
@@ -1189,6 +1258,7 @@ export class EditView implements Viewport {
     container.addEventListener(
       "pointerdown",
       (event) => {
+        if (!this.planar) return;
         if (event.button === 2) {
           if (!this.gesture) {
             this.rightPressed = { x: event.clientX, y: event.clientY, dragged: false };
@@ -1224,6 +1294,7 @@ export class EditView implements Viewport {
     container.addEventListener(
       "pointermove",
       (event) => {
+        if (!this.planar) return;
         if (
           this.rightPressed &&
           Math.hypot(event.clientX - this.rightPressed.x, event.clientY - this.rightPressed.y) >=
@@ -1250,6 +1321,7 @@ export class EditView implements Viewport {
     container.addEventListener(
       "pointerup",
       (event) => {
+        if (!this.planar) return;
         if (event.button > 1) {
           if (
             event.button === 2 &&
@@ -1276,6 +1348,7 @@ export class EditView implements Viewport {
     container.addEventListener(
       "pointerleave",
       () => {
+        if (!this.planar) return;
         this.over = null;
         if (!this.dropCursorActive) this.syncCursor(null, null);
         for (const interaction of this.interactions()) interaction.leave?.();
@@ -1286,6 +1359,7 @@ export class EditView implements Viewport {
     container.addEventListener(
       "wheel",
       (event) => {
+        if (!this.planar) return;
         event.preventDefault();
         const kind = this.classifyWheel(event, this.getWheelBehavior());
         if (kind === "pan") {
@@ -1309,6 +1383,7 @@ export class EditView implements Viewport {
     container.addEventListener(
       "keydown",
       (event) => {
+        if (!this.planar) return;
         const isOther = event.metaKey || event.ctrlKey || event.altKey || this.gesture !== null;
         // Who paints does not mean to move the map.
         const isPainting = this.tool?.def.when !== undefined;
@@ -1329,6 +1404,7 @@ export class EditView implements Viewport {
     container.addEventListener("blur", onBlur, { signal });
     container.ownerDocument.defaultView?.addEventListener("blur", onBlur, { signal });
     const key = (event: KeyboardEvent) => {
+      if (!this.planar) return;
       if (event.key === "Alt" && !this.gesture && this.last) {
         const nextPointer = { ...this.last, alt: event.type === "keydown" };
         this.last = nextPointer;

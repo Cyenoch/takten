@@ -152,6 +152,13 @@ export function engineKinds(
     { files: ".gradient.json", asset: "gradient", title: files.gradient, icon: GRADIENT },
     { files: ".shader.json", asset: "shader", title: files.shader, icon: "settings" },
     { files: ".shape.json", asset: "shape", title: files.shape, icon: "polygon" },
+    {
+      files: /\.glb$/i,
+      asset: "model3d",
+      title: "3D Model",
+      icon: "mesh",
+      place: (source) => [{ preset: "graphics3d/model", components: { Model3D: { source } } }],
+    },
     { files: ".mesh.json", asset: "mesh", title: files.mesh, icon: "mesh" },
     { files: ".tree.json", asset: "behaviorTree", title: files.behaviorTree, icon: "aiAgent" },
   ];

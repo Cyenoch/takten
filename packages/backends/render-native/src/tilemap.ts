@@ -2,7 +2,7 @@ import { Assets, type AssetsApi } from "@takten/assets";
 import { CurrentApp, Time, type Plugin } from "@takten/core";
 import { entitySlot, Read, type EntityId, type World } from "@takten/ecs";
 import { mat2d, type Rect } from "@takten/math";
-import { BlendMode, Material, Render, type View } from "@takten/render";
+import { BlendMode, Material, Render, type View2D } from "@takten/render";
 import {
   CHUNK_SIZE,
   EMPTY,
@@ -84,7 +84,7 @@ function createWorldTilemapContributor(
           zIndex,
           ySort: 0,
           tie: tieOffset + entitySlot(entity),
-          emit: (batch: NativeBatchBuffer, _render: NativeRender, view: View | undefined) => {
+          emit: (batch: NativeBatchBuffer, _render: NativeRender, view: View2D | undefined) => {
             const { tileset } = layerData;
             const grid = tileset.grid;
             const bounds: Rect = view
@@ -213,7 +213,7 @@ function createWorldTilemapContributor(
 }
 
 export function visibleWorldRect(
-  view: View,
+  view: View2D,
   mA: number,
   mB: number,
   mC: number,

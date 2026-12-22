@@ -8,6 +8,7 @@ import {
   PostShader,
   Render,
   RenderTarget2D,
+  requireView2D,
   screenToWorld,
   worldOfCamera,
 } from "@takten/render";
@@ -29,7 +30,7 @@ test("cameras that are visuals give the views, with their own post effects, and 
   const centres = () =>
     render.views.map((view) => {
       const { x, y, width, height } = view.viewport;
-      const at = screenToWorld(view, x + width / 2, y + height / 2);
+      const at = screenToWorld(requireView2D(view), x + width / 2, y + height / 2);
       return [Math.round(at.x), Math.round(at.y)];
     });
   const camera = (of: typeof world, x: number, view: { x: number; width: number }) => {
@@ -96,7 +97,7 @@ test("what was chosen among the cameras of the game stays theirs when a visual c
   const centreX = () => {
     const [view] = render.views;
     const { x, y, width, height } = view!.viewport;
-    return Math.round(screenToWorld(view!, x + width / 2, y + height / 2).x);
+    return Math.round(screenToWorld(requireView2D(view!), x + width / 2, y + height / 2).x);
   };
   camera(world, 10);
   const second = camera(world, 20);
@@ -141,6 +142,8 @@ test("a visual camera that only draws into a texture leaves the screen to the ca
   app.step();
   app.frame(0);
   const { x, y, width, height } = render.views[0]!.viewport;
-  expect(Math.round(screenToWorld(render.views[0]!, x + width / 2, y + height / 2).x)).toBe(50);
+  expect(
+    Math.round(screenToWorld(requireView2D(render.views[0]!), x + width / 2, y + height / 2).x),
+  ).toBe(50);
   expect(render.targetViews.map((target) => target.texture)).toEqual([5]);
 });

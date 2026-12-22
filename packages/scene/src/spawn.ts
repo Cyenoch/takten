@@ -14,14 +14,17 @@ import {
 } from "@takten/ecs";
 import { Assets } from "@takten/assets";
 import { App } from "@takten/core";
-import { mat2d, type Mat2d } from "@takten/math";
+import { affine3D, mat2d, type Mat2d } from "@takten/math";
 import {
   ChildOf,
   GlobalTransform2D,
   Inherit2D,
   PrevGlobalTransform2D,
+  PrevTransform3D,
   Transform2D,
+  Transform3D,
   inheritedMatrix,
+  refreshTransform3D,
 } from "@takten/transform";
 
 import {
@@ -38,8 +41,22 @@ import {
 import { KeepOnSceneSwitch, Persistent, SceneScoped, SceneState } from "./members";
 import { parentSeenBy } from "@takten/transform";
 
+declare const ENGINE_SPATIAL_SCENE: boolean;
+
 /** Without `scenesPlugin` nothing ever leaves a scene. */
 const marksMembers = (world: World): boolean => world.hasResource(SceneState);
+
+const registered = new WeakMap<World, ReadonlySet<string>>();
+
+/** @internal The component layout is fixed for the lifetime of a World. */
+export function registeredComponents(world: World): ReadonlySet<string> {
+  let names = registered.get(world);
+  if (!names) {
+    names = new Set(Object.keys(world.stats().componentCounts));
+    registered.set(world, names);
+  }
+  return names;
+}
 
 /** Tracks pending queued ownership for entities spawned via `spawnPrefab` before `world.flush()`. */
 interface QueuedOwnershipState {
@@ -225,6 +242,104 @@ const initOf = ((entity, def) => {
   return undefined;
 }) as InitOf;
 
+/** Topmost poses, including those reached through transformless prefab parts. */
+function spatialRoots(entities: readonly CompiledEntity[]): number[] {
+  const roots: number[] = [];
+  for (const [index, entity] of entities.entries()) {
+    if (!initOf(entity, Transform3D)) continue;
+    let at = entity.parent;
+    while (at >= 0 && !initOf(entities[at]!, Transform3D)) at = entities[at]!.parent;
+    if (at < 0) roots.push(index);
+  }
+  return roots;
+}
+
+interface QueuedTransforms {
+  restoreCount: number;
+  readonly planar: boolean;
+  readonly roots: Set<EntityId>;
+  readonly parts: Map<EntityId, { dimension: string; ids: EntityId[] }>;
+}
+
+const queuedTransforms = new WeakMap<World, QueuedTransforms | null>();
+
+/** A second prefab may attach to a part before the first one's blueprint or edges are live. */
+function pendingTransforms(world: World): QueuedTransforms | null {
+  const known = queuedTransforms.get(world);
+  if (known !== undefined) {
+    if (known && (known.restoreCount !== world.restoreCount || !world.commands.pendingCount)) {
+      known.restoreCount = world.restoreCount;
+      known.roots.clear();
+      known.parts.clear();
+    }
+    return known;
+  }
+  const components = registeredComponents(world);
+  if (!components.has(PrevTransform3D.name)) {
+    queuedTransforms.set(world, null);
+    return null;
+  }
+  const state: QueuedTransforms = {
+    restoreCount: world.restoreCount,
+    planar: components.has(Transform2D.name),
+    roots: new Set(),
+    parts: new Map(),
+  };
+  const clear = (_world: World, id: EntityId) => {
+    const branch = state.parts.get(id);
+    if (branch) for (const part of branch.ids) state.parts.delete(part);
+  };
+  if (state.planar) world.onAdd(Transform2D, clear);
+  world.registerHook(PrevTransform3D, {
+    onAdd(w, id) {
+      clear(w, id);
+      if (state.roots.delete(id) && state.restoreCount === w.restoreCount)
+        refreshTransform3D(w, id);
+    },
+  });
+  world.onDestroy((_w, id) => {
+    state.roots.delete(id);
+    state.parts.delete(id);
+  });
+  queuedTransforms.set(world, state);
+  return state;
+}
+
+function queueTransforms(
+  world: World,
+  state: QueuedTransforms,
+  entities: readonly CompiledEntity[],
+  ids: readonly EntityId[],
+): void {
+  if (state.planar) {
+    for (const index of entities.keys()) {
+      let at = index;
+      while (at >= 0) {
+        const ancestor = entities[at]!;
+        const dimension = initOf(ancestor, Transform3D)
+          ? Transform3D.name
+          : initOf(ancestor, Transform2D)
+            ? Transform2D.name
+            : undefined;
+        if (dimension) {
+          const branch = state.parts.get(ids[at]!) ?? { dimension, ids: [] };
+          branch.ids.push(ids[index]!);
+          state.parts.set(ids[at]!, branch);
+          state.parts.set(ids[index]!, branch);
+          break;
+        }
+        at = ancestor.parent;
+      }
+    }
+  }
+  // Queue the initial history after all ChildOf edges, including a parent queued in this flush.
+  for (const index of spatialRoots(entities)) {
+    const root = ids[index]!;
+    state.roots.add(root);
+    world.commands.add(root, PrevTransform3D);
+  }
+}
+
 /** @internal Writes every component; `ids` holds the runtime id of every entity of the scene. */
 export function writeComponents(
   world: World,
@@ -338,6 +453,9 @@ export function spawnScene(
       if (target >= 0) world.relate(ids[index] as EntityId, def, ids[target] as EntityId);
     }
   });
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    for (const root of spatialRoots(scene.entities)) refreshTransform3D(world, ids[root]!);
+  }
   return sceneInstance(
     world,
     scene.file,
@@ -448,7 +566,9 @@ export function preparePrefabSpawn<TShape>(
     prefab.entities.length !== 1 ||
     entity.references.length ||
     entity.relations.length ||
-    initOf(entity, Transform2D)
+    initOf(entity, Transform2D) ||
+    ((typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
+      initOf(entity, Transform3D))
   ) {
     throw new Error(
       `[scene] preparePrefabSpawn(${prefab.file}) requires one transformless entity without authored references or relations. Use spawnPrefab for this prefab.`,
@@ -515,12 +635,22 @@ function spawnCompiledPrefab<TShape>(
   given: Readonly<Record<string, FieldInits>>,
   parent: EntityId | undefined,
   ownership: SceneOwnership,
+  replace?: SceneInstance,
 ): PrefabInstance<Extract<keyof TShape, string>> {
   const { entities, root } = prefab;
+  if (parent !== undefined && !isNullEntity(parent) && !world.isActive(parent)) {
+    throw new Error(`[scene] ${prefab.file}: parent entity ${parent} is not active`);
+  }
+  let pending: QueuedTransforms | null = null;
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    pending = pendingTransforms(world);
+    if (pending) checkPrefabTransforms(world, pending, prefab, given, parent);
+  }
   const matrices = entities.some((entity) => initOf(entity, Transform2D) !== undefined)
     ? prefabMatrices(entities, world, given, parent)
     : undefined;
 
+  if (replace) despawnInstance(replace);
   const trackOwnership = marksMembers(world);
   const member: BlueprintEntry[] =
     trackOwnership && ownership !== "caller"
@@ -559,7 +689,45 @@ function spawnCompiledPrefab<TShape>(
   if (parent !== undefined && !isNullEntity(parent)) {
     world.commands.relate(rootId, ChildOf, parent);
   }
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    if (pending) queueTransforms(world, pending, entities, ids);
+  }
   return new SpawnedPrefab(world, prefab.file, prefab.partIds, ids, rootId);
+}
+
+function checkPrefabTransforms(
+  world: World,
+  pending: QueuedTransforms,
+  prefab: CompiledScene,
+  given: Readonly<Record<string, FieldInits>>,
+  parent: EntityId = NULL_ENTITY,
+): void {
+  let ancestor: string | undefined;
+  for (let at = parent; !isNullEntity(at); at = world.getTarget(at, ChildOf)) {
+    ancestor = pending.parts.get(at)?.dimension;
+    if (pending.planar && world.has(at, Transform2D)) ancestor = Transform2D.name;
+    if (world.has(at, Transform3D)) ancestor = Transform3D.name;
+    if (ancestor) break;
+  }
+  for (const entity of prefab.entities) {
+    const local = initOf(entity, Transform3D);
+    const where = `[scene] ${prefab.file} "${entity.id}"`;
+    if (
+      (local && ancestor === Transform2D.name) ||
+      (ancestor === Transform3D.name && initOf(entity, Transform2D))
+    ) {
+      throw new Error(`${where}: cannot mix Transform2D and Transform3D under parent ${parent}`);
+    }
+    const edits = given[entity.id]?.[Transform3D.name];
+    if (!local || !edits) continue;
+    try {
+      const pose = { qx: 0, qy: 0, qz: 0, qw: 1, ...local, ...edits };
+      if (!Object.values(pose).every(Number.isFinite)) throw new Error("non-finite pose");
+      affine3D.normalizeRotation(pose);
+    } catch (cause) {
+      throw new Error(`${where} Transform3D: ${String(cause)}`, { cause });
+    }
+  }
 }
 
 /**
@@ -704,8 +872,7 @@ export function spawnPrefabPart<TShape>(
     options?.ownership ??
     (parent !== undefined && !isNullEntity(parent) ? parentOwnership(world, parent) : "scene");
 
-  if (options?.replace) despawnInstance(options.replace);
-  return spawnCompiledPrefab(app, branch, given, parent, ownership);
+  return spawnCompiledPrefab(app, branch, given, parent, ownership, options?.replace);
 }
 
 const MATRIX_KEYS = ["a", "b", "c", "d", "tx", "ty"] as const;
@@ -745,10 +912,27 @@ function refreshSubtreeMatrices(
   );
 }
 
-/**
- * @internal Recomputes `GlobalTransform2D` (and optionally resets `PrevGlobalTransform2D`) for the
- * given entities and their `ChildOf` subtrees in parent-before-child order.
- */
+/** Refresh each affected spatial branch once, including reparented organizational groups. */
+export function refreshSpatialTrees(world: World, ids: readonly EntityId[]): void {
+  const changed = new Set(ids);
+  const pending = ids.filter((id) => {
+    for (
+      let at = world.getTarget(id, ChildOf);
+      !isNullEntity(at);
+      at = world.getTarget(at, ChildOf)
+    ) {
+      if (changed.has(at)) return false;
+    }
+    return true;
+  });
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (world.has(id, Transform3D)) refreshTransform3D(world, id);
+    else world.eachSource(id, ChildOf, (child) => pending.push(child));
+  }
+}
+
+/** @internal Recomputes planar transforms in parent-before-child order. */
 export function refreshTransformTrees(
   world: World,
   ids: readonly EntityId[],

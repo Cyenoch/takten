@@ -11,9 +11,10 @@ import {
   LiveInput,
   readInput,
 } from "@takten/input";
+import { affine3D } from "@takten/math";
 import type { GamepadSnapshot, Viewport } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
-import { createCanvasTexture, headlessRender, Render } from "@takten/render";
+import { createCanvasTexture, headlessRender, Render, view3D, viewAt } from "@takten/render";
 import { textPlugin } from "@takten/text";
 
 import {
@@ -894,6 +895,34 @@ describe("hit", () => {
     t.pointer("up", 400, 400);
     t.frames(2);
     expect([t.presses, t.player.shots]).toEqual([{ layer: 0, child: 1 }, 1]);
+  });
+
+  test("UI consumes a button press before the game routes a pointer to a spatial view", () => {
+    const t = layer("ignoreSelf");
+    const render = t.app.get(Render);
+    const spatial = view3D({
+      pose: affine3D.identity(),
+      projection: { kind: "perspective", fovY: Math.PI / 3, near: 1, far: 10 },
+      viewport: { x: 0, y: 0, width: 800, height: 600 },
+      clearColor: 0,
+    });
+    render.setViews([render.views[0]!, spatial]);
+    const routed: string[] = [];
+    const stop = t.input.onEvent((event) => {
+      if (event.type === "pointerdown") {
+        const view = viewAt(render.views, event.x, event.y, 0);
+        if (view) routed.push(view.kind);
+      }
+    });
+    t.click(t.child);
+    t.frames();
+    expect(t.presses.child).toBe(1);
+    expect(routed).toEqual([]);
+    t.pointer("down", 400, 400);
+    t.pointer("up", 400, 400);
+    t.frames();
+    expect(routed).toEqual(["3d"]);
+    stop();
   });
 
   test("a press that a child does not want does not reach a parent with ignoreSelf", () => {

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { affine3D } from "@takten/math";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 
-import { defineLayers, headlessRender, Render, view2D } from "./index";
+import { defineLayers, headlessRender, Render, view2D, view3D } from "./index";
 
 describe("views", () => {
   const view = view2D({
@@ -45,6 +46,25 @@ describe("views", () => {
     render.resize(800, 600, 2);
     expect(render.screenToWorld(400, 300)).toEqual({ x: 0, y: 0 });
     expect(render.screenToWorld(0, 0)).toEqual({ x: -400, y: -300 });
+  });
+
+  test("a 3D primary requires an explicit planar inset for affine conversion", () => {
+    const render = buildTestApp(createApp().use(headlessRender())).get(Render);
+    const main = view3D({
+      pose: { ...affine3D.identity(), m23: 5 },
+      projection: { kind: "perspective", fovY: Math.PI / 3, near: 0.1, far: 100 },
+      viewport: render.views[0]!.viewport,
+      clearColor: 0,
+    });
+    render.setViews([main, view]);
+    expect(() => render.screenToWorld(0, 0)).toThrow(`camera ${main.camera}`);
+    expect(() => render.worldToScreen(0, 0)).toThrow("project3D");
+    const point = render.screenToWorld(500, 200, view);
+    expect(render.worldToScreen(point.x, point.y, view).x).toBeCloseTo(500, 10);
+    expect(() => {
+      // @ts-expect-error A canvas view must be narrowed before affine conversion.
+      render.screenToWorld(0, 0, render.views[0]);
+    }).toThrow("screenRay3D");
   });
 });
 

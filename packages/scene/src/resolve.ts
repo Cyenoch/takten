@@ -1,3 +1,5 @@
+import { affine3D } from "@takten/math";
+
 import {
   changedEntities,
   componentsOf,
@@ -32,6 +34,8 @@ import {
   type ComponentRegistry,
   type FieldType,
 } from "./registry";
+
+declare const ENGINE_SPATIAL_SCENE: boolean;
 
 export type DiagnosticCode =
   /** An instance changes something its prefab does not have (any more). The change is kept in the file. */
@@ -98,6 +102,8 @@ export interface ResolvedDocument {
 
 interface Node {
   layers?: readonly SourceLayer[];
+  spatialOverride?: readonly string[];
+  planarAddition?: readonly string[];
   readonly id: string;
   parent: string | null;
   components: ComponentMap;
@@ -306,7 +312,7 @@ class Resolver implements Memo {
       if (root !== undefined) scope.root = scope.instances.get(root) ?? root;
     }
     this.link(scope, file, scope);
-    this.breakCycles(scope, file);
+    this.checkHierarchy(scope, file);
     this.checkNames(file, doc);
     this.chain.pop();
     return scope;
@@ -435,6 +441,11 @@ class Resolver implements Memo {
       }
       if (!node) continue;
       node.components = components;
+      if (
+        (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
+        overrides[key]?.Transform3D
+      )
+        node.spatialOverride = at;
       if (this.trace)
         node.layers = [
           ...(node.layers ?? []),
@@ -473,6 +484,10 @@ class Resolver implements Memo {
         this.report(file, [...at, name], "shadowed-component", message);
       }
       node.components = { ...node.components, ...components };
+      if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+        if (components.Transform3D) node.spatialOverride = at;
+        if (components.Transform2D) node.planarAddition = at;
+      }
       if (this.trace)
         node.layers = [
           ...(node.layers ?? []),
@@ -527,7 +542,31 @@ class Resolver implements Memo {
     }
   }
 
-  private checkComponents(file: string, { id, components, source }: Node): void {
+  private checkComponents(
+    file: string,
+    { id, components, source, spatialOverride, planarAddition }: Node,
+  ): void {
+    if (
+      (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
+      components.Transform3D
+    ) {
+      const pose = components.Transform3D;
+      const path = [...(spatialOverride ?? source), "Transform3D"];
+      if (components.Transform2D) {
+        const conflict = planarAddition ? [...planarAddition, "Transform2D"] : path;
+        this.report(
+          file,
+          conflict,
+          "invalid-field",
+          `"${id}" cannot have both Transform2D and Transform3D`,
+        );
+      }
+      try {
+        affine3D.normalizeRotation({ qx: 0, qy: 0, qz: 0, qw: 1, ...pose });
+      } catch (cause) {
+        this.report(file, path, "invalid-field", `"${id}": ${String(cause)}`);
+      }
+    }
     for (const [name, fields] of Object.entries(components)) {
       const type = this.registry.get(name);
       if (type?.relation?.optional === false && typeof own(fields, "target") !== "string") {
@@ -548,8 +587,8 @@ class Resolver implements Memo {
     }
   }
 
-  private breakCycles({ nodes }: Scope, file: string): void {
-    const checked = new Set<string>();
+  private checkHierarchy({ nodes }: Scope, file: string): void {
+    const checked = new Map<string, string | null>();
     for (const node of nodes.values()) {
       const trail: string[] = [];
       let at: Node | undefined = node;
@@ -563,9 +602,31 @@ class Resolver implements Memo {
         trail.push(at.id);
         at = at.parent === null ? undefined : nodes.get(at.parent);
       }
-      for (const id of trail) checked.add(id);
+      let dimension = at ? (checked.get(at.id) ?? null) : null;
+      for (const id of trail.reverse()) {
+        const child = nodes.get(id)!;
+        const local = transformKind(child.components);
+        if (local && dimension && local !== dimension) {
+          this.report(
+            file,
+            [...child.source, "parent"],
+            "invalid-field",
+            `"${id}" has ${local} below ${dimension} through "${child.parent}"`,
+          );
+        }
+        dimension = local ?? dimension;
+        checked.set(id, dimension);
+      }
     }
   }
+}
+
+function transformKind(components: ComponentMap): string | null {
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    if (components.Transform3D) return "Transform3D";
+    if (components.Transform2D) return "Transform2D";
+  }
+  return null;
 }
 
 /**
@@ -655,8 +716,8 @@ function updated(
     changed[id] = b;
   }
   const problems = memo.problems.get(file) ?? [];
-  // It belongs to all entities of the cycle, but is reported at one.
-  if (problems.some((d) => d.code === "parent-cycle")) return null;
+  // A cycle or mixed chain can be reported on a different entity from the one that changed.
+  if (problems.some((d) => d.code === "parent-cycle" || d.path.endsWith("/parent"))) return null;
 
   const resolver = new Resolver(documents, memo.registry, memo);
   const scope: Scope = { nodes: new Map(), instances: new Map(), root: null };
@@ -677,6 +738,8 @@ function updated(
   for (const node of scope.nodes.values()) {
     const old = previous.entities.get(node.id);
     if (old?.parent !== node.parent) return null;
+    // A dimension change can invalidate descendants outside the edited entities.
+    if (transformKind(old.components) !== transformKind(node.components)) return null;
     entities.set(node.id, resolvedEntity(node, old));
   }
   // Paths are "/entities/<id>" and deeper.

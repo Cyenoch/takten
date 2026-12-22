@@ -105,6 +105,7 @@ Open the editor URL and press **Play**. Pause the game and scrub the timeline to
 | [Lampwright](examples/lampwright/README.md)     | Carry a flame through a cellar. Watch how walls cast shadows and enemies coordinate attacks. |
 | [Tether](examples/tether/README.md)             | Swing a weight at another player. Play on one keyboard or over the network with rollback.    |
 | [Mapmaker](examples/mapmaker/README.md)         | Press Space to generate another tilemap from a painted sample.                               |
+| [Foxfire](examples/spatial/README.md)           | Chase fireflies with a 3D fox. Replay the hunt or watch the portrait camera.                 |
 | [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                              |
 
 ## Source ownership
@@ -181,6 +182,7 @@ Each capability belongs to one package. Extend its owner when adding behavior. S
 | Built-in UI controls: buttons, dialogs, tooltips, lists, touch controls                                                                                                                                        | `@takten/ui-kit`                                                  |
 | Animation clips, state machines, skeletons, IK                                                                                                                                                                 | `@takten/animation`                                               |
 | Lights, shadows, occluders                                                                                                                                                                                     | `@takten/light2d`                                                 |
+| 3D drawables, surfaces, lights, environments and model playback                                                                                                                                                | `@takten/graphics3d`                                              |
 | Materials, render targets, post-processing settings                                                                                                                                                            | `@takten/render`                                                  |
 | Curves as assets, path following                                                                                                                                                                               | `@takten/path`                                                    |
 | Save slots, settings, save migrations                                                                                                                                                                          | `@takten/save`                                                    |
@@ -229,7 +231,7 @@ packages/
   features/    one package per feature contract (transform, sprite, camera, physics2d, tilemap, tables, i18n, ...)
   backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
   tools/       host, build, session, cli, editor, desktop, media, release, relay, save-server
-examples/      device-check, lampwright, mapmaker, tether
+examples/      device-check, lampwright, mapmaker, spatial, tether
 docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
 openspec/      canonical specifications (specs/) and change proposals (changes/)
 ```

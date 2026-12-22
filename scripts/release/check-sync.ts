@@ -9,9 +9,10 @@ export interface SyncCheckResult {
   readonly packageCount: number;
 }
 
-export function validateReleaseMetadataSync(): SyncCheckResult {
+export function validateReleaseMetadataSync(
+  packages = discoverPublishablePackages(),
+): SyncCheckResult {
   const errors: string[] = [];
-  const packages = discoverPublishablePackages();
   const byRelDir = new Map(packages.map((p) => [p.relDir, p]));
 
   const configPath = join(REPO_ROOT, "release-please-config.json");

@@ -9,6 +9,12 @@ import type {
 import type { Context } from "effect";
 
 import type { AnyAppBuilder, AnyPlugin, App, AppOptions, SystemFactory, SystemInfo } from "./app";
+import type { Capabilities } from "./contract";
+
+interface ServiceSelection {
+  readonly backend: string;
+  readonly capabilities: Capabilities;
+}
 
 /** @internal Build-derived source location of a system factory for dev HMR. */
 export interface SystemSourceMeta {
@@ -83,7 +89,7 @@ export interface PluginBuildBaseline {
   readonly provides: Set<string>;
   readonly priorComponents: Set<string>;
   readonly priorRelations: Set<string>;
-  readonly priorServices: Map<string, string>;
+  readonly priorServices: Map<string, ServiceSelection>;
   observerCount: number;
   startupCount: number;
 }
@@ -389,12 +395,14 @@ export function attachAppSystemHmr(
       },
       has: (name: string) => app.plugins.includes(name),
       hasService: (service: Context.Key<any, any>) => knownServices.has(service.key),
-      serviceBackend: (service: Context.Key<any, any>) => knownServices.get(service.key),
-      override(service: Context.Key<any, any>, spec: { readonly backend: string }) {
+      serviceBackend: (service: Context.Key<any, any>) => knownServices.get(service.key)?.backend,
+      serviceCapabilities: (service: Context.Key<any, any>) =>
+        knownServices.get(service.key)?.capabilities,
+      override(service: Context.Key<any, any>, spec: ServiceSelection) {
         if (!knownServices.has(service.key)) {
           return collector.provide(service, spec as never);
         }
-        knownServices.set(service.key, spec.backend);
+        knownServices.set(service.key, spec);
         collected.provides.add(`override:${service.key}:${spec.backend}`);
         return collector;
       },
@@ -488,8 +496,8 @@ export function attachAppSystemHmr(
         collected.provides.add(`layer:${collected.provides.size}`);
         return collector;
       },
-      provide(service: Context.Key<any, unknown>, spec: { readonly backend: string }) {
-        knownServices.set(service.key, spec.backend);
+      provide(service: Context.Key<any, unknown>, spec: ServiceSelection) {
+        knownServices.set(service.key, spec);
         collected.provides.add(`service:${service.key}:${spec.backend}`);
         return collector;
       },

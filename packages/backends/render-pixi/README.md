@@ -10,7 +10,19 @@ Draws the contract of [`@takten/render`](../../render/README.md) with PixiJS 8 o
 - **A steady frame makes no GPU objects.** On WebGPU the image files of a batch are a bind group, and Pixi numbers them in the order in which they are drawn. Here every file has a place that stays, in a table of as many as a shader can read (`src/textureTables.ts`), and a batch uses any table that has its files. So another order, or fewer of the files, needs no new one. A batch that shows what another camera drew does not use the tables, because WebGPU forbids binding what is being drawn to; there a new order still makes a bind group.
 - **Shaders are compiled ahead** by `render.prepare()`, see below.
 
+## Mixed 2D and 3D frames
+
+Install [graphics3D](../../features/graphics3d/README.md) in the game configuration and select the Pixi renderer. The [Foxfire example](../../../examples/spatial/README.md) uses a screen camera, a transparent portrait and a screen-space HUD. Pixi owns presentation. Three renders the spatial views into linear targets on the same WebGL2 context or WebGPU device. The resolved colors return to the normal Pixi viewport, effects and UI passes. Mixed WebGPU frames submit at the actual boundaries between renderers. The single-submit optimization above applies to planar games.
+
+Call `render.prepare(onProgress)` after loading the scene. The first half of progress covers Pixi. The second half compiles the spatial views and draws small offscreen color, transfer and selection passes. Preparation publishes neither a camera image nor a pick and advances no simulation time. A failed shader reports the backend, camera, pass and driver error through `PlatformError`. Wait for a complete displayed frame before requesting a screenshot.
+
+`render.spatial.pick(view, x, y)` uses the last displayed sample of that camera, including a held texture. A hit carries the owning World and entity. A miss means uncovered pixels. An unavailable result identifies a missing device or picture. A superseded intent, seek, source replacement or invalidated entity makes a result stale. Revalidate at the input boundary before recording gameplay commands. There is at most one active readback and one waiting intent per camera.
+
+The asset registry owns model sources. Instances own their animation state, and displayed samples and outstanding reads retain the resources they need. Replacing a model validates live selectors before publication. Device loss invalidates pictures and pending selections. Recovery recreates device resources from live assets and samples the current pose on the next draw. Closing the application scope releases the displays, scene, transfers and model loader. See the [shared-device checks](spatial-device.md) for measured host coverage.
+
 ## Cost per frame
+
+The render audit estimates resident target bytes across camera outputs, compositor passes and the spatial device. A held camera still owns its output. Its pass and output share one resource key when it refreshes. The target budget includes directional shadow attachments, each filtered environment cube and the shared source cube with all mip levels. Imported image and bone textures count toward scene texture bytes. A converted input shared by materials counts once as a device target.
 
 A scene of 1280 x 720 in which everything moves, on the tier `high`, in WebKit on an Apple M5 Pro with other programs running. CPU is the time of `app.frame`. GPU is the time of the render passes by their timestamps, without the copies in front of them and without what the browser adds. Every number is the mean of three runs of 300 frames (120 for the GPU), old and new code in turn; "before" is the code before instancing and the single submit. `lampwright` was played for 3,000 steps, the same game to the last state hash, two pairs of runs on WebGL2 and one on WebGPU; its CPU time is the whole frame with the game, and the difference is within the noise.
 
@@ -65,7 +77,20 @@ Their hosts have no DOM, so `src/miniGame.ts` gives Pixi a `DOMAdapter` from the
 - **`performance`**, which Pixi's garbage collector reads, is the platform's clock where the host has none. `navigator` is read while Pixi loads and comes from the build.
 - Pixi's own `Text` and `Assets` do not work there. They ask for fonts, files or classes of the browser and throw an error that says so.
 
-`tools/build/src/miniGameStart.test.ts` runs whole builds for both hosts without `document`, `window` and `navigator`. The WebGL2 context in it only answers. **Nothing has run on a WeChat or Douyin client.**
+Spatial builds use WebGL2. They require `WeakRef` and `FinalizationRegistry` at module evaluation. The entry checks for both immediately after the UTF-8 prelude and names the host and feature on failure. Pixi and Three share the canvas and receive the same context events.
+
+[`miniGameStart.test.ts`](../../tools/build/src/miniGameStart.test.ts) runs each release script in Bun's `node:vm` with simulated `wx` and `tt` hosts, with browser globals and runtime code generation disabled. It checks the module graph, the first draw, host image uploads, shader precision, frame cancellation and recovery when a frame sees a live context before the restoration event.
+
+The 3D camera, box and 2D sprite fixture built with Bun 1.5.0 on macOS arm64 and Three 0.188.0 gave these sizes in bytes. Limits come from the build report.
+
+| Target |   game.js | Main package | Main limit | Total limit |
+| ------ | --------: | -----------: | ---------: | ----------: |
+| WeChat | 2,171,637 |    2,172,026 |  4,194,304 |  31,457,280 |
+| Douyin | 2,170,664 |    2,170,983 | 20,971,520 |  20,971,520 |
+
+A separate run loaded a GLB with instanced and animated meshes through the host file and image APIs and observed a model texture upload on both targets. The simulated WebGL2 context records calls.
+
+The official WeChat and Douyin simulators also ran [Foxfire](../../../examples/spatial/README.md) with SDKs 3.18.1 and 4.33.0 respectively. Both displayed the skinned model and portrait and accepted taps on the 3D stone, its projected number and Restart. Mobile GPU precision and performance still need physical-device measurements.
 
 ## Limits
 

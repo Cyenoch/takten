@@ -8,7 +8,7 @@ import {
   type Project,
 } from "@takten/tools-host";
 
-import { checkBundleOwnership, failBundle, NO_BUILD_ID } from "./bundle";
+import { checkBundleOwnership, failBundle, NO_BUILD_ID, type RendererModules } from "./bundle";
 import { engineResolver, generatedModule, toolsEffect } from "./engineResolver";
 import { buildMark } from "./output";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
@@ -620,7 +620,7 @@ export function checkCloudflareLimits(input: CloudflareLimitCheckInput): {
 export interface PackageCloudflareOptions {
   readonly mode: CloudflareMode;
   readonly webAssets?: PublishedAssets;
-  readonly webGPU: boolean;
+  readonly renderer: RendererModules;
   readonly batchModules?: ReadonlyMap<string, string>;
   readonly workerModules?: ReadonlyMap<string, string>;
   readonly provideDocuments?: () => Promise<void>;
@@ -665,7 +665,7 @@ export async function packageCloudflare(
       project,
       publicDir,
       options.webAssets ?? { files: {}, regions: {} },
-      options.webGPU,
+      options.renderer,
       options.batchModules,
     );
     for (const [k, v] of Object.entries(webCode.sourceMaps)) {

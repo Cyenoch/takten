@@ -1,0 +1,8 @@
+{
+  "name": "spatial",
+  "startScene": "scenes/clearing.scene",
+  "plugins": [{ "use": "@takten/media/models" }],
+  "licenses": {
+    "assets": [{ "include": ["Fox.glb"], "file": "licenses/Fox.txt" }]
+  }
+}

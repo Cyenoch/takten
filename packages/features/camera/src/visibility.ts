@@ -82,7 +82,9 @@ export function visibilityFrame(app: App) {
   const p = { x: 0, y: 0 };
 
   /** Compares the area's bounds on screen, so a turned one may count slightly too early. */
-  const shows = ({ matrix, viewport }: View): boolean => {
+  const shows = (view: View): boolean => {
+    if (view.kind !== "2d") return false;
+    const { matrix, viewport } = view;
     mat2d.multiply(toScreen, matrix, m);
     mat2d.transformPoint(p, toScreen, area.x, area.y);
     const halfW = (Math.abs(toScreen.a) * area.width + Math.abs(toScreen.c) * area.height) / 2;

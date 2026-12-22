@@ -1,12 +1,11 @@
 import { CurrentApp, FRAME_ORDER, type Plugin } from "@takten/core";
-import { rectContains } from "@takten/math";
 import {
   listenScoped,
   type PlatformInput,
   type RawInputEvent,
   type Rumble,
 } from "@takten/platform";
-import { Render, type RenderApi } from "@takten/render";
+import { Render, requireView2D, viewAt } from "@takten/render";
 import { Effect, Layer } from "effect";
 
 import type { Actions } from "./actions";
@@ -14,15 +13,6 @@ import { updateHistory } from "./history";
 import { viewOf } from "./layout";
 import { LiveInput, Sampler } from "./live";
 import { historyWords } from "./reader";
-
-/** Through the lowest view there: a half of a split screen, but not an overlay. Outside of all through the main one. */
-function worldAt(render: RenderApi, x: number, y: number) {
-  return render.screenToWorld(
-    x,
-    y,
-    render.views.find((view) => rectContains(view.viewport, x, y)),
-  );
-}
 
 /**
  * Samples the devices into the Arena before every step, in the step hook `input.sample`.
@@ -80,7 +70,11 @@ export function inputPlugin(
             }
             const app = yield* CurrentApp;
             const { devices = platformInput } = platformInput;
-            const toWorld = (x: number, y: number) => worldAt(app.get(Render), x, y);
+            const toWorld = (x: number, y: number, player: number) => {
+              const render = app.get(Render);
+              const view = viewAt(render.views, x, y, player);
+              return view && render.screenToWorld(x, y, requireView2D(view));
+            };
             const sampler = new Sampler(actions, platformInput, options.vibrate, devices, toWorld);
             yield* listenScoped(
               (listener) => devices.onEvent(listener),

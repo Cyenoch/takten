@@ -47,6 +47,24 @@ export interface UiFrameDiagnostic {
 }
 
 export interface RenderFrameDiagnostic {
+  /** Named camera textures remain resident between refreshes, even without a pass. */
+  readonly outputs?: readonly { readonly targetName: string; readonly targetBytes: number }[];
+  /** Spatial draws for this frame and resident scene resources counted once across cameras. */
+  readonly spatial?: {
+    readonly instances: number;
+    readonly geometryBytes: number;
+    readonly textureBytes: number;
+    /** Estimated storage for spatial targets outside the compositor's pass graph. */
+    readonly targetBytes: number;
+    readonly views: readonly {
+      readonly camera: number;
+      readonly world: "game" | "presentation";
+      readonly target?: number;
+      readonly instances: number;
+      readonly draws: number;
+      readonly refreshed: boolean;
+    }[];
+  };
   readonly backend: GpuBackend | "none";
   readonly tier: QualityTier;
   readonly stats: RenderStats;
@@ -120,6 +138,12 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
   let gpuSum = 0;
   let hasGpu = false;
   const targetStats = new Map<string, { bytes: number; aliased: boolean }>();
+  for (const output of diag.outputs ?? []) {
+    targetStats.set(output.targetName, {
+      bytes: finiteNonNegative(output.targetBytes),
+      aliased: false,
+    });
+  }
 
   for (let i = 0; i < diag.passes.length; i++) {
     const pass = diag.passes[i]!;
@@ -138,7 +162,7 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     }
   }
 
-  let totalTargetBytes = 0;
+  let totalTargetBytes = finiteNonNegative(diag.spatial?.targetBytes ?? 0);
   let aliasedTargetBytes = 0;
   for (const entry of targetStats.values()) {
     totalTargetBytes += entry.bytes;

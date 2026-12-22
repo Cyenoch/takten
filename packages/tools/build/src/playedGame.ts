@@ -6,6 +6,7 @@ import { Effect, type Scope } from "effect";
 import sharp from "sharp";
 
 import { buildDevPage } from "./devPage";
+import type { DisplayedFrame } from "./runtime/capturedCameras";
 import type { PlayAnswer, PlayCalls, PlayState, UiClickTarget } from "./runtime/play";
 import type { EntityQuery } from "./runtime/seeEntities";
 import { resolveScreenshotOutPath } from "./screenshotScript";
@@ -39,13 +40,11 @@ export interface ShotOptions {
   readonly frames?: number | undefined;
 }
 
-export interface CapturedShot {
+export interface CapturedShot extends DisplayedFrame {
   /** Relative path passed to `game.shot(...)`. */
   readonly out: string;
   /** Resolved filesystem path written on disk inside `outDir`. */
   readonly path: string;
-  /** Simulation step at capture time. */
-  readonly step: number;
   /** PNG bytes. */
   readonly bytes: Uint8Array;
 }
@@ -171,7 +170,7 @@ export class PlayedGame {
   private constructor(
     private readonly view: Bun.WebView,
     private readonly withSources: (text: string) => Promise<string>,
-    private readonly size: Pick<PlayOptions, "width" | "height">,
+    readonly size: Pick<PlayOptions, "width" | "height">,
     outDir: string | undefined,
   ) {
     this.outDir = resolve(outDir ?? process.cwd());
@@ -251,6 +250,10 @@ export class PlayedGame {
   /** Back to an earlier step, with what the simulation was then. Menus and effects stay as they are. */
   async goTo(step: number): Promise<PlayState> {
     return this.withLog(await this.call<PlayState>("goTo", [step]));
+  }
+
+  pick(...args: Parameters<PlayCalls["pick"]>): ReturnType<PlayCalls["pick"]> {
+    return this.call("pick", args);
   }
 
   entities(query: EntityQuery): Promise<ReturnType<PlayCalls["entities"]>> {
@@ -375,14 +378,13 @@ export class PlayedGame {
       }
       if (frames > 0) await this.frames({}, frames);
     }
-    const bytes = await this.picture();
+    const frame = await this.capture();
     await mkdir(dirname(targetPath), { recursive: true });
-    await Bun.write(targetPath, bytes);
+    await Bun.write(targetPath, frame.bytes);
     const captured: CapturedShot = {
       out: relativeOutPath,
       path: targetPath,
-      step: this.latestState.step,
-      bytes,
+      ...frame,
     };
     this.capturedShots.push(captured);
     return captured;
@@ -390,13 +392,34 @@ export class PlayedGame {
 
   /** A png. */
   async picture(): Promise<Uint8Array> {
-    await this.call("show", []);
-    const picture = await this.view.screenshot();
+    return (await this.capture()).bytes;
+  }
+
+  /** Capture the pixels and their provenance together, before any file or network I/O. */
+  async capture() {
+    const requested = this.latestState;
+    const { png, ...frame } = await this.call<Awaited<ReturnType<PlayCalls["show"]>>>("show", []);
+    if (requested.step !== frame.step || requested.hash !== frame.hash) {
+      throw new Error(
+        `[run] picture unavailable: state changed during capture at step ${requested.step}`,
+      );
+    }
+    const image =
+      png === undefined
+        ? await (await this.view.screenshot()).bytes()
+        : Buffer.from(png.slice("data:image/png;base64,".length), "base64");
     // Displays with more pixels per CSS pixel give a bigger one.
-    return sharp(await picture.bytes())
-      .resize(this.size.width, this.size.height)
-      .png()
-      .toBuffer();
+    const bytes = await sharp(image).resize(this.size.width, this.size.height).png().toBuffer();
+    return { ...frame, bytes };
+  }
+
+  /** Capture a renderer diagnostic, optionally advancing the run by one display frame. */
+  async measure(advance: boolean) {
+    const { cameras, pending, diagnostic, ...state } = await this.call<
+      Awaited<ReturnType<PlayCalls["measure"]>>
+    >("measure", [advance]);
+    await this.withLog(state);
+    return { step: state.step, hash: state.hash, cameras, pending, diagnostic };
   }
 
   private async withLog(state: PlayState): Promise<PlayState> {

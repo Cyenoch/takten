@@ -1,6 +1,6 @@
 import { bool, defineComponent, f32, f64 } from "@takten/ecs";
 import { mat2d, type Mat2d, type Rect } from "@takten/math";
-import { MeshWriter, type MeshData, type TextureSize, type View } from "@takten/render";
+import { MeshWriter, type MeshData, type TextureSize, type View2D } from "@takten/render";
 
 /**
  * Next to a `Sprite`: repeats its texture over an area. An axis with size 0 is endless: it always covers
@@ -86,7 +86,7 @@ export function tilingMesh(
 
 /** Bounds of everything the views show, in the local units of something drawn with `matrix`. */
 export function shownRect(
-  views: readonly Pick<View, "matrix" | "viewport">[],
+  views: readonly Pick<View2D, "matrix" | "viewport">[],
   matrix: Readonly<Mat2d>,
 ): Rect {
   let minX = Infinity;

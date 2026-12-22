@@ -9,6 +9,7 @@ import { bundleCode, webReplayEntry } from "./bundle";
 import { hashCode } from "./codeHash";
 import { withFiles } from "./generatedFiles";
 import { looseFiles } from "./headless";
+import { devRenderer } from "./renderChoice";
 import { resolveBuildServices, type BuildServices } from "./services";
 import { withUrls } from "./web";
 
@@ -43,6 +44,10 @@ export function replayWeb(
       try: () => hashCode(project, new Map(), documents.modules),
       catch: (cause) => cause,
     });
+    const renderer = yield* Effect.tryPromise({
+      try: (signal) => devRenderer(project, assetsService, code.files, documents.modules, signal),
+      catch: (cause) => cause,
+    });
     const hashes = {
       contentHash: documents.contentHashFrom(project.config.startScene, scene),
       codeHash: code.hash,
@@ -54,6 +59,7 @@ export function replayWeb(
         "web-dev",
         webReplayEntry(project, withUrls(published), { hashes, scene, replayAuthoring }),
         {
+          ...renderer,
           files: code.files,
           modules: documents.modules,
           splitting: false,

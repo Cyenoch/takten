@@ -15,6 +15,7 @@ import {
   type ServerTarget,
   type Target,
 } from "@takten/tools-host";
+import { transform } from "esbuild";
 
 import {
   DOCUMENTS,
@@ -223,13 +224,33 @@ export const { run, syncTest, replay, bakeNavigation } = openHeadless(
   }
 }
 
+// Three r188 uses class static blocks in its core. Mini games already lower the entire script.
+const webThree: Bun.BunPlugin = {
+  name: "three-browser-syntax",
+  setup(build) {
+    build.onLoad({ filter: /[/\\]three[/\\]build[/\\]three\.core\.js$/ }, async ({ path }) => {
+      const { code } = await transform(await Bun.file(path).text(), {
+        sourcefile: path,
+        sourcemap: "inline",
+        target: ["safari15.5", "chrome94", "firefox93"],
+      });
+      return { contents: code, loader: "js" };
+    });
+  },
+};
+
 function buildOptions(target: BundleTarget, externalEngine = false): Partial<Bun.BuildConfig> {
   switch (target) {
     case "web":
     case "cloudflare":
-      return { target: "browser", minify: true, splitting: true, plugins: [toolsEffect()] };
+      return {
+        target: "browser",
+        minify: true,
+        splitting: true,
+        plugins: [toolsEffect(), webThree],
+      };
     case "web-dev":
-      return { target: "browser", sourcemap: "inline", plugins: [toolsEffect()] };
+      return { target: "browser", sourcemap: "inline", plugins: [toolsEffect(), webThree] };
     case "headless":
       return { target: "bun", sourcemap: "inline", plugins: [toolsEffect(externalEngine)] };
     case "native":
@@ -242,10 +263,11 @@ function buildOptions(target: BundleTarget, externalEngine = false): Partial<Bun
 
 /** Package specifiers forbidden in `native` desktop builds (browser/DOM/mini-game-only modules). */
 const FORBIDDEN_NATIVE_SPECIFIERS =
-  /^(?:pixi\.js(?:\/.*)?|@takten\/render-pixi(?:\/.*)?|@takten\/audio-webaudio(?:\/.*)?|@takten\/audio-minigame(?:\/.*)?|@takten\/platform\/(?:web|wechat|douyin)|@takten\/platform-services\/(?:wechat|douyin))$/;
+  /^(?:(?:pixi\.js|three)(?:\/.*)?|@takten\/render-pixi(?:\/.*)?|@takten\/audio-webaudio(?:\/.*)?|@takten\/audio-minigame(?:\/.*)?|@takten\/platform\/(?:web|wechat|douyin)|@takten\/platform-services\/(?:wechat|douyin))$/;
 
 const FORBIDDEN_NATIVE_PATH_FRAGMENTS = [
   "/node_modules/pixi.js/",
+  "/node_modules/three/",
   "/packages/backends/render-pixi/",
   "/packages/backends/audio-webaudio/",
   "/packages/backends/audio-minigame/",
@@ -483,7 +505,12 @@ export function checkBundleOwnership(
   }
 }
 
-export interface BundleOptions {
+export interface RendererModules {
+  readonly graphics3D?: boolean;
+  readonly webGPU?: boolean;
+}
+
+export interface BundleOptions extends RendererModules {
   /** `import.meta.env.BUILD_ID`. */
   readonly buildId?: string;
   /** For releases: keeps source maps apart from the code. Other bundles have theirs inside. */
@@ -504,8 +531,6 @@ export interface BundleOptions {
   readonly strictModules?: boolean;
   /** Run before the engine's own. */
   readonly plugins?: readonly Bun.BunPlugin[];
-  /** Whether a web release keeps the code of WebGPU, see `renderChoice`. Mini games never do. */
-  readonly webGPU?: boolean;
   /** False keeps the names and lines of a release, for stacks. */
   readonly minify?: boolean;
   /** Code by the expression that it replaces. */
@@ -638,10 +663,12 @@ export async function bundleCodeEntries(
         (target === "wechat" || target === "douyin") &&
           project.config.openDataContext !== undefined,
       ),
-      // Read by @takten/render-pixi. Bundles for the tools keep WebGPU, which it then loads when it is asked for.
-      ...(release && {
-        ENGINE_WEBGPU: JSON.stringify(platform === "web" && options.webGPU === true),
-      }),
+      // Headless runs load the same scene and timeline data without opening a renderer.
+      ENGINE_SPATIAL_SCENE: JSON.stringify(platform === "headless" || options.graphics3D === true),
+      ENGINE_GRAPHICS3D: JSON.stringify(
+        platform !== "headless" && platform !== "native" && options.graphics3D === true,
+      ),
+      ENGINE_WEBGPU: JSON.stringify(platform === "web" && options.webGPU === true),
       ...options.define,
     },
     metafile: true,
@@ -662,6 +689,8 @@ export async function bundleCodeEntries(
       }),
       platformFiles(dirname(project.entry), platform, options.imports),
       wasm.plugin,
+      // The same spatial web entry also runs under the desktop WebView's strict CSP.
+      ...(platform === "web" && options.graphics3D ? [pixiStaticCode()] : []),
       ...plugins,
       tsxAutoReactivePlugin({
         project,
@@ -1169,9 +1198,11 @@ export async function bundleLoose(
   files: ReadonlyMap<string, Uint8Array>,
   locate: (path: string) => string,
   modules?: ReadonlyMap<string, string>,
+  renderer?: RendererModules,
 ): Promise<Bundle> {
   const bundle = (published: PublishedAssets) =>
     bundleCode(project, target, gameEntry(project, target, published, run), {
+      ...renderer,
       files,
       ...(modules !== undefined && { modules }),
     });
@@ -1191,7 +1222,7 @@ export async function buildIdOf(
   project: Project,
   target: Target,
   sources: readonly string[],
-  webGPU = false,
+  renderer: RendererModules,
   modules?: ReadonlyMap<string, string>,
 ): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256").update(target);
@@ -1199,7 +1230,7 @@ export async function buildIdOf(
     const options = {
       buildId: NO_BUILD_ID,
       splitting: false,
-      webGPU,
+      ...renderer,
       ...(modules !== undefined && { modules }),
     };
     const { entry } = await bundleCode(project, target, source, options);

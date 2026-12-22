@@ -3,12 +3,13 @@ import { join } from "node:path";
 import {
   loadAuthoring,
   withOneAuthoringEffect,
-  type PlayedGame,
+  PlayedGame,
   type ProjectSnapshot,
   type SnapshotReceipt,
 } from "@takten/build";
+import type { Affine3D } from "@takten/math";
 import type { DataRoot } from "@takten/commands";
-import { showsLayer, view2D, worldToScreen } from "@takten/render";
+import { project3D, showsLayer, view2D, view3D, worldToScreen } from "@takten/render";
 import {
   compareKeys,
   isObject,
@@ -20,8 +21,9 @@ import {
 import type { Project, ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
+import { frustumIntersects, spatialPoses, unionBounds3D, type SpatialPose } from "./spatial3d";
 import { withSession } from "./editing";
-import { openSnapshot, type SnapshotSelection } from "./snapshot";
+import { openSnapshot, runReceipt, type SnapshotSelection } from "./snapshot";
 
 export interface WorldRect {
   readonly minX: number;
@@ -92,6 +94,8 @@ export interface PhysicsOverlapsQuery extends SpatialPageOptions {
 }
 
 interface NormalizedEntity {
+  readonly pose?: Affine3D;
+  readonly world?: "game" | "presentation";
   readonly id: string;
   readonly parent: string | null;
   readonly components: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
@@ -137,6 +141,9 @@ interface SpatialContext {
   readonly layerNames: readonly string[];
   readonly entities: readonly NormalizedEntity[];
   readonly byId: ReadonlyMap<string, NormalizedEntity>;
+  readonly spatial: ReadonlyMap<string, SpatialPose>;
+  readonly defaultCamera?: string;
+  readonly surface?: Awaited<ReturnType<PlayedGame["pick"]>>;
   readonly uiTree?: RuntimeUiTreeNode | null;
 }
 
@@ -168,6 +175,10 @@ const LAYER_HOLDING_COMPONENTS = [
   "InstancedMesh2D",
   "Text2D",
   "TileLayer",
+  "Primitive3D",
+  "Model3D",
+  "Billboard3D",
+  "Light3D",
 ] as const;
 
 const UI_LAYER_NAMES = new Set(["ui", "hud", "overlay"]);
@@ -892,6 +903,7 @@ function buildContextFromDocuments(
     layerNames,
     entities,
     byId,
+    spatial: spatialPoses(byId),
   };
 }
 
@@ -899,7 +911,7 @@ export async function buildContextFromRun(
   project: Project,
   registry: ComponentRegistry | null,
   run: PlayedGame,
-  options: { readonly includeUiTree?: boolean } = {},
+  options: { readonly includeUiTree?: boolean; readonly spatial?: boolean } = {},
 ): Promise<SpatialContext> {
   const layerNames = resolveLayerNames(registry);
   const start = project.config.startScene;
@@ -912,22 +924,32 @@ export async function buildContextFromRun(
     return {
       scene,
       source: "run",
-      viewSize: project.config.viewSize ?? DEFAULT_VIEW_SIZE,
+      viewSize: run.size ?? project.config.viewSize ?? DEFAULT_VIEW_SIZE,
       registry,
       layerNames,
       entities: [],
       byId: new Map(),
+      spatial: new Map(),
       uiTree,
     };
   }
-  const { total, entities: raw } = await run.entities({ limit: MAX_LIMIT });
+  // Spatial queries include both Worlds and need the full hierarchy before filtering and paging.
+  const limit = options.spatial && registry?.get("Transform3D") ? 4096 : MAX_LIMIT;
+  const {
+    total,
+    entities: raw,
+    defaultCamera,
+  } = await run.entities({ limit, spatial: options.spatial });
   if (total > raw.length) {
     throw new Error(
       `[query] live run has ${total} entities, exceeding the runtime inspection limit of ${raw.length}; cannot inspect without truncation`,
     );
   }
-  const bySlot = new Map<number, (typeof raw)[number]>();
-  for (const item of raw) bySlot.set(item.entity, item);
+  const byWorld = {
+    game: new Map<number, (typeof raw)[number]>(),
+    presentation: new Map<number, (typeof raw)[number]>(),
+  };
+  for (const item of raw) byWorld[item.world ?? "game"].set(item.entity, item);
 
   const entities: NormalizedEntity[] = [];
   const byId = new Map<string, NormalizedEntity>();
@@ -955,7 +977,8 @@ export async function buildContextFromRun(
           finiteNum(localT?.scaleY, 1),
         );
     const parentSlot = item.relations?.ChildOf?.[0];
-    const parentEnt = parentSlot !== undefined ? bySlot.get(parentSlot) : undefined;
+    const parentEnt =
+      parentSlot !== undefined ? byWorld[item.world ?? "game"].get(parentSlot) : undefined;
     const parent = parentEnt ? (parentEnt.id ?? `entity:${parentEnt.entity}`) : null;
     const { bounds, source } = computeEntityBounds(
       components,
@@ -972,6 +995,8 @@ export async function buildContextFromRun(
     });
     const normalized: NormalizedEntity = {
       id,
+      world: item.world,
+      pose: item.pose,
       parent,
       components,
       matrix,
@@ -990,11 +1015,13 @@ export async function buildContextFromRun(
   return {
     scene,
     source: "run",
-    viewSize: project.config.viewSize ?? DEFAULT_VIEW_SIZE,
+    viewSize: run.size ?? project.config.viewSize ?? DEFAULT_VIEW_SIZE,
     registry,
     layerNames,
     entities,
     byId,
+    spatial: spatialPoses(byId),
+    defaultCamera,
     uiTree: null,
   };
 }
@@ -1003,6 +1030,14 @@ export function loadSpatialContext(
   host: ToolHost,
   options: SnapshotSelection & {
     readonly scene?: string;
+    readonly spatial?: boolean;
+    readonly camera?: string;
+    readonly pickX?: number;
+    readonly pickY?: number;
+    readonly viewportWidth?: number;
+    readonly viewportHeight?: number;
+    readonly step?: number;
+    readonly seed?: number;
     readonly run?: ProjectSnapshot & { readonly game: PlayedGame };
     readonly includeUiTree?: boolean;
   } = {},
@@ -1029,7 +1064,27 @@ export function loadSpatialContext(
           catch: (error) => error,
         }),
       );
-      const game = options.run?.game;
+      let game = options.run?.game;
+      const { step, seed, scene } = options;
+      if (step !== undefined) {
+        const opened = yield* PlayedGame.open(view.host, {
+          ...(project.config.viewSize ?? DEFAULT_VIEW_SIZE),
+          seed,
+          scene,
+        });
+        game = opened.game;
+        if (step > 0) {
+          const state = yield* Effect.tryPromise({
+            try: () => opened.game.frames({}, step),
+            catch: (error) => error,
+          });
+          if (state.step !== step) {
+            return yield* Effect.fail(
+              new Error(`[query] requested step ${step}, reached ${state.step}`),
+            );
+          }
+        }
+      }
       const context = game
         ? yield* Effect.tryPromise({
             try: () => buildContextFromRun(project, authoring.registry, game, options),
@@ -1045,7 +1100,33 @@ export function loadSpatialContext(
               options.scene ?? client.state.startScene,
             ),
           );
-      return { ...context, snapshot: receipt };
+      const snapshot =
+        game && step !== undefined
+          ? { ...runReceipt(receipt, "web-dev", seed), launch: game.state.launch }
+          : receipt;
+      const { pickX, pickY } = options;
+      if (pickX === undefined && pickY === undefined) return { ...context, snapshot };
+      if (!game || pickX === undefined || pickY === undefined) {
+        return yield* Effect.fail(
+          new Error("[query] a surface pick requires a live run and both pixel coordinates"),
+        );
+      }
+      if (options.viewportWidth !== undefined || options.viewportHeight !== undefined) {
+        return yield* Effect.fail(
+          new Error(
+            "[query] a surface pick uses the displayed viewport and cannot override its size",
+          ),
+        );
+      }
+      const selected = pickCamera(context, options.camera);
+      if (selected?.name !== "Camera3D") {
+        return yield* Effect.fail(new Error("[query] a surface pick requires a Camera3D"));
+      }
+      const surface = yield* Effect.tryPromise({
+        try: () => game.pick(selected.entity.id, pickX, pickY),
+        catch: (error) => error,
+      });
+      return { ...context, snapshot, surface };
     }),
   );
 }
@@ -1271,20 +1352,32 @@ export function querySceneBounds(ctx: SpatialContext, query: SceneBoundsQuery) {
       return false;
     }
     if (query.components?.some((c) => !Object.hasOwn(e.components, c))) return false;
-    if (query.within && !rectsOverlap(e.bounds, query.within)) return false;
+    if (query.within) {
+      const bounds = ctx.spatial.get(e.id)?.bounds;
+      if (bounds === null || !rectsOverlap(bounds ?? e.bounds, query.within)) return false;
+    }
     return true;
   });
 
-  const sceneBounds = unionRects(matched.map((e) => e.bounds));
-  const rows = matched.map((e) => ({
-    id: e.id,
-    parent: e.parent,
-    layer: e.layer,
-    x: e.worldX,
-    y: e.worldY,
-    bounds: e.bounds,
-    source: e.boundsSource,
-  }));
+  const planar = matched.filter((e) => !ctx.spatial.has(e.id));
+  const sceneBounds = unionRects(planar.map((e) => e.bounds));
+  const boxes = matched.flatMap((e) => ctx.spatial.get(e.id)?.bounds ?? []);
+  const rows = matched.map((e) => {
+    const pose = ctx.spatial.get(e.id);
+    const common = { id: e.id, parent: e.parent, layer: e.layer };
+    if (pose) {
+      return {
+        ...common,
+        ...(e.world && { world: e.world }),
+        x: pose.matrix.m03,
+        y: pose.matrix.m13,
+        z: pose.matrix.m23,
+        bounds3D: pose.bounds,
+        source: pose.source,
+      };
+    }
+    return { ...common, x: e.worldX, y: e.worldY, bounds: e.bounds, source: e.boundsSource };
+  });
   const page = paginate(rows, query.limit, query.cursor);
   const projected = projectFields(page.items, query.fields);
   return {
@@ -1294,6 +1387,7 @@ export function querySceneBounds(ctx: SpatialContext, query: SceneBoundsQuery) {
     revision: ctx.snapshot?.revision,
     viewSize: ctx.viewSize,
     sceneBounds,
+    ...(ctx.spatial.size && { sceneBounds3D: unionBounds3D(boxes) }),
     total: page.total,
     limit: page.limit,
     nextCursor: page.nextCursor,
@@ -1301,30 +1395,73 @@ export function querySceneBounds(ctx: SpatialContext, query: SceneBoundsQuery) {
   };
 }
 
-function pickCamera(
-  ctx: SpatialContext,
-  cameraId: string | undefined,
-): { entity: NormalizedEntity | null; comp: Readonly<Record<string, unknown>> | null } {
-  if (cameraId !== undefined) {
-    const found = ctx.byId.get(cameraId);
-    const cam = found ? own(found.components, "Camera2D") : undefined;
-    if (!found || !cam) {
-      throw new Error(`[query] camera "${cameraId}" was not found or has no Camera2D component`);
+function pickCamera(ctx: SpatialContext, cameraId = ctx.defaultCamera) {
+  const cameras = ctx.entities.flatMap((entity) => {
+    const name = entity.components.Camera3D ? "Camera3D" : "Camera2D";
+    const comp = own(entity.components, name);
+    if (!comp) return [];
+    if (cameraId !== undefined) {
+      if (cameraId !== entity.id) return [];
+    } else if (
+      entity.components.RenderTarget2D ||
+      !boolField(comp, ctx.registry, name, "active", true)
+    ) {
+      return [];
     }
-    return { entity: found, comp: cam };
+    return [{ entity, comp, name, order: numField(comp, ctx.registry, name, "order", 0) }];
+  });
+  if (cameraId !== undefined && !cameras.length) {
+    throw new Error(
+      `[query] camera "${cameraId}" was not found or has no Camera2D or Camera3D component`,
+    );
   }
-  const cameras = ctx.entities
-    .map((entity) => ({ entity, comp: own(entity.components, "Camera2D") }))
-    .filter(
-      (item): item is { entity: NormalizedEntity; comp: Readonly<Record<string, unknown>> } =>
-        item.comp !== undefined && boolField(item.comp, ctx.registry, "Camera2D", "active", true),
-    )
-    .sort((a, b) => {
-      const oa = numField(a.comp, ctx.registry, "Camera2D", "order", 0);
-      const ob = numField(b.comp, ctx.registry, "Camera2D", "order", 0);
-      return oa - ob || compareKeys(a.entity.id, b.entity.id);
+  return cameras.sort((a, b) => a.order - b.order || compareKeys(a.entity.id, b.entity.id))[0];
+}
+
+function spatialVisibility(
+  ctx: SpatialContext,
+  camera: NormalizedEntity,
+  viewport: { x: number; y: number; width: number; height: number },
+  includeInvisible?: boolean,
+) {
+  const pose = ctx.spatial.get(camera.id);
+  if (!pose) throw new Error(`[query] camera "${camera.id}" needs Transform3D`);
+  const cam = camera.components.Camera3D!;
+  const number = (key: string, fallback: number) =>
+    numField(cam, ctx.registry, "Camera3D", key, fallback);
+  const near = number("near", 0.1);
+  const far = number("far", 1000);
+  const view = view3D({
+    pose: pose.matrix,
+    viewport,
+    clearColor: 0,
+    layerMask: resolveFlagsMask(cam.layerMask, ctx.registry, "Camera3D", "layerMask", 0xffffffff),
+    projection:
+      cam.projection === "orthographic"
+        ? { kind: "orthographic", height: number("height", 10), near, far }
+        : { kind: "perspective", fovY: number("fovY", Math.PI / 3), near, far },
+  });
+  const intersects = frustumIntersects(view);
+  const rows: Record<string, unknown>[] = [];
+  for (const entity of ctx.entities) {
+    const spatial = ctx.spatial.get(entity.id);
+    if (!spatial || spatial.source === "Transform3D") continue;
+    if (!includeInvisible && (!entity.visible || !showsLayer(view, entity.layerIndex))) continue;
+    if (spatial.bounds && !intersects(spatial.bounds)) continue;
+    const { m03: x, m13: y, m23: z } = spatial.matrix;
+    rows.push({
+      id: entity.id,
+      ...(entity.world && { world: entity.world }),
+      layer: entity.layer,
+      worldX: x,
+      worldY: y,
+      worldZ: z,
+      bounds3D: spatial.bounds,
+      projection: project3D(view, { x, y, z }),
+      evidence: spatial.bounds ? "frustum-candidate" : "unknown-bounds",
     });
-  return cameras[0] ?? { entity: null, comp: null };
+  }
+  return { rows, projection: view.projection };
 }
 
 export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVisibleQuery) {
@@ -1344,16 +1481,53 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
     width: query.viewportWidth ?? ctx.viewSize.width,
     height: query.viewportHeight ?? ctx.viewSize.height,
   };
-  const { entity: camEntity, comp: cam } = pickCamera(ctx, query.camera);
-  const vpX = cam ? numField(cam, ctx.registry, "Camera2D", "viewportX", 0) * size.width : 0;
-  const vpY = cam ? numField(cam, ctx.registry, "Camera2D", "viewportY", 0) * size.height : 0;
-  const vpW = cam
-    ? numField(cam, ctx.registry, "Camera2D", "viewportWidth", 1) * size.width
+  const selected = pickCamera(ctx, query.camera);
+  const camEntity = selected?.entity;
+  const cam = selected?.comp;
+  const target = camEntity?.components.RenderTarget2D;
+  const width = target
+    ? numField(target, ctx.registry, "RenderTarget2D", "width", 256)
     : size.width;
-  const vpH = cam
-    ? numField(cam, ctx.registry, "Camera2D", "viewportHeight", 1) * size.height
+  const height = target
+    ? numField(target, ctx.registry, "RenderTarget2D", "height", 256)
     : size.height;
+  const fraction = (key: string, fallback: number) =>
+    selected ? numField(cam, ctx.registry, selected.name, key, fallback) : fallback;
+  const vpX = fraction("viewportX", 0) * width;
+  const vpY = fraction("viewportY", 0) * height;
+  const vpW = fraction("viewportWidth", 1) * width;
+  const vpH = fraction("viewportHeight", 1) * height;
   const viewport = { x: vpX, y: vpY, width: vpW, height: vpH };
+  const result = (rows: Record<string, unknown>[]) => {
+    const page = paginate(rows, query.limit, query.cursor);
+    return {
+      scene: ctx.scene,
+      source: ctx.source,
+      snapshot: ctx.snapshot,
+      revision: ctx.snapshot?.revision,
+      camera: camEntity?.id ?? null,
+      defaultView: !camEntity,
+      viewport,
+      total: page.total,
+      limit: page.limit,
+      nextCursor: page.nextCursor,
+      entities: projectFields(page.items, query.fields),
+    };
+  };
+  if (selected?.name === "Camera3D") {
+    const { rows, projection } = spatialVisibility(
+      ctx,
+      selected.entity,
+      viewport,
+      query.includeInvisible,
+    );
+    return {
+      ...result(rows),
+      projection,
+      ...(selected.entity.world && { cameraWorld: selected.entity.world }),
+      ...(ctx.surface && { surface: ctx.surface }),
+    };
+  }
   const zoom = cam ? numField(cam, ctx.registry, "Camera2D", "zoom", 1) : 1;
   const viewHeight = cam ? numField(cam, ctx.registry, "Camera2D", "viewHeight", 0) : 0;
   const rotation = cam ? numField(cam, ctx.registry, "Camera2D", "rotation", 0) : 0;
@@ -1407,6 +1581,7 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
 
   const visibleRows: Record<string, unknown>[] = [];
   for (const ent of ctx.entities) {
+    if (ctx.spatial.has(ent.id)) continue;
     const hasVisual = Object.keys(ent.components).some((c) => VISUAL_COMPONENTS.has(c));
     if (own(ent.components, "Camera2D") && !hasVisual) continue;
     if (!query.includeInvisible) {
@@ -1442,20 +1617,7 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
     });
   }
 
-  const page = paginate(visibleRows, query.limit, query.cursor);
-  return {
-    scene: ctx.scene,
-    source: ctx.source,
-    snapshot: ctx.snapshot,
-    revision: ctx.snapshot?.revision,
-    camera: camEntity?.id ?? null,
-    defaultView: camEntity === null,
-    viewport,
-    total: page.total,
-    limit: page.limit,
-    nextCursor: page.nextCursor,
-    entities: projectFields(page.items, query.fields),
-  };
+  return result(visibleRows);
 }
 
 function isUiEntity(ent: NormalizedEntity): boolean {
@@ -1614,7 +1776,7 @@ export function queryUiLayoutTree(ctx: SpatialContext, query: UiLayoutTreeQuery)
     for (const ent of ctx.entities) {
       if (query.layer !== undefined) {
         if (matchesLayer(ent)) included.add(ent.id);
-      } else if (query.includeAll || isUiEntity(ent)) {
+      } else if (query.includeAll || (!ctx.spatial.has(ent.id) && isUiEntity(ent))) {
         included.add(ent.id);
       }
     }
@@ -1812,6 +1974,7 @@ export function queryPhysicsOverlaps(ctx: SpatialContext, query: PhysicsOverlaps
       if (!includeSensors && body.isSensor) continue;
       bodies.push(body);
     } else {
+      if (ctx.spatial.has(ent.id)) continue;
       bodies.push({
         id: ent.id,
         shape: ent.boundsSource,

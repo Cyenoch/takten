@@ -14,6 +14,7 @@ import {
   isMiniGameTarget,
   matchesAny,
   ScopedRegistry,
+  sha256Hex,
   type DuplicateRegistrationError,
   type PlatformTarget,
   type Problem,
@@ -32,7 +33,7 @@ import {
 } from "./i18n";
 import { isInsideAnyDir, overrideExcludedDirs, resolveAssetsForTarget } from "./overrides";
 import { listProjectFiles } from "./projectFiles";
-import type { PublishedAssets } from "./runtime/assetPaths";
+import { siblingSource, type PublishedAssets } from "./runtime/assetPaths";
 import { compressedPath } from "./runtime/compressedTextures";
 import { contentHash, remoteName } from "./runtime/remoteFiles";
 import { SCENE_DATA, sceneDataPath, type ScenesInSubpackages } from "./runtime/sceneData";
@@ -63,6 +64,8 @@ export interface ImportedFile {
   /** Where it goes, relative to the assets folder of the build. */
   readonly name: string;
   readonly content: Blob;
+  /** Private outputs at `<logical source>.parts/<revision>/<file>`, already converted. */
+  readonly siblings?: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** What the game has to load, if the platform adds something to the name itself. */
   readonly loadAs?: string;
   /**
@@ -137,6 +140,8 @@ export interface RemoteFile {
 
 export interface PublishOptions extends Pick<AssetContext, "scenes" | "i18n"> {
   readonly hashNames: boolean;
+  /** A configured 2D variant omits the model importer's source assets. */
+  readonly graphics3D?: boolean;
   /** Immutable compiled payload snapshot for this build batch (overrides shared `this.compiled`). */
   readonly compiled?: ReadonlyMap<string, string>;
   /** Files of packages, by the path the code uses. They go into the main package like assets. */
@@ -297,6 +302,7 @@ export function looseAssets(project: Project, locate: (path: string) => string):
   );
   const codeSubpackages = Object.keys(resolveCodeSubpackages(project).entries);
   return {
+    loose: true,
     files: Object.fromEntries(
       [
         ...paths,
@@ -322,6 +328,14 @@ function hashedName(name: string, content: Uint8Array): string {
   const dot = name.lastIndexOf(".");
   if (dot <= name.lastIndexOf("/")) return `${name}.${hash}`;
   return `${name.slice(0, dot)}.${hash}${name.slice(dot)}`;
+}
+
+/** WeChat can read dots in file names, but treats dotted directories as files. */
+function wechatAssetName(name: string): string {
+  const start = name.lastIndexOf("/") + 1;
+  const directory = name.slice(0, start);
+  if (!directory.includes(".")) return name;
+  return `packed/${sha256Hex(directory).slice(0, 32)}/${name.slice(start)}`;
 }
 
 /** What the game has to know about them. */
@@ -365,6 +379,8 @@ export interface AssetsServiceShape {
   ) => Map<string, string[]>;
   /** One asset as the dev server and `takten run` see it, or undefined if there is none with that path. */
   readonly read: (project: Project, path: string) => Promise<Blob | undefined>;
+  /** Freeze a descriptor and all its resources from a single development conversion. */
+  readonly readImport: (project: Project, path: string) => Promise<ImportedFile | undefined>;
   /**
    * Writes the assets of a release build to `outDir/assets`, and those of subpackages to
    * `outDir/subpackages/<name>`. Nothing is combined across packages.
@@ -410,6 +426,8 @@ function createAssetsService(): AssetsServiceShape {
       const next = await runConvert({ path: file.name, content: file.content }, context);
       if (!next) continue;
       const { name, compressed } = next;
+      const siblingBytes =
+        next.siblings?.reduce((total, part) => total + part.bytes.byteLength, 0) ?? 0;
       changes.push({
         by,
         from: [path],
@@ -417,10 +435,27 @@ function createAssetsService(): AssetsServiceShape {
           ? `${name} and its ASTC form, which adds ${formatBytes(compressed.size)}:`
           : name,
         bytesBefore: file.content.size,
-        bytesAfter: next.content.size + (compressed?.size ?? 0),
+        bytesAfter: next.content.size + (compressed?.size ?? 0) + siblingBytes,
       });
       // Converting the image once more does not change what its ASTC form shows.
-      file = { ...next, compressed: compressed ?? file.compressed };
+      file = {
+        ...next,
+        compressed: compressed ?? file.compressed,
+        ...(file.siblings && { siblings: [...file.siblings, ...(next.siblings ?? [])] }),
+      };
+    }
+    if (file.siblings?.length) {
+      const seen = new Set<string>();
+      for (const part of file.siblings) {
+        if (siblingSource(part.path) !== path) {
+          throw new Error(`[assets] ${path}: invalid private output "${part.path}"`);
+        }
+        const key = part.path.toLowerCase();
+        if (seen.has(key) || existsSync(join(context.project.assetsDir, part.path))) {
+          throw new Error(`[assets] ${path}: duplicate private output "${part.path}"`);
+        }
+        seen.add(key);
+      }
     }
     return { file, changes };
   };
@@ -483,6 +518,35 @@ function createAssetsService(): AssetsServiceShape {
     return { files, regions, opaqueBounds, changes };
   };
 
+  const readImport: AssetsServiceShape["readImport"] = async (project, path) => {
+    if (
+      path.startsWith(SCENE_DATA) ||
+      path.startsWith(TABLE_DATA) ||
+      path.startsWith(LOCALE_DATA)
+    ) {
+      const text = compiled.get(path);
+      return text === undefined ? undefined : { name: path, content: new Blob([text]) };
+    }
+    const file = join(project.assetsDir, path);
+    const inside = relative(project.assetsDir, file);
+    if (inside.startsWith("..") || inside.split(sep).some((part) => part.startsWith("."))) {
+      return undefined;
+    }
+    if (!(await Bun.file(file).exists())) return undefined;
+    // Links are not part of a build, and `Hero.png` is not `hero.png` on a phone.
+    const realFile = await realpath(file);
+    if (realFile !== join(await realpath(project.assetsDir), inside)) return undefined;
+    if (isInsideAnyDir(realFile, overrideExcludedDirs(project))) return undefined;
+    if (isManagedShaderFile(project, relative(project.root, file).replaceAll("\\", "/"))) {
+      return undefined;
+    }
+    if (managedRawRealPaths(project).some((target) => realPathsOverlap(realFile, target))) {
+      return undefined;
+    }
+    const content = contentOf(path, file);
+    return (await convert(path, content, { project, target: "dev" })).file;
+  };
+
   return {
     importer: (name, importer, owner = "assets") => importers.add(name, importer, owner),
     combine: (name, step, owner = "assets") => steps.add(name, step, owner),
@@ -500,39 +564,23 @@ function createAssetsService(): AssetsServiceShape {
       result.set("prefab", listProjectFiles(project.root, /\.prefab$/, onUnreadable));
       return result;
     },
+    readImport,
     async read(project, path) {
-      if (
-        path.startsWith(SCENE_DATA) ||
-        path.startsWith(TABLE_DATA) ||
-        path.startsWith(LOCALE_DATA)
-      ) {
-        const text = compiled.get(path);
-        return text === undefined ? undefined : new Blob([text]);
+      const source = siblingSource(path);
+      if (source) {
+        const imported = await readImport(project, source);
+        if (imported?.siblings) {
+          const part = imported.siblings.find((part) => part.path === path);
+          return part && new Blob([new Uint8Array(part.bytes)], { type: Bun.file(path).type });
+        }
       }
-      const file = join(project.assetsDir, path);
-      const inside = relative(project.assetsDir, file);
-      if (inside.startsWith("..") || inside.split(sep).some((part) => part.startsWith("."))) {
-        return undefined;
-      }
-      if (!(await Bun.file(file).exists())) return undefined;
-      // Links are not part of a build, and `Hero.png` is not `hero.png` on a phone.
-      const realFile = await realpath(file);
-      if (realFile !== join(await realpath(project.assetsDir), inside)) return undefined;
-      if (isInsideAnyDir(realFile, overrideExcludedDirs(project))) return undefined;
-      if (isManagedShaderFile(project, relative(project.root, file).replaceAll("\\", "/"))) {
-        return undefined;
-      }
-      if (managedRawRealPaths(project).some((target) => realPathsOverlap(realFile, target))) {
-        return undefined;
-      }
-      const content = contentOf(path, file);
-      return (await convert(path, content, { project, target: "dev" })).file.content;
+      return (await readImport(project, path))?.content;
     },
     async publish(
       project,
       target,
       outDir,
-      { hashNames, scenes, wasm = new Map(), compiled: batchCompiled, i18n, signal },
+      { hashNames, graphics3D, scenes, wasm = new Map(), compiled: batchCompiled, i18n, signal },
     ) {
       signal?.throwIfAborted();
       const compiledPayloads = batchCompiled ?? compiled;
@@ -559,6 +607,12 @@ function createAssetsService(): AssetsServiceShape {
         );
       }
       const all = resolveAssetsForTarget(project, target, baseAll);
+      const excluded =
+        graphics3D === false
+          ? importers
+              .entries()
+              .flatMap(([, importer]) => (importer.kind === "model3d" ? importer.extensions : []))
+          : [];
       const pending: PendingFile[] = [];
       for (const subpackage of [null, ...Object.keys(project.config.subpackages)]) {
         const assets = all.filter((asset) => subpackageOf(project, asset.path) === subpackage);
@@ -569,7 +623,9 @@ function createAssetsService(): AssetsServiceShape {
           );
         }
         const combined = await combineAll(
-          assets,
+          excluded.length
+            ? assets.filter(({ path }) => !excluded.includes(extensionOf(path)))
+            : assets,
           subpackage,
           { project, target, ...(scenes !== undefined && { scenes }) },
           compiledPayloads,
@@ -619,14 +675,16 @@ function createAssetsService(): AssetsServiceShape {
         }
         const name = hash ? hashedName(plain, bytes) : plain;
         const folder = folderOf(subpackage);
-        const output = `${folder}/${name}`;
+        const inPackage = (file: string) =>
+          `${folder}/${target === "wechat" ? wechatAssetName(file) : file}`;
+        const output = inPackage(name);
         const other = written.get(output.toLowerCase());
         if (other !== undefined) {
           throw new Error(`[build] "${other}" and "${path}" would both be written to ${output}`);
         }
         written.set(output.toLowerCase(), path);
         origins.set(output, origin);
-        files[path] = `${folder}/${loadAs ?? name}`;
+        files[path] = loadAs === undefined ? output : inPackage(loadAs);
         if (subpackage !== null) subpackages[path] = subpackage;
         signal?.throwIfAborted();
         await mkdir(dirname(join(outDir, output)), { recursive: true });
@@ -644,6 +702,13 @@ function createAssetsService(): AssetsServiceShape {
         };
         const { file, changes: own } = await convert(name, content, context);
         changes.push(...own);
+        for (const part of file.siblings ?? []) {
+          await write(
+            part.path,
+            { name: part.path, content: new Blob([new Uint8Array(part.bytes)]) },
+            asset,
+          );
+        }
         await write(path, file, asset);
         if (!file.compressed) continue;
         // An ending that every host takes on upload.

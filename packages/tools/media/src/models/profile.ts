@@ -1,0 +1,191 @@
+import type { GLTF, Root } from "@gltf-transform/core";
+import {
+  EXTMeshGPUInstancing,
+  KHRMaterialsClearcoat,
+  KHRMaterialsEmissiveStrength,
+  KHRMaterialsUnlit,
+  KHRTextureTransform,
+} from "@gltf-transform/extensions";
+import { DataReader, MODEL_SELECTOR_BYTES } from "@takten/assets";
+
+export const extensions = [
+  EXTMeshGPUInstancing,
+  KHRMaterialsClearcoat,
+  KHRMaterialsEmissiveStrength,
+  KHRMaterialsUnlit,
+  KHRTextureTransform,
+];
+
+const instancing = EXTMeshGPUInstancing.EXTENSION_NAME;
+
+export function selectors(
+  items: GLTF.IChildRootProperty[],
+  field: string,
+  prefix: string,
+): string[] {
+  const used = new Set<string>();
+  for (const [i, { name }] of items.entries()) {
+    if (!name) continue;
+    if (used.has(name)) throw new Error(`${field}[${i}].name: duplicate selector "${name}"`);
+    if (Buffer.byteLength(name) > MODEL_SELECTOR_BYTES || Buffer.from(name).toString() !== name) {
+      throw new Error(`${field}[${i}].name: expected at most ${MODEL_SELECTOR_BYTES} UTF-8 bytes`);
+    }
+    used.add(name);
+  }
+  return items.map(({ name }, index) => {
+    if (name) return name;
+    let alias = `${prefix}_${index}`;
+    while (used.has(alias)) alias += "_";
+    used.add(alias);
+    return alias;
+  });
+}
+
+function textures(material: GLTF.IMaterial) {
+  const pbr = material.pbrMetallicRoughness;
+  const coat = material.extensions?.KHR_materials_clearcoat as
+    Record<string, GLTF.ITextureInfo> | undefined;
+  return {
+    baseColorTexture: pbr?.baseColorTexture,
+    emissiveTexture: material.emissiveTexture,
+    normalTexture: material.normalTexture,
+    occlusionTexture: material.occlusionTexture,
+    metallicRoughnessTexture: pbr?.metallicRoughnessTexture,
+    clearcoatTexture: coat?.clearcoatTexture,
+    clearcoatNormalTexture: coat?.clearcoatNormalTexture,
+    clearcoatRoughnessTexture: coat?.clearcoatRoughnessTexture,
+  };
+}
+
+/** glTF Transform shares a binding by image and sampler. Three also stores the color space on it. */
+export function splitTextureRoles(json: GLTF.IGLTF) {
+  const colors = new Set<number>();
+  const data = new Set<GLTF.ITextureInfo>();
+  for (const material of json.materials ?? []) {
+    for (const [field, info] of Object.entries(textures(material))) {
+      if (!info) continue;
+      if (field === "baseColorTexture" || field === "emissiveTexture") colors.add(info.index);
+      else data.add(info);
+    }
+  }
+  const copies = new Map<number, number>();
+  for (const info of data) {
+    if (!colors.has(info.index)) continue;
+    const source = info.index;
+    const index = copies.get(source) ?? json.textures!.push({ ...json.textures![source]! }) - 1;
+    copies.set(source, index);
+    info.index = index;
+  }
+}
+
+export function checkProfile(json: GLTF.IGLTF) {
+  if (json.asset.version !== "2.0") throw new Error("asset.version: expected glTF 2.0");
+  if (!json.scenes?.length) throw new Error("scenes: expected at least one scene");
+  for (const [i, extension] of (json.extensionsUsed ?? []).entries()) {
+    if (!extensions.some((item) => item.EXTENSION_NAME === extension)) {
+      throw new Error(`extensionsUsed[${i}]: unsupported extension ${extension}`);
+    }
+  }
+  if (json.cameras?.length) throw new Error("cameras[0]: use Camera3D for views");
+  for (const [i, mesh] of (json.meshes ?? []).entries()) {
+    for (const [j, primitive] of mesh.primitives.entries()) {
+      const field = `meshes[${i}].primitives[${j}]`;
+      if ((primitive.mode ?? 4) !== 4) throw new Error(`${field}.mode: expected triangles`);
+      if (primitive.attributes.POSITION === undefined)
+        throw new Error(`${field}.attributes.POSITION: missing positions`);
+      for (const key of Object.keys(primitive.attributes)) {
+        if (
+          ![
+            "POSITION",
+            "NORMAL",
+            "TANGENT",
+            "TEXCOORD_0",
+            "TEXCOORD_1",
+            "COLOR_0",
+            "JOINTS_0",
+            "WEIGHTS_0",
+          ].includes(key)
+        ) {
+          throw new Error(`${field}.attributes.${key}: unsupported vertex attribute`);
+        }
+      }
+      if (primitive.material === undefined) continue;
+      const material = json.materials![primitive.material]!;
+      for (const [slot, info] of Object.entries(textures(material))) {
+        if (!info) continue;
+        const transform = info.extensions?.KHR_texture_transform as
+          { texCoord?: number } | undefined;
+        const uv = transform?.texCoord ?? info.texCoord ?? 0;
+        if (uv > 1 || primitive.attributes[`TEXCOORD_${uv}`] === undefined) {
+          throw new Error(`${field}.material: ${slot} requires TEXCOORD_${uv}`);
+        }
+      }
+    }
+  }
+}
+
+/** The validator does not yet inspect EXT_mesh_gpu_instancing. Check references before readJSON. */
+export function checkInstances(json: GLTF.IGLTF) {
+  const checks: { field: string; semantic: string; index: number }[] = [];
+  for (const [id, node] of (json.nodes ?? []).entries()) {
+    const extension = node.extensions?.[instancing];
+    if (extension === undefined) continue;
+    const where = `nodes[${id}]`;
+    const attributes = new DataReader(extension, where + ".extensions." + instancing)
+      .only("attributes")
+      .at("attributes")
+      .only("TRANSLATION", "ROTATION", "SCALE");
+    if (node.mesh === undefined) throw new Error(`${where}.mesh: missing instanced mesh`);
+    if (node.skin !== undefined) throw new Error(`${where}.skin: instanced meshes must be rigid`);
+    for (const [index, primitive] of json.meshes![node.mesh]!.primitives.entries()) {
+      const field = `${where}.mesh meshes[${node.mesh}].primitives[${index}]`;
+      if (primitive.targets) throw new Error(`${field}.targets: instanced morphs are unsupported`);
+      if (
+        primitive.material !== undefined &&
+        json.materials![primitive.material]!.alphaMode === "BLEND"
+      ) {
+        throw new Error(
+          `${field}.material: materials[${primitive.material}].alphaMode cannot be BLEND`,
+        );
+      }
+    }
+    let count: number | undefined;
+    for (const semantic of ["TRANSLATION", "ROTATION", "SCALE"]) {
+      if (!attributes.has(semantic)) continue;
+      const ref = attributes.at(semantic);
+      const index = ref.integer(0, (json.accessors?.length ?? 0) - 1);
+      const accessor = json.accessors![index]!;
+      const rotation = semantic === "ROTATION";
+      const float = accessor.componentType === 5126 && !accessor.normalized;
+      const signed = [5120, 5122].includes(accessor.componentType) && accessor.normalized;
+      if (accessor.type !== (rotation ? "VEC4" : "VEC3") || !(float || (rotation && signed))) {
+        ref.fail(`invalid type or normalization in accessors[${index}]`);
+      }
+      count ??= accessor.count;
+      if (accessor.count !== count)
+        ref.fail(`accessors[${index}].count must be ${count}, got ${accessor.count}`);
+      checks.push({ field: where + "." + semantic, semantic, index });
+    }
+    if (count === undefined) attributes.fail("expected at least one instance attribute");
+  }
+  return (root: Root) => {
+    const accessors = root.listAccessors();
+    for (const { field, semantic, index } of checks) {
+      const accessor = accessors[index]!;
+      const value: number[] = [];
+      for (let i = 0; i < accessor.getCount(); i++) {
+        accessor.getElement(i, value);
+        const location = `${field}[${i}]`;
+        if (!value.every(Number.isFinite)) throw new Error(`${location}: non-finite transform`);
+        if (semantic === "SCALE" && value[0]! * value[1]! * value[2]! <= 0) {
+          throw new Error(`${location}: singular or reflected instance`);
+        }
+        if (semantic === "ROTATION") {
+          const tolerance = accessor.getComponentType() === 5120 ? 1 / 127 : 0.0001;
+          if (Math.abs(Math.hypot(...value) - 1) > tolerance)
+            throw new Error(`${location}: expected a unit quaternion`);
+        }
+      }
+    }
+  };
+}

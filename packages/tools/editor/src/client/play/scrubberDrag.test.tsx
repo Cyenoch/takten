@@ -170,6 +170,7 @@ rafId = requestAnimationFrame(tick);
 
 const speedState = new Store({ speed: 1 as const });
 const runProxy: any = {
+  app,
   state: session.state,
   speedState,
   defaultSandboxBackend: "schema-mock",

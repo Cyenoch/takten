@@ -20,7 +20,9 @@ export { exportAdminApi } from "./adminExport";
 export {
   AssetsServiceKey,
   assetsServicePlugin,
+  looseAssets,
   scanAssets,
+  scenesInSubpackages,
   type Asset,
   type AssetBuild,
   type AssetChange,
@@ -170,6 +172,7 @@ export {
   type Bundle,
   type BundleOptions,
   type BundleTarget,
+  type RendererModules,
   type NativeAotCompileOptions,
   type NativeAotCompileResult,
 } from "./bundle";
@@ -191,6 +194,7 @@ export {
   type NativePackageOptions,
 } from "./native";
 export { buildDevPage, type DevBuild } from "./devPage";
+export { devRenderer } from "./renderChoice";
 export {
   assetRoutes,
   registerAssetRoutes,
@@ -285,6 +289,7 @@ export {
   type ProjectSnapshot,
 } from "./snapshot";
 export { installedInputHashes } from "./snapshotDependencies";
+export { capturedCameras, type DisplayedFrame } from "./runtime/capturedCameras";
 export type {
   KeyPlayEvent,
   LogLine,
@@ -318,6 +323,7 @@ export {
 } from "./screenshotScript";
 export {
   bakeNavigationHeadless,
+  looseFiles,
   openReplay,
   replayHeadless,
   runHeadless,

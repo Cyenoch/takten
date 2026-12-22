@@ -20,6 +20,20 @@ Builds, serves, runs, tests, and audits Takten projects.
 
 `openPlayHost(dir)` captures saved inputs. Keep the scope open until the final frame, picture or query. Release builds use `savedBuildInputs(project)` and verify the staged build against the captured inputs before publishing.
 
+## Spatial builds and model files
+
+Register `graphics3D()` before the renderer on each client that draws 3D. The build reads the selected Render provider's capabilities during configuration. A WebGL2 game includes Three's WebGL renderer. Choosing `backend: "webgpu"` on the web additionally includes the WebGPU modules. Use a 2D configuration on native targets.
+
+Spatial web builds use Pixi's static shader and buffer bindings so the same entry runs in a desktop WebView with a strict Content Security Policy. Mini games use these bindings for all configurations.
+
+With `@takten/media/models` enabled, the logical path `models/actor.glb` loads a descriptor. Its resource paths have the form `models/actor.glb.parts/<revision>/0.bin` or `models/actor.glb.parts/<revision>/1.png`. Read the paths from the descriptor through Platform. Only the source appears in asset discovery. Generated images bypass atlas packing and image conversion. A 2D client build omits the model importer's assets.
+
+The WeChat package reader treats a directory containing a dot as a file. For local WeChat assets with such a directory, the published file table maps the logical key to `packed/<directory hash>/<file>` inside the original package. The descriptor and subpackage lookup use the logical keys on every target.
+
+The media cache in `.takten/cache/media` keys conversions by source bytes, importer options and tool version. A changed source selects a new generation. Development routes resolve each request against its source and reject stale keys. Editor Play captures the descriptor and resource versions together. A successful release replaces the output folder, removing superseded generations.
+
+Assign the source to a subpackage and await `platform.loadSubpackage(name)` before reading it. Every resource inherits that package, including remote delivery. The importer's output size includes the descriptor and its resources. Build reports attribute each file to the logical source and count local files against their package and total limits.
+
 ## `@takten/build/play`
 
 Use `@takten/build/play` in project tests and screenshot scenarios to launch a real renderer WebView, drive deterministic inputs (`actions`, `keys`, `keyEvents`, `pointer`, `tap`, `uiFocus`, `uiClick`), wait conditionally (`waitUntil`, `waitForText`, `waitForFocus`, `waitForScene`), inspect entities/UI trees, and capture PNG screenshots (`shot`, `picture`):

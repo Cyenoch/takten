@@ -8,6 +8,7 @@ import { bundleCodeEntries, bundleLoose, gameEntry } from "./bundle";
 import { hashCode } from "./codeHash";
 import { withFiles } from "./generatedFiles";
 import { buildDevUiHmrPlan, prepareHotDevEntries, type DevUiHmrPlan } from "./hmrUi";
+import { devRenderer } from "./renderChoice";
 import { resolveBuildServices, type BuildServices } from "./services";
 import { startScreenAssetInputs } from "./startScreen";
 import { buildDevSystemHmrPlan, mergeDevHmrSharedDeps, type DevSystemHmrPlan } from "./systemHmr";
@@ -45,7 +46,11 @@ export function buildDevPage(
   options: DevBuildOptions = {},
 ): Effect.Effect<DevBuild, unknown> {
   return Effect.gen(function* () {
-    const { project: projectService, build } = yield* resolveBuildServices(host);
+    const {
+      project: projectService,
+      build,
+      assets: assetsService,
+    } = yield* resolveBuildServices(host);
     const project = yield* projectService.current;
     const { contentHashFrom, modules: batchModules } = yield* build.generate();
     const assets = build.files.publish(
@@ -54,6 +59,10 @@ export function buildDevPage(
     );
     const code = yield* Effect.tryPromise({
       try: () => hashCode(project, new Map(), batchModules),
+      catch: (cause) => cause,
+    });
+    const renderer = yield* Effect.tryPromise({
+      try: (signal) => devRenderer(project, assetsService, code.files, batchModules, signal),
       catch: (cause) => cause,
     });
     const hashes = {
@@ -70,6 +79,7 @@ export function buildDevPage(
           code.files,
           (path) => `code/${toUrl(path)}`,
           batchModules,
+          renderer,
         ),
       catch: (cause) => cause,
     });
@@ -99,6 +109,7 @@ export function buildDevPage(
       const hot = yield* Effect.tryPromise({
         try: () =>
           bundleCodeEntries(project, "web-dev", prepared.entries, {
+            ...renderer,
             ...prepared.options,
             files: code.files,
             ...(batchModules !== undefined && { modules: batchModules }),

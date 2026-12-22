@@ -6,6 +6,7 @@ import {
   type PublishedAssets,
 } from "@takten/build/runtime";
 import { Camera2D, cameraPlugin } from "@takten/camera";
+import { graphics3D } from "@takten/graphics3d";
 import { light2dPlugin } from "@takten/light2d";
 import { Collider2D } from "@takten/physics2d";
 import {
@@ -34,6 +35,9 @@ export const BACKEND: GpuBackend = new URLSearchParams(location.search).has("web
   : "webgl2";
 
 export interface SceneOptions {
+  readonly graphics3D?: boolean;
+  readonly maxEntities?: number;
+  readonly presentationEntities?: number;
   /** Default: `BACKEND`. */
   readonly backend?: GpuBackend;
   /** Default off: a scene that asks for WebGPU fails without it. */
@@ -189,13 +193,18 @@ export async function makeApp(width: number, height: number, options: SceneOptio
     backend === "webgpu"
       ? { backend, ...(options.fallback && { fallback: "webgl2" as const }) }
       : { backend };
-  const builder: AnyAppBuilder = createApp({ maxEntities: 4096 })
+  const builder: AnyAppBuilder = createApp({
+    maxEntities: options.maxEntities ?? 4096,
+    presentationEntities: options.presentationEntities,
+  })
     .use(transformPlugin)
     .use(assetsPlugin)
     .use(spritePlugin)
     .use(light2dPlugin)
+    .use(cameraPlugin);
+  if (options.graphics3D) builder.use(graphics3D());
+  builder
     .use(pixiRender({ layers, antialias, textureFilter, ...gpuOptions }))
-    .use(cameraPlugin)
     .component(Collider2D);
   for (const plugin of plugins) builder.use(plugin);
   const scope = Scope.makeUnsafe();

@@ -1,4 +1,4 @@
-import type { LayerDef, View } from "@takten/render";
+import type { LayerDef, View2D } from "@takten/render";
 import { mat2d, type Vec2 } from "@takten/math";
 import type { Renderer, Texture } from "pixi.js";
 
@@ -15,7 +15,7 @@ const OFF_CENTRE = 1 / 128;
 /** A view drawn pixel by pixel of its art: the small picture, and how the viewport lies on it. */
 export interface PixelGrid {
   /** Draws the small picture: its units are its pixels, and it stands on whole ones of the world. */
-  readonly view: View;
+  readonly view: View2D;
   /** Where the viewport's top-left corner is, and where its sides lead, in pixels of the small picture. */
   readonly origin: Vec2;
   readonly right: Vec2;
@@ -24,14 +24,14 @@ export interface PixelGrid {
   readonly scale: number;
 }
 
-const scaleOf = ({ matrix }: View): number => Math.hypot(matrix.a, matrix.b);
+const scaleOf = ({ matrix }: View2D): number => Math.hypot(matrix.a, matrix.b);
 
 /** The view's `pixelSize`, or 0 where such a pixel is no larger than one of the device: it is drawn as any other then. */
-export const shownPixelSize = (view: View, pixelRatio: number): number =>
+export const shownPixelSize = (view: View2D, pixelRatio: number): number =>
   scaleOf(view) * pixelRatio * view.pixelSize > 1 ? view.pixelSize : 0;
 
 export function pixelGrid(
-  view: View,
+  view: View2D,
   pixelRatio: number,
   viewport: {
     readonly x: number;
@@ -81,7 +81,7 @@ export function pixelGrid(
 }
 
 /** Pixels per world unit that something on this layer is drawn at: of the device, or of the small picture. */
-export function densityOf(view: View, layer: LayerDef | undefined, pixelRatio: number): number {
+export function densityOf(view: View2D, layer: LayerDef | undefined, pixelRatio: number): number {
   const pixelSize = layer?.fullResolution ? 0 : shownPixelSize(view, pixelRatio);
   return pixelSize > 0 ? 1 / pixelSize : scaleOf(view) * pixelRatio;
 }

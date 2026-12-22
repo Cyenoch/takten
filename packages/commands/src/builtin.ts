@@ -15,7 +15,6 @@ import {
   type JsonValue,
   type PresetType,
 } from "@takten/scene";
-import { Transform2D } from "@takten/transform";
 import { Schema } from "effect";
 
 import { defineCommand } from "./command";
@@ -320,6 +319,7 @@ const reparent = defineCommand(
           draft.registry,
           resolvedId(input.entity),
           input.parent === null ? null : resolvedId(input.parent),
+          at.path,
         )
       : null;
     const inLayer = at.path.at(-2) === "added";
@@ -331,7 +331,8 @@ const reparent = defineCommand(
       input.parent === null ? undefined : storedParent(draft, input.file, input.parent, prefix);
     draft.set(input.file, [...at.path, "parent"], parent);
     checkInheritance(draft.resolve(input.file), resolvedId(input.entity));
-    if (transform) setFields(draft, input.file, input.entity, Transform2D.name, transform);
+    if (transform)
+      setFields(draft, input.file, input.entity, transform.component, transform.fields);
   },
 );
 

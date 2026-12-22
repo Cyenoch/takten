@@ -8,6 +8,7 @@ import type { DevServerServices } from "./services";
 export type CapturedCheckpoint = CapturedShot;
 
 export interface ScreenshotResult {
+  readonly cameras?: CapturedShot["cameras"];
   readonly bytes: Uint8Array;
   readonly state: PlayedGame["state"];
   readonly step: number;
@@ -63,8 +64,19 @@ export function captureScreenshot(
           if (currentStep < targetStep) {
             currentStep = await advanceToStep(game, currentStep, targetStep);
           }
-          const bytes = captureFinal ? await game.picture() : new Uint8Array(0);
-          return { bytes, step: currentStep, checkpoints: game.shots, state: game.state };
+          if (currentStep !== targetStep) {
+            throw new Error(
+              `[run] picture unavailable at step ${targetStep}: reached step ${currentStep}`,
+            );
+          }
+          const frame = captureFinal ? await game.capture() : undefined;
+          return {
+            bytes: frame?.bytes ?? new Uint8Array(0),
+            ...(frame && { cameras: frame.cameras }),
+            step: currentStep,
+            checkpoints: game.shots,
+            state: game.state,
+          };
         },
         catch: (cause) => cause,
       });

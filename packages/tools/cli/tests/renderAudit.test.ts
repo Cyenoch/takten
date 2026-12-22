@@ -271,6 +271,44 @@ export const configure = (options: AppOptions) =>
 }
 
 describe("takten audit render (CLI)", () => {
+  test("CLI and MCP reject a GPU time budget at every unmeasured step", async () => {
+    const project = await newProject("gpu-time");
+    const result = await engine(
+      "audit",
+      "render",
+      "--project",
+      project,
+      "--frames",
+      "2",
+      "--max-gpu-ms",
+      "16",
+      "--max-draws",
+      "1",
+      "--json",
+    );
+    expect(result.code).toBe(1);
+    const report = JSON.parse(result.stdout);
+    expect(report.ok).toBe(false);
+    expect(report.frames).toHaveLength(2);
+    for (const frame of report.frames) {
+      expect(frame.hash).toMatch(/^[0-9a-f]{8}$/);
+      expect(frame.evidence.gpuMs).toBe("unavailable");
+      expect(frame.evidence.draws).toBe("unavailable");
+      expect(frame.violations).toMatchObject([
+        { metric: "gpuMs", actual: null, limit: 16 },
+        { metric: "draws", actual: null, limit: 1 },
+      ]);
+    }
+    const { client, json } = await connectAgent(project);
+    try {
+      const mcp = await json("audit_render", { frames: 2, maxGpuMs: 16, maxDraws: 1 });
+      expect(mcp.frames).toEqual(report.frames);
+      expect(mcp.revision).toBe(report.revision);
+    } finally {
+      await client.close();
+    }
+  });
+
   test("captures each step in a range and fails if any sample exceeds a budget", async () => {
     const project = await newProject("audit-render-range");
     await writeDiagnosticProbeMain(project);

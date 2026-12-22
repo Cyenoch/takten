@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
 import { Worker } from "node:worker_threads";
-import type { AnyPlugin } from "@takten/core";
+import type { AnyAppBuilder, AnyPlugin } from "@takten/core";
+import { Render } from "@takten/render";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { headlessPlatform } from "@takten/platform/headless";
 import type { AssetValue, SceneLaunch } from "@takten/scene/runtime";
@@ -27,6 +28,8 @@ export interface Failure {
 
 /** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
 export interface Seen {
+  /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
+  readonly graphics3D?: boolean;
   readonly entry?: {
     readonly launch: SceneLaunch;
     readonly catalog: readonly {
@@ -185,7 +188,7 @@ async function configure(): Promise<void> {
     const configured = code.game.configure({ defaultPlugins: code.defaultPlugins }, {});
     const exit = await Effect.runPromiseExit(
       Effect.isEffect(configured)
-        ? (configured as Effect.Effect<unknown, unknown, Platform | Scope.Scope>).pipe(
+        ? (configured as Effect.Effect<AnyAppBuilder, unknown, Platform | Scope.Scope>).pipe(
             Effect.provide(Context.add(platformCtx, Platform, named)),
             Scope.provide(scope),
           )
@@ -201,6 +204,15 @@ async function configure(): Promise<void> {
       }
       await finish({ error, extraStack });
       return;
+    }
+    const builder = exit.value;
+    if (builder.has("graphics3D")) {
+      // Materialize host defaults before inspecting the provider. Its Layer remains unopened.
+      const error = builder.checkCapabilities();
+      if (error) throw error;
+      // This runner only configures client targets. Headless inspection and servers skip packaging.
+      const capabilities = builder.serviceCapabilities(Render)?.extra;
+      seen = { ...seen, graphics3D: target !== "native" && capabilities?.["graphics3D"] === true };
     }
     isConfigured = true;
     setTimeout(() => {

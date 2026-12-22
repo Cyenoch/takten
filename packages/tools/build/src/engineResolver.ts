@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { enginePackages, toolPackageFolders, type Project } from "@takten/tools-host";
+import { enginePackages, resolveThree, toolPackageFolders, type Project } from "@takten/tools-host";
 
 import { resolveBuildSibling } from "./sibling";
 
@@ -210,10 +210,10 @@ export function engineResolver(
 }
 
 /**
- * Engine-owned singleton packages (`effect`, `pixi.js`) always resolve to the engine's canonical copy
+ * Engine-owned singleton packages (`effect`, `pixi.js`, `three`) always resolve to the engine's canonical copy
  * so external projects can use them without installing them and never load or bundle a second instance.
  */
-const ENGINE_SINGLETONS = /^(?:effect|pixi\.js)(?:\/.*)?$/;
+const ENGINE_SINGLETONS = /^(?:effect|pixi\.js|three)(?:\/.*)?$/;
 
 let cachedCanonicalPixiPrefix: string | undefined;
 
@@ -224,7 +224,7 @@ function canonicalPixiPrefix(): string {
 }
 
 export interface ToolsEffectOptions {
-  /** Whether `pixi.js` may be resolved (false for `native` desktop builds). Defaults to true. */
+  /** Whether Pixi and Three may be resolved (false for `native` desktop builds). Defaults to true. */
   readonly allowPixi?: boolean;
 }
 
@@ -238,7 +238,9 @@ export function toolsEffect(
       build.onResolve(
         { filter: allowPixi ? ENGINE_SINGLETONS : /^effect(?:\/.*)?$/ },
         ({ path }) => ({
-          path: realpathSync(Bun.resolveSync(path, import.meta.dir)),
+          path: path.startsWith("three")
+            ? resolveThree(path)
+            : realpathSync(Bun.resolveSync(path, import.meta.dir)),
           ...(external && { external: true }),
         }),
       );

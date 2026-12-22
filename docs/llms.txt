@@ -64,10 +64,21 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/camera
 
 - [Camera2D](components/Camera2D.md): Looks at its entity's `Transform2D` position (the transform's rotation and scale are ignored).
+- [Camera3D](components/Camera3D.md): Looks down the local −Z axis of a rigid Transform3D, with +Y up.
 - [CameraShake](components/CameraShake.md): How a camera shakes on this device, after `LocalCamera.shake` and `kick`.
 - [CameraTarget](components/CameraTarget.md): Kept in the picture by cameras whose `group` is the same.
 - [CameraZone](components/CameraZone.md): A room: a camera with `zones` that follows a target inside it shows only this rectangle around the entity.
 - [VisibilityNotifier](components/VisibilityNotifier.md): Reports when the entity enters or leaves the picture, through `Visibility`.
+
+## Components of @takten/graphics3d
+
+- [Billboard3D](components/Billboard3D.md): A textured quad facing each camera, sized in world units.
+- [Environment3D](components/Environment3D.md): Attach to a Camera3D to select image-based lighting and output for that view.
+- [Light3D](components/Light3D.md): A light on one render layer.
+- [Model3D](components/Model3D.md): One instance of a model scene at the entity's Transform3D.
+- [ModelAnimation3D](components/ModelAnimation3D.md): Absolute playback controls for a Model3D.
+- [Primitive3D](components/Primitive3D.md): A unit solid or XY plane at the entity's Transform3D.
+- [Surface3D](components/Surface3D.md): Material for a primitive or a local replacement for one material slot on a model.
 
 ## Components of @takten/light2d
 
@@ -148,6 +159,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [CopyTransform](components/CopyTransform.md): Writes this entity's transform into another entity every step, so that something stays on it without being its child: a camera on a vehicle's seat, a weapon in a hand.
 - [Inherit2D](components/Inherit2D.md): On a child that does not follow everything its parent does: a health bar that never turns, a foot that stays level under a bent leg.
 - [Transform2D](components/Transform2D.md): Local transform, relative to the `ChildOf` parent (or the world when there is none).
+- [Transform3D](components/Transform3D.md): Local pose relative to the nearest spatial ancestor.
 
 ## Components of @takten/net
 
@@ -162,7 +174,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [Material](components/Material.md): Changes how the entity's `Sprite` is drawn.
 - [Pixelate](components/Pixelate.md): Draws the camera's picture in blocks.
 - [PostShader](components/PostShader.md): A custom full-screen shader, see `ShaderDef`.
-- [RenderTarget2D](components/RenderTarget2D.md): Next to a `Camera2D`: the camera draws into a texture instead of onto the canvas.
+- [RenderTarget2D](components/RenderTarget2D.md): A `Camera2D` or `Camera3D` with this component draws into a texture.
 - [SortGroup](components/SortGroup.md): Makes an entity and everything below it (`ChildOf`) one picture: nothing else is ever drawn between its parts, and in a layer with `sort: "y"` all of it stands where this entity does.
 - [SortOrigin](components/SortOrigin.md): Where an entity stands, for layers with `sort: "y"`.
 - [Vignette](components/Vignette.md)

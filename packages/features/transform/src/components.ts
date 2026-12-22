@@ -1,4 +1,15 @@
-import { bool, defineComponent, defineRelation, eid, f64 } from "@takten/ecs";
+import {
+  bool,
+  defineComponent,
+  defineRelation,
+  eid,
+  f64,
+  type EntityId,
+  type World,
+} from "@takten/ecs";
+
+/** Installed only in Worlds with spatial transforms. Keep the 2D entry independent of spatial code. */
+export const checkPlanar = new WeakMap<World, (entity: EntityId) => void>();
 
 /** Local transform, relative to the `ChildOf` parent (or the world when there is none). Rotation in radians, y down. */
 export const Transform2D = defineComponent("Transform2D", {

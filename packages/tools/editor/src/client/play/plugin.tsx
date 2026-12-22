@@ -22,6 +22,7 @@ import { color, font, radius, size, space } from "../../ui/tokens.stylex";
 import { useOptionalCodeBridge } from "../code/context";
 import { countActiveErrors, type ConsoleLog } from "../console/log";
 import { COMMAND_DIALOG_MESSAGES } from "../commandDialog/messages";
+import { DisplayMenu } from "./displayMenu";
 import type { PlaySelection } from "./playInput";
 import { EditorServiceKey, type EditorService } from "../editor";
 import { useEditor, useUi } from "../hooks";
@@ -864,6 +865,7 @@ export function PlayDebugControls({ play, run }: { play: PlayService; run: PlayR
     <Transport
       play={play}
       run={run}
+      display={<DisplayMenu play={play} run={run} />}
       recording={
         <Menu
           trigger={<IconButton icon={errors ? "problem" : "history"} label={t.play.recording} />}

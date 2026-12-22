@@ -1,7 +1,38 @@
 import { realpathSync } from "node:fs";
 import { platformOf, problemFile, type Project, type Target } from "@takten/tools-host";
 
-import { formatPlace, type CodePlace, type ConfiguredGame } from "./configuredGame";
+import type { AssetsServiceShape } from "./assets";
+import type { RendererModules } from "./bundle";
+import { configureGame, formatPlace, type CodePlace, type ConfiguredGame } from "./configuredGame";
+import { looseFiles } from "./headless";
+
+/** The same selection controls renderer imports and the assets they can consume. */
+export function rendererModules(configured: ConfiguredGame): Required<RendererModules> {
+  return {
+    graphics3D: configured.graphics3D === true,
+    webGPU: configured.pixiRender.some(({ backend }) => backend === "webgpu"),
+  };
+}
+
+/** Use the browser's actual platform overrides and development defines for Play and dev. */
+export async function devRenderer(
+  project: Project,
+  assets: AssetsServiceShape,
+  files: ReadonlyMap<string, Uint8Array>,
+  modules?: ReadonlyMap<string, string>,
+  signal?: AbortSignal,
+): Promise<RendererModules> {
+  const configured = await configureGame(
+    project,
+    "web",
+    (bundle) => looseFiles({ assets }, project, bundle),
+    modules,
+    signal,
+    null,
+    files,
+  );
+  return rendererModules(configured);
+}
 
 export interface RenderChoice {
   /** The `pixiRender` call that asks for WebGPU. Undefined: the game draws with WebGL2 or without a GPU. */

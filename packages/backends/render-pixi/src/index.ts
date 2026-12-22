@@ -89,10 +89,16 @@ export function pixiRender(
     name: "render",
     requires: ["transform", "assets", "sprite"],
     build(b) {
+      const graphics3D = b.has("graphics3D");
       registerRenderComponents(b);
       b.provide(Render, {
         backend: "pixi",
-        capabilities: { deterministic: false, rollback: false, presentationOnly: true },
+        capabilities: {
+          deterministic: false,
+          rollback: false,
+          presentationOnly: true,
+          ...(graphics3D && { extra: { graphics3D } }),
+        },
         layer: Layer.effect(
           Render,
           Effect.gen(function* () {
@@ -105,6 +111,8 @@ export function pixiRender(
               platform,
               options.layers ?? DEFAULT_LAYERS,
               options,
+              undefined,
+              graphics3D,
             );
             backend.addSync(createSliceSync, { presentation: true });
             return backend;

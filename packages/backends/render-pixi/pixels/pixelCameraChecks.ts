@@ -2,7 +2,7 @@ import { defineComponent, f64, type EntityId } from "@takten/ecs";
 import { Camera2D, CameraShake, LocalCamera } from "@takten/camera";
 import type { Plugin } from "@takten/core";
 import { AmbientLight2D, PointLight2D } from "@takten/light2d";
-import { defineLayers, SortGroup } from "@takten/render";
+import { defineLayers, requireView2D, SortGroup } from "@takten/render";
 import { Parallax } from "@takten/sprite";
 import { setText, Text2D, textPlugin } from "@takten/text";
 import { addTransform, ChildOf, Transform2D } from "@takten/transform";
@@ -144,7 +144,7 @@ async function zooming() {
   const zooms = new Set<number>();
   for (let frame = 0; frame < 40; frame++) {
     s.app.frame(1 / 60);
-    const zoom = s.render.views[0]!.matrix.a;
+    const zoom = requireView2D(s.render.views[0]!).matrix.a;
     zooms.add(zoom);
     worst = Math.max(worst, offIdeal(await s.row(HEIGHT / 2), zoom, 0));
   }

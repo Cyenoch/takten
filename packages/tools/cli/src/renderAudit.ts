@@ -4,13 +4,13 @@ import {
   AssetsServiceKey,
   BuildServiceKey,
   bundleCode,
-  localeDataPath,
-  localesInProject,
-  localesInSubpackages,
+  capturedCameras,
+  type DisplayedFrame,
+  PlayedGame,
+  looseAssets,
+  looseFiles,
   resolveCodeSubpackages,
-  scanAssets,
-  tableDataPath,
-  tablesInSubpackages,
+  scenesInSubpackages,
 } from "@takten/build";
 import {
   createGameApp,
@@ -18,7 +18,6 @@ import {
   type CodeSubpackageLoaders,
   type GameAppOptions,
   type GameModule,
-  type PublishedAssets,
 } from "@takten/build/runtime";
 import { logLayer } from "@takten/log/effect";
 import { Platform } from "@takten/platform";
@@ -29,16 +28,11 @@ import {
   type RenderDiagnosticSummary,
   type RenderFrameDiagnostic,
 } from "@takten/render";
-import {
-  CliUsageError,
-  importCode,
-  matchesAny,
-  type Project,
-  type ToolHost,
-} from "@takten/tools-host";
+import { CliUsageError, importCode, type ToolHost } from "@takten/tools-host";
 import { Context, Effect, Layer } from "effect";
 
 export interface RenderAuditBudgets {
+  readonly maxGpuMs?: number;
   readonly maxDraws?: number;
   readonly maxBatchBreaks?: number;
   readonly maxTargetBytes?: number;
@@ -46,13 +40,13 @@ export interface RenderAuditBudgets {
 }
 
 export type RenderAuditBudgetMetric =
-  "draws" | "batchBreaks" | "targetBytes" | "over16FloatFallbacks";
+  "gpuMs" | "draws" | "batchBreaks" | "targetBytes" | "over16FloatFallbacks";
 
 export interface RenderAuditBudgetViolation {
   readonly budget: keyof RenderAuditBudgets;
   readonly metric: RenderAuditBudgetMetric;
   readonly limit: number;
-  readonly actual: number;
+  readonly actual: number | null;
   readonly message: string;
 }
 
@@ -64,6 +58,10 @@ export interface RenderAuditBudgetEvaluation {
 
 export interface RenderAuditFrame extends RenderAuditBudgetEvaluation {
   readonly steps: number;
+  readonly hash: string;
+  readonly cameras: DisplayedFrame["cameras"];
+  readonly pending: boolean;
+  readonly evidence: ReturnType<typeof frameEvidence>;
   readonly diagnostic: RenderFrameDiagnostic;
   readonly summary: RenderDiagnosticSummary;
 }
@@ -83,6 +81,7 @@ export type RenderAuditReport = RenderAuditRun &
   );
 
 export interface AuditRenderOptions {
+  readonly rendered?: boolean;
   readonly scene?: SceneSelection;
   readonly steps?: number;
   readonly frames?: number;
@@ -96,10 +95,11 @@ const MAX_UINT32 = 0xffffffff;
 interface BudgetRule {
   readonly budget: keyof RenderAuditBudgets;
   readonly metric: RenderAuditBudgetMetric;
-  readonly actual: (summary: RenderDiagnosticSummary) => number;
+  readonly actual: (summary: RenderDiagnosticSummary) => number | undefined;
 }
 
 const BUDGET_RULES: readonly BudgetRule[] = [
+  { budget: "maxGpuMs", metric: "gpuMs", actual: (summary) => summary.totalGpuMs },
   { budget: "maxDraws", metric: "draws", actual: (summary) => summary.draws },
   {
     budget: "maxBatchBreaks",
@@ -150,14 +150,18 @@ export function evaluateRenderBudgets(
   for (const rule of BUDGET_RULES) {
     const limit = normalized[rule.budget];
     if (limit === undefined) continue;
-    const actual = rule.actual(summary);
-    if (actual > limit) {
+    const actual =
+      summary.backend === "none" && summary.passes === 0 ? undefined : rule.actual(summary);
+    if (actual === undefined || actual > limit) {
       violations.push({
         budget: rule.budget,
         metric: rule.metric,
         limit,
-        actual,
-        message: `${rule.metric} ${actual} exceeds ${rule.budget} budget ${limit}`,
+        actual: actual ?? null,
+        message:
+          actual === undefined
+            ? `${rule.metric} unavailable for ${rule.budget} budget ${limit}`
+            : `${rule.metric} ${actual} exceeds ${rule.budget} budget ${limit}`,
       });
     }
   }
@@ -167,6 +171,64 @@ export function evaluateRenderBudgets(
     violations,
     ok: violations.length === 0,
   };
+}
+
+function frameEvidence(diagnostic: RenderFrameDiagnostic) {
+  const measured = diagnostic.backend !== "none";
+  const work = measured ? "measured" : diagnostic.passes.length ? "estimated" : "unavailable";
+  const timed =
+    measured &&
+    diagnostic.passes.length > 0 &&
+    diagnostic.passes.every(
+      ({ gpuMs }) => gpuMs !== undefined && Number.isFinite(gpuMs) && gpuMs >= 0,
+    );
+  return {
+    gpuMs: timed ? "measured" : "unavailable",
+    draws: work,
+    batchBreaks: work,
+    over16FloatFallbacks: work,
+    uploadBytes: measured ? "measured" : "unavailable",
+    spatial: diagnostic.spatial ? work : "unavailable",
+    geometryBytes: diagnostic.spatial ? work : "unavailable",
+    textureBytes: diagnostic.spatial ? "estimated" : "unavailable",
+    targetBytes: work === "unavailable" ? "unavailable" : "estimated",
+  } as const;
+}
+
+function auditSample(
+  {
+    step,
+    hash,
+    cameras,
+    pending,
+    diagnostic,
+  }: DisplayedFrame & { readonly pending: boolean; readonly diagnostic: RenderFrameDiagnostic },
+  budgets: RenderAuditBudgets,
+): RenderAuditFrame {
+  const evidence = frameEvidence(diagnostic);
+  const summary = summarizeRenderDiagnostic(diagnostic);
+  // Only a complete set of timestamped passes gives a frame time.
+  const complete = evidence.gpuMs === "measured" ? summary : { ...summary, totalGpuMs: undefined };
+  return {
+    steps: step,
+    hash,
+    cameras,
+    pending,
+    evidence,
+    diagnostic,
+    summary: complete,
+    ...evaluateRenderBudgets(complete, budgets),
+  };
+}
+
+function auditReport(
+  scene: string,
+  seed: number,
+  captured: readonly RenderAuditFrame[],
+): RenderAuditReport {
+  return captured.length === 1
+    ? { scene, seed, ...captured[0]! }
+    : { scene, seed, frames: captured, ok: captured.every((frame) => frame.ok) };
 }
 
 /** Resolves an optional CLI/MCP scene argument (exact path or unambiguous scene name) against compiled scenes. */
@@ -209,9 +271,24 @@ export function formatRenderAuditReport(report: RenderAuditReport): readonly str
   const breakCount = summary.topBatchBreaks.reduce((sum, entry) => sum + entry.count, 0);
   const gpuText = summary.totalGpuMs === undefined ? "n/a" : `${summary.totalGpuMs.toFixed(2)}ms`;
   const lines = [
-    `render audit ${ok ? "PASS" : "FAIL"}: scene=${scene} steps=${steps} seed=${seed} backend=${summary.backend} tier=${summary.tier}`,
+    `render audit ${ok ? "PASS" : "FAIL"}: scene=${scene} steps=${steps} seed=${seed} backend=${summary.backend} tier=${summary.tier} hash=${report.hash}`,
     `  draws=${summary.draws} vertices=${summary.vertices} passes=${summary.passes} batchBreaks=${breakCount} targetBytes=${summary.totalTargetBytes} over16Fallbacks=${summary.over16FloatFallbacks.length} cpu=${summary.totalCpuMs.toFixed(2)}ms gpu=${gpuText}`,
   ];
+  lines.push(
+    `  evidence: draws=${report.evidence.draws} targetBytes=${report.evidence.targetBytes} gpu=${report.evidence.gpuMs}`,
+  );
+  if (report.pending) lines.push("  content pending for a later frame");
+  if (report.diagnostic.spatial) {
+    const { views, geometryBytes, textureBytes } = report.diagnostic.spatial;
+    lines.push(
+      `  spatial: ${report.evidence.spatial} geometryBytes=${geometryBytes} textureBytes=${textureBytes} (${report.evidence.textureBytes}) uploadBytes=${report.diagnostic.stats.uploadBytes}`,
+    );
+    for (const view of views) {
+      lines.push(
+        `    ${view.world} camera=${view.camera} target=${view.target ?? "canvas"} refreshed=${view.refreshed} instances=${view.instances} draws=${view.draws}`,
+      );
+    }
+  }
   if (summary.topBatchBreaks.length > 0) {
     lines.push(
       `  batch breaks: ${summary.topBatchBreaks.map((entry) => `${entry.reason}=${entry.count}`).join(", ")}`,
@@ -232,61 +309,8 @@ interface LoadedGameEntry {
   readonly codeLoaders?: CodeSubpackageLoaders;
 }
 
-function buildHeadlessSubpackageAssets(
-  project: Project,
-  compiledKeys: Iterable<string>,
-  wasmKeys: Iterable<string>,
-  codeSubpackages: readonly string[],
-): {
-  readonly baseAssets: PublishedAssets;
-  readonly scenesInSubpackages: Readonly<Record<string, string>>;
-} {
-  const assetPaths = scanAssets(project).map((asset) => asset.path);
-  const subpkgEntries = Object.entries(project.config.subpackages);
-  const assetSubpkgs = assetPaths.flatMap((path) => {
-    const found = subpkgEntries.find(([, { assets }]) => matchesAny(assets, path));
-    return found ? ([[path, found[0]]] as const) : [];
-  });
-  const scenesInSubpkgs = Object.fromEntries(
-    subpkgEntries.flatMap(([name, { scenes }]) => scenes.map((file) => [file, name] as const)),
-  );
-  const sceneSubpkgs = Object.entries(scenesInSubpkgs).map(
-    ([file, name]) => [`@scene/${file}`, name] as const,
-  );
-  const tableSubpkgs = Object.entries(tablesInSubpackages(project)).map(
-    ([table, name]) => [tableDataPath(table), name] as const,
-  );
-  const localePaths = localesInProject(project).map((locale) => localeDataPath(locale));
-  const localeSubpkgs = Object.entries(localesInSubpackages(project)).map(
-    ([locale, name]) => [localeDataPath(locale), name] as const,
-  );
-  const filePaths = new Set<string>([
-    ...assetPaths,
-    ...sceneSubpkgs.map(([path]) => path),
-    ...tableSubpkgs.map(([path]) => path),
-    ...localePaths,
-    ...compiledKeys,
-    ...wasmKeys,
-  ]);
-  const subpackages = Object.fromEntries([
-    ...assetSubpkgs,
-    ...sceneSubpkgs,
-    ...tableSubpkgs,
-    ...localeSubpkgs,
-  ]);
-  return {
-    baseAssets: {
-      files: Object.fromEntries([...filePaths].map((path) => [path, path])),
-      regions: {},
-      ...(Object.keys(subpackages).length > 0 ? { subpackages } : {}),
-      ...(codeSubpackages.length > 0 ? { codeSubpackages } : {}),
-    },
-    scenesInSubpackages: scenesInSubpkgs,
-  };
-}
-
 /**
- * Opens the currently selected project in headless mode, advances `steps` deterministically with `seed`,
+ * Opens the selected project with its headless or web renderer, advances `steps` with `seed`,
  * captures diagnostics for the requested frames and evaluates any specified budgets.
  */
 export const auditRender = Effect.fn("Cli.auditRender")(function* (
@@ -325,6 +349,38 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
     try: () => (typeof target === "string" ? resolveScenePath(sceneFiles, target) : target),
     catch: (error) => error,
   });
+
+  const viewSize = project.config.viewSize ?? DEFAULT_VIEW_SIZE;
+  if (options.rendered) {
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { game, state } = yield* PlayedGame.open(host, {
+          ...viewSize,
+          seed,
+          ...(options.scene !== undefined && { scene: selection }),
+        });
+        const scene = state.launch?.kind === "definition" ? state.launch.id : state.scene;
+        if (!scene) return yield* Effect.fail(new Error("[audit-render] missing scene on launch"));
+        return yield* Effect.tryPromise({
+          try: async () => {
+            if (steps > 1) await game.frames({}, steps - 1);
+            const samples: RenderAuditFrame[] = [];
+            for (let i = 0; i < frames; i++) {
+              const frame = await game.measure(steps + i > 0);
+              if (frame.step !== steps + i) {
+                throw new Error(
+                  `[audit-render] requested step ${steps + i}, reached ${frame.step}`,
+                );
+              }
+              samples.push(auditSample(frame, validatedBudgets));
+            }
+            return auditReport(scene, seed, samples);
+          },
+          catch: (error) => error,
+        });
+      }),
+    );
+  }
 
   const hasTables = project.config.tables !== undefined;
   const codeEntries = resolveCodeSubpackages(project).entries;
@@ -365,27 +421,24 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
     modules: bundle.modules,
   });
 
-  const { baseAssets, scenesInSubpackages } = buildHeadlessSubpackageAssets(
-    project,
-    documents.compiled?.keys() ?? [],
-    bundle.wasm.keys(),
-    Object.keys(codeEntries),
+  const locate = (path: string) => path;
+  const baseAssets = looseAssets(project, locate);
+  const extraFiles = [...(documents.compiled?.keys() ?? []), ...bundle.wasm.keys()];
+  const publishedAssets = build.files.publish(
+    {
+      ...baseAssets,
+      files: { ...baseAssets.files, ...Object.fromEntries(extraFiles.map((path) => [path, path])) },
+    },
+    locate,
   );
-  const publishedAssets = build.files.publish(baseAssets, (path) => path);
+  const scenePackages = scenesInSubpackages(project);
+  const readFile = looseFiles(
+    { assets: assetsService, generated },
+    project,
+    bundle,
+    documents.compiled,
+  );
 
-  const readFile = async (path: string): Promise<Uint8Array<ArrayBuffer>> => {
-    const wasmFile = bundle.wasm.get(path);
-    if (wasmFile !== undefined) return Bun.file(wasmFile).bytes();
-    const batchText = documents.compiled?.get(path);
-    if (batchText !== undefined) return new TextEncoder().encode(batchText);
-    const content = await assetsService.read(project, path);
-    if (content) return content.bytes();
-    const text = generated.get(path);
-    if (text !== undefined) return new TextEncoder().encode(text);
-    throw new Error(`[assets] there is no ${path}`);
-  };
-
-  const viewSize = project.config.viewSize ?? DEFAULT_VIEW_SIZE;
   const { captured, scene } = yield* Effect.scoped(
     Effect.gen(function* () {
       const baseLayer = headlessPlatform({
@@ -403,7 +456,7 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
         startScene: selection,
         asked: options.scene !== undefined,
         playedByCode: documents.playedByCode,
-        ...(Object.keys(scenesInSubpackages).length > 0 ? { scenesInSubpackages } : {}),
+        ...(Object.keys(scenePackages).length > 0 ? { scenesInSubpackages: scenePackages } : {}),
         ...(mainTableData !== undefined ? { tablesData: mainTableData } : {}),
         loadAllScenes: true,
       }).pipe(Effect.provideService(Platform, platform), Effect.provide(context));
@@ -432,13 +485,18 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
                   `[audit-render] active Render service (${render.backend}) did not produce a frame diagnostic at step ${steps + i}`,
                 );
               }
-              const summary = summarizeRenderDiagnostic(diagnostic);
-              samples.push({
-                steps: steps + i,
-                diagnostic,
-                summary,
-                ...evaluateRenderBudgets(summary, validatedBudgets),
-              });
+              samples.push(
+                auditSample(
+                  {
+                    step: app.stepIndex,
+                    hash: app.world.stateHash().toString(16).padStart(8, "0"),
+                    cameras: capturedCameras(render),
+                    pending: render.pending,
+                    diagnostic,
+                  },
+                  validatedBudgets,
+                ),
+              );
             }
           } finally {
             app.setStepper(undefined);
@@ -450,7 +508,5 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
     }),
   );
 
-  return captured.length === 1
-    ? { scene, seed, ...captured[0]! }
-    : { scene, seed, frames: captured, ok: captured.every((frame) => frame.ok) };
+  return auditReport(scene, seed, captured);
 });

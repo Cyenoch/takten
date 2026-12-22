@@ -15,6 +15,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Effect } from "effect";
 
+import { validateReleaseMetadataSync } from "./check-sync";
 import {
   ReleaseValidationError,
   defaultConcurrency,
@@ -420,9 +421,10 @@ const runPack = Effect.fn("release.pack")(function* (argv: readonly string[]) {
   const concurrency = parseConcurrencyArg(argv, defaultConcurrency(12, 4));
   const paths = resolveReleasePaths(argv);
   const allPackages = sortTopologically(discoverPublishablePackages(paths.stageDir));
-  if (allPackages.length !== 59) {
+  const metadata = validateReleaseMetadataSync(allPackages);
+  if (!metadata.ok) {
     return yield* new ReleaseValidationError({
-      detail: `Expected 59 publishable packages, found ${allPackages.length}`,
+      detail: metadata.errors.join("\n"),
     });
   }
   const selection = parsePackagesSelection(argv);

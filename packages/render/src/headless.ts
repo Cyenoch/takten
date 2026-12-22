@@ -1,5 +1,7 @@
 import {
   Assets,
+  readModelDescriptor3D,
+  type ModelDescriptor3D,
   imageSize,
   parseTexturePath,
   type AssetLoader,
@@ -12,7 +14,14 @@ import { Cache, Duration, Effect, Exit, Layer } from "effect";
 
 import { isCanvasTextureHandle, isCanvasTexturePath } from "./canvasTexture";
 import { registerRenderComponents } from "./components";
-import { FRAME_ORDER, Render, RenderBase, type RenderSize, type TextureSize } from "./contract";
+import {
+  FRAME_ORDER,
+  Render,
+  RenderBase,
+  type RenderSize,
+  type SpatialRender,
+  type TextureSize,
+} from "./contract";
 import { DEFAULT_LAYERS, type Layers } from "./layers";
 import { loadShader } from "./shader";
 import { emptyStats } from "./stats";
@@ -80,6 +89,8 @@ const makeSizeLoader = (
   });
 
 class HeadlessRender extends RenderBase {
+  override readonly spatial: SpatialRender;
+  private models: LoaderBinding<ModelDescriptor3D> | undefined;
   private textures: LoaderBinding<TextureSize | undefined> | undefined;
   private shaders: LoaderBinding<unknown> | undefined;
 
@@ -87,11 +98,33 @@ class HeadlessRender extends RenderBase {
     layers: Layers,
     size: RenderSize,
     private readonly loader: AssetLoader<TextureSize | undefined, unknown>,
+    graphics3D: boolean,
   ) {
     super(layers, size);
+    this.spatial = graphics3D
+      ? { kind: "inspection", model: (handle) => this.models?.get(handle) }
+      : { kind: "disabled" };
   }
 
   bindAssets(assets: AssetsApi, platform: HeadlessFiles | undefined): void {
+    if (this.spatial.kind === "inspection") {
+      this.models = assets.setLoader("model3d", {
+        load: (path) => {
+          if (!platform)
+            return Effect.fail(new Error(`[render/headless] no file provider for ${path}`));
+          return platform.fetchText(path).pipe(
+            Effect.flatMap((text) =>
+              Effect.try({
+                try: () => readModelDescriptor3D(path, JSON.parse(text)),
+                catch: (cause) =>
+                  new Error(`[render/headless] ${path}: ${String(cause)}`, { cause }),
+              }),
+            ),
+          );
+        },
+        unload() {},
+      });
+    }
     this.textures = assets.setLoader("texture", this.loader);
     this.shaders = assets.setLoader("shader", {
       load: (path) =>
@@ -101,6 +134,7 @@ class HeadlessRender extends RenderBase {
   }
 
   disposeLoaders(): void {
+    this.models?.release();
     this.canvasTextures.disposeAll();
     this.textures?.release();
     this.shaders?.release();
@@ -139,10 +173,16 @@ export function headlessRender(options: HeadlessRenderOptions = {}): Plugin<neve
   return {
     name: "render",
     build(b) {
+      const graphics3D = b.has("graphics3D");
       registerRenderComponents(b);
       b.provide(Render, {
         backend: "headless",
-        capabilities: { deterministic: true, rollback: true, presentationOnly: true },
+        capabilities: {
+          deterministic: true,
+          rollback: true,
+          presentationOnly: true,
+          ...(graphics3D && { extra: { graphics3DInspection: true } }),
+        },
         layer: Layer.effect(
           Render,
           Effect.gen(function* () {
@@ -151,6 +191,7 @@ export function headlessRender(options: HeadlessRenderOptions = {}): Plugin<neve
               options.layers ?? DEFAULT_LAYERS,
               options.size ?? { width: 1280, height: 720, pixelRatio: 1 },
               loader,
+              graphics3D,
             );
             yield* Effect.addFinalizer(() => Effect.sync(() => render.disposeLoaders()));
             return render;

@@ -7,6 +7,7 @@ import {
   BuildServiceKey,
   bundleCode,
   compileProjectMigrations,
+  devRenderer,
   editorAuthoringSource,
   hashCode,
   loadAuthoring,
@@ -17,6 +18,7 @@ import {
   tsxAutoReactivePlugin,
   withOneAuthoring,
   type LoadedAuthoring,
+  type RendererModules,
   type TypeGenTarget,
 } from "@takten/build";
 import { logger } from "@takten/log";
@@ -687,6 +689,7 @@ export async function buildEditorPageBundle(
   authoring: LoadedAuthoring,
   game: { readonly hash: string; readonly files: ReadonlyMap<string, Uint8Array> },
   stylesPlugin: Bun.BunPlugin,
+  renderer?: RendererModules,
 ) {
   const editorEntry = findProjectEditorEntry(project);
   const editorAuthoring = editorAuthoringSource(project, authoring.discovered);
@@ -711,6 +714,7 @@ export async function buildEditorPageBundle(
 
   const bundleFiles = new Map([...authoring.files, ...game.files]);
   const bundleOptions = {
+    ...renderer,
     files: bundleFiles,
     // The page offers what the session takes: the code that describes the project imports there what it
     // imports in the session, which runs it without a browser, also where the web has a file of its own.
@@ -924,7 +928,8 @@ export const mountEditorPage = ({
         );
         // The game as it is read now, once: the hash that its recordings get is of these files, and so is the page.
         const game = await hashCode(project, next.files);
-        const bundle = await buildEditorPageBundle(project, next, game, styles.plugin);
+        const renderer = await devRenderer(project, assetsService, game.files);
+        const bundle = await buildEditorPageBundle(project, next, game, styles.plugin, renderer);
         assertSameImports(next, bundle);
         // The page runs the engine next to this process, which checks what the page sends.
         assertEngineCurrent(project, bundle.inputs);

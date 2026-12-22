@@ -18,6 +18,7 @@
   "packages/features/audio": "0.1.0-alpha.2",
   "packages/features/camera": "0.1.0-alpha.1",
   "packages/features/debug": "0.1.0-alpha.2",
+  "packages/features/graphics3d": "0.1.0-alpha.1",
   "packages/features/i18n": "0.1.0-alpha.1",
   "packages/features/light2d": "0.1.0-alpha.2",
   "packages/features/navigation": "0.1.0-alpha.3",

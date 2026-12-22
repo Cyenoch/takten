@@ -29,6 +29,9 @@ import {
   type RenderPassHook,
   type ShaderDef,
   type View,
+  type View2D,
+  type View3D,
+  requireView2D,
 } from "@takten/render";
 import { Effect } from "effect";
 import {
@@ -66,7 +69,9 @@ type Rgba = [number, number, number, number];
 
 /** Where a view goes. Without `clear` the target already has its background. */
 export interface ViewOutput {
+  readonly capture?: boolean;
   readonly target: Texture;
+  readonly destination?: number;
   readonly clear: Rgba | undefined;
   readonly pixelRatio: number;
   /** Of the pictures in between. Default rgba8unorm. */
@@ -81,6 +86,7 @@ export interface ViewOutput {
 }
 
 export interface CompositorOptions {
+  readonly drawSpatial?: (view: View3D, out: ViewOutput, target: Texture) => void;
   readonly app: App;
   readonly layers: Layers;
   /** Holds the world layers; `containers` has one per layer, in the order of `layers`. */
@@ -385,7 +391,7 @@ export class Compositor {
       if (defs[i]!.space === "world" && showsLayer(view, i)) state.shownLayers.push(i);
     }
 
-    state.grid = pixelGrid(view, out.pixelRatio, vp);
+    state.grid = view.kind === "2d" ? pixelGrid(view, out.pixelRatio, vp) : undefined;
     state.pixelLayers.length = 0;
     state.sharpLayers.length = 0;
     if (state.grid) {
@@ -396,7 +402,7 @@ export class Compositor {
       }
     }
 
-    state.groups = this.lights?.forView(view);
+    state.groups = view.kind === "2d" ? this.lights?.forView(view) : undefined;
     if (state.groups && this.lights) {
       const targetLayers = state.grid ? state.pixelLayers : state.shownLayers;
       const sz = this.measureSizeScratch;
@@ -576,7 +582,9 @@ export class Compositor {
       if (
         candidate.scope === scope &&
         candidate.target === target &&
-        candidate.camera === view.camera
+        candidate.camera === view.camera &&
+        candidate.view.kind === view.kind &&
+        candidate.view.cameraWorld === view.cameraWorld
       ) {
         plan = candidate;
         plan.usedAt = this.frame;
@@ -835,7 +843,13 @@ export class Compositor {
     const { source } = out.target;
     for (let i = 0; i < this.viewPlans.length; i++) {
       const plan = this.viewPlans[i]!;
-      if (plan.targetSource === source && plan.camera === view.camera) {
+      if (
+        plan.targetSource === source &&
+        plan.camera === view.camera &&
+        plan.frameState.view.kind === view.kind &&
+        plan.frameState.view.cameraWorld === view.cameraWorld &&
+        plan.frameState.out.destination === out.destination
+      ) {
         plan.usedAt = this.frame;
         return plan;
       }
@@ -940,7 +954,7 @@ export class Compositor {
         useGrid: boolean,
         useSharp: boolean,
       ) => {
-        const readView = (s: ViewFrameState) => (useGrid ? s.grid!.view : s.view);
+        const readView = (s: ViewFrameState) => (useGrid ? s.grid!.view : requireView2D(s.view));
         const readOriginX = (s: ViewFrameState) =>
           useGrid ? s.grid!.view.viewport.x : s.viewportX;
         const readOriginY = (s: ViewFrameState) =>
@@ -1109,7 +1123,22 @@ export class Compositor {
         }
       };
 
-      if (!state.grid) {
+      if (state.view.kind === "3d") {
+        const { drawSpatial } = this.options;
+        if (!drawSpatial)
+          throw new Error(`[render-pixi] camera ${state.view.camera} requires graphics3D()`);
+        builder.declarePass({
+          name: "world3D",
+          reads: [],
+          writes: [colorTarget],
+          execute: (ctx) => {
+            const { view, out } = plan.frameState;
+            if (view.kind !== "3d") throw new Error("[render-pixi] mismatched spatial view plan");
+            drawSpatial(view, out, ctx.texture<Texture>(colorTarget));
+          },
+        });
+        emitFeatures("afterOpaque");
+      } else if (!state.grid) {
         recordGroupTarget(colorTarget, picFormat, true, false, false);
       } else {
         const pixelsFormat = hasPost
@@ -1313,7 +1342,7 @@ export class Compositor {
     targetHandle: number,
     groupIndex: number,
     info: LightBufferInfo,
-    readView: (s: ViewFrameState) => View,
+    readView: (s: ViewFrameState) => View2D,
     readOriginX: (s: ViewFrameState) => number,
     readOriginY: (s: ViewFrameState) => number,
     readGroupData: (s: ViewFrameState, gi: number) => GroupFrameData,
@@ -1420,7 +1449,7 @@ export class Compositor {
   }
 
   private drawLayers(
-    view: View,
+    view: View2D,
     layers: readonly number[],
     target: Texture,
     clear: Rgba | undefined,
@@ -1455,7 +1484,7 @@ export class Compositor {
 
   /** World to viewport pixels: a render target starts at its own top-left corner. */
   private viewMatrix(
-    { matrix: m, viewport }: View,
+    { matrix: m, viewport }: View2D,
     originX = viewport.x,
     originY = viewport.y,
   ): Matrix {

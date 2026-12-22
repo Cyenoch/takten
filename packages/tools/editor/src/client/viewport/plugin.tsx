@@ -1,5 +1,7 @@
-import type { Vec2 } from "@takten/math";
+import type { ModelDescriptor3D } from "@takten/assets";
+import type { ModelSample3D } from "@takten/graphics3d";
 import { logger } from "@takten/log";
+import type { Vec2 } from "@takten/math";
 import type { DebugDraw } from "@takten/render";
 import { UiApi } from "@takten/ui";
 import { definePlugin } from "@takten/tools-host/plugins";
@@ -8,6 +10,7 @@ import { Effect, Layer } from "effect";
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent,
@@ -26,6 +29,7 @@ import {
   MenuSeparator,
   ScrollFade,
   Select,
+  Slider,
   Separator,
   shared,
   Toolbar,
@@ -42,7 +46,6 @@ import { imageSize } from "../imageSize";
 import { focusPanel } from "../layout/actions";
 import type { WorkspaceState } from "../layout/workspace";
 import { t } from "../messages";
-import { DisplayMenu } from "../play/displayMenu";
 import { PlayDebugControls, PlayServiceKey, type PlayService } from "../play/plugin";
 import type { PlayRun } from "../play/run";
 import { pickUiNodeAt, syncUiDebugTargets } from "../../plugins/uiInspector/overlay";
@@ -54,6 +57,8 @@ import { drawPlacementGhost } from "./draw";
 import { EditView } from "./editView";
 import { frameHandles } from "./frameHandles";
 import { DragHudPill, ViewportStatusHud } from "./hud";
+import { modelChoices } from "./modelChoices";
+import type { SpatialView } from "./spatialView";
 import { Values } from "./values";
 
 /** What can be switched on and off in the edit view. */
@@ -148,6 +153,19 @@ const styles = stylex.create({
     backgroundColor: color.panel,
     boxShadow: color.shadow,
   },
+  preview: {
+    display: "flex",
+    flexDirection: "column",
+    gap: space.s,
+    padding: space.m,
+    width: 280,
+    top: "auto",
+    bottom: space.l,
+  },
+  previewRow: { display: "flex", alignItems: "center", gap: space.m, fontSize: size.small },
+  previewClip: { display: "flex", flexDirection: "column", gap: space.xs },
+  spatialBar: { flexWrap: "wrap" },
+  readout: { textAlign: "end", minWidth: "6ch" },
   selection: { top: "auto", bottom: space.l },
   prefab: { color: color.prefab },
   /** At the edge, so that tools which come and go do not move the others. */
@@ -369,12 +387,24 @@ export function createDropPreviewController(
     return snapPlacementPoint(raw, snap, gridSize, mod);
   };
 
+  const canDropModel = (files: readonly string[]) =>
+    files.length === 1 && editor.kindOf(files[0]!)?.asset === "model3d" && canPlace(editor, files);
+  const canDropPlanar = (files: readonly string[]) =>
+    canPlace(editor, files) && !files.some((file) => editor.kindOf(file)?.asset === "model3d");
+
   const dragOver = (
     event: DragEvent,
     containerRect?: { readonly left: number; readonly top: number } | null,
   ) => {
     const view = currentView;
-    const files = view ? draggedFilesOver(event, (candidate) => canPlace(editor, candidate)) : null;
+    if (view?.spatial && !view.planar) {
+      clear();
+      if (view.spatial.placement(event)) {
+        setActiveFlag(!!draggedFilesOver(event, canDropModel));
+      }
+      return;
+    }
+    const files = view ? draggedFilesOver(event, canDropPlanar) : null;
     if (!view || !files) {
       clear();
       return;
@@ -392,6 +422,21 @@ export function createDropPreviewController(
     if (!view) return false;
     const targetFile = editor.document.kind === "ok" ? editor.document.file : null;
     if (targetFile === null) return false;
+    if (view.spatial && !view.planar) {
+      const spatialAt = view.spatial.placement(event);
+      if (!spatialAt) return false;
+      return takeFiles(
+        event,
+        canDropModel,
+        (files) => {
+          if (currentView !== view || view.spatial?.settings.state.mode !== "3d") return;
+          if (editor.document.kind !== "ok" || editor.document.file !== targetFile) return;
+          void editor.attempt(placeFiles(editor, files, { file: targetFile, spatialAt }));
+          view.focus();
+        },
+        (error) => editor.report(error),
+      );
+    }
     const target = {
       at: snappedAt(view, event),
       file: targetFile,
@@ -399,7 +444,7 @@ export function createDropPreviewController(
     };
     return takeFiles(
       event,
-      (candidate) => currentView === target.view && canPlace(editor, candidate),
+      (candidate) => currentView === target.view && canDropPlanar(candidate),
       (files) => {
         if (currentView !== target.view) return;
         if (editor.document.kind !== "ok" || editor.document.file !== target.file) return;
@@ -425,7 +470,15 @@ export const viewportOverlayLeft = (state: Pick<WorkspaceState, "floats" | "regi
 export const viewportOverlayRight = (state: Pick<WorkspaceState, "floats" | "regions">): number =>
   (state.floats.right === undefined ? 0 : state.regions.right.size) + TOOLBAR_EDGE_GAP;
 
-function ToolBar({ camera, wheel }: { readonly camera: EditCamera; readonly wheel: WheelStore }) {
+function ToolBar({
+  camera,
+  wheel,
+  spatial,
+}: {
+  readonly camera: EditCamera;
+  readonly wheel: WheelStore;
+  readonly spatial: SpatialView | undefined;
+}) {
   const editor = useEditor();
   useExtensions((state) => state.tools);
   useUi((state) => state.selection);
@@ -443,6 +496,11 @@ function ToolBar({ camera, wheel }: { readonly camera: EditCamera; readonly whee
   };
   return (
     <Toolbar label={t.viewport.tools} style={[styles.bar, styles.from(left, right)]}>
+      {spatial && (
+        <Button look="quiet" onClick={() => spatial.setMode("3d")}>
+          3D
+        </Button>
+      )}
       {tools.map(({ id, title, icon, shortcut }) => (
         <IconButton
           key={id}
@@ -541,6 +599,201 @@ function ToolBar({ camera, wheel }: { readonly camera: EditCamera; readonly whee
   );
 }
 
+const restSample: ModelSample3D = { clip: "", clip2: "", seconds: 0, seconds2: 0, weight: 0 };
+
+function ModelSamples({ model, spatial }: { model: ModelDescriptor3D; spatial: SpatialView }) {
+  const [scene, setScene] = useState(model.defaultScene);
+  const [sample, setSample] = useState(restSample);
+  const { clips } = useMemo(() => modelChoices(model, scene), [model, scene]);
+  const change = (next: Partial<ModelSample3D>, to = scene) => {
+    const pose = { ...sample, ...next };
+    setSample(pose);
+    setScene(to);
+    spatial.sample(to, pose);
+  };
+  const items = clips.map(({ name }) => ({ value: name, title: name }));
+  return (
+    <>
+      {model.scenes.length > 1 && (
+        <Select
+          label="Model scene"
+          value={scene}
+          items={model.scenes.map((value) => ({ value, title: value }))}
+          onChange={(value) => change(restSample, value)}
+        />
+      )}
+      {clips.length > 0 &&
+        (["clip", "clip2"] as const).map((key, index) => {
+          if (index === 1 && !sample.clip) return null;
+          const seconds = index === 0 ? "seconds" : "seconds2";
+          const duration = clips.find((clip) => clip.name === sample[key])?.duration;
+          return (
+            <div key={key} {...stylex.props(styles.previewClip)}>
+              <Select
+                label={index === 0 ? "Clip" : "Second clip"}
+                value={sample[key]}
+                items={[
+                  { value: "", title: index === 0 ? "Choose a clip" : "Blend with another clip" },
+                  ...items,
+                ]}
+                onChange={(value) =>
+                  change(
+                    !value && key === "clip"
+                      ? restSample
+                      : { [key]: value, [seconds]: 0, ...(!value && { weight: 0 }) },
+                  )
+                }
+              />
+              {duration !== undefined && duration > 0 && (
+                <div {...stylex.props(styles.previewRow)}>
+                  <Slider
+                    style={shared.grow}
+                    label={index === 0 ? "Clip time" : "Second clip time"}
+                    min={0}
+                    max={duration}
+                    step={0.001}
+                    value={sample[seconds]}
+                    onChange={(value) => change({ [seconds]: value })}
+                  />
+                  <span {...stylex.props(shared.number, styles.readout)}>
+                    {sample[seconds].toFixed(2)}s
+                  </span>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      {sample.clip && sample.clip2 && (
+        <div {...stylex.props(styles.previewRow)}>
+          Blend
+          <Slider
+            style={shared.grow}
+            label="Blend"
+            min={0}
+            max={1}
+            step={0.01}
+            value={sample.weight}
+            onChange={(weight) => change({ weight })}
+          />
+          <span {...stylex.props(shared.number, styles.readout)}>
+            {Math.round(sample.weight * 100)}%
+          </span>
+        </div>
+      )}
+    </>
+  );
+}
+
+function SpatialTools({
+  view,
+  spatial,
+  left,
+  right,
+}: {
+  view: EditView;
+  spatial: SpatialView;
+  left: number;
+  right: number;
+}) {
+  const editor = useEditor();
+  const { mode, camera, projection, space } = useStore(spatial.settings, (s) => s);
+  const { descriptor, error } = useStore(spatial.model, (s) => s);
+  const { grid, snap, tool } = useStore(editor.viewport, (s) => s);
+  const file = useUi((s) => s.file);
+  const problem = useStore(view.problem, (s) => s.frame ?? s.document);
+  return (
+    <>
+      <Toolbar
+        label={t.viewport.tools}
+        style={[styles.bar, styles.spatialBar, styles.from(left, right)]}
+      >
+        {mode !== "model" && (
+          <Button look="quiet" onClick={() => spatial.setMode("2d")}>
+            2D
+          </Button>
+        )}
+        {mode === "3d" && (
+          <>
+            {editor
+              .usableTools()
+              .filter((t) => ["select", "move", "rotate", "scale"].includes(t.id))
+              .map(({ id, icon, title, shortcut }) => (
+                <IconButton
+                  key={id}
+                  icon={icon}
+                  label={title}
+                  shortcut={shortcut}
+                  pressed={tool === id}
+                  onClick={() => editor.viewport.set({ tool: id })}
+                />
+              ))}
+            <Button look="quiet" onClick={() => spatial.switchSpace()}>
+              {space === "world" ? "World" : "Local"}
+            </Button>
+            <Separator />
+            <IconButton
+              icon="grid"
+              label={t.viewport.grid}
+              pressed={grid}
+              onClick={() => editor.viewport.set({ grid: !grid })}
+            />
+            <IconButton
+              icon="snap"
+              label={t.viewport.snap}
+              pressed={snap}
+              onClick={() => editor.viewport.set({ snap: !snap })}
+            />
+          </>
+        )}
+        {mode !== "camera" && (
+          <>
+            <IconButton
+              icon="frame"
+              label={t.viewport.frame}
+              shortcut="F"
+              onClick={() => view.frameSelection()}
+            />
+            <Button look="quiet" onClick={() => spatial.switchProjection()}>
+              {projection === "perspective" ? "Perspective" : "Orthographic"}
+            </Button>
+          </>
+        )}
+        {camera && (
+          <IconButton
+            icon="camera"
+            label={"Preview " + camera}
+            pressed={mode === "camera"}
+            onClick={() => spatial.setMode(mode === "camera" ? "3d" : "camera")}
+          />
+        )}
+      </Toolbar>
+      {problem || error ? (
+        <div
+          role="alert"
+          {...stylex.props(
+            styles.bar,
+            styles.preview,
+            styles.from(left, right),
+            styles.problemScroll,
+          )}
+        >
+          {error ?? problem}
+        </div>
+      ) : (
+        mode === "model" &&
+        descriptor &&
+        (descriptor.clips.length > 0 || descriptor.scenes.length > 1) && (
+          <div {...stylex.props(styles.bar, styles.preview, styles.from(left, right))}>
+            <ModelSamples key={file} spatial={spatial} model={descriptor} />
+          </div>
+        )
+      )}
+    </>
+  );
+}
+
+const planarSettings = new Store({ mode: "2d" as const });
+
 interface ViewportProps {
   readonly camera: EditCamera;
   readonly wheel: WheelStore;
@@ -561,6 +814,10 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
   const run = useStore(play.state, (state) => state.run);
   const viewportFit = useStore(play.viewportFit, (state) => state.mode);
   const view = useStore(editor.view, (state) => state.current);
+  const mode = useStore(
+    view?.spatial?.settings ?? planarSettings,
+    (s: Pick<SpatialView["settings"]["state"], "mode">) => s.mode,
+  );
   const [failure, setFailure] = useState<string | null>(null);
   const [failureDismissed, setFailureDismissed] = useState(false);
   const [bootAttempt, setBootAttempt] = useState(0);
@@ -795,8 +1052,12 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
       {run && <PlayDebugControls play={play} run={run} />}
       {run && <PlayPinnedBanner run={run} />}
       {dropActive && <div {...stylex.props(styles.fill, styles.drop)} />}
-      {!run && <ToolBar camera={camera} wheel={wheel} />}
-      {run && <DisplayMenu run={run} play={play} />}
+      {!run &&
+        (mode !== "2d" && view?.spatial ? (
+          <SpatialTools view={view} spatial={view.spatial} left={left} right={right} />
+        ) : (
+          <ToolBar camera={camera} wheel={wheel} spatial={view?.spatial} />
+        ))}
       <SelectionName />
       {!run && failure !== null && !failureDismissed && (
         <div data-viewport-fatal-error="" {...stylex.props(styles.fatalWrap)}>
@@ -846,11 +1107,13 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
         </div>
       )}
       {failure === null && !view && <p {...stylex.props(styles.note)}>{t.viewport.starting}</p>}
-      {view && !run && <MarkerMenu view={view} />}
-      {view && !run && <Values view={view} />}
-      {view && !run && <DragHudPill view={view} />}
-      {view && !run && (
-        <ViewportStatusHud view={view} camera={camera} log={log} left={left} right={right} />
+      {mode === "2d" && view && !run && (
+        <>
+          <MarkerMenu view={view} />
+          <Values view={view} />
+          <DragHudPill view={view} />
+          <ViewportStatusHud view={view} camera={camera} log={log} left={left} right={right} />
+        </>
       )}
     </div>
   );
@@ -1076,6 +1339,13 @@ export const createViewportPlugin = (log: ConsoleLog) =>
           const play = yield* PlayServiceKey;
           const owner = "editor-viewport";
           const camera = new EditCamera(sessionStorage);
+          const zoom = (factor?: number) => {
+            const view = editor.view.state.current;
+            if (view?.spatial && !view.planar) {
+              if (factor === undefined) view.frameAll();
+              else view.spatial.zoom(factor);
+            } else camera.zoomAt(factor ?? 1 / camera.state.zoom, camera.state);
+          };
           const wheel: WheelStore = new Store({ behavior: readWheelBehavior() });
           yield* Effect.acquireRelease(
             Effect.sync(() => camera.persist()),
@@ -1132,7 +1402,7 @@ export const createViewportPlugin = (log: ConsoleLog) =>
               title: "Reset zoom (100%)",
               shortcut: "Mod+0",
               blocked: () => (editor.view.state.current ? null : t.blocked.starting),
-              run: () => camera.zoomAt(1 / camera.state.zoom, camera.state),
+              run: () => zoom(),
             },
             owner,
           );
@@ -1142,7 +1412,7 @@ export const createViewportPlugin = (log: ConsoleLog) =>
               title: "Zoom in",
               shortcut: "Mod+=",
               blocked: () => (editor.view.state.current ? null : t.blocked.starting),
-              run: () => camera.zoomAt(ZOOM_STEP_FACTOR, camera.state),
+              run: () => zoom(ZOOM_STEP_FACTOR),
             },
             owner,
           );
@@ -1152,7 +1422,7 @@ export const createViewportPlugin = (log: ConsoleLog) =>
               title: "Zoom out",
               shortcut: "Mod+-",
               blocked: () => (editor.view.state.current ? null : t.blocked.starting),
-              run: () => camera.zoomAt(1 / ZOOM_STEP_FACTOR, camera.state),
+              run: () => zoom(1 / ZOOM_STEP_FACTOR),
             },
             owner,
           );

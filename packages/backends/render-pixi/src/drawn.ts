@@ -98,7 +98,7 @@ export function pixelsPerUnit(
   { size, views, layers, screenLayerTransform }: RenderApi,
   layer: number,
 ): number {
-  const view = views[0];
+  const view = views.find((v) => v.kind === "2d");
   if (layers.defs[layer]?.space === "screen") {
     const scale = screenLayerTransform
       ? Math.hypot(screenLayerTransform.a, screenLayerTransform.b)
@@ -115,7 +115,7 @@ export function pixelsPerUnit(
  */
 export function unitsOfLine(render: RenderApi, layer: number, width: number): number {
   const { views, layers, size, screenLayerTransform } = render;
-  const view = views[0];
+  const view = views.find((v) => v.kind === "2d");
   const def = layers.defs[layer];
   if (def?.space === "screen") {
     if (!screenLayerTransform) return width;

@@ -208,6 +208,7 @@ export {
 export {
   bundleProjectModule,
   findInstalled,
+  resolveThree,
   loadProjectPluginSpecs,
   pluginFile,
   ProjectLoadError,

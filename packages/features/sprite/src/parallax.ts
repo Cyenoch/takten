@@ -2,7 +2,7 @@ import { defineComponent, defineRuntimeResource, f64, isNullEntity, Read } from 
 import type { EntityId, World } from "@takten/ecs";
 import { Time, type App, type FrameInfo } from "@takten/core";
 import { v2, type Vec2 } from "@takten/math";
-import { screenToWorld, type View } from "@takten/render";
+import { screenToWorld, type View2D } from "@takten/render";
 import {
   ChildOf,
   DrawnTransforms,
@@ -69,7 +69,7 @@ type Backdrop = { readonly [K in keyof (typeof Parallax)["schema"]]: number } & 
 /** This frame's shifts. Every view has its own: a renderer calls `show` before it draws one, then `of`. */
 export class ParallaxShifts {
   private backdrops: ReadonlyMap<EntityId, Backdrop> = new Map();
-  private view: View | undefined;
+  private view: View2D | undefined;
 
   constructor(private readonly world: World) {}
 
@@ -80,7 +80,7 @@ export class ParallaxShifts {
   }
 
   /** Computes the shifts for a view. */
-  show(view: View): void {
+  show(view: View2D): void {
     if (view === this.view) return;
     this.view = view;
     const { x, y, width, height } = view.viewport;

@@ -4,6 +4,30 @@ The render contract: layers, views, materials, render targets, post effects and 
 
 A camera makes a **view**. A view draws its **layers**, then the **light** on them (`@takten/light2d`), then its **post effects**. Screen layers come last, over every view, without light or effects. With a `pixelSize` the world layers are drawn with large pixels, except those with `fullResolution`, which come after them (see `@takten/camera`).
 
+## Migrating to mixed views
+
+**Breaking change** — `View` is now `View2D | View3D`. Narrow by `kind` before reading `matrix` or `pixelSize`, calling affine helpers, or passing an explicit view to a planar HUD widget. For a planar-only path, `requireView2D(view)` checks the kind and returns the narrowed view. An implicit `render.screenToWorld` or `render.worldToScreen` uses the primary camera and throws if it is spatial. An explicit 2D inset still works.
+
+```ts
+const view = viewAt(render.views, x, y, seat);
+if (view?.kind === "2d") {
+  const point = render.screenToWorld(x, y, view);
+} else if (view?.kind === "3d") {
+  const ray = screenRay3D(view, x, y);
+  const hit = ray && intersectPlane3D(ray, { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+  const label = project3D(view, { x: 1, y: 0, z: 0 });
+  if (label.kind === "visible") placeLabel(label.x, label.y);
+}
+```
+
+Direct implementations of `RenderApi` declare `spatial` with kind `"disabled"`, `"inspection"` or `"rendered"`. `RenderBase` defaults to disabled. The latter two provide `model(handle)` for metadata, and a rendered backend also provides `pick(view, x, y)`.
+
+Route pointer events after UI handling. `viewAt` searches the supplied canvas views from front to back, including left and top edges and excluding right and bottom edges. Omit the seat to inspect every view. A miss returns `undefined`. Use a texture view explicitly for coordinates inside its own picture.
+
+Projection uses logical canvas pixels with Y down. A visible point has positive forward `depth` in world units. Outside the frustum the result is `{ kind: "clipped" }`. A ray starts on the eye plane and has a unit direction and inclusive `near` and `far` distances along that direction. A parallel ray or a plane hit outside those distances returns `undefined`.
+
+The headless implementation uses the rigid pose from `@takten/math`. Three's projection and ray APIs require renderer-specific camera objects, and general matrix libraries still require viewport routing and forward-depth clipping. The public helpers work directly on the displayed pose and lens. Backend tests compare them with Three's projection and ray APIs.
+
 ## WebGL2 and WebGPU
 
 A game draws with WebGL2 and never asks the browser for WebGPU, unless it turns it on:

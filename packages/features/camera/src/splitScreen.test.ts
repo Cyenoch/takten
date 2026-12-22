@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { headlessRender, Render } from "@takten/render";
+import { headlessRender, requireView2D, Render } from "@takten/render";
 import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
 
 import {
@@ -59,7 +59,7 @@ describe("Camera2D fovMode and minVisibleWorldSpan", () => {
       viewportWidth: 0.5,
     });
     app.frame(1 / 60);
-    const [view] = render.views;
+    const view = requireView2D(render.views[0]!);
     const topLeft = render.screenToWorld(0, 0, view);
     const bottomRight = render.screenToWorld(640, 720, view);
     // Reference width = 720 * (16/9) = 1280 must still fit inside the 640px wide viewport.
@@ -102,7 +102,7 @@ describe("Camera2D fovMode and minVisibleWorldSpan", () => {
         viewportHeight: vh,
       });
       app.frame(1 / 60);
-      const [view] = render.views;
+      const view = requireView2D(render.views[0]!);
       const vpW = w * vw;
       const vpH = h * vh;
       const topLeft = render.screenToWorld(0, 0, view);
@@ -124,7 +124,7 @@ describe("Camera2D fovMode and minVisibleWorldSpan", () => {
       minVisibleWorldSpan: 520,
     });
     app.frame(1 / 60);
-    const [view] = render.views;
+    const view = requireView2D(render.views[0]!);
     const topLeft = render.screenToWorld(0, 0, view);
     const bottomRight = render.screenToWorld(640, 720, view);
     const worldW = bottomRight.x - topLeft.x;
@@ -192,7 +192,7 @@ describe("Camera2D fovMode and minVisibleWorldSpan", () => {
     world.add(rightTarget, CameraTarget, { group: 1, weight: 1, radius: 0 });
 
     app.frame(1 / 60);
-    const [view] = render.views;
+    const view = requireView2D(render.views[0]!);
     const leftScreen = render.worldToScreen(-640, 0, view);
     const rightScreen = render.worldToScreen(640, 0, view);
     expect(leftScreen.x).toBeGreaterThanOrEqual(-1e-6);

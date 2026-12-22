@@ -2,8 +2,8 @@
 
 Component of @takten/render.
 
-Next to a `Camera2D`: the camera draws into a texture instead of onto the canvas. Any `Sprite`, material or
-light can use the texture. Cameras that draw into textures run first, in the order of `Camera2D.order`.
+A `Camera2D` or `Camera3D` with this component draws into a texture. Texture cameras in both Worlds
+draw before canvas views, sorted by camera order and then entity slot.
 
 ## Fields
 

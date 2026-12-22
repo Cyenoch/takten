@@ -99,6 +99,11 @@ export function nativeRender(
     name: "render",
     requires: ["transform", "assets", "sprite"],
     build(b) {
+      if (b.has("graphics3D")) {
+        throw new Error(
+          "[render-native] native target selects graphics3D() in its application configuration. Select a native 2D configuration.",
+        );
+      }
       registerRenderComponents(b);
       b.provide(Render, {
         backend: "native",

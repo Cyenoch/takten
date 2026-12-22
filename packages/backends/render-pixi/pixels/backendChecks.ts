@@ -1,5 +1,7 @@
 import { Animations, SkinnedMesh2D, spawnBone } from "@takten/animation";
 import { compileSkin } from "@takten/animation/documents";
+import { Camera2D, Camera3D } from "@takten/camera";
+import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import {
   AmbientLight2D,
   DirectionalLight2D,
@@ -10,7 +12,7 @@ import {
 import type { GpuBackend, QualityTier } from "@takten/render";
 import { NineSlice, TilingSprite } from "@takten/sprite";
 import { packCell } from "@takten/tilemap";
-import { addTransform, Transform2D } from "@takten/transform";
+import { addTransform, addTransform3D, Transform2D } from "@takten/transform";
 import { Effect } from "effect";
 
 import { PLUGINS, tiles, type Cell } from "./normalChecks";
@@ -209,7 +211,81 @@ async function compare(kind: string, fill: Fill) {
   }
 }
 
+async function mixed(backend: GpuBackend) {
+  const s = await makeApp(WIDTH, HEIGHT, { graphics3D: true, dpr: DPR, backend });
+  const { world, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = world.spawn();
+    addTransform3D(world, camera, { z: 4 });
+    world.add(camera, Camera3D, { projection: "orthographic", height: 3, clearColor: 0x183858 });
+    const actors = [-1, 0, 1].map((x) => {
+      const actor = world.spawn();
+      addTransform3D(world, actor, { x, scaleX: 0.8 });
+      world.add(actor, Primitive3D, { kind: "box" });
+      world.add(actor, Surface3D, { kind: "basic", color: 0x4080c0 });
+      return actor;
+    });
+    const glass = world.spawn();
+    addTransform3D(world, glass, { y: 0.5, z: 1, scaleX: 2.5 });
+    world.add(glass, Primitive3D, { kind: "plane" });
+    world.add(glass, Surface3D, {
+      kind: "basic",
+      alphaMode: "blend",
+      opacity: 0.5,
+      color: 0xc08040,
+    });
+    s.sprite("white", 200, 24, 160, 24, 3, { tint: 0x339955, alpha: 0.5 });
+    await Effect.runPromise(s.assets.whenLoaded());
+    await Effect.runPromise(render.prepare());
+    const pictures = [];
+    for (const tier of TIERS) {
+      render.setQuality(tier);
+      s.frame();
+      const { spatial, views } = render;
+      const view = views[0]!;
+      if (view.kind !== "3d" || spatial.kind !== "rendered")
+        throw new Error("missing spatial view");
+      const ids = [];
+      for (const [x, y] of [
+        [100, 175],
+        [200, 175],
+        [300, 175],
+        [200, 120],
+      ] as const) {
+        const hit = await spatial.pick(view, x, y);
+        ids.push(hit.kind === "hit" ? hit.entity : hit.kind);
+      }
+      const expected = [...actors, glass];
+      check(
+        `${backend} ${tier}: mixed view identities`,
+        ids.every((id, i) => id === expected[i]),
+        { ids, expected },
+      );
+      const png = await Effect.runPromise(render.screenshot());
+      shots[`compare-mixed-${tier}-${backend}`] = png;
+      pictures.push(await decoded(png));
+    }
+    return pictures;
+  } finally {
+    s.dispose();
+  }
+}
+
 /** Draw the same with WebGL2 and WebGPU and compare every pixel. Only with `--compare`. */
 export const BACKEND_SUITES: Record<string, () => Promise<unknown>> = Object.fromEntries(
   Object.entries(KINDS).map(([kind, fill]) => [`compare-${kind}`, () => compare(kind, fill)]),
 );
+
+BACKEND_SUITES["compare-mixed"] = async () => {
+  const gl = await mixed("webgl2");
+  const gpu = await mixed("webgpu");
+  TIERS.forEach((tier, i) => {
+    const found = difference(gl[i]!, gpu[i]!);
+    check(
+      `${tier}: spatial instances, transparent overlap and HUD`,
+      found.largest <= TOLERANCE,
+      found,
+    );
+  });
+};

@@ -25,6 +25,8 @@ import { sceneSource, type ResolveAsset, type SceneData } from "./load";
 import { SceneOrigin, SceneState } from "./members";
 import { assetFields, isFileAsset, sceneAssets } from "./sceneAssets";
 
+declare const ENGINE_SPATIAL_SCENE: boolean;
+
 const log = logger("scene");
 
 const handlesOf = (scenes: Iterable<SceneData>, resolveAsset: ResolveAsset): number[] =>
@@ -157,8 +159,32 @@ function keptData(world: World, library: SceneLibrary, switches: number): SceneD
     if (visit === switches) return;
     const data = findSceneData(library, scene);
     const own = data?.entities[index];
-    if (data && own) kept.push({ ...data, entities: [own] });
+    if (!data || !own) return;
+    if (
+      (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) &&
+      own.components.Model3D
+    ) {
+      // The live source can differ from the authored model after a runtime override.
+      const { Model3D: _model, ...components } = own.components;
+      kept.push({ ...data, entities: [{ ...own, components }] });
+    } else kept.push({ ...data, entities: [own] });
   });
+  return kept;
+}
+
+/** Spawned prefabs and preview Worlds can hold a model without a SceneOrigin. */
+function liveModels(app: App, leaving: ReadonlySet<number>): Set<number> {
+  const kept = new Set<number>();
+  const collect = (world: World, definitions: App["components"]) => {
+    const model = definitions.get("Model3D");
+    if (!model || model.storage === "tag") return;
+    world.query(With(model)).each((id) => {
+      const handle = world.get(id, model).source;
+      if (typeof handle === "number" && leaving.has(handle)) kept.add(handle);
+    });
+  };
+  collect(app.world, app.components);
+  if (app.hasPresentation) collect(app.presentation, app.presentationComponents);
   return kept;
 }
 
@@ -170,6 +196,7 @@ export function createSceneLoading(app: App): () => void {
   let current = 0;
   /** Scenes to free, once the switch away from them cannot be undone any more. */
   const left = new Set<number>();
+  let retainedModels: Set<number> | undefined;
   let since = 0;
   app.onTimelineSeek(() => {
     since = app.stepIndex;
@@ -210,7 +237,14 @@ export function createSceneLoading(app: App): () => void {
     ];
     const gone = old.flatMap((hash) => withSpawned(library, hash));
     const { resolveAsset } = library.options;
-    assets.release(handlesOf(gone, resolveAsset), handlesOf(stays, resolveAsset));
+    const leaving = handlesOf(gone, resolveAsset);
+    const keep = handlesOf(stays, resolveAsset);
+    if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+      if (retainedModels) leaving.push(...retainedModels);
+      retainedModels = liveModels(app, new Set(leaving));
+      keep.push(...retainedModels);
+    }
+    assets.release(leaving, keep);
     for (const hash of old) left.delete(hash);
   };
 }

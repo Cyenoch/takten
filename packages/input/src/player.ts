@@ -129,7 +129,7 @@ const padControl = (i: number): Control => (PAD_CONTROLS[i] ??= `pad:${i}`);
 const axisControls = (i: number) => (AXIS_CONTROLS[i] ??= { "-": `axis:${i}-`, "+": `axis:${i}+` });
 
 /** The point in the world that the player sees at a point of the canvas. */
-export type ToWorld = (x: number, y: number) => Vec;
+export type ToWorld = (x: number, y: number, player: number) => Vec | undefined;
 
 /** One player's devices, turned into the bytes of one step. Lives outside the Arena. */
 export class PlayerInput {
@@ -182,7 +182,7 @@ export class PlayerInput {
     private readonly actions: Actions,
     private readonly platform: PlatformInput,
     devices: readonly DeviceId[] | "all",
-    player: number,
+    private readonly player: number,
     private readonly toWorld: ToWorld,
   ) {
     this.devices = devices === "all" ? "all" : new Set(devices);
@@ -398,9 +398,11 @@ export class PlayerInput {
     view.setUint8(OFFSET.pointerSeen, this.pointerSeen ? 1 : 0);
     const { worldPointer } = this.actions.layout;
     if (worldPointer >= 0 && this.pointerSeen) {
-      const at = this.toWorld(this.pointer.x, this.pointer.y);
-      view.setFloat32(worldPointer, at.x, true);
-      view.setFloat32(worldPointer + 4, at.y, true);
+      const at = this.toWorld(this.pointer.x, this.pointer.y, this.player);
+      if (at) {
+        view.setFloat32(worldPointer, at.x, true);
+        view.setFloat32(worldPointer + 4, at.y, true);
+      }
     }
 
     for (const { s, bit, presses } of plan.switches) {

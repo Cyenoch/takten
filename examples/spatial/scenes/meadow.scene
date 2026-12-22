@@ -1,0 +1,46 @@
+{
+  "entities": {
+    "camera": {
+      "Transform3D": { "y": 9.9, "z": 12, "qx": -0.316227766, "qw": 0.948683298 },
+      "Camera3D": { "projection": "orthographic", "height": 9, "clearColor": "#112843", "layerMask": "meadow" },
+      "Environment3D": { "image": "dusk.png", "intensity": 0.65 }
+    },
+    "sun": {
+      "Transform3D": { "y": 8, "z": 4, "qx": -0.5, "qw": 0.866025404 },
+      "Light3D": { "kind": "directional", "color": "#ffe2ac", "intensity": 2.1, "castShadow": true, "shadowSize": 16 }
+    },
+    "sky": {
+      "Transform3D": {},
+      "Light3D": { "kind": "ambient", "color": "#c5ddff", "intensity": 1 }
+    },
+    "water": {
+      "Transform3D": { "y": -0.77, "scaleX": 80, "scaleY": 0.1, "scaleZ": 80 },
+      "Primitive3D": { "kind": "box", "receiveShadow": true },
+      "Surface3D": { "color": "#214868" }
+    },
+    "bank": {
+      "Transform3D": { "y": -0.85, "scaleX": 11.7, "scaleY": 1.1, "scaleZ": 10.9 },
+      "Primitive3D": { "kind": "cylinder", "receiveShadow": true },
+      "Surface3D": { "color": "#183345" }
+    },
+    "moss": {
+      "Transform3D": { "y": -0.29, "scaleX": 11.45, "scaleY": 0.52, "scaleZ": 10.65 },
+      "Primitive3D": { "kind": "cylinder", "receiveShadow": true },
+      "Surface3D": { "color": "#326561" }
+    },
+    "grass": {
+      "Transform3D": { "y": -0.08, "scaleX": 11.1, "scaleY": 0.36, "scaleZ": 10.3 },
+      "Primitive3D": { "kind": "cylinder", "receiveShadow": true },
+      "Surface3D": { "color": "#539269" }
+    },
+    "fox": {
+      "Transform3D": { "y": 0.14, "qy": 0.501213, "qw": 0.865324, "scaleX": 0.017, "scaleY": 0.017, "scaleZ": 0.017 },
+      "ModelAnimation3D": { "clip": "Survey", "clip2": "Run", "seconds2": 0.22 }
+    },
+    "firefly": {
+      "Transform3D": { "x": 2.9, "y": 0.86, "z": -1.8 },
+      "Billboard3D": { "layer": "meadow", "texture": "firefly.png", "width": 1.7, "height": 1.7 },
+      "Light3D": { "kind": "point", "color": "#ffbe3c", "intensity": 5, "range": 2.5 }
+    }
+  }
+}

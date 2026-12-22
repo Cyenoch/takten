@@ -2,7 +2,7 @@ import { Read, type EntityId } from "@takten/ecs";
 import { Assets } from "@takten/assets";
 import { Time, type Plugin } from "@takten/core";
 import { mat2d, type Mat2d, type Rect } from "@takten/math";
-import { Render, showsLayer, type View } from "@takten/render";
+import { Render, showsLayer, type View2D } from "@takten/render";
 import {
   cellRandom,
   CHUNK_SIZE,
@@ -1083,7 +1083,7 @@ const layerInv = mat2d.identity();
 const boxCorner = { x: 0, y: 0 };
 
 /** The part of a layer that a view shows, as a box relative to the layer. */
-function visibleBox(view: View, m: Readonly<Mat2d>, out?: MutableRect): Rect {
+function visibleBox(view: View2D, m: Readonly<Mat2d>, out?: MutableRect): Rect {
   mat2d.invert(boxToLayer, mat2d.multiply(boxToLayer, view.matrix, m));
   return boxAround(boxToLayer, view.viewport, out);
 }
@@ -1140,7 +1140,7 @@ export function createTilemapSync(context: PixiSyncContext): PixiSync {
   const drawn = new DrawnTransforms(world);
   const boxPool: MutableRect[] = [];
   const boxesScratch: Rect[] = [];
-  const viewsScratch: View[] = [];
+  const viewsScratch: View2D[] = [];
   const screenRect: MutableRect = { x: 0, y: 0, width: 0, height: 0 };
   let frame = 0;
 
@@ -1197,14 +1197,15 @@ export function createTilemapSync(context: PixiSyncContext): PixiSync {
     }
     viewsScratch.length = 0;
     for (const v of render.views) {
-      if (showsLayer(v, index)) viewsScratch.push(v);
+      if (v.kind === "2d" && showsLayer(v, index)) viewsScratch.push(v);
     }
     for (const target of render.targetViews) {
-      if (showsLayer(target.view, index)) viewsScratch.push(target.view);
+      if (target.view.kind === "2d" && showsLayer(target.view, index))
+        viewsScratch.push(target.view);
     }
     const seen = drawList.seenBy(entity, viewsScratch);
     for (let i = 0; i < seen.length; i++) {
-      boxesScratch.push(visibleBox(seen[i] as View, at, allocBox(i)));
+      boxesScratch.push(visibleBox(seen[i] as View2D, at, allocBox(i)));
     }
     return boxesScratch;
   };

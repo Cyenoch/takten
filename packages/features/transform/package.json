@@ -4,7 +4,8 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "2D transforms: local Transform2D, computed GlobalTransform2D, the previous step's global for interpolation, and the ChildOf hierarchy.",
+  "description": "Deterministic 2D and 3D transforms, interpolation and the ChildOf hierarchy.",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./src/index.ts",

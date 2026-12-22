@@ -11,7 +11,7 @@ import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
 import { createWorld, type EntityId } from "@takten/ecs";
-import { DEFAULT_LAYERS, headlessRender, Render } from "@takten/render";
+import { DEFAULT_LAYERS, headlessRender, Render, view2D } from "@takten/render";
 import { ComponentRegistry, parseDocument, resolveDocument } from "@takten/scene";
 import { serveSession } from "@takten/session";
 import { Sprite, spritePlugin } from "@takten/sprite";
@@ -630,6 +630,7 @@ describe("Hierarchy, inspector, and content browser behavior", () => {
     );
     const resolved = resolveDocument(new Map([[file, source]]), registry, file);
     const viewport = {
+      app,
       pixel: 1,
       selection: ["hero", "lockedBox", "hiddenBox", "markerOpen", "markerClosed"],
       matrix: (id: string) => shapes.matrix(id),
@@ -652,6 +653,17 @@ describe("Hierarchy, inspector, and content browser behavior", () => {
     // Two empty markers at (200, 200) group into one shared marker before blocking.
     expect(shapes.markerAt(200, 200)?.ids).toEqual(["markerOpen", "markerClosed"]);
     expect(shapes.frontLayerAt(100, 100)).toBe(2);
+    // A paused camera inset can share coordinates with sprites visible only in another view.
+    const inset = view2D({
+      x: 100,
+      y: 100,
+      zoom: 2,
+      rotation: 0,
+      clearColor: 0,
+      viewport: { x: 600, y: 0, width: 200, height: 160 },
+      layerMask: 1 << 1,
+    });
+    expect(shapes.forView(inset).pickAll(100, 100)).toEqual(["lockedBox"]);
 
     mods.toggleEntityLocked(file, "lockedBox");
     mods.toggleEntityHidden(file, "hiddenBox");

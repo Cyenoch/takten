@@ -12,7 +12,7 @@ import type { Batch, Container, Mesh, Renderer, Shader, TextureSource } from "pi
 
 import { ColorMesh } from "./batchNodes";
 import { isBatchedSpriteShader } from "./customUniforms";
-import type { FrameCounter } from "./stats";
+import { bytesPerPixel, type FrameCounter } from "./stats";
 
 type DrawKind =
   | "none"
@@ -89,6 +89,7 @@ export class DiagnosticSession {
   private hasUiSync = false;
   private passDrawIndex = 0;
   private lastTargetSource: TextureSource | undefined;
+  private readonly outputs = new Map<TextureSource, string>();
   private pendingReason: { reason: BatchBreakReason; detail: string } | undefined;
   private lastDrawKind: DrawKind = "none";
   private lastBatch: Batch | undefined;
@@ -104,6 +105,10 @@ export class DiagnosticSession {
     this.hookRenderPipes();
   }
 
+  recordOutput(source: TextureSource, handle: number) {
+    this.outputs.set(source, `output:${handle}`);
+  }
+
   beginPass(
     id: string,
     targetName: string,
@@ -115,6 +120,7 @@ export class DiagnosticSession {
     targetSource: TextureSource | undefined,
   ): void {
     const startCpuMs = performance.now();
+    if (targetSource) targetName = this.outputs.get(targetSource) ?? targetName;
     const startDraws = this.counter?.drawCount ?? 0;
     const startVertices = this.counter?.vertexCount ?? 0;
     const startTimestampSlot = this.counter?.currentTimestampSlot?.() ?? 0;
@@ -458,6 +464,12 @@ export class DiagnosticSession {
       tier,
       stats,
       passes: this.passes,
+      ...(this.outputs.size && {
+        outputs: Array.from(this.outputs, ([source, targetName]) => ({
+          targetName,
+          targetBytes: source.pixelWidth * source.pixelHeight * bytesPerPixel(source.format),
+        })),
+      }),
       batchBreaks: this.batchBreaks,
       ...(hasUi && {
         ui: {

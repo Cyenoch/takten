@@ -1,6 +1,6 @@
 import { Read, type EntityId, type World } from "@takten/ecs";
 import { mat2d, v2, type Rect } from "@takten/math";
-import { showsLayer, type Layers, type QualityTier, type View } from "@takten/render";
+import { showsLayer, type Layers, type QualityTier, type View2D } from "@takten/render";
 import { DrawnTransforms, GlobalTransform2D, PrevGlobalTransform2D } from "@takten/transform";
 
 import { ShadowAtlas } from "./atlas";
@@ -120,7 +120,7 @@ interface ViewArea {
 }
 
 /** World-space centre and half diagonal of what a view shows, and its bounding box. */
-function computeViewArea(view: View, out: ViewArea): ViewArea {
+function computeViewArea(view: View2D, out: ViewArea): ViewArea {
   mat2d.invert(viewInv, view.matrix);
   const { x, y, width, height } = view.viewport;
   mat2d.transformPoint(viewCorner, viewInv, x, y);
@@ -246,7 +246,7 @@ export class Lighting {
   }
 
   /** Groups in draw order that cover every layer the view shows; undefined when nothing needs light. */
-  forView(view: View): LightGroup[] | undefined {
+  forView(view: View2D): LightGroup[] | undefined {
     const { gain, limit } = this;
     if (this.lightCount === 0 && this.ambientCount === 0 && gain === 1) return undefined;
     const area = computeViewArea(view, this.viewAreaScratch);
@@ -497,7 +497,7 @@ export class Lighting {
 
   /** Shadow row of every light that gets one. Big bright lights come first when there are too few rows. */
   private shadowRows(
-    view: View,
+    view: View2D,
     area: { readonly x: number; readonly y: number; readonly radius: number },
     lights: readonly Light[],
   ): ReadonlyMap<Light, ShadowRowInfo> {
