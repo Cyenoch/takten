@@ -151,16 +151,22 @@ test("takten dev shows a restart instruction even while the page is loading", as
     );
     holding = false;
     await writeKeepingTime(source, `${original}\n// changed dev runtime\n`);
+    // Observe the old child's refusal during the restart debounce. The browser
+    // may receive the queued diagnostic after that child has released the port.
+    const refused = await eventually(
+      async () => {
+        const response = await fetch(target);
+        return { status: response.status, text: await response.text() };
+      },
+      (response) => response.status === 500,
+    );
+    expect(refused.text).toContain(source);
     const text = await eventually(
       () => view.evaluate(`document.getElementById("engine-error")?.textContent ?? ""`),
       (value) => typeof value === "string" && value.includes("Restart `takten dev`"),
     );
     expect(text).toContain(source);
     expect(await view.evaluate("document.readyState")).toBe("interactive");
-    const refused = await fetch(target);
-    expect(refused.status).toBe(500);
-    expect(await refused.text()).toContain(source);
-
     await eventually(
       () =>
         view.evaluate(
