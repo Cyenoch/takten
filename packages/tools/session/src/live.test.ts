@@ -166,25 +166,27 @@ test("editor and build revisions agree on the console inputs used by the shared 
   expect(await revision()).toBe(standalone);
 });
 
+async function writeSharedApi() {
+  await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "game", server: {} }));
+  await Bun.write(
+    join(root, "src/server/main.ts"),
+    'import { realm } from "../../admin/api/contract"; console.log(realm);',
+  );
+  await Bun.write(join(root, "admin/api/contract.ts"), 'export { realm } from "@settings/target";');
+  await Bun.write(join(root, "admin/api/east.ts"), 'export const realm = "realm-east";');
+  await Bun.write(join(root, "admin/api/west.ts"), 'export const realm = "realm-west";');
+  await Bun.write(join(root, "admin/api/tsconfig.json"), '{"extends":"../tsconfig.json"}');
+  const settings = (realm: string) =>
+    JSON.stringify({
+      compilerOptions: { paths: { "@settings/target": ["./api/" + realm] } },
+    });
+  return settings;
+}
+
 test.each(["relative", "absolute"])(
   "a session pins the %s parent selected by an unsaved compiler configuration",
   async (kind) => {
-    await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "game", server: {} }));
-    await Bun.write(
-      join(root, "src/server/main.ts"),
-      'import { realm } from "../../admin/api/contract"; console.log(realm);',
-    );
-    await Bun.write(
-      join(root, "admin/api/contract.ts"),
-      'export { realm } from "@settings/target";',
-    );
-    await Bun.write(join(root, "admin/api/east.ts"), 'export const realm = "realm-east";');
-    await Bun.write(join(root, "admin/api/west.ts"), 'export const realm = "realm-west";');
-    await Bun.write(join(root, "admin/api/tsconfig.json"), '{"extends":"../tsconfig.json"}');
-    const settings = (realm: string) =>
-      JSON.stringify({
-        compilerOptions: { paths: { "@settings/target": ["./api/" + realm] } },
-      });
+    const settings = await writeSharedApi();
     const config = "admin/tsconfig.json";
     const disk = '{"extends":"./east.json"}';
     const target = join(root, "admin/west.json");
@@ -226,6 +228,52 @@ test.each(["relative", "absolute"])(
     );
     expect(next.receipt.codeHash).not.toBe(first.codeHash);
     expect(next.receipt.contentHash).toBe(first.contentHash);
+  },
+);
+
+test.each(["./Base.json", ".\\Base.json"])(
+  "a session resolves %s using the disk spelling of the edited parent",
+  async (parent) => {
+    const settings = await writeSharedApi();
+    const config = "admin/tsconfig.json";
+    const base = "admin/base.json";
+    const disk = '{"extends":"./base.json"}';
+    await Bun.write(join(root, config), disk);
+    await Bun.write(join(root, base), settings("east"));
+    const upper = join(root, "admin/Base.json");
+    const sameFile = await Bun.file(upper).exists();
+    if (!sameFile) await Bun.write(upper, settings("east"));
+    const draft = (original: string, text: string) => ({
+      text,
+      ownerSessionId: "code",
+      version: 1,
+      baseHash: sha256Hex(original),
+    });
+    const buffers = new Map([
+      [config, draft(disk, JSON.stringify({ extends: parent }))],
+      [base, draft(settings("east"), settings("west"))],
+    ]);
+    const editor = await ProjectDocuments.open(server.project, { registry }, () => undefined, {
+      getLiveSourceBuffers: () => buffers,
+    });
+    const selected = await editor.snapshot();
+    const receipt = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const view = yield* captureBuildInputs(root, Effect.succeed(selected));
+          const build = yield* view.host.service(BuildServiceKey);
+          const report = yield* build.runServer("server");
+          const code = yield* Effect.promise(() =>
+            Bun.file(join(report.outDir, "server.js")).text(),
+          );
+          expect(code).toContain(sameFile ? "realm-west" : "realm-east");
+          expect(view.modified.includes(base)).toBe(sameFile);
+          return view.receipt;
+        }),
+      ),
+    );
+    for (const [path, buffer] of buffers) await Bun.write(join(root, path), buffer.text);
+    expect(savedBuildInputs(server.project).receipt.codeHash).toBe(receipt.codeHash);
   },
 );
 

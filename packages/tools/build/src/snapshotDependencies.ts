@@ -14,6 +14,7 @@ import {
   readContainedFileBytes,
   resolveContainedFile,
   sha256Hex,
+  spellingOnDisk,
 } from "@takten/tools-host";
 import { updateJsoncTopLevelString } from "@takten/tools-host/jsonc";
 import { Schema } from "effect";
@@ -47,9 +48,16 @@ export function compilerInputs(
   const hashes = new Map<string, string>();
   const staged = new Map<string, string | Buffer>();
 
-  function hasInput(file: string) {
-    const edit = edits.get(key(file));
-    return edit === undefined ? statSync(file, { throwIfNoEntry: false })?.isFile() : edit !== null;
+  function resolveInput(file: string) {
+    const requested = key(file);
+    const exists = statSync(file, { throwIfNoEntry: false })?.isFile();
+    if (requested.startsWith("../")) return exists ? file : undefined;
+    // Use the editor's spelling without merging names on case-sensitive volumes.
+    const path = exists ? spellingOnDisk(root, requested) : requested;
+    if (path === undefined) throw new Error(`[snapshot] stale input: ${requested} disappeared`);
+    const edit = edits.get(path);
+    if (edit === null || (!exists && edit === undefined)) return undefined;
+    return join(root, path);
   }
 
   function capture(file: string) {
@@ -76,13 +84,13 @@ export function compilerInputs(
     const specifier = config.extends.replaceAll("\\", "/");
     const target = resolve(dirname(file), specifier);
     const absolute = isAbsolute(specifier);
-    const parent = absolute && existsSync(target) ? realpathSync(target) : target;
-    if (absolute) {
+    const parent = resolveInput(absolute && existsSync(target) ? realpathSync(target) : target);
+    if (absolute || (parent !== undefined && parent !== target)) {
       // Even a missing parent must stay missing if it appears after capture.
-      const local = "./" + relative(dirname(file), parent).replaceAll("\\", "/");
+      const local = "./" + relative(dirname(file), parent ?? target).replaceAll("\\", "/");
       staged.set(path, updateJsoncTopLevelString(text, "extends", local));
     }
-    if (hasInput(parent)) visitConfig(parent);
+    if (parent) visitConfig(parent);
   }
 
   // An ancestor scope only needs visiting once, even when several files share it.
@@ -92,8 +100,8 @@ export function compilerInputs(
       if (checked.has(dir)) return;
       checked.add(dir);
       for (const name of names) {
-        const file = join(dir, name);
-        if (hasInput(file)) return visit(file);
+        const file = resolveInput(join(dir, name));
+        if (file) return visit(file);
       }
       if (dir !== root) search(dirname(dir));
     };
@@ -102,7 +110,7 @@ export function compilerInputs(
   const visitCompilerScope = visitNearest(["tsconfig.json", "jsconfig.json"], visitConfig);
   const visitPackageScope = visitNearest(["package.json"], (file) => {
     // A #import can belong to the workspace when the shared API has no manifest.
-    if (key(file) === "admin/package.json") capture(file);
+    if (key(dirname(file)) === "admin") capture(file);
   });
   function visitSource(path: string) {
     if (!SOURCE_FILE.test(path) || /\.d\.[cm]?ts$/.test(path) || path.startsWith(".takten/"))
