@@ -1340,11 +1340,13 @@ describe("Hierarchy, inspector, and content browser behavior", () => {
       );
 
       // Revert All inside popover removes the added child entity completely.
-      await view.evaluate(`(() => {
-        if (!document.querySelector('[data-prefab-overrides-popover]')) {
-          document.querySelector('#inspector-wrap [data-prefab-overrides-bar] button').click();
-        }
-      })()`);
+      await waitFor(
+        `!document.querySelector('[data-prefab-overrides-popover]')`,
+        "previous overrides popover finished closing after apply",
+      );
+      await view.evaluate(
+        `document.querySelector('#inspector-wrap [data-prefab-overrides-bar] button').click()`,
+      );
       await waitFor(
         `Boolean([...document.querySelectorAll('[data-prefab-overrides-popover] button')].find((b) => b.textContent === ${JSON.stringify(panelsUxText.inspector.revertAll)}))`,
         "revertAll button in popover",
