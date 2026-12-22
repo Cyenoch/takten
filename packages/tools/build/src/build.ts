@@ -41,6 +41,7 @@ import {
   bundleServer,
   compileServerAot,
   gameEntry,
+  miniGameSubpackageEntry,
   type Bundle,
   type EntryModuleSpec,
 } from "./bundle";
@@ -80,7 +81,7 @@ import { renderChoice, rendererModules, type RenderChoice } from "./renderChoice
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
-import { miniGameSubpackageEntry, resolveCodeSubpackages } from "./subpackages";
+import { resolveCodeSubpackages } from "./subpackages";
 import {
   compileProjectTables,
   finalizeProjectTablesAssets,
@@ -1217,15 +1218,6 @@ const createBuildService = (
                       source: miniGameSubpackageEntry(subName, absPath),
                     }))),
               ];
-              const {
-                entries: prePassEntries,
-                wasm,
-                inputs: entryInputs,
-                imports: entryImports,
-              } = await bundleCodeEntries(project, target, prePassSpecs, {
-                modules: batchModMap,
-              });
-              abortSignal.throwIfAborted();
               const configuredResult = await configureGame(
                 project,
                 target,
@@ -1235,6 +1227,17 @@ const createBuildService = (
                 compiledLayouts,
               );
               abortSignal.throwIfAborted();
+              const renderer = rendererModules(configuredResult);
+              const {
+                entries: prePassEntries,
+                wasm,
+                inputs: entryInputs,
+                imports: entryImports,
+              } = await bundleCodeEntries(project, target, prePassSpecs, {
+                modules: batchModMap,
+                transform3D: renderer.transform3D,
+              });
+              abortSignal.throwIfAborted();
               const renderResult = await renderChoice(
                 project,
                 target,
@@ -1243,7 +1246,6 @@ const createBuildService = (
               );
               abortSignal.throwIfAborted();
               const platform = platformOf(target);
-              const renderer = rendererModules(configuredResult);
               const assetsResult = await assetsService.publish(project, platform, dir, {
                 graphics3D: renderer.graphics3D,
                 hashNames: platform === "web",
@@ -1267,6 +1269,7 @@ const createBuildService = (
                 platform === "native"
                   ? await stageNativePackage(project, dir, published, {
                       batchModules: batchModMap,
+                      transform3D: renderer.transform3D,
                       ...(nativeBuildId !== undefined && { buildId: nativeBuildId }),
                     })
                   : undefined;
@@ -1283,7 +1286,7 @@ const createBuildService = (
                         sourceMaps: nativeStaged!.sourceMaps,
                       }
                     : await packageMiniGame(project, platform, dir, published, {
-                        graphics3D: renderer.graphics3D,
+                        ...renderer,
                         previousAppid,
                         modules: batchModMap,
                       });

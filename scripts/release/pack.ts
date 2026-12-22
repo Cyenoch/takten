@@ -336,6 +336,9 @@ function buildStagedManifest(
   rewrittenBin: Record<string, string> | undefined,
 ): Record<string, unknown> {
   const { manifest } = pkg;
+  if (manifest.sideEffects !== undefined && typeof manifest.sideEffects !== "boolean") {
+    throw new Error(`${pkg.relDir}/package.json: sideEffects patterns need mapping to dist paths`);
+  }
   const exportsOut: Record<string, ExportValue> = {};
   for (const [subpath, target] of Object.entries(manifest.exports ?? {})) {
     const srcRel = typeof target === "string" ? target : target.default;
@@ -360,6 +363,7 @@ function buildStagedManifest(
     description: manifest.description,
     license: manifest.license ?? "Apache-2.0",
     type: manifest.type ?? "module",
+    sideEffects: manifest.sideEffects,
     publishConfig: { access: "public" },
     repository: {
       type: "git",

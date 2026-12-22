@@ -63,11 +63,6 @@ jobs:
           path: node_modules/.cache/takten-desktop/*/archives
           key: electrobun-${{ runner.os }}-${{ hashFiles('packages/tools/desktop/hutch-digests.json') }}
       - run: bun install --frozen-lockfile
-      - name: Install audio converter (ffmpeg)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          ffmpeg -hide_banner -encoders | grep -q libmp3lame
       - name: Test workspace shard ${{ matrix.shard }}
         run: bun scripts/test.ts --partition=workspace --shard=${{ matrix.shard }}
 
@@ -92,10 +87,5 @@ jobs:
           key: electrobun-${{ runner.os }}-${{ hashFiles('packages/tools/desktop/hutch-digests.json') }}
       - run: bun install --frozen-lockfile
       - run: bun install --frozen-lockfile --cwd packages/ecs/effect-check
-      - name: Install audio converter (ffmpeg)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
-          ffmpeg -hide_banner -encoders | grep -q libmp3lame
       - name: Test editor & effect-check
         run: bun scripts/test.ts --partition=editor,effect-check

@@ -35,6 +35,7 @@ export interface NativeBuildManifest {
 }
 
 export interface NativePackageOptions {
+  readonly transform3D?: boolean;
   readonly batchModules?: ReadonlyMap<string, string>;
   readonly buildId?: string;
   /** Override path to `libtakten_native.{dylib,so,dll}` (defaults to `TAKTEN_NATIVE_HOST_LIB` or `packages/native-host/target/release`). */
@@ -428,6 +429,7 @@ export async function stageNativePackage(
   const compiled = await compileNativeAot(project, entryPath, {
     outfile: executableOut,
     buildId,
+    ...(options.transform3D !== undefined && { transform3D: options.transform3D }),
     ...(options.batchModules !== undefined && { modules: options.batchModules }),
     ...(entrySource !== undefined && { entrySource }),
   });

@@ -19,6 +19,7 @@ import {
   createHostEffect,
   ENGINE_ROOT,
   formatProblem,
+  importCode,
   platformOf,
   ProblemError,
   toolPackageFolders,
@@ -44,6 +45,7 @@ import {
   AuditServiceKey,
   BuildServiceKey,
   buildTools,
+  devRenderer,
   findDirectClientRpcReferences,
   scanAssets,
   serverLeakCheck,
@@ -57,6 +59,7 @@ import {
   type StageOptions,
 } from "./index";
 import { withAssetPaths } from "./runtime/assetPaths";
+import type { HeadlessGame } from "./runtime/headless";
 
 setDefaultTimeout(60_000);
 
@@ -1375,6 +1378,7 @@ export const registry = new ComponentRegistry({ names: { layer: ["main"] } }).us
       }
       const result = await ctx.build.stage(target, join(temp, `entry-${target}-out`));
       expect(result.problems).toEqual([]);
+      expect(result.modules.filter((path) => path.endsWith("/transform3d.ts"))).toEqual([]);
       expect(result.configured.entry?.launch).toMatchObject({
         ...trainingStart,
         kind: "definition",
@@ -2164,6 +2168,60 @@ import { Effect } from "effect";
 export const inputs = [];
 export const base = options => createApp(options).use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin);
 `;
+
+test("transform3D initializes the world pose on scene entry without graphics3D", async () => {
+  const ctx = await newProject(
+    "spatial-transform",
+    [],
+    {},
+    { startScene: { id: "main" } },
+    {
+      "scenes/main.scene": '{"entities":{"box":{"Transform3D":{"x":8}}}}',
+      "src/authoring.ts":
+        AUTHORING +
+        `
+import { authoring } from "@takten/transform/authoring";
+registry.use(authoring);`,
+      "src/main.ts": `import { createApp } from "@takten/core";
+import { defineScene, sceneEntity } from "@takten/scene/runtime";
+import { GlobalTransform3D, transform3D } from "@takten/transform";
+import { Effect } from "effect";
+export const inputs = [];
+export const configure = options => Effect.succeed(createApp(options).use(transform3D()));
+export let initialX;
+export const scenes = [defineScene({
+  id: "main", layout: "scenes/main.scene",
+  onEnter({ world }) {
+    const box = sceneEntity(world, "box");
+    if (world.has(box, GlobalTransform3D)) initialX = world.get(box, GlobalTransform3D).m03;
+  }
+})];`,
+    },
+  );
+  const project = ctx.project.current;
+  const { modules } = await ctx.build.generate();
+  const renderer = await devRenderer(project, ctx.assets, new Map(), modules);
+  // Run each target's compiled scene code with the same device-free host at step zero.
+  const source =
+    gameEntry(project, "headless", { files: {}, regions: {} }) +
+    `export { initialX } from ${JSON.stringify(project.entry)};`;
+  for (const target of ["headless", "web", "wechat", "douyin", "native"] as const) {
+    const bundle = await bundleCode(project, target, source, {
+      ...(target !== "headless" && renderer),
+      modules,
+      splitting: false,
+    });
+    expect(bundle.modules.some((path) => path.includes("/three/"))).toBeFalse();
+    const game = await importCode<HeadlessGame & { initialX?: number }>(bundle.entry);
+    await game.run({
+      steps: 0,
+      options: {},
+      record: false,
+      readFile: looseFiles(ctx, project, bundle),
+    });
+    expect(game.initialX, target).toBe(8);
+  }
+});
 
 test("inspection is available headlessly but cannot draw a native spatial client", async () => {
   const ctx = await newProject(

@@ -49,6 +49,7 @@ export interface SourceManifest {
   readonly private?: boolean;
   readonly license?: string;
   readonly type?: string;
+  readonly sideEffects?: boolean | readonly string[];
   readonly description?: string;
   readonly bin?: Record<string, string> | string;
   readonly main?: string;

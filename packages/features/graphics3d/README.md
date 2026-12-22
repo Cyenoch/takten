@@ -4,6 +4,15 @@ Add 3D drawables, materials, lights and model playback to a Takten game. The exi
 
 ## Registration
 
+In a Takten game, install the 3D feature. For GLB models, also install the media plugin.
+
+```sh
+bun add --exact @takten/graphics3d@alpha
+bun add --dev --exact @takten/media@alpha
+```
+
+The [Foxfire example](https://github.com/Cyenoch/takten/tree/main/examples/spatial) shows how to combine a 3D scene, a portrait camera and a 2D HUD.
+
 Install the feature once, after the transform, asset, sprite and camera plugins and before an explicit renderer. A host-provided default renderer also discovers the feature.
 
 ```ts
@@ -31,6 +40,8 @@ Use `pixiRender({ layers })` from `@takten/render-pixi` to draw. The headless re
 - A server that only needs spatial transforms can use `transform3D()` from `@takten/transform` directly. The full graphics plugin includes both this plugin and `camera3D()`.
 
 ## Author a scene
+
+To import the model below, add `{ "use": "@takten/media/models" }` to the `plugins` array in `takten.json`. Save a self-contained GLB with clips named `Walk` and `Run` as `assets/models/actor.glb`. Place the environment image at `assets/studio.png`.
 
 Register the `authoring` exports from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring` together. Pass the game's layer names to the component registry. The 3D category includes a preset for each shape and light, a billboard, static and animated models, and a camera with an environment.
 

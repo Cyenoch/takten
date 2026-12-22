@@ -2,6 +2,8 @@
 
 Catch ten gold fireflies in fifteen seconds. Tap a glowing stone, tap its floating number, or press **1–4**. Your first move starts the clock. Change direction at any time. Press **R** or use **Restart** for another round.
 
+![The fox reaches the second stone as the next firefly appears on the third.](../../docs/images/foxfire.png)
+
 Run from the repository root after installing the workspace dependencies.
 
 ```sh

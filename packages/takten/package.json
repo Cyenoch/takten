@@ -4,7 +4,7 @@
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
-  "description": "Takten CLI entrypoint for creating, developing, checking, and building Takten 2D games.",
+  "description": "Create, edit, test and build 2D and 3D TypeScript games with Takten.",
   "bin": {
     "takten": "./src/main.ts"
   },

@@ -28,6 +28,7 @@ export interface Failure {
 
 /** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
 export interface Seen {
+  readonly transform3D?: true;
   /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
   readonly graphics3D?: boolean;
   readonly entry?: {
@@ -206,6 +207,7 @@ async function configure(): Promise<void> {
       return;
     }
     const builder = exit.value;
+    if (builder.has("transform3D")) seen = { ...seen, transform3D: true };
     if (builder.has("graphics3D")) {
       // Materialize host defaults before inspecting the provider. Its Layer remains unopened.
       const error = builder.checkCapabilities();

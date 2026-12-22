@@ -201,11 +201,3 @@ ${proxyEntries.join("\n")}
 };
 `;
 }
-
-/** Entry wrapper script evaluated when a mini-game host loads `subpackages/<name>/game.js`. */
-export function miniGameSubpackageEntry(name: string, entryAbsPath: string): string {
-  return `import { registerSubpackageModule } from "@takten/build/runtime";
-import * as subpkg from ${JSON.stringify(entryAbsPath)};
-registerSubpackageModule(${JSON.stringify(name)}, subpkg);
-`;
-}

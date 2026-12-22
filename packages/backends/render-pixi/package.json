@@ -2,7 +2,7 @@
   "name": "@takten/render-pixi",
   "version": "0.1.0-alpha.3",
   "private": true,
-  "description": "Render backend on PixiJS v8 (WebGL2 and WebGPU).",
+  "description": "PixiJS 8 renderer with optional Three.js views on WebGL2 and WebGPU.",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {

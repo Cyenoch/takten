@@ -15,14 +15,16 @@ import {
   bundleCode,
   bundleCodeEntries,
   gameEntry,
+  miniGameSubpackageEntry,
   type Bundle,
   type EntryModuleSpec,
+  type RendererModules,
 } from "./bundle";
 import { generatedEntry } from "./engineResolver";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import { resolveBuildSibling } from "./sibling";
-import { miniGameSubpackageEntry, resolveCodeSubpackages } from "./subpackages";
+import { resolveCodeSubpackages } from "./subpackages";
 import { mergeBundleImports, type PackagedCode } from "./web";
 import { preloadFields } from "./wechatPreload";
 import {
@@ -94,12 +96,12 @@ async function miniGameScript(
   file: string,
   source: string,
   buildId: string,
-  graphics3D: boolean,
+  renderer: RendererModules,
   batchModules?: ReadonlyMap<string, string>,
 ) {
   const bundle = await bundleCode(project, target, source, {
     buildId,
-    graphics3D,
+    ...renderer,
     sourceMaps: true,
     ...(batchModules !== undefined && { modules: batchModules }),
   });
@@ -144,7 +146,7 @@ async function miniGameSplitScripts(
   mainSource: string,
   codeEntries: Readonly<Record<string, string>>,
   buildId: string,
-  graphics3D: boolean,
+  renderer: RendererModules,
   batchModules?: ReadonlyMap<string, string>,
 ): Promise<{
   readonly scripts: ReadonlyMap<string, string>;
@@ -165,7 +167,7 @@ async function miniGameSplitScripts(
   ];
   const multi = await bundleCodeEntries(project, target, entrySpecs, {
     buildId,
-    graphics3D,
+    ...renderer,
     sourceMaps: true,
     splitting: true,
     ...(batchModules !== undefined && { modules: batchModules }),
@@ -376,8 +378,7 @@ function writeJson(dir: string, name: string, value: unknown): Promise<number> {
   return Bun.write(join(dir, name), `${JSON.stringify(value, null, 2)}\n`);
 }
 
-export interface MiniGameOptions {
-  readonly graphics3D?: boolean;
+export interface MiniGameOptions extends RendererModules {
   /** From the build being replaced, for projects that set it in the host's developer tools. */
   readonly previousAppid: string | undefined;
   /** Immutable in-memory `@project/*` modules for this release batch (never touches disk `.takten/`). */
@@ -390,7 +391,7 @@ export async function packageMiniGame(
   target: MiniGameTarget,
   dir: string,
   assets: PublishedAssets,
-  { previousAppid, modules: batchModules, graphics3D = false }: MiniGameOptions,
+  { previousAppid, modules: batchModules, ...renderer }: MiniGameOptions,
 ): Promise<PackagedCode> {
   const { config } = project;
   const codeEntries = resolveCodeSubpackages(project).entries;
@@ -403,7 +404,7 @@ export async function packageMiniGame(
     project,
     target,
     [...Object.values(sources), ...subpkgSources],
-    { graphics3D },
+    renderer,
     batchModules,
   );
   const modules = new Set<string>();
@@ -413,7 +414,7 @@ export async function packageMiniGame(
   const sourceMaps: Record<string, string> = {};
 
   let utf8Prelude = await getMiniGameUtf8Prelude();
-  if (graphics3D) {
+  if (renderer.graphics3D) {
     // Some dependencies allocate weak references during module evaluation, before configure().
     for (const feature of ["WeakRef", "FinalizationRegistry"]) {
       utf8Prelude += `\nif (typeof ${feature} !== "function") throw new Error("[render-pixi] ${target} graphics3D requires ${feature}");`;
@@ -426,7 +427,7 @@ export async function packageMiniGame(
       sources["game.js"]!,
       codeEntries,
       buildId,
-      graphics3D,
+      renderer,
       batchModules,
     );
     for (const [file, code] of split.scripts) {
@@ -452,7 +453,7 @@ export async function packageMiniGame(
         openDataFile,
         sources[openDataFile]!,
         buildId,
-        false,
+        {},
         batchModules,
       );
       await Bun.write(join(dir, openDataFile), script.code);
@@ -470,7 +471,7 @@ export async function packageMiniGame(
         file,
         source,
         buildId,
-        file === "game.js" && graphics3D,
+        file === "game.js" ? renderer : {},
         batchModules,
       );
       if (file === "game.js") {

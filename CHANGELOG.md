@@ -4,6 +4,12 @@ All notable changes to Takten are documented in this file.
 
 Per-package changelogs and independent releases are automated by [release-please](https://github.com/googleapis/release-please) starting after `0.1.0-alpha.1`.
 
+## 3D support
+
+- Add [`@takten/graphics3d`](packages/features/graphics3d/README.md) to render models, primitives, lights and billboards alongside 2D sprites and UI. Three.js and PixiJS share a WebGL2 context or a WebGPU device.
+- Import self-contained GLB assets with [`@takten/media/models`](packages/tools/media/README.md#taktenmediamodels), position them in the [editor](packages/tools/editor/README.md#spatial-editing) and blend two animation clips. [Foxfire](examples/spatial/README.md) demonstrates camera textures, picking and deterministic replay.
+- **Breaking change** for code that consumes camera views or implements a renderer. Narrow `View` by `kind` and declare `RenderApi.spatial` in custom renderers. See the [migration guide](packages/render/README.md#migrating-to-mixed-views).
+
 ## [0.1.0-alpha.1] - 2026-12-18
 
 Initial public alpha release of the Takten 2D-first deterministic TypeScript game engine and CLI toolchain (`57` packages: `takten` + `56` `@takten/*` packages).

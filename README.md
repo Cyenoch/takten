@@ -5,12 +5,13 @@
 <h1 align="center">Takten</h1>
 
 <p align="center">
-  <strong>A deterministic 2D game engine and visual editor for TypeScript.</strong><br>
+  <strong>A deterministic TypeScript game engine and visual editor for 2D and 3D games.</strong><br>
   Build for the web, WeChat Mini Games, and Douyin Mini Games.
 </p>
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#3d-in-takten">3D</a> ·
   <a href="#examples">Examples</a> ·
   <a href="packages/tools/cli/README.md">CLI</a> ·
   <a href="docs/llms.txt">Reference</a>
@@ -39,6 +40,27 @@ Stop the server with **Ctrl+C**, then run any of these commands from `my-game`.
 | `bunx takten@alpha build --target web` | Write a web build to `dist/web/`.             |
 
 You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `bun add @takten/ecs@alpha` or `npm install @takten/ecs@alpha`.
+
+## 3D in Takten
+
+[Foxfire](examples/spatial/README.md) follows a fox through a clearing. Tap the glowing stone to move the fox, or press its number. Both inputs record the same command for replay. A second camera draws a live portrait of the [animated fox](examples/spatial/README.md#art).
+
+![Foxfire after the first catch, with the fox on stone 2 and a gold firefly above stone 3.](docs/images/foxfire.png)
+
+Run the game from the repository root.
+
+```sh
+bun install
+bun run takten dev examples/spatial
+```
+
+To edit the clearing, run `bun run takten editor examples/spatial`, open `scenes/meadow.scene` and select **3D** in the viewport.
+
+To add 3D to a game, register [`graphics3D()`](packages/features/graphics3d/README.md#registration) after `cameraPlugin` and before the renderer. Three.js draws the 3D views and PixiJS composites them with sprites and UI on one GPU device. A 2D build omits the 3D renderer and models registered through `@takten/media/models`.
+
+- **Bring in a model.** Enable [`@takten/media/models`](packages/tools/media/README.md#taktenmediamodels), drop a self-contained GLB into the [3D viewport](packages/tools/editor/README.md#spatial-editing) and preview its animation clips.
+- **Choose a target.** Use WebGL2 on the web and in WeChat and Douyin Mini Games. Browser WebGPU is opt-in. The native desktop example uses a 2D configuration.
+- **Upgrade existing code.** Check `view.kind` before using 2D coordinates. Custom renderers declare `RenderApi.spatial`. See the [mixed-view migration guide](packages/render/README.md#migrating-to-mixed-views).
 
 ## How Takten works
 
@@ -91,7 +113,7 @@ Try this prompt on a new `my-game` project:
 
 ## Examples
 
-To try the game pictured above, run these commands from the repository root with Bun 1.5.0.
+To try Lampwright, run these commands from the repository root with Bun 1.5.0.
 
 ```sh
 bun install
@@ -214,7 +236,7 @@ packages/
   ecs/         deterministic Single-Arena TypeScript ECS + optional @takten/ecs/effect adapter
   atlas/       sprite atlas packer, Bun build plugin, and optional PixiJS v8 adapter
   core/        App, plugins, fixed-step loop, contracts and backends, Time
-  math/        deterministic math, RNG, Vec2, Mat2d
+  math/        deterministic math, RNG, Vec2, Mat2d, Affine3D
   platform/    canvas, clock, storage, lifecycle, raw input events; web / headless / wechat / douyin targets
   input/       action maps sampled into the Arena before each step
   assets/      asset handles, loading, caching
@@ -228,7 +250,7 @@ packages/
   net/         multiplayer: transports, rollback, lockstep, state replication
   server/      standalone authoritative game server and bundled Effect HttpApi server
   api-client/  typed Effect HttpApi client over @takten/platform httpSend
-  features/    one package per feature contract (transform, sprite, camera, physics2d, tilemap, tables, i18n, ...)
+  features/    one package per feature contract (transform, sprite, camera, graphics3d, physics2d, tilemap, ...)
   backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
   tools/       host, build, session, cli, editor, desktop, media, release, relay, save-server
 examples/      device-check, lampwright, mapmaker, spatial, tether

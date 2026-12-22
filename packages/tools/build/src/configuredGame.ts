@@ -29,6 +29,7 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 
 /** What the game did while it was loaded for a target and its `configure` was called, which builds nothing. */
 export interface ConfiguredGame {
+  readonly transform3D?: true;
   readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
   readonly entry?: NonNullable<Seen["entry"]>;
@@ -156,6 +157,7 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("result"),
     seen: Schema.Struct({
+      transform3D: Schema.optionalKey(Schema.Literal(true)),
       graphics3D: Schema.optionalKey(Schema.Boolean),
       entry: Schema.optionalKey(
         Schema.Struct({
@@ -348,6 +350,7 @@ export { game, seen };`;
       ({ file: at }) => !isAbsolute(at) && !/(?:^|\/)(?:node_modules|\.takten)\//.test(at),
     );
   return {
+    ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),
     ...(seen.entry && { entry: seen.entry }),
     pixiRender: calls(seen.pixiRender),

@@ -1,8 +1,6 @@
 # takten
 
-Command-line entrypoint for the [Takten](https://github.com/Cyenoch/takten) 2D-first deterministic TypeScript game engine.
-
-Delegates directly to `@takten/cli`.
+Create, edit, test and build 2D and 3D TypeScript games with [Takten](https://github.com/Cyenoch/takten). This package runs `@takten/cli`.
 
 ## Usage
 
@@ -11,9 +9,9 @@ Requires [Bun](https://bun.sh) (`>=1.5.0`):
 ```bash
 bunx takten@alpha new my-game
 cd my-game
-takten dev
-takten check
-takten build --target web
+bunx takten@alpha dev
+bunx takten@alpha check
+bunx takten@alpha build --target web
 ```
 
 Or install in a workspace/project:
@@ -22,6 +20,10 @@ Or install in a workspace/project:
 bun add -d takten@alpha
 bunx takten --help
 ```
+
+## 3D games
+
+The starter project uses 2D. To add 3D views, register `cameraPlugin` from `@takten/camera`, then [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) before the renderer. Use `bunx takten@alpha editor` to place models and preview animations. The [Foxfire example](https://github.com/Cyenoch/takten/tree/main/examples/spatial) includes GLB import, camera setup, picking and a replayable game.
 
 ## Game administration
 

@@ -59,6 +59,15 @@ export const MINI_GAME_GLOBALS = ["prelude", "navigator"]
   )
   .join("\n");
 
+/** Shared chunks can load before the main entry, so every entry must import the host globals first. */
+export function miniGameSubpackageEntry(name: string, entryAbsPath: string): string {
+  return `${MINI_GAME_GLOBALS}
+import { registerSubpackageModule } from "@takten/build/runtime";
+import * as subpkg from ${JSON.stringify(entryAbsPath)};
+registerSubpackageModule(${JSON.stringify(name)}, subpkg);
+`;
+}
+
 /** How the tools start a game, which are the only ones to record and to start elsewhere. */
 export interface LooseRun {
   readonly hashes: RunHashes;
@@ -506,6 +515,7 @@ export function checkBundleOwnership(
 }
 
 export interface RendererModules {
+  readonly transform3D?: boolean;
   readonly graphics3D?: boolean;
   readonly webGPU?: boolean;
 }
@@ -664,7 +674,9 @@ export async function bundleCodeEntries(
           project.config.openDataContext !== undefined,
       ),
       // Headless runs load the same scene and timeline data without opening a renderer.
-      ENGINE_SPATIAL_SCENE: JSON.stringify(platform === "headless" || options.graphics3D === true),
+      ENGINE_SPATIAL_SCENE: JSON.stringify(
+        platform === "headless" || options.transform3D === true || options.graphics3D === true,
+      ),
       ENGINE_GRAPHICS3D: JSON.stringify(
         platform !== "headless" && platform !== "native" && options.graphics3D === true,
       ),
@@ -958,6 +970,7 @@ export async function compileServerAot(
 }
 
 export interface NativeAotCompileOptions {
+  readonly transform3D?: boolean;
   /** Absolute path of the standalone executable to write. */
   readonly outfile: string;
   readonly buildId?: string;
@@ -1014,6 +1027,9 @@ export async function compileNativeAot(
       "process.env.NODE_ENV": JSON.stringify("production"),
       "import.meta.env.PLATFORM": JSON.stringify("native"),
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
+      ...(options.transform3D !== undefined && {
+        ENGINE_SPATIAL_SCENE: JSON.stringify(options.transform3D),
+      }),
     },
     plugins: [
       forbidBrowserModulesPlugin(project, forbiddenNative, given),

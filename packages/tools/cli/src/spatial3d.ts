@@ -8,7 +8,7 @@ interface SpatialEntity {
   readonly components: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 }
 
-interface Bounds3D {
+export interface Bounds3D {
   readonly minX: number;
   readonly minY: number;
   readonly minZ: number;

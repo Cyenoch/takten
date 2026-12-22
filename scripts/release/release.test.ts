@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,8 @@ import {
   REPO_ROOT,
   selectPublishablePackages,
   sortTopologically,
+  type ReleaseManifest,
+  type SourceManifest,
 } from "./packages";
 import { parsePublishArgs } from "./publish";
 import { hasMatchingTrust, parseTrustListJson } from "./trust";
@@ -61,13 +63,13 @@ test("npmDistTagForVersion maps alpha, beta, rc, and stable versions", () => {
   expect(npmDistTagForVersion("0.1.0")).toBe("latest");
 });
 
-test("selective release:pack rewrites workspace:* using each target dependency version", async () => {
+test("selective release:pack preserves sideEffects and rewrites workspace dependency versions", async () => {
   const tmpWork = mkdtempSync(join(tmpdir(), "takten-selective-pack-"));
   const outDir = join(tmpWork, "release");
   try {
-    // Run selective pack on @takten/core only (which depends on @takten/ecs) into isolated outDir.
+    const selected = ["@takten/core", "@takten/camera", "@takten/transform", "@takten/i18n"];
     const packProc = Bun.spawn(
-      ["bun", "scripts/release/pack.ts", "--packages", "packages/core", "--out-dir", outDir],
+      ["bun", "scripts/release/pack.ts", "--packages", selected.join(","), "--out-dir", outDir],
       {
         cwd: REPO_ROOT,
         stdout: "pipe",
@@ -80,36 +82,29 @@ test("selective release:pack rewrites workspace:* using each target dependency v
       packProc.exited,
     ]);
     expect([packCode, packErr]).toEqual([0, ""]);
-    expect(packOut).toContain("Packed 1 package(s)");
+    expect(packOut).toContain(`Packed ${selected.length} package(s)`);
 
-    const manifest = JSON.parse(readFileSync(join(outDir, "manifest.json"), "utf8")) as {
-      packages: { name: string; tarball: string; version: string }[];
-    };
-    expect(manifest.packages.map((p) => p.name)).toEqual(["@takten/core"]);
+    const manifest: ReleaseManifest = await Bun.file(join(outDir, "manifest.json")).json();
+    expect(manifest.packages.map((p) => p.name).sort()).toEqual(selected.toSorted());
+    const ecsPkg: SourceManifest = await Bun.file(
+      join(REPO_ROOT, "packages/ecs/package.json"),
+    ).json();
 
-    const tarball = manifest.packages[0]!.tarball;
-    expect(existsSync(tarball)).toBe(true);
-
-    const extractDir = join(tmpWork, "unpacked");
-    mkdirSync(extractDir, { recursive: true });
-    const tarProc = Bun.spawn(["tar", "-xzf", tarball, "-C", extractDir], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(await tarProc.exited).toBe(0);
-
-    const packedPkg = JSON.parse(
-      readFileSync(join(extractDir, "package/package.json"), "utf8"),
-    ) as {
-      private?: boolean;
-      dependencies: Record<string, string>;
-    };
-    const ecsPkg = JSON.parse(
-      readFileSync(join(REPO_ROOT, "packages/ecs/package.json"), "utf8"),
-    ) as { version: string };
-
-    expect(packedPkg.private).toBeUndefined();
-    expect(packedPkg.dependencies["@takten/ecs"]).toBe(`^${ecsPkg.version}`);
+    for (const { name, tarball } of manifest.packages) {
+      const archive = new Bun.Archive(await Bun.file(tarball).bytes());
+      const files = await archive.files("package/package.json");
+      const file = files.get("package/package.json");
+      if (!file) throw new Error(`Missing package/package.json in ${tarball}`);
+      const packedPkg: SourceManifest = await file.json();
+      expect(packedPkg.name).toBe(name);
+      expect(packedPkg.private).toBeUndefined();
+      if (name === "@takten/core") {
+        expect(packedPkg.sideEffects).toBeUndefined();
+        expect(packedPkg.dependencies?.["@takten/ecs"]).toBe(`^${ecsPkg.version}`);
+      } else {
+        expect(packedPkg.sideEffects, name).toBe(false);
+      }
+    }
 
     // Run real npm publish --dry-run in an unauthenticated env (matching CI without ~/.npmrc).
     const pubProc = Bun.spawn(

@@ -16,7 +16,7 @@ beforeAll(async () => {
 });
 afterAll(() => rm(temp, { recursive: true, force: true }));
 
-const main = (spatial: boolean) => `import { Assets, assetsPlugin } from "@takten/assets";
+const main = (mode: string) => `import { Assets, assetsPlugin } from "@takten/assets";
 import { Camera2D, cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
 import { Platform } from "@takten/platform";
@@ -26,7 +26,22 @@ import { Sprite, spritePlugin } from "@takten/sprite";
 import { addTransform, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 ${
-  spatial
+  mode === "transform-only"
+    ? `import { defineScene, sceneEntity } from "@takten/scene/runtime";
+import { GlobalTransform3D, transform3D } from "@takten/transform";
+export const scenes = [defineScene({
+  id: "main", layout: "scenes/main.scene",
+  onEnter({ world }) {
+    const box = sceneEntity(world, "box");
+    if (!world.has(box, GlobalTransform3D) || world.get(box, GlobalTransform3D).m03 !== 8) {
+      throw new Error("missing initial 3D world position");
+    }
+  }
+})];`
+    : ""
+}
+${
+  mode === "spatial"
     ? `import { graphics3D, Primitive3D } from "@takten/graphics3d";
 import { Camera3D } from "@takten/camera";
 import { addTransform3D } from "@takten/transform";`
@@ -36,7 +51,7 @@ import { addTransform3D } from "@takten/transform";`
 const spawn = (app) => {
   const { world } = app;
   ${
-    spatial
+    mode === "spatial"
       ? `const eye = world.spawn();
   addTransform3D(world, eye, { z: 5 });
   world.add(eye, Camera3D, {});
@@ -61,7 +76,8 @@ export const configure = (options) =>
       .use(assetsPlugin)
       .use(spritePlugin)
       .use(cameraPlugin)
-      ${spatial ? ".use(graphics3D())" : ""}
+      ${mode === "transform-only" ? ".use(transform3D())" : ""}
+      ${mode === "spatial" ? ".use(graphics3D())" : ""}
       .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
       .startup((app) => {
         const handle = platform.clock.requestFrame(() => { throw new Error("cancelled frame ran"); });
@@ -216,18 +232,35 @@ async function play(code: string, name: "wx" | "tt") {
   return { gpu, advance, draws: () => draws };
 }
 
-test.each(["2D", "spatial"])(
-  "a %s mini game draws on a host without the globals of a browser",
-  async (mode) => {
+test.each([
+  ["2D", false],
+  ["transform-only", false],
+  ["spatial", false],
+  ["spatial", true],
+] as const)(
+  "a %s mini game draws without browser globals (code splitting: %s)",
+  async (mode, split) => {
     const spatial = mode === "spatial";
-    const root = join(temp, mode);
+    const transformOnly = mode === "transform-only";
+    const projectName = split ? mode + "-split" : mode;
+    const root = join(temp, projectName);
     const files = {
-      "takten.json": JSON.stringify({ name: "game" }),
-      "src/main.ts": main(spatial),
+      "takten.json": JSON.stringify({
+        name: "game",
+        plugins: split
+          ? [{ use: "@takten/build/subpackages", config: { entries: { extra: "src/extra.ts" } } }]
+          : [],
+        ...(transformOnly && { startScene: { id: "main" } }),
+      }),
+      "src/main.ts": main(mode),
+      ...(split && { "src/extra.ts": "export const score = 5;" }),
       "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
-export const registry = new ComponentRegistry();
+import { authoring } from "@takten/transform/authoring";
+export const registry = new ComponentRegistry().use(authoring);
 `,
-      "scenes/main.scene": `{"entities":{}}`,
+      "scenes/main.scene": JSON.stringify({
+        entities: transformOnly ? { box: { Transform3D: { x: 8 } } } : {},
+      }),
       "assets/egg.png": PNG,
     };
     for (const [path, data] of Object.entries(files)) await Bun.write(join(root, path), data);
@@ -244,7 +277,7 @@ export const registry = new ComponentRegistry();
           ] as const) {
             const { dir, problems, modules } = yield* build.stage(
               target,
-              join(temp, mode + "-" + target),
+              join(temp, projectName + "-" + target),
             );
             expect(problems).toEqual([]);
             expect(

@@ -6,9 +6,10 @@ import type { RendererModules } from "./bundle";
 import { configureGame, formatPlace, type CodePlace, type ConfiguredGame } from "./configuredGame";
 import { looseFiles } from "./headless";
 
-/** The same selection controls renderer imports and the assets they can consume. */
+/** Scene transforms can run independently of the renderer and its assets. */
 export function rendererModules(configured: ConfiguredGame): Required<RendererModules> {
   return {
+    transform3D: configured.transform3D === true,
     graphics3D: configured.graphics3D === true,
     webGPU: configured.pixiRender.some(({ backend }) => backend === "webgpu"),
   };

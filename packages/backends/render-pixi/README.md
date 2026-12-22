@@ -1,6 +1,6 @@
 # @takten/render-pixi
 
-Draws the contract of [`@takten/render`](../../render/README.md) with PixiJS 8 on WebGL2 and, where a game asks for it, on WebGPU. Which one a game gets, what it needs for it and how to write shaders is described there. This page is about how it draws, what that costs, and the limits.
+This backend implements [`@takten/render`](https://github.com/Cyenoch/takten/tree/main/packages/render) with PixiJS 8 and optional [Three.js views](#mixed-2d-and-3d-frames). It uses WebGL2 by default. Browser games can request WebGPU.
 
 ## A frame on the GPU
 
@@ -12,7 +12,7 @@ Draws the contract of [`@takten/render`](../../render/README.md) with PixiJS 8 o
 
 ## Mixed 2D and 3D frames
 
-Install [graphics3D](../../features/graphics3d/README.md) in the game configuration and select the Pixi renderer. The [Foxfire example](../../../examples/spatial/README.md) uses a screen camera, a transparent portrait and a screen-space HUD. Pixi owns presentation. Three renders the spatial views into linear targets on the same WebGL2 context or WebGPU device. The resolved colors return to the normal Pixi viewport, effects and UI passes. Mixed WebGPU frames submit at the actual boundaries between renderers. The single-submit optimization above applies to planar games.
+Install [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) in the game configuration and select the Pixi renderer. The [Foxfire example](https://github.com/Cyenoch/takten/tree/main/examples/spatial) uses a screen camera, a transparent portrait and a screen-space HUD. Pixi owns presentation. Three renders the spatial views into linear targets on the same WebGL2 context or WebGPU device. The resolved colors return to the normal Pixi viewport, effects and UI passes. Mixed WebGPU frames submit at the actual boundaries between renderers. The single-submit optimization above applies to planar games.
 
 Call `render.prepare(onProgress)` after loading the scene. The first half of progress covers Pixi. The second half compiles the spatial views and draws small offscreen color, transfer and selection passes. Preparation publishes neither a camera image nor a pick and advances no simulation time. A failed shader reports the backend, camera, pass and driver error through `PlatformError`. Wait for a complete displayed frame before requesting a screenshot.
 

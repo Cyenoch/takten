@@ -2,7 +2,7 @@
 
 The render contract: layers, views, materials, render targets, post effects and quality tiers, all as plain data. Backends implement it (`@takten/render-pixi`); `headlessRender` draws nothing: pass it the platform and it reads the size of every image and reports missing files, leave the platform out and every asset counts as loaded. No backend types appear here.
 
-A camera makes a **view**. A view draws its **layers**, then the **light** on them (`@takten/light2d`), then its **post effects**. Screen layers come last, over every view, without light or effects. With a `pixelSize` the world layers are drawn with large pixels, except those with `fullResolution`, which come after them (see `@takten/camera`).
+A camera makes a **view**. A 2D view draws world layers, applies lighting from `@takten/light2d` and runs post effects. With a `pixelSize`, the camera draws the world in large pixels and then draws layers marked `fullResolution`. A 3D view uses the camera's projection, depth and [3D lighting](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d). Both kinds can draw to a viewport or a texture. Screen layers draw last, over the camera views.
 
 ## Migrating to mixed views
 
