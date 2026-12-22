@@ -46,6 +46,49 @@ You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `
 - **Write the rules in TypeScript.** An entity is an ID. Components hold its data, and systems update matching entities at fixed time steps. Rendering, audio, and UI read the result between steps.
 - **Replay a bug.** Record inputs and run them again with the same starting state and seed. [Replay](packages/replay/README.md) compares state hashes to find the first step where two runs disagree. [Rollback multiplayer](packages/net/README.md) uses the same ability to restore a snapshot and simulate forward.
 
+## AI agents
+
+`takten mcp` exposes your project over stdio so coding agents can inspect, edit, check, and playtest scenes through the same validated commands as the editor.
+
+Add the server to your agent, replacing `/path/to/my-game` with your project directory (or omit it to use the current directory):
+
+```sh
+# Claude Code
+claude mcp add my-game -- bunx takten@alpha mcp /path/to/my-game
+
+# Codex
+codex mcp add my-game -- bunx takten@alpha mcp /path/to/my-game
+```
+
+Or add it to any client that reads `mcpServers` JSON:
+
+```json
+{
+  "mcpServers": {
+    "my-game": {
+      "command": "bunx",
+      "args": ["takten@alpha", "mcp", "/path/to/my-game"]
+    }
+  }
+}
+```
+
+| Workflow | Tools                                                                             | What they do                                                                                         |
+| -------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Inspect  | `list`, `read`, `components`                                                      | Browse files, assets, component schemas, and presets without reading generated `.takten/` files.     |
+| Edit     | `edit`, `save`                                                                    | Apply atomic editing commands (use `dryRun: true` to preview) and save unsaved documents.            |
+| Verify   | `check`, `audit_render`, `run`, `screenshot`                                      | Run project checks, deterministic render audits, headless simulation, and static captures.           |
+| Playtest | `run_start`, `run_frames`, `run_entities`, `run_picture`, `run_back`, `run_close` | Step the game with actions, keys, or taps; inspect components and frames; rewind to an earlier step. |
+| Query    | `scene.bounds`, `camera.visible_entities`, `ui.layout_tree`, `physics.overlaps`   | Inspect world bounds, camera visibility, UI layout trees, and collider overlaps.                     |
+
+Try this prompt on a new `my-game` project:
+
+> Read `scenes/main.scene`, preview moving `player` to `x = 120` with `edit`, apply it, start a run with `run_start`, hold `move.right` for 30 frames, confirm `Transform2D.x` is `240`, rewind to step 0, and run `check`.
+
+- **Live editor cooperation.** If the project is open in the editor, edits appear there as one unsaved agent undo step; otherwise they are written to disk. Run `save` before `run_start`, `run`, `screenshot`, `check`, or `audit_render` when edits are still unsaved.
+- **Project docs for agents.** Run `bunx takten@alpha docs` inside your project to generate `.takten/docs/llms.txt` with your game's own components and commands. Built-in entries live in [docs/llms.txt](docs/llms.txt).
+- **Inside this repo.** Use `bun run takten mcp examples/lampwright` instead of `bunx takten@alpha mcp`. See the [CLI and MCP guide](packages/tools/cli/README.md#editing-from-outside-the-editor) for full details and editing rules.
+
 ## Examples
 
 To try the game pictured above, run these commands from the repository root with Bun 1.5.0.
