@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/server@0.1.0-alpha.3...@takten/server@0.1.0-alpha.4) (2026-12-22)
+
+
+### Features
+
+* **server:** support typed Drizzle queries over Effect SQL ([aa75a0b](https://github.com/Cyenoch/takten/commit/aa75a0b103cc7ba3be9c8b0c785ebd7ef0117296))
+* ship a project-owned game admin console and standalone web client ([d695afb](https://github.com/Cyenoch/takten/commit/d695afb5cfe98eb4edeab752f75369b6def81a36))
+
+
+### Bug Fixes
+
+* preserve ledger history and enforce admin contract boundaries ([464ceed](https://github.com/Cyenoch/takten/commit/464ceedf2482905fdd55c462b803557804e7329e))
+* **server:** enforce atomic database and object storage operations ([a5f3091](https://github.com/Cyenoch/takten/commit/a5f309154d1c0a407049dcd38926b63df6155a8f))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/server@0.1.0-alpha.2...@takten/server@0.1.0-alpha.3) (2026-12-21)
 
 
