@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } 
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { validateApiContract } from "@takten/api-client";
-import { AdminAuth } from "@takten/api-client/admin";
+import { validateAdminEndpoint } from "@takten/api-client/admin";
 import { Effect } from "effect";
 import { HttpApi, OpenApi } from "effect/http-api";
 
@@ -88,14 +88,8 @@ function openApi(api: HttpApi.Top, pkg: Source["pkg"]) {
   };
   HttpApi.reflect(api, {
     onGroup() {},
-    onEndpoint({ group, endpoint, middleware, successes, errors }) {
-      const operation = group.identifier + "." + endpoint.identifier;
-      if (
-        !endpoint.path.startsWith("/api/admin/") ||
-        !Array.from(middleware).some((key) => key.key === AdminAuth.key)
-      ) {
-        throw new Error(operation + " must use /api/admin/ and AdminAuth");
-      }
+    onEndpoint({ group, endpoint, successes, errors }) {
+      const operation = validateAdminEndpoint(group, endpoint);
       const path = endpoint.path.replace(/:([\w]+)/g, "{$1}");
       const method = endpoint.method.toLowerCase() as OpenApi.OpenAPISpecMethodName;
       const op = spec.paths[path]?.[method];

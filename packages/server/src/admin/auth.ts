@@ -8,6 +8,7 @@ import {
   ServiceUnavailable,
   StaleContext,
   Unauthorized,
+  validateAdminEndpoint,
 } from "@takten/api-client/admin";
 import { logger } from "@takten/log";
 import { Effect, Layer, Schema, SchemaIssue } from "effect";
@@ -95,14 +96,8 @@ export function authLayer<R, Id extends string, Groups extends HttpApiGroup.Cons
   const policies = new Map<string, readonly string[]>();
   HttpApi.reflect(api, {
     onGroup() {},
-    onEndpoint({ group, endpoint, middleware }) {
-      const operation = group.identifier + "." + endpoint.identifier;
-      if (
-        !endpoint.path.startsWith("/api/admin/") ||
-        !Array.from(middleware).some((key) => key.key === AdminAuth.key)
-      ) {
-        throw new Error(operation + " must use /api/admin/ and AdminAuth");
-      }
+    onEndpoint({ group, endpoint }) {
+      const operation = validateAdminEndpoint(group, endpoint);
       const grants = permissions(group.identifier, endpoint.identifier);
       if (!grants || grants.some((grant) => !grant?.trim())) {
         throw new Error(operation + " requires an admin permission");

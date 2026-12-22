@@ -8,7 +8,7 @@ import {
   type Project,
 } from "@takten/tools-host";
 
-import { failBundle, NO_BUILD_ID } from "./bundle";
+import { checkBundleOwnership, failBundle, NO_BUILD_ID } from "./bundle";
 import { engineResolver, generatedModule, toolsEffect } from "./engineResolver";
 import { buildMark } from "./output";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
@@ -482,9 +482,10 @@ export async function bundleCloudflareWorker(
   if (!result.success) {
     failBundle(project, "cloudflare", result.logs);
   }
+  if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
 
   // Catch bare Node builtins (e.g. `import "crypto"` / `import "buffer"`) that Bun resolved to virtual `node:*` shims.
-  if (!allowNodejsCompat && result.metafile) {
+  if (!allowNodejsCompat) {
     const metaNodeProblems: Problem[] = [];
     for (const [importerPath, metaInput] of Object.entries(result.metafile.inputs)) {
       if (isVirtualBuiltinPath(importerPath)) continue;
@@ -508,7 +509,7 @@ export async function bundleCloudflareWorker(
     }
   }
 
-  if (provideDocuments && result.metafile) {
+  if (provideDocuments) {
     const documentModules = new Set([
       generatedModule(project, "documents"),
       generatedModule(project, "prefabs"),
@@ -530,23 +531,20 @@ export async function bundleCloudflareWorker(
   const scriptBytes = new Uint8Array(await entry.arrayBuffer());
   const scriptText = new TextDecoder().decode(scriptBytes);
   const usedWasm = wasm.usedBy(scriptText);
+  checkBundleOwnership(project, "cloudflare", result.metafile, "server", usedWasm);
   const mapArtifact = result.outputs.find((o) => o.kind === "sourcemap");
   const sourceMap = mapArtifact ? await mapArtifact.text() : undefined;
   const normalizeInputPath = (p: string): string => (isVirtualBuiltinPath(p) ? p : resolve(p));
-  const modules = result.metafile
-    ? [
-        ...new Set(
-          Object.values(result.metafile.outputs).flatMap((output) =>
-            Object.entries(output.inputs)
-              .filter(([, input]) => input.bytesInOutput > 0)
-              .map(([file]) => normalizeInputPath(file)),
-          ),
-        ),
-      ]
-    : [];
-  const inputs = result.metafile
-    ? Object.keys(result.metafile.inputs).map((p) => normalizeInputPath(p))
-    : [];
+  const modules = [
+    ...new Set(
+      Object.values(result.metafile.outputs).flatMap((output) =>
+        Object.entries(output.inputs)
+          .filter(([, input]) => input.bytesInOutput > 0)
+          .map(([file]) => normalizeInputPath(file)),
+      ),
+    ),
+  ];
+  const inputs = Object.keys(result.metafile.inputs).map(normalizeInputPath);
 
   return {
     scriptText,

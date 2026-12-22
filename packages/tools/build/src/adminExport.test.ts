@@ -9,7 +9,11 @@ import { exportAdminApi } from "./index";
 async function setupAdminApi(projectPath: string) {
   const api = join(projectPath, "admin/api");
   const template = join(ENGINE_ROOT, "tools/cli/templates/admin/api");
-  for (const path of ["package.json", "src/contract.ts", "src/index.ts"]) {
+  const pkg = await Bun.file(join(template, "package.json.txt")).json();
+  const sdk = await Bun.file(join(ENGINE_ROOT, "api-client/package.json")).json();
+  pkg.dependencies[sdk.name] = sdk.version;
+  await Bun.write(join(api, "package.json"), JSON.stringify(pkg));
+  for (const path of ["src/contract.ts", "src/index.ts"]) {
     await Bun.write(join(api, path), Bun.file(join(template, path + ".txt")));
   }
   await symlink(join(import.meta.dir, "../node_modules"), join(api, "node_modules"), "junction");

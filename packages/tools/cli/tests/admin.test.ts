@@ -167,6 +167,24 @@ test("admin export produces an installable browser package and rejects invalid r
   const unprotected = await engine("admin", "export", project);
   expect(unprotected.code).toBe(1);
   expect(unprotected.stderr).toMatch(/unsafe.profile.*AdminAuth/);
+  await Bun.write(
+    contract,
+    `
+    import { Schema } from "effect";
+    import { HttpApiGroup, HttpApiEndpoint, HttpApiSchema } from "effect/http-api";
+    import { AdminAuth, ReadOnlyAdminApi } from "@takten/api-client/admin";
+    const notes = HttpApiGroup.make("notes").add(
+      HttpApiEndpoint.post("save", "/api/admin/notes", {
+        payload: Schema.String.pipe(HttpApiSchema.asText()),
+        success: Schema.Boolean,
+      }),
+    ).middleware(AdminAuth);
+    export const AdminApi = ReadOnlyAdminApi.add(notes);
+  `,
+  );
+  const textWrite = await engine("admin", "export", project);
+  expect(textWrite.code).toBe(1);
+  expect(textWrite.stderr).toMatch(/notes\.save.*application\/json.*text\/plain/);
   expect(await Bun.file(result.path).bytes()).toEqual(previous);
   expect((await readdir(api)).filter((file) => file.startsWith(".export-"))).toEqual([]);
 

@@ -1,7 +1,13 @@
 import { expect, spyOn, test } from "bun:test";
 import { Effect, Layer, Schema } from "effect";
 import { HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
-import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
+import {
+  HttpApiBuilder,
+  HttpApiEndpoint,
+  HttpApiGroup,
+  HttpApiSchema,
+  OpenApi,
+} from "effect/http-api";
 
 import {
   AdminAuth,
@@ -164,10 +170,18 @@ test("declared project failures preserve codes and paths while proxy and codec e
             }),
           ),
         }),
-        error: Schema.TaggedStruct("SlotUnavailable", {
-          code: Schema.String,
-          path: Schema.Array(Schema.String),
-        }).annotate({ httpApiStatus: 422 }),
+        error: [
+          Schema.TaggedStruct("SlotUnavailable", {
+            code: Schema.String,
+            path: Schema.Array(Schema.String),
+          }).annotate({ httpApiStatus: 422 }),
+          HttpApiSchema.WithHeaders(
+            Schema.TaggedStruct("OutOfQuota", { code: Schema.String }).pipe(
+              HttpApiSchema.status(429),
+            ),
+            { "retry-after": Schema.String },
+          ),
+        ],
       }),
     )
     .middleware(AdminAuth);
@@ -191,6 +205,11 @@ test("declared project failures preserve codes and paths while proxy and codec e
               cause: "secret",
             },
             { status: 422 },
+          );
+        case "/api/admin/saves/quota":
+          return Response.json(
+            { _tag: "OutOfQuota", code: "daily" },
+            { status: 429, headers: { "retry-after": "60" } },
           );
         case "/api/admin/saves/broken":
           return Response.json({ revision: 7, secret: "proxy" });
@@ -227,6 +246,10 @@ test("declared project failures preserve codes and paths while proxy and codec e
     expect(declared.code).toBe("locked");
     expect(declared.path).toEqual(["slot"]);
     expect(Object.keys(declared).sort()).toEqual(["_tag", "code", "path"]);
+    const quota = await readError("quota");
+    if (quota._tag !== "OutOfQuota") throw new Error("Expected a tagged quota error");
+    expect(quota.code).toBe("daily");
+    expect(quota).toEqual({ _tag: "OutOfQuota", code: "daily" });
     expect(await readError("broken")).toEqual({
       _tag: "DecodeError",
       phase: "response",

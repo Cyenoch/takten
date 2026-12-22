@@ -82,9 +82,128 @@ const upgrade = Effect.gen(function* () {
   expect(yield* getAdminCredit(credit)).toBeUndefined();
 });
 
+// Reproduce the rows written by a5f30915 for a one-unit transfer between two accounts
+// opened at 10. Seed them directly so upgrades exercise the original storage format.
+const upgradeLedger = Effect.fnUntraced(function* (currency: string, txId: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const ledger = composeMigrations(ledgerMigration);
+  yield* runMigrations(ledger);
+  const time = 1700000000000;
+  yield* sql`
+    INSERT INTO ledger_accounts (account_id, currency, balance, version, created_at_ms, updated_at_ms)
+    VALUES ('A', ${currency}, 9, 2, ${time}, ${time}), ('B', ${currency}, 11, 2, ${time}, ${time})
+  `;
+  yield* sql`
+    INSERT INTO ledger_transactions (tx_id, idempotency_key, currency, kind, created_at_ms)
+    VALUES (${txId}, 'key', ${currency}, 'reward', ${time})
+  `;
+  yield* sql`
+    INSERT INTO ledger_entries (entry_id, tx_id, account_id, seq, amount, balance_after, created_at_ms)
+    VALUES (${txId + ":0"}, ${txId}, 'A', 0, -1, 9, ${time}),
+           (${txId + ":1"}, ${txId}, 'B', 1, 1, 11, ${time})
+  `;
+  const result = yield* runMigrations(composeMigrations(ledger, adminCreditMigration));
+  expect(result.appliedVersions).toEqual([2]);
+});
+
 for (const dialect of ["sqlite", "pg"] as const) {
   const pg = dialect === "pg" ? pgUrl : undefined;
   describe.skipIf(dialect === "pg" && !pg)(`admin credit (${dialect})`, () => {
+    for (const [name, currency, txId] of [
+      ["padded currency", " gold ", "TX-1"],
+      ["empty transaction ID", "gold", ""],
+      ["whitespace transaction ID", "gold", "   "],
+    ] as const) {
+      test(`upgrade preserves ledger history and replay with ${name}`, () =>
+        withAdminTestDatabase(pg, "ledger", async (url) => {
+          await Effect.runPromise(
+            Effect.gen(function* () {
+              yield* upgradeLedger(currency, txId);
+              const legs = [
+                { accountId: "A", amount: -1n },
+                { accountId: "B", amount: 1n },
+              ] as const;
+              const original = { idempotencyKey: "key", txId, currency, kind: "reward", legs };
+              yield* createLedgerAccount({ accountId: "B", currency, initialBalance: 10n });
+              const next = { ...original, idempotencyKey: "next", txId: "next" };
+              expect((yield* postTransfer(next)).replayed).toBe(false);
+              expect(yield* postTransfer(original)).toMatchObject({
+                replayed: true,
+                txId,
+                currency,
+                createdAtMs: 1700000000000,
+                entries: [{ balanceAfter: 9n }, { balanceAfter: 11n }],
+              });
+              const otherCurrency = currency === "gold" ? " gold " : "gold";
+              for (const change of [
+                { currency: otherCurrency },
+                { kind: "refund" },
+                { legs: legs.map((leg) => ({ ...leg, amount: leg.amount * 2n })) },
+                { legs: [{ accountId: "C", amount: -1n }, legs[1]] },
+                { legs: [...legs].reverse() },
+              ]) {
+                expect((yield* Effect.flip(postTransfer({ ...original, ...change })))._tag).toBe(
+                  "LedgerIdempotencyConflictError",
+                );
+              }
+              if (currency !== "gold") {
+                const trimmed = {
+                  ...next,
+                  idempotencyKey: "trimmed",
+                  txId: "trimmed",
+                  currency: "gold",
+                };
+                expect((yield* Effect.flip(postTransfer(trimmed)))._tag).toBe(
+                  "LedgerCurrencyMismatchError",
+                );
+                const paddedCredit = {
+                  ...credit,
+                  accountId: "B",
+                  fundingAccountId: "A",
+                  amount: "1",
+                  currency,
+                  allowedCurrency: currency,
+                };
+                expect((yield* Effect.flip(issueAdminCredit(paddedCredit)))._tag).toBe(
+                  "AdminCreditInvalidInputError",
+                );
+                expect(yield* getAdminCredit(credit)).toBeUndefined();
+              }
+              expect(yield* getAccountBalance("A")).toEqual({ currency, balance: 8n, version: 3n });
+              expect(yield* getAccountBalance("B")).toEqual({
+                currency,
+                balance: 12n,
+                version: 3n,
+              });
+              const history = yield* listLedgerEntries({ ...credit, accountId: "B" });
+              expect(history.items).toMatchObject([
+                { txId: "next", currency, balanceAfter: "12" },
+                { id: txId + ":1", txId, currency, balanceAfter: "11" },
+              ]);
+            }).pipe(Effect.provide(bunSqlClientLayer({ url, testDbNowMs: () => 1700000000001 }))),
+          );
+        }));
+    }
+
+    test("history rejects blank ledger currencies and empty credit receipt IDs", () =>
+      withAdminTestDatabase(pg, "ledger", async (url) => {
+        await Effect.runPromise(
+          Effect.gen(function* () {
+            yield* upgradeLedger("   ", "");
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              INSERT INTO admin_credit_receipts (target, ticket, player_id, operator_id, currency, amount, reason, tx_id, balance_after, created_at_ms)
+              VALUES (${credit.target}, ${credit.ticket}, ${credit.playerId}, ${credit.operatorId}, 'gold', 1, 'reward', '', 8, 1)
+            `;
+            const history = listLedgerEntries({ ...credit, accountId: "B" });
+            expect((yield* Effect.flip(history))._tag).toBe("AdminCreditStorageError");
+            expect((yield* Effect.flip(getAdminCredit(credit)))._tag).toBe(
+              "AdminCreditStorageError",
+            );
+          }).pipe(Effect.provide(bunSqlClientLayer({ url }))),
+        );
+      }));
+
     test("racing operators share a receipt across connections, restarts and subsequent transfers", () =>
       withAdminTestDatabase(pg, "credit", async (url) => {
         const first = await Effect.runPromise(
@@ -369,7 +488,7 @@ for (const dialect of ["sqlite", "pg"] as const) {
         );
       }));
 
-    test("ledger write validation matches admin reads and lookahead corruption stays isolated to page 2", () =>
+    test("new transfers reject invalid input and lookahead corruption stays isolated to page 2", () =>
       withAdminTestDatabase(pg, "credit", async (url) => {
         let now = 1700000000000;
         await Effect.runPromise(

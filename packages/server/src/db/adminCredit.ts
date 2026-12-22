@@ -1,4 +1,4 @@
-import { type CreditInput, CreditReceipt, LedgerEntry } from "@takten/api-client/admin";
+import { CreditInput, CreditReceipt, LedgerEntry } from "@takten/api-client/admin";
 import { Effect, Schema } from "effect";
 import { SqlClient, type SqlError } from "effect/sql";
 
@@ -114,6 +114,7 @@ const receiptRow = Schema.Struct({ ...CreditReceipt.fields, createdAtMs: timesta
 const entryRow = Schema.Struct({ ...LedgerEntry.fields, createdAtMs: timestamp });
 
 const decodeReceipt = Schema.decodeUnknownEffect(receiptRow);
+const isCreditCurrency = Schema.is(CreditInput.fields.currency);
 const invalidReceipt = () =>
   new AdminCreditStorageError({ detail: "Invalid or missing credit receipt" });
 
@@ -191,7 +192,7 @@ export const issueAdminCredit = Effect.fn("TaktenLedger.issueAdminCredit")(funct
         return prior;
       }
 
-      if (currency !== input.allowedCurrency) {
+      if (!isCreditCurrency(currency) || currency !== input.allowedCurrency) {
         return yield* new AdminCreditInvalidInputError({ field: "currency" });
       }
       if (value > input.maxAmount) {

@@ -2,9 +2,26 @@ import { readdirSync, type Dirent } from "node:fs";
 import { join } from "node:path";
 import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
 
-/** Only the shared API can be a project server dependency. */
+function skipsDirectory(name: string): boolean {
+  return name.startsWith(".") || name === "node_modules" || name === "dist";
+}
+
+function isAdminApi(path: string): boolean {
+  return path === "admin/api" || path.startsWith("admin/api/");
+}
+
 export function isAdminOnlyPath(path: string): boolean {
-  return path.startsWith("admin/") && path !== "admin/api" && !path.startsWith("admin/api/");
+  return path.startsWith("admin/") && !isAdminApi(path);
+}
+
+/** Bun can place API dependencies in either the package or the workspace. */
+export function isAdminDependency(path: string): boolean {
+  return path.startsWith("admin/node_modules/") || path.startsWith("admin/api/node_modules/");
+}
+
+/** Project scans skip generated and installed directories even under the shared API. */
+export function isSharedAdminSource(path: string): boolean {
+  return isAdminApi(path) && !path.split("/").slice(2, -1).some(skipsDirectory);
 }
 
 /** Project files matching `suffix`, excluding links, generated files, and unreadable child directories. */
@@ -32,7 +49,7 @@ export function listProjectFiles(
       return;
     }
     for (const entry of entries) {
-      if (entry.name.startsWith(".") && (!capture || entry.isDirectory())) continue;
+      if (!capture && entry.name.startsWith(".")) continue;
       const path = folder + entry.name;
       if (isAdminOnlyPath(path)) continue;
       if (entry.isDirectory()) {
@@ -40,7 +57,7 @@ export function listProjectFiles(
           if (capture) visit("admin/");
           continue;
         }
-        if (path === "releases" || entry.name === "node_modules" || entry.name === "dist") continue;
+        if (path === "releases" || skipsDirectory(entry.name)) continue;
         capture?.onDirectory(path);
         visit(`${path}/`);
       } else if (entry.isFile() && suffix.test(path)) {

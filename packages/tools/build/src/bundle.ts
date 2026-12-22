@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   buildLogProblem,
   ENGINE_ROOT,
+  enginePackages,
   formatBuildLog,
   platformOf,
   ProblemError,
@@ -23,6 +24,8 @@ import {
   generatedModule,
   toolsEffect,
 } from "./engineResolver";
+import { isAdminDependency, isSharedAdminSource } from "./projectFiles";
+import { installedInputHashes } from "./snapshotDependencies";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
 import { pixiStaticCode } from "./pixiStatic";
 import { platformFiles } from "./platformFiles";
@@ -390,6 +393,96 @@ function checkForbiddenNativeMetafile(
   }
 }
 
+const isBuiltinModuleId = (p: string): boolean =>
+  p === "bun" || p.startsWith("bun:") || p.startsWith("node:");
+const normalizeModulePath = (p: string): string => (isBuiltinModuleId(p) ? p : resolve(p));
+
+/** Check resolved inputs, including direct entries and split chunks, regardless of who imports them. */
+export function checkBundleOwnership(
+  project: Project,
+  target: BundleTarget | ServerTarget,
+  metafile: Bun.BuildMetafile,
+  graph:
+    | "server"
+    | { readonly toolEntries: ReadonlySet<string>; readonly toolModules: ReadonlySet<string> },
+  externalFiles?: ReadonlyMap<string, string>,
+): void {
+  /** Modules import the same files many times over. */
+  const realPaths = new Map<string, string>();
+  const realOf = (path: string): string => {
+    let real = realPaths.get(path);
+    if (real === undefined) {
+      real = existsSync(path) ? realpathSync(path) : path;
+      realPaths.set(path, real);
+    }
+    return real;
+  };
+  function reject(importer: string, file: string, owner: string) {
+    const message = `"${file}" belongs to ${owner} and cannot be part of ${graph === "server" ? "a server" : "a game"}`;
+    throw new ProblemError(
+      `[build] bundling ${project.root} for ${target} failed:\n${importer}: ${message}`,
+      [{ severity: "error", code: "bundle", file: problemFile(project, importer), message }],
+    );
+  }
+
+  const inputs = Object.entries(metafile.inputs);
+  const adminRoot = realOf(join(project.root, "admin")) + sep;
+  let installed: ReadonlyMap<string, string> | undefined;
+  function checkAdminInput(path: string, file: string) {
+    if (!file.startsWith(adminRoot)) return;
+    if (graph === "server") {
+      const relative = problemFile(project, file);
+      if (isSharedAdminSource(relative)) return;
+      if (isAdminDependency(relative)) {
+        installed ??= installedInputHashes(project.root);
+        if (installed.has(relative)) return;
+      }
+    }
+    // For split imports Bun records the chunk in path and the source in entryPoint.
+    const source = inputs.find(([, input]) =>
+      input.imports.some((imp) => (imp.entryPoint ?? imp.path) === path),
+    );
+    reject(
+      source ? resolve(source[0]) : join(project.root, "takten.json"),
+      file,
+      "the admin console",
+    );
+  }
+  for (const [path] of inputs) {
+    if (!isBuiltinModuleId(path)) checkAdminInput(path, realOf(resolve(path)));
+  }
+  // Worker WASM is copied separately and appears only as an external import in Bun's graph.
+  for (const [name, file] of externalFiles ?? []) checkAdminInput("./" + name, realOf(file));
+  if (graph === "server") return;
+
+  const runtimeDir = realpathSync(join(import.meta.dir, "runtime"));
+  const toolDirs = toolPackageFolders();
+  const inToolPackage = (realPath: string): boolean =>
+    realPath !== runtimeDir &&
+    !realPath.startsWith(runtimeDir + sep) &&
+    toolDirs.some((dir) => realPath === dir || realPath.startsWith(dir + sep));
+  const ofTools = new Set(graph.toolEntries);
+  for (const name of graph.toolModules) ofTools.add(generatedModule(project, name));
+  const packages = enginePackages("game");
+  const adminClients = new Set<string>();
+  for (const name of ["@takten/api-client/admin", "@takten/api-client/web"]) {
+    const file = packages.get(name);
+    if (file) adminClients.add(realOf(file));
+  }
+  for (const [path, input] of inputs) {
+    if (isBuiltinModuleId(path)) continue;
+    const importer = resolve(path);
+    if (inToolPackage(realOf(importer))) continue;
+    for (const { original, path, external, entryPoint } of input.imports) {
+      if (!entryPoint && ((external && !isAbsolute(path)) || isBuiltinModuleId(path))) continue;
+      const file = realOf(resolve(entryPoint ?? path));
+      if (adminClients.has(file)) reject(importer, original ?? file, "the admin console");
+      if (!ofTools.has(importer) && inToolPackage(file))
+        reject(importer, original ?? file, "the tools");
+    }
+  }
+}
+
 export interface BundleOptions {
   /** `import.meta.env.BUILD_ID`. */
   readonly buildId?: string;
@@ -590,6 +683,7 @@ export async function bundleCodeEntries(
   }
   if (!result.success) failBundle(project, target, result.logs);
   if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
+  checkBundleOwnership(project, target, result.metafile, { toolEntries, toolModules });
   if (target === "native") checkForbiddenNativeMetafile(project, result.metafile, given);
   const normOut = (p: string): string => p.replace(/^\.\//, "");
   const entryOutputs = result.outputs.filter((output) => output.kind === "entry-point");
@@ -611,61 +705,6 @@ export async function bundleCodeEntries(
     entries.set(spec.key, matched);
   }
 
-  const runtimeDir = realpathSync(join(import.meta.dir, "runtime"));
-  const toolDirs = toolPackageFolders();
-  const inToolPackage = (realPath: string): boolean =>
-    realPath !== runtimeDir &&
-    !realPath.startsWith(`${runtimeDir}/`) &&
-    toolDirs.some((dir) => realPath === dir || realPath.startsWith(`${dir}/`));
-  const ofTools = new Set([
-    ...toolEntries,
-    ...[...toolModules].map((name) => generatedModule(project, name)),
-  ]);
-  /** Modules import the same files many times over. */
-  const realPaths = new Map<string, string>();
-  const realOf = (path: string): string => {
-    let real = realPaths.get(path);
-    if (real === undefined) {
-      real = existsSync(path) ? realpathSync(path) : path;
-      realPaths.set(path, real);
-    }
-    return real;
-  };
-  const isBuiltinModuleId = (p: string): boolean =>
-    p === "bun" || p.startsWith("bun:") || p.startsWith("node:");
-  const normalizeModulePath = (p: string): string => (isBuiltinModuleId(p) ? p : resolve(p));
-  const adminRoot = realOf(join(project.root, "admin")) + sep;
-
-  for (const [importerPath, input] of Object.entries(result.metafile.inputs)) {
-    if (isBuiltinModuleId(importerPath)) continue;
-    const absImporter = resolve(importerPath);
-    if (ofTools.has(absImporter)) continue;
-    const realImporter = realOf(absImporter);
-    if (inToolPackage(realImporter)) continue;
-    for (const { original, path: targetPath, external } of input.imports) {
-      if ((external && !isAbsolute(targetPath)) || isBuiltinModuleId(targetPath)) continue;
-      const absTarget = resolve(targetPath);
-      const realTarget = realOf(absTarget);
-      const admin =
-        realTarget.startsWith(adminRoot) ||
-        original === "@takten/api-client/admin" ||
-        original === "@takten/api-client/web";
-      if (admin || inToolPackage(realTarget)) {
-        const message = `"${original ?? targetPath}" (${realTarget}) belongs to ${admin ? "the admin console" : "the tools"} and cannot be part of a game`;
-        throw new ProblemError(
-          `[build] bundling ${project.root} for ${target} failed:\n${absImporter}: ${message}`,
-          [
-            {
-              severity: "error",
-              code: "bundle",
-              file: problemFile(project, absImporter),
-              message,
-            },
-          ],
-        );
-      }
-    }
-  }
   const other = result.outputs.filter((output) => output.kind === "asset");
   if (other.length > 0) {
     throw new Error(
@@ -861,6 +900,7 @@ export async function compileServerAot(
     target: "bun",
     format: "esm",
     splitting: false,
+    metafile: true,
     define: {
       "process.env.NODE_ENV": JSON.stringify("production"),
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
@@ -880,6 +920,8 @@ export async function compileServerAot(
     throw: false,
   });
   if (!result.success) failAot(project, target, result.logs);
+  if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
+  checkBundleOwnership(project, target, result.metafile, "server");
   if (!existsSync(options.outfile)) {
     throw new Error(`[build] Bun AOT compiler did not write ${options.outfile}`);
   }
@@ -982,39 +1024,33 @@ export async function compileNativeAot(
   if (!existsSync(options.outfile)) {
     throw new Error(`[build] Bun AOT compiler did not write ${options.outfile}`);
   }
-  const isBuiltinModuleId = (p: string): boolean =>
-    p === "bun" || p.startsWith("bun:") || p.startsWith("node:");
-  const normalizeModulePath = (p: string): string => (isBuiltinModuleId(p) ? p : resolve(p));
-  let modules: string[] = [];
-  let inputs: string[] = [];
-  let imports: Bundle["imports"] = new Map();
-  if (result.metafile) {
-    checkForbiddenNativeMetafile(project, result.metafile, given);
-    modules = [
-      ...new Set(
-        Object.values(result.metafile.outputs).flatMap((output) =>
-          Object.entries(output.inputs)
-            .filter(([, input]) => input.bytesInOutput > 0)
-            .map(([file]) => normalizeModulePath(file)),
+  if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
+  checkBundleOwnership(project, "native", result.metafile, { toolEntries, toolModules });
+  checkForbiddenNativeMetafile(project, result.metafile, given);
+  const modules = [
+    ...new Set(
+      Object.values(result.metafile.outputs).flatMap((output) =>
+        Object.entries(output.inputs)
+          .filter(([, input]) => input.bytesInOutput > 0)
+          .map(([file]) => normalizeModulePath(file)),
+      ),
+    ),
+  ];
+  const inputs = [...new Set(Object.keys(result.metafile.inputs).map(normalizeModulePath))];
+  const imports: Bundle["imports"] = new Map(
+    Object.entries(result.metafile.inputs).map(([path, input]) => [
+      normalizeModulePath(path),
+      new Map(
+        input.imports.flatMap(({ original, path: file, external }) =>
+          external || isBuiltinModuleId(file)
+            ? [[original ?? file, file]]
+            : original === undefined
+              ? []
+              : [[original, resolve(file)]],
         ),
       ),
-    ];
-    inputs = [...new Set(Object.keys(result.metafile.inputs).map(normalizeModulePath))];
-    imports = new Map(
-      Object.entries(result.metafile.inputs).map(([path, input]) => [
-        normalizeModulePath(path),
-        new Map(
-          input.imports.flatMap(({ original, path: file, external }) =>
-            external || isBuiltinModuleId(file)
-              ? [[original ?? file, file]]
-              : original === undefined
-                ? []
-                : [[original, resolve(file)]],
-          ),
-        ),
-      ]),
-    );
-  }
+    ]),
+  );
   return {
     warnings: [...warnings, ...aotProblems(project, "native", result.logs)],
     modules,
@@ -1068,8 +1104,9 @@ export async function bundleServer(
     throw: false,
   });
   if (!result.success) failBundle(project, target, result.logs);
+  if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
+  checkBundleOwnership(project, target, result.metafile, "server");
   if (provideDocuments) {
-    if (!result.metafile) throw new Error("[build] Bun.build produced no metafile");
     // Authoring compiles with Bun.build too, so wait until the discovery build has finished.
     const documentModules = new Set([
       generatedModule(project, "documents"),

@@ -1,6 +1,11 @@
 import { createFetchHttpSend, DownloadError, PlatformError } from "@takten/platform/http";
 import { Cause, type Effect, Exit, Predicate, Schema, SchemaIssue } from "effect";
-import type { HttpApi, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+import {
+  type HttpApi,
+  type HttpApiEndpoint,
+  type HttpApiGroup,
+  HttpApiSchema,
+} from "effect/http-api";
 
 import type { AdminSession, SessionGroup } from "./admin";
 import { type ApiClient, compileClient, type SupportedApi } from "./client";
@@ -20,9 +25,12 @@ export type AdminClient<Api extends HttpApi.Constraint> = {
   readonly session: AdminSession;
 } & PromiseCalls<Omit<ApiClient<Api, never>, "session">>;
 
-type PublicFields<E> = E extends { readonly _tag: string }
-  ? Pick<E, Extract<keyof E, "_tag" | "code" | "path" | "field">>
-  : never;
+type PublicFields<E> =
+  E extends HttpApiSchema.withHeaders<infer Body, unknown>
+    ? PublicFields<Body>
+    : E extends { readonly _tag: string }
+      ? Pick<E, Extract<keyof E, "_tag" | "code" | "path" | "field">>
+      : never;
 
 type DeclaredError<Api> =
   Api extends HttpApi.HttpApi<infer _Id, infer Groups>
@@ -52,7 +60,12 @@ function publicFailure(cause: Cause.Cause<unknown>) {
   if (Cause.hasInterruptsOnly(cause)) return { _tag: "Cancelled" };
   const failure = Cause.findError(cause);
   if (failure._tag === "Failure") return { _tag: "InternalError" };
-  const error = failure.success;
+  const value = failure.success;
+  const error =
+    Predicate.isObject(value) &&
+    value[HttpApiSchema.WithHeadersValueTypeId] === HttpApiSchema.WithHeadersValueTypeId
+      ? value.body
+      : value;
   if (error instanceof PlatformError) return { _tag: "InternalError" };
   if (error instanceof ApiTimeoutError) return { _tag: "Timeout" };
   if (error instanceof DownloadError) return { _tag: "NetworkError" };

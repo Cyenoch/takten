@@ -518,6 +518,7 @@ const verifyAdminConsumerProbe = Effect.fn("release.verify.adminConsumerProbe")(
     `import { makeAdminGroupLayer, makeAdminLayer } from "@takten/server/admin";
 import { Effect, Layer } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
+import { HttpApiSchema } from "effect/http-api";
 import { saves } from "./api/src/contract";
 
 const target = "verify/admin";
@@ -538,7 +539,12 @@ const options = {
 };
 const savesLayer = makeAdminGroupLayer(options, saves, { inspect: "saves.read" }, (handlers) =>
   handlers.handle("inspect", ({ params, query }) =>
-    Effect.succeed({ revision: \`\${params.playerId}:\${query.saveSlot}:rev-42\` }),
+    query.saveSlot === "quota"
+      ? Effect.fail(HttpApiSchema.withHeaders({
+          body: { _tag: "OutOfQuota", code: "daily" },
+          headers: { "retry-after": "60" },
+        }))
+      : Effect.succeed({ revision: \`\${params.playerId}:\${query.saveSlot}:rev-42\` }),
   ),
 );
 const http = HttpRouter.toWebHandler(
@@ -590,6 +596,17 @@ const inspected = await admin.saves.inspect({
 if (inspected.revision !== "9007199254740993:cloud:rev-42") {
   throw new Error(\`Unexpected saves: \${JSON.stringify(inspected)}\`);
 }
+let quotaCode;
+try {
+  await admin.saves.inspect({
+    params: { playerId: player.id },
+    query: { saveSlot: "quota" },
+  });
+} catch (error) {
+  if (!isAdminError(error) || error._tag !== "OutOfQuota" || "headers" in error) throw error;
+  quotaCode = error.code;
+}
+if (quotaCode !== "daily") throw new Error("Missing declared error with response headers");
 let missingTag;
 try {
   await admin.players.get({ params: { playerId: "missing" } });
@@ -732,6 +749,11 @@ const verifyAdminStandaloneConsumer = Effect.fn("release.verify.adminStandaloneC
     yield* runCommandOrFail(["bun", "install"], "Admin install failed", { cwd: adminDir });
     yield* runCommandOrFail(["bun", "run", "check"], "Admin type check failed", { cwd: adminDir });
     yield* runCommandOrFail(["bun", "run", "build"], "Admin build failed", { cwd: adminDir });
+    yield* runCommandOrFail(
+      ["bun", join(REPO_ROOT, "packages/tools/cli/tests/adminHistory.ts")],
+      "Admin history pagination failed",
+      { cwd: adminDir },
+    );
 
     const exportedV1 = yield* runCommandOrFail(
       [taktenBin, "admin", "export", "--json"],
@@ -850,7 +872,7 @@ export async function runV1() {
       join(apiDir, "src/contract.ts"),
       `import { AdminAuth, ReadOnlyAdminApi } from "@takten/api-client/admin";
 import { Schema } from "effect";
-import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 
 export const saves = HttpApiGroup.make("saves")
   .add(
@@ -858,6 +880,10 @@ export const saves = HttpApiGroup.make("saves")
       params: { playerId: Schema.NonEmptyString },
       query: { saveSlot: Schema.NonEmptyString },
       success: Schema.Struct({ revision: Schema.NonEmptyString }),
+      error: HttpApiSchema.WithHeaders(
+        Schema.TaggedStruct("OutOfQuota", { code: Schema.String }).pipe(HttpApiSchema.status(429)),
+        { "retry-after": Schema.String },
+      ),
     }),
   )
   .middleware(AdminAuth);
@@ -910,6 +936,7 @@ export async function runV2() {
     return { player, inspected };
   } catch (error) {
     if (!isAdminError(error)) throw error;
+    if (error._tag === "OutOfQuota") return { quota: error.code };
     return { tag: error._tag };
   }
 }

@@ -242,11 +242,6 @@ export const createLedgerAccount = Effect.fn("TaktenLedger.createAccount")(funct
       detail: "accountId and currency must be non-empty",
     });
   }
-  if (input.currency !== input.currency.trim()) {
-    return yield* new LedgerValidationError({
-      detail: "currency must not have leading or trailing whitespace",
-    });
-  }
   if (initialBalance < MIN_PG_BIGINT || initialBalance > MAX_PG_BIGINT) {
     return yield* new LedgerOverflowError({
       accountId: input.accountId,
@@ -258,6 +253,16 @@ export const createLedgerAccount = Effect.fn("TaktenLedger.createAccount")(funct
       accountId: input.accountId,
       currentBalance: 0n,
       delta: initialBalance,
+    });
+  }
+  if (input.currency !== input.currency.trim()) {
+    // Reopening an existing account is idempotent even for a legacy currency.
+    const [existing] = yield* sql<{ currency: string }>`
+      SELECT currency FROM ledger_accounts WHERE account_id = ${input.accountId}
+    `;
+    if (existing?.currency === input.currency) return;
+    return yield* new LedgerValidationError({
+      detail: "New account currency must not have leading or trailing whitespace",
     });
   }
 
@@ -467,16 +472,6 @@ export const postTransfer = Effect.fn("TaktenLedger.postTransfer")(function* (
       detail: "idempotencyKey, currency, and kind must be non-empty",
     });
   }
-  if (input.currency !== input.currency.trim()) {
-    return yield* new LedgerValidationError({
-      detail: "currency must not have leading or trailing whitespace",
-    });
-  }
-  if (input.txId !== undefined && input.txId.trim().length === 0) {
-    return yield* new LedgerValidationError({
-      detail: "txId must be non-empty when provided",
-    });
-  }
   yield* validateTransferLegs(input.legs);
 
   const sql = (yield* SqlClient.SqlClient).withoutTransforms();
@@ -494,6 +489,11 @@ export const postTransfer = Effect.fn("TaktenLedger.postTransfer")(function* (
       const existing = yield* loadExistingTransferReceipt(sql, input);
       if (existing !== undefined) {
         return existing;
+      }
+      if (input.txId !== undefined && input.txId.trim().length === 0) {
+        return yield* new LedgerValidationError({
+          detail: "txId must be non-empty when provided",
+        });
       }
 
       // Lock accounts in deterministic ascending code-unit order to prevent deadlocks
@@ -519,7 +519,13 @@ export const postTransfer = Effect.fn("TaktenLedger.postTransfer")(function* (
         if (!acc) {
           return yield* new LedgerAccountNotFoundError({ accountId: leg.accountId });
         }
+        // A padded currency is valid only when every account already uses that exact string.
         if (acc.currency !== input.currency) {
+          if (input.currency !== input.currency.trim()) {
+            return yield* new LedgerValidationError({
+              detail: "Untrimmed currency must match the existing account currency exactly",
+            });
+          }
           return yield* new LedgerCurrencyMismatchError({
             accountId: leg.accountId,
             expectedCurrency: input.currency,

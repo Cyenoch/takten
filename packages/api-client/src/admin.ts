@@ -93,23 +93,24 @@ export class AdminAuth extends HttpApiMiddleware.Service<
 
 const PlayerParams = { playerId: Schema.NonEmptyString };
 const PageQuery = { cursor: Schema.optionalKey(Schema.NonEmptyString) };
-const Currency = Schema.NonEmptyString.check(Schema.isTrimmed());
+const NonBlank = Schema.String.check(Schema.isPattern(/\S/u));
 const IntegerText = Schema.String.check(Schema.isPattern(/^(?:0|-?[1-9][0-9]*)$/u));
 const Ticket = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u));
 
 export const Player = Schema.Struct({ id: PlayerParams.playerId, name: Schema.String });
 export type Player = typeof Player.Type;
 export const Wallet = Schema.Struct({
-  currency: Currency,
+  currency: NonBlank,
   balance: IntegerText,
   version: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/u)),
 });
 export type Wallet = typeof Wallet.Type;
 export const LedgerEntry = Schema.Struct({
   id: Schema.NonEmptyString,
-  txId: Schema.NonEmptyString,
-  kind: Schema.NonEmptyString,
-  currency: Currency,
+  // Older games could supply any string as a transaction ID, including "".
+  txId: Schema.String,
+  kind: NonBlank,
+  currency: NonBlank,
   amount: IntegerText,
   balanceAfter: IntegerText,
   createdAtMs: Schema.Natural,
@@ -118,7 +119,7 @@ export type LedgerEntry = typeof LedgerEntry.Type;
 
 export const CreditInput = Schema.Struct({
   ticket: Ticket,
-  currency: Currency,
+  currency: Schema.NonEmptyString.check(Schema.isTrimmed()),
   amount: Schema.String.check(
     Schema.isPattern(/^[1-9][0-9]{0,18}$/u),
     Schema.makeFilter((text: string) => text.length < 19 || text <= "9223372036854775807", {
@@ -134,7 +135,7 @@ export const CreditReceipt = Schema.Struct({
   ...PlayerParams,
   operatorId: AdminSession.fields.operatorId,
   target: AdminSession.fields.target,
-  txId: LedgerEntry.fields.txId,
+  txId: NonBlank,
   balanceAfter: IntegerText,
   createdAtMs: LedgerEntry.fields.createdAtMs,
 });
@@ -259,3 +260,24 @@ export const RolesGroup = /* @__PURE__ */ HttpApiGroup.make("roles")
 
 export const ReadOnlyAdminApi = HttpApi.make("AdminApi").add(SessionGroup, PlayersGroup);
 export const AdminApi = /* @__PURE__ */ ReadOnlyAdminApi.add(WalletGroup, CreditsGroup);
+
+/** Check the same transport contract when mounting a group and when exporting a client. */
+export function validateAdminEndpoint(group: HttpApiGroup.Top, endpoint: HttpApiEndpoint.Top) {
+  const operation = group.identifier + "." + endpoint.identifier;
+  if (
+    !endpoint.path.startsWith("/api/admin/") ||
+    !Array.from(endpoint.middlewares).some((key) => key.key === AdminAuth.key)
+  ) {
+    throw new Error(operation + " must use /api/admin/ and AdminAuth");
+  }
+  if (endpoint.method !== "GET" && endpoint.method !== "HEAD") {
+    for (const [mediaType, { encoding }] of endpoint.payload) {
+      if (encoding._tag !== "Json" || mediaType !== "application/json") {
+        throw new Error(
+          `${operation} requires application/json for writes, received ${mediaType} (${encoding._tag})`,
+        );
+      }
+    }
+  }
+  return operation;
+}

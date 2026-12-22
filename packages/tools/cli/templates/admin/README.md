@@ -70,7 +70,7 @@ Mount `makeAdminRolesLayer(options)` alongside `makeAdminLayer(options)`, append
 
 To add a game-specific field or customize the console:
 
-1. Extend the contract in `admin/api/src/contract.ts` with a typed group or field and implement the corresponding authorized handler in your game server.
+1. Extend the contract in `admin/api/src/contract.ts` and implement the corresponding handler with `makeAdminGroupLayer` in your game server. Use paths under `/api/admin/`, apply `.middleware(AdminAuth)` to the completed group and declare write bodies as JSON schemas such as `Schema.Struct({ text: Schema.String })`. Mounting and exporting both check that every write body uses `application/json`.
 2. Render the field in your player feature under `admin/web/src/features/` using `connectAdmin()` and the shared controls in `admin/web/src/ui/`.
 3. Define component styles with `stylex.create` and compose them with `stylex.props`. The Bun dev server injects styles on reload. The production build collects StyleX rules into the stylesheet linked by `web/index.html`. Change `--focus` in `admin/web/src/ui/controls.css` to update the shared focus ring on player lookup and ticket entry. Map project ledger kinds to labels in `features/History.tsx`. Keep private notes and ticket details in the authorized credit history.
 4. Run `bun run check`, `bun run build`, and `takten admin export` to rebuild the UI and package.

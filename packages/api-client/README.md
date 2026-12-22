@@ -85,7 +85,7 @@ Each catalog entry provides an `id`, `label`, `assignable` flag and `requires` l
 
 ## Handle Promise rejections
 
-Narrow a caught value with the project's `isAdminError` before reading its `_tag`. The guard recognizes the original SDK rejection. Project-defined errors retain their declared tag and any public `code`, `field` and `path` fields. Keep these fields free of private inputs.
+Narrow a caught value with the project's `isAdminError` before reading its `_tag`. The guard recognizes the original SDK rejection. Project-defined errors retain their declared tag and any public `code`, `field` and `path` fields. For `HttpApiSchema.WithHeaders` errors the SDK reads these fields from the body and discards the response headers. Keep diagnostic fields free of private inputs.
 
 | Tag                                         | Meaning                                                                                                                                                          |
 | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |

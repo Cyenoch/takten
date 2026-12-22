@@ -8,7 +8,7 @@ import { configureLogging, ringSink } from "@takten/log";
 import { blockInput, netPlugin } from "@takten/net";
 import { Effect, Exit, Layer, Schema, Scope } from "effect";
 import { HttpRouter, HttpServer, HttpServerResponse } from "effect/http";
-import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
+import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { Rpc, RpcGroup } from "effect/rpc";
 import { SqlClient } from "effect/sql";
 
@@ -240,6 +240,22 @@ test("mount checks identity, policy, migrations and transaction support before s
       handlers.handle("read", () => Effect.succeed(1)),
     ),
   ).toThrow("AdminAuth");
+  const notes = HttpApiGroup.make("notes")
+    .add(
+      HttpApiEndpoint.post("save", "/api/admin/notes", {
+        payload: [
+          Schema.Struct({ text: Schema.String }),
+          Schema.String.pipe(HttpApiSchema.asText()),
+        ],
+        success: Schema.Boolean,
+      }),
+    )
+    .middleware(AdminAuth);
+  expect(() =>
+    makeAdminGroupLayer(options, notes, { save: "notes.write" }, (handlers) =>
+      handlers.handle("save", () => Effect.succeed(true)),
+    ),
+  ).toThrow(/notes\.save.*application\/json.*text\/plain/);
   expect(() =>
     makeAdminGroupLayer(options, saves, { list: "", sync: "saves.sync" }, (handlers) =>
       handlers

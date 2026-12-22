@@ -277,13 +277,13 @@ export {
 export { openPlayHost } from "./playHost";
 export {
   captureBuildInputs,
-  installedInputHashes,
   projectInputRevision,
   savedBuildInputs,
   type BuildInputSelection,
   type SnapshotReceipt,
   type ProjectSnapshot,
 } from "./snapshot";
+export { installedInputHashes } from "./snapshotDependencies";
 export type {
   KeyPlayEvent,
   LogLine,

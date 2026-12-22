@@ -252,6 +252,8 @@ Use the same Bun SQLite or PostgreSQL client for the game wallet and support cre
 
 Import `adminCreditMigration` from `@takten/server/admin` and the ledger and migration helpers from `@takten/server/db`. For a new database, run `runMigrations(composeMigrations(ledgerMigration, adminCreditMigration))`. For an existing game, keep the full ordered migration list, including `ledgerMigration`, and append the receipt migration with `composeMigrations(existingMigrations, adminCreditMigration)`. Run it before mounting credits.
 
+Keep existing currency strings exactly as stored. The ledger treats `" gold "` and `"gold"` as distinct currencies. You can reopen existing accounts and transfer between accounts with the same exact currency. New accounts and support credits require a currency without leading or trailing whitespace. History and replays preserve old transaction IDs, including the empty string. For new transfers, omit `txId` or supply a nonblank ID.
+
 Use the full `AdminApi` browser contract and provide the same scoped SQL services used by the game. For example, given a context from `yield* Layer.build(bunSqlClientLayer(config))` and provisioned accounts, mount the following layer.
 
 ```ts

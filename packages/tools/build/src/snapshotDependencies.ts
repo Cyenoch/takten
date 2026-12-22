@@ -8,8 +8,10 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
-import { readContainedFileBytes, sha256Hex } from "@takten/tools-host";
+import { readContainedFileBytes, resolveContainedFile, sha256Hex } from "@takten/tools-host";
 import { Schema } from "effect";
+
+import { listProjectFiles } from "./projectFiles";
 
 export const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
 const ts = new Bun.Transpiler({ loader: "ts" });
@@ -25,6 +27,17 @@ const decodePackage = Schema.decodeUnknownSync(
     }),
   ),
 );
+
+export function installedInputHashes(root: string): Map<string, string> {
+  const hashes = new Map<string, string>();
+  const addSource = dependencyScanner(root, hashes);
+  // Use the same capture policy as scanProject, including the shared admin API.
+  const files = listProjectFiles(root, SOURCE_FILE, undefined, { onDirectory: () => undefined });
+  for (const path of files) {
+    addSource(path, readContainedFileBytes(resolveContainedFile(root, path).realPath));
+  }
+  return hashes;
+}
 
 /** Mirror only reachable files and package links, preserving resolution from each real importer. */
 export function dependencyScanner(

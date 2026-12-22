@@ -15,7 +15,7 @@ import {
 import { Context, Effect, FileSystem, Path, Scope } from "effect";
 
 import { buildTools } from "./index";
-import { isAdminOnlyPath, listProjectFiles } from "./projectFiles";
+import { isAdminDependency, isAdminOnlyPath, listProjectFiles } from "./projectFiles";
 import { TYPE_GENERATORS } from "./projectTypes";
 import { dependencyScanner, SOURCE_FILE } from "./snapshotDependencies";
 
@@ -92,22 +92,11 @@ export function projectInputRevision(root: string, inputs: ReadonlyMap<string, s
       !path.endsWith("/") &&
       !path.startsWith(".takten/") &&
       !path.startsWith("releases/") &&
-      !isAdminOnlyPath(path),
+      (!isAdminOnlyPath(path) || isAdminDependency(path)),
   );
   return sha256Hex(
     JSON.stringify([realpathSync(root), files.sort().map((file) => [file, inputs.get(file)])]),
   );
-}
-
-export function installedInputHashes(root: string): Map<string, string> {
-  const hashes = new Map<string, string>();
-  const addSource = dependencyScanner(root, hashes);
-  // Use the same capture policy as scanProject, including the shared admin API.
-  const files = listProjectFiles(root, SOURCE_FILE, undefined, { onDirectory: () => undefined });
-  for (const path of files) {
-    addSource(path, readContainedFileBytes(resolveContainedFile(root, path).realPath));
-  }
-  return hashes;
 }
 
 function diskSelection(
