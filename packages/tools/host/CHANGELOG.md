@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.4...@takten/tools-host@0.1.0-alpha.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* **tools-host,session:** publish canonical containedFs/loopbackHttp subpaths and BOM-safe session fixes ([3488a0f](https://github.com/Cyenoch/takten/commit/3488a0f3916f24660dae8c210a2ee297f9bbdb88))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.3...@takten/tools-host@0.1.0-alpha.4) (2026-12-21)
 
 
