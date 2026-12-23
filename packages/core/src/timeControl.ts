@@ -53,14 +53,20 @@ export class TimeControl {
   private frozen: { readonly from: number; readonly to: number }[] = [];
   private ignored = false;
   private readonly frameParts: number[] = [];
+  private framePartsUsed = 0;
+
+  private recordPart(real: number, scaled: number): void {
+    this.frameParts[this.framePartsUsed++] = real;
+    this.frameParts[this.framePartsUsed++] = scaled;
+  }
 
   /** Visit constant-speed intervals of the last playing frame in chronological order.
    * A freeze consumes real time with zero scaled time. No requests are re-evaluated.
    */
   forEachFramePart(visit: (real: number, scaled: number, last: boolean) => void): void {
     const parts = this.frameParts;
-    for (let i = 0; i < parts.length; i += 2)
-      visit(parts[i]!, parts[i + 1]!, i + 2 === parts.length);
+    const end = this.framePartsUsed;
+    for (let i = 0; i < end; i += 2) visit(parts[i]!, parts[i + 1]!, i + 2 === end);
   }
 
   /** The scale that applies now, 0 to 1. */
@@ -101,8 +107,8 @@ export class TimeControl {
 
   /** @internal Real time passes. Returns how much of it the game gets; a request may end in the middle. */
   advance(realSeconds: number): number {
-    this.frameParts.length = 0;
-    if (this.ignored || realSeconds === 0) this.frameParts.push(realSeconds, realSeconds);
+    this.framePartsUsed = 0;
+    if (this.ignored || realSeconds === 0) this.recordPart(realSeconds, realSeconds);
     let left = realSeconds;
     let scaled = 0;
     while (left > 0) {
@@ -111,7 +117,7 @@ export class TimeControl {
       const freeze = freezeLeft > 0 ? Math.min(freezeLeft, this.freezeBudget()) : 0;
       if (freeze > EPSILON) {
         const part = Math.min(left, freeze);
-        if (!this.ignored) this.frameParts.push(part, 0);
+        if (!this.ignored) this.recordPart(part, 0);
         this.frozen.push({ from: this.now, to: this.now + part });
         this.pass(part);
         left -= part;
@@ -124,7 +130,7 @@ export class TimeControl {
         part = Math.min(part, untilEase > EPSILON ? untilEase : Math.min(slow.left, EASE_PART));
       }
       const gameSeconds = part * this.slowest(part / 2);
-      if (!this.ignored) this.frameParts.push(part, gameSeconds);
+      if (!this.ignored) this.recordPart(part, gameSeconds);
       scaled += gameSeconds;
       this.pass(part);
       left -= part;
