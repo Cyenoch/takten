@@ -136,6 +136,7 @@ const KNOWN_NUMERIC_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
 const KNOWN_FILE_ASSET_FIELDS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   Sprite: { texture: "texture" },
   AudioSource2D: { sound: "sound" },
+  AudioSource3D: { sound: "sound" },
   TileLayer: { map: "tilemap" },
   ParticleEmitter: { effect: "particle" },
   SimParticles: { effect: "particle" },

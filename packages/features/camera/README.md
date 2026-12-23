@@ -77,7 +77,7 @@ app.get(LocalCamera).setSeat(eye, 0);
 
 The camera looks along local −Z with +Y up. Its sampled world pose must be rigid, including all inherited transforms. Scale must be within 1e−9 of one on each axis. Use a vertical angle in radians between 0 and π, or `{ projection: "orthographic", height: 3.6 }` for a full vertical span in world units. Both modes require finite `0 < near < far`.
 
-Both camera kinds use the same viewport fractions, `applySplitScreenLayout`, layer mask, `active`, `order` and `LocalCamera.show`. Follow, shake, parallax and camera blends use planar views. Bind a camera to a player with `setSeat(camera, index)` and share it again with `setSeat(camera, null)`. For presentation cameras use `app.get(LocalCamera).presentation`.
+Both camera kinds use the same viewport fractions, `applySplitScreenLayout`, layer mask, `active`, `order` and `LocalCamera.show`. Both support follow and camera blends. Shake and parallax use planar views. Bind a camera to a player with `setSeat(camera, index)` and share it again with `setSeat(camera, null)`. For presentation cameras use `app.get(LocalCamera).presentation`.
 
 Canvas cameras draw in ascending order and then by entity slot. Active presentation views take priority over game views. The first canvas view is primary, with a full-canvas 2D fallback. Cameras with `RenderTarget2D` in either World draw to textures first, including when another camera is selected locally. For equal order and slot, the game target precedes the presentation target. Look up effects through `worldOfCamera(view, app.world)`.
 
@@ -119,3 +119,45 @@ const spawnRect = cameraWorldRect(
 // Presentation / HUD check using the currently rendered view and LocalCamera.insets:
 const safeRect = renderedViewWorldRect(app);
 ```
+
+## Displayed and provisional views
+
+`renderedView(app, { world, camera, destination })` selects a completed pass by World, full entity ID and either `"canvas"` (the default) or a texture handle. Omitting the address selects the first displayed canvas view. Missing, released and never drawn views return `undefined`. A held texture retains its last successful view, including its lens and pick ray. `Render.views` and `Render.targetViews` are the candidates for the current frame. Use `preparedView(app, { world, camera, destination })` after view preparation to lay out HUDs and effects for the upcoming draw. A custom renderer calls `publishTarget` after writing each texture and `publishCanvas` after presenting.
+
+`renderedViewWorldRect(app, options)` accepts the same address and requires a 2D result. With no address it also supports the initial default viewport. For first-frame layout call `provisionalView2D(world, camera, { x, y, zoom, rotation }, render.size, local)` with a desired center including offsets and the full logical canvas size. Use `local.presentation` for a presentation camera. The camera supplies its normalized viewport and bounds. For initial group framing include `members` in the pose with the IDs of the camera targets. Apply `worldToViewport(view, x, y)` for viewport-local pixels, or `viewWorldRect(view)` for corners. Neither operation advances camera motion.
+
+## Following a 3D subject
+
+Register `camera3D()` (included by `graphics3D()`) and attach `CameraRig3D` beside `Camera3D`. The camera's own rigid transform supplies the shot when the subject is absent. A follow rig looks from `offsetX/Y/Z` toward the pivot. An orbit rig uses yaw around +Y, elevation above the horizontal and distance from the pivot. Both sets of offsets use `frame: "world"` by default. Choose `"subject"` to rotate them with the rigid subject.
+
+```ts
+world.add(camera, CameraRig3D, {
+  subject: player,
+  mode: "orbit",
+  pivotY: 1.4,
+  pitch: 0.3,
+  minPitch: -0.2,
+  maxPitch: 1.2,
+  distance: 5,
+  minDistance: 1,
+  maxDistance: 8,
+  smoothing: 0.12,
+  clock: "scaled",
+  protect: true,
+  margin: 0.04,
+  recovery: 0.2,
+});
+const local = app.get(LocalCamera);
+local.setSeat(camera, 0);
+local.show(camera, { seconds: 0.35, clock: "real" });
+```
+
+Use `local.presentation.bind3D(camera, { world: app.world, entity: player, exclude: [vehicle] })` for a presentation camera tracking a game body. Pass null to restore the authored binding. Protection requires Physics3D. The subject body, additional excluded bodies or colliders and sensors are ignored. The unsigned 16-bit `layers` and `mask` select solids. The conservative oriented box encloses the eye and full near plane plus margin. Inspect `cameraShot3D(view)` for the pivot, desired and resolved eyes, dimensions, obstruction, collider and committed step. An uncommitted scene shows the requested shot. A blocked origin rechecks the previous eye before collapsing to the pivot.
+
+In the spatial editor, select the camera and enter camera preview. Drag to orbit and scroll to change distance. The overlay reports the last displayed shot. Protection queries the current document through `Physics3D.preview` at step zero. Moving a door updates the safe distance immediately, even with recovery enabled. The shot omits the simulation step. Leaving preview restores the editing view and drops the temporary orbit.
+
+Route gestures through the UI input router. After UI consumption, select the topmost eligible view with `viewAt(render.displayedViews, x, y, seat)`. Use the view's owning World to select `local` or `local.presentation`, then call `orbit(view.camera, { yaw, pitch, distance, seat })` with deltas in radians and world units. A texture requires an explicit numeric `destination`. Use `screenRay3D` on the displayed sample, validate the chosen world action and send that action once through the game's recorded command. Replay reads the command directly.
+
+A held texture accumulates gestures until its next successful draw. Each gesture belongs to the camera, subject and timeline at input time. Restoring a snapshot, replacing the subject or snapping either transform discards earlier deltas. New input after the change applies on the first redraw.
+
+A spatial switch begins at the last displayed pose and lens, including on interruption. Changing World, seat, destination, dimension or projection cuts immediately. Spatial blends inherit the destination motion clock. Planar blends default to real time. Both accept `clock: "scaled"` to follow game time.

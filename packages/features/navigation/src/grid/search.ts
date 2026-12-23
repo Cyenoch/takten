@@ -40,6 +40,8 @@ export class GridSearch {
   private readonly open: OpenList;
   /** Cells looked at since `begin`. */
   nodes = 0;
+  /** Identifies a sliced request across its internal restarts. */
+  generation = 0;
   private view!: GridView;
   private options!: GridSearchOptions;
   private scale = 1;

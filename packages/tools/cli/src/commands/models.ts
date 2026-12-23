@@ -42,8 +42,8 @@ export const modelsCommand = definePlugin({
       Effect.gen(function* () {
         const cli = yield* CliRegistryService;
         const host = yield* ToolHostKey;
-        for (const family of ["voxel", "motion"] as const) {
-          const subcommand = (action: "inspect" | "preview" | "export") => {
+        for (const family of ["voxel", "motion", "collision"] as const) {
+          const subcommand = (action: "inspect" | "preview" | "export" | "accept") => {
             const tool = modelTools.find((item) => item.name === family + "." + action)!;
             return Command.make(
               action,
@@ -66,14 +66,16 @@ export const modelsCommand = definePlugin({
           yield* cli.register(
             Command.make(family).pipe(
               Command.withDescription(
-                "Inspect, preview and export " +
-                  family +
-                  " assets. Use inspect with topic schema for the request catalog.",
+                family === "collision"
+                  ? "Review and accept collision geometry."
+                  : "Inspect, preview and export " +
+                      family +
+                      " assets. Use inspect with topic schema for the request catalog.",
               ),
               Command.withSubcommands([
                 subcommand("inspect"),
                 subcommand("preview"),
-                subcommand("export"),
+                subcommand(family === "collision" ? "accept" : "export"),
               ]),
             ),
             "command-models",

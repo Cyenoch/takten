@@ -123,7 +123,12 @@ export function groups(c: Collider) {
   return ((c.membership << 16) | c.filter) >>> 0;
 }
 
-export function createCollider(n: Native, def: Definition<Collider>, catalog: GeometryCatalog3D) {
+export function createCollider(
+  n: Native,
+  def: Definition<Collider>,
+  catalog: GeometryCatalog3D,
+  space: "body" | "world" = "body",
+) {
   const { id, a: body, data: c } = def;
   const shape = shapeOf(n, def, catalog);
   const frame = def.local ?? c;
@@ -154,8 +159,8 @@ export function createCollider(n: Native, def: Definition<Collider>, catalog: Ge
       collisionEvents,
       0,
       0,
-      true,
-      n.bodyHandles.get(body)!,
+      space === "body",
+      space === "body" ? n.bodyHandles.get(body)! : 0,
       n.bodies,
     );
     if (handle === undefined) throw new Error(`[physics3d] ${id} Collider3D rejected by Rapier`);

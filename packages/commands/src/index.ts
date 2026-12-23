@@ -57,6 +57,7 @@ export {
   expectedValueMatches,
   expectedValueOf,
   findDataKind,
+  editingRegistry,
   getData,
   isDataObject,
   parseData,

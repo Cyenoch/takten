@@ -57,6 +57,8 @@ function hasQueryResult(
   switch (query.op) {
     case "open":
       return cursor === retained.from;
+    case "navigation3d.inspect":
+      return cursor === query.step && inspection.navigation !== undefined;
     case "physics3d.inspect":
       return cursor === query.step && inspection.physics !== undefined;
     case "motion.layers":
@@ -149,7 +151,7 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
   };
   const query = Effect.fn("Replay.query")(function* (query: InspectionQuery) {
     const cursor = "cursor" in query ? query.cursor : undefined;
-    const atStep = query.op === "physics3d.inspect" || query.op === "motion.layers";
+    const atStep = "query" in query;
     const projection = atStep
       ? {
           op: query.op,
@@ -184,7 +186,9 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
           retained.from,
           inspection?.build,
           inspection?.hash,
-          inspection?.physics?.stepIndex,
+          inspection?.navigation
+            ? [inspection.navigation.digest, inspection.navigation.mapRevision]
+            : inspection?.physics?.stepIndex,
         ])
       : page;
     if (!boundary.valid)

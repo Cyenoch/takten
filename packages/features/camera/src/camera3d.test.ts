@@ -29,6 +29,10 @@ import {
   camera3D,
   cameraPlugin,
   LocalCamera,
+  preparedView,
+  renderedView,
+  renderedViewWorldRect,
+  spatialViewsForPreparation,
 } from "./index";
 
 function setup(storage: "simulation" | "presentation" = "simulation") {
@@ -195,4 +199,47 @@ test("scaled ancestors and invalid clip planes are located errors", () => {
   expect(() => app.frame(0)).toThrow(new RegExp(`camera ${camera}.*pose`));
   world.set(camera, Camera3D, { near: 0 });
   expect(() => app.frame(0)).toThrow(new RegExp(`${camera}.*near`));
+});
+
+test("displayed ownership and held targets survive preparation until replacement or release", () => {
+  const app = setup();
+  const { world, presentation } = app;
+  const camera = world.spawn();
+  const portrait = presentation.spawn();
+  expect(camera).toBe(portrait);
+  addTransform(world, camera, { x: 42 });
+  world.add(camera, Camera2D);
+  addTransform3D(presentation, portrait, { z: 5 });
+  presentation.add(portrait, Camera3D);
+  presentation.add(portrait, RenderTarget2D, { texture: 4, everyFrames: 0 });
+  const address = { world: presentation, camera: portrait, destination: 4 };
+  expect(renderedView(app, address)).toBeUndefined();
+  app.frame(0);
+  expect(preparedView(app, { world, camera })?.camera).toBe(camera);
+  expect(preparedView(app, { world: presentation, camera })).toBeUndefined();
+  expect(preparedView(app, { ...address, world })).toBeUndefined();
+  expect(renderedViewWorldRect(app)?.center.x).toBe(42);
+  expect(renderedView(app, { world: presentation, camera })).toBeUndefined();
+  expect(renderedView(app, { ...address, world })).toBeUndefined();
+  const held = renderedView(app, address);
+  if (held?.kind !== "3d") throw Error("portrait missing");
+  expect(() => renderedViewWorldRect(app, address)).toThrow(/3D/);
+  presentation.set(portrait, Transform3D, { z: 10 });
+  spatialViewsForPreparation(app, app.get(Render).size);
+  app.frame(0);
+  const candidate = preparedView(app, address);
+  if (candidate?.kind !== "3d") throw Error("portrait candidate missing");
+  expect(screenRay3D(candidate, 128, 128)?.origin.z).toBe(10);
+  expect(renderedView(app, address)).toBe(held);
+  expect(screenRay3D(held, 128, 128)?.origin.z).toBe(5);
+  world.restore(world.snapshot());
+  app.frame(0);
+  expect(renderedView(app, address)).not.toBe(held);
+  presentation.set(portrait, RenderTarget2D, { everyFrames: 1 });
+  app.frame(0);
+  expect(renderedView(app, address)).not.toBe(held);
+  presentation.remove(portrait, RenderTarget2D);
+  app.frame(0);
+  expect(renderedView(app, address)).toBeUndefined();
+  expect(renderedView(app, { world, camera })).toBeUndefined();
 });

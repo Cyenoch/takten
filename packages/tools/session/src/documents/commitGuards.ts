@@ -9,10 +9,12 @@ import {
   knownTableNames,
   type ContentTarget,
   type DataRoot,
+  type Files,
   type TargetRemovalDecision,
 } from "@takten/commands";
 import {
   DocumentError,
+  formatIssue,
   jsonPointer,
   normalizeDocument,
   PREFAB_SUFFIX,
@@ -25,7 +27,7 @@ import { FileChangedError } from "@takten/tools-host";
 
 import { planSafeSave } from "../contentReferences";
 import type { Content } from "../merge";
-import { conflictOf, everyFile, problems, readDisk, takeOver } from "./diskSync";
+import { conflictOf, everyFile, readDisk, takeOver } from "./diskSync";
 import {
   changedMeanwhile,
   isAuthoringDocument,
@@ -39,6 +41,7 @@ import {
   sameFileIdentity,
   suffixesOf,
   UNREAD,
+  validatedRegistry,
   type DiskSnapshot,
   type DocumentsContext,
   type FileRecord,
@@ -106,8 +109,8 @@ export function readLiveDiskSnapshotForCommit(
   options?: {
     readonly currentTargetFile?: string;
     readonly expectedDiskTexts?: ReadonlyMap<string, string | null>;
-    readonly steppedDiskPaths?: ReadonlySet<string>;
-    readonly touchesRemovedOrPrefab?: boolean;
+    readonly originalTexts?: ReadonlyMap<string, string | null>;
+    readonly checkDependents?: boolean;
   },
 ): {
   readonly documents: Map<string, SourceDocument>;
@@ -116,7 +119,7 @@ export function readLiveDiskSnapshotForCommit(
   const scanNow = ctx.project.scan(suffixesOf(ctx.authoring));
   if (
     scanNow.closed.length > 0 &&
-    (options?.touchesRemovedOrPrefab || options?.expectedDiskTexts !== undefined)
+    (options?.checkDependents || options?.expectedDiskTexts !== undefined)
   ) {
     throw new CommandError({
       code: "NOT_ALLOWED",
@@ -161,7 +164,8 @@ export function readLiveDiskSnapshotForCommit(
 
   for (const { sessionPath, diskPath, record } of candidates.values()) {
     const live = readTextWithIdentity(ctx.project, diskPath);
-    const wasStepped = options?.steppedDiskPaths?.has(diskPath) ?? false;
+    const originalText = options?.originalTexts?.get(diskPath);
+    const wasStepped = originalText !== undefined;
 
     if (checkTargetSet.has(sessionPath)) {
       const expectedText =
@@ -200,9 +204,12 @@ export function readLiveDiskSnapshotForCommit(
       }
     }
 
-    if (live.text === null) continue;
+    // A partially swapped set may not form a valid registry. After checking
+    // the applied bytes, compare the original revision to the complete plan.
+    const text = wasStepped && options?.expectedDiskTexts ? originalText : live.text;
+    if (text === null) continue;
     try {
-      const parsed = parseText(ctx.authoring, sessionPath, live.text);
+      const parsed = parseText(ctx.authoring, sessionPath, text);
       if (kindOf(ctx.authoring, sessionPath)) {
         data.set(sessionPath, parsed as DataRoot);
       } else {
@@ -213,8 +220,8 @@ export function readLiveDiskSnapshotForCommit(
       brokenIssues.set(sessionPath, error.issues);
       if (
         !pendingWrites.has(sessionPath) &&
-        options?.touchesRemovedOrPrefab &&
-        !(record && record.issues.length > 0 && record.text === live.text)
+        options?.checkDependents &&
+        !(record && record.issues.length > 0 && record.text === text)
       ) {
         throw new CommandError({
           code: "NOT_ALLOWED",
@@ -237,7 +244,7 @@ export function readLiveDiskSnapshotForCommit(
       if (!(error instanceof DocumentError)) throw error;
       cyclicDocs.push(docFile);
       const rec = ctx.resolveRecord(docFile);
-      if (!pendingWrites.has(docFile) && options?.touchesRemovedOrPrefab && !rec?.issues.length) {
+      if (!pendingWrites.has(docFile) && options?.checkDependents && !rec?.issues.length) {
         throw new CommandError({
           code: "NOT_ALLOWED",
           message: `cannot commit while ${docFile} on disk has prefab cycle errors`,
@@ -251,13 +258,60 @@ export function readLiveDiskSnapshotForCommit(
   return { documents, data };
 }
 
+function changesDocumentDependencies(
+  ctx: DocumentsContext,
+  pending: ReadonlyMap<string, Content | undefined>,
+): boolean {
+  for (const file of pending.keys()) {
+    if (file.endsWith(PREFAB_SUFFIX) || kindOf(ctx.authoring, file)?.editingRegistry) return true;
+  }
+  return false;
+}
+
+function activeManagedBuffers(ctx: DocumentsContext) {
+  const activeEntries = new Map(ctx.getLiveManagedBuffers?.());
+  for (const [file, buffer] of ctx.getLiveSourceBuffers?.() ?? []) {
+    if (isAuthoringDocument(ctx.authoring, file)) activeEntries.set(file, buffer.text);
+  }
+  return activeEntries;
+}
+
+/** Only the editor can rewrite its source buffers. Saved and visual references have their own edits. */
+export function assertSourceReferencesSurvive(
+  ctx: DocumentsContext,
+  gone: readonly string[],
+): void {
+  if (gone.length === 0) return;
+  for (const [file, text] of activeManagedBuffers(ctx)) {
+    if (!isAuthoringDocument(ctx.authoring, file)) continue;
+    let content: Content;
+    try {
+      content = parseText(ctx.authoring, file, text);
+    } catch (error) {
+      if (!(error instanceof DocumentError)) throw error;
+      throw new CommandError({
+        code: "NOT_ALLOWED",
+        message: `cannot move files while active source buffer ${file} has validation errors`,
+        issues: error.issues,
+      });
+    }
+    const users = ctx.users(file, content);
+    for (const name of gone) {
+      const uses = assetUses(users, name, ctx.project.sameName);
+      if (uses.length) {
+        throw new CommandError({
+          code: "UNSAVED_FILE",
+          message: `${name} is referenced in unsaved source buffer ${file}`,
+          issues: uses.map(({ path }) => ({ file, path, message: `names ${name}` })),
+        });
+      }
+    }
+  }
+}
+
 /**
- * Validates that applying `pendingWrites` (and removing `removedFiles`) leaves zero dangling
- * `ContentTarget` references, zero broken prefab usages, and zero external `assetUses` across:
- * 1. `liveDisk` (or `this.saved()` during preflight),
- * 2. `this.session` (uncommitted visual/MCP edits), and
- * 3. `this.getLiveManagedBuffers()` (ALL active non-TS source buffers in `ProjectLsp`, including
- *    the committing file's own active source draft).
+ * Check the complete pending write set against disk, visual edits and active source drafts.
+ * Each view must have a valid editing registry and preserve content, prefab and asset references.
  */
 export function assertNoLiveUncommittedReferences(
   ctx: DocumentsContext,
@@ -312,20 +366,33 @@ export function assertNoLiveUncommittedReferences(
     if (!visualAfterTargets.has(key)) removedTargetMap.set(key, entry.target);
   }
 
-  const checkAssetReferencesIn = (
-    state: { documents: Map<string, SourceDocument>; data: Map<string, DataRoot> },
-    where: string,
-  ) => {
+  const validateProjection = (before: Files, state: Files, where: string) => {
+    const projected = validatedRegistry(ctx.authoring, state.data);
+    for (const [file, data] of state.data) {
+      const kind = kindOfFn(file);
+      if (!kind?.documentSaveIssue) continue;
+      // An accepted edit is already present in the visual view. Compare writes to disk.
+      const previous = pendingWrites.has(file) ? diskBefore.data.get(file) : data;
+      const issue = kind.documentSaveIssue(data, previous, before.documents, state.documents);
+      if (issue)
+        throw new CommandError({
+          code: "NOT_ALLOWED",
+          message: `cannot save: ${file} in ${where} references ${formatIssue(issue)}`,
+          issues: [issue],
+        });
+    }
     if (removedFiles.length === 0) return;
     const removedSet = new Set(removedFiles);
     const users = {
       ...state,
-      registry,
+      registry: projected,
       kindOf: kindOfFn,
       assetsDir: ctx.assetsDir,
     };
     for (const targetFile of removedFiles) {
-      const uses = assetUses(users, targetFile).filter((u) => !removedSet.has(u.file));
+      const uses = assetUses(users, targetFile, ctx.project.sameName).filter(
+        (u) => !removedSet.has(u.file),
+      );
       if (uses.length > 0) {
         throw new CommandError({
           code: "NOT_ALLOWED",
@@ -340,57 +407,44 @@ export function assertNoLiveUncommittedReferences(
     }
   };
 
-  checkAssetReferencesIn(diskAfter, "saved files");
-  checkAssetReferencesIn(projectedVisual, "unsaved editor state");
+  validateProjection(diskBefore, diskAfter, "saved files");
+  validateProjection(ctx.session, projectedVisual, "unsaved editor state");
 
-  const touchesPrefab = [...pendingWrites.keys()].some((f) => f.endsWith(PREFAB_SUFFIX));
-  const isBlockingPrefabDiag = (d: Diagnostic) =>
+  const resolve = ({ documents, data }: Files, file: string) =>
+    resolveDocument(documents, validatedRegistry(ctx.authoring, data), file);
+  const affectsDependents = changesDocumentDependencies(ctx, pendingWrites);
+  const blocking = (d: Diagnostic) =>
     d.severity === "error" ||
-    (Boolean(options?.checkOrphanPrefabOverrides) && /^(?:orphan|dangling)-/.test(d.code));
-  if (touchesPrefab) {
-    for (const docFile of diskAfter.documents.keys()) {
-      if (pendingWrites.has(docFile)) continue;
-      const hadBefore = diskBefore.documents.has(docFile);
-      const beforeKnown = new Set(
-        hadBefore
-          ? resolveDocument(diskBefore.documents, registry, docFile)
-              .diagnostics.filter((d) => d.file === docFile && isBlockingPrefabDiag(d))
+    ((affectsDependents || options?.checkOrphanPrefabOverrides) &&
+      /^(?:orphan|dangling)-/.test(d.code));
+  const hasRegistry = ctx.authoring.dataKinds?.some((kind) => kind.editingRegistry);
+  const checkDocuments = (before: Files, after: Files, where: string) => {
+    for (const file of after.documents.keys()) {
+      if (pendingWrites.has(file) ? !hasRegistry : !affectsDependents) continue;
+      const diagnostics = resolve(after, file).diagnostics.filter(
+        (d) => d.file === file && blocking(d),
+      );
+      if (!diagnostics.length) continue;
+      const known = new Set(
+        before.documents.has(file)
+          ? resolve(before, file)
+              .diagnostics.filter((d) => d.file === file && blocking(d))
               .map(nameOf)
           : [],
       );
-      const afterDiags = resolveDocument(diskAfter.documents, registry, docFile).diagnostics.filter(
-        (d) => d.file === docFile && isBlockingPrefabDiag(d),
-      );
-      const newlyBroken = afterDiags.filter((d) => !beforeKnown.has(nameOf(d)));
+      const newlyBroken = diagnostics.filter((d) => !known.has(nameOf(d)));
       if (newlyBroken.length > 0) {
         throw new CommandError({
           code: "NOT_ALLOWED",
-          message: `cannot save: saved document ${docFile} depends on modified/removed prefab (${newlyBroken[0]!.message})`,
+          message: `cannot save: ${where} document ${file} would become invalid (${newlyBroken[0]!.message})`,
           issues: newlyBroken,
         });
       }
     }
-
-    for (const docFile of projectedVisual.documents.keys()) {
-      if (pendingWrites.has(docFile)) continue;
-      const prevDoc = ctx.session.documents.get(docFile);
-      const beforeKnown = new Set(
-        prevDoc ? problems(ctx, docFile, prevDoc, ctx.session.documents).map(nameOf) : [],
-      );
-      const afterDiags = resolveDocument(
-        projectedVisual.documents,
-        registry,
-        docFile,
-      ).diagnostics.filter((d) => d.file === docFile && isBlockingPrefabDiag(d));
-      const newlyBroken = afterDiags.filter((d) => !beforeKnown.has(nameOf(d)));
-      if (newlyBroken.length > 0) {
-        throw new CommandError({
-          code: "NOT_ALLOWED",
-          message: `cannot save: unsaved document ${docFile} depends on modified/removed prefab (${newlyBroken[0]!.message})`,
-          issues: newlyBroken,
-        });
-      }
-    }
+  };
+  if (affectsDependents || hasRegistry) {
+    checkDocuments(diskBefore, diskAfter, "saved");
+    checkDocuments(ctx.session, projectedVisual, "unsaved");
   }
 
   if (removedTargetMap.size > 0) {
@@ -437,12 +491,7 @@ export function assertNoLiveUncommittedReferences(
     }
   }
 
-  const liveBuffers = ctx.getLiveManagedBuffers?.();
-  const activeEntries = new Map<string, string>();
-  if (liveBuffers) {
-    for (const [k, v] of liveBuffers) activeEntries.set(k, v);
-  }
-
+  const activeEntries = activeManagedBuffers(ctx);
   if (activeEntries.size > 0) {
     const removedSet = new Set(removedFiles);
     const projectedSourceBefore = {
@@ -519,7 +568,7 @@ export function assertNoLiveUncommittedReferences(
             pendingWrites.has(dirtyFile) ||
             removedTargetMap.size > 0 ||
             removedFiles.length > 0 ||
-            touchesPrefab
+            affectsDependents
           ) {
             throw new CommandError({
               code: "NOT_ALLOWED",
@@ -533,11 +582,8 @@ export function assertNoLiveUncommittedReferences(
       }
     }
 
-    const validateProjectedSourceView = (view: {
-      documents: Map<string, SourceDocument>;
-      data: Map<string, DataRoot>;
-    }) => {
-      checkAssetReferencesIn(view, "unsaved source buffers");
+    const validateProjectedSourceView = (view: Files) => {
+      validateProjection(projectedSourceBefore, view, "unsaved source buffers");
 
       const docsToVerify = new Set<string>(activeDocFiles);
       for (const [writtenFile, writtenContent] of pendingWrites) {
@@ -550,7 +596,7 @@ export function assertNoLiveUncommittedReferences(
         const hadDocBefore = projectedSourceBefore.documents.has(docFile);
         const beforeKnown = new Set(
           hadDocBefore && !pendingWrites.has(docFile)
-            ? resolveDocument(projectedSourceBefore.documents, registry, docFile)
+            ? resolve(projectedSourceBefore, docFile)
                 .diagnostics.filter(
                   (d) =>
                     d.file === docFile &&
@@ -559,7 +605,7 @@ export function assertNoLiveUncommittedReferences(
                 .map(nameOf)
             : [],
         );
-        const afterDiags = resolveDocument(view.documents, registry, docFile).diagnostics.filter(
+        const afterDiags = resolve(view, docFile).diagnostics.filter(
           (d) =>
             d.file === docFile && (d.severity === "error" || /^(?:orphan|dangling)-/.test(d.code)),
         );
@@ -673,10 +719,12 @@ export async function revalidateCommitCriticalSection(
     await ctx.prepareCodeGuard();
   }
 
-  const touchesPrefab = [...pendingWrites.keys()].some((f) => f.endsWith(PREFAB_SUFFIX));
   const liveDisk = readLiveDiskSnapshotForCommit(ctx, pendingWrites, {
     ...(currentTargetFile !== undefined ? { currentTargetFile } : {}),
-    touchesRemovedOrPrefab: removedTargets.length > 0 || removedFiles.length > 0 || touchesPrefab,
+    checkDependents:
+      removedTargets.length > 0 ||
+      removedFiles.length > 0 ||
+      changesDocumentDependencies(ctx, pendingWrites),
   });
 
   const hasTargetKinds = (ctx.authoring.dataKinds ?? []).some(

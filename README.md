@@ -19,6 +19,8 @@
 
 ![Lampwright paused in the Takten editor, with the entity tree in light mode, the Inspector in dark mode, and recorded movement on the timeline.](docs/images/editor.png)
 
+> **Work in progress.** Takten is in active development. Public APIs, interfaces, and engine design may change at any time, including changes that require updates to game code or project files.
+
 ## Quickstart
 
 Use [Bun](https://bun.sh) 1.5.0 or later to create a game with the [public alpha](CHANGELOG.md) and start the development server.

@@ -110,7 +110,7 @@ export function buildScenario(agents: number, every = 6): App {
       .use(transformPlugin)
       .use(assetsPlugin)
       .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 0 } }))
-      .use(perceptionPlugin)
+      .use(perceptionPlugin())
       .use(aiPlugin({ brains: [hunter] }))
       .use(movement),
   );

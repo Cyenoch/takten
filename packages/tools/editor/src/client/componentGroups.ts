@@ -16,7 +16,7 @@ const BUILTIN_GROUPS: Readonly<Record<string, readonly string[]>> = {
     "SkinSet",
     "SkinnedMesh2D",
   ],
-  audio: ["AudioListener2D", "AudioSource2D"],
+  audio: ["AudioListener2D", "AudioSource2D", "AudioListener3D", "AudioSource3D"],
   basic: ["Inherit2D", "Material", "SortGroup", "SortOrigin", "Transform2D"],
   cameras: [
     "Bloom",
@@ -47,12 +47,13 @@ const BUILTIN_GROUPS: Readonly<Record<string, readonly string[]>> = {
     "Lifetime",
     "PathFollow",
     "Senses",
+    "Senses3D",
     "SmoothCorrection2D",
     "Squad",
     "SquadMember",
     "Timer",
   ],
-  navigation: ["NavAgent", "NavAvoidance", "NavLink", "NavObstacle"],
+  navigation: ["NavAgent", "NavAgent3D", "NavAvoidance", "NavLink", "NavObstacle"],
   particles: ["ParticleEmitter", "SimParticles"],
   physics: [
     "Area2D",

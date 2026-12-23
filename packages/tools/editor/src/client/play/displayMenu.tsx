@@ -32,6 +32,7 @@ function DisplayList({ run, onChange }: { readonly run: PlayRun; onChange(): voi
   const channels = render ? [...render.debug.channels] : [];
   const uiDebug = run.uiDebug;
   const inspector = run.physicsInspector;
+  const navigation = run.navigationInspector;
   return (
     <div {...stylex.props(styles.list)}>
       {inspector && (
@@ -40,6 +41,16 @@ function DisplayList({ run, onChange }: { readonly run: PlayRun; onChange(): voi
           checked={inspector.enabled}
           onChange={(on) => {
             inspector.enabled = on;
+            onChange();
+          }}
+        />
+      )}
+      {navigation && (
+        <CheckboxRow
+          label="3D Navigation"
+          checked={navigation.state.enabled}
+          onChange={(enabled) => {
+            navigation.set({ enabled });
             onChange();
           }}
         />
@@ -102,6 +113,7 @@ export function DisplayMenu({
   const [, bump] = useState(0);
   const fit = useStore(play.viewportFit, (state) => state.mode);
   const active =
+    run.navigationInspector?.state.enabled ||
     run.physicsInspector?.enabled ||
     (run.app
       .tryGet(Debug)

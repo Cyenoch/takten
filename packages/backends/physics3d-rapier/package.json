@@ -6,6 +6,10 @@
   "type": "module",
   "description": "Deterministic Rapier backend for Takten 3D physics with rollback and headless support.",
   "exports": {
+    "./bake": {
+      "types": "./src/bake.ts",
+      "default": "./src/bake.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"

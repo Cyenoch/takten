@@ -92,6 +92,7 @@ interface PendingSeek {
 }
 
 type TimedMarker = AnimationMarker & { readonly at: number };
+type Playback = "active" | "poseOnly" | "idle";
 
 const NO_CUES: readonly Cue[] = [];
 const log = logger("animation");
@@ -145,10 +146,11 @@ export class Animator {
   private tweens: TweenPlayer | undefined;
 
   // Collected while advancing and empty between steps.
-  /** Entities with root motion that `advance` has moved on, and whether they were at their end before that. */
-  private readonly advanced = new Map<EntityId, boolean>();
-  /** Pre-advance playback ticks of entities with root motion, matching `advanced`. */
-  private readonly advancedTime = new Map<EntityId, number>();
+  /** Playback at extraction time and the machine cursor used for late transitions. */
+  private readonly advanced = new Map<
+    EntityId,
+    { playback: Playback; wasAtEnd: boolean; wasTime: number }
+  >();
   private readonly posed = new Set<EntityId>();
   private readonly idleOneShots: EntityId[] = [];
   private readonly poseDeltas: {
@@ -307,6 +309,11 @@ export class Animator {
     }
   }
 
+  /** An active clip can own a stationary stride. Undefined means extraction did not run. */
+  rootPlayback(e: EntityId) {
+    return this.advanced.get(e)?.playback;
+  }
+
   /** Controllers consume these deltas later in update, before physics. */
   advance(): void {
     const { advanced, roots } = this;
@@ -333,22 +340,21 @@ export class Animator {
     const { world, posed, advanced } = this;
     let wasAtEnd = false;
     let wasTime = 0;
-    let shown = false;
+    let playback: Playback = "idle";
     if (world.has(e, AnimationPlayer)) {
-      world.mutate(e, AnimationPlayer, (p) => void (shown = this.advancePlayer(e, p)));
+      playback = world.mutate(e, AnimationPlayer, (p) => this.advancePlayer(e, p));
     } else if (world.has(e, AnimationStateMachine)) {
-      world.mutate(e, AnimationStateMachine, (m) => {
+      playback = world.mutate(e, AnimationStateMachine, (m) => {
         wasAtEnd = m.ended;
         if (m.depth > 0) wasTime = m.time.get(m.depth - 1);
-        shown = this.advanceMachine(e, m);
+        return this.advanceMachine(e, m);
       });
     }
     if (world.has(e, AnimationOneShot)) {
       world.mutate(e, AnimationOneShot, (o) => this.advanceOneShots(e, o, "movement"));
     }
-    if (shown) posed.add(e);
-    advanced.set(e, wasAtEnd);
-    this.advancedTime.set(e, wasTime);
+    if (playback !== "idle") posed.add(e);
+    advanced.set(e, { playback, wasAtEnd, wasTime });
   }
 
   private showBase(entity: EntityId, shown: boolean) {
@@ -373,17 +379,17 @@ export class Animator {
           `[animation] entity ${e} has an AnimationPlayer and an AnimationStateMachine; use one`,
         );
       }
-      const shown = advanced.has(e) ? this.updatePlayer(e, p) : this.advancePlayer(e, p);
+      const shown = advanced.has(e) ? this.updatePlayer(e, p) : this.advancePlayer(e, p) !== "idle";
       this.showBase(e, shown);
     }
     const [m] = machines.cursors;
     for (let i = 0, n = machines.count(); i < n; i++) {
       const e = machines.seek(i);
-      const wasAtEnd = advanced.get(e);
+      const sample = advanced.get(e);
       const shown =
-        wasAtEnd === undefined
-          ? this.advanceMachine(e, m)
-          : this.updateMachine(e, m, wasAtEnd, this.advancedTime.get(e));
+        sample === undefined
+          ? this.advanceMachine(e, m) !== "idle"
+          : this.updateMachine(e, m, sample.wasAtEnd, sample.wasTime);
       this.showBase(e, shown);
     }
     // Removed at once and not by a command: what the game starts later in this step would go with it.
@@ -449,7 +455,6 @@ export class Animator {
     this.extracting.clear();
     this.covered.clear();
     this.advanced.clear();
-    this.advancedTime.clear();
     this.posed.clear();
     this.cues.length = 0;
     this.starts.length = 0;
@@ -488,8 +493,8 @@ export class Animator {
     return p.depth > 0 && p.ended && this.library.clipOf(p.source.get(p.depth - 1)).loop === "none";
   }
 
-  private advancePlayer(e: EntityId, p: PlayerCursor): boolean {
-    if (!p.playing) return this.showPaused(p);
+  private advancePlayer(e: EntityId, p: PlayerCursor): Playback {
+    if (!p.playing) return this.showPaused(p) ? "poseOnly" : "idle";
     if (p.clip !== (p.depth > 0 ? p.source.get(p.depth - 1) : 0)) {
       if (p.clip === 0) {
         p.depth = 0;
@@ -502,11 +507,11 @@ export class Animator {
       p.queue.set(MAX_QUEUE - 1, 0);
       this.startClip(e, p, next);
     }
-    if (p.depth === 0) return false;
+    if (p.depth === 0) return "idle";
     // Finished and nothing left to fade: the fields are free for others to write.
     if (p.depth === 1 && p.captureLength === 0 && p.pending === 0 && this.isAtEnd(p)) {
       const rate = p.speed * p.rate.get(0);
-      if (p.time.get(0) === 0 ? rate <= 0 : rate >= 0) return false;
+      if (p.time.get(0) === 0 ? rate <= 0 : rate >= 0) return "idle";
     }
 
     const displayFade = !this.presentation && p.depth > 1 && !!this.library.clipOf(p.clip).model;
@@ -525,7 +530,7 @@ export class Animator {
       if (advances)
         this.move(e, clip, length, loop, time, delta, weights[i]! * captureShare(p), false, i);
     }
-    return true;
+    return "active";
   }
 
   /** Shows what has been set since `advance` moved the player on. Returns whether there is a pose to write. */
@@ -605,12 +610,12 @@ export class Animator {
     }
   }
 
-  private advanceMachine(e: EntityId, m: MachineCursor): boolean {
+  private advanceMachine(e: EntityId, m: MachineCursor): Playback {
     if (m.machine === 0) {
       this.models.clear(e);
-      return false;
+      return "idle";
     }
-    if (!m.playing) return this.showPaused(m);
+    if (!m.playing) return this.showPaused(m) ? "poseOnly" : "idle";
     const machine = this.prepareMachine(m);
     if (!this.presentation || (m.pending !== PENDING_SHOW && this.clockTicks > 0)) {
       this.evaluate(
@@ -670,7 +675,7 @@ export class Animator {
         );
       }
     }
-    return true;
+    return "active";
   }
 
   /**
@@ -1017,14 +1022,14 @@ export class Animator {
       if (clip === 0) return;
       this.startClip(entity, p, clip);
       if (!this.presentation) {
-        this.showBase(entity, this.advancePlayer(entity, p));
+        this.showBase(entity, this.advancePlayer(entity, p) !== "idle");
         return;
       }
       const { clockTicks, clockSteps, frameEnd } = this;
       try {
         this.frameEnd = at;
         this.clockTicks = this.clockSteps = 0;
-        this.showBase(entity, this.advancePlayer(entity, p));
+        this.showBase(entity, this.advancePlayer(entity, p) !== "idle");
         if (end > at) {
           this.frameEnd = end;
           this.clockTicks = end - at;

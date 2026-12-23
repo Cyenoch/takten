@@ -19,6 +19,7 @@
         "machine": "hero.machine.json"
       },
       "AudioListener2D": {},
+      "CharacterMotor2D": {},
       "CharacterController2D": {
         "upY": 0
       },

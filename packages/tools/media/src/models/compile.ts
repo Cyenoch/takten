@@ -25,7 +25,7 @@ function parts(path: string, source: Uint8Array, { json, resources }: JSONDocume
   return files.map(({ uri, bytes }) => ({ uri, path: `${path}.parts/${revision}/${uri}`, bytes }));
 }
 
-export async function compileModel(path: string, bytes: Uint8Array, animation?: AnimationInputs) {
+export async function openModel(bytes: Uint8Array) {
   await validateModelBytes(bytes);
   const io = new NodeIO()
     .registerExtensions(extensions)
@@ -47,6 +47,11 @@ export async function compileModel(path: string, bytes: Uint8Array, animation?: 
   }
   checkValues(root);
   const defaultScene = scenes[source.scene ?? 0]!;
+  return { io, document, root, scenes, defaultScene, names, materials };
+}
+
+export async function compileModel(path: string, bytes: Uint8Array, animation?: AnimationInputs) {
+  const { io, document, root, scenes, defaultScene, names, materials } = await openModel(bytes);
   const modelAnimation = animation && animationData(root, scenes, defaultScene, names, animation);
   const nodeNames = root.listNodes().map((node, index) => {
     const display = node.getName();

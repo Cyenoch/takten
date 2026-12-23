@@ -3,6 +3,7 @@
   "server": { "entry": "src/server/main.ts" },
   "startScene": "scenes/harbor.scene",
   "plugins": [
+    { "use": "@takten/media/collision" },
     {
       "use": "@takten/build/subpackages",
       "config": {

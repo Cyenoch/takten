@@ -2,7 +2,11 @@ import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { dirname, join } from "node:path";
 import { act, createElement } from "react";
 import type { Root } from "react-dom/client";
+import { Assets, assetsPlugin } from "@takten/assets";
+import { AudioMixer, AudioSource2D, audioPlugin } from "@takten/audio";
+import { silentAudio } from "@takten/audio-silent";
 import { buildApp, createApp } from "@takten/core";
+import { buildTestApp } from "@takten/core/testing";
 import { defineComponent, i32 } from "@takten/ecs";
 import {
   createSandboxClipboard,
@@ -21,9 +25,9 @@ import {
   resolveDocument,
   scenesPlugin,
 } from "@takten/scene";
-import { Transform2D, transformPlugin } from "@takten/transform";
+import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
 import { definePlugin, PluginHost } from "@takten/tools-host/plugins";
-import { Context, Effect, Layer, Option, Scope } from "effect";
+import { Context, Effect, Exit, Layer, Option, Scope } from "effect";
 
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
 import { installTestDom, loadTestCreateRoot } from "../../ui/testDomHarness";
@@ -52,6 +56,7 @@ import type { PlaySession } from "./session";
 import type { Timeline } from "./timeline";
 
 interface CompiledPlayTransportMods {
+  readonly AudioInspector: typeof import("./audioInspector").AudioInspector;
   readonly Controls: typeof ControlsType;
   readonly PlayDebugControls: typeof PlayDebugControlsType;
   readonly PlayInspector: typeof PlayInspectorType;
@@ -98,6 +103,7 @@ export {
   playPlugin,
   PlayServiceKey,
 } from ${JSON.stringify(join(playDir, "plugin.tsx"))};
+export { AudioInspector } from ${JSON.stringify(join(playDir, "audioInspector.tsx"))};
 export { t } from ${JSON.stringify(join(clientDir, "messages.ts"))};
 export { ConsoleLog } from ${JSON.stringify(join(clientDir, "console/log.ts"))};
 export { EditorProvider } from ${JSON.stringify(join(clientDir, "hooks.ts"))};
@@ -127,6 +133,79 @@ describe("Play transport polish and auto-switch to visual mode", () => {
     }
     cleanupDom?.();
     cleanupDom = null;
+  });
+
+  test("the audition button follows rejection, manual stop and natural completion while paused", async () => {
+    cleanupDom = installTestDom().cleanup;
+    const trace = silentAudio();
+    let finish: () => void;
+    const app = buildTestApp(
+      createApp()
+        .use(assetsPlugin)
+        .use(transformPlugin)
+        .use(
+          audioPlugin({
+            maxVoices: 1,
+            sounds: { "bell.wav": { cooldown: 1 } },
+            backend: {
+              ...trace,
+              create: (host) =>
+                trace.create({
+                  ...host,
+                  voiceEnded(id) {
+                    finish = () => host.voiceEnded(id);
+                  },
+                }),
+            },
+          }),
+        ),
+    );
+    try {
+      const mixer = app.get(AudioMixer);
+      const sound = app.get(Assets).asset("sound", "bell.wav");
+      const entity = app.world.spawn();
+      addTransform(app.world, entity);
+      app.world.add(entity, AudioSource2D, { sound, loop: false });
+      app.setExecutionPhase("paused_idle");
+      app.frame(0);
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      await act(async () => {
+        root = createRoot(host);
+        root.render(
+          createElement(mods.AudioInspector, {
+            mixer,
+            source: mixer.inspectSources()[0]!,
+            paused: true,
+          }),
+        );
+      });
+      const button = host.querySelector("button")!;
+      const click = async () => act(async () => button.click());
+      const pressed = () => button.getAttribute("aria-pressed");
+      const blocker = mixer.play(sound, { loop: true, priority: 3 });
+      await click();
+      expect(pressed()).toBe("false");
+      mixer.stop(blocker);
+      trace.clear();
+      for (let i = 0; i < 2; i++) {
+        await click();
+        expect(pressed()).toBe("true");
+        await click();
+        expect(pressed()).toBe("false");
+      }
+      await click();
+      expect(pressed()).toBe("true");
+      await act(async () => finish());
+      expect(pressed()).toBe("false");
+      expect(trace.calls.at(-1)).toMatchObject({ type: "suspend", suspended: true });
+      app.setExecutionPhase("playing");
+      app.frame(0);
+      mixer.play(sound);
+      expect(trace.played()).toHaveLength(4);
+    } finally {
+      await Effect.runPromise(Scope.close(app.scope!, Exit.void));
+    }
   });
 
   test("PlayService.start() automatically switches Code mode to Visual mode", async () => {

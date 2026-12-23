@@ -39,7 +39,8 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/ai
 
 - [AiAgent](components/AiAgent.md): An entity that thinks.
-- [Senses](components/Senses.md): Eyes, ears and the memory of where the target was last.
+- [Senses](components/Senses.md)
+- [Senses3D](components/Senses3D.md)
 - [Squad](components/Squad.md): Agents that share a limit on attacks.
 - [SquadMember](components/SquadMember.md): Set `squad`; the engine writes the rest.
 
@@ -49,6 +50,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [AnimationPlayer](components/AnimationPlayer.md): Plays clips on its entity and the `AnimationPart`s below it.
 - [AnimationStateMachine](components/AnimationStateMachine.md): Chooses what to play by the states, transitions and parameters of a state machine asset.
 - [Bone2D](components/Bone2D.md): A joint.
+- [CharacterRoot](components/CharacterRoot.md): Simulation root channels drive the parent character, or the same actor in 2D.
 - [IkChain2D](components/IkChain2D.md): Put on the last bone of a chain: turns the chain so that the end of this bone reaches `target`, after the clips of the step have posed it.
 - [JiggleBone2D](components/JiggleBone2D.md): The end of this bone hangs on a spring: it lags behind when the bone moves and swings until it is still.
 - [PhysicalBone2D](components/PhysicalBone2D.md): A bone that physics can take over: a body that follows the animation until `setPhysicalBones` lets it fall.
@@ -61,12 +63,15 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/audio
 
 - [AudioListener2D](components/AudioListener2D.md): The ears.
+- [AudioListener3D](components/AudioListener3D.md): Hears along the local axes of a rigid Transform3D.
 - [AudioSource2D](components/AudioSource2D.md): A sound that follows its entity (torch, engine hum).
+- [AudioSource3D](components/AudioSource3D.md): Follows the displayed position of a Transform3D in metres.
 
 ## Components of @takten/camera
 
 - [Camera2D](components/Camera2D.md): Looks at its entity's `Transform2D` position (the transform's rotation and scale are ignored).
 - [Camera3D](components/Camera3D.md): Looks down the local −Z axis of a rigid Transform3D, with +Y up.
+- [CameraRig3D](components/CameraRig3D.md): Attach to Camera3D.
 - [CameraShake](components/CameraShake.md): How a camera shakes on this device, after `LocalCamera.shake` and `kick`.
 - [CameraTarget](components/CameraTarget.md): Kept in the picture by cameras whose `group` is the same.
 - [CameraZone](components/CameraZone.md): A room: a camera with `zones` that follows a target inside it shows only this rectangle around the entity.
@@ -94,6 +99,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/navigation
 
 - [NavAgent](components/NavAgent.md): Walks an entity with a `Transform2D` to a goal.
+- [NavAgent3D](components/NavAgent3D.md): Attach to a root Transform3D.
 - [NavAvoidance](components/NavAvoidance.md): Makes a `NavAgent` steer around other agents that have this and around `NavObstacle`s.
 - [NavLink](components/NavLink.md): A way between two points of the map that are not connected by walking: a jump, a ladder, a teleporter.
 - [NavObstacle](components/NavObstacle.md): Something in the way: a circle around its transform, or an outline in its local space (world space without a transform).
@@ -111,10 +117,12 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 
 - [Area2D](components/Area2D.md): Changes gravity and damping for the dynamic bodies that overlap the sensor collider on the same entity.
 - [CharacterController2D](components/CharacterController2D.md): State of a character moved by `moveAndSlide`.
+- [CharacterMotor2D](components/CharacterMotor2D.md): Fixed-step world-space steering and measured travel in project units.
 - [Collider2D](components/Collider2D.md): One shape, in world units relative to the entity's `Transform2D`.
 - [Joint2D](components/Joint2D.md): Connects two bodies.
 - [JointA](components/JointA.md)
 - [JointB](components/JointB.md): Missing: the joint holds `a` at a fixed place in the world.
+- [KinematicDrive2D](components/KinematicDrive2D.md): Drives a root kinematic body towards a separate simulation entity.
 - [RayCast2D](components/RayCast2D.md): Casts a ray in every step, right after physics has moved the bodies, and keeps the first hit.
 - [RigidBody2D](components/RigidBody2D.md): Makes an entity move under physics.
 - [ShapeCast2D](components/ShapeCast2D.md): Like `RayCast2D` for a convex shape, which it sweeps to the target without turning it.
@@ -124,6 +132,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 ## Components of @takten/physics3d
 
 - [CharacterController3D](components/CharacterController3D.md): Move a kinematic body with one solid capsule.
+- [CharacterMotor3D](components/CharacterMotor3D.md): Optional world-space locomotion for a kinematic capsule.
 - [Collider3D](components/Collider3D.md): One shape in the local frame, attached to the nearest RigidBody3D on this entity or an ancestor.
 - [Joint3D](components/Joint3D.md): Connect two distinct bodies through JointBodyA3D and JointBodyB3D.
 - [JointBodyA3D](components/JointBodyA3D.md): First body of a joint.

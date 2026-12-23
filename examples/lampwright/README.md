@@ -38,6 +38,8 @@ The editor's play button and `--scene` of the CLI start a run in that room, with
 
 The clip of the strike says when it hits, with events at two of its keys (`assets/hero-strike.clip.json`), so a retimed clip moves the hit. The times of the foes' attacks are in code (`src/foes.ts`), and their clips were made to match by hand.
 
+Lighting a lamp emits a gameplay noise at its pedestal. The navigation mesh carves out each pedestal, so propagation starts at its nearest walkable edge and pays the approach distance. The room shares eight sight rays and 128 hearing expansions per step. Moths can wake on later steps and remember the original lamp position even with the master bus muted.
+
 A Snuffer sees only what is in front of it, so it can be passed behind its back, though it hears a lamp being lit. While it winds up a slam, the ground the slam reaches is a costly area of the navigation (`DANGER` in `src/setup.ts`), so moths go around it unless there is no other way.
 
 ## Tested and measured

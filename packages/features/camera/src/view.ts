@@ -1,8 +1,57 @@
 import { NULL_ENTITY, type EntityId, type ReadonlyCursor, type World } from "@takten/ecs";
 import { detAtan2, detHypot, v2, type Rect, type Vec2 } from "@takten/math";
-import { screenToWorld, view2D, type RenderSize, type View2D } from "@takten/render";
+import type { App } from "@takten/core";
+import {
+  Render,
+  worldOfCamera,
+  type View,
+  screenToWorld,
+  view2D,
+  type RenderSize,
+  type View2D,
+} from "@takten/render";
 
 import { FovMode, type Camera2D, type CameraShake } from "./components";
+
+export interface ViewAddress {
+  readonly world?: World;
+  readonly camera?: EntityId;
+  /** Texture handle or the canvas (default). */
+  readonly destination?: number | "canvas";
+}
+
+function selectView(
+  app: App,
+  { world, camera, destination = "canvas" }: ViewAddress,
+  phase: "prepared" | "displayed",
+): View | undefined {
+  const render = app.tryGet(Render);
+  if (!render) return;
+  const matches = (v: View) =>
+    (camera === undefined || v.camera === camera) &&
+    (world === undefined || worldOfCamera(v, app.world) === world);
+  if (destination === "canvas") {
+    const views = phase === "prepared" ? render.views : render.displayedViews;
+    return views.find(matches);
+  }
+  if (phase === "prepared") {
+    return render.targetViews.find(
+      (target) => target.texture === destination && matches(target.view),
+    )?.view;
+  }
+  const view = render.displayedTarget(destination);
+  return view && matches(view) ? view : undefined;
+}
+
+/** Select a candidate after views are prepared, before layout and drawing. */
+export function preparedView(app: App, address: ViewAddress = {}): View | undefined {
+  return selectView(app, address, "prepared");
+}
+
+/** Select the last successful pass. No selection returns the primary canvas view. */
+export function renderedView(app: App, address: ViewAddress = {}): View | undefined {
+  return selectView(app, address, "displayed");
+}
 
 export type CameraCursor = ReadonlyCursor<(typeof Camera2D)["schema"]>;
 type ShakeCursor = ReadonlyCursor<(typeof CameraShake)["schema"]>;
@@ -270,6 +319,7 @@ export function cameraView(
     bounds: own,
     insetsCoverOutside = false,
   }: ViewOptions = {},
+  onFramed?: (pose: Pose) => void,
 ): View2D {
   const viewport = viewportOf(cam, size);
   const zoom = pixelsPerUnit(cam, viewport.width, viewport.height, pose.zoom, camera);
@@ -312,6 +362,13 @@ export function cameraView(
       shakeY = Math.trunc(shake.y / step) * step;
     }
   }
+  // Store the clamped pre-shake focus in the same coordinates as the next pose.
+  onFramed?.({
+    x: centre.x + cos * dx - sin * dy,
+    y: centre.y + sin * dx + cos * dy,
+    zoom: zoom / basePixelsPerUnit(cam, viewport.width, viewport.height, camera),
+    rotation: pose.rotation,
+  });
   if (shake.insideBounds && bounds) {
     let shaken = extent(rotation);
     if (

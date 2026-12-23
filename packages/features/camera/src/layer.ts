@@ -24,9 +24,11 @@ export function provideCamera(b: AnyAppBuilder, makeVisibility: () => Visibility
       capabilities,
       layer: Layer.effect(
         LocalCamera,
-        Effect.serviceOption(Platform).pipe(
-          Effect.map((platform) => new LocalChoice(Option.getOrUndefined(platform))),
-        ),
+        Effect.gen(function* () {
+          const app = yield* CurrentApp;
+          const platform = yield* Effect.serviceOption(Platform);
+          return new LocalChoice(app, Option.getOrUndefined(platform));
+        }),
       ),
     })
     .provide(Visibility, {

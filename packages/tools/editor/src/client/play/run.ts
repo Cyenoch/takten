@@ -5,6 +5,7 @@ import { createGameApp, withLaunch, type CodeSubpackageLoaders } from "@takten/b
 import { CurrentApp, SandboxRegistry, type App, type Plugin } from "@takten/core";
 import { logPlugin } from "@takten/log";
 import type { Vec2 } from "@takten/math";
+import { Navigation3D } from "@takten/navigation/spatial";
 import {
   createSandboxClipboard,
   createSandboxFileStore,
@@ -51,7 +52,7 @@ import { freezeRunDataSnapshot, type RunDataSnapshot } from "../contentSnapshot"
 import type { EditorService } from "../editor";
 import { t } from "../messages";
 import { createPlatform, type EditorPlatformOptions } from "../platform";
-import { prepareProjectDocuments } from "../projectDocuments";
+import { collisionOptions, prepareProjectDocuments } from "../projectDocuments";
 import { closeEditorScopeAsync, openScopedEditor, runEditorPromise } from "../runtime";
 import { Store } from "../store";
 import { PlayRuntimeError, UserError } from "../userError";
@@ -699,6 +700,11 @@ export function createPlaySubpackageDataFiles(
 /** Browser Editor Play wrapper: binds `PlaySession` to the Viewport rAF loop and selection gizmos. */
 export class PlayRun {
   physicsInspector?: PhysicsInspector;
+  navigationInspector?: Store<{
+    enabled: boolean;
+    nav: Navigation3D["Service"];
+    render: PixiRender;
+  }>;
   readonly speedState = new Store<{ readonly speed: PlaySpeed }>({ speed: 1 });
   readonly uiDebug: UiDebugController;
   readonly uiPick: Store<UiPickState>;
@@ -723,7 +729,7 @@ export class PlayRun {
     readonly launch: SceneLaunch,
     readonly revision: string,
     readonly from: string | null,
-    private readonly content: Content,
+    private readonly content: Content & { readonly registry: EditorService["registry"] },
     readonly snapshot: RunDataSnapshot,
     sandbox: SandboxHandles,
     onReconnectLive?: () => void,
@@ -767,7 +773,7 @@ export class PlayRun {
         launch: this.launch,
         revision: this.revision,
         ...(prepared && { reproServiceGap: prepared.services.gap }),
-        registry: editor.registry,
+        registry: content.registry,
         resolveAsset: assetResolver(editor.project, app),
         ...(hasProjectServer !== undefined ? { hasProjectServer } : {}),
         ...(initialRunEnv !== undefined ? { initialRunEnv } : {}),
@@ -891,6 +897,10 @@ export class PlayRun {
     this.session.clearGhostTrajectory();
   }
 
+  liveEntity(id: string): EntityId | undefined {
+    return this.entities.get(id);
+  }
+
   pausedOverlaps(): PausedOverlapReport {
     return this.session.pausedOverlaps();
   }
@@ -966,10 +976,10 @@ export class PlayRun {
       readonly repro?: TaktenRepro;
     },
   ): Promise<PlayRun> {
-    const { project, registry } = editor;
+    const { project } = editor;
     const input = await playInput(editor, options);
     options?.signal?.throwIfAborted();
-    const { documents: set, data, assets } = input;
+    const { documents: set, registry, data, assets } = input;
     const target = scene ?? project.startTarget ?? project.startScene;
     const launch = resolveSceneLaunch(
       project.game.scenes ?? [],
@@ -980,7 +990,7 @@ export class PlayRun {
     const file =
       launch.kind === "layout" ? launch.file : launch.embedded ? undefined : launch.layout;
     const { repro } = options ?? {};
-    const compiled = prepareProjectDocuments(editor, set);
+    const compiled = prepareProjectDocuments({ project, registry }, set);
     if (!repro) compiled.publish();
     const { documents } = compiled;
     const verifiedContent = input;
@@ -990,7 +1000,13 @@ export class PlayRun {
         Effect.gen(function* () {
           const hashes = withLaunch(
             runHashes(
-              { registry, project, documents: set, animations: input.animations },
+              {
+                registry,
+                project,
+                documents: set,
+                animations: input.animations,
+                navigation3D: compiled.navigation3D,
+              },
               scene,
               frozen,
             ),
@@ -1208,6 +1224,7 @@ export class PlayRun {
             project.game,
             {
               app: {
+                ...collisionOptions(project, registry),
                 ...(options?.repro !== undefined
                   ? { seed: options.repro.seed, stepRate: options.repro.stepRate }
                   : {}),
@@ -1222,6 +1239,8 @@ export class PlayRun {
                 sandboxPlugin,
               ],
               documents: effectiveWiring.playDocuments,
+              validateBuilder: compiled.validateBuilder,
+              ...(compiled.navigation3D && { navigation3D: compiled.navigation3D }),
               ...(effectiveWiring.scenesInSubpackages
                 ? { scenesInSubpackages: effectiveWiring.scenesInSubpackages }
                 : {}),
@@ -1260,7 +1279,7 @@ export class PlayRun {
               );
           }
           const { file: from } = editor.ui.state;
-          const content = { documents: set, data };
+          const content = { documents: set, data, registry };
           const replayNetworkCall = async (record: NetworkCallRecord): Promise<void> => {
             const headers: Record<string, string> = record.idempotencyKey
               ? { "Idempotency-Key": record.idempotencyKey }
@@ -1412,9 +1431,20 @@ export class PlayRun {
           runRef = run;
           const render = game.app.tryGet(Render);
           const physics = game.app.tryGet(Physics3D);
-          if (physics && render instanceof PixiRender && render.spatial.kind === "rendered") {
-            const { PhysicsInspector } = yield* Effect.promise(() => import("./physicsInspector"));
-            run.physicsInspector = new PhysicsInspector(render, game.app.world, physics, run.edits);
+          if (render instanceof PixiRender && render.spatial.kind === "rendered") {
+            if (physics) {
+              const { PhysicsInspector } = yield* Effect.promise(
+                () => import("./physicsInspector"),
+              );
+              run.physicsInspector = new PhysicsInspector(
+                render,
+                game.app.world,
+                physics,
+                run.edits,
+              );
+            }
+            const nav = game.app.tryGet(Navigation3D);
+            if (nav) run.navigationInspector = new Store({ enabled: false, nav, render });
           }
           if (repro) {
             const recording = decodeTaktenReproRecording(repro);
@@ -1711,7 +1741,7 @@ export class PlayRun {
     let scene = this.scenes.get(file);
     if (!scene) {
       scene = this.content.documents.has(file)
-        ? resolveDocument(this.content.documents, this.editor.registry, file)
+        ? resolveDocument(this.content.documents, this.content.registry, file)
         : { file, entities: new Map(), instances: new Map(), root: null, diagnostics: [] };
       this.scenes.set(file, scene);
     }

@@ -1,6 +1,7 @@
 import { relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+  assetUses,
   CommandError,
   commandsFingerprint,
   dataEqual,
@@ -15,14 +16,18 @@ import {
   type ProjectDisk,
   type Source,
 } from "@takten/commands";
-import type { JsonValue, ResolvedDocument, SourceDocument } from "@takten/scene";
+import type { ComponentRegistry, JsonValue, ResolvedDocument, SourceDocument } from "@takten/scene";
 import { sha256Hex, type Project } from "@takten/tools-host";
 import { Effect, Semaphore } from "effect";
 
 import { dataSource, type ContentSource } from "./contentCatalog";
 import { describeCatalog, type SessionCatalog } from "./catalog";
 import type { CodeReferenceGuard } from "./contentReferences";
-import { assertFilesDeletableCore, checkTargetsRemovable } from "./documents/commitGuards";
+import {
+  assertFilesDeletableCore,
+  assertSourceReferencesSurvive,
+  checkTargetsRemovable,
+} from "./documents/commitGuards";
 import {
   conflictOf,
   drainWaitingSync,
@@ -124,8 +129,12 @@ export class ProjectDocuments {
   private readonly incarnation = crypto.randomUUID();
   readonly session: EditSession;
   /** What this session's reading of the project's code allows. */
-  private readonly definitions: SessionCatalog;
+  private definitions: { registry: ComponentRegistry; catalog: SessionCatalog };
   private readonly codeSources: Record<string, ContentSource>;
+
+  private describeDefinitions(registry: ComponentRegistry) {
+    return { registry, catalog: describeCatalog(registry, this.session.commands.values()) };
+  }
 
   get catalog(): SessionCatalog {
     const sources = { ...this.codeSources };
@@ -133,7 +142,10 @@ export class ProjectDocuments {
       const format = this.session.kindOf(file);
       if (format) sources[file] = dataSource(file, format);
     }
-    return { ...this.definitions, sources };
+    const { registry } = this.session;
+    if (this.definitions.registry !== registry)
+      this.definitions = this.describeDefinitions(registry);
+    return { ...this.definitions.catalog, sources };
   }
   private nextId: FileId = 1;
   private readonly records = new Map<FileId, FileRecord>();
@@ -223,7 +235,8 @@ export class ProjectDocuments {
       disk: this.sessionDisk,
       targetGuard,
     });
-    this.definitions = describeCatalog(registry, this.session.commands.values());
+    // Fail a restart before it replaces the live session if a command schema cannot be exported.
+    this.definitions = this.describeDefinitions(this.session.registry);
     this.codeSources = Object.fromEntries(
       project
         .list([".ts", ".tsx"])
@@ -638,6 +651,33 @@ export class ProjectDocuments {
     return isAuthoringDocument(this.authoring, file);
   }
 
+  /** Choose and execute the move against the same refreshed disk and editor state. */
+  renameProjectPath<T>(
+    from: string,
+    to: string,
+    editorSource: () => Source,
+    movePlain?: () => T,
+  ): Promise<T | null> {
+    let result: T | null = null;
+    const step = this.step(true, () => {
+      if (movePlain) {
+        const { registry, kindOf, assetsDir } = this.session;
+        const { sameName } = this.project;
+        const disk = { ...this.saved(), registry, kindOf, assetsDir };
+        if (
+          !assetUses(this.session, from, sameName).length &&
+          !assetUses(disk, from, sameName).length
+        ) {
+          assertSourceReferencesSurvive(this.ctx, [from]);
+          result = movePlain();
+          return null;
+        }
+      }
+      return this.session.prepareRun("asset.rename", { from, to }, editorSource());
+    });
+    return this.inTurn(Effect.map(step, () => result));
+  }
+
   private allTrackedFiles(): Iterable<string> {
     return [
       ...this.bySession.keys(),
@@ -781,7 +821,7 @@ export class ProjectDocuments {
   }
 
   /**
-   * Writes every changed document, except those in conflict, for which it throws at the end. The disk is
+   * Writes independent changes, then reports any conflicts holding back atomic edits. The disk is
    * read again first: the watcher may not have reported somebody else's change yet, or that a file can be read again.
    *
    * When defined content targets (table rows / source message keys) are added or removed, validates a

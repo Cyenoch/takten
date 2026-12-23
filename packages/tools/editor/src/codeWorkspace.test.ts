@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -16,8 +17,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadAuthoring } from "@takten/build";
 import { createLspCodeReferenceGuard, ProjectFiles, serveSession } from "@takten/session";
+import { openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import {
   connectTcp,
+  ENGINE_ROOT,
   isCaseInsensitiveRoot,
   MAX_CODE_FILE_BYTES,
   openWebView,
@@ -732,6 +735,275 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
     }
   });
 
+  function editorConnection(origin: string, token: string) {
+    const socket = new URL(SOCKET_PATH, origin);
+    socket.protocol = "ws:";
+    return new SessionClient(
+      openWebSocket(
+        socket,
+        token,
+        (href, protocols) =>
+          new WebSocket(href, { headers: { Origin: origin }, protocols: [...protocols] } as never),
+      ),
+    );
+  }
+
+  const recipe = "gangway.collision.json";
+  const source = "collision/gangway.glb";
+  const target = "collision/ramp.glb";
+
+  async function collisionWorkspace(name: string, { reference = source, shared = false } = {}) {
+    const project = join(tempRoot, name);
+    makeProject(project);
+    writeFileSync(
+      join(project, "takten.json"),
+      JSON.stringify({ name: "code-ws-test", plugins: [{ use: "@takten/media/collision" }] }),
+    );
+    const example = join(ENGINE_ROOT, "../examples/physics3d/collision");
+    mkdirSync(join(project, "collision"));
+    copyFileSync(join(example, "gangway.glb"), join(project, source));
+    const insensitive = isCaseInsensitiveRoot(project);
+    if (reference !== source && !insensitive) {
+      copyFileSync(join(project, source), join(project, reference));
+    }
+    copyFileSync(join(example, "gangway.glb"), join(project, "draft.glb"));
+    const second = "other.collision.json";
+    const data = JSON.parse(readFileSync(join(example, recipe), "utf8"));
+    writeFileSync(join(project, recipe), JSON.stringify({ ...data, source: reference }));
+    if (shared) {
+      copyFileSync(join(project, source), join(project, "only-draft.glb"));
+      writeFileSync(
+        join(project, second),
+        JSON.stringify({ ...data, name: "other", source: "draft.glb" }),
+      );
+    }
+    const readSource = () => JSON.parse(readFileSync(join(project, recipe), "utf8")).source;
+
+    const env = await createEditorTestHost(project);
+    const { url, token, stop } = await openEditor(env.host, 0);
+    const { origin } = new URL(url);
+    const client = editorConnection(origin, token);
+    const request = (path: string, body: unknown) =>
+      fetch(origin + path, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+    const post = (action: string, body: object) =>
+      request(`/_editor/code/${action}`, { connectionId: client.connectionId, ...body });
+    return {
+      project,
+      readSource,
+      client,
+      post,
+      request,
+      origin,
+      token,
+      second,
+      insensitive,
+      async [Symbol.asyncDispose]() {
+        client.dispose();
+        await stop?.();
+        await env.dispose();
+      },
+    };
+  }
+
+  test("collision recipe rename belongs to its editor and folder moves preserve independent visual edits", async () => {
+    await using workspace = await collisionWorkspace("collision-undo");
+    const { project, client, readSource, post } = workspace;
+    await client.ready();
+    for (const path of [source, "collision"]) {
+      const deletion = await post("delete", { path });
+      expect(deletion.status).toBe(409);
+      expect(await deletion.text()).toContain(recipe);
+      expect(existsSync(join(project, source))).toBe(true);
+    }
+    const { origin, token } = workspace;
+    const peer = editorConnection(origin, token);
+    const bridge = new CodeLspBridge(
+      token,
+      {
+        connection: client,
+        service: {
+          async post(path: string, body: unknown) {
+            const response = await workspace.request(path, body);
+            if (!response.ok) throw new Error(await response.text());
+            return response.json();
+          },
+        },
+      } as unknown as EditorService,
+      new CodeWorkspaceStore(),
+    );
+    try {
+      await peer.ready();
+      const rejected = await post("rename", {
+        from: source,
+        to: target,
+        connectionId: peer.state.source,
+      });
+      expect(rejected.status).toBe(409);
+      await bridge.renameEntry(source, target);
+      await peer.request({ type: "undo" });
+      expect(readSource()).toBe(target);
+    } finally {
+      bridge.dispose();
+      peer.dispose();
+    }
+    expect(existsSync(join(project, target))).toBe(true);
+    expect(await client.read(recipe)).toMatchObject({ content: { source: target } });
+    await client.request({ type: "undo" });
+    expect(readSource()).toBe(source);
+    expect(existsSync(join(project, source))).toBe(true);
+
+    // Immediately after undo, change only the visual copy before moving the folder on disk.
+    await client.run("data.set", { file: recipe, path: ["source"], value: "draft.glb" });
+    const folder = await post("rename", { from: "collision", to: "proxies" });
+    expect(folder.status, await folder.text()).toBe(200);
+    expect(readSource()).toBe("proxies/gangway.glb");
+    expect(existsSync(join(project, "proxies/gangway.glb"))).toBe(true);
+    expect(await client.read(recipe)).toMatchObject({ content: { source: "draft.glb" } });
+    expect((await post("delete", { path: "draft.glb" })).status).toBe(409);
+    const draft = await post("rename", { from: "draft.glb", to: "preview.glb" });
+    expect(draft.status, await draft.text()).toBe(200);
+    expect(await client.read(recipe)).toMatchObject({ content: { source: "preview.glb" } });
+    expect(readSource()).toBe("proxies/gangway.glb");
+  });
+
+  test("collision recipe source drafts guard shared references during rename, undo and redo", async () => {
+    await using workspace = await collisionWorkspace("collision-drafts", { shared: true });
+    const { project, client, readSource, post, origin, token, second } = workspace;
+    await client.ready();
+    const editor = new TestLspWsClient(origin, token);
+    const changeSource = async (file: string, path: string, version: number) => {
+      const data = JSON.parse(readFileSync(join(project, file), "utf8"));
+      const change = await editor.send({
+        type: "changeDocument",
+        file,
+        version,
+        changes: [{ text: JSON.stringify({ ...data, source: path }) }],
+      });
+      expect(change).toMatchObject({ ok: true });
+    };
+    const draft = async (file: string, path: string) => {
+      const opened = await editor.send<{ serverVersion: number }>({ type: "openDocument", file });
+      await changeSource(file, path, opened.serverVersion + 1);
+      return opened.serverVersion + 1;
+    };
+    const rename = () => post("rename", { from: source, to: target });
+    try {
+      await editor.ready;
+      const version = await draft(second, source);
+      const locked = await rename();
+      expect(locked.status).toBe(409);
+      expect(await locked.text()).toContain(second);
+      expect(readSource()).toBe(source);
+      expect(existsSync(join(project, source))).toBe(true);
+      // The existing source owner can type a new reference during the disk exchange.
+      await changeSource(second, "only-draft.glb", version + 1);
+      {
+        const exchange = ProjectFiles.prototype.exchange;
+        using _exchange = spyOn(ProjectFiles.prototype, "exchange").mockImplementation(
+          async function (this: ProjectFiles, ...args) {
+            if (args[0] === recipe) await changeSource(second, source, version + 2);
+            return exchange.apply(this, args);
+          },
+        );
+        const raced = await rename();
+        expect(raced.status).toBe(409);
+        expect(await raced.text()).toContain(second);
+        expect(readSource()).toBe(source);
+        expect(existsSync(join(project, source))).toBe(true);
+        expect(existsSync(join(project, target))).toBe(false);
+        expect(client.state.status.canUndo).toBe(false);
+      }
+
+      await editor.send({ type: "closeDocument", file: second });
+      expect((await rename()).status).toBe(200);
+      for (const [type, path] of [
+        ["undo", target],
+        ["redo", source],
+      ] as const) {
+        await draft(second, path);
+        await expect(client.request({ type })).rejects.toThrow(second);
+        expect(readSource()).toBe(path);
+        expect(existsSync(join(project, path))).toBe(true);
+        await editor.send({ type: "closeDocument", file: second });
+        await client.request({ type });
+      }
+      expect(readSource()).toBe(target);
+      await draft(recipe, "only-draft.glb");
+      expect((await post("delete", { path: "only-draft.glb" })).status).toBe(409);
+      expect((await post("rename", { from: "only-draft.glb", to: "preview.glb" })).status).toBe(
+        409,
+      );
+      expect(existsSync(join(project, "only-draft.glb"))).toBe(true);
+    } finally {
+      editor.close();
+    }
+  });
+
+  test("collision recipe rename checks saved references from another editor on undo and redo", async () => {
+    await using workspace = await collisionWorkspace("collision-saved-peer", { shared: true });
+    const { project, client, readSource, post, origin, token, second, insensitive } = workspace;
+    await client.ready();
+    const peer = editorConnection(origin, token);
+    const saveSource = async (value: string) => {
+      await peer.run("data.set", { file: second, path: ["source"], value });
+      await peer.request({ type: "save" });
+      expect(JSON.parse(readFileSync(join(project, second), "utf8")).source).toBe(value);
+    };
+    try {
+      await peer.ready();
+      const moved = await post("rename", { from: source, to: target });
+      expect(moved.status, await moved.text()).toBe(200);
+      for (const [type, from, to, reference] of [
+        ["undo", target, source, "collision/Ramp.glb"],
+        ["redo", source, target, "collision/Gangway.glb"],
+      ] as const) {
+        if (!insensitive) copyFileSync(join(project, from), join(project, reference));
+        await saveSource(reference);
+        if (insensitive) {
+          await expect(client.request({ type })).rejects.toMatchObject({
+            code: "CONFLICT",
+            issues: [{ file: second, path: "/source", message: `names ${reference}` }],
+          });
+          expect(readSource()).toBe(from);
+          expect(existsSync(join(project, from))).toBe(true);
+          expect(existsSync(join(project, to))).toBe(false);
+          await saveSource("draft.glb");
+        }
+        await client.request({ type });
+        expect(readSource()).toBe(to);
+        expect(existsSync(join(project, to))).toBe(true);
+        if (!insensitive) expect(existsSync(join(project, reference))).toBe(true);
+      }
+    } finally {
+      peer.dispose();
+    }
+  });
+
+  test("collision recipe references follow the project volume's case rules", async () => {
+    const reference = "collision/Gangway.glb";
+    await using workspace = await collisionWorkspace("collision-case", { reference });
+    const { insensitive, client, readSource, post } = workspace;
+    await client.ready();
+    const moved = await post("rename", { from: source, to: target });
+    expect(moved.status, await moved.text()).toBe(200);
+    expect(readSource()).toBe(insensitive ? target : reference);
+    if (insensitive) {
+      await client.request({ type: "undo" });
+      expect(readSource()).toBe(reference);
+    }
+    expect((await post("delete", { path: insensitive ? source : target })).status).toBe(
+      insensitive ? 409 : 200,
+    );
+  });
+
   test("directory delete/move enforces subtree policy & reference guards, stages asset deletes, and serializes concurrent renames", async () => {
     const project = join(tempRoot, "dir-policy-and-rename-race");
     makeProject(project);
@@ -778,19 +1050,27 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
     const env = await createEditorTestHost(project);
     const { url, token, stop } = await openEditor(env.host, 0);
     const { origin } = new URL(url);
+    const client = editorConnection(origin, token);
     const headers = {
       Origin: origin,
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     };
-    const post = (path: string, body: unknown) =>
-      fetch(`${origin}${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+    const post = (path: string, body: object) =>
+      fetch(`${origin}${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ connectionId: client.connectionId, ...body }),
+      });
 
     try {
+      await client.ready();
       // 1. Plain unreferenced asset delete succeeds via `asset.delete { file, to }` staging.
       const delUnusedAsset = await post("/_editor/code/delete", { path: "assets/unused.png" });
       expect(delUnusedAsset.status).toBe(200);
       expect(existsSync(join(project, "assets/unused.png"))).toBe(false);
+      await client.request({ type: "undo" });
+      expect(readFileSync(join(project, "assets/unused.png"), "utf8")).toBe("unused-bytes");
 
       // 2. Unreferenced managed scene delete succeeds.
       const delUnusedScene = await post("/_editor/code/delete", { path: "scenes/unused.scene" });
@@ -874,6 +1154,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
         );
       }
     } finally {
+      client.dispose();
       await stop?.();
       await env.dispose();
     }
@@ -2512,6 +2793,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       const bridgeNotices: Array<{ title: string; description?: string }> = [];
       let renameAfterHook: (() => Promise<void>) | null = null;
       const stubEditor = {
+        connection: {},
         service: {
           get: async <T>(p: string): Promise<T> => {
             const r = await fetch(`${origin}${p}`, {
@@ -3136,6 +3418,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
     let onAfterRenameHttp: (() => void) | null = null;
 
     const stubEditor = {
+      connection: {},
       service: {
         get: async <T>(p: string): Promise<T> => {
           const r = await fetch(`${origin}${p}`, {
@@ -3776,6 +4059,7 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
 
     let interceptReadPost: ((file: string) => Promise<void>) | null = null;
     const stubEditor = {
+      connection: {},
       service: {
         get: async <T>(p: string): Promise<T> => {
           const r = await fetch(`${origin}${p}`, {

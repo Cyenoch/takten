@@ -6,7 +6,7 @@ import { emitSound } from "@takten/audio";
 import type { App } from "@takten/core";
 import { detAtan2, detHypot } from "@takten/math";
 import { emitEffect } from "@takten/particles";
-import { CharacterController2D, moveAndSlide } from "@takten/physics2d";
+import { CharacterMotor2D, displaceMotor2D, driveMotor2D } from "@takten/physics2d";
 import { flash } from "@takten/sprite";
 import { Transform2D } from "@takten/transform";
 
@@ -27,6 +27,7 @@ import {
 
 const PUSH_LOST = 9;
 const HERO_SAFE_STEPS = 54;
+const MANUAL_OWNER = CharacterMotor2D.schema.owner.defaultValue;
 
 export const heroMotion = (app: App) =>
   machineParameters(app, app.get(Animations).machine("hero.machine.json"));
@@ -42,14 +43,14 @@ export function towards(fromX: number, fromY: number, toX: number, toY: number) 
 export function moveBody(app: App, e: EntityId, vx: number, vy: number): void {
   const { world } = app;
   const vitalRow = world.indexOf(e, Vital);
-  const ctrlRow = world.indexOf(e, CharacterController2D);
   const vital = world.columns(Vital);
-  const ctrl = world.columns(CharacterController2D);
   const pushX = vital.pushX[vitalRow]!;
   const pushY = vital.pushY[vitalRow]!;
-  ctrl.vx[ctrlRow] = vx + pushX;
-  ctrl.vy[ctrlRow] = vy + pushY;
-  moveAndSlide(app, e);
+  if (world.getField(e, CharacterMotor2D, "owner") === MANUAL_OWNER) {
+    const generation = world.getField(e, CharacterMotor2D, "generation");
+    driveMotor2D(world, e, generation, { x: vx, y: vy });
+  }
+  if (pushX || pushY) displaceMotor2D(world, e, { x: pushX * app.stepDt, y: pushY * app.stepDt });
   const keep = Math.max(0, 1 - PUSH_LOST * app.stepDt);
   vital.pushX[vitalRow] = pushX * keep;
   vital.pushY[vitalRow] = pushY * keep;

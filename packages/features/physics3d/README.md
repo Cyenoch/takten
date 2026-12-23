@@ -52,6 +52,8 @@ Give a compound body one collider per child. Sensors have zero mass. Both 16-bit
 
 During update, queries read the previous commit. Post-update sees the new step. A restore immediately replaces that result, including at the same tick. Before the first commit, `stepIndex` is undefined and scene queries throw.
 
+In an edit viewport, `physics.preview` provides ray, sweep and overlap queries against the current document, including child colliders and their parent transforms. The preview has its own collision scene. Editing and querying it leave simulation time, pending requests and the last committed result intact. In a game, `physics.preview` is undefined.
+
 Read `pairs()` for active contacts. Subscribe to `PhysicsTransition3D` for transitions in subdivision order. Its `kind` is `contactBegin`, `contactEnd`, `sensorEnter` or `sensorExit`. Exits precede entries within a subdivision. The normal points from the lower collider id to the higher one. Read measurements only when present. Event payloads are pooled. Use `onFinalEvent` from `@takten/net` for effects that should play once after correction.
 
 ```ts
@@ -84,6 +86,29 @@ if (dash) physics.displace(player, { x: 0.6, y: 0, z: 0 });
 The last velocity expires after one step. One-shot displacements add in metres. Placement and teleport retain them until the next movement. The controller clips the combined motion, then applies the supporting point's motion up to the next blocker. New supports start carrying on the following step.
 
 Read `physics.character(player)` after physics for the pending displacement, requested and realized carry, achieved translation, collision normals and grounded state. A support includes its collider, body and local anchor. Slope angles use radians. Skin, step height, minimum landing width and snap use metres.
+
+### Optional motor
+
+Set `motors: true` on `physics3dPlugin` and add `CharacterMotor3D` beside the controller. Each attachment and claim gets a fresh generation from the World's rollback state. The default owner is 1. In update, submit once while your system owns the motor.
+
+```ts
+world.add(player, CharacterMotor3D, { jumpSpeed: 6.9, bufferSteps: 6, graceSteps: 2 });
+// In update
+const { owner, generation } = world.get(player, CharacterMotor3D);
+if (owner === CharacterMotor3D.schema.owner.defaultValue) {
+  driveMotor3D(world, player, generation, { x: 3, z: 0, heading: Math.PI / 2, jump: held });
+}
+```
+
+For an action or route that finishes later, keep the generation returned by `claimMotor3D(world, player, owner)` with that action or route. Use it for both drive and release. Both return false for revoked generations and removed motors. The motor owns continuous movement, so direct `physics.move` conflicts. Independent `physics.displace` requests still add in metres.
+
+Heading is absolute world yaw in radians, from +Z towards +X. Apply it to the visible child. The capsule stays under controller authority. Acceleration and braking limit planar speed change in m/s², with zero for immediate response. Missing input brakes. Gravity starts at spawn. Launch uses the full jump speed on the first step. `verticalLaunch` suppresses steering on that step.
+
+Replacing the solid capsule with another collider, even one of the same size, takes a placement step. Steering and jump decisions resume on the next move using the newly committed support. Placement keeps pending displacement and pauses the jump windows. Teleport resets support and jump windows, preserves pending displacement and applies the selected velocity policy. Disabling `physics3d.step` pauses motor integration too.
+
+Only the rising edge of `jump` starts the buffer. Age zero and the next `bufferSteps` eligible decisions can launch. Landing grants `graceSteps` immediately, even if the platform disappears before the next step. The first unsupported decision counts as step one. Takeoff consumes the remaining grace. Release caps upward speed when `releaseSpeed` is positive. A frozen motor holds its jump windows. For taps pass `input.justPressed("jump")` and consume the press on handoff. With a pre-buffered input action set `bufferSteps` to zero to avoid counting the same window twice.
+
+After physics, read `step`, `phase`, `takeoff`, `landed`, `support` and `gait` on the motor. The relative velocity is achieved displacement less realized carry divided by the fixed interval. Gait is its XZ speed in m/s. Read the corresponding `physics.character(player)` for the complete contact result.
 
 ## Collision geometry
 

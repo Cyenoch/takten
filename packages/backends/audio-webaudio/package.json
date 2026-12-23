@@ -22,5 +22,8 @@
     "@takten/log": "workspace:*",
     "@takten/platform": "workspace:*",
     "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/transform": "workspace:*"
   }
 }

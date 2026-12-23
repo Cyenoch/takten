@@ -102,7 +102,7 @@ export function squadScene(count: number, root: NodeDoc = fight, squadFields = {
         }),
       )
       .use({ name: "fighter", build: (b) => void b.component(Fighter) })
-      .use(perceptionPlugin)
+      .use(perceptionPlugin())
       .use(aiPlugin({ brains: [brute] })),
   );
   const { world } = app;

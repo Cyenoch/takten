@@ -10,6 +10,7 @@ import { transformSync } from "esbuild";
 
 import { bundleCode, gameEntry } from "./bundle";
 import { buildDevPage } from "./devPage";
+import { DOC_STUBS } from "./engineResolver";
 import { bundleIncrementalUiModules } from "./hmrUi";
 import { BuildServiceKey, buildTools } from "./index";
 import { transformTsxAutoReactive } from "./tsxAutoReactiveTransform";
@@ -632,11 +633,7 @@ function spritePluginForUnusedCheck() {
 
       // 4. Verify wechat mini-game bundle includes auto-reactive thunks.
       const prodModules = new Map([
-        [
-          "documents",
-          "export const documents = {}; export const names = {}; export const playedByCode = []; export const prefabFiles = {};",
-        ],
-        ["prefabs", "export const prefabFiles = {};"],
+        ...Object.entries(DOC_STUBS),
         ["__mini_game_start", `export const boot = { host: {}, start() {}, scope: undefined };`],
       ]);
       const wechatBundle = await bundleCode(

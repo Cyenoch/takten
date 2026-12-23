@@ -141,6 +141,19 @@ impl Default for BusState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceStart {
+    pub bus_id: u32,
+    pub volume: f32,
+    pub pan: f32,
+    pub pitch: f32,
+    pub looping: bool,
+    pub fade_sec: f32,
+    pub from_sec: f32,
+    pub loop_start_sec: f32,
+    pub end_sec: f32,
+}
+
 #[derive(Clone, Debug)]
 struct Voice {
     sound: SoundBuffer,
@@ -224,23 +237,21 @@ impl Mixer {
         }
     }
 
-    pub fn play(
-        &mut self,
-        voice_id: u32,
-        sound_id: u32,
-        bus_id: u32,
-        volume: f32,
-        pan: f32,
-        pitch: f32,
-        looping: bool,
-        fade_sec: f32,
-    ) -> Result<(), String> {
+    pub fn play(&mut self, voice_id: u32, sound_id: u32, start: VoiceStart) -> Result<(), String> {
         let Some(sound) = self.sounds.get(&sound_id).cloned() else {
             return Err(format!("sound id {sound_id} is not loaded"));
         };
+        let sample_rate = sound.sample_rate as f64;
         let frame_count = sound.frame_count() as f64;
-        let bus = (bus_id as usize).min(MAX_BUSES - 1);
-        let safe_fade = sanitize_seconds(fade_sec);
+        let end_frame = if start.end_sec.is_finite() && start.end_sec > 0.0 {
+            (start.end_sec as f64 * sample_rate).min(frame_count)
+        } else {
+            frame_count
+        };
+        let loop_start_frame =
+            (sanitize_seconds(start.loop_start_sec) as f64 * sample_rate).min(end_frame);
+        let bus = (start.bus_id as usize).min(MAX_BUSES - 1);
+        let safe_fade = sanitize_seconds(start.fade_sec);
         let init_fade = if safe_fade > 0.0 { 0.0 } else { 1.0 };
         let mut fade = Ramp::new(init_fade);
         if safe_fade > 0.0 {
@@ -252,39 +263,22 @@ impl Mixer {
                 sound,
                 bus_id: bus,
                 frame_pos: 0.0,
-                loop_start_frame: 0.0,
-                end_frame: frame_count,
-                volume: Ramp::new(sanitize_gain(volume)),
-                pan: Ramp::new(sanitize_pan(pan)),
-                pitch: Ramp::new(sanitize_pitch(pitch)),
+                loop_start_frame,
+                end_frame,
+                volume: Ramp::new(sanitize_gain(start.volume)),
+                pan: Ramp::new(sanitize_pan(start.pan)),
+                pitch: Ramp::new(sanitize_pitch(start.pitch)),
                 fade,
                 stopping: false,
                 stop_delay_frames: 0,
                 pending_stop_fade_sec: 0.0,
-                looping,
+                looping: start.looping,
             },
         );
-        Ok(())
-    }
-
-    /// Configures loop start (seconds) and end/loopEnd (seconds; `<= 0` or non-finite = full buffer).
-    pub fn set_voice_bounds(&mut self, voice_id: u32, loop_start_sec: f32, end_sec: f32) {
-        if let Some(voice) = self.voices.get_mut(&voice_id) {
-            let max_frames = voice.sound.frame_count() as f64;
-            let sr = voice.sound.sample_rate as f64;
-            let end_frame = if end_sec.is_finite() && end_sec > 0.0 {
-                (end_sec as f64 * sr).min(max_frames)
-            } else {
-                max_frames
-            };
-            let start_frame = if loop_start_sec.is_finite() && loop_start_sec > 0.0 {
-                (loop_start_sec as f64 * sr).min(end_frame)
-            } else {
-                0.0
-            };
-            voice.loop_start_frame = start_frame;
-            voice.end_frame = end_frame;
+        if start.from_sec > 0.0 {
+            self.seek_voice(voice_id, start.from_sec);
         }
+        Ok(())
     }
 
     pub fn set_voice(&mut self, voice_id: u32, volume: f32, pan: f32, pitch: f32, seconds: f32) {
@@ -737,28 +731,12 @@ impl AudioEngine {
         }
     }
 
-    pub fn play(
-        &self,
-        voice_id: u32,
-        sound_id: u32,
-        bus_id: u32,
-        volume: f32,
-        pan: f32,
-        pitch: f32,
-        looping: bool,
-        fade_sec: f32,
-    ) -> Result<(), String> {
+    pub fn play(&self, voice_id: u32, sound_id: u32, start: VoiceStart) -> Result<(), String> {
         let mut mixer = self
             .mixer
             .lock()
             .map_err(|_| "audio mixer mutex poisoned".to_string())?;
-        mixer.play(voice_id, sound_id, bus_id, volume, pan, pitch, looping, fade_sec)
-    }
-
-    pub fn set_voice_bounds(&self, voice_id: u32, loop_start_sec: f32, end_sec: f32) {
-        if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.set_voice_bounds(voice_id, loop_start_sec, end_sec);
-        }
+        mixer.play(voice_id, sound_id, start)
     }
 
     pub fn set_voice(&self, voice_id: u32, volume: f32, pan: f32, pitch: f32, seconds: f32) {
@@ -803,6 +781,18 @@ impl AudioEngine {
 mod tests {
     use super::*;
 
+    const START: VoiceStart = VoiceStart {
+        bus_id: 0,
+        volume: 1.0,
+        pan: 0.0,
+        pitch: 1.0,
+        looping: false,
+        fade_sec: 0.0,
+        from_sec: 0.0,
+        loop_start_sec: 0.0,
+        end_sec: -1.0,
+    };
+
     fn constant_sound(sr: u32, frames: usize, value: f32) -> SoundBuffer {
         let mut samples = Vec::with_capacity(frames * 2);
         for _ in 0..frames {
@@ -821,7 +811,9 @@ mod tests {
         mixer.insert_sound(1, constant_sound(48_000, 128, 0.5));
         mixer.set_bus_gain(0, 0.5, 0.0);
         mixer.set_bus_gain(1, 0.5, 0.0);
-        mixer.play(10, 1, 1, 1.0, 0.0, 1.0, false, 0.0).unwrap();
+        mixer
+            .play(10, 1, VoiceStart { bus_id: 1, ..START })
+            .unwrap();
 
         let mut out = vec![0.0f32; 16];
         mixer.render(&mut out, 2);
@@ -840,7 +832,7 @@ mod tests {
         mixer.set_bus_gain(0, 0.5, 0.0);
         mixer.set_bus_gain(1, 0.5, 0.0);
         mixer.set_bus_gain(2, 0.5, 0.0);
-        mixer.play(1, 1, 2, 1.0, 0.0, 1.0, false, 0.0).unwrap();
+        mixer.play(1, 1, VoiceStart { bus_id: 2, ..START }).unwrap();
 
         let mut out = vec![0.0f32; 8];
         mixer.render(&mut out, 2);
@@ -855,8 +847,8 @@ mod tests {
         assert!((mixer.sound_duration(1) - 0.005).abs() < 1e-6);
         assert_eq!(mixer.sound_duration(99), -1.0);
 
-        mixer.play(10, 1, 0, 1.0, 0.0, 1.0, false, 0.0).unwrap();
-        mixer.play(11, 1, 0, 1.0, 0.0, 1.0, false, 0.0).unwrap();
+        mixer.play(10, 1, START).unwrap();
+        mixer.play(11, 1, START).unwrap();
         mixer.stop_voice(11, 0.001, 0.0); // explicit stop -> should NOT appear in finished_voices
 
         let mut out = vec![0.0f32; 200]; // 100 stereo frames
@@ -875,8 +867,18 @@ mod tests {
         let mut mixer = Mixer::new(10_000);
         mixer.insert_sound(1, constant_sound(10_000, 200, 0.5));
         // Intro 0..40, loop [40, 100) (4ms..10ms)
-        mixer.play(5, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
-        mixer.set_voice_bounds(5, 0.004, 0.010);
+        mixer
+            .play(
+                5,
+                1,
+                VoiceStart {
+                    looping: true,
+                    loop_start_sec: 0.004,
+                    end_sec: 0.010,
+                    ..START
+                },
+            )
+            .unwrap();
 
         let mut out = vec![0.0f32; 240]; // 120 frames: 0..100 then wraps to 40 + 20 = 60
         mixer.render(&mut out, 2);
@@ -900,7 +902,17 @@ mod tests {
         let mut mixer = Mixer::new(10_000);
         mixer.insert_sound(1, constant_sound(10_000, 20, 0.5));
         mixer
-            .play(1, 1, 0, f32::NAN, f32::NAN, f32::NAN, false, f32::NAN)
+            .play(
+                1,
+                1,
+                VoiceStart {
+                    volume: f32::NAN,
+                    pan: f32::NAN,
+                    pitch: f32::NAN,
+                    fade_sec: f32::NAN,
+                    ..START
+                },
+            )
             .unwrap();
         mixer.set_voice(1, 0.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
 
@@ -915,7 +927,16 @@ mod tests {
         for remove_sound in [false, true] {
             let mut mixer = Mixer::new(10_000);
             mixer.insert_sound(1, constant_sound(10_000, 10_000, 0.8));
-            mixer.play(1, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
+            mixer
+                .play(
+                    1,
+                    1,
+                    VoiceStart {
+                        looping: true,
+                        ..START
+                    },
+                )
+                .unwrap();
             mixer.stop_voice(1, 0.01, 0.0); // 100 frames
             if remove_sound {
                 mixer.remove_sound(1);
@@ -934,7 +955,16 @@ mod tests {
     fn mixer_loops_seek_and_reports_position() {
         let mut mixer = Mixer::new(10_000);
         mixer.insert_sound(1, constant_sound(10_000, 100, 0.5));
-        mixer.play(7, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
+        mixer
+            .play(
+                7,
+                1,
+                VoiceStart {
+                    looping: true,
+                    ..START
+                },
+            )
+            .unwrap();
         mixer.seek_voice(7, 0.008); // frame 80
         assert!((mixer.voice_pos(7) - 0.008).abs() < 1e-4);
 
@@ -944,10 +974,52 @@ mod tests {
     }
 
     #[test]
+    fn positioned_loop_starts_at_offset_and_releases_both_channels() {
+        let mut mixer = Mixer::new(10_000);
+        // The intro is silent. A late seek would make the first output block silent.
+        let mut samples = vec![0.5; 200];
+        samples[..100].fill(0.0);
+        mixer.insert_sound(
+            3,
+            SoundBuffer {
+                sample_rate: 10_000,
+                samples: samples.into(),
+            },
+        );
+        for (id, pan, channel) in [(1, -1.0, 0), (2, 1.0, 1)] {
+            mixer
+                .play(
+                    id,
+                    3,
+                    VoiceStart {
+                        volume: 0.5,
+                        pan,
+                        looping: true,
+                        from_sec: 0.006,
+                        loop_start_sec: 0.002,
+                        end_sec: 0.008,
+                        ..START
+                    },
+                )
+                .unwrap();
+            let mut output = [0.0; 20];
+            mixer.render(&mut output, 2);
+            assert!((mixer.voice_pos(id) - 0.007).abs() < 1e-5);
+            for pair in output.chunks_exact(2) {
+                assert!(pair[channel] > 0.3);
+                assert!(pair[1 - channel].abs() < 1e-5);
+            }
+            mixer.stop_voice(id, 0.0, 0.0);
+            mixer.render(&mut output, 2);
+            assert!(output.iter().all(|sample| *sample == 0.0));
+        }
+    }
+
+    #[test]
     fn mixer_suspension_outputs_silence() {
         let mut mixer = Mixer::new(48_000);
         mixer.insert_sound(1, constant_sound(48_000, 128, 0.9));
-        mixer.play(1, 1, 0, 1.0, 0.0, 1.0, false, 0.0).unwrap();
+        mixer.play(1, 1, START).unwrap();
         mixer.set_suspended(true);
 
         let mut out = vec![1.0f32; 16];

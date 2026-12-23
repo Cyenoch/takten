@@ -9,6 +9,89 @@ Build plugins for fonts, sounds, textures, GLB and voxel models, Aseprite drawin
 ]
 ```
 
+## `@takten/media/collision`
+
+Register `{ "use": "@takten/media/collision" }` in `takten.json`. Keep one named output per `*.collision.json`, with a project-relative source. Put collision-only sources outside the assets folder so they stay out of game downloads. [Sunshift's ramp](../../../examples/physics3d/collision/gangway.collision.json) reads the rigid `Ramp` node in the `Harbor` scene.
+
+```json
+{
+  "name": "gangway",
+  "source": "collision/gangway.glb",
+  "kind": "trimesh",
+  "scene": "Harbor",
+  "nodes": ["Ramp"]
+}
+```
+
+Omit `nodes` for the whole scene. A selector names a unique node or a slash-separated ancestry path and includes its descendants. Instances and mirrored ancestors are baked in metres. An optional row-major 3 × 4 affine `transform` maps a separate proxy into the same body-local coordinates. Place the body in the scene once. Use a rigid proxy for a skinned, morphed or animated mesh. A `.voxel` source uses evaluated occupancy, cell size and pivot. Register `@takten/media/models` as well to edit voxel files in the session.
+
+Share one catalog between `physics3dAuthoring(geometry)` and `physics3dPlugin({ backend, geometry })` in the game and verifier.
+
+```ts
+import { baked } from "@project/collision";
+import { geometryCatalog3D } from "@takten/physics3d";
+
+export const geometry = geometryCatalog3D([
+  ...baked,
+  {
+    name: "terrain",
+    kind: "heightfield",
+    rows: 1,
+    columns: 1,
+    width: 1,
+    depth: 1,
+    heights: [0, 0, 0, 0],
+  },
+]);
+```
+
+Use a fixed `trimesh` for a passage. For example, make a 3 × 3 × 1 voxel arch with a one-metre cell and pivot [1, 0, 0]. Fill the two outer columns and the top middle cell. Sweep a sphere of radius 0.1 along −Z from (0.5, 0.5, 2) for three metres. It passes through the opening. Filling the bottom middle cell blocks it.
+
+For a moving U, use three `hull` recipes named `left`, `right` and `base` selecting separate rigid proxy nodes, or separate voxel files with the same pivot. Use the same outer columns and the bottom middle cell. Place each as a collider child of one kinematic body. Sweeps at height 1.5 through X = −0.5 and 1.5 identify different children, while X = 0.5 stays open. A single hull fills that opening. For automatic approximation use `"kind": "decompose", "requestedParts": 4`. Set `"limits": { "parts": 4 }` to reject a seven-part result in full. Other budgets cover input bytes, grid cells, perimeter, corners, input vertices and triangles, and total stored vertices, triangles and bytes. Inspection reports the actual costs and limits.
+
+### Planar masks
+
+```json
+{
+  "name": "wall",
+  "kind": "mask",
+  "source": "collision/wall.png",
+  "frame": {
+    "x": 0,
+    "y": 0,
+    "width": 4,
+    "height": 4,
+    "trimX": 1,
+    "trimY": 2,
+    "sourceWidth": 7,
+    "sourceHeight": 7
+  },
+  "threshold": 120,
+  "pivot": [2, 2],
+  "unitsPerPixel": 2
+}
+```
+
+The frame selects a rectangle in the original image. Omit it to sample the whole image. Alpha must exceed the threshold. In Y-down coordinates each corner becomes `(framePixel + trimOffset − pivot) × unitsPerPixel`. Pivot and trim use untrimmed source pixels. Acceptance writes ordinary convex `Collider2D` children, preserving holes and separate islands. Changing occupied pixels requires another acceptance. Atlas packing and sprite playback are independent.
+
+### Review and refresh
+
+Select the local owner in the viewport and choose **Review collision**, or save a request such as `{"file":"wall.collision.json","destination":{"file":"prefabs/wall.prefab","body":"wall"}}` in `request.json`. Use the same inputs with the MCP tools `collision.inspect`, `collision.preview` and `collision.accept`.
+
+```fish
+bun run takten collision inspect request.json ./game --source disk --json
+bun run takten collision preview request.json ./game --source session --json
+bun run takten collision accept reviewed.json ./game --source session --json
+```
+
+Use `topic` of `parts`, `sources`, `geometry` or `uses` for inspection. Pass `nextCursor` as `cursor` with the same filters for the next page. For acceptance add the preview's `revision` as `expectedRevision` and `candidateHash` as `expectedCandidateHash` to the placement request. Keep the same source, destination, optional mask pivot and remapping. A changed input requires a fresh preview. The editor submits the batch as one undo step. Disk edits save immediately.
+
+Refresh reuses named children and matching pieces. The preview applies each existing collider's local offset and rotation. The source and new parts use the body frame. If a removed piece still has edits or references, resolve the conflict or pass `remap` from a new part name to the old child entity ID.
+
+Keep the recipe and its prefab or scene together in version control. The placement records the accepted collider fields and, for 3D, each hull's vertices or each triangle mesh's vertices and indices. Undo restores this geometry even when the output name stays the same. Play uses the selected snapshot for scene compilation, navigation and physics. Forward the options from `configure` to `createApp` so the backend registers that snapshot's shapes.
+
+Decomposed part names include the output name. To rename an accepted output, remove its colliders and placement together, rename the output and accept the new parts. The editor rejects a standalone rename and deletion of a recipe whose parts are still in use.
+
 ## `@takten/media/models`
 
 Add `{ "use": "@takten/media/models" }` to `plugins` in `takten.json` and enable `graphics3D()` for the target. Place a self-contained glTF 2.0 binary or a [voxel recipe](../voxel/README.md) in the assets directory. Use the asset-relative path, including the extension, in both scenes and code. For example, `assets/models/actor.glb` maps to `Model3D.source` set to `"models/actor.glb"`. A painted lamp can use `assets.asset("model3d", "models/lamp.voxel")`.

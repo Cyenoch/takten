@@ -3,6 +3,7 @@ import { hashString } from "@takten/math";
 import {
   CommandError,
   findDataKind,
+  editingRegistry,
   type CommandCall,
   type ContentTarget,
   type DataKind,
@@ -605,13 +606,18 @@ export class EditorService {
   readonly workspace: Workspace;
   private readonly resolved = new Map<
     string,
-    { readonly documents: DocumentSet; readonly document: ResolvedDocument }
+    {
+      readonly documents: DocumentSet;
+      readonly registry: ComponentRegistry;
+      readonly document: ResolvedDocument;
+    }
   >();
   /** What was selected in files that were open before. */
   private readonly selections = new Map<string, readonly string[]>();
   private readonly historyApplied = new Map<number, boolean>();
   private historySeeded = false;
   private opened: {
+    readonly registry: ComponentRegistry;
     readonly documents: unknown;
     readonly file: string | null;
     readonly running: ResolvedDocument | null;
@@ -652,7 +658,7 @@ export class EditorService {
   }
 
   get registry(): ComponentRegistry {
-    return this.parts.project.registry;
+    return editingRegistry(this.project.registry, this.connection.state.data, this.allDataKinds);
   }
 
   /** Whether the project registers this editing command (built-in or shipped by an enabled feature). */
@@ -1016,9 +1022,11 @@ export class EditorService {
     const { file } = this.ui.state;
     const running = this.running.state.resolved;
     const { opened } = this;
+    const registry = this.registry;
     if (
       opened &&
       opened.documents === documents &&
+      opened.registry === registry &&
       opened.file === file &&
       opened.running === running &&
       opened.pose === pose
@@ -1027,7 +1035,7 @@ export class EditorService {
     }
     const now = this.resolve(file, running);
     const value = now.kind === "ok" ? { ...now, resolved: withPose(now.resolved, pose) } : now;
-    this.opened = { documents, file, running, pose, value };
+    this.opened = { documents, registry, file, running, pose, value };
     return value;
   }
 
@@ -1056,9 +1064,10 @@ export class EditorService {
   sourceDocument(file: string): ResolvedDocument {
     const { documents } = this.connection.state;
     const last = this.resolved.get(file);
-    if (last?.documents === documents) return last.document;
-    const document = resolveDocument(documents, this.registry, file, last?.document);
-    this.resolved.set(file, { documents, document });
+    const registry = this.registry;
+    if (last?.documents === documents && last.registry === registry) return last.document;
+    const document = resolveDocument(documents, registry, file, last?.document);
+    this.resolved.set(file, { documents, document, registry });
     return document;
   }
 

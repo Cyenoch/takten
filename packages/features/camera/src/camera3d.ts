@@ -7,14 +7,16 @@ import {
   i32,
   Read,
   u32,
+  type EntityId,
   type World,
 } from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
 import { view3D, type RenderSize } from "@takten/render";
 import { sampleTransform3D } from "@takten/transform";
 import { provideSpatialCameras } from "./layer";
-import { LocalCamera, type LocalChoice } from "./local";
+import { LocalCamera, type CameraLocalState, type LocalChoice, type OrbitInput } from "./local";
 import { SpatialCameras } from "./components";
+import { CameraRig3D, queueOrbit, resolveShot, type SpatialFrame } from "./rig3d";
 import { viewportOf } from "./view";
 import { cameraTarget, type Found } from "./views";
 
@@ -52,14 +54,26 @@ function spatialCameras(world: World, presentation: boolean) {
   const [cam] = query.cursors;
   return {
     component: Camera3D,
-    collect(found: Found[], alpha: number, size: RenderSize, local: LocalChoice) {
+    orbit(app: App, camera: EntityId, state: CameraLocalState, input: OrbitInput) {
+      if (!world.isAlive(camera) || !world.has(camera, Camera3D)) return;
+      const destination = cameraTarget(world, camera)?.texture ?? "canvas";
+      if ((input.destination ?? "canvas") !== destination) return;
+      queueOrbit(app, world, camera, state, input, destination);
+    },
+    collect(
+      found: Found[],
+      alpha: number,
+      size: RenderSize,
+      local: LocalChoice,
+      frame?: SpatialFrame,
+    ) {
       for (let i = 0, count = query.count(); i < count; i++) {
         const camera = query.seek(i);
         if (!cam.active) continue;
         const target = cameraTarget(world, camera);
         if (!target && local.cameras && !local.cameras.includes(camera)) continue;
         const { projection: kind, near, far, clearColor, layerMask } = cam;
-        const view = view3D({
+        const authored = view3D({
           camera,
           ...(presentation && { cameraWorld: world }),
           seat: local.stateOf(camera)?.seat,
@@ -72,6 +86,9 @@ function spatialCameras(world: World, presentation: boolean) {
               ? { kind, near, far, fovY: cam.fovY }
               : { kind, near, far, height: cam.height },
         });
+        const view = frame
+          ? resolveShot(world, authored, local, target?.texture ?? "canvas", frame)
+          : authored;
         const entry = { order: cam.order, slot: entitySlot(camera), view };
         if (target) {
           const { texture, clearAlpha, everyFrames } = target;
@@ -109,8 +126,8 @@ export function camera3D({
     name: "camera3D",
     requires: ["camera", "transform3D"],
     build(b) {
-      if (storage === "simulation") b.component(Camera3D);
-      else b.presentationComponent(Camera3D);
+      if (storage === "simulation") b.component(Camera3D, CameraRig3D);
+      else b.presentationComponent(Camera3D, CameraRig3D);
       provideSpatialCameras(b, Camera3D.name, spatialCameras);
     },
   };

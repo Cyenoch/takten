@@ -19,5 +19,6 @@ export const actions = defineActions({
   }),
   jump: button({ keys: ["Space", uiKey("jump")], gamepadButtons: [0] }),
   fire: button({ keys: ["KeyF", uiKey("fire")], gamepadButtons: [2] }),
+  patrol: button({ keys: ["KeyP"] }),
   restart: button({ keys: ["KeyR", uiKey("restart")], gamepadButtons: [9] }),
 });

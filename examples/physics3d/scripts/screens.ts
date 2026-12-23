@@ -6,10 +6,23 @@ export default defineScreenshotScenario(async (game) => {
   const path = process.env.SUNSHIFT_REPLAY;
   if (!path) throw new Error("Set SUNSHIFT_REPLAY to the recording created by scripts/record.ts");
   const recording = recordingFromBytes(await Bun.file(path).bytes());
+  const patrol = process.env.SUNSHIFT_PATROL === "1";
   let step = 0;
   for (const { steps, keys, shot } of route) {
     for (let i = 0; i < steps; i++) {
-      const frame = await game.frames(i === 0 ? { keys } : {}, 1);
+      const frame = await game.frames(
+        {
+          keys: i === 0 ? keys : {},
+          keyEvents:
+            patrol && step === 0
+              ? [
+                  { type: "keydown", code: "KeyP" },
+                  { type: "keyup", code: "KeyP" },
+                ]
+              : [],
+        },
+        1,
+      );
       const hash = recording.steps[step++]?.hash;
       if (frame.step !== step || Number.parseInt(frame.hash, 16) !== hash)
         throw new Error(

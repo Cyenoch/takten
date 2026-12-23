@@ -31,6 +31,7 @@ export {
   Navigation,
   type NavFilter,
   type NavPath,
+  type PathSearch,
   type NavPathOptions,
   type NavPoint,
   type NavRayHit,

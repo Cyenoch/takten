@@ -217,7 +217,7 @@ export function createTableDataKinds(db: DatabaseDef, dirOverride?: string): rea
               out.push({
                 path: [key, colName],
                 asset: String(val),
-                ...(colDef.assetKind === "prefab" && { projectRelative: true }),
+                ...(colDef.assetKind === "prefab" && { projectFile: "prefab" }),
               });
             } else if (colDef.kind === "list" && colDef.item.kind === "asset") {
               const items = val as readonly string[];
@@ -225,7 +225,7 @@ export function createTableDataKinds(db: DatabaseDef, dirOverride?: string): rea
                 out.push({
                   path: [key, colName, String(i)],
                   asset: items[i]!,
-                  ...(colDef.item.assetKind === "prefab" && { projectRelative: true }),
+                  ...(colDef.item.assetKind === "prefab" && { projectFile: "prefab" }),
                 });
               }
             }

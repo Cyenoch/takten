@@ -1,4 +1,4 @@
-import type { EntityId } from "@takten/ecs";
+import { defineRuntimeResource, type EntityId } from "@takten/ecs";
 import { CurrentApp, type App, type AppBuilder, type Capabilities } from "@takten/core";
 import { Context, Effect, Layer } from "effect";
 
@@ -77,5 +77,27 @@ export function provideNavigationMesh(
     backend: "mesh",
     capabilities,
     layer: Layer.effect(NavigationMesh, Effect.map(CurrentApp, make)),
+  });
+}
+
+type SpatialRoutes = ReturnType<typeof import("./spatial/scheduler").createRoutes>;
+export class Navigation3D extends Context.Service<Navigation3D, SpatialRoutes["api"]>()(
+  "@takten/navigation/Navigation3D",
+) {}
+export const NavigationStep3D = defineRuntimeResource<"NavigationStep3D", SpatialRoutes["update"]>(
+  "NavigationStep3D",
+);
+export function provideNavigation3D(b: AppBuilder<any, any>, create: (app: App) => SpatialRoutes) {
+  b.resource(NavigationStep3D).provide(Navigation3D, {
+    backend: "navcat",
+    capabilities: { rollback: true, deterministic: true },
+    layer: Layer.effect(
+      Navigation3D,
+      Effect.map(CurrentApp, (app) => {
+        const { update, api } = create(app);
+        app.world.setResource(NavigationStep3D, update);
+        return api;
+      }),
+    ),
   });
 }

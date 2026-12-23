@@ -1,8 +1,7 @@
-import type { MusicStart, MusicTrack } from "@takten/audio";
+import type { MusicStart, MusicTrack, SoundTrim } from "@takten/audio";
 
 import type { EffectsContext } from "./context";
 import { Ramp } from "./ramp";
-import type { Trim } from "./trim";
 
 /** Shortest fade; cutting a wave off at once clicks. */
 export const DECLICK_SECONDS = 0.01;
@@ -39,14 +38,14 @@ export class DecodedMusic implements MusicTrack {
   /** Freed on `stop`. */
   private buffers: readonly AudioBuffer[];
   private retainedBuffers: readonly AudioBuffer[] = [];
-  private readonly trims: readonly (Trim | undefined)[];
+  private readonly trims: readonly (SoundTrim | undefined)[];
   private playing: Playing | undefined;
 
   constructor(
     ctx: EffectsContext,
     output: AudioNode,
     buffers: readonly AudioBuffer[],
-    trims: readonly (Trim | undefined)[],
+    trims: readonly (SoundTrim | undefined)[],
   ) {
     this.ctx = ctx;
     this.output = output;

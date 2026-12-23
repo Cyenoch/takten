@@ -48,12 +48,10 @@ function makeFakeAudioBindings(initResult = 0) {
     audioSetBusParent(_host, busId, parentId) {
       calls.push(["setBusParent", busId, parentId]);
     },
-    audioPlay(_host, voiceId, soundId, busId, volume, pan, pitch, loop, fadeSec) {
-      calls.push(["play", voiceId, soundId, busId, volume, pan, pitch, loop, fadeSec]);
+    audioPlay(_host, ...args) {
+      calls.push(["play", ...args]);
+      voicePos = args[8];
       return 0;
-    },
-    audioSetVoiceBounds(_host, voiceId, loopStartSec, endSec) {
-      calls.push(["setVoiceBounds", voiceId, loopStartSec, endSec]);
     },
     audioSetVoice(_host, voiceId, volume, pan, pitch, seconds) {
       calls.push(["setVoice", voiceId, volume, pan, pitch, seconds]);
@@ -175,7 +173,11 @@ describe("nativeAudio", () => {
       backend
         .create({
           busParents: [DEFAULT_BUSES.master, DEFAULT_BUSES.master, DEFAULT_BUSES.master],
-          levels: { "music/theme.ogg": { gain: 1, duration: 120, delay: 0 } },
+          levels: {
+            "music/theme.ogg": { gain: 1, duration: 120, delay: 0 },
+            "sfx/hit.wav": { gain: 1, duration: 4, delay: 0.25 },
+          },
+          loopPosition: (voice, duration) => (voice === 11 ? 7 % duration : undefined),
           voiceEnded: (v) => void endedVoices.push(v),
         })
         .pipe(Effect.provide(assets.layer), Effect.provideService(Scope.Scope, scope)),
@@ -221,8 +223,48 @@ describe("nativeAudio", () => {
       from: 1.5,
       duration: undefined,
     });
-    expect(fake.calls).toContainEqual(["play", 10, soundId, DEFAULT_BUSES.sfx, 0, -1, 16, true, 0]);
-    expect(fake.calls).toContainEqual(["seekVoice", 10, 1.5]);
+    expect(fake.calls).toContainEqual([
+      "play",
+      10,
+      soundId,
+      DEFAULT_BUSES.sfx,
+      0,
+      -1,
+      16,
+      true,
+      0,
+      1.5,
+      0,
+      -1,
+    ]);
+
+    fake.setDuration(soundId, 4.5);
+    device.startVoice(11 as VoiceId, {
+      sound: soundId,
+      path: "sfx/hit.wav",
+      bus: DEFAULT_BUSES.sfx,
+      volume: 1,
+      pitch: 1,
+      pan: 1,
+      loop: true,
+      from: 0,
+      duration: undefined,
+    });
+    expect(fake.calls).toContainEqual([
+      "play",
+      11,
+      soundId,
+      DEFAULT_BUSES.sfx,
+      1,
+      1,
+      1,
+      true,
+      0,
+      3.25,
+      0.25,
+      4.25,
+    ]);
+    device.stopVoice(11 as VoiceId, 0);
 
     device.setVoice(10 as VoiceId, { volume: 0.8, pan: 2, pitch: 0.5 }, -1);
     expect(fake.calls).toContainEqual(["setVoice", 10, 0.8, 1, 0.5, 0]);
@@ -251,9 +293,7 @@ describe("nativeAudio", () => {
       onEnded() {},
     });
     expect(fake.calls.some((c) => c[0] === "load" && c[2] === 32)).toBe(true);
-    expect(fake.calls.some((c) => c[0] === "setVoiceBounds" && c[2] === 4.5 && c[3] === 60.0)).toBe(
-      true,
-    );
+    expect(fake.calls.some((c) => c[0] === "play" && c[10] === 4.5 && c[11] === 60.0)).toBe(true);
     fake.setVoicePos(12.5);
     expect(track.position).toBe(12.5);
     track.pause?.();
@@ -261,6 +301,9 @@ describe("nativeAudio", () => {
     track.seek?.(20);
     expect(track.position).toBe(20);
     track.resume?.();
+    expect(
+      fake.calls.some((c) => c[0] === "play" && c[9] === 20 && c[10] === 4.5 && c[11] === 60),
+    ).toBe(true);
     track.setVolume(0, 0.9, 0.2);
     track.stop(0.3, 0.15);
     expect(fake.calls.some((c) => c[0] === "stopVoice" && c[2] === 0.3 && c[3] === 0.15)).toBe(
@@ -341,7 +384,20 @@ describe("nativeAudio", () => {
       from: 0.2,
       duration: 0.5,
     });
-    expect(fake.calls).toContainEqual(["setVoiceBounds", 42, 0, 0.7]);
+    expect(fake.calls).toContainEqual([
+      "play",
+      42,
+      soundId,
+      DEFAULT_BUSES.sfx,
+      1,
+      0,
+      1,
+      false,
+      0,
+      0.2,
+      0,
+      0.7,
+    ]);
     fake.pushFinished(42);
     // Any API touch (or poll tick) drains finished voices immediately
     device.setTimelineSuspended?.(false);

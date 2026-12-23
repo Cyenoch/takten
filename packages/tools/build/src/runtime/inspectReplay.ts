@@ -19,6 +19,7 @@ import { resolveEntityByKey, trackerForWorld } from "./entityRef";
 import {
   inspectionLimits,
   inspectionPage,
+  navigationPage,
   type InspectionEntity,
   type InspectionQuery,
   type InspectionRequest,
@@ -155,7 +156,7 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
   options: ReproductionOptions,
   request: InspectionRequest,
   target: string,
-  modelSampler?: StartOptions["modelLayers"],
+  start: StartOptions,
 ): Effect.fn.Return<PlaybackResult, unknown> {
   const { query, offset } = request;
   const { recording } = parsed;
@@ -298,7 +299,12 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
     details = inspectionPage(rows, offset, query.limit ?? 50);
   } else if (cursor === through && query.op === "motion.layers") {
     details = yield* Effect.try({
-      try: () => motionLayers(app, modelSampler, query.query, offset, query.limit ?? 16, true),
+      try: () => motionLayers(app, start.modelLayers, query.query, offset, query.limit ?? 16, true),
+      catch: (cause) => cause,
+    });
+  } else if (cursor === through && query.op === "navigation3d.inspect") {
+    details = yield* Effect.try({
+      try: () => navigationPage(app, start, query.query, offset, query.limit ?? 50),
       catch: (cause) => cause,
     });
   } else if (cursor === through && query.op === "physics3d.inspect") {

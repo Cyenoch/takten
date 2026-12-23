@@ -24,7 +24,10 @@ export function deviceReplay(
 ) {
   const recording = recordingFromBytes(base64ToBytes(data));
   const { seed, stepRate, steps } = recording;
-  return Effect.fn("Sunshift.deviceReplay")(function* (options: AppOptions, start: unknown) {
+  return Effect.fn("Sunshift.deviceReplay")(function* (
+    options: AppOptions,
+    start: import("@takten/build/runtime").GameStart,
+  ) {
     const { clock, name } = yield* Platform;
     const started = clock.now();
     const builder = yield* play({ ...options, seed, stepRate }, start);
@@ -32,10 +35,11 @@ export function deviceReplay(
       const { world } = app;
       const physics = app.get(Physics3D);
       const events: string[] = [];
-      let firstPair: { a: number; b: number } | undefined;
+      const initialPairs: { a: number; b: number }[] = [];
       const stopContacts = recordContacts(app, (line, event) => {
         events.push(line);
-        if (event.kind === "contactBegin") firstPair ??= { a: event.a, b: event.b };
+        if (app.stepIndex === 0 && event.kind === "contactBegin")
+          initialPairs.push({ a: event.a, b: event.b });
       });
       const resume = suspendInputHooks(app);
       const checkpoints: {
@@ -78,9 +82,15 @@ export function deviceReplay(
         checkpoints.push(result);
         if (step === 1) {
           const lift = part(world, "lift");
-          const roof = part(world, "roof");
-          if (firstPair?.a !== Math.min(lift, roof) || firstPair.b !== Math.max(lift, roof))
-            fail(step, "expected the lift and roof to touch first");
+          for (const side of ["ramp", "roof"]) {
+            const neighbor = part(world, side);
+            if (
+              !initialPairs.some(
+                ({ a, b }) => a === Math.min(lift, neighbor) && b === Math.max(lift, neighbor),
+              )
+            )
+              fail(step, "expected the lift to contact the " + side + " on the first step");
+          }
         }
         const done = step === steps.length;
         if (done) {
@@ -95,7 +105,7 @@ export function deviceReplay(
             ...run,
             ...result,
             phase,
-            firstPair,
+            firstPair: initialPairs[0],
             status: done ? "verified" : "running",
           },
         });

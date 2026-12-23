@@ -33,9 +33,13 @@ import {
   managedLocaleFiles,
   type CompiledProjectI18n,
 } from "./i18n";
-import { isInsideAnyDir, overrideExcludedDirs, resolveAssetsForTarget } from "./overrides";
+import {
+  isInsideAnyDir,
+  listDocumentInputs,
+  overrideExcludedDirs,
+  resolveAssetsForTarget,
+} from "./overrides";
 import { diskMotions, hasModelTools } from "./modelSources";
-import { listProjectFiles } from "./projectFiles";
 import { siblingSource, type PublishedAssets } from "./runtime/assetPaths";
 import { compressedPath } from "./runtime/compressedTextures";
 import { contentHash, remoteName } from "./runtime/remoteFiles";
@@ -649,7 +653,7 @@ function createAssetsService(): AssetsServiceShape {
         const paths = assets.filter((a) => extensions.includes(extensionOf(a.path)));
         result.set(kind, [...(result.get(kind) ?? []), ...paths.map((a) => a.path)]);
       }
-      result.set("prefab", listProjectFiles(project.root, /\.prefab$/, onUnreadable));
+      result.set("prefab", listDocumentInputs(project, /\.prefab$/, onUnreadable));
       return result;
     },
     readImport,

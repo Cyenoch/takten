@@ -316,6 +316,9 @@ function ensureExecutableBins(pkg: PublishablePackage): Record<string, string> |
   return rewritten;
 }
 
+// Physics rollback images and baked navigation maps depend on these exact implementations.
+const simulationPins = new Set(["@dimforge/rapier3d-deterministic", "navcat", "mathcat"]);
+
 export function rewriteDeps(
   deps: Readonly<Record<string, string>> | undefined,
   versionByName: ReadonlyMap<string, string>,
@@ -332,8 +335,7 @@ export function rewriteDeps(
     } else if (spec.startsWith("workspace:")) {
       throw new Error(`Unresolved workspace dependency "${name}": "${spec}"`);
     } else {
-      // The solver binary is part of the rollback image's layout identity.
-      out[name] = name === "@dimforge/rapier3d-deterministic" ? spec : rewriteExternalVersion(spec);
+      out[name] = simulationPins.has(name) ? spec : rewriteExternalVersion(spec);
     }
   }
   return out;

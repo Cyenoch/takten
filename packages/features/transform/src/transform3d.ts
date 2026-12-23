@@ -10,6 +10,8 @@ interface SpatialWorld {
   readonly planar: boolean;
   readonly presentation: boolean;
   readonly samples: Map<EntityId, Affine3D>;
+  readonly discontinuities: Map<EntityId, number>;
+  revision: number;
   epoch: number | undefined;
   restored: number;
   alpha: number;
@@ -27,6 +29,8 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
     presentation,
     planar: definitions.has(Transform2D.name),
     samples: new Map<EntityId, Affine3D>(),
+    discontinuities: new Map(),
+    revision: 0,
     epoch: app.timelineEpoch,
     restored: world.restoreCount,
     alpha: 1,
@@ -40,6 +44,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
   if (state.planar) checkPlanar.set(world, (entity) => assertPlanar(world, entity));
   world.onRemove(Transform3D, (w, entity) => {
     state.samples.clear();
+    state.discontinuities.delete(entity);
     w.remove(entity, GlobalTransform3D);
     w.remove(entity, PrevTransform3D);
   });
@@ -138,6 +143,17 @@ export function currentTransform3D(world: World, entity: EntityId): Affine3D {
   return compose(world, entity);
 }
 
+/**
+ * Presentation history token for this branch. Changes on explicit snaps and reparenting,
+ * even if several fixed steps run between displays. Pair with World.restoreCount on rewind.
+ */
+export function transform3DRevision(world: World, entity: EntityId): number {
+  const state = worlds.get(world);
+  if (!state) return 0;
+  if (!state.discontinuities.has(entity)) state.discontinuities.set(entity, ++state.revision);
+  return state.discontinuities.get(entity)!;
+}
+
 /** Sample local poses, then compose. A seek displays the restored step until the next fixed step. */
 export function sampleTransform3D(world: World, entity: EntityId, alpha: number): Affine3D {
   if (!world.has(entity, Transform3D)) invalid(entity, "missing Transform3D");
@@ -194,8 +210,10 @@ function planSubtree(world: World, root: EntityId, parent: Affine3D, local?: Pos
 }
 
 function publish(world: World, updates: Update[]): void {
-  worlds.get(world)?.samples.clear();
+  const state = worlds.get(world);
+  state?.samples.clear();
   for (const { entity, pose, global } of updates) {
+    if (state?.discontinuities.has(entity)) state.discontinuities.set(entity, ++state.revision);
     world.add(entity, Transform3D, pose);
     world.add(entity, GlobalTransform3D, global);
     const parent = spatialParent(world, world.getTarget(entity, ChildOf));
@@ -272,6 +290,7 @@ export function reparent3D(
 
 function propagation(world: World, presentation: boolean) {
   const all = world.query(Transform3D);
+  const changed = new Set<EntityId>();
   const stack: EntityId[] = [];
   const parents: EntityId[] = [];
   const current = world.columns(Transform3D);
@@ -292,7 +311,13 @@ function propagation(world: World, presentation: boolean) {
     current.qz[slot] = pose.qz;
     current.qw[slot] = pose.qw;
     affine3D.fromTRS(local, pose);
-    let snap = presentation || previous.parent[slot] !== parent || previous.snap[slot] === 1;
+    const reparented = previous.parent[slot] !== parent;
+    if (reparented || changed.has(parent)) {
+      changed.add(entity);
+      const state = worlds.get(world);
+      if (state?.discontinuities.has(entity)) state.discontinuities.set(entity, ++state.revision);
+    }
+    let snap = presentation || reparented || previous.snap[slot] === 1;
     if (!isNullEntity(parent)) {
       const parentSlot = world.slotOf(parent);
       for (const key of entries) above[key] = global[key][parentSlot]!;
@@ -316,6 +341,7 @@ function propagation(world: World, presentation: boolean) {
   };
 
   return () => {
+    changed.clear();
     all.each((entity) => {
       if (!isNullEntity(spatialParent(world, world.getTarget(entity, ChildOf)))) return;
       stack.push(entity);

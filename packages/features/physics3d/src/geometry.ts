@@ -1,8 +1,11 @@
 import { decodeUtf8, encodeUtf8, xxHash32Words } from "@takten/ecs";
 
 type Shape<F, I> = { readonly name: string } & (
-  | { readonly kind: "hull"; readonly vertices: F }
-  | { readonly kind: "trimesh"; readonly vertices: F; readonly indices: I }
+  | ({
+      readonly vertices: F;
+      /** Owning collision output, excluded from the physical fingerprint. */
+      readonly recipe?: string;
+    } & ({ readonly kind: "hull" } | { readonly kind: "trimesh"; readonly indices: I }))
   | {
       readonly kind: "heightfield";
       readonly rows: number;
@@ -103,7 +106,7 @@ function normalize(shape: GeometryInput3D): GeometryShape3D {
   if (vertices.length % 3 !== 0) invalid(name, "vertices must be XYZ triples");
   if (kind === "hull") {
     if (!hasVolume(vertices)) invalid(name, "hull vertices must enclose a nonzero volume");
-    return { name, kind, vertices };
+    return { name, kind, vertices, ...(shape.recipe && { recipe: shape.recipe }) };
   }
   const source = shape.indices;
   const indices = new Uint32Array(source.length);
@@ -124,7 +127,7 @@ function normalize(shape: GeometryInput3D): GeometryShape3D {
         invalid(name, `triangle ${Math.floor(i / 3)} has zero area`);
     }
   }
-  return { name, kind, vertices, indices };
+  return { name, kind, vertices, indices, ...(shape.recipe && { recipe: shape.recipe }) };
 }
 
 // Typed array elements cannot be frozen. Give a solver its own buffer when it creates a shape.
@@ -138,11 +141,12 @@ function freezeShape(shape: GeometryShape3D): GeometryShape3D {
       },
     });
   }
-  const { name, kind, vertices } = shape;
+  const { name, kind, vertices, recipe } = shape;
   if (kind === "hull")
     return Object.freeze({
       name,
       kind,
+      ...(recipe && { recipe }),
       get vertices() {
         return vertices.slice();
       },
@@ -151,6 +155,7 @@ function freezeShape(shape: GeometryShape3D): GeometryShape3D {
   return Object.freeze({
     name,
     kind,
+    ...(recipe && { recipe }),
     get vertices() {
       return vertices.slice();
     },

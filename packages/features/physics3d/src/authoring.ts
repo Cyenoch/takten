@@ -1,4 +1,5 @@
 import type { AnyDataComponentDef, ComponentSnapshot } from "@takten/ecs";
+import { affine3D, type Affine3D } from "@takten/math";
 import {
   componentFieldValue,
   encodeScalarValue,
@@ -11,6 +12,7 @@ import {
 } from "@takten/scene";
 import { Transform3D } from "@takten/transform";
 import { validateAssembly, type AssemblyEntity } from "./assembly";
+import { CharacterMotor3D } from "./motor";
 import { spatialSpawnValidator } from "./spawn";
 import {
   CharacterController3D,
@@ -54,11 +56,57 @@ function read<D extends AnyDataComponentDef>(
     if (
       scalar.kind === "enum" &&
       (typeof value !== "string" || !Object.hasOwn(scalar.values, value))
-    )
-      return undefined;
+    ) {
+      if (!scalar.deferred) return undefined;
+      // The resolver reports the unknown name. Retain the collider's mass and pose
+      // for independent assembly checks on this occurrence.
+      result[field] = scalar.values[scalar.default];
+      continue;
+    }
     result[field] = encodeScalarValue(scalar, value, () => 0);
   }
   return result as ComponentSnapshot<D["schema"]>;
+}
+
+export interface FixedOccurrence3D {
+  readonly id: string;
+  readonly body: string;
+  /** Complete shape-local to world transform, including the collider offset. */
+  readonly world: Affine3D;
+  readonly collider: ComponentSnapshot<typeof Collider3D.schema>;
+  readonly geometry?: GeometryCatalog3D["shapes"][number];
+}
+
+/** Consume validated, expanded scenes with the same defaults and layer masks as assembly. */
+export function fixedOccurrences3D(
+  entities: ReadonlyMap<string, ResolvedEntity>,
+  registry: ComponentRegistry,
+): FixedOccurrence3D[] {
+  const occurrences: FixedOccurrence3D[] = [];
+  for (const entity of entities.values()) {
+    const collider = read(registry, entity, Collider3D);
+    if (!collider || collider.sensor) continue;
+    const world = affine3D.fromTRS(affine3D.identity(), {
+      ...collider,
+      scaleX: 1,
+      scaleY: 1,
+      scaleZ: 1,
+    });
+    let body: string | undefined;
+    let current: ResolvedEntity | undefined = entity;
+    while (current) {
+      const rigid = read(registry, current, RigidBody3D);
+      if (rigid && rigid.type !== "fixed") break;
+      if (rigid) body = current.id;
+      const pose = read(registry, current, Transform3D);
+      if (pose) affine3D.multiply(world, affine3D.fromTRS(affine3D.identity(), pose), world);
+      current = current.parent === null ? undefined : entities.get(current.parent);
+    }
+    if (body === undefined) continue;
+    const geometry = registry.geometry3D?.shapes?.[collider.geometry];
+    occurrences.push({ id: entity.id, body, world, collider, ...(geometry && { geometry }) });
+  }
+  return occurrences;
 }
 
 const layers = { names: "physics3d", bits: true } as const;
@@ -85,6 +133,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
             Transform3D: read(registry, entity, Transform3D),
             RigidBody3D: read(registry, entity, RigidBody3D),
             Velocity3D: read(registry, entity, Velocity3D),
+            CharacterMotor3D: read(registry, entity, CharacterMotor3D),
             CharacterController3D: read(registry, entity, CharacterController3D),
             Collider3D: read(registry, entity, Collider3D),
             Joint3D: read(registry, entity, Joint3D),
@@ -104,6 +153,84 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
       [JointBodyB3D, { title: { en: "Joint body B", "zh-CN": "关节刚体 B" } }],
     ],
     components: [
+      [
+        CharacterMotor3D,
+        {
+          title: { "zh-CN": "3D 角色运动", en: "3D character motor" },
+          fields: {
+            acceleration: { unit: "m/s²", title: { "zh-CN": "加速度", en: "Acceleration" } },
+            braking: { unit: "m/s²", title: { "zh-CN": "制动减速度", en: "Braking deceleration" } },
+            gravityScale: { title: { "zh-CN": "重力倍率", en: "Gravity scale" } },
+            jumpSpeed: { unit: "m/s", title: { "zh-CN": "起跳速度", en: "Jump speed" } },
+            releaseSpeed: {
+              unit: "m/s",
+              title: { "zh-CN": "松开跳跃键后的上升限速", en: "Rise speed limit on release" },
+            },
+            bufferSteps: { title: { "zh-CN": "跳跃输入缓冲步数", en: "Jump buffer steps" } },
+            graceSteps: { title: { "zh-CN": "离地后允许起跳的步数", en: "Jump grace steps" } },
+            verticalLaunch: {
+              title: { "zh-CN": "起跳时清零水平速度", en: "Clear horizontal velocity on takeoff" },
+            },
+            heading: { angle: true, title: { "zh-CN": "朝向角", en: "Heading" } },
+            frozen: { title: { "zh-CN": "运动已冻结", en: "Motion frozen" } },
+            owner: { title: { "zh-CN": "控制者编号", en: "Controller ID" } },
+            generation: { title: { "zh-CN": "控制权代次", en: "Control generation" } },
+            intentStep: { title: { "zh-CN": "输入生效步号", en: "Input step" } },
+            desiredX: { unit: "m/s", title: { "zh-CN": "目标速度 X", en: "Target velocity X" } },
+            desiredZ: { unit: "m/s", title: { "zh-CN": "目标速度 Z", en: "Target velocity Z" } },
+            facing: { angle: true, title: { "zh-CN": "目标朝向角", en: "Target heading" } },
+            jumpHeld: { title: { "zh-CN": "按住跳跃键", en: "Jump held" } },
+            buffered: { title: { "zh-CN": "跳跃缓冲剩余步数", en: "Jump buffer steps left" } },
+            grace: { title: { "zh-CN": "离地起跳宽限剩余步数", en: "Jump grace steps left" } },
+            cut: { title: { "zh-CN": "已请求缩短跳跃", en: "Jump cut requested" } },
+            teleport: {
+              title: { "zh-CN": "传送时的速度处理", en: "Teleport velocity policy" },
+              enumTitles: {
+                none: { "zh-CN": "无传送", en: "No teleport" },
+                keep: { "zh-CN": "保留速度", en: "Keep velocity" },
+                clear: { "zh-CN": "清零速度", en: "Clear velocity" },
+              },
+            },
+            rootStep: { title: { "zh-CN": "根运动生效步号", en: "Root motion step" } },
+            rootX: { unit: "m", title: { "zh-CN": "根运动位移 X", en: "Root displacement X" } },
+            rootY: { unit: "m", title: { "zh-CN": "根运动位移 Y", en: "Root displacement Y" } },
+            rootZ: { unit: "m", title: { "zh-CN": "根运动位移 Z", en: "Root displacement Z" } },
+            rootYaw: { angle: true, title: { "zh-CN": "根运动偏航角增量", en: "Root yaw delta" } },
+            replacePlanar: {
+              title: { "zh-CN": "根运动替代平面移动", en: "Root motion replaces planar movement" },
+            },
+            vx: { unit: "m/s", title: { "zh-CN": "速度 X", en: "Velocity X" } },
+            vy: { unit: "m/s", title: { "zh-CN": "速度 Y", en: "Velocity Y" } },
+            vz: { unit: "m/s", title: { "zh-CN": "速度 Z", en: "Velocity Z" } },
+            step: { title: { "zh-CN": "运动解算步号", en: "Motion solve step" } },
+            phase: {
+              title: { "zh-CN": "运动阶段", en: "Movement phase" },
+              enumTitles: {
+                placement: { "zh-CN": "放置", en: "Placement" },
+                supported: { "zh-CN": "着地", en: "Grounded" },
+                rising: { "zh-CN": "上升", en: "Rising" },
+                falling: { "zh-CN": "下落", en: "Falling" },
+              },
+            },
+            takeoff: { title: { "zh-CN": "本步起跳", en: "Took off this step" } },
+            landed: { title: { "zh-CN": "本步落地", en: "Landed this step" } },
+            support: { title: { "zh-CN": "支撑实体", en: "Supporting entity" } },
+            relativeVx: {
+              unit: "m/s",
+              title: { "zh-CN": "相对速度 X", en: "Relative velocity X" },
+            },
+            relativeVy: {
+              unit: "m/s",
+              title: { "zh-CN": "相对速度 Y", en: "Relative velocity Y" },
+            },
+            relativeVz: {
+              unit: "m/s",
+              title: { "zh-CN": "相对速度 Z", en: "Relative velocity Z" },
+            },
+            gait: { unit: "m/s", title: { "zh-CN": "相对平面速率", en: "Relative planar speed" } },
+          },
+        },
+      ],
       [
         RigidBody3D,
         {
@@ -176,6 +303,7 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
             geometry: {
               title: { "zh-CN": "几何体" },
               enum: { "": -1, ...Object.fromEntries(names.map((name, index) => [name, index])) },
+              deferred: true,
               enumTitles: { "": { en: "None", "zh-CN": "无" } },
               onlyFor: { field: "shape", values: ["hull", "trimesh", "heightfield"] },
             },

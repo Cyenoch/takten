@@ -66,7 +66,7 @@ export function controls(app: App, input: PlatformInput) {
         if (key >= 0) select(key + 1);
       } else if (event.type === "pointerdown" && event.buttons & 1) {
         const { x, y } = event;
-        const view = viewAt(render.views, x, y, 0);
+        const view = viewAt(render.displayedViews, x, y, 0);
         if (view?.kind === "3d" && render.spatial.kind === "rendered") {
           select(render.spatial.pick(view, x, y));
         }

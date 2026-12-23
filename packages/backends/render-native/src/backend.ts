@@ -1669,6 +1669,7 @@ export class NativeRender extends RenderBase {
 
     const rc = batch.submitTo(this.bindings, this.hostPtr, clearR, clearG, clearB, 1);
     if (rc === 0) {
+      this.publishCanvas();
       this.pendingOffscreenPasses.length = 0;
     } else if (rc === 1) {
       this.options.onQuit?.();
@@ -1722,6 +1723,7 @@ export class NativeRender extends RenderBase {
     this.frameScreenItems.length = 0;
     this.drawnPartsCache.length = 0;
     this.disposed = true;
+    this.clearSamples();
     this.disposing = false;
   }
 }

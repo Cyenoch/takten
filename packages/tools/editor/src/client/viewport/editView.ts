@@ -30,7 +30,7 @@ import type { EditorService } from "../editor";
 import { createPlatform } from "../platform";
 import { liveDocument } from "../play/live";
 import { NO_VALUES, poseValues, withPose, type Pose } from "../pose";
-import { documents, updateProjectDocuments } from "../projectDocuments";
+import { collisionOptions, prepareEditDocuments } from "../projectDocuments";
 import { closeEditorScope, openScopedEditor, runEditorPromise } from "../runtime";
 import { Store } from "../store";
 import { entityViewFlags } from "../tree";
@@ -224,6 +224,17 @@ export class EditView implements Viewport {
   private watchingAssets = false;
   private stopStores: (() => void)[] = [];
   private _overlay: ((debug: DebugDraw) => void) | null = null;
+  private collisionPreview?: (debug: DebugDraw) => void;
+
+  reviewCollision(draw: (debug: DebugDraw) => void) {
+    this.collisionPreview = draw;
+    this.markDirty(false);
+    return () => {
+      if (this.collisionPreview !== draw) return;
+      delete this.collisionPreview;
+      this.markDirty(false);
+    };
+  }
   private entityToDocId = new Map<EntityId, string>();
   /** Corners, in the world, of what the game's own camera shows: where its screen layers are drawn. */
   private gameFrame: readonly Vec2[] = [];
@@ -266,7 +277,7 @@ export class EditView implements Viewport {
 
   static async open(options: EditViewOptions): Promise<EditView> {
     const { editor, container, log } = options;
-    const { project, registry, connection } = editor;
+    const { project, connection } = editor;
     return openScopedEditor((scope) =>
       Effect.gen(function* () {
         let view: EditView | undefined;
@@ -303,9 +314,21 @@ export class EditView implements Viewport {
         if (openingHidden) yield* SubscriptionRef.set(platform.hidden, false);
         let dataFiles!: AppDataFiles;
         const liveTablesPlugin = createEditorLiveTablesPlugin(editor);
+        const { registry } = editor;
+        const compiled = prepareEditDocuments(editor, connection.state.documents);
+        // A hidden viewport can restart while Play owns the published project documents.
+        if (!editor.running.state.resolved) compiled.publish();
+        const { documents, navigation3D } = compiled;
         const builder = yield* project.game
-          .configure({ defaultPlugins: [assetsPlugin, liveTablesPlugin] }, {})
+          .configure(
+            {
+              ...collisionOptions(project, registry),
+              defaultPlugins: [assetsPlugin, liveTablesPlugin],
+            },
+            navigation3D ? { navigation3D } : {},
+          )
           .pipe(Effect.provideService(Platform, platform));
+        compiled.validateBuilder(builder);
         if (!builder.has("tables")) {
           if (!builder.has("assets")) builder.use(assetsPlugin);
           builder.use(liveTablesPlugin);
@@ -337,7 +360,6 @@ export class EditView implements Viewport {
           Effect.provideService(Platform, platform),
         );
         // What the game gets ready may be the scenes it can switch to. None of them is entered here.
-        updateProjectDocuments(editor, connection.state.documents);
         provideScenes(
           app,
           Object.values(documents).filter(({ file }) => documentKind(file) === "scene"),
@@ -1132,6 +1154,7 @@ export class EditView implements Viewport {
       hoveringHandle,
     });
     for (const interaction of interactions) interaction.draw?.(debug);
+    this.collisionPreview?.(debug);
     this.overlay?.(debug);
     this.placeValues();
     this.syncEmptyHint();

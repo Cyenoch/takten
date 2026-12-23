@@ -180,6 +180,29 @@ For example, use `{"kind":"overlap","shape":{"shape":"sphere","radius":0.5},"pos
 
 Read `source`, `snapshot` and `revision` with each page. Runtime results include the selected `step`, World `hash`, committed physics `stepIndex` and full numeric entity lifetimes. A successful miss has zero rows. Missing physics, a request before the first commit and a budget overrun each report a distinct error. Requests allow 3,600 simulation steps from the starting boundary, 60 seconds and 128 KiB per response. Pass `nextCursor` as `--cursor` or MCP `cursor` with the same query and `limit` (default 50, maximum 100). Restoring or replacing a live run invalidates its cursors. Recorded cursors also bind the artifact, checkpoint, state and executing build. Compare `baseline` (the recorder) with `build` (the running game). The `observed` range includes the visited steps. A different code or content hash makes `verified` null even if the observed state hash matches.
 
+### Inspecting 3D navigation
+
+Use `takten query navigation3d.inspect [dir]` or pass the same `query` object to MCP `navigation3d.inspect`. The default `map` query reads the baked surface of the selected project snapshot. Select a scene with `--scene` or name a map with `query.map` when several match. Read `profile` for the agent's clearance, `digest` for the baked map and `revision` for the project.
+
+```sh
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --limit 5 --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --query '{"kind":"locate","map":"patrol","endpoint":{"point":[8,4,0],"horizontal":0.4,"vertical":0.2}}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --query '{"kind":"route","from":{"point":[8,4,0],"horizontal":0.4,"vertical":0.2},"to":{"point":[1.5,0.7,0],"horizontal":0.3,"vertical":0.2},"partial":true}' --json
+bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d --step 3 --query '{"kind":"map"}' --json
+```
+
+| Query kind | Result                                                                                                                                                                                                                                                                                                                     |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `map`      | Polygon vertices, floor keys, area costs and directed links with their actions and open state. An optional `floor` includes links touching that floor.                                                                                                                                                                     |
+| `locate`   | Projection of `endpoint`. Supply a world point `[x,y,z]`, horizontal and vertical tolerances in metres, and an optional `floor` to resolve ambiguity.                                                                                                                                                                      |
+| `route`    | Both projected endpoints, route status and ordered polygon and waypoint rows. Set `partial: true` to see the reachable endpoint of a disconnected path. Each waypoint's `crossing` refers to the link's `index`. An optional `budget` allows 1–4,096 expansions. Exhaustion returns `capacity` with the limiting resource. |
+| `agents`   | Active agents with their full numeric lifetimes, goals, corridors, next corners, traversal actions, requested and solved XZ velocity, and available senses.                                                                                                                                                                |
+| `senses`   | Active observers, including those without a navigation agent. Read `sampled` for the last completed sight check and `pending` and `deferred` for unfinished checks. `evidence` identifies the last remembered source (`sight`, `noise` or `none`), alongside `blocker`, `target` and `lastStep`.                           |
+
+For `agents` or `senses`, select a simulation with `--step`, a recording with `--recording` and `--step`, or a live MCP `run`. Filter either query by `lifetime`. In the harbor, call `run_start`, then `run_frames` with `{"run":"run-1","frames":6,"keys":{"KeyP":true}}`, substituting the returned handle. Read `navigation3d.inspect` with `{"run":"run-1","query":{"kind":"agents"}}` to see the 32 workers. Runtime results include the current `step`, `hash`, link `mapRevision`, navigation `limits` and `stats`. The agent and observer pages also report `perception` usage and limits when installed.
+
+Use `--expected-revision` to pin the project. Pass `nextCursor` as `--cursor` or MCP `cursor` with the same source, revision, state, query and limit. Restoring a live run invalidates its cursors. The default page has up to 50 rows, with a maximum of 100. Each request allows 3,600 simulated steps, 60 seconds and 128 KiB of output.
+
 ### Read-only replay inspection
 
 `takten replay-inspect <file> [dir] [--source disk|session] [--expected-revision revision] [--query JSON] [--json]` opens a private project snapshot, answers one query and releases it. The default operation is `open`. The file can be an Editor export, a binary recording or a problem report. Step K means the boundary after K completed inputs, including overrides at K.
@@ -194,6 +217,7 @@ For MCP, call `replay_open` with `{file, source?, expectedRevision?}` using a pr
 | `{"op":"events","from":0,"to":40,"kinds":["transition","edit","fault"]}`                                          | Ordered events with requested steps and navigation targets. Omit `kinds` to include inputs, services and mismatches too.     |
 | `{"op":"history","from":0,"to":40,"entity":{"slot":1,"at":12},"fields":["Transform2D.x"]}`                        | Presence, creation, field changes and destruction of the lifetime occupying slot 1 at step 12                                |
 | `{"op":"motion.layers","step":3,"query":{"model":"owl.voxel"}}`                                                   | Game World contributions, selectors, times and weights at step 3, with 16 rows per page by default                           |
+| `{"op":"navigation3d.inspect","step":3,"query":{"kind":"agents"}}`                                                | Recorded navigation and perception evidence at step 3                                                                        |
 | `{"op":"verify","mode":"exact"}`                                                                                  | Match build identity, replay every retained input and check the recorded outcome                                             |
 | `{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"player","field":"Transform2D.x","equals":0}}` | Check the selected build against an explicit scalar expectation                                                              |
 

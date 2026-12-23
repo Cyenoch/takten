@@ -1,4 +1,5 @@
 export * from "./detMath";
+export * from "./locomotion";
 export { createRng } from "./rng";
 export * as v2 from "./vec2";
 export type { Vec2 } from "./vec2";

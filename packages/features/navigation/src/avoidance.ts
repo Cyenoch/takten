@@ -49,7 +49,7 @@ interface Body {
   yields: boolean;
 }
 
-interface AgentBody extends Body {
+export interface AgentBody extends Body {
   mask: number;
   distance: number;
   horizon: number;
@@ -127,22 +127,8 @@ export class Avoidance {
   private readonly head = new Map<number, number>();
   private readonly next: number[] = [];
   private size = 1;
-  private readonly near: { body: Body; distance: number }[] = [];
-  // Allowed velocities are to the left of each line through (px, py) along (dx, dy).
-  private readonly px = new Float64Array(MAX_LINES + MAX_WALLS);
-  private readonly py = new Float64Array(MAX_LINES + MAX_WALLS);
-  private readonly dx = new Float64Array(MAX_LINES + MAX_WALLS);
-  private readonly dy = new Float64Array(MAX_LINES + MAX_WALLS);
-  private lines = 0;
-  /** The first lines are walls, which must not be broken. */
-  private walls = 0;
-  private readonly hit: TraceHit = { fraction: 1, nx: 0, ny: 0 };
-  private readonly line = {
-    px: new Float64Array(MAX_LINES + MAX_WALLS),
-    py: new Float64Array(MAX_LINES + MAX_WALLS),
-    dx: new Float64Array(MAX_LINES + MAX_WALLS),
-    dy: new Float64Array(MAX_LINES + MAX_WALLS),
-  };
+  private readonly velocities = new AvoidanceVelocities();
+  private readonly near = this.velocities.near;
 
   constructor(
     private readonly world: World,
@@ -294,6 +280,82 @@ export class Avoidance {
     const self = this.byEntity.get(e);
     if (self === undefined) return false;
     this.findNear(self);
+    return this.velocities.solve(self, vx, vy, speed, dt, meetsWall, out);
+  }
+
+  eachLine(visit: (px: number, py: number, dx: number, dy: number) => void) {
+    this.velocities.eachLine(visit);
+  }
+
+  /** Agents in the squares around a point, with the distance between the centres. */
+  private eachNear({ x, y }: Vec2, visit: (body: AgentBody, gap: number) => void): void {
+    const col = Math.floor(x / this.size);
+    const row = Math.floor(y / this.size);
+    for (let r = row - 1; r <= row + 1; r++) {
+      for (let c = col - 1; c <= col + 1; c++) {
+        let i = this.head.get(this.square(c, r)) ?? -1;
+        for (; i >= 0; i = this.next[i] as number) {
+          const b = this.bodies[i] as AgentBody;
+          visit(b, detHypot(b.x - x, b.y - y));
+        }
+      }
+    }
+  }
+
+  /** The closest bodies within `distance`; of equals, the one with the lower id. */
+  private findNear({ entity: e, x, y, distance, mask, maxNeighbors: limit }: AgentBody): void {
+    const { near } = this;
+    near.length = 0;
+    const add = (body: Body, gap: number) => {
+      if (body.entity === e || (body.layers & mask) === 0 || gap > distance) return;
+      let i = near.length;
+      if (i === limit) {
+        const last = near[i - 1];
+        if (last === undefined || !isCloser(body, gap, last)) return;
+        near.pop();
+        i--;
+      }
+      while (i > 0 && isCloser(body, gap, near[i - 1] as (typeof near)[number])) i--;
+      near.splice(i, 0, { body, distance: gap });
+    };
+    this.eachNear({ x, y }, add);
+    for (const o of this.obstacles) {
+      if (o.outline.length > 0) {
+        // The closest point of the outline stands for all of it.
+        if (!closestOnOutline(o.outline, x, y, o)) continue;
+      }
+      add(o, Math.max(0, detHypot(o.x - x, o.y - y) - o.radius));
+    }
+  }
+}
+
+export class AvoidanceVelocities {
+  readonly near: { body: Body; distance: number }[] = [];
+  // Allowed velocities are to the left of each line through (px, py) along (dx, dy).
+  private readonly px = new Float64Array(MAX_LINES + MAX_WALLS);
+  private readonly py = new Float64Array(MAX_LINES + MAX_WALLS);
+  private readonly dx = new Float64Array(MAX_LINES + MAX_WALLS);
+  private readonly dy = new Float64Array(MAX_LINES + MAX_WALLS);
+  private lines = 0;
+  /** The first lines are walls, which must not be broken. */
+  private walls = 0;
+  private readonly hit: TraceHit = { fraction: 1, nx: 0, ny: 0 };
+  private readonly line = {
+    px: new Float64Array(MAX_LINES + MAX_WALLS),
+    py: new Float64Array(MAX_LINES + MAX_WALLS),
+    dx: new Float64Array(MAX_LINES + MAX_WALLS),
+    dy: new Float64Array(MAX_LINES + MAX_WALLS),
+  };
+
+  solve(
+    self: AgentBody,
+    vx: number,
+    vy: number,
+    speed: number,
+    dt: number,
+    meetsWall: (vx: number, vy: number, hit: TraceHit) => boolean,
+    out: Vec2,
+  ): boolean {
     this.forbidAll(self, dt, false);
     let free = true;
     for (let i = 0; free && i < this.lines; i++) free = !this.breaks(i, vx, vy);
@@ -370,53 +432,12 @@ export class Avoidance {
     }
   }
 
-  /** Agents in the squares around a point, with the distance between the centres. */
-  private eachNear({ x, y }: Vec2, visit: (body: AgentBody, gap: number) => void): void {
-    const col = Math.floor(x / this.size);
-    const row = Math.floor(y / this.size);
-    for (let r = row - 1; r <= row + 1; r++) {
-      for (let c = col - 1; c <= col + 1; c++) {
-        let i = this.head.get(this.square(c, r)) ?? -1;
-        for (; i >= 0; i = this.next[i] as number) {
-          const b = this.bodies[i] as AgentBody;
-          visit(b, detHypot(b.x - x, b.y - y));
-        }
-      }
-    }
-  }
-
   /** Whether a velocity is on the forbidden side of a line. */
   private breaks(i: number, vx: number, vy: number): boolean {
     const { px, py, dx, dy } = this;
     const x = (px[i] as number) - vx;
     const y = (py[i] as number) - vy;
     return (dx[i] as number) * y - (dy[i] as number) * x > 0;
-  }
-
-  /** The closest bodies within `distance`; of equals, the one with the lower id. */
-  private findNear({ entity: e, x, y, distance, mask, maxNeighbors: limit }: AgentBody): void {
-    const { near } = this;
-    near.length = 0;
-    const add = (body: Body, gap: number) => {
-      if (body.entity === e || (body.layers & mask) === 0 || gap > distance) return;
-      let i = near.length;
-      if (i === limit) {
-        const last = near[i - 1];
-        if (last === undefined || !isCloser(body, gap, last)) return;
-        near.pop();
-        i--;
-      }
-      while (i > 0 && isCloser(body, gap, near[i - 1] as (typeof near)[number])) i--;
-      near.splice(i, 0, { body, distance: gap });
-    };
-    this.eachNear({ x, y }, add);
-    for (const o of this.obstacles) {
-      if (o.outline.length > 0) {
-        // The closest point of the outline stands for all of it.
-        if (!closestOnOutline(o.outline, x, y, o)) continue;
-      }
-      add(o, Math.max(0, detHypot(o.x - x, o.y - y) - o.radius));
-    }
   }
 
   private forbid(self: AgentBody, other: Body, share: number, dt: number): void {

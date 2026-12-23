@@ -128,6 +128,28 @@ test("a Tiled map becomes documents with the paths of the game, and keeps the ed
   expect((await game.set()).areas).toMatchObject(areas);
 });
 
+test("offline imports read nested map sources and preserve edits in their matching assets folder", async () => {
+  const from = ".sources/maps";
+  const source = `${from}/one.tmj`;
+  const game = await project("nested-maps", { [source]: tiled([1, 2]) }, { from: `./${from}/` });
+  await game.generate();
+  const map = game.asset(`${from}/one.tilemap.json`);
+  const edited = await map.json();
+  edited.layers[0].zIndex = 4;
+  const before = JSON.stringify(edited);
+  await Bun.write(map, before);
+  await game.save(source, tiled([2, 3], { layer: "other" }));
+  const refused: string[] = [];
+  const session = await Effect.runPromise(
+    openSession(game.host, {
+      onRefused: (problems) => refused.push(...problems.map((p) => p.message)),
+    }),
+  );
+  session.close();
+  expect(refused.join("\n")).toContain('layer "ground"');
+  expect(await map.text()).toBe(before);
+});
+
 test("the editor does not rename or delete files that the next import would bring back, until the map names another image", async () => {
   const files = {
     "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";

@@ -12,6 +12,7 @@ import {
   isDataFile,
   parseText,
   serializeContent,
+  validatedRegistry,
   type DocumentsContext,
 } from "./types";
 
@@ -170,6 +171,7 @@ export function inspectionSession(
     if (isDataFile(ctx.authoring, file)) data.set(file, content as DataRoot);
     else documents.set(file, content as SourceDocument);
   }
+  validatedRegistry(ctx.authoring, data);
   const session = new EditSession({
     registry: ctx.authoring.registry,
     commands: ctx.authoring.commands,

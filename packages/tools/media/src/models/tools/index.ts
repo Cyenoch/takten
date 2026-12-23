@@ -1,6 +1,12 @@
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
-import { AssetsServiceKey, loadAuthoring, scanAssets, type LoadedAuthoring } from "@takten/build";
+import {
+  AssetsServiceKey,
+  BuildServiceKey,
+  loadAuthoring,
+  scanAssets,
+  type LoadedAuthoring,
+} from "@takten/build";
 import { voxelKind } from "@takten/voxel/authoring";
 import { openSession, type LiveSession } from "@takten/session";
 import { sha256Hex, type ToolHost } from "@takten/tools-host";
@@ -109,6 +115,11 @@ export const runModelTool = Effect.fn("Models.run")(
       { interruptible: true },
     );
     const { client } = session;
+    const authoring = session.authoring ?? options.liveAuthoring;
+    const modules =
+      !authoring && !request.name.startsWith("voxel.")
+        ? yield* (yield* host.service(BuildServiceKey)).generateModules(undefined, "isolated")
+        : undefined;
     return yield* Effect.tryPromise({
       try: async (signal): Promise<Report> => {
         const { expectedRevision } = request.args;
@@ -117,6 +128,22 @@ export const runModelTool = Effect.fn("Models.run")(
           ...(expectedRevision && { expectedRevision }),
         });
         const { revision, source } = snapshot;
+        if (
+          request.name === "collision.inspect" ||
+          request.name === "collision.preview" ||
+          request.name === "collision.accept"
+        ) {
+          const { collisionReport } = await import("../../collision/report");
+          return collisionReport(
+            project,
+            client,
+            snapshot,
+            request,
+            authoring ?? (await loadAuthoring(project, modules)),
+            signal,
+            !!options.liveAuthoring,
+          );
+        }
         const { catalog, assetsFolder } = client.state;
         const registered = session.live ? "session" : assets.kinds(project).has("model3d");
         const domain = request.name.startsWith("voxel.") ? "voxel" : "motion";
@@ -150,7 +177,7 @@ export const runModelTool = Effect.fn("Models.run")(
               ).motionReport(
                 selection,
                 request,
-                session.authoring ?? options.liveAuthoring ?? (await loadAuthoring(project)),
+                authoring ?? (await loadAuthoring(project, modules)),
               );
         const result = {
           ...identity(selection),

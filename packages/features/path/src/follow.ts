@@ -11,6 +11,7 @@ import {
 import type { DataFiles } from "@takten/assets";
 import type { App, Plugin } from "@takten/core";
 import { detAtan2, sampleCurve2d, type Curve2d, type CurveSample } from "@takten/math";
+import type { DriveSampler2D } from "@takten/physics2d";
 import { Transform2D } from "@takten/transform";
 
 import { providePaths } from "./layer";
@@ -43,7 +44,25 @@ export const PathFollow = defineComponent("PathFollow", {
   easeDistance: f64(0),
   /** Steps it still stands at a marker. Set it to 0 to go on at once. */
   waiting: u32(0),
+  /** Step of the most recent simulation sample. */
+  sampleStep: f64(-1),
+  /** Length at the last sample, before any edits between steps. */
+  sampleLength: f64(0),
+  /** This step wrapped an open loop or clamped a stopped follower after the loop shrank. */
+  crossedGap: bool(false),
 });
+
+/** Supply as physics2dPlugin's drives.path. The ordinary path update owns all clock and marker work. */
+export const pathDrive2D: DriveSampler2D = (app, platform, driver) => {
+  if (!app.components.has(PathFollow.name) || !app.world.has(driver, PathFollow)) return "release";
+  const follower = app.world.get(driver, PathFollow);
+  if (app.get(Paths).isRemoved(follower.path)) return "release";
+  if (follower.sampleStep !== app.stepIndex)
+    throw new Error(
+      `[path] platform ${platform} needs PathFollow on driver ${driver} before path.follow`,
+    );
+  return follower.crossedGap ? "place" : "move";
+};
 
 /**
  * A follower arrived at an end of its path: once when it stops there, on every round or turn otherwise. Sent in `update`; systems `peek` it later in the step, presentation uses `app.onceEvent`.
@@ -158,7 +177,9 @@ export function pathPlugin(options: { readonly files?: DataFiles } = {}): Plugin
               offsets[i] = f.offset;
               continue;
             }
-            moveFollower(curve, places, f, dt, report);
+            f.crossedGap = moveFollower(curve, places, f, dt, report);
+            f.sampleLength = curve.length;
+            f.sampleStep = app.stepIndex;
             place(curve, f, t);
             entities[i] = follower;
             distances[i] = f.distance;

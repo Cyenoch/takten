@@ -97,6 +97,7 @@ export class GridDevice implements NavigationDevice {
   private maps = 0;
   /** For queries, and for agents, so that these do not disturb a search that is not finished. */
   private readonly querySearch: GridSearch;
+  private readonly independent = new WeakMap<object, GridSearch>();
   private readonly agentSearch: GridSearch;
   private readonly repairList: OpenList;
   private readonly cells: number[] = [];
@@ -494,8 +495,14 @@ export class GridDevice implements NavigationDevice {
     y1: number,
     options: Required<NavPathOptions>,
     out: PathBuffer,
+    workspace?: object,
   ): PathSearch {
-    return this.pathSearch(this.agentSearch, x0, y0, x1, y1, options, out);
+    let search = workspace ? this.independent.get(workspace) : this.agentSearch;
+    if (!search) {
+      search = new GridSearch(this.grid.cells.length);
+      this.independent.set(workspace!, search);
+    }
+    return this.pathSearch(search, x0, y0, x1, y1, options, out);
   }
 
   private pathSearch(
@@ -509,7 +516,16 @@ export class GridDevice implements NavigationDevice {
   ): PathSearch {
     const { layers, radius, partial } = options;
     const view = this.viewFor(layers, radius);
-    const none: PathSearch = { nodes: 0, lost: false, advance: () => false };
+    const { maps } = this;
+    const generation = ++search.generation;
+    const isLost = () => maps !== this.maps || generation !== search.generation;
+    const none: PathSearch = {
+      nodes: 0,
+      get lost() {
+        return isLost();
+      },
+      advance: () => false,
+    };
     const start: Vec2 = { x: 0, y: 0 };
     const end: Vec2 = { x: 0, y: 0 };
     if (!this.closest(x0, y0, layers, radius, start)) return none;
@@ -529,8 +545,6 @@ export class GridDevice implements NavigationDevice {
       diagonals: "clear",
       maxCost,
     });
-    const { maps } = this;
-    const isLost = () => maps !== this.maps;
     return {
       get nodes() {
         return search.nodes;

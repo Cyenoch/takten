@@ -1,7 +1,9 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Assets, assetsPlugin, createAssets } from "@takten/assets";
 import { buildApp, createApp } from "@takten/core";
-import { runTest } from "@takten/core/testing";
+import { buildTestApp, runTest } from "@takten/core/testing";
+import { AudioMixer, AudioSource2D, audioPlugin } from "@takten/audio";
+import { addTransform, transformPlugin } from "@takten/transform";
 import type { BusId, SoundLevels, VoiceId, VoiceStart } from "@takten/audio";
 import { downloadError } from "@takten/platform";
 import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
@@ -75,6 +77,132 @@ test("before the first gesture one-shots are dropped and loops wait; a gesture u
       expect(ended).toEqual([voice(1), voice(3)]);
     }),
   );
+});
+
+async function pausedSource() {
+  const ctx = new FakeContext();
+  const gestures = new EventTarget();
+  // Browser control messages run in order. The public state changes on completion.
+  let pending = Promise.resolve(undefined);
+  const change = (state: string) => {
+    pending = pending.then(() => {
+      ctx.state = state;
+      return undefined;
+    });
+    return pending;
+  };
+  const resume = spyOn(ctx, "resume").mockImplementation(() => change("running"));
+  spyOn(ctx, "suspend").mockImplementation(() => change("suspended"));
+  const backend = webAudio({
+    createContext: () => ctx as unknown as AudioContext,
+    loadBytes: () => Effect.succeed(new Uint8Array(0)),
+    gestures,
+    page: Object.assign(new EventTarget(), { hidden: false }),
+  });
+  const app = buildTestApp(
+    createApp().use(assetsPlugin).use(transformPlugin).use(audioPlugin({ backend })),
+  );
+  const assets = app.get(Assets);
+  const sound = assets.asset("sound", "hit.mp3");
+  const entity = app.world.spawn();
+  addTransform(app.world, entity);
+  app.world.add(entity, AudioSource2D, { sound, loop: false });
+  await Effect.runPromise(assets.whenLoaded());
+  app.setExecutionPhase("paused_idle");
+  app.frame(0);
+  gestures.dispatchEvent(new Event("pointerdown"));
+  await pending;
+  const mixer = app.get(AudioMixer);
+  return {
+    app,
+    ctx,
+    resume,
+    mixer,
+    sound,
+    audition: (ended: () => void) => mixer.audition(entity, "2d", "game", ended),
+    settle: async () => await pending,
+    dispose: () => Effect.runPromise(Scope.close(app.scope!, Exit.void)),
+  };
+}
+
+test("successive paused one-shots wait for Web Audio, while locked gameplay cues are dropped", async () => {
+  const { ctx, mixer, sound, audition, settle, dispose } = await pausedSource();
+  try {
+    let ended = 0;
+    for (let count = 1; count <= 2; count++) {
+      const stop = audition(() => ended++);
+      expect(stop).toBeFunction();
+      expect(ctx.sources).toHaveLength(count - 1);
+      if (count === 1) expect(mixer.isPlaying(mixer.play(sound))).toBe(false);
+      await settle();
+      expect(ctx.state).toBe("running");
+      expect(ctx.sources).toHaveLength(count);
+      ctx.sources.at(-1)!.onended!();
+      expect(ended).toBe(count);
+    }
+    await settle();
+    expect(ctx.state).toBe("suspended");
+  } finally {
+    await dispose();
+  }
+});
+
+test("only the current paused audition can start after an async resume", async () => {
+  const { app, ctx, audition, settle, dispose } = await pausedSource();
+  const ended: string[] = [];
+  const begin = (name: string) => audition(() => ended.push(name))!;
+  try {
+    begin("stop")();
+    const replaced = begin("selection");
+    begin("current");
+    replaced();
+    await settle();
+    expect(ctx.sources).toHaveLength(1);
+    expect(ended).toEqual(["stop", "selection"]);
+    ctx.sources[0]!.onended!();
+
+    begin("seek");
+    app.notifyTimelineSeek(0);
+    app.frame(0);
+    begin("play");
+    app.setExecutionPhase("playing");
+    await settle();
+    expect(ctx.sources).toHaveLength(1);
+    expect(ended).toEqual(["stop", "selection", "current", "seek", "play"]);
+
+    app.setExecutionPhase("paused_idle");
+    app.frame(0);
+    begin("dispose");
+  } finally {
+    await dispose();
+  }
+  await settle();
+  expect(ended.at(-1)).toBe("dispose");
+  expect(ctx.sources).toHaveLength(1);
+});
+
+test("a failed resume ends the pending audition and allows another attempt", async () => {
+  const { ctx, resume, audition, settle, dispose } = await pausedSource();
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    resume.mockRejectedValueOnce(new Error("output unavailable"));
+    const ended = Promise.withResolvers<void>();
+    const stop = audition(ended.resolve);
+    expect(stop).toBeFunction();
+    await ended.promise;
+    expect(log.mock.calls[0]?.[0]).toMatch(/AudioContext could not change state/);
+    expect(ctx.sources).toHaveLength(0);
+    const next = audition(() => {});
+    stop!();
+    await settle();
+    expect(ctx.sources).toHaveLength(1);
+    next!();
+    await settle();
+    expect(ctx.state).toBe("suspended");
+  } finally {
+    log.mockRestore();
+    await dispose();
+  }
 });
 
 test("a trimmed sound plays just its piece of the file", async () => {
@@ -177,6 +305,41 @@ test("hiding the page suspends; showing it resumes only what a gesture had unloc
       expect(ctx.state).toBe("running");
     }),
   );
+});
+
+test("a hidden page freezes a following loop even when the app still receives frames", async () => {
+  const ctx = new FakeContext();
+  ctx.state = "running";
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const backend = webAudio({
+    createContext: () => ctx as unknown as AudioContext,
+    loadBytes: () => Effect.succeed(new Uint8Array(0)),
+    gestures: new EventTarget(),
+    page,
+  });
+  const app = buildTestApp(
+    createApp().use(assetsPlugin).use(transformPlugin).use(audioPlugin({ backend })),
+  );
+  try {
+    const mixer = app.get(AudioMixer);
+    const sound = app.get(Assets).asset("sound", "wind.mp3");
+    const motor = app.world.spawn();
+    addTransform(app.world, motor);
+    app.world.add(motor, AudioSource2D, { sound });
+    app.frame(0);
+    app.frame(0.25);
+    page.hidden = true;
+    page.dispatchEvent(new Event("visibilitychange"));
+    app.frame(1);
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    await Effect.runPromise(app.get(Assets).whenLoaded());
+    expect(ctx.sources.map((source) => source.played?.from)).toEqual([0.25]);
+    app.frame(0.25);
+    expect(mixer.inspectSources()[0]?.offset).toBe(0.5);
+  } finally {
+    await Effect.runPromise(Scope.close(app.scope!, Exit.void));
+  }
 });
 
 test("without a network a loop and music wait for their files, and a one-shot is dropped", async () => {
@@ -430,22 +593,81 @@ describe("Effects", () => {
     );
   });
 
-  test("a replaced context brings back loops with their latest volume and ends one-shots", async () => {
+  test("a new graph preloads cached sounds without starting voices ahead of the mixer", async () => {
     await runTest(
       Effect.gen(function* () {
-        const { effects, ended, start } = yield* setupEffects();
+        const { effects, start } = yield* setupEffects();
         start(1, "a", true);
         start(2, "b");
-        effects.setVoice(voice(1), { volume: 0.25, pitch: 1, pan: 0 }, 0);
         const next = new FakeContext();
         next.state = "running";
         effects.replaceContext(next as unknown as AudioContext);
-        expect(ended).toEqual([voice(2)]);
         yield* settle;
         expect(next.decodes).toBe(3);
-        expect(next.sources.map((s) => s.loop)).toEqual([true]);
+        expect(next.sources).toHaveLength(0);
         start(3, "c");
-        expect(next.sources).toHaveLength(2);
+        expect(next.sources).toHaveLength(1);
+      }),
+    );
+  });
+
+  test("a late loop and a replacement decode seek inside the playable span and ignore stale ends", async () => {
+    await runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const first = new FakeContext();
+        first.duration = 4.5;
+        const ended: VoiceId[] = [];
+        let position = 0;
+        const effects = yield* Effects.make({
+          name: "test",
+          context: first as unknown as AudioContext,
+          assets,
+          host: {
+            busParents: BUS_PARENTS,
+            levels: { motor: { gain: 1, duration: 4, delay: 0.25 } },
+            voiceEnded: (id) => ended.push(id),
+            loopPosition: (_, duration) => position % duration,
+          },
+          loadBytes: () => Effect.succeed(new Uint8Array(0)),
+          now: () => 0,
+        });
+        const sound = assets.asset("sound", "motor");
+        const start = () =>
+          effects.startVoice(voice(1), {
+            sound,
+            path: "motor",
+            bus: 2 as BusId,
+            loop: true,
+            from: 0,
+            duration: undefined,
+            volume: 1,
+            pitch: 1,
+            pan: 1,
+          });
+        start();
+        position = 3;
+        yield* assets.whenLoaded();
+        expect(first.sources[0]).toMatchObject({
+          loopStart: 0.25,
+          loopEnd: 4.25,
+          played: { from: 3.25 },
+        });
+        const next = new FakeContext();
+        next.duration = 4.5;
+        effects.replaceContext(next as unknown as AudioContext);
+        start();
+        position = 5;
+        yield* settle;
+        first.sources[0]?.onended?.();
+        expect(ended).toEqual([]);
+        expect(next.sources[0]).toMatchObject({
+          loopStart: 0.25,
+          loopEnd: 4.25,
+          played: { from: 1.25 },
+        });
+        effects.stopVoice(voice(1), 0);
+        expect(next.sources[0]?.stopAt).toBeDefined();
       }),
     );
   });
@@ -498,17 +720,19 @@ describe("Effects", () => {
 
         const stuckHandle = assets.asset("sound", "stuck.mp3");
         const queuedHandle = assets.asset("sound", "queued.mp3");
-        effects.startVoice(voice(1), {
-          sound: stuckHandle,
-          path: "stuck.mp3",
-          bus: 2 as BusId,
-          loop: true,
-          from: 0,
-          duration: undefined,
-          volume: 1,
-          pitch: 1,
-          pan: 0,
-        });
+        const start = () =>
+          effects.startVoice(voice(1), {
+            sound: stuckHandle,
+            path: "stuck.mp3",
+            bus: 2 as BusId,
+            loop: true,
+            from: 0,
+            duration: undefined,
+            volume: 1,
+            pitch: 1,
+            pan: 0,
+          });
+        start();
         const waiting = yield* Effect.forkChild(assets.whenLoaded([stuckHandle, queuedHandle]));
         yield* Deferred.await(decodeStarted);
         yield* Effect.yieldNow;
@@ -517,6 +741,7 @@ describe("Effects", () => {
         next.state = "running";
         effects.replaceContext(next as unknown as AudioContext);
         expect(oldInterrupted).toBe(true);
+        start();
 
         yield* Fiber.join(waiting);
         yield* settle;

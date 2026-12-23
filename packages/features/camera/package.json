@@ -20,6 +20,7 @@
     "@takten/ecs": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/math": "workspace:*",
+    "@takten/physics3d": "workspace:*",
     "@takten/platform": "workspace:*",
     "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",

@@ -13,6 +13,8 @@ export const authoring = defineBuiltinAuthoring({
     [
       PathFollow,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         title: { "zh-CN": "沿路径移动" },
         fields: {
           path: { asset: "path", inSteps: true, title: { "zh-CN": "路径" } },
@@ -35,6 +37,13 @@ export const authoring = defineBuiltinAuthoring({
           },
           backwards: { advanced: true, title: { "zh-CN": "正在返回", en: "On the way back" } },
           waiting: { advanced: true, title: { "zh-CN": "剩余停留步数", en: "Steps left to wait" } },
+          sampleStep: { state: true, title: { "zh-CN": "采样步" } },
+          sampleLength: {
+            state: true,
+            unit: "px",
+            title: { "zh-CN": "采样路径长度", en: "Sampled path length" },
+          },
+          crossedGap: { state: true, title: { "zh-CN": "路径跳转", en: "Path discontinuity" } },
         },
       },
     ],

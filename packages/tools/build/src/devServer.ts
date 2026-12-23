@@ -50,6 +50,7 @@ import { assertEngineCurrent, EngineRestartRequired } from "./authoring";
 import { prepareDevPage, type DevBuild } from "./devPage";
 import { bundleIncrementalUiModules, type DevUiHmrPlan } from "./hmrUi";
 import { runCancellablePromise } from "./output";
+import { collisionInputs } from "./modelSources";
 import { isAdminOnlyPath, isAnimationAsset } from "./projectFiles";
 import { RESUME, type HotSystemModuleChange, type HotUiModuleChange } from "./runtime/hotReload";
 import { resolveDevServerServices, type DevServerServices } from "./services";
@@ -449,7 +450,7 @@ function registerGameRoutes(
         return stats !== undefined && stats.ctimeMs < cutoff;
       });
 
-    const buildGameEffect = (inputs: ChangedPaths): Effect.Effect<DevBuild, unknown> =>
+    const buildGameEffect = (inputs: Set<string>): Effect.Effect<DevBuild, unknown> =>
       Effect.gen(function* () {
         const builtVersion = pageVersion();
         yield* Deferred.await(refreshGate);
@@ -464,6 +465,13 @@ function registerGameRoutes(
         );
         const project = yield* services.project.current;
         const nextPictures = new Set(services.assets.kinds(project).get("texture"));
+        // A mask texture also determines physics. Its edit requires a new build.
+        for (const file of collisionInputs(project)) {
+          inputs.add(file);
+          nextPictures.delete(
+            relative(project.assetsDir, join(project.root, file)).replaceAll("\\", "/"),
+          );
+        }
         yield* watchOutside(project, build.modules);
         if (restartRequired) return yield* Effect.fail(restartRequired);
         // A plugin refresh advances the page version only after its layer settles.
@@ -474,6 +482,7 @@ function registerGameRoutes(
           !publish()
         ) {
           // Only serve HTML whose code and model resources are available together.
+          if (current?.inputs === inputs) current = undefined;
           if (served) return served;
           return yield* Effect.fail(new Error("[dev] Initial page superseded before publication"));
         }

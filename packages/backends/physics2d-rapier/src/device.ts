@@ -8,6 +8,7 @@ import { Simulation } from "./simulation";
 import type { Slots } from "./slots";
 
 export class RapierPhysics2D extends Physics2DQueries implements Physics2DDevice {
+  readonly kinematicLimits = {};
   readonly simulation: Simulation;
 
   constructor(app: App, rapier: Rapier, image: Image, slots: Slots) {

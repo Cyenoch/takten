@@ -1,4 +1,6 @@
 import type { AnyToolPlugin } from "@takten/tools-host";
+export { listProjectFiles } from "./projectFiles";
+export { fixedOccurrences3D, type FixedOccurrence3D } from "@takten/physics3d/authoring";
 
 import { assetsServicePlugin } from "./assets";
 import { auditChecks, auditServicePlugin } from "./audit";
@@ -330,12 +332,15 @@ export {
   syncTestHeadless,
   type HeadlessRun,
 } from "./headless";
+export { inspectNavigationMap } from "./runtime/inspectNavigation3d";
 export type { BuildServices, DevServerServices } from "./services";
 export {
   inspectionQuery,
   inspectionLimits,
   inspectionPage,
   inspectionPageFields,
+  navigationInspectionQuery,
+  type NavigationInspectionQuery,
   physicsInspectionQuery,
   motionLayersInspection,
   type PhysicsInspectionQuery,

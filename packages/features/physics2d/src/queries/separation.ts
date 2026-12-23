@@ -1,5 +1,8 @@
 import { STRIDE, type Hulls } from "./hulls";
 
+/** A solid sweep must cross the margin by at least this many metres. */
+export const SWEEP_TOLERANCE = 1e-5;
+
 /** Result of the last `separate` call. */
 export const sep = {
   /** Between the surfaces; negative is the penetration depth. */

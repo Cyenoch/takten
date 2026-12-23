@@ -1,17 +1,21 @@
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { documentKind } from "@takten/scene";
 import { writeIfChanged, type Project } from "@takten/tools-host";
+import { Option, Schema } from "effect";
 
 import { scanAssets } from "./assets";
 import { authoringFile } from "./authoring";
 import { discoverComponentFiles } from "./componentDiscovery";
 import { managedLocaleFiles } from "./i18n";
-import { listProjectFiles } from "./projectFiles";
-import type { TypeGenTarget } from "./projectTypes";
+import { collisionInputs, hasCollisionTools } from "./modelSources";
+import { listDocumentInputs } from "./overrides";
+import { isProjectInput, listProjectFiles } from "./projectFiles";
+import type { GeneratedDocuments, TypeGenTarget } from "./projectTypes";
 import { discoverProjectShaders } from "./shaders";
 
 const MANIFEST_REL_PATH = ".takten/.types-manifest.json";
-const MANIFEST_VERSION = 1;
+const MANIFEST_VERSION = 3;
 
 export type FreshnessGroup =
   "configs" | "assets" | "wfc" | "documents" | "tables" | "locales" | "migrations" | "shaders";
@@ -27,15 +31,16 @@ export const ALL_FRESHNESS_GROUPS: readonly FreshnessGroup[] = [
   "shaders",
 ];
 
-interface GroupManifest {
-  readonly inputs: Record<string, string>;
-  readonly outputs: Record<string, string>;
-}
-
-interface TypesManifest {
-  readonly version: number;
-  readonly groups: Partial<Record<FreshnessGroup, GroupManifest>>;
-}
+const hashesByPath = Schema.Record(Schema.String, Schema.String);
+const GroupManifest = Schema.Struct({ inputs: hashesByPath, outputs: hashesByPath });
+const decodeManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(MANIFEST_VERSION),
+      groups: Schema.Record(Schema.String, GroupManifest),
+    }),
+  ),
+);
 
 export interface TypesFreshnessResult {
   readonly fresh: boolean;
@@ -72,18 +77,14 @@ function collectGroupInputs(
   project: Project,
   group: FreshnessGroup,
   authoringInputs: readonly string[] = [],
-): { readonly hashes: Record<string, string>; readonly files: readonly string[] } {
+): Record<string, string> {
   const hashes: Record<string, string> = {};
-  const files: string[] = [];
 
   const addFile = (relPath: string) => {
     if (Object.hasOwn(hashes, relPath)) return;
     const abs = resolve(project.root, relPath);
     const digest = hashFileIfExists(abs);
-    if (digest !== undefined) {
-      hashes[relPath] = digest;
-      files.push(relPath);
-    }
+    if (digest !== undefined) hashes[relPath] = digest;
   };
 
   switch (group) {
@@ -121,14 +122,15 @@ function collectGroupInputs(
       break;
     }
     case "documents": {
-      for (const rel of listProjectFiles(project.root, /\.(?:scene|prefab|motion3d\.json)$/)) {
+      for (const file of collisionInputs(project)) addFile(file);
+      for (const rel of listDocumentInputs(project, /\.(?:scene|prefab|motion3d\.json)$/)) {
         addFile(rel);
       }
       const authoringRel = projectRel(project, authoringFile(project));
       addFile(authoringRel);
       // A project can put hints and permission declarations in modules imported by the registry.
       for (const path of authoringInputs) {
-        if (path.startsWith("src/") && projectRel(project, resolve(project.root, path)) === path)
+        if (isProjectInput(path) && projectRel(project, resolve(project.root, path)) === path)
           addFile(path);
       }
       try {
@@ -183,7 +185,7 @@ function collectGroupInputs(
     }
   }
 
-  return { hashes, files };
+  return hashes;
 }
 
 function expectedGroupOutputs(project: Project, group: FreshnessGroup): string[] {
@@ -206,6 +208,7 @@ function expectedGroupOutputs(project: Project, group: FreshnessGroup): string[]
     }
     case "documents":
       return [
+        ...(hasCollisionTools(project) ? [".takten/collision.ts"] : []),
         ".takten/documents.ts",
         ".takten/prefabs.ts",
         ".takten/animation.d.ts",
@@ -256,39 +259,62 @@ export function freshnessGroupsForTargets(
   return [...groups];
 }
 
-function readManifest(project: Project): TypesManifest | undefined {
+function readManifest(project: Project) {
   const abs = join(project.root, MANIFEST_REL_PATH);
   if (!existsSync(abs)) return undefined;
-  try {
-    const parsed = JSON.parse(readFileSync(abs, "utf8")) as Partial<TypesManifest>;
-    if (
-      parsed.version !== MANIFEST_VERSION ||
-      typeof parsed.groups !== "object" ||
-      !parsed.groups
-    ) {
-      return undefined;
-    }
-    return parsed as TypesManifest;
-  } catch {
-    return undefined;
+  return Option.getOrUndefined(decodeManifest(readFileSync(abs, "utf8")));
+}
+
+export type BakeInputs = Map<string, string>;
+
+/** The compiler's output keys distinguish compiled documents from incidental reads by plugins. */
+export function bakeInputsCurrent(
+  project: Project,
+  inputs: BakeInputs,
+  documents: GeneratedDocuments | undefined,
+  hashes?: Record<string, string>,
+) {
+  for (const [file, digest] of inputs) {
+    if ((hashes ? hashes[file] : hashFileIfExists(join(project.root, file))) !== digest)
+      return false;
   }
+  if (documents) {
+    const paths = hashes
+      ? Object.keys(hashes).filter((file) => documentKind(file))
+      : listDocumentInputs(project, /\.(?:scene|prefab)$/);
+    if (
+      paths.length !== Object.keys(documents.data).length ||
+      paths.some((file) => !Object.hasOwn(documents.data, file) || !inputs.has(file))
+    )
+      return false;
+  }
+  if (!hasCollisionTools(project)) return true;
+  const files = hashes ? Object.keys(hashes) : listProjectFiles(project.root, /\.collision\.json$/);
+  return files.every((file) => !file.endsWith(".collision.json") || inputs.has(file));
 }
 
 /** Updates `.takten/.types-manifest.json` quietly after type generation succeeds. */
 export async function writeTypesManifest(
   project: Project,
   groupsToUpdate: Iterable<FreshnessGroup> = ALL_FRESHNESS_GROUPS,
-  authoringSources: readonly string[] = [],
+  documents?: GeneratedDocuments,
+  baked?: BakeInputs,
 ): Promise<void> {
   const existing = readManifest(project);
-  const groups: Partial<Record<FreshnessGroup, GroupManifest>> = { ...existing?.groups };
+  const groups: Partial<Record<FreshnessGroup, typeof GroupManifest.Type>> = {
+    ...existing?.groups,
+  };
   for (const group of groupsToUpdate) {
+    const inputs = collectGroupInputs(project, group, documents?.authoringSources);
+    if (group === "documents" && baked && !bakeInputsCurrent(project, baked, documents, inputs)) {
+      throw new Error("[build] Bake inputs changed during publication");
+    }
     groups[group] = {
-      inputs: collectGroupInputs(project, group, authoringSources).hashes,
+      inputs,
       outputs: collectGroupOutputs(project, group),
     };
   }
-  const manifest: TypesManifest = {
+  const manifest = {
     version: MANIFEST_VERSION,
     groups,
   };
@@ -329,57 +355,24 @@ export function detectStaleTypes(project: Project): TypesFreshnessResult {
   const staleOutputs = new Set<string>();
   const manifest = readManifest(project);
 
-  if (manifest) {
-    for (const group of ALL_FRESHNESS_GROUPS) {
-      const recorded = manifest.groups[group];
-      const currentInputs = collectGroupInputs(
-        project,
-        group,
-        Object.keys(recorded?.inputs ?? {}),
-      ).hashes;
-      if (!recorded) {
-        for (const key of Object.keys(currentInputs)) {
-          staleInputs.add(syntheticInputLabel(key, project));
-        }
-      } else {
-        for (const [key, digest] of Object.entries(currentInputs)) {
-          if (recorded.inputs[key] !== digest) {
-            staleInputs.add(syntheticInputLabel(key, project));
-          }
-        }
-        for (const key of Object.keys(recorded.inputs)) {
-          if (!Object.hasOwn(currentInputs, key)) {
-            staleInputs.add(syntheticInputLabel(key, project));
-          }
-        }
-      }
-
-      for (const relOut of expectedGroupOutputs(project, group)) {
-        const diskHash = hashFileIfExists(resolve(project.root, relOut));
-        if (diskHash === undefined || (recorded && recorded.outputs[relOut] !== diskHash)) {
-          staleOutputs.add(relOut);
-        }
-      }
+  // Imported authoring dependencies are only known after a successful generation.
+  for (const group of ALL_FRESHNESS_GROUPS) {
+    const recorded = manifest?.groups[group];
+    if (!recorded) {
+      staleOutputs.add(MANIFEST_REL_PATH);
+      continue;
     }
-  } else {
-    // Fallback for projects whose `.takten/` predates `.types-manifest.json`: compare each group's inputs against that group's outputs.
-    for (const group of ALL_FRESHNESS_GROUPS) {
-      let groupMinOutMtimeMs = Number.POSITIVE_INFINITY;
-      for (const relOut of expectedGroupOutputs(project, group)) {
-        const absOut = resolve(project.root, relOut);
-        if (!existsSync(absOut)) {
-          staleOutputs.add(relOut);
-        } else {
-          groupMinOutMtimeMs = Math.min(groupMinOutMtimeMs, statSync(absOut).mtimeMs);
-        }
-      }
-      if (Number.isFinite(groupMinOutMtimeMs)) {
-        for (const relIn of collectGroupInputs(project, group).files) {
-          const absIn = resolve(project.root, relIn);
-          if (existsSync(absIn) && statSync(absIn).mtimeMs > groupMinOutMtimeMs) {
-            staleInputs.add(relIn);
-          }
-        }
+    const currentInputs = collectGroupInputs(project, group, Object.keys(recorded.inputs));
+    for (const [key, digest] of Object.entries(currentInputs)) {
+      if (recorded.inputs[key] !== digest) staleInputs.add(syntheticInputLabel(key, project));
+    }
+    for (const key of Object.keys(recorded.inputs)) {
+      if (!Object.hasOwn(currentInputs, key)) staleInputs.add(syntheticInputLabel(key, project));
+    }
+    for (const relOut of expectedGroupOutputs(project, group)) {
+      const diskHash = hashFileIfExists(resolve(project.root, relOut));
+      if (diskHash === undefined || recorded.outputs[relOut] !== diskHash) {
+        staleOutputs.add(relOut);
       }
     }
   }

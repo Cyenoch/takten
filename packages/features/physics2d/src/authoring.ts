@@ -14,6 +14,7 @@ import { Transform2D } from "@takten/transform";
 
 import { Area2D, AreaMode } from "./areas";
 import { RayCast2D, ShapeCast2D } from "./casts";
+import { CharacterMotor2D } from "./motor";
 import {
   BodyType,
   CharacterController2D,
@@ -26,6 +27,7 @@ import {
   Velocity2D,
 } from "./components";
 import { Joint2D, JointA, JointB, JointKind } from "./joints";
+import { driveCopies, DrivePhase2D, DriveSource2D, KinematicDrive2D } from "./drive";
 import { Hulls, InvalidGeometry2D, partCount } from "./queries/hulls";
 
 const damping = { min: 0, step: 0.1 };
@@ -268,7 +270,92 @@ export function colliderShapeFields(
 export const authoring = defineBuiltinAuthoring({
   validateResolved(entities, registry, report) {
     const type = registry.get("Collider2D")!;
+    const copied = driveCopies<string>(
+      (id) => {
+        const parent = entities.get(id)?.parent;
+        return parent && entities.get(parent)?.components.Transform2D ? parent : null;
+      },
+      (id) => {
+        const driver = entities.get(id)?.components.KinematicDrive2D?.driver;
+        return typeof driver === "string" ? driver : null;
+      },
+    );
+    for (const [writer, { components }] of entities) {
+      const copy = components.CopyTransform;
+      if (!components.Transform2D || typeof copy?.target !== "string") continue;
+      if (copy.position === false && copy.rotation === false && copy.scale === false) continue;
+      copied.add(copy.target, writer, copy.global !== false);
+    }
     for (const [id, { components }] of entities) {
+      if (components.CharacterMotor2D) {
+        const velocity = components.Velocity2D;
+        if (
+          !components.CharacterController2D ||
+          !components.Transform2D ||
+          !velocity ||
+          components.RigidBody2D?.type !== "kinematic"
+        )
+          report(
+            id,
+            "CharacterMotor2D",
+            "",
+            "expected a kinematic CharacterController2D with Transform2D and Velocity2D",
+          );
+        if (velocity && (velocity.vx || velocity.vy))
+          report(id, "CharacterMotor2D", "", "Velocity2D conflicts with CharacterMotor2D steering");
+      }
+      const drive = components.KinematicDrive2D;
+      if (drive) {
+        const error = (message: string) =>
+          report(id, "KinematicDrive2D", "driver", `platform "${id}": ${message}`);
+        const driver = typeof drive.driver === "string" ? entities.get(drive.driver) : undefined;
+        const velocity = components.Velocity2D;
+        if (
+          !components.Transform2D ||
+          !velocity ||
+          components.RigidBody2D?.type !== "kinematic" ||
+          entities.get(id)!.parent
+        )
+          error("needs a root kinematic RigidBody2D with Transform2D and Velocity2D");
+        if (
+          (components.Transform2D?.scaleX ?? 1) !== 1 ||
+          (components.Transform2D?.scaleY ?? 1) !== 1
+        )
+          error("needs a unit-scale Transform2D");
+        if (velocity && (velocity.vx || velocity.vy || velocity.angular))
+          error("conflicting Velocity2D writer");
+        if (copied.sources.has(id)) error("conflicting CopyTransform writer");
+        for (const writer of ["CharacterController2D", "PathFollow", "RootMotion2D"])
+          if (components[writer]) error(`conflicting ${writer} writer`);
+        if (!driver?.components.Transform2D)
+          error(`expected a simulation driver with Transform2D, got ${drive.driver}`);
+        else {
+          const source = driver.components;
+          if (source.PathFollow && drive.source !== "path")
+            error(`driver "${driver.id}" has a conflicting PathFollow writer`);
+          if (source.RootMotion2D && drive.source !== "clip")
+            error(`driver "${driver.id}" has a conflicting RootMotion2D writer`);
+          if (drive.source === "path" && !source.PathFollow)
+            error(`driver "${driver.id}" needs PathFollow`);
+          if (drive.source === "clip" && (!source.RootMotion2D || !source.AnimationPlayer?.clip))
+            error(`driver "${driver.id}" needs simulation RootMotion2D and AnimationPlayer.clip`);
+          for (let at = driver; ;) {
+            if (at.id === id) {
+              error(`driver "${driver.id}" creates an ancestry cycle`);
+              break;
+            }
+            const t = at.components.Transform2D;
+            if (!t || (t.scaleX ?? 1) !== 1 || (t.scaleY ?? 1) !== 1 || at.components.RigidBody2D)
+              error(`driver "${driver.id}" needs a rigid frame without a body at "${at.id}"`);
+            if (!at.parent) {
+              if (copied.feedsBack(id, driver.id))
+                error(`driver "${driver.id}" creates a CopyTransform cycle`);
+              break;
+            }
+            at = entities.get(at.parent)!;
+          }
+        }
+      }
       const collider = components.Collider2D;
       if (!collider) continue;
       const shape = componentFieldValue(type, collider, "shape");
@@ -276,11 +363,90 @@ export const authoring = defineBuiltinAuthoring({
       if (problem) report(id, "Collider2D", "vertices", problem);
     }
   },
+  internal: ["CharacterSlide2D"],
   relations: [
     [JointA, { title: { "zh-CN": "关节实体 A" } }],
     [JointB, { optional: true, title: { "zh-CN": "关节实体 B" } }],
   ],
   components: [
+    [
+      KinematicDrive2D,
+      {
+        title: { "zh-CN": "运动学平台驱动", en: "Kinematic platform drive" },
+        fields: {
+          driver: { title: { "zh-CN": "驱动实体", en: "Driver entity" } },
+          source: {
+            title: { "zh-CN": "运动来源", en: "Motion source" },
+            enum: { pose: DriveSource2D.Pose, path: DriveSource2D.Path, clip: DriveSource2D.Clip },
+            enumTitles: {
+              pose: { "zh-CN": "实体位姿", en: "Entity pose" },
+              path: { "zh-CN": "路径", en: "Path" },
+              clip: { "zh-CN": "动画片段", en: "Animation clip" },
+            },
+          },
+          place: { title: { "zh-CN": "直接放置", en: "Place directly" } },
+          phase: {
+            ...state,
+            title: { "zh-CN": "驱动阶段", en: "Drive phase" },
+            enumTitles: {
+              released: { "zh-CN": "已解除驱动", en: "Released" },
+              placing: { "zh-CN": "放置中", en: "Placing" },
+              following: { "zh-CN": "跟随中", en: "Following" },
+              holding: { "zh-CN": "保持位姿", en: "Holding pose" },
+            },
+            enum: {
+              released: DrivePhase2D.Released,
+              placing: DrivePhase2D.Placing,
+              following: DrivePhase2D.Following,
+              holding: DrivePhase2D.Holding,
+            },
+          },
+          boundDriver: {
+            ...state,
+            title: { "zh-CN": "已绑定的驱动实体", en: "Bound driver entity" },
+          },
+          boundSource: {
+            ...state,
+            title: { "zh-CN": "已绑定的运动来源编号", en: "Bound motion source ID" },
+          },
+          sampleStep: { ...state, title: { "zh-CN": "采样步号", en: "Sample step" } },
+          solvedStep: { ...state, title: { "zh-CN": "解算步号", en: "Solved step" } },
+          targetX: {
+            ...state,
+            unit: "px",
+            title: { "zh-CN": "目标位置 X", en: "Target position X" },
+          },
+          targetY: {
+            ...state,
+            unit: "px",
+            title: { "zh-CN": "目标位置 Y", en: "Target position Y" },
+          },
+          targetRotation: {
+            ...state,
+            angle: true,
+            title: { "zh-CN": "目标旋转角", en: "Target rotation" },
+          },
+          solvedX: {
+            ...state,
+            unit: "px",
+            title: { "zh-CN": "解算后位置 X", en: "Solved position X" },
+          },
+          solvedY: {
+            ...state,
+            unit: "px",
+            title: { "zh-CN": "解算后位置 Y", en: "Solved position Y" },
+          },
+          solvedRotation: {
+            ...state,
+            angle: true,
+            title: { "zh-CN": "解算后旋转角", en: "Solved rotation" },
+          },
+          vx: { ...state, ...speedX },
+          vy: { ...state, ...speedY },
+          angular: { ...state, ...angular },
+        },
+      },
+    ],
     [
       RigidBody2D,
       {
@@ -379,6 +545,124 @@ export const authoring = defineBuiltinAuthoring({
           vx: speedX,
           vy: speedY,
           angular,
+        },
+      },
+    ],
+    [
+      CharacterMotor2D,
+      {
+        title: { "zh-CN": "2D 角色运动", en: "2D character motor" },
+        fields: {
+          acceleration: { unit: "px/s²", title: { "zh-CN": "加速度", en: "Acceleration" } },
+          braking: { unit: "px/s²", title: { "zh-CN": "制动减速度", en: "Braking deceleration" } },
+          gravityScale: { title: { "zh-CN": "重力倍率", en: "Gravity scale" } },
+          jumpSpeed: { unit: "px/s", title: { "zh-CN": "起跳速度", en: "Jump speed" } },
+          releaseSpeed: {
+            unit: "px/s",
+            title: { "zh-CN": "松开跳跃键后的上升限速", en: "Rise speed limit on release" },
+          },
+          bufferSteps: { title: { "zh-CN": "跳跃输入缓冲步数", en: "Jump buffer steps" } },
+          graceSteps: { title: { "zh-CN": "离地后允许起跳的步数", en: "Jump grace steps" } },
+          yRatio: {
+            title: { "zh-CN": "脚底椭圆高宽比", en: "Foot ellipse height-to-width ratio" },
+          },
+          cornerLimit: {
+            unit: "px",
+            title: { "zh-CN": "边角修正最大距离", en: "Maximum corner correction" },
+          },
+          cornerIncrement: {
+            unit: "px",
+            title: { "zh-CN": "边角修正步长", en: "Corner correction increment" },
+          },
+          cornerAttempts: {
+            title: { "zh-CN": "边角修正尝试次数", en: "Corner correction attempts" },
+          },
+          frozen: { title: { "zh-CN": "运动已冻结", en: "Motion frozen" } },
+          owner: { title: { "zh-CN": "控制者编号", en: "Controller ID" } },
+          generation: { title: { "zh-CN": "控制权代次", en: "Control generation" } },
+          intentStep: { title: { "zh-CN": "输入生效步号", en: "Input step" } },
+          desiredX: { unit: "px/s", title: { "zh-CN": "目标速度 X", en: "Target velocity X" } },
+          desiredY: { unit: "px/s", title: { "zh-CN": "目标速度 Y", en: "Target velocity Y" } },
+          jumpHeld: { title: { "zh-CN": "按住跳跃键", en: "Jump held" } },
+          buffered: { title: { "zh-CN": "跳跃缓冲剩余步数", en: "Jump buffer steps left" } },
+          grace: { title: { "zh-CN": "离地起跳宽限剩余步数", en: "Jump grace steps left" } },
+          cut: { title: { "zh-CN": "已请求缩短跳跃", en: "Jump cut requested" } },
+          pendingX: {
+            unit: "px",
+            title: { "zh-CN": "待应用的额外位移 X", en: "Pending extra displacement X" },
+          },
+          pendingY: {
+            unit: "px",
+            title: { "zh-CN": "待应用的额外位移 Y", en: "Pending extra displacement Y" },
+          },
+          rootStep: { title: { "zh-CN": "根运动生效步号", en: "Root motion step" } },
+          rootX: { unit: "px", title: { "zh-CN": "根运动位移 X", en: "Root displacement X" } },
+          rootY: { unit: "px", title: { "zh-CN": "根运动位移 Y", en: "Root displacement Y" } },
+          replacePlanar: {
+            title: { "zh-CN": "根运动替代平面移动", en: "Root motion replaces planar movement" },
+          },
+          step: { title: { "zh-CN": "运动解算步号", en: "Motion solve step" } },
+          phase: {
+            title: { "zh-CN": "运动阶段", en: "Movement phase" },
+            enumTitles: {
+              placement: { "zh-CN": "放置", en: "Placement" },
+              planar: { "zh-CN": "平面移动", en: "Planar movement" },
+              supported: { "zh-CN": "着地", en: "Grounded" },
+              rising: { "zh-CN": "上升", en: "Rising" },
+              falling: { "zh-CN": "下落", en: "Falling" },
+            },
+          },
+          takeoff: { title: { "zh-CN": "本步起跳", en: "Took off this step" } },
+          landed: { title: { "zh-CN": "本步落地", en: "Landed this step" } },
+          requestedX: {
+            unit: "px",
+            title: { "zh-CN": "请求位移 X", en: "Requested displacement X" },
+          },
+          requestedY: {
+            unit: "px",
+            title: { "zh-CN": "请求位移 Y", en: "Requested displacement Y" },
+          },
+          achievedX: { unit: "px", title: { "zh-CN": "实际位移 X", en: "Actual displacement X" } },
+          achievedY: { unit: "px", title: { "zh-CN": "实际位移 Y", en: "Actual displacement Y" } },
+          requestedCarryX: {
+            unit: "px",
+            title: { "zh-CN": "请求随动位移 X", en: "Requested carry displacement X" },
+          },
+          requestedCarryY: {
+            unit: "px",
+            title: { "zh-CN": "请求随动位移 Y", en: "Requested carry displacement Y" },
+          },
+          carryX: {
+            unit: "px",
+            title: { "zh-CN": "实际随动位移 X", en: "Actual carry displacement X" },
+          },
+          carryY: {
+            unit: "px",
+            title: { "zh-CN": "实际随动位移 Y", en: "Actual carry displacement Y" },
+          },
+          beltX: { unit: "px", title: { "zh-CN": "传送带位移 X", en: "Conveyor displacement X" } },
+          beltY: { unit: "px", title: { "zh-CN": "传送带位移 Y", en: "Conveyor displacement Y" } },
+          correctionX: {
+            unit: "px",
+            title: { "zh-CN": "位置修正量 X", en: "Position correction X" },
+          },
+          correctionY: {
+            unit: "px",
+            title: { "zh-CN": "位置修正量 Y", en: "Position correction Y" },
+          },
+          externalX: {
+            unit: "px/s",
+            title: { "zh-CN": "继承的平台速度 X", en: "Inherited platform velocity X" },
+          },
+          externalY: {
+            unit: "px/s",
+            title: { "zh-CN": "继承的平台速度 Y", en: "Inherited platform velocity Y" },
+          },
+          relativeVx: { unit: "px/s", title: { "zh-CN": "相对速度 X", en: "Relative velocity X" } },
+          relativeVy: { unit: "px/s", title: { "zh-CN": "相对速度 Y", en: "Relative velocity Y" } },
+          normalX: { title: { "zh-CN": "碰撞法线 X", en: "Collision normal X" } },
+          normalY: { title: { "zh-CN": "碰撞法线 Y", en: "Collision normal Y" } },
+          gait: { unit: "px/s", title: { "zh-CN": "相对平面速率", en: "Relative planar speed" } },
         },
       },
     ],

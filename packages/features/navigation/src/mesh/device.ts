@@ -31,6 +31,7 @@ interface Level {
   readonly radius: number;
   readonly map: MeshMap;
   readonly search: MeshSearch;
+  independent: WeakMap<object, MeshSearch>;
   readonly fields: FlowField[];
   /** Regions that have to be baked again. */
   readonly dirty: Set<number>;
@@ -73,7 +74,14 @@ export class MeshDevice implements NavigationDevice {
     this.ground = new Ground(regionSize, reachOf(Math.max(...radii)));
     this.levels = radii.map((radius) => {
       const map = new MeshMap(regionSize, spacing);
-      return { radius, map, search: new MeshSearch(map), fields: [], dirty: new Set() };
+      return {
+        radius,
+        map,
+        search: new MeshSearch(map),
+        independent: new WeakMap(),
+        fields: [],
+        dirty: new Set(),
+      };
     });
   }
 
@@ -132,7 +140,11 @@ export class MeshDevice implements NavigationDevice {
       left += level.dirty.size;
     }
     // What a search that is not finished knows is about the map as it was, even if that comes back.
-    if (this.changed) for (const { search } of this.levels) search.run++;
+    if (this.changed)
+      for (const level of this.levels) {
+        level.search.run++;
+        level.independent = new WeakMap();
+      }
     if (left > 0 || !this.changed) return left;
     for (const level of this.levels) this.connectLinks(level);
     this.changed = false;
@@ -428,7 +440,7 @@ export class MeshDevice implements NavigationDevice {
     options: Required<NavPathOptions>,
     out: PathBuffer,
   ): boolean {
-    return this.beginSearch(x0, y0, x1, y1, options, out).advance(Infinity) as boolean;
+    return this.beginSearch(x0, y0, x1, y1, options, out, out).advance(Infinity) as boolean;
   }
 
   beginSearch(
@@ -438,17 +450,24 @@ export class MeshDevice implements NavigationDevice {
     y1: number,
     options: Required<NavPathOptions>,
     out: PathBuffer,
+    workspace?: object,
   ): PathSearch {
-    const { search } = this.level(options.radius);
+    const level = this.level(options.radius);
+    const { independent } = level;
+    let search = workspace ? independent.get(workspace) : level.search;
+    if (!search) {
+      search = new MeshSearch(level.map);
+      independent.set(workspace!, search);
+    }
     search.begin();
     const { run, work } = search;
-    const steps = this.searchSteps(x0, y0, x1, y1, options, out);
+    const steps = this.searchSteps(x0, y0, x1, y1, options, out, search);
     return {
       get nodes() {
         return work.nodes;
       },
       get lost() {
-        return search.run !== run;
+        return level.independent !== independent || search.run !== run;
       },
       advance(most) {
         work.most = most;
@@ -465,10 +484,11 @@ export class MeshDevice implements NavigationDevice {
     y1: number,
     options: Required<NavPathOptions>,
     out: PathBuffer,
+    search: MeshSearch,
   ): Generator<undefined, boolean> {
     const { layers, radius, partial, maxCost } = options;
     const point: Vec2 = { x: 0, y: 0 };
-    const { map, search } = this.level(radius);
+    const { map } = this.level(radius);
     out.clear();
     const start = this.closestCell(map, x0, y0, layers, point);
     if (start < 0) return false;

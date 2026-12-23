@@ -2,8 +2,10 @@ import { Assets } from "@takten/assets";
 import { CurrentApp, type AppBuilder, type Capabilities } from "@takten/core";
 import { Context, Effect, Layer, type Scope } from "effect";
 
+import type { ObstructionOptions } from "./obstruction";
+import type { spatialAudio3D } from "./spatial3d";
 import type { BusLayout } from "./buses";
-import type { AudioDevice, AudioDeviceHost, SoundLevels, VoiceId } from "./device";
+import type { AudioDevice, AudioDeviceHost, SoundLevels } from "./device";
 import type { SoundLimit } from "./limits";
 import { Mixer, type AudioMixerApi } from "./mixer";
 import { SoundTable, type SoundConfig } from "./sounds";
@@ -26,6 +28,8 @@ export function provideAudio<BA extends AppBuilder<any, any>, E, R>(
   groups: Readonly<Record<string, SoundLimit>>,
   levels: SoundLevels,
   maxVoices: number,
+  spatial?: typeof spatialAudio3D,
+  obstruction?: ObstructionOptions,
 ) {
   return b.provide(AudioMixer, {
     backend: backend.name,
@@ -34,23 +38,24 @@ export function provideAudio<BA extends AppBuilder<any, any>, E, R>(
       AudioMixer,
       Effect.gen(function* () {
         const assets = yield* Assets;
-        let voiceEnded: (voice: VoiceId) => void = () => {};
+        let mixer: Mixer;
         const device = yield* backend.create({
+          outputChanged: () => mixer.outputChanged(),
+          loopPosition: (voice, duration) => mixer.loopPosition(voice, duration),
           busParents: layout.parents,
           levels,
-          voiceEnded: (voice) => voiceEnded(voice),
+          voiceEnded: (voice) => mixer.voiceEnded(voice),
         });
-        const mixer = new Mixer(
+        mixer = new Mixer(
           device,
-          (cb) => {
-            voiceEnded = cb;
-          },
           assets,
           layout,
           new SoundTable(assets, sounds, groups),
           levels,
           maxVoices,
-          (yield* CurrentApp).isEditorPreview,
+          yield* CurrentApp,
+          spatial,
+          obstruction,
         );
         yield* Effect.addFinalizer(() => Effect.sync(() => mixer.dispose()));
         return mixer;

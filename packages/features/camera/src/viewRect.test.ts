@@ -16,6 +16,8 @@ import {
   FovMode,
   LocalCamera,
   renderedViewWorldRect,
+  provisionalView2D,
+  worldToViewport,
   viewWorldRect,
 } from "./index";
 
@@ -330,4 +332,34 @@ describe("Camera2D world view rect", () => {
     const viaHelper = cameraViewRect(cam, pose, SIZE, { insets });
     expect(viaHelper).toEqual(viaView);
   });
+});
+
+test("a rotated provisional split matches the first display through the same bounds and insets", () => {
+  const { app, world, spawnCam, render, local } = setup();
+  const camera = spawnCam(100, 200, {
+    rotation: Math.PI / 3,
+    viewportX: 0.5,
+    viewportWidth: 0.5,
+    zoom: 2,
+    bounded: true,
+    minX: -50,
+    minY: -60,
+    maxX: 1000,
+    maxY: 1200,
+  });
+  local.insets = { left: 50, top: 20, bottom: 5, right: 4 };
+  local.setInsets({ left: 15, top: 0, right: 16, bottom: 0 }, camera);
+  const pose = { x: 100, y: 200, rotation: Math.PI / 3, zoom: 2 };
+  const before = provisionalView2D(world, camera, pose, SIZE, local);
+  expect(renderedViewWorldRect(app, { world, camera })).toBeUndefined();
+  app.frame(0);
+  const point = render.worldToScreen(130, 190);
+  expect(worldToViewport(before, 130, 190)).toEqual({ x: point.x - 400, y: point.y });
+  expect(
+    viewWorldRect(before, {
+      canvasSize: SIZE,
+      insets: local.insets,
+      viewportInsets: local.getInsets(camera),
+    }).corners,
+  ).toEqual(renderedViewWorldRect(app, { world, camera })!.corners);
 });

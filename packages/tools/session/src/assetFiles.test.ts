@@ -698,6 +698,43 @@ test("undo does not bring back the name of a file that somebody else has deleted
 const isOneCase = existsSync(tmpdir().toUpperCase());
 const VAULT = "prefabs/Old/vault.prefab";
 
+test.if(isOneCase)("a later reference survives undo and redo of a case-only rename", async () => {
+  await openWith({ [CLIP]: clip({ icon: "" }) });
+  const other = connect();
+  expect(await send(rename(SLIME, "assets/Slime.png"))).toBeNull();
+  expect(await other(setIcon("Slime.png"))).toBeNull();
+  expect(await other({ type: "save" })).toBeNull();
+  for (const [type, spelling] of [
+    ["undo", "slime.png"],
+    ["redo", "Slime.png"],
+  ] as const) {
+    expect(await send({ type })).toBeNull();
+    expect(readdirSync(at("assets"))).toContain(spelling);
+    expect(JSON.parse(read(CLIP) ?? "").icon).toBe("Slime.png");
+    expect(read("assets/Slime.png")).toBe("a slime");
+  }
+});
+
+test.if(isOneCase)(
+  "undo can restore an alternate spelling only when the file exists again",
+  async () => {
+    const other = connect();
+    expect(await send(show("Slime.png"))).toBeNull();
+    expect(await send(show(""))).toBeNull();
+    expect(await send({ type: "save" })).toBeNull();
+    expect(await other(rename(SLIME, BLOB))).toBeNull();
+    expect(await send({ type: "undo" })).toMatchObject({
+      code: "CONFLICT",
+      issues: [{ file: ROOM, message: "names assets/Slime.png" }],
+    });
+    writeFileSync(at("assets/SLIME.png"), "a new slime");
+    expect(await send({ type: "undo" })).toBeNull();
+    expect(documents.session.documents.get(ROOM)).toMatchObject({
+      entities: { thing: { Look: { texture: "Slime.png" } } },
+    });
+  },
+);
+
 test.if(isOneCase)(
   "where upper and lower case are the same, a file has only one path",
   async () => {

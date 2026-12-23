@@ -54,7 +54,7 @@ export function replayTools(host: ToolHost, idleMs = 300_000) {
     ),
     defineTool(
       "replay_query",
-      `Read an exact boundary, inspect motion.layers, compare fields, page through events/history or verify a fix. Check passed on every result. Reuse nextCursor as query.cursor with the same snapshot, interval and filters. Cancellation closes the inspection. Limits: ${JSON.stringify(limits)}.`,
+      `Read an exact boundary, inspect motion.layers, physics3d.inspect or navigation3d.inspect, compare fields, page through events/history or verify a fix. Check passed on every result. Reuse nextCursor as query.cursor with the same snapshot, interval and filters. Cancellation closes the inspection. Limits: ${JSON.stringify(limits)}.`,
       Schema.Struct({ handle, query: inspectionQuery }),
       ({ handle: name, query }) =>
         Effect.gen(function* () {

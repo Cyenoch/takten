@@ -219,3 +219,59 @@ The engine SHALL provide a weighted two-bone reach and a bounded aim adjustment 
 
 - **WHEN** a foot target lies beyond leg length, the bend hint aligns with the limb or an aim target coincides with its pivot
 - **THEN** the output stays finite, preserves the declared reach and angle limits, reports any residual or fallback and reproduces the same result after a restore
+
+### Requirement: One consumer for extracted character motion
+
+A bound motor SHALL consume the simulation actor's extracted translation in its declared local frame and yaw exactly once per advance. It SHALL convert model scale and heading once, combine the chosen root and input channels explicitly, and leave motion clipped by physics spent. The visible pose SHALL reflect the committed body and retain extracted channels at their reference values.
+
+#### Scenario: Quarter turn and a blocked stride
+
+- **WHEN** a uniformly scaled child supplies a local stride and yaw across a loop boundary while its parent faces sideways into a wall
+- **THEN** the stride uses the pre-turn heading and model scale, yaw updates once, the wall clips actual travel and removing the wall on an idle step releases no stored stride
+
+#### Scenario: Placement, interruption and restore
+
+- **WHEN** a stride is accepted during placement, playback stops and the game restores that checkpoint before a lateral input
+- **THEN** the first motion combines the pending stride once with independent input and the stopped actor issues no new displacement
+
+#### Scenario: Ambiguous binding
+
+- **WHEN** two actors try to drive the same motor, a presentation actor is bound as the producer or a binding has an invalid basis
+- **THEN** validation identifies the binding and failing entity before any competing motion is submitted
+
+### Requirement: Gait from solved movement
+
+Animation controls SHALL be able to read the last committed support-relative speed and vertical state. Feedback affecting the next extracted step SHALL use that result exactly once. Visibility, frame cadence and the number of views SHALL have no effect on motion, sockets or simulation cue order.
+
+#### Scenario: Hold against a wall on a lift
+
+- **WHEN** the actor keeps requesting forward movement into a wall while being carried and then resumes walking
+- **THEN** the next gait sample sees the blocked relative speed then the achieved walk speed, and the rendered and headless runs agree on contact cues and gameplay socket poses
+
+### Requirement: Planar root displacement and gait
+
+A simulation clip bound to a planar motor SHALL contribute its selected translation once in the declared basis. The motor SHALL spend blocked travel and expose resulting gait to animation on the next advance. A presentation sample or seek SHALL contribute zero motion.
+
+#### Scenario: Lunge on a belt
+
+- **WHEN** a planar actor lunges against a wall on a conveyor, stops the clip and restores before the impact
+- **THEN** the resulting step spends the lunge once, excludes belt travel from gait and agrees with uninterrupted play after the wall is removed
+
+### Requirement: Fixed-step platform samples
+
+A simulation path or clip bound to a 2D platform SHALL supply its next pose before character motion and physics. Sampling SHALL advance each clock once, preserve marker order, respect waits and local freezes, and keep subsequent visual evaluation from moving the platform a second time.
+
+#### Scenario: Restore during a wait
+
+- **WHEN** a path crosses three markers, stops at the last, is restored mid-wait and departs in reverse
+- **THEN** the uninterrupted and restored runs have identical marker order, departure step, contact events and suffix hashes
+
+#### Scenario: Clip-driven deck
+
+- **WHEN** a simulation clip moves a target below a rotated parent while another view samples its visuals and the clip freezes for two steps
+- **THEN** the world-space target reaches physics on the intended step, the two frozen steps impart zero velocity and repeated drawing issues no movement or extra cue
+
+#### Scenario: A visual-only producer
+
+- **WHEN** an author binds a presentation-only clip to a physical deck
+- **THEN** validation identifies the driver and platform before playback

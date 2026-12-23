@@ -13,7 +13,7 @@ import { Cause, Context, Effect, Exit, Layer, Scope } from "effect";
 
 import { asksForDevice, becomeDevice } from "./configureDevice";
 import type { Guarded } from "./configureGuard";
-import type { GameModule } from "./runtime/createGameApp";
+import type { GameModule, GameStart } from "./runtime/createGameApp";
 
 /**
  * The process that `configureGame` starts: bun configureRunner.ts <bundle> <target> <id of that process>. It only talks over IPC, because the
@@ -181,6 +181,7 @@ async function configure(): Promise<void> {
   try {
     const code = (await import(bundle)) as {
       readonly game: GameModule;
+      readonly start: GameStart;
       readonly seen: Seen;
       readonly defaultPlugins: readonly AnyPlugin[];
     };
@@ -189,7 +190,7 @@ async function configure(): Promise<void> {
       throw new Error("[game] the entry module of the project does not export `configure`");
     }
     const named = Object.assign(Object.create(platform) as PlatformApi, { name: target });
-    const configured = code.game.configure({ defaultPlugins: code.defaultPlugins }, {});
+    const configured = code.game.configure({ defaultPlugins: code.defaultPlugins }, code.start);
     const exit = await Effect.runPromiseExit(
       Effect.isEffect(configured)
         ? (configured as Effect.Effect<AnyAppBuilder, unknown, Platform | Scope.Scope>).pipe(

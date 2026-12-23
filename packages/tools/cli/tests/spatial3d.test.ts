@@ -66,9 +66,11 @@ ${(await Bun.file(main).text()).replace(".use(spritePlugin)", ".use(spritePlugin
           Transform3D: {},
           Camera3D: { order: 1, projection: "orthographic", viewportX: 0.75, viewportWidth: 0.25 },
         },
+        focus: { Transform3D: { x: -4, z: -5 } },
         portrait: {
           Transform3D: {},
           Camera3D: {},
+          CameraRig3D: { subject: "focus" },
           RenderTarget2D: { texture: "target:portrait", width: 64, height: 64, everyFrames: 0 },
         },
         parent: { Transform3D: { x: -2, z: -5, scaleX: 2, qz: 1, qw: 0 } },
@@ -165,6 +167,19 @@ test("live spatial queries and pictures identify the selected mixed frame", asyn
       pickY: 90,
     });
     expect(initial.surface).toMatchObject({ kind: "hit", world: "game", id: "box/crate" });
+    const portrait = await json("camera.visible_entities", {
+      run,
+      camera: "portrait",
+      pickX: 32,
+      pickY: 32,
+    });
+    expect(portrait.surface).toMatchObject({ kind: "hit", id: "box/crate" });
+    expect(portrait.entities).toContainEqual(
+      expect.objectContaining({
+        id: "box/crate",
+        projection: { kind: "visible", x: 32, y: 32, depth: 5 },
+      }),
+    );
     const state = await json("run_frames", { run, frames: 2 });
     const bounds = await json("scene.bounds", {
       run,

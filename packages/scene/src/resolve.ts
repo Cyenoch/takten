@@ -239,6 +239,19 @@ class Resolver implements Memo {
               ),
           );
         }
+        if (
+          fieldType?.kind === "enum" &&
+          fieldType.deferred &&
+          typeof value === "string" &&
+          !Object.hasOwn(fieldType.values, value)
+        ) {
+          this.report(
+            file,
+            [...path, field],
+            "unknown-name",
+            `unknown ${name}.${field} "${value}"`,
+          );
+        }
         const unknown = fieldType ? unknownNames(fieldType, value) : [];
         if (unknown.length === 0) continue;
         const list = fieldType?.kind === "list" ? fieldType.item : fieldType;
@@ -711,6 +724,16 @@ function finish(
       }
     }
     const path = jsonPointer([...source, component, ...(field ? [field] : [])]);
+    // The source check already identified an unresolved catalog name at this field.
+    const type = memo.registry.get(component)?.fields.get(field);
+    const value = entities.get(id)?.components[component]?.[field];
+    if (
+      type?.kind === "enum" &&
+      type.deferred &&
+      typeof value === "string" &&
+      !Object.hasOwn(type.values, value)
+    )
+      return;
     diagnostics.push({
       file: origin,
       path,

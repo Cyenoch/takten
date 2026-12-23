@@ -51,7 +51,8 @@ export {
   type ThoughtLog,
   type TreeDoc,
 } from "./plugin";
-export { forget, makeNoise, Noise, perceptionPlugin, Senses } from "./perception";
+export type { PerceptionBudget } from "./budget";
+export { forget, makeNoise, Noise, perceptionPlugin, perceptionStats, Senses } from "./perception";
 export { Squad, SquadMember, wake, type TurnKind } from "./squad";
 export { knownTarget, surround } from "./surround";
 export { lastSeen, walkTo } from "./walk";

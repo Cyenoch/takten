@@ -835,7 +835,8 @@ test("late clones, shadows and held ID pictures use the controller pose and retu
       spatial.beginFrame(0.5);
       const publish = (view: View3D) => {
         const { scene, camera } = spatial.prepareView(view);
-        picker.publish(view, scene, camera, 32, 32);
+        picker.stage(view, scene, camera, 32, 32);
+        picker.commit();
         return scene.getObjectByName("body") as SkinnedMesh;
       };
       const body = publish(portrait!);

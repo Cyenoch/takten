@@ -27,6 +27,58 @@ emitSound(world, roar, { until: () => !world.isAlive(boss) });
 
 It is asked every frame and not sent as an event, so a rollback can neither lose nor repeat the end.
 
+## Listening from actors and views
+
+Planar positions are in pixels. Use `emitSound(world, hit, { at: { x, y } })` in a system, `mixer.playAt(hit, { x, y })` for immediate playback and `AudioSource2D` for a following sound. The default range is 100 to 1,000 pixels. A locked planar listener retains its last position until release.
+
+For metres and oriented listeners, import the optional registration with the components and event helper.
+
+```ts
+import {
+  AudioListener3D,
+  AudioSource3D,
+  emitSound3D,
+  spatialAudio3D,
+} from "@takten/audio/spatial3d";
+
+builder.use(
+  audioPlugin({
+    backend,
+    spatial3D: spatialAudio3D,
+    obstruction: { spatial: Physics3D, budget: 4 },
+  }),
+);
+// On entities with Transform3D
+world.add(player, AudioListener3D);
+world.add(lift, AudioSource3D, { sound: motor, occludedGain: 0.25 });
+emitSound3D(world, beacon, { at: { x: 4, y: 0, z: 0 }, minDistance: 2, maxDistance: 6 });
+// Between steps
+mixer.playAt3D(hit, { x: 4, y: 0, z: 0 });
+mixer.listenToViews([{ world: "presentation", camera }]);
+```
+
+A listener looks down local −Z. A sound directly above it pans to the center. Attenuation is linear from 1 to 10 metres by default. Distances must be finite with `0 ≤ minDistance < maxDistance`. A view uses its published pose. Add `destination: texture` to select the last drawn texture sample. A lost explicit 3D lock silences positioned playback until rebound or released with `listenToViews(null)` or `listenTo3D(null, "nearest", world)`. Automatic listening prefers presentation entities and falls back to the game World.
+
+Use `mixer.setListenerPoses([{ seat: 0, x, y, panDistance: 600, viewportCenterX: 0.25 }], "viewport-pan")` immediately before impacts. For `setListenerPoses3D`, supply `z` and a unit `right` vector in place of `panDistance`. Each call copies and replaces that dimension's set until the next frame, restore, seek or explicit release with `null`. An empty set mutes positioned sounds. The loudest seat wins, then the nearest, then stable identity. Explicit planar lists preserve caller order on ties. Viewport mode uses 55% local pan and 45% viewport center mapped to stereo. Every event, immediate play and follower gets at most one voice.
+
+### Obstruction and recovery
+
+Pass `obstruction: { planar: Physics2D, spatial: Physics3D, budget: 8, maxAge: 4 }` with the services used by your game. A source with `occludedGain < 1` tests the segment to the winning listener. Immediate and event options accept `obstruction: { occludedGain, layers, mask, body }`. Sensors and endpoint bodies are excluded. Bind a presentation endpoint to its game body explicitly with `body`. Zero length and out-of-range segments cost nothing.
+
+`mixer.inspectSources()` returns snapshots. A clear reading means a measured path, blocked gives the collider, uncommitted means physics has yet to step. Deferred readings report age in frames when available and apply the last reading only up to `maxAge`. Continuous sources rotate in order of their last query before bursts. Switching listeners discards the old reading and keeps the source's place in the rotation. A deferred transient starts unoccluded. `mixer.lastObstruction` reports the latest positioned request.
+
+Playing loops occupy a device voice. Virtual loops keep the selected file, pitch and unpaused playback time through lost range, suspension or stealing. A resumed loop uses the playable span after encoder trim, including a late decode. Consumed one-shots wait for the next activation. A timeline seek clears this history. Inspect `mixer.output` for the active path, stereo method, rate support and recovery. Web and mini-game contexts use stereo panning, split channels or gain only. Mini-game streams retain gain at normal speed. Native uses stereo and seek. The silent trace records requested offsets in `from`. A restart-only device begins at zero while the mixer keeps logical position.
+
+The World records activations separately for each entity and dimension, counting attachments within each tick. A fixed step with playback disabled or the sound cleared allows a new start even if both steps fall between draws. Removing and reattaching the component also starts a new activation. If a correction restores the same activation before the next draw, the original loop continues and a consumed one-shot stays consumed, even when other sources changed.
+
+### Inspector and device checks
+
+Select an entity with a following source in the editor during Play. The inspector shows the winning listener, distance and attenuation, obstacle and sample age, final gain and pan, voice state and device path. Pause to audition the current mix. Stop, change selection, seek, resume or close the session to release it. A source outside its hearing range stays silent. Scrubbing suppresses gameplay cues.
+
+`mixer.audition(entity, dimension, world, onEnded)` returns a stop function while waiting for output or playing, and `undefined` for immediate refusal or completion. Stopping during Web Audio resume cancels the pending start. The callback runs when an accepted audition ends, including a failed resume. Each audition leaves gameplay cooldowns, group limits, pitch runs and variant selection intact.
+
+Run [Device Check](../../../examples/device-check/README.md) on each mini-game host. Compare the reported output path and stereo method with the two positioned taps and the path after returning from the background. A stream seeks after the host signals readiness. Audio buffers seek after decoding. The reported recovery method identifies the request supported by the backend. Timing and channel separation depend on the actual output device.
+
 ## Limits
 
 Sixty equal hits in one step are not heard as sixty, only as loud and distorted. So each sound starts at most 4 times within 0.05 seconds; one that comes on top makes the last of them louder instead, up to 1.6 times. Pieces of one file (`from`, `duration`) are counted apart, and loops do not count.
@@ -46,7 +98,9 @@ audioPlugin({
 });
 ```
 
-Both `limit` and `cooldown` follow the mixer's real-time audio clock (pausing during `paused_idle` / `scrub_resim` and resetting on timeline seeks). Apart from that, at most `maxVoices` sounds play at once (default 32; a backend may allow fewer). A new sound then takes the voice of the lowest `priority` that is not above its own: one-shots before loops, then the oldest. If everything playing is more important, the new sound is not played. A looping `AudioSource2D` that lost its voice or hit `maxConcurrent` comes back when there is room. Music does not count.
+Both `limit` and `cooldown` follow the mixer clock and reset on timeline seeks. The clock advances during gameplay and freezes while a web page or mini game is hidden or a mini game reports an audio interruption. Immediate and following loops share this clock with bus fades.
+
+At most `maxVoices` sounds play at once (default 32, or fewer on a limited backend). A new sound takes the voice of the lowest eligible `priority` up to its own, preferring one-shots over loops and then the oldest voice. If everything playing is more important, the mixer drops the new sound. A looping source that lost its voice or hit `maxConcurrent` comes back when there is room. Music does not count.
 
 ## Variations
 
@@ -95,7 +149,9 @@ const paused = mixer.enter({ music: { volume: 0.35, lowpass: 900 } });
 paused.leave();
 ```
 
-Several can be active: the volumes multiply, the lowest low-pass counts, and leaving one keeps the others. On a host without a low-pass only the volume changes.
+When several snapshots are active, their volumes multiply and the lowest low-pass frequency wins. Leaving one keeps the others. On a host without a low-pass only the volume changes.
+
+`mixer.inspectSources()` reports the current gain along the entire bus path. A following loop keeps its voice during a fade to silence and becomes virtual when the gain reaches zero. Reversing a fade starts from the current gain.
 
 ## Buses
 

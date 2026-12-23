@@ -1,13 +1,37 @@
+import { readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { motionKind, type MotionDocument } from "@takten/animation/motion";
 import { parseData } from "@takten/commands";
 import { DocumentError } from "@takten/scene";
 import type { Project } from "@takten/tools-host";
-import { isInsideAnyDir, overrideExcludedDirs } from "./overrides";
+import { listDocumentInputs } from "./overrides";
 import { listProjectFiles } from "./projectFiles";
 
 export const hasModelTools = (project: Project) =>
   project.config.plugins.some(({ use }) => use === "@takten/media/models");
+
+export const hasCollisionTools = (project: Project) =>
+  project.config.plugins.some(({ use }) => use === "@takten/media/collision");
+
+/** Recipe paths are project-relative. Only follow regular files found by the project scan. */
+export function collisionInputs(project: Project): Set<string> {
+  const inputs = new Set<string>();
+  if (!hasCollisionTools(project)) return inputs;
+  const files = new Set(listProjectFiles(project.root, /.*/));
+  for (const file of files) {
+    if (!file.endsWith(".collision.json")) continue;
+    inputs.add(file);
+    const text = readFileSync(join(project.root, file), "utf8");
+    try {
+      const recipe = JSON.parse(text);
+      if (files.has(recipe?.source)) inputs.add(recipe.source);
+    } catch (error) {
+      // A malformed edit still invalidates the prior manifest. The compiler reports its location.
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return inputs;
+}
 
 export function indexMotions(
   motions: ReadonlyMap<string, MotionDocument>,
@@ -32,10 +56,8 @@ export function indexMotions(
 export async function diskMotions(project: Project, sources: ReadonlyMap<string, string>) {
   const folder = relative(project.root, project.assetsDir).replaceAll("\\", "/") + "/";
   const motions = new Map<string, MotionDocument>();
-  const overrides = overrideExcludedDirs(project);
-  for (const file of listProjectFiles(project.root, /\.motion3d\.json$/)) {
+  for (const file of listDocumentInputs(project, /\.motion3d\.json$/)) {
     const path = join(project.root, file);
-    if (isInsideAnyDir(path, overrides)) continue;
     motions.set(file, parseData(motionKind, await Bun.file(path).text(), file) as MotionDocument);
   }
   return indexMotions(motions, folder, sources);

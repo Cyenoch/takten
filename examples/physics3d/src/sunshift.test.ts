@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
+import { AudioMixer } from "@takten/audio";
+import { silentAudio } from "@takten/audio-silent";
 import { createTestGame, type GameRun } from "@takten/build/testing";
 import { Primitive3D } from "@takten/graphics3d";
+import { NavAgent3D } from "@takten/navigation/spatial";
 import { LiveInput } from "@takten/input";
 import { actionsInput, hostGame, joinGame, MemoryNetwork, netPlugin } from "@takten/net";
-import { PhysicsTransition3D, Physics3D } from "@takten/physics3d";
+import { CharacterMotor3D, PhysicsTransition3D, Physics3D } from "@takten/physics3d";
 import {
   bytesToBase64,
   recordingFromBytes,
@@ -15,12 +18,10 @@ import { GlobalTransform3D, sampleTransform3D, Transform3D } from "@takten/trans
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Effect } from "effect";
 
-import { deviceReplay } from "../scripts/device";
 import { observeContacts, recordContacts } from "../scripts/events";
 import { crossing, loading, play } from "../scripts/route";
 import { actions, stick } from "./controls";
 import { Delivery } from "./harbor";
-import { configure, inputs } from "./main";
 import { Flare, part } from "./rules";
 
 function phase(game: GameRun) {
@@ -41,13 +42,16 @@ test("device replay identifies a missing event even when every World hash matche
   }
   expect(events.at(-1)?.[0]).toBe(26);
   events.push(events.at(-1)!);
+  const { deviceReplay } = await import("../scripts/device");
   const replay = await createTestGame(import.meta.dir, {
     record: false,
     configure: deviceReplay(recording, events),
   });
   try {
     replay.step(25);
-    expect(() => replay.step()).toThrow(/step 26: event 4, expected .*got none/);
+    expect(() => replay.step()).toThrow(
+      new RegExp(`step 26: event ${events.length}, expected .*got none`),
+    );
     expect(Reflect.get(globalThis, "sunshiftReport")).toMatchObject({ status: "failed", step: 26 });
   } finally {
     Reflect.deleteProperty(globalThis, "sunshiftReport");
@@ -129,6 +133,8 @@ test("raw input wins through the pressure switch, motor, slope, lift, jump and a
           expect(pos("gate").qy).toBeCloseTo(Math.SQRT1_2, 2);
           break;
         case 220:
+          expect(world.get(player, CharacterMotor3D).heading).toBeCloseTo(Math.PI / 2);
+          expect(pos("courier").qy).toBe(0);
           expect(motion.support).toBe(part(world, "ramp"));
           expect(pos("courier").y).toBeGreaterThan(1);
           break;
@@ -160,6 +166,7 @@ test("raw input wins through the pressure switch, motor, slope, lift, jump and a
     play(game, () => game.step(), crossing);
     expect(game.stateHash).toBe(final);
     expect(resumed).toEqual(expectedEvents.slice(atGate));
+    const { configure, inputs } = await import("./main");
     for (const display of [true, false]) {
       const other = await createTestGame(import.meta.dir, {
         seed: recording.seed,
@@ -318,7 +325,9 @@ test("touch steering can hold right against the tower, jump, fire and restart on
     game.frame(230);
     expect(phase(game)).toBe("riding");
     tap("Jump");
-    expect(app.world.getField(part(app.world, "courier"), Delivery, "vertical")).toBeGreaterThan(5);
+    expect(app.world.getField(part(app.world, "courier"), CharacterMotor3D, "vy")).toBeGreaterThan(
+      5,
+    );
     game.frame(36);
     touch("pointerup", 1, base.x + radius, base.y);
     game.frame(15);
@@ -340,16 +349,20 @@ test("a spectator joining on the active plate sees the same contacts and every l
       seed: 42,
       record: false,
       configure: (options, start) =>
-        Effect.map(configure(options, start, false), (builder) =>
-          builder.use(
-            netPlugin({
-              mode: "rollback",
-              seats: 1,
-              input: actionsInput(actions),
-              version: "sunshift",
-              checkpointEvery: 1,
-            }),
-          ),
+        Effect.flatMap(
+          Effect.promise(() => import("./main")),
+          ({ configure }) =>
+            Effect.map(configure(options, start, false), (builder) =>
+              builder.use(
+                netPlugin({
+                  mode: "rollback",
+                  seats: 1,
+                  input: actionsInput(actions),
+                  version: "sunshift-motor-v1",
+                  checkpointEvery: 1,
+                }),
+              ),
+            ),
         ),
     });
   const host = await open();
@@ -377,6 +390,7 @@ test("a spectator joining on the active plate sees the same contacts and every l
               host.frame();
               guest.frame();
             };
+            host.platform.input.emit({ type: "keydown", code: "KeyP" });
             play(
               host,
               () => {
@@ -385,6 +399,8 @@ test("a spectator joining on the active plate sees the same contacts and every l
               },
               loading,
             );
+            host.platform.input.emit({ type: "keyup", code: "KeyP" });
+            expect(host.entities(NavAgent3D)).toHaveLength(32);
             const events = observeContacts(host.app);
             expect(phase(host)).toBe("boarding");
             expect(
@@ -404,8 +420,9 @@ test("a spectator joining on the active plate sees the same contacts and every l
             const watched = observeContacts(guest.app);
             const checks = new Map<number, number>();
             guest.app.onAfterStep(() => checks.set(guest.stepIndex, guest.stateHash));
-            for (let i = 0; i < 15; i++) advance();
+            for (let i = 0; i < 120 && joined.status === "joining"; i++) advance();
             expect(joined.status).toBe("watching");
+            expect(guest.entities(NavAgent3D)).toHaveLength(32);
             expect(
               guest.app
                 .get(Physics3D)
@@ -429,4 +446,69 @@ test("a spectator joining on the active plate sees the same contacts and every l
   } finally {
     await host.close();
   }
+}, 15000);
+
+test("the harbor lift keeps one voice through the gate and beacon corrections preserve gameplay", async () => {
+  const results = [];
+  for (const display of [true, false]) {
+    const trace = silentAudio({ maxCalls: 2048 });
+    const game = await createTestGame(import.meta.dir, {
+      seed: 42,
+      configure: (options, start) =>
+        Effect.flatMap(
+          Effect.promise(() => import("./main")),
+          ({ configure }) => configure(options, start, display, trace),
+        ),
+    });
+    try {
+      const { app } = game;
+      const { world } = app;
+      const mixer = app.get(AudioMixer);
+      const lift = part(world, "lift");
+      const gate = part(world, "gate");
+      app.frame(0);
+      expect(mixer.inspectSources()[0]?.obstruction.status).toBe("uncommitted");
+      const routeEvidence: {
+        step: number;
+        status: string;
+        obstacle?: number;
+        y: number;
+        hash: number;
+      }[] = [];
+      let before: Uint8Array | undefined;
+      play(game, () => {
+        game.frame();
+        if (game.stepIndex === 406) before = world.snapshot();
+        if ([10, 125, 290, 345, 406].includes(game.stepIndex)) {
+          const [sample] = mixer.inspectSources();
+          const pose = sampleTransform3D(world, lift, 0);
+          expect(sample).toMatchObject({
+            entity: lift,
+            disposition: "playing",
+            at: { x: pose.m03, y: pose.m13, z: pose.m23 },
+          });
+          routeEvidence.push({
+            step: game.stepIndex,
+            status: sample!.obstruction.status,
+            obstacle: sample!.obstruction.obstacle,
+            y: sample!.at.y,
+            hash: game.stateHash,
+          });
+        }
+      });
+      expect(routeEvidence[0]?.obstacle).toBe(gate);
+      expect(routeEvidence.some((entry) => entry.status === "clear")).toBe(true);
+      expect(trace.played()).toEqual(["lift.wav", "beacon.wav"]);
+      const hash = game.stateHash;
+      world.restore(before!);
+      play(game, () => game.frame(), crossing.slice(-2));
+      expect(game.stateHash).toBe(hash);
+      expect(trace.played()).toEqual(["lift.wav", "beacon.wav"]);
+      results.push({ routeEvidence, hash, played: trace.played() });
+    } finally {
+      await game.close();
+    }
+    expect(trace.calls.filter((c) => c.type === "stop")).toHaveLength(1);
+  }
+  expect(results[0]).toEqual(results[1]);
 });

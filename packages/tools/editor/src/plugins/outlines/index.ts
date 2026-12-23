@@ -4,10 +4,11 @@ import { CameraZone } from "@takten/camera";
 import { LightOccluder2D, PointLight2D } from "@takten/light2d";
 import { mat2d, type Mat2d, type Vec2 } from "@takten/math";
 import { NavLink, NavObstacle } from "@takten/navigation";
-import { Collider2D, RayCast2D, ShapeKind } from "@takten/physics2d";
+import { Collider2D, Frames, RayCast2D, ShapeKind } from "@takten/physics2d";
 import { screenToWorld } from "@takten/render";
 import { GlobalTransform2D } from "@takten/transform";
 import { Effect, Layer } from "effect";
+import { collisionMatrix } from "../../client/viewport/collisionOverlay";
 
 import {
   definePlugin,
@@ -27,11 +28,6 @@ const placeOf = ({ app }: ShownWorld, entity: EntityId): Mat2d => {
   const { a, b, c, d, tx, ty } = app.world.get(entity, GlobalTransform2D);
   return { a, b, c, d, tx, ty };
 };
-
-/** What ignores the scale of its entity. */
-function unscaled({ a, b, tx, ty }: Mat2d): Mat2d {
-  return mat2d.fromTRS(mat2d.identity(), tx, ty, Math.atan2(b, a), 1, 1);
-}
 
 function placed(matrix: Readonly<Mat2d>, points: readonly number[], closed: boolean): Outline {
   const out: number[] = [];
@@ -102,7 +98,7 @@ const collider: EntityOutline = {
   kind: "collision",
   outlines(viewport, entity) {
     const c = viewport.app.world.get(entity, Collider2D);
-    const matrix = unscaled(placeOf(viewport, entity));
+    const matrix = collisionMatrix(new Frames(viewport.app.world), entity);
     const { offsetX: x, offsetY: y, radius, halfHeight } = c;
     const vertices = () => take(c.vertices, c.vertexCount).map((v, i) => v + (i % 2 ? y : x));
     switch (c.shape) {

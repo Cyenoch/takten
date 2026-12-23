@@ -7,6 +7,11 @@ import { resolveBuildSibling } from "./sibling";
 /** What games import the compiled scenes and prefabs from. */
 export const DOCUMENTS = "@project/documents";
 
+export const DOC_STUBS: { readonly documents: string; readonly prefabs: string } = {
+  documents: `export const documents = {}; export const navigation3D = {}; export const names = {}; export const playedByCode = []; export * from "@project/prefabs";`,
+  prefabs: `export const prefabFiles = {};`,
+};
+
 /** The file behind `@project/<name>`, which `BuildService.generate` writes. */
 export const generatedModule = (project: Project, name: string): string =>
   join(project.root, ".takten", `${name}.ts`);

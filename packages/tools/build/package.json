@@ -6,6 +6,10 @@
   "type": "module",
   "description": "Builds, serves, runs and audits engine projects. Uses Bun; only ./src/runtime ends up in games.",
   "exports": {
+    "./collision": {
+      "types": "./src/collision.ts",
+      "default": "./src/collision.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
@@ -65,9 +69,18 @@
     "./runtime": {
       "types": "./src/runtime/index.ts",
       "default": "./src/runtime/index.ts"
+    },
+    "./navigation3d": {
+      "types": "./src/navigation3d.ts",
+      "default": "./src/navigation3d.ts"
+    },
+    "./collisionSurface": {
+      "types": "./src/collisionSurface.ts",
+      "default": "./src/collisionSurface.ts"
     }
   },
   "dependencies": {
+    "@takten/ai": "workspace:*",
     "@babel/parser": "7.29.17",
     "@babel/traverse": "7.29.17",
     "@takten/atlas": "workspace:*",
@@ -104,9 +117,14 @@
     "esbuild": "0.28.2",
     "fflate": "0.8.3",
     "pixi.js": "8.23.0",
-    "sharp": "0.35.6"
+    "sharp": "0.35.6",
+    "three": "0.188.0",
+    "navcat": "0.4.1",
+    "mathcat": "0.0.12"
   },
   "devDependencies": {
-    "@types/babel__traverse": "7.28.0"
+    "@takten/ui": "workspace:*",
+    "@types/babel__traverse": "7.28.0",
+    "@types/three": "0.188.0"
   }
 }

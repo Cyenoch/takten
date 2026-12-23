@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, parse, relative } from "node:path";
+import { dirname, join, parse, relative, resolve } from "node:path";
 import {
   createHostEffect,
   readContainedFileBytes,
   resolveContainedFile,
   sha256Hex,
+  spellingOnDisk,
   temporaryFolder,
   validateProjectPath,
   type AnyToolPlugin,
@@ -49,16 +50,23 @@ function stageFile(destination: string, path: string, bytes: string | Buffer) {
   writeFileSync(target, bytes);
 }
 
-function scanProject(root: string, frozen: boolean, destination?: string) {
+interface CaptureOptions {
+  readonly frozen?: boolean;
+  readonly expectedRevision?: string;
+  readonly inputDirectories?: readonly string[];
+}
+
+function scanProject(root: string, options: CaptureOptions, destination?: string) {
   const hashes = new Map<string, string>();
   const { addSource } = dependencyScanner(root, hashes, destination);
   const files = listProjectFiles(root, /./, undefined, {
+    inputDirectories: options.inputDirectories,
     onDirectory(folder) {
       hashes.set(folder + "/", "");
       if (destination) mkdirSync(join(destination, folder), { recursive: true });
     },
   });
-  if (frozen && existsSync(join(root, ".takten"))) {
+  if (options.frozen && existsSync(join(root, ".takten"))) {
     const generated = readdirSync(join(root, ".takten")).map((name) => `.takten/${name}`);
     generated.push(
       ".takten/.forbidden/effect.ts",
@@ -188,7 +196,7 @@ function assertSameInputs(
  * inputs again before publishing the staged output, while replacement can still abort. */
 export function savedBuildInputs(project: Project, expectedRevision?: string) {
   const scan = () => {
-    const { hashes, settings } = scanProject(project.root, false);
+    const { hashes, settings } = scanProject(project.root, {});
     for (const [path, hash] of settings.hashes) hashes.set(path, hash);
     return { hashes, settings: settings.hashes };
   };
@@ -244,18 +252,12 @@ export function savedBuildInputs(project: Project, expectedRevision?: string) {
 /**
  * Materialize project inputs before asking the session for its serialized view. Check the
  * complete path set and bytes again across that boundary, including live disk overrides.
- * The host, its generated files and lazy asset reads all share the caller's lifetime.
  */
-export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
+const captureProjectFiles = Effect.fn("Build.captureProjectFiles")(function* (
   root: string,
   select?: Effect.Effect<BuildInputSelection, unknown>,
-  options: {
-    readonly overrides?: ProjectOverrides;
-    readonly frozen?: boolean;
-    readonly expectedRevision?: string;
-    readonly plugins?: readonly AnyToolPlugin[];
-  } = {},
-): Effect.fn.Return<ProjectSnapshot, unknown, Scope.Scope> {
+  options: CaptureOptions = {},
+) {
   const workspace = yield* Effect.acquireRelease(
     Effect.tryPromise({ try: () => temporaryFolder("takten-snapshot-"), catch: (cause) => cause }),
     (folder) => Effect.promise(() => folder[Symbol.asyncDispose]()),
@@ -271,14 +273,14 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
     try: () => {
       const real = realpathSync(root);
       const destination = join(realpathSync(workspace.path), relative(parse(real).root, real));
-      return { ...scanProject(real, options.frozen === true, destination), destination };
+      return { ...scanProject(real, options, destination), destination };
     },
     catch: (cause) => cause,
   });
   const session = select ? yield* select : undefined;
   const { selected, current } = yield* Effect.try({
     try: () => {
-      const current = scanProject(root, options.frozen === true);
+      const current = scanProject(root, options);
       assertSameInputs(hashes, current.hashes);
       assertSameInputs(diskSettings.hashes, current.settings.hashes);
       const disk = new Map([...hashes, ...diskSettings.hashes]);
@@ -346,6 +348,44 @@ export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
     },
     catch: (cause) => cause,
   });
+  return { destination, modified, selected, hashes, settings };
+});
+
+/** Keep the session's registered importers and ownership rules, but redirect their output to the copy. */
+export const captureImportProject = Effect.fn("Build.captureImportProject")(function* (
+  project: Project,
+  directories: readonly string[],
+): Effect.fn.Return<Project, unknown, Scope.Scope> {
+  const inputDirectories = [project.assetsDir, ...directories].map((dir) => {
+    const path = relative(project.root, resolve(project.root, dir)).replaceAll("\\", "/");
+    if (path === ".." || path.startsWith("../")) return path;
+    return spellingOnDisk(project.root, path) ?? path;
+  });
+  const { destination } = yield* captureProjectFiles(project.root, undefined, { inputDirectories });
+  return {
+    root: destination,
+    config: project.config,
+    entry: join(destination, relative(project.root, project.entry)),
+    assetsDir: join(destination, relative(project.root, project.assetsDir)),
+  };
+});
+
+/** The host, its generated files and lazy asset reads all share the caller's lifetime. */
+export const captureBuildInputs = Effect.fn("Build.captureInputs")(function* (
+  root: string,
+  select?: Effect.Effect<BuildInputSelection, unknown>,
+  options: {
+    readonly overrides?: ProjectOverrides;
+    readonly frozen?: boolean;
+    readonly expectedRevision?: string;
+    readonly plugins?: readonly AnyToolPlugin[];
+  } = {},
+): Effect.fn.Return<ProjectSnapshot, unknown, Scope.Scope> {
+  const { destination, modified, selected, hashes, settings } = yield* captureProjectFiles(
+    root,
+    select,
+    options,
+  );
   // The Editor's ambient plugin services belong to its live project.
   const host = yield* createHostEffect().pipe(
     Effect.updateContext((context: Context.Context<Scope.Scope>) =>

@@ -53,15 +53,20 @@ export function readVersions(
 
 /** Whoever closes the project without saving has what is on disk, and needs the files that it names. */
 export function assertNotSaved(
-  disk: Pick<ProjectDisk, "saved">,
+  disk: Pick<ProjectDisk, "saved" | "sameName">,
   users: Pick<AssetUsers, "registry" | "kindOf" | "assetsDir">,
   moves: readonly FileMove[],
 ): void {
   const leaving = moves.filter(({ to }) => isStaged(to));
   if (leaving.length === 0) return;
-  const saved = { ...users, ...disk.saved() };
+  const { registry, kindOf, assetsDir } = users;
+  const saved = { ...disk.saved(), registry, kindOf, assetsDir };
   const issues = leaving.flatMap(({ from }) =>
-    assetUses(saved, from).map(({ file, path }) => ({ file, path, message: `names ${from}` })),
+    assetUses(saved, from, sameNameOn(disk)).map(({ file, path }) => ({
+      file,
+      path,
+      message: `names ${from}`,
+    })),
   );
   if (issues.length === 0) return;
   const files = [...new Set(issues.map(({ file }) => file))].join(", ");
@@ -145,7 +150,7 @@ export const deleteAsset = defineCommand(
     if (draft.disk && !draft.disk.list().includes(file)) {
       throw new CommandError({ code: "NOT_FOUND", message: `there is no ${file}` });
     }
-    const uses = assetUses(draft, file);
+    const uses = assetUses(draft, file, sameNameOn(draft.disk));
     if (uses.length > 0) {
       throw new CommandError({
         code: "NOT_ALLOWED",

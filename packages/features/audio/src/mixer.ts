@@ -1,3 +1,5 @@
+import type { App } from "@takten/core";
+import type { Vec2, Vec3 } from "@takten/math";
 import type { EntityId } from "@takten/ecs";
 import type { AssetsApi } from "@takten/assets";
 import { logger, once } from "@takten/log";
@@ -5,39 +7,29 @@ import { logger, once } from "@takten/log";
 import { checkEffect, type AudioFeature, type BusEffect } from "./busEffects";
 import { DEFAULT_BUSES, type BusId, type BusLayout } from "./buses";
 import { BusGains, type DuckOptions, type SnapshotBus } from "./busGains";
-import { DEFAULT_MAX_DISTANCE, DEFAULT_MIN_DISTANCE } from "./components";
-import type { AudioDevice, SoundLevels, VoiceId, VoiceParams } from "./device";
+import { DEFAULT_MAX_DISTANCE, DEFAULT_MIN_DISTANCE, type Obstruction } from "./components";
+import type { AudioDevice, AudioOutput, SoundLevels, VoiceId, VoiceParams } from "./device";
 import {
   MusicPlayer,
   type Music,
   type MusicOptions,
   type MusicSectionChange,
   type MusicSectionsOptions,
-  type TimelineMusicContext,
 } from "./music";
-import type { SoundTable, SoundOrigin } from "./sounds";
-import { CENTERED, spatializeMany, type ListenMode, type LocatedListeners } from "./spatial";
-
-/** Listener entity binding with an optional presentation-side viewport center override in `[0, 1]`. */
-export interface ListenerTarget {
-  readonly entity: EntityId;
-  readonly viewportCenterX?: number;
-}
-
-/**
- * Which listeners a choice is among: those of the game, or those that are entities of `app.presentation`. An entity
- * id says nothing outside of its World.
- */
-export type ListenersOf = "game" | "presentation";
-
-export type ListenerSelection =
-  | { readonly kind: "all"; readonly mode: "nearest" }
-  | { readonly kind: "single"; readonly entity: EntityId }
-  | {
-      readonly kind: "many";
-      readonly targets: readonly ListenerTarget[];
-      readonly mode: ListenMode;
-    };
+import type { Pick as Variant, SoundTable, SoundOrigin } from "./sounds";
+import {
+  locate,
+  type ListenMode,
+  type ListenerPose2D,
+  type ListenerPose3D,
+  type Dimension,
+  type ListenersOf,
+  type Point,
+} from "./spatial";
+import { Listeners, type ListenerTarget } from "./listeners";
+import type { ListeningView, spatialAudio3D } from "./spatial3d";
+import { type Measurement, Obstructions, type ObstructionOptions } from "./obstruction";
+import { Sources, type SourceEvidence } from "./sources";
 
 const log = logger("audio");
 
@@ -75,6 +67,7 @@ export interface MixerSnapshot {
 }
 
 export interface PositionedPlayOptions extends Omit<PlayOptions, "pan"> {
+  readonly obstruction?: Obstruction;
   /** World units. Full volume at this distance or closer, default 100. */
   readonly minDistance?: number;
   /** World units. Silent at this distance or farther, default 1000. */
@@ -86,6 +79,26 @@ export interface PositionedPlayOptions extends Omit<PlayOptions, "pan"> {
  * rollback would repeat the sound.
  */
 export interface AudioMixerApi {
+  readonly output: AudioOutput;
+  readonly lastObstruction: Measurement | undefined;
+  /** Read-only snapshots of following emitters in both Worlds. */
+  inspectSources(): readonly SourceEvidence[];
+  /** Returns a disposer while waiting for output or playing. Either state ends with onEnded. */
+  audition(
+    source: EntityId,
+    dimension: Dimension,
+    world?: ListenersOf,
+    onEnded?: () => void,
+  ): (() => void) | undefined;
+  playAt3D(sound: number, at: Readonly<Vec3>, options?: PositionedPlayOptions): VoiceId | undefined;
+  listenTo3D(
+    targets: readonly (EntityId | ListenerTarget)[] | null,
+    mode?: ListenMode,
+    of?: ListenersOf,
+  ): void;
+  listenToViews(targets: readonly ListeningView[] | null, mode?: ListenMode): void;
+  setListenerPoses(poses: readonly ListenerPose2D[] | null, mode?: ListenMode): void;
+  setListenerPoses3D(poses: readonly ListenerPose3D[] | null, mode?: ListenMode): void;
   /**
    * `sound` is a handle from `assets.asset("sound", path)`; `assets.whenLoaded()` waits for it to be ready.
    * At the voice limit the sound may not play, or end early; `isPlaying` tells.
@@ -178,6 +191,7 @@ export interface AudioMixerApi {
 }
 
 interface Voice {
+  readonly sound: number;
   params: VoiceParams;
   /** What the file chosen for it adds, and the sounds that were merged into it. */
   scale: Pick<VoiceParams, "volume" | "pitch">;
@@ -187,16 +201,63 @@ interface Voice {
   /** Effective bus playback multiplier last applied to the voice. */
   rate: number;
   readonly priority: number;
-  readonly loop: boolean;
-  readonly onStolen: (() => void) | undefined;
+  readonly clock?: LoopClock;
+}
+
+/** Accumulates playable seconds even without a device voice. */
+export class LoopClock {
+  private left = 0;
+  private target: number;
+  constructor(
+    readonly owner: "source" | "mixer",
+    readonly variant: Variant,
+    private rate: number,
+    public duration?: number,
+    private elapsed = 0,
+  ) {
+    this.target = rate;
+  }
+  get offset() {
+    return this.duration ? this.elapsed % this.duration : this.elapsed;
+  }
+  change(rate: number, seconds: number) {
+    if (rate === this.target && (seconds > 0 || !this.left)) return;
+    this.left = seconds;
+    this.target = rate;
+    if (!seconds) this.rate = rate;
+  }
+  advance(seconds: number) {
+    const glide = Math.min(this.left, seconds);
+    if (glide > 0) {
+      const next = this.rate + ((this.target - this.rate) * glide) / this.left;
+      this.elapsed += (glide * (this.rate + next)) / 2;
+      this.left -= glide;
+      this.rate = next;
+    }
+    this.elapsed += (seconds - glide) * this.rate;
+  }
 }
 
 export class Mixer implements AudioMixerApi {
-  private readonly selections: Record<ListenersOf, ListenerSelection> = {
-    game: { kind: "all", mode: "nearest" },
-    presentation: { kind: "all", mode: "nearest" },
-  };
-  private selectionVersion = 0;
+  readonly listeners: Listeners;
+  readonly obstructions: Obstructions;
+  readonly sources: Sources;
+  lastObstruction: Measurement | undefined;
+  get output() {
+    return this.device.output;
+  }
+  inspectSources() {
+    return this.sources.inspect();
+  }
+  audition(
+    entity: EntityId,
+    dimension: Dimension,
+    world: ListenersOf = "game",
+    onEnded?: () => void,
+  ) {
+    if (this.device.hostSuspended) return;
+    return this.sources.audition(entity, dimension, world, onEnded);
+  }
   private readonly device: AudioDevice;
   private readonly assets: AssetsApi;
   private readonly paths = new Map<number, string>();
@@ -207,12 +268,11 @@ export class Mixer implements AudioMixerApi {
   private readonly timeBuses: boolean[];
   private readonly inheritedTimeBuses: boolean[];
   private readonly inheritedRates: number[];
-  private readonly canPitch: boolean;
+  private get canPitch() {
+    return this.output.rate;
+  }
   private followsTime = false;
-  private timeScaleOf = () => 1;
-  private locateListeners: () => LocatedListeners | undefined = () => undefined;
-  /** Undefined before sampling, null when no listener was available. */
-  private positionedListeners: LocatedListeners | null | undefined;
+
   /** By bus id, without the low-pass of the snapshots. */
   private readonly effects: (readonly BusEffect[])[];
   private readonly music: MusicPlayer;
@@ -223,7 +283,9 @@ export class Mixer implements AudioMixerApi {
   /** Became louder since the last frame. */
   private readonly merged = new Set<VoiceId>();
   private readonly activeBuses = new Set<BusId>();
-  private readonly maxVoices: number;
+  private get maxVoices() {
+    return Math.min(this.voiceLimit, this.device.maxVoices ?? Infinity);
+  }
   /** Oldest first. */
   private readonly voices = new Map<VoiceId, Voice>();
   private nextVoice = 1;
@@ -231,22 +293,31 @@ export class Mixer implements AudioMixerApi {
 
   constructor(
     device: AudioDevice,
-    onVoiceEnded: (cb: (voice: VoiceId) => void) => void,
     assets: AssetsApi,
     { names, parents, effects }: BusLayout,
     sounds: SoundTable,
     levels: SoundLevels,
-    maxVoices: number,
-    isEditorPreview: boolean,
+    private readonly voiceLimit: number,
+    private readonly app: App,
+    spatial?: typeof spatialAudio3D,
+    obstruction?: ObstructionOptions,
   ) {
     this.assets = assets;
     this.device = device;
-    onVoiceEnded((voice) => this.voices.delete(voice));
-    this.maxVoices = Math.min(maxVoices, this.device.maxVoices ?? Infinity);
-    this.gains = new BusGains(parents, (bus, gain, seconds) =>
-      this.device.setBusGain(bus, gain, seconds),
+    this.gains = new BusGains(
+      parents,
+      () => this.now,
+      (bus, gain, seconds) => this.device.setBusGain(bus, gain, seconds),
     );
-    this.music = new MusicPlayer(this.device, levels, isEditorPreview);
+    this.music = new MusicPlayer(this.device, levels, app.isEditorPreview);
+    this.music.setTimelineProvider(() => ({
+      step: app.stepIndex,
+      epoch: app.timelineEpoch,
+      phase: app.executionPhase,
+    }));
+    this.listeners = new Listeners(app, spatial);
+    this.obstructions = new Obstructions(app, obstruction);
+    this.sources = new Sources(app, this, spatial);
     this.sounds = sounds;
     this.levels = levels;
     this.busNames = names;
@@ -255,22 +326,66 @@ export class Mixer implements AudioMixerApi {
     this.inheritedRates = parents.map(() => 1);
     this.timeBuses = parents.map(() => false);
     this.inheritedTimeBuses = parents.map(() => false);
-    this.canPitch = device.supports("pitch");
+
     this.effects = effects.map(() => []);
     effects.forEach((list, bus) => this.setEffects(bus as BusId, list));
   }
 
-  /** `origin` and `onStolen` are internal; the latter is called when a more important sound takes the voice. */
+  voiceEnded(voice: VoiceId): void {
+    this.voices.delete(voice);
+    this.sources.endAudition(voice);
+  }
+
+  voiceMix(voice: VoiceId) {
+    const playing = this.voices.get(voice);
+    if (!playing) return;
+    const { volume, pitch } = this.voiceParams(playing.params, playing.scale, playing.rate);
+    return { gain: volume * this.gains.effective(playing.bus), rate: pitch };
+  }
+
+  loop(sound: number, origin: SoundOrigin, bus: BusId, pitch: number) {
+    const variant = this.sounds.pick(sound, origin);
+    return new LoopClock(
+      "source",
+      variant,
+      this.effectivePitch(bus, pitch * variant.pitch),
+      this.levels[this.pathOf(variant.sound)]?.duration,
+    );
+  }
+
+  gain(bus: BusId, volume: number, sound: number) {
+    return volume * this.gains.effective(bus) * (this.levels[this.pathOf(sound)]?.gain ?? 1);
+  }
+
+  effectivePitch(bus: BusId, pitch: number) {
+    return this.playbackPitch(pitch * this.rateOf(bus, this.timeRate()));
+  }
+
+  private playbackPitch(pitch: number) {
+    if (!this.canPitch) return 1;
+    return this.device.clampRate?.(pitch) ?? pitch;
+  }
+
+  loopPosition(id: VoiceId, duration: number) {
+    const clock = this.voices.get(id)?.clock;
+    if (!clock) return;
+    if (duration > 0 && Number.isFinite(duration)) clock.duration = duration;
+    return clock.offset;
+  }
+
+  /** Origin and clock belong to the presentation reconciler. */
   play(
     sound: number,
     options: PlayOptions = {},
-    origin?: SoundOrigin,
-    onStolen?: () => void,
+    origin?: SoundOrigin | "audition",
+    clock?: LoopClock,
   ): VoiceId {
     this.pathOf(sound);
     const bus = options.bus ?? DEFAULT_BUSES.sfx;
     this.gains.check(bus);
     const voice = this.nextVoice++ as VoiceId;
+    if (this.app.executionPhase === "scrub_resim" || (this.device.hostSuspended && !options.loop))
+      return voice;
     const params = {
       volume: options.volume ?? 1,
       pitch: options.pitch ?? 1,
@@ -278,12 +393,14 @@ export class Mixer implements AudioMixerApi {
     };
     const { loop = false, priority = 0, from = 0, duration } = options;
     // Before the limit: a start that is dropped still climbs.
-    const climb = loop ? 1 : this.sounds.climb(sound, options.run ?? 0, this.now);
-    if (!loop && this.sounds.onCooldown(sound, from, duration, this.now)) return voice;
+    const audition = origin === "audition";
+    const limited = !loop && !audition;
+    const climb = limited ? this.sounds.climb(sound, options.run ?? 0, this.now) : 1;
+    if (limited && this.sounds.onCooldown(sound, from, duration, this.now)) return voice;
     if (this.sounds.atConcurrencyCap(sound, from, duration, (v) => this.voices.has(v))) {
       return voice;
     }
-    const windows = loop ? [] : this.sounds.windowsOf(sound, from, duration);
+    const windows = limited ? this.sounds.windowsOf(sound, from, duration) : [];
     // Before stealing: a sound that is merged needs no voice.
     const full = windows.find((window) => window.isFull(this.now));
     if (full) {
@@ -292,43 +409,91 @@ export class Mixer implements AudioMixerApi {
     }
     if (this.voices.size >= this.maxVoices && !this.steal(priority)) return voice;
     for (const window of windows) window.started(this.now, voice, params.volume);
-    this.sounds.recordStart(sound, from, duration, this.now, voice, loop);
-    const { sound: chosen, pitch, volume } = this.sounds.pick(sound, origin);
+    if (!audition) this.sounds.recordStart(sound, from, duration, this.now, voice, loop);
+    const variant = clock?.variant ?? this.sounds.pick(sound, origin);
+    const { sound: chosen, pitch, volume } = variant;
     const path = this.pathOf(chosen);
     const variantVolume = volume * (this.levels[path]?.gain ?? 1);
     const scale = { pitch: pitch * climb, volume: variantVolume };
     const rate = this.rateOf(bus, this.timeRate());
-    this.voices.set(voice, { params, scale, variantVolume, bus, rate, priority, loop, onStolen });
-    this.device.startVoice(voice, {
+    if (loop && (!clock || audition)) {
+      clock = new LoopClock(
+        "mixer",
+        variant,
+        this.effectivePitch(bus, params.pitch * pitch),
+        clock?.duration ?? this.levels[path]?.duration,
+        clock?.offset ?? from,
+      );
+    }
+    const playing = {
       sound: chosen,
-      path,
+      params,
+      scale,
+      variantVolume,
       bus,
-      loop,
-      from,
-      duration,
-      ...this.voiceParams(params, scale, rate),
-    });
+      rate,
+      priority,
+      clock,
+    };
+    this.voices.set(voice, playing);
+    this.startVoice(voice, playing, from, duration);
     return voice;
   }
 
-  playAt(
-    sound: number,
-    { x, y }: { readonly x: number; readonly y: number },
-    {
-      minDistance = DEFAULT_MIN_DISTANCE,
-      maxDistance = DEFAULT_MAX_DISTANCE,
-      ...options
-    }: PositionedPlayOptions = {},
-  ): VoiceId | undefined {
-    if (this.positionedListeners === undefined) {
-      this.positionedListeners = this.locateListeners() ?? null;
+  private startVoice(id: VoiceId, voice: Voice, from = 0, duration?: number) {
+    const { sound, bus, clock, params, scale, rate } = voice;
+    this.device.startVoice(id, {
+      sound,
+      path: this.pathOf(sound),
+      bus,
+      loop: clock !== undefined,
+      from: clock && this.output.recovery !== "restart" ? clock.offset : from,
+      duration,
+      ...this.voiceParams(params, scale, rate),
+    });
+  }
+
+  outputChanged(): void {
+    this.effects.forEach((_, bus) => this.sendEffects(bus as BusId, 0));
+    for (const [id, voice] of this.voices) {
+      if (!voice.clock) this.voiceEnded(id);
     }
-    const heard = this.positionedListeners;
-    const { gain, pan } = heard
-      ? spatializeMany(heard.listeners, x, y, minDistance, maxDistance, heard.mode)
-      : CENTERED;
-    if (gain === 0) return undefined;
-    return this.play(sound, { ...options, volume: (options.volume ?? 1) * gain, pan });
+    while (this.voices.size > this.maxVoices) this.steal(Infinity);
+    for (const [id, voice] of this.voices) {
+      voice.rate = this.rateOf(voice.bus, this.timeRate());
+      voice.clock?.change(this.voiceParams(voice.params, voice.scale, voice.rate).pitch, 0);
+      this.startVoice(id, voice);
+    }
+    this.sources.refreshVirtualRates();
+  }
+
+  playAt(sound: number, at: Readonly<Vec2>, options?: PositionedPlayOptions) {
+    return this.playPositioned("2d", sound, at, options);
+  }
+
+  playAt3D(sound: number, at: Readonly<Vec3>, options?: PositionedPlayOptions) {
+    return this.playPositioned("3d", sound, at, options);
+  }
+
+  playPositioned(
+    dimension: Dimension,
+    sound: number,
+    at: Point,
+    options: PositionedPlayOptions = {},
+    origin?: SoundOrigin,
+  ) {
+    const {
+      minDistance = dimension === "2d" ? DEFAULT_MIN_DISTANCE : 1,
+      maxDistance = dimension === "2d" ? DEFAULT_MAX_DISTANCE : 10,
+      obstruction,
+      ...play
+    } = options;
+    const location = locate(this.listeners.get(dimension), at, minDistance, maxDistance);
+    const measurement = this.obstructions.measure({ location, at, dimension, obstruction });
+    this.lastObstruction = measurement;
+    const volume = (play.volume ?? 1) * location.gain * measurement.gain;
+    if (volume === 0) return;
+    return this.play(sound, { ...play, volume, pan: location.pan }, origin);
   }
 
   private raise(to: { readonly voice: VoiceId; readonly volume: number } | undefined): void {
@@ -361,7 +526,7 @@ export class Mixer implements AudioMixerApi {
       if (
         !found ||
         voice.priority < found.priority ||
-        (voice.priority === found.priority && found.loop && !voice.loop)
+        (voice.priority === found.priority && found.clock && !voice.clock)
       ) {
         victim = id;
         found = voice;
@@ -369,12 +534,13 @@ export class Mixer implements AudioMixerApi {
     }
     if (victim === undefined) return false;
     this.stop(victim);
-    found?.onStolen?.();
+
     return true;
   }
 
   stop(voice: VoiceId, fadeSeconds = 0): void {
     if (this.voices.delete(voice)) this.device.stopVoice(voice, fadeSeconds);
+    this.sources.endAudition(voice);
   }
 
   fade(voice: VoiceId, volume: number, seconds: number): void {
@@ -391,7 +557,9 @@ export class Mixer implements AudioMixerApi {
       return;
     playing.params = params;
     playing.rate = this.rateOf(playing.bus, this.timeRate());
-    this.device.setVoice(voice, this.voiceParams(params, playing.scale, playing.rate), seconds);
+    const effective = this.voiceParams(params, playing.scale, playing.rate);
+    playing.clock?.change(effective.pitch, seconds);
+    this.device.setVoice(voice, effective, seconds);
   }
 
   isPlaying(voice: VoiceId): boolean {
@@ -440,7 +608,6 @@ export class Mixer implements AudioMixerApi {
         `[audio] playback rate for ${this.busNames[bus]} must be finite and positive, got ${rate}`,
       );
     }
-    if (!this.canPitch) return;
     this.busRates[bus] = rate;
     this.timeBuses[bus] = followTimeScale;
     this.inheritedRates[0] = this.busRates[0]!;
@@ -453,13 +620,15 @@ export class Mixer implements AudioMixerApi {
     this.followsTime = this.timeBuses.includes(true);
     const timeRate = this.timeRate();
     for (const [id, voice] of this.voices) this.updateVoiceRate(id, voice, timeRate);
+    this.sources.refreshVirtualRates();
   }
 
   private timeRate(): number {
-    return this.followsTime ? Math.max(MIN_TIME_RATE, this.timeScaleOf()) : 1;
+    return this.followsTime ? Math.max(MIN_TIME_RATE, this.app.time.scale) : 1;
   }
 
   private rateOf(bus: BusId, timeRate: number): number {
+    if (!this.canPitch) return 1;
     return this.inheritedRates[bus]! * (this.inheritedTimeBuses[bus] ? timeRate : 1);
   }
 
@@ -467,7 +636,7 @@ export class Mixer implements AudioMixerApi {
     return {
       volume: params.volume * scale.volume,
       pan: params.pan,
-      pitch: this.canPitch ? params.pitch * scale.pitch * rate : 1,
+      pitch: this.playbackPitch(params.pitch * scale.pitch * rate),
     };
   }
 
@@ -475,6 +644,10 @@ export class Mixer implements AudioMixerApi {
     const rate = this.rateOf(voice.bus, timeRate);
     if (rate === voice.rate) return;
     voice.rate = rate;
+    voice.clock?.change(
+      this.voiceParams(voice.params, voice.scale, rate).pitch,
+      PITCH_GLIDE_SECONDS,
+    );
     this.device.setVoice(
       id,
       this.voiceParams(voice.params, voice.scale, rate),
@@ -490,7 +663,7 @@ export class Mixer implements AudioMixerApi {
     this.gains.check(bus);
     effects.forEach(checkEffect);
     if (bus === DEFAULT_BUSES.music && effects.length > 0) this.warnWithout("musicEffects");
-    this.effects[bus] = effects.filter(({ type }) => this.warnWithout(type));
+    this.effects[bus] = effects;
     this.sendEffects(bus, seconds);
   }
 
@@ -505,9 +678,6 @@ export class Mixer implements AudioMixerApi {
       }
       if (change.lowpass !== undefined) {
         checkEffect({ type: "lowpass", frequency: change.lowpass });
-        if (this.warnWithout("lowpass") && bus === DEFAULT_BUSES.music) {
-          this.warnWithout("musicEffects");
-        }
       }
       buses.set(bus, change);
     }
@@ -529,12 +699,14 @@ export class Mixer implements AudioMixerApi {
 
   /** Every bus has a low-pass for the snapshots from the start: adding one to a bus that plays may click. */
   private sendEffects(bus: BusId, seconds: number): void {
-    const effects = this.effects[bus] ?? [];
-    const frequency = Math.min(OPEN_LOWPASS, this.gains.lowpass(bus));
-    const lowpass = this.device.supports("lowpass")
-      ? [{ type: "lowpass", frequency } as const]
-      : [];
-    this.device.setBusEffects(bus, [...effects, ...lowpass], seconds);
+    const effects = this.effects[bus]?.filter(({ type }) => this.warnWithout(type)) ?? [];
+    const cutoff = this.gains.lowpass(bus);
+    const requested = cutoff !== Infinity;
+    if (requested ? this.warnWithout("lowpass") : this.device.supports("lowpass")) {
+      if (requested && bus === DEFAULT_BUSES.music) this.warnWithout("musicEffects");
+      effects.push({ type: "lowpass", frequency: Math.min(OPEN_LOWPASS, cutoff) });
+    }
+    this.device.setBusEffects(bus, effects, seconds);
   }
 
   supports(feature: AudioFeature): boolean {
@@ -574,30 +746,10 @@ export class Mixer implements AudioMixerApi {
     this.music.setStepProvider(stepOf);
   }
 
-  /** @internal */
-  setTimelineProvider(timelineOf: () => TimelineMusicContext): void {
-    this.music.setTimelineProvider(timelineOf);
-  }
-
-  /** @internal */
-  setPresentationProviders(
-    timeScaleOf: () => number,
-    locateListeners: () => LocatedListeners | undefined,
-  ): void {
-    this.timeScaleOf = timeScaleOf;
-    this.locateListeners = locateListeners;
-  }
-
-  /** @internal Sample positions on the first positioned play of each frame. */
-  resetPositionedListeners(): void {
-    this.positionedListeners = undefined;
-  }
-
-  /** @internal */
-  setTimelineSuspended(suspended: boolean): void {
+  setTimelineSuspended(suspended: boolean): void | Promise<boolean> {
     if (this.timelineSuspended === suspended) return;
     this.timelineSuspended = suspended;
-    this.device.setTimelineSuspended?.(suspended);
+    return this.device.setTimelineSuspended?.(suspended);
   }
 
   /** @internal */
@@ -618,7 +770,13 @@ export class Mixer implements AudioMixerApi {
 
   /** @internal At the start of a frame. */
   advance(realSeconds: number): void {
-    if (realSeconds > 0) this.now += realSeconds;
+    if (realSeconds <= 0 || this.app.executionPhase !== "playing" || this.device.hostSuspended)
+      return;
+    this.now += realSeconds;
+    this.sources.advance(realSeconds);
+    for (const { clock } of this.voices.values()) {
+      if (clock?.owner === "mixer") clock.advance(realSeconds);
+    }
   }
 
   /** @internal At the end of a frame. */
@@ -639,65 +797,42 @@ export class Mixer implements AudioMixerApi {
     this.music.update();
   }
 
-  /** @internal */
-  listenerState(of: ListenersOf): {
-    readonly selection: ListenerSelection;
-    readonly version: number;
-  } {
-    return { selection: this.selections[of], version: this.selectionVersion };
+  setListenerPoses(poses: readonly ListenerPose2D[] | null, mode: ListenMode = "nearest") {
+    this.listeners.submit("2d", poses, mode);
   }
-
-  private choose(of: ListenersOf, next: ListenerSelection): void {
-    if (sameSelection(this.selections[of], next)) return;
-    this.selections[of] = next;
-    this.selectionVersion++;
-    this.resetPositionedListeners();
+  setListenerPoses3D(poses: readonly ListenerPose3D[] | null, mode: ListenMode = "nearest") {
+    this.listeners.submit("3d", poses, mode);
   }
-
-  listenTo(entity: EntityId | null, of: ListenersOf = "game"): void {
-    this.choose(
-      of,
-      entity === null ? { kind: "all", mode: "nearest" } : { kind: "single", entity },
-    );
+  listenToViews(targets: readonly ListeningView[] | null, mode: ListenMode = "nearest") {
+    this.listeners.views(targets, mode);
   }
-
-  listenToMany(
-    entities: readonly (EntityId | ListenerTarget)[],
+  listenTo3D(
+    targets: readonly (EntityId | ListenerTarget)[] | null,
     mode: ListenMode = "nearest",
     of: ListenersOf = "game",
-  ): void {
-    if (entities.length === 0) {
-      throw new Error(
-        "[audio] listenToMany([]) needs at least one listener; call listenTo(null) to hear all active listeners",
-      );
-    }
-    if (mode !== "nearest" && mode !== "viewport-pan") {
-      throw new Error(`[audio] invalid listenToMany mode "${String(mode)}"`);
-    }
-    const targets: ListenerTarget[] = entities.map((item) => {
-      const target: ListenerTarget =
-        typeof item === "object"
-          ? { entity: item.entity, viewportCenterX: item.viewportCenterX }
-          : { entity: item };
-      if (
-        target.viewportCenterX !== undefined &&
-        (!Number.isFinite(target.viewportCenterX) ||
-          target.viewportCenterX < 0 ||
-          target.viewportCenterX > 1)
-      ) {
-        throw new Error(
-          `[audio] viewportCenterX must be between 0 and 1, got ${target.viewportCenterX}`,
-        );
-      }
-      return target;
-    });
-    this.choose(of, { kind: "many", targets, mode });
+  ) {
+    this.listeners.actors("3d", targets, mode, of);
+  }
+  listenTo(entity: EntityId | null, of: ListenersOf = "game") {
+    this.listeners.actors("2d", entity === null ? null : [entity], "nearest", of);
+  }
+  listenToMany(
+    targets: readonly (EntityId | ListenerTarget)[],
+    mode: ListenMode = "nearest",
+    of: ListenersOf = "game",
+  ) {
+    this.listeners.actors("2d", targets, mode, of);
+  }
+
+  stopVoices(fade = 0): void {
+    for (const id of this.voices.keys()) this.stop(id, fade);
   }
 
   dispose(): void {
     // A track that is still loading must not start on a closed device.
     this.music.stop(0);
-    this.voices.clear();
+    this.sources.clear(0);
+    this.stopVoices();
   }
 
   /** Returns whether the host can do it, and says once if not. */
@@ -720,20 +855,4 @@ export class Mixer implements AudioMixerApi {
     }
     return path;
   }
-}
-
-function sameSelection(a: ListenerSelection, b: ListenerSelection): boolean {
-  if (a.kind !== b.kind) return false;
-  if (a.kind === "all") return true;
-  if (a.kind === "single" && b.kind === "single") return a.entity === b.entity;
-  if (a.kind === "many" && b.kind === "many") {
-    if (a.mode !== b.mode || a.targets.length !== b.targets.length) return false;
-    for (let i = 0; i < a.targets.length; i++) {
-      const ta = a.targets[i]!;
-      const tb = b.targets[i]!;
-      if (ta.entity !== tb.entity || ta.viewportCenterX !== tb.viewportCenterX) return false;
-    }
-    return true;
-  }
-  return false;
 }

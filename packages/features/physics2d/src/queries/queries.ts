@@ -32,7 +32,7 @@ import type { GroundChunk } from "./groundChunk";
 import { STRIDE, type Hulls, type ShapeSource } from "./hulls";
 import { BodyMass } from "./mass";
 import { landsOnPlatform } from "./oneWay";
-import { sep, separate, swept } from "./separation";
+import { SWEEP_TOLERANCE, sep, separate, swept } from "./separation";
 import type { StaticGround } from "./staticGround";
 
 const NO_FILTER: CastFilter2D = {};
@@ -1125,7 +1125,7 @@ export class Physics2DQueries implements Physics2DApi {
     if (!Number.isFinite(dx + dy)) {
       throw new Error(`[physics2d] cast motion is not finite (dx ${dx}, dy ${dy})`);
     }
-    const tolerance = 1e-5 * this.settings.unitsPerMeter;
+    const tolerance = SWEEP_TOLERANCE * this.settings.unitsPerMeter;
     const { colliders, ground } = this;
     const { grid, hulls, spare } = colliders;
     const minX = hulls.minX[spare]! - margin;

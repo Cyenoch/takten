@@ -1,5 +1,6 @@
 import {
   CommandError,
+  editingRegistry,
   dataEqual,
   type ContentTarget,
   type DataRoot,
@@ -48,9 +49,32 @@ import {
   type SaveManagedSourceResult,
 } from "./types";
 
-/**
- * Writes every changed document, except those in conflict, for which it throws at the end.
- */
+/** A file can join several pending edits, so include their other files transitively. */
+function atomicFiles(
+  ctx: DocumentsContext,
+  unsaved: readonly string[],
+  selected: readonly string[],
+) {
+  const files = new Set(selected);
+  if (!files.size || files.size === unsaved.length) return files;
+  const members = new Map<number, string[]>();
+  for (const file of unsaved) {
+    for (const id of ctx.bySession.get(file)!.pending.keys()) {
+      const group = members.get(id);
+      if (group) group.push(file);
+      else members.set(id, [file]);
+    }
+  }
+  for (const file of files) {
+    for (const id of ctx.bySession.get(file)!.pending.keys()) {
+      for (const member of members.get(id) ?? []) files.add(member);
+      members.delete(id);
+    }
+  }
+  return files;
+}
+
+/** Save independent changes while keeping conflicted edits together. */
 export async function saveAllCore(ctx: DocumentsContext): Promise<void> {
   const hasTargetKinds = (ctx.authoring.dataKinds ?? []).some(
     (kind) => kind.definedTargets !== undefined,
@@ -59,56 +83,60 @@ export async function saveAllCore(ctx: DocumentsContext): Promise<void> {
     ctx.assertNoTransaction();
     const state = ctx.getState();
     const asked = state.conflicts.map(({ file }) => file);
-    const opened = ctx.getClosed().length > 0 || hasTargetKinds ? everyFile(ctx) : [];
+    const editsRegistry = (file: string) =>
+      kindOf(ctx.authoring, file)?.editingRegistry !== undefined;
+    const opened =
+      ctx.getClosed().length > 0 || hasTargetKinds || state.unsaved.some(editsRegistry)
+        ? everyFile(ctx)
+        : [];
     takeOver(ctx, readDisk(ctx, [...new Set([...state.unsaved, ...asked, ...opened])]));
     const { unsaved, conflicts } = ctx.getState();
     const open = new Set(conflicts.map(({ file }) => file));
+    const refused = unsaved.filter((file) => open.has(file));
+    // Ordinary files can still be saved independently. A registry change and
+    // its consumers must remain in the same revision in either conflict direction.
+    if (refused.length && unsaved.some(editsRegistry)) {
+      const related = atomicFiles(ctx, unsaved, unsaved.filter(editsRegistry));
+      const affected = atomicFiles(
+        ctx,
+        unsaved,
+        refused.filter((file) => related.has(file)),
+      );
+      for (const file of affected) open.add(file);
+    }
     const ready = unsaved.filter((file) => !open.has(file));
 
+    const pendingWrites = new Map<string, Content | undefined>();
+    const removedFiles: string[] = [];
+    for (const file of ready) {
+      const content = ctx.content(file);
+      pendingWrites.set(file, content);
+      if (content === undefined) removedFiles.push(file);
+    }
+
     if (ready.length > 0) {
-      const pendingWrites = new Map<string, Content | undefined>();
-      const removedFiles: string[] = [];
-      for (const file of ready) {
-        const content = ctx.content(file);
-        pendingWrites.set(file, content);
-        if (content === undefined) removedFiles.push(file);
-      }
       assertNoLiveUncommittedReferences(ctx, pendingWrites, removedFiles);
-      if (hasTargetKinds) {
-        const frozenAppliedDisk = new Map<string, string | null>();
-        for (const record of ctx.records.values()) {
-          frozenAppliedDisk.set(record.diskPath, record.text);
-        }
+      // A registry is projected from the complete data set and may also be used
+      // by scenes and prefabs in this save. Publish those changes together.
+      const joint = ready.length > 1 && ready.some(editsRegistry);
+      if (joint || hasTargetKinds) {
         const plan = planSafeSave({
           diskSnapshot: ctx.saved(),
           pendingWrites,
           registry: ctx.authoring.registry,
           kindOf: (file) => kindOf(ctx.authoring, file),
         });
-        if (plan.removedTargets.length > 0 || plan.addedTargets.length > 0) {
-          if (plan.removedTargets.length > 0) {
-            if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
-            const decision = checkTargetsRemovable(
-              ctx,
-              "cannot save",
-              plan.removedTargets,
-              plan.removedTargets,
-              ctx.allowedIncompleteTargets,
-            );
-            if (!decision.ok) {
-              throw new CommandError({
-                code: "NOT_ALLOWED",
-                message: decision.reason ?? "cannot save: target removal preconditions not met",
-                issues: decision.issues ?? [],
-              });
-            }
-          }
-          await executeSavePlan(ctx, plan, frozenAppliedDisk, {
-            pendingWrites,
-            removedFiles,
-            actionLabel: "cannot save",
-          });
-          const refused = unsaved.filter((file) => open.has(file));
+        if (joint || plan.removedTargets.length > 0 || plan.addedTargets.length > 0) {
+          await commitDocumentPlan(
+            ctx,
+            plan,
+            {
+              pendingWrites,
+              removedFiles,
+              actionLabel: "cannot save",
+            },
+            joint ? saveJournal() : undefined,
+          );
           if (refused.length > 0) throw new NotSavedError(refused);
           return;
         }
@@ -116,42 +144,39 @@ export async function saveAllCore(ctx: DocumentsContext): Promise<void> {
     }
 
     const targets = new Map<FileRecord, Content | undefined>();
-    const plainPending = new Map<string, Content | undefined>();
-    const plainRemoved: string[] = [];
-    for (const file of ready) {
+    for (const [file, content] of pendingWrites) {
       const record = ctx.ensureRecord(file);
       ctx.agree(record, record.disk);
-      const content = ctx.content(file);
       targets.set(record, content);
-      plainPending.set(file, content);
-      if (content === undefined) plainRemoved.push(file);
     }
     const errors: unknown[] = [];
-    const plainBeforeSwap =
-      ready.length > 0
-        ? (targetFile: string) =>
-            revalidateCommitCriticalSection(
-              ctx,
-              plainPending,
-              plainRemoved,
-              [],
-              "cannot save",
-              undefined,
-              targetFile,
-            )
-        : undefined;
-    isDone = await writePlainTargets(ctx, targets, errors, plainBeforeSwap);
+    isDone = await writePlainTargets(ctx, targets, errors, (targetFile) =>
+      revalidateCommitCriticalSection(
+        ctx,
+        pendingWrites,
+        removedFiles,
+        [],
+        "cannot save",
+        undefined,
+        targetFile,
+      ),
+    );
     if (errors.length > 0) throw new AggregateError(errors, errors.map(String).join("\n"));
-    const refused = unsaved.filter((file) => open.has(file));
     if (isDone && refused.length > 0) throw new NotSavedError(refused);
   }
 }
+
+type VerifyRevision = (staged: ReadonlyMap<string, StagedVersion>) => void;
 
 interface SaveJournal {
   readonly versions: Map<string, StagedVersion>;
   readonly restore: Map<FileRecord, { readonly bom: boolean; text: string | null }>;
   readonly finish: Array<() => void>;
-  readonly verify: (staged: ReadonlyMap<string, StagedVersion>) => void;
+  readonly verify: VerifyRevision | undefined;
+}
+
+function saveJournal(verify?: VerifyRevision): SaveJournal {
+  return { versions: new Map(), restore: new Map(), finish: [], verify };
 }
 
 function scopeConflict(files: readonly string[], message: string): never {
@@ -163,7 +188,7 @@ function scopeConflict(files: readonly string[], message: string): never {
 }
 
 /** Reverse only our own writes. An intervening external edit is a recovery conflict. */
-async function restoreReviewed(
+async function restoreSave(
   ctx: DocumentsContext,
   journal: SaveJournal,
   cause: unknown,
@@ -200,10 +225,8 @@ export async function saveReviewedCore(
   ctx: DocumentsContext,
   scope: typeof saveScope.Type,
   contributors: ProjectListing["contributors"],
-  verify: SaveJournal["verify"],
+  verify: VerifyRevision,
 ): Promise<void> {
-  const selected = new Set(scope.files);
-  const steps = new Set<number>();
   const pendingWrites = new Map<string, Content | undefined>();
   const removedFiles = [];
   for (const file of scope.files) {
@@ -218,19 +241,14 @@ export async function saveReviewedCore(
       scopeConflict([file], `review all contributors: ${pending.join(", ")}`);
     }
     const record = ctx.bySession.get(file)!;
-    for (const step of record.pending.keys()) steps.add(step);
     const content = ctx.content(file);
     pendingWrites.set(file, content);
     if (content === undefined) removedFiles.push(file);
     ctx.project.assertWritable(record.diskPath, file);
   }
-  const missing = ctx
-    .getState()
-    .unsaved.filter(
-      (file) =>
-        !selected.has(file) &&
-        [...ctx.bySession.get(file)!.pending.keys()].some((id) => steps.has(id)),
-    );
+  const { unsaved } = ctx.getState();
+  const required = atomicFiles(ctx, unsaved, scope.files);
+  const missing = unsaved.filter((file) => required.has(file) && !pendingWrites.has(file));
   if (missing.length) scopeConflict(missing, "include all files of the same atomic edit");
   assertNoLiveUncommittedReferences(ctx, pendingWrites, removedFiles, {
     checkOrphanPrefabOverrides: true,
@@ -241,6 +259,26 @@ export async function saveReviewedCore(
     registry: ctx.authoring.registry,
     kindOf: (file) => kindOf(ctx.authoring, file),
   });
+  await commitDocumentPlan(
+    ctx,
+    plan,
+    {
+      pendingWrites,
+      removedFiles,
+      actionLabel: "cannot save",
+      checkOrphanPrefabOverrides: true,
+    },
+    saveJournal(verify),
+  );
+}
+
+async function commitDocumentPlan(
+  ctx: DocumentsContext,
+  plan: ReturnType<typeof planSafeSave>,
+  guard: SaveCommitGuard,
+  journal?: SaveJournal,
+): Promise<void> {
+  const applied = new Map([...ctx.records.values()].map((r) => [r.diskPath, r.text]));
   if (plan.removedTargets.length) {
     if (ctx.prepareCodeGuard) await ctx.prepareCodeGuard();
     const decision = checkTargetsRemovable(
@@ -257,19 +295,12 @@ export async function saveReviewedCore(
         issues: decision.issues ?? [],
       });
   }
-  const applied = new Map([...ctx.records.values()].map((r) => [r.diskPath, r.text]));
-  const journal: SaveJournal = { versions: new Map(), restore: new Map(), finish: [], verify };
+  if (!journal) return executeSavePlan(ctx, plan, applied, guard);
   try {
-    await executeSavePlan(
-      ctx,
-      plan,
-      applied,
-      { pendingWrites, removedFiles, actionLabel: "cannot save", checkOrphanPrefabOverrides: true },
-      journal,
-    );
-    verify(journal.versions);
+    await executeSavePlan(ctx, plan, applied, guard, journal);
+    journal.verify?.(journal.versions);
   } catch (cause) {
-    return restoreReviewed(ctx, journal, cause);
+    return restoreSave(ctx, journal, cause);
   }
   for (const finish of journal.finish) finish();
 }
@@ -335,9 +366,14 @@ export async function saveManagedSourceCore(
       parsed = kind.normalize(parsed as DataRoot, file);
     } else {
       parsed = normalizeDocument(parsed as SourceDocument, file, ctx.authoring.registry);
-      const nextDocs = new Map(ctx.saved().documents);
+      const saved = ctx.saved();
+      const nextDocs = new Map(saved.documents);
       nextDocs.set(file, parsed as SourceDocument);
-      const resolved = resolveDocument(nextDocs, ctx.authoring.registry, file);
+      const resolved = resolveDocument(
+        nextDocs,
+        editingRegistry(ctx.authoring.registry, saved.data, ctx.authoring.dataKinds),
+        file,
+      );
       const errors = resolved.diagnostics.filter((d) => d.file === file && d.severity === "error");
       if (errors.length > 0) {
         throw new DocumentError({ issues: errors });
@@ -601,6 +637,7 @@ export async function writeSingleManagedFile(
       await beforeSwap();
     }
   } catch (error) {
+    if (error instanceof CommandError) throw error;
     if (error instanceof FileChangedError) {
       let cleanText: string | null = null;
       let diskHash: string | null = null;
@@ -651,7 +688,7 @@ export async function executeSavePlan(
   journal?: SaveJournal,
 ): Promise<void> {
   const last = ctx.session.history.at(-1)?.id ?? -1;
-  const steppedDiskPaths = new Set<string>();
+  const originalTexts = new Map<string, string | null>();
 
   const origMeta = new Map<
     string,
@@ -735,8 +772,8 @@ export async function executeSavePlan(
       const liveDisk = readLiveDiskSnapshotForCommit(ctx, effectivePending, {
         currentTargetFile: step.file,
         ...(step.isDeletion || journal ? { expectedDiskTexts: appliedDisk } : {}),
-        steppedDiskPaths,
-        touchesRemovedOrPrefab: true,
+        originalTexts,
+        checkDependents: true,
       });
 
       if (commitGuard && (step.isDeletion || step.isFinal)) {
@@ -755,7 +792,7 @@ export async function executeSavePlan(
           },
         );
       }
-      journal?.verify(journal.versions);
+      journal?.verify?.(journal.versions);
     };
 
     try {
@@ -804,7 +841,7 @@ export async function executeSavePlan(
     }
 
     appliedDisk.set(record.diskPath, nextText);
-    steppedDiskPaths.add(record.diskPath);
+    if (!originalTexts.has(record.diskPath)) originalTexts.set(record.diskPath, expectedText);
     if (step.isFinal) {
       const fullChanges = changesBetween(
         step.file,
@@ -882,6 +919,7 @@ export async function writePlainTargets(
         await runBeforeSwap();
       }
     } catch (error) {
+      if (error instanceof CommandError) throw error;
       const isOther = error instanceof FileChangedError || error instanceof UnreadableError;
       if (isOther) isDone = false;
       else {

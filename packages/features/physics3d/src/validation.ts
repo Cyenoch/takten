@@ -8,6 +8,7 @@ import type {
   RigidBody3D,
   Velocity3D,
 } from "./components";
+import type { CharacterMotor3D } from "./motor";
 import type { GeometryCatalog3D } from "./geometry";
 
 type Body = ReadonlyCursor<typeof RigidBody3D.schema>;
@@ -206,6 +207,21 @@ export function validateJoint3D(j: ReadonlyCursor<typeof Joint3D.schema>, at: Lo
   range(name, "damping", j.damping, at);
   if (j.motor) positive(name, "maxForce", j.maxForce, at);
   else range(name, "maxForce", j.maxForce, at);
+}
+
+export function validateCharacterMotor3D(
+  motor: ReadonlyCursor<typeof CharacterMotor3D.schema>,
+  at: Location,
+) {
+  for (const key of [
+    "acceleration",
+    "braking",
+    "gravityScale",
+    "jumpSpeed",
+    "releaseSpeed",
+  ] as const)
+    range("CharacterMotor3D", key, motor[key], at);
+  finite("CharacterMotor3D", "heading", motor.heading, at);
 }
 
 export function validateCharacterController3D(

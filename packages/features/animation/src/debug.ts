@@ -3,10 +3,13 @@ import { Assets } from "@takten/assets";
 import type { App } from "@takten/core";
 import { Model3D, ModelAnimation3D, sampleModelAnimation3D } from "@takten/graphics3d";
 import { mat2d, v2, type Affine3D } from "@takten/math";
+import { CharacterMotor3D, Physics3D } from "@takten/physics3d";
+import { CharacterController2D, CharacterMotor2D } from "@takten/physics2d";
 import { Render, type DebugDraw, type DebugLayer, type DebugRow } from "@takten/render";
 import { ChildOf, GlobalTransform2D } from "@takten/transform";
 
-import { AnimatorContract } from "./api";
+import { CharacterRoot } from "./characterRoot";
+import { AnimatorContract, modelSocketOf } from "./api";
 import type { Clip } from "./clip";
 import {
   AnimationOneShot,
@@ -386,7 +389,7 @@ function axes(m: Readonly<Affine3D>) {
   return `${xyz(m.m03, m.m13, m.m23)}  X(${xyz(m.m00, m.m10, m.m20)}) Y(${xyz(m.m01, m.m11, m.m21)}) Z(${xyz(m.m02, m.m12, m.m22)})`;
 }
 
-function rowsOf(report: AnimationReport): DebugRow[] {
+function rowsOf(app: App, entity: EntityId, report: AnimationReport): DebugRow[] {
   const rows: DebugRow[] = [];
   const current = report.layers.at(-1);
   if (report.machine !== "") rows.push({ name: report.machine, value: current?.state ?? "" });
@@ -407,8 +410,8 @@ function rowsOf(report: AnimationReport): DebugRow[] {
     rows.push({ name: "outgoing transitions", value: report.nextTransitions.join(", ") });
   if (report.model) {
     rows.push({ name: report.model.source, value: report.model.scene });
-    for (const [id, matrix] of Object.entries(report.model.sockets))
-      rows.push({ name: id, value: axes(matrix), depth: 1 });
+    for (const id of Object.keys(report.model.sockets))
+      rows.push({ name: id, value: axes(modelSocketOf(app, entity, id)), depth: 1 });
     const delta = report.model.rootMotion;
     if (delta)
       rows.push({
@@ -448,6 +451,72 @@ function animatedFrom(world: World, entity: EntityId): EntityId | undefined {
   return world.has(entity, AnimationOneShot) ? entity : undefined;
 }
 
+function characterRows(app: App, actor: EntityId): DebugRow[] {
+  const { world, components } = app;
+  const body =
+    components.has(CharacterRoot.name) && world.has(actor, CharacterRoot)
+      ? world.getField(actor, CharacterRoot, "body")
+      : actor;
+  if (!world.isAlive(body)) return [];
+  const rows: DebugRow[] = [];
+  const vector = (name: string, ...values: number[]) => {
+    rows.push({ name, value: values.map((value) => +value.toFixed(5)).join(", ") });
+  };
+  const owner = (motor: {
+    step: number;
+    owner: number;
+    generation: number;
+    phase: string;
+    gait: number;
+  }) => {
+    rows.push({
+      name: "motor",
+      value: `step ${motor.step}  ${motor.phase}  owner ${motor.owner} / ${motor.generation}`,
+    });
+    vector("gait", motor.gait);
+  };
+  if (components.has(CharacterMotor3D.name) && world.has(body, CharacterMotor3D)) {
+    const motor = world.get(body, CharacterMotor3D);
+    const result = app.get(Physics3D).character(body);
+    if (!result) return [];
+    owner(motor);
+    vector("world root", motor.rootX, motor.rootY, motor.rootZ);
+    vector("root yaw", motor.rootYaw);
+    for (const name of [
+      "pending",
+      "velocityDelta",
+      "displacement",
+      "requestedCarry",
+      "carry",
+      "achieved",
+    ] as const) {
+      const { x, y, z } = result[name];
+      vector(name, x, y, z);
+    }
+    if (result.grounded) {
+      rows.push({ name: "support", value: `${result.support} / body ${result.supportBody}` });
+      const { x, y, z } = result.supportPoint;
+      vector("support point", x, y, z);
+    }
+    for (const normal of result.normals) vector("normal", normal.x, normal.y, normal.z);
+  } else if (components.has(CharacterMotor2D.name) && world.has(body, CharacterMotor2D)) {
+    const motor = world.get(body, CharacterMotor2D);
+    const controller = world.get(body, CharacterController2D);
+    owner(motor);
+    vector("world root", motor.rootX, motor.rootY);
+    vector("pending", motor.pendingX, motor.pendingY);
+    vector("requested", motor.requestedX, motor.requestedY);
+    vector("requestedCarry", motor.requestedCarryX, motor.requestedCarryY);
+    vector("carry", motor.carryX, motor.carryY);
+    vector("belt", motor.beltX, motor.beltY);
+    vector("correction", motor.correctionX, motor.correctionY);
+    vector("achieved", motor.achievedX, motor.achievedY);
+    if (controller.grounded) rows.push({ name: "support", value: String(controller.ground) });
+    if (motor.normalX || motor.normalY) vector("normal", motor.normalX, motor.normalY);
+  }
+  return rows;
+}
+
 const BONE = 0xffffff;
 const JIGGLES = 0x5fe08c;
 const FALLS = 0xffc46b;
@@ -484,14 +553,24 @@ function drawBones(world: World): (out: DebugDraw) => void {
 export const animationDebug: DebugLayer = {
   name: "animation",
   create(app) {
-    if (!app.tryGet(Animations)) return undefined;
+    const animatedGame = app.tryGet(Animations);
+    if (
+      !animatedGame &&
+      !app.components.has(CharacterMotor2D.name) &&
+      !app.components.has(CharacterMotor3D.name)
+    )
+      return undefined;
     return {
-      draw: drawBones(app.world),
+      ...(animatedGame && { draw: drawBones(app.world) }),
       describe(entity) {
-        const animated = animatedFrom(app.world, entity);
-        const report = animated === undefined ? undefined : inspectAnimation(app, animated);
-        const rows = report ? rowsOf(report) : [];
-        if (app.world.has(entity, SocketAttachment3D)) {
+        const animated = animatedGame ? animatedFrom(app.world, entity) : undefined;
+        const rows: DebugRow[] = [];
+        if (animated !== undefined) {
+          const report = inspectAnimation(app, animated);
+          if (report) rows.push(...rowsOf(app, animated, report));
+        }
+        rows.push(...characterRows(app, animated ?? entity));
+        if (animatedGame && app.world.has(entity, SocketAttachment3D)) {
           const { actor, socket } = app.world.get(entity, SocketAttachment3D);
           const transform = app.get(AnimatorContract).simulation.models.attachment(entity);
           rows.push({

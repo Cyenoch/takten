@@ -23,6 +23,7 @@ import { FileChangedError, type Replaced } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import type { Content } from "../merge";
+import { assertSourceReferencesSurvive } from "./commitGuards";
 import { conflictOf, everyFile, openIn, parseDiskText, readDisk, take, takeOver } from "./diskSync";
 import {
   changedMeanwhile,
@@ -157,6 +158,15 @@ function changeDiskEffect(
   });
 }
 
+function disappearingNames(ctx: DocumentsContext, { moves, diskMoves }: Renaming): string[] {
+  const { sameName } = ctx.project;
+  const moved = [...moves, ...diskMoves];
+  const arriving = new Set(moved.map(({ to }) => sameName(to)));
+  return [...new Set(moved.map(({ from }) => from))].filter(
+    (from) => !isStaged(from) && !arriving.has(sameName(from)),
+  );
+}
+
 /**
  * The documents on disk that name a file which the step takes away, in a place where the step leaves no such name, or that
  * cannot be read any more: somebody has saved them since it began, or made them. They are only looked at, so the session
@@ -164,14 +174,13 @@ function changeDiskEffect(
  */
 function namingGone(
   ctx: DocumentsContext,
-  { moves, diskMoves: dMoves }: Renaming,
+  step: Renaming,
   writes: readonly PlannedRenameWrite[],
 ): string[] {
-  const moved = [...moves, ...dMoves];
-  const arriving = new Set(moved.map(({ to }) => to));
-  const gone = [...new Set(moved.map(({ from }) => from))].filter(
-    (from) => !isStaged(from) && !arriving.has(from),
-  );
+  const { moves, diskMoves: dMoves } = step;
+  const gone = disappearingNames(ctx, step);
+  // A source owner can keep typing while the asynchronous disk exchanges run.
+  assertSourceReferencesSurvive(ctx, gone);
   if (gone.length === 0) return [];
   const { sameName } = ctx.project;
   const onDisk = new Map(dMoves.map(({ from, to }) => [from, to]));
@@ -185,7 +194,7 @@ function namingGone(
   );
   const placesIn = (file: string, content: Content | undefined) =>
     gone.flatMap((name) =>
-      assetUses(ctx.users(file, content), name).map(({ path }) => `${name}\n${path}`),
+      assetUses(ctx.users(file, content), name, sameName).map(({ path }) => `${name}\n${path}`),
     );
   return ctx.project
     .scan(suffixesOf(ctx.authoring))
@@ -305,6 +314,7 @@ export function validateStepOnDisk(
     goals,
   } = step;
   const versions = readVersions(ctx.sessionDisk, dMoves, knownVersions);
+  assertSourceReferencesSurvive(ctx, disappearingNames(ctx, step));
 
   const owned = dMoves.flatMap(({ from }) => {
     const message =
@@ -470,14 +480,13 @@ export function validateStepOnDisk(
  */
 function assertNamedAfter(
   ctx: DocumentsContext,
-  { moves, diskMoves: dMoves }: PreparedStep,
+  step: PreparedStep,
   goals: readonly Files[],
   plannedWrites: readonly PlannedRenameWrite[],
 ): void {
-  const renaming = [...moves, ...dMoves].filter(({ from, to }) => !isStaged(from) && !isStaged(to));
-  const arriving = new Set(renaming.map(({ to }) => to));
-  const gone = new Set(renaming.map(({ from }) => from).filter((from) => !arriving.has(from)));
-  if (gone.size === 0) return;
+  const { moves } = step;
+  const gone = disappearingNames(ctx, step);
+  if (gone.length === 0) return;
   const next = new Map(plannedWrites.map(({ record, nextDisk }) => [record, nextDisk]));
   const { registry, kindOf } = ctx.session;
   const { assetsDir } = ctx;
@@ -486,11 +495,11 @@ function assertNamedAfter(
     const { sessionPath: file, disk } = record;
     if (!disk || record.issues.length > 0 || !ctx.isUnsaved(file)) return [];
     const users = ctx.users(after.get(file) ?? file, next.get(record) ?? disk);
-    return [...gone].flatMap((name) => {
-      const uses = assetUses(users, name);
+    return gone.flatMap((name) => {
+      const uses = assetUses(users, name, ctx.project.sameName);
       if (uses.length === 0) return [];
       const before = goals.flatMap((goal) =>
-        assetUses({ ...goal, registry, kindOf, assetsDir }, name),
+        assetUses({ ...goal, registry, kindOf, assetsDir }, name, ctx.project.sameName),
       );
       const known = new Set(before.map((use) => use.file + use.path));
       return uses

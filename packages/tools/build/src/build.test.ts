@@ -8,7 +8,7 @@ import {
   test,
 } from "bun:test";
 import { chmod, cp, mkdir, mkdtemp, readdir, rm, stat, symlink } from "node:fs/promises";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -45,8 +45,10 @@ import {
   AuditServiceKey,
   BuildServiceKey,
   buildTools,
+  detectStaleTypes,
   devRenderer,
   findDirectClientRpcReferences,
+  loadAuthoring,
   scanAssets,
   serverLeakCheck,
   type AssetsServiceShape,
@@ -1694,6 +1696,560 @@ void import("./later").then((later) => later.run());\n`,
   }
 });
 
+async function collisionProject(name: string) {
+  const path = "collision/gangway.collision.json";
+  const source = "collision/gangway.glb";
+  const recipe = { source, kind: "trimesh", name: "gangway" };
+  const scene = (type: string) =>
+    JSON.stringify({
+      entities: {
+        a: {
+          prefab: "prefabs/ramp",
+          overrides: { root: { Transform3D: { x: 5 }, RigidBody3D: { type } } },
+        },
+      },
+    });
+  const ctx = await newProject(
+    name,
+    [{ use: "@takten/media/collision" }],
+    {},
+    {},
+    {
+      [path]: JSON.stringify(recipe),
+      "src/authoring.ts": `
+      import { baked } from "@project/collision";
+      import { ComponentRegistry } from "@takten/scene";
+      import { authoring } from "@takten/transform/authoring";
+      import { physics3dAuthoring } from "@takten/physics3d/authoring";
+      import { geometryCatalog3D } from "@takten/physics3d";
+      export const navigation3D=[{scene:"scenes/main.scene",profile:{radius:.12,height:.4,climb:.11,slope:38,cellSize:.1,cellHeight:.05}}];
+      const catalog = geometryCatalog3D([...baked, {name:"terrain",kind:"heightfield",rows:1,columns:1,width:1,depth:1,heights:[0,0,0,0]}]);
+      export const registry=new ComponentRegistry({ names:{physics3d:["world"]} }).use(authoring,physics3dAuthoring(catalog));
+    `,
+      "prefabs/ramp.prefab": JSON.stringify({
+        root: "root",
+        entities: {
+          root: { Transform3D: {}, RigidBody3D: { type: "fixed" } },
+          ramp: {
+            parent: "root",
+            Transform3D: { x: 1 },
+            Collider3D: { shape: "trimesh", geometry: "gangway", x: 0.5 },
+          },
+          trigger: { parent: "root", Collider3D: { sensor: true } },
+        },
+      }),
+      "scenes/main.scene": scene("fixed"),
+    },
+  );
+  const { root } = ctx.project.current;
+  await Bun.write(
+    join(root, source),
+    Bun.file(new URL("../../../../examples/physics3d/collision/gangway.glb", import.meta.url)),
+  );
+  const update = (x: number) =>
+    Bun.write(
+      join(root, path),
+      JSON.stringify({ ...recipe, transform: [1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, 0] }),
+    );
+  const publication = async () => ({
+    collision: await Bun.file(join(root, ".takten/collision.ts")).text(),
+    documents: await Bun.file(join(root, ".takten/documents.ts")).text(),
+    manifest: await Bun.file(join(root, ".takten/.types-manifest.json")).text(),
+  });
+  return { ctx, root, path, recipe, scene, update, publication };
+}
+
+async function pauseNextGeneration(ctx: TestBuildHost) {
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const scope = Scope.makeUnsafe();
+  scopes.push(scope);
+  let first = true;
+  await Effect.runPromise(
+    service
+      .module("pause", {
+        async source() {
+          if (first) {
+            first = false;
+            entered.resolve();
+            await release.promise;
+          }
+          return "export {};";
+        },
+      })
+      .pipe(Scope.provide(scope)),
+  );
+  return { entered: entered.promise, release: release.resolve };
+}
+
+for (const [older, newer] of [
+  ["generate", "ensureTypes"],
+  ["ensureTypes", "generate"],
+  ["ensureTypes", "ensureTypes"],
+  ["generateModules", "ensureTypes"],
+  ["generate", "cliTypes"],
+] as const) {
+  test(`${newer} supersedes an older ${older} across the map, collision module and manifest`, async () => {
+    const { ctx, update, publication } = await collisionProject(`collision-${older}-${newer}`);
+    const initial = await ctx.build.generate();
+    const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+    const pause = await pauseNextGeneration(ctx);
+    const run = {
+      generate: () => ctx.build.generate(),
+      generateModules: () => Effect.runPromise(service.generateModules()),
+      ensureTypes: () => ctx.build.ensureTypes(undefined, new Set(["modules", "documents"])),
+      cliTypes: async () => {
+        const cli = join(import.meta.dir, "../../cli/src/main.ts");
+        const child = Bun.spawn(
+          [process.execPath, cli, "types", ctx.project.current.root, "--json"],
+          {
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        const [code, out, err] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        expect(code, out + err).toBe(0);
+      },
+    };
+    const old = run[older]();
+    let current;
+    try {
+      expect(await Promise.race([pause.entered, old])).toBeUndefined();
+      await update(2);
+      await run[newer]();
+      current = await publication();
+    } finally {
+      pause.release();
+    }
+    const result = await old;
+    if (older === "ensureTypes") expect(result).toEqual([]);
+    expect(current.collision).not.toBe(initial.modules!.get("collision")!);
+    expect(current.documents).not.toContain(initial.navigation3D!["scenes/main.scene"]!.digest);
+    expect(await publication()).toEqual(current);
+  });
+}
+
+test("authoring can repair an invalid scene using new geometry without replacing the published map or catalog", async () => {
+  const { ctx, root, scene, update, publication } = await collisionProject("collision-repair");
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  const initial = await ctx.build.generate();
+  const lastGood = await publication();
+  await update(2);
+  await Bun.write(join(root, "scenes/main.scene"), '{"entities":{}}');
+  const modules = await Effect.runPromise(service.generateModules());
+  expect(await publication()).toEqual(lastGood);
+  const { registry } = await loadAuthoring(ctx.project.current, modules);
+  expect(registry.geometry3D?.fingerprint).not.toBe(initial.geometry3D?.fingerprint);
+  await expect(Effect.runPromise(service.prepareDev())).rejects.toThrow(/fixed/i);
+  const problems: Problem[] = [];
+  await ctx.build.ensureTypes(undefined, new Set(["documents"]), undefined, (found) =>
+    problems.push(...found),
+  );
+  expect(problems).toMatchObject([
+    { file: "scenes/main.scene", code: "document", message: expect.stringContaining("fixed") },
+  ]);
+  expect(await publication()).toEqual(lastGood);
+  await Bun.write(join(root, "scenes/main.scene"), scene("fixed"));
+  const repaired = await ctx.build.generate();
+  expect(repaired.geometry3D?.fingerprint).toBe(registry.geometry3D?.fingerprint);
+  expect((await publication()).documents).toContain(
+    repaired.navigation3D!["scenes/main.scene"]!.digest,
+  );
+});
+
+test("a bake cannot certify a recipe edited while its generated catalog was pending", async () => {
+  const { ctx, update, publication, path } = await collisionProject("collision-input");
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  await ctx.build.generate();
+  const lastGood = await publication();
+  const pause = await pauseNextGeneration(ctx);
+  await update(1);
+  const old = Effect.runPromise(service.prepareDev());
+  try {
+    expect(await Promise.race([pause.entered, old])).toBeUndefined();
+    await update(2);
+  } finally {
+    pause.release();
+  }
+  const pending = await old;
+  expect(pending.publish(pending.documents.models)).toBe(false);
+  expect(await publication()).toEqual(lastGood);
+  expect(detectStaleTypes(ctx.project.current).staleInputs).toContain(path);
+  await ctx.build.ensureTypes();
+  expect(detectStaleTypes(ctx.project.current).fresh).toBe(true);
+});
+
+test.each(["prefab", "scene"])(
+  "a new identical %s after enumeration cannot enter the published manifest",
+  async (kind) => {
+    const { ctx, root, publication } = await collisionProject("late-" + kind);
+    const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+    await ctx.build.generate();
+    const before = await publication();
+    const original = kind === "scene" ? "scenes/main.scene" : "prefabs/ramp.prefab";
+    const added = "copy." + kind;
+    // Authoring loads between path enumeration and document compilation.
+    const authoring = Bun.file(join(root, "src/authoring.ts"));
+    await Bun.write(
+      authoring,
+      `${await authoring.text()}
+    import { copyFileSync } from "node:fs";
+    copyFileSync(${JSON.stringify(join(root, original))}, ${JSON.stringify(join(root, added))});
+  `,
+    );
+    const pending = await Effect.runPromise(service.prepareDev());
+    expect(await Bun.file(join(root, added)).text()).toBe(
+      await Bun.file(join(root, original)).text(),
+    );
+    expect({
+      compiled: Object.hasOwn(pending.documents.data, added),
+      published: pending.publish(pending.documents.models),
+      certified: detectStaleTypes(ctx.project.current).fresh,
+    }).toEqual({ compiled: false, published: false, certified: false });
+    expect(await publication()).toEqual(before);
+    expect(detectStaleTypes(ctx.project.current).staleInputs).toContain(added);
+    await ctx.build.ensureTypes();
+    expect((await publication()).documents).toContain(added);
+    expect(detectStaleTypes(ctx.project.current).fresh).toBeTrue();
+  },
+);
+
+test("planar publication tracks base documents while each target reads its own asset bytes", async () => {
+  const prefab = (id: string) => JSON.stringify({ root: id, entities: { [id]: {} } });
+  const file = "assets/unit.prefab";
+  const ctx = await newProject(
+    "document-overrides",
+    [{ use: "@takten/build/overrides", config: { wechat: { dir: "wx" }, douyin: { dir: "tt" } } }],
+    {},
+    {},
+    {
+      [file]: prefab("base"),
+      "wx/unit.prefab": prefab("wechat"),
+      "tt/unit.prefab": prefab("douyin"),
+    },
+  );
+  const project = ctx.project.current;
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  const pending = await Effect.runPromise(service.prepareDev());
+  expect(ctx.assets.kinds(project).get("prefab")).toEqual([file]);
+  for (const target of ["web", "wechat", "douyin", "native"] as const) {
+    const { data } = await ctx.build.generate(undefined, target);
+    expect(Object.keys(data)).toEqual([file, "scenes/main.scene"]);
+    expect(data[file]?.entities[0]?.id).toBe(
+      target === "web" || target === "native" ? "base" : target,
+    );
+  }
+  await Bun.write(join(project.root, "wx/unit.prefab"), prefab("changed"));
+  expect(pending.publish(pending.documents.models)).toBeTrue();
+  expect(detectStaleTypes(project).fresh).toBeTrue();
+  await Bun.write(join(project.root, file), prefab("edit"));
+  expect(pending.publish(pending.documents.models)).toBeFalse();
+  expect(detectStaleTypes(project).staleInputs).toEqual([file]);
+  await ctx.build.ensureTypes(undefined, new Set(["documents"]));
+  const next = await Effect.runPromise(service.prepareDev());
+  await Bun.write(join(project.root, "added.prefab"), prefab("edit"));
+  expect(next.publish(next.documents.models)).toBeFalse();
+});
+
+test("a failed planar manifest write restores the previous documents and prefab types", async () => {
+  const ctx = await newProject("planar-manifest", [], {});
+  const { root } = ctx.project.current;
+  await ctx.build.ensureTypes();
+  const published = () =>
+    Promise.all(
+      ["documents.ts", "prefabs.ts"].map((name) => Bun.file(join(root, ".takten", name)).text()),
+    );
+  const before = await published();
+  await Bun.write(join(root, "item.prefab"), '{"root":"item","entities":{"item":{}}}');
+  const manifest = join(root, ".takten/.types-manifest.json");
+  await chmod(manifest, 0o444);
+  try {
+    await expect(ctx.build.ensureTypes(undefined, new Set(["documents"]))).rejects.toThrow(
+      /read-only/,
+    );
+    expect(await published()).toEqual(before);
+  } finally {
+    await chmod(manifest, 0o644);
+  }
+});
+
+test("baked geometry changes content identity while game source changes code identity", async () => {
+  const { ctx, root, update } = await collisionProject("collision-identity");
+  const entry = join(root, "src/main.ts");
+  const source =
+    GAME + '\nimport { baked } from "@project/collision";\nexport const shapes = baked;';
+  await Bun.write(entry, source);
+  const identity = async () => {
+    const built = await ctx.build.generate();
+    const project = ctx.project.current;
+    const authoring = await loadAuthoring(project);
+    return {
+      code: (await hashCode(project, authoring.files)).hash,
+      content: built.contentHashFrom("scenes/main.scene"),
+    };
+  };
+  const initial = await identity();
+  await update(1);
+  const moved = await identity();
+  expect(moved.code).toBe(initial.code);
+  expect(moved.content).not.toBe(initial.content);
+  await Bun.write(entry, source.replace("shapes = baked", "shapes = baked.slice(1)"));
+  expect((await identity()).code).not.toBe(moved.code);
+});
+
+test("a pending page is tied to its physical placement and navigation profile", async () => {
+  const { ctx, root } = await collisionProject("collision-page");
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  for (const [path, before, after] of [
+    ["scenes/main.scene", '"x":5', '"x":6'],
+    ["src/authoring.ts", "radius:.12", "radius:.14"],
+  ] as const) {
+    const candidate = await Effect.runPromise(service.prepareDev());
+    const file = Bun.file(join(root, path));
+    const source = await file.text();
+    expect(source).toContain(before);
+    await Bun.write(file, source.replace(before, after));
+    expect(candidate.publish(candidate.documents.models)).toBe(false);
+    const updated = await Effect.runPromise(service.prepareDev());
+    expect(updated.publish(updated.documents.models)).toBe(true);
+    expect(updated.documents.navigation3D).not.toEqual(candidate.documents.navigation3D);
+  }
+});
+
+test("an imported navigation profile outside src invalidates the page and on-disk map", async () => {
+  const { ctx, root } = await collisionProject("collision-profile");
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  const entry = Bun.file(join(root, "src/authoring.ts"));
+  const profile = "config/radius.ts";
+  await Bun.write(join(root, profile), "export const radius = 0.12;");
+  await Bun.write(
+    entry,
+    'import { radius } from "../config/radius";\n' +
+      (await entry.text()).replace("radius:.12", "radius"),
+  );
+  const pending = await Effect.runPromise(service.prepareDev());
+  expect(detectStaleTypes(ctx.project.current).fresh).toBe(true);
+  await Bun.write(join(root, profile), "export const radius = 0.14;");
+  expect(detectStaleTypes(ctx.project.current).staleInputs).toEqual([profile]);
+  expect(pending.publish(pending.documents.models)).toBe(false);
+  const updated = await ctx.build.generate();
+  expect(updated.navigation3D).not.toEqual(pending.documents.navigation3D);
+  expect(detectStaleTypes(ctx.project.current).fresh).toBe(true);
+});
+
+test("types rejects an outdated map after loss of the input manifest", async () => {
+  const { ctx, root } = await collisionProject("collision-lost-manifest");
+  const entry = Bun.file(join(root, "src/authoring.ts"));
+  const profile = join(root, "config/radius.ts");
+  await Bun.write(profile, "export const radius = 0.12;");
+  await Bun.write(
+    entry,
+    'import { radius } from "../config/radius";\n' +
+      (await entry.text()).replace("radius:.12", "radius") +
+      "\nif (process.env.TAKTEN_TEST_EDIT_RADIUS) await Bun.write(" +
+      JSON.stringify(profile) +
+      ', "export const radius = 0.14;");',
+  );
+  const initial = await ctx.build.generate();
+  const manifest = ".takten/.types-manifest.json";
+  rmSync(join(root, manifest));
+  const command = [
+    process.execPath,
+    join(import.meta.dir, "../../cli/src/main.ts"),
+    "types",
+    root,
+    "--json",
+  ];
+  const generate = Bun.spawnSync(command, {
+    env: { ...process.env, TAKTEN_TEST_EDIT_RADIUS: "1" },
+  });
+  expect(generate.exitCode, generate.stderr.toString()).toBe(1);
+  expect(JSON.parse(generate.stdout.toString()).result).toEqual({ generated: false });
+  const check = Bun.spawnSync([...command, "--check"]);
+  expect(check.exitCode, check.stderr.toString()).toBe(1);
+  expect(JSON.parse(check.stdout.toString()).result).toMatchObject({
+    fresh: false,
+    staleOutputs: [manifest],
+  });
+  const updated = await ctx.build.generate();
+  expect(updated.navigation3D).not.toEqual(initial.navigation3D);
+  expect(detectStaleTypes(ctx.project.current).fresh).toBe(true);
+});
+
+test("types reports a stale cold bake instead of certifying missing files", async () => {
+  const { root, path, recipe } = await collisionProject("collision-cli-input");
+  const entry = Bun.file(join(root, "src/authoring.ts"));
+  // The registry runs between the collision bake and the navigation bake.
+  await Bun.write(
+    entry,
+    (await entry.text()) +
+      "\nawait Bun.write(" +
+      JSON.stringify(join(root, path)) +
+      "," +
+      JSON.stringify(JSON.stringify(recipe, null, 2)) +
+      ");",
+  );
+  const cli = join(import.meta.dir, "../../cli/src/main.ts");
+  const result = Bun.spawnSync([process.execPath, cli, "types", root, "--json"]);
+  expect(result.exitCode, result.stderr.toString()).toBe(1);
+  expect(JSON.parse(result.stdout.toString())).toMatchObject({
+    ok: false,
+    problems: [{ code: "types" }],
+    result: { generated: false },
+  });
+  expect(existsSync(join(root, ".takten/documents.ts"))).toBe(false);
+});
+
+test("a clean CLI build started from a publication notice owns the entire map and catalog", async () => {
+  const { ctx, root, path, recipe, update, publication } =
+    await collisionProject("collision-notify");
+  await ctx.build.generate();
+  await update(1);
+  let notified = false;
+  await ctx.build.ensureTypes(undefined, undefined, ({ file }) => {
+    if (file !== ".takten/collision.ts" || notified) return;
+    notified = true;
+    rmSync(join(root, ".takten"), { recursive: true });
+    writeFileSync(join(root, path), JSON.stringify(recipe));
+    const cli = join(import.meta.dir, "../../cli/src/main.ts");
+    const child = Bun.spawnSync([process.execPath, cli, "types", root, "--json"]);
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+  });
+  expect(notified).toBe(true);
+  const accepted = await publication();
+  expect(detectStaleTypes(ctx.project.current).fresh).toBe(true);
+  await ctx.build.generate();
+  expect(await publication()).toEqual(accepted);
+});
+
+test("a clean rebuild supersedes a pending first generation across removal of .takten", async () => {
+  const { ctx, root, update, publication } = await collisionProject("collision-clean");
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  const pause = await pauseNextGeneration(ctx);
+  const old = Effect.runPromise(service.prepareDev());
+  let current;
+  try {
+    expect(await Promise.race([pause.entered, old])).toBeUndefined();
+    await rm(join(root, ".takten"), { recursive: true });
+    await update(2);
+    await ctx.build.generate();
+    current = await publication();
+  } finally {
+    pause.release();
+  }
+  const pending = await old;
+  expect(pending.publish(pending.documents.models)).toBe(false);
+  expect(await publication()).toEqual(current);
+});
+
+test("a failed newer type generation prevents an older build from publishing over the last good map", async () => {
+  const { ctx, update, publication, root, path, recipe } =
+    await collisionProject("collision-failed");
+  const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+  const initial = await ctx.build.generate();
+  const lastGood = await publication();
+  const pause = await pauseNextGeneration(ctx);
+  await update(2);
+  const old = Effect.runPromise(service.prepareDev());
+  try {
+    expect(await Promise.race([pause.entered, old])).toBeUndefined();
+    await Bun.write(join(root, path), JSON.stringify({ ...recipe, limits: { vertices: 3 } }));
+    await expect(ctx.build.ensureTypes()).rejects.toThrow(/vertices: 4 exceeds limit 3/);
+  } finally {
+    pause.release();
+  }
+  const prepared = await old;
+  expect(prepared.documents.navigation3D).not.toEqual(initial.navigation3D);
+  expect(prepared.publish(prepared.documents.models)).toBe(false);
+  expect(await publication()).toEqual(lastGood);
+});
+
+test("a failed map or manifest write restores the published geometry and permits the next build", async () => {
+  const { ctx, update, publication, root } = await collisionProject("collision-write");
+  await ctx.build.generate();
+  const lastGood = await publication();
+  await update(2);
+  for (const file of ["documents.ts", ".types-manifest.json"]) {
+    const output = join(root, ".takten", file);
+    await chmod(output, 0o444);
+    try {
+      await expect(
+        ctx.build.ensureTypes(undefined, new Set(["modules", "documents"])),
+      ).rejects.toThrow(`${file} is read-only`);
+      expect(await publication()).toEqual(lastGood);
+    } finally {
+      await chmod(output, 0o644);
+    }
+  }
+  const current = await ctx.build.generate();
+  expect((await publication()).documents).toContain(
+    current.navigation3D!["scenes/main.scene"]!.digest,
+  );
+});
+
+test("reconciling a collision module also regenerates the map that consumes it", async () => {
+  const { ctx, update, publication } = await collisionProject("collision-reconcile");
+  const initial = await ctx.build.generate();
+  await update(2);
+  const targets = ctx.build.typeTargetsFor({
+    paths: new Set([".takten/collision.ts"]),
+    fileChanges: [{ file: ".takten/collision.ts", kind: "changed" }],
+    assetsFolder: "assets/",
+    isDocument: () => false,
+  });
+  await ctx.build.ensureTypes(undefined, targets);
+  const current = await publication();
+  expect(current.collision).not.toBe(initial.modules!.get("collision")!);
+  expect(current.documents).not.toContain(initial.navigation3D!["scenes/main.scene"]!.digest);
+  expect(await ctx.build.ensureTypes(undefined, targets)).toEqual([]);
+});
+
+test("a superseded collision catalog and an invalid moving surface leave the latest valid module intact", async () => {
+  const { ctx, root, path, recipe, scene, update } = await collisionProject("baked-collision");
+  const initial = await ctx.build.generate();
+  expect(initial.geometry3D?.names).toEqual(["gangway", "terrain"]);
+  const originalMap = initial.navigation3D!["scenes/main.scene"]!;
+  expect((await ctx.build.generate()).navigation3D).toEqual(initial.navigation3D);
+  expect(initial.fixedOccurrences3D?.get("scenes/main.scene")).toMatchObject([
+    { id: "a/ramp", body: "a/root", world: { m03: 6.5 } },
+  ]);
+  const pause = await pauseNextGeneration(ctx);
+  const old = ctx.build.generate();
+  let current;
+  try {
+    expect(await Promise.race([pause.entered, old])).toBeUndefined();
+    await update(2);
+    current = await ctx.build.generate();
+  } finally {
+    pause.release();
+  }
+  const superseded = await old;
+  expect(superseded.geometry3D).toEqual(initial.geometry3D);
+  expect(superseded.navigation3D).toEqual(initial.navigation3D);
+  const updatedMap = current.navigation3D!["scenes/main.scene"]!;
+  expect(updatedMap.digest).not.toBe(originalMap.digest);
+  const maps = () => Bun.file(join(root, ".takten/documents.ts")).text();
+  expect(await maps()).toContain(updatedMap.digest);
+  expect(await maps()).not.toContain(originalMap.digest);
+  expect(current.geometry3D?.fingerprint).not.toBe(initial.geometry3D?.fingerprint);
+  const published = () => Bun.file(join(root, ".takten/collision.ts")).text();
+  const latest = current.modules!.get("collision")!;
+  expect(await published()).toBe(latest);
+  await Bun.write(join(root, path), JSON.stringify(recipe));
+  await Bun.write(join(root, "scenes/main.scene"), scene("dynamic"));
+  await expect(ctx.build.generate()).rejects.toThrow(/fixed/i);
+  expect(await maps()).toContain(updatedMap.digest);
+  expect(await published()).toBe(latest);
+  await Bun.write(join(root, path), JSON.stringify({ ...recipe, limits: { vertices: 3 } }));
+  await expect(ctx.build.generate()).rejects.toThrow(/vertices: 4 exceeds limit 3/);
+  expect(await published()).toBe(latest);
+});
+
 test("a plugin generates a module for the game; without the plugin the import fails by name", async () => {
   const plugin = `import { BuildServiceKey } from "@takten/build";
 import { definePlugin } from "@takten/tools-host";
@@ -1973,25 +2529,29 @@ test("ensureTypes reports exact created/changed/deleted .takten files without re
   }
 });
 
-test("ensureTypes reports each .takten file it wrote even when a later write of the same batch fails", async () => {
+test("ensureTypes reports surviving writes and rolls back linked modules when a later write fails", async () => {
   const ctx = await newProject("ensure-types-partial", [], {});
   const root = ctx.project.current.root;
   await ctx.build.ensureTypes();
   const prefabs = join(root, ".takten/prefabs.ts");
   const documents = join(root, ".takten/documents.ts");
-  // `prefabs.ts` is written before `documents.ts`, which may not be replaced.
+  const assets = join(root, ".takten/assets.d.ts");
+  // The asset declaration is independent. The prefab and document modules publish together.
+  await rm(assets);
   await rm(prefabs);
   await Bun.write(documents, "// stale\n");
   await chmod(documents, 0o444);
   const written: string[] = [];
   try {
     await expect(
-      ctx.build.ensureTypes(undefined, new Set(["documents"]), ({ file, kind }) =>
+      ctx.build.ensureTypes(undefined, new Set(["assets", "documents"]), ({ file, kind }) =>
         written.push(`${kind} ${file}`),
       ),
     ).rejects.toThrow("documents.ts is read-only");
-    expect(written).toEqual(["created .takten/prefabs.ts"]);
-    expect(await Bun.file(prefabs).exists()).toBe(true);
+    expect(written).toEqual(["created .takten/assets.d.ts"]);
+    expect(await Bun.file(assets).exists()).toBe(true);
+    expect(await Bun.file(prefabs).exists()).toBe(false);
+    expect(await Bun.file(documents).text()).toBe("// stale\n");
   } finally {
     await chmod(documents, 0o644);
   }
@@ -2020,33 +2580,65 @@ test("ensureTypes reports compileScenes failures via onDocumentProblems without 
   ]);
 });
 
-test("incremental type generation updates only outputs whose inputs changed, including in-place sound bytes and document-registered WFC files", async () => {
-  const wavTone = (seconds: number): Uint8Array => {
-    const rate = 8_000;
-    const samples = Math.round(rate * seconds);
-    const data = samples * 2;
-    const buf = Buffer.alloc(44 + data);
-    buf.write("RIFF", 0);
-    buf.writeUInt32LE(36 + data, 4);
-    buf.write("WAVEfmt ", 8);
-    buf.writeUInt32LE(16, 16);
-    buf.writeUInt16LE(1, 20);
-    buf.writeUInt16LE(1, 22);
-    buf.writeUInt32LE(rate, 24);
-    buf.writeUInt32LE(rate * 2, 28);
-    buf.writeUInt16LE(2, 32);
-    buf.writeUInt16LE(16, 34);
-    buf.write("data", 36);
-    buf.writeUInt32LE(data, 40);
-    for (let i = 0; i < samples; i++) {
-      buf.writeInt16LE(
-        Math.round(0.5 * Math.sin((2 * Math.PI * 440 * i) / rate) * 32_767),
-        44 + i * 2,
-      );
-    }
-    return new Uint8Array(buf);
-  };
+function wavTone(seconds: number): Uint8Array {
+  const rate = 8_000;
+  const samples = Math.round(rate * seconds);
+  const data = samples * 2;
+  const buf = Buffer.alloc(44 + data);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + data, 4);
+  buf.write("WAVEfmt ", 8);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(rate, 24);
+  buf.writeUInt32LE(rate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(data, 40);
+  for (let i = 0; i < samples; i++) {
+    buf.writeInt16LE(
+      Math.round(0.5 * Math.sin((2 * Math.PI * 440 * i) / rate) * 32_767),
+      44 + i * 2,
+    );
+  }
+  return new Uint8Array(buf);
+}
 
+test("a scene-only repair publishes the sound metadata withheld by a failed module and document batch", async () => {
+  const ctx = await newProject("audio-repair", [{ use: "@takten/media/audio" }], {
+    "hit.wav": wavTone(0.5),
+  });
+  const { root, assetsDir } = ctx.project.current;
+  const scene = "scenes/main.scene";
+  const sounds = () => Bun.file(join(root, ".takten/sounds.ts")).text();
+  const changed = (...files: string[]) =>
+    ctx.build.typeTargetsFor({
+      paths: new Set(files),
+      fileChanges: files.map((file) => ({ file, kind: "changed" })),
+      assetsFolder: "assets/",
+      isDocument: (file) => file === scene,
+    });
+  await ctx.build.ensureTypes();
+  expect(await sounds()).toContain('"duration": 0.5');
+  await Bun.write(join(assetsDir, "hit.wav"), wavTone(1));
+  await Bun.write(join(root, scene), '{"entities":{"bad":{"Playr":{}}}}');
+  const problems: Problem[] = [];
+  await ctx.build.ensureTypes(undefined, changed(scene, "assets/hit.wav"), undefined, (found) =>
+    problems.push(...found),
+  );
+  expect(problems).toMatchObject([{ file: scene, entity: "bad" }]);
+  expect(detectStaleTypes(ctx.project.current).staleInputs).toContain(scene);
+  expect(await sounds()).toContain('"duration": 0.5');
+  await Bun.write(join(root, scene), '{"entities":{}}');
+  const written = await ctx.build.ensureTypes(undefined, changed(scene));
+  expect(await sounds()).toContain('"duration": 1');
+  expect(written).toContainEqual({ file: ".takten/sounds.ts", kind: "changed" });
+  expect(detectStaleTypes(ctx.project.current).fresh).toBe(true);
+});
+
+test("incremental type generation updates only outputs whose inputs changed, including in-place sound bytes and document-registered WFC files", async () => {
   // 1. Project without content-reading plugins: content-only PNG edit touches zero `.takten/` outputs,
   // while asset addition/deletion updates `.takten/assets.d.ts` without rewriting unrelated outputs.
   const plain = await newProject("type-targets-plain", [], {

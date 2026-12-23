@@ -88,7 +88,7 @@ export const configure = Effect.fn("Lampwright.configure")(function* (
         },
       }),
     )
-    .use(physics2dPlugin({ backend: box2dPhysics2d(), settings: { gravityY: 0 } }))
+    .use(physics2dPlugin({ motors: true, backend: box2dPhysics2d(), settings: { gravityY: 0 } }))
     .use(tilemapPlugin({ files: platform, names }))
     .use(tilemapPhysics2dPlugin)
     .use(tilemapLight2dPlugin)
@@ -101,7 +101,7 @@ export const configure = Effect.fn("Lampwright.configure")(function* (
     )
     .use(tilemapNavigationPlugin)
     .use(animationPlugin({ events: [StrikeHits], names, readText: platform.fetchText }))
-    .use(perceptionPlugin)
+    .use(perceptionPlugin({ rays: 8, hearing: 128 }))
     .use(aiPlugin({ brains, readText: platform.fetchText }))
     .use(roomsPlugin(scene))
     .use(heroPlugin)

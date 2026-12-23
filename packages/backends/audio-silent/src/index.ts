@@ -88,6 +88,12 @@ export function silentAudio(options: SilentAudioOptions = {}): SilentAudio {
         });
         yield* Effect.addFinalizer(() => Effect.sync(() => loader.release()));
         return {
+          output: {
+            path: "silent",
+            pan: unsupported.includes("pan") ? "gain-only" : "trace",
+            rate: !unsupported.includes("pitch"),
+            recovery: "trace",
+          },
           startVoice(voice, start) {
             record({ type: "start", voice, ...start });
             if (!start.loop) host.voiceEnded(voice);

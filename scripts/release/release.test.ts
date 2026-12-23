@@ -147,7 +147,7 @@ test("selective release:pack preserves sideEffects and rewrites workspace depend
   }
 });
 
-test("rewriteDeps resolves independent workspace:* versions and preserves prerelease external pins", () => {
+test("rewriteDeps resolves workspace versions and preserves prerelease and simulation pins", () => {
   const versions = new Map([
     ["@takten/ecs", "0.2.0-alpha.4"],
     ["@takten/core", "0.1.5"],
@@ -157,6 +157,9 @@ test("rewriteDeps resolves independent workspace:* versions and preserves prerel
       {
         "@takten/ecs": "workspace:*",
         "@takten/core": "workspace:*",
+        "@dimforge/rapier3d-deterministic": "0.21.0",
+        navcat: "0.4.1",
+        mathcat: "0.0.12",
         effect: "4.2.0",
         typescript: "7.1.1-rc",
       },
@@ -165,6 +168,9 @@ test("rewriteDeps resolves independent workspace:* versions and preserves prerel
   ).toEqual({
     "@takten/ecs": "^0.2.0-alpha.4",
     "@takten/core": "^0.1.5",
+    "@dimforge/rapier3d-deterministic": "0.21.0",
+    navcat: "0.4.1",
+    mathcat: "0.0.12",
     effect: "^4.2.0",
     typescript: "7.1.1-rc",
   });

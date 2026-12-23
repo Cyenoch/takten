@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 
 import { expect, test } from "bun:test";
 
-import type { Authoring } from "@takten/scene";
+import { authoringEntries } from "../scripts/sampleNames";
 
 import type { DataKind } from "./data";
 
@@ -38,10 +38,10 @@ async function componentsByPackage(): Promise<Map<string, Set<string>>> {
 const isNamed = (defined: string, name: string): boolean =>
   new RegExp(`^${defined.replaceAll(/\$\{\w+\}/g, "\\w+")}$`).test(name);
 
-async function authoringOf(folder: string): Promise<Authoring | null> {
+async function authoringOf(folder: string) {
   const file = `${ENGINE}${folder}/src/authoring.ts`;
   if (!existsSync(file)) return null;
-  return ((await import(file)) as { authoring: Authoring }).authoring;
+  return authoringEntries(file);
 }
 
 // Otherwise the editor, the schema and the documentation do not know the component.
@@ -51,8 +51,8 @@ test("every component of every engine package is in its authoring entry", async 
   expect(packages.get("features/sprite")).toContain("Sprite");
   for (const [folder, defined] of [...packages].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const authoring = await authoringOf(folder);
-    const registered = new Set(authoring?.components.map(([def]) => def.name));
-    const internal = authoring?.internal ?? [];
+    const registered = new Set(authoring?.flatMap((a) => a.components.map(([def]) => def.name)));
+    const internal = authoring?.flatMap((a) => a.internal) ?? [];
     const missing = [...defined].filter(
       (name) => ![...registered, ...internal].some((known) => isNamed(name, known)),
     );

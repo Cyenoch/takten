@@ -1,4 +1,5 @@
-import { dataEqual, type DataRoot } from "@takten/commands";
+import { capturedGeometry, restoreGeometry } from "@takten/build/collision";
+import { dataEqual, editingRegistry, type DataRoot } from "@takten/commands";
 import { jsonEqual, normalizeDocument } from "@takten/scene";
 import { restoreMainTableRows } from "@takten/tables";
 import { Schema } from "effect";
@@ -24,6 +25,7 @@ const decodeInput = Schema.decodeUnknownSync(
     snapshot: EditorContentSnapshotSchema,
     animations: Schema.Record(Schema.String, Schema.String),
     documents: Schema.Record(Schema.String, Schema.Unknown),
+    geometry3D: Schema.optionalKey(capturedGeometry),
     data: Schema.Record(Schema.String, dataRoot),
     modified: Schema.Array(Schema.String),
     assets: Schema.Array(
@@ -41,7 +43,13 @@ export async function playInput(
   { source = "session", expectedRevision, signal }: PlaySelection = {},
 ) {
   const { meta, buildId } = editor.requireContent();
-  const raw = await editor.service.post("/api/content/play", { source, expectedRevision }, signal);
+  let base = editor.project.registry;
+  const geometryFingerprint = base.geometry3D?.fingerprint;
+  const raw = await editor.service.post(
+    "/api/content/play",
+    { source, expectedRevision, geometryFingerprint },
+    signal,
+  );
   const input = decodeInput(raw);
   if (editor.requireContent().buildId !== buildId)
     throw new Error("[play] Editor reloaded during capture");
@@ -53,17 +61,21 @@ export async function playInput(
     restoreMainTableRows(table.mode, rows);
   }
   const current = editor.connection.state;
-  const documents = new Map(
-    Object.entries(input.documents).map(([file, value]) => {
-      const document = normalizeDocument(value, file, editor.registry);
-      const original = current.documents.get(file);
-      return [file, original && jsonEqual(original, document) ? original : document] as const;
-    }),
-  );
   const data = new Map(
     Object.entries(input.data).map(([file, value]) => {
       const original = current.data.get(file);
       return [file, original && dataEqual(original, value) ? original : value] as const;
+    }),
+  );
+  if (input.geometry3D) base = restoreGeometry(base, input.geometry3D);
+  const registry = editingRegistry(base, data, editor.allDataKinds);
+  if (input.geometry3D && registry.geometry3D?.fingerprint !== input.geometry3D.fingerprint)
+    throw new Error("[play] Collision geometry differs from the captured build");
+  const documents = new Map(
+    Object.entries(input.documents).map(([file, value]) => {
+      const document = normalizeDocument(value, file, registry);
+      const original = current.documents.get(file);
+      return [file, original && jsonEqual(original, document) ? original : document] as const;
     }),
   );
   const assetUrls = Object.fromEntries(
@@ -74,6 +86,7 @@ export async function playInput(
   );
   return {
     ...input,
+    registry,
     meta,
     documents,
     data,

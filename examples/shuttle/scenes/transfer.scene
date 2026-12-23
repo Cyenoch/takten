@@ -1,0 +1,351 @@
+{
+  "entities": {
+    "camera": {
+      "Transform2D": {},
+      "Camera2D": {
+        "clearColor": "#11182a",
+        "group": 1,
+        "zoom": 3,
+        "minZoom": 0.1
+      }
+    },
+    "left": {
+      "Transform2D": {
+        "x": -250,
+        "y": -180
+      },
+      "CameraTarget": {
+        "group": 1,
+        "radius": 12
+      }
+    },
+    "right": {
+      "Transform2D": {
+        "x": 250,
+        "y": 138
+      },
+      "CameraTarget": {
+        "group": 1,
+        "radius": 12
+      }
+    },
+    "path-driver": {
+      "Transform2D": {},
+      "PathFollow": {
+        "path": "rail.path.json",
+        "loop": "ping-pong",
+        "rotate": false,
+        "speed": 60,
+        "waiting": 1
+      }
+    },
+    "path-rail": {
+      "Transform2D": {
+        "y": -64
+      },
+      "Primitive2D": {
+        "width": 460,
+        "height": 6,
+        "fill": "#303854ff",
+        "radius": 3,
+        "zIndex": 0
+      }
+    },
+    "path-start": {
+      "Transform2D": {
+        "x": -226,
+        "y": -64
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 12,
+        "fill": "#46dbc6ff",
+        "radius": 0,
+        "zIndex": 1,
+        "kind": "ellipse"
+      }
+    },
+    "path-end": {
+      "Transform2D": {
+        "x": 226,
+        "y": -64
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 12,
+        "fill": "#46dbc6ff",
+        "radius": 0,
+        "zIndex": 1,
+        "kind": "ellipse"
+      }
+    },
+    "path-deck": {
+      "Transform2D": {
+        "x": -120,
+        "y": -64
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "KinematicDrive2D": {
+        "source": "path",
+        "driver": "path-driver"
+      },
+      "Collider2D": {
+        "halfWidth": 92,
+        "halfHeight": 8,
+        "friction": 1
+      },
+      "Primitive2D": {
+        "width": 184,
+        "height": 16,
+        "fill": "#46dbc6ff",
+        "radius": 6,
+        "zIndex": 1
+      }
+    },
+    "path-crate": {
+      "Transform2D": {
+        "x": -162,
+        "y": -89
+      },
+      "RigidBody2D": {},
+      "Velocity2D": {},
+      "Collider2D": {
+        "halfWidth": 15,
+        "halfHeight": 15,
+        "friction": 1
+      },
+      "Primitive2D": {
+        "width": 30,
+        "height": 30,
+        "fill": "#f8ad56ff",
+        "radius": 3,
+        "zIndex": 1
+      }
+    },
+    "path-crate-label": {
+      "parent": "path-crate",
+      "Transform2D": {
+        "y": -9
+      },
+      "Primitive2D": {
+        "width": 8,
+        "height": 12,
+        "fill": "#ffe1a7ff",
+        "radius": 1,
+        "zIndex": 2
+      }
+    },
+    "path-rider": {
+      "Transform2D": {
+        "x": -78,
+        "y": -93
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "CharacterController2D": {},
+      "Collider2D": {
+        "halfWidth": 12,
+        "halfHeight": 18
+      },
+      "Primitive2D": {
+        "width": 24,
+        "height": 36,
+        "fill": "#edf3ffff",
+        "radius": 9,
+        "zIndex": 1
+      }
+    },
+    "path-rider-visor": {
+      "parent": "path-rider",
+      "Transform2D": {
+        "x": 2,
+        "y": -6
+      },
+      "Primitive2D": {
+        "width": 19,
+        "height": 10,
+        "fill": "#263351ff",
+        "radius": 5,
+        "zIndex": 2
+      }
+    },
+    "path-rider-eye": {
+      "parent": "path-rider",
+      "Transform2D": {
+        "x": 6,
+        "y": -6
+      },
+      "Primitive2D": {
+        "width": 5,
+        "height": 5,
+        "fill": "#46dbc6ff",
+        "radius": 2,
+        "zIndex": 3
+      }
+    },
+    "clip-driver": {
+      "Transform2D": {
+        "x": -120,
+        "y": 96
+      },
+      "AnimationPlayer": {
+        "clip": "rail.clip.json"
+      },
+      "RootMotion2D": {}
+    },
+    "clip-rail": {
+      "Transform2D": {
+        "y": 96
+      },
+      "Primitive2D": {
+        "width": 460,
+        "height": 6,
+        "fill": "#303854ff",
+        "radius": 3,
+        "zIndex": 0
+      }
+    },
+    "clip-start": {
+      "Transform2D": {
+        "x": -226,
+        "y": 96
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 12,
+        "fill": "#bba0ffff",
+        "radius": 0,
+        "zIndex": 1,
+        "kind": "ellipse"
+      }
+    },
+    "clip-end": {
+      "Transform2D": {
+        "x": 226,
+        "y": 96
+      },
+      "Primitive2D": {
+        "width": 12,
+        "height": 12,
+        "fill": "#bba0ffff",
+        "radius": 0,
+        "zIndex": 1,
+        "kind": "ellipse"
+      }
+    },
+    "clip-deck": {
+      "Transform2D": {
+        "x": -120,
+        "y": 96
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "KinematicDrive2D": {
+        "source": "clip",
+        "driver": "clip-driver"
+      },
+      "Collider2D": {
+        "halfWidth": 92,
+        "halfHeight": 8,
+        "friction": 1
+      },
+      "Primitive2D": {
+        "width": 184,
+        "height": 16,
+        "fill": "#bba0ffff",
+        "radius": 6,
+        "zIndex": 1
+      }
+    },
+    "clip-crate": {
+      "Transform2D": {
+        "x": -162,
+        "y": 71
+      },
+      "RigidBody2D": {},
+      "Velocity2D": {},
+      "Collider2D": {
+        "halfWidth": 15,
+        "halfHeight": 15,
+        "friction": 1
+      },
+      "Primitive2D": {
+        "width": 30,
+        "height": 30,
+        "fill": "#f8ad56ff",
+        "radius": 3,
+        "zIndex": 1
+      }
+    },
+    "clip-crate-label": {
+      "parent": "clip-crate",
+      "Transform2D": {
+        "y": -9
+      },
+      "Primitive2D": {
+        "width": 8,
+        "height": 12,
+        "fill": "#ffe1a7ff",
+        "radius": 1,
+        "zIndex": 2
+      }
+    },
+    "clip-rider": {
+      "Transform2D": {
+        "x": -78,
+        "y": 67
+      },
+      "RigidBody2D": {
+        "type": "kinematic"
+      },
+      "Velocity2D": {},
+      "CharacterController2D": {},
+      "Collider2D": {
+        "halfWidth": 12,
+        "halfHeight": 18
+      },
+      "Primitive2D": {
+        "width": 24,
+        "height": 36,
+        "fill": "#edf3ffff",
+        "radius": 9,
+        "zIndex": 1
+      }
+    },
+    "clip-rider-visor": {
+      "parent": "clip-rider",
+      "Transform2D": {
+        "x": 2,
+        "y": -6
+      },
+      "Primitive2D": {
+        "width": 19,
+        "height": 10,
+        "fill": "#263351ff",
+        "radius": 5,
+        "zIndex": 2
+      }
+    },
+    "clip-rider-eye": {
+      "parent": "clip-rider",
+      "Transform2D": {
+        "x": 6,
+        "y": -6
+      },
+      "Primitive2D": {
+        "width": 5,
+        "height": 5,
+        "fill": "#bba0ffff",
+        "radius": 2,
+        "zIndex": 3
+      }
+    }
+  }
+}

@@ -49,10 +49,7 @@ export interface MiniGameAudioOptions {
   readonly maxConcurrentDecodes?: number;
 }
 
-type VoiceOutput = Pick<
-  AudioDevice,
-  "maxVoices" | "startVoice" | "setVoice" | "stopVoice" | "setBusGain" | "setBusEffects"
->;
+type VoiceOutput = Pick<AudioDevice, "startVoice" | "setVoice" | "stopVoice">;
 
 /** The playing track, the one that fades out and the one that loads. */
 const MUSIC_STREAMS = 3;
@@ -122,23 +119,40 @@ const createDevice = (
     const streams = new Streams(platform, host.busParents);
     yield* Effect.addFinalizer(() => Effect.sync(() => streams.dispose()));
 
-    let context = platform.getAudioContext();
-    yield* Effect.addFinalizer(() => {
-      const current = context;
-      return current ? Effect.promise(() => setRunning(current, false)) : Effect.void;
-    });
-    const effects = context
-      ? yield* Effects.make({
-          name: "audio-minigame",
-          context,
-          host,
+    const openOutput = Effect.fnUntraced(function* (context: PlatformAudioContext | undefined) {
+      const scope = yield* Scope.fork(backendScope);
+      if (!context) {
+        const voices = yield* makeStreamVoices(
           assets,
-          loadBytes: platform.fetchBytes,
-          now: platform.clock.now,
-          maxDecodedBytes,
-          maxConcurrentDecodes,
-        })
-      : undefined;
+          host,
+          streams,
+          maxStreams - MUSIC_STREAMS,
+        ).pipe(Scope.provide(scope));
+        return { scope, voices, context, effects: undefined };
+      }
+      const effects = yield* Effects.make({
+        name: "audio-minigame",
+        context,
+        busGains: streams.buses,
+        host: {
+          ...host,
+          voiceEnded(voice) {
+            if (scope.state._tag !== "Closed") host.voiceEnded(voice);
+          },
+        },
+        assets,
+        loadBytes: platform.fetchBytes,
+        now: platform.clock.now,
+        maxDecodedBytes,
+        maxConcurrentDecodes,
+      }).pipe(Scope.provide(scope));
+      return { scope, voices: effects, context, effects };
+    });
+    let output = yield* openOutput(platform.getAudioContext());
+    yield* Effect.addFinalizer(() => {
+      const current = output.context;
+      return current ? Effect.promise(() => suspend(current)) : Effect.void;
+    });
 
     /** Opens a music stream inside a child `Scope` via `acquireRelease`, closing that scope when the stream closes. */
     const openMusicStream = (path: string): Effect.Effect<Stream> =>
@@ -156,23 +170,44 @@ const createDevice = (
         );
       });
 
-    const voices: VoiceOutput =
-      effects ?? (yield* makeStreamVoices(assets, host, streams, maxStreams - MUSIC_STREAMS));
-
     let timelineSuspended = false;
-    const isSuspended = () =>
-      timelineSuspended || lifecycle.hidden || audioInterruption.interrupted;
-    const sync = () => {
+    const hostSuspended = () => lifecycle.hidden || audioInterruption.interrupted;
+    const isSuspended = () => timelineSuspended || hostSuspended();
+    const switchOutput = Effect.fnUntraced(function* (context: PlatformAudioContext | undefined) {
+      if (context && output.effects) {
+        output.effects.replaceContext(context);
+        output.context = context;
+      } else {
+        // Only a change of output type replaces the asset loader. Music stays in the backend scope.
+        yield* Scope.close(output.scope, Exit.void);
+        output = yield* openOutput(context);
+      }
+      host.outputChanged?.();
+    });
+    const resume = async (context: PlatformAudioContext) => {
+      try {
+        await context.resume();
+      } catch (error) {
+        logStateError(error);
+        return false;
+      }
+      if (context !== output.context || context.state !== "running") return false;
+      if (!isSuspended()) return true;
+      // A cancelled audition or interruption may have suspended the device before resume finished.
+      await suspend(context);
+      return false;
+    };
+    const sync = (): void | Promise<boolean> => {
       const suspended = isSuspended();
       if (!suspended) {
         const current = platform.getAudioContext();
-        if (effects && current && current !== context) {
-          context = current;
-          effects.replaceContext(current);
-        }
+        if (current !== output.context) runFork(switchOutput(current));
       }
       streams.setSuspended(suspended);
-      if (context) setRunning(context, !suspended);
+      const { context } = output;
+      if (!context) return;
+      if (!suspended) return resume(context);
+      void suspend(context);
     };
 
     yield* listenScoped(lifecycle.onHide, sync);
@@ -181,30 +216,50 @@ const createDevice = (
     yield* listenScoped(audioInterruption.onEnd, sync);
     // Some clients only let a context run after a touch.
     yield* listenScoped(platform.input.onEvent, (event) => {
+      const { context } = output;
       if (event.type !== "pointerdown" || !context || isSuspended()) return;
-      if (context.state !== "running") setRunning(context, true);
+      if (context.state !== "running") void resume(context);
     });
     sync();
 
     let opening: Stream | undefined;
     let leaving: Stream | undefined;
     return {
-      ...(voices.maxVoices !== undefined && { maxVoices: voices.maxVoices }),
-      startVoice: (voice, start) => voices.startVoice(voice, start),
-      setVoice: (voice, params, seconds) => voices.setVoice(voice, params, seconds),
-      stopVoice: (voice, fade) => voices.stopVoice(voice, fade),
+      get hostSuspended() {
+        return hostSuspended();
+      },
+      get output() {
+        const { effects } = output;
+        return effects
+          ? ({
+              path: "mini-context",
+              pan: effects.panMethod,
+              rate: true,
+              recovery: "seek",
+            } as const)
+          : ({ path: "mini-stream", pan: "gain-only", rate: false, recovery: "seek" } as const);
+      },
+      get maxVoices() {
+        return output.effects ? Infinity : maxStreams - MUSIC_STREAMS;
+      },
+      startVoice: (voice, start) => output.voices.startVoice(voice, start),
+      setVoice: (voice, params, seconds) => output.voices.setVoice(voice, params, seconds),
+      stopVoice: (voice, fade) => output.voices.stopVoice(voice, fade),
       // About what a host takes to start a file that is ready; `delay` is not kept.
       musicLookahead: 0.05,
       supports: (feature) =>
-        feature !== "musicEffects" && feature !== "musicLayers" && !!effects?.supports(feature),
+        feature !== "musicEffects" &&
+        feature !== "musicLayers" &&
+        !!output.effects?.supports(feature),
       setBusGain(bus, gain, seconds) {
-        voices.setBusGain(bus, gain, seconds);
+        output.effects?.setBusGain(bus, gain, seconds);
         streams.setBusGain(bus, gain, seconds);
       },
-      setBusEffects: (bus, effects, seconds) => voices.setBusEffects(bus, effects, seconds),
+      setBusEffects: (bus, effects, seconds) =>
+        output.effects?.setBusEffects(bus, effects, seconds),
       setTimelineSuspended(suspended) {
         timelineSuspended = suspended;
-        sync();
+        return sync();
       },
       openMusic: ([path = ""]) =>
         runPromise(
@@ -258,11 +313,12 @@ const createDevice = (
     };
   });
 
-function setRunning(context: PlatformAudioContext, running: boolean): Promise<void> {
-  // Not skipped by `state`: a resume that is still under way would win over a later hide.
-  return (running ? context.resume() : context.suspend()).catch((error: unknown) => {
-    log.error("the audio context could not change state", { error });
-  });
+function suspend(context: PlatformAudioContext): Promise<void> {
+  return context.suspend().catch(logStateError);
+}
+
+function logStateError(error: unknown): void {
+  log.error("the audio context could not change state", { error });
 }
 
 /** Effects for hosts without Web Audio. The bus gains are already part of `streams`. */
@@ -293,13 +349,14 @@ const makeStreamVoices = (
     });
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
+        for (const stream of playing.values()) stream.close();
+        for (const stream of fading) stream.close();
         playing.clear();
         fading.clear();
         loader.release();
       }),
     );
     return {
-      maxVoices,
       startVoice(voice: VoiceId, start: VoiceStart) {
         if (!start.loop && streams.suspended) {
           host.voiceEnded(voice);
@@ -323,6 +380,11 @@ const makeStreamVoices = (
           loopStart: 0,
           loopEnd: undefined,
           from: start.from,
+          level: start.loop ? host.levels[start.path] : undefined,
+          loopPosition:
+            start.loop && host.loopPosition
+              ? (duration) => host.loopPosition?.(voice, duration) ?? start.from
+              : undefined,
           end: start.duration === undefined ? undefined : start.from + start.duration,
           onEnded: end,
         });
@@ -334,9 +396,7 @@ const makeStreamVoices = (
         if (!stream) return;
         playing.delete(voice);
         stream.stop(fade);
-        fading.add(stream);
+        if (stream.isOpen) fading.add(stream);
       },
-      setBusGain() {},
-      setBusEffects() {},
     };
   });

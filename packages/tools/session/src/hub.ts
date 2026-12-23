@@ -137,6 +137,12 @@ const EMPTY_PROJECT_INFO: SessionProjectInfo = { startScene: "", assetsFolder: "
 
 /** Connects clients to the project's one `EditSession`. Knows nothing about sockets. */
 export class SessionHub {
+  private readonly editors = new Map<string, Source>();
+
+  editorSource(connectionId: string): Source | undefined {
+    return this.editors.get(connectionId);
+  }
+
   private readonly clients = new Map<Source, (message: ServerMessage) => void>();
   /** Known `user:*` sources created or seen by this hub so reloads always reclaim their stack. */
   private readonly knownUsers = new Set<Source>();
@@ -255,6 +261,7 @@ export class SessionHub {
     this.disconnectedUsers.length = 0;
     this.knownUsers.clear();
     this.clients.clear();
+    this.editors.clear();
   }
 
   /** `id` is what this client was called before, if it was connected before: its source without the kind. */
@@ -263,6 +270,7 @@ export class SessionHub {
     { kind, id }: { readonly kind: ClientKind; readonly id: string | null },
   ): HubClient {
     const source = this.identify(kind, id);
+    const connectionId = crypto.randomUUID();
     const lifetime = new AbortController();
     const { documents } = this;
     const { session } = documents;
@@ -413,6 +421,7 @@ export class SessionHub {
     const { startScene, assetsFolder } = this.projectInfo();
     send({
       type: "hello",
+      connectionId,
       source,
       startScene,
       assetsFolder,
@@ -424,6 +433,7 @@ export class SessionHub {
       status: this.status(source),
     });
     this.clients.set(source, send);
+    if (kind === "user") this.editors.set(connectionId, source);
 
     return {
       receive: async (text) => {
@@ -459,6 +469,7 @@ export class SessionHub {
         closed = true;
         lifetime.abort();
         this.clients.delete(source);
+        this.editors.delete(connectionId);
         this.forgetLater(source);
         void leave();
       },

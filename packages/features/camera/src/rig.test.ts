@@ -440,3 +440,30 @@ describe("shake and kick", () => {
     expect(afterKick2).not.toBeCloseTo(afterKick1, 4);
   });
 });
+
+test("a planar interruption retains clamped framing before kick, with independent transition clocks", () => {
+  for (const clock of ["scaled", "real", undefined] as const) {
+    const { app, world, camera, local, centre } = setup();
+    world.set(camera, Camera2D, { bounded: true, minX: 0, maxX: 800, minY: -500, maxY: 500 });
+    world.add(camera, CameraShake);
+    const next = world.spawn();
+    addTransform(world, next, { x: 400 });
+    world.add(next, Camera2D);
+    const third = world.spawn();
+    addTransform(world, third, { x: 100 });
+    world.add(third, Camera2D);
+    local.show(camera);
+    local.kick(10, 0, camera);
+    app.frame(1 / 60);
+    expect(centre().x).toBeGreaterThan(200);
+    local.show(next, { seconds: 1, clock });
+    const hold = app.time.hold(0);
+    for (let i = 0; i < 5; i++) app.frame(0.1);
+    const expected = clock === "scaled" ? 200 : 300;
+    expect(centre().x).toBeCloseTo(expected, 6);
+    local.show(third, { seconds: 1 });
+    app.frame(0);
+    expect(centre().x).toBeCloseTo(expected, 6);
+    hold.release();
+  }
+});

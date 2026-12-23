@@ -317,6 +317,7 @@ function supersede(display: Display) {
 
 export class SpatialPicker {
   private readonly displays = new Set<Display>();
+  private readonly pending: Picture[] = [];
 
   constructor(
     private readonly app: App,
@@ -339,7 +340,7 @@ export class SpatialPicker {
     }
   }
 
-  publish(
+  stage(
     view: View3D,
     scene: Scene,
     camera: Camera,
@@ -347,13 +348,28 @@ export class SpatialPicker {
     height: number,
     destination?: number,
   ) {
-    const picture = {
+    this.pending.push({
       view,
       width,
       height,
       destination,
       ...sample(this.device, scene, camera),
-    };
+    });
+  }
+
+  /** Only publish after the destination's final composite succeeded. */
+  commit() {
+    for (const picture of this.pending) this.publish(picture);
+    this.pending.length = 0;
+  }
+
+  discard() {
+    for (const picture of this.pending) release(picture);
+    this.pending.length = 0;
+  }
+
+  private publish(picture: Picture) {
+    const { view, destination, width, height } = picture;
     for (const display of this.displays) {
       if (!this.matches(display, view)) continue;
       const prior = display.picture;
@@ -445,6 +461,7 @@ export class SpatialPicker {
   }
 
   invalidate() {
+    this.discard();
     for (const display of this.displays) {
       supersede(display);
       release(display.picture);

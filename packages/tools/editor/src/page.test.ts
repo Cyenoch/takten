@@ -112,6 +112,94 @@ test("a project with a refused import opens, and the page knows the place until 
   }
 });
 
+async function copyHarbor(name: string) {
+  const project = join(root, name);
+  for (const file of ["src", "assets", "collision", "takten.json"]) {
+    await cp(resolve(ENGINE_ROOT, "../examples/physics3d", file), join(project, file), {
+      recursive: true,
+    });
+  }
+  return project;
+}
+
+test("Play captures an unsaved ramp transform as content while keeping the loaded code", async () => {
+  const project = await copyHarbor("collision-play");
+  const scene = "scenes/harbor.scene";
+  await Bun.write(
+    join(project, scene),
+    Bun.file(resolve(ENGINE_ROOT, "../examples/physics3d", scene)),
+  );
+  const env = await createEditorTestHost(project);
+  const opened = await openEditor(env.host, 0);
+  const { origin } = new URL(opened.url);
+  const { client, close } = await env.openSession();
+  try {
+    expect((await fetch(origin)).status).toBe(200);
+    const file = "collision/gangway.collision.json";
+    const transform = [1, 0, 0, 0.05, 0, 1, 0, 0, 0, 0, 1, 0];
+    await client.request({
+      type: "run",
+      name: "data.set",
+      input: { file, path: ["transform"], value: transform },
+    });
+    const capture = async (source: "disk" | "session") => {
+      const result = await fetch(origin + "/api/content/play", {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          Authorization: `Bearer ${opened.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ source }),
+      });
+      if (!result.ok) throw new Error(await result.text());
+      return result.json();
+    };
+    const draft = await capture("session");
+    const disk = await capture("disk");
+    expect(draft.data[file].transform).toEqual(transform);
+    expect(disk.data[file].transform).toBeUndefined();
+    expect(draft.geometry3D.fingerprint).not.toEqual(disk.geometry3D.fingerprint);
+  } finally {
+    close();
+    await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("a cold editor opens a scene with no walkable ground without publishing a partial collision catalog", async () => {
+  const project = await copyHarbor("collision-repair");
+  await Bun.write(join(project, "scenes/harbor.scene"), '{"entities":{}}');
+  const env = await createEditorTestHost(project);
+  try {
+    const { url, stop } = await openEditor(env.host, 0);
+    try {
+      const origin = new URL(url).origin;
+      const response = await fetch(origin);
+      const initial = await response.text();
+      expect(response.status, initial).toBe(200);
+      const collision = join(project, ".takten/collision.ts");
+      expect(await Bun.file(collision).exists()).toBe(false);
+
+      const scene = "scenes/harbor.scene";
+      await copyFile(resolve(ENGINE_ROOT, "../examples/physics3d", scene), join(project, scene));
+      const page = async () => {
+        const refreshed = await fetch(origin);
+        expect(refreshed.status).toBe(200);
+        return refreshed.text();
+      };
+      while ((await page()) === initial) await Bun.sleep(100);
+      expect(await Bun.file(collision).text()).toContain("gangway");
+      expect(await Bun.file(join(project, ".takten/documents.ts")).text()).toContain("patrol");
+    } finally {
+      await stop?.();
+    }
+  } finally {
+    await env.dispose();
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
 test("the page finds the WASM files that the code imports", async () => {
   const project = join(root, "wasm");
   const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);

@@ -9,7 +9,7 @@ import {
 } from "@takten/scene";
 
 import { EditSession } from "./index";
-import { sampleNames } from "../scripts/sampleNames";
+import { authoringEntries, sampleNames } from "../scripts/sampleNames";
 
 const ENGINE = new URL("../../", import.meta.url).pathname;
 
@@ -18,23 +18,28 @@ async function packages(): Promise<{ name: string; authoring: Authoring }[]> {
   const files = ["*/src/authoring.ts", "features/*/src/authoring.ts"].flatMap((pattern) => [
     ...new Bun.Glob(pattern).scanSync({ cwd: ENGINE }),
   ]);
-  return Promise.all(
+  const groups = await Promise.all(
     files.sort().map(async (file) => {
       const manifest = await Bun.file(
         ENGINE + file.replace("src/authoring.ts", "package.json"),
       ).json();
       expect(manifest.exports, file).toHaveProperty(["./authoring"]);
-      const { authoring } = (await import(ENGINE + file)) as { authoring: Authoring };
-      return { name: manifest.name.replace("@takten/", ""), authoring };
+      const entries = await authoringEntries(ENGINE + file);
+      return entries.map((authoring) => ({
+        name: manifest.name.replace("@takten/", ""),
+        authoring,
+      }));
     }),
   );
+  return groups.flat();
 }
 
 async function engineRegistry() {
   const all = await packages();
   expect(all.map((p) => p.name)).toContain("sprite");
-  const names = sampleNames(all);
-  return { all, registry: new ComponentRegistry({ names }).use(...all.map((p) => p.authoring)) };
+  const entries = all.map((p) => p.authoring);
+  const names = sampleNames(entries);
+  return { all, registry: new ComponentRegistry({ names }).use(...entries) };
 }
 
 test("the editor has English and Chinese names for every field of every component", async () => {

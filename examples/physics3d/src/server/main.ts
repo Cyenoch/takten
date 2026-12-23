@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { documents } from "@project/documents";
+import { documents, navigation3D } from "@project/documents";
 import { createGameApp } from "@takten/build/runtime";
 import { hashString } from "@takten/math";
 import { headlessPlatform } from "@takten/platform/headless";
@@ -19,9 +19,16 @@ const verify = Effect.gen(function* () {
   const { app } = yield* createGameApp(
     {
       inputs,
-      configure: (options) => setup(options),
+      configure: (options, start) => setup(options, start),
     },
-    { documents, names, startScene: harbor, app: { seed, stepRate }, plugins: [replayPlugin] },
+    {
+      documents,
+      navigation3D,
+      names,
+      startScene: harbor,
+      app: { seed, stepRate },
+      plugins: [replayPlugin],
+    },
   );
   const events = observeContacts(app);
   const player = yield* Effect.acquireRelease(

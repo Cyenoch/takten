@@ -98,7 +98,10 @@ export function matrix(pose: Vec3 & Quaternion) {
 export class Queries implements PhysicsQueries3D {
   private readonly buffer = new Float32Array(13);
 
-  constructor(private readonly native: Native) {}
+  constructor(
+    private readonly native: Native,
+    private readonly source: "committed" | "preview" = "committed",
+  ) {}
 
   colliderPose(handle: number) {
     const { colliders } = this.native;
@@ -117,7 +120,7 @@ export class Queries implements PhysicsQueries3D {
     filter: QueryFilter3D,
     visit: (handle: number, hit: OverlapHit3D) => void,
   ) {
-    const { raw, colliders, colliderIds, owners, broadPhase, narrowPhase, bodies } = this.native;
+    const { colliders, colliderIds, owners } = this.native;
     const { layers = 0xffff, mask = 0xffff } = filter;
     if (
       !Number.isInteger(layers) ||
@@ -127,6 +130,24 @@ export class Queries implements PhysicsQueries3D {
     ) {
       throw new Error("[physics3d] query layers and mask must be unsigned 16-bit integers");
     }
+    // Rapier populates the broad phase during a solver step. Edit scenes never take one.
+    const handles =
+      this.source === "preview"
+        ? colliderIds.keys()
+        : this.broadPhaseHandles(origin, unit, distance, extent);
+    for (const handle of handles) {
+      const collider = colliderIds.get(handle)!;
+      const body = owners.get(collider)!;
+      if (excluded(filter.exclude, collider, body)) continue;
+      const sensor = colliders.coIsSensor(handle);
+      if (sensor && !filter.sensors) continue;
+      const groups = colliders.coCollisionGroups(handle);
+      if ((groups >>> 16) & layers && groups & mask) visit(handle, { collider, body, sensor });
+    }
+  }
+
+  private broadPhaseHandles(origin: Vec3, unit: Vec3, distance: number, extent: number) {
+    const { raw, colliders, broadPhase, narrowPhase, bodies } = this.native;
     const dx = (unit.x * distance) / 2,
       dy = (unit.y * distance) / 2,
       dz = (unit.z * distance) / 2;
@@ -154,15 +175,7 @@ export class Queries implements PhysicsQueries3D {
       half.free();
       center.free();
     }
-    for (const handle of handles) {
-      const collider = colliderIds.get(handle)!;
-      const body = owners.get(collider)!;
-      if (excluded(filter.exclude, collider, body)) continue;
-      const sensor = colliders.coIsSensor(handle);
-      if (sensor && !filter.sensors) continue;
-      const groups = colliders.coCollisionGroups(handle);
-      if ((groups >>> 16) & layers && groups & mask) visit(handle, { collider, body, sensor });
-    }
+    return handles;
   }
 
   ray(origin: Vec3, direction: Vec3, distance: number, filter: QueryFilter3D = {}): CastHit3D[] {

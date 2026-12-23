@@ -16,6 +16,7 @@ export {
   FRAME_ORDER,
   Render,
   RenderBase,
+  trackRenderTimeline,
   type RenderApi,
   type SpatialPick,
   type SpatialRender,
@@ -212,6 +213,7 @@ export {
 export {
   view3D,
   project3D,
+  projectionSpan3D,
   screenRay3D,
   intersectPlane3D,
   type Projected3D,

@@ -1,23 +1,31 @@
 import type { App } from "@takten/core";
-import type { EntityId, ResizableRawResourceDef } from "@takten/ecs";
+import { NULL_ENTITY, type EntityId, type ResizableRawResourceDef } from "@takten/ecs";
 import { affine3D, type Vec3 } from "@takten/math";
 import {
+  CharacterMotor3D,
+  Collider3D,
   Physics3DSettings,
+  RigidBody3D,
   Velocity3D,
+  validateCollider3D,
   validatePhysics3DSettings,
   type Physics3DDevice,
+  type PhysicsQueries3D,
   type PhysicsDebug3D,
   type CharacterMotion3D,
+  type CharacterMotors3D,
   type GeometryCatalog3D,
   type QueryPose3D,
 } from "@takten/physics3d";
-import { Assembly } from "./assembly";
+import { Assembly, colliderOwner } from "./assembly";
+import { createCollider } from "./create";
+import { colliderFrame, Definitions } from "./definitions";
 import { finishCharacter } from "./character";
 import { Contacts } from "./contacts";
 import { capture, prepare } from "./image";
 import { Native, type Bindings, zero, assertBinding, attachWorld, withBinding } from "./native";
 import { Queries, matrix } from "./queries";
-import { requests, inputs, submit, Action, validateRequests } from "./requests";
+import { requests, inputs, submit, Action, validateDirectMove, validateRequests } from "./requests";
 import { applyInputs, targets, clearLoads, stage, publish, motion, solveSubdivision } from "./step";
 
 export class Device implements Physics3DDevice {
@@ -30,6 +38,9 @@ export class Device implements Physics3DDevice {
   private readonly detach;
   private status: "ready" | "stepping" | "faulted" | "disposed" = "ready";
   private readonly world;
+  private readonly motorsEnabled;
+  readonly preview: PhysicsQueries3D | undefined;
+  private previewScene?: { native: Native; queries: Queries };
 
   constructor(
     app: App,
@@ -39,6 +50,7 @@ export class Device implements Physics3DDevice {
     private readonly image: ResizableRawResourceDef,
   ) {
     const world = (this.world = app.world);
+    this.motorsEnabled = app.components.has(CharacterMotor3D.name);
     this.assembly = new Assembly(world, catalog);
     const tables = this.assembly.tables;
     const max = world.maxEntities;
@@ -75,6 +87,15 @@ export class Device implements Physics3DDevice {
           },
         };
       });
+      if (app.isEditorPreview) {
+        const colliders = new Definitions(world, Collider3D);
+        const current = () => this.authoredQueries(colliders);
+        this.preview = {
+          ray: (...args) => withBinding(() => current().ray(...args)),
+          sweep: (...args) => withBinding(() => current().sweep(...args)),
+          overlap: (...args) => withBinding(() => current().overlap(...args)),
+        };
+      }
       this.native = new Native(raw);
       this.queries = new Queries(this.native);
     } catch (error) {
@@ -85,7 +106,33 @@ export class Device implements Physics3DDevice {
   dispose() {
     this.status = "disposed";
     this.detach();
+    this.previewScene?.native.free();
     this.native.free();
+  }
+  private authoredQueries(colliders: Definitions<typeof Collider3D.schema>) {
+    this.ready();
+    const { world, catalog } = this;
+    for (const id of colliders.collect()) {
+      const body = colliderOwner(world, id);
+      const pose = colliderFrame(world, id, NULL_ENTITY, world.get(id, Collider3D));
+      const row = colliders.resolve(id, body, NULL_ENTITY, pose);
+      validateCollider3D(row.data, world.getField(body, RigidBody3D, "type"), catalog, id);
+    }
+    const rows = colliders.next();
+    if (this.previewScene && rows === colliders.rows) return this.previewScene.queries;
+    const native = new Native(this.native.raw);
+    try {
+      withBinding(() => {
+        for (const row of rows.values()) createCollider(native, row, catalog, "world");
+      });
+    } catch (error) {
+      native.free();
+      throw error;
+    }
+    this.previewScene?.native.free();
+    colliders.rows = rows;
+    this.previewScene = { native, queries: new Queries(native, "preview") };
+    return this.previewScene.queries;
   }
   private ready() {
     assertBinding();
@@ -122,6 +169,17 @@ export class Device implements Physics3DDevice {
   teleport(id: EntityId, pose: QueryPose3D, velocity: "keep" | "clear") {
     this.ready();
     submit(this.world, id, velocity === "keep" ? Action.Keep : Action.Clear, pose);
+    if (this.motorsEnabled && this.world.has(id, CharacterMotor3D)) {
+      this.world.set(id, CharacterMotor3D, {
+        teleport: velocity,
+        grace: 0,
+        buffered: 0,
+        cut: false,
+        intentStep: 0,
+        rootStep: 0,
+        ...(velocity === "clear" ? { vx: 0, vy: 0, vz: 0 } : {}),
+      });
+    }
   }
   target(id: EntityId, pose: QueryPose3D) {
     this.ready();
@@ -129,6 +187,7 @@ export class Device implements Physics3DDevice {
   }
   move(id: EntityId, value: Vec3, jump = false) {
     this.ready();
+    if (this.motorsEnabled) validateDirectMove(this.world, id);
     submit(this.world, id, jump ? Action.Jump : Action.Move, value);
   }
   displace(id: EntityId, value: Vec3) {
@@ -207,13 +266,13 @@ export class Device implements Physics3DDevice {
     });
   }
 
-  step(dt: number) {
+  step(dt: number, motors?: CharacterMotors3D) {
     this.ready();
     this.status = "stepping";
     const { world, native: n, contacts } = this;
     const step = world.tick + 1;
     try {
-      const { staged, commit, characters } = withBinding(() => this.solve(dt, step));
+      const { staged, commit, characters } = withBinding(() => this.solve(dt, step, motors));
       // Run structural observers before exposing solver output.
       for (const { id } of staged.results)
         if (!world.has(id, Velocity3D)) world.add(id, Velocity3D);
@@ -222,6 +281,10 @@ export class Device implements Physics3DDevice {
       world.resizeRawResource(requests, 0);
       this.characters = characters;
       this.boundary = step;
+      if (motors) {
+        for (const { input, plan } of this.assembly.controllers)
+          motors.commit(input.entity, characters.get(input.entity)!, plan.target === undefined, dt);
+      }
       contacts.emit(world);
       this.status = "ready";
     } catch (error) {
@@ -232,12 +295,12 @@ export class Device implements Physics3DDevice {
     }
   }
 
-  private solve(dt: number, step: number) {
+  private solve(dt: number, step: number, motors?: CharacterMotors3D) {
     const { world, native: n, assembly, contacts } = this;
     const settings = world.resource(Physics3DSettings);
     validatePhysics3DSettings(settings);
-    const commands = inputs(world);
-    assembly.reconcile(n, this.queries, commands, this.characters, dt);
+    const commands = inputs(world, this.motorsEnabled);
+    assembly.reconcile(n, this.queries, commands, this.characters, dt, motors);
     applyInputs(n, assembly, commands);
     const { gravityX, gravityY, gravityZ } = settings;
     if (n.gravity.x !== gravityX || n.gravity.y !== gravityY || n.gravity.z !== gravityZ) {

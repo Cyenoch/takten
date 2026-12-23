@@ -1,5 +1,5 @@
 import { readdirSync, type Dirent } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
 
 export const isAnimationAsset = (file: string) =>
@@ -7,6 +7,15 @@ export const isAnimationAsset = (file: string) =>
 
 function skipsDirectory(name: string): boolean {
   return name.startsWith(".") || name === "node_modules" || name === "dist";
+}
+
+/** Authoring can import project code and data from siblings of src. Exclude generated and installed files. */
+export function isProjectInput(file: string): boolean {
+  return (
+    !isAbsolute(file) &&
+    !file.includes("\\") &&
+    file.split("/").every((part) => part.length > 0 && !skipsDirectory(part))
+  );
 }
 
 function isAdminApi(path: string): boolean {
@@ -32,11 +41,15 @@ export function listProjectFiles(
   root: string,
   suffix = /\.(?:json|csv|scene|prefab|messages|voxel)$/,
   onUnreadable: (problems: readonly Problem[]) => void = failUnreadable,
-  capture?: { onDirectory(path: string): void },
+  capture?: {
+    onDirectory(path: string): void;
+    inputDirectories?: readonly string[];
+  },
 ): string[] {
   const files: string[] = [];
   const problems: Problem[] = [];
-  const visit = (folder: string) => {
+  const inputs = capture?.inputDirectories ?? [];
+  const visit = (folder: string, scope: "project" | "ancestor" | "input" = "project") => {
     let entries: Dirent[];
     try {
       entries = readdirSync(join(root, folder), { withFileTypes: true });
@@ -60,10 +73,18 @@ export function listProjectFiles(
           if (capture) visit("admin/");
           continue;
         }
-        if (path === "releases" || skipsDirectory(entry.name)) continue;
+        if (path === "releases" || path === "node_modules" || path === ".takten" || path === ".git")
+          continue;
+        // Importers scan non-hidden descendants, even a folder named dist.
+        const declared = inputs.includes(path);
+        const skipped = scope === "input" ? entry.name.startsWith(".") : skipsDirectory(entry.name);
+        if (!declared && (scope === "ancestor" || skipped)) {
+          if (inputs.some((dir) => dir.startsWith(path + "/"))) visit(path + "/", "ancestor");
+          continue;
+        }
         capture?.onDirectory(path);
-        visit(`${path}/`);
-      } else if (entry.isFile() && suffix.test(path)) {
+        visit(`${path}/`, declared ? "input" : scope);
+      } else if (scope !== "ancestor" && entry.isFile() && suffix.test(path)) {
         files.push(path);
       }
     }

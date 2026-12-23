@@ -109,6 +109,7 @@ async function assertFresh(
   const diskRegenerated = previousDiskText !== currentDiskText;
   const loaded = (await import(file)) as {
     documents?: Record<string, unknown>;
+    navigation3D?: Record<string, unknown>;
     names?: Record<string, unknown>;
     playedByCode?: unknown[];
     prefabFiles?: Record<string, string>;
@@ -130,7 +131,8 @@ async function assertFresh(
   const prefabsStale =
     loadedPrefabs?.prefabFiles !== undefined &&
     !Bun.deepEquals(loadedPrefabs.prefabFiles, freshPrefabFiles);
-  const cachedStale = docsStale || namesStale || playedStale || prefabsStale;
+  const mapsStale = !Bun.deepEquals(loaded.navigation3D, documents.navigation3D);
+  const cachedStale = mapsStale || docsStale || namesStale || playedStale || prefabsStale;
 
   if (frozen) {
     if (cachedStale || diskRegenerated) {
@@ -147,6 +149,10 @@ async function assertFresh(
     loaded.documents !== undefined &&
     loaded.names !== undefined &&
     Array.isArray(loaded.playedByCode) &&
+    (!mapsStale ||
+      (loaded.navigation3D &&
+        documents.navigation3D &&
+        syncRecordInPlace(loaded.navigation3D, documents.navigation3D))) &&
     syncRecordInPlace(loaded.documents, freshDocuments) &&
     syncRecordInPlace(loaded.names, freshNames) &&
     syncArrayInPlace(loaded.playedByCode, freshPlayedByCode) &&
@@ -382,6 +388,7 @@ export async function openTestGame(dir: string, options: TestGameOptions): Promi
         tested,
         {
           documents: documents.data,
+          ...(documents.navigation3D && { navigation3D: documents.navigation3D }),
           validateBuilder: headlessGeometryCheck(
             problemFile(project, project.entry),
             documents.geometry3D,

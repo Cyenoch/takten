@@ -18,6 +18,7 @@ import {
   FRAME_ORDER,
   Render,
   RenderBase,
+  trackRenderTimeline,
   type RenderSize,
   type SpatialRender,
   type TextureSize,
@@ -134,14 +135,24 @@ class HeadlessRender extends RenderBase {
   }
 
   disposeLoaders(): void {
+    this.clearSamples();
     this.models?.release();
     this.canvasTextures.disposeAll();
     this.textures?.release();
     this.shaders?.release();
   }
 
-  syncFrame(dtSeconds: number): void {
+  syncFrame(dtSeconds: number, resetTargets: boolean): void {
+    if (resetTargets) this.targetSamples.clear();
     this.canvasTextures.syncFrame(dtSeconds * 1000, false);
+    if (this.size.width > 0 && this.size.height > 0) {
+      for (const target of this.targetViews) {
+        const held = this.holdTarget(target);
+        if (held) held.age++;
+        else this.publishTarget(target);
+      }
+      this.publishCanvas();
+    }
     if (this.consumeDiagnosticRequest()) {
       this.setFrameDiagnostic({
         backend: "none",
@@ -208,8 +219,11 @@ export function headlessRender(options: HeadlessRenderOptions = {}): Plugin<neve
         (app) => {
           const render = app.get(Render) as HeadlessRender;
           const { debug } = render;
+          let timeline = trackRenderTimeline(app);
           return (frame) => {
-            render.syncFrame(frame.realDt);
+            const resetTargets = !timeline();
+            if (resetTargets) timeline = trackRenderTimeline(app);
+            render.syncFrame(frame.realDt, resetTargets);
             debug.age(frame.realDt);
             debug.clear();
           };

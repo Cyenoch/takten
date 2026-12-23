@@ -295,7 +295,7 @@ export async function configureGame(
   readerOf: (bundle: Bundle) => ReadFile,
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
-  documents: Pick<CompiledDocuments, "data" | "geometry3D"> | null = null,
+  documents: Partial<Pick<CompiledDocuments, "data" | "geometry3D" | "navigation3D">> | null = null,
   devFiles?: ReadonlyMap<string, Uint8Array>,
 ): Promise<ConfiguredGame> {
   signal?.throwIfAborted();
@@ -303,7 +303,7 @@ export async function configureGame(
   const defaults = resolveBuildSibling(import.meta.dir, "runtime/runtimeDefaults.ts");
   const tableData = project.config.tables === undefined ? "undefined" : "{}";
   const layouts =
-    documents && !devFiles
+    documents?.data && !devFiles
       ? Object.keys(documents.data).filter((file) => file.endsWith(".scene"))
       : null;
   const source = `${isMiniGameTarget(platform) ? MINI_GAME_GLOBALS : ""}
@@ -321,6 +321,7 @@ const embedded = layout && sceneSource(layout);
 seen.entry = { launch, catalog: sceneCatalog(definitions, files), embeddedAssets: embedded ? sceneAssets([embedded]) : [] };
 }
 export const { defaultPlugins } = runtimeDefaults(undefined, ${tableData});
+export const start = ${JSON.stringify(documents?.navigation3D ? { navigation3D: documents.navigation3D } : {})};
 export { game, seen };`;
   const bundle = await bundleCode(project, devFiles ? "web-dev" : target, source, {
     buildId: NO_BUILD_ID,

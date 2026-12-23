@@ -1,4 +1,9 @@
 import { expect, test } from "bun:test";
+import { AnimationPlayer, Animations, animationPlugin } from "@takten/animation";
+import { animationDebug } from "@takten/animation/debug";
+import { compileClip } from "@takten/animation/documents";
+import { CharacterRoot, characterAnimationPlugin } from "@takten/animation/physics";
+import { assetsPlugin } from "@takten/assets";
 import { applyReproBoundary, verifyReproduction } from "@takten/build/reproduction";
 import {
   buildReproduction,
@@ -12,6 +17,10 @@ import { runTest } from "@takten/core/testing";
 import type { EntityId } from "@takten/ecs";
 import { affine3D } from "@takten/math";
 import {
+  CharacterController3D,
+  CharacterMotor3D,
+  driveMotor3D,
+  RigidBody3D,
   Collider3D,
   Physics3D,
   PhysicsTransition3D,
@@ -33,7 +42,7 @@ import {
   resolveDocument,
   scenesPlugin,
 } from "@takten/scene";
-import { Transform3D, transformPlugin } from "@takten/transform";
+import { addTransform3D, ChildOf, Transform3D, transformPlugin } from "@takten/transform";
 import { authoring } from "@takten/transform/authoring";
 import { Effect } from "effect";
 import { Scene, Object3D, LineSegments, PerspectiveCamera, OrthographicCamera, Color } from "three";
@@ -580,3 +589,118 @@ test("a camera-selected command replays one impulse for the same lifetime withou
     expect(applied).toEqual([hit.body, hit.body]);
     expect(world.stateHash()).toBe(hash);
   }));
+
+test("animation inspection rewinds the solved root, lift, gait and socket through takeoff", () => {
+  const timeline = new Timeline({ inputs: [], contentHash: "motion", codeHash: "motion" });
+  let player: EntityId, lift: EntityId;
+  let generation: number;
+  const builder = createApp({ maxEntities: 16, rollback: true, deterministic: true })
+    .use(transformPlugin)
+    .use(assetsPlugin)
+    .use(animationPlugin())
+    .use(characterAnimationPlugin())
+    .use(physics3dPlugin({ motors: true, backend: rapierPhysics3d() }))
+    .beforeStep("input.sample", () => () => {})
+    .system("update", "ride", (app) => () => {
+      const tick = app.world.tick;
+      app.get(Physics3D).target(lift, { x: 0.1 * tick, y: -0.2, z: 0 });
+      driveMotor3D(app.world, player, generation, { x: 0, z: 0, jump: tick === 2 });
+    });
+  for (const plugin of timeline.plugins) builder.use(plugin);
+  return runTest(
+    Effect.map(buildApp(builder), (app) => {
+      const { world } = app;
+      lift = world.spawn();
+      addTransform3D(world, lift, { y: -0.2 });
+      world.add(lift, RigidBody3D, { type: "kinematic" });
+      world.add(lift, Collider3D, { hx: 2, hy: 0.2, hz: 2 });
+      player = world.spawn();
+      addTransform3D(world, player, { y: 0.81 });
+      world.add(player, RigidBody3D, { type: "kinematic" });
+      world.add(player, Collider3D, { shape: "capsule", radius: 0.3, halfHeight: 0.5 });
+      world.add(player, CharacterController3D);
+      world.add(player, CharacterMotor3D, { jumpSpeed: 6 });
+      generation = world.getField(player, CharacterMotor3D, "generation");
+      const actor = world.spawn();
+      addTransform3D(world, actor);
+      world.relate(actor, ChildOf, player);
+      const source = "hero.glb";
+      const rest = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
+      const clip = app.get(Animations).defineClip(
+        "stride",
+        compileClip(
+          {
+            model: { source, clip: "walk", rootMotion: { node: "root", x: true } },
+          },
+          "stride",
+          { registry },
+          new Map([
+            [
+              source,
+              {
+                defaultScene: "hero",
+                scenes: [
+                  {
+                    name: "hero",
+                    nodes: [{ ...rest, id: "root", index: 0, parent: -1 }],
+                    sockets: [{ ...rest, id: "tip", node: 0 }],
+                  },
+                ],
+                clips: [
+                  {
+                    name: "walk",
+                    duration: 1,
+                    channels: [
+                      {
+                        node: 0,
+                        path: "translation",
+                        interpolation: "LINEAR",
+                        times: [0, 1],
+                        values: [0, 0, 0, 3, 0, 0],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          ]),
+        ),
+      );
+      world.add(actor, AnimationPlayer, { clip });
+      world.add(actor, CharacterRoot);
+      timeline.begin(app, { registry });
+      const debug = animationDebug.create(app)!;
+      const inspect = () => {
+        const hash = world.stateHash();
+        const rows = debug.describe!(actor);
+        expect(debug.describe!(actor)).toEqual(rows);
+        expect(world.stateHash()).toBe(hash);
+        return Object.fromEntries(rows.map((row) => [row.name, row.value]));
+      };
+      expect(timeline.next()).toBeNull();
+      expect(timeline.next()).toBeNull();
+      const ride = inspect();
+      expect(ride).toMatchObject({
+        motor: "step 2  supported  owner 1 / 1",
+        "world root": "0.05, 0, 0",
+        pending: "0, 0, 0",
+        requestedCarry: "0.1, 0, 0",
+        carry: "0.1, 0, 0",
+        achieved: "0.15, 0, 0",
+        support: `${lift} / body ${lift}`,
+        tip: expect.stringContaining("0.15,"),
+        gait: "3",
+      });
+      expect(timeline.next()).toBeNull();
+      const jump = inspect();
+      expect(jump.motor).toContain("rising");
+      expect(jump.support).toBeUndefined();
+      expect(jump.carry).toBe("0, 0, 0");
+      expect(timeline.seek(2)).toBeNull();
+      expect(inspect()).toEqual(ride);
+      expect(timeline.next()).toBeNull();
+      expect(inspect()).toEqual(jump);
+    }),
+    platform,
+  );
+});

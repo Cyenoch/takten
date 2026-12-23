@@ -182,7 +182,7 @@ export function headlessGame(
             options,
             inspection,
             sandbox.platform.name,
-            start.modelLayers,
+            start,
           );
         }
         return verifyReproduction(app, game, parsed, hashes, options);

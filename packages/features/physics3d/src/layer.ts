@@ -20,6 +20,7 @@ import {
 } from "./components";
 import { PhysicsTransition3D, type Physics3DApi, type Physics3DDevice } from "./contract";
 import { geometryCatalog3D, type GeometryCatalog3D } from "./geometry";
+import { CharacterMotor3D, characterMotors3D, assignMotorGeneration, MotorClaims3D } from "./motor";
 import { spatialSpawnValidator } from "./spawn";
 import { validatePhysics3DSettings } from "./validation";
 
@@ -28,6 +29,11 @@ export class Physics3D extends Context.Service<Physics3D, Physics3DApi>()(
 ) {}
 
 declare module "@takten/core" {
+  interface AppOptions {
+    /** Host-selected geometry for a project snapshot, before the backend registers its state. */
+    readonly collisionShapes3D?: GeometryCatalog3D["shapes"];
+  }
+
   interface Capabilities {
     readonly geometry3D?: { readonly fingerprint: string; readonly names: readonly string[] };
   }
@@ -43,6 +49,7 @@ export interface Physics3DBackend<out E = never, out R = never> {
 }
 
 export interface Physics3DOptions<E = never, R = never> {
+  readonly motors?: boolean;
   readonly backend: Physics3DBackend<E, R>;
   readonly geometry?: GeometryCatalog3D;
   readonly settings?: {
@@ -55,21 +62,29 @@ export interface Physics3DOptions<E = never, R = never> {
 
 export function physics3dPlugin<E, R>({
   backend,
+  motors = false,
   geometry,
   settings,
 }: Physics3DOptions<E, R>): Plugin<E, Exclude<R, CurrentApp>, Physics3D> {
-  const catalog = geometryCatalog3D(geometry?.shapes);
   const initial = { gravityX: 0, gravityY: -9.81, gravityZ: 0, substeps: 1, ...settings };
   validatePhysics3DSettings(initial);
   return {
     name: "physics3d",
     requires: ["transform"],
     build(b) {
+      const catalog = geometryCatalog3D(b.options.collisionShapes3D ?? geometry?.shapes);
       b.use(transform3D());
       b.component(RigidBody3D, Velocity3D, Collider3D, Joint3D, CharacterController3D)
         .relation(JointBodyA3D, JointBodyB3D)
         .resource(Physics3DSettings)
         .event(PhysicsTransition3D);
+      if (motors) {
+        b.component(CharacterMotor3D)
+          .resource(MotorClaims3D)
+          .onAdd(CharacterMotor3D, ({ world }, id) => {
+            assignMotorGeneration(world, id);
+          });
+      }
       const create = backend.register(b, catalog);
       b.provide(Physics3D, {
         backend: backend.name,
@@ -92,7 +107,11 @@ export function physics3dPlugin<E, R>({
       });
       b.system("physics", "physics3d.step", (app) => {
         const device = app.get(Physics3D) as Physics3DDevice;
-        return (_world, dt) => device.step(dt);
+        const controllers = motors ? characterMotors3D(app.world, device) : undefined;
+        return (_world, dt) => {
+          controllers?.prepare(dt);
+          device.step(dt, controllers);
+        };
       });
     },
   };

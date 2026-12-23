@@ -1,5 +1,5 @@
 import { BuildServiceKey, loadAuthoring, scanAssets, type LoadedAuthoring } from "@takten/build";
-import type { ToolHost } from "@takten/tools-host";
+import type { Problem, ToolHost } from "@takten/tools-host";
 import { Effect, Exit, Option } from "effect";
 
 import { findSession, type SessionAddress } from "./address";
@@ -22,6 +22,8 @@ export interface OpenSessionOptions {
   /** Keep a short read on the same live project from the handshake through its reply. */
   readonly pinUntilClose?: boolean;
   readonly trustScripts?: boolean;
+  /** An offline edit can repair a refused import. */
+  readonly onRefused?: (problems: readonly Problem[]) => void;
   readonly source?: "disk" | "session";
   /** Resolves which build plugin owns a generated file. Defaults to querying `BuildServiceKey` on `host`. */
   readonly ownerOf?: (file: string) => string | undefined;
@@ -126,9 +128,17 @@ export function openSession(
             ? (file) => buildServiceOption.value.ownerOf(file)
             : () => undefined);
 
+        const modules = Option.isSome(buildServiceOption)
+          ? yield* restore(
+              buildServiceOption.value.generateModules(
+                options?.onRefused ?? (() => {}),
+                "isolated",
+              ),
+            )
+          : undefined;
         const authoring = yield* restore(
           Effect.tryPromise({
-            try: () => loadAuthoring(project),
+            try: () => loadAuthoring(project, modules),
             catch: (cause) => cause,
           }),
         );

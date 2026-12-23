@@ -6,6 +6,12 @@ import { Ramp } from "./ramp";
 
 const GLIDE_SECONDS = 0.03;
 
+export interface BusGain {
+  readonly gain: number;
+  readonly to: number;
+  readonly seconds: number;
+}
+
 interface Bus {
   /** What feeds the bus connects here: input, effects, fader, parent. */
   readonly input: GainNode;
@@ -24,14 +30,17 @@ export class BusGraph {
   constructor(
     ctx: EffectsContext,
     parents: AudioDeviceHost["busParents"],
-    gains: readonly number[],
+    gains?: readonly BusGain[],
   ) {
     this.ctx = ctx;
     this.buses = parents.map((_, id) => {
       const input = ctx.createGain();
       const fader = ctx.createGain();
       input.connect(fader);
-      return { input, fader, gain: new Ramp(fader.gain, gains[id] ?? 1), effects: [], chain: [] };
+      const state = gains?.[id];
+      const gain = new Ramp(fader.gain, state?.gain ?? 1);
+      if (state && state.seconds > 0) gain.moveTo(state.to, ctx.currentTime, state.seconds);
+      return { input, fader, gain, effects: [], chain: [] };
     });
     parents.forEach((parent, id) => {
       if (id > 0) this.at(id as BusId).fader.connect(this.at(parent).input);

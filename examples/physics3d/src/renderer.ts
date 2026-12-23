@@ -1,10 +1,12 @@
-import { Camera3D } from "@takten/camera";
+import { Camera3D, CameraRig3D, LocalCamera } from "@takten/camera";
 import { FRAME_ORDER, type AnyAppBuilder, type App, type FrameInfo } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
+import { NavAgent3D } from "@takten/navigation/spatial";
 import { graphics3D, Light3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { affine3D, detAtan2, detCos, detHypot, detSin, type Pose3D } from "@takten/math";
-import { Collider3D, Physics3D } from "@takten/physics3d";
-import { Render } from "@takten/render";
+import { CharacterMotor3D, Collider3D } from "@takten/physics3d";
+import type { PlatformInput } from "@takten/platform";
+import { Render, viewAt } from "@takten/render";
 import { pixiRender, pixiText, pixiUi } from "@takten/render-pixi";
 import { onSceneEnter, type SceneContext } from "@takten/scene/runtime";
 import { addTransform3D, ChildOf, sampleTransform3D, Transform3D } from "@takten/transform";
@@ -12,7 +14,7 @@ import { addTransform3D, ChildOf, sampleTransform3D, Transform3D } from "@takten
 import { Delivery, harbor, ramp } from "./harbor";
 import { Flare, flareRadius, part } from "./rules";
 
-export function renderer(builder: AnyAppBuilder) {
+export function renderer(builder: AnyAppBuilder, input: PlatformInput) {
   builder.use(graphics3D({ storage: "presentation" }));
   builder.presentationFrame(
     "harbor.draw",
@@ -20,7 +22,7 @@ export function renderer(builder: AnyAppBuilder) {
       let draw: ((frame: FrameInfo) => void) | undefined;
       onSceneEnter(app, ({ file, context }) => {
         if (file !== harbor) return;
-        draw = stage(app, context);
+        draw = stage(app, context, input);
         context.onCleanup(() => {
           draw = undefined;
         });
@@ -53,10 +55,9 @@ function look(pitch: number, turn: number) {
   return { qx: qw * s, qy: qy * c, qz: -qy * s, qw: qw * c };
 }
 
-function stage(app: App, context: SceneContext) {
+function stage(app: App, context: SceneContext, input: PlatformInput) {
   const world = app.presentation;
   const render = app.get(Render);
-  const physics = app.get(Physics3D);
   const owned: EntityId[] = [];
   context.onCleanup(() => {
     if (!world.disposed) for (const id of owned.reverse()) world.destroyImmediate(id);
@@ -100,7 +101,7 @@ function stage(app: App, context: SceneContext) {
     return root;
   }
 
-  const camera = at(look(-0.59, -0.32));
+  const camera = at({});
   world.add(camera, Camera3D, { projection: "orthographic", clearColor: 0x60cdd1 });
   const sun = at({ x: -7, y: 13, z: 5, ...look(-0.99, -0.95) });
   world.add(sun, Light3D, {
@@ -243,6 +244,45 @@ function stage(app: App, context: SceneContext) {
   // A courier with an enamel helmet, a pair of lit eyes and a signal antenna.
   const player = part(app.world, "courier");
   const actor = model("courier");
+  const local = app.get(LocalCamera).presentation;
+  world.add(camera, CameraRig3D, {
+    subject: actor,
+    mode: "orbit",
+    yaw: -0.32,
+    pitch: 0.59,
+    distance: 20 / detCos(0.59),
+  });
+  const orbit = at({});
+  world.add(orbit, Camera3D, { active: false, clearColor: 0x60cdd1 });
+  world.add(orbit, CameraRig3D, {
+    mode: "orbit",
+    pivotY: 0.4,
+    yaw: -0.32,
+    pitch: 0.35,
+    minPitch: -0.3,
+    maxPitch: 1.35,
+    distance: 5,
+    minDistance: 1.5,
+    maxDistance: 10,
+    protect: true,
+  });
+  local.bind3D(orbit, { world: app.world, entity: player });
+  context.onCleanup(
+    input.onEvent((event) => {
+      if (app.executionPhase !== "playing") return;
+      if (event.type === "keydown" && event.code === "KeyC") {
+        const close = world.getField(camera, Camera3D, "active");
+        world.setField(camera, Camera3D, "active", !close);
+        world.setField(orbit, Camera3D, "active", close);
+      }
+      if (event.type !== "pointermove" && event.type !== "wheel") return;
+      const view = viewAt(render.displayedViews, event.x, event.y, 0);
+      if (view?.cameraWorld !== world || view.camera !== orbit) return;
+      if (event.type === "wheel") local.orbit(orbit, { distance: event.dy * 0.01 });
+      else if (event.buttons & 1)
+        local.orbit(orbit, { yaw: -(event.dx ?? 0) * 0.008, pitch: (event.dy ?? 0) * 0.008 });
+    }),
+  );
   const suit = at({}, actor);
   solid(suit, coral, 0, -0.25, 0, 0.57, 0.69, 0.53, "sphere");
   solid(suit, ink, 0, -0.1, 0, 0.6, 0.13, 0.59, "cylinder");
@@ -269,6 +309,8 @@ function stage(app: App, context: SceneContext) {
     "sphere",
   );
   world.set(shot, Surface3D, { emissive: gold, emissiveIntensity: 2 });
+  const crew = app.world.query(NavAgent3D);
+  const workers: EntityId[] = [];
   const shots = app.world.query(Flare);
   const wake = Array.from({ length: 12 }, () => solid(props, gold, 0, 0, 0, 0.12, 0.24, 0.12));
 
@@ -276,10 +318,29 @@ function stage(app: App, context: SceneContext) {
     for (const { source, root } of movers) {
       world.set(root, Transform3D, affine3D.decompose(sampleTransform3D(app.world, source, alpha)));
     }
-    const { phase, yaw: heading, elapsed } = app.world.get(player, Delivery);
+    const count = crew.count();
+    for (let i = 0; i < Math.max(count, workers.length); i++) {
+      const model = (workers[i] ??= solid(
+        props,
+        i % 2 ? gold : mint,
+        0,
+        0,
+        0,
+        0.23,
+        0.4,
+        0.23,
+        "cylinder",
+      ));
+      world.setField(model, Primitive3D, "visible", i < count);
+      if (i < count) {
+        const { m03: x, m13: y, m23: z } = sampleTransform3D(app.world, crew.seek(i), alpha);
+        world.set(model, Transform3D, { x, y, z });
+      }
+    }
+    const { phase, elapsed } = app.world.get(player, Delivery);
     const courier = world.get(actor, Transform3D);
-    const motion = physics.character(player)?.achieved;
-    const stride = motion ? Math.min(1, detHypot(motion.x, motion.z) * 20) : 0;
+    const { gait, heading } = app.world.get(player, CharacterMotor3D);
+    const stride = Math.min(1, gait / 3);
     world.set(suit, Transform3D, yaw(heading));
     boots.forEach((boot, i) =>
       world.setField(
@@ -325,10 +386,10 @@ function stage(app: App, context: SceneContext) {
     world.setField(camera, Camera3D, "height", span);
     const lead = 1.6 + Math.max(0, Math.min(1, (courier.x - 4) / 2));
     const focus = Math.max(-4.9, Math.min(8.65, courier.x + lead));
-    world.set(camera, Transform3D, {
-      x: focus - 20 * detSin(0.32),
-      y: Math.max(0, courier.y - 0.7) * 0.75 + 1.03 + (20 * detSin(0.59)) / detCos(0.59),
-      z: 20 * detCos(0.32),
+    world.set(camera, CameraRig3D, {
+      pivotX: focus - courier.x,
+      pivotY: Math.max(0, courier.y - 0.7) * 0.75 + 1.03 - courier.y,
+      pivotZ: -courier.z,
     });
   };
 }

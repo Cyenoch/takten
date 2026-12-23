@@ -501,7 +501,7 @@ describe("bun:ffi <-> libtakten_native contract", () => {
       expect(bindings.audioLoadBytes(0, 1, new Uint8Array([1, 2]))).toBe(-1);
       expect(bindings.audioSoundDuration!(0, 1)).toBe(-1);
       expect(bindings.audioDrainFinishedVoices!(0, new Uint32Array(8))).toBe(0);
-      expect(bindings.audioPlay(0, 1, 1, 0, 1, 0, 1, false, 0)).toBe(-1);
+      expect(bindings.audioPlay(0, 1, 1, 0, 1, 0, 1, false, 0, 0, 0, -1)).toBe(-1);
       expect(bindings.audioVoicePos(0, 1)).toBe(0);
       expect(
         bindings.textMeasure!(

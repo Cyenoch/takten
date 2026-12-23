@@ -91,7 +91,7 @@ function setup(root: NodeDoc, { wall = -1 } = {}) {
           }),
         }),
       )
-      .use(perceptionPlugin)
+      .use(perceptionPlugin())
       .use(aiPlugin({ brains: [guard] })),
   );
   const { world } = app;

@@ -2,6 +2,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { Assets, assetsPlugin, memoryPlugin } from "@takten/assets";
 import {
   AudioMixer,
+  AudioListener2D,
+  AudioSource2D,
   DEFAULT_BUSES,
   audioPlugin,
   emitSound,
@@ -12,7 +14,7 @@ import { FakeContext } from "@takten/audio-webaudio/testing";
 import { buildApp, createApp } from "@takten/core";
 import { Headless, headlessPlatform, type HeadlessOptions } from "@takten/platform/headless";
 import type { AudioStreamEvent, PlatformAudioStream } from "@takten/platform";
-import { transformPlugin } from "@takten/transform";
+import { addTransform, transformPlugin } from "@takten/transform";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
 import { miniGameAudio } from "./index";
@@ -62,7 +64,11 @@ class FakeStream implements PlatformAudioStream {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve));
 
-async function setup(options: HeadlessOptions = {}, maxStreams?: number) {
+async function setup(
+  options: HeadlessOptions = {},
+  maxStreams?: number,
+  levels: import("@takten/audio").SoundLevels = {},
+) {
   const streams: FakeStream[] = [];
   let mostOpen = 0;
   let currentContext = options.audioContext;
@@ -94,6 +100,7 @@ async function setup(options: HeadlessOptions = {}, maxStreams?: number) {
         .use(transformPlugin)
         .use(
           audioPlugin({
+            levels,
             backend: miniGameAudio({
               platform: mutablePlatform,
               ...(maxStreams !== undefined && { maxStreams }),
@@ -115,6 +122,13 @@ async function setup(options: HeadlessOptions = {}, maxStreams?: number) {
     return stream;
   };
   const live = () => streams.filter((s) => !s.destroyed);
+  const startMotor = () => {
+    const motor = app.world.spawn();
+    addTransform(app.world, motor);
+    app.world.add(motor, AudioSource2D, { sound: hit });
+    app.frame(0);
+    return motor;
+  };
   const dispose = () => Effect.runPromise(Scope.close(scope, Exit.void));
   return {
     app,
@@ -125,6 +139,7 @@ async function setup(options: HeadlessOptions = {}, maxStreams?: number) {
     streams,
     live,
     playMusic,
+    startMotor,
     mostOpen: () => mostOpen,
   };
 }
@@ -291,6 +306,212 @@ describe("music sections", () => {
 describe("pausing", () => {
   const asContext = (ctx: FakeContext) => ctx as unknown as AudioContext;
 
+  async function pausedOneShot() {
+    const ctx = new FakeContext();
+    const { app, mixer, hit, dispose, platform } = await setup({ audioContext: asContext(ctx) });
+    const entity = app.world.spawn();
+    addTransform(app.world, entity);
+    app.world.add(entity, AudioSource2D, { sound: hit, loop: false });
+    app.setExecutionPhase("paused_idle");
+    app.frame(0);
+    const resume = Promise.withResolvers<void>();
+    spyOn(ctx, "resume").mockImplementationOnce(async () => {
+      await resume.promise;
+      ctx.state = "running";
+    });
+    let ended = 0;
+    const audition = () => mixer.audition(entity, "2d", "game", () => ended++);
+    return { ctx, resume, audition, ended: () => ended, dispose, platform };
+  }
+
+  test("a paused one-shot starts once the mini-game context resumes", async () => {
+    const { ctx, resume, audition, ended, dispose } = await pausedOneShot();
+    try {
+      audition();
+      expect(ctx.sources).toHaveLength(0);
+      resume.resolve();
+      await settle();
+      expect(ctx.sources).toHaveLength(1);
+      expect(ctx.sources[0]?.played).toBeDefined();
+      expect(ended()).toBe(0);
+      ctx.sources[0]!.onended!();
+      expect(ended()).toBe(1);
+      expect(ctx.state).toBe("suspended");
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("a paused one-shot ends on resume failure and can be auditioned again", async () => {
+    const { ctx, resume, audition, ended, dispose } = await pausedOneShot();
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(audition()).toBeFunction();
+      resume.reject(new Error("output unavailable"));
+      await settle();
+      expect(log.mock.calls[0]?.[0]).toMatch(/audio context could not change state/);
+      expect(ended()).toBe(1);
+      expect(ctx.sources).toHaveLength(0);
+      const stop = audition();
+      await settle();
+      expect(ctx.sources).toHaveLength(1);
+      stop!();
+      expect(ended()).toBe(2);
+    } finally {
+      log.mockRestore();
+      await dispose();
+    }
+  });
+
+  for (const action of ["cancelled", "interrupted"]) {
+    test(`a paused one-shot ${action} during resume never starts`, async () => {
+      const { ctx, resume, audition, ended, platform, dispose } = await pausedOneShot();
+      try {
+        const stop = audition();
+        expect(stop).toBeFunction();
+        if (action === "cancelled") {
+          stop!();
+          expect(ended()).toBe(1);
+        } else platform.audioInterruption.begin();
+        resume.resolve();
+        await settle();
+        expect(ctx.sources).toHaveLength(0);
+        expect(ended()).toBe(1);
+        expect(ctx.state).toBe("suspended");
+      } finally {
+        await dispose();
+      }
+    });
+  }
+
+  test("a paused one-shot cannot transfer a pending resume to a replacement context", async () => {
+    const { ctx, resume, audition, ended, platform, dispose } = await pausedOneShot();
+    try {
+      audition();
+      platform.hide();
+      const next = new FakeContext();
+      platform.setAudioContext(asContext(next));
+      platform.show();
+      resume.resolve();
+      await settle();
+      expect(ctx.sources).toHaveLength(0);
+      expect(next.sources).toHaveLength(0);
+      expect(ended()).toBe(1);
+      expect(next.state).toBe("suspended");
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("foreground interruptions freeze immediate and following loops across hide and show", async () => {
+    const { app, hit, platform, mixer, startMotor, dispose } = await setup();
+    try {
+      startMotor();
+      mixer.play(hit, { loop: true, from: 0.25 });
+      app.frame(0.5);
+      platform.audioInterruption.begin();
+      app.frame(1);
+      platform.hide();
+      const next = new FakeContext();
+      next.duration = 8;
+      platform.setAudioContext(asContext(next));
+      platform.show();
+      app.frame(1);
+      expect(mixer.inspectSources()[0]?.offset).toBe(0.5);
+      platform.audioInterruption.end();
+      await Effect.runPromise(app.get(Assets).whenLoaded());
+      expect(next.sources.map((s) => s.played?.from)).toEqual([0.5, 0.75]);
+      app.frame(0.25);
+      expect(mixer.inspectSources()[0]?.offset).toBe(0.75);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("pausing retires fading streams before an audition or gameplay resume", async () => {
+    const { app, mixer, startMotor, live, playMusic, dispose } = await setup();
+    try {
+      const old = await playMusic("old.mp3", { crossfade: 0 });
+      const music = await playMusic("current.mp3", { crossfade: 1 });
+      const motor = startMotor();
+      const loop = live().at(-1)!;
+      loop.fire("canplay");
+      await Promise.resolve();
+      expect(loop.playing).toBe(true);
+      app.setExecutionPhase("paused_idle");
+      app.frame(0);
+      const stop = mixer.audition(motor, "2d")!;
+      expect([old.destroyed, loop.destroyed, music.playing]).toEqual([true, true, false]);
+      expect(live().map((stream) => stream.src)).toEqual(["current.mp3", "hit.mp3"]);
+      stop();
+      app.setExecutionPhase("playing");
+      app.frame(0);
+      expect(live().map((stream) => stream.src)).toEqual(["current.mp3", "hit.mp3"]);
+      expect(music.playing).toBe(true);
+      expect([old.playedFrom, loop.playedFrom]).toEqual([[0], [0]]);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("a bus fade resumes from the frozen stream gain on a replacement graph", async () => {
+    const { app, startMotor, platform, mixer, live, dispose } = await setup();
+    try {
+      startMotor();
+      const stream = live()[0]!;
+      stream.fire("canplay");
+      await Promise.resolve();
+      mixer.enter({ sfx: { volume: 0 } }, 1);
+      platform.clock.advance(250);
+      app.frame(0.25);
+      expect(stream.volume).toBeCloseTo(0.75);
+      expect(mixer.inspectSources()[0]?.disposition).toBe("playing");
+      platform.audioInterruption.begin();
+      platform.clock.advance(2000);
+      app.frame(2);
+      expect(mixer.inspectSources()[0]?.gain).toBeCloseTo(0.75);
+      const next = new FakeContext();
+      const ramps: number[][] = [];
+      const create = next.createGain;
+      spyOn(next, "createGain").mockImplementation(() => {
+        const node = create();
+        node.gain.linearRampToValueAtTime = (target, at) => {
+          ramps.push([node.gain.value, target, at]);
+        };
+        return node;
+      });
+      platform.setAudioContext(asContext(next));
+      platform.audioInterruption.end();
+      await Effect.runPromise(app.get(Assets).whenLoaded());
+      expect(ramps).toContainEqual([0.75, 0, 0.75]);
+      expect(next.sources).toHaveLength(1);
+      platform.clock.advance(750);
+      app.frame(0.75);
+      expect(mixer.inspectSources()[0]?.disposition).toBe("virtual");
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("a stream that faded to silence is gone before the bus comes back", async () => {
+    const { app, startMotor, platform, mixer, live, dispose } = await setup();
+    try {
+      startMotor();
+      const old = live()[0]!;
+      old.fire("canplay");
+      await Promise.resolve();
+      const fade = mixer.enter({ sfx: { volume: 0 } }, 1);
+      platform.clock.advance(1000);
+      app.frame(1);
+      fade.leave(0);
+      app.frame(0);
+      expect(old.destroyed).toBe(true);
+      expect(live()).toHaveLength(1);
+    } finally {
+      await dispose();
+    }
+  });
+
   test("sound resumes only when the game is neither hidden nor interrupted", async () => {
     const ctx = new FakeContext();
     const { platform, playMusic } = await setup({ audioContext: asContext(ctx) });
@@ -382,6 +603,201 @@ describe("pausing", () => {
 });
 
 describe("effects", () => {
+  test("replacement contexts rebuild authored and snapshot filters using current capabilities", async () => {
+    const filtered = () => {
+      const ctx = new FakeContext();
+      const frequencies: { value: number }[] = [];
+      const createBiquadFilter = () => {
+        const node = ctx.createGain();
+        const frequency = { ...node.gain, exponentialRampToValueAtTime() {} };
+        frequencies.push(frequency);
+        return Object.assign(node, { frequency, Q: node.gain });
+      };
+      return { context: Object.assign(ctx, { createBiquadFilter }), frequencies };
+    };
+    const { platform, mixer, hit, dispose } = await setup({
+      audioContext: filtered().context as unknown as AudioContext,
+    });
+    try {
+      mixer.setEffects(DEFAULT_BUSES.sfx, [{ type: "highpass", frequency: 250 }]);
+      mixer.enter({ sfx: { lowpass: 900 } });
+      const loop = mixer.play(hit, { loop: true });
+      const replace = (ctx: FakeContext) => {
+        platform.hide();
+        platform.setAudioContext(ctx as unknown as AudioContext);
+        platform.show();
+      };
+      const limited = new FakeContext();
+      replace(limited);
+      await settle();
+      expect(mixer.supports("lowpass")).toBe(false);
+      expect(limited.sources).toHaveLength(1);
+      const next = filtered();
+      replace(next.context);
+      await settle();
+      expect(next.frequencies.map((frequency) => frequency.value)).toEqual(
+        expect.arrayContaining([250, 900]),
+      );
+      expect(next.context.sources).toHaveLength(1);
+      expect(mixer.isPlaying(loop)).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("removing a loading loop cancels it before a late canplay during the fade", async () => {
+    const { app, startMotor, live, dispose } = await setup();
+    try {
+      const motor = startMotor();
+      const pending = live()[0]!;
+      app.world.remove(motor, AudioSource2D);
+      app.frame(0);
+      pending.fire("canplay");
+      await Promise.resolve();
+      expect(pending.playedFrom).toEqual([]);
+      expect(live()).toHaveLength(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("losing and regaining the context changes the voice budget and recovers one loop at its phase", async () => {
+    const first = new FakeContext();
+    const next = new FakeContext();
+    first.duration = next.duration = 4;
+    const { app, platform, mixer, hit, live, dispose } = await setup(
+      {
+        audioContext: first as unknown as AudioContext,
+      },
+      4,
+    );
+    try {
+      const motor = app.world.spawn();
+      addTransform(app.world, motor);
+      app.world.add(motor, AudioSource2D, { sound: hit, pitch: 2, priority: 2 });
+      app.frame(0);
+      app.frame(0.5);
+      const transient = mixer.play(hit);
+      const quieter = mixer.play(hit, { loop: true, priority: 1 });
+      mixer.setVolume(DEFAULT_BUSES.sfx, 0.4);
+      platform.hide();
+      platform.setAudioContext(null);
+      platform.show();
+      expect(mixer.output).toEqual({
+        path: "mini-stream",
+        pan: "gain-only",
+        rate: false,
+        recovery: "seek",
+      });
+      expect(first.state).toBe("suspended");
+      expect(mixer.supports("pitch")).toBe(false);
+      expect(mixer.isPlaying(transient)).toBe(false);
+      expect(mixer.isPlaying(quieter)).toBe(false);
+      first.sources[0]?.onended?.();
+      app.frame(0.5);
+      expect(mixer.isPlaying(mixer.play(hit))).toBe(false);
+      expect(live()).toHaveLength(1);
+      const stream = live()[0]!;
+      stream.duration = 4;
+      stream.fire("canplay");
+      await Promise.resolve();
+      expect(stream.playedFrom).toEqual([1.5]);
+      expect(stream.volume).toBeCloseTo(0.4);
+      platform.hide();
+      platform.setAudioContext(next as unknown as AudioContext);
+      platform.show();
+      stream.fire("ended");
+      await settle();
+      app.frame(0);
+      expect(mixer.output.path).toBe("mini-context");
+      expect(mixer.supports("pitch")).toBe(true);
+      expect(live()).toHaveLength(0);
+      expect(next.sources.map((s) => s.played?.from)).toEqual([1.5]);
+      expect(mixer.isPlaying(mixer.play(hit))).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("a pending decode cannot reclaim a loop after switching to streams and back", async () => {
+    const first = new FakeContext();
+    const next = new FakeContext();
+    const { app, platform, mixer, live, dispose, playMusic } = await setup({
+      audioContext: first as unknown as AudioContext,
+    });
+    try {
+      const track = await playMusic("score.mp3");
+      const decoding = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const decode = first.decodeAudioData;
+      Object.assign(first, {
+        decodeAudioData: async () => {
+          decoding.resolve();
+          await release.promise;
+          return decode();
+        },
+      });
+      const wind = app.get(Assets).asset("sound", "wind.mp3");
+      const voice = mixer.play(wind, { loop: true });
+      await decoding.promise;
+      platform.hide();
+      platform.setAudioContext(null);
+      platform.show();
+      expect(mixer.output.path).toBe("mini-stream");
+      const pending = live()[1]!;
+      expect(pending.src).toBe("wind.mp3");
+      platform.hide();
+      platform.setAudioContext(next as unknown as AudioContext);
+      platform.show();
+      release.resolve();
+      pending.fire("canplay");
+      await Effect.runPromise(app.get(Assets).whenLoaded());
+      expect(first.sources).toHaveLength(0);
+      expect(first.state).toBe("suspended");
+      expect(pending.playedFrom).toEqual([]);
+      expect(next.sources).toHaveLength(1);
+      expect(mixer.isPlaying(voice)).toBe(true);
+      expect(live()).toEqual([track]);
+      expect(track.playing).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("an immediate loop keeps its handle, offset and bus rate across stream and context output", async () => {
+    const { app, platform, mixer, hit, live, dispose } = await setup();
+    try {
+      mixer.setPlaybackRate(DEFAULT_BUSES.sfx, 0.5);
+      const voice = mixer.play(hit, { loop: true, from: 0.25, pitch: 3 });
+      const stream = live()[0]!;
+      stream.duration = 4;
+      stream.fire("canplay");
+      await Promise.resolve();
+      expect(stream.playedFrom).toEqual([0.25]);
+      app.frame(0.5);
+      const context = new FakeContext();
+      context.duration = 4;
+      platform.hide();
+      platform.setAudioContext(context as unknown as AudioContext);
+      platform.show();
+      await Effect.runPromise(app.get(Assets).whenLoaded());
+      expect(context.sources.map((s) => s.played?.from)).toEqual([0.75]);
+      app.frame(1);
+      platform.hide();
+      platform.setAudioContext(null);
+      platform.show();
+      const recovered = live()[0]!;
+      recovered.duration = 4;
+      recovered.fire("canplay");
+      await Promise.resolve();
+      expect(recovered.playedFrom).toEqual([2.25]);
+      mixer.stop(voice);
+      expect(live()).toHaveLength(0);
+    } finally {
+      await dispose();
+    }
+  });
+
   test("they play on the host's audio context and take no stream", async () => {
     const ctx = new FakeContext();
     const { mixer, hit, streams } = await setup({ audioContext: ctx as unknown as AudioContext });
@@ -413,19 +829,73 @@ describe("effects", () => {
     expect(ctx.sources).toHaveLength(4);
   });
 
-  test("a context replaced in the background is picked up on return", async () => {
+  test("reports and applies the available pan method after each acquisition", async () => {
+    const stereo = new FakeContext();
+    const split = new FakeContext();
+    Object.assign(split, {
+      createStereoPanner: undefined,
+      createChannelSplitter: () => stereo.createGain(),
+      createChannelMerger: () => stereo.createGain(),
+    });
+    const limited = new FakeContext();
+    Object.assign(limited, { createStereoPanner: undefined });
+    const { app, platform, mixer, hit, dispose } = await setup({
+      audioContext: stereo as unknown as AudioContext,
+    });
+    try {
+      expect(mixer.output).toEqual({
+        path: "mini-context",
+        pan: "stereo",
+        rate: true,
+        recovery: "seek",
+      });
+      mixer.setListenerPoses([{ seat: 0, x: 0, y: 0, panDistance: 50 }]);
+      const voice = mixer.playAt(hit, { x: 50, y: 0 }, { loop: true })!;
+      for (const next of [split, limited]) {
+        platform.hide();
+        platform.setAudioContext(next as unknown as AudioContext);
+        platform.show();
+        await settle();
+        expect(mixer.output.pan).toBe(next === split ? "split" : "gain-only");
+        expect(next.sources).toHaveLength(1);
+        expect(mixer.isPlaying(voice)).toBe(true);
+        app.frame(0);
+      }
+      mixer.stop(voice);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("a replacement resumes one loop with its current volume, trim and phase, and drops one-shots", async () => {
     const first = new FakeContext();
     const second = new FakeContext();
-    const { platform, mixer, hit } = await setup({
-      audioContext: first as unknown as AudioContext,
-    });
-    mixer.play(hit, { loop: true });
-    platform.hide();
-    platform.setAudioContext(second as unknown as AudioContext);
-    platform.show();
-    await settle();
-    expect(second.state).toBe("running");
-    expect(second.sources).toHaveLength(1);
+    first.duration = second.duration = 4.5;
+    const { app, platform, mixer, hit, dispose } = await setup(
+      { audioContext: first as unknown as AudioContext },
+      undefined,
+      { "hit.mp3": { duration: 4, delay: 0.25, gain: 1 } },
+    );
+    try {
+      const loop = mixer.play(hit, { loop: true });
+      const once = mixer.play(hit);
+      mixer.fade(loop, 0.25, 0);
+      app.frame(3);
+      platform.hide();
+      platform.setAudioContext(second as unknown as AudioContext);
+      platform.show();
+      app.frame(2);
+      await settle();
+      first.sources[0]?.onended?.();
+      expect(second.state).toBe("running");
+      expect(second.sources).toMatchObject([
+        { loop: true, loopStart: 0.25, loopEnd: 4.25, played: { from: 1.25 } },
+      ]);
+      expect(second.gains.at(-1)?.gain.value).toBeCloseTo(0.25 * Math.SQRT2);
+      expect([mixer.isPlaying(loop), mixer.isPlaying(once)]).toEqual([true, false]);
+    } finally {
+      await dispose();
+    }
   });
 
   test("disposing the audio backend suspends the replacement context", async () => {
@@ -443,6 +913,12 @@ describe("effects", () => {
 
   test("without a context they are streamed, within the limit and by priority", async () => {
     const { mixer, hit, live } = await setup({}, 5);
+    expect(mixer.output).toEqual({
+      path: "mini-stream",
+      pan: "gain-only",
+      rate: false,
+      recovery: "seek",
+    });
     const first = mixer.play(hit);
     const alarm = mixer.play(hit, { priority: 1, volume: 0.5 });
     const third = mixer.play(hit);
@@ -465,6 +941,8 @@ describe("effects", () => {
     for (let round = 0; round < 6; round++) {
       const voices = Array.from({ length: 8 }, () => mixer.play(hit, { loop: true }));
       expect(voices.filter((v) => mixer.isPlaying(v))).toHaveLength(5);
+      for (const stream of live()) if (stream.src === "hit.mp3") stream.fire("canplay");
+      await Promise.resolve();
       for (const voice of voices) mixer.stop(voice, 2);
       platform.clock.advance(100);
       app.frame(0.1);
@@ -472,6 +950,42 @@ describe("effects", () => {
     expect(mostOpen()).toBe(8);
     expect(live()).toHaveLength(8);
     expect([music.src, music.playing]).toEqual(["c.mp3", true]);
+  });
+
+  test("a stream waits for canplay and seeks the advancing loop at normal rate with distance gain", async () => {
+    const { app, mixer, hit, live, dispose, platform } = await setup({}, undefined, {
+      "hit.mp3": { gain: 1, delay: 0.25, duration: 4 },
+    });
+    try {
+      const { world } = app;
+      const ear = world.spawn();
+      addTransform(world, ear);
+      world.add(ear, AudioListener2D);
+      const motor = world.spawn();
+      addTransform(world, motor, { x: 550 });
+      world.add(motor, AudioSource2D, { sound: hit, pitch: 2 });
+      app.frame(0);
+      const stream = live()[0]!;
+      expect(stream.playing).toBe(false);
+      app.frame(3);
+      stream.duration = 4.5;
+      stream.fire("canplay");
+      await settle();
+      expect(stream.playedFrom).toEqual([3.25]);
+      stream.currentTime = 4.25;
+      platform.clock.advance(20);
+      expect(stream.seeks).toEqual([3.25, 0.25]);
+      expect(stream.volume).toBeCloseTo(0.5);
+      expect(mixer.inspectSources()[0]).toMatchObject({
+        rate: 1,
+        offset: 3,
+        gain: 0.5,
+        output: { pan: "gain-only", rate: false, recovery: "seek" },
+      });
+    } finally {
+      await dispose();
+    }
+    expect(live()).toHaveLength(0);
   });
 
   test("a trimmed stream starts inside the file and ends before its end", async () => {

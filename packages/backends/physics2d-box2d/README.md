@@ -147,7 +147,7 @@ Going back 8 steps and saving each again, with the size of one snapshot. Two run
 
 `bench/hashes.ts` prints a hash over all poses and velocities. Both backends gave the same hashes in Bun 1.4.5 and Node 26.14.0 on one Mac with an ARM processor.
 
-`src/testing/deviceScene.ts` is a scene for devices: 100 bodies in a cave with joints, digging and loading of chunks, as a game on the real World. Its state hashes cover the image. They are the same in Bun (with and without JIT) and Node 26.14.0 on that Mac, also after a restore into a new instance. Chromium 158 and the WebKit of macOS 27.2.1 give the same on that Mac, in the release build of `examples/device-check` (2026-12-03).
+`src/testing/deviceScene.ts` runs 100 bodies in a cave with joints, digging and chunk loading. Its state hashes cover the Box2D image and the World layout. Moving the slide record to the entity's internal `CharacterSlide2D` component changed the reference hashes on 2026-12-23. Bun 1.5.0 produced the same four values with and without JIT. The 2026-12-03 checks on Node 26.14.0, Chromium 158 and macOS 27.2.1 WebKit used the earlier layout.
 
 Not tested: the Safari app itself, x86 processors, phones, WeChat and Douyin.
 

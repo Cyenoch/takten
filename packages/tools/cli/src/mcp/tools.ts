@@ -2,10 +2,8 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
   AssetsServiceKey,
-  loadAuthoring,
   runHeadless,
   captureScreenshot,
-  withOneAuthoringEffect,
   type LoadedAuthoring,
 } from "@takten/build";
 import { logger } from "@takten/log";
@@ -26,7 +24,7 @@ import { Effect, Fiber, Predicate, Queue, Schema, Semaphore, Stream } from "effe
 import { answerText, hashText } from "../answer";
 import { checkProject } from "../checkProject";
 import { activeLayers } from "../modelLayers";
-import { inspectPhysics, physicsInspectionInput } from "../physicsInspection";
+import { inspect3d, navigationInspectionInput, physicsInspectionInput } from "../inspection3d";
 import { sceneInput } from "../sceneSelection";
 import { auditRender } from "../renderAudit";
 import {
@@ -52,7 +50,6 @@ import {
   editInputOf,
   editSchema,
   importAgain,
-  importProject,
   withSession,
 } from "../editing";
 import { playTools } from "./playTools";
@@ -107,6 +104,13 @@ const queryFormat = Schema.optionalKey(
 const queryRun = Schema.optionalKey(
   Schema.String.annotate({ description: "Optional handle from run_start to query live state" }),
 );
+const inspectionOutput = Schema.Struct({
+  source: Schema.String,
+  revision: Schema.String,
+  rows: Schema.Array(Schema.Unknown),
+  total: Schema.Natural,
+  nextCursor: Schema.NullOr(Schema.String),
+});
 const rectSchema = Schema.Struct({
   minX: Schema.Finite,
   minY: Schema.Finite,
@@ -475,13 +479,8 @@ export function projectTools(
         return Boolean(found);
       });
 
-    let refused: readonly unknown[] = [];
-
     // The server outlives many changes of `takten.json` and of plugins.
-    const refresh: Effect.Effect<void, unknown> = Effect.gen(function* () {
-      yield* host.project.refresh(new Set([""]));
-      refused = yield* importProject(host);
-    });
+    const refresh = host.project.refresh(new Set([""]));
 
     const play = playTools(host);
     const replay = replayTools(host);
@@ -510,15 +509,15 @@ export function projectTools(
                 ];
             return structured({ ...preview, next_actions });
           }
-          const result = yield* applyEdit(host, payload);
+          let refused = false;
+          const result = yield* applyEdit(host, payload, () => {
+            refused = true;
+          });
           if (result.replay) {
             return structured(result);
           }
           const done = describeEdit(result);
-          return structured(
-            result,
-            refused.length === 0 ? done : `${done}\n${yield* importAgain(host)}`,
-          );
+          return structured(result, !refused ? done : `${done}\n${yield* importAgain(host)}`);
         }),
       Schema.Struct({
         ...projectIdentity,
@@ -785,15 +784,24 @@ export function projectTools(
         ({ run, ...input }) =>
           Effect.gen(function* () {
             const active = run === undefined ? undefined : yield* play.getRun(run);
-            return structured(yield* inspectPhysics(host, input, "project", active));
+            return structured(
+              yield* inspect3d(host, { op: "physics3d.inspect", ...input }, "project", active),
+            );
           }),
-        Schema.Struct({
-          source: Schema.String,
-          revision: Schema.String,
-          rows: Schema.Array(Schema.Unknown),
-          total: Schema.Natural,
-          nextCursor: Schema.NullOr(Schema.String),
-        }),
+        inspectionOutput,
+      ),
+      defineTool(
+        "navigation3d.inspect",
+        "Read a baked map, locate an endpoint or route between floors. Select a run, step or recording and step for active agents, senses and link state. Use query.kind and reuse nextCursor as cursor. Up to 100 rows and 3600 simulated steps.",
+        Schema.Struct({ ...navigationInspectionInput.fields, run: queryRun }),
+        ({ run, ...input }) =>
+          Effect.gen(function* () {
+            const active = run === undefined ? undefined : yield* play.getRun(run);
+            return structured(
+              yield* inspect3d(host, { op: "navigation3d.inspect", ...input }, "project", active),
+            );
+          }),
+        inspectionOutput,
       ),
       defineTool(
         "physics.overlaps",
@@ -1011,17 +1019,13 @@ export function projectTools(
     };
 
     const loadOfflineSessionCatalog = (): Effect.Effect<SessionCatalog, unknown> =>
-      withOneAuthoringEffect(
-        Effect.gen(function* () {
-          const current = yield* host.project.current;
-          const authoring = yield* Effect.tryPromise({
-            try: () => loadAuthoring(current),
-            catch: (error) => error,
-          });
-          recordOfflineInputs(current, authoring);
-          return yield* withSession(host, async ({ client }) => client.state.catalog);
-        }),
-      );
+      Effect.gen(function* () {
+        const current = yield* host.project.current;
+        return yield* withSession(host, async ({ client, authoring }) => {
+          if (authoring) recordOfflineInputs(current, authoring);
+          return client.state.catalog;
+        });
+      });
 
     const readCatalog = (): Effect.Effect<SessionCatalog, unknown> =>
       inProjectTurn(
@@ -1071,7 +1075,6 @@ export function projectTools(
                     ? yield* host.project.refresh(changedPaths)
                     : false;
               if (!pluginReloaded && !hitsTracked && !recoverFromFailedLoad) return null;
-              if (pluginReloaded) refused = yield* importProject(host);
               return yield* loadOfflineSessionCatalog();
             }).pipe(
               Effect.tapError(() =>
@@ -1117,29 +1120,29 @@ export function projectTools(
       });
 
     return {
-      tools: tools.map((tool) => {
-        if (!sessionTools.has(tool)) return tool;
-        return {
-          ...tool,
-          run: (input: unknown) =>
-            inProjectTurn(
-              Effect.gen(function* () {
-                // Active layer queries own a snapshot or a run pinned before the latest edits.
-                if (
-                  tool.name === "motion.inspect" &&
-                  Predicate.isObject(input) &&
-                  (input.run !== undefined ||
-                    input.step !== undefined ||
-                    input.recording !== undefined)
-                )
-                  return yield* runTool(tool, input);
-                const disk = Predicate.isObject(input) && input.source === "disk";
-                if (disk || !(yield* isLive())) yield* refresh;
+      tools: tools.map((tool) => ({
+        ...tool,
+        run(input: unknown) {
+          // Two transports can share a pinned run. Its WebView accepts one evaluation at a time.
+          if (Predicate.isObject(input) && typeof input.run === "string")
+            return inProjectTurn(runTool(tool, input));
+          if (!sessionTools.has(tool)) return tool.run(input);
+          return inProjectTurn(
+            Effect.gen(function* () {
+              // Active layer queries own a snapshot pinned before the latest edits.
+              if (
+                tool.name === "motion.inspect" &&
+                Predicate.isObject(input) &&
+                (input.step !== undefined || input.recording !== undefined)
+              )
                 return yield* runTool(tool, input);
-              }),
-            ),
-        };
-      }),
+              const disk = Predicate.isObject(input) && input.source === "disk";
+              if (disk || !(yield* isLive())) yield* refresh;
+              return yield* runTool(tool, input);
+            }),
+          );
+        },
+      })),
       list: () =>
         Effect.gen(function* () {
           const catalog = yield* readCatalog();

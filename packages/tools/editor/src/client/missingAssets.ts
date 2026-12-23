@@ -2,6 +2,7 @@ import {
   eachReference,
   filesAt,
   findDataKind,
+  type DataAsset,
   type DataKind,
   type DataRoot,
 } from "@takten/commands";
@@ -21,7 +22,7 @@ import { t } from "./messages";
 interface Use {
   readonly path: readonly string[];
   readonly asset: string;
-  readonly projectRelative?: true;
+  readonly projectFile?: DataAsset["projectFile"];
 }
 
 /** A font names the files of its styles too. */
@@ -36,9 +37,10 @@ const missing = (
   documents?: DocumentSet,
 ): Problem[] =>
   uses
-    .filter(({ asset, projectRelative }) =>
-      projectRelative
-        ? documentKind(asset) !== "prefab" || !documents?.has(asset)
+    .filter(({ asset, projectFile }) =>
+      projectFile
+        ? projectFile !== "source" &&
+          (documentKind(asset) !== projectFile || !documents?.has(asset))
         : !assets.has(asset),
     )
     .map(({ path, asset }) => ({
@@ -69,8 +71,8 @@ export function missingInData(
   } else {
     uses = (kind?.assets?.(data) ?? [])
       .filter(({ asset }) => asset !== "")
-      .flatMap(({ path, asset, projectRelative }) =>
-        projectRelative ? [{ path, asset, projectRelative }] : usesAt(path, asset),
+      .flatMap(({ path, asset, projectFile }) =>
+        projectFile ? [{ path, asset, projectFile }] : usesAt(path, asset),
       );
     namedIn.set(data, { kind, uses });
   }

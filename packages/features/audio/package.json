@@ -10,22 +10,31 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./spatial3d": {
+      "types": "./src/spatial3d.ts",
+      "default": "./src/spatial3d.ts"
+    },
     "./authoring": {
       "types": "./src/authoring.ts",
       "default": "./src/authoring.ts"
     }
   },
   "dependencies": {
-    "@takten/ecs": "workspace:*",
     "@takten/assets": "workspace:*",
+    "@takten/camera": "workspace:*",
     "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
+    "@takten/physics2d": "workspace:*",
+    "@takten/physics3d": "workspace:*",
+    "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",
     "@takten/transform": "workspace:*",
     "effect": "4.2.0"
   },
   "devDependencies": {
-    "@takten/audio-silent": "workspace:*"
+    "@takten/audio-silent": "workspace:*",
+    "@takten/physics2d-builtin": "workspace:*"
   }
 }

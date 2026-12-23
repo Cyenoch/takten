@@ -1,4 +1,5 @@
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
+import { CharacterRoot, uniformModelScale } from "./characterRoot";
 import { Sprite } from "@takten/sprite";
 import { Transform2D } from "@takten/transform";
 
@@ -49,7 +50,73 @@ const playback = {
 
 /** Asset fields need `resolveAsset: animations.resolveAsset` when a scene is compiled; it also knows part names. */
 export const authoring = defineBuiltinAuthoring({
+  validateResolved(entities, _registry, report) {
+    const owners = new Map<string, string>();
+    for (const [actor, { components, parent }] of entities) {
+      const root = components.CharacterRoot;
+      if (!root) continue;
+      const spatial = root.space !== "planar";
+      const motor = spatial ? "CharacterMotor3D" : "CharacterMotor2D";
+      const body = !spatial && components.CharacterMotor2D ? actor : parent;
+      const fail = (reason: string) => report(actor, "CharacterRoot", "space", reason);
+      if (!body || !entities.get(body)?.components[motor]) {
+        fail(`expected ${motor} on the character`);
+        continue;
+      }
+      const other = owners.get(body);
+      if (other) fail(`body ${body} already driven by CharacterRoot ${other}`);
+      owners.set(body, actor);
+      if (Boolean(components.AnimationPlayer) === Boolean(components.AnimationStateMachine))
+        fail("expected a simulation player or state machine");
+      if (spatial ? components.RootMotion2D : components.RootMotion3D)
+        fail("conflicting root motion dimension");
+      const pose = spatial ? components.Transform3D : components.Transform2D;
+      if (
+        !pose ||
+        (spatial
+          ? !uniformModelScale(
+              Number(pose.scaleX ?? 1),
+              Number(pose.scaleY ?? 1),
+              Number(pose.scaleZ ?? 1),
+            )
+          : !components.RootMotion2D || pose.scaleX === 0 || pose.scaleY === 0)
+      )
+        fail(
+          spatial
+            ? "expected Transform3D with a positive uniform scale"
+            : "expected RootMotion2D and a nonsingular Transform2D",
+        );
+    }
+  },
   components: [
+    [
+      CharacterRoot,
+      {
+        title: { "zh-CN": "角色根运动", en: "Character root motion" },
+        fields: {
+          space: {
+            title: { "zh-CN": "运动空间", en: "Motion space" },
+            enumTitles: {
+              planar: { "zh-CN": "二维平面", en: "2D plane" },
+              spatial: { "zh-CN": "三维空间", en: "3D space" },
+            },
+          },
+          blend: {
+            title: { "zh-CN": "根运动混合方式", en: "Root motion blending" },
+            enumTitles: {
+              add: { "zh-CN": "叠加位移", en: "Add displacement" },
+              replacePlanar: { "zh-CN": "替代平面移动", en: "Replace planar movement" },
+            },
+          },
+          body: { title: { "zh-CN": "受驱动的角色实体", en: "Driven character entity" } },
+          feedbackStep: { title: { "zh-CN": "运动反馈步号", en: "Motion feedback step" } },
+          qx: { title: { "zh-CN": "初始旋转四元数 X", en: "Rest rotation quaternion X" } },
+          qy: { title: { "zh-CN": "初始旋转四元数 Y", en: "Rest rotation quaternion Y" } },
+          qz: { title: { "zh-CN": "初始旋转四元数 Z", en: "Rest rotation quaternion Z" } },
+          qw: { title: { "zh-CN": "初始旋转四元数 W", en: "Rest rotation quaternion W" } },
+        },
+      },
+    ],
     [
       RootMotion3D,
       {

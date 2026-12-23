@@ -13,7 +13,7 @@ import { Effect, Layer, Option, Schema } from "effect";
 import { Command, Flag } from "effect/cli";
 
 import { answerText, type NextAction } from "../answer";
-import { inspectPhysics, physicsInspectionInput } from "../physicsInspection";
+import { inspect3d, navigationInspectionInput, physicsInspectionInput } from "../inspection3d";
 import { selectedInput, snapshotFlags } from "../snapshot";
 import { quoteShellArg } from "./new";
 import {
@@ -465,40 +465,55 @@ export const queryCommand = definePlugin({
           Command.withDescription("query overlapping Collider2D or world bounds pairs"),
         );
 
-        const physics3d = Command.make(
-          "physics3d.inspect",
-          {
-            ...snapshotFlags,
-            ...liveFlags,
-            dir: optionalDirArg(),
-            scene: commonFlags.scene,
-            cursor: commonFlags.cursor,
-            json: jsonFlag,
-            recording: Flag.String("recording").pipe(
-              Flag.withDescription("Recording or repro file at --step"),
-              Flag.optional,
-            ),
-            limit: wholeNumberFlag("limit", {
-              min: 1,
-              max: inspectionLimits.rows,
-              default: 50,
-              description: "Rows per page",
-            }),
-            query: Flag.String("query").pipe(
-              Flag.withDescription(
-                "JSON query with kind shapes, pairs, stats, ray, sweep or overlap",
+        const inspection = (op: "physics3d.inspect" | "navigation3d.inspect") =>
+          Command.make(
+            op,
+            {
+              ...snapshotFlags,
+              ...liveFlags,
+              dir: optionalDirArg(),
+              scene: commonFlags.scene,
+              cursor: commonFlags.cursor,
+              json: jsonFlag,
+              recording: Flag.String("recording").pipe(
+                Flag.withDescription("Recording or repro file at --step"),
+                Flag.optional,
               ),
-              Flag.withDefault('{"kind":"shapes"}'),
-            ),
-          },
-          ({ source, expectedRevision, dir, scene, step, seed, recording, query, limit, cursor }) =>
-            Effect.gen(function* () {
-              const print = reserveStdout();
-              const operation = yield* Schema.decodeUnknownEffect(
-                Schema.fromJsonString(Schema.Json),
-              )(query);
-              const input = yield* Schema.decodeUnknownEffect(physicsInspectionInput)(
-                {
+              limit: wholeNumberFlag("limit", {
+                min: 1,
+                max: inspectionLimits.rows,
+                default: 50,
+                description: "Rows per page",
+              }),
+              query: Flag.String("query").pipe(
+                Flag.withDescription(
+                  op === "physics3d.inspect"
+                    ? "JSON query with kind shapes, pairs, stats, ray, sweep or overlap"
+                    : "JSON query with kind map, locate, route, agents or senses",
+                ),
+                Flag.withDefault(
+                  op === "physics3d.inspect" ? '{"kind":"shapes"}' : '{"kind":"map"}',
+                ),
+              ),
+            },
+            ({
+              source,
+              expectedRevision,
+              dir,
+              scene,
+              step,
+              seed,
+              recording,
+              query,
+              limit,
+              cursor,
+            }) =>
+              Effect.gen(function* () {
+                const print = reserveStdout();
+                const operation = yield* Schema.decodeUnknownEffect(
+                  Schema.fromJsonString(Schema.Json),
+                )(query);
+                const args = {
                   ...selectedInput(source, expectedRevision),
                   query: operation,
                   limit,
@@ -507,32 +522,50 @@ export const queryCommand = definePlugin({
                   ...(Option.isSome(scene) && { scene: scene.value }),
                   ...(Option.isSome(recording) && { recording: recording.value }),
                   ...(Option.isSome(cursor) && { cursor: cursor.value }),
-                },
-                { onExcessProperty: "error" },
-              );
-              yield* host.project.open(Option.getOrElse(dir, () => "."));
-              const result = yield* inspectPhysics(host, input, "cli");
-              const problems = "diagnostics" in result ? result.diagnostics : [];
-              print(answerText({ problems, result }));
-              if (problems.some((issue) => issue.severity === "error"))
-                return yield* new CliExitError({ code: 1, message: "" });
-            }),
-        ).pipe(
-          Command.withDescription(
-            "inspect resolved 3D colliders and joints, or a simulation or recording at --step",
-          ),
-        );
+                };
+                const options = { onExcessProperty: "error" } as const;
+                const input =
+                  op === "physics3d.inspect"
+                    ? {
+                        op,
+                        ...(yield* Schema.decodeUnknownEffect(physicsInspectionInput)(
+                          args,
+                          options,
+                        )),
+                      }
+                    : {
+                        op,
+                        ...(yield* Schema.decodeUnknownEffect(navigationInspectionInput)(
+                          args,
+                          options,
+                        )),
+                      };
+                yield* host.project.open(Option.getOrElse(dir, () => "."));
+                const result = yield* inspect3d(host, input, "cli");
+                const problems = "diagnostics" in result ? result.diagnostics : [];
+                print(answerText({ problems, result }));
+                if (problems.some((issue) => issue.severity === "error"))
+                  return yield* new CliExitError({ code: 1, message: "" });
+              }),
+          ).pipe(
+            Command.withDescription(
+              op === "physics3d.inspect"
+                ? "inspect resolved 3D colliders and joints, or a simulation or recording at --step"
+                : "inspect a 3D navigation map, route or agent in a simulation or recording at --step",
+            ),
+          );
 
         const command = Command.make("query").pipe(
           Command.withDescription(
-            "token-economical spatial queries (scene.bounds, camera.visible_entities, ui.layout_tree, physics.overlaps, physics3d.inspect)",
+            "token-economical spatial queries (scene.bounds, camera.visible_entities, ui.layout_tree, physics.overlaps, physics3d.inspect, navigation3d.inspect)",
           ),
           Command.withSubcommands([
             sceneBounds,
             cameraVisible,
             uiLayoutTree,
             physicsOverlaps,
-            physics3d,
+            inspection("physics3d.inspect"),
+            inspection("navigation3d.inspect"),
           ]),
         );
 

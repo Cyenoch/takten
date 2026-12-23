@@ -40,6 +40,8 @@ const Question = ({ text, answers, onPad, answer }: Request): UiChild =>
     {
       width: "100%",
       maxWidth: 560,
+      enter: false,
+      exit: false,
       gap: "lg",
       align: "center",
       padding: "lg",
@@ -51,7 +53,9 @@ const Question = ({ text, answers, onPad, answer }: Request): UiChild =>
       onPad ? Pad({ onPad }) : null,
       Row(
         { gap: "md", wrap: true, justify: "center" },
-        answers.map((label, index) => Button({ size: "lg", onPress: () => answer(index) }, label)),
+        answers.map((label, index) =>
+          Button({ label, size: "lg", onPress: () => answer(index) }, label),
+        ),
       ),
     ],
   );

@@ -1,4 +1,4 @@
-import type { BusId } from "@takten/audio";
+import { type BusId, type SoundLevel, soundTrim } from "@takten/audio";
 import { logger } from "@takten/log";
 import type { PlatformApi as Platform, PlatformAudioStream } from "@takten/platform";
 import { Effect, type Scope } from "effect";
@@ -15,6 +15,8 @@ export interface StreamStart {
   readonly loopEnd: number | undefined;
   /** Seconds into the file to start at, default 0. */
   readonly from?: number;
+  readonly loopPosition?: (duration: number) => number;
+  readonly level?: SoundLevel;
   /** Seconds into the file at which it ends if it does not loop; undefined is the end of the file. */
   readonly end?: number | undefined;
   /** Reached the end, or broke; not called after `stop`. */
@@ -32,7 +34,7 @@ interface BusGain {
 export class Streams {
   private readonly platform: Pick<Platform, "clock" | "createAudioStream">;
   private readonly busParents: readonly BusId[];
-  private readonly buses: BusGain[];
+  readonly buses: readonly BusGain[];
   private readonly open = new Set<Stream>();
   private frame: number | undefined;
   private lastTick = 0;
@@ -183,7 +185,7 @@ export class Stream {
 
   get needsTick(): boolean {
     const { fade, started } = this;
-    if (this.trackPaused && !fade?.thenClose) return false;
+    if (this.trackPaused) return false;
     if (fade || !started) return fade !== undefined;
     return (started.loop ? started.loopEnd : started.end) !== undefined;
   }
@@ -196,14 +198,26 @@ export class Stream {
     this.level = options.fadeIn > 0 ? 0 : options.volume;
     this.applyVolume();
     const { from = 0 } = options;
-    if (from > 0) {
+    if (from > 0 || options.loopPosition) {
       this.waiting = true;
       // Hosts ignore a seek before the file is there. `ready` is handled by whoever opened the stream.
       this.ready.then(
         () => {
           if (this.closed) return;
           this.waiting = false;
-          this.output.seek(from);
+          const trim = soundTrim(options.level, this.duration);
+          if (trim) {
+            this.started = {
+              ...options,
+              loopStart: trim.start,
+              loopEnd: trim.start + trim.duration,
+            };
+            this.output.loop = false;
+            this.owner.schedule();
+          }
+          const offset =
+            (options.loopPosition?.(trim?.duration ?? this.duration) ?? from) + (trim?.start ?? 0);
+          if (offset > 0) this.output.seek(offset);
           this.syncPlaying();
         },
         () => {},
@@ -239,7 +253,14 @@ export class Stream {
 
   stop(seconds: number): void {
     if (this.closed) return;
-    if (this.started && seconds > 0 && !this.owner.suspended && !this.trackPaused) {
+    if (
+      this.started &&
+      !this.settleReady &&
+      !this.waiting &&
+      seconds > 0 &&
+      !this.owner.suspended &&
+      !this.trackPaused
+    ) {
       this.startFade(0, seconds, true);
     } else {
       this.close();
@@ -263,12 +284,14 @@ export class Stream {
 
   syncPlaying(): void {
     if (!this.started || this.waiting) return;
-    if (this.owner.suspended || this.trackPaused) this.output.pause();
-    else this.output.play();
+    if (this.owner.suspended || this.trackPaused) {
+      if (this.fade?.thenClose) return this.close();
+      this.output.pause();
+    } else this.output.play();
   }
 
   tick(seconds: number): void {
-    if (this.trackPaused && !this.fade?.thenClose) return;
+    if (this.trackPaused) return;
     const { fade } = this;
     if (fade) {
       const part = Math.min(1, seconds / fade.seconds);

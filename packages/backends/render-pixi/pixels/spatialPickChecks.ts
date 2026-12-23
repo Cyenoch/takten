@@ -1,6 +1,8 @@
-import { Camera2D, Camera3D } from "@takten/camera";
+import { Camera2D, Camera3D, CameraRig3D, LocalCamera } from "@takten/camera";
 import { Billboard3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import {
+  project3D,
+  screenRay3D,
   RenderTarget2D,
   targetTexture,
   summarizeRenderDiagnostic,
@@ -288,7 +290,11 @@ async function portrait() {
     world.set(actor, Transform3D, { x: 1 });
     s.frame();
     world.remove(target, RenderTarget2D);
-    world.add(camera(), RenderTarget2D, {
+    const replacement = camera();
+    const subject = world.spawn();
+    addTransform3D(world, subject);
+    world.add(replacement, CameraRig3D, { mode: "orbit", subject, distance: 3 });
+    world.add(replacement, RenderTarget2D, {
       texture,
       width: 144,
       height: 64,
@@ -298,6 +304,37 @@ async function portrait() {
     s.frame();
     const changed = await read();
     check("a new producer cannot reuse a frozen sample", changed === "miss", changed);
+    const shown = render.displayedTarget(texture);
+    if (shown?.kind !== "3d") throw new Error("missing rig sample");
+    world.set(subject, Transform3D, { x: 2 });
+    s.app.get(LocalCamera).orbit(replacement, { destination: texture, yaw: Math.PI / 2 });
+    s.frame();
+    s.frame();
+    const projected = project3D(shown, { x: 1, y: 0, z: 0 });
+    if (projected.kind !== "visible") throw new Error("held actor clipped");
+    const ray = screenRay3D(shown, projected.x, projected.y);
+    const captured = await Effect.runPromise(render.screenshot());
+    const picked = result(await spatial.pick(shown, projected.x, projected.y));
+    check(
+      "capture, projection, ray and pick share the frozen rig sample",
+      captured.startsWith("data:image/png") &&
+        render.displayedTarget(texture) === shown &&
+        projected.x === 104 &&
+        ray?.origin.x === 1 &&
+        picked === actor,
+      { projected, ray, picked },
+    );
+    world.set(replacement, RenderTarget2D, { everyFrames: 1 });
+    s.frame();
+    const updated = render.displayedTarget(texture);
+    if (updated?.kind !== "3d") throw new Error("missing refreshed rig");
+    check(
+      "the next pass consumes the held orbit once and samples the moving subject",
+      Math.abs(updated.pose.m03 - 5) < 1e-6 &&
+        Math.abs(updated.pose.m23) < 1e-6 &&
+        result(await spatial.pick(updated, 72, 32)) === actor,
+      updated.pose,
+    );
   } finally {
     s.dispose();
   }

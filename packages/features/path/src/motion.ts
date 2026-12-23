@@ -14,6 +14,7 @@ export interface Follower {
   distance: number;
   backwards: boolean;
   waiting: number;
+  readonly sampleLength: number;
   readonly speed: number;
   readonly loop: number;
   readonly easeDistance: number;
@@ -111,19 +112,19 @@ function reachEnd(
   return place !== undefined && reach(f, place, report);
 }
 
-/** Moves a follower by one step and reports what it passes. */
+/** Reports a discontinuous sample on an open loop. */
 export function moveFollower(
   { length, closed }: Curve2d,
   places: readonly PathPlace[],
   f: Follower,
   dt: number,
   report: MotionReport,
-): void {
-  if (f.waiting > 0) {
-    f.waiting--;
-    return;
+): boolean {
+  if (f.waiting > 0 || f.speed === 0) {
+    if (f.waiting > 0) f.waiting--;
+    // Sampling clamps to the new end now. Keep the original distance for departure.
+    return !closed && f.loop === PATH_LOOP && f.distance > length && f.sampleLength > length;
   }
-  if (f.speed === 0) return;
   const { loop } = f;
   const pingPong = loop === PATH_PING_PONG;
   const lap = pingPong ? 2 * length : length;
@@ -131,9 +132,11 @@ export function moveFollower(
 
   let at = f.distance;
   let { backwards } = f;
+  let crossedGap = false;
   if (loop === PATH_ONCE) {
     at = Math.min(Math.max(at, 0), length);
   } else if (at < 0 || at > length) {
+    crossedGap = loop === PATH_LOOP && !closed;
     if (pingPong && backwards) at = lap - at;
     at -= lap * Math.floor(at / lap);
     if (pingPong) {
@@ -146,7 +149,7 @@ export function moveFollower(
   if (loop === PATH_ONCE && at === end) {
     if (f.distance !== at) report.end(at === 0);
     f.distance = at;
-    return;
+    return false;
   }
 
   const heading = pingPong && at === end ? -direction : direction;
@@ -161,6 +164,7 @@ export function moveFollower(
         direction = -direction;
         end = length - end;
       } else {
+        crossedGap = !closed;
         at = length - end;
         if (reachEnd(f, places, at, report)) break;
       }
@@ -189,4 +193,5 @@ export function moveFollower(
   }
   f.distance = at;
   if (f.backwards !== backwards) f.backwards = backwards;
+  return crossedGap;
 }

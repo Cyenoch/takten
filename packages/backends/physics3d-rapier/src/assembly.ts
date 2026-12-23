@@ -13,6 +13,7 @@ import {
   validateCharacterController3D,
   type GeometryCatalog3D,
   type CharacterMotion3D,
+  type CharacterMotors3D,
 } from "@takten/physics3d";
 import { Transform3D, ChildOf, currentTransform3D } from "@takten/transform";
 import { createBody, createCollider, createJoint } from "./create";
@@ -76,7 +77,7 @@ function bodyPose(world: World, id: EntityId, body: Body, local: Pose3D) {
   }
   return nested ? rigid(affine3D.decompose(currentTransform3D(world, id))) : local;
 }
-function owner(world: World, id: EntityId) {
+export function colliderOwner(world: World, id: EntityId) {
   for (let p = id; p !== NULL_ENTITY; p = world.getTarget(p, ChildOf))
     if (world.has(p, RigidBody3D)) return p;
   throw new Error(`[physics3d] ${id} Collider3D has no RigidBody3D ancestor`);
@@ -144,6 +145,7 @@ export class Assembly {
     commands: Map<EntityId, Input>,
     previous: Map<EntityId, CharacterMotion3D>,
     dt: number,
+    motors?: CharacterMotors3D,
   ) {
     const {
       world,
@@ -202,7 +204,7 @@ export class Assembly {
         if (nextBodies.get(row.id)?.data.canSleep !== row.data.canSleep) removedBodies.add(row.id);
     }
     for (const id of colliders.collect()) {
-      const body = owner(world, id);
+      const body = colliderOwner(world, id);
       const frame =
         id === body ? undefined : colliderFrame(world, id, body, world.get(id, Collider3D));
       const row = colliders.resolve(id, body, NULL_ENTITY, frame);
@@ -222,7 +224,7 @@ export class Assembly {
       if (row !== joints.rows.get(id)) validateJoint3D(row.data, id);
     }
     const nextJoints = joints.next();
-    this.plan(n, queries, commands, previous, dt, nextColliders);
+    this.plan(n, queries, commands, previous, dt, nextColliders, motors);
     if (
       nextBodies === bodies.rows &&
       nextColliders === colliders.rows &&
@@ -332,6 +334,7 @@ export class Assembly {
     previous: Map<EntityId, CharacterMotion3D>,
     dt: number,
     colliders: Map<EntityId, Definition<Collider>>,
+    motors?: CharacterMotors3D,
   ) {
     const ids = this.characterIds;
     ids.length = 0;
@@ -363,24 +366,25 @@ export class Assembly {
       const placed =
         this.placements.has(entity) ||
         !last ||
+        !n.colliderHandles.has(collider) ||
         prior?.a !== entity ||
         prior.data.sensor ||
         prior.data.shape !== "capsule";
       const support = last?.grounded ? colliders.get(last.support) : undefined;
-      const platformTarget =
-        support &&
+      const supported =
+        support !== undefined &&
         support.a === last?.supportBody &&
         !this.placements.has(support.a) &&
-        this.keepsContact(support, solid.data)
-          ? this.motions.get(support.a)?.to
-          : undefined;
+        this.keepsContact(support, solid.data);
+      const platformTarget = supported ? this.motions.get(support.a)?.to : undefined;
+      const motor = placed ? undefined : motors?.resolve(entity, supported, dt);
       const input: CharacterInput = {
         entity,
         collider,
         settings,
         dt,
-        velocity: command?.velocity ?? zero,
-        jump: command?.jump ?? false,
+        velocity: motor?.velocity ?? command?.velocity ?? zero,
+        jump: motor?.jump ?? command?.jump ?? false,
         displacement: { x: pending.x + delta.x, y: pending.y + delta.y, z: pending.z + delta.z },
         ...(!placed ? { previous: last } : {}),
         ...(platformTarget ? { platformTarget } : {}),

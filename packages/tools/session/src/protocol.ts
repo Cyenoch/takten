@@ -286,6 +286,8 @@ export type ReplyFor<R extends SessionRequest> = R extends { type: "save" }
 export type ServerMessage =
   | {
       readonly type: "hello";
+      /** Private to this connection. History exposes only the stable source. */
+      readonly connectionId: string;
       /** Who this client is. Sent again when it reconnects, it gets its undo steps back. */
       readonly source: Source;
       /** Current `startScene` of the project served by this session. */

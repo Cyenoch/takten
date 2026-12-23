@@ -4,10 +4,19 @@ import { Assets, assetsPlugin } from "@takten/assets";
 import { AudioMixer, audioPlugin } from "@takten/audio";
 import { silentAudio, type SilentAudio } from "@takten/audio-silent";
 import { EditSession, type CommandCall } from "@takten/commands";
-import { createApp, type AppOptions } from "@takten/core";
+import { captureGeometry, collisionKind, collisionPartName } from "@takten/build/collision";
+import { runContentHash } from "@takten/build/content";
+import { bakeDocumentMaps3D } from "@takten/build/navigation3d";
+import { buildApp, createApp, type AppOptions } from "@takten/core";
+import { runTest } from "@takten/core/testing";
+import { geometryCatalog3D, Physics3D, physics3dPlugin } from "@takten/physics3d";
+import { physics3dAuthoring } from "@takten/physics3d/authoring";
+import { rapierPhysics3d } from "@takten/physics3d-rapier";
+import { headlessPlatform } from "@takten/platform/headless";
 import { ComponentRegistry, parseDocument } from "@takten/scene";
 import { definePlugin, PluginHost } from "@takten/tools-host/plugins";
 import { Transform2D, transformPlugin } from "@takten/transform";
+import { authoring as transforms } from "@takten/transform/authoring";
 import { Context, Effect, Exit, Layer, Option, Scope } from "effect";
 
 import { EMPTY_CONTENT_META, EMPTY_CONTENT_SNAPSHOT } from "../../contentTypes";
@@ -44,20 +53,70 @@ const source = parseDocument(
 );
 const edit = (x: number, entity = "box") => ({ entity, component: "Transform2D", fields: { x } });
 
+function collisionProject(keys: string[], placed = true) {
+  const children = keys.map((key, index) => {
+    const name = collisionPartName("deck", key);
+    const x = index * 2;
+    const vertices = [x, 0, 0, x + 1, 0, 0, x, -1, 0, x, 0, 1];
+    const geometry = { name, kind: "hull" as const, vertices };
+    return { key, id: "piece" + index, geometry, fields: { shape: "hull", geometry: name } };
+  });
+  const catalog = geometryCatalog3D(
+    children.map(({ geometry }) => ({ ...geometry, recipe: "deck" })),
+  );
+  const registry = new ComponentRegistry({ names: { physics3d: ["world"] } }).use(
+    transforms,
+    physics3dAuthoring(catalog),
+  );
+  const path = "deck.collision.json";
+  const recipe = collisionKind.normalize(
+    {
+      name: "deck",
+      source: "deck.voxel",
+      kind: "decompose",
+      requestedParts: 1,
+      ...(placed && {
+        placement: { file, body: "deck", fingerprint: catalog.fingerprint, children },
+      }),
+    },
+    path,
+  );
+  const entities = {
+    deck: { Transform3D: {}, RigidBody3D: { type: "fixed" } },
+    ...Object.fromEntries(
+      children.map(({ id, fields }) => [id, { parent: "deck", Collider3D: fields }]),
+    ),
+  };
+  const document = parseDocument(JSON.stringify({ entities }), file, registry);
+  const session = new EditSession({
+    registry,
+    kinds: [collisionKind],
+    documents: new Map([[file, document]]),
+    data: new Map([[path, recipe]]),
+  });
+  return { session, catalog };
+}
+
 async function fixture({
   onConfigure,
   initialStepRate,
   audio,
+  collision,
 }: {
   onConfigure?: (id: number) => Effect.Effect<void>;
   initialStepRate?: number;
   audio?: SilentAudio;
+  collision?: {
+    disk: ReturnType<typeof collisionProject>;
+    draft: ReturnType<typeof collisionProject>;
+  };
 } = {}) {
   const dom = installTestDom({ clientWidth: () => 640, clientHeight: () => 360 });
   const media = Object.getOwnPropertyDescriptor(globalThis, "matchMedia");
   Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: window.matchMedia });
   const scope = Scope.makeUnsafe();
-  const project = new EditSession({ registry, documents: new Map([[file, source]]) });
+  const project =
+    collision?.draft.session ?? new EditSession({ registry, documents: new Map([[file, source]]) });
   const closed: number[] = [];
   let opened = 0;
   const actions = new Map<string, () => void>();
@@ -72,7 +131,7 @@ async function fixture({
     new Store({
       connection: "open",
       documents: project.documents,
-      data: new Map(),
+      data: project.data,
       assets: [],
       status: { conflicts: [], unsaved: [], revision: 1 },
     }),
@@ -97,9 +156,28 @@ async function fixture({
   const attempts: Promise<unknown>[] = [];
   const notices: string[] = [];
   const host = {
-    registry,
+    registry: project.registry,
+    allDataKinds: collision ? [collisionKind] : [],
+    assetPathOf: () => null,
+    extensions: new Store({ dataFiles: [] }),
     connection,
     project: {
+      registry: project.registry,
+      navigation3D: collision
+        ? [
+            {
+              scene: file,
+              profile: {
+                cellSize: 0.04,
+                cellHeight: 0.05,
+                radius: 0.05,
+                height: 0.4,
+                climb: 0.1,
+                slope: 45,
+              },
+            },
+          ]
+        : [],
       startScene: file,
       codeHash: "code",
       generatedFiles: [],
@@ -119,6 +197,10 @@ async function fixture({
             const game = createApp(
               initial ? { ...options, stepRate: initialStepRate } : options,
             ).use(transformPlugin);
+            if (collision)
+              game.use(
+                physics3dPlugin({ backend: rapierPhysics3d(), geometry: collision.draft.catalog }),
+              );
             if (audio) {
               game
                 .use(assetsPlugin)
@@ -146,19 +228,26 @@ async function fixture({
     canOpen: (path: string) => project.documents.has(path),
     open: (path: string) => host.ui.set({ file: path }),
     service: {
-      post: async (path: string, command: object) =>
-        path === "/api/content/play"
-          ? {
-              source: "session",
-              revision: "R1",
-              snapshot: content.snapshot,
-              documents: Object.fromEntries(project.documents),
-              data: {},
-              animations: {},
-              modified: [],
-              assets: [],
-            }
-          : { ...command, dbCheckpointId: 1 },
+      post: async (path: string, command: object) => {
+        if (path !== "/api/content/play") return { ...command, dbCheckpointId: 1 };
+        const { source, geometryFingerprint } = command as {
+          source: "disk" | "session";
+          geometryFingerprint?: string;
+        };
+        const selected = source === "disk" && collision ? collision.disk.session : project;
+        const geometry3D = captureGeometry(selected, geometryFingerprint);
+        return {
+          source,
+          revision: "R1",
+          snapshot: content.snapshot,
+          ...(geometry3D && { geometry3D }),
+          documents: Object.fromEntries(selected.documents),
+          data: Object.fromEntries(selected.data),
+          animations: {},
+          modified: [],
+          assets: [],
+        };
+      },
     },
     notices: { add: ({ title }: { title: string }) => notices.push(title) },
     report: (error: unknown) => errors.push(error),
@@ -205,7 +294,7 @@ async function fixture({
       }).pipe(Scope.provide(scope)),
     );
     play.container = document.createElement("div");
-    await play.start("first");
+    await play.start("first", collision ? { source: "disk" } : undefined);
     const run = play.state.state.run!;
     run.pause();
     run.stepBy(3);
@@ -267,6 +356,38 @@ async function fixture({
     throw error;
   }
 }
+
+test.each([true, false])(
+  "disk Play keeps all four saved hulls after a draft merges them into one (placed %s)",
+  async (placed) => {
+    const disk = collisionProject(["a", "b", "c", "d"], placed);
+    const draft = collisionProject(["merged"], placed);
+    // Load Rapier through the filesystem before entering the DOM harness without a WASM server.
+    await runTest(
+      Effect.asVoid(
+        buildApp(
+          createApp()
+            .use(transformPlugin)
+            .use(physics3dPlugin({ backend: rapierPhysics3d() })),
+        ),
+      ),
+      headlessPlatform({ readFile: (path) => Bun.file(path).bytes() }),
+    );
+    await using h = await fixture({ collision: { disk, draft } });
+    const { before, resolved } = h.host.running.state;
+    expect(before?.diagnostics).toEqual([]);
+    expect(resolved?.entities.get("piece3")?.components.Collider3D?.geometry).toBe("deck-d");
+    const physics = h.run.app.get(Physics3D);
+    expect(
+      physics.ray({ x: 6.2, y: 2, z: 0.2 }, { x: 0, y: -1, z: 0 }, 3)[0]?.distance,
+    ).toBeCloseTo(2, 2);
+    const { documents, registry } = disk.session;
+    const navigation3D = bakeDocumentMaps3D(h.host.project.navigation3D, documents, registry);
+    expect(h.repro.bundle.contentHash).toBe(
+      runContentHash({ documents, registry, navigation3D, animations: {}, startScene: file }),
+    );
+  },
+);
 
 test("import freezes live music, cancellation restores it and only takeover starts the candidate score", async () => {
   const audio = silentAudio();

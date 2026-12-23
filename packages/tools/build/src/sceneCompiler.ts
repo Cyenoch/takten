@@ -6,7 +6,8 @@ import {
   validateModelDrivers,
 } from "@takten/animation/documents";
 import type { MotionDocument } from "@takten/animation/motion";
-import { findDataKind, parseData, type DataKind } from "@takten/commands";
+import { fixedOccurrences3D, type FixedOccurrence3D } from "@takten/physics3d/authoring";
+import { findDataKind, parseData, type DataAsset, type DataKind } from "@takten/commands";
 import {
   buildScene,
   DocumentError,
@@ -32,6 +33,7 @@ import { validatePhysicsTracks } from "./physicsTracks";
 
 /** What the build uses of `src/authoring.ts`. */
 export interface Authoring {
+  readonly navigation3D?: readonly import("@takten/navigation/spatial/map").MapRecipe3D[];
   readonly registry: ComponentRegistry;
   readonly dataKinds?: readonly DataKind[];
   /** The events that clips may fire. */
@@ -53,10 +55,14 @@ export interface NamedByData {
   /** JSON Pointer. */
   readonly path: string;
   readonly asset: string;
-  readonly projectRelative?: true;
+  readonly projectFile?: DataAsset["projectFile"];
 }
 
 export interface CompiledDocuments {
+  readonly navigation3D?: Readonly<
+    Record<string, import("@takten/navigation/spatial/map").NavigationAsset3D>
+  >;
+  readonly fixedOccurrences3D?: ReadonlyMap<string, readonly FixedOccurrence3D[]>;
   readonly geometry3D?: Pick<GeometryAuthoring3D, "names" | "fingerprint">;
   /** By file, relative to the project. */
   readonly data: Readonly<Record<string, SceneData>>;
@@ -90,14 +96,14 @@ async function checkData(
     try {
       const data = parseData(kind, await readText(path), folder + path);
       if (kind.suffix === ".motion3d.json") motions?.set(folder + path, data as MotionDocument);
-      for (const { path: keys, asset, key, projectRelative } of kind.assets?.(data) ?? []) {
+      for (const { path: keys, asset, key, projectFile } of kind.assets?.(data) ?? []) {
         // A key is for when that file is used too, e.g. how long to fade from that clip.
         if (asset !== "" && !key) {
           named.push({
             file: folder + path,
             path: jsonPointer(keys),
             asset,
-            ...(projectRelative && { projectRelative }),
+            ...(projectFile && { projectFile }),
           });
         }
       }
@@ -150,7 +156,7 @@ export function compileSceneData(
 
 /** Runs in a bundle together with the project's `src/authoring.ts`, so both use one copy of the engine. */
 export async function compileDocuments(
-  { registry, dataKinds = [], animationEvents: events = [] }: Authoring,
+  { registry, dataKinds = [], animationEvents: events = [], navigation3D: recipes = [] }: Authoring,
   /** Every JSON and CSV file of the project. */
   project: TextFiles,
   assets: TextFiles,
@@ -188,10 +194,13 @@ export async function compileDocuments(
     },
   ]);
   const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
+  const fixed = new Map<string, readonly FixedOccurrence3D[]>();
   for (const file of files) {
     const { entities } = resolveDocument(documents, registry, file);
+    if (registry.geometry3D && documentKind(file) === "scene")
+      fixed.set(file, fixedOccurrences3D(entities, registry));
     validateModelDrivers(file, entities, compiled);
-    if (registry.geometry3D)
+    if (registry.geometry3D || registry.get("KinematicDrive2D"))
       validatePhysicsTracks(file, entities, compiled, namedByData, assets.folder);
   }
   const animations = new Map(
@@ -199,9 +208,12 @@ export async function compileDocuments(
       .sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([path, data]) => [path, JSON.stringify(data)]),
   );
+  const navigation3D = await compileNavigation3D(recipes, fixed);
   const catalog = registry.geometry3D;
   return {
     ...sceneData,
+    ...(navigation3D && { navigation3D }),
+    ...(fixed.size && { fixedOccurrences3D: fixed }),
     models,
     ...(catalog && { geometry3D: { names: catalog.names, fingerprint: catalog.fingerprint } }),
     animations,
@@ -222,10 +234,20 @@ export async function compileDocuments(
         documents,
         registry,
         animations: compiled,
+        ...(navigation3D && { navigation3D }),
         ...(extraContent.tables !== undefined && { tables: extraContent.tables }),
         ...(extraContent.messages !== undefined && { messages: extraContent.messages }),
         startScene,
         scene,
       }),
   };
+}
+
+async function compileNavigation3D(
+  recipes: NonNullable<Authoring["navigation3D"]>,
+  fixed: ReadonlyMap<string, readonly FixedOccurrence3D[]>,
+) {
+  if (!recipes.length) return;
+  const { bakeMaps3D } = await import("./navigation3d");
+  return bakeMaps3D(recipes, fixed);
 }

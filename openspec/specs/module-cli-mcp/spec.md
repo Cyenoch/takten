@@ -554,3 +554,31 @@ The installed CLI SHALL start the desktop launcher by default, forward explicit 
 
 - **WHEN** the caller supplies --web or --port
 - **THEN** the browser editor serves the given project or current directory without fetching desktop assets
+
+### Requirement: Inspectable collision plans
+
+CLI and MCP SHALL offer the editor's collision plan, dry run, acceptance and inspection against a named project snapshot. Reports SHALL identify source and recipe revision, selected geometry, physical fingerprint, affected uses, costs, limits and located errors. Large results SHALL have bounded pages tied to that snapshot.
+
+#### Scenario: Unsaved source and a competing edit
+
+- **WHEN** an attached client previews an unsaved voxel cut, another requests saved input and a third changes the placement before acceptance
+- **THEN** each preview matches its chosen revision, stale acceptance and continuation report the conflict, and no partial edit reaches the project
+
+#### Scenario: Find a bad proxy without downloading its mesh
+
+- **WHEN** a client asks why a large compound was rejected
+- **THEN** both tools return the same failing part, actual cost and applicable limit as the editor, with bounded output and a way to inspect individual parts
+
+### Requirement: Bounded spatial route evidence
+
+CLI and MCP SHALL expose the same revision-bound projection, path result, clearance and live agent evidence as the editor. Responses SHALL bound result size, identify continuation scope and distinguish authored map queries from the simulated step's state. Read-only requests SHALL preserve scheduler progress.
+
+#### Scenario: Investigate an unreachable upper floor
+
+- **WHEN** a client inspects both ends of a disconnected route and pages through the reachable portion after an edit
+- **THEN** the first response distinguishes partial progress from completion and identifies both surfaces, and the next page rejects the stale revision
+
+#### Scenario: Inspect the live queue
+
+- **WHEN** two clients inspect a paused agent during a deferred line-of-sight test
+- **THEN** both observe the same budget, last sample step and pending reason and the resumed simulation matches a run without inspection

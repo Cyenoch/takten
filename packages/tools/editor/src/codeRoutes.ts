@@ -114,12 +114,18 @@ const CreateBody = Schema.Struct({
 });
 
 const RenameBody = Schema.Struct({
+  connectionId: Schema.optionalKey(Schema.String),
   from: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
   to: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
 });
 
-const DeleteBody = Schema.Struct({
+const PathBody = Schema.Struct({
   path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+});
+
+const DeleteBody = Schema.Struct({
+  ...PathBody.fields,
+  connectionId: Schema.optionalKey(Schema.String),
 });
 
 const SearchBody = Schema.Struct({
@@ -306,6 +312,17 @@ export const mountCodeRoutes = ({
 
     const ownerOf = (file: string): string | undefined =>
       Option.isSome(buildOption) ? buildOption.value.ownerOf(file) : undefined;
+
+    const requireEditor = (connectionId: string | undefined) => {
+      const source = connectionId && session.editorSource(connectionId);
+      if (!source) {
+        throw new CommandError({
+          code: "NOT_ALLOWED",
+          message: "An active editor connection is required",
+        });
+      }
+      return source;
+    };
 
     const currentRoot = async () => (await runPromise(projectService.current)).root;
     const assetsFolderOf = (root: string): string =>
@@ -828,7 +845,7 @@ export const mountCodeRoutes = ({
       MAX_CODE_JSON_BODY_BYTES,
     );
 
-    yield* post("/_editor/code/rename", RenameBody, async ({ from, to }, root) =>
+    yield* post("/_editor/code/rename", RenameBody, async ({ from, to, connectionId }, root) =>
       withMutationLock(async () => {
         const fromSubtreeRes = validateSubtreeForWrite(root, from);
         if (Result.isFailure(fromSubtreeRes)) {
@@ -950,16 +967,16 @@ export const mountCodeRoutes = ({
           }
         }
 
-        const touchesManagedOrAssets =
-          fromSubtree.files.length > 0 &&
-          (fromSubtree.files.some(
-            (f) => session.documents.isDocument(f) || isWithinFolder(assetsFolder, f),
-          ) ||
-            mappedFiles.some(
-              (f) => session.documents.isDocument(f) || isWithinFolder(assetsFolder, f),
-            ));
+        const moved = async () => {
+          onTreeDelta?.({ added: [toPath], changed: [], removed: [fromPath] });
+          await lsp?.notify([
+            ...fromSubtree.files.map((file) => ({ file, kind: "deleted" as const })),
+            ...mappedFiles.map((file) => ({ file, kind: "created" as const })),
+          ]);
+          return Response.json({ from: fromPath, to: toPath });
+        };
 
-        if (touchesManagedOrAssets) {
+        const editorSource = () => {
           const allDirs = [
             ...fromSubtree.dirs,
             ...mappedDirs,
@@ -967,76 +984,56 @@ export const mountCodeRoutes = ({
             dirname(toPath),
           ].filter((d) => d !== ".");
           if (allDirs.some(hasDotSegment)) {
-            return Response.json(
-              {
-                error: "Cannot move managed documents or assets into or out of dot-directories",
-                code: "NOT_ALLOWED",
-              },
-              { status: 409 },
-            );
+            throw new CommandError({
+              message: "Cannot move managed documents or assets into or out of dot-directories",
+              code: "NOT_ALLOWED",
+            });
           }
-          try {
-            await session.documents.run(
-              "asset.rename",
-              { from: fromPath, to: toPath },
-              "user:code",
-            );
-          } catch (error) {
-            return errorResponseFromMutation(error);
-          }
-          onTreeDelta?.({ added: [toPath], changed: [], removed: [fromPath] });
-          await lsp?.notify([
-            ...fromSubtree.files.map((f) => ({ file: f, kind: "deleted" as const })),
-            ...fromSubtree.files.map((f) => ({
-              file: `${toPath}${f.slice(fromPath.length)}`,
-              kind: "created" as const,
-            })),
-          ]);
-          return Response.json({ from: fromPath, to: toPath });
-        }
+          return requireEditor(connectionId);
+        };
 
-        const moveOutcome = await session.documents.inSession(
-          ():
-            | { readonly ok: true; readonly result: RenameResult }
-            | { readonly ok: false; readonly status: 403 | 409; readonly message: string } => {
-            if (lstatSync(toRoot.absPath, { throwIfNoEntry: false }) !== undefined) {
-              return { ok: false, status: 409, message: `Already exists: ${toPath}` };
-            }
-            const parentRel = dirname(toPath);
-            const tracked = createTrackedParentDirs(
-              toRoot.realRoot,
-              parentRel === "." ? "" : parentRel,
-            );
-            if (!tracked.ok) {
-              return { ok: false, status: 403, message: tracked.message };
-            }
-            try {
-              const res = renameAtomicImpl(fromSubtree.root.absPath, toRoot.absPath, "new");
-              if (res.status !== "done") {
-                tracked.rollbackCreatedDirs();
-              }
-              return { ok: true, result: res };
-            } catch (cause) {
-              tracked.rollbackCreatedDirs();
-              throw cause;
-            }
-          },
-        );
-        if (!moveOutcome.ok) {
-          return new Response(moveOutcome.message, { status: moveOutcome.status });
+        const managedOrAsset = (file: string) =>
+          session.documents.isDocument(file) || isWithinFolder(assetsFolder, file);
+        const managed = fromSubtree.files.some(managedOrAsset) || mappedFiles.some(managedOrAsset);
+
+        const movePlain = (): RenameResult | Response => {
+          if (lstatSync(toRoot.absPath, { throwIfNoEntry: false }) !== undefined) {
+            return new Response(`Already exists: ${toPath}`, { status: 409 });
+          }
+          const parentRel = dirname(toPath);
+          const tracked = createTrackedParentDirs(
+            toRoot.realRoot,
+            parentRel === "." ? "" : parentRel,
+          );
+          if (!tracked.ok) return new Response(tracked.message, { status: 403 });
+          try {
+            const result = renameAtomicImpl(fromSubtree.root.absPath, toRoot.absPath, "new");
+            if (result.status !== "done") tracked.rollbackCreatedDirs();
+            return result;
+          } catch (cause) {
+            tracked.rollbackCreatedDirs();
+            throw cause;
+          }
+        };
+
+        let moveResult: RenameResult | Response | null;
+        try {
+          moveResult = fromSubtree.files.length
+            ? await session.documents.renameProjectPath(
+                fromPath,
+                toPath,
+                editorSource,
+                managed ? undefined : movePlain,
+              )
+            : await session.documents.inSession(movePlain);
+        } catch (error) {
+          return errorResponseFromMutation(error);
         }
-        const moveResult = moveOutcome.result;
+        if (moveResult === null) return moved();
+        if (moveResult instanceof Response) return moveResult;
         switch (moveResult.status) {
           case "done":
-            onTreeDelta?.({ added: [toPath], changed: [], removed: [fromPath] });
-            await lsp?.notify([
-              ...fromSubtree.files.map((f) => ({ file: f, kind: "deleted" as const })),
-              ...fromSubtree.files.map((f) => ({
-                file: `${toPath}${f.slice(fromPath.length)}`,
-                kind: "created" as const,
-              })),
-            ]);
-            return Response.json({ from: fromPath, to: toPath });
+            return moved();
           case "exists":
             return new Response(`Already exists: ${toPath}`, { status: 409 });
           case "refused": {
@@ -1064,7 +1061,7 @@ export const mountCodeRoutes = ({
       }),
     );
 
-    yield* post("/_editor/code/delete", DeleteBody, async ({ path }, root) =>
+    yield* post("/_editor/code/delete", DeleteBody, async ({ path, connectionId }, root) =>
       withMutationLock(async () => {
         const subtreeRes = validateSubtreeForWrite(root, path);
         if (Result.isFailure(subtreeRes)) {
@@ -1157,16 +1154,19 @@ export const mountCodeRoutes = ({
         }
 
         try {
+          const source = plainAssetFiles.length ? requireEditor(connectionId) : undefined;
           if (managedFiles.length > 0) {
             await session.documents.deleteManagedFiles(managedFiles);
           }
-          for (const assetFile of plainAssetFiles) {
-            const stagedTo = `${STAGED_FILES}/${crypto.randomUUID()}/${basename(assetFile)}`;
-            await session.documents.run(
-              "asset.delete",
-              { file: assetFile, to: stagedTo },
-              "user:code",
-            );
+          if (source) {
+            for (const assetFile of plainAssetFiles) {
+              const stagedTo = `${STAGED_FILES}/${crypto.randomUUID()}/${basename(assetFile)}`;
+              await session.documents.run(
+                "asset.delete",
+                { file: assetFile, to: stagedTo },
+                source,
+              );
+            }
           }
           await session.documents.inSession(() => {
             for (const plain of otherPlainFiles) {
@@ -1194,7 +1194,7 @@ export const mountCodeRoutes = ({
       }),
     );
 
-    yield* post("/_editor/code/rmdir", DeleteBody, async ({ path }, root) =>
+    yield* post("/_editor/code/rmdir", PathBody, async ({ path }, root) =>
       withMutationLock(async () => {
         const checkedRes = checkProjectPath(root, path, "write");
         if (Result.isFailure(checkedRes)) {

@@ -3,6 +3,7 @@ export {
   PathFollow,
   PathMarkerReached,
   followPath,
+  pathDrive2D,
   pathPlugin,
   type FollowOptions,
 } from "./follow";

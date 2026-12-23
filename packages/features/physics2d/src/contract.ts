@@ -202,6 +202,11 @@ export interface Physics2DApi {
 
 /** What `backend.create` returns: the API plus the step the plugin runs in the `physics` phase. */
 export interface Physics2DDevice extends Physics2DApi {
+  /** Velocity driven kinematics. Omit a limit when the solver has no such clamp. */
+  readonly kinematicLimits?: {
+    readonly metersPerSecond?: number;
+    readonly radiansPerStep?: number;
+  };
   /** Advances all bodies, writes `Transform2D` and `Velocity2D`, and emits the contact and sensor events. */
   step(dt: number): void;
 }

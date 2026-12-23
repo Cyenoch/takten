@@ -1,6 +1,7 @@
 import { defineBuiltinAuthoring, definePreset, migrateListCounts } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
+import { NavAgent3D } from "./spatial/agent";
 import { MAX_AREAS } from "./areas";
 import { MAX_LINES } from "./avoidance";
 import {
@@ -25,6 +26,87 @@ const layers = { names: "navigation", bits: true } as const;
 /** Only agents in flow mode read it. */
 const flowOnly = { onlyFor: { field: "mode", values: ["flow"] } } as const;
 const avoided = { advanced: true, onlyFor: { field: "avoid", values: [true] } } as const;
+
+export const spatialAuthoring = defineBuiltinAuthoring({
+  components: [
+    [
+      NavAgent3D,
+      {
+        title: { "zh-CN": "三维寻路角色", en: "3D navigation agent" },
+        fields: {
+          speed: { min: 0, unit: "m/s", title: { "zh-CN": "移动速度" } },
+          acceleration: { min: 0, unit: "m/s²", title: { "zh-CN": "加速度" } },
+          turnRate: { min: 0, unit: "rad/s", title: { "zh-CN": "转向速率" } },
+          stopDistance: { min: 0, unit: "m", title: { "zh-CN": "停止距离" } },
+          footOffset: { unit: "m", title: { "zh-CN": "脚底偏移" } },
+          drive: { title: { en: "Drive character motor", "zh-CN": "驱动角色运动" } },
+          partial: { title: { en: "Allow partial paths", "zh-CN": "允许部分路径" } },
+          priority: { title: { en: "Avoidance priority", "zh-CN": "避让优先级" } },
+          horizon: { min: 0, unit: "s", title: { en: "Time ahead", "zh-CN": "提前避让时间" } },
+          layers: { ...layers, title: { "zh-CN": "所在层", en: "Own layers" } },
+          mask: { ...layers, title: { "zh-CN": "避让的层", en: "Avoids" } },
+          status: {
+            ...state,
+            title: { "zh-CN": "寻路状态" },
+            enumTitles: {
+              idle: { "zh-CN": "空闲" },
+              pending: { "zh-CN": "等待寻路" },
+              walking: { "zh-CN": "行走中" },
+              traversing: { "zh-CN": "穿越链接中" },
+              arrived: { "zh-CN": "已抵达" },
+              partial: { "zh-CN": "仅部分可达" },
+              blocked: { "zh-CN": "受阻" },
+              unreachable: { "zh-CN": "无法到达" },
+              outside: { "zh-CN": "超出地图" },
+              ambiguous: { "zh-CN": "楼层不明确" },
+              invalid: { "zh-CN": "无效请求" },
+              capacity: { "zh-CN": "超出容量" },
+            },
+          },
+          resource: {
+            ...state,
+            title: { "zh-CN": "耗尽的资源", en: "Resource exhausted" },
+            enumTitles: {
+              corridor: { "zh-CN": "路径走廊" },
+              frontier: { "zh-CN": "待搜索节点" },
+              expansions: { "zh-CN": "扩展次数" },
+            },
+          },
+          goalX: { ...state, unit: "m", title: { "zh-CN": "目标位置 X", en: "Goal X" } },
+          goalY: { ...state, unit: "m", title: { "zh-CN": "目标位置 Y", en: "Goal Y" } },
+          goalZ: { ...state, unit: "m", title: { "zh-CN": "目标位置 Z", en: "Goal Z" } },
+          goalFloor: { ...state, title: { "zh-CN": "目标楼层", en: "Goal floor" } },
+          yieldTo: { ...state, title: { "zh-CN": "让行对象", en: "Yield to" } },
+          bayX: { ...state, unit: "m", title: { "zh-CN": "避让点 X", en: "Passing bay X" } },
+          bayZ: { ...state, unit: "m", title: { "zh-CN": "避让点 Z", en: "Passing bay Z" } },
+          wait: { ...state, title: { "zh-CN": "等待步数", en: "Wait steps" } },
+          generation: { ...state, title: { "zh-CN": "请求编号", en: "Request number" } },
+          motor: { ...state, title: { "zh-CN": "运动控制权编号", en: "Motor claim" } },
+          retries: { ...state, title: { "zh-CN": "重试次数", en: "Retries" } },
+          stalled: { ...state, title: { "zh-CN": "停滞步数", en: "Stalled steps" } },
+          remaining: {
+            ...state,
+            unit: "m",
+            title: { "zh-CN": "到拐点的距离", en: "Distance to corner" },
+          },
+          vx: { ...state, unit: "m/s", title: { "zh-CN": "期望速度 X", en: "Desired velocity X" } },
+          vz: { ...state, unit: "m/s", title: { "zh-CN": "期望速度 Z", en: "Desired velocity Z" } },
+          floor: { ...state, title: { "zh-CN": "当前楼层", en: "Current floor" } },
+          corner: { ...state, title: { "zh-CN": "当前拐点", en: "Current corner" } },
+          count: { ...state, title: { "zh-CN": "拐点数", en: "Corner count" } },
+          length: { ...state, title: { "zh-CN": "走廊多边形数", en: "Corridor polygon count" } },
+          incomplete: { ...state, title: { "zh-CN": "路径不完整", en: "Incomplete path" } },
+          cost: { ...state, title: { "zh-CN": "路径代价", en: "Path cost" } },
+          polygons: { ...state, title: { "zh-CN": "走廊多边形", en: "Corridor polygons" } },
+          xs: { ...state, unit: "m", title: { "zh-CN": "拐点坐标 X", en: "Corner X" } },
+          ys: { ...state, unit: "m", title: { "zh-CN": "拐点坐标 Y", en: "Corner Y" } },
+          zs: { ...state, unit: "m", title: { "zh-CN": "拐点坐标 Z", en: "Corner Z" } },
+          crossings: { ...state, title: { "zh-CN": "穿越链接", en: "Crossing links" } },
+        },
+      },
+    ],
+  ],
+});
 
 export const authoring = defineBuiltinAuthoring({
   components: [

@@ -7,7 +7,7 @@ import { readInput, type PointerReader } from "@takten/input";
 import { PointLight2D } from "@takten/light2d";
 import { detAtan2, detHypot, detSin } from "@takten/math";
 import { emitEffect } from "@takten/particles";
-import { CharacterController2D, Physics2D } from "@takten/physics2d";
+import { CharacterController2D, CharacterMotor2D, Physics2D } from "@takten/physics2d";
 import { ChildOf, Transform2D } from "@takten/transform";
 
 import { heroMotion, hitFoe, moveBody, towards } from "./combat";
@@ -74,8 +74,6 @@ export const heroPlugin: Plugin = {
       const hDashWait = hc.dashWait;
       const vc = world.columns(Vital);
       const vSafe = vc.safe;
-      const vPushX = vc.pushX;
-      const vPushY = vc.pushY;
       const cc = world.columns(CharacterController2D);
       const cVx = cc.vx;
       const cVy = cc.vy;
@@ -154,8 +152,8 @@ export const heroPlugin: Plugin = {
 
         // Velocity: a dash goes straight, a strike steps forward, and otherwise it follows the stick.
         const bodyRow = world.indexOf(hero, CharacterController2D);
-        let vx = cVx[bodyRow]! - vPushX[slot]!;
-        let vy = cVy[bodyRow]! - vPushY[slot]!;
+        let vx = cVx[bodyRow]!;
+        let vy = cVy[bodyRow]!;
         if (dash > 0) {
           vx = faceX * DASH_SPEED;
           vy = faceY * DASH_SPEED;
@@ -183,7 +181,11 @@ export const heroPlugin: Plugin = {
 
         const safe = vSafe[slot]!;
         if (safe > 0) vSafe[slot] = safe - 1;
-        motion.set(hero, "speed", Math.min(1, detHypot(vx, vy) / SPEED));
+        motion.set(
+          hero,
+          "speed",
+          Math.min(1, world.getField(hero, CharacterMotor2D, "gait") / SPEED),
+        );
         motion.set(hero, "fallen", run.stage === Stage.fallen);
       };
     });

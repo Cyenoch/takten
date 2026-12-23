@@ -3,7 +3,7 @@ import type { EntityId } from "@takten/ecs";
 import { assetsPlugin } from "@takten/assets";
 import { createApp } from "@takten/core";
 import { buildTestApp } from "@takten/core/testing";
-import { v2 } from "@takten/math";
+import { CharacterRoot, characterAnimationPlugin } from "./physics";
 import {
   BodyType,
   CharacterController2D,
@@ -11,11 +11,13 @@ import {
   RigidBody2D,
   Velocity2D,
   box,
-  moveAndSlide,
+  CharacterMotor2D,
+  driveMotor2D,
+  SurfaceVelocity2D,
   physics2dPlugin,
 } from "@takten/physics2d";
 import { box2dForTests } from "@takten/physics2d-box2d/testing";
-import { Transform2D, addTransform, transformPlugin } from "@takten/transform";
+import { ChildOf, Transform2D, addTransform, transformPlugin } from "@takten/transform";
 
 import { stateMachine } from "./documents";
 import {
@@ -28,7 +30,8 @@ import {
   machineParameters,
   play,
   playOneShot,
-  rootMotionOf,
+  seek,
+  stopAnimation,
 } from "./index";
 import { Glow, Hit, clip, machine, setup } from "./testing";
 
@@ -40,27 +43,16 @@ const lunge = clip({
   },
 });
 
-test("a character moves with its pose, through moveAndSlide, until a wall stops it", () => {
-  const way = v2.vec2();
+function planarActor() {
+  const steps: number[] = [];
   const app = buildTestApp(
     createApp({ stepRate: 60, rollback: true, deterministic: true, maxEntities: 64 })
       .use(transformPlugin)
       .use(assetsPlugin)
-      .use(physics2dPlugin({ backend: box2dForTests() }))
+      .use(physics2dPlugin({ motors: true, backend: box2dForTests() }))
       .use({ name: "glow", build: (b) => void b.component(Glow) })
       .use(animationPlugin())
-      .use({
-        name: "controller",
-        build: (b) =>
-          void b.system("update", "controller", (a) => () => {
-            rootMotionOf(a.world, hero, way);
-            a.world.set(hero, CharacterController2D, {
-              vx: way.x / a.stepDt,
-              vy: way.y / a.stepDt,
-            });
-            moveAndSlide(a, hero);
-          }),
-      }),
+      .use(characterAnimationPlugin((_app, _actor, motion) => steps.push(motion.step))),
   );
   const { world } = app;
   const hero = world.spawn();
@@ -70,8 +62,55 @@ test("a character moves with its pose, through moveAndSlide, until a wall stops 
   world.add(hero, RigidBody2D, { type: BodyType.Kinematic });
   world.add(hero, Velocity2D);
   world.add(hero, CharacterController2D, { upX: 0, upY: 0, skin: 0.5 });
+  world.add(hero, CharacterMotor2D);
+  world.add(hero, CharacterRoot, { space: "planar" });
   world.add(hero, RootMotion2D);
   world.add(hero, AnimationPlayer, { clip: app.get(Animations).defineClip("lunge", lunge) });
+  return { app, world, hero, steps };
+}
+
+test("replacePlanar owns a stationary stride and releases input on stopAnimation", () => {
+  const { app, world, hero } = planarActor();
+  world.set(hero, CharacterRoot, { blend: "replacePlanar" });
+  const still = clip({ tracks: { "Transform2D.x": { keys: { 0: 0, 1: 0 } } } });
+  play(app, hero, app.get(Animations).defineClip("still", still));
+  const generation = world.getField(hero, CharacterMotor2D, "generation");
+  const walk = () => {
+    driveMotor2D(world, hero, generation, { x: 60, y: 0 });
+    app.step();
+    return world.getField(hero, Transform2D, "x");
+  };
+  expect(walk()).toBeCloseTo(0);
+  expect(walk()).toBeCloseTo(0);
+  const playing = world.snapshot();
+  stopAnimation(app, hero);
+  expect(walk()).toBeCloseTo(1);
+  world.restore(playing);
+  world.set(hero, AnimationPlayer, { speed: 60 });
+  expect(walk()).toBeCloseTo(0);
+  expect(walk()).toBeCloseTo(1);
+});
+
+test("gait skips a remounted motor until it commits a result, including after restore", () => {
+  const { app, world, hero, steps } = planarActor();
+  app.stepN(3);
+  expect(steps).toEqual([1, 2]);
+  world.remove(hero, CharacterMotor2D);
+  world.add(hero, CharacterMotor2D);
+  const snapshot = world.snapshot();
+  const resume = () => {
+    steps.length = 0;
+    app.stepN(2);
+    expect(steps).toEqual([4]);
+    return world.stateHash();
+  };
+  const hash = resume();
+  world.restore(snapshot);
+  expect(resume()).toBe(hash);
+});
+
+test("an extracted step reaches the motor before collision and pose sampling", () => {
+  const { app, world, hero } = planarActor();
   const wall = world.spawn();
   addTransform(world, wall, { x: 100 });
   world.add(wall, Collider2D, box(10, 100));
@@ -257,4 +296,64 @@ test("a character that the game destroys in `update` sends nothing any more", ()
   app.onStepEvent(Hit, (ev) => void sent.push(ev.entity));
   step(() => world.commands.destroy(hero));
   expect([world.isAlive(hero), sent]).toEqual([false, []]);
+});
+
+test("a rotated and scaled root spends its lunge on a belt and never moves on seek", () => {
+  const samples: number[] = [];
+  const app = buildTestApp(
+    createApp({ maxEntities: 32, rollback: true, deterministic: true })
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use({ name: "glow", build: (b) => void b.component(Glow) })
+      .use(animationPlugin())
+      .use(characterAnimationPlugin((_app, _actor, motion) => samples.push(motion.gait)))
+      .use(physics2dPlugin({ motors: true, backend: box2dForTests() })),
+  );
+  const { world } = app;
+  const body = world.spawn();
+  addTransform(world, body, { y: -5.5, rotation: Math.PI / 2 });
+  world.add(body, RigidBody2D, { type: BodyType.Kinematic });
+  world.add(body, Velocity2D);
+  world.add(body, Collider2D, box(5, 5));
+  world.add(body, CharacterController2D);
+  world.add(body, CharacterMotor2D);
+  const actor = world.spawn();
+  world.relate(actor, ChildOf, body);
+  addTransform(world, actor, { rotation: Math.PI / 2, scaleX: 2, scaleY: 2 });
+  world.add(actor, Glow);
+  world.add(actor, RootMotion2D);
+  world.add(actor, CharacterRoot, { space: "planar" });
+  world.add(actor, AnimationPlayer, { clip: app.get(Animations).defineClip("strike", lunge) });
+  const belt = world.spawn();
+  addTransform(world, belt, { y: 5 });
+  world.add(belt, Collider2D, box(100, 5));
+  world.add(belt, SurfaceVelocity2D, { vx: -60 });
+  const wall = world.spawn();
+  addTransform(world, wall, { x: -17.5, y: -10 });
+  world.add(wall, Collider2D, box(1, 20));
+  app.stepN(2);
+  expect(world.get(body, CharacterMotor2D).rootX).toBeCloseTo(-8);
+  expect(world.get(body, CharacterMotor2D).beltX).toBeCloseTo(-1);
+  expect(world.get(body, CharacterMotor2D).gait).toBeCloseTo(480);
+  const snapshot = world.snapshot();
+  const run = () => {
+    app.step();
+    expect(samples.at(-1)).toBeCloseTo(480);
+    expect(world.get(body, CharacterMotor2D).gait).toBeCloseTo(60);
+    app.step();
+    expect(world.get(body, CharacterMotor2D).gait).toBeCloseTo(0);
+    world.destroyImmediate(wall);
+    const beforeSeek = world.get(body, Transform2D);
+    world.set(actor, AnimationPlayer, { playing: false });
+    seek(app, actor, 0.5, { sampleNow: true });
+    expect(world.get(body, Transform2D)).toEqual(beforeSeek);
+    app.step();
+    expect(samples.at(-1)).toBeCloseTo(0);
+    expect(world.get(body, CharacterMotor2D).rootX).toBeCloseTo(0);
+    expect(world.get(body, CharacterMotor2D).achievedX).toBeCloseTo(-1);
+    return world.stateHash();
+  };
+  const hash = run();
+  world.restore(snapshot);
+  expect(run()).toBe(hash);
 });

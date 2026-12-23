@@ -21,6 +21,14 @@
     "./debug": {
       "types": "./src/debug.ts",
       "default": "./src/debug.ts"
+    },
+    "./spatial": {
+      "types": "./src/spatial/index.ts",
+      "default": "./src/spatial/index.ts"
+    },
+    "./spatial/map": {
+      "types": "./src/spatial/map.ts",
+      "default": "./src/spatial/map.ts"
     }
   },
   "dependencies": {
@@ -32,7 +40,10 @@
     "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",
     "@takten/transform": "workspace:*",
-    "effect": "4.2.0"
+    "effect": "4.2.0",
+    "@takten/physics3d": "workspace:*",
+    "navcat": "0.4.1",
+    "mathcat": "0.0.12"
   },
   "devDependencies": {
     "@takten/physics2d-box2d": "workspace:*"

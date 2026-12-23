@@ -2,6 +2,7 @@ import { defineRawResource, entitySlot, type World, type EntityId } from "@takte
 import type { Vec3, Pose3D } from "@takten/math";
 import {
   CharacterController3D,
+  CharacterMotor3D,
   RigidBody3D,
   validateRigidPose3D,
   type QueryPose3D,
@@ -34,7 +35,7 @@ export interface Load {
 }
 
 export class Input {
-  velocity = zero;
+  velocity?: Vec3;
   displacement = zero;
   jump = false;
   target?: Pose3D;
@@ -74,6 +75,18 @@ export function validateRequests(bytes: Uint8Array, max: number) {
   return { publish() {}, discard() {} };
 }
 
+function validateTarget(world: World, id: EntityId) {
+  if (world.has(id, CharacterController3D))
+    throw new Error(`[physics3d] ${id} target conflicts with CharacterController3D`);
+}
+
+export function validateDirectMove(world: World, id: EntityId) {
+  if (world.has(id, CharacterMotor3D))
+    throw new Error(
+      `[physics3d] ${id} direct move conflicts with CharacterMotor3D owner ${world.getField(id, CharacterMotor3D, "owner")}`,
+    );
+}
+
 export function submit(
   world: World,
   id: EntityId,
@@ -83,11 +96,11 @@ export function submit(
 ) {
   if (!world.has(id, RigidBody3D)) throw new Error(`[physics3d] ${id} missing RigidBody3D`);
   const kind = world.getField(id, RigidBody3D, "type");
-  const controller = world.has(id, CharacterController3D);
+  if (action === Action.Target) validateTarget(world, id);
   if (
     (action < Action.Wake && kind !== "dynamic") ||
-    (action === Action.Target && (kind !== "kinematic" || controller)) ||
-    (action >= Action.Move && !controller)
+    (action === Action.Target && kind !== "kinematic") ||
+    (action >= Action.Move && !world.has(id, CharacterController3D))
   ) {
     throw new Error(`[physics3d] ${id} invalid ${Action[action]} request for ${kind} body`);
   }
@@ -105,7 +118,7 @@ export function submit(
   for (let i = 0; i < fields.length; i++) view.setFloat64(8 + i * 8, fields[i]!, true);
 }
 
-export function inputs(world: World) {
+export function inputs(world: World, motorsEnabled: boolean) {
   const bytes = world.rawResource(requests);
   const result = new Map<EntityId, Input>();
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
@@ -120,6 +133,7 @@ export function inputs(world: World) {
     switch (action) {
       case Action.Move:
       case Action.Jump:
+        if (motorsEnabled) validateDirectMove(world, id);
         input.velocity = value;
         input.jump = action === Action.Jump;
         break;
@@ -141,8 +155,10 @@ export function inputs(world: World) {
           scaleY: 1,
           scaleZ: 1,
         };
-        if (action === Action.Target) input.target = pose;
-        else input.teleport = { pose, clear: action === Action.Clear };
+        if (action === Action.Target) {
+          validateTarget(world, id);
+          input.target = pose;
+        } else input.teleport = { pose, clear: action === Action.Clear };
         break;
       }
       case Action.PointImpulse:

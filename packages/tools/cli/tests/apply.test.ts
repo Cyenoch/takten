@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadAuthoring } from "@takten/build";
 import { EditSession } from "@takten/commands";
 import { parseDocument, serializeDocument, type SourceDocument } from "@takten/scene";
 
-import { refuseImport } from "../../media/tests/refusedImport";
+import { drawing, refuseImport } from "../../media/tests/refusedImport";
 
 import { cliIn, configure, connectAgent, createLamp, openTestTools, SCENE } from "./testbed";
 
@@ -151,6 +151,185 @@ export const commands = [createWfcRules];
     expect([code, stdout]).toEqual([1, ""]);
     expect(stderr).toContain(file);
     expect(await Bun.file(join(project, file)).text()).toBe(broken);
+  });
+
+  test.each([
+    ["CLI", "art"],
+    ["MCP", "art"],
+    ["CLI", ".art"],
+    ["MCP", ".art"],
+  ] as const)(
+    "offline %s dry run preserves imported clips and pictures from %s",
+    async (channel, from) => {
+      const project = await newProject(`preview-${channel.toLowerCase()}-${from}`);
+      const config = from === "art" ? undefined : { from };
+      await configure(project, { plugins: [{ use: "@takten/media/aseprite", config }] });
+      const source = join(project, from, "hero.aseprite");
+      await Bun.write(source, drawing(50, 100));
+      await succeed("types", project);
+      const folder = join(project, "assets/hero.aseprite");
+      const clip = Bun.file(join(folder, "run.clip.json"));
+      const picture = join(folder, "run/1.png");
+      const before = await clip.text();
+      const bytes = await Bun.file(picture).bytes();
+      await Bun.write(source, drawing(150));
+      const commands = [createLamp("preview")];
+      if (channel === "CLI") {
+        const file = join(temp, "preview.json");
+        await Bun.write(file, JSON.stringify({ commands }));
+        await succeed("apply", file, project, "--dry-run");
+      } else {
+        const { client, call } = await connectAgent(project);
+        try {
+          const result = await call("edit", { commands, dryRun: true });
+          expect(result.failed, result.text).toBeFalse();
+        } finally {
+          await client.close();
+        }
+      }
+      expect(await clip.text()).toBe(before);
+      expect(await Bun.file(picture).bytes()).toEqual(bytes);
+      expect(await entities(project)).toEqual(["player"]);
+      await succeed("types", project);
+      expect(await clip.text()).not.toBe(before);
+      expect(await Bun.file(picture).exists()).toBeFalse();
+    },
+  );
+
+  test("offline edits distinguish an empty source folder from a missing one", async () => {
+    const project = await newProject("preview-empty");
+    const from = ".sources/art";
+    await configure(project, { plugins: [{ use: "@takten/media/aseprite", config: { from } }] });
+    // On case-insensitive volumes the second mkdir leaves the original spelling in place.
+    await mkdir(join(project, ".Sources/Art"), { recursive: true });
+    await mkdir(join(project, from), { recursive: true });
+    const { client, call } = await connectAgent(project);
+    try {
+      const edit = () => call("edit", { commands: [createLamp("preview")], dryRun: true });
+      const empty = await edit();
+      expect(empty.failed, empty.text).toBeFalse();
+      await Bun.write(join(project, from, "dist/broken.aseprite"), "invalid");
+      const broken = await edit();
+      expect(broken.failed).toBeTrue();
+      expect(broken.text).toContain("dist/broken.aseprite");
+      await rm(join(project, from), { recursive: true });
+      const missing = await edit();
+      expect(missing.failed).toBeTrue();
+      expect(missing.text).toContain(".sources/art does not exist");
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("planar inspection measures a saved mask even when the next import removes its frame", async () => {
+    const project = await newProject("preview-mask");
+    await configure(project, {
+      plugins: [{ use: "@takten/media/aseprite" }, { use: "@takten/media/collision" }],
+    });
+    const art = join(project, "art/hero.aseprite");
+    await Bun.write(art, drawing(50, 100));
+    await succeed("types", project);
+    const source = "assets/hero.aseprite/run/1.png";
+    const file = "frame.collision.json";
+    await Bun.write(
+      join(project, file),
+      JSON.stringify({
+        name: "frame",
+        kind: "mask",
+        source,
+        threshold: 0,
+        pivot: [2, 2],
+        unitsPerPixel: 1,
+        limits: { vertices: 3 },
+      }),
+    );
+    await Bun.write(art, drawing(50));
+    const { client, json } = await connectAgent(project);
+    try {
+      expect(await json("collision.inspect", { file })).toMatchObject({
+        asset: source,
+        area: 16,
+        totals: { vertices: 4 },
+        issues: [file + ": frame vertices: 4 exceeds limit 3"],
+      });
+      expect(await Bun.file(join(project, source)).exists()).toBeTrue();
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("offline CLI and MCP report all over-budget parts while publication rejects the bake", async () => {
+    const project = await newProject("preview-budget");
+    await configure(project, { plugins: [{ use: "@takten/media/collision" }] });
+    const file = "head.collision.json";
+    const source = "head.voxel";
+    await Bun.write(
+      join(project, source),
+      Bun.file(new URL("../../../../examples/spatial/assets/head.voxel", import.meta.url)),
+    );
+    const recipe = { source, name: "head", kind: "decompose", requestedParts: 4 };
+    await Bun.write(join(project, file), JSON.stringify({ source, name: "head", kind: "hull" }));
+    await succeed("types", project);
+    const published = Bun.file(join(project, ".takten/collision.ts"));
+    const before = await published.text();
+    const cache = join(project, ".takten/cache/media");
+    const cached = await readdir(cache);
+    await Bun.write(join(project, file), JSON.stringify({ ...recipe, limits: { parts: 4 } }));
+    const request = join(temp, "budget.json");
+    await Bun.write(request, JSON.stringify({ file }));
+    const preview = await engine("collision", "preview", request, project, "--json");
+    expect(preview.code, preview.stdout + preview.stderr).toBe(0);
+    const { result } = JSON.parse(preview.stdout);
+    const issue = file + ": head parts: 7 exceeds limit 4";
+    expect(result).toMatchObject({
+      totals: { parts: 7 },
+      limits: { parts: 4 },
+      issues: [issue],
+      changes: 0,
+    });
+    expect(result.items).toHaveLength(7);
+    const { client, json, call } = await connectAgent(project);
+    try {
+      expect(await json("collision.inspect", { file })).toEqual(result);
+      const accept = await call("collision.accept", {
+        file,
+        expectedRevision: result.revision,
+        expectedCandidateHash: result.candidateHash,
+      });
+      expect(accept.failed).toBeTrue();
+      expect(accept.text).toContain(issue);
+    } finally {
+      await client.close();
+    }
+    expect(await readdir(cache)).toEqual(cached);
+    const types = await engine("types", project);
+    expect(types.code).toBe(1);
+    expect(types.stderr).toContain(issue);
+    expect(await published.text()).toBe(before);
+  });
+
+  test("offline CLI and MCP edits resolve collision imports before a project has a published catalog", async () => {
+    const project = await newProject("apply-collision");
+    await rm(join(project, ".takten"), { recursive: true });
+    await configure(project, { plugins: [{ use: "@takten/media/collision" }] });
+    const file = join(project, "src/authoring.ts");
+    await Bun.write(
+      file,
+      `import { baked } from "@project/collision";
+if (baked.length) throw new Error("unexpected geometry");
+${await Bun.file(file).text()}`,
+    );
+    const result = await apply(project, [createLamp("fromCli")]);
+    expect(result.code, result.stderr).toBe(0);
+    const { client, call } = await connectAgent(project);
+    try {
+      const edit = await call("edit", { commands: [createLamp("fromMcp")] });
+      expect(edit.failed, edit.text).toBeFalse();
+      expect(await entities(project)).toEqual(["fromCli", "fromMcp", "player"]);
+      expect(await Bun.file(join(project, ".takten/collision.ts")).exists()).toBeFalse();
+    } finally {
+      await client.close();
+    }
   });
 
   test("takes the project's own commands, whose schemas need no install", async () => {

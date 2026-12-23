@@ -1,6 +1,10 @@
+import { readFileSync, realpathSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
 import { DocumentError, documentKind, type SceneData } from "@takten/scene";
 import {
+  acquireLeaseScoped,
   definePlugin,
   documentProblem,
   formatProblem,
@@ -10,8 +14,11 @@ import {
   ProblemError,
   problemsOf,
   ProjectServiceKey,
+  removeUnchanged,
+  replaceFile,
   resolveContainedServerEntry,
   ScopedRegistry,
+  sha256Hex,
   writeIfChanged,
   type DuplicateRegistrationError,
   type FileChange,
@@ -84,15 +91,12 @@ import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
 import { compileProjectShaders, isManagedShaderFile, type CompiledProjectShaders } from "./shaders";
 import { resolveCodeSubpackages } from "./subpackages";
+import { compileProjectTables, finalizeProjectTablesAssets } from "./tables";
 import {
-  compileProjectTables,
-  finalizeProjectTablesAssets,
-  type CompiledProjectTables,
-} from "./tables";
-import {
-  ALL_FRESHNESS_GROUPS,
   freshnessGroupsForTargets,
   writeTypesManifest,
+  type BakeInputs,
+  bakeInputsCurrent,
 } from "./typesFreshness";
 import { hashWasm, wasmBlobs } from "./wasmImports";
 import { mergeBundleImports, packageWeb, type PackagedCode } from "./web";
@@ -151,6 +155,10 @@ export type BuildCheck = (
 
 export interface ModuleContext {
   readonly target: Target | "dev";
+  /** Authoring can inspect over-budget candidates and repair stale placements before publication. */
+  readonly authoringOnly?: boolean;
+  /** Record the exact project bytes used for an offline bake, including warm cache hits. */
+  readonly recordBakeInput?: (file: string, bytes: Uint8Array) => void;
   readonly i18n?: CompiledProjectI18n;
 }
 
@@ -165,6 +173,8 @@ export interface GeneratedModule {
 export interface ImportStepOptions {
   /** Which project input categories invalidate this import step during incremental type sync. */
   readonly inputs?: readonly GeneratorInput[];
+  /** Project folders read by the importer, including any previously generated documents it merges. */
+  readonly inputDirectories?: (project: Project) => readonly string[];
 }
 
 /** Report completed changes using absolute paths and the exact bytes written by the importer. */
@@ -175,6 +185,7 @@ export type RecordImport = (
 ) => void;
 
 type ImportStep = (project: Project, record?: RecordImport) => Promise<void>;
+type ImportMode = "project" | "isolated";
 
 export interface TypeChangeInput {
   readonly paths: ReadonlySet<string>;
@@ -402,18 +413,11 @@ export interface BuildServiceShape {
     file: GeneratedFile,
     owner?: string,
   ) => Effect.Effect<void, DuplicateRegistrationError, Scope.Scope>;
-  /** Two-batch module generation (isolated from active release `stage()` builds). */
+  /** Generate candidate modules. Use isolated imports for session reads to keep writes and caches private. */
   readonly generateModules: (
     onRefused?: OnRefused,
-    record?: RecordChange,
-    target?: Target | "dev",
-  ) => Effect.Effect<
-    {
-      readonly i18n: CompiledProjectI18n | undefined;
-      readonly tables: CompiledProjectTables | undefined;
-    },
-    unknown
-  >;
+    mode?: ImportMode,
+  ) => Effect.Effect<ReadonlyMap<string, string>, unknown>;
   /** Routes a watcher batch to only the `.takten/` generator targets whose declared inputs changed. */
   readonly typeTargetsFor: (
     input: TypeChangeInput & { readonly project?: Project },
@@ -429,7 +433,10 @@ export interface BuildServiceShape {
     onRefused?: OnRefused,
     targets?: ReadonlySet<TypeGenTarget>,
     onWritten?: RecordChange,
-    onDocumentProblems?: OnRefused,
+    onDocumentProblems?: (
+      problems: readonly Problem[],
+      repairModules: ReadonlyMap<string, string>,
+    ) => void,
   ) => Effect.Effect<readonly FileChange[], unknown>;
   /** Keep a dev page's resources private until its code and startup assets have built. */
   readonly prepareDev: () => Effect.Effect<
@@ -471,6 +478,46 @@ export class BuildServiceKey extends Context.Service<BuildServiceKey, BuildServi
   "@takten/build/BuildService",
 ) {}
 
+// A project clean can remove all of .takten while a writer is still running.
+// Keep the lease and its replaceable owner token outside that directory.
+const publicationDir = (project: Project) =>
+  join(homedir(), ".cache", "takten", "types", sha256Hex(realpathSync(project.root)));
+
+const withPublication = Effect.fn("Build.withPublication")(function* <A>(
+  project: Project,
+  work: Effect.Effect<A, unknown>,
+) {
+  const dir = publicationDir(project);
+  yield* Effect.tryPromise({ try: () => mkdir(dir, { recursive: true }), catch: (cause) => cause });
+  yield* acquireLeaseScoped(join(dir, "publish.lock"));
+  return yield* Effect.uninterruptible(work);
+}, Effect.scoped);
+
+interface Generation {
+  readonly ownsDisk: () => boolean;
+  readonly inputs: BakeInputs;
+  readonly record: (file: string, bytes: Uint8Array) => void;
+}
+
+const publishCurrent = (
+  project: Project,
+  generation: Generation | undefined,
+  write: Effect.Effect<void, unknown>,
+  documents?: GeneratedDocuments,
+) =>
+  withPublication(
+    project,
+    Effect.suspend(() => {
+      if (
+        generation &&
+        (!generation.ownsDisk() ||
+          (documents && !bakeInputsCurrent(project, generation.inputs, documents)))
+      )
+        return Effect.void;
+      return write;
+    }),
+  );
+
 const createBuildService = (
   projectService: ProjectServiceShape,
   assetsService: AssetsServiceShape,
@@ -479,13 +526,9 @@ const createBuildService = (
   Effect.gen(function* () {
     const checks = new ScopedRegistry<string, BuildCheck>("build check");
     const modules = new ScopedRegistry<string, GeneratedModule>("generated module");
-    const imports = new ScopedRegistry<
-      string,
-      {
-        readonly run: ImportStep;
-        readonly inputs: readonly GeneratorInput[];
-      }
-    >("import");
+    const imports = new ScopedRegistry<string, ImportStepOptions & { readonly run: ImportStep }>(
+      "import",
+    );
     const owners = new ScopedRegistry<
       string,
       (file: string, project?: Project) => OwnedFileInfo | string | undefined
@@ -500,12 +543,37 @@ const createBuildService = (
     const files = new GeneratedFiles(fs);
     let compiledScenesAndAnimations: ReadonlyMap<string, string> = new Map();
     let compiledModels: GeneratedDocuments["models"] | undefined;
-    // A started generation supersedes all older publications, even if it later fails.
-    let documentsGeneration = 0;
-    let modulesGeneration = 0;
     let compiledDataPayloads: ReadonlyMap<string, string> = new Map();
     let lastManagedTables: ReadonlySet<string> = new Set();
     let lastProject: Project | undefined;
+
+    // Another CLI can supersede disk writes, but it cannot replace this service's page resources.
+    let latest: Generation | undefined;
+    const beginGeneration = (project: Project) =>
+      withPublication(
+        project,
+        Effect.tryPromise({
+          try: async (): Promise<Generation> => {
+            const path = join(publicationDir(project), "generation");
+            const id = crypto.randomUUID();
+            await replaceFile(path, id);
+            const inputs: BakeInputs = new Map();
+            latest = {
+              ownsDisk: () => readFileSync(path, "utf8") === id,
+              inputs,
+              record(file, bytes) {
+                const hash = sha256Hex(bytes);
+                const previous = inputs.get(file);
+                if (previous !== undefined && previous !== hash)
+                  throw new Error(`[build] ${file} changed during baking`);
+                inputs.set(file, hash);
+              },
+            };
+            return latest;
+          },
+          catch: (cause) => cause,
+        }),
+      );
 
     const currentProject = (): Effect.Effect<Project, ProjectNotOpenError> =>
       projectService.current.pipe(
@@ -602,20 +670,6 @@ const createBuildService = (
           }),
       );
 
-    const withShared = async <T>(fn: () => Promise<T>): Promise<T> => {
-      if (exclusiveActive || exclusiveWaiters.length > 0) {
-        await new Promise<void>((resolveWait) => sharedWaiters.push(resolveWait));
-      } else {
-        activeShared++;
-      }
-      try {
-        return await fn();
-      } finally {
-        activeShared--;
-        drainLockWaiters();
-      }
-    };
-
     const withExclusive = async <T>(fn: () => Promise<T>): Promise<T> => {
       if (exclusiveActive || activeShared > 0) {
         await new Promise<void>((resolveWait) => exclusiveWaiters.push(resolveWait));
@@ -632,6 +686,7 @@ const createBuildService = (
 
     const runImports = (
       project: Project,
+      mode: ImportMode,
       onRefused: OnRefused | undefined,
       recordImport?: RecordImport,
     ): Promise<void> => {
@@ -645,121 +700,186 @@ const createBuildService = (
           }
         }
         // Files have fractions of a millisecond.
-        importedAt = Date.now() + 1;
+        if (mode === "project") importedAt = Date.now() + 1;
       };
       const done = importing.then(run, run);
       importing = done;
       return done;
     };
 
-    const generateModulesUnlocked = async (
+    const compileBaseModules = async (
       project: Project,
+      target: Target | "dev",
       onRefused?: OnRefused,
-      record: RecordChange = () => {},
-      target: Target | "dev" = "dev",
       recordImport?: RecordImport,
-    ): Promise<{
-      readonly i18n: CompiledProjectI18n | undefined;
-      readonly tables: CompiledProjectTables | undefined;
-      readonly modules: ReadonlyMap<string, string>;
-      readonly compiledData: ReadonlyMap<string, string>;
-      readonly compiledShaders: CompiledProjectShaders | undefined;
-    }> => {
-      const writeToDisk = target === "dev";
+      mode: ImportMode = "project",
+    ) => {
       const modMap = new Map<string, string>();
       const compiledData = new Map<string, string>();
-
-      // Batch 1: i18n first (provides frozen messageContracts to tables), then tables (asset existence checked post-import).
       const i18n = await compileProjectI18n(project, target);
       if (i18n) {
         modMap.set("messages", i18n.messagesTs);
-        if (writeToDisk) {
-          const outcome = await writeIfChanged(
-            join(project.root, ".takten/messages.ts"),
-            i18n.messagesTs,
-          );
-          if (outcome !== "unchanged") record({ file: ".takten/messages.ts", kind: outcome });
-        }
         for (const [path, text] of i18n.compiledLocales) compiledData.set(path, text);
       }
 
-      const preImportAssets = Object.fromEntries(assetsService.kinds(project, onRefused));
+      const contracts = i18n !== undefined ? { messageContracts: i18n.contract } : {};
       let tables = await compileProjectTables(project, {
-        ...(i18n !== undefined && { messageContracts: i18n.contract }),
-        assetPathsByKind: preImportAssets,
+        ...contracts,
+        assetPathsByKind: Object.fromEntries(assetsService.kinds(project, onRefused)),
         validateAssets: false,
       });
+      await runImports(project, mode, onRefused, recordImport);
       if (tables) {
-        lastManagedTables = new Set(tables.managedFiles);
-        modMap.set("tables", tables.tablesTs);
-        modMap.set("tables.data", tables.tablesDataTs);
-        if (writeToDisk) {
-          const tablesOutcome = await writeIfChanged(
-            join(project.root, ".takten/tables.ts"),
-            tables.tablesTs,
-          );
-          if (tablesOutcome !== "unchanged") {
-            record({ file: ".takten/tables.ts", kind: tablesOutcome });
-          }
-          const dataOutcome = await writeIfChanged(
-            join(project.root, ".takten/tables.data.ts"),
-            tables.tablesDataTs,
-          );
-          if (dataOutcome !== "unchanged") {
-            record({ file: ".takten/tables.data.ts", kind: dataOutcome });
-          }
-        }
-        for (const [path, text] of tables.compiledSubpackages) compiledData.set(path, text);
-      } else {
-        lastManagedTables = new Set();
-      }
-
-      // Run plugin imports before validating table `col.asset` references and generating Batch-2 modules.
-      await runImports(project, onRefused, recordImport);
-
-      if (tables) {
-        const postImportAssets = Object.fromEntries(
-          assetsService.kinds(project, onRefused === undefined ? undefined : () => {}),
-        );
         tables = finalizeProjectTablesAssets(project, tables, {
-          ...(i18n !== undefined && { messageContracts: i18n.contract }),
-          assetPathsByKind: postImportAssets,
+          ...contracts,
+          assetPathsByKind: Object.fromEntries(
+            assetsService.kinds(project, onRefused === undefined ? undefined : () => {}),
+          ),
         });
         modMap.set("tables", tables.tablesTs);
         modMap.set("tables.data", tables.tablesDataTs);
-        if (writeToDisk) {
-          const tablesOutcome = await writeIfChanged(
-            join(project.root, ".takten/tables.ts"),
-            tables.tablesTs,
-          );
-          if (tablesOutcome !== "unchanged") {
-            record({ file: ".takten/tables.ts", kind: tablesOutcome });
-          }
-          const dataOutcome = await writeIfChanged(
-            join(project.root, ".takten/tables.data.ts"),
-            tables.tablesDataTs,
-          );
-          if (dataOutcome !== "unchanged") {
-            record({ file: ".takten/tables.data.ts", kind: dataOutcome });
-          }
-        }
         for (const [path, text] of tables.compiledSubpackages) compiledData.set(path, text);
       }
+      return { i18n, tables, modules: modMap, compiledData };
+    };
 
-      // Batch 2: derived modules (e.g. `@project/characters`), reusing Batch-1 target-resolved i18n.
-      const moduleContext: ModuleContext = { target, ...(i18n !== undefined && { i18n }) };
+    const deriveModules = async (
+      project: Project,
+      target: Target | "dev",
+      base: Awaited<ReturnType<typeof compileBaseModules>>,
+      authoringOnly = false,
+      generation?: Generation,
+    ) => {
+      const moduleContext: ModuleContext = {
+        target,
+        authoringOnly,
+        ...(generation && { recordBakeInput: generation.record }),
+        ...(base.i18n !== undefined && { i18n: base.i18n }),
+      };
       for (const [name, { source }] of modules.entries()) {
-        modMap.set(name, await source(project, moduleContext));
+        base.modules.set(name, await source(project, moduleContext));
       }
       const compiledShaders = compileProjectShaders(project);
       if (compiledShaders !== undefined) {
-        modMap.set("shaders.gen", compiledShaders.code);
+        base.modules.set("shaders.gen", compiledShaders.code);
       }
-      if (writeToDisk) {
-        await writeModules(project, modMap, record);
-      }
-      return { i18n, tables, modules: modMap, compiledData, compiledShaders };
+      return { ...base, compiledShaders };
     };
+
+    const generateModulesUnlocked = Effect.fn("Build.generateModulesUnlocked")(function* (
+      project: Project,
+      target: Target | "dev",
+      generation: Generation | undefined,
+      onRefused?: OnRefused,
+      record: RecordChange = () => {},
+    ) {
+      const base = yield* Effect.tryPromise({
+        try: () => compileBaseModules(project, target, onRefused),
+        catch: (cause) => cause,
+      });
+      // Plugin sources can import the first batch from disk on a cold start.
+      if (generation && base.modules.size > 0) {
+        yield* publishCurrent(
+          project,
+          generation,
+          Effect.tryPromise({
+            try: async () => {
+              lastManagedTables = new Set(base.tables?.managedFiles);
+              for (const [name, text] of base.modules) {
+                const file = `.takten/${name}.ts`;
+                const kind = await writeIfChanged(join(project.root, file), text);
+                if (kind !== "unchanged") record({ file, kind });
+              }
+            },
+            catch: (cause) => cause,
+          }),
+        );
+      }
+      return yield* Effect.tryPromise({
+        try: () => deriveModules(project, target, base, false, generation),
+        catch: (cause) => cause,
+      });
+    });
+
+    const projectModules = (
+      project: Project,
+      documents: GeneratedDocuments,
+      generated: ReadonlyMap<string, string> | undefined,
+    ) => {
+      const result = new Map(generated);
+      result.set("prefabs", documents.prefabTypes);
+      result.set("documents", documentsModule(documentsInCode(project, documents.data), documents));
+      return result;
+    };
+
+    const writeTypes = Effect.fn("Build.writeTypes")(function* (
+      project: Project,
+      targets: ReadonlySet<TypeGenTarget>,
+      paths: readonly string[],
+      documents: GeneratedDocuments | undefined,
+      generated: ReadonlyMap<string, string> | undefined,
+      onWritten: RecordChange,
+      generation: Generation | undefined,
+      shaders?: CompiledProjectShaders | null,
+      onRefused?: OnRefused,
+    ) {
+      const complete = !targets.has("documents") || documents !== undefined;
+      let record = onWritten;
+      // Restore the linked modules if publication fails, including a stale manifest,
+      // without replacing a concurrent external edit.
+      if (documents) {
+        const linked = documents.modules ?? projectModules(project, documents, generated);
+        const written = new Set<string>();
+        record = (change) => {
+          written.add(change.file);
+          onWritten(change);
+        };
+        for (const [name, expected] of linked) {
+          const file = `.takten/${name}.ts`;
+          const path = join(project.root, file);
+          const previous = yield* Effect.tryPromise({
+            try: async () => {
+              const source = Bun.file(path);
+              return (await source.exists()) ? source.bytes() : undefined;
+            },
+            catch: (cause) => cause,
+          });
+          yield* Effect.addFinalizer((exit) => {
+            if (exit._tag === "Success" || !written.has(file)) return Effect.void;
+            return Effect.promise(async () => {
+              if (previous) await replaceFile(path, previous, { expected });
+              else removeUnchanged(path, expected);
+              onWritten({ file, kind: previous ? "changed" : "deleted" });
+            });
+          });
+        }
+      }
+      if (complete && generated) {
+        yield* Effect.tryPromise({
+          try: () => writeModules(project, generated, record),
+          catch: (cause) => cause,
+        });
+      }
+      yield* writeGenerated(
+        assetsService,
+        project,
+        paths,
+        documents,
+        targets,
+        record,
+        shaders,
+        onRefused,
+      );
+      const groups = freshnessGroupsForTargets(targets).filter(
+        (group) => complete || (group !== "documents" && group !== "tables" && group !== "locales"),
+      );
+      if (groups.length > 0) {
+        yield* Effect.tryPromise({
+          try: () => writeTypesManifest(project, groups, documents, generation?.inputs),
+          catch: (cause) => cause,
+        });
+      }
+    }, Effect.scoped);
 
     const generateUnlocked = (
       project: Project,
@@ -773,19 +893,14 @@ const createBuildService = (
       unknown
     > =>
       Effect.gen(function* () {
-        const writeToDisk = target === "dev";
-        const generation = writeToDisk ? ++documentsGeneration : undefined;
-        const moduleGeneration = writeToDisk ? ++modulesGeneration : undefined;
+        const generation = target === "dev" ? yield* beginGeneration(project) : undefined;
         const {
           i18n,
           tables,
           modules: generatedModules,
           compiledData,
           compiledShaders,
-        } = yield* Effect.tryPromise({
-          try: () => generateModulesUnlocked(project, onRefused, undefined, target),
-          catch: (cause) => cause,
-        });
+        } = yield* generateModulesUnlocked(project, target, generation, onRefused);
         const paths = scanAssets(project).map((asset) => asset.path);
         const extraContent = {
           ...(tables !== undefined && { tables: tables.runtimeTables }),
@@ -799,6 +914,7 @@ const createBuildService = (
               target,
               extraContent,
               generatedModules,
+              generation?.record,
             )),
             playedByCode: playedByCode(project),
           }),
@@ -806,15 +922,19 @@ const createBuildService = (
         }).pipe(
           Effect.catch((error) =>
             Effect.gen(function* () {
-              if (generation === documentsGeneration) {
-                yield* writeGenerated(
-                  assetsService,
+              if (generation !== undefined) {
+                yield* publishCurrent(
                   project,
-                  paths,
-                  undefined,
-                  ALL_TYPE_TARGETS,
-                  () => {},
-                  compiledShaders ?? null,
+                  generation,
+                  writeGenerated(
+                    assetsService,
+                    project,
+                    paths,
+                    undefined,
+                    ALL_TYPE_TARGETS,
+                    () => {},
+                    compiledShaders ?? null,
+                  ),
                 );
               }
               return yield* Effect.fail(error);
@@ -844,38 +964,57 @@ const createBuildService = (
         );
         const scenesAndAnimations = new Map([...documents.animations, ...sceneData]);
         const compiled = new Map<string, string>([...scenesAndAnimations, ...compiledData]);
-        const fullModules = new Map<string, string>(generatedModules);
-        fullModules.set("prefabs", documents.prefabTypes);
-        fullModules.set(
-          "documents",
-          documentsModule(documentsInCode(project, documents.data), documents),
-        );
-        if (generation === documentsGeneration) {
-          yield* writeGenerated(
-            assetsService,
+        const snapshot = {
+          ...documents,
+          modules: projectModules(project, documents, generatedModules),
+          compiled,
+        };
+        if (generation !== undefined) {
+          yield* publishCurrent(
             project,
-            paths,
-            documents,
-            ALL_TYPE_TARGETS,
-            () => {},
-            compiledShaders ?? null,
+            generation,
+            writeTypes(
+              project,
+              ALL_TYPE_TARGETS,
+              paths,
+              snapshot,
+              generatedModules,
+              () => {},
+              generation,
+              compiledShaders ?? null,
+            ),
+            snapshot,
           );
-          yield* Effect.tryPromise({
-            try: () =>
-              writeTypesManifest(project, ALL_FRESHNESS_GROUPS, documents.authoringSources),
-            catch: (cause) => cause,
-          });
         }
         const publish = (models: PreparedModels) => {
-          if (generation !== documentsGeneration) return false;
+          if (
+            !generation ||
+            generation !== latest ||
+            !bakeInputsCurrent(project, generation.inputs, snapshot)
+          )
+            return false;
           compiledScenesAndAnimations = scenesAndAnimations;
           compiledModels = models;
-          if (moduleGeneration === modulesGeneration) compiledDataPayloads = compiledData;
+          compiledDataPayloads = compiledData;
           syncCompiledAssets();
           return true;
         };
-        return { documents: { ...documents, modules: fullModules, compiled }, publish };
+        return { documents: snapshot, publish };
       });
+
+    const linkedTargets = (project: Project, requested: ReadonlySet<TypeGenTarget>) => {
+      // A document repair must also regenerate any modules withheld by a failed batch.
+      // Collision additionally requires a new map whenever the catalog changes.
+      const targets = new Set(requested);
+      if (targets.has("modules") && modules.has("collision")) targets.add("documents");
+      if (
+        targets.has("documents") &&
+        (modules.size || project.config.tables || project.config.i18n)
+      ) {
+        targets.add("modules");
+      }
+      return targets;
+    };
 
     const computeTypeTargets = (
       project: Project,
@@ -969,13 +1108,13 @@ const createBuildService = (
 
       const moduleInputs = new Set<GeneratorInput>();
       for (const [, imp] of imports.entries()) {
-        for (const dep of imp.inputs) moduleInputs.add(dep);
+        for (const dep of imp.inputs ?? ALL_GENERATOR_INPUTS) moduleInputs.add(dep);
       }
       for (const [, mod] of modules.entries()) {
         for (const dep of mod.inputs ?? ALL_GENERATOR_INPUTS) moduleInputs.add(dep);
       }
 
-      return selectTypeTargets({ inputs, engineFiles, moduleInputs });
+      return linkedTargets(project, selectTypeTargets({ inputs, engineFiles, moduleInputs }));
     };
 
     const runCheck = (
@@ -1035,12 +1174,10 @@ const createBuildService = (
                 tables,
                 modules: baseModules,
                 compiledData,
-              } = await generateModulesUnlocked(
+              } = await deriveModules(
                 project,
-                undefined,
-                undefined,
                 target,
-                recordImport,
+                await compileBaseModules(project, target, undefined, recordImport),
               );
               abortSignal.throwIfAborted();
               const batchModMap = new Map<string, string>(baseModules);
@@ -1503,7 +1640,7 @@ const createBuildService = (
       files,
       check: (name, check, owner = "build") => checks.add(name, check, owner),
       before: (name, run, options, owner = "build") =>
-        imports.add(name, { run, inputs: options?.inputs ?? ALL_GENERATOR_INPUTS }, owner),
+        imports.add(name, { ...options, run }, owner),
       owned: (name, reason, owner = "build") => owners.add(name, reason, owner),
       ownerInfo,
       ownerInfoEffect: (file) =>
@@ -1520,28 +1657,27 @@ const createBuildService = (
           return modules.add(name, mod, owner);
         }),
       file: (path, file, owner = "build") => files.add(path, file, owner),
-      generateModules: (onRefused, record = () => {}, target = "dev") =>
-        Effect.gen(function* () {
-          const project = yield* currentProject();
-          const run = async () => {
-            const generation = target === "dev" ? ++modulesGeneration : undefined;
-            const { i18n, tables, compiledData } = await generateModulesUnlocked(
-              project,
-              onRefused,
-              record,
-              target,
-            );
-            if (generation === modulesGeneration) {
-              compiledDataPayloads = compiledData;
-              syncCompiledAssets();
+      generateModules: (onRefused, mode = "project") =>
+        withSharedEffect(
+          Effect.gen(function* () {
+            let project = yield* currentProject();
+            if (mode === "isolated" && (imports.size || modules.size)) {
+              const { captureImportProject } = yield* Effect.promise(() => import("./snapshot"));
+              const directories = imports
+                .entries()
+                .flatMap(([, step]) => step.inputDirectories?.(project) ?? []);
+              project = yield* captureImportProject(project, directories);
             }
-            return { i18n, tables };
-          };
-          return yield* Effect.tryPromise({
-            try: () => (target === "dev" ? withShared(run) : withExclusive(run)),
-            catch: (cause) => cause,
-          });
-        }),
+            return yield* runCancellablePromise(
+              async (signal) => {
+                const base = await compileBaseModules(project, "dev", onRefused, undefined, mode);
+                signal.throwIfAborted();
+                return (await deriveModules(project, "dev", base, true)).modules;
+              },
+              (cause) => cause,
+            );
+          }).pipe(Effect.scoped),
+        ),
       typeTargetsFor: ({ project, ...input }) => {
         const resolved = project ?? lastProject;
         if (!resolved) throw new Error("[build] no open project for typeTargetsFor");
@@ -1549,56 +1685,51 @@ const createBuildService = (
       },
       typeTargetsForEffect: (input) =>
         Effect.map(currentProject(), (project) => computeTypeTargets(project, input)),
-      ensureTypes: (onRefused, targets = ALL_TYPE_TARGETS, onWritten, onDocumentProblems) =>
+      ensureTypes: (onRefused, requested = ALL_TYPE_TARGETS, onWritten, onDocumentProblems) =>
         Effect.gen(function* () {
-          if (targets.size === 0) return [];
+          if (requested.size === 0) return [];
           const project = yield* currentProject();
           return yield* withSharedEffect(
             Effect.gen(function* () {
+              const targets = linkedTargets(project, requested);
               const collected: FileChange[] = [];
+              // Observers can start another process or clean the project. Notify only after
+              // publication releases its lease, including surviving writes on failure.
+              if (onWritten)
+                yield* Effect.addFinalizer(() =>
+                  Effect.sync(() => {
+                    for (const change of mergeFileChanges(collected)) onWritten(change);
+                  }),
+                );
               const record: RecordChange = (change) => {
                 collected.push(change);
-                onWritten?.(change);
               };
 
-              const generation = targets.has("modules") ? ++modulesGeneration : undefined;
-              const modules =
-                generation === undefined
-                  ? undefined
-                  : yield* Effect.tryPromise({
-                      try: () => generateModulesUnlocked(project, onRefused, record),
-                      catch: (cause) => cause,
-                    });
-
+              const generation =
+                targets.has("modules") || targets.has("documents")
+                  ? yield* beginGeneration(project)
+                  : undefined;
+              const batch = targets.has("modules")
+                ? yield* generateModulesUnlocked(project, "dev", generation, onRefused, record)
+                : undefined;
               const paths =
                 targets.has("assets") || targets.has("wfc")
                   ? scanAssets(project).map((asset) => asset.path)
                   : [];
 
-              const nonDocTargets = new Set(
-                [...targets].filter((t) => t !== "modules" && t !== "documents"),
-              );
-              if (nonDocTargets.size > 0) {
-                yield* writeGenerated(
-                  assetsService,
-                  project,
-                  paths,
-                  undefined,
-                  nonDocTargets,
-                  record,
-                  undefined,
-                  targets.has("modules") && onRefused !== undefined ? () => {} : onRefused,
-                );
-              }
-
-              let documentsCompiled = true;
-              let authoringSources: readonly string[] = [];
+              let documents: GeneratedDocuments | undefined;
               if (targets.has("documents")) {
-                let documents: GeneratedDocuments | undefined;
                 const compiledExit = yield* Effect.exit(
                   Effect.tryPromise({
                     try: async () => ({
-                      ...(await compileScenes(project, assetsService, "dev")),
+                      ...(await compileScenes(
+                        project,
+                        assetsService,
+                        "dev",
+                        {},
+                        batch?.modules,
+                        generation?.record,
+                      )),
                       playedByCode: playedByCode(project),
                     }),
                     catch: (cause) => cause,
@@ -1606,42 +1737,46 @@ const createBuildService = (
                 );
                 if (compiledExit._tag === "Success") {
                   documents = compiledExit.value;
-                  authoringSources = documents.authoringSources;
                 } else {
                   const error = Cause.squash(compiledExit.cause);
                   if (!(error instanceof DocumentError) && !(error instanceof ProblemError)) {
                     return yield* Effect.failCause(compiledExit.cause);
                   }
-                  onDocumentProblems?.(problemsOf(error));
-                  documents = undefined;
-                  documentsCompiled = false;
+                  onDocumentProblems?.(
+                    problemsOf(error),
+                    new Map([
+                      ...(batch?.modules ?? []),
+                      ["prefabs", NO_PREFABS],
+                      ["documents", NO_DOCUMENTS],
+                    ]),
+                  );
                 }
-                yield* writeGenerated(
-                  assetsService,
-                  project,
-                  paths,
-                  documents,
-                  new Set<TypeGenTarget>(["documents"]),
-                  record,
-                );
               }
 
-              const manifestGroups = freshnessGroupsForTargets(targets).filter(
-                (group) => group !== "documents" || documentsCompiled,
+              const write = writeTypes(
+                project,
+                targets,
+                paths,
+                documents,
+                batch?.modules,
+                record,
+                generation,
+                batch ? (batch.compiledShaders ?? null) : undefined,
+                batch && onRefused !== undefined ? () => {} : onRefused,
               );
-              if (manifestGroups.length > 0) {
-                yield* Effect.tryPromise({
-                  try: () => writeTypesManifest(project, manifestGroups, authoringSources),
-                  catch: (cause) => cause,
-                });
-              }
-
-              if (modules && generation === modulesGeneration) {
-                compiledDataPayloads = modules.compiledData;
+              yield* publishCurrent(project, generation, write, documents);
+              if (
+                generation &&
+                generation === latest &&
+                batch &&
+                bakeInputsCurrent(project, generation.inputs, documents) &&
+                (!targets.has("documents") || documents)
+              ) {
+                compiledDataPayloads = batch.compiledData;
                 syncCompiledAssets();
               }
               return mergeFileChanges(collected);
-            }),
+            }).pipe(Effect.scoped),
           );
         }),
       prepareDev: () =>
@@ -1790,7 +1925,7 @@ const createBuildService = (
                       modMap.set("prefabs", data.prefabTypes);
                       modMap.set(
                         "documents",
-                        documentsModule(data.data, { names: data.names, playedByCode: [] }),
+                        documentsModule(data.data, { ...data, playedByCode: [] }),
                       );
                     },
                   });

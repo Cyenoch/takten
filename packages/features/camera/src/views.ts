@@ -16,6 +16,7 @@ import { Camera2D, CameraShake, CameraTarget, CameraZone, SpatialCameras } from 
 import {
   KICK_STIFFNESS,
   LocalCamera,
+  smoothstep,
   type CameraLocalState,
   type LocalChoice,
   type VisualShake,
@@ -31,6 +32,7 @@ import {
   pixelsPerUnit,
   shakeOffset,
   viewportOf,
+  type CameraCursor,
   type Bounds,
   type Insets,
   type Pose,
@@ -76,8 +78,51 @@ interface AngularLimits {
 
 const share = (dt: number, smoothing: number): number =>
   smoothing > 0 ? 1 - Math.exp(-dt / smoothing) : 1;
-const smoothstep = (t: number): number => t * t * (3 - 2 * t);
 const lerp = v2.lerpScalar;
+
+interface GroupMember extends Vec2 {
+  r: number;
+  weight: number;
+}
+export function frameGroup(
+  cam: CameraCursor,
+  members: readonly GroupMember[],
+  free: { width: number; height: number; scale: number },
+  rig?: Rig,
+  dt = 0,
+) {
+  let weight = 0;
+  const sum = { x: 0, y: 0 };
+  const box = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const { x, y, r, weight: memberWeight } of members) {
+    weight += memberWeight;
+    sum.x += memberWeight * x;
+    sum.y += memberWeight * y;
+    box.minX = Math.min(box.minX, x - r);
+    box.minY = Math.min(box.minY, y - r);
+    box.maxX = Math.max(box.maxX, x + r);
+    box.maxY = Math.max(box.maxY, y + r);
+  }
+  if (members.length === 0) return undefined;
+  const wanted =
+    weight > 0
+      ? { x: sum.x / weight, y: sum.y / weight }
+      : { x: (box.minX + box.maxX) / 2, y: (box.minY + box.maxY) / 2 };
+  const centre = rig ? (rig.centre ??= { ...wanted }) : wanted;
+  if (rig) v2.lerp(centre, centre, wanted, share(dt, cam.smoothing));
+  const look = { x: centre.x + cam.offsetX, y: centre.y + cam.offsetY };
+  // Around the middle of the view, along the camera's own axes.
+  const cos = Math.cos(cam.rotation);
+  const sin = Math.sin(cam.rotation);
+  let fit = Infinity;
+  for (const { x, y, r } of members) {
+    const along = Math.abs(cos * (x - look.x) + sin * (y - look.y)) + r;
+    const across = Math.abs(-sin * (x - look.x) + cos * (y - look.y)) + r;
+    if (along > 0) fit = Math.min(fit, free.width / (2 * free.scale * along));
+    if (across > 0) fit = Math.min(fit, free.height / (2 * free.scale * across));
+  }
+  return { look, zoom: Math.max(cam.minZoom, Math.min(cam.zoom, fit)) };
+}
 
 /** What a camera remembers from frame to frame on this device. */
 interface Rig {
@@ -240,6 +285,8 @@ function viewsOf(app: App, render: RenderApi, world: World) {
   const choices = app.get(LocalCamera) as LocalChoice;
   const local = isGame ? choices : choices.presentation;
   const spatial = world.hasResource(SpatialCameras) ? world.getResource(SpatialCameras) : undefined;
+  world.onRemove(Camera2D, (_, id) => local.forget(id));
+  if (spatial) world.onRemove(spatial.component, (_, id) => local.forget(id));
   const q = world.query(Read(Camera2D), Read(GlobalTransform2D), Read(PrevGlobalTransform2D));
   const [cam, global, prev] = q.cursors;
   const targets = world.query(
@@ -258,8 +305,6 @@ function viewsOf(app: App, render: RenderApi, world: World) {
   let pendingStepDt = 0;
 
   app.onTimelineSeek((deltaSteps) => {
-    // Cameras that are visuals are where the game has them now; no jump of the game takes them elsewhere.
-    if (!isGame) return;
     if (deltaSteps === 1 && app.executionPhase === "stepping_once") {
       pendingStepDt += app.stepDt;
       return;
@@ -298,43 +343,14 @@ function viewsOf(app: App, render: RenderApi, world: World) {
     frame: FrameInfo,
     free: { width: number; height: number; scale: number },
   ) => {
-    let weight = 0;
-    const sum = { x: 0, y: 0 };
-    const box = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
-    const members: { x: number; y: number; r: number }[] = [];
+    const members: GroupMember[] = [];
     for (let i = 0, n = targets.count(); i < n; i++) {
       const e = targets.seek(i);
       if (member.group !== cam.group) continue;
       drawn.between(scratch, e, memberBefore, memberNow, frame.alpha);
-      const { tx: x, ty: y } = scratch;
-      weight += member.weight;
-      sum.x += member.weight * x;
-      sum.y += member.weight * y;
-      box.minX = Math.min(box.minX, x - member.radius);
-      box.minY = Math.min(box.minY, y - member.radius);
-      box.maxX = Math.max(box.maxX, x + member.radius);
-      box.maxY = Math.max(box.maxY, y + member.radius);
-      members.push({ x, y, r: member.radius });
+      members.push({ x: scratch.tx, y: scratch.ty, r: member.radius, weight: member.weight });
     }
-    if (members.length === 0) return undefined;
-    const wanted =
-      weight > 0
-        ? { x: sum.x / weight, y: sum.y / weight }
-        : { x: (box.minX + box.maxX) / 2, y: (box.minY + box.maxY) / 2 };
-    const centre = (rig.centre ??= { ...wanted });
-    v2.lerp(centre, centre, wanted, share(frame.dt, cam.smoothing));
-    const look = { x: centre.x + cam.offsetX, y: centre.y + cam.offsetY };
-    // Around the middle of the view, along the camera's own axes.
-    const cos = Math.cos(cam.rotation);
-    const sin = Math.sin(cam.rotation);
-    let fit = Infinity;
-    for (const { x, y, r } of members) {
-      const along = Math.abs(cos * (x - look.x) + sin * (y - look.y)) + r;
-      const across = Math.abs(-sin * (x - look.x) + cos * (y - look.y)) + r;
-      if (along > 0) fit = Math.min(fit, free.width / (2 * free.scale * along));
-      if (across > 0) fit = Math.min(fit, free.height / (2 * free.scale * across));
-    }
-    return { look, zoom: Math.max(cam.minZoom, Math.min(cam.zoom, fit)) };
+    return frameGroup(cam, members, free, rig, frame.dt);
   };
 
   /** Where the view looks ahead of the followed target, from its smoothed speed. */
@@ -566,15 +582,21 @@ function viewsOf(app: App, render: RenderApi, world: World) {
         local.insets,
         viewportInsets,
       );
-      if (shownCameras !== null) {
-        const state = local.stateFor(e);
-        const { blend } = state;
-        if (blend) {
-          blend.t = Math.min(1, blend.t + frame.realDt / blend.seconds);
-          pose = mix(blend.from, pose, blend.ease(blend.t));
-          if (blend.t >= 1) state.blend = undefined;
-        }
-        state.shown = pose;
+      const state = shownCameras !== null ? local.stateFor(e) : undefined;
+      const blend = state?.blend;
+      let elapsed = 0;
+      const from = blend?.from;
+      const compatible =
+        from &&
+        from.view.seat === state?.seat &&
+        render.displayedViews.length === 1 &&
+        render.displayedViews[0] === from.view;
+      if (blend && compatible) {
+        elapsed = Math.min(
+          1,
+          blend.t + (blend.clock === "scaled" ? frame.dt : frame.realDt) / blend.seconds,
+        );
+        pose = mix(from.pose, pose, (blend.ease ?? smoothstep)(elapsed));
       }
       let angular: AngularLimits | undefined;
       if (visual && world.has(e, CameraShake)) {
@@ -594,19 +616,39 @@ function viewsOf(app: App, render: RenderApi, world: World) {
         );
       }
       const shake = shaking(e, rig, motionFrame, reducedMotion, maxTrauma, angular);
-      const view = cameraView(cam, pose, size, {
-        seat: local.stateOf(e)?.seat,
-        shake,
-        camera: e,
-        ...inWorld,
-        insets: local.insets,
-        viewportInsets,
-        bounds,
-        insetsCoverOutside: local.insetsCoverOutside,
-      });
+      const view = cameraView(
+        cam,
+        pose,
+        size,
+        {
+          seat: local.stateOf(e)?.seat,
+          shake,
+          camera: e,
+          ...inWorld,
+          insets: local.insets,
+          viewportInsets,
+          bounds,
+          insetsCoverOutside: local.insetsCoverOutside,
+        },
+        state
+          ? (framed) => {
+              pose = framed;
+            }
+          : undefined,
+      );
+      if (state)
+        render.onPresented(view, () => {
+          state.shown = { pose, view };
+          if (blend && state.blend === blend) {
+            if (compatible && elapsed < 1) {
+              blend.t = elapsed;
+              blend.from = { pose: from.pose, view };
+            } else state.blend = undefined;
+          }
+        });
       found.push({ ...order, view });
     }
-    spatial?.collect(found, frame.alpha, size, local);
+    spatial?.collect(found, frame.alpha, size, local, { app, render, frame });
     if (shownCameras === null) {
       local.clearShown();
     } else {

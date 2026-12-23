@@ -37,7 +37,7 @@ export interface CastHit3D extends OverlapHit3D {
   readonly normal?: Vec3;
 }
 
-/** Reads the scene at Physics3D.stepIndex. Before the first commit all three methods throw. */
+/** Physics3D reads the latest commit (throws before the first). Physics3D.preview reads the edit World. */
 export interface PhysicsQueries3D {
   ray(
     origin: Vec3,

@@ -99,6 +99,7 @@ export function prepareDevPage(
       hashes: { contentHash, codeHash: code.hash },
       scene,
       modelLayers: renderer.modelLayers,
+      navigationInspection: !!documents.navigation3D,
     });
     const bundleOptions = { ...renderer, files: code.files, modules: batchModules };
     const baseBundle = yield* Effect.tryPromise({

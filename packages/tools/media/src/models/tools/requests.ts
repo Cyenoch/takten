@@ -256,7 +256,36 @@ function tool<const N extends string, T extends S.Decoder<unknown>>(
       ),
   };
 }
+const collision = {
+  ...project,
+  file: id.check(S.isPattern(/\.collision\.json$/)),
+  destination: optional(S.Struct({ file: id, body: id })),
+  pivot: optional(S.Tuple([S.Finite, S.Finite])),
+  remap: optional(S.Record(id, id)),
+};
+const inspectCollision = S.Struct({
+  ...collision,
+  limit: query.limit,
+  cursor: query.cursor,
+  topic: optional(S.Literals(["parts", "sources", "uses", "geometry"])),
+  part: optional(id),
+});
 export const modelTools = [
+  tool(
+    "collision.inspect",
+    "Inspect collision parts, source selections, affected uses or a page of vertices.",
+    inspectCollision,
+  ),
+  tool(
+    "collision.preview",
+    "Dry run a collision recipe and review a placement at destination.file and destination.body.",
+    inspectCollision,
+  ),
+  tool(
+    "collision.accept",
+    "Apply a reviewed placement in one edit at expectedRevision and expectedCandidateHash.",
+    S.Struct({ ...collision, expectedRevision: id, expectedCandidateHash: id }),
+  ),
   tool(
     "voxel.inspect",
     "Inspect a voxel file, parts, operations, cells, contacts or measured cost. Use topic schema for project capabilities, actions and an example.",

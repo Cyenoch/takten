@@ -11,6 +11,7 @@ import { Device } from "./device";
 import { requests } from "./requests";
 
 import { rapier3dIdentity } from "./identity";
+import { bindRapier } from "./bind";
 
 const { version, sha256 } = rapier3dIdentity;
 // Generated classes share the module's binding. Rebinding would invalidate every live World.
@@ -27,10 +28,7 @@ const acquire = Effect.suspend(() => {
       });
       return yield* Effect.try({
         try: () => {
-          raw.__wbg_set_wasm(instance.exports);
-          if (raw.version() !== version || !instance.exports.memory)
-            throw new Error("unexpected Rapier module");
-          memory = instance.exports.memory as WebAssembly.Memory;
+          memory = bindRapier(instance.exports);
           return memory;
         },
         catch: (cause) =>

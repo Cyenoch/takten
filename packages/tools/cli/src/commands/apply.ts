@@ -88,17 +88,11 @@ export const applyCommand = definePlugin({
           },
           ({ edit, dir, dryRun, idempotencyKey, json, source, expectedRevision }) =>
             Effect.gen(function* () {
-              const {
-                applyEdit,
-                describeEdit,
-                dryRunEdit,
-                editSchema,
-                importAgain,
-                importProject,
-              } = yield* Effect.tryPromise({
-                try: () => import("../editing"),
-                catch: (error) => error,
-              });
+              const { applyEdit, describeEdit, dryRunEdit, editSchema, importAgain } =
+                yield* Effect.tryPromise({
+                  try: () => import("../editing"),
+                  catch: (error) => error,
+                });
               const name = edit === "-" ? "standard input" : edit;
               const text =
                 edit === "-"
@@ -170,10 +164,12 @@ export const applyCommand = definePlugin({
                   return;
                 }
 
-                const refused = yield* importProject(host);
-                const applied = yield* applyEdit(host, editPayload);
+                let refused = false;
+                const applied = yield* applyEdit(host, editPayload, () => {
+                  refused = true;
+                });
                 if (emitJson) {
-                  const importFollowup = refused.length > 0 ? yield* importAgain(host) : undefined;
+                  const importFollowup = refused ? yield* importAgain(host) : undefined;
                   const next_actions = buildApplyNextActions(edit, dir, {
                     dryRun: false,
                     idempotencyKey: effectiveKey,
@@ -191,7 +187,7 @@ export const applyCommand = definePlugin({
                 }
 
                 print(describeEdit(applied));
-                if (refused.length > 0) print(yield* importAgain(host));
+                if (refused) print(yield* importAgain(host));
               }).pipe(
                 Effect.catch((error) => {
                   if (!json && preEmitJson) {

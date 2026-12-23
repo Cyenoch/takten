@@ -8,6 +8,7 @@ import {
   scanAssets,
   type LoadedAuthoring,
 } from "@takten/build";
+import { captureGeometry } from "@takten/build/collision";
 import { ProjectDocuments, type LiveSession } from "@takten/session";
 import { sha256Hex } from "@takten/tools-host";
 import { Effect, Schema } from "effect";
@@ -17,13 +18,14 @@ import { computeProjectContentState } from "./contentRoutes";
 export const playSelection = Schema.Struct({
   source: Schema.Literals(["session", "disk"]),
   expectedRevision: Schema.optionalKey(Schema.NonEmptyString),
+  geometryFingerprint: Schema.optionalKey(Schema.String),
 });
 
 /** The browser already has the project's executable code. Only compatible data may
  * enter that page. An unbuilt code buffer must never masquerade as the loaded game. */
 export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
   session: LiveSession<LoadedAuthoring>,
-  { source, expectedRevision }: typeof playSelection.Type,
+  { source, expectedRevision, geometryFingerprint }: typeof playSelection.Type,
   page: { hash: string; graphics3D: boolean } | null,
 ) {
   const { root } = session.project;
@@ -95,6 +97,7 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
         snapshot: { ...content.snapshot, assetSubpackages },
         animations: Object.fromEntries(generated.animations),
         documents: Object.fromEntries(docs.session.documents),
+        geometry3D: captureGeometry(docs.session, geometryFingerprint),
         data: Object.fromEntries(docs.session.data),
         assets,
       };

@@ -454,8 +454,8 @@ startRepairMode({
 
             let authoring: LoadedAuthoring;
             try {
-              await runPromise(buildService.generateModules(() => {}));
-              authoring = await loadAuthoring(project);
+              const modules = await runPromise(buildService.generateModules(() => {}));
+              authoring = await loadAuthoring(project, modules);
             } catch (error) {
               currentReason = messageOf(error);
               currentError = error;
@@ -585,9 +585,9 @@ export function openEditorEffect(
     // `src/authoring.ts` may import generated tables/messages. Cold-start data errors enter `data-repair`.
     const authoringExit = yield* Effect.exit(
       Effect.gen(function* () {
-        yield* buildService.generateModules(() => {});
+        const modules = yield* buildService.generateModules(() => {});
         return yield* Effect.tryPromise({
-          try: () => loadAuthoring(project),
+          try: () => loadAuthoring(project, modules),
           catch: (error) => error,
         });
       }),

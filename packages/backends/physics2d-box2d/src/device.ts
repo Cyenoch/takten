@@ -8,6 +8,8 @@ import { Simulation } from "./simulation";
 
 /** Queries, forces and mass come from the components, as in every backend; only the step is Box2D's. */
 export class Box2DPhysics2D extends Physics2DQueries implements Physics2DDevice {
+  // Box2D 3.2: b2DefaultWorldDef.maximumLinearSpeed and B2_MAX_ROTATION in the velocity solver.
+  readonly kinematicLimits = { metersPerSecond: 400, radiansPerStep: Math.PI / 4 };
   private readonly simulation: Simulation;
 
   constructor(

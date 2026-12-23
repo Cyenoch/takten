@@ -26,6 +26,18 @@ interface Duck {
   active: boolean;
 }
 
+interface Fader {
+  from: number;
+  target: number;
+  start: number;
+  end: number;
+}
+
+function currentGain({ from, target, start, end }: Fader, now: number): number {
+  if (now >= end) return target;
+  return from + (target - from) * ((now - start) / (end - start));
+}
+
 /**
  * Volume, mute, solo, ducking and snapshots, combined into one gain per bus. Computed here rather than in an audio graph, so that
  * they also work on music that the host streams past the graph.
@@ -36,12 +48,13 @@ export class BusGains {
   private readonly volumes: number[];
   private readonly mutes: boolean[];
   private readonly solos: boolean[];
-  private readonly sent: number[];
+  private readonly faders: Fader[];
   private ducks: Duck[] = [];
   private readonly snapshots = new Set<SnapshotBuses>();
 
   constructor(
     parents: readonly BusId[],
+    private readonly now: () => number,
     send: (bus: BusId, gain: number, seconds: number) => void,
   ) {
     this.parents = parents;
@@ -49,7 +62,7 @@ export class BusGains {
     this.volumes = parents.map(() => 1);
     this.mutes = parents.map(() => false);
     this.solos = parents.map(() => false);
-    this.sent = parents.map(() => 1);
+    this.faders = parents.map(() => ({ from: 1, target: 1, start: 0, end: 0 }));
   }
 
   check(bus: BusId): void {
@@ -140,11 +153,18 @@ export class BusGains {
     return at === ancestor;
   }
 
+  effective(bus: BusId): number {
+    this.check(bus);
+    const now = this.now();
+    let gain = currentGain(this.faders[bus]!, now);
+    while (bus !== 0) {
+      bus = this.parents[bus]!;
+      gain *= currentGain(this.faders[bus]!, now);
+    }
+    return gain;
+  }
+
   private gainOf(bus: BusId): number {
-    if (this.mutes[bus]) return 0;
-    const soloed = this.solos.flatMap((solo, id) => (solo ? [id as BusId] : []));
-    if (soloed.length > 0 && !soloed.some((s) => this.feeds(bus, s) || this.feeds(s, bus)))
-      return 0;
     let gain = this.volumes[bus] as number;
     for (const duck of this.ducks) {
       if (duck.bus === bus && duck.active) gain *= duck.options.volume;
@@ -154,10 +174,21 @@ export class BusGains {
   }
 
   private apply(seconds: number): void {
+    const now = this.now();
+    const soloed = this.solos.flatMap((solo, id) => (solo ? [id as BusId] : []));
     for (let bus = 0 as BusId; bus < this.parents.length; bus++) {
-      const gain = this.gainOf(bus);
-      if (gain === this.sent[bus]) continue;
-      this.sent[bus] = gain;
+      const silent =
+        this.mutes[bus] ||
+        this.volumes[bus] === 0 ||
+        (soloed.length > 0 && !soloed.some((s) => this.feeds(bus, s) || this.feeds(s, bus)));
+      const gain = silent ? 0 : this.gainOf(bus);
+      const fader = this.faders[bus]!;
+      // A user mute takes effect immediately even during a fade to the same target.
+      if (gain === fader.target && !(silent && now < fader.end)) continue;
+      fader.from = currentGain(fader, now);
+      fader.target = gain;
+      fader.start = now;
+      fader.end = now + seconds;
       this.send(bus, gain, seconds);
     }
   }

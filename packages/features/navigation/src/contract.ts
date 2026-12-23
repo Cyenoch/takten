@@ -56,6 +56,15 @@ export interface NavigationApi {
   readonly version: number;
   /** Work of the last step, for tuning `searchBudget`. */
   readonly stats: NavigationStats;
+  /** Advance to an absolute expansion count. Reusing a workspace invalidates its previous search. */
+  beginReachability(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    maxCost: number,
+    workspace?: object,
+  ): PathSearch & { reaches(x: number, y: number): boolean };
   findPath(
     x0: number,
     y0: number,
@@ -124,7 +133,7 @@ export interface PathSearch {
   /** Another search has used its memory since: begin it again. */
   readonly lost: boolean;
   /**
-   * Goes on until it has looked at `most` nodes, on a mesh sometimes a few more. Returns undefined when that is not enough,
+   * Goes on until it has looked at `most` nodes in total. Returns undefined when that is not enough,
    * else whether there is a path.
    */
   advance(most: number): boolean | undefined;
@@ -236,7 +245,7 @@ export interface NavigationDevice {
     options: Required<NavPathOptions>,
     out: PathBuffer,
   ): boolean;
-  /** The same for agents. Only the last one can go on. The map must not change in between. */
+  /** One active search per workspace. Omitting it selects the agent workspace. */
   beginSearch(
     x0: number,
     y0: number,
@@ -244,6 +253,7 @@ export interface NavigationDevice {
     y1: number,
     options: Required<NavPathOptions>,
     out: PathBuffer,
+    workspace?: object,
   ): PathSearch;
   /** Flow fields in use at once. */
   readonly maxFlowFields: number;

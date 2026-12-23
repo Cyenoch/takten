@@ -7,18 +7,25 @@ import {
   SocketAttachment3D,
 } from "@takten/animation";
 import { createTestGame, type GameRun } from "@takten/build/testing";
-import { Camera3D } from "@takten/camera";
+import { Camera3D, CameraRig3D, LocalCamera } from "@takten/camera";
 import type { EntityId } from "@takten/ecs";
 import { Billboard3D, Model3D, sampleModelAnimation3D } from "@takten/graphics3d";
-import { Render, type SpatialPick } from "@takten/render";
+import {
+  intersectPlane3D,
+  project3D,
+  Render,
+  screenRay3D,
+  viewAt,
+  type SpatialPick,
+} from "@takten/render";
 import { recordingFromBytes, ReplayPlayer, replayPlugin } from "@takten/replay";
 import { Sprite } from "@takten/sprite";
-import { Transform3D } from "@takten/transform";
+import { addTransform3D, Transform3D } from "@takten/transform";
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Effect } from "effect";
 
 import { configure, inputs, type Mode } from "./main";
-import { Caught, choice, goal, Hunt, seconds } from "./rules";
+import { Caught, choice, goal, Hunt, seconds, stones } from "./rules";
 
 const open = (mode: Mode = "simulation") =>
   createTestGame(import.meta.dir, {
@@ -346,6 +353,51 @@ test("only the first move starts the countdown and a new round can be won after 
       game.step(56);
     }
     expect(state()).toMatchObject({ phase: "won", score: goal });
+    await replay(game, "simulation");
+  } finally {
+    await game.close();
+  }
+});
+
+test("a blended split ray records one stone choice and replays without sampling the camera", async () => {
+  const game = await open();
+  try {
+    const { app } = game;
+    const shown = app.presentation;
+    const local = app.get(LocalCamera).presentation;
+    const render = app.get(Render);
+    const actor = shown.spawn();
+    addTransform3D(shown, actor);
+    function shot(x: number) {
+      const camera = shown.spawn();
+      addTransform3D(shown, camera);
+      shown.add(camera, Camera3D, { viewportX: 0.5, viewportWidth: 0.5 });
+      shown.add(camera, CameraRig3D, { subject: actor, pivotX: x, offsetY: 8, offsetZ: 9 });
+      local.setSeat(camera, 1);
+      return camera;
+    }
+    const a = shot(-2),
+      b = shot(2);
+    local.show(a);
+    game.frame();
+    local.show(b, { seconds: 1 });
+    game.frame(31);
+    const view = render.displayedViews[0]!;
+    if (view.kind !== "3d") throw Error("expected a spatial view");
+    expect(view.pose.m03).toBeCloseTo(0, 6);
+    const pixel = project3D(view, { ...stones[1]!, y: 0 });
+    if (pixel.kind !== "visible") throw Error("stone outside split");
+    expect(viewAt(render.displayedViews, pixel.x, pixel.y, 1)).toBe(view);
+    expect(viewAt(render.displayedViews, pixel.x, pixel.y, 0)).toBeUndefined();
+    const ray = screenRay3D(view, pixel.x, pixel.y)!;
+    const hit = intersectPlane3D(ray, { x: 0, y: 0, z: 0 }, { x: 0, y: 1, z: 0 })!;
+    const index = stones.findIndex((s) => Math.hypot(hit.x - s.x, hit.z - s.z) < 0.1);
+    expect(index).toBe(1);
+    choice.send(app.world, index + 1);
+    game.step(32);
+    const recording = recordingFromBytes(game.recording());
+    expect(recording.steps.map((s) => s.input[0]).filter(Boolean)).toEqual([2]);
+    expect(app.world.getField(game.entities(Hunt)[0]!, Hunt, "score")).toBe(1);
     await replay(game, "simulation");
   } finally {
     await game.close();

@@ -19,13 +19,11 @@ Local pose relative to the nearest spatial ancestor. Right-handed, +Y up, −Z f
 
 ## Example
 
-From the preset 3D camera (`camera/camera-3d`):
+From the preset 3D listener (`audio/listener-3d`):
 
 ```json
 {
-  "Transform3D": {
-    "z": 5
-  },
-  "Camera3D": {}
+  "Transform3D": {},
+  "AudioListener3D": {}
 }
 ```

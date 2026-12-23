@@ -1,4 +1,11 @@
-import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
+import {
+  NULL_ENTITY,
+  defineComponent,
+  enumField,
+  u32,
+  type EntityId,
+  type World,
+} from "@takten/ecs";
 import type { App } from "@takten/core";
 import { detCos, v2, type Vec2 } from "@takten/math";
 
@@ -6,24 +13,41 @@ import {
   BodyType,
   CharacterController2D,
   Collider2D,
+  Physics2DSettings,
   PlatformLeave,
   RigidBody2D,
 } from "./components";
 import { Physics2D, type CastFilter2D, type CastHit2D, type Penetration2D } from "./contract";
 import { Ground } from "./ground";
 import { Frames, bodyOf, frame } from "./hierarchy";
+import { CharacterMotor2D, prepareMotor, validateMotorBody, type PlanarMotor } from "./motor";
 import { pushBody } from "./push";
+import { SWEEP_TOLERANCE } from "./queries/separation";
 
 const MAX_SLIDES = 5;
 const MAX_PUSH_OUTS = 4;
 
-const helpersCache = new WeakMap<World, { readonly frames: Frames; readonly ground: Ground }>();
+// A completed slide belongs to the entity even if its controller is replaced before integration.
+export const CharacterSlide2D = defineComponent("CharacterSlide2D", {
+  step: u32(0),
+  source: enumField(["moveAndSlide", "CharacterMotor2D"], "moveAndSlide"),
+});
 
-function helpersOf(world: World): { readonly frames: Frames; readonly ground: Ground } {
+interface CharacterHelpers {
+  readonly frames: Frames;
+  readonly ground: Ground;
+}
+const helpersCache = new WeakMap<World, CharacterHelpers>();
+
+function helpersOf(app: App): CharacterHelpers {
+  const { world } = app;
   let cached = helpersCache.get(world);
   if (!cached) {
     const frames = new Frames(world);
-    cached = { frames, ground: new Ground(world, frames) };
+    cached = {
+      frames,
+      ground: new Ground(app, frames),
+    };
     helpersCache.set(world, cached);
   }
   return cached;
@@ -64,16 +88,49 @@ function alongSurface(horizontal: Readonly<Vec2>, n: Readonly<Vec2>): Vec2 {
  * ground. Dynamic bodies in its way are pushed if `pushForce` is set.
  */
 export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideOptions): void {
+  if (app.components.has(CharacterMotor2D.name) && app.world.has(entity, CharacterMotor2D))
+    throw new Error(
+      `[physics2d] ${entity} moveAndSlide conflicts with CharacterMotor2D owner ${app.world.getField(entity, CharacterMotor2D, "owner")}`,
+    );
+  solveCharacter(app, entity, options?.yRatio ?? 1);
+}
+
+export function planarMotors(app: App) {
+  const { world } = app;
+  const query = world.query(CharacterMotor2D);
+  const settings = world.resource(Physics2DSettings);
+  return () => {
+    if (settings.paused) return;
+    query.each((entity, motor) => {
+      if (motor.frozen) return;
+      validateMotorBody(world, entity, motor.owner);
+      solveCharacter(app, entity, motor.yRatio, motor);
+    });
+  };
+}
+
+function solveCharacter(app: App, entity: EntityId, yRatio: number, motor?: PlanarMotor): void {
   const world = app.world;
   const physics = app.get(Physics2D);
   const c = world.get(entity, CharacterController2D);
+  const step = world.tick + 1;
+  const source = motor ? "CharacterMotor2D" : "moveAndSlide";
+  const lastStep = world.has(entity, CharacterSlide2D)
+    ? world.getField(entity, CharacterSlide2D, "step")
+    : undefined;
+  if (lastStep === step) {
+    const previous = world.getField(entity, CharacterSlide2D, "source");
+    const writer = motor ? `CharacterMotor2D owner ${motor.owner}` : source;
+    throw new Error(
+      `[physics2d] ${entity} already solved by ${previous} on step ${step}, conflicting ${writer}`,
+    );
+  }
   const dt = app.stepDt;
-  const { frames, ground } = helpersOf(world);
+  const { frames, ground } = helpersOf(app);
   const start = frame();
   frames.of(entity, start);
   const pos: Vec2 = { x: start.x, y: start.y };
 
-  const yRatio = options?.yRatio ?? 1;
   if (!Number.isFinite(yRatio) || !(yRatio > 0)) {
     throw new Error(`[physics2d] moveAndSlide: yRatio must be finite and > 0, got ${yRatio}`);
   }
@@ -114,15 +171,8 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
   };
 
   let velocity: Vec2 = { x: c.vx, y: c.vy };
-  const rising = v2.dot(velocity, up) > 1e-9;
-  const stood = platformer && c.grounded && world.isAlive(c.ground);
-  const wasGrounded = platformer && c.grounded && !rising;
   const before = c.ground;
-  /** Velocity of the ground it stood on: of its body, and all of it, also if something else moves the ground. */
-  let driven: Vec2 = { x: 0, y: 0 };
-  let moved: Vec2 = { x: 0, y: 0 };
-  let platform: Vec2 = { x: 0, y: 0 };
-  c.grounded = false;
+  let transformVelocity: Vec2 = { x: 0, y: 0 };
   c.onWall = false;
   c.onCeiling = false;
 
@@ -138,11 +188,29 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
   };
 
   /** Takes the velocity of the ground along into the air. */
-  const leave = () => {
-    const sinking = v2.dot(platform, up) < 0;
+  const leave = (support: CastHit2D, point: Vec2, rising: boolean) => {
+    const driven = ground.velocityAt(support.entity, point);
+    const belt = ground.beltAt(support, point);
+    if (!rising) {
+      ride({ x: belt.x * dt, y: belt.y * dt }, null);
+      ride({ x: driven.x * dt, y: driven.y * dt }, support.entity);
+    }
     if (c.platformLeave === PlatformLeave.Nothing) return;
+    const platform = {
+      x: driven.x + belt.x + transformVelocity.x,
+      y: driven.y + belt.y + transformVelocity.y,
+    };
+    const sinking = v2.dot(platform, up) < 0;
     const add =
       sinking && c.platformLeave === PlatformLeave.AddUpward ? flatten(platform) : platform;
+    if (motor) {
+      motor.externalX = add.x;
+      motor.externalY = add.y;
+      if (rising) {
+        motor.requestedX += add.x * dt;
+        motor.requestedY += add.y * dt;
+      }
+    }
     velocity = { x: velocity.x + add.x, y: velocity.y + add.y };
   };
 
@@ -233,21 +301,95 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
     return slide({ x: up.x * rise, y: up.y * rise }, n);
   };
 
-  physics.batch(() => {
-    if (stood) {
-      const way = ground.correction(c, pos);
-      driven = ground.velocityAt(before, pos);
-      moved = { x: way.x / dt, y: way.y / dt };
-      platform = { x: driven.x + c.beltVx + moved.x, y: driven.y + c.beltVy + moved.y };
-      carry(way, before);
+  const ride = (way: Vec2, on: EntityId | null) => {
+    const { x, y } = pos;
+    const remaining = carry(way, on);
+    if (on === null && floor) carry(remaining, null);
+    if (!motor) return;
+    motor.requestedCarryX += way.x;
+    motor.requestedCarryY += way.y;
+    motor.carryX += pos.x - x;
+    motor.carryY += pos.y - y;
+    if (on === null) {
+      motor.beltX += pos.x - x;
+      motor.beltY += pos.y - y;
     }
-    pushOut();
-    if (stood && rising) leave();
+  };
 
-    let motion: Vec2 = { x: velocity.x * dt, y: velocity.y * dt };
+  // Sweep both legs with the same compound footprint and filter as normal travel.
+  const correctCorner = (left: Vec2) => {
+    if (!motor || motor.cornerLimit === 0 || v2.dot(left, up) <= 0) return false;
+    const sideX = -up.y,
+      sideY = up.x;
+    const preferred = motor.requestedX * sideX + motor.requestedY * sideY < 0 ? -1 : 1;
+    for (let i = 1; i <= motor.cornerAttempts; i++) {
+      const distance = Math.min(i * motor.cornerIncrement, motor.cornerLimit);
+      for (const sign of [preferred, -preferred]) {
+        const dx = sideX * sign * distance,
+          dy = sideY * sign * distance;
+        const shifted = { x: pos.x + dx, y: pos.y + dy };
+        if (cast(dx, dy) || cast(left.x, left.y, shifted)) continue;
+        pos.x = shifted.x + left.x;
+        pos.y = shifted.y + left.y;
+        motor.correctionX += dx;
+        motor.correctionY += dy;
+        return true;
+      }
+      if (distance === motor.cornerLimit) break;
+    }
+    return false;
+  };
+
+  physics.batch(() => {
+    // Probe where the previous support would put the rider, before committing any carry.
+    const way = platformer ? ground.correction(c, pos) : null;
+    const probe = way ? { x: pos.x + way.x, y: pos.y + way.y } : pos;
+    // Cross the sweep tolerance even when both skin and ground snapping are disabled.
+    const snap = Math.max(
+      c.snapDistance,
+      c.stepHeight,
+      2 * SWEEP_TOLERANCE * world.resource(Physics2DSettings).unitsPerMeter,
+    );
+    const support = way && cast(-up.x * snap, -up.y * snap, probe);
+    const stood =
+      support !== null &&
+      support.entity === before &&
+      (support.part?.tag ?? 0) === c.groundTag &&
+      isFloor({ x: support.nx, y: support.ny });
+    let deltaX = 0;
+    let deltaY = 0;
+    if (motor) {
+      velocity = prepareMotor(app, entity, motor, c, stood);
+      deltaX = motor.pendingX + motor.rootX;
+      deltaY = motor.pendingY + motor.rootY;
+      motor.requestedX = velocity.x * dt + deltaX;
+      motor.requestedY = velocity.y * dt + deltaY;
+      motor.pendingX = motor.pendingY = 0;
+      motor.requestedCarryX = motor.requestedCarryY = 0;
+      motor.carryX = motor.carryY = motor.beltX = motor.beltY = 0;
+      motor.correctionX = motor.correctionY = motor.normalX = motor.normalY = 0;
+    }
+    const rising =
+      (velocity.x * dt + deltaX) * up.x + (velocity.y * dt + deltaY) * up.y > 1e-9 * dt;
+    const wasGrounded = stood && !rising;
+    c.grounded = false;
+    if (stood && way) {
+      // Only consecutive solves measure one step of transform-driven velocity.
+      if (lastStep === world.tick) transformVelocity = { x: way.x / dt, y: way.y / dt };
+      ride(way, before);
+    }
+    const beforeRecovery = { ...pos };
+    pushOut();
+    if (motor) {
+      motor.correctionX = pos.x - beforeRecovery.x;
+      motor.correctionY = pos.y - beforeRecovery.y;
+    }
+    if (stood && rising) leave(support, probe, true);
+
+    let motion: Vec2 = { x: velocity.x * dt + deltaX, y: velocity.y * dt + deltaY };
     if (wasGrounded) {
       velocity = flatten(velocity);
-      motion = alongSurface(flatten(motion), { x: c.groundNormalX, y: c.groundNormalY });
+      motion = alongSurface(flatten(motion), { x: support.nx, y: support.ny });
     }
 
     for (let i = 0; i < MAX_SLIDES && v2.lengthSq(motion) > 1e-18; i++) {
@@ -258,11 +400,16 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
       if (!hit) break;
 
       const n: Vec2 = { x: hit.nx, y: hit.ny };
+      if (motor) {
+        motor.normalX = hit.nx;
+        motor.normalY = hit.ny;
+      }
       const left: Vec2 = { x: motion.x * (1 - travelled), y: motion.y * (1 - travelled) };
       if (isFloor(n) && !rising) {
         land(hit);
         motion = alongSurface(flatten(left), n);
       } else if (platformer && v2.dot(n, up) <= -minFloor) {
+        if (correctCorner(left)) break;
         c.onCeiling = true;
         if (v2.dot(velocity, up) > 0) velocity = flatten(velocity);
         motion = slide(left, n);
@@ -276,6 +423,9 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
         break;
       } else {
         c.onWall = !isFloor(n);
+        if (motor && c.onWall) {
+          motor.externalX = motor.externalY = 0;
+        }
         const kept = push(hit);
         velocity = slideWall(velocity, n);
         velocity = { x: velocity.x - n.x * kept, y: velocity.y - n.y * kept };
@@ -284,8 +434,11 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
     }
 
     if (platformer && !c.grounded && !rising) {
-      const reach = wasGrounded ? Math.max(c.snapDistance, c.stepHeight) : c.skin * 0.1;
-      const below = cast(-up.x * reach, -up.y * reach);
+      const reach = wasGrounded ? snap : c.skin * 0.1;
+      const below =
+        wasGrounded && probe.x === pos.x && probe.y === pos.y
+          ? support
+          : cast(-up.x * reach, -up.y * reach);
       if (below && isFloor({ x: below.nx, y: below.ny })) {
         pos.x -= up.x * reach * below.fraction;
         pos.y -= up.y * reach * below.fraction;
@@ -294,24 +447,27 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
     }
 
     if (floor) {
+      const beforeLift = { ...pos };
       liftOnto(floor);
+      if (motor) {
+        motor.correctionX += pos.x - beforeLift.x;
+        motor.correctionY += pos.y - beforeLift.y;
+        motor.externalX = motor.externalY = 0;
+        if (!c.dropThrough) motor.grace = motor.graceSteps;
+      }
       const belt = ground.beltAt(floor, pos);
       const under = ground.velocityAt(c.ground, pos);
       const same = c.ground === before;
       c.beltVx = belt.x;
       c.beltVy = belt.y;
-      c.platformVx = under.x + belt.x + (same ? moved.x : 0);
-      c.platformVy = under.y + belt.y + (same ? moved.y : 0);
+      c.platformVx = under.x + belt.x + (same ? transformVelocity.x : 0);
+      c.platformVy = under.y + belt.y + (same ? transformVelocity.y : 0);
       // A belt can end at a wall of the same body.
-      carry(carry({ x: belt.x * dt, y: belt.y * dt }, null), null);
-      carry(ground.advance(c, pos, dt), c.ground);
+      ride({ x: belt.x * dt, y: belt.y * dt }, null);
+      ride(ground.advance(c, pos, dt), c.ground);
       return;
     }
-    if (stood && !rising) {
-      leave();
-      carry({ x: c.beltVx * dt, y: c.beltVy * dt }, null);
-      carry({ x: driven.x * dt, y: driven.y * dt }, before);
-    }
+    if (wasGrounded) leave(support, probe, false);
     c.ground = NULL_ENTITY;
     c.groundTag = 0;
     c.platformVx = 0;
@@ -320,10 +476,27 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
     c.beltVy = 0;
   });
 
+  if (motor) {
+    motor.achievedX = pos.x - start.x;
+    motor.achievedY = pos.y - start.y;
+    motor.relativeVx = (motor.achievedX - motor.carryX - motor.correctionX) / dt;
+    motor.relativeVy = (motor.achievedY - motor.carryY - motor.correctionY) / dt;
+    motor.gait = v2.length(flatten({ x: motor.relativeVx, y: motor.relativeVy }));
+    motor.landed = c.grounded && (motor.phase === "falling" || motor.phase === "rising");
+    motor.phase = !platformer
+      ? "planar"
+      : c.grounded
+        ? "supported"
+        : v2.dot(velocity, up) > 0
+          ? "rising"
+          : "falling";
+    motor.step = step;
+  }
   c.expectedX = pos.x;
   c.expectedY = pos.y;
   c.vx = velocity.x;
   c.vy = velocity.y;
   world.set(entity, CharacterController2D, c);
   frames.moveTo(entity, pos.x, pos.y, start.rotation);
+  world.add(entity, CharacterSlide2D, { step, source });
 }

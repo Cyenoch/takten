@@ -842,6 +842,9 @@ export class TsxUiPreviewSession {
             const previewPlatform = wrapped.platform;
             const liveTablesPlugin = editor ? createEditorLiveTablesPlugin(editor) : null;
 
+            const navigation3D = editor?.connection
+              ? updateProjectDocuments(editor, editor.connection.state.documents)
+              : undefined;
             const builder = editor?.project?.game?.configure
               ? yield* editor.project.game
                   .configure(
@@ -850,7 +853,7 @@ export class TsxUiPreviewSession {
                         ? [assetsPlugin, liveTablesPlugin]
                         : [assetsPlugin],
                     },
-                    {},
+                    navigation3D ? { navigation3D } : {},
                   )
                   .pipe(Effect.provideService(Platform, previewPlatform))
               : createApp();
@@ -906,7 +909,6 @@ export class TsxUiPreviewSession {
             );
 
             if (editor?.connection) {
-              updateProjectDocuments(editor, editor.connection.state.documents);
               if (app.plugins.includes("scenes")) {
                 provideScenes(
                   app,

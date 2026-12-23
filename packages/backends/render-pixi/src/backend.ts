@@ -233,8 +233,6 @@ export class PixiRender extends RenderBase {
   private readonly antialias: boolean;
   private shaders: LoaderBinding<ShaderDef> | undefined;
   private readonly loadedShaders = new Set<ShaderDef>();
-  /** Frames since each render target was drawn. */
-  private readonly targetAges = new Map<number, { view: View; age: number; texture: Texture }>();
   private spatialFrame: SpatialFrame | undefined;
   override readonly spatial: SpatialRender;
   private compositor: Compositor | undefined;
@@ -406,7 +404,7 @@ export class PixiRender extends RenderBase {
     });
     this.stopSeekListener = app.onTimelineSeek((deltaSteps) => {
       if (deltaSteps !== 1 || app.executionPhase !== "stepping_once") {
-        this.targetAges.clear();
+        this.targetSamples.clear();
         this.spatialFrame?.invalidate();
       }
       for (const sync of this.syncs) sync.onTimelineSeek?.(deltaSteps);
@@ -450,16 +448,6 @@ export class PixiRender extends RenderBase {
   }
 
   override setViews(views: readonly View[], targetViews: readonly TargetView[] = []): void {
-    for (const [handle, prior] of this.targetAges) {
-      const next = targetViews.find((target) => target.texture === handle)?.view;
-      if (
-        !next ||
-        next.kind !== prior.view.kind ||
-        next.camera !== prior.view.camera ||
-        next.cameraWorld !== prior.view.cameraWorld
-      )
-        this.targetAges.delete(handle);
-    }
     super.setViews(views, targetViews);
     this.syncBudgetSize();
   }
@@ -474,7 +462,7 @@ export class PixiRender extends RenderBase {
         prior.height !== height ||
         prior.pixelRatio !== this.size.pixelRatio)
     ) {
-      this.targetAges.clear();
+      this.targetSamples.clear();
       this.spatialFrame.invalidate();
     }
     this.applySize();
@@ -677,7 +665,10 @@ export class PixiRender extends RenderBase {
           frameScope?.end();
         }
         this.compositor?.endFrame();
-        if (this.size.width > 0 && this.size.height > 0) this.spatialFrame?.complete();
+        if (this.size.width > 0 && this.size.height > 0) {
+          this.spatialFrame?.complete();
+          this.publishCanvas();
+        }
         if (session) {
           const diagStats = emptyStats();
           this.counter?.write(diagStats, this.syncContext.drawList);
@@ -703,6 +694,7 @@ export class PixiRender extends RenderBase {
         if (!(cause instanceof WebGLContextLost)) throw cause;
         this.spatialFrame?.invalidate();
       } finally {
+        this.spatialFrame?.discard();
         session?.dispose();
         if (capture) {
           this.counter?.disarmTimestamps?.();
@@ -739,7 +731,7 @@ export class PixiRender extends RenderBase {
     if (shapes.length > 0) this.debugPicture ??= new DebugPicture(this.platform);
     this.debugPicture?.update(shapes);
     this.compositor?.update(alpha, this.quality);
-    if (this.spatialFrame?.resetTimelineIfChanged()) this.targetAges.clear();
+    if (this.spatialFrame?.resetTimelineIfChanged()) this.targetSamples.clear();
     this.spatialFrame?.begin(alpha, seconds, this.quality, this.views, this.targetViews, (view) =>
       this.targetReads(view),
     );
@@ -813,7 +805,7 @@ export class PixiRender extends RenderBase {
     for (const target of this.targetViews) {
       const texture = this.textures?.get(target.texture);
       if (!(texture instanceof RenderTexture)) continue;
-      if (this.heldTarget(target, texture)) continue;
+      if (this.holdTarget(target, texture)) continue;
       activeViews.push(target.view);
     }
 
@@ -1038,7 +1030,7 @@ export class PixiRender extends RenderBase {
       contextChange: () => {
         // Extensions are per context, and the pictures in render targets are gone.
         this.mobile = gpuCaps(renderer, this.platform.name).mobile;
-        this.targetAges.clear();
+        this.targetSamples.clear();
         this.spatialFrame?.restore();
         this.pixiCanvases.invalidateForRenderer();
         this.canvasTextures.invalidateAllUploads();
@@ -1096,7 +1088,7 @@ export class PixiRender extends RenderBase {
       this.backdropSlotTarget?.destroy();
       this.backdropSlotTarget = undefined;
       this.slots.length = 0;
-      this.targetAges.clear();
+      this.targetSamples.clear();
       const closing = this.spatialFrame?.disconnect();
       this.pixiCanvases.invalidateForRenderer();
       this.canvasTextures.invalidateAllUploads();
@@ -1199,12 +1191,9 @@ export class PixiRender extends RenderBase {
     }
   }
 
-  private heldTarget(target: TargetView, texture: Texture) {
-    const last = this.targetAges.get(target.texture);
-    const { width, height } = target.view.viewport;
-    if (!last || last.texture !== texture || texture.width !== width || texture.height !== height)
-      return;
-    return target.everyFrames === 0 || last.age + 1 < target.everyFrames ? last : undefined;
+  override displayedTarget(handle: number): View | undefined {
+    const last = this.targetSamples.get(handle);
+    return last && last.resource === this.textures?.get(handle) ? last.view : undefined;
   }
 
   /** Cameras that draw into a texture, in order, so that a later one can show what an earlier one drew. */
@@ -1220,7 +1209,7 @@ export class PixiRender extends RenderBase {
       }
       const { width, height } = target.view.viewport;
       diagnostic?.recordOutput(texture.source, target.texture);
-      const held = this.heldTarget(target, texture);
+      const held = this.holdTarget(target, texture);
       if (held) {
         if (target.view.kind === "3d" && this.counter) {
           this.spatialFrame?.record(target.view, target.texture, this.counter);
@@ -1231,9 +1220,7 @@ export class PixiRender extends RenderBase {
       if (texture.width !== width || texture.height !== height) texture.resize(width, height);
       this.drawTarget(target, texture);
       this.spatialFrame?.refresh(texture);
-      const last = this.targetAges.get(target.texture);
-      if (last && last.texture === texture) last.age = 0;
-      else this.targetAges.set(target.texture, { texture, age: 0, view: target.view });
+      this.publishTarget(target, texture);
     }
   }
 
@@ -1277,7 +1264,8 @@ export class PixiRender extends RenderBase {
   }
 
   private draw(capture = false): void {
-    const { renderer, views, compositor } = this;
+    const { renderer, compositor } = this;
+    const views = capture ? this.displayedViews : this.views;
     if (!renderer) return;
     const budget = this.syncBudgetSize();
     const { size } = this;
@@ -1501,6 +1489,7 @@ export class PixiRender extends RenderBase {
   private dispose(): void | Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearSamples();
     this.stopSeekListener?.();
     this.stopSeekListener = undefined;
     const { renderer } = this;

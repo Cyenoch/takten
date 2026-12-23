@@ -3,6 +3,7 @@ import { spatialViewsForPreparation } from "@takten/camera";
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
 import { logger } from "@takten/log";
+import { trackRenderTimeline } from "@takten/render";
 import type {
   QualityTier,
   SpatialPick,
@@ -45,17 +46,6 @@ interface Output {
 
 const matches = (a: View3D, b: View3D) => a.camera === b.camera && a.cameraWorld === b.cameraWorld;
 
-/** A restore can reuse both the current step and every entity ID. */
-function trackTimeline(app: App) {
-  const epoch = app.timelineEpoch;
-  const game = app.world.restoreCount;
-  const presentation = app.hasPresentation ? app.presentation.restoreCount : undefined;
-  return () =>
-    epoch === app.timelineEpoch &&
-    game === app.world.restoreCount &&
-    presentation === (app.hasPresentation ? app.presentation.restoreCount : undefined);
-}
-
 /** GPU error scopes belong to the shared device. Pop before yielding to unrelated work. */
 async function validatePass(gpu: GPUDevice | undefined, submit: () => void | Promise<unknown>) {
   if (!gpu) {
@@ -93,7 +83,7 @@ export class SpatialFrame {
     private readonly visible: (entity: EntityId, of?: "presentation") => boolean,
   ) {
     this.models = registerModels(assets, platform, app);
-    this.timeline = trackTimeline(app);
+    this.timeline = trackRenderTimeline(app);
   }
 
   connect(renderer: Renderer, device: SpatialDevice) {
@@ -142,7 +132,12 @@ export class SpatialFrame {
     });
   }
 
+  discard() {
+    this.generation?.picker.discard();
+  }
+
   complete() {
+    this.generation?.picker.commit();
     this.completedStep = this.app.stepIndex;
   }
 
@@ -158,7 +153,7 @@ export class SpatialFrame {
   resetTimelineIfChanged() {
     if (this.timeline()) return false;
     this.invalidate();
-    this.timeline = trackTimeline(this.app);
+    this.timeline = trackRenderTimeline(this.app);
     return true;
   }
 
@@ -189,6 +184,7 @@ export class SpatialFrame {
 
   refresh(texture: Texture) {
     this.generation?.device.refresh(texture);
+    this.generation?.picker.commit();
   }
 
   begin(
@@ -361,7 +357,7 @@ export class SpatialFrame {
       picture.texture = Texture.EMPTY;
     }
     if (!out.capture)
-      picker.publish(
+      picker.stage(
         { ...view, viewport: { ...vp } },
         prepared.scene,
         prepared.camera,

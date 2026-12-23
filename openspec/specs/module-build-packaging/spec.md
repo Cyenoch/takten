@@ -595,3 +595,55 @@ Portable exports SHALL retain playable visual takes and report game-only metadat
 
 - **WHEN** a gameplay curve, mask, marker or root policy changes while a recording targets an earlier generation
 - **THEN** the compatibility check identifies the changed content before mixing recorded steps with new behavior
+
+### Requirement: One collision catalog per project revision
+
+The build SHALL prepare selected recipes and manual entries before resolving shape references. Authoring, preview, playtest and every physics target SHALL use the same ordered names and physical fingerprint for a given snapshot. Generation or compatibility failure SHALL preserve the previous complete publication.
+
+#### Scenario: Clean checkout and offline replay
+
+- **WHEN** a project with manual terrain and a baked ramp is built from empty generated storage and again from a warm cache for web, mini games and a headless verifier
+- **THEN** the catalog fingerprints and probe hits agree, the verifier needs only physical data, and targets omitting physics acquire no collision data or baker
+
+#### Scenario: Stale work and same-name edits
+
+- **WHEN** a slow bake is overtaken by a changed vertex under the same name and the newer bake completes first
+- **THEN** only the newer candidate can publish and a checkpoint with the older physical fingerprint is rejected before replacing live state
+
+#### Scenario: Unrelated appearance change
+
+- **WHEN** a visual-only texture or decorative mesh changes outside the selected proxy
+- **THEN** physical geometry, its compatibility identity and the simulated contact sequence stay the same
+
+### Requirement: Planar collision publication
+
+Builds SHALL verify accepted planar shapes against the selected mask and recipe revision. Standalone 2D packages SHALL carry only ordinary authored physical data for the result. Rendering-only repacks SHALL leave its physical identity intact.
+
+#### Scenario: Stale mask and clean build
+
+- **WHEN** a blocking pixel changes after acceptance and a game is built from clean storage
+- **THEN** the build identifies the stale placement and requires an updated acceptance, after which a headless hit agrees with preview and the planar bundle contains no 3D solver or mask decoder for collision
+
+### Requirement: Bake and qualify a spatial walkable surface
+
+A build SHALL derive navigation from selected resolved fixed collision surfaces, scene placement, area and link declarations and an agent clearance profile. It SHALL bound generation work, validate links and include the resulting map and query compatibility in replay and restore identity. Only participating targets SHALL receive the data and query code.
+
+#### Scenario: Fixed ramp and a moving deck
+
+- **WHEN** a scene contains a transformed fixed ramp, a moving platform, a trigger and a decorative roof
+- **THEN** the selected ramp contributes its world-space slope once, the other objects create no permanent walkable shortcut and a crossing to the platform needs an authored link
+
+#### Scenario: Move a prefab between builds
+
+- **WHEN** a designer moves a fixed occurrence or changes clearance while an earlier preview is running
+- **THEN** the new map and collision snapshot agree, late output cannot replace them, incompatible history fails before restore and an unchanged rebuild yields identical map bytes
+
+#### Scenario: Invalid map or target
+
+- **WHEN** the link lands on an ambiguous floor, the raster exceeds capacity or a packaged map has a mismatched profile
+- **THEN** the diagnostic identifies the scene, profile, endpoint or cost, the previous complete result survives and gameplay cannot start with a substitute surface
+
+#### Scenario: Planar and server builds
+
+- **WHEN** an existing 2D game and a navigation-enabled headless game are built from clean inputs
+- **THEN** the planar build omits spatial navigation and the headless game can query the same map as the web game without a renderer or bake-time generator

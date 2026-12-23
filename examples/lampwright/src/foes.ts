@@ -17,6 +17,7 @@ import type { App, Plugin } from "@takten/core";
 import { detHypot } from "@takten/math";
 import { emitEffect } from "@takten/particles";
 import { NavAgent, NavObstacle } from "@takten/navigation";
+import { CharacterMotor2D } from "@takten/physics2d";
 import { Transform2D } from "@takten/transform";
 
 import { hurtHero, moveBody, towards } from "./combat";
@@ -249,7 +250,7 @@ export const foesPlugin: Plugin = {
           moveBody(app, e, vx, vy);
           const motion = isMoth ? mothMotion : snufferMotion;
           motion.set(e, "phase", phase);
-          motion.set(e, "speed", detHypot(vx, vy) > 20 ? 1 : 0);
+          motion.set(e, "speed", world.getField(e, CharacterMotor2D, "gait") > 20 ? 1 : 0);
         }
       };
     });

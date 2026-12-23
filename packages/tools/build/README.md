@@ -20,6 +20,10 @@ Builds, serves, runs, tests, and audits Takten projects.
 
 `openPlayHost(dir)` captures saved inputs. Keep the scope open until the final frame, picture or query. Release builds use `savedBuildInputs(project)` and verify the staged build against the captured inputs before publishing.
 
+Disk sessions resolve authoring modules with isolated imports. Importers can refresh pictures, clips and caches in a temporary copy while CLI and MCP inspect the saved files. Collision previews report the complete candidate and any output limits it exceeds. Acceptance and publication enforce those limits. Run `takten types` to refresh imported assets and generated modules in the project.
+
+Before publishing development modules, the build compares the compiled scene and prefab paths and their input bytes with the current project. A new path invalidates a pending generation even if its bytes match an existing file. Platform override directories supply replacements for logical assets and stay outside the development document list.
+
 ## Spatial builds and model files
 
 Register `graphics3D()` before the renderer on each client that draws 3D. The build reads the selected Render provider's capabilities during configuration. A WebGL2 game includes Three's WebGL renderer. Choosing `backend: "webgpu"` on the web additionally includes the WebGPU modules. Use a 2D configuration on native targets.

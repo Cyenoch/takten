@@ -23,7 +23,7 @@ export async function devRenderer(
   files: ReadonlyMap<string, Uint8Array>,
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
-  documents?: CompiledDocuments,
+  documents?: Partial<Pick<CompiledDocuments, "geometry3D" | "navigation3D" | "models">>,
 ): Promise<RendererModules & { modelLayers: boolean }> {
   const configured = await configureGame(
     project,
@@ -39,7 +39,7 @@ export async function devRenderer(
     ...rendererModules(configured),
     modelLayers: !!(
       configured.graphics3D ||
-      (configured.animation && documents?.models.animations.size)
+      (configured.animation && documents?.models?.animations.size)
     ),
   };
 }

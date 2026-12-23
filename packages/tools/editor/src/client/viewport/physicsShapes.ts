@@ -2,21 +2,16 @@ import type { EntityId } from "@takten/ecs";
 import type { Pose3D, Vec3 } from "@takten/math";
 import type { GeometryShape3D, PhysicsDebug3D } from "@takten/physics3d";
 import {
-  BoxGeometry,
   BufferGeometry,
-  CapsuleGeometry,
   Color,
-  CylinderGeometry,
   EdgesGeometry,
   Float32BufferAttribute,
   Group,
   LineBasicMaterial,
   LineSegments,
-  SphereGeometry,
-  Vector3,
   WireframeGeometry,
 } from "three";
-import { ConvexGeometry } from "three/addons/geometries/ConvexGeometry.js";
+import { collisionSurface } from "@takten/build/collisionSurface";
 
 export type Shape = PhysicsDebug3D["colliders"][number]["collider"];
 export const ink = {
@@ -29,54 +24,9 @@ export const ink = {
   preview: 0xffdf57,
 };
 
-function surface(shape: GeometryShape3D) {
-  if (shape.kind === "hull") {
-    const points = [];
-    for (let i = 0; i < shape.vertices.length; i += 3)
-      points.push(new Vector3().fromArray(shape.vertices, i));
-    return new ConvexGeometry(points);
-  }
-  const mesh = new BufferGeometry();
-  if (shape.kind === "trimesh") {
-    mesh.setAttribute("position", new Float32BufferAttribute(shape.vertices, 3));
-    mesh.setIndex(Array.from(shape.indices));
-    return mesh;
-  }
-  const { rows, columns, heights, width, depth } = shape;
-  const vertices = [],
-    indices = [];
-  for (let x = 0; x <= columns; x++) {
-    for (let z = 0; z <= rows; z++) {
-      const i = x * (rows + 1) + z;
-      vertices.push((x / columns - 0.5) * width, heights[i]!, (z / rows - 0.5) * depth);
-      if (x < columns && z < rows)
-        indices.push(i, i + 1, i + rows + 1, i + 1, i + rows + 2, i + rows + 1);
-    }
-  }
-  mesh.setAttribute("position", new Float32BufferAttribute(vertices, 3));
-  mesh.setIndex(indices);
-  return mesh;
-}
-
 function outline(c: Shape, geometry: GeometryShape3D | undefined) {
-  let mesh;
-  switch (c.shape) {
-    case "box":
-      mesh = new BoxGeometry(2 * c.hx, 2 * c.hy, 2 * c.hz);
-      break;
-    case "sphere":
-      mesh = new SphereGeometry(c.radius, 16, 10);
-      break;
-    case "capsule":
-      mesh = new CapsuleGeometry(c.radius, 2 * c.halfHeight, 5, 16);
-      break;
-    case "cylinder":
-      mesh = new CylinderGeometry(c.radius, c.radius, 2 * c.halfHeight, 16);
-      break;
-    default:
-      if (!geometry) return;
-      mesh = surface(geometry);
-  }
+  const mesh = collisionSurface(c, geometry);
+  if (!mesh) return;
   const edges =
     geometry && geometry.kind !== "hull" ? new WireframeGeometry(mesh) : new EdgesGeometry(mesh);
   mesh.dispose();
@@ -102,6 +52,17 @@ function release(object: ReturnType<typeof lines>) {
   object.removeFromParent();
   object.geometry.dispose();
   object.material.dispose();
+}
+
+export function reviewMesh(vertices: readonly number[], indices: readonly number[], color: number) {
+  const mesh = new BufferGeometry();
+  mesh.setAttribute("position", new Float32BufferAttribute(vertices, 3));
+  mesh.setIndex([...indices]);
+  const outline = lines(new WireframeGeometry(mesh));
+  outline.renderOrder = 901;
+  mesh.dispose();
+  outline.material.color.setHex(color);
+  return { outline, dispose: () => release(outline) };
 }
 
 /** One viewport owns the GPU buffers. Keep unchanged meshes across steps and camera passes. */

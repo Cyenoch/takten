@@ -1,9 +1,18 @@
 import type { Authoring } from "@takten/scene";
 
+/** Games select their own dimensions. The engine catalog includes every entry. */
+export async function authoringEntries(file: string): Promise<Authoring[]> {
+  const { authoring, spatialAuthoring } = (await import(file)) as {
+    authoring: Authoring;
+    spatialAuthoring?: Authoring;
+  };
+  return spatialAuthoring ? [authoring, spatialAuthoring] : [authoring];
+}
+
 /** Use every available bit, including for lists shared by fields of different widths. */
-export function sampleNames(packages: readonly { readonly authoring: Authoring }[]) {
+export function sampleNames(entries: readonly Authoring[]) {
   const widths = new Map<string, number>();
-  for (const { authoring } of packages) {
+  for (const authoring of entries) {
     for (const [def, hints] of authoring.components) {
       if (def.storage === "tag") continue;
       for (const [key, field] of Object.entries(hints?.fields ?? {})) {

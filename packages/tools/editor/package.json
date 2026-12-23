@@ -101,6 +101,7 @@
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
     "@takten/desktop": "workspace:*",
+    "@takten/physics2d-box2d": "workspace:*",
     "@takten/physics3d-rapier": "workspace:*",
     "@types/babel__core": "7.20.5",
     "@types/react": "19.3.3",

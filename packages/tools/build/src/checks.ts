@@ -297,15 +297,20 @@ function sceneAssetsThere(
       if (message) entryError(`uses ${message}`);
     }
   }
-  const inData = namedByData.flatMap(({ file, path, asset, projectRelative }): CheckResult[] => {
-    if (projectRelative) {
-      if (Object.hasOwn(scenes, asset) && scenes[asset]?.root !== undefined) return [];
+  const inData = namedByData.flatMap(({ file, path, asset, projectFile }): CheckResult[] => {
+    if (projectFile) {
+      if (projectFile === "source") return [];
+      if (
+        Object.hasOwn(scenes, asset) &&
+        (scenes[asset]?.root !== undefined) === (projectFile === "prefab")
+      )
+        return [];
       return [
         {
           severity: "error",
           file,
           path,
-          message: `it uses ${asset}, which is not a compiled prefab`,
+          message: `it uses ${asset}, which is not a compiled ${projectFile}`,
         },
       ];
     }

@@ -6,12 +6,12 @@ Provides windowing, high-refresh presentation, batched input/gamepad/IME polling
 ## Modules
 
 - `src/lib.rs` — `Host` state container (drop order: `gpu` / `wgpu::Surface` drops before `window`, which drops before `_sdl`).
-- `src/abi.rs` — Flat C ABI v1 (`#[unsafe(no_mangle)] pub extern "C" fn tn_*`).
+- `src/abi.rs` — Flat C ABI v3 (`#[unsafe(no_mangle)] pub extern "C" fn tn_*`).
 - `src/gpu.rs` — `wgpu` 31.0.1 device, surface, shader pipelines, texture cache, dynamic buffers, batched draw submission, scissor clipping, and RGBA readback.
 - `src/input.rs` — SDL3 event draining into caller-owned `[kind, a, b, c]` quadruples + UTF-8 text buffer, gamepad lifecycle tracking, clipboard, and IME area.
 - `src/audio.rs` — Pure-Rust stereo `f32` software mixer (`cpal` 0.18.2 + `symphonia` 0.6.1 for WAV/PCM/OGG/Vorbis/MP3) with graceful silent fallback when no output device exists.
 
-## C ABI v1
+## C ABI v3
 
 ### Window, lifecycle, and errors
 
@@ -65,9 +65,9 @@ Provides windowing, high-refresh presentation, batched input/gamepad/IME polling
 - `tn_audio_init(host: *mut Host) -> i32`
 - `tn_audio_load_bytes(host: *mut Host, sound_id: u32, bytes_ptr: *const u8, bytes_len: usize, is_stream: u32) -> i32`
 - `tn_audio_unload(host: *mut Host, sound_id: u32)`
-- `tn_audio_play(host: *mut Host, voice_id: u32, sound_id: u32, bus_id: u32, volume: f32, pan: f32, pitch: f32, loop_flag: u32, fade_sec: f32) -> i32`
+- `tn_audio_play(host: *mut Host, voice_id: u32, sound_id: u32, bus_id: u32, volume: f32, pan: f32, pitch: f32, loop_flag: u32, fade_sec: f32, from_sec: f32, loop_start_sec: f32, end_sec: f32) -> i32` initializes the position and playback bounds under the same mixer lock. A nonpositive end selects the full buffer.
 - `tn_audio_set_voice(host: *mut Host, voice_id: u32, volume: f32, pan: f32, pitch: f32, seconds: f32)`
-- `tn_audio_stop_voice(host: *mut Host, voice_id: u32, fade_sec: f32)`
+- `tn_audio_stop_voice(host: *mut Host, voice_id: u32, fade_sec: f32, delay_sec: f32)`
 - `tn_audio_seek_voice(host: *mut Host, voice_id: u32, seconds: f32)`
 - `tn_audio_voice_pos(host: *const Host, voice_id: u32) -> f32`
 - `tn_audio_set_bus_gain(host: *mut Host, bus_id: u32, gain: f32, seconds: f32)`

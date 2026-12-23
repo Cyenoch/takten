@@ -1,4 +1,4 @@
-//! Flat C ABI v2 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
+//! Flat C ABI v3 exported as `libtakten_native.{dylib,so,dll}` for `bun:ffi`.
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -7,13 +7,13 @@ use std::slice;
 use wgpu::Color;
 
 use crate::Host;
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, VoiceStart};
 use crate::gpu::GpuState;
 use crate::input::{GamepadTracker, copy_utf8_truncated, poll_events, set_text_input};
 use crate::media::CropRect;
 use crate::text::TextEngine;
 
-pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 2;
+pub const TAKTEN_NATIVE_ABI_VERSION: u32 = 3;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tn_abi_version() -> u32 {
@@ -572,6 +572,9 @@ pub extern "C" fn tn_audio_play(
     pitch: f32,
     loop_flag: u32,
     fade_sec: f32,
+    from_sec: f32,
+    loop_start_sec: f32,
+    end_sec: f32,
 ) -> i32 {
     if host.is_null() {
         return -1;
@@ -584,12 +587,17 @@ pub extern "C" fn tn_audio_play(
     match audio.play(
         voice_id,
         sound_id,
-        bus_id,
-        volume,
-        pan,
-        pitch,
-        loop_flag != 0,
-        fade_sec,
+        VoiceStart {
+            bus_id,
+            volume,
+            pan,
+            pitch,
+            looping: loop_flag != 0,
+            fade_sec,
+            from_sec,
+            loop_start_sec,
+            end_sec,
+        },
     ) {
         Ok(()) => 0,
         Err(e) => {
@@ -614,22 +622,6 @@ pub extern "C" fn tn_audio_set_voice(
     let host = unsafe { &mut *host };
     if let Some(audio) = &host.audio {
         audio.set_voice(voice_id, volume, pan, pitch, seconds);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tn_audio_set_voice_bounds(
-    host: *mut Host,
-    voice_id: u32,
-    loop_start_sec: f32,
-    end_sec: f32,
-) {
-    if host.is_null() {
-        return;
-    }
-    let host = unsafe { &mut *host };
-    if let Some(audio) = &host.audio {
-        audio.set_voice_bounds(voice_id, loop_start_sec, end_sec);
     }
 }
 

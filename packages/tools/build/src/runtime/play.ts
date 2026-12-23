@@ -6,16 +6,22 @@ import {
   type RenderApi,
   type RenderFrameDiagnostic,
   type SpatialPick,
+  type View3D,
 } from "@takten/render";
 import { currentScene, type SceneLaunch } from "@takten/scene/runtime";
 import { Context, Effect, FiberSet, Layer, type Scope } from "effect";
 
-import { capturedCameras, type DisplayedFrame } from "./capturedCameras";
+import { capturedCameras, displayedCameras, type DisplayedFrame } from "./capturedCameras";
 import type { GameModule, StartOptions } from "./createGameApp";
 import { openRun } from "./gameRun";
 import { inspectPhysics3d } from "./inspectPhysics3d";
 import { motionLayers } from "./inspectModelLayers";
-import type { MotionLayersQuery, PhysicsInspectionQuery } from "./inspectionQuery";
+import {
+  navigationPage,
+  type NavigationInspectionQuery,
+  type MotionLayersQuery,
+  type PhysicsInspectionQuery,
+} from "./inspectionQuery";
 import { loadFiles } from "./loadFiles";
 import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
 import type { RunHashes } from "./runHashes";
@@ -98,34 +104,40 @@ interface UiApiShape {
 
 const UiApiService = Context.Service<UiApiShape>("@takten/ui/UiApi");
 
+interface InspectionBoundary {
+  step: number;
+  hash: number;
+  restoreCount: number;
+  world: string;
+}
+
 /** What the tools call in the page, by name. */
 export interface PlayCalls {
   motionLayers(
     query: MotionLayersQuery,
     offset: number,
     limit: number,
-  ): ReturnType<typeof motionLayers> & {
-    step: number;
-    hash: number;
-    restoreCount: number;
-    world: string;
-  };
+  ): ReturnType<typeof motionLayers> & InspectionBoundary;
+  navigation3d(
+    query: NavigationInspectionQuery,
+    offset: number,
+    limit: number,
+  ): ReturnType<typeof navigationPage> & InspectionBoundary;
   physics3d(
     query: PhysicsInspectionQuery,
     offset: number,
     limit: number,
-  ): ReturnType<typeof inspectPhysics3d> & {
-    step: number;
-    hash: number;
-    restoreCount: number;
-    world: string;
-  };
+  ): ReturnType<typeof inspectPhysics3d> & InspectionBoundary;
   frames(input: PlayInput, frames: number): Promise<PlayState>;
   goTo(step: number): PlayState;
   entities(query: EntityQuery): {
     total: number;
     entities: readonly SeenEntity[];
     defaultCamera?: string;
+    spatialCameras?: readonly {
+      id: string;
+      view: Pick<View3D, "pose" | "projection" | "viewport" | "layerMask">;
+    }[];
   };
   /** Returns the live retained UI inspection tree, or `null` when the game has no `@takten/ui`. */
   uiTree(): unknown | null;
@@ -233,6 +245,12 @@ export const play = Effect.fn("Dev.play")(function* (
   const { app } = opened;
   // Each page run owns one App and World, even when another run reuses the same handle.
   let worldId: string | undefined;
+  const boundary = (): InspectionBoundary => ({
+    step: app.stepIndex,
+    hash: app.world.stateHash(),
+    restoreCount: app.world.restoreCount,
+    world: (worldId ??= crypto.randomUUID()),
+  });
 
   const displayed = (render: RenderApi | undefined): DisplayedFrame => ({
     step: app.stepIndex,
@@ -384,19 +402,19 @@ export const play = Effect.fn("Dev.play")(function* (
     motionLayers(query, offset, limit) {
       return {
         ...motionLayers(app, start.modelLayers, query, offset, limit),
-        step: app.stepIndex,
-        hash: app.world.stateHash(),
-        restoreCount: app.world.restoreCount,
-        world: (worldId ??= crypto.randomUUID()),
+        ...boundary(),
+      };
+    },
+    navigation3d(query, offset, limit) {
+      return {
+        ...navigationPage(app, start, query, offset, limit),
+        ...boundary(),
       };
     },
     physics3d(query, offset, limit) {
       return {
         ...inspectPhysics3d(app, query, offset, limit),
-        step: app.stepIndex,
-        hash: app.world.stateHash(),
-        restoreCount: app.world.restoreCount,
-        world: (worldId ??= crypto.randomUUID()),
+        ...boundary(),
       };
     },
     entities(query) {
@@ -405,17 +423,31 @@ export const play = Effect.fn("Dev.play")(function* (
       if (
         app.stepIndex === 0 &&
         render?.spatial.kind === "rendered" &&
-        !render.views.some((view) => view.kind === "3d") &&
+        !render.displayedViews.some((view) => view.kind === "3d") &&
         !render.targetViews.length
       ) {
         settleUiLayout();
       }
       const result = seeEntities(app, query);
-      const first = render?.views[0];
-      if (!first?.camera || first.kind !== "3d") return result;
+      if (!render) return result;
+      const first = render.displayedViews[0];
+      const spatialCameras = displayedCameras(render).flatMap(({ view }) => {
+        if (view.kind !== "3d") return [];
+        const { camera, cameraWorld, pose, projection, viewport, layerMask } = view;
+        return [
+          {
+            id: spatialId(app, cameraWorld ?? app.world, camera),
+            view: { pose, projection, viewport, layerMask },
+          },
+        ];
+      });
       return {
         ...result,
-        defaultCamera: spatialId(app, first.cameraWorld ?? app.world, first.camera),
+        spatialCameras,
+        ...(first?.camera &&
+          first.kind === "3d" && {
+            defaultCamera: spatialId(app, first.cameraWorld ?? app.world, first.camera),
+          }),
       };
     },
     async pick(camera, x, y) {
@@ -423,12 +455,11 @@ export const play = Effect.fn("Dev.play")(function* (
       if (render.spatial.kind !== "rendered") {
         return { kind: "unavailable", reason: "no spatial renderer" };
       }
-      const views = [...render.views, ...render.targetViews.map((target) => target.view)];
-      const view = views.find(
-        (view) =>
+      const view = displayedCameras(render).find(
+        ({ view }) =>
           view.kind === "3d" &&
           spatialId(app, view.cameraWorld ?? app.world, view.camera) === camera,
-      );
+      )?.view;
       if (view?.kind !== "3d")
         return { kind: "unavailable", reason: `no displayed view for ${camera}` };
       const result = await render.spatial.pick(view, x, y);
@@ -543,7 +574,9 @@ export const play = Effect.fn("Dev.play")(function* (
       // Our own refusals are not about code.
       const refused =
         error instanceof Error &&
-        (error.message.startsWith("[run]") || error.message.startsWith("[motion.inspect]"));
+        (error.message.startsWith("[run]") ||
+          error.message.startsWith("[motion.inspect]") ||
+          error.message.startsWith("[navigation3d.inspect]"));
       answer = { error: refused ? error.message : describe(error) };
     }
     return JSON.stringify(answer);

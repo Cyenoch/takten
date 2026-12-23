@@ -1,4 +1,4 @@
-import { bool, defineComponent, defineEvent, f32, i8, u32, u8, type World } from "@takten/ecs";
+import { bool, eid, defineComponent, defineEvent, f32, i8, u32, u8, type World } from "@takten/ecs";
 import { NO_ASSET } from "@takten/assets";
 
 import { DEFAULT_BUSES, type BusId } from "./buses";
@@ -7,12 +7,11 @@ import { DEFAULT_BUSES, type BusId } from "./buses";
 export const DEFAULT_MIN_DISTANCE = 100;
 export const DEFAULT_MAX_DISTANCE = 1000;
 
-/**
- * A sound that follows its entity (torch, engine hum). Needs a `GlobalTransform2D`; stops with the entity.
- * A source that does not loop plays once each time `playing` turns on. For one-off sounds, and for sounds that
- * must outlive the entity, use `emitSound`.
- */
-export const AudioSource2D = defineComponent("AudioSource2D", {
+// Survives source removal within a tick. The entity owns this history until destruction.
+export const activationFields = { tick: u32(0), ordinal: u32(0) };
+export const AudioActivation2D = defineComponent("AudioActivation2D", activationFields);
+
+export const sourceFields = {
   /** Handle from `assets.asset("sound", path)`; 0 plays nothing. */
   sound: u32(NO_ASSET),
   bus: u8(DEFAULT_BUSES.sfx),
@@ -22,6 +21,22 @@ export const AudioSource2D = defineComponent("AudioSource2D", {
   pitch: f32(1),
   /** See `PlayOptions.priority`. */
   priority: i8(0),
+  /** Gain through a solid, 1 disables obstruction. */
+  occludedGain: f32(1),
+
+  /** Optional game body to exclude from the segment. */
+  body: eid(),
+};
+
+/**
+ * A sound that follows its entity (torch, engine hum). Needs a `GlobalTransform2D`; stops with the entity.
+ * A source that does not loop plays once each time `playing` turns on. For one-off sounds, and for sounds that
+ * must outlive the entity, use `emitSound`.
+ */
+export const AudioSource2D = defineComponent("AudioSource2D", {
+  ...sourceFields,
+  layers: u32(0xffffffff),
+  mask: u32(0xffffffff),
   minDistance: f32(DEFAULT_MIN_DISTANCE),
   maxDistance: f32(DEFAULT_MAX_DISTANCE),
 });
@@ -34,6 +49,7 @@ export const AudioSource2D = defineComponent("AudioSource2D", {
 export const AudioListener2D = defineComponent("AudioListener2D", {
   /** Horizontal distance at which a sound is fully in one ear. */
   panDistance: f32(600),
+  body: eid(),
   /** Normalized horizontal viewport center in `[0, 1]` used in `"viewport-pan"` mode. */
   viewportCenterX: f32(0.5),
 });
@@ -49,6 +65,7 @@ export const PlaySound = defineEvent(
     priority: 0,
     run: 0,
     spatial: false,
+    obstruction: undefined as Obstruction | undefined,
     x: 0,
     y: 0,
     minDistance: DEFAULT_MIN_DISTANCE,
@@ -66,6 +83,7 @@ export const PlaySound = defineEvent(
     ev.priority = 0;
     ev.run = 0;
     ev.spatial = false;
+    ev.obstruction = undefined;
     ev.x = 0;
     ev.y = 0;
     ev.minDistance = DEFAULT_MIN_DISTANCE;
@@ -76,7 +94,15 @@ export const PlaySound = defineEvent(
   },
 );
 
+export interface Obstruction {
+  readonly occludedGain: number;
+  readonly layers?: number;
+  readonly mask?: number;
+  readonly body?: import("@takten/ecs").EntityId;
+}
+
 export interface EmitSoundOptions {
+  readonly obstruction?: Obstruction;
   readonly bus?: BusId;
   readonly volume?: number;
   readonly pitch?: number;
@@ -105,7 +131,27 @@ export interface EmitSoundOptions {
  * `sound` is a handle from `assets.asset("sound", path)`.
  */
 export function emitSound(world: World, sound: number, options: EmitSoundOptions = {}): void {
-  const ev = world.events.alloc(PlaySound);
+  if (options.at)
+    checkDistances(
+      options.minDistance ?? DEFAULT_MIN_DISTANCE,
+      options.maxDistance ?? DEFAULT_MAX_DISTANCE,
+    );
+  writeSound(world.events.alloc(PlaySound), sound, options);
+}
+
+export function checkDistances(min: number, max: number, where = "positioned sound") {
+  if (!(min >= 0 && min < max && Number.isFinite(max)))
+    throw new RangeError(
+      `[audio] ${where}: expected 0 <= minDistance < maxDistance, got ${min}, ${max}`,
+    );
+}
+
+export function writeSound(
+  ev: ReturnType<typeof PlaySound.factory>,
+  sound: number,
+  options: EmitSoundOptions,
+) {
+  if (options.obstruction) ev.obstruction = { ...options.obstruction };
   ev.sound = sound;
   if (options.bus !== undefined) ev.bus = options.bus;
   if (options.volume !== undefined) ev.volume = options.volume;

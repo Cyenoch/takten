@@ -1,4 +1,5 @@
 import { Assets, validateModelSelection3D, type ModelDescriptor3D } from "@takten/assets";
+import { CameraRig3D, cameraShot3D, LocalCamera, type CameraShot3D } from "@takten/camera";
 import type { EntityId } from "@takten/ecs";
 import { Light3D, Model3D, ModelAnimation3D, type ModelSample3D } from "@takten/graphics3d";
 import { affine3D, type Vec3 } from "@takten/math";
@@ -13,7 +14,7 @@ import {
   type View3D,
 } from "@takten/render";
 import type { PixiRender } from "@takten/render-pixi";
-import { addTransform3D, GlobalTransform3D } from "@takten/transform";
+import { addTransform3D, currentTransform3D, GlobalTransform3D } from "@takten/transform";
 import {
   AmbientLight,
   Box3,
@@ -37,10 +38,11 @@ import {
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
 
+import { normalizeWheelDelta } from "../../ui/zoom";
 import { Store } from "../store";
 import type { EditView } from "./editView";
 import { colliderPose, jointAnchor, type Anchor } from "./physicsGesture";
-import { PhysicsShapes, ink } from "./physicsShapes";
+import { PhysicsShapes, ink, reviewMesh } from "./physicsShapes";
 import { CLICK_RANGE } from "./select";
 import { SpatialGesture } from "./spatialGesture";
 import { SpatialSelection } from "./spatialPick";
@@ -55,6 +57,7 @@ type Inspection = {
   anchor: Anchor;
   editShape: boolean;
   camera: string | null;
+  shot?: CameraShot3D;
 };
 
 type InspectionCamera = PerspectiveCamera | OrthographicCamera;
@@ -241,8 +244,10 @@ export class SpatialView {
     descriptor: ModelDescriptor3D | undefined;
     error: string | undefined;
   }>({ id: undefined, descriptor: undefined, error: undefined });
+  private audition?: AbortController;
   private readonly grid = groundGrid();
   private readonly physics = new PhysicsShapes();
+  private review?: { draw: (parent: Group) => void; dispose: () => void };
   private readonly physicsBounds = new Map<EntityId, Box3>();
   private readonly markerGeometry = new OctahedronGeometry(1);
   private readonly markerMaterial = new MeshBasicMaterial({
@@ -268,7 +273,7 @@ export class SpatialView {
     private readonly view: EditView,
     readonly render: PixiRender,
     private readonly element: HTMLElement,
-    private readonly redraw: () => void,
+    readonly redraw: () => void,
   ) {}
 
   get planar() {
@@ -313,6 +318,10 @@ export class SpatialView {
   }
 
   private disconnect() {
+    this.audition?.abort();
+    this.audition = undefined;
+    this.settings.set({ shot: undefined });
+    this.review?.dispose();
     if (!this.active) return;
     this.target.copy(this.active.orbit.target);
     this.active.dispose();
@@ -324,14 +333,86 @@ export class SpatialView {
     this.cameraView = undefined;
   }
 
+  private auditionCamera() {
+    const { app } = this.view;
+    const { element, render } = this;
+    const events = new AbortController();
+    const { signal } = events;
+    const orbitCamera = () => {
+      const view = render.displayedViews[0];
+      if (
+        view?.kind !== "3d" ||
+        !cameraShot3D(view) ||
+        worldOfCamera(view, app.world) !== app.world
+      )
+        return;
+      const { camera } = view;
+      return app.world.has(camera, CameraRig3D) &&
+        app.world.get(camera, CameraRig3D).mode === "orbit"
+        ? camera
+        : undefined;
+    };
+    let drag: { camera: EntityId; last: PointerEvent } | undefined;
+    element.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (!event.isPrimary || event.button !== 0) return;
+        const camera = orbitCamera();
+        if (camera === undefined) return;
+        this.view.focus();
+        element.setPointerCapture(event.pointerId);
+        drag = { camera, last: event };
+      },
+      { signal },
+    );
+    element.addEventListener(
+      "pointermove",
+      (event) => {
+        if (!drag || drag.last.pointerId !== event.pointerId || drag.camera !== orbitCamera())
+          return;
+        const radians = Math.PI / element.clientHeight;
+        app.get(LocalCamera).orbit(drag.camera, {
+          yaw: (drag.last.clientX - event.clientX) * radians,
+          pitch: (event.clientY - drag.last.clientY) * radians,
+        });
+        drag.last = event;
+        this.redraw();
+      },
+      { signal },
+    );
+    element.addEventListener(
+      "lostpointercapture",
+      (event) => {
+        if (event.pointerId === drag?.last.pointerId) drag = undefined;
+      },
+      { signal },
+    );
+    signal.addEventListener("abort", () => {
+      if (drag && element.hasPointerCapture(drag.last.pointerId))
+        element.releasePointerCapture(drag.last.pointerId);
+    });
+    element.addEventListener(
+      "wheel",
+      (event) => {
+        const camera = orbitCamera();
+        if (camera === undefined) return;
+        event.preventDefault();
+        app.get(LocalCamera).orbit(camera, { distance: normalizeWheelDelta(event).y * 0.01 });
+        this.redraw();
+      },
+      { signal, passive: false },
+    );
+    return events;
+  }
+
   private connect() {
     const { mode } = this.settings.state;
-    if (
-      this.active ||
-      (mode !== "3d" && mode !== "model") ||
-      this.view.editor.running.state.resolved
-    )
+    if (this.active || this.audition || this.view.editor.running.state.resolved) return;
+    if (mode === "camera") {
+      this.audition = this.auditionCamera();
       return;
+    }
+    if (mode !== "3d" && mode !== "model") return;
     this.active = controls(this.camera, this.element, this.view, this.redraw);
     this.active.orbit.target.copy(this.target);
     this.active.orbit.update();
@@ -372,6 +453,53 @@ export class SpatialView {
 
   zoom(factor: number) {
     if (this.active?.orbit.enabled) this.active.orbit.dollyIn(1 / factor);
+  }
+
+  reviewCollision(
+    body: string,
+    parts: readonly {
+      vertices: readonly number[];
+      indices: readonly number[];
+      color: number;
+      child?: string;
+    }[],
+  ) {
+    this.review?.dispose();
+    const group = new Group();
+    const meshes = parts.map(({ child, vertices, indices, color }) => ({
+      child,
+      ...reviewMesh(vertices, indices, color),
+    }));
+    for (const mesh of meshes) group.add(mesh.outline);
+    const draw = (parent: Group) => {
+      const owner = this.view.entity(body);
+      if (owner === undefined) {
+        group.removeFromParent();
+        return;
+      }
+      const { world } = this.view.app;
+      const origin = affine3D.decompose(currentTransform3D(world, owner));
+      for (const { child, outline } of meshes) {
+        const entity = child ? this.view.entity(child) : undefined;
+        const pose =
+          entity !== undefined && world.has(entity, Collider3D)
+            ? colliderPose(world, entity, world.get(entity, Collider3D))
+            : origin;
+        outline.position.copy(pose);
+        outline.quaternion.set(pose.qx, pose.qy, pose.qz, pose.qw).normalize();
+      }
+      parent.add(group);
+    };
+    const dispose = () => {
+      if (this.review?.dispose !== dispose) return;
+      this.review = undefined;
+      group.removeFromParent();
+      for (const mesh of meshes) mesh.dispose();
+      this.redraw();
+    };
+    this.review = { draw, dispose };
+    this.redraw();
+    return dispose;
   }
 
   setPhysicsTool(settings: { anchor: Anchor } | { editShape: boolean }) {
@@ -491,7 +619,8 @@ export class SpatialView {
     this.updateModel(id);
     if (this.planar) return false;
     if (this.settings.state.mode === "camera") {
-      if (game) {
+      if (game?.kind === "3d") {
+        this.render.onPresented(game, () => this.settings.set({ shot: cameraShot3D(game) }));
         this.render.setViews([game], this.render.targetViews);
         this.render.setScreenLayersHidden?.(!editor.viewport.state.ui);
         this.render.setScreenLayerTransform?.(undefined);
@@ -565,6 +694,7 @@ export class SpatialView {
     this.grid.visible = !this.preview && editor.viewport.state.grid;
     active.group.add(this.grid);
     this.drawMarkers(cameraView, active.group);
+    this.review?.draw(active.group);
     active.transform.setSize(560 / this.render.size.height);
     scene.add(active.group);
     return () => {

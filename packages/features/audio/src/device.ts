@@ -19,6 +19,18 @@ export interface SoundLevel {
 /** By path. */
 export type SoundLevels = Readonly<Record<string, SoundLevel>>;
 
+export interface SoundTrim {
+  readonly start: number;
+  readonly duration: number;
+}
+
+/** Encoder padding in seconds, only when the host kept it in the file. */
+export function soundTrim(level: SoundLevel | undefined, seconds: number): SoundTrim | undefined {
+  if (!level || !Number.isFinite(seconds) || seconds <= level.duration + 0.001) return;
+  const { duration, delay } = level;
+  return { start: Math.min(delay, seconds - duration), duration };
+}
+
 export interface VoiceParams {
   /** Linear gain. */
   readonly volume: number;
@@ -75,7 +87,18 @@ export interface MusicTrack {
   seek?(seconds: number): void;
 }
 
+export interface AudioOutput {
+  readonly path: "web" | "mini-context" | "mini-stream" | "native" | "silent";
+  readonly pan: "stereo" | "split" | "gain-only" | "native" | "trace";
+  readonly rate: boolean;
+  readonly recovery: "seek" | "restart" | "trace";
+}
+
 export interface AudioDeviceHost {
+  /** After releasing the old voice output, request fresh starts for surviving loops on the new one. */
+  outputChanged?(): void;
+  /** Re-read the current logical offset when a decoded or replaced buffer becomes available. */
+  loopPosition?(voice: VoiceId, playableSeconds: number): number | undefined;
   /** The bus each bus feeds, by id; always a lower one. The master, bus 0, has itself. */
   readonly busParents: readonly BusId[];
   /** For cutting off what encoders added; the mixer applies the gains. */
@@ -92,6 +115,11 @@ export interface AudioDeviceHost {
  * A device also registers the loader for assets of kind "sound" and releases it in `dispose`.
  */
 export interface AudioDevice {
+  readonly output: AudioOutput;
+  /** Host visibility or audio interruption can pause playback while App frames continue. */
+  readonly hostSuspended?: boolean;
+  /** Applies output-specific limits before tracking the logical playback rate. */
+  readonly clampRate?: (rate: number) => number;
   /** How many voices the output can play, where that may be less than the plugin's `maxVoices`. */
   readonly maxVoices?: number;
   /**
@@ -119,6 +147,6 @@ export interface AudioDevice {
    * over `seconds`.
    */
   setBusEffects(bus: BusId, effects: readonly BusEffect[], seconds: number): void;
-  /** Suspends or resumes host audio output during timeline `paused_idle` / `stepping_once` / `scrub_resim`. */
-  setTimelineSuspended?(suspended: boolean): void;
+  /** Async devices resolve resume with output availability. Only a paused audition waits for it. */
+  setTimelineSuspended?(suspended: boolean): void | Promise<boolean>;
 }

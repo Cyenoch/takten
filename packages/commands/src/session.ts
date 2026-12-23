@@ -24,7 +24,7 @@ import {
 import { assertNotSaved, isStaged, readVersions, type Versions } from "./assetFiles";
 import { assetKeyOf, invertRefEdits, type RefEdit } from "./assetKeys";
 import { checkRefEdits } from "./assetRename";
-import { assetUses, changeFiles, eachReference, fileSlots, type AssetUsers } from "./assetUses";
+import { assetUses, eachReference, filesAt, fileSlots, type AssetUsers } from "./assetUses";
 import { rejectBareEmptyStruct, type Command } from "./command";
 import {
   contentRefsInFiles,
@@ -37,6 +37,7 @@ import {
   contentTargetKey,
   dataEqual,
   diffData,
+  editingRegistry,
   findDataKind,
   getData,
   isDataObject,
@@ -276,7 +277,13 @@ export interface SessionOptions {
 
 const GONE = "what it belongs to no longer exists";
 
-const issueKey = ({ file, path, message }: DocumentIssue) => `${file}\n${path}\n${message}`;
+interface MovedReference {
+  /** Project path compared by the disk's rules. The issue preserves the spelling in the document. */
+  readonly name: string;
+  readonly issue: DocumentIssue;
+}
+
+const referenceKey = ({ name, issue }: MovedReference) => JSON.stringify([issue.path, name]);
 
 /** What comes from the disk has happened there already. */
 const isFromDisk = (source: Source) => source.startsWith("file:");
@@ -357,7 +364,11 @@ function normalizeIdempotencyKey(key: string | undefined): string | undefined {
 
 /** Holds the documents being edited. Every change goes through a command. */
 export class EditSession {
-  readonly registry: ComponentRegistry;
+  private readonly baseRegistry: ComponentRegistry;
+  get registry(): ComponentRegistry {
+    return editingRegistry(this.baseRegistry, this.data, this.kinds);
+  }
+
   readonly commands: ReadonlyMap<string, Command>;
   readonly assetsDir: string;
   private readonly disk: ProjectDisk | null;
@@ -380,10 +391,10 @@ export class EditSession {
   private transaction: { readonly source: Source; readonly label: string } | null = null;
 
   constructor(options: SessionOptions) {
-    this.registry = options.registry;
+    this.baseRegistry = options.registry;
     this.kinds = [...(options.kinds ?? [])].sort((a, b) => b.suffix.length - a.suffix.length);
     this.current = { documents: options.documents, data: options.data ?? new Map() };
-    this.cache = new ResolveCache(options.registry);
+    this.cache = new ResolveCache(options.registry, this.kinds);
     this.assetsDir = options.assetsDir ?? "assets";
     this.disk = options.disk ?? null;
     this.targetGuard = options.targetGuard ?? null;
@@ -435,7 +446,7 @@ export class EditSession {
 
   /** A document with its prefabs expanded, and its diagnostics. Cached per document version. */
   resolve(file: string): ResolvedDocument {
-    return this.cache.get(this.documents, file);
+    return this.cache.get(this.current, file);
   }
 
   subscribe(listener: (event: ChangeEvent) => void): () => void {
@@ -818,7 +829,7 @@ export class EditSession {
           txAllowedTargets,
         );
         if (!isFromDisk(source)) {
-          this.assertLinks(before.documents, this.current.documents);
+          this.assertLinks(before, this.current);
           this.assertTargetsRemovable(
             `cannot commit "${label}"`,
             before,
@@ -1096,17 +1107,18 @@ export class EditSession {
   /** Begins the next moment. */
   private noteMoves(moves: readonly FileMove[]): void {
     this.time++;
-    for (const { from } of moves) this.left.set(from, this.time);
-    for (const { to } of moves) this.left.delete(to);
+    const sameName = sameNameOn(this.disk);
+    for (const { from } of moves) this.left.set(sameName(from), this.time);
+    for (const { to } of moves) this.left.delete(sameName(to));
   }
 
   /**
    * Where `content` names files that steps have moved away after `time`, if there is nothing at their old path. Of prefabs
    * the document itself says so.
    */
-  namesOfMoved(file: string, content: SourceDocument | DataRoot, time = 0): DocumentIssue[] {
-    const left = new Set([...this.left].filter(([, when]) => when > time).map(([path]) => path));
-    if (left.size === 0) return [];
+  namesOfMoved(file: string, content: SourceDocument | DataRoot, time = 0): MovedReference[] {
+    if (this.left.size === 0) return [];
+    const sameName = sameNameOn(this.disk);
     const isData = this.kindOf(file) !== undefined;
     const users = {
       documents: new Map(isData ? [] : [[file, content as SourceDocument]]),
@@ -1114,20 +1126,22 @@ export class EditSession {
       registry: this.registry,
       kindOf: this.kindOf,
     };
-    const issues: (DocumentIssue & { readonly names: string })[] = [];
+    const moved: MovedReference[] = [];
     eachReference(users, (reference) => {
       if (reference.kind === "prefab") return;
-      changeFiles(reference, this.assetsDir, (names) => {
-        const issue = { file, path: jsonPointer(reference.path), message: `names ${names}`, names };
-        if (left.has(names)) issues.push(issue);
-        return names;
-      });
+      for (const target of filesAt(reference, this.assetsDir)) {
+        const name = sameName(target);
+        if ((this.left.get(name) ?? 0) <= time) continue;
+        moved.push({
+          name,
+          issue: { file, path: jsonPointer(reference.path), message: `names ${target}` },
+        });
+      }
     });
-    if (issues.length === 0) return [];
-    const there = new Set(this.disk?.list() ?? [...this.documents.keys(), ...this.data.keys()]);
-    return issues
-      .filter(({ names }) => !there.has(names))
-      .map(({ file, path, message }) => ({ file, path, message }));
+    if (moved.length === 0) return [];
+    const files = this.disk?.list() ?? [...this.documents.keys(), ...this.data.keys()];
+    const there = new Set(files.map(sameName));
+    return moved.filter(({ name }) => !there.has(name));
   }
 
   private moveOnDisk(moves: readonly FileMove[], known?: Versions): Versions {
@@ -1155,7 +1169,7 @@ export class EditSession {
     const isGone = (file: string) => !next.documents.has(file) && !next.data.has(file);
     const gone = [...current.documents.keys(), ...current.data.keys()].filter(isGone);
     const usesOf = (files: Files, file: string) =>
-      assetUses({ ...files, registry, kindOf, assetsDir }, file);
+      assetUses({ ...files, registry, kindOf, assetsDir }, file, sameNameOn(this.disk));
     const issues = gone.flatMap((file): DocumentIssue[] => {
       const owner = this.disk?.ownerOf?.(file);
       if (owner !== undefined) return [{ file, path: "", message: owner }];
@@ -1220,7 +1234,7 @@ export class EditSession {
     return new Draft(
       files.documents,
       files.data,
-      this.registry,
+      editingRegistry(this.baseRegistry, files.data, this.kinds),
       this.cache,
       this.kindOf,
       this.assetsDir,
@@ -1485,15 +1499,16 @@ export class EditSession {
       if (known && dataEqual(documents.get(file), known)) documents.set(file, known);
     }
     const next = { documents, data };
-    const arriving = new Set(moves.map(({ to }) => `names ${to}`));
+    const sameName = sameNameOn(this.disk);
+    const arriving = new Set(moves.map(({ to }) => sameName(to)));
     const stale = [...new Set(ops.map((op) => op.file))].flatMap((file) => {
       const content = documents.get(file) ?? data.get(file);
       const now = current.documents.get(file) ?? current.data.get(file);
       if (!content) return [];
-      const known = new Set(now && this.namesOfMoved(file, now, entry.time).map(issueKey));
-      return this.namesOfMoved(file, content, entry.time).filter(
-        (issue) => !known.has(issueKey(issue)) && !arriving.has(issue.message),
-      );
+      const known = new Set(now && this.namesOfMoved(file, now, entry.time).map(referenceKey));
+      return this.namesOfMoved(file, content, entry.time)
+        .filter((ref) => !arriving.has(ref.name) && !known.has(referenceKey(ref)))
+        .map(({ issue }) => issue);
     });
     if (stale.length > 0) throw conflict("what it names was moved later", stale);
     const left = moveFiles(start, moves);
@@ -1511,24 +1526,27 @@ export class EditSession {
       ...dependentsOf([documents], changed),
       ...[...dependentsOf([this.documents], new Set([...changed].map(before)))].map(after),
     ]);
-    const known = new Set(
-      [
-        ...this.diagnose(this.documents, new Set([...files].map(before))).map((d) => ({
-          ...d,
-          file: after(d.file),
-        })),
-        ...this.diagnose(goal.documents, files),
-      ].map(diagnosticKey),
-    );
     let broken: readonly DocumentIssue[];
     try {
+      if (this.registryChanged(this.current, next)) {
+        for (const file of next.documents.keys()) files.add(file);
+      }
+      const known = new Set(
+        [
+          ...this.diagnose(this.current, new Set([...files].map(before))).map((d) => ({
+            ...d,
+            file: after(d.file),
+          })),
+          ...this.diagnose(goal, files),
+        ].map(diagnosticKey),
+      );
       // What it changed inside an instance does not fit once that has been made local.
       for (const file of changedFiles(current.documents, documents)) {
         this.normalizeChanged(file, current.documents, documents);
       }
-      broken = this.diagnose(documents, files).filter((d) => !known.has(diagnosticKey(d)));
+      broken = this.diagnose(next, files).filter((d) => !known.has(diagnosticKey(d)));
     } catch (error) {
-      // Together with the later change, prefabs would contain each other.
+      // A later edit can introduce a prefab cycle or a duplicate catalog entry.
       if (!(error instanceof DocumentError)) throw error;
       broken = error.issues;
     }
@@ -1571,8 +1589,9 @@ export class EditSession {
   ): DocumentIssue[] {
     if (moves.length === 0 || changedSince.length === 0) return [];
     const { registry, kindOf, assetsDir } = this;
-    const arriving = new Set(moves.map(({ to }) => to));
-    const gone = new Set(moves.filter(({ from }) => !arriving.has(from)).map(({ from }) => from));
+    const sameName = sameNameOn(this.disk);
+    const gone = new Set(moves.map(({ from }) => sameName(from)));
+    for (const { to } of moves) gone.delete(sameName(to));
     if (gone.size === 0) return [];
     const subset: AssetUsers = {
       documents: new Map(
@@ -1598,7 +1617,8 @@ export class EditSession {
       const { file } = reference.use;
       const goalContent = goal.documents.get(file) ?? goal.data.get(file);
       for (const { slot, file: slotFile } of fileSlots(reference, assetsDir)) {
-        if (!gone.has(slotFile)) continue;
+        const name = sameName(slotFile);
+        if (!gone.has(name)) continue;
         let hadInGoal = false;
         if (goalContent !== undefined) {
           if (reference.key) {
@@ -1610,7 +1630,7 @@ export class EditSession {
             hadInGoal =
               typeof written === "string" &&
               fileSlots({ kind: reference.kind, written }, assetsDir).some(
-                (s) => s.slot === slot && s.file === slotFile,
+                (s) => s.slot === slot && sameName(s.file) === name,
               );
           }
         }
@@ -1670,9 +1690,9 @@ export class EditSession {
     return shareData(now, kind.normalize(data, file, now));
   }
 
-  private diagnose(documents: DocumentSet, files: ReadonlySet<string>): Diagnostic[] {
+  private diagnose(project: Files, files: ReadonlySet<string>): Diagnostic[] {
     return [...files].flatMap((file) =>
-      documents.has(file) ? this.cache.get(documents, file).diagnostics : [],
+      project.documents.has(file) ? this.cache.get(project, file).diagnostics : [],
     );
   }
 
@@ -1819,7 +1839,7 @@ export class EditSession {
     const draft = new Draft(
       base.documents,
       base.data,
-      this.registry,
+      editingRegistry(this.baseRegistry, base.data, this.kinds),
       this.cache,
       this.kindOf,
       this.assetsDir,
@@ -1840,7 +1860,7 @@ export class EditSession {
         throw new Error(`[commands] ${name}: cannot write ${path}`);
       }
       const { documents } = written;
-      this.assertNoNewErrors(base.documents, documents, new Set(ops.map((op) => op.file)), moves);
+      const touched = new Set(ops.map((op) => op.file));
 
       const data = new Map(current.data);
       const changedData = changedFiles(current.data, draft.data);
@@ -1851,7 +1871,9 @@ export class EditSession {
         if (next) data.set(file, next);
         else data.delete(file);
       }
-      const files = { documents, data };
+      const files = { documents, data: changedData.length ? data : current.data };
+      if (files.data !== base.data) editingRegistry(this.baseRegistry, files.data, this.kinds);
+      this.assertNoNewErrors(base, files, touched, moves);
       const removalChecks = this.removalChecks(base, files, moves.length ? undefined : changedData);
       const allowedIncompleteTargets = draft.incompleteCoverageAllowed
         ? this.removedTargetKeysBetween(base, files)
@@ -1859,7 +1881,7 @@ export class EditSession {
       if (!isFromDisk(source)) {
         this.assertDeletable(`cannot run ${name}`, base, files, moves);
         if (checkTargetsRemovable) {
-          this.assertLinks(base.documents, documents, moves);
+          this.assertLinks(base, files, moves);
           this.assertTargetsRemovable(
             `cannot run ${name}`,
             base,
@@ -1970,7 +1992,7 @@ export class EditSession {
       batchAllowedTargets,
     );
     if (!isFromDisk(source)) {
-      this.assertLinks(this.documents, working.documents);
+      this.assertLinks(this.current, working);
       this.assertTargetsRemovable(
         "cannot run batch",
         this.current,
@@ -2153,18 +2175,28 @@ export class EditSession {
     };
   }
 
+  private registryChanged(before: Files, after: Files): boolean {
+    return (
+      before.data !== after.data &&
+      editingRegistry(this.baseRegistry, before.data, this.kinds) !==
+        editingRegistry(this.baseRegistry, after.data, this.kinds)
+    );
+  }
+
   /** Validate dependent links only after the last edit, which may repair an intermediate removal. */
-  private assertLinks(
-    before: DocumentSet,
-    after: DocumentSet,
-    moves: readonly FileMove[] = [],
-  ): void {
-    const changed = new Set(changedFiles(before, after));
-    if (changed.size === 0) return;
+  private assertLinks(before: Files, after: Files, moves: readonly FileMove[] = []): void {
+    const changed = new Set(changedFiles(before.documents, after.documents));
+    // A data edit can remove a catalog entry referenced by an otherwise untouched scene.
+    const registryChanged = this.registryChanged(before, after);
+    if (changed.size === 0 && !registryChanged) return;
     // An external merge can retain orphaned overrides for manual repair. Only a change
     // to their source prefab can invalidate an otherwise valid downstream link here.
     const prefabs = new Set([...changed].filter((file) => documentKind(file) === "prefab"));
-    const files = prefabs.size ? dependentsOf([before, after], changed) : changed;
+    const files = registryChanged
+      ? new Set(after.documents.keys())
+      : prefabs.size
+        ? dependentsOf([before.documents, after.documents], changed)
+        : changed;
     const problems = this.diagnose(after, files).filter(
       (d) =>
         d.severity === "error" ||
@@ -2192,17 +2224,17 @@ export class EditSession {
 
   /** Errors that were there before do not block other edits, even if a rename changes their wording. */
   private assertNoNewErrors(
-    baseDocuments: DocumentSet,
-    documents: DocumentSet,
+    base: Files,
+    next: Files,
     files: ReadonlySet<string>,
     moves: readonly FileMove[],
   ): void {
-    const errorsIn = (set: DocumentSet, of: ReadonlySet<string>) =>
+    const errorsIn = (set: Files, of: ReadonlySet<string>) =>
       this.diagnose(set, of).filter((d) => d.severity === "error");
-    const after = errorsIn(documents, files);
+    const after = errorsIn(next, files);
     if (after.length === 0) return;
     const [oldPath, newPath] = [pathsAfter(invertMoves(moves)), pathsAfter(moves)];
-    const before = errorsIn(baseDocuments, new Set([...files].map(oldPath))).map((d) => ({
+    const before = errorsIn(base, new Set([...files].map(oldPath))).map((d) => ({
       ...d,
       file: newPath(d.file),
     }));

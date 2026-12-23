@@ -53,6 +53,7 @@
         "machine": "snuffer.machine.json"
       },
       "Beat": {},
+      "CharacterMotor2D": {},
       "CharacterController2D": {
         "upY": 0
       },
@@ -83,6 +84,7 @@
         "type": "kinematic"
       },
       "Senses": {
+        "hearAlongPaths": true,
         "blockers": "wall",
         "hearing": 0.5,
         "memory": 240,

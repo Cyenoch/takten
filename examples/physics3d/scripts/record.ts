@@ -8,6 +8,7 @@ import { recordContacts } from "./events";
 import { play } from "./route";
 
 const rounds = process.argv.includes("--stress") ? 25 : 1;
+const patrol = process.argv.includes("--patrol");
 const portrait = process.argv.includes("--portrait");
 const game = await createTestGame(import.meta.dir, {
   seed: 42,
@@ -21,12 +22,16 @@ try {
       game.platform.input.emit({ type: "keydown", code: "KeyR" });
       game.platform.input.emit({ type: "keyup", code: "KeyR" });
     }
+    if (patrol) {
+      game.platform.input.emit({ type: "keydown", code: "KeyP" });
+      game.platform.input.emit({ type: "keyup", code: "KeyP" });
+    }
     play(game);
     if (game.app.world.getField(game.entities(Delivery)[0]!, Delivery, "phase") !== "lit") {
       throw new Error("Beacon dark at step " + game.stepIndex);
     }
   }
-  const name = rounds === 1 ? "sunshift" : "stress";
+  const name = (rounds === 1 ? "sunshift" : "stress") + (patrol ? "-patrol" : "");
   const path = import.meta.dir + "/../.takten/" + name + (portrait ? "-portrait" : "") + ".replay";
   const recording = game.recording();
   const digest = hashString(events.map(([, line]) => line).join("\n"));
@@ -51,6 +56,8 @@ async function buildClients(recording: Uint8Array, events: [number, string][]) {
     for (const path of [
       "src",
       "scenes",
+      "assets",
+      "collision",
       "scripts/device.ts",
       "scripts/events.ts",
       "package.json",

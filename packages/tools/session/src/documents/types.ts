@@ -1,6 +1,7 @@
 import {
   CommandError,
   dataEqual,
+  editingRegistry,
   findDataKind,
   getData,
   parseData,
@@ -8,6 +9,7 @@ import {
   type ContentTargetGuard,
   type DataKind,
   type DataRoot,
+  type DataSet,
   type DataValue,
   type DocumentOp,
   type EditSession,
@@ -36,7 +38,7 @@ import type { ManagedEditOwner } from "../managedOwner";
 import type { Content, MergeMode, Path } from "../merge";
 import type { ProjectAuthoring } from "../registry";
 
-/** Some unsaved documents are in conflict with the disk. All others have been written. */
+/** These disk conflicts also hold back other files in the same atomic edits. */
 export class NotSavedError extends Error {
   constructor(readonly files: readonly string[]) {
     super(`changed on disk too: ${files.join(", ")}`);
@@ -207,7 +209,7 @@ export interface FileRecord {
   step: number;
   /** Why it could not be written when last tried. */
   failure: string | undefined;
-  /** What `text` named although it had moved away already, as messages. */
+  /** Paths that `text` named after they moved away, compared by the project disk's rules. */
   gone: ReadonlySet<string> | undefined;
   /** Physical `(dev, ino)` identity observed on disk when last read or written. */
   identity?: FileIdentity | null;
@@ -472,6 +474,20 @@ export const isAuthoringDocument = (authoring: ProjectAuthoring, file: string): 
 
 export const isDataFile = (authoring: ProjectAuthoring, file: string): boolean =>
   kindOf(authoring, file) !== undefined;
+
+/** Project the whole revision even when there are no scenes to resolve. */
+export function validatedRegistry({ registry, dataKinds }: ProjectAuthoring, data: DataSet) {
+  try {
+    return editingRegistry(registry, data, dataKinds);
+  } catch (error) {
+    if (!(error instanceof DocumentError)) throw error;
+    throw new CommandError({
+      code: "INVALID_DOCUMENT",
+      message: error.message,
+      issues: error.issues,
+    });
+  }
+}
 
 export const mergeModeOf = (authoring: ProjectAuthoring, file: string): MergeMode => {
   const kind = kindOf(authoring, file);

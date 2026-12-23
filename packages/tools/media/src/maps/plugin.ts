@@ -302,7 +302,13 @@ export const mapsPlugin = definePlugin({
               throw new Error(`[maps] ${dir}: ${(cause as Error).message}`, { cause });
             }
           },
-          { inputs: ["code", "documents", "assetPaths", "assetContent"] },
+          {
+            inputs: ["code", "documents", "assetPaths", "assetContent"],
+            inputDirectories: ({ root, assetsDir }) => [
+              from,
+              join(assetsDir, relative(root, resolve(root, from))),
+            ],
+          },
           name,
         );
 

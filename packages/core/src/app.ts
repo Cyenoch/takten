@@ -194,6 +194,8 @@ export const DEFAULT_PHASES = [
   "input",
   "preUpdate",
   "update",
+  "kinematicDrive",
+  "characterMotion",
   "physics",
   "postUpdate",
   "last",
@@ -1177,7 +1179,7 @@ export class App {
   }[] = [];
   private stepper: Stepper | undefined;
   private profilerNow: (() => number) | undefined;
-  private readonly frameStarts: (() => void)[] = [];
+  private readonly frameStarts: ((realDt: number) => void)[] = [];
   private readonly afterSteps: (() => void)[] = [];
   private readonly stepEnds: (() => void)[] = [];
   private readonly timelineSeekHandlers: TimelineSeekHandler[] = [];
@@ -1682,7 +1684,7 @@ export class App {
     this.world.assertCanStep();
     const now = this.profilerNow;
     const start = now?.();
-    for (const fn of this.frameStarts) fn();
+    for (const fn of this.frameStarts) fn(realSeconds);
     if (this._executionPhase !== "playing") {
       if (this._executionPhase === "stepping_once") {
         for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
@@ -1711,8 +1713,8 @@ export class App {
     return info;
   }
 
-  /** Polls presentation input at the start of `frame`, before any simulation steps sample it. */
-  onFrameStart(fn: () => void): void {
+  /** Receives the elapsed real seconds before input sampling, simulation steps and event delivery. */
+  onFrameStart(fn: (realDt: number) => void): void {
     this.frameStarts.push(fn);
   }
 

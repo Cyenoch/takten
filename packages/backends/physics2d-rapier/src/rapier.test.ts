@@ -1,11 +1,18 @@
 import { expect, test } from "bun:test";
 import { Physics2DSettings, box, circle } from "@takten/physics2d";
-import { Scene, runPhysics2dContractTests } from "@takten/physics2d/testing";
+import {
+  motorTests,
+  driveTests,
+  Scene,
+  runPhysics2dContractTests,
+} from "@takten/physics2d/testing";
 
 import { backendOf } from "./backend";
 import { newInstance } from "./testing/instances";
 
 const rapier = newInstance();
+motorTests(() => backendOf(rapier));
+driveTests(() => backendOf(rapier));
 runPhysics2dContractTests(() => backendOf(rapier), {
   // Its numbers have 32 bits.
   areaDigits: 4,

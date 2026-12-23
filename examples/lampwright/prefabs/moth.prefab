@@ -41,6 +41,7 @@
       "AnimationStateMachine": {
         "machine": "moth.machine.json"
       },
+      "CharacterMotor2D": {},
       "CharacterController2D": {
         "upY": 0
       },
@@ -62,6 +63,7 @@
         "type": "kinematic"
       },
       "Senses": {
+        "hearAlongPaths": true,
         "blockers": "wall",
         "memory": 480,
         "sightAngle": 3.141592653589793,

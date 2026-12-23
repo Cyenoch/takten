@@ -15,7 +15,7 @@ export interface CharacterInput {
   readonly velocity: Vec3;
   readonly displacement: Vec3;
   readonly jump: boolean;
-  /** Omit on spawn and teleport. */
+  /** Omit during placement, including a replacement capsule. */
   readonly previous?: CharacterMotion3D;
   /** Pass only for a surviving, continuously attached kinematic support with a regular target. */
   readonly platformTarget?: Vec3 & Quaternion;
@@ -244,7 +244,7 @@ export function planCharacter(
   input: CharacterInput,
 ): CharacterPlan {
   const { settings, entity, displacement, previous } = input;
-  if (!previous || !native.colliderHandles.has(input.collider)) {
+  if (!previous) {
     return {
       target: undefined,
       pushes: [],

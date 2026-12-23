@@ -588,3 +588,67 @@ The launcher SHALL keep navigation stable during list changes, accept touch and 
 
 - **WHEN** a user drags the artwork, project name, progress text or empty space in the custom macOS loading window
 - **THEN** the window follows the native drag and window controls and recovery buttons remain independently operable
+
+### Requirement: Review a collision bake in place
+
+The spatial viewport SHALL show the proposed physical shapes over the chosen source and existing placement, distinguish preview from committed geometry and show per-part extents, shape type, part and triangle counts, byte cost and diagnostics. Review, cancellation and closing the preview SHALL preserve selection and play state.
+
+#### Scenario: Inspect an overfilled opening
+
+- **WHEN** an author compares a single hull across an arch with a fixed surface, hides the model and cancels
+- **THEN** the filled opening and open passage are distinguishable in the overlay, the selected part and its cost can be inspected and the original placement and undo history survive
+
+#### Scenario: A superseded preview
+
+- **WHEN** the selected model changes while a prior calculation is in flight
+- **THEN** the old result cannot draw over or be applied to the new selection and its temporary resources are released
+
+### Requirement: Review planar collider coverage
+
+The 2D viewport SHALL align candidate pieces with the untrimmed pivot and expose threshold, occupied area, holes, piece and vertex costs, and the affected instances before acceptance.
+
+#### Scenario: Change the pivot and undo
+
+- **WHEN** an author moves a pivot on a cropped mask, accepts the preview and undoes the edit
+- **THEN** the overlay and physical hits move together, and undo restores the former children and their overrides as a single action
+
+### Requirement: Audition a spatial camera rig
+
+Authors SHALL be able to bind a subject, edit rig limits, audition a shot and inspect the pivot, desired and resolved eye, near plane and obstruction status in the spatial viewport. Free editor navigation and temporary audition controls SHALL keep independent poses.
+
+#### Scenario: Preview, adjust and undo
+
+- **WHEN** an author previews the camera at a closed door, orbits locally, commits a pitch limit and leaves preview
+- **THEN** the preview matches the game view at the same sample, the editing view returns and one undo removes only the authored adjustment
+
+#### Scenario: Edit a blocker before Play
+
+- **WHEN** an author previews a protected shot, moves a closed door out of the way and restores it while the game is at step zero
+- **THEN** each preview uses the current document, the closed shot matches the committed game shot for identical poses, the open shot restores the requested distance immediately and the simulation stays at step zero
+
+### Requirement: Inspect solved character motion
+
+At a selected committed step the editor SHALL expose the movement owner, root request, pending displacement, requested and realized carry, actual travel, support and blocking normals alongside the character's animation. Reading a sample SHALL preserve motion and event state.
+
+#### Scenario: Inspect before and after takeoff
+
+- **WHEN** an author pauses on a lift, steps through a jump, then rewinds
+- **THEN** support and carry refer to the inspected step, the earlier root request is visible again and inspection produces no extra movement, cue or push
+
+### Requirement: Review spatial navigation and perception
+
+The spatial viewport SHALL let authors isolate a floor, preview the chosen clearance profile, inspect directed links and query a path on the selected revision. In a playtest it SHALL show the committed corridor, requested and solved velocity, pending work and sight or noise evidence for an agent.
+
+#### Scenario: Why the patrol stopped
+
+- **WHEN** a designer selects a patrol below a bridge, inspects a blocked sight line, then rewinds across a link closure
+- **THEN** the selected floor, reachable endpoint, blocking body and traversal state match the inspected step and the overlay changes neither picking nor route progress
+
+### Requirement: Inspect the spatial mix
+
+A selected source SHALL expose the chosen listener and World, distance, pan, attenuation, obstruction result and sample age, voice disposition and effective device capabilities. A tool audition SHALL use the current mix policy and end with the audition session. Scrubbing SHALL be silent.
+
+#### Scenario: Compare a blocked and virtualized sound
+
+- **WHEN** an author inspects a closed gate, auditions the source, moves it beyond hearing range and scrubs across a prior event
+- **THEN** the tool distinguishes obstruction from lack of a voice and pending measurement, the audition releases its voice and no gameplay cue or state mutation occurs

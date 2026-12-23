@@ -1,0 +1,5 @@
+{
+  "length": 4,
+  "loop": "pingPong",
+  "tracks": { "Transform2D.x": { "keys": { "0": 0, "4": 240 } } }
+}

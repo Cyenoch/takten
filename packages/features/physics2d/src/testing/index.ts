@@ -15,6 +15,8 @@ import { shapeTests } from "./shape";
 import { sleepTests } from "./sleep";
 
 export { Scene };
+export { motorTests } from "./motor";
+export { driveTests } from "./drive";
 
 /**
  * The behaviour every `physics2d` backend must show. Call it from the backend's own test file. Tolerances are about a

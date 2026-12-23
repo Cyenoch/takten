@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative } from "node:path";
+import { bakeDocumentMaps3D } from "@takten/build/navigation3d";
 import {
   assertEngineCurrent,
   assertSameImports,
@@ -311,7 +312,7 @@ function editorProjectReactPlugin(project: Project): Bun.BunPlugin {
 /** `@project/documents` with what is being edited; the file that other commands generate has what is on disk. */
 const documentsSource = () => `
 import { registry } from ${JSON.stringify(EDITOR_AUTHORING_SPEC)};
-export { documents, prefabFiles } from ${JSON.stringify(siblingFile("client/projectDocuments.ts"))};
+export { documents, prefabFiles, navigation3D } from ${JSON.stringify(siblingFile("client/projectDocuments.ts"))};
 export const names = registry.nameLists;
 `;
 
@@ -700,10 +701,12 @@ export async function buildEditorPageBundle(
   game: { readonly hash: string; readonly files: ReadonlyMap<string, Uint8Array> },
   stylesPlugin: Bun.BunPlugin,
   renderer?: RendererModules,
+  repairModules?: ReadonlyMap<string, string>,
 ) {
   const editorEntry = findProjectEditorEntry(project);
   const editorAuthoring = editorAuthoringSource(project, authoring.discovered);
   const modules = new Map<string, string>([
+    ...(repairModules ?? []),
     ["documents", documentsSource()],
     ["editorAuthoring", editorAuthoring],
   ]);
@@ -731,7 +734,7 @@ export async function buildEditorPageBundle(
     imports: authoring.imports,
     modules,
     toolModules,
-    strictModules: false,
+    strictModules: repairModules !== undefined,
     plugins: [
       // Keep dynamic workspaces and their workers out of the initial editor download.
       {
@@ -760,10 +763,8 @@ export async function buildEditorPageBundle(
   } catch (error) {
     if (!compiledEntry) throw error;
     // Isolate link/bundle errors inside the project's editor plugin entry so the core editor still boots.
-    const fallbackModules = new Map<string, string>([
-      ["documents", documentsSource()],
-      ["editorAuthoring", editorAuthoring],
-    ]);
+    const fallbackModules = new Map(modules);
+    fallbackModules.delete(PROJECT_EDITOR_MODULE);
     const fallbackEntry = entrySource(project, authoring, game.hash, {
       editorPluginError: { relPath: compiledEntry.relPath, message: messageOf(error) },
     });
@@ -890,18 +891,30 @@ export const mountEditorPage = ({
     };
 
     let lastRefusedKey = "";
+    let repairModules: ReadonlyMap<string, string> | undefined;
 
     // The build generator owns `.takten/` outputs: reconciling compares bytes and rewrites only what differs,
     // so writes that already match on the next watcher event are no-ops with no loop by construction.
-    // `onWritten` gets each written file at once, so a batch that fails later still forwards what is on disk.
+    // Forward the surviving changes after the build releases its publication lease, even on failure.
     const syncTypes = async (
       targets: ReadonlySet<TypeGenTarget> | undefined,
       onWritten: (change: FileChange) => void,
     ): Promise<void> => {
+      // Keep the in-memory authoring view current until the repaired documents can publish.
+      if (repairModules && targets?.has("modules")) targets = new Set([...targets, "documents"]);
       const problems: Problem[] = [];
+      let candidate: ReadonlyMap<string, string> | undefined;
       await runPromise(
-        buildService.ensureTypes((found) => problems.push(...found), targets, onWritten),
+        buildService.ensureTypes(
+          (found) => problems.push(...found),
+          targets,
+          onWritten,
+          (_, modules) => {
+            candidate = modules;
+          },
+        ),
       );
+      if (targets === undefined || targets.has("documents")) repairModules = candidate;
       if (targets === undefined || targets.has("modules") || problems.length > 0) {
         publishRefused(problems);
       }
@@ -931,7 +944,7 @@ export const mountEditorPage = ({
           pendingForLsp = [];
         }
         // The code as it is read now: the page is made of these files and of nothing that is read again.
-        const next = await loadAuthoring(project);
+        const next = await loadAuthoring(project, repairModules);
         const nextContent = await computeProjectContentState(project, { authoring: next });
         const isOther =
           next.codeHash !== session.authoring.codeHash ||
@@ -946,9 +959,37 @@ export const mountEditorPage = ({
           (path) => path,
         );
         // The game as it is read now, once: the hash that its recordings get is of these files, and so is the page.
-        const game = await hashCode(project, next.files);
-        const renderer = await devRenderer(project, assetsService, game.files);
-        const bundle = await buildEditorPageBundle(project, next, game, styles.plugin, renderer);
+        const game = await hashCode(project, next.files, repairModules);
+        // The renderer probe runs game.configure, which can require a map before registering graphics.
+        const recipes = next.navigation3D;
+        const geometry3D = next.registry.geometry3D;
+        const spatial =
+          !repairModules && recipes?.length
+            ? {
+                navigation3D: bakeDocumentMaps3D(
+                  recipes,
+                  session.documents.session.documents,
+                  next.registry,
+                ),
+                ...(geometry3D && { geometry3D }),
+              }
+            : undefined;
+        const renderer = await devRenderer(
+          project,
+          assetsService,
+          game.files,
+          repairModules,
+          undefined,
+          spatial,
+        );
+        const bundle = await buildEditorPageBundle(
+          project,
+          next,
+          game,
+          styles.plugin,
+          renderer,
+          repairModules,
+        );
         assertSameImports(next, bundle);
         // The page runs the engine next to this process, which checks what the page sends.
         assertEngineCurrent(project, bundle.inputs);
@@ -1162,6 +1203,7 @@ export const mountEditorPage = ({
         await build(fileChanges, targets);
         return;
       }
+      const repairingNavigation = !!repairModules && !!session.authoring.navigation3D?.length;
       let needsFullReload = false;
       let reloadChanges: readonly FileChange[] = [];
       let pendingForLsp: readonly FileChange[] = fileChanges;
@@ -1183,7 +1225,9 @@ export const mountEditorPage = ({
 
         const hasSubpackageAssets =
           assetPathsChanged && Object.keys(project.config.subpackages).length > 0;
-        const needsCodeHashCheck = hasManagedContent || targets.has("modules");
+        const restoredNavigation = repairingNavigation && !repairModules;
+        const needsCodeHashCheck =
+          restoredNavigation || hasManagedContent || targets.has("modules");
         if (needsCodeHashCheck || hasSubpackageAssets) {
           let nextContent: ProjectContentState;
           try {
@@ -1198,7 +1242,7 @@ export const mountEditorPage = ({
           }
 
           const nextCode = needsCodeHashCheck
-            ? await hashCode(project, session.authoring.files)
+            ? await hashCode(project, session.authoring.files, repairModules)
             : null;
           const contractChanged =
             (shownBridgeContractHash !== null &&
@@ -1208,7 +1252,7 @@ export const mountEditorPage = ({
           const codeChanged =
             nextCode !== null && loadedGame !== null && nextCode.hash !== loadedGame.hash;
 
-          if (contractChanged || codeChanged) {
+          if (restoredNavigation || contractChanged || codeChanged) {
             needsFullReload = true;
             reloadChanges = pendingForLsp;
             pendingForLsp = [];

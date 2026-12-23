@@ -38,7 +38,13 @@ async function writeProjectDocs(
   const inputs = new Map(modules);
   inputs.delete("documents");
   inputs.delete("prefabs");
-  const { registry, commands, sources, dataKinds } = await loadAuthoring(project, inputs);
+  const {
+    registry,
+    commands,
+    sources,
+    dataKinds,
+    navigation3D = [],
+  } = await loadAuthoring(project, inputs);
   const bundle = await bundleCode(
     project,
     "headless",
@@ -91,9 +97,20 @@ async function writeProjectDocs(
     `Run \`takten check\` and \`takten run --steps 60\` from the project root. Start target in \`takten.json\` is \`${JSON.stringify(project.config.startScene)}\`. Refresh generated types with \`takten types\` and this index with \`takten docs\`.`,
     `Gameplay starts in \`${relative(project.root, project.entry)}\`. Layouts hold placements, prefabs hold shared defaults, and instance overrides belong to their containing file. Preview edits with \`takten apply --dry-run edit.json\`.`,
     ...editExample,
+    ...(navigation3D.length
+      ? [
+          "Use `takten query navigation3d.inspect --json` or MCP `navigation3d.inspect` for a baked map, endpoint projection (`locate`) or path (`route`). Select a map by `query.map`. For `agents` and `senses`, supply a simulation step, recording and step, or MCP run handle.",
+          ...navigation3D.map(({ name, scene }) => `- Map \`${name ?? scene}\` in \`${scene}\``),
+        ]
+      : []),
     ...modelTools.flatMap((tool) => {
       const [domain, action] = tool.name.split(".");
-      if (!commands.some((command) => command.name === domain + ".edit")) return [];
+      if (
+        domain === "collision"
+          ? !dataKinds.some((kind) => kind.suffix === ".collision.json")
+          : !commands.some((command) => command.name === domain + ".edit")
+      )
+        return [];
       return [
         "- " +
           tool.name +

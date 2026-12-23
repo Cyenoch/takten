@@ -79,6 +79,35 @@ async function serve(root: string, print: (error: unknown) => void = () => {}) {
 
 const RELOAD = "data: {}";
 
+test("an independent types command cannot invalidate an unchanged first page", async () => {
+  const root = await newProject("types-page");
+  await using server = await serve(root);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await Effect.runPromise(
+    server.build.files
+      .add("pause.txt", {
+        async content() {
+          entered.resolve();
+          await release.promise;
+          return "";
+        },
+      })
+      .pipe(Scope.provide(server.scope)),
+  );
+  const pending = server.get("/");
+  try {
+    expect(await Promise.race([entered.promise, pending])).toBeUndefined();
+    const cli = join(import.meta.dir, "../../cli/src/main.ts");
+    const child = Bun.spawn([process.execPath, cli, "types", root, "--json"]);
+    expect(await child.exited).toBe(0);
+  } finally {
+    release.resolve();
+  }
+  expect((await pending).status).toBe(200);
+  expect((await server.get("/")).status).toBe(200);
+});
+
 test("code-only models and their private resources follow successful dev pages", async () => {
   const root = join(temp, "code-model");
   for (const dir of ["takten.json", "src", "assets", "scenes", "motions"]) {
@@ -351,6 +380,26 @@ test("one change loads the page once, also in a project that is opened through a
   const loaded = await server.listen(await server.page());
   expect(await loaded()).not.toBe(RELOAD);
   expect(await Promise.race([loaded(), Bun.sleep(600)])).toBeUndefined();
+});
+
+test("changing a texture used as a collision mask rebuilds the page", async () => {
+  const root = await newProject("mask", {
+    "takten.json": JSON.stringify({ name: "mask", plugins: [{ use: "@takten/media/collision" }] }),
+    "player.collision.json": JSON.stringify({
+      name: "player",
+      kind: "mask",
+      source: "assets/player.png",
+      pivot: [0, 0],
+      unitsPerPixel: 1,
+      threshold: 0,
+    }),
+  });
+  await using server = await serve(root);
+  const next = await server.listen(await server.page());
+  await next();
+  const picture = join(root, "assets/player.png");
+  await Bun.write(picture, await Bun.file(picture).bytes());
+  expect(await next()).toBe(RELOAD);
 });
 
 test("a changed picture arrives alongside console edits and a folder named like a font", async () => {

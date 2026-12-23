@@ -1,6 +1,7 @@
 import { NULL_ENTITY, type AnyDataComponentDef, type EntityId, type World } from "@takten/ecs";
 import { registeredComponents, type SpatialSpawnValidator } from "@takten/scene/runtime";
 import { ChildOf, Transform3D } from "@takten/transform";
+import { CharacterMotor3D } from "./motor";
 import { validateAssembly, type AssemblyEntity } from "./assembly";
 import {
   CharacterController3D,
@@ -52,6 +53,7 @@ const spatial = new Set<number>([
   Transform3D.id,
   RigidBody3D.id,
   Velocity3D.id,
+  CharacterMotor3D.id,
   CharacterController3D.id,
   Collider3D.id,
   Joint3D.id,
@@ -89,6 +91,7 @@ export function spatialSpawnValidator(geometry: GeometryCatalog3D): SpatialSpawn
         components: {
           Transform3D: live(id, Transform3D),
           RigidBody3D: live(id, RigidBody3D),
+          CharacterMotor3D: live(id, CharacterMotor3D),
           CharacterController3D: live(id, CharacterController3D),
           Collider3D: live(id, Collider3D),
         },
@@ -185,13 +188,18 @@ export function spatialSpawnValidator(geometry: GeometryCatalog3D): SpatialSpawn
 
     return (ids) => {
       for (const [index, entity] of entities.entries()) {
-        const { Transform3D, RigidBody3D, Collider3D, CharacterController3D } = assembly.get(
-          entity.id,
-        )!.components;
+        const { Transform3D, RigidBody3D, Collider3D, CharacterController3D, CharacterMotor3D } =
+          assembly.get(entity.id)!.components;
         const owner = ids[entity.parent] ?? parent;
         if (Transform3D || Collider3D || owner !== NULL_ENTITY)
           queued.set(ids[index]!, {
-            components: { Transform3D, RigidBody3D, Collider3D, CharacterController3D },
+            components: {
+              Transform3D,
+              RigidBody3D,
+              Collider3D,
+              CharacterController3D,
+              CharacterMotor3D,
+            },
             parent: owner,
           });
       }

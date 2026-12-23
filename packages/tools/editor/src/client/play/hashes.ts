@@ -6,6 +6,7 @@ import type { RunDataSnapshot } from "../contentSnapshot";
 import type { EditorService } from "../editor";
 
 interface CapturedRun {
+  readonly navigation3D?: import("@takten/build/runtime").GameStart["navigation3D"];
   readonly registry: EditorService["registry"];
   readonly project: Pick<EditorService["project"], "startScene" | "startTarget" | "codeHash">;
   readonly documents: DocumentSet;
@@ -14,7 +15,7 @@ interface CapturedRun {
 
 /** What `takten replay` compares. It has the same once the edits are saved. */
 export function runHashes(
-  { registry, project, documents, animations: payloads }: CapturedRun,
+  { registry, project, documents, navigation3D, animations: payloads }: CapturedRun,
   scene: SceneTarget | undefined,
   snapshot?: RunDataSnapshot,
 ) {
@@ -27,6 +28,7 @@ export function runHashes(
       documents,
       registry,
       animations,
+      ...(navigation3D && { navigation3D }),
       ...(snapshot !== undefined
         ? { tables: snapshot.runtimeTables, messages: snapshot.runtimeMessages }
         : {}),

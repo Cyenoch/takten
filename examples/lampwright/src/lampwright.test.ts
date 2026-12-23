@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, jest, spyOn, test } from "bun:test";
 
+import { AiAgent, Senses, perceptionStats } from "@takten/ai";
+import { AudioMixer, DEFAULT_BUSES } from "@takten/audio";
 import { With } from "@takten/ecs";
 import { Animations } from "@takten/animation";
 import { compileClip, type ClipDoc } from "@takten/animation/documents";
@@ -8,16 +10,23 @@ import { createTestGame, type GameRun } from "@takten/build/testing";
 import { PointLight2D } from "@takten/light2d";
 import { syncTest } from "@takten/net/synctest";
 import { Navigation } from "@takten/navigation";
-import { Physics2D } from "@takten/physics2d";
+import {
+  box,
+  CharacterMotor2D,
+  CharacterController2D,
+  Collider2D,
+  Physics2D,
+} from "@takten/physics2d";
 import { downloadError, Platform, type DownloadProblem } from "@takten/platform";
 import { recordingFromBytes, ReplayPlayer, replayPlugin, type Recording } from "@takten/replay";
 import { currentScene } from "@takten/scene/runtime";
 import { Tables } from "@takten/tables";
-import { Transform2D } from "@takten/transform";
+import { addTransform, Transform2D } from "@takten/transform";
 import { Effect } from "effect";
 
 import { animationEvents, registry } from "./authoring";
 import { Foe, FoeKind, FoePhase, Gate, Hero, Lamp, Run, Stage, Vital } from "./components";
+import { hurtHero } from "./combat";
 import { RoomLoading } from "./preload";
 import { openGameSaves } from "./saves";
 import { actions, DANGER, names, ROOMS } from "./setup";
@@ -100,6 +109,57 @@ test.each([
   run.frame();
   expect(world.resource(Run).steps).toBe(scene ? 1 : 0);
   run.close();
+});
+
+test("the lamp at the carved pedestal wakes the same moths with or without sound", async () => {
+  const { lightLamp } = await import("./rooms");
+  async function listen(muted: boolean) {
+    const run = await createTestGame(import.meta.dir, { seed: 1, record: false, scene: ROOMS[0] });
+    try {
+      const { app } = run;
+      const { world } = app;
+      run.frame(60);
+      app.get(AudioMixer).setMuted(DEFAULT_BUSES.master, muted);
+      const foes = run.entities(Senses);
+      for (const id of foes) world.set(id, Senses, { sightRange: 0, known: false, visible: false });
+      const lamp = run.entities(Lamp)[2]!;
+      const { x, y } = world.get(lamp, Transform2D);
+      const emitted = app.stepIndex;
+      app.schedule.addSystem("update", "light pedestal", () => {
+        if (app.stepIndex === emitted) lightLamp(app, lamp);
+      });
+      const trace = [];
+      let woke = false;
+      do {
+        run.frame();
+        const stats = perceptionStats(world);
+        expect(stats.expanded).toBeLessThanOrEqual(128);
+        const heard = foes
+          .filter((id) => world.getField(id, Senses, "evidence") === "noise")
+          .map((id) => {
+            const wake = world.getField(id, AiAgent, "wake");
+            const { lastX, lastY, lastStep, target, visible } = world.get(id, Senses);
+            expect({ lastX, lastY, lastStep, target, visible }).toEqual({
+              lastX: x,
+              lastY: y,
+              lastStep: emitted,
+              target: run.entities(Hero)[0]!,
+              visible: false,
+            });
+            woke ||= wake;
+            return { id, wake, lastX, lastY, lastStep, target };
+          });
+        trace.push({ hash: run.stateHash, heard });
+      } while (perceptionStats(world).count && trace.length < 60);
+      expect(perceptionStats(world).count).toBe(0);
+      expect(trace.length).toBeGreaterThan(1);
+      expect(woke).toBe(true);
+      return trace;
+    } finally {
+      await run.close();
+    }
+  }
+  expect(await listen(true)).toEqual(await listen(false));
 });
 
 test("a lamp whose light is on in the scene burns from the start, as bright as there", async () => {
@@ -479,3 +539,44 @@ test("the lantern hits in the steps that the clip of the strike says", async () 
   expect(hits()).toEqual([3, 4, 5, 6, 7]);
   run.close();
 }, 60_000);
+
+test("the wall spends a strike lunge and knockback replays without entering steering", async () => {
+  const run = await createTestGame(import.meta.dir, { scene: ROOMS[0], record: false });
+  try {
+    const { app } = run;
+    const { world } = app;
+    for (const foe of run.entities(Foe)) world.commands.destroy(foe);
+    run.frame(40);
+    const hero = run.entities(Hero)[0]!;
+    const { x, y } = world.get(hero, Transform2D);
+    world.set(hero, Hero, { faceX: 1, faceY: 0 });
+    const wall = world.spawn();
+    addTransform(world, wall, { x: x + 29.5, y });
+    world.add(wall, Collider2D, { ...box(5, 60), layer: WALL });
+    const press = presser(run);
+    press("Space", true);
+    run.frame();
+    press("Space", false);
+    run.frame(3);
+    const blocked = world.get(hero, CharacterMotor2D);
+    expect(blocked.requestedX).toBeGreaterThan(0);
+    expect(blocked.gait).toBeCloseTo(0);
+    expect(world.get(hero, CharacterController2D).onWall).toBeTrue();
+    expect(hurtHero(app, hero, -1, 0, 240)).toBeTrue();
+    run.frame();
+    const checkpoint = world.snapshot();
+    const replay = () =>
+      Array.from({ length: 8 }, () => {
+        app.step();
+        expect(world.get(hero, CharacterController2D).vx).toBe(0);
+        return [world.get(hero, Transform2D).x, world.get(hero, Vital).pushX, world.stateHash()];
+      });
+    const trace = replay();
+    expect(trace[7]![0]!).toBeLessThan(x - 4);
+    expect(trace[7]![1]!).toBeGreaterThan(trace[0]![1]!);
+    world.restore(checkpoint);
+    expect(replay()).toEqual(trace);
+  } finally {
+    await run.close();
+  }
+});

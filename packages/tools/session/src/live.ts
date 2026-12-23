@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { BuildServiceKey, scanAssets } from "@takten/build";
+import type { Source } from "@takten/commands";
 import {
   assertPortFreeEffect,
   PluginDependencyError,
@@ -59,6 +60,8 @@ export interface LiveSession<A extends ProjectAuthoring = ProjectAuthoring> exte
    */
   readonly authoring: A;
   readonly documents: ProjectDocuments;
+  /** Bind an HTTP file operation to an active editor socket. */
+  editorSource(connectionId: string): Source | undefined;
   /**
    * Tells the clients which files the assets folder has. Call it again when the content of one changed. `scan` looks at the
    * disk while nothing is moving files there, and returns null if there is nothing new to tell.
@@ -374,6 +377,7 @@ function serve<A extends ProjectAuthoring>(
           get documents() {
             return documents;
           },
+          editorSource: (connectionId) => hub.editorSource(connectionId),
           updateAssets: (scan) =>
             Effect.tryPromise({
               try: () =>

@@ -12,6 +12,7 @@ import {
 import { withAskedScene } from "./runtime/runHashes";
 
 export interface RunContent {
+  readonly navigation3D?: Readonly<Record<string, { readonly digest: string }>>;
   readonly documents: DocumentSet;
   readonly registry: ComponentRegistry;
   /** What `compileAnimations` returns. */
@@ -35,6 +36,7 @@ const compareKeys = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 
  */
 export function runContentHash({
   documents,
+  navigation3D,
   registry,
   animations,
   tables,
@@ -73,6 +75,12 @@ export function runContentHash({
     registry.nameLists,
   ];
   if (registry.geometry3D?.fingerprint) parts.push(registry.geometry3D.fingerprint);
+  if (navigation3D && Object.keys(navigation3D).length)
+    parts.push(
+      Object.keys(navigation3D)
+        .sort()
+        .map((k) => [k, navigation3D[k]!.digest]),
+    );
   if (sortedTables !== undefined || sortedMessages !== undefined) {
     parts.push(sortedTables ?? [], sortedMessages ?? []);
   }

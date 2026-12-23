@@ -4,6 +4,7 @@ import { Transform2D, Transform3D } from "@takten/transform";
 import {
   Camera2D,
   Camera3D,
+  CameraRig3D,
   CameraShake,
   CameraTarget,
   CameraZone,
@@ -38,6 +39,11 @@ const cameraFields = {
     title: { "zh-CN": "视口高度" },
   },
 } as const;
+
+const orbit = { onlyFor: { field: "mode", values: ["orbit"] } } as const;
+const offset = { unit: "m", onlyFor: { field: "mode", values: ["follow"] } } as const;
+const pitch = { ...orbit, angle: true, min: -Math.PI / 2, max: Math.PI / 2 } as const;
+const protection = { onlyFor: { field: "protect", values: [true] } } as const;
 
 const bound = {
   unit: "px",
@@ -172,6 +178,47 @@ export const authoring = defineBuiltinAuthoring({
           },
           near: { title: { en: "Near plane", "zh-CN": "近裁剪面" }, min: 0, unit: "m" },
           far: { title: { en: "Far plane", "zh-CN": "远裁剪面" }, min: 0, unit: "m" },
+        },
+      },
+    ],
+    [
+      CameraRig3D,
+      {
+        title: { en: "3D camera rig", "zh-CN": "3D 相机跟随" },
+        fields: {
+          subject: { title: { en: "Subject", "zh-CN": "跟随目标" } },
+          mode: {
+            title: { "zh-CN": "模式" },
+            enumTitles: { follow: { "zh-CN": "跟随" }, orbit: { "zh-CN": "环绕" } },
+          },
+          frame: {
+            title: { en: "Offset space", "zh-CN": "偏移坐标系" },
+            enumTitles: { world: { "zh-CN": "世界" }, subject: { "zh-CN": "目标" } },
+          },
+          pivotX: { unit: "m", title: { "zh-CN": "支点 X" } },
+          pivotY: { unit: "m", title: { "zh-CN": "支点 Y" } },
+          pivotZ: { unit: "m", title: { "zh-CN": "支点 Z" } },
+          offsetX: { ...offset, title: { "zh-CN": "偏移 X" } },
+          offsetY: { ...offset, title: { "zh-CN": "偏移 Y" } },
+          offsetZ: { ...offset, title: { "zh-CN": "偏移 Z" } },
+          yaw: { ...orbit, angle: true, title: { "zh-CN": "水平角" } },
+          pitch: { ...pitch, title: { "zh-CN": "俯仰角" } },
+          minPitch: { ...pitch, title: { en: "Min pitch", "zh-CN": "最小俯仰角" } },
+          maxPitch: { ...pitch, title: { en: "Max pitch", "zh-CN": "最大俯仰角" } },
+          distance: { ...orbit, min: 0, unit: "m", title: { "zh-CN": "距离" } },
+          minDistance: { ...orbit, min: 0.001, unit: "m", title: { "zh-CN": "最短距离" } },
+          maxDistance: { ...orbit, min: 0.001, unit: "m", title: { "zh-CN": "最长距离" } },
+          smoothing: { min: 0, unit: "s", title: { "zh-CN": "跟随平滑时间" } },
+          clock: {
+            title: { "zh-CN": "时钟" },
+            enumTitles: { real: { "zh-CN": "真实时间" }, scaled: { "zh-CN": "游戏时间" } },
+          },
+          protect: { title: { en: "Protect near plane", "zh-CN": "防止穿墙" } },
+          margin: { ...protection, min: 0, unit: "m", title: { "zh-CN": "安全间距" } },
+          recovery: { ...protection, min: 0, unit: "s", title: { "zh-CN": "回退时间" } },
+          layers: { ...protection, min: 0, max: 65535, title: { "zh-CN": "碰撞层" } },
+          mask: { ...protection, min: 0, max: 65535, title: { "zh-CN": "检测掩码" } },
+          exclude: { ...protection, title: { "zh-CN": "排除对象" } },
         },
       },
     ],

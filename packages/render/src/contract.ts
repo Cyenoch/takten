@@ -1,4 +1,4 @@
-import { FRAME_ORDER } from "@takten/core";
+import { FRAME_ORDER, type App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
 import type { ModelDescriptor3D } from "@takten/assets";
 import type { Mat2d, Vec2 } from "@takten/math";
@@ -41,6 +41,17 @@ import {
 
 /** Order of the render frame callbacks. Callbacks in between (0 by default) see this frame's views. */
 export { FRAME_ORDER };
+
+/** A restore can reuse both the current step and every entity ID. */
+export function trackRenderTimeline(app: App) {
+  const epoch = app.timelineEpoch;
+  const game = app.world.restoreCount;
+  const presentation = app.hasPresentation ? app.presentation.restoreCount : undefined;
+  return () =>
+    epoch === app.timelineEpoch &&
+    game === app.world.restoreCount &&
+    presentation === (app.hasPresentation ? app.presentation.restoreCount : undefined);
+}
 
 /** What a renderer draws with; `none` draws nothing, as on a server. */
 export type GpuBackend = "webgl2" | "webgpu";
@@ -104,6 +115,12 @@ export interface RenderApi {
   readonly views: readonly View[];
   /** Views drawn into textures this frame, before `views`. They never are the main view. */
   readonly targetViews: readonly TargetView[];
+  /** Last completed canvas pass, empty before the first display. */
+  readonly displayedViews: readonly View[];
+  /** Last completed pass for the currently bound texture generation. */
+  displayedTarget(texture: number): View | undefined;
+  /** Commit presentation state once, only if this candidate actually reaches its destination. */
+  onPresented(view: View, commit: () => void): void;
   readonly debug: DebugDraw;
   /** The tier in use: picked for the device until `setQuality` overrides it. */
   readonly quality: QualityTier;
@@ -239,6 +256,12 @@ export abstract class RenderBase implements RenderApi {
   private currentSize: RenderSize;
   private cameraViews: readonly View[] = [];
   private cameraTargets: readonly TargetView[] = [];
+  private canvasSample: readonly View[] = [];
+  private readonly commits = new WeakMap<View, () => void>();
+  protected readonly targetSamples = new Map<
+    number,
+    { view: View; age: number; resource: unknown }
+  >();
   private defaultViews: readonly View[] | undefined;
   private readonly features: RenderFeature[] = [];
   private _featureVersion = 0;
@@ -311,6 +334,73 @@ export abstract class RenderBase implements RenderApi {
   setViews(views: readonly View[], targetViews: readonly TargetView[] = []): void {
     this.cameraViews = views;
     this.cameraTargets = targetViews;
+    for (const [texture, { view }] of this.targetSamples) {
+      const next = targetViews.find((target) => target.texture === texture)?.view;
+      if (
+        !next ||
+        next.kind !== view.kind ||
+        next.camera !== view.camera ||
+        next.cameraWorld !== view.cameraWorld
+      )
+        this.targetSamples.delete(texture);
+    }
+  }
+
+  get displayedViews(): readonly View[] {
+    return this.canvasSample;
+  }
+
+  displayedTarget(texture: number): View | undefined {
+    return this.targetSamples.get(texture)?.view;
+  }
+
+  onPresented(view: View, commit: () => void): void {
+    const previous = this.commits.get(view);
+    this.commits.set(
+      view,
+      previous
+        ? () => {
+            previous();
+            commit();
+          }
+        : commit,
+    );
+  }
+
+  private commitView(view: View) {
+    const commit = this.commits.get(view);
+    if (commit) {
+      this.commits.delete(view);
+      commit();
+    }
+  }
+
+  protected publishCanvas() {
+    this.canvasSample = this.views;
+    for (const view of this.canvasSample) this.commitView(view);
+  }
+
+  protected clearSamples() {
+    this.canvasSample = [];
+    this.targetSamples.clear();
+  }
+
+  protected holdTarget(target: TargetView, resource?: unknown) {
+    const last = this.targetSamples.get(target.texture);
+    const { width, height } = target.view.viewport;
+    if (
+      !last ||
+      last.resource !== resource ||
+      last.view.viewport.width !== width ||
+      last.view.viewport.height !== height
+    )
+      return;
+    return target.everyFrames === 0 || last.age + 1 < target.everyFrames ? last : undefined;
+  }
+
+  protected publishTarget({ texture, view }: TargetView, resource?: unknown) {
+    this.targetSamples.set(texture, { view, age: 0, resource });
+    this.commitView(view);
   }
 
   setClearColor(color: number): void {

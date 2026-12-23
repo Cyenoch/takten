@@ -8,7 +8,7 @@ import {
   test,
 } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineComponent, f32 } from "@takten/ecs";
@@ -34,6 +34,8 @@ const scopes: Scope.Closeable[] = [];
 
 beforeAll(async () => {
   tempDir = await mkdtemp(join(tmpdir(), "takten-comp-discovery-"));
+  // createTestGame imports the game entry with Bun's own module resolver.
+  await symlink(join(import.meta.dir, "../node_modules"), join(tempDir, "node_modules"));
 });
 
 afterEach(async () => {

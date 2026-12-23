@@ -40,57 +40,48 @@ export const typesCommand = definePlugin({
             Effect.gen(function* () {
               const projectDir = Option.getOrElse(dir, () => ".");
               const project = yield* host.project.open(projectDir);
-              if (check) {
-                const print = reserveStdout();
-                const status = detectStaleTypes(project);
-                const firstInput = status.staleInputs.find((item) => item !== ".takten/");
-                const problems: Problem[] = status.fresh
-                  ? []
-                  : [
-                      {
-                        severity: "error",
-                        code: "types",
-                        message: status.reason!,
-                        ...(firstInput !== undefined ? { file: firstInput } : {}),
-                        fix: "Run `takten types` to regenerate.",
-                      },
-                    ];
-                const next_actions = json
-                  ? nextActionsForProblems(["types", projectDir], problems)
-                  : undefined;
-                const code = answer(
-                  print,
-                  json,
-                  {
-                    problems,
-                    result: {
-                      fresh: status.fresh,
-                      missing: status.missing,
-                      staleInputs: status.staleInputs,
-                      staleOutputs: status.staleOutputs,
-                    },
-                    ...(next_actions !== undefined ? { next_actions } : {}),
-                  },
-                  status.fresh ? ["Generated types in .takten/ are up to date."] : [],
-                );
-                if (code !== 0) return yield* new CliExitError({ code, message: "" });
-                return;
-              }
-
-              const refused: Problem[] = [];
-              const print = json ? reserveStdout() : undefined;
-              // The types do not depend on it, and who repairs it may need them.
-              yield* build.generate((problems) => {
-                refused.push(...problems);
-                if (!json) console.error(problems.map(formatProblem).join("\n"));
-              });
-              if (print !== undefined) {
-                const code = answer(print, true, {
-                  problems: refused,
-                  result: { generated: true },
+              const print = check || json ? reserveStdout() : console.error;
+              const problems: Problem[] = [];
+              if (!check) {
+                // A failed import can still leave useful types for repairing the project.
+                yield* build.generate((refused) => {
+                  if (json) problems.push(...refused);
+                  else console.error(refused.map(formatProblem).join("\n"));
                 });
-                if (code !== 0) return yield* new CliExitError({ code, message: "" });
               }
+              // A competing writer may own publication. Report what the next tsc will see.
+              const status = detectStaleTypes(project);
+              if (!status.fresh) {
+                const file = status.staleInputs.find((item) => item !== ".takten/");
+                problems.push({
+                  severity: "error",
+                  code: "types",
+                  message: status.reason!,
+                  ...(file !== undefined ? { file } : {}),
+                  fix: "Run `takten types` to regenerate.",
+                });
+              }
+              const next_actions = json
+                ? nextActionsForProblems(["types", projectDir], problems)
+                : undefined;
+              const code = answer(
+                print,
+                json,
+                {
+                  problems,
+                  result: check
+                    ? {
+                        fresh: status.fresh,
+                        missing: status.missing,
+                        staleInputs: status.staleInputs,
+                        staleOutputs: status.staleOutputs,
+                      }
+                    : { generated: status.fresh },
+                  ...(next_actions !== undefined ? { next_actions } : {}),
+                },
+                check && status.fresh ? ["Generated types in .takten/ are up to date."] : [],
+              );
+              if (code !== 0) return yield* new CliExitError({ code, message: "" });
             }),
         ).pipe(Command.withDescription("write .takten, which tsc needs in a fresh clone"));
 

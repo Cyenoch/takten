@@ -124,7 +124,8 @@ function length(x: number, y: number, z: number): number {
   return Math.sqrt(x * x + y * y + z * z);
 }
 
-function determinant(m: Readonly<Affine3D>): number {
+/** Signed volume of a nonsingular basis. A negative value reverses winding. */
+export function determinant(m: Readonly<Affine3D>): number {
   const det =
     m.m00 * (m.m11 * m.m22 - m.m12 * m.m21) +
     m.m01 * (m.m12 * m.m20 - m.m10 * m.m22) +

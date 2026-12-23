@@ -1,4 +1,4 @@
-import { hasModelTools } from "./modelSources";
+import { hasCollisionTools, hasModelTools } from "./modelSources";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, realpathSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -24,6 +24,7 @@ import {
   type DiscoveredComponentFile,
   type DiscoveredComponentRuntimeEntry,
 } from "./componentDiscovery";
+import { DOC_STUBS } from "./engineResolver";
 import { createMessagesDataKind } from "./i18n";
 import { resolveBuildSibling } from "./sibling";
 import { createTableDataKinds, loadTablesSchema } from "./tables";
@@ -34,6 +35,7 @@ export const authoringFile = (project: Project): string =>
 
 /** What `src/authoring.ts` exports, as the tools use it. */
 export interface LoadedAuthoring {
+  readonly navigation3D?: readonly import("@takten/navigation/spatial/map").MapRecipe3D[];
   readonly registry: ComponentRegistry;
   /** Formats of files that are edited besides scenes and prefabs, e.g. tile sets. */
   readonly dataKinds: readonly DataKind[];
@@ -135,6 +137,7 @@ async function mergeDerivedDataKinds(
   const merged = hasModelTools(project)
     ? (await import("@takten/voxel/authoring")).modelDataKinds(authored, { registry, events })
     : [...authored];
+  if (hasCollisionTools(project)) merged.push((await import("./collision")).collisionKind);
   if (i18n) {
     const dir = i18n.dir.replace(/^\/+|\/+$/g, "");
     const sample = posix.normalize(`${dir}/${i18n.source}.messages`);
@@ -167,11 +170,6 @@ function modulesSignature(modules?: ReadonlyMap<string, string>): string {
   }
   return hasher.digest("hex");
 }
-
-const DOC_STUBS: { readonly documents: string; readonly prefabs: string } = {
-  documents: `export const documents = {}; export const names = {}; export const playedByCode = []; export * from "@project/prefabs";`,
-  prefabs: `export const prefabFiles = {};`,
-};
 
 const REGISTER_DISCOVERED = resolveBuildSibling(import.meta.dir, "registerDiscovered.ts");
 
@@ -215,16 +213,21 @@ export function editorAuthoringSource(
   const lines = [
     buildAuthoringEntrySource(hasAuthoringFile ? file : undefined, discovered),
     ...(models ? ['import { modelDataKinds } from "@takten/voxel/authoring";'] : []),
+    ...(hasCollisionTools(project)
+      ? ['import { collisionKind } from "@takten/build/collision";']
+      : []),
     `import { ComponentRegistry } from "@takten/scene";`,
     `import { mergeDiscoveredComponents } from ${JSON.stringify(REGISTER_DISCOVERED)};`,
     hasAuthoringFile
       ? `export const registry = __authoring.registry ?? new ComponentRegistry();`
       : `export const registry = new ComponentRegistry();`,
     `if (__discovered.length > 0) mergeDiscoveredComponents(registry, __discovered, ${hasAuthoringFile ? JSON.stringify("src/authoring.ts") : "undefined"});`,
+    `export const navigation3D = ${hasAuthoringFile ? "__authoring.navigation3D ?? " : ""}[];`,
     `export const commands = ${hasAuthoringFile ? "__authoring.commands ?? " : ""}[];`,
     `export const animationEvents = ${hasAuthoringFile ? "__authoring.animationEvents ?? " : ""}[];`,
-    `const authored = ${hasAuthoringFile ? "__authoring.dataKinds ?? " : ""}[];`,
+    `const authored = [...(${hasAuthoringFile ? "__authoring.dataKinds ?? " : ""}[])];`,
     `export const dataKinds = ${models ? "modelDataKinds(authored, { registry, events: animationEvents })" : "authored"};`,
+    ...(hasCollisionTools(project) ? ["dataKinds.push(collisionKind);"] : []),
   ];
   return `${lines.join("\n")}\n`;
 }
@@ -318,6 +321,7 @@ async function readAuthoring(
   if (known?.codeHash === codeHash) return { ...known, ...made };
 
   let registry: ComponentRegistry;
+  let navigation3D: LoadedAuthoring["navigation3D"];
   let authoredKinds: readonly DataKind[] = [];
   let commands: readonly Command[] = [];
   let animationEvents: readonly AnimationEventDef[] | undefined;
@@ -325,7 +329,10 @@ async function readAuthoring(
   if (entryBlob !== undefined) {
     const imported = await importCode<{
       readonly __authoring?: Partial<
-        Pick<LoadedAuthoring, "registry" | "dataKinds" | "commands" | "animationEvents">
+        Pick<
+          LoadedAuthoring,
+          "registry" | "dataKinds" | "commands" | "animationEvents" | "navigation3D"
+        >
       >;
       readonly __discovered?: readonly DiscoveredComponentRuntimeEntry[];
     }>(entryBlob).catch((error: unknown) => {
@@ -346,6 +353,7 @@ async function readAuthoring(
       const exported = imported.__authoring;
       if (!exported?.registry) throw new Error(`[authoring] ${file} does not export \`registry\``);
       registry = exported.registry;
+      navigation3D = exported.navigation3D;
       authoredKinds = exported.dataKinds ?? [];
       commands = exported.commands ?? [];
       animationEvents = exported.animationEvents;
@@ -399,6 +407,7 @@ async function readAuthoring(
     registry,
     dataKinds,
     commands: checked,
+    ...(navigation3D && { navigation3D }),
     ...(animationEvents && { animationEvents }),
     ...made,
   };

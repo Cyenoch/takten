@@ -50,6 +50,7 @@
     "@takten/math": "workspace:*",
     "@takten/particles": "workspace:*",
     "@takten/physics2d": "workspace:*",
+    "@takten/physics3d": "workspace:*",
     "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",
     "@takten/shapes": "workspace:*",
@@ -61,7 +62,6 @@
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
     "@takten/physics2d-box2d": "workspace:*",
-    "@takten/physics3d": "workspace:*",
     "@takten/physics3d-rapier": "workspace:*",
     "@takten/platform": "workspace:*"
   }

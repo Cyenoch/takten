@@ -1,14 +1,27 @@
 import { isNullEntity, Read, type EntityId, type World } from "@takten/ecs";
 import type { App, Plugin } from "@takten/core";
 import { mat2d, v2, type Mat2d, type Rect, type Vec2 } from "@takten/math";
-import { FRAME_ORDER, Render, requireView2D, type RenderSize } from "@takten/render";
+import {
+  FRAME_ORDER,
+  Render,
+  requireView2D,
+  worldToScreen,
+  type View2D,
+  type RenderSize,
+} from "@takten/render";
 import { ChildOf, Transform2D, worldPositionNow } from "@takten/transform";
 
 import { Camera2D, CameraShake, CameraTarget, CameraZone } from "./components";
 import { provideCamera } from "./layer";
-import { LocalCamera, type LocalChoice } from "./local";
+import { LocalCamera, type LocalCameraApi, type LocalChoice } from "./local";
 import {
+  renderedView,
+  type ViewAddress,
+  basePixelsPerUnit,
+  freeEdges,
+  viewportOf,
   boundsOf,
+  cameraView,
   cameraViewRect,
   clampToBounds,
   combineEdges,
@@ -21,15 +34,18 @@ import {
   type Pose,
   type WorldViewRect,
 } from "./view";
-import { viewsFrame } from "./views";
+import { frameGroup, viewsFrame } from "./views";
 import { visibilityFrame, VisibilityNotifier, VisibilityTracker } from "./visibility";
 
 export { Camera2D, CameraShake, CameraTarget, CameraZone, FovMode } from "./components";
+export { CameraRig3D, cameraShot3D, type CameraShot3D } from "./rig3d";
 export { Camera3D, camera3D, spatialViewsForPreparation } from "./camera3d";
 export {
   LocalCamera,
   SHAKES,
   type Blend,
+  type OrbitInput,
+  type Subject3D,
   type CameraMotionOptions,
   type ImpactOptions,
   type LocalCameraApi,
@@ -45,6 +61,9 @@ export {
   type SplitScreenOptions,
 } from "./splitScreen";
 export {
+  preparedView,
+  renderedView,
+  type ViewAddress,
   cameraView,
   cameraViewRect,
   viewWorldRect,
@@ -110,9 +129,55 @@ export function cameraWorldRect(
   });
 }
 
-export interface RenderedViewWorldRectOptions {
-  /** Target camera entity; defaults to the primary rendered view (`render.views[0]`). */
-  readonly camera?: EntityId;
+/**
+ * Project an explicit pre-display pose in logical canvas coordinates.
+ * The camera supplies its normalized viewport, pixel grid, lens and bounds.
+ */
+export function provisionalView2D(
+  world: World,
+  camera: EntityId,
+  pose: Pose & { readonly members?: readonly EntityId[] },
+  size: Pick<RenderSize, "width" | "height">,
+  local?: Pick<LocalCameraApi, "insets" | "getInsets" | "insetsCoverOutside">,
+): View2D {
+  const cam = world.get(camera, Camera2D);
+  const insets = normalizeInsets(local?.insets);
+  const viewportInsets = normalizeInsets(local?.getInsets(camera), "viewportInsets");
+  if (cam.group && pose.members) {
+    const viewport = viewportOf(cam, size);
+    const edges = combineEdges(freeEdges(viewport, size, insets), viewportInsets);
+    const members = pose.members.flatMap((id) => {
+      if (!world.has(id, CameraTarget)) return [];
+      const target = world.get(id, CameraTarget);
+      if (target.group !== cam.group) return [];
+      const point = worldPositionNow(world, id, { x: 0, y: 0 });
+      return [{ ...point, r: target.radius, weight: target.weight }];
+    });
+    const framed = frameGroup(cam, members, {
+      width: viewport.width - edges.left - edges.right,
+      height: viewport.height - edges.top - edges.bottom,
+      scale: basePixelsPerUnit(cam, viewport.width, viewport.height, camera),
+    });
+    if (framed) pose = { ...framed.look, zoom: framed.zoom, rotation: cam.rotation };
+  }
+  return cameraView(cam, pose, size, {
+    camera,
+    cameraWorld: world,
+    bounds: boundsOf(cam),
+    insets,
+    viewportInsets,
+    insetsCoverOutside: local?.insetsCoverOutside,
+  });
+}
+
+export function worldToViewport(view: View2D, x: number, y: number): Vec2 {
+  const pixel = worldToScreen(view, x, y);
+  pixel.x -= view.viewport.x;
+  pixel.y -= view.viewport.y;
+  return pixel;
+}
+
+export interface RenderedViewWorldRectOptions extends ViewAddress {
   /** Additional canvas-wide inset margins in logical pixels, combined via max with `LocalCamera.insets`. */
   readonly insets?: Partial<Insets>;
   /** Additional viewport-local inset margins in logical pixels, combined via max with `LocalCamera.getInsets(camera)`. */
@@ -129,7 +194,7 @@ export interface RenderedViewWorldRectOptions {
 /**
  * Authoritative world-space view rectangle for the view currently rendered by `Render` (including `LocalCamera`
  * follow, blend, shake, `CameraZone`, `Camera2D.group` framing, and `LocalCamera` safe-area/HUD insets).
- * Returns `undefined` if `Render` is absent or the requested camera has no active canvas view.
+ * Returns `undefined` if `Render` is absent or the requested destination has no published view.
  */
 export function renderedViewWorldRect(
   app: App,
@@ -138,12 +203,17 @@ export function renderedViewWorldRect(
   const render = app.tryGet(Render);
   if (!render) return undefined;
   const view =
-    options.camera === undefined
+    renderedView(app, options) ??
+    (options.camera === undefined &&
+    options.world === undefined &&
+    options.destination === undefined &&
+    isNullEntity(render.views[0]!.camera)
       ? render.views[0]
-      : render.views.find((v) => v.camera === options.camera);
+      : undefined);
   if (!view) return undefined;
   const safeArea = options.safeArea ?? true;
-  const choices = app.tryGet(LocalCamera) as LocalChoice | undefined;
+  const texture = typeof options.destination === "number";
+  const choices = texture ? undefined : (app.tryGet(LocalCamera) as LocalChoice | undefined);
   const local =
     choices && view.cameraWorld && view.cameraWorld !== app.world ? choices.presentation : choices;
   const extraInsets = normalizeInsets(options.insets, "insets");
@@ -164,7 +234,7 @@ export function renderedViewWorldRect(
   return viewWorldRect(requireView2D(view), {
     insets,
     viewportInsets,
-    canvasSize: render.size,
+    canvasSize: texture ? undefined : render.size,
     ...(options.worldInsets !== undefined && { worldInsets: options.worldInsets }),
   });
 }

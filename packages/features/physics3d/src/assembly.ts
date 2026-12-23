@@ -1,3 +1,4 @@
+import type { CharacterMotor3D } from "./motor";
 import type { ComponentSnapshot } from "@takten/ecs";
 import type { ReportResolvedIssue } from "@takten/scene";
 import type { Transform3D } from "@takten/transform";
@@ -14,6 +15,7 @@ import type { GeometryCatalog3D } from "./geometry";
 import {
   Physics3DValidationError,
   validateCharacterController3D,
+  validateCharacterMotor3D,
   validateCollider3D,
   validateJoint3D,
   validateRigidBody3D,
@@ -28,6 +30,7 @@ export interface AssemblyEntity {
     readonly Transform3D?: ComponentSnapshot<typeof Transform3D.schema>;
     readonly RigidBody3D?: Body;
     readonly Velocity3D?: ComponentSnapshot<typeof Velocity3D.schema>;
+    readonly CharacterMotor3D?: ComponentSnapshot<typeof CharacterMotor3D.schema>;
     readonly CharacterController3D?: ComponentSnapshot<typeof CharacterController3D.schema>;
     readonly Collider3D?: ComponentSnapshot<typeof Collider3D.schema>;
     readonly Joint3D?: ComponentSnapshot<typeof Joint3D.schema>;
@@ -106,6 +109,12 @@ export function validateAssembly(
       if (!body) report(id, "Velocity3D", "", "Velocity3D needs a RigidBody3D");
     }
     const controller = components.CharacterController3D;
+    const motor = components.CharacterMotor3D;
+    if (motor) {
+      validate(id, () => validateCharacterMotor3D(motor, id));
+      if (!controller)
+        report(id, "CharacterMotor3D", "", "CharacterMotor3D needs a CharacterController3D");
+    }
     if (controller) {
       validate(id, () => validateCharacterController3D(controller, id));
       if (body?.type !== "kinematic")

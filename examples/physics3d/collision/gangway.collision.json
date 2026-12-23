@@ -1,0 +1,8 @@
+{
+  "name": "gangway",
+  "kind": "trimesh",
+  "source": "collision/gangway.glb",
+  "scene": "Harbor",
+  "nodes": ["Ramp"],
+  "limits": { "vertices": 4, "triangles": 2 }
+}

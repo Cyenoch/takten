@@ -1,13 +1,16 @@
+import { Assets } from "@takten/assets";
+import { emitSound3D } from "@takten/audio/spatial3d";
 import type { Plugin } from "@takten/core";
 import { defineComponent, u8, type EntityId, type World } from "@takten/ecs";
 import { readInput } from "@takten/input";
 import { detAtan2, detHypot } from "@takten/math";
 import {
+  CharacterMotor3D,
   Collider3D,
   PhysicsTransition3D,
   Joint3D,
   Physics3D,
-  Physics3DSettings,
+  driveMotor3D,
   RigidBody3D,
   Velocity3D,
   type PhysicsPair3D,
@@ -22,6 +25,7 @@ export const Flare = defineComponent("Flare", { life: u8(18) });
 export const liftBottom = 0.6;
 export const liftTop = 3;
 export const flareRadius = 0.09;
+const manualOwner = CharacterMotor3D.schema.owner.defaultValue;
 
 export function part(world: World, name: string): EntityId {
   const id = currentSceneContext(world)?.instance?.entities.get(name);
@@ -89,19 +93,25 @@ export const delivery: Plugin = {
         if (position.y < -3) {
           const start = world.get(part(world, "crate"), Transform3D);
           physics.teleport(player, { x: start.x, y: 0.8, z: 1.95 }, "clear");
-          world.set(player, Delivery, { vertical: 0, boarding: 0 });
+          world.set(player, Delivery, { boarding: 0 });
           return;
         }
 
-        input.vector("move", move);
-        const walking = move.x !== 0 || move.y !== 0;
-        const jump = !!feet?.grounded && input.buffered("jump", 6);
-        if (jump) input.consume("jump");
-        const gravity = world.resource(Physics3DSettings).gravityY;
-        const y = jump ? 6.9 : feet?.grounded ? 0 : state.vertical + gravity * dt;
-        // Launch vertically to clear the platform skin even when pressing against a wall.
-        const speed = jump ? 0 : 4.6;
-        physics.move(player, { x: move.x * speed, y, z: move.y * speed }, jump);
+        let started = state.elapsed > 0;
+        if (world.getField(player, CharacterMotor3D, "owner") === manualOwner) {
+          const generation = world.getField(player, CharacterMotor3D, "generation");
+          input.vector("move", move);
+          const walking = move.x !== 0 || move.y !== 0;
+          const jump = input.justPressed("jump");
+          if (jump) input.consume("jump");
+          driveMotor3D(world, player, generation, {
+            x: move.x * 4.6,
+            z: move.y * 4.6,
+            jump,
+            ...(walking ? { heading: detAtan2(move.x, move.y) } : {}),
+          });
+          started ||= walking || jump;
+        }
 
         // Wait for both feet to clear the lip before raising the deck.
         const boarding = riding && state.phase !== "loading" ? Math.min(16, state.boarding + 1) : 0;
@@ -115,15 +125,14 @@ export const delivery: Plugin = {
         if (state.phase === "aiming" && input.justPressed("fire") && !shots.count())
           fire(world, player);
         world.set(player, Delivery, {
-          vertical: y,
           boarding,
-          elapsed: state.elapsed + Number(state.elapsed > 0 || walking || jump),
-          yaw: walking ? detAtan2(move.x, move.y) : state.yaw,
+          elapsed: state.elapsed + Number(started),
         });
       };
     });
 
     builder.system("postUpdate", "delivery.resolve", (app) => {
+      const chime = app.get(Assets).asset("sound", "beacon.wav");
       const { world } = app;
       const physics = app.get(Physics3D);
       const shots = world.query(Flare);
@@ -145,10 +154,21 @@ export const delivery: Plugin = {
         if (shots.count()) {
           const shot = shots.first(),
             beacon = part(world, "beacon");
+          let struck = false;
           world.events.peek(PhysicsTransition3D, (pair) => {
             if (pair.kind === "contactBegin" && powered && touches(pair, shot, beacon))
-              phase = "lit";
+              struck = true;
           });
+          if (struck) {
+            phase = "lit";
+            emitSound3D(world, chime, {
+              at: world.get(beacon, Transform3D),
+              minDistance: 2,
+              maxDistance: 14,
+              obstruction: { occludedGain: 0.4, body: beacon },
+              priority: 2,
+            });
+          }
         }
         world.setField(player, Delivery, "phase", phase);
       };

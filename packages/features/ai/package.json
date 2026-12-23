@@ -25,6 +25,10 @@
     "./debug": {
       "types": "./src/debug.ts",
       "default": "./src/debug.ts"
+    },
+    "./spatial": {
+      "types": "./src/spatial/index.ts",
+      "default": "./src/spatial/index.ts"
     }
   },
   "dependencies": {
@@ -40,7 +44,8 @@
     "@takten/render": "workspace:*",
     "@takten/scene": "workspace:*",
     "@takten/transform": "workspace:*",
-    "effect": "4.2.0"
+    "effect": "4.2.0",
+    "@takten/physics3d": "workspace:*"
   },
   "devDependencies": {
     "@takten/physics2d-box2d": "workspace:*",

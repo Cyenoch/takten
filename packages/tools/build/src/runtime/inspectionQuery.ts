@@ -1,3 +1,5 @@
+import type { App } from "@takten/core";
+import type { StartOptions } from "./createGameApp";
 import { utf8ByteLength } from "@takten/ecs";
 import { replayEventKinds, type ReplayResult } from "@takten/report";
 import { Schema } from "effect";
@@ -99,6 +101,43 @@ export const physicsInspectionQuery = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("overlap"), ...volume, filter }),
 ]);
 export type PhysicsInspectionQuery = typeof physicsInspectionQuery.Type;
+const tolerance = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const endpoint = Schema.Struct({
+  point: Schema.mutable(Schema.Tuple([Schema.Finite, Schema.Finite, Schema.Finite])),
+  horizontal: tolerance,
+  vertical: tolerance,
+  floor: Schema.optionalKey(step),
+});
+const map = Schema.optionalKey(name);
+export const navigationInspectionQuery = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("map"), map, floor: Schema.optionalKey(step) }),
+  Schema.Struct({ kind: Schema.Literal("locate"), map, endpoint }),
+  Schema.Struct({
+    kind: Schema.Literal("route"),
+    map,
+    from: endpoint,
+    to: endpoint,
+    partial: Schema.optionalKey(Schema.Boolean),
+    budget: Schema.optionalKey(positive.check(Schema.isLessThanOrEqualTo(4096))),
+  }),
+  Schema.Struct({
+    kind: Schema.Literals(["agents", "senses"]),
+    map,
+    lifetime: Schema.optionalKey(positive),
+  }),
+]);
+export type NavigationInspectionQuery = typeof navigationInspectionQuery.Type;
+export function navigationPage(
+  app: App,
+  start: StartOptions,
+  query: NavigationInspectionQuery,
+  offset: number,
+  limit: number,
+) {
+  if (!start.inspectNavigation3d || !start.navigation3D)
+    throw new Error("[navigation3d.inspect] No navigation maps in this build");
+  return start.inspectNavigation3d(app, start.navigation3D, query, offset, limit);
+}
 const motionLayersQuery = Schema.Struct({
   model: name,
   clip: Schema.optionalKey(name),
@@ -125,6 +164,12 @@ export const motionLayersInspection = Schema.Struct({
 
 export const inspectionQuery = Schema.Union([
   motionLayersInspection,
+  Schema.Struct({
+    op: Schema.Literal("navigation3d.inspect"),
+    step,
+    query: navigationInspectionQuery,
+    ...inspectionPageFields,
+  }),
   Schema.Struct({
     op: Schema.Literal("physics3d.inspect"),
     step,
@@ -192,6 +237,7 @@ export interface PlaybackResult extends ReplayResult {
     readonly rows?: readonly object[];
     readonly nextOffset?: number;
     readonly physics?: { readonly stepIndex: number; readonly total: number };
+    readonly navigation?: import("./inspectNavigation3d").NavigationEvidence;
     readonly motion?: { readonly total: number; readonly worlds: readonly string[] };
     readonly state?: object | null;
     readonly before?: object | null;

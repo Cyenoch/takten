@@ -5,10 +5,10 @@ import { caveGame, play } from "./caveGame";
 
 /** Step and state hash. The test of this package keeps them up to date. */
 export const EXPECTED_HASHES: readonly (readonly [step: number, hash: number])[] = [
-  [1, 1241861549],
-  [60, 124727292],
-  [150, 1143877411],
-  [300, 3418234443],
+  [1, 3193682529],
+  [60, 2825908870],
+  [150, 1720229135],
+  [300, 2585644906],
 ];
 
 /** `instance`: a new one of `box2d.wasm`, made with `IMPORTS` of `native.ts`. */

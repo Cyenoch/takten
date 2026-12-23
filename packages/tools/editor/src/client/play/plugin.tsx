@@ -1,3 +1,4 @@
+import { AudioMixer } from "@takten/audio";
 import { reproScene } from "@takten/build/runtime";
 import { documentKind, type SceneTarget, type SceneCatalogEntry } from "@takten/scene";
 import { definePlugin } from "@takten/tools-host/plugins";
@@ -22,6 +23,7 @@ import { color, font, radius, size, space } from "../../ui/tokens.stylex";
 import { useOptionalCodeBridge } from "../code/context";
 import { countActiveErrors, type ConsoleLog } from "../console/log";
 import { COMMAND_DIALOG_MESSAGES } from "../commandDialog/messages";
+import { AudioInspector } from "./audioInspector";
 import { DisplayMenu } from "./displayMenu";
 import type { PlaySelection } from "./playInput";
 import { EditorServiceKey, type EditorService } from "../editor";
@@ -505,47 +507,66 @@ function EditScope({ play, run }: { play: PlayService; run: PlayRun }) {
   const editable =
     !playback.restriction &&
     !["seeking", "waiting", "blocked", "replaying"].includes(playback.phase);
+  const selected = useUi((state) => state.selection[0]);
+  const mixer = run.app.tryGet(AudioMixer);
+  const entity = mixer && selected ? run.liveEntity(selected) : undefined;
+  const paused = editable && mode === "paused";
   const items: { value: EditScopeMode; title: string; disabled?: boolean }[] = [
     { value: "retroactive-initial", title: t.play.scope.retroactiveInitial, disabled: first > 0 },
     { value: "step-override", title: t.play.scope.stepOverride },
   ];
   return (
-    <div {...stylex.props(styles.inspector)}>
-      <span>{t.play.scope.label}</span>
-      <Tooltip
-        text={
-          first > 0
-            ? t.play.scope.missingInitial
-            : scope === "retroactive-initial"
-              ? t.play.scope.retroactiveInitialHelp
-              : t.play.scope.stepOverrideHelp
-        }
-      >
-        <Select
-          label={t.play.scope.label}
-          style={styles.scope}
-          value={scope}
-          disabled={!editable}
-          items={items}
-          onChange={(value) => run.setEditScope(value)}
-        />
-      </Tooltip>
-      {count > 0 && (
-        <Button
-          look="quiet"
-          data-play-live-edits=""
-          disabled={!playback.canReturnOriginal}
-          title={t.play.liveEditsTooltip}
-          style={[styles.liveEditsBadge, shared.number]}
-          onClick={() => play.inspectPendingEdits()}
+    <>
+      <div {...stylex.props(styles.inspector)}>
+        <span>{t.play.scope.label}</span>
+        <Tooltip
+          text={
+            first > 0
+              ? t.play.scope.missingInitial
+              : scope === "retroactive-initial"
+                ? t.play.scope.retroactiveInitialHelp
+                : t.play.scope.stepOverrideHelp
+          }
         >
-          {t.play.liveEdits(count)}
-        </Button>
-      )}
-      {editable && mode === "paused" && overlapCount > 0 && (
-        <Button onClick={() => run.pushOutOverlaps()}>{t.play.pushOutMtv}</Button>
-      )}
-    </div>
+          <Select
+            label={t.play.scope.label}
+            style={styles.scope}
+            value={scope}
+            disabled={!editable}
+            items={items}
+            onChange={(value) => run.setEditScope(value)}
+          />
+        </Tooltip>
+        {count > 0 && (
+          <Button
+            look="quiet"
+            data-play-live-edits=""
+            disabled={!playback.canReturnOriginal}
+            title={t.play.liveEditsTooltip}
+            style={[styles.liveEditsBadge, shared.number]}
+            onClick={() => play.inspectPendingEdits()}
+          >
+            {t.play.liveEdits(count)}
+          </Button>
+        )}
+        {paused && overlapCount > 0 && (
+          <Button onClick={() => run.pushOutOverlaps()}>{t.play.pushOutMtv}</Button>
+        )}
+      </div>
+      {mixer &&
+        entity !== undefined &&
+        mixer
+          .inspectSources()
+          .filter((source) => source.world === "game" && source.entity === entity)
+          .map((source) => (
+            <AudioInspector
+              key={`${source.dimension}/${entity}/${paused}/${run.app.timelineEpoch}`}
+              mixer={mixer}
+              source={source}
+              paused={paused}
+            />
+          ))}
+    </>
   );
 }
 

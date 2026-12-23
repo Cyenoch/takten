@@ -3,7 +3,8 @@ import { dirname, relative, sep } from "node:path";
 import { ENGINE_ROOT, type Project } from "@takten/tools-host";
 
 import { bundleCode, gameEntry, type Bundle } from "./bundle";
-import { generatedEntry, generatedModule } from "./engineResolver";
+import { DOC_STUBS, generatedEntry, generatedModule } from "./engineResolver";
+import { hasCollisionTools } from "./modelSources";
 import {
   generateSubpackagesModule,
   resolveCodeSubpackages,
@@ -11,11 +12,7 @@ import {
 } from "./subpackages";
 
 const BASE_NO_CONTENT: ReadonlyMap<string, string> = new Map([
-  [
-    "documents",
-    `export const documents = {}; export const names = {}; export const playedByCode = []; export * from "@project/prefabs";`,
-  ],
-  ["prefabs", `export const prefabFiles = {};`],
+  ...Object.entries(DOC_STUBS),
   ["tables.data", `export const mainTableData = {};`],
 ]);
 
@@ -48,6 +45,8 @@ function noContentModules(
   batchModules?: ReadonlyMap<string, string>,
 ): Map<string, string> {
   const map = new Map(BASE_NO_CONTENT);
+  // runContentHash tracks baked vertices and indices through the physical catalog.
+  if (hasCollisionTools(project)) map.set("collision", "export const baked = [];");
   const messagesText = batchModules?.get("messages");
   if (
     project.config.i18n !== undefined ||

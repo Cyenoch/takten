@@ -120,7 +120,8 @@ const mapRequestError = (error: unknown): unknown => {
 export function withSession<T>(
   host: ToolHost,
   work: (session: AgentSession) => Promise<T>,
-  selection: SnapshotSelection & Pick<OpenSessionOptions, "trustScripts" | "pinUntilClose"> = {},
+  selection: SnapshotSelection &
+    Pick<OpenSessionOptions, "trustScripts" | "pinUntilClose" | "onRefused"> = {},
 ): Effect.Effect<T, unknown> {
   return Effect.scoped(
     Effect.gen(function* () {
@@ -192,7 +193,11 @@ export function dryRunEdit(host: ToolHost, edit: Edit): Effect.Effect<EditPrevie
   );
 }
 
-export function applyEdit(host: ToolHost, edit: Edit): Effect.Effect<EditReceipt, unknown> {
+export function applyEdit(
+  host: ToolHost,
+  edit: Edit,
+  onRefused?: OpenSessionOptions["onRefused"],
+): Effect.Effect<EditReceipt, unknown> {
   const { label, commands, idempotencyKey } = edit;
   const batch = { label, commands, ...(idempotencyKey !== undefined && { idempotencyKey }) };
   return withSession(
@@ -202,24 +207,16 @@ export function applyEdit(host: ToolHost, edit: Edit): Effect.Effect<EditReceipt
         edit.expectedRevision ?? (await client.request({ type: "preview", ...batch })).revision;
       return client.request({ type: "edit", ...batch, expectedRevision });
     },
-    edit,
+    onRefused ? { ...edit, onRefused } : edit,
   );
-}
-
-/** Runs the imports, and returns what a refused one says: somebody may have opened the project to repair that. */
-export function importProject(host: ToolHost): Effect.Effect<readonly Problem[], unknown> {
-  return Effect.gen(function* () {
-    const build = yield* host.service(BuildServiceKey);
-    const refused: Problem[] = [];
-    yield* build.generateModules((problems) => refused.push(...problems));
-    return refused;
-  });
 }
 
 /** What an edit has done for an import that was refused before it. */
 export function importAgain(host: ToolHost): Effect.Effect<string, unknown> {
   return Effect.gen(function* () {
-    const refused = yield* importProject(host);
+    const build = yield* host.service(BuildServiceKey);
+    const refused: Problem[] = [];
+    yield* build.generateModules((problems) => refused.push(...problems));
     if (refused.length === 0) return "the import that was refused before is done now";
     return `still refused:\n${refused.map(formatProblem).join("\n")}`;
   });

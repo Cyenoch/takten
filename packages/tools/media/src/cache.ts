@@ -31,16 +31,27 @@ export async function cached(
   make: () => Promise<Uint8Array>,
 ): Promise<Uint8Array> {
   const tools =
-    kind === "models"
+    kind === "collision"
       ? [
           "@takten/media",
+          "@takten/build",
           "@takten/atlas",
           "@takten/voxel",
-          "@takten/animation",
           "@takten/math",
-          "@takten/tween",
+          "@takten/physics2d",
+          "@takten/physics3d",
+          "@takten/physics3d-rapier",
         ]
-      : ["@takten/media"];
+      : kind === "models"
+        ? [
+            "@takten/media",
+            "@takten/atlas",
+            "@takten/voxel",
+            "@takten/animation",
+            "@takten/math",
+            "@takten/tween",
+          ]
+        : ["@takten/media"];
   const hashes = await Promise.all(
     tools.map((name) => {
       let value = versions.get(name);

@@ -2045,6 +2045,7 @@ function renderDocumentsAggregator(
     ...headerLines,
     'export { prefabFiles, type PrefabShapes } from "./prefabs.lsp";',
     `export declare const documents: Readonly<Record<${docKeyUnion}, __SceneData>>;`,
+    "export declare const navigation3D: Readonly<Record<string, { readonly digest: string; readonly data: string }>> | undefined;",
     "export declare const names: Readonly<Record<string, __NameList>>;",
     "export declare const playedByCode: readonly { readonly kind: string; readonly path: string }[];",
     "export interface SceneEntities {",

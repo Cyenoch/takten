@@ -83,6 +83,7 @@ function load(
       replayAuthoring,
       inputScript: script?.absPath,
       geometry3D: documents.geometry3D,
+      navigationInspection: !!documents.navigation3D,
       modelLayers,
     };
     const bundle = yield* Effect.tryPromise({

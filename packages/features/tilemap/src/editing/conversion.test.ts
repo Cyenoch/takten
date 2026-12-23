@@ -121,7 +121,11 @@ test("incomplete or stale conversions leave all data and history intact", () => 
     expect(() => session.run("tilemap.convert", invalid, "user:a")).toThrow();
   }
   const preview = (data: Map<string, DataRoot>) =>
-    kind.previewGeneratedMap({ ...session, data }, file, crop);
+    kind.previewGeneratedMap(
+      { data, assetsDir: session.assetsDir, registry: session.registry },
+      file,
+      crop,
+    );
   expect(() => preview(new Map([[file, session.data.get(file)!]]))).toThrow(
     /terrain.tilemap.json.*missing tile set/,
   );

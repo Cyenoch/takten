@@ -23,6 +23,7 @@ export {
   refreshTransform3D,
   reparent3D,
   sampleTransform3D,
+  transform3DRevision,
   transform3D,
 } from "./transform3d";
 export { DrawnOffsets, DrawnTransforms, type DrawnOffset } from "./drawn";

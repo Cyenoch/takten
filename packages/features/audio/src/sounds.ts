@@ -250,20 +250,22 @@ export class SoundTable {
    * Chooses by hash, so a replay sounds the same, and the World's random numbers are never touched. Never the file that
    * was heard last for this sound, if there is another.
    */
-  pick(sound: number, origin: SoundOrigin | undefined): Pick {
+  pick(sound: number, origin: SoundOrigin | "audition" | undefined): Pick {
     const pool = this.pools.get(sound);
     if (!pool) return { sound, volume: 1, pitch: 1 };
-    const seed = origin ? [sound, origin.step, origin.nth] : [sound, pool.plays++];
+    const simulation = origin && origin !== "audition";
+    const seed = simulation ? [sound, origin.step, origin.nth] : [sound, pool.plays];
+    if (origin === undefined) pool.plays++;
     const random = createRng(xxHash32Words(Uint32Array.from(seed)));
     const { clips } = pool;
-    const from = origin ? "simulation" : "code";
+    const from = simulation ? "simulation" : "code";
     const last = pool.last[from];
     const filtered = clips.length > 1 ? clips.filter((clip) => clip.sound !== last) : clips;
     const choices = filtered.length > 0 ? filtered : clips;
     let at = random() * choices.reduce((sum, clip) => sum + clip.weight, 0);
     const clip = choices.find((c) => (at -= c.weight) < 0) ?? choices.at(-1);
     const chosen = clip?.sound ?? sound;
-    pool.last[from] = chosen;
+    if (origin !== "audition") pool.last[from] = chosen;
     const between = ([low, high]: readonly [number, number]) => low + (high - low) * random();
     return { sound: chosen, pitch: between(pool.pitch), volume: between(pool.volume) };
   }

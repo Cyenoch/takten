@@ -381,6 +381,20 @@ Existing asset-pipeline projects and editor tooling continue to support `*.machi
 
 ## Root motion
 
+### Character motors
+
+Import `CharacterRoot` and `characterAnimationPlugin` from `@takten/animation/physics`. Install the binding after `animationPlugin()` and enable `motors: true` in the physics plugin. The physics plugin can come before or after the binding.
+
+- For a model, put `CharacterMotor3D` on the capsule and `CharacterRoot` on its simulation child with a player or state machine and an extracting model clip. Use a positive uniform scale. The binding stores the child's initial rigid basis, scales each local stride once and rotates it by the pre-turn world heading. Extracted yaw then turns the child. Collision retains control of the body.
+- For a sprite, add `RootMotion2D` and `CharacterRoot` with `space: "planar"` to the motor entity or its animated child. The binding uses `rootMotionOf` and applies the remaining parent basis. A visual seek contributes zero travel.
+- Use one producer per body. The default `blend: "add"` combines the stride with steering. With `"replacePlanar"`, active playback replaces velocity-derived planar travel even during a stationary stride. Pausing or calling `stopAnimation` releases steering at the next `animation.advance`. Vertical integration, independent pushes and carry still apply. Contact spends the blocked part of a stride.
+
+The binding samples extraction in `kinematicDrive`, after `update`. The motor resolves in `characterMotion`. The next `preUpdate` calls the optional `characterAnimationPlugin((app, actor, motion) => …)` callback once per newly committed result. Reattaching a motor starts feedback with its first new result. Use its `gait`, `phase`, `takeoff` and `landed` to set animation controls before the next advance. A display frame never advances that feedback cursor.
+
+In Play, select the actor or motor with the Animation debug layer on. The rows show the committed step, owner and generation, gait, world root, pending displacement, requested and realized carry, achieved travel, support and collision normals. Socket transforms use world coordinates. Pausing and rewinding read the selected step's stored result.
+
+### Direct control
+
 ```ts
 world.add(hero, RootMotion2D); // or { part: partId("hips") }
 

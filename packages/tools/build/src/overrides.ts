@@ -13,6 +13,7 @@ import { Effect, Schema } from "effect";
 
 import type { Asset } from "./assets";
 import { resolveInsideProject } from "./i18n";
+import { listProjectFiles } from "./projectFiles";
 
 export const OVERRIDES_PLUGIN_USE = "@takten/build/overrides";
 
@@ -263,6 +264,18 @@ export function overrideExcludedDirs(project: Project): readonly string[] {
 
 export function isInsideAnyDir(candidate: string, dirs: readonly string[]): boolean {
   return dirs.some((dir) => candidate === dir || candidate.startsWith(`${dir}${sep}`));
+}
+
+/** Override directories supply replacement asset bytes, never additional project documents. */
+export function listDocumentInputs(
+  project: Project,
+  suffix?: RegExp,
+  onUnreadable?: (problems: readonly Problem[]) => void,
+): string[] {
+  const dirs = overrideExcludedDirs(project);
+  return listProjectFiles(project.root, suffix, onUnreadable).filter(
+    (file) => !isInsideAnyDir(join(project.root, file), dirs),
+  );
 }
 
 function scanOverrideFiles(

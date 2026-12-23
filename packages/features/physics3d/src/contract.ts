@@ -65,6 +65,8 @@ export interface PhysicsDebug3D {
 }
 export interface Physics3DApi extends PhysicsQueries3D {
   readonly stepIndex: number | undefined;
+  /** Current authored colliders in an edit viewport, independent of simulation commits. */
+  readonly preview: PhysicsQueries3D | undefined;
   force(entity: EntityId, force: Vec3): void;
   torque(entity: EntityId, torque: Vec3): void;
   impulse(entity: EntityId, impulse: Vec3, point?: Vec3): void;
@@ -78,6 +80,16 @@ export interface Physics3DApi extends PhysicsQueries3D {
   stats(): PhysicsStats3D;
   debug(): PhysicsDebug3D;
 }
+export interface CharacterMotors3D {
+  /** Resolve once before a move, after excluding placements and checking the previous support. */
+  resolve(
+    entity: EntityId,
+    supported: boolean,
+    dt: number,
+  ): { velocity: Vec3; jump: boolean } | undefined;
+  /** Publish each controller after the backend commits its transforms and contact state. */
+  commit(entity: EntityId, motion: CharacterMotion3D, placed: boolean, dt: number): void;
+}
 export interface Physics3DDevice extends Physics3DApi {
-  step(dt: number): void;
+  step(dt: number, motors?: CharacterMotors3D): void;
 }

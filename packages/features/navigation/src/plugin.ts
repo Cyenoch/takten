@@ -188,6 +188,49 @@ function createApi(internals: NavigationInternalsValue): NavigationApi {
     get stats() {
       return internals.stats;
     },
+    beginReachability(x0, y0, x1, y1, maxCost, workspace) {
+      if (!(Number.isFinite(maxCost) && maxCost >= 0))
+        throw new Error("[navigation] expected a finite reachability cost");
+      device.refresh();
+      const path = new PathBuffer();
+      const run = device.beginSearch(
+        x0,
+        y0,
+        x1,
+        y1,
+        { layers: 1, radius: 0, partial: false, maxCost },
+        path,
+        workspace ?? path,
+      );
+      const version = device.version;
+      const lost = () => run.lost || device.version !== version;
+      const checkCurrent = () => {
+        if (lost())
+          throw new Error(
+            "[navigation] reachability search superseded by a map or workspace change",
+          );
+      };
+      return {
+        get nodes() {
+          return run.nodes;
+        },
+        get lost() {
+          return lost();
+        },
+        reaches(x, y) {
+          checkCurrent();
+          const extra = device.trace(x1, y1, x, y, 1, 0);
+          return path.cost.reduce((sum, cost) => sum + cost, extra) <= maxCost;
+        },
+        advance(limit) {
+          checkCurrent();
+          const result = run.advance(limit);
+          return (
+            result && !path.partial && path.cost.reduce((sum, cost) => sum + cost, 0) <= maxCost
+          );
+        },
+      };
+    },
     findPath(x0, y0, x1, y1, options = {}) {
       const { layers = 1, radius = 0, partial = false, maxCost = Infinity } = options;
       device.refresh();

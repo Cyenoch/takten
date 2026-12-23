@@ -454,6 +454,30 @@ test("animating a static transform converts only its own matrix and rejects a re
   await expect(applyMotion(bytes, motion("Mirror"))).rejects.toThrow(/Mirror.rotation.*reflected/);
 });
 
+test("an imported quarter-turn keeps its socket after motion normalization and rejects a changed axis", async () => {
+  const model = new Document();
+  const half = Math.fround(Math.SQRT1_2);
+  const chest = model.createNode("chest").setRotation([-half, 0, 0, half]);
+  model.createScene("Main").addChild(chest);
+  const bytes = await io.writeBinary(model);
+  const source = await inspectMotion(bytes, "actor.glb");
+  const motion = readMotion({
+    version: 1,
+    model: source.model,
+    rig: source.rig,
+    clips: {},
+    sockets: { strap: { target: "chest", translation: [0, 1, 0] } },
+  });
+  const delivered = await applyMotion(bytes, motion);
+  const { modelAnimation } = await compileModel(source.model, delivered.bytes, {
+    targets: delivered.targets,
+    sockets: motion.sockets,
+  });
+  expect(modelAnimation!.scenes[0]!.sockets).toMatchObject([{ id: "strap", node: 0 }]);
+  chest.setRotation([0, -half, 0, half]);
+  await expect(applyMotion(await io.writeBinary(model), motion)).rejects.toThrow(/chest.*rest/);
+});
+
 test("a rotation channel cannot be copied or rebound automatically across compensating negative scales", async () => {
   async function makeRig(mode: "rest" | "negative" | "antipodal") {
     const model = new Document();

@@ -265,7 +265,10 @@ export const asepritePlugin = definePlugin({
             }
             if (refusals.length > 0) throw refusedError(name, refusals);
           },
-          { inputs: ["code", "documents", "assetPaths", "assetContent"] },
+          {
+            inputs: ["code", "documents", "assetPaths", "assetContent"],
+            inputDirectories: () => [from],
+          },
           name,
         );
         yield* build.owned("aseprite", (file) => reasons.get(file), name);

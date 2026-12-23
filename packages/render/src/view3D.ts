@@ -52,7 +52,7 @@ export type Projected3D =
   | { readonly kind: "clipped" };
 
 /** World units across the viewport vertically at a given forward depth. */
-function span(projection: Projection3D, depth: number): number {
+export function projectionSpan3D(projection: Projection3D, depth: number): number {
   return projection.kind === "perspective"
     ? 2 * depth * Math.tan(projection.fovY / 2)
     : projection.height;
@@ -69,7 +69,7 @@ export function project3D(
   const z = point.z - m.m23;
   const depth = -(m.m02 * x + m.m12 * y + m.m22 * z);
   if (!(depth >= projection.near && depth <= projection.far)) return { kind: "clipped" };
-  const scale = viewport.height / span(projection, depth);
+  const scale = viewport.height / projectionSpan3D(projection, depth);
   const sx = viewport.x + viewport.width / 2 + (m.m00 * x + m.m10 * y + m.m20 * z) * scale;
   const sy = viewport.y + viewport.height / 2 - (m.m01 * x + m.m11 * y + m.m21 * z) * scale;
   return rectContains(viewport, sx, sy)
@@ -91,7 +91,7 @@ export function screenRay3D(
   y: number,
 ): ScreenRay3D | undefined {
   if (!rectContains(viewport, x, y)) return undefined;
-  const units = span(projection, 1) / viewport.height;
+  const units = projectionSpan3D(projection, 1) / viewport.height;
   const dx = (x - viewport.x - viewport.width / 2) * units;
   const dy = (viewport.y + viewport.height / 2 - y) * units;
   const origin = { x: m.m03, y: m.m13, z: m.m23 };

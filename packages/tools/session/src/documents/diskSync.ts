@@ -1,5 +1,12 @@
 import { dirname } from "node:path";
-import { CommandError, dataEqual, invertMoves, type DataRoot, type Source } from "@takten/commands";
+import {
+  CommandError,
+  dataEqual,
+  editingRegistry,
+  invertMoves,
+  type DataRoot,
+  type Source,
+} from "@takten/commands";
 import {
   DocumentError,
   normalizeDocument,
@@ -300,7 +307,7 @@ function newlyMovedNames(
 ): ReadonlySet<string> {
   const file = record.sessionPath;
   const named = (content: Content | undefined) =>
-    content ? ctx.session.namesOfMoved(file, content).map(({ message }) => message) : [];
+    content ? ctx.session.namesOfMoved(file, content).map(({ name }) => name) : [];
   const known = new Set(record.issues.length > 0 ? [] : named(record.disk));
   const gone = named(nextDisk).filter((name) => !known.has(name) || record.gone?.has(name));
   return new Set(gone);
@@ -444,14 +451,13 @@ function errorsOf(
   around: DocumentSet,
 ): readonly DocumentIssue[] {
   const file = record.sessionPath;
-  const stale = new Set(
-    editor && ctx.session.namesOfMoved(file, editor).map(({ message }) => message),
-  );
+  const stale = new Set(editor && ctx.session.namesOfMoved(file, editor).map(({ name }) => name));
   const { gone } = record;
   const moved = gone?.size
     ? ctx.session
         .namesOfMoved(file, disk)
-        .filter(({ message }) => gone.has(message) && !stale.has(message))
+        .filter(({ name }) => gone.has(name) && !stale.has(name))
+        .map(({ issue }) => issue)
     : [];
   if (isDataFile(ctx.authoring, file)) return moved;
   const known = new Set(editor && problems(ctx, file, editor, around).map(nameOf));
@@ -479,7 +485,12 @@ export function problems(
   const { session } = ctx;
   const last =
     ctx.resolved.get(content) ?? (session.documents.has(file) ? session.resolve(file) : undefined);
-  const resolved = resolveDocument(documents, registry, file, last);
+  const resolved = resolveDocument(
+    documents,
+    editingRegistry(registry, session.data, ctx.authoring.dataKinds),
+    file,
+    last,
+  );
   ctx.resolved.set(content, resolved);
   return resolved.diagnostics
     .filter((d) => d.file === file)

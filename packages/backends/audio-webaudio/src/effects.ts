@@ -1,3 +1,4 @@
+import { soundTrim } from "@takten/audio";
 import type { AssetsApi, LoaderBinding } from "@takten/assets";
 import type {
   AudioDevice,
@@ -14,12 +15,11 @@ import { downloadErrorIn, PlatformError, type DownloadError } from "@takten/plat
 import { Deferred, Effect, Exit, type Fiber, FiberSet, Semaphore, type Scope } from "effect";
 
 import { supportsEffect } from "./busEffects";
-import { BusGraph } from "./buses";
+import { BusGraph, type BusGain } from "./buses";
 import type { EffectsContext } from "./context";
 import { DECLICK_SECONDS } from "./music";
 import { canPan, createPanner, type Panner } from "./pan";
 import { Ramp } from "./ramp";
-import { trimOf } from "./trim";
 
 const log = logger("audio");
 
@@ -32,6 +32,8 @@ export interface EffectsOptions {
   readonly name: string;
   readonly context: EffectsContext;
   readonly host: AudioDeviceHost;
+  /** Current stream gains and remaining fades, sampled when constructing each graph. */
+  readonly busGains?: readonly BusGain[];
   readonly assets: AssetsApi;
   readonly loadBytes: LoadBytes;
   /** Milliseconds. */
@@ -107,8 +109,6 @@ export class Effects implements Pick<
   /** The first is the one unused for longest. */
   private readonly sounds = new Map<string, Sound>();
   private readonly voices = new Map<VoiceId, Voice>();
-  private readonly busGains: number[];
-  private readonly busEffects: (readonly BusEffect[])[];
   private decodedBytes = 0;
   private ctx: EffectsContext;
   private graph: BusGraph;
@@ -130,9 +130,7 @@ export class Effects implements Pick<
     this.maxConcurrentDecodes = options.maxConcurrentDecodes ?? 8;
     this.fork = fork;
     this.ctx = options.context;
-    this.busGains = options.host.busParents.map(() => 1);
-    this.busEffects = options.host.busParents.map(() => []);
-    this.graph = this.createGraph();
+    this.graph = new BusGraph(this.ctx, options.host.busParents, options.busGains);
     this.loader = options.assets.setLoader<Sound, SoundDecodeError>("sound", {
       load: (path) =>
         Effect.gen({ self: this }, function* () {
@@ -218,13 +216,15 @@ export class Effects implements Pick<
   }
 
   setBusGain(bus: BusId, gain: number, seconds: number): void {
-    this.busGains[bus] = gain;
     this.graph.setGain(bus, gain, seconds);
   }
 
   setBusEffects(bus: BusId, effects: readonly BusEffect[], seconds: number): void {
-    this.busEffects[bus] = effects;
     this.graph.setEffects(bus, effects, seconds);
+  }
+
+  get panMethod(): "stereo" | "split" | "gain-only" {
+    return this.ctx.createStereoPanner ? "stereo" : canPan(this.ctx) ? "split" : "gain-only";
   }
 
   /** Whether the context can play it on voices. */
@@ -264,8 +264,8 @@ export class Effects implements Pick<
   }
 
   /**
-   * Moves to another context after the host gave up the old one. Loops start again, one-shots end, and every sound is
-   * decoded again: buffers are not known to survive their context on every host.
+   * Keep pending asset requests alive across context loss. The mixer will restore supported
+   * effects and surviving loops after the backend publishes the new output.
    */
   replaceContext(context: EffectsContext): void {
     if (context === this.ctx) return;
@@ -273,29 +273,29 @@ export class Effects implements Pick<
     this.ctx = context;
     this.interruptDecodes(old);
     this.graph.dispose();
-    this.graph = this.createGraph();
+    this.graph = new BusGraph(context, this.options.host.busParents, this.options.busGains);
+    const wanted = new Set<Sound>();
+    for (const voice of this.voices.values()) {
+      voice.playing?.source.stop();
+      const sound = this.sounds.get(voice.start.path);
+      if (voice.start.loop && sound) wanted.add(sound);
+    }
+    this.voices.clear();
     this.decodedBytes = 0;
     for (const sound of this.sounds.values()) {
       sound.users = 0;
       sound.waiters.clear();
-      const wanted = sound.buffer !== undefined || sound.deferred !== undefined;
+      if (sound.buffer || sound.deferred) wanted.add(sound);
       sound.buffer = undefined;
-      if (wanted) this.preload(sound);
     }
-    for (const [id, voice] of this.voices) {
-      const sound = this.sounds.get(voice.start.path);
-      if (voice.start.loop && sound) {
-        voice.playing = undefined;
-        this.beginWhenLoaded(id, voice, sound);
-      } else {
-        this.end(id);
-      }
-    }
+    // Give active loops first use of the new context's decode slots.
+    for (const sound of wanted) this.preload(sound);
   }
 
   dispose(): void {
     this.interruptDecodes(this.ctx);
     this.graph.dispose();
+    for (const voice of this.voices.values()) voice.playing?.source.stop();
     this.voices.clear();
     this.loader.release();
     this.sounds.clear();
@@ -320,12 +320,6 @@ export class Effects implements Pick<
     for (const fiber of Array.from(state.fibers)) {
       fiber.interruptUnsafe();
     }
-  }
-
-  private createGraph(): BusGraph {
-    const graph = new BusGraph(this.ctx, this.options.host.busParents, this.busGains);
-    this.busEffects.forEach((effects, bus) => graph.setEffects(bus as BusId, effects, 0));
-    return graph;
   }
 
   private beginWhenLoaded(id: VoiceId, voice: Voice, sound: Sound): void {
@@ -358,9 +352,13 @@ export class Effects implements Pick<
     const { ctx } = this;
     const { volume, pan, pitch } = voice.params;
     const { from, loop, path } = voice.start;
-    const trim = trimOf(this.options.host.levels[path], buffer);
+    const trim = soundTrim(this.options.host.levels[path], buffer.duration);
     const duration = loop ? undefined : voice.start.duration;
-    const offset = from + (trim?.start ?? 0);
+    const playable = trim?.duration ?? buffer.duration;
+    const position = loop
+      ? (this.options.host.loopPosition?.(id, playable) ?? from) % playable
+      : from;
+    const offset = position + (trim?.start ?? 0);
     const rest = trim && !loop ? Math.max(0, trim.duration - from) : undefined;
     const source = ctx.createBufferSource();
     source.buffer = buffer;

@@ -7,8 +7,11 @@ export {
   PlaySound,
   emitSound,
   type EmitSoundOptions,
+  type Obstruction,
 } from "./components";
+export { soundTrim, type SoundTrim } from "./device";
 export type {
+  AudioOutput,
   AudioDevice,
   AudioDeviceHost,
   MusicStart,
@@ -20,13 +23,7 @@ export type {
   VoiceStart,
 } from "./device";
 export { AudioMixer, type AudioBackend } from "./layer";
-export type {
-  AudioMixerApi,
-  ListenerTarget,
-  MixerSnapshot,
-  PlayOptions,
-  PositionedPlayOptions,
-} from "./mixer";
+export type { AudioMixerApi, MixerSnapshot, PlayOptions, PositionedPlayOptions } from "./mixer";
 export type { SoundLimit } from "./limits";
 export type {
   Music,
@@ -43,6 +40,11 @@ export {
   spatializeMany,
   type ListenMode,
   type Listener,
+  type ListenerPose2D,
+  type ListenerPose3D,
   type Spatialized,
 } from "./spatial";
 export type { SoundConfig, SoundRise } from "./sounds";
+export type { ListenerTarget } from "./listeners";
+export type { Measurement, ObstructionOptions } from "./obstruction";
+export type { SourceEvidence } from "./sources";

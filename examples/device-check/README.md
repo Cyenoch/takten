@@ -51,7 +51,7 @@ To generate QR codes from the CLI instead of using DevTools, see "The first time
 ### Douyin
 
 1. Computer: `takten build --target douyin`. Warnings about a missing appid are normal.
-2. Computer (**Account required**): sign in to Douyin DevTools, choose **Mini Game**, import `dist/douyin` in this directory, and enter a Mini Game AppID you are a member of (starts with `tt`).
+2. Computer (**Account required**): sign in to Douyin DevTools, choose **Mini Game** and import `dist/douyin`. Select the built-in **test account** for preview or use a Mini Game AppID you are a member of. The [test account requires a linked Douyin account](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/dev-tools/game-debug/real-machine-adjust). If prompted, check which account you are linking before confirming.
 3. Computer: click **Preview** to display a QR code.
 4. Phone (**Account required**): scan the QR code with Douyin. You should see a landscape dark page with **Start checks** in the center.
 5. Phone: follow [Steps on the phone](#steps-on-the-phone).
@@ -63,9 +63,10 @@ To generate QR codes from the CLI instead of using DevTools, see "The first time
 3. **Sound**: automated audio checks run first (~10 seconds in browser, ~25 seconds in WeChat and Douyin). You will hear overlapping ambient sounds—do not touch the screen. Then answer the prompts:
    - "Tap the square several times...": tap 5+ times at varying speeds, then pick whether sound and flash happen together.
    - "Did every tap make a sound?": answer based on what you heard.
+   - "Where did the two taps come from?": listen for left then right. Record the reported device path, pan method, rate and recovery with the listening result for each host. Repeat with wired stereo headphones if the speakers sound centered. The background check reports the path again after resume.
    - "When the beat changes pitch...": listen through all 4 changes (~14 seconds) before answering.
    - "You will hear 5 taps, then 5 more...": listen through all 10 taps (~10 seconds), then pick whether the second 5 echoed and whether there were crackles or static.
-4. **Background and return** ("Return to the home screen..."): go to the home screen, wait 5 seconds, and return to the check page. **Do not tap the screen right after returning**; wait for the next question and answer based on what you hear.
+4. **Background and return** ("Return to the home screen..."): go to the home screen, wait 5 seconds, and return to the check page. **Do not tap the screen right after returning**; listen for the music beat (twice a second), the steady looping hum and a single extra tap. Report which layers you heard before touching the screen, then confirm the tap. If any sound was missing, listen again after answering. The report keeps the first result for each sound and records recovery after touch separately. On each mini-game host, repeat with a phone alarm scheduled while the game is away. Dismiss the alarm before returning. Copy the interruption event counts and listening result together. Zero events means the host reported no interruption during this check.
 5. **Rotate the phone**: once results appear, rotate the phone to landscape and back to portrait in browsers; WeChat and Douyin lock to landscape, so rotate the phone 180 degrees (upside down). After each rotation, text should fill the screen cleanly without distortion or clipping behind notches/rounded corners, and vertical scrolling should work. Whether WeChat/Douyin rotates the canvas 180 degrees or stays fixed are both fine—just note which occurred.
 6. **Copy**: after rotating, tap **Copy report** in the top-left; the button should change to **Copied**. If tapping does nothing or requires tapping offset from the button, touch coordinates after rotation are broken—record that.
 
@@ -148,6 +149,6 @@ On 2026-12-02, the web build ran end-to-end on Mac WebKit (portrait and landscap
 
 `startChecks.ts` generated the three mini games once each for WeChat and Douyin on Mac; downloaded files matched the build in ~20 seconds.
 
-None of these have been run on real phones or opened inside vendor DevTools yet. Menu labels may differ by DevTools version, and omitting the download domain to fetch from a local machine was written from WeChat/Douyin docs without live verification. Report any discrepancies.
+On 2026-12-23, the Douyin CLI generated a preview QR code for the sound checks with its built-in Mini Game test ID. The WeChat CLI rejected the default guest ID with `APPID_ERROR`. Phone playback, the DevTools menus and the local download-domain setting still need verification.
 
 After modifying `src/simulation.ts` or engine simulation code, `bun test` will flag stale hashes in `src/expected.ts`.

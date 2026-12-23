@@ -1,6 +1,7 @@
 import { Assets } from "@takten/assets";
 import {
   DEFAULT_BUSES,
+  soundTrim,
   type AudioBackend,
   type AudioDevice,
   type AudioFeature,
@@ -18,7 +19,6 @@ import { Effect, FiberSet, Option, SubscriptionRef } from "effect";
 
 import { Effects, type LoadBytes } from "./effects";
 import { DecodedMusic } from "./music";
-import { trimOf } from "./trim";
 
 export type { EffectsContext } from "./context";
 export { Effects, type EffectsOptions, type LoadBytes } from "./effects";
@@ -117,17 +117,29 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
 
         let unlocked = false;
         let timelineSuspended = false;
-        const syncRunning = () => {
-          if (closed) return;
+        const syncRunning = (resumeAfterSuspend = false) => {
+          if (closed) return Promise.resolve(false);
           // A context that already runs needed no gesture (the browser trusts the site).
           if (ctx.state === "running") unlocked = true;
-          if (page.hidden || timelineSuspended) ctx.suspend().catch(logStateError);
-          else if (unlocked && ctx.state !== "running") ctx.resume().catch(logStateError);
+          if (page.hidden || timelineSuspended) {
+            ctx.suspend().catch(logStateError);
+            return Promise.resolve(false);
+          }
+          if (!unlocked) return Promise.resolve(false);
+          // A queued suspend may still report "running" when the user auditions again.
+          if (!resumeAfterSuspend && ctx.state === "running") return Promise.resolve(true);
+          return ctx.resume().then(
+            () => !closed && !page.hidden && !timelineSuspended && ctx.state === "running",
+            (error) => {
+              logStateError(error);
+              return false;
+            },
+          );
         };
         const unlock = () => {
           if (closed) return;
           unlocked = true;
-          syncRunning();
+          if (!page.hidden && !timelineSuspended) syncRunning();
         };
 
         for (const type of GESTURES) {
@@ -135,29 +147,45 @@ export function webAudio(options: WebAudioOptions = {}): AudioBackend<never, Ass
         }
         yield* listenEventTarget(page, "visibilitychange", () => {
           runFork(SubscriptionRef.set(hiddenRef, page.hidden));
-          syncRunning();
+          syncRunning(!page.hidden);
         });
         syncRunning();
 
-        return new WebAudioDevice(ctx, effects, host.levels, signals, runMusic, (suspended) => {
-          timelineSuspended = suspended;
-          syncRunning();
-        });
+        return new WebAudioDevice(
+          ctx,
+          page,
+          effects,
+          host.levels,
+          signals,
+          runMusic,
+          (suspended) => {
+            timelineSuspended = suspended;
+            return syncRunning(!suspended);
+          },
+        );
       }),
   };
 }
 
 class WebAudioDevice implements AudioDevice {
+  get hostSuspended() {
+    return this.page.hidden;
+  }
+
+  get output() {
+    return { path: "web", pan: this.effects.panMethod, rate: true, recovery: "seek" } as const;
+  }
   /** Long enough to outlast a slow frame; `DecodedMusic` starts exactly on time. */
   readonly musicLookahead = 0.2;
 
   constructor(
     private readonly ctx: AudioContext,
+    private readonly page: { readonly hidden: boolean },
     private readonly effects: Effects,
     private readonly levels: SoundLevels,
     private readonly signals: RetrySignals,
     private readonly runMusic: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>,
-    private readonly onTimelineSuspend?: (suspended: boolean) => void,
+    readonly setTimelineSuspended: (suspended: boolean) => Promise<boolean>,
   ) {}
 
   startVoice(voice: VoiceId, start: VoiceStart): void {
@@ -178,10 +206,6 @@ class WebAudioDevice implements AudioDevice {
 
   setBusEffects(bus: BusId, effects: readonly BusEffect[], seconds: number): void {
     this.effects.setBusEffects(bus, effects, seconds);
-  }
-
-  setTimelineSuspended(suspended: boolean): void {
-    this.onTimelineSuspend?.(suspended);
   }
 
   supports(feature: AudioFeature): boolean {
@@ -206,7 +230,9 @@ class WebAudioDevice implements AudioDevice {
         { concurrency: "unbounded" },
       ).pipe(
         Effect.map((buffers) => {
-          const trims = buffers.map((buffer, i) => trimOf(this.levels[paths[i] ?? ""], buffer));
+          const trims = buffers.map((buffer, i) =>
+            soundTrim(this.levels[paths[i] ?? ""], buffer.duration),
+          );
           return new DecodedMusic(
             this.ctx,
             this.effects.busNode(DEFAULT_BUSES.music),

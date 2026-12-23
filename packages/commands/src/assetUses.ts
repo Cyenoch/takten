@@ -23,10 +23,10 @@ export const isFileKind = (kind: string): boolean => !NOT_FILES.has(kind);
 export interface DataAsset {
   /** Keys from the top of the file; the index for a list item. */
   readonly path: readonly string[];
-  /** As it is written there, relative to the assets folder. */
+  /** As written, relative to the assets folder unless projectFile is set. */
   readonly asset: string;
-  /** Project-relative document path, including its extension. */
-  readonly projectRelative?: true;
+  /** Project-relative path, including its extension. Sources are validated by the importer. */
+  readonly projectFile?: "prefab" | "scene" | "source";
   /** The name is not the value at `path` but its last key. */
   readonly key?: true;
 }
@@ -211,15 +211,14 @@ export function eachReference(
     });
   }
   for (const [file, content] of data) {
-    for (const { path, asset, key = false, projectRelative } of kindOf(file)?.assets?.(content) ??
-      []) {
+    for (const { path, asset, key = false, projectFile } of kindOf(file)?.assets?.(content) ?? []) {
       if (asset === "") continue;
       visit({
         use: { file, field: path.join(".") },
         path,
         key,
         written: asset,
-        kind: projectRelative ? "project" : "asset",
+        kind: projectFile ? "project" : "asset",
       });
     }
   }
@@ -252,15 +251,16 @@ export function filesNamedIn(users: AssetUsers): ReadonlySet<string> {
 }
 
 /** Where documents and data files name the file `path`, or any file in the folder `path`. Both are project paths. */
-export function assetUses(users: AssetUsers, path: string): AssetUse[] {
+export function assetUses(
+  users: AssetUsers,
+  path: string,
+  sameName: (file: string) => string = (file) => file,
+): AssetUse[] {
   const uses: AssetUse[] = [];
-  // Comparing every path in full takes longer than finding them. In a font's options it may be encoded.
-  const folder = users.assetsDir === "" ? 0 : users.assetsDir.length + 1;
-  const asset = isWithin(users.assetsDir, path) ? path.slice(folder) : path;
+  const target = sameName(path);
+  const matches = (file: string) => isWithin(target, sameName(file));
   eachReference(users, (reference) => {
-    const { kind, written } = reference;
-    if (kind === "asset" && !written.includes(asset) && !written.includes("#")) return;
-    if (!filesAt(reference, users.assetsDir).some((file) => isWithin(path, file))) return;
+    if (!filesAt(reference, users.assetsDir).some(matches)) return;
     uses.push({ ...reference.use, path: jsonPointer(reference.path) });
   });
   return uses;

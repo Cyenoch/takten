@@ -346,9 +346,11 @@ test("replacePath swaps a path between steps, keeps the handle, rejects bad defs
   expect(app.world.getField(once, Transform2D, "y")).toBe(10);
   expect(events).toEqual(["1:end"]);
   // PATH_LOOP: 50 mod 30 = 20, then moves +1 to 21.
+  expect(app.world.getField(loop, PathFollow, "crossedGap")).toBeTrue();
   expect(app.world.getField(loop, PathFollow, "distance")).toBeCloseTo(21, 9);
   expect(app.world.getField(loop, Transform2D, "x")).toBeCloseTo(21, 9);
   // PATH_PING_PONG: 50 in [0, 60) folds to 60 - 50 = 10 going backwards, then moves -1 to 9.
+  expect(app.world.getField(ping, PathFollow, "crossedGap")).toBeFalse();
   expect(app.world.getField(ping, PathFollow, "backwards")).toBe(true);
   expect(app.world.getField(ping, PathFollow, "distance")).toBeCloseTo(9, 9);
   // speed === 0: distance stays 50, sampleCurve2d clamps position to end of new open path.

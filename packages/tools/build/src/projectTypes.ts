@@ -274,7 +274,11 @@ export function documentsInCode(project: Project, data: CompiledDocuments["data"
 
 export function documentsModule(
   data: CompiledDocuments["data"],
-  { names: lists, playedByCode }: Pick<GeneratedDocuments, "names" | "playedByCode">,
+  {
+    names: lists,
+    playedByCode,
+    navigation3D,
+  }: Pick<GeneratedDocuments, "names" | "playedByCode" | "navigation3D">,
 ): string {
   const names = Object.keys(data).map((file) => JSON.stringify(file));
   return `// Generated from *.scene and *.prefab; do not edit.
@@ -282,6 +286,7 @@ import type { NameList, SceneData } from "@takten/scene/runtime";
 
 export { prefabFiles, type PrefabShapes } from "./prefabs";
 
+export const navigation3D = ${JSON.stringify(navigation3D)};
 export const documents = ${JSON.stringify(data)} as unknown as Readonly<
   Record<${names.join(" | ") || "never"}, SceneData>
 >;
@@ -301,7 +306,7 @@ import type { SceneData } from "@takten/scene/runtime";
 export { prefabFiles, type PrefabShapes } from "./prefabs";
 
 export const documents: Readonly<Record<string, SceneData>> = {};
-export const names = {};
+export const navigation3D = {}; export const names = {};
 export const playedByCode = [];
 `;
 export const NO_PREFABS = `// The scenes of the project have errors; do not edit.

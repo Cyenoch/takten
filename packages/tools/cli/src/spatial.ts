@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   loadAuthoring,
-  withOneAuthoringEffect,
   PlayedGame,
   type ProjectSnapshot,
   type SnapshotReceipt,
@@ -155,6 +154,7 @@ interface SpatialContext {
   readonly byId: ReadonlyMap<string, NormalizedEntity>;
   readonly spatial: ReadonlyMap<string, SpatialPose>;
   readonly defaultCamera?: string;
+  readonly spatialCameras?: Awaited<ReturnType<PlayedGame["entities"]>>["spatialCameras"];
   readonly surface?: Awaited<ReturnType<PlayedGame["pick"]>>;
   readonly uiTree?: RuntimeUiTreeNode | null;
 }
@@ -924,6 +924,7 @@ export async function buildContextFromRun(
     total,
     entities: raw,
     defaultCamera,
+    spatialCameras,
   } = await run.entities({ limit, spatial: options.spatial, precision: "stored" });
   if (total > raw.length) {
     throw new Error(
@@ -1015,6 +1016,7 @@ export async function buildContextFromRun(
     byId,
     spatial: spatialPoses(byId),
     defaultCamera,
+    spatialCameras,
     uiTree: null,
   };
 }
@@ -1051,12 +1053,6 @@ export function loadSpatialContext(
         );
       }
       const project = yield* view.host.project.current;
-      const authoring = yield* withOneAuthoringEffect(
-        Effect.tryPromise({
-          try: () => loadAuthoring(project),
-          catch: (error) => error,
-        }),
-      );
       let game = options.run?.game;
       const { step, seed, scene } = options;
       if (step !== undefined) {
@@ -1080,18 +1076,24 @@ export function loadSpatialContext(
       }
       const context = game
         ? yield* Effect.tryPromise({
-            try: () => buildContextFromRun(project, authoring.registry, game, options),
+            try: async () => {
+              const { registry } = await loadAuthoring(project);
+              return buildContextFromRun(project, registry, game, options);
+            },
             catch: (error) => error,
           })
-        : yield* withSession(view.host, async ({ client }) =>
-            buildContextFromDocuments(
-              project,
-              authoring.registry,
-              client.state.documents,
-              client.state.data,
-              client.state.assetsFolder,
-              options.scene ?? client.state.startScene,
-            ),
+        : yield* withSession(
+            view.host,
+            async ({ client, authoring }) =>
+              buildContextFromDocuments(
+                project,
+                authoring!.registry,
+                client.state.documents,
+                client.state.data,
+                client.state.assetsFolder,
+                options.scene ?? client.state.startScene,
+              ),
+            { source: "disk" },
           );
       const snapshot =
         game && step !== undefined
@@ -1414,6 +1416,7 @@ function spatialVisibility(
   ctx: SpatialContext,
   camera: NormalizedEntity,
   viewport: { x: number; y: number; width: number; height: number },
+  sample: NonNullable<SpatialContext["spatialCameras"]>[number]["view"] | undefined,
   includeInvisible?: boolean,
 ) {
   const pose = ctx.spatial.get(camera.id);
@@ -1423,16 +1426,24 @@ function spatialVisibility(
     numField(cam, ctx.registry, "Camera3D", key, fallback);
   const near = number("near", 0.1);
   const far = number("far", 1000);
-  const view = view3D({
-    pose: pose.matrix,
-    viewport,
-    clearColor: 0,
-    layerMask: resolveFlagsMask(cam.layerMask, ctx.registry, "Camera3D", "layerMask", 0xffffffff),
-    projection:
-      cam.projection === "orthographic"
-        ? { kind: "orthographic", height: number("height", 10), near, far }
-        : { kind: "perspective", fovY: number("fovY", Math.PI / 3), near, far },
-  });
+  const view = sample
+    ? view3D({ ...sample, viewport, clearColor: 0 })
+    : view3D({
+        pose: pose.matrix,
+        viewport,
+        clearColor: 0,
+        layerMask: resolveFlagsMask(
+          cam.layerMask,
+          ctx.registry,
+          "Camera3D",
+          "layerMask",
+          0xffffffff,
+        ),
+        projection:
+          cam.projection === "orthographic"
+            ? { kind: "orthographic", height: number("height", 10), near, far }
+            : { kind: "perspective", fovY: number("fovY", Math.PI / 3), near, far },
+      });
   const intersects = frustumIntersects(view);
   const rows: Record<string, unknown>[] = [];
   for (const entity of ctx.entities) {
@@ -1489,7 +1500,12 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
   const vpY = fraction("viewportY", 0) * height;
   const vpW = fraction("viewportWidth", 1) * width;
   const vpH = fraction("viewportHeight", 1) * height;
-  const viewport = { x: vpX, y: vpY, width: vpW, height: vpH };
+  const displayed = ctx.spatialCameras?.find((entry) => entry.id === camEntity?.id)?.view;
+  const viewport =
+    displayed &&
+    (target || (query.viewportWidth === undefined && query.viewportHeight === undefined))
+      ? displayed.viewport
+      : { x: vpX, y: vpY, width: vpW, height: vpH };
   const result = (rows: Record<string, unknown>[]) => {
     const page = paginate(rows, query.limit, query.cursor);
     return {
@@ -1511,6 +1527,7 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
       ctx,
       selected.entity,
       viewport,
+      displayed,
       query.includeInvisible,
     );
     return {

@@ -53,6 +53,7 @@ export interface EditableProject extends Pick<
   readonly registry: ComponentRegistry;
   readonly dataKinds: readonly DataKind[];
   readonly commands: ReadonlySet<string>;
+  readonly navigation3D?: readonly import("@takten/navigation/spatial").MapRecipe3D[];
   readonly animationEvents: readonly AnimationEventDef[];
   readonly game: GameModule;
   readonly services?: readonly string[];
@@ -94,6 +95,7 @@ export function editableProject(
     dataKinds,
     commands,
     animationEvents,
+    navigation3D: modules.authoring.navigation3D,
     game,
     services: modules.services ?? [],
     subpackages: modules.subpackages ?? [],

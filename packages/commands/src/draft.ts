@@ -10,7 +10,14 @@ import {
 } from "@takten/scene";
 
 import type { RefEdit } from "./assetKeys";
-import { setData, type DataKind, type DataRoot, type DataSet, type DataValue } from "./data";
+import {
+  editingRegistry,
+  setData,
+  type DataKind,
+  type DataRoot,
+  type DataSet,
+  type DataValue,
+} from "./data";
 import { CommandError } from "./errors";
 import { applyMoves, type FileMove, type ProjectDisk } from "./moves";
 import { getAt, setAt } from "./ops";
@@ -22,24 +29,36 @@ const CACHED_SETS = 4;
  * stale; the history keeps old sets alive, so the cache must not.
  */
 export class ResolveCache {
-  private readonly bySet = new Map<DocumentSet, Map<string, ResolvedDocument>>();
+  private readonly bySet = new Map<
+    DocumentSet,
+    { registry: ComponentRegistry; files: Map<string, ResolvedDocument> }
+  >();
   /** The last expansion of each file, of which the next one reuses what did not change. */
   private readonly latest = new Map<string, ResolvedDocument>();
 
-  constructor(private readonly registry: ComponentRegistry) {}
+  constructor(
+    private readonly registry: ComponentRegistry,
+    private readonly kinds: readonly DataKind[],
+  ) {}
 
-  get(documents: DocumentSet, file: string): ResolvedDocument {
-    const known = this.bySet.get(documents) ?? new Map<string, ResolvedDocument>();
+  get(
+    { documents, data }: { documents: DocumentSet; data: DataSet },
+    file: string,
+  ): ResolvedDocument {
+    const registry = editingRegistry(this.registry, data, this.kinds);
+    const entry = this.bySet.get(documents);
+    const known =
+      entry && entry.registry === registry ? entry.files : new Map<string, ResolvedDocument>();
     // The set that was used last goes to the end.
     this.bySet.delete(documents);
-    this.bySet.set(documents, known);
+    this.bySet.set(documents, { registry, files: known });
     for (const oldest of this.bySet.keys()) {
       if (this.bySet.size <= CACHED_SETS) break;
       this.bySet.delete(oldest);
     }
     let resolved = known.get(file);
     if (!resolved) {
-      resolved = resolveDocument(documents, this.registry, file, this.latest.get(file));
+      resolved = resolveDocument(documents, registry, file, this.latest.get(file));
       known.set(file, resolved);
       this.latest.set(file, resolved);
     }
@@ -160,7 +179,7 @@ export class Draft {
 
   resolve(file: string): ResolvedDocument {
     this.document(file);
-    return this.cache.get(this.documents, file);
+    return this.cache.get(this, file);
   }
 
   /** Diagnostics per document, as each one sees its prefabs. */

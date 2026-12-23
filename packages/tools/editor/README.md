@@ -297,6 +297,17 @@ Register `physics3dAuthoring(geometry)` from `@takten/physics3d/authoring` with 
 - Pause and choose **This step** in the Inspector to change a field at the selected boundary. Drag a position or dimension label to see the candidate in yellow alongside the committed shape. Escape discards the preview. Release to record the edit, then step forward to resolve contacts. Moving a dynamic body or a character teleports it and preserves its velocity.
 - Choose **Initial value** to set linear or angular velocity in `Velocity3D`. This changes the starting configuration and replays up to the selected step. **This step** shows the velocities published by physics as read-only values.
 
+#### 3D navigation
+
+In a scene with a `navigation3D` recipe, open **Navigation** in the 3D toolbar. Choose a map if the scene has several profiles. The preview uses the current document revision, including unsaved edits. Hover over the revision to see the map digest.
+
+- Select a floor to isolate its walkable polygons and the links attached to it. Blue outlines mark ordinary ground and purple outlines mark cost areas. The yellow cylinder at the start shows the profile's radius and height. The panel also gives the maximum climb and slope.
+- Enter world coordinates in metres under **From** and **To**. The query projects each endpoint within one agent radius horizontally and the climb plus two cell heights vertically. The orange corridor shows the polygons used by the yellow path. A partial result gives the last reachable point. **Reverse** tests the opposite direction.
+- During Play, enable **Display → 3D Navigation** and choose an agent from the panel or hierarchy. Green arrows indicate open links and red arrows indicate closed links. The lower blue arrow shows requested horizontal velocity and the upper green arrow shows the current motor’s solved velocity when the agent controls it. Each arrow represents one second of motion.
+- Pause and scrub the timeline to inspect the committed route, traversal action, pending searches and node budget at a step. For an agent with `Senses3D`, check the last sight sample, pending reason, blocking body and the position and step of the latest sight or noise. The perception row counts sight rays and queued hearing checks.
+
+In [Sunshift](../../../examples/physics3d/README.md), the initial query follows the one-way lift. Reverse it to see the partial return route. Start Play, focus the game and press **P** to dispatch 32 workers. Select a worker and walk the courier onto the pressure plate with **W**. Pause and rewind across the gate opening to compare the lift state and the worker's earlier movement and perception.
+
 ## Poses
 
 A pose is what a scene or prefab shows instead of its document for a while, e.g. a moment of an animation:

@@ -24,7 +24,7 @@ const guard = defineBrain({
   scores: { energy: { value: ({ board }) => board.get("energy") } },
 });
 
-app.use(perceptionPlugin).use(aiPlugin({ brains: [guard], readText: platform.fetchText }));
+app.use(perceptionPlugin()).use(aiPlugin({ brains: [guard], readText: platform.fetchText }));
 
 const tree = app.get(Ai).define(
   "guard",
@@ -145,6 +145,18 @@ escape: walkTo(({ app, world, entity }) => {
 ## Senses
 
 `Senses` finds the closest collider on the `targets` layers that is in the cone and not hidden by `blockers`, keeps to it while it is in view, and remembers where it was last for `memory` steps. `makeNoise(world, x, y, radius, source)` in a system of `update` or later gives agents that see nothing a position; with `hearAlongPaths` it travels along navigation paths. All of it uses the queries of `@takten/physics2d` and `@takten/navigation`.
+
+Pass a budget such as `perceptionPlugin({ rays: 8, hearing: 128 })` to bound work. Omitting the argument keeps synchronous planar sensing. The spatial entry `@takten/ai/spatial` exports `perception3DPlugin`, `Senses3D`, `makeNoise3D(world, point, radius, source)` and `perceptionStats3D(world)`. It uses committed 3D colliders, horizontal and vertical half-angles in radians and local −Z by default. Set `footOffset` to the height of the observer origin above the map. A zero sight range allows hearing alone.
+
+Budgeted sensing defaults to 32 scans, 128 candidate checks, 32 rays and 256 hearing expansions per step. The scheduler rotates observers by full entity ID. Each scan starts with the prior target, then orders the others by distance and ID. A deferred scan keeps that order through movement and rollback. Each test uses current collider layers, positions, view angles and blockers. New or recycled targets join the next scan. The previous observation can expire while the scan is pending.
+
+Each dimension can hold up to `maxEntities` pending observer/target pairs. If the remaining candidates might exceed that capacity, the scan waits for space. Check `pending`, `deferred`, `sampled` and `blocker` on the observer. A `deferred` value of `capacity` counts toward `sightQueueFull` in `perceptionStats(world)` or `perceptionStats3D(world)`.
+
+Emit gameplay noise in `update` or later. Direct hearing resolves in `last` of the same step, even when path hearing has exhausted its budget. A noise wakes an agent only when it had no memory. Seeing a different target also wakes it. Current sight and newer memories take precedence.
+
+The path queue holds 128 listener/noise pairs by default. It admits one candidate per listener before taking a second, nearest first, with ties broken by source ID and emission order. Listeners take turns sharing the expansion budget. Each dimension keeps at most two active searches, one per listener. Removing the senses component cancels its queued noises. The listener checks its current hearing factor and distance before accepting a noise. A factor of zero makes it deaf.
+
+Path hearing follows directed links from the original source position to the listener. A complete route must fit the noise radius multiplied by the current hearing factor. Planar mesh sources inside a carved obstacle pay the distance to the nearest walkable point. If the listener moves, a valid final leg can extend the route within the same cost limit. Otherwise the search runs to the new position. All attempts for one pair share the `maxSearch` limit of 4096 expansions by default. On restore each active search rebuilds its paid prefix before stepping. The stats report fresh expansions, work repeated at restore, queue overflow, search limits and expired or stale records.
 
 ## Debugging
 

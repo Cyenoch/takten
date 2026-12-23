@@ -73,6 +73,7 @@ registerSubpackageModule(${JSON.stringify(name)}, subpkg);
 export interface LooseRun {
   readonly hashes: RunHashes;
   readonly modelLayers?: boolean;
+  readonly navigationInspection?: boolean;
   readonly geometry3D?: CompiledDocuments["geometry3D"];
   readonly inputScript?: string | undefined;
   readonly replayAuthoring?: string | undefined;
@@ -86,6 +87,7 @@ function entryPrelude(
   assetPaths: PublishedAssets,
   scene?: SceneSelection,
   modelLayers = false,
+  navigationInspection = false,
 ): { readonly imports: string; readonly wrapScope: string } {
   // Only games that need them contain the code that unpacks textures, and the code that downloads files.
   const { compressed, remote } = assetPaths;
@@ -122,11 +124,13 @@ const withAssetPaths = <P extends PlatformApi>(platform: P, { compressed, remote
   const inspector = modelPaths.length
     ? ", modelLayers: { sample: inspectModelLayers, files: " + JSON.stringify(modelPaths) + " }"
     : "";
-  const start = `{ documents, names, startScene: ${startScene}${asked}, playedByCode${scenes}${tablesField}${inspector} }`;
+  const navigation = navigationInspection ? ", inspectNavigation3d" : "";
+  const start = `{ documents, names, navigation3D${navigation}, startScene: ${startScene}${asked}, playedByCode${scenes}${tablesField}${inspector} }`;
   const imports = `
 import * as game from ${JSON.stringify(project.entry)};
+${navigationInspection ? "import { inspectNavigation3d } from " + JSON.stringify(resolveBuildSibling(import.meta.dir, "runtime/inspectNavigation3d.ts")) + ";" : ""}
 ${modelPaths.length ? 'import { inspectModelLayers } from "@takten/animation/debug";' : ""}
-import { documents, names, playedByCode } from ${JSON.stringify(DOCUMENTS)};${tablesImport}
+import { documents, names, navigation3D, playedByCode } from ${JSON.stringify(DOCUMENTS)};${tablesImport}
 ${runtime}
 const published: PublishedAssets = ${JSON.stringify(assetPaths)};
 const start = ${start};`;
@@ -151,9 +155,17 @@ export function webReplayEntry(
     scene,
     replayAuthoring,
     modelLayers,
+    navigationInspection,
   }: Partial<LooseRun> = {},
 ): string {
-  const { imports, wrapScope } = entryPrelude(project, "web-dev", assetPaths, scene, modelLayers);
+  const { imports, wrapScope } = entryPrelude(
+    project,
+    "web-dev",
+    assetPaths,
+    scene,
+    modelLayers,
+    navigationInspection,
+  );
   return `
 import { webPlatform } from "@takten/platform/web";
 import { runWebReplay } from ${JSON.stringify(WEB_REPLAY)};${imports}
@@ -182,9 +194,17 @@ export function gameEntry(
     replayAuthoring,
     geometry3D,
     modelLayers,
+    navigationInspection,
   }: Partial<LooseRun> = {},
 ): string {
-  const { imports, wrapScope } = entryPrelude(project, target, assetPaths, scene, modelLayers);
+  const { imports, wrapScope } = entryPrelude(
+    project,
+    target,
+    assetPaths,
+    scene,
+    modelLayers,
+    navigationInspection,
+  );
   switch (target) {
     case "web":
     case "cloudflare":

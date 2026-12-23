@@ -1,4 +1,30 @@
 const PLAY_BAR_EN = {
+  audio: {
+    title: "Spatial audio",
+    audition: "Audition",
+    stop: "Stop",
+    world: { game: "Game", presentation: "Presentation" },
+    state: { virtual: "Virtual", playing: "Playing", consumed: "Consumed" },
+    status: {
+      blocked: "Blocked",
+      deferred: "Pending",
+      uncommitted: "Awaiting physics",
+      clear: "Clear",
+      disabled: "Off",
+    },
+    listener: "Listener",
+    seat: (seat: number | undefined) => `Seat ${seat}`,
+    centered: "Centered",
+    unavailable: "Unavailable",
+    age: (frames: number) => (frames === 0 ? "now" : `${frames}f ago`),
+    distance: "Distance · gain",
+    obstruction: "Obstruction",
+    mix: "Gain · pan",
+    output: "Output",
+    rate: "Rate · recovery",
+    fixed: " fixed",
+  },
+
   start: "Play",
   fromStart: "Play from Start",
   layoutOnly: "Play Layout Only",
@@ -126,6 +152,32 @@ const PLAY_BAR_EN = {
 export type PlayBarLabels = typeof PLAY_BAR_EN;
 
 const PLAY_BAR_ZH = {
+  audio: {
+    title: "空间音频",
+    audition: "试听",
+    stop: "停止",
+    world: { game: "游戏", presentation: "表现" },
+    state: { virtual: "虚拟", playing: "播放中", consumed: "已触发" },
+    status: {
+      blocked: "被挡住",
+      deferred: "待检测",
+      uncommitted: "等待物理更新",
+      clear: "畅通",
+      disabled: "关闭",
+    },
+    listener: "监听器",
+    seat: (seat: number | undefined) => `席位 ${seat}`,
+    centered: "居中",
+    unavailable: "不可用",
+    age: (frames: number) => (frames === 0 ? "当前帧" : `${frames} 帧前`),
+    distance: "距离 · 衰减后",
+    obstruction: "遮挡",
+    mix: "增益 · 声像",
+    output: "输出",
+    rate: "速率 · 恢复",
+    fixed: " 固定",
+  },
+
   start: "试玩",
   fromStart: "从项目入口试玩",
   layoutOnly: "仅试玩布局",

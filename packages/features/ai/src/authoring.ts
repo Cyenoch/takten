@@ -2,6 +2,7 @@ import { findAssets, readerKind, type DataKind } from "@takten/commands";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
+import { Senses3D } from "./spatial";
 import { compileTree, readTree, treesIn } from "./compile";
 import { AiAgent, Senses, Squad, SquadMember, type AnyBrain } from "./index";
 
@@ -20,8 +21,86 @@ export const behaviorTreeKind = (brains: readonly AnyBrain[]): DataKind =>
   });
 
 const state = { state: true } as const;
-/** Collider layers, named by the project. */
-const layers = { names: "physics", bits: true } as const;
+function perceptionFields(unit: string, names: string) {
+  return {
+    sightRange: { min: 0, unit, title: { "zh-CN": "视野距离" } },
+    sightAngle: {
+      angle: true,
+      max: Math.PI,
+      min: 0,
+      title: { "zh-CN": "单侧视角", en: "Sight to each side" },
+    },
+    lookX: { advanced: true, title: { "zh-CN": "视线方向 X" } },
+    lookY: { advanced: true, title: { "zh-CN": "视线方向 Y" } },
+    targets: { names, bits: true, title: { "zh-CN": "寻找的层", en: "Looks for" } },
+    blockers: { names, bits: true, title: { "zh-CN": "挡住视线的层", en: "View blocked by" } },
+    hearing: { min: 0, step: 0.1, title: { "zh-CN": "听力倍数", en: "Hearing factor" } },
+    hearAlongPaths: { title: { "zh-CN": "声音沿路径传播", en: "Sound follows paths" } },
+    memory: { title: { "zh-CN": "记忆步数", en: "Steps of memory" } },
+    every: { min: 1, title: { "zh-CN": "感知间隔步数", en: "Steps between looks" } },
+    known: { ...state, title: { "zh-CN": "有发现", en: "Noticed something" } },
+    target: { ...state, title: { "zh-CN": "目标" } },
+    visible: { ...state, title: { "zh-CN": "看得见目标", en: "Sees the target" } },
+    lastX: {
+      ...state,
+      unit,
+      title: { "zh-CN": "最后发现位置 X", en: "Last noticed X" },
+    },
+    lastY: {
+      ...state,
+      unit,
+      title: { "zh-CN": "最后发现位置 Y", en: "Last noticed Y" },
+    },
+    lastStep: { ...state, title: { "zh-CN": "最后发现的步数", en: "Last noticed in step" } },
+    evidence: {
+      ...state,
+      title: { "zh-CN": "感知来源" },
+      enumTitles: { sight: { "zh-CN": "视觉" }, noise: { "zh-CN": "声响" } },
+    },
+    pending: { ...state, title: { "zh-CN": "等待视野检查", en: "Sight check pending" } },
+    deferred: {
+      ...state,
+      title: { "zh-CN": "延后原因", en: "Deferred by" },
+      enumTitles: {
+        scans: { "zh-CN": "扫描次数上限", en: "Scan limit" },
+        candidates: { "zh-CN": "候选数量上限", en: "Candidate limit" },
+        rays: { "zh-CN": "射线数量上限", en: "Ray limit" },
+        capacity: { "zh-CN": "视野候选队列已满", en: "Sight queue full" },
+      },
+    },
+    candidate: { ...state, title: { "zh-CN": "已检查的候选数", en: "Candidates checked" } },
+    lastCandidate: { ...state, title: { "zh-CN": "上一个候选实体", en: "Last candidate checked" } },
+    sampled: { ...state, title: { "zh-CN": "最近采样步数", en: "Last sample step" } },
+    blocker: { ...state, title: { "zh-CN": "遮挡实体", en: "View blocked by entity" } },
+  } as const;
+}
+
+export const spatialAuthoring = defineBuiltinAuthoring({
+  components: [
+    [
+      Senses3D,
+      {
+        title: { "zh-CN": "三维感知", en: "3D senses" },
+        fields: {
+          ...perceptionFields("m", "physics3d"),
+          lookZ: { advanced: true, title: { "zh-CN": "视线方向 Z" } },
+          verticalAngle: {
+            angle: true,
+            min: 0,
+            max: Math.PI,
+            title: { "zh-CN": "垂直单侧视角", en: "Vertical half angle" },
+          },
+          footOffset: { unit: "m", title: { "zh-CN": "脚底偏移" } },
+          lastZ: {
+            ...state,
+            unit: "m",
+            title: { "zh-CN": "最后发现位置 Z", en: "Last noticed Z" },
+          },
+        },
+      },
+    ],
+  ],
+});
 
 export const authoring = defineBuiltinAuthoring({
   components: [
@@ -77,36 +156,7 @@ export const authoring = defineBuiltinAuthoring({
       Senses,
       {
         title: { "zh-CN": "感知" },
-        fields: {
-          sightRange: { min: 0, unit: "px", title: { "zh-CN": "视野距离" } },
-          sightAngle: {
-            angle: true,
-            min: 0,
-            title: { "zh-CN": "单侧视角", en: "Sight to each side" },
-          },
-          lookX: { advanced: true, title: { "zh-CN": "视线方向 X" } },
-          lookY: { advanced: true, title: { "zh-CN": "视线方向 Y" } },
-          targets: { ...layers, title: { "zh-CN": "寻找的层", en: "Looks for" } },
-          blockers: { ...layers, title: { "zh-CN": "挡住视线的层", en: "View blocked by" } },
-          hearing: { min: 0, step: 0.1, title: { "zh-CN": "听力倍数", en: "Hearing factor" } },
-          hearAlongPaths: { title: { "zh-CN": "声音沿路径传播", en: "Sound follows paths" } },
-          memory: { title: { "zh-CN": "记忆步数", en: "Steps of memory" } },
-          every: { min: 1, title: { "zh-CN": "感知间隔步数", en: "Steps between looks" } },
-          known: { ...state, title: { "zh-CN": "有发现", en: "Noticed something" } },
-          target: { ...state, title: { "zh-CN": "目标" } },
-          visible: { ...state, title: { "zh-CN": "看得见目标", en: "Sees the target" } },
-          lastX: {
-            ...state,
-            unit: "px",
-            title: { "zh-CN": "最后发现位置 X", en: "Last noticed X" },
-          },
-          lastY: {
-            ...state,
-            unit: "px",
-            title: { "zh-CN": "最后发现位置 Y", en: "Last noticed Y" },
-          },
-          lastStep: { ...state, title: { "zh-CN": "最后发现的步数", en: "Last noticed in step" } },
-        },
+        fields: perceptionFields("px", "physics"),
       },
     ],
   ],

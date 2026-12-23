@@ -8,6 +8,7 @@ import { Effect, Exit, Scope } from "effect";
 
 import { bundleCode, gameEntry } from "./bundle";
 import { buildDevPage } from "./devPage";
+import { DOC_STUBS } from "./engineResolver";
 import { buildTools, startDevServer } from "./index";
 import { steadyAddress } from "./steadyAddress";
 import { bundleIncrementalSystemModules } from "./systemHmr";
@@ -462,13 +463,7 @@ test("production web and mini-game builds contain zero system-HMR or UI-HMR runt
       }).pipe(Scope.provide(hostScope)),
     );
 
-    const prodModules = new Map([
-      [
-        "documents",
-        "export const documents = {}; export const names = {}; export const playedByCode = []; export const prefabFiles = {};",
-      ],
-      ["prefabs", "export const prefabFiles = {};"],
-    ]);
+    const prodModules = new Map(Object.entries(DOC_STUBS));
     const forbiddenTokens = [
       "swapSystemModules",
       "applyHotSystemModules",

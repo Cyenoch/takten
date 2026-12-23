@@ -2783,7 +2783,11 @@ export class CodeLspBridge {
       }
     }
 
-    await this.editor.service.post("/_editor/code/rename", { from, to });
+    await this.editor.service.post("/_editor/code/rename", {
+      from,
+      to,
+      connectionId: this.editor.connection.connectionId,
+    });
     await this.refreshTree();
 
     // Re-read live tabs AFTER the async rename & tree refresh, keeping each old tab + Monaco model
@@ -3021,7 +3025,10 @@ export class CodeLspBridge {
         await this.handoffFile(tab.file);
       }
     }
-    await this.editor.service.post("/_editor/code/delete", { path });
+    await this.editor.service.post("/_editor/code/delete", {
+      path,
+      connectionId: this.editor.connection.connectionId,
+    });
     for (const tab of affectedTabs) {
       await this.closeTab(tab.file, { force: true });
     }

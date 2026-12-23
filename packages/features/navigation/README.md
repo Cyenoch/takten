@@ -103,6 +103,7 @@ createApp().use(transformPlugin).use(physics2dPlugin({ ... })).use(navigationPlu
 - After a rollback, the same nodes are looked at again without counting, or the machines would serve different agents. `nav.stats.repeated` tells how many.
 - Flow fields spread from their goals by `flowBudget` nodes in a step (default 4000, shared between them). An agent waits until its field gets to it, and uses a path of its own if that takes longer than half a second.
 - `nav.stats` tells the nodes, flow nodes, searches, waiting agents, longest wait and new flow fields of the last step.
+- `nav.beginReachability(x0, y0, x1, y1, maxCost, workspace)` gives a sliced search with its own storage. Omit `workspace` for an independent query or pass the same object for successive searches to reuse storage. Starting a new search in that workspace retires its previous one. A grid workspace uses 36 bytes per configured cell, or 2.25 MiB at 256 × 256. Path hearing allocates up to two of these on demand, separate from agent and inspection queries.
 - The budgets count searches, not the preparation of the map: on a mesh baking and the gates of its squares, on a large grid the gates of its blocks. On a mesh, call `prepare` before play. On a grid of 256x256 the first steps of 500 agents take up to 9 ms for it.
 - `NavObstacle.radius` makes a circle. With `points` it counts for nothing, in carving and in avoidance.
 - `nav.areaAt(x, y)` tells the area of the ground, with what obstacles make of it. Where several obstacles with an `area` overlap, the highest number counts, and nothing blocked opens. The area replaces that of the ground: on water that only some `layers` may enter, it lets in whoever may enter the new area.
@@ -176,3 +177,54 @@ We keep our own code for every part. Measured on an Apple M5 Pro in Bun, with ot
 - `clipper2-ts` with `earcut` bakes a square of 16x16 tiles in 0.09 ms against our 0.27 ms, but replaces only part of the work, adds 42 KB and rounds corners with native trigonometry.
 - `rvo2` is a native Node.js addon, and `rvo-js` is no longer maintained. Our avoidance is adapted from RVO2.
 - A large mesh needs much memory: 1000x1000 tiles took 450 to 800 MB in all. Use smaller maps on phones.
+
+## Multi-level maps
+
+Use `@takten/navigation/spatial` for 3D. In the project's authoring module export one recipe per map. The [harbor](../../../examples/physics3d/src/authoring.ts) has a complete example.
+
+```ts
+import type { MapRecipe3D } from "@takten/navigation/spatial";
+
+export const navigation3D: MapRecipe3D[] = [
+  {
+    name: "quay",
+    scene: "scenes/harbor.scene",
+    profile: { radius: 0.12, height: 0.4, climb: 0.11, slope: 38, cellSize: 0.1, cellHeight: 0.05 },
+    areas: [{ name: "mud", min: [6, 3, -2], max: [7, 5, 2], cost: 3 }],
+  },
+];
+```
+
+World coordinates are metres, Y is up and slope is in degrees, strictly between 0 and 90. The tool expands prefabs, selects fixed solid collider occurrences by membership mask and bakes clearance for one profile. A map key defaults to its scene file. Use distinct names for different profiles. The generated digest binds the scene geometry, settings and resulting mesh to the snapshot.
+
+An area owns each finished polygon whose mean vertex position lies inside its box, including the minimum and excluding the maximum on each axis. Two areas claiming one polygon fail the bake. A cost of one is ordinary ground. Larger values multiply traversal distance. Shape a physical boundary with collision geometry.
+
+A directed link has a unique name, an action, a start and an end. Each endpoint has a `point` triple, a horizontal radius, a vertical tolerance and an optional floor key. Projection selects the nearest compatible surface. Equal distances on distinct floors require an explicit key. Read keys from the current map since a rebake may change them. The endpoints must be distinct. A link charges distance plus its nonnegative `extraCost`. Author a second link for reverse travel.
+
+```ts
+import {
+  Navigation3D,
+  navigation3DPlugin,
+  NavAgent3D,
+  setDestination3D,
+} from "@takten/navigation/spatial";
+
+// During configuration
+const map = start.navigation3D?.quay;
+if (!map) throw new Error("Missing quay map");
+builder.use(navigation3DPlugin(map, { capacity: 32, starts: 8, expansions: 32 }));
+
+// In simulation, on a root entity with a capsule, controller and CharacterMotor3D
+world.add(worker, NavAgent3D, { drive: true, footOffset: 0.21 });
+setDestination3D(world, worker, [8, 4, 1]);
+const nav = app.get(Navigation3D);
+const state = nav.inspect(worker);
+```
+
+Use `nav.locate(endpoint)` or `nav.route({ from, to, partial: true })` for a bounded query. Check the result status. A partial corridor ends at reachable ground. The agent reports arrival only on reaching its destination. The scheduler defaults to eight starts and 256 expansions per step with one active frontier of 1024 nodes. The snapshot stores at most `8 × (14 + 11 × frontier)` bytes for that frontier, plus fixed agent state with up to 32 polygons and 32 corners per route. A capacity result names the exhausted resource.
+
+With `drive` off, read the requested XZ velocity. With it on, the motor applies steering and the next update observes the solved velocity. Freezing the motor pauses stall and yielding timers. `nav.inspect(worker).solved` reports the current motor’s relative XZ velocity or `null` without a matching claim. The inspected floor is `-1` when the foot cannot be located. An invalid destination alone leaves the foot's floor available.
+
+When `status` becomes `traversing`, the agent reserves the link and hands control to the named action. Keep the returned `generation` and use `state.motor` to drive the jump or ride. Call `nav.completeLink(worker, generation, true)` after the physical controller reports support at the exit. A missed landing or explicit failure (`false`) releases the link. The longest waiting agent goes first, with ties broken by entity ID. Failed crossings and stalls share the destination's `retries` allowance (default 2). Once exhausted, the next failure reports `blocked`. A cancelled or superseded ticket cannot finish the new action. Removing the agent releases its motor claim.
+
+Call `stopAgent3D(world, worker)` to cancel and `nav.setLink(name, false)` to close a crossing. Each edit advances `nav.revision`. A pending route or hearing search restarts only for edits to links it has already checked, including rejected links. A closed crossing on the remaining route revokes steering or traversal even while frozen.

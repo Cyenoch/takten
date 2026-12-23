@@ -173,6 +173,12 @@ type Reply = DeferredPromise<SessionResult | undefined>;
 /** The service's documents as this client knows them, and the way to change them. */
 export class SessionClient {
   private current = NOTHING;
+  private activeId: string | undefined;
+
+  get connectionId(): string | undefined {
+    return this.activeId;
+  }
+
   private wire: Wire | null = null;
   private nextId = 1;
   private retry: ReturnType<typeof setTimeout> | undefined;
@@ -352,6 +358,7 @@ export class SessionClient {
 
   private lost(refused: boolean): void {
     this.wire = null;
+    this.activeId = undefined;
     const waiting = [...this.pending.values()];
     this.pending.clear();
     this.set({ connection: refused ? "refused" : "lost" });
@@ -363,6 +370,7 @@ export class SessionClient {
     const { history } = this.current;
     switch (message.type) {
       case "hello":
+        this.activeId = message.connectionId;
         this.set({
           connection: "open",
           source: message.source,

@@ -1,5 +1,5 @@
 import { unitRotation } from "./curves";
-import { motionOrder, matrixOf } from "./pose";
+import { motionOrder } from "./pose";
 import type {
   ImportedMotionRig,
   MotionClip,
@@ -12,15 +12,17 @@ function sameRest(a: MotionTarget, b: MotionTarget) {
   // A rotation can cancel two negative scales until a channel replaces just one of them.
   const left = a.restLocal;
   const right = b.restLocal;
+  if (
+    left.translation.some((value, i) => Math.fround(value) !== Math.fround(right.translation[i]!))
+  )
+    return false;
   if (left.scale.some((value, i) => Math.fround(value) !== Math.fround(right.scale[i]!)))
     return false;
   const q = unitRotation(left.rotation);
   const r = unitRotation(right.rotation);
   const sign = q.reduce((dot, value, i) => dot + value * r[i]!, 0) < 0 ? -1 : 1;
-  if (q.some((value, i) => Math.fround(value) !== Math.fround(sign * r[i]!))) return false;
-  const first = Object.values(matrixOf(a.restLocal));
-  const second = Object.values(matrixOf(b.restLocal));
-  return first.every((value, i) => Math.fround(value) === Math.fround(second[i]!));
+  // Rebuilding matrices after normalization can flip the rounding residue at a quarter turn.
+  return q.every((value, i) => Math.fround(value) === Math.fround(sign * r[i]!));
 }
 
 function bindSignature(target: MotionTarget) {

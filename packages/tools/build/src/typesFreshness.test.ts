@@ -1,5 +1,5 @@
 import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, utimesSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHostEffect } from "@takten/tools-host";
@@ -9,24 +9,24 @@ import { BuildServiceKey, buildTools, detectStaleTypes } from "./index";
 
 setDefaultTimeout(30_000);
 
-const LAMPWRIGHT = resolve(import.meta.dir, "../../../../examples/lampwright");
+const examples = resolve(import.meta.dir, "../../../../examples");
 const tempDir = mkdtempSync(join(tmpdir(), "takten-types-freshness-"));
 
 afterAll(() => {
   rmSync(tempDir, { recursive: true, force: true });
 });
 
-async function openLampwrightCopy(name: string) {
+function copyExample(example: string, name: string) {
   const root = join(tempDir, name);
-  cpSync(LAMPWRIGHT, root, {
+  cpSync(join(examples, example), root, {
     recursive: true,
-    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
+    filter: (path) => !/\/(?:\.takten|dist|node_modules)$/.test(path),
   });
   return root;
 }
 
 test("detectStaleTypes distinguishes missing, fresh, and stale inputs across CSV tables, schemas, messages, and scenes", async () => {
-  const root = await openLampwrightCopy("freshness-cycle");
+  const root = copyExample("lampwright", "freshness-cycle");
 
   await Effect.runPromise(
     Effect.scoped(
@@ -94,17 +94,54 @@ test("detectStaleTypes distinguishes missing, fresh, and stale inputs across CSV
         yield* build.generate();
         expect(detectStaleTypes(project).fresh).toBe(true);
 
-        // 7. Missing `.types-manifest.json` falls back to mtime comparison cleanly
-        const fallbackRoot = yield* Effect.promise(() => openLampwrightCopy("freshness-fallback"));
-        const fallbackProject = yield* host.project.open(fallbackRoot);
+        const manifest = ".takten/.types-manifest.json";
+        const file = join(root, manifest);
+        const original = JSON.parse(readFileSync(file, "utf8"));
+        rmSync(file);
+        expect(detectStaleTypes(project).staleOutputs).toEqual([manifest]);
+        delete original.groups.wfc;
+        writeFileSync(file, JSON.stringify(original));
+        expect(detectStaleTypes(project).staleOutputs).toContain(manifest);
+        writeFileSync(
+          file,
+          JSON.stringify({ version: original.version, groups: { documents: {} } }),
+        );
+        expect(detectStaleTypes(project).staleOutputs).toEqual([manifest]);
         yield* build.ensureTypes();
-        rmSync(join(fallbackRoot, ".takten/.types-manifest.json"));
-        expect(detectStaleTypes(fallbackProject).fresh).toBe(true);
-        const future = new Date(Date.now() + 5_000);
-        utimesSync(join(fallbackRoot, "tables/lamps.csv"), future, future);
-        const fallbackStale = detectStaleTypes(fallbackProject);
-        expect(fallbackStale.fresh).toBe(false);
-        expect(fallbackStale.staleInputs).toContain("tables/lamps.csv");
+        expect(detectStaleTypes(project).fresh).toBe(true);
+      }),
+    ),
+  );
+});
+
+test("freshness follows collision recipes, referenced files outside assets and the published catalog", async () => {
+  const root = copyExample("physics3d", "collision");
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = yield* createHostEffect();
+        yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+        const project = yield* host.project.open(root);
+        const build = yield* host.service(BuildServiceKey);
+        yield* build.ensureTypes();
+        expect(detectStaleTypes(project).fresh).toBe(true);
+
+        const recipe = "collision/gangway.collision.json";
+        const source = "collision/gangway.glb";
+        const original = readFileSync(join(root, recipe), "utf8");
+        writeFileSync(join(root, "collision/decoration.glb"), "unused");
+        expect(detectStaleTypes(project).fresh).toBe(true);
+        writeFileSync(join(root, recipe), original.replace("Ramp", "Dock"));
+        expect(detectStaleTypes(project).staleInputs).toContain(recipe);
+        writeFileSync(join(root, recipe), original);
+        const bytes = readFileSync(join(root, source));
+        bytes[bytes.length - 1] = bytes.at(-1)! ^ 1;
+        writeFileSync(join(root, source), bytes);
+        expect(detectStaleTypes(project).staleInputs).toEqual([source]);
+        rmSync(join(root, source));
+        expect(detectStaleTypes(project).staleInputs).toEqual([source]);
+        rmSync(join(root, ".takten/collision.ts"));
+        expect(detectStaleTypes(project).staleOutputs).toContain(".takten/collision.ts");
       }),
     ),
   );

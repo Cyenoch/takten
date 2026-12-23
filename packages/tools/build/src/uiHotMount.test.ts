@@ -8,6 +8,7 @@ import { Effect, Exit, Scope } from "effect";
 
 import { bundleCode, bundleCodeEntries, gameEntry } from "./bundle";
 import { buildDevPage } from "./devPage";
+import { DOC_STUBS } from "./engineResolver";
 import { bundleIncrementalUiModules } from "./hmrUi";
 import { buildTools, startDevServer } from "./index";
 import { hotPage } from "./runtime/hotReload";
@@ -223,13 +224,7 @@ export const configure = (options: AppOptions) =>
   });
 
   try {
-    const prodModules = new Map([
-      [
-        "documents",
-        "export const documents = {}; export const names = {}; export const playedByCode = []; export const prefabFiles = {};",
-      ],
-      ["prefabs", "export const prefabFiles = {};"],
-    ]);
+    const prodModules = new Map(Object.entries(DOC_STUBS));
     const forbiddenArtifacts = [
       "createHotUiRegistry",
       "swapHotModule",
@@ -968,13 +963,7 @@ export const configure = (options: AppOptions) =>
       }).changed,
     ).toBe(false);
 
-    const prodModules = new Map([
-      [
-        "documents",
-        "export const documents = {}; export const names = {}; export const playedByCode = []; export const prefabFiles = {};",
-      ],
-      ["prefabs", "export const prefabFiles = {};"],
-    ]);
+    const prodModules = new Map(Object.entries(DOC_STUBS));
     const prodBundle = await bundleCode(
       ctx.project,
       "web",

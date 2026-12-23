@@ -1,7 +1,7 @@
 import type { ModelDescriptor3D } from "@takten/assets";
 import type { ModelSample3D } from "@takten/graphics3d";
 import { logger } from "@takten/log";
-import type { Vec2 } from "@takten/math";
+import type { Vec2, Vec3 } from "@takten/math";
 import type { DebugDraw } from "@takten/render";
 import { UiApi } from "@takten/ui";
 import { definePlugin } from "@takten/tools-host/plugins";
@@ -58,8 +58,10 @@ import { EditView } from "./editView";
 import { frameHandles } from "./frameHandles";
 import { DragHudPill, ViewportStatusHud } from "./hud";
 import { modelChoices } from "./modelChoices";
+import { NavigationPreview, PlayNavigation } from "./navigationPanel";
 import type { SpatialView } from "./spatialView";
 import { Values } from "./values";
+import { CollisionReview } from "./collisionReview";
 
 /** What can be switched on and off in the edit view. */
 const SWITCHES = [
@@ -162,6 +164,19 @@ const styles = stylex.create({
     top: "auto",
     bottom: space.l,
   },
+  shot: {
+    display: "grid",
+    gridTemplateColumns: "auto 1fr",
+    columnGap: space.l,
+    rowGap: space.s,
+    margin: 0,
+    padding: space.m,
+    top: 56,
+    fontSize: size.small,
+    fontVariantNumeric: "tabular-nums",
+    pointerEvents: "none",
+  },
+  shotValue: { margin: 0, textAlign: "end", overflowWrap: "anywhere" },
   previewRow: { display: "flex", alignItems: "center", gap: space.m, fontSize: size.small },
   previewClip: { display: "flex", flexDirection: "column", gap: space.xs },
   spatialBar: { flexWrap: "wrap" },
@@ -684,6 +699,10 @@ function ModelSamples({ model, spatial }: { model: ModelDescriptor3D; spatial: S
   );
 }
 
+function coordinates({ x, y, z }: Vec3) {
+  return [x, y, z].map((n) => n.toFixed(2)).join(", ");
+}
+
 function SpatialTools({
   view,
   spatial,
@@ -696,7 +715,7 @@ function SpatialTools({
   right: number;
 }) {
   const editor = useEditor();
-  const { mode, camera, projection, space, anchor, editShape } = useStore(
+  const { mode, camera, projection, space, anchor, editShape, shot } = useStore(
     spatial.settings,
     (s) => s,
   );
@@ -714,6 +733,8 @@ function SpatialTools({
   const { grid, snap, tool } = useStore(editor.viewport, (s) => s);
   const file = useUi((s) => s.file);
   const problem = useStore(view.problem, (s) => s.frame ?? s.document);
+  const [navigation, setNavigation] = useState(false);
+  const maps = editor.project.navigation3D?.filter((recipe) => recipe.scene === file);
   return (
     <>
       <Toolbar
@@ -789,6 +810,11 @@ function SpatialTools({
               pressed={snap}
               onClick={() => editor.viewport.set({ snap: !snap })}
             />
+            {!!maps?.length && (
+              <Button look="quiet" pressed={navigation} onClick={() => setNavigation(!navigation)}>
+                Navigation
+              </Button>
+            )}
           </>
         )}
         {mode !== "camera" && (
@@ -813,6 +839,48 @@ function SpatialTools({
           />
         )}
       </Toolbar>
+      {navigation && mode === "3d" && !problem && !!maps?.length && (
+        <NavigationPreview key={file} spatial={spatial} left={left} right={right} maps={maps} />
+      )}
+      {mode === "camera" && shot && !problem && (
+        <dl
+          aria-label="Camera shot"
+          {...stylex.props(styles.bar, styles.shot, styles.from(left, right))}
+        >
+          <dt>Pivot</dt>
+          <dd {...stylex.props(styles.shotValue)}>{coordinates(shot.pivot)}</dd>
+          <dt>Desired eye</dt>
+          <dd {...stylex.props(styles.shotValue)}>{coordinates(shot.desired)}</dd>
+          <dt>Eye</dt>
+          <dd {...stylex.props(styles.shotValue)}>{coordinates(shot.eye)}</dd>
+          <dt>Distance</dt>
+          <dd {...stylex.props(styles.shotValue)}>{shot.distance.toFixed(2)} m</dd>
+          <dt>Near plane</dt>
+          <dd {...stylex.props(styles.shotValue)}>
+            {shot.nearWidth.toFixed(2)} × {shot.nearHeight.toFixed(2)} m
+          </dd>
+          <dt>Protection</dt>
+          <dd {...stylex.props(styles.shotValue)}>{shot.status}</dd>
+          {shot.status !== "disabled" && (
+            <>
+              <dt>Margin</dt>
+              <dd {...stylex.props(styles.shotValue)}>{shot.margin.toFixed(3)} m</dd>
+            </>
+          )}
+          {shot.step !== undefined && (
+            <>
+              <dt>Physics step</dt>
+              <dd {...stylex.props(styles.shotValue)}>{shot.step}</dd>
+            </>
+          )}
+          {shot.collider !== undefined && (
+            <>
+              <dt>Collider</dt>
+              <dd {...stylex.props(styles.shotValue)}>{shot.collider}</dd>
+            </>
+          )}
+        </dl>
+      )}
       {problem || error ? (
         <div
           role="alert"
@@ -850,6 +918,7 @@ interface ViewportProps {
 function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
   const editor = useEditor();
   const assets = useSession((state) => state.assets);
+  const collisionFingerprint = useSession(() => editor.registry.geometry3D?.fingerprint);
   const sessionReady = useSession((state) => state.source !== null);
   const connection = useSession((state) => state.connection);
   const content = useStore(editor.contentState, (state) => state);
@@ -903,7 +972,7 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
     };
   }, [dropPreview, run, view]);
 
-  // Starts again when files of the assets folder change, because loaded ones are kept by their name.
+  // Assets are cached by name and the physics backend binds its catalog at startup.
   useEffect(() => {
     const container = edit.current;
     if (!container || !ready) return;
@@ -938,7 +1007,7 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
       editor.view.set({ current: null });
       opened?.dispose();
     };
-  }, [editor, camera, wheel, log, assets, ready, bootAttempt]);
+  }, [editor, camera, wheel, log, assets, collisionFingerprint, ready, bootAttempt]);
   // A panel that comes or goes beside it moves the middle of the view. The picture stays where it is.
   useLayoutEffect(() => {
     const container = edit.current;
@@ -1094,6 +1163,9 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
           {run && <Paused run={run} game={game} />}
           {run && <UiPickOverlay run={run} game={game} />}
         </div>
+        {run?.navigationInspector && (
+          <PlayNavigation run={run} inspector={run.navigationInspector} left={left} right={right} />
+        )}
       </div>
       {run && <PlayDebugControls play={play} run={run} />}
       {run && <PlayPinnedBanner run={run} />}
@@ -1104,6 +1176,9 @@ function ViewportPanel({ camera, wheel, play, log }: ViewportProps) {
         ) : (
           <ToolBar camera={camera} wheel={wheel} spatial={view?.spatial} />
         ))}
+      {!run && view && (mode === "2d" || mode === "3d") && (
+        <CollisionReview view={view} mode={mode} right={right} />
+      )}
       <SelectionName />
       {!run && failure !== null && !failureDismissed && (
         <div data-viewport-fatal-error="" {...stylex.props(styles.fatalWrap)}>

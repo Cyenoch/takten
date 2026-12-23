@@ -25,6 +25,7 @@
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
     "@takten/math": "workspace:*",
+    "@takten/physics2d": "workspace:*",
     "@takten/scene": "workspace:*",
     "@takten/transform": "workspace:*",
     "effect": "4.2.0"

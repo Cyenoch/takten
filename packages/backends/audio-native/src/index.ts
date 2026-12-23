@@ -1,6 +1,7 @@
 import { Assets } from "@takten/assets";
 import {
   DEFAULT_BUSES,
+  soundTrim,
   type AudioBackend,
   type AudioDevice,
   type AudioDeviceHost,
@@ -30,7 +31,6 @@ export type AudioAbiBindings = Pick<
   | "audioDrainFinishedVoices"
   | "audioSetBusParent"
   | "audioPlay"
-  | "audioSetVoiceBounds"
   | "audioSetVoice"
   | "audioStopVoice"
   | "audioSeekVoice"
@@ -220,6 +220,8 @@ export function nativeAudio(
 const FINISHED_POLL_INTERVAL_MS = 16;
 
 class NativeAudioDevice implements AudioDevice {
+  readonly clampRate = clampPitch;
+  readonly output = { path: "native", pan: "native", rate: true, recovery: "seek" } as const;
   readonly musicLookahead = 0.05;
   private readonly finishedBuf = new Uint32Array(64);
   private readonly musicEndCallbacks = new Map<number, () => void>();
@@ -297,6 +299,17 @@ class NativeAudioDevice implements AudioDevice {
       this.host.voiceEnded(voice);
       return;
     }
+    const duration = this.bindings.audioSoundDuration?.(this.hostPtr, soundId) ?? Infinity;
+    const trim = start.loop ? soundTrim(this.host.levels[start.path], duration) : undefined;
+    const playable = trim?.duration ?? duration;
+    const offset = start.loop
+      ? (this.host.loopPosition?.(voice, playable) ?? start.from)
+      : start.from;
+    const fromSec = clampSeconds(offset + (trim?.start ?? 0));
+    let endSec = trim ? trim.start + trim.duration : -1;
+    if (!start.loop && start.duration !== undefined && Number.isFinite(start.duration)) {
+      endSec = fromSec + clampSeconds(start.duration);
+    }
     const rc = this.bindings.audioPlay(
       this.hostPtr,
       voice,
@@ -307,21 +320,15 @@ class NativeAudioDevice implements AudioDevice {
       clampPitch(start.pitch),
       start.loop,
       0,
+      fromSec,
+      trim?.start ?? 0,
+      endSec,
     );
     if (rc < 0) {
       log.warn("tn_audio_play failed", { voice, soundId, path: start.path, code: rc });
       this.host.voiceEnded(voice);
       return;
     }
-    const fromSec = clampSeconds(start.from);
-    if (!start.loop && start.duration !== undefined && Number.isFinite(start.duration)) {
-      const endSec = fromSec + clampSeconds(start.duration);
-      this.bindings.audioSetVoiceBounds?.(this.hostPtr, voice, 0, endSec);
-    }
-    if (fromSec > 0) {
-      this.bindings.audioSeekVoice(this.hostPtr, voice, fromSec);
-    }
-
     this.activeVoices.add(voice);
     if (!start.loop) {
       this.ensurePolling();
@@ -463,18 +470,10 @@ class NativeAudioDevice implements AudioDevice {
           1,
           lastLoop,
           clampSeconds(fadeIn),
+          clampSeconds(fromSeconds),
+          lastLoop ? lastLoopStart : 0,
+          lastLoop ? endSec : -1,
         );
-        if (lastLoop && (lastLoopStart > 0 || endSec > 0)) {
-          bindings.audioSetVoiceBounds?.(
-            hostPtr,
-            item.voiceId,
-            clampSeconds(lastLoopStart),
-            endSec,
-          );
-        }
-        if (fromSeconds > 0) {
-          bindings.audioSeekVoice(hostPtr, item.voiceId, clampSeconds(fromSeconds));
-        }
       }
       registerMusicEndCallback();
     };
@@ -560,7 +559,7 @@ class NativeAudioDevice implements AudioDevice {
   }
 
   setBusEffects(_bus: BusId, _effects: readonly BusEffect[], _seconds: number): void {
-    // DSP bus effects are unsupported in ABI v2 (declared honestly via supports()).
+    // DSP bus effects are unsupported in ABI v3 (declared honestly via supports()).
   }
 
   setTimelineSuspended(suspended: boolean): void {

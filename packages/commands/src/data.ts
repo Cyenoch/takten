@@ -1,4 +1,12 @@
-import { DocumentError, isObject, own, sortedKeys } from "@takten/scene";
+import {
+  type ComponentRegistry,
+  DocumentError,
+  type DocumentIssue,
+  type DocumentSet,
+  isObject,
+  own,
+  sortedKeys,
+} from "@takten/scene";
 import { Schema } from "effect";
 
 import type { DataAsset } from "./assetUses";
@@ -70,6 +78,15 @@ export interface DataKind {
   normalize(raw: unknown, file: string, previous?: DataRoot): DataRoot;
   /** The text of the file. */
   serialize(data: DataRoot): string;
+  /** Project the registry for a particular editable revision without changing the build registry. */
+  editingRegistry?(base: ComponentRegistry, files: DataSet): ComponentRegistry;
+  /** Check links in either direction when saving data or its scene/prefab targets. */
+  documentSaveIssue?(
+    data: DataRoot,
+    previous: DataRoot | undefined,
+    before: DocumentSet,
+    after: DocumentSet,
+  ): DocumentIssue | undefined;
   /** For formats that hold names of the project's lists, e.g. of audio buses; see `names.rename`. */
   renameName?(data: DataRoot, names: string, from: string, to: string): DataRoot;
   /** For formats that name other files; see `asset.rename` and `assetUses`. */
@@ -86,6 +103,37 @@ export interface DataKind {
   readonly rowOrdered?: boolean;
   /** Editing commands guaranteed by this format alone; derived automatically by sessions, editor, CLI and MCP. */
   readonly commands?: readonly Command[];
+}
+
+const registries = new WeakMap<
+  DataSet,
+  { base: ComponentRegistry; kinds: readonly DataKind[]; registry: ComponentRegistry }
+>();
+
+export function editingRegistry(
+  base: ComponentRegistry,
+  data: DataSet,
+  kinds: readonly DataKind[] = [],
+) {
+  if (!kinds.some((kind) => kind.editingRegistry)) return base;
+  const cached = registries.get(data);
+  if (
+    cached?.base === base &&
+    (cached.kinds === kinds ||
+      (cached.kinds.length === kinds.length &&
+        kinds.every((kind, index) => cached.kinds[index] === kind)))
+  )
+    return cached.registry;
+  let registry = base;
+  for (const kind of kinds) {
+    if (!kind.editingRegistry) continue;
+    const files = new Map<string, DataRoot>();
+    for (const [file, value] of data)
+      if (findDataKind(kinds, file) === kind) files.set(file, value);
+    registry = kind.editingRegistry(registry, files);
+  }
+  registries.set(data, { base, kinds, registry });
+  return registry;
 }
 
 /** Finds the winning `DataKind` for a project-relative file path: longest suffix first, filtered by `matches`. */

@@ -1,8 +1,12 @@
-import type { EntityId } from "@takten/ecs";
+import type { App } from "@takten/core";
+import type { EntityId, World } from "@takten/ecs";
 import type { Vec2 } from "@takten/math";
 import type { DisplayClass, PlatformApi } from "@takten/platform";
+import type { View2D, View3D } from "@takten/render";
 
+import { SpatialCameras } from "./components";
 import { LocalCamera } from "./layer";
+import type { PendingOrbit } from "./rig3d";
 import { NO_INSETS, type Insets, type Pose } from "./view";
 
 export { LocalCamera };
@@ -10,8 +14,26 @@ export { LocalCamera };
 /** A change of the shown camera that moves the picture over instead of cutting. */
 export interface Blend {
   readonly seconds: number;
+  /** Defaults to real time in 2D and the destination rig clock in 3D. */
+  readonly clock?: "scaled" | "real";
   /** From 0 to 1 over the blend. Default: smoothstep. */
   readonly ease?: (t: number) => number;
+}
+
+export interface OrbitInput {
+  /** Radians and world units, added on the next successful draw. */
+  readonly yaw?: number;
+  readonly pitch?: number;
+  readonly distance?: number;
+  readonly seat?: number;
+  readonly destination?: number | "canvas";
+}
+
+export interface Subject3D {
+  readonly world: World;
+  readonly entity: EntityId;
+  /** Complete physics body or collider IDs in the simulation World. */
+  readonly exclude?: readonly EntityId[];
 }
 
 /** How hard something hits the view: trauma for `shake`, world units for `kick`. */
@@ -66,6 +88,9 @@ export interface LocalCameraApi {
    * going on is picked up where it is.
    */
   show(camera: EntityId | readonly EntityId[] | null, blend?: Blend): void;
+  /** Override an authored subject, e.g. bind a presentation camera to a simulation body. */
+  bind3D(camera: EntityId, subject: Subject3D | null): void;
+  orbit(camera: EntityId, input: OrbitInput): void;
   /** Route pointer input to a single zero-based local player, or null for every player. */
   setSeat(camera: EntityId, seat: number | null): void;
   /** The sole camera selected with `show()`, or null when showing all or multiple cameras. */
@@ -135,7 +160,7 @@ export interface Pending {
   angleY: number;
 }
 
-const smoothstep = (t: number): number => t * t * (3 - 2 * t);
+export const smoothstep = (t: number): number => t * t * (3 - 2 * t);
 
 /** Peak of an impulse on a critically damped spring of this stiffness: 1/ω after the kick, e⁻¹ v/ω high. */
 export const KICK_STIFFNESS = 40;
@@ -143,6 +168,8 @@ export const KICK_STIFFNESS = 40;
 /** Per-camera presentation state maintained outside the simulation World. */
 export interface CameraLocalState {
   seat?: number;
+  subject?: Subject3D;
+  orbit?: PendingOrbit;
   target: EntityId | null;
   motion: CameraMotionOptions | undefined;
   insets: Insets | undefined;
@@ -151,15 +178,8 @@ export interface CameraLocalState {
   /** Where the target was in the last frame. */
   last: Vec2 | undefined;
   /** What this camera showed last frame, before shaking. */
-  shown: Pose | undefined;
-  blend:
-    | {
-        readonly from: Pose;
-        readonly seconds: number;
-        readonly ease: (t: number) => number;
-        t: number;
-      }
-    | undefined;
+  shown?: { pose: Pose; view: View2D };
+  blend?: Blend & { from?: CameraLocalState["shown"]; from3D?: View3D; t: number };
 }
 
 export class LocalChoice implements LocalCameraApi {
@@ -174,10 +194,14 @@ export class LocalChoice implements LocalCameraApi {
 
   private visuals: LocalChoice | undefined;
 
-  constructor(readonly platform?: PlatformApi) {}
+  constructor(
+    private readonly app: App,
+    readonly platform?: PlatformApi,
+    private readonly world = app.world,
+  ) {}
 
   get presentation(): LocalChoice {
-    return (this.visuals ??= new LocalChoice(this.platform));
+    return (this.visuals ??= new LocalChoice(this.app, this.platform, this.app.presentation));
   }
 
   get visualShake(): VisualShake | undefined {
@@ -230,6 +254,11 @@ export class LocalChoice implements LocalCameraApi {
     return state;
   }
 
+  forget(camera: EntityId): void {
+    this.perCamera.delete(camera);
+    this.pending.delete(camera);
+  }
+
   clearShown(): void {
     for (const state of this.perCamera.values()) state.shown = undefined;
   }
@@ -237,21 +266,39 @@ export class LocalChoice implements LocalCameraApi {
   resetTransient(): void {
     for (const state of this.perCamera.values()) {
       state.blend = undefined;
+      state.orbit = undefined;
+      state.shown = undefined;
       state.centre = undefined;
       state.last = undefined;
     }
     this.pending.clear();
   }
 
+  bind3D(camera: EntityId, subject: Subject3D | null): void {
+    const state = this.stateFor(camera);
+    if (state.subject?.world !== subject?.world || state.subject?.entity !== subject?.entity)
+      state.orbit = undefined;
+    state.subject = subject ?? undefined;
+  }
+
+  orbit(camera: EntityId, input: OrbitInput): void {
+    const state = this.stateFor(camera);
+    if (input.seat !== undefined && state.seat !== undefined && input.seat !== state.seat) return;
+    if (this.world.hasResource(SpatialCameras))
+      this.world.getResource(SpatialCameras).orbit(this.app, camera, state, input);
+  }
+
   setSeat(camera: EntityId, seat: number | null): void {
     if (seat !== null && (!Number.isInteger(seat) || seat < 0)) {
       throw new Error(`[camera] entity ${camera}: seat must be a nonnegative integer or null`);
     }
-    this.stateFor(camera).seat = seat ?? undefined;
+    const state = this.stateFor(camera);
+    if (state.seat !== (seat ?? undefined)) state.orbit = undefined;
+    state.seat = seat ?? undefined;
   }
 
   show(camera: EntityId | readonly EntityId[] | null, blend?: Blend): void {
-    if (blend && !(blend.seconds > 0)) {
+    if (blend && !(blend.seconds > 0 && Number.isFinite(blend.seconds))) {
       throw new Error(`[camera] a blend needs seconds > 0, got ${blend.seconds}`);
     }
     let next: readonly EntityId[] | null;
@@ -278,14 +325,8 @@ export class LocalChoice implements LocalCameraApi {
       }
     }
     this.shownCameras = next;
-    if (next !== null && next.length === 1 && blend && prevShown) {
-      this.stateFor(next[0]!).blend = {
-        from: prevShown,
-        seconds: blend.seconds,
-        ease: blend.ease ?? smoothstep,
-        t: 0,
-      };
-    }
+    if (next?.length === 1 && blend)
+      this.stateFor(next[0]!).blend = { ...blend, from: prevShown, t: 0 };
   }
 
   follow(target: EntityId | null, camera?: EntityId): void {

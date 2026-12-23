@@ -9,6 +9,62 @@ import {
 import { authoring as transform } from "@takten/transform/authoring";
 import { appendColliderVertex, authoring, colliderShapeFields } from "./authoring";
 
+function resolveDrive(links: Record<string, object>) {
+  const registry = new ComponentRegistry({ names: { physics: ["world"] } }).use(
+    transform,
+    authoring,
+  );
+  const file = "deck.scene";
+  const entities = {
+    deck: {
+      Transform2D: { x: 100 },
+      RigidBody2D: { type: "kinematic" },
+      Velocity2D: {},
+      KinematicDrive2D: { driver: "driver" },
+    },
+    independent: { Transform2D: {} },
+    ...links,
+  };
+  const doc = parseDocument(JSON.stringify({ entities }), file, registry);
+  return resolveDocument(new Map([[file, doc]]), registry, file).diagnostics;
+}
+
+const driveCycle = {
+  path: "/entities/deck/KinematicDrive2D/driver",
+  message: expect.stringMatching(/platform "deck".*driver "driver".*CopyTransform.*cycle/),
+};
+
+test("resolved platform drivers reject CopyTransform feedback through a parent and a relay", () => {
+  function resolve(parent: string) {
+    return resolveDrive({
+      marker: { parent, Transform2D: { x: 1 }, CopyTransform: { target: "relay" } },
+      relay: { Transform2D: {}, CopyTransform: { target: "pivot" } },
+      pivot: { Transform2D: {} },
+      driver: { parent: "pivot", Transform2D: {} },
+    });
+  }
+  expect(resolve("independent")).toEqual([]);
+  expect(resolve("deck")).toMatchObject([driveCycle]);
+});
+
+test("a world-space copy depends on the target's ancestors when relayed in local space", () => {
+  function resolve(parent: string, global: boolean) {
+    return resolveDrive({
+      anchor: { Transform2D: { x: 3 }, CopyTransform: { target: "marker", global } },
+      pivot: { parent, Transform2D: {} },
+      marker: {
+        parent: "pivot",
+        Transform2D: {},
+        CopyTransform: { target: "driver", global: false },
+      },
+      driver: { Transform2D: {} },
+    });
+  }
+  expect(resolve("independent", true)).toEqual([]);
+  expect(resolve("deck", false)).toEqual([]);
+  expect(resolve("deck", true)).toMatchObject([driveCycle]);
+});
+
 test("collider switches validate the target geometry using stored coordinates and scalar write permissions", () => {
   const registry = new ComponentRegistry({ names: { physics: ["world"] } }).use(
     transform,

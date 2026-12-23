@@ -179,7 +179,7 @@ function createGame() {
       .use(tilemapPlugin())
       .use(tilemapPhysics2dPlugin)
       .use(tilemapNavigationPlugin)
-      .use(perceptionPlugin)
+      .use(perceptionPlugin())
       .use(aiPlugin({ brains: [guard] }))
       .use(cameraPlugin)
       .use(tweenPlugin({ targets: [Transform2D, AudioSource2D, PointLight2D, Polygon2D] }))

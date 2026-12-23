@@ -43,7 +43,7 @@ import {
 const log = logger("platform");
 
 /** Shared C ABI version enforced by `openNativeBindings()` via `tn_abi_version()`. */
-export const TAKTEN_NATIVE_ABI_VERSION = 2;
+export const TAKTEN_NATIVE_ABI_VERSION = 3;
 
 export const NATIVE_EVENT = {
   Quit: 1,
@@ -74,7 +74,7 @@ export type NativePresentMode = keyof typeof NATIVE_PRESENT_MODE;
 export type NativeHostPtr = Pointer | number | bigint;
 
 /**
- * Shared C ABI v2 bindings exported by `libtakten_native.{dylib,so,dll}`.
+ * Shared C ABI v3 bindings exported by `libtakten_native.{dylib,so,dll}`.
  * Typed-array arguments map directly to caller-owned buffers with zero per-item copying.
  */
 export interface NativeHostBindings {
@@ -182,13 +182,10 @@ export interface NativeHostBindings {
     pitch: number,
     loop: boolean,
     fadeSec: number,
-  ): number;
-  audioSetVoiceBounds?(
-    host: NativeHostPtr,
-    voiceId: number,
+    fromSec: number,
     loopStartSec: number,
     endSec: number,
-  ): void;
+  ): number;
   audioSetVoice(
     host: NativeHostPtr,
     voiceId: number,
@@ -290,7 +287,7 @@ export function resolveNativeLibraryPath(override?: string): string {
 }
 
 /**
- * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v2.
+ * Opens `libtakten_native.{dylib,so,dll}` via `bun:ffi` using Shared C ABI v3.
  * Verifies `tn_abi_version()` on open so ABI mismatches fail explicitly.
  * Calling this is the sole place `bun:ffi` is invoked for the native host.
  */
@@ -419,12 +416,11 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         FFIType.f32,
         FFIType.u32,
         FFIType.f32,
+        FFIType.f32,
+        FFIType.f32,
+        FFIType.f32,
       ],
       returns: FFIType.i32,
-    },
-    tn_audio_set_voice_bounds: {
-      args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32],
-      returns: FFIType.void,
     },
     tn_audio_set_voice: {
       args: [FFIType.ptr, FFIType.u32, FFIType.f32, FFIType.f32, FFIType.f32, FFIType.f32],
@@ -619,7 +615,20 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
     audioSetBusParent: (host, busId, parentId) => {
       s.tn_audio_set_bus_parent(host as Pointer, busId >>> 0, parentId >>> 0);
     },
-    audioPlay: (host, voiceId, soundId, busId, volume, pan, pitch, loop, fadeSec) =>
+    audioPlay: (
+      host,
+      voiceId,
+      soundId,
+      busId,
+      volume,
+      pan,
+      pitch,
+      loop,
+      fadeSec,
+      fromSec,
+      loopStartSec,
+      endSec,
+    ) =>
       s.tn_audio_play(
         host as Pointer,
         voiceId >>> 0,
@@ -630,10 +639,10 @@ export function openNativeBindings(libPath?: string): NativeHostBindings {
         pitch,
         loop ? 1 : 0,
         fadeSec,
+        fromSec,
+        loopStartSec,
+        endSec,
       ),
-    audioSetVoiceBounds: (host, voiceId, loopStartSec, endSec) => {
-      s.tn_audio_set_voice_bounds(host as Pointer, voiceId >>> 0, loopStartSec, endSec);
-    },
     audioSetVoice: (host, voiceId, volume, pan, pitch, seconds) => {
       s.tn_audio_set_voice(host as Pointer, voiceId >>> 0, volume, pan, pitch, seconds);
     },
@@ -1547,7 +1556,7 @@ export function nativePlatform(
           getGamepads: () => snapshotNativeGamepads(decodeState.gamepads),
           getViewport: () => viewport,
           rumble() {
-            // Native host ABI v1 does not yet expose haptic rumble.
+            // Native host does not yet expose haptic rumble.
           },
           getKeyNames: Effect.fn("Platform.input.getKeyNames")(() => Effect.succeed(new Map())),
           capturePointer: Effect.fn("Platform.input.capturePointer")(() =>

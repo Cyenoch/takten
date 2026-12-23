@@ -208,7 +208,7 @@ export function deriveContentDataKinds(meta: ContentMeta): readonly DataKind[] {
               uses.push({
                 path: [rowId, col.name],
                 asset,
-                ...(col.assetKind === "prefab" && { projectRelative: true }),
+                ...(col.assetKind === "prefab" && { projectFile: "prefab" }),
               });
             }
           }

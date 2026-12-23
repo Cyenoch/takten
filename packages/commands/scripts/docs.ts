@@ -1,9 +1,9 @@
 /** Writes the documentation of the engine's components and commands; `--check` only says what is outdated. */
-import { ComponentRegistry, type Authoring } from "@takten/scene";
+import { ComponentRegistry } from "@takten/scene";
 
 import { outdatedDocs, describeComponents, renderDocs, writeDocs } from "../src/docs";
 import { builtinCommands } from "../src/index";
-import { sampleNames } from "./sampleNames";
+import { authoringEntries, sampleNames } from "./sampleNames";
 
 const REPO = new URL("../../../", import.meta.url).pathname;
 const PACKAGES = `${REPO}packages/`;
@@ -15,23 +15,27 @@ const scan = (...patterns: readonly string[]) =>
 const packages = await Promise.all(
   scan("*/src/authoring.ts", "features/*/src/authoring.ts").map(async (file) => {
     const folder = file.slice(0, file.indexOf("/src/"));
-    const { authoring } = (await import(PACKAGES + file)) as { authoring: Authoring };
+    const entries = await authoringEntries(PACKAGES + file);
     const { name } = (await Bun.file(`${PACKAGES}${folder}/package.json`).json()) as {
       name: string;
     };
     const sources = scan(`${folder}/src/**/*.ts`).filter((path) => !path.endsWith(".test.ts"));
-    return { name, authoring, sources };
+    return { name, sources, entries };
   }),
 );
 
-const names = sampleNames(packages);
+const entries = packages.flatMap((p) => p.entries);
+const names = sampleNames(entries);
 
 const pages = renderDocs({
   title: "Takten components and commands",
-  registry: new ComponentRegistry({ names }).use(...packages.map((p) => p.authoring)),
-  groups: packages.map(({ name, authoring }) => ({
+  registry: new ComponentRegistry({ names }).use(...entries),
+  groups: packages.map(({ name, entries }) => ({
     title: name,
-    components: [...authoring.relations, ...authoring.components].map(([def]) => def.name).sort(),
+    components: entries
+      .flatMap((a) => [...a.relations, ...a.components])
+      .map(([def]) => def.name)
+      .sort(),
   })),
   commands: [...builtinCommands].sort((a, b) => (a.name < b.name ? -1 : 1)),
   descriptions: await describeComponents(

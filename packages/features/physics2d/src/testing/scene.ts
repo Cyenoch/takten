@@ -53,21 +53,24 @@ export class Scene {
   readonly app: App;
   private readonly scope = Scope.makeUnsafe();
   log: Logged[] = [];
+  characterMotion: (app: App) => void = () => {};
   afterPhysics: (app: App) => void = () => {};
 
   constructor(
     backend: Physics2DBackend,
     settings?: Physics2DOptions["settings"],
     beforePhysics?: (app: App) => void,
+    options: Pick<Physics2DOptions, "motors" | "drives"> = {},
   ) {
     this.app = buildTestApp(
       createApp({ maxEntities: 512 })
         .use(transformPlugin)
-        .use(physics2dPlugin({ backend, settings }))
+        .use(physics2dPlugin({ backend, settings, ...options }))
         .use({
           name: "scene",
           build: (b) => {
             b.system("update", "scene.update", (app) => () => beforePhysics?.(app));
+            b.system("characterMotion", "scene.riders", (app) => () => this.characterMotion(app));
             b.system("postUpdate", "scene.afterPhysics", (app) => () => this.afterPhysics(app));
           },
         }),

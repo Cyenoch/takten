@@ -5,11 +5,17 @@
       "RigidBody3D": { "type": "fixed" },
       "Collider3D": { "hx": 4, "hy": 0.3, "hz": 2.6 }
     },
+    "ear": {
+      "parent": "courier",
+      "Transform3D": { "y": 0.6 },
+      "AudioListener3D": { "body": "courier" }
+    },
     "courier": {
       "Transform3D": { "x": -6.6, "y": 0.72, "z": 1.95 },
       "RigidBody3D": { "type": "kinematic" },
       "Collider3D": { "shape": "capsule", "radius": 0.34, "halfHeight": 0.36 },
       "CharacterController3D": { "skin": 0.015, "mass": 32, "snap": 0.14, "stepHeight": 0.12 },
+      "CharacterMotor3D": { "jumpSpeed": 6.9, "bufferSteps": 6, "verticalLaunch": true, "heading": 0.45 },
       "Delivery": {}
     },
     "crate": {
@@ -51,9 +57,10 @@
     "ramp": {
       "Transform3D": { "x": 0.5 },
       "RigidBody3D": { "type": "fixed" },
-      "Collider3D": { "shape": "heightfield", "geometry": "gangway" }
+      "Collider3D": { "shape": "trimesh", "geometry": "gangway" }
     },
     "lift": {
+      "AudioSource3D": { "sound": "lift.wav", "minDistance": 1, "maxDistance": 16, "volume": 0.42, "occludedGain": 0.25 },
       "Transform3D": { "x": 3.5, "y": 0.6 },
       "RigidBody3D": { "type": "kinematic" },
       "Collider3D": { "hx": 1.48, "hy": 0.2, "hz": 1.9 }
@@ -66,7 +73,7 @@
     "roof": {
       "Transform3D": { "x": 7.25, "y": 2 },
       "RigidBody3D": { "type": "fixed" },
-      "Collider3D": { "hx": 2.25, "hy": 2, "hz": 2.2 }
+      "Collider3D": { "hx": 2.25, "hy": 2, "hz": 2.2, "filter": "harbor patrol" }
     },
     "beacon": {
       "Transform3D": { "x": 11.4, "y": 5.7 },

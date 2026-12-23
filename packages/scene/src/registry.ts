@@ -53,6 +53,7 @@ export type ScalarFieldType =
       readonly names?: string;
       /** True when backed by an ECS `enumField` whose runtime storage accepts symbol strings directly. */
       readonly symbols?: true;
+      readonly deferred?: true;
     }
   /** A mask: documents store names separated by spaces, sorted; the component stores their bits. */
   | {
@@ -152,6 +153,8 @@ interface CommonHints {
   readonly names?: string;
   readonly bits?: true;
   readonly enum?: Readonly<Record<string, number>>;
+  /** Resolve project catalog entries after the document and its companion data are loaded. */
+  readonly deferred?: true;
   /** Names of the values of `enum` or `names`. Values that mean the same everywhere, like `none`, have one already. */
   readonly enumTitles?: Readonly<Record<string, TitleHint>>;
   /**
@@ -521,7 +524,12 @@ function scalarType(
     if (name === undefined) {
       throw new Error(`[scene] ${where}: no enum name stands for the default value ${stored}`);
     }
-    return { kind: "enum", default: name, values: hints.enum };
+    return {
+      kind: "enum",
+      default: name,
+      values: hints.enum,
+      ...(hints.deferred && { deferred: true }),
+    };
   }
   if (hints.color !== undefined) {
     const alpha = hints.color === "alpha";
@@ -580,7 +588,7 @@ export interface RegistryOptions {
 /** Which components and relations may appear in documents, how their fields are written there, and the presets. */
 export class ComponentRegistry {
   private readonly resolvedChecks: NonNullable<Authoring["validateResolved"]>[] = [];
-  private geometry: Authoring["geometry3D"];
+  private geometry: Authoring | undefined;
   private spatialSpawn: Authoring["validateSpatialSpawn"];
 
   get validateSpatialSpawn(): Authoring["validateSpatialSpawn"] {
@@ -588,7 +596,37 @@ export class ComponentRegistry {
   }
 
   get geometry3D(): Authoring["geometry3D"] {
-    return this.geometry;
+    return this.geometry?.geometry3D;
+  }
+
+  /** Fork the editor registry for a placement revision. Keep all other project registrations. */
+  withGeometry3D(authoring: Authoring): ComponentRegistry {
+    if (!this.geometry || !authoring.geometry3D)
+      throw new Error("[scene] missing geometry catalog");
+    const next = new ComponentRegistry({ names: this.nameLists });
+    next.geometry = authoring;
+    next.spatialSpawn = authoring.validateSpatialSpawn;
+    for (const check of this.resolvedChecks) {
+      if (check !== this.geometry.validateResolved) next.resolvedChecks.push(check);
+      else if (authoring.validateResolved) next.resolvedChecks.push(authoring.validateResolved);
+    }
+    for (const [name, type] of this.types) next.types.set(name, type);
+    for (const [name, entry] of this.entries) next.entries.set(name, entry);
+    for (const name of this.internal) next.internal.add(name);
+    for (const [name, preset] of this.presetTypes) next.presetTypes.set(name, preset);
+    for (const [name, group] of this.groups) next.groups.set(name, group);
+    for (const [def, entry] of authoring.components) {
+      const catalogFields = Object.entries(entry?.fields ?? {}).filter(
+        ([, field]) => field?.deferred,
+      );
+      if (!catalogFields.length) continue;
+      const existing = this.entries.get(def.name);
+      const fields = { ...existing?.fields };
+      for (const [key, field] of catalogFields) fields[key] = { ...fields[key], enum: field!.enum };
+      next.entries.delete(def.name);
+      next.registerComponent(def, { ...existing, fields }, authoring.source ?? "project");
+    }
+    return next;
   }
 
   /** @internal Run cross-entity checks against the final prefab occurrences. */
@@ -622,7 +660,8 @@ export class ComponentRegistry {
 
   /** Registers packages, in any order: presets are checked after all components are there. */
   use(...packages: readonly Authoring[]): this {
-    for (const { validateResolved, validateSpatialSpawn, geometry3D } of packages) {
+    for (const authoring of packages) {
+      const { validateResolved, validateSpatialSpawn, geometry3D } = authoring;
       if (validateResolved) this.resolvedChecks.push(validateResolved);
       if (validateSpatialSpawn) {
         if (this.spatialSpawn) throw new Error("[scene] duplicate spatial spawn validator");
@@ -630,7 +669,7 @@ export class ComponentRegistry {
       }
       if (geometry3D) {
         if (this.geometry) throw new Error("[scene] duplicate collision geometry catalog");
-        this.geometry = geometry3D;
+        this.geometry = authoring;
       }
     }
     for (const { internal } of packages) {
@@ -885,7 +924,7 @@ function checkScalar(type: ScalarFieldType, value: unknown): string | null {
       if (type.names !== undefined) {
         return typeof value === "string" && value !== "" ? null : `expected a ${type.names} name`;
       }
-      return typeof value === "string" && Object.hasOwn(type.values, value)
+      return typeof value === "string" && (type.deferred || Object.hasOwn(type.values, value))
         ? null
         : `expected one of ${sortedKeys(type.values)
             .map((name) => name || '""')

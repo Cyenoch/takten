@@ -49,12 +49,45 @@ Units are world units (pixels), seconds and radians, y down.
 ## Bodies and shapes
 
 - A collider belongs to the nearest `RigidBody2D`, on its own entity or a `ChildOf` ancestor. So a body gets several shapes from child entities: `attachColliders(world, body, [circle(8), box(4, 20)])`. Events and hits name the collider and its body.
-- Move a kinematic platform by its `Velocity2D`. One that is moved by writing its `Transform2D` (tween, path, animation) carries characters, but not dynamic bodies: for them it has no velocity.
+- For a moving platform, choose direct placement, prescribed velocity or a simulation target as described below.
 - A body below another body moves on its own, not with its parent. A scale moves child shapes, it never changes their size. Do not turn a child below a parent whose `scaleX` and `scaleY` differ: physics has no skew, so its shapes are not where it is drawn.
 - `Inherit2D` works on a body and on everything above it. Between a body and its colliders or joints it is an error: their place in the body is fixed.
 - Level geometry: `chain(points, { closed })` makes lines that are solid on the right-hand side of the direction of travel, which is how `gridOutlines` from `@takten/math` winds them. Bodies and characters do not catch on their joints. `segment` is solid from both sides. Chains are for static and kinematic bodies.
 - Concave shapes: `convexPieces(outline, holes)` cuts them into convex polygons for `attachColliders`.
 - `SurfaceVelocity2D` on a collider makes it a conveyor belt.
+
+## Moving platforms
+
+Choose one owner for a kinematic deck.
+
+| Owner                                      | What happens on the next step                                                                                                     |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| Write the unbound deck's `Transform2D`     | Places it immediately. A grounded controller corrects for the shift. A resting crate sees zero surface speed.                     |
+| Write the unbound deck's `Velocity2D`      | Physics integrates the velocity. Friction can move a crate and a controller predicts the motion at its feet.                      |
+| Bind `KinematicDrive2D` on Box2D or Rapier | The binding owns both fields. Each fixed step converts a separate driver's target to velocity for the same controller and solver. |
+
+Enable pose targets with `physics2dPlugin({ backend, drives: {} })`. This reserves space for 128 drives by default. Set `capacity.drives` to size the pool. Omit `drives` to skip the pool and sampling system.
+
+Give the deck a root-level `Transform2D`, a kinematic `RigidBody2D`, a zero `Velocity2D` and a collider. Keep the deck, driver and driver ancestors at unit scale. A driver and its ancestors must be free of rigid bodies. The editor and runtime reject `CopyTransform` chains that feed the deck's motion back into its driver or an ancestor of the driver.
+
+```ts
+const driver = world.spawn();
+addTransform(world, driver, { x: -120, y: -64 });
+world.add(deck, KinematicDrive2D, { driver }); // First step places the deck.
+
+// In a later update, request the next pose.
+world.set(driver, Transform2D, { x: -119 });
+```
+
+For a path or clip, install the corresponding plugin and pass its sampler in
+`physics2dPlugin({ backend, drives: { path: pathDrive2D, clip: clipDrive2D } })`.
+Use `DriveSource2D.Path` with `PathFollow` from `@takten/path`, or `DriveSource2D.Clip` with `AnimationPlayer` and `RootMotion2D` from `@takten/animation`. Import `clipDrive2D` from `@takten/animation/physics`. The driver's world pose establishes the clip origin. Later steps turn the extracted root delta by the last solved orientation. Put visual tracks on separate parts.
+
+The fixed order is `update` → `kinematicDrive` → `characterMotion` → `physics`. Call `moveAndSlide` once in `characterMotion` for a low-level rider. A waiting path or frozen clip contributes zero velocity. The shortest turn uses −π for a half turn. Box2D rejects travel over 400 metres per second or π/4 radians per step.
+
+Set `place: true` on the binding to teleport on the next sample. First binding, reassignment and an open path wrap also place the deck and clear old support and interpolation. Closed seams stay continuous. After a physics pause, absolute targets resume by placement and clips use only the current delta. Losing a driver or removing the binding clears its velocity. Reusing an entity slot requires an explicit assignment of the new ID.
+
+Inspect `phase`, `sampleStep` and `targetX/Y/Rotation` against `solvedStep` and `solvedX/Y/Rotation` after physics. The [shuttle example](../../../examples/shuttle/README.md) runs both sources together.
 
 ## Static ground
 
@@ -120,6 +153,27 @@ A joint is an entity with `Joint2D`, made by `addJoint`. Kinds: distance (rod, r
 Kinematic `RigidBody2D`, `Velocity2D` left at 0, `CharacterController2D`. Set its `vx`, `vy` and call `moveAndSlide(app, entity)` each step before `physics`. The character moves along with the ground it stands on, whether that is moved by its velocity or its transform, and takes its velocity along as `platformLeave` says. With `pushForce` it pushes dynamic bodies; it has to exceed their friction with the floor.
 
 For 2.5D top-down views, `moveAndSlide(app, entity, { yRatio })` squashes a circle collider along world `y` into an exact foot ellipse (`footEllipse(radius, yRatio)`, shifted by `footOffset(radius, yRatio)` so the bottom edge stays at `y + radius`). Crowds that only slide against walls and static ground without rigid-body state call `physics.slide(shape, x, y, dx, dy, filter)` inside `physics.batch(() => ...)`.
+
+### Optional motor
+
+Set `motors: true` on `physics2dPlugin` and add `CharacterMotor2D` alongside the controller. Each attachment and claim gets a fresh generation from the World's rollback state. The default owner is 1. In update, submit once while your system owns the motor.
+
+```ts
+const { owner, generation } = world.get(actor, CharacterMotor2D);
+if (owner === CharacterMotor2D.schema.owner.defaultValue) {
+  driveMotor2D(world, actor, generation, { x: 120, y: 0, jump: held });
+}
+```
+
+For an action that finishes later, keep the generation returned by `claimMotor2D(world, actor, owner)` with that action. Use it for both drive and release. Both return false for revoked generations and removed motors.
+
+Add independent travel with `displaceMotor2D(world, actor, { x: 4, y: 0 })`. The motor calls the slide solver in `characterMotion`. Each entity can slide once per step. The internal `CharacterSlide2D` component records the step and writer in the snapshot. Restoring after a direct `moveAndSlide` or replacing the controller still rejects a second solve that step. Destroying the entity releases its record. Keep `Velocity2D.vx` and `vy` at zero through physics integration, including while the motor is frozen.
+
+On resume, the rider sweeps the accumulated platform displacement as carry. Takeoff inherits the current support point and belt velocities according to `platformLeave`. A transform change contributes velocity only between consecutive solves.
+
+Distances use project units, speeds use units/s and acceleration uses units/s². Zero acceleration or braking gives immediate response. A zero up vector accepts both axes and ignores gravity. Otherwise the motor projects steering onto the tangent and gravity from `gravityOn` onto the up axis. The controller’s `platformLeave` policy determines how much platform velocity the character inherits. Its tangential part persists independently of steering until a blocking wall or landing. A press starts at age zero and remains eligible through `bufferSteps`. Consume the input press on handoff, or set the motor buffer to zero when the input reader already buffers it. The first unsupported decision is grace step one. Paused and frozen steps preserve the window. Drop-through clears it. Positive `releaseSpeed` caps a released jump. For overhead lips set `cornerLimit`, `cornerIncrement` and `cornerAttempts` (up to 64 distances). Both legs of each candidate sweep must clear.
+
+Read the controller for support and contact flags. The motor reports requested and achieved travel, requested carry, actual carry including the measured belt share, and separate recovery and corner correction. `relativeVx` and `relativeVy` subtract actual carry and correction from achieved travel before dividing by the fixed interval. `gait` is the magnitude along the walking plane. Each result belongs to `step` and restores with the controller.
 
 ## Queries
 

@@ -25,7 +25,7 @@ function setup() {
     createApp({ rollback: true })
       .use(transformPlugin)
       .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 0 } }))
-      .use(perceptionPlugin),
+      .use(perceptionPlugin()),
   );
   const { world } = app;
   const spawn = (x: number, y: number, layer: number, radius = 5): EntityId => {
@@ -89,6 +89,30 @@ test("a noise within its radius gives a position, and the one who made it does n
   expect(senses().known).toBe(false);
   noisy(80, thief);
   expect(senses()).toMatchObject({ known: true, visible: false, target: thief, lastX: -50 });
+});
+
+test("unbudgeted hearing wakes a guard only on acquiring memory", () => {
+  const app = buildTestApp(
+    createApp()
+      .use(transformPlugin)
+      .use(physics2dPlugin({ backend: box2dForTests(), settings: { gravityY: 0 } }))
+      .use(perceptionPlugin())
+      .use(assetsPlugin)
+      .use(aiPlugin({ brains: [] })),
+  );
+  const { world } = app;
+  const guard = world.spawn();
+  addTransform(world, guard, {});
+  world.add(guard, Senses, { sightRange: 0 });
+  world.add(guard, AiAgent, { every: 60 });
+  const a = world.spawn(),
+    b = world.spawn();
+  app.schedule.addSystem("update", "bell", () => makeNoise(world, 1, 0, 4, app.stepIndex ? b : a));
+  app.step();
+  expect(world.getField(guard, AiAgent, "wake")).toBe(true);
+  app.step();
+  expect(world.get(guard, Senses)).toMatchObject({ known: true, target: b, lastStep: 1 });
+  expect(world.getField(guard, AiAgent, "wake")).toBe(false);
 });
 
 test("a utility node does what scores highest and sticks to it within its momentum", () => {

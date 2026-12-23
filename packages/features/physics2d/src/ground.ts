@@ -1,14 +1,17 @@
 import { type ComponentSnapshot, type EntityId, type World } from "@takten/ecs";
+import { Time, type App } from "@takten/core";
 import { detCos, detSin, type Vec2 } from "@takten/math";
 
 import {
   BodyType,
+  Physics2DSettings,
   RigidBody2D,
   SurfaceVelocity2D,
   Velocity2D,
   type CharacterController2D,
 } from "./components";
 import type { CastHit2D } from "./contract";
+import { KinematicDrive2D } from "./drive";
 import { bodyOf, frame, type Frame2D, type Frames } from "./hierarchy";
 
 type Controller = ComponentSnapshot<(typeof CharacterController2D)["schema"]>;
@@ -33,19 +36,21 @@ function shift(from: Readonly<Frame2D>, to: Readonly<Frame2D>, p: Readonly<Vec2>
  */
 export class Ground {
   private readonly world: World;
+  private readonly drivesEnabled: boolean;
   private readonly frames: Frames;
   private readonly now = frame();
   private readonly next = frame();
 
-  constructor(world: World, frames: Frames) {
-    this.world = world;
+  constructor(app: App, frames: Frames) {
+    this.world = app.world;
+    this.drivesEnabled = app.components.has(KinematicDrive2D.name);
     this.frames = frames;
   }
 
   /** How far the ground of the previous call is from where it was expected, at `p`. */
-  correction(c: Readonly<Controller>, p: Readonly<Vec2>): Vec2 {
+  correction(c: Readonly<Controller>, p: Readonly<Vec2>): Vec2 | null {
     const { next, now, world } = this;
-    if (!world.isAlive(c.ground)) return { x: 0, y: 0 };
+    if (!c.grounded || !world.isAlive(c.ground)) return null;
     next.x = c.groundX;
     next.y = c.groundY;
     next.rotation = c.groundRotation;
@@ -110,6 +115,16 @@ export class Ground {
 
   private isMoving(body: EntityId): boolean {
     const { world } = this;
+    if (this.drivesEnabled && world.has(body, KinematicDrive2D)) {
+      if (world.resource(Physics2DSettings).paused) return false;
+      const drive = world.get(body, KinematicDrive2D);
+      const { step } = world.resource(Time);
+      if (drive.sampleStep !== step || drive.solvedStep === step) {
+        throw new Error(
+          `[physics2d] moveAndSlide on platform ${body} must run in characterMotion after kinematicDrive and before physics`,
+        );
+      }
+    }
     return (
       world.has(body, RigidBody2D) && world.getField(body, RigidBody2D, "type") !== BodyType.Static
     );

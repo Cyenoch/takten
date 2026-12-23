@@ -97,7 +97,9 @@ export function summaryOf(result: Record<string, unknown>) {
   });
 }
 export type Row = { id: string } & Record<string, unknown>;
-type Query = Args<"voxel.inspect" | "motion.inspect">;
+type Query = Args<"voxel.inspect" | "motion.inspect" | "collision.inspect"> & {
+  fields?: readonly string[];
+};
 export function continuation(identity: ProjectIdentity, filters: unknown, cursor?: string) {
   const key = commandsFingerprint([
     { name: "models", input: [identity.source, identity.revision, filters] },

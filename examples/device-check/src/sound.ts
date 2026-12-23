@@ -71,10 +71,19 @@ async function decode(
   return { buffer, milliseconds: clock.now() - start };
 }
 
+function outputOf(mixer: AudioMixer["Service"]): string {
+  const { path, pan, rate, recovery } = mixer.output;
+  return `${path}, ${pan}, ${rate ? "variable" : "fixed"} rate, ${recovery}`;
+}
+
 async function checkNodes({ app, platform }: Bench): Promise<Result[]> {
   const mixer = app.get(AudioMixer);
   const supported = FEATURES.map((name) => `${name} ${mixer.supports(name) ? "yes" : "no"}`);
-  const features: Result = { state: "INFO", name: "mixer", text: supported.join(", ") };
+  const features: Result = {
+    state: "INFO",
+    name: "mixer",
+    text: [outputOf(mixer), ...supported].join(", "),
+  };
   const context = platform.getAudioContext();
   if (!context) {
     const text = "the host has no usable one, so effects are streamed";
@@ -304,20 +313,53 @@ async function askSections({ app, platform, person }: Bench): Promise<Result> {
   };
 }
 
+async function askStereo({ app, person }: Bench): Promise<Result> {
+  const mixer = app.get(AudioMixer);
+  const display = app.get(Display);
+  const assets = app.get(Assets);
+  const hit = assets.asset("sound", HIT);
+  await within(HOST_LIMIT, display.run(assets.whenLoaded([hit])));
+  for (const x of [-100, 100]) {
+    mixer.setListenerPoses([{ seat: 0, x: 0, y: 0, panDistance: 100 }]);
+    mixer.playAt(hit, { x, y: 0 });
+    await display.record(0.5);
+  }
+  const choices = ["Left then right", "Both centered", "Other or silent"];
+  const heard = await person.ask("Where did the two taps come from?", choices);
+  return {
+    state: "INFO",
+    name: "positioned taps",
+    text: `${outputOf(mixer)}, ${choices[heard]}`,
+  };
+}
+
 async function askBackground({ app, platform, person }: Bench): Promise<Result[]> {
   const mixer = app.get(AudioMixer);
   const display = app.get(Display);
   const assets = app.get(Assets);
   const [loop, hit] = [assets.asset("sound", LOOP), assets.asset("sound", HIT)];
   await within(HOST_LIMIT, display.run(assets.whenLoaded([loop, hit])));
-  await within(HOST_LIMIT, mixer.playMusic(LOOP, { crossfade: 0, volume: 0.6 }));
+  await within(HOST_LIMIT, mixer.playMusic("section-a.wav", { crossfade: 0, volume: 0.6 }));
   const voice = mixer.play(loop, { loop: true, pitch: 1.5, volume: 0.6 });
-  const before = platform.getAudioContext();
+  const before = outputOf(mixer);
+  const askSounds = async (when: string) => {
+    const layers = await person.ask(`Which sounds did you hear ${when}?`, [
+      "Beat and hum",
+      "Beat only",
+      "Hum only",
+      "Neither",
+    ]);
+    const tap = await person.ask(`Did you also hear a single extra tap ${when}?`, ["Yes", "No"]);
+    return [layers === 0 || layers === 1, layers === 0 || layers === 2, tap === 0];
+  };
   const steps = { hidden: 0, shown: 0 };
+  const interruptions = { began: 0, ended: 0 };
   let hiddenAt = 0;
   let away = 0;
   const { promise: back, resolve: returned } = deferred<void>();
   const stops = [
+    platform.audioInterruption.onBegin(() => interruptions.began++),
+    platform.audioInterruption.onEnd(() => interruptions.ended++),
     platform.lifecycle.onHide(() => {
       hiddenAt = platform.clock.now();
       steps.hidden = app.stepIndex;
@@ -328,57 +370,60 @@ async function askBackground({ app, platform, person }: Bench): Promise<Result[]
       returned();
     }),
   ];
-  await person.ask(
-    "Return to the home screen, wait 5 seconds, then come back here. Do not tap the screen right after returning",
-    ["Skip"],
-    {
-      done: back.then(() => "back"),
-    },
-  );
-  for (const stop of stops) stop();
-  if (away === 0) {
+  try {
+    await person.ask(
+      "Listen for a beat and a steady hum. Return to the home screen for 5 seconds. Come back and wait for one extra tap before touching the screen.",
+      ["Skip"],
+      {
+        done: back.then(() => "back"),
+      },
+    );
+    if (away === 0) {
+      return [{ state: "SKIP", name: "background", text: "the page was never in the background" }];
+    }
+    const stepsBack = app.stepIndex;
+    await display.record(1);
+    const ran = app.stepIndex - stepsBack;
+    const after = outputOf(mixer);
+    const listen = async (when: string) => {
+      await display.record(0.25);
+      mixer.play(hit);
+      await display.record(0.5);
+      return askSounds(when);
+    };
+    const heard = await listen("before touching the screen");
+    const unlocked = heard.every(Boolean) ? undefined : await listen("after answering");
+    const sounds = ["music beat", "looping hum", "single tap"].map((sound, index): Result => ({
+      name: `background, ${sound}`,
+      state: heard[index] ? "PASS" : "FAIL",
+      text: [
+        heard[index] ? "heard on return" : "missing on return",
+        ...(unlocked ? [unlocked[index] ? "heard after touch" : "missing after touch"] : []),
+      ].join(", "),
+    }));
+    return [
+      {
+        state: steps.shown - steps.hidden <= 5 && ran <= 90 ? "PASS" : "FAIL",
+        name: "background, game",
+        text: `away ${away.toFixed(1)} s, ${steps.shown - steps.hidden} steps meanwhile, ${ran} in the second after`,
+      },
+      {
+        state: "INFO",
+        name: "background, output",
+        text: before === after ? after : `${before} → ${after}`,
+      },
+      ...sounds,
+      {
+        state: "INFO",
+        name: "audio interruption events",
+        text: `${interruptions.began} began, ${interruptions.ended} ended, ${platform.audioInterruption.interrupted ? "still interrupted" : "inactive"}`,
+      },
+    ];
+  } finally {
+    for (const stop of stops) stop();
     mixer.stop(voice);
     mixer.stopMusic(0);
-    return [{ state: "SKIP", name: "background", text: "the page was never in the background" }];
   }
-  const after = platform.getAudioContext();
-  const onShow = after?.state ?? "none";
-  const time = after?.currentTime ?? 0;
-  const stepsBack = app.stepIndex;
-  await display.record(1);
-  const ran = app.stepIndex - stepsBack;
-  const moves = after !== undefined && after.currentTime > time;
-  mixer.play(hit);
-  const heard = await person.ask("Did you hear the continuous sound and one tap?", [
-    "Heard both",
-    "Only part",
-    "No sound",
-  ]);
-  let afterTap = 0;
-  if (heard !== 0) {
-    mixer.play(hit);
-    afterTap = await person.ask("Just tapped again. What about now?", [
-      "Heard both",
-      "Only part",
-      "No sound",
-    ]);
-  }
-  mixer.stop(voice);
-  mixer.stopMusic(0);
-  const answers = ["all heard", "part heard", "silent"];
-  const context = after === before ? "the same context" : "a new context";
-  return [
-    {
-      state: steps.shown - steps.hidden <= 5 && ran <= 90 ? "PASS" : "FAIL",
-      name: "background, game",
-      text: `away ${away.toFixed(1)} s, ${steps.shown - steps.hidden} steps meanwhile, ${ran} in the second after`,
-    },
-    {
-      state: heard === 0 ? "PASS" : "FAIL",
-      name: "background, sound",
-      text: `${answers[heard]}${heard === 0 ? "" : `, after a tap ${answers[afterTap]}`}; ${context}, ${onShow}, its clock ${moves ? "moves" : "stands still"}`,
-    },
-  ];
 }
 
 async function askReverb({ app, platform, person }: Bench): Promise<Result> {
@@ -435,6 +480,7 @@ export const soundChecks = (
   ],
   asking: [
     ["sound after a tap", () => askLatency(bench)],
+    ["positioned taps", () => askStereo(bench)],
     ["change of a section", () => askSections(bench)],
     ["reverb", () => askReverb(bench)],
     ["background", () => askBackground(bench)],

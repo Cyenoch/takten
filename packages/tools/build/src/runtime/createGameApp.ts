@@ -31,8 +31,11 @@ import { loadFiles } from "./loadFiles";
 import { runtimeDefaults } from "./runtimeDefaults";
 import { notLoaded, withSceneData, type ScenesInSubpackages } from "./sceneData";
 
-/** How the tools start a game. Empty for players. */
+/** Launch selection and maps from the same compiled document snapshot. */
 export interface GameStart {
+  readonly navigation3D?: Readonly<
+    Record<string, import("@takten/navigation/spatial/map").NavigationAsset3D>
+  >;
   /**
    * Begin to play in this scene at once, without a title before it: somebody pressed play in it or named it, also if the
    * game starts in it anyway. It is entered already.
@@ -59,7 +62,7 @@ export interface NamedAsset {
   readonly path: string;
 }
 
-export interface GameAppOptions {
+export interface GameAppOptions extends Pick<GameStart, "navigation3D"> {
   readonly app: AppOptions;
   readonly validateBuilder?: (builder: AnyAppBuilder) => void;
   /** Added after the game's own, e.g. a recorder. */
@@ -99,6 +102,7 @@ export interface GameAppOptions {
 /** What every way to start a game gets from the build. */
 export type StartOptions = Pick<
   GameAppOptions,
+  | "navigation3D"
   | "validateBuilder"
   | "documents"
   | "startScene"
@@ -109,6 +113,7 @@ export type StartOptions = Pick<
   | "tablesData"
   | "i18nSourceCatalog"
 > & {
+  readonly inspectNavigation3d?: typeof import("./inspectNavigation3d").inspectNavigation3d;
   readonly modelLayers?: {
     readonly sample: typeof import("@takten/animation/debug").inspectModelLayers;
     readonly files: readonly string[];
@@ -164,6 +169,7 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
   game: GameModule,
   {
     app: options,
+    navigation3D,
     validateBuilder,
     plugins = [],
     documents,
@@ -218,7 +224,10 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
   return yield* Effect.gen(function* () {
     const { defaultPlugins, saves } = runtimeDefaults(options.defaultPlugins, tablesData);
     const configureOptions: AppOptions = { ...options, defaultPlugins };
-    const builder = yield* game.configure(configureOptions, start);
+    const builder = yield* game.configure(
+      configureOptions,
+      navigation3D ? { ...start, navigation3D } : start,
+    );
     // A game with systems in the phase `first` adds it before them, and then this does nothing.
     builder.use(scenesPlugin);
     // Fallback for `configure()` implementations that omit forwarding `options` to `createApp(options)`.

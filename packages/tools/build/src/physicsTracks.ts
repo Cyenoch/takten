@@ -15,6 +15,7 @@ export function validatePhysicsTracks(
   const issues: DocumentIssue[] = [];
   const parts = new Map<string, Map<string, ResolvedEntity>>();
   const players = new Map<string, Set<string>>();
+  const platforms = new Map<string, string>();
   const pending: [string, string][] = [];
   function enqueue(root: string, asset: unknown) {
     const known = players.get(root)!;
@@ -23,6 +24,15 @@ export function validatePhysicsTracks(
     pending.push([root, asset]);
   }
   for (const { id, components } of entities.values()) {
+    const drive = components.KinematicDrive2D;
+    if (drive && typeof drive.driver === "string") {
+      platforms.set(id, id);
+      let driver = entities.get(drive.driver);
+      while (driver) {
+        platforms.set(driver.id, id);
+        driver = driver.parent ? entities.get(driver.parent) : undefined;
+      }
+    }
     const player = components.AnimationPlayer;
     const machine = components.AnimationStateMachine;
     if (!player && !machine) continue;
@@ -50,10 +60,33 @@ export function validatePhysicsTracks(
       continue;
     }
     if (data?.kind !== "clip") continue;
+    const actor = entities.get(root)!.components;
+    const part = actor.RootMotion2D?.part ?? "";
+    const platform = platforms.get(root);
+    const drive = platform && entities.get(platform)!.components.KinematicDrive2D;
+    const extracts = drive && drive.driver === root && drive.source === "clip";
+    let extracted = false;
     for (const path of Object.keys(data.tracks ?? {})) {
       const track = parseTrackPath(path)!;
+      if (
+        extracts &&
+        track.part === part &&
+        track.component === "Transform2D" &&
+        ["x", "y", "rotation"].includes(track.field)
+      ) {
+        extracted = true;
+        continue;
+      }
       const target = track.part ? parts.get(root)?.get(track.part) : entities.get(root);
       if (!target) continue;
+      const deck = platforms.get(target.id);
+      if (deck && ["Transform2D", "Velocity2D", "PathFollow"].includes(track.component)) {
+        issues.push({
+          file: folder + asset,
+          path: jsonPointer(["tracks", path]),
+          message: `${file} platform "${deck}": ${asset} ${path} conflicts with KinematicDrive2D on "${target.id}"`,
+        });
+      }
       const body = target.components.RigidBody3D;
       const dynamic =
         track.component === "Transform3D" && body && (body.type ?? "dynamic") === "dynamic";
@@ -65,6 +98,12 @@ export function validatePhysicsTracks(
         });
       }
     }
+    if (extracts && actor.AnimationPlayer?.clip === asset && !extracted)
+      issues.push({
+        file: folder + asset,
+        path: "/tracks",
+        message: `${file} platform "${platform}", driver "${root}": ${asset} needs a simulation root Transform2D track`,
+      });
     for (const { part, keys } of Object.values(data.clips ?? {})) {
       const target = parts.get(root)?.get(part);
       if (target?.components.AnimationPlayer) {

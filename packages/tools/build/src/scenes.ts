@@ -2,13 +2,13 @@ import { realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import { sceneAssets } from "@takten/scene/runtime";
 import { indexMotions } from "./modelSources";
-import { DocumentError, loadDocuments } from "@takten/scene";
+import { DocumentError, documentKind, loadDocuments } from "@takten/scene";
 import { configFile, platformOf, problemFile, type Project, type Target } from "@takten/tools-host";
 
 import { scanAssets, subpackageOf, type AssetsService, type ConvertedAsset } from "./assets";
 import { loadAuthoring } from "./authoring";
-import { resolveAssetsForTarget, overrideExcludedDirs, isInsideAnyDir } from "./overrides";
-import { listProjectFiles } from "./projectFiles";
+import { resolveAssetsForTarget, listDocumentInputs } from "./overrides";
+import { isProjectInput } from "./projectFiles";
 import {
   compileDocuments,
   compileSceneData,
@@ -28,10 +28,13 @@ export async function compileServerDocuments(
   project: Project,
   modules: ReadonlyMap<string, string>,
 ) {
-  const paths = listProjectFiles(project.root, /\.(?:scene|prefab)$/);
-  const { registry } = await loadAuthoring(project, modules);
+  const paths = listDocumentInputs(project, /\.(?:scene|prefab)$/);
+  const { registry, navigation3D: recipes = [] } = await loadAuthoring(project, modules);
   const { documents } = await loadDocuments(filesIn(project, project.root, paths), registry, paths);
-  return compileSceneData(documents, registry);
+  const navigation3D = recipes.length
+    ? (await import("./navigation3d")).bakeDocumentMaps3D(recipes, documents, registry)
+    : undefined;
+  return { ...compileSceneData(documents, registry), ...(navigation3D && { navigation3D }) };
 }
 
 /** Compiles all scenes, prefabs, animations, and managed data files as they are on disk now. */
@@ -41,11 +44,9 @@ export async function compileScenes(
   target: Target | "dev",
   extraContent: ExtraRunContent = {},
   modules?: ReadonlyMap<string, string>,
+  recordBakeInput?: (file: string, bytes: Uint8Array) => void,
 ): Promise<CompiledDocuments & { readonly authoringSources: readonly string[] }> {
-  const overrideDirs = overrideExcludedDirs(project);
-  const paths = listProjectFiles(project.root).filter(
-    (path) => !isInsideAnyDir(join(project.root, path), overrideDirs),
-  );
+  const paths = listDocumentInputs(project);
   const { startScene } = project.config;
   if (typeof startScene === "string" && !paths.includes(startScene)) {
     throw new Error(
@@ -61,7 +62,16 @@ export async function compileScenes(
   const readText = (file: string) => {
     let text = texts.get(file);
     if (!text) {
-      text = Bun.file(file).text();
+      if (recordBakeInput && documentKind(file)) {
+        text = Bun.file(file)
+          .bytes()
+          .then((bytes) => {
+            recordBakeInput(problemFile(project, file), bytes);
+            return new TextDecoder().decode(bytes);
+          });
+      } else {
+        text = Bun.file(file).text();
+      }
       texts.set(file, text);
     }
     return text;
@@ -162,6 +172,12 @@ export async function compileScenes(
   const root = realpathSync(project.root);
   const authoringSources = authoring.sources
     .map((path) => relative(root, path).replaceAll("\\", "/"))
-    .filter((path) => path.startsWith("src/"));
+    .filter(isProjectInput);
+  if (recordBakeInput && (authoring.navigation3D?.length || modules?.has("collision"))) {
+    for (const file of authoringSources) {
+      const bytes = authoring.files.get(join(root, file));
+      if (bytes) recordBakeInput(file, bytes);
+    }
+  }
   return { ...documents, authoringSources };
 }
