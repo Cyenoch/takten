@@ -1032,9 +1032,26 @@ const publishDeclaredOutputs = Effect.fnUntraced(function* (options: {
       }
     }
   }
+  // Hutch replaces the stable Linux bundle with a self-extractor. The CLI needs
+  // the runnable payload so its cache covers the actual launcher and service.
+  let runnable = bundle;
+  if (app.kind === "editor" && env === "stable" && process.platform === "linux") {
+    const payload = artifacts.find(
+      (path) => path.startsWith(join(folder, channel + "-")) && path.endsWith(".tar.zst"),
+    );
+    if (!payload) {
+      return yield* new BuildOutputError({ path: folder, problem: "Missing Linux editor payload" });
+    }
+    runnable = yield* fs.makeTempDirectoryScoped({ directory: stagedProject, prefix: "editor-" });
+    const compressed = yield* fs.readFile(payload);
+    yield* Effect.tryPromise({
+      try: async () => new Bun.Archive(await Bun.zstdDecompress(compressed)).extract(runnable),
+      catch: (cause) => new BuildOutputError({ path: payload, problem: String(cause) }),
+    });
+  }
   return yield* publishRelease(
     desktopRelease(realProjectDir, app, env),
-    { bundle, artifacts },
+    { bundle: runnable, artifacts },
     { boundaryRoot: realProjectDir },
   );
 });
