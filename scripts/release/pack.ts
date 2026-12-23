@@ -257,6 +257,13 @@ function copyExtraAssets(pkg: PublishablePackage): string[] {
   if (pkg.name === "@takten/cli") {
     cpSync(join(pkg.dir, "templates"), join(pkg.stageDir, "templates"), { recursive: true });
     extraFiles.push("templates");
+    const desktop = process.env.TAKTEN_DESKTOP_MANIFESTS;
+    if (desktop) {
+      cpSync(desktop, join(pkg.stageDir, "dist/desktop"), {
+        recursive: true,
+        filter: (path) => path === desktop || path.endsWith(".json"),
+      });
+    }
   }
   if (pkg.name === "@takten/release") {
     cpSync(join(pkg.dir, "src/hosts"), join(pkg.stageDir, "dist/hosts"), { recursive: true });

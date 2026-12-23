@@ -10,7 +10,7 @@ import { CACHE } from "../src/toolchain/cache";
 import type { DesktopApp } from "../src/toolchain/config";
 import { unpackDevkit } from "../src/toolchain/devkit";
 import { toolchain, VERSIONS } from "../src/toolchain/digests";
-import { digestFolder, expectFiles } from "../src/toolchain/files";
+import { digestFolder, expectFiles } from "@takten/tools-host/fileDigests";
 import {
   build,
   hutchHome,

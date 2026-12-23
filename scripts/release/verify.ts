@@ -376,7 +376,7 @@ const verifyIsolatedEditorBundle = Effect.fn("release.verify.isolatedEditor")(fu
     Effect.gen(function* () {
       const handle = yield* spawner
         .spawn(
-          ChildProcess.make(taktenBin, ["editor", projectDir, "--port", "0"], {
+          ChildProcess.make(taktenBin, ["editor", projectDir, "--web", "--port", "0"], {
             cwd: cliHostDir,
             stdin: "ignore",
             stdout: "pipe",
@@ -994,7 +994,8 @@ const verifyIsolatedCliTemplates = Effect.fn("release.verify.isolatedCliTemplate
             private: true,
             type: "module",
             devDependencies: {
-              takten: overrides["takten"]!,
+              [overrides["takten"] ? "takten" : "@takten/cli"]:
+                overrides["takten"] ?? overrides["@takten/cli"]!,
             },
             overrides,
           },
@@ -1113,8 +1114,7 @@ const runVerify = Effect.fn("release.verify")(function* (argv: readonly string[]
     "@takten/core",
     "@takten/ui",
   ].every((name) => manifestByName.has(name));
-  const runIsolatedCli =
-    selection === undefined && allPackages.every((pkg) => manifestByName.has(pkg.name));
+  const runIsolatedCli = selectedNames.has("@takten/cli");
 
   const consumerTasks: Array<
     Effect.Effect<void, unknown, ChildProcessSpawner.ChildProcessSpawner>

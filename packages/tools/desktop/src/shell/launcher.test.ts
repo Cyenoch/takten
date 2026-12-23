@@ -24,7 +24,7 @@ import type { ShellMessage } from "../protocol";
 import { DownloadError, unpackArchive } from "../toolchain/archives";
 import { CACHE } from "../toolchain/cache";
 import { unpackDevkit } from "../toolchain/devkit";
-import { DigestError } from "../toolchain/files";
+import { DigestError } from "@takten/tools-host/fileDigests";
 import {
   ACTION_CLOSE_WINDOW,
   ACTION_OPEN_LAUNCHER,
@@ -318,7 +318,7 @@ test("no-arg cold start opens sandboxed Launcher window with strict CSP, and App
     const { origin } = extractLauncherOriginAndToken(launcherWin);
     expect(launcherWin.options.rules).toEqual(["^*", origin, `${origin}/*`]);
 
-    // Verify served HTML & external script enforce strict CSP with zero inline scripts and render the Scheme A brand mark.
+    // Verify the served launcher identity and its external script under the production CSP.
     const htmlRes = await fetch(`${origin}/`);
     expect(htmlRes.status).toBe(200);
     const cspHeader = htmlRes.headers.get("content-security-policy");
@@ -330,10 +330,7 @@ test("no-arg cold start opens sandboxed Launcher window with strict CSP, and App
     expect(htmlText).toContain("New Project");
     expect(htmlText).toContain('<script src="/app.js"></script>');
     expect(htmlText).toContain('<link rel="icon" href="data:image/svg+xml,');
-    expect(htmlText).toContain(
-      '<svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">',
-    );
-    expect(htmlText).toContain('opacity="0.72"');
+    expect(htmlText).toContain("<span>Takten</span>");
 
     const jsRes = await fetch(`${origin}/app.js`);
     expect(jsRes.status).toBe(200);
@@ -3279,7 +3276,7 @@ test("Launcher redesigned cards show synchronous optimistic opening feedback, sy
 
         await waitUntil(`document.querySelectorAll(".project-card").length === 2`);
 
-        // Verify quiet hierarchy: monochrome SVG project icons and borderless sidebar tag rows.
+        // Each project has a recognizable icon and the shared tag filter counts matching projects.
         const uiStructure = (await view.evaluate(`({
           iconSvgCount: document.querySelectorAll(".project-icon svg").length,
           tagFilterHidden: document.getElementById("tag-filter-section").hidden,
@@ -3307,6 +3304,18 @@ test("Launcher redesigned cards show synchronous optimistic opening feedback, sy
         expect(await view.evaluate(`document.activeElement?.id`)).toBe("search-input");
 
         // Overflow menu on untrusted card [0] omits Revoke Trust; on trusted card [1] includes Revoke Trust, and closes on Escape.
+        await view.evaluate(`document.querySelectorAll(".more-btn")[0].click()`);
+        expect(await view.evaluate(`document.activeElement?.textContent`)).toBe("Reveal in Finder");
+        await view.evaluate(
+          `document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key:"End", bubbles:true}))`,
+        );
+        expect(await view.evaluate(`document.activeElement?.textContent`)).toBe("Remove from List");
+        await view.evaluate(
+          `document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true}))`,
+        );
+        expect(
+          await view.evaluate(`document.activeElement === document.querySelector(".more-btn")`),
+        ).toBe(true);
         await view.evaluate(`document.querySelectorAll(".more-btn")[0].click()`);
         expect(await view.evaluate(`document.getElementById("card-overflow-menu").hidden`)).toBe(
           false,

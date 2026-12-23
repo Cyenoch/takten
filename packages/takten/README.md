@@ -14,6 +14,8 @@ bunx takten@alpha check
 bunx takten@alpha build --target web
 ```
 
+From any directory, run `bunx takten@alpha editor` to browse, import or create projects. Pass a project path to open it directly. On macOS and Linux (arm64 and x64), the CLI downloads the matching desktop shell on first launch and verifies it before each use. For the browser editor, run `bunx takten@alpha editor --web ./my-game` from the parent directory.
+
 Or install in a workspace/project:
 
 ```bash
@@ -23,7 +25,7 @@ bunx takten --help
 
 ## 3D games
 
-The starter project uses 2D. To add 3D views, register `cameraPlugin` from `@takten/camera`, then [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) before the renderer. Use `bunx takten@alpha editor` to place models and preview animations. The [Foxfire example](https://github.com/Cyenoch/takten/tree/main/examples/spatial) includes GLB import, camera setup, picking and a replayable game.
+The starter project uses 2D. To add 3D views, register `cameraPlugin` from `@takten/camera`, then [`graphics3D()`](https://github.com/Cyenoch/takten/tree/main/packages/features/graphics3d) before the renderer. Use `bunx takten@alpha editor .` to place models and preview animations. The [Foxfire example](https://github.com/Cyenoch/takten/tree/main/examples/spatial) includes GLB import, camera setup, picking and a replayable game.
 
 ## Game administration
 

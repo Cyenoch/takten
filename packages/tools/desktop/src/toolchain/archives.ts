@@ -2,7 +2,7 @@ import { Effect, FileSystem, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import type { Archive } from "./digests";
-import { DigestError, sha256, type FileDigests } from "./files";
+import { DigestError, sha256, type FileDigests } from "@takten/tools-host/fileDigests";
 
 export class NoArchiveError extends Schema.TaggedError<NoArchiveError>()("NoArchiveError", {
   file: Schema.String,

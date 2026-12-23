@@ -26,11 +26,7 @@ ${LAUNCHER_STYLES}
   <div class="shell">
     <aside class="sidebar" aria-label="View navigation" data-window-drag>
       <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <rect x="2" y="3" width="4.75" height="3.75" rx="1.1" fill="currentColor" opacity="0.72"></rect>
-          <rect x="8.25" y="3" width="9.75" height="3.75" rx="1.1" fill="currentColor"></rect>
-          <rect x="8.25" y="8.25" width="3.85" height="9.25" rx="1.1" fill="currentColor"></rect>
-        </svg>
+        <img class="brand-mark" src="${LAUNCHER_FAVICON_HREF}" alt="">
         <span>Takten</span>
       </div>
 
@@ -58,12 +54,7 @@ ${LAUNCHER_STYLES}
         </button>
       </nav>
 
-      <div id="tag-filter-section" class="sidebar-section" data-window-no-drag hidden>
-        <div class="sidebar-section-label">Tags</div>
-        <div id="tag-filter-list" class="tag-filter-list"></div>
-      </div>
-
-      <div class="sidebar-footer" data-window-no-drag>
+      <div class="library-tools" data-window-no-drag>
         <button type="button" id="btn-import" class="sidebar-util-btn" data-window-no-drag>
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
             <path d="M2.25 4.25h4l1.25 1.5h6.25v6.5a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1v-8z"></path>
@@ -79,34 +70,23 @@ ${LAUNCHER_STYLES}
           <span>Scan Folder</span>
         </button>
       </div>
+      <div id="tag-filter-section" class="sidebar-section" data-window-no-drag hidden>
+        <div class="sidebar-section-label">Tags</div>
+        <div id="tag-filter-list" class="tag-filter-list"></div>
+      </div>
+
     </aside>
 
     <main class="main">
       <header id="titlebar-band" class="titlebar-band" data-window-drag>
         <div id="list-toolbar" class="toolbar" data-window-drag>
-          <div class="search-wrap" data-window-no-drag>
-            <svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-              <circle cx="7" cy="7" r="4.5"></circle>
-              <path d="M10.5 10.5L14 14"></path>
-            </svg>
-            <input id="search-input" class="search-input" type="search" placeholder="Search name, path, or tag" aria-label="Search projects" autocomplete="off" data-window-no-drag>
-            <button type="button" id="search-clear" class="search-clear" aria-label="Clear search" title="Clear search" data-window-no-drag hidden>×</button>
-          </div>
-          <div class="select-wrap" data-window-no-drag>
-            <select id="sort-select" class="sort-select" aria-label="Sort order" data-window-no-drag>
-              <option value="recent">Recent</option>
-              <option value="pinned">Pinned first</option>
-              <option value="name">Name</option>
-            </select>
-            <svg class="select-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M3 4.5l3 3 3-3"></path>
-            </svg>
-          </div>
-          <button type="button" id="btn-goto-create" class="btn btn-primary" data-window-no-drag>+ New Project</button>
+          <h1 id="library-heading">Projects</h1>
+          <div class="titlebar-spacer" data-window-drag></div>
+          <button type="button" id="btn-goto-create" class="btn btn-primary" data-window-no-drag><span aria-hidden="true">＋</span> New Project</button>
         </div>
         <div id="create-toolbar" class="create-header" data-window-drag hidden>
           <button type="button" id="btn-back-list" class="btn btn-sm btn-ghost" data-window-no-drag>← Back</button>
-          <span class="create-header-title">New Project</span>
+
           <div class="titlebar-spacer" data-window-drag></div>
         </div>
         <div id="window-controls" class="window-controls" data-window-no-drag hidden>
@@ -127,6 +107,27 @@ ${LAUNCHER_STYLES}
           </button>
         </div>
       </header>
+
+      <div id="library-filters">
+          <div class="search-wrap" data-window-no-drag>
+            <svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5"></circle>
+              <path d="M10.5 10.5L14 14"></path>
+            </svg>
+            <input id="search-input" class="search-input" type="search" placeholder="Search projects, paths or tags" aria-label="Search projects" autocomplete="off" data-window-no-drag>
+            <button type="button" id="search-clear" class="search-clear" aria-label="Clear search" title="Clear search" data-window-no-drag hidden>×</button>
+          </div>
+          <div class="select-wrap" data-window-no-drag>
+            <select id="sort-select" class="sort-select" aria-label="Sort order" data-window-no-drag>
+              <option value="recent">Recent</option>
+              <option value="pinned">Pinned first</option>
+              <option value="name">Name</option>
+            </select>
+            <svg class="select-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M3 4.5l3 3 3-3"></path>
+            </svg>
+          </div>
+      </div>
 
       <div id="banner" class="banner" role="status" hidden>
         <span id="banner-text"></span>

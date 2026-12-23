@@ -11,7 +11,7 @@ import {
   type ToolHost,
 } from "@takten/tools-host";
 import { Console, Effect, Layer, Option } from "effect";
-import { Command } from "effect/cli";
+import { Command, Flag } from "effect/cli";
 
 import type { OpenEditor } from "./run";
 
@@ -26,51 +26,76 @@ export async function openEditor(host: ToolHost, port: number): Promise<OpenEdit
 }
 
 /** Adds `takten editor`. */
-export const editorCommand: AnyToolPlugin = definePlugin({
-  name: "command-editor",
-  requires: [
-    ToolHostKey,
-    CliRegistryService,
-    ProjectServiceKey,
-    BuildServiceKey,
-    AssetsServiceKey,
-    ServerServiceKey,
-  ],
-  layer: () =>
-    Layer.effectDiscard(
-      Effect.gen(function* () {
-        const host = yield* ToolHostKey;
-        const cli = yield* CliRegistryService;
-        const command = Command.make(
-          "editor",
-          {
-            dir: optionalDirArg({
-              description: "Project directory (defaults to current directory)",
-            }),
-            port: portFlag({ default: DEFAULT_PORT }),
-          },
-          ({ dir, port }) =>
-            Effect.gen(function* () {
-              const project = yield* host.project.open(Option.getOrElse(dir, () => "."));
-              // Other commands should not have to load all this.
-              const { openEditorEffect } = yield* Effect.promise(() => import("./run"));
-              const editor = yield* openEditorEffect(host, port);
-              yield* Console.log(`${project.config.name}: ${editor.url}#${editor.token}`);
-              const stop = editor.stop;
-              if (!stop) return;
-              yield* Effect.callback<void>((resume) => {
-                const onSignal = () => resume(Effect.void);
-                process.once("SIGINT", onSignal);
-                process.once("SIGTERM", onSignal);
-                return Effect.sync(() => {
-                  process.off("SIGINT", onSignal);
-                  process.off("SIGTERM", onSignal);
-                });
-              }).pipe(Effect.ensuring(Effect.promise(stop)));
-            }),
-        ).pipe(Command.withDescription("edit scenes and prefabs in the browser"));
+export const createEditorCommand = (
+  launch?: (dir: string | undefined) => Effect.Effect<void, unknown, Command.Environment>,
+): AnyToolPlugin =>
+  definePlugin({
+    name: "command-editor",
+    requires: [
+      ToolHostKey,
+      CliRegistryService,
+      ProjectServiceKey,
+      BuildServiceKey,
+      AssetsServiceKey,
+      ServerServiceKey,
+    ],
+    layer: () =>
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          const host = yield* ToolHostKey;
+          const cli = yield* CliRegistryService;
+          const command = Command.make(
+            "editor",
+            {
+              dir: optionalDirArg({
+                description: launch
+                  ? "Project directory (omit for launcher, or current directory with --web)"
+                  : "Project directory (defaults to the current directory)",
+              }),
+              web: Flag.Boolean("web").pipe(
+                Flag.withDefault(false),
+                Flag.withDescription("Serve the browser editor"),
+              ),
+              port: portFlag({
+                description: "Serve the browser editor on this port (default 4310)",
+              }).pipe(Flag.optional),
+            },
+            ({ dir, port, web }) =>
+              Effect.gen(function* () {
+                if (launch && !web && Option.isNone(port))
+                  return yield* launch(Option.getOrUndefined(dir));
+                const project = yield* host.project.open(Option.getOrElse(dir, () => "."));
+                // Other commands should not have to load all this.
+                const { openEditorEffect } = yield* Effect.promise(() => import("./run"));
+                const editor = yield* openEditorEffect(
+                  host,
+                  Option.getOrElse(port, () => DEFAULT_PORT),
+                );
+                yield* Console.log(`${project.config.name}: ${editor.url}#${editor.token}`);
+                const stop = editor.stop;
+                if (!stop) return;
+                yield* Effect.callback<void>((resume) => {
+                  const onSignal = () => resume(Effect.void);
+                  process.once("SIGINT", onSignal);
+                  process.once("SIGTERM", onSignal);
+                  return Effect.sync(() => {
+                    process.off("SIGINT", onSignal);
+                    process.off("SIGTERM", onSignal);
+                  });
+                }).pipe(Effect.ensuring(Effect.promise(stop)));
+              }),
+          ).pipe(
+            Command.withDescription(
+              launch
+                ? "open the desktop launcher or edit a project (--web for browser)"
+                : "serve the browser editor",
+            ),
+          );
 
-        yield* cli.register(command, "command-editor");
-      }),
-    ),
-});
+          yield* cli.register(command, "command-editor");
+        }),
+      ),
+  });
+
+/** Browser-only hosts can register the editor directly. */
+export const editorCommand = createEditorCommand();

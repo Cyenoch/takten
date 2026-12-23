@@ -365,7 +365,7 @@ describe("takten new templates and external single-instance consumption", () => 
     const { code, stdout } = await engineIn(dir, "new", "--name", "custom-game-title");
     expect(code).toBe(0);
     expect(stdout).toContain("next: takten dev\n");
-    expect(stdout).toContain("takten editor\n");
+    expect(stdout).toContain("takten editor .\n");
     const config = (await Bun.file(join(dir, "takten.json")).json()) as { name: string };
     expect(config.name).toBe("custom-game-title");
 

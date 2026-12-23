@@ -36,7 +36,7 @@ import {
   EDITOR_SERVICE_STAGE_PATH,
 } from "./config";
 import { toolchain } from "./digests";
-import { digestFolder, expectFiles, sha256 } from "./files";
+import { digestFolder, expectFiles, sha256 } from "@takten/tools-host/fileDigests";
 import {
   acquireLeasedSandbox,
   build,

@@ -6,7 +6,7 @@ import { Effect, FileSystem, Layer, Path, Stdio, Terminal } from "effect";
 import { ChildProcessSpawner } from "effect/process";
 import { TestConsole } from "effect/testing";
 
-import { editorCommand, openEditor } from "./index";
+import { createEditorCommand, openEditor } from "./index";
 import { createEditorTestHost } from "./testing";
 
 setDefaultTimeout(30_000);
@@ -58,7 +58,7 @@ beforeAll(async () => {
 });
 afterAll(() => rm(root, { recursive: true, force: true }));
 
-test("openEditor returns { url, token, stop } without #token, and editorCommand prints url#token and validates --port", async () => {
+test("openEditor returns { url, token, stop } without #token, and createEditorCommand prints url#token and validates --port", async () => {
   const projectDir = join(root, "demo");
   await Bun.write(join(projectDir, "takten.json"), JSON.stringify({ name: "demo-game" }));
   await Bun.write(
@@ -78,7 +78,20 @@ test("openEditor returns { url, token, stop } without #token, and editorCommand 
     expect(opened.url).not.toContain("#");
     expect(opened.token.length).toBeGreaterThan(0);
 
-    await cliEnv.load(editorCommand);
+    const launches: (string | undefined)[] = [];
+    await cliEnv.load(
+      createEditorCommand((dir) =>
+        Effect.sync(() => {
+          launches.push(dir);
+        }),
+      ),
+    );
+    for (const args of [["editor"], ["editor", projectDir]]) {
+      expect(
+        await Effect.runPromise(cliEnv.host.cli.run(args).pipe(Effect.provide(TestCliLayer))),
+      ).toBe(0);
+    }
+    expect(launches).toEqual([undefined, projectDir]);
     const badPortCode = await Effect.runPromise(
       cliEnv.host.cli
         .run(["editor", projectDir, "--port", "70000"])
@@ -86,15 +99,18 @@ test("openEditor returns { url, token, stop } without #token, and editorCommand 
     );
     expect(badPortCode).toBe(2);
 
-    const { okCode, lines } = await Effect.runPromise(
-      Effect.gen(function* () {
-        const code = yield* cliEnv.host.cli.run(["editor", projectDir, "--port", "0"]);
-        const logged = yield* TestConsole.logLines;
-        return { okCode: code, lines: logged.map((entry) => String(entry)) };
-      }).pipe(Effect.provide(TestCliLayer)),
-    );
-    expect(okCode).toBe(0);
-    expect(lines).toContain(`demo-game: ${opened.url}#${opened.token}`);
+    for (const flags of [["--port", "0"], ["--web"]]) {
+      const { okCode, lines } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const code = yield* cliEnv.host.cli.run(["editor", projectDir, ...flags]);
+          const logged = yield* TestConsole.logLines;
+          return { okCode: code, lines: logged.map((entry) => String(entry)) };
+        }).pipe(Effect.provide(TestCliLayer)),
+      );
+      expect(okCode).toBe(0);
+      expect(lines).toContain(`demo-game: ${opened.url}#${opened.token}`);
+    }
+    expect(launches).toEqual([undefined, projectDir]);
   } finally {
     await opened.stop?.();
     await cliEnv.dispose();

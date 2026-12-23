@@ -1,5 +1,5 @@
 import { buildTools } from "@takten/build";
-import { editorCommand } from "@takten/editor";
+import { createEditorCommand } from "@takten/editor";
 import { releaseCommands } from "@takten/release";
 import {
   createHostEffect,
@@ -35,7 +35,12 @@ export const builtinTools: readonly AnyToolPlugin[] = [
   newCommand,
   adminCommand,
   devCommand,
-  editorCommand,
+  createEditorCommand((dir) =>
+    Effect.gen(function* () {
+      const { launchDesktop } = yield* Effect.promise(() => import("./desktop"));
+      yield* launchDesktop(dir);
+    }),
+  ),
   buildCommand,
   runCommand,
   replayCommand,

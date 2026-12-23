@@ -25,6 +25,8 @@ import {
   type ReleaseManifestEntry,
 } from "./packages";
 
+import { listTarballEntries } from "./tarball";
+
 export interface PublishOptions {
   readonly dryRun: boolean;
   readonly allowDirty: boolean;
@@ -156,6 +158,20 @@ const publishEntry = Effect.fn("release.publish.entry")(function* (
   const absTarball = resolve(REPO_ROOT, entry.tarball);
   if (!existsSync(absTarball)) {
     return yield* new ReleaseValidationError({ detail: `Missing tarball: ${entry.tarball}` });
+  }
+
+  if (entry.name === "@takten/cli" && !options.dryRun) {
+    const files = yield* Effect.tryPromise({
+      try: () => listTarballEntries(readFileSync(absTarball), absTarball),
+      catch: (cause) => new ReleaseValidationError({ detail: String(cause) }),
+    });
+    for (const target of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
+      if (!files.includes("package/dist/desktop/" + target + ".json")) {
+        return yield* new ReleaseValidationError({
+          detail: "Missing desktop release manifest for " + target,
+        });
+      }
+    }
   }
 
   const cmd: [string, ...string[]] =

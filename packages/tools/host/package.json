@@ -54,6 +54,14 @@
       "types": "./src/containedFs.ts",
       "default": "./src/containedFs.ts"
     },
+    "./desktopLaunch": {
+      "types": "./src/desktopLaunch.ts",
+      "default": "./src/desktopLaunch.ts"
+    },
+    "./fileDigests": {
+      "types": "./src/fileDigests.ts",
+      "default": "./src/fileDigests.ts"
+    },
     "./editorLoading": {
       "types": "./src/editorLoading.ts",
       "default": "./src/editorLoading.ts"

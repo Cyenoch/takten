@@ -37,13 +37,90 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  publish:
+  desktop:
     needs: release-please
+    if: >-
+      always() && !cancelled() && (
+        (needs.release-please.outputs.releases_created == 'true' &&
+         contains(fromJSON(needs.release-please.outputs.paths_released), 'packages/tools/cli')) ||
+        (github.event_name == 'workflow_dispatch' &&
+         (inputs.packages == '' || contains(inputs.packages, 'packages/tools/cli') || contains(inputs.packages, '@takten/cli')))
+      )
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: package.json
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap apparmor-profiles
+          sed 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /usr/share/apparmor/extra-profiles/bwrap-userns-restrict | sudo tee /etc/apparmor.d/bwrap-userns-restrict
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+      - run: bun install --frozen-lockfile
+      - run: bun run --cwd packages/tools/desktop hutch setup
+      - run: bun packages/tools/desktop/scripts/distribute.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-${{ matrix.os }}
+          path: .release/desktop/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  desktop-release:
+    needs: desktop
+    if: >-
+      !cancelled() && needs.desktop.result == 'success' && !inputs.dry_run
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: .release/desktop
+      - name: Attach verified platform bundles to the CLI release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="@takten/cli@$(jq -r .version packages/tools/cli/package.json)"
+          gh release view "$tag" --json assets --jq '.assets[].name' > .release/existing
+          cd .release/desktop
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            digest=$(jq -er .sha256 "$platform.json")
+            file="$platform-$digest.tar.gz"
+            test "$(jq -er .asset "$platform.json")" = "$file"
+            echo "$digest  $file" | sha256sum --check
+            if ! grep -Fxq "$file" ../existing; then
+              gh release upload "$tag" "$file"
+            fi
+          done
+
+  publish:
+    needs: [release-please, desktop, desktop-release]
     permissions:
       contents: read
       id-token: write
     if: >-
-      always() && (
+      always() && !cancelled() &&
+      (needs.desktop.result == 'skipped' ||
+       (needs.desktop.result == 'success' && (inputs.dry_run || needs.desktop-release.result == 'success'))) && (
         (github.event_name == 'push' &&
          needs.release-please.outputs.releases_created == 'true' &&
          needs.release-please.outputs.paths_released != '' &&
@@ -55,7 +132,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -81,8 +158,16 @@ jobs:
       - name: Verify release manifest sync
         run: bun run release:check
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: needs.desktop.result == 'success'
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: .release/desktop
+
       - name: Stage and pack packages
         env:
+          TAKTEN_DESKTOP_MANIFESTS: ${{ needs.desktop.result == 'success' && '.release/desktop' || '' }}
           PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
           INPUT_PACKAGES: ${{ inputs.packages }}
         run: |

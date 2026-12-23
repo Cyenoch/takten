@@ -119,8 +119,8 @@ export const EDITOR_LOADING_STYLES = `
 `;
 
 export function editorLoading(project: string, status: string): string {
-  return `<div id="editor-loading">
-  <header id="loading-titlebar" data-window-drag="">
+  return `<div id="editor-loading" data-window-drag="">
+  <header id="loading-titlebar">
     <div id="loading-window-controls" role="group" aria-label="Window controls" data-window-no-drag="" hidden>
       <button type="button" aria-label="Minimize" title="Minimize" data-action="minimize">
         <svg width="10" height="10" stroke="currentColor" aria-hidden="true"><path d="M1 5.5h8"/></svg>
@@ -185,6 +185,7 @@ export const EDITOR_LOADING_SCRIPT = `(() => {
     const message = String(error ?? event.message ?? "The editor could not load.");
     const stack = error?.stack;
     loading.dataset.failed = "";
+    status.setAttribute("data-window-no-drag", "");
     status.setAttribute("role", "alert");
     status.textContent = stack && !stack.includes(message) ? message + "\\n" + stack : stack || message;
     reload.hidden = false;

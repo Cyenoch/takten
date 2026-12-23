@@ -3,10 +3,12 @@
 The visual editor: a page in the browser and the local service behind it.
 
 ```bash
-takten editor [dir] [--port 4310]
+takten editor
+takten editor ./my-game
+takten editor --web [dir] [--port 4310]
 ```
 
-It prints a link. The part behind `#` is the right to change the project, new for every run.
+Without a path the desktop launcher opens. Pass a directory to open a project directly. The browser command (--web or an explicit --port) defaults to the current project and prints a link. The part behind `#` is the right to change the project, new for every run.
 
 ## How it fits together
 

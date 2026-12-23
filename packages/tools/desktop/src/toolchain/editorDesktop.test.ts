@@ -1,3 +1,8 @@
+import {
+  buildLaunchCommand,
+  buildLaunchEnv,
+  resolveProjectLaunchArg,
+} from "@takten/tools-host/desktopLaunch";
 import { afterAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,15 +19,12 @@ import { unpackDevkit } from "./devkit";
 import { currentToolchainSync, VERSIONS } from "./digests";
 import {
   buildEditorDesktop,
-  buildLaunchCommand,
-  buildLaunchEnv,
   computeEditorDesktopFingerprint,
   DESKTOP_PACKAGE_DIR,
   editorDesktopStampPath,
   ensureEditorDesktopBuild,
   inspectEditorBundle,
   launchEditorDesktop,
-  resolveProjectLaunchArg,
 } from "./editorDesktop";
 import { hutchHome, readDesktopApp } from "./hutch";
 

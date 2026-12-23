@@ -32,7 +32,7 @@ export function formatNextEditorCommand(targetDir: string): string {
 
 export function formatNewProjectNextSteps(root: string, targetDir?: string): string {
   const dev = targetDir !== undefined ? formatNextDevCommand(targetDir) : "takten dev";
-  const editor = targetDir !== undefined ? formatNextEditorCommand(targetDir) : "takten editor";
+  const editor = targetDir !== undefined ? formatNextEditorCommand(targetDir) : "takten editor .";
   return `created ${root}\nnext: ${dev}\n      ${editor}`;
 }
 

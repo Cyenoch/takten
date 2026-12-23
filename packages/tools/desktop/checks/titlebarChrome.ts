@@ -157,11 +157,11 @@ startApp(
     }
     assert("instant loading window opened before service Ready", loadingOpened && !liveOpened);
     assert("single window created", capturedWindows.length === 1, capturedWindows.length);
-    const win = capturedWindows[0]!;
+    const splash = capturedWindows[0]!;
     assert(
       "hiddenInset titleBarStyle active on macOS",
-      native.platform !== "darwin" || win.titleBarStyle === "hiddenInset",
-      win.titleBarStyle,
+      native.platform !== "darwin" || splash.titleBarStyle === "hiddenInset",
+      splash.titleBarStyle,
     );
 
     // Wait for loading page DOM + chrome injection inside real WKWebView.
@@ -170,7 +170,7 @@ startApp(
     while (Date.now() < domDeadline) {
       const res = (yield* Effect.promise(() =>
         evalInWindow(
-          win,
+          splash,
           \`return (() => {
             const titlebar = document.getElementById("loading-titlebar");
             const loading = document.getElementById("editor-loading");
@@ -180,7 +180,7 @@ startApp(
             return {
               ready: Boolean(titlebar && loading && nameRect?.height && globalThis.__taktenWindowChrome),
               titlebarPadLeft: titlebar?.style.paddingLeft ?? null,
-              hasDragAttr: titlebar?.hasAttribute("data-window-drag") ?? false,
+              draggable: Boolean(name?.closest("[data-window-drag]") && loading?.matches("[data-window-drag]")),
               bg: loading ? getComputedStyle(loading).backgroundColor : null,
               chrome: globalThis.__taktenWindowChrome ?? null,
               tbRect,
@@ -202,10 +202,11 @@ startApp(
       native.platform !== "darwin" || loadingProbe?.titlebarPadLeft === expectedPad,
       loadingProbe,
     );
+    assert("project name and landscape share the drag region", loadingProbe?.draggable === true);
     if (SCREENSHOT_DIR.length > 0 && native.platform === "darwin") {
-      win.focus();
+      splash.focus();
       yield* Effect.sleep("300 millis");
-      const wf = win.frame();
+      const wf = splash.frame();
       const rx = Math.round(wf.x ?? frame.x);
       const ry = Math.round(wf.y ?? frame.y);
       const rw = Math.round(wf.width ?? frame.width);
@@ -217,7 +218,7 @@ startApp(
       console.log(\`PROBE captured loading screenshots: \${cropOut}, \${fullOut}\`);
     }
 
-    // Release Ready -> same window transitions to live origin with token.
+    // Release Ready -> mount the editor on its separate origin.
     console.log("PROBE releasing gate");
     yield* Deferred.succeed(gate, undefined);
     console.log("PROBE gate released");
@@ -226,7 +227,8 @@ startApp(
       yield* Effect.sleep("10 millis");
     }
     console.log("PROBE after live loop", { liveOpened, count: capturedWindows.length });
-    assert("live service Ready transitioned same window", liveOpened && capturedWindows.length === 1);
+    assert("live service Ready mounted a separate editor", liveOpened && capturedWindows.length === 2);
+    const win = capturedWindows[1]!;
 
     let liveProbe: Record<string, unknown> | null = null;
     const liveDomDeadline = Date.now() + 5000;
@@ -249,6 +251,8 @@ startApp(
       yield* Effect.sleep("25 millis");
     }
     assert("live WKWebView received token and chrome state on live origin", liveProbe !== null, liveProbe);
+
+    win.runScript('globalThis.__electrobunSendToHost({ _tag: "WorkspaceReady" })');
 
     // Exercise SetTitlebarMetrics (setWindowButtonPosition) & Page Zoom clamping on real window.
     Queue.offerUnsafe(reports, {

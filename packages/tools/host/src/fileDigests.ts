@@ -9,7 +9,7 @@ export class DigestError extends Schema.TaggedError<DigestError>()("DigestError"
   actual: Schema.String,
 }) {
   override get message(): string {
-    return `${this.file} is not what hutch-digests.json records\n  expected ${this.expected}\n  actual   ${this.actual}`;
+    return `${this.file} failed integrity verification\n  expected ${this.expected}\n  actual   ${this.actual}`;
   }
 }
 

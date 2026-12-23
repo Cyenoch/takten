@@ -1,3 +1,5 @@
+import { landscapeScript } from "./loadingTiles";
+
 export const LAUNCHER_SCRIPT = `"use strict";
 (() => {
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -130,6 +132,8 @@ export const LAUNCHER_SCRIPT = `"use strict";
   function updateTitlebarVisibility() {
     const isCreate = state.tab === "create";
     toolbarEl.hidden = isCreate;
+    document.getElementById("library-filters").hidden = isCreate;
+    document.getElementById("library-heading").textContent = state.tab === "pinned" ? "Pinned" : "Projects";
     createToolbarEl.hidden = !isCreate;
     titlebarBandEl.hidden = false;
   }
@@ -179,13 +183,16 @@ export const LAUNCHER_SCRIPT = `"use strict";
     searchClearEl.hidden = searchInputEl.value.length === 0;
   }
 
-  function closeOverflowMenu() {
+  function closeOverflowMenu(restoreFocus = false) {
     if (state.openMenuDir === null && overflowMenuEl.hidden) return;
     state.openMenuDir = null;
     overflowMenuEl.hidden = true;
-    overflowMenuEl.replaceChildren();
+    overflowMenuEl.inert = true;
     const expanded = projectListEl.querySelector('.more-btn[aria-expanded="true"]');
-    if (expanded) expanded.setAttribute("aria-expanded", "false");
+    if (expanded) {
+      expanded.setAttribute("aria-expanded", "false");
+      if (restoreFocus) expanded.focus({preventScroll:true});
+    }
   }
 
   function openRevokeConfirm(project) {
@@ -261,14 +268,15 @@ export const LAUNCHER_SCRIPT = `"use strict";
   }
 
   function makeProjectFolderSvg() {
-    const svg = makeSvg(16, 16, "0 0 16 16");
-    svg.setAttribute("stroke-width", "1.35");
-    const path = document.createElementNS(SVG_NS, "path");
-    path.setAttribute(
-      "d",
-      "M2.25 4.25h4l1.2 1.4h6.3v6.1a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1v-7.5z",
-    );
-    svg.appendChild(path);
+    const svg = makeSvg(40, 40, "0 0 40 40");
+    svg.setAttribute("stroke", "none");
+    svg.setAttribute("fill", "currentColor");
+    const back = document.createElementNS(SVG_NS, "path");
+    back.setAttribute("d", "M2 8H4V6H16V8H18V10H36V12H38V32H2Z");
+    back.setAttribute("opacity", ".52");
+    const front = document.createElementNS(SVG_NS, "path");
+    front.setAttribute("d", "M2 16H4V14H36V16H38V32H36V34H4V32H2Z");
+    svg.append(back, front);
     return svg;
   }
 
@@ -411,6 +419,7 @@ export const LAUNCHER_SCRIPT = `"use strict";
 
   function setTab(nextTab) {
     closeOverflowMenu();
+    const previous = state.tab;
     state.tab = nextTab;
     for (const btn of navButtons) {
       if (btn.dataset.nav === nextTab) {
@@ -432,6 +441,15 @@ export const LAUNCHER_SCRIPT = `"use strict";
     } else {
       syncTagFilters();
       renderList();
+      if (previous === "create") document.getElementById("btn-goto-create").focus();
+    }
+    if (previous !== nextTab) {
+      const panel = isCreate ? createViewEl : projectListEl;
+      for (const motion of panel.getAnimations()) motion.cancel();
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        panel.animate([{opacity: .55, transform: "translateY(6px)"}, {opacity: 1, transform: "none"}],
+          {duration: 170, easing: getComputedStyle(panel).getPropertyValue("--ease-ui")});
+      }
     }
   }
 
@@ -613,6 +631,7 @@ export const LAUNCHER_SCRIPT = `"use strict";
     }
 
     overflowMenuEl.replaceChildren(frag);
+    overflowMenuEl.inert = false;
     overflowMenuEl.hidden = false;
 
     const rect = anchorEl.getBoundingClientRect();
@@ -624,6 +643,10 @@ export const LAUNCHER_SCRIPT = `"use strict";
       : Math.max(8, rect.top - menuHeight - 6);
     overflowMenuEl.style.left = left + "px";
     overflowMenuEl.style.top = top + "px";
+    const center = rect.left + rect.width / 2 - left;
+    overflowMenuEl.style.transformOrigin = center + "px " + (top > rect.top ? "top" : "bottom");
+    overflowMenuEl.scrollTop = 0;
+    overflowMenuEl.querySelector("button").focus({preventScroll: true});
   }
 
   function renderEmptyState(filteredEmpty) {
@@ -710,6 +733,7 @@ export const LAUNCHER_SCRIPT = `"use strict";
       if (e.target !== card) return;
       if (e.key === "Enter") {
         e.preventDefault();
+        e.stopPropagation();
         triggerOpen();
       }
     });
@@ -718,7 +742,10 @@ export const LAUNCHER_SCRIPT = `"use strict";
     const emblem = document.createElement("div");
     emblem.className = "project-icon";
     emblem.setAttribute("aria-hidden", "true");
-    emblem.appendChild(makeProjectFolderSvg());
+    const initial = document.createElement("span");
+    initial.textContent = Array.from(titleText)[0]?.toUpperCase() || "";
+    emblem.dataset.tone = canOpen ? String(project.name.codePointAt(0) % 4) : "missing";
+    emblem.append(makeProjectFolderSvg(), initial);
 
     const body = document.createElement("div");
     body.className = "row-body";
@@ -830,15 +857,10 @@ export const LAUNCHER_SCRIPT = `"use strict";
     metaLine.appendChild(pathSpan);
 
     const timeText = formatTime(project.lastOpenedAt);
-    if (timeText) {
-      const dot = document.createElement("span");
-      dot.className = "meta-dot";
-      dot.textContent = "·";
-      const timeSpan = document.createElement("span");
-      timeSpan.className = "project-time";
-      timeSpan.textContent = timeText;
-      metaLine.append(dot, timeSpan);
-    }
+    const timeSpan = document.createElement("time");
+    timeSpan.className = "project-time";
+    timeSpan.textContent = timeText;
+    if (timeText) timeSpan.title = "Last opened " + new Date(project.lastOpenedAt).toLocaleString();
 
     body.append(titleLine, metaLine);
 
@@ -929,7 +951,14 @@ export const LAUNCHER_SCRIPT = `"use strict";
     pinBtn.addEventListener("click", () =>
       runAction(async () => {
         const res = await callRpc({ _tag: "TogglePin", canonicalDir: project.canonicalDir });
+        const restorePin = document.activeElement === pinBtn;
         applyProjects(res.projects);
+        if (restorePin) {
+          const row = Array.from(projectListEl.children).find(el => el.dataset.projectDir === project.canonicalDir);
+          const next = row?.querySelector(".pin-btn") || projectListEl.querySelector(".pin-btn") ||
+            document.querySelector(".nav-btn[aria-current]");
+          next?.focus();
+        }
       }),
     );
     actions.appendChild(pinBtn);
@@ -986,7 +1015,7 @@ export const LAUNCHER_SCRIPT = `"use strict";
     });
     actions.appendChild(moreBtn);
 
-    card.append(emblem, body, actions);
+    card.append(emblem, body, timeSpan, actions);
 
     if (isOpening) {
       const progressBar = document.createElement("div");
@@ -1116,9 +1145,16 @@ export const LAUNCHER_SCRIPT = `"use strict";
       const selected = el.dataset.projectDir === nextDir;
       el.dataset.selected = selected ? "true" : "false";
       if (selected && typeof el.scrollIntoView === "function") {
+        el.focus({preventScroll: true});
         el.scrollIntoView({ block: "nearest" });
       }
     }
+  }
+
+  for (const btn of document.querySelectorAll(".nav-btn, .sidebar-util-btn")) {
+    const label = btn.querySelector(".nav-btn-label span, .sidebar-util-btn span").textContent;
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
   }
 
   for (const btn of navButtons) {
@@ -1174,11 +1210,32 @@ export const LAUNCHER_SCRIPT = `"use strict";
     }
   });
 
+  window.addEventListener("resize", () => closeOverflowMenu(true));
+  document.querySelector(".content").addEventListener("scroll", () => closeOverflowMenu(true));
+  overflowMenuEl.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      closeOverflowMenu(true);
+      return;
+    }
+    const items = Array.from(overflowMenuEl.querySelectorAll("button"));
+    const index = items.indexOf(document.activeElement);
+    const next = {
+      ArrowDown: (index + 1) % items.length,
+      ArrowUp: (index + items.length - 1) % items.length,
+      Home: 0,
+      End: items.length - 1,
+    }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    e.stopPropagation();
+    items[next].focus();
+  });
+
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (!overflowMenuEl.hidden) {
         e.preventDefault();
-        closeOverflowMenu();
+        closeOverflowMenu(true);
         return;
       }
       if (!revokeModalEl.hidden) {
@@ -1273,5 +1330,10 @@ export const LAUNCHER_SCRIPT = `"use strict";
     }
     applyProjects(res.projects);
   });
+})();
+
+;(() => {
+  const root = document.querySelector(".sidebar");
+  ${landscapeScript("launcher")}
 })();
 `;

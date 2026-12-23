@@ -170,6 +170,7 @@ uniform vec2 size;
 uniform float time;
 uniform float stage;
 uniform bool running;
+uniform bool sidebar;
 out vec4 color;
 
 float noiseAt(vec2 tile) {
@@ -222,6 +223,17 @@ void main() {
   if (y < -1. - floor(seed * 2.)) scene = vec3(.48,.29,.27);
   if (y < -3.) scene = mix(vec3(.28,.19,.27), vec3(.59,.35,.28), seed * .75);
 
+  if (sidebar) {
+    // Let the hills recede into the same twilight blue as the navigation.
+    vec3 dusk = mix(vec3(.14,.35,.55), vec3(.06,.13,.23), smoothstep(.18,.78,uv.y));
+    if (y >= ridge) {
+      scene = dusk;
+      if (seed > .986) scene += vec3(.36,.48,.52);
+    } else {
+      scene = mix(dusk, scene * vec3(.42,.60,.78), .78);
+    }
+  }
+
   float runner = floor(mix(6., count.x - 11., stage));
   float distance = x - runner;
   if (y == 0. && abs(distance) < 4.) scene *= .68;
@@ -243,7 +255,9 @@ void main() {
   float lit = 1. - smoothstep(stage, stage + .13, uv.x);
   // Break the landscape into progressively smaller tiles near the timeline.
   float contour = .83 + .045 * sin(uv.y * 13.) + .09 * (seed - .5);
+
   float scatter = smoothstep(contour - .07, min(1., contour + .13), uv.x);
+  if (sidebar) scatter = smoothstep(.45, .88, uv.y + .12 * (seed - .5));
   float radius = (.47 + .018 * ripple * lit) * (1. - scatter);
   vec2 edge = abs(local) - (radius - .09);
   float d = length(max(edge, 0.)) + min(max(edge.x, edge.y), 0.) - .09;
@@ -251,7 +265,9 @@ void main() {
   float shape = 1. - smoothstep(-aa, aa, d);
   scene *= .96 + .07 * seed + .05 * local.y + .07 * lit * ripple;
   float grout = .78 * (1. - smoothstep(0., .32, scatter));
-  color = vec4(scene, mix(grout, 1., shape) * (1. - scatter * scatter));
+  float alpha = mix(grout, 1., shape) * (1. - scatter * scatter);
+  if (sidebar) alpha *= 1. - smoothstep(.38, .83, uv.y);
+  color = vec4(scene, alpha);
 }`;
 
 // Served with the existing same-origin script. The HTML remains usable without WebGL.
@@ -268,6 +284,13 @@ export const LOADING_TILES_SCRIPT = `
     stages.append(item);
   }
   status.after(stages);
+  ${landscapeScript("loading")}
+})();
+`;
+
+export function landscapeScript(surface: "loading" | "launcher"): string {
+  return `
+  const sidebar = ${surface === "launcher"};
   const canvas = document.createElement("canvas");
   const gl = canvas.getContext("webgl2", { antialias: false, depth: false, premultipliedAlpha: false });
   if (!gl) return;
@@ -287,9 +310,11 @@ export const LOADING_TILES_SCRIPT = `
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
   gl.useProgram(program);
-  canvas.id = "loading-tiles";
+  canvas.id = sidebar ? "launcher-tiles" : "loading-tiles";
   canvas.setAttribute("aria-hidden", "true");
-  root.prepend(canvas);
+  if (sidebar) root.append(canvas);
+  else root.prepend(canvas);
+  gl.uniform1i(gl.getUniformLocation(program, "sidebar"), sidebar ? 1 : 0);
   const size = gl.getUniformLocation(program, "size");
   const time = gl.getUniformLocation(program, "time");
   const stage = gl.getUniformLocation(program, "stage");
@@ -299,6 +324,11 @@ export const LOADING_TILES_SCRIPT = `
   let last = 0;
   let progress = 0;
   function draw(now) {
+    if (sidebar) {
+      gl.uniform1f(stage, .52);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      return;
+    }
     const target = status.dataset.stage === "workspace" ? .89 : .44;
     if (!reduced.matches) frame = requestAnimationFrame(draw);
     if (last && now - last < 1000 / 30) return;
@@ -315,19 +345,22 @@ export const LOADING_TILES_SCRIPT = `
     const scale = Math.min(devicePixelRatio, 2);
     canvas.width = Math.round(canvas.clientWidth * scale);
     canvas.height = Math.round(canvas.clientHeight * scale);
+    if (!canvas.width || !canvas.height) return;
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.uniform2f(size, canvas.width, canvas.height);
     last = 0;
     draw(performance.now());
   }
-  new ResizeObserver(refresh).observe(root);
-  new MutationObserver(() => {
-    if (reduced.matches) refresh();
-  }).observe(status, { attributeFilter: ["data-stage"] });
-  reduced.addEventListener("change", refresh);
+  new ResizeObserver(refresh).observe(canvas);
+  if (!sidebar) {
+    new MutationObserver(() => {
+      if (reduced.matches) refresh();
+    }).observe(status, { attributeFilter: ["data-stage"] });
+    reduced.addEventListener("change", refresh);
+  }
   canvas.addEventListener("webglcontextlost", () => {
     cancelAnimationFrame(frame);
     canvas.remove();
   });
-})();
 `;
+}

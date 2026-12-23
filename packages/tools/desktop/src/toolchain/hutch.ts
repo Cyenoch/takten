@@ -25,7 +25,13 @@ import {
   type DesktopApp,
 } from "./config";
 import { toolchain, VERSIONS, type Toolchain } from "./digests";
-import { DigestError, digestFolder, expectFiles, sha256, type FileDigests } from "./files";
+import {
+  DigestError,
+  digestFolder,
+  expectFiles,
+  sha256,
+  type FileDigests,
+} from "@takten/tools-host/fileDigests";
 
 export class HutchError extends Schema.TaggedError<HutchError>()("HutchError", {
   command: Schema.String,
@@ -763,6 +769,7 @@ const preparePackagingDir = Effect.fn("preparePackagingDir")(function* (
   realProjectDir: string,
   app: DesktopApp,
   stagedProject: string,
+  env: "dev" | "stable",
 ) {
   const fs = yield* FileSystem.FileSystem;
   yield* fs.makeDirectory(stagedProject, { mode: 0o700, recursive: true });
@@ -811,7 +818,14 @@ const preparePackagingDir = Effect.fn("preparePackagingDir")(function* (
     // Emit a thin launcher rather than an inlined bundle so `@takten/editor`, `@takten/build`, and
     // `@takten/tools-host` keep their real `import.meta.dir` paths (`ENGINE_ROOT`, `@types/bun`,
     // `runtime/*`, and `client/*`).
-    const launcher = `import { startEditorServiceMain } from ${JSON.stringify(editorServiceSource)};\nstartEditorServiceMain(process.argv[2]);\n`;
+    const launcher =
+      env === "stable"
+        ? `import { pathToFileURL } from "node:url";
+const entry = process.env.TAKTEN_SERVICE_MODULE;
+if (!entry) throw new Error("Launch this editor through takten editor.");
+const { startEditorServiceMain } = await import(pathToFileURL(entry).href);
+startEditorServiceMain(process.argv[2]);\n`
+        : `import { startEditorServiceMain } from ${JSON.stringify(editorServiceSource)};\nstartEditorServiceMain(process.argv[2]);\n`;
     yield* fs.writeFileString(outPath, launcher);
   }
 
@@ -1131,6 +1145,7 @@ export const build = Effect.fn("build")(function* <E = never, R = never>(
     realProjectDir,
     validated,
     stagedProject,
+    env,
   );
 
   const readonlyBinds: string[] = [hutchDir];

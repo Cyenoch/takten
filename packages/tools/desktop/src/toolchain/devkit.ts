@@ -2,7 +2,7 @@ import { Effect, FileSystem } from "effect";
 
 import { digestArchive, fetchArchive, readArchive, unpackArchive } from "./archives";
 import { toolchain } from "./digests";
-import { digestFolder, expectFiles } from "./files";
+import { digestFolder, expectFiles } from "@takten/tools-host/fileDigests";
 
 /** Puts the SDK's TypeScript sources from the verified core archive where `tsconfig.json` looks for them. */
 export const unpackDevkit = Effect.fn("unpackDevkit")(function* (

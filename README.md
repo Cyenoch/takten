@@ -29,13 +29,15 @@ cd my-game
 bunx takten@alpha dev
 ```
 
+From any directory, run `bunx takten@alpha editor` to browse, import or create projects. Pass a project path to open it directly. On macOS and Linux (arm64 and x64), the CLI downloads the matching desktop shell on first launch and verifies it before each use. For the browser editor, run `bunx takten@alpha editor --web ./my-game` from the parent directory.
+
 Open the URL printed in the terminal. Move the player with **WASD** or the **arrow keys**. Try changing `SPEED` in `src/main.ts` and move again.
 
 Stop the server with **Ctrl+C**, then run any of these commands from `my-game`.
 
 | Command                                | Result                                        |
 | -------------------------------------- | --------------------------------------------- |
-| `bunx takten@alpha editor`             | Open the scene editor in your browser.        |
+| `bunx takten@alpha editor .`           | Open the project in the desktop editor.       |
 | `bunx takten@alpha check`              | Check types, scenes, assets, and build sizes. |
 | `bunx takten@alpha build --target web` | Write a web build to `dist/web/`.             |
 
@@ -124,7 +126,7 @@ bun install
 bun run takten editor examples/lampwright
 ```
 
-Open the editor URL and press **Play**. Pause the game and scrub the timeline to inspect an earlier step.
+In the editor window, press **Play**. Pause the game and scrub the timeline to inspect an earlier step.
 
 | Project                                         | What to try                                                                                  |
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
