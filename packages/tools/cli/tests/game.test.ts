@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { openWebView } from "@takten/tools-host";
 import sharp from "sharp";
 
@@ -69,9 +69,9 @@ export default definePlugin({ name: "loud", layer: () => Layer.empty });
 });
 
 describe("takten build, while the game is configured", () => {
-  /** The processes whose command has this text. */
-  const running = async (text: string) => {
-    const { stdout } = await finish(Bun.spawn(["pgrep", "-f", text], PIPES));
+  const running = async (pattern: string) => {
+    const { stdout, stderr, code } = await finish(Bun.spawn(["pgrep", "-f", pattern], PIPES));
+    if (code !== 0 && code !== 1) throw new Error(`pgrep exited with ${code}: ${stderr}`);
     return stdout.split("\n").filter(Boolean);
   };
   const foldersIn = async (dir: string) =>
@@ -88,19 +88,15 @@ describe("takten build, while the game is configured", () => {
       [join(import.meta.dir, "../src/main.ts"), "build", project, "--target", "web"],
       { ...PIPES, cwd: temp, env: { ...process.env, TMPDIR: temporary } },
     );
+    // Only the generated suffix is safe to use as a pgrep pattern. TMPDIR can contain e.g. brackets.
+    const suffix = join(basename(temp), basename(temporary));
     /** Ends when nothing of the build is left. */
     const gone = () =>
       eventually(
-        async () => [...(await running(temporary)), ...(await foldersIn(temporary))],
+        async () => [...(await running(suffix)), ...(await foldersIn(temporary))],
         (left) => left.length === 0,
       );
-    /** The process of the game. */
-    const configuring = () =>
-      eventually(
-        () => running(`configureRunner.ts ${temporary}|configureRunner.ts /private${temporary}`),
-        (found) => found.length === 1,
-      );
-    return { child, configuring, gone };
+    return { child, gone };
   }
 
   test("ends with all processes that the game started", async () => {
@@ -111,7 +107,7 @@ describe("takten build, while the game is configured", () => {
     );
     const { code, stderr } = await finish(child);
     expect({ code, stderr }).toEqual({ code: 0, stderr: expect.any(String) });
-    expect(await running("sleep 4242.5")).toEqual([]);
+    expect(await running("sleep 4242[.]5")).toEqual([]);
     await gone();
   });
 
@@ -132,12 +128,17 @@ describe("takten build, while the game is configured", () => {
     ["SIGKILL", 137],
   ] as const) {
     test(`leaves nothing behind after ${signal}, also in an endless loop`, async () => {
-      const { child, configuring, gone } = await building(`signal-${signal}`, "for (;;);");
-      await configuring();
-      // The game needs a moment to get there.
-      await Bun.sleep(500);
-      child.kill(signal);
-      await child.exited;
+      const entered = join(temp, `entered-${signal}`);
+      const { child, gone } = await building(
+        `signal-${signal}`,
+        `await globalThis["Bu" + "n"].write(${JSON.stringify(entered)}, "ready"); for (;;);`,
+      );
+      try {
+        await eventually(() => Bun.file(entered).exists(), Boolean);
+      } finally {
+        child.kill(signal);
+        await child.exited;
+      }
       expect(child.exitCode ?? 128 + (child.signalCode === "SIGKILL" ? 9 : 0)).toBe(code);
       await gone();
     });
