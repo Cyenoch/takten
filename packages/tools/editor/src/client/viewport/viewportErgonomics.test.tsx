@@ -15,7 +15,6 @@ import { Transform2D } from "@takten/transform";
 import { authoring as transformAuthoring } from "@takten/transform/authoring";
 import { definePlugin, PluginHost } from "@takten/tools-host/plugins";
 import { Context, Effect, Layer } from "effect";
-import { renderToStaticMarkup } from "react-dom/server";
 
 import { installPatchedGlobals } from "../../testing";
 import type { EditableProject } from "../../project";
@@ -28,7 +27,6 @@ import type { ConsoleLog } from "../console/log";
 import type {
   buildCanvasMenuEntries as BuildCanvasMenuEntriesType,
   buildCreateEntityEntries as BuildCreateEntityEntriesType,
-  ViewportContextMenu as ViewportContextMenuType,
 } from "../contextMenu";
 import type { EditorService, EditorServiceKey as EditorServiceKeyType } from "../editor";
 import type { EditorProvider as EditorProviderType } from "../hooks";
@@ -58,7 +56,6 @@ interface CompiledMods {
   readonly TooltipProvider: (props: { readonly children: React.ReactNode }) => React.ReactNode;
   readonly buildCanvasMenuEntries: typeof BuildCanvasMenuEntriesType;
   readonly buildCreateEntityEntries: typeof BuildCreateEntityEntriesType;
-  readonly ViewportContextMenu: typeof ViewportContextMenuType;
   readonly runShortcut: typeof RunShortcutType;
 }
 
@@ -84,7 +81,6 @@ export { TooltipProvider } from ${JSON.stringify(join(dirname(clientDir), "ui/to
 export {
   buildCanvasMenuEntries,
   buildCreateEntityEntries,
-  ViewportContextMenu,
 } from ${JSON.stringify(join(clientDir, "contextMenu.tsx"))};
 export { runShortcut } from ${JSON.stringify(join(clientDir, "shortcuts.ts"))};
 `,
@@ -489,30 +485,6 @@ describe("viewport camera shortcuts & canvas right-click menu", () => {
         }),
       ),
     );
-  });
-
-  test("ViewportContextMenu renders cleanly without throwing", () => {
-    const registry = makeTestRegistry();
-    const docs: DocumentSet = new Map([
-      [
-        FILE,
-        parseDocument(
-          JSON.stringify({ entities: { hero: { Transform2D: { x: 40, y: 60 } } } }),
-          FILE,
-          registry,
-        ),
-      ],
-    ]);
-    const { editor } = makeTestEditor(registry, docs);
-    const html = renderToStaticMarkup(
-      <mods.EditorProvider value={editor}>
-        <mods.ViewportContextMenu
-          target={{ kind: "canvas", world: { x: 64, y: 128 }, screen: { x: 100, y: 100 } }}
-          trigger={<div data-viewport />}
-        />
-      </mods.EditorProvider>,
-    );
-    expect(html).toContain("data-viewport");
   });
 
   test("runShortcut isolates Shift+F, Mod+0, Mod+=, Mod+- inside input, code editor, and open modal", async () => {

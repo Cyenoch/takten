@@ -347,6 +347,7 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
       const serverListeners = new Map<string, Array<(ev: any) => void>>();
       const sentByServer: Array<string | ArrayBuffer | ArrayBufferView> = [];
       let serverClosed: { code?: number; reason?: string } | undefined;
+      const serverClosedDone = Promise.withResolvers<void>();
 
       const emit = (type: string, ev: any) => {
         for (const fn of serverListeners.get(type) ?? []) {
@@ -364,6 +365,7 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
             ...(code !== undefined && { code }),
             ...(reason !== undefined && { reason }),
           };
+          serverClosedDone.resolve();
           emit("close", { code, reason });
         },
         addEventListener(type: string, fn: (ev: any) => void) {
@@ -383,6 +385,7 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
       return {
         pair: [clientWs, srvWs] as const,
         sentByServer,
+        closed: serverClosedDone.promise,
         getServerClosed: () => serverClosed,
       };
     }
@@ -450,7 +453,7 @@ describe("@takten/server/cloudflare createWorkerHandler", () => {
         headers: [],
       }),
     );
-    await Bun.sleep(20);
+    await pair3.closed;
     expect(pair3.getServerClosed()?.code).toBe(1009);
     expect(pair3.sentByServer).toHaveLength(0);
 

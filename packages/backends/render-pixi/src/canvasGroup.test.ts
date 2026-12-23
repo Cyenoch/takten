@@ -484,7 +484,6 @@ test("PixiRender dispose and WebGPU recovery clean up TargetPool and CanvasGroup
           // Trigger WebGPU device loss -> recovery disposes first Compositor & TargetPool cleanly.
           first.lost.resolve({ reason: "destroyed", message: "lost" } as GPUDeviceLostInfo);
           yield* Effect.promise(() => secondOpened.promise);
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
           expect(openCalls).toBe(2);
 
           yield* Scope.close(scope, Exit.void);

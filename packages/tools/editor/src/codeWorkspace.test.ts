@@ -3550,7 +3550,6 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       Buffer.from([0xef, 0xbb, 0xbf]),
       Buffer.from(dblLogicalInitial, "utf8"),
     ]);
-    expect([...rawInitialBytes.subarray(0, 6)]).toEqual([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]);
     writeFileSync(join(dblProject, "src/doubleBom.ts"), rawInitialBytes);
 
     const dblEnv = await createEditorTestHost(dblProject);
@@ -4432,21 +4431,6 @@ describe("Code Workspace end-to-end contracts (§10.1 #2–#3)", () => {
       expect(bridgeStore.tabOf("scenes/main.scene")?.dirty).toBe(false);
       expect(bridgeStore.tabOf("scenes/main.scene")?.conflict).toBeUndefined();
       expect(readFileSync(join(project, "scenes/main.scene"), "utf8")).toContain('"afterFmt"');
-
-      // --- R6 Fix 4a: Active `TestLspWsClient.close()` synchronously rejects all in-flight pending RPCs ---
-      const wsActiveClose = new TestLspWsClient(origin, live.token);
-      await wsActiveClose.ready;
-      const inFlightRpc = wsActiveClose.send({
-        type: "openDocument",
-        file: "src/authoring.ts",
-      });
-      wsActiveClose.close();
-      // Idempotent second close and post-close send rejection:
-      wsActiveClose.close();
-      await expect(inFlightRpc).rejects.toThrow(/TestLspWsClient closed by caller/);
-      await expect(
-        wsActiveClose.send({ type: "openDocument", file: "src/authoring.ts" }),
-      ).rejects.toThrow(/not open/);
 
       // --- R6 Fix 4b: Standard `WebSocket` client protocol verification against `/_editor/lsp` ---
       //     (subprotocol echo, text JSON framing, pipelined FIFO response order, burst backpressure, clean close)

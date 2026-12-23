@@ -57,8 +57,7 @@ describe("followCode", () => {
       expect(shell.code).toEqual({ error: "src/main.ts: syntax error" });
 
       sockets[0]!.onclose?.();
-      await Bun.sleep(40);
-      expect(sockets).toHaveLength(2);
+      await expect.poll(() => sockets, { interval: 5 }).toHaveLength(2);
 
       // Reconnect after the server recovered back to the same buildId: handshake carries `clearError: true`.
       sockets[1]!.onopen?.();
@@ -75,8 +74,7 @@ describe("followCode", () => {
       });
       expect(shell.code).toEqual({ error: "src/main.ts: broken again" });
       sockets[1]!.onclose?.();
-      await Bun.sleep(40);
-      expect(sockets).toHaveLength(3);
+      await expect.poll(() => sockets, { interval: 5 }).toHaveLength(3);
       sockets[2]!.onopen?.();
       sockets[2]!.onmessage?.({
         data: JSON.stringify({ buildId: "build-1", clearError: false }),

@@ -202,12 +202,18 @@ test("a web build tells players without WebGL2 why they cannot play", async () =
 });
 
 /** What `code` gives in the page, once it is more than "". */
-async function until(view: Bun.WebView, code: string): Promise<string> {
-  for (;;) {
-    const text = (await view.evaluate(code)) as string;
-    if (text !== "") return text;
-    await Bun.sleep(20);
-  }
+async function until(view: Bun.WebView, code: string, timeoutMs = 20_000): Promise<string> {
+  let text = "";
+  await expect
+    .poll(
+      async () => {
+        text = (await view.evaluate(code)) as string;
+        return text;
+      },
+      { interval: 20, timeout: timeoutMs, message: `page expression: ${code}` },
+    )
+    .not.toBe("");
+  return text;
 }
 
 test("a project replaces the start screen, which is there before the code of the game is", async () => {
@@ -408,9 +414,13 @@ const travel = (platform: PlatformApi): Plugin => ({
   try {
     await using view = await openWebView({ width: 400, height: 300 });
     await view.navigate(url);
-    while (((await view.evaluate("globalThis.framesInCave ?? 0")) as number) < 30) {
-      await Bun.sleep(20);
-    }
+    await expect
+      .poll(async () => (await view.evaluate("globalThis.framesInCave ?? 0")) as number, {
+        interval: 20,
+        timeout: 20_000,
+        message: "30 frames in cave scene",
+      })
+      .toBeGreaterThanOrEqual(30);
     const files = requests.map((path) => path.replace(/\.[0-9a-f]{8}\./, "."));
     expect(files.slice(files.indexOf("/loaded"))).toEqual(["/loaded"]);
     expect(files.filter((path) => path.startsWith("/subpackages/")).sort()).toEqual([

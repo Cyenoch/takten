@@ -543,7 +543,12 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       expect(replayRes.status).toBe(401);
 
       // Verify room recorded connected seat and transport waitingBytes() returns numeric bufferedAmount.
-      await new Promise((r) => setTimeout(r, 30));
+      await expect
+        .poll(
+          () => room.state.phase === "waiting" && room.state.seats.get(0)?.status === "connected",
+          { interval: 5, timeout: 2000, message: "seat 0 connected" },
+        )
+        .toBe(true);
       const seat0 = room.state.phase === "waiting" ? room.state.seats.get(0) : undefined;
       expect(seat0?.status).toBe("connected");
       const peerId = seat0?.status === "connected" ? seat0.peer : 1;
@@ -612,13 +617,14 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       });
 
       await Effect.runPromise(server.rooms.startRoom("drain-room", "p1"));
-      await new Promise((r) => setTimeout(r, 50));
+      await expect
+        .poll(() => room.app.world.resource(Time).step, { interval: 5, timeout: 2000 })
+        .toBeGreaterThan(0);
       const stepsBeforeDrain = room.app.world.resource(Time).step;
-      expect(stepsBeforeDrain).toBeGreaterThan(0);
 
       // Start drain asynchronously so we can inspect /readyz and continued stepping during `draining`.
       const drainFiber = Effect.runFork(server.drain("server_drain"));
-      await new Promise((r) => setTimeout(r, 40));
+      await expect.poll(() => room.state.phase, { interval: 5, timeout: 2000 }).toBe("draining");
 
       // /readyz is now 503 and creating a new room is rejected with ServerDrainError.
       const readyzDuringDrain = await fetch(`${server.url}/readyz`);
@@ -1418,7 +1424,13 @@ describe("@takten/server replicationPlugin + hostWorld rooms (RoomManager & Bund
         }),
       ]);
 
-      await new Promise((r) => setTimeout(r, 30));
+      await expect
+        .poll(() => room.state.phase === "waiting" && room.state.seats.size === 2, {
+          interval: 5,
+          timeout: 2000,
+          message: "seats 1 and 2 connected",
+        })
+        .toBe(true);
       expect(room.state.phase === "waiting" && [...room.state.seats.keys()].sort()).toEqual([1, 2]);
 
       const wsAliceClosed = new Promise<number>((resolve) => {

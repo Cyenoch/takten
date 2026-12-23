@@ -69,7 +69,7 @@ beforeEach(async () => {
     };
   };
   connection = new SessionClient(open);
-  while (connection.state.connection !== "open") await Bun.sleep(0);
+  await connection.ready();
 });
 
 afterEach(async () => {
@@ -167,7 +167,9 @@ test("nobody sees the state between two updates of a drag", async () => {
   const seen: unknown[] = [];
   const drag = connection.drag("move");
   drag.update(move(1));
-  while (!Bun.deepEquals(key(), { Transform2D: { x: 1 } })) await Bun.sleep(0);
+  await expect
+    .poll(() => key(), { interval: 5, timeout: 5_000, message: "drag update applied" })
+    .toEqual({ Transform2D: { x: 1 } });
   connection.subscribe(() => seen.push(key()));
   drag.update(move(2));
   await drag.commit();
@@ -221,7 +223,13 @@ test("a lost connection fails what was on its way, and the client catches up whe
   await expect(drag.commit()).rejects.toMatchObject({ code: "CONNECTION_LOST" });
   expect(connection.state.connection).toBe("lost");
   documents.session.run("entity.delete", { file: ROOM, entity: "wall" }, "agent:test");
-  while (connection.state.connection !== "open") await Bun.sleep(20);
+  await expect
+    .poll(() => connection.state.connection, {
+      interval: 10,
+      timeout: 5_000,
+      message: "client reconnect",
+    })
+    .toBe("open");
   expect(entitiesOf(connection.state.documents.get(ROOM) ?? {})).toEqual({
     key: { Transform2D: { x: 5 } },
   });

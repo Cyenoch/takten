@@ -285,7 +285,7 @@ test("defineScene supports typed params, direct TSX screen binding, ctx.spawn/re
       screenProps: () => ({ level: "wrong" }),
     });
   };
-  expect(verifyTypes).toBeFunction();
+  void verifyTypes;
 
   const screenHost: SceneScreenHostApi<FakeUiNode> = {
     mount(req) {

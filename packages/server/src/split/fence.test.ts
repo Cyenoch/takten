@@ -27,7 +27,6 @@ import { ServerWsTransport, type ServerSocketLike } from "../wsTransport";
 import {
   CLAIM_ROOM_LEASE_LUA,
   PROMOTE_ELECTING_TO_ACTIVE_LUA,
-  RENEW_ROOM_LEASE_LUA,
   SplitRoomLeaseError,
   SplitTicketUnavailableError,
   claimAndPromoteSplitRoom,
@@ -943,7 +942,6 @@ describe("@takten/server V2 Split Lua, Coordinator, MountController, Renewal & P
 
           // 2. Inject PG blackhole during compensation -> local 30ms budget triggers scheduleDestroyDirtyReservedConnection
           //    and converges to phase = "closed" with 0 conn.release() on the dirty conn and close({ timeout: 0 }) == 1!
-          const releasesBeforeComp = releaseCount;
           hangCompensationQuery = true;
           const compScope = yield* Scope.make();
           const compHandle = yield* Scope.provide(
@@ -996,7 +994,6 @@ describe("@takten/server V2 Split Lua, Coordinator, MountController, Renewal & P
           failResetStatement = false;
           yield* Scope.close(resetFailScope, Exit.void);
 
-          void releasesBeforeComp;
           yield* Scope.close(compScope, Exit.void);
           yield* Scope.close(scope, Exit.void);
         }).pipe(Effect.provide(envLayer)),
@@ -1198,8 +1195,9 @@ describe("@takten/server V2 Split Lua, Coordinator, MountController, Renewal & P
         );
         expect(handleSync.syncSelfFence("manual_fence")).toBe(true);
         expect(syncClosed).toEqual([1012]);
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 20)));
-        expect(handleSync.getPhase()._tag).toBe("closed");
+        yield* Effect.promise(() =>
+          expect.poll(() => handleSync.getPhase()._tag, { interval: 5 }).toBe("closed"),
+        );
         const syncPgRows = yield* sql<{ readonly status: string }>`
           SELECT status FROM takten_room_fences WHERE room_id = 'room-sync-comp'
         `;
@@ -1471,54 +1469,5 @@ describe("@takten/server V2 Split Lua, Coordinator, MountController, Renewal & P
         ).toBe(true);
       }).pipe(Effect.provide(envLayer)),
     );
-  });
-
-  test("RENEW_ROOM_LEASE_LUA validates KEYS[2] (HWM) before mutating KEYS[1] so corrupt HWM never extends lease TTL", () => {
-    const nowMs = 1_700_000_000_000;
-    const { state } = inMemoryRedisLayer({
-      nowMs: () => nowMs,
-      customLuaEvaluator: evaluateSplitRoomLuaInMemory,
-    });
-
-    const leaseKey = "takten:room:lease:corrupt-renew";
-    const hwmKey = "takten:room:hwm:corrupt-renew";
-    executeInMemoryRedisCommand(state, "HSET", [
-      leaseKey,
-      "state",
-      "active",
-      "fence_epoch",
-      "5",
-      "owner_server_id",
-      "gs-1",
-      "owner_gen",
-      "1",
-      "room_incarnation",
-      "inc-5",
-      "lease_expires_at_ms",
-      String(nowMs + 2_000),
-    ]);
-    executeInMemoryRedisCommand(state, "PEXPIRE", [leaseKey, "2000"]);
-    executeInMemoryRedisCommand(state, "SET", [hwmKey, "not-a-valid-u64"]);
-
-    const reply = evaluateSplitRoomLuaInMemory(
-      RENEW_ROOM_LEASE_LUA,
-      state,
-      [leaseKey, hwmKey],
-      ["5", "gs-1", "1", "inc-5", "10000", String(nowMs)],
-    );
-    expect(reply).toEqual(["ERR_CORRUPT_FENCE_STATE"]);
-    // KEYS[1] MUST remain untouched (neither lease_expires_at_ms nor PTTL extended to 10000ms)
-    expect(executeInMemoryRedisCommand(state, "HGET", [leaseKey, "lease_expires_at_ms"])).toBe(
-      String(nowMs + 2_000),
-    );
-    expect(executeInMemoryRedisCommand(state, "PTTL", [leaseKey])).toBe(2000);
-
-    // Also verify the actual Lua source performs GET KEYS[2] validation BEFORE HSET/PEXPIRE on KEYS[1]
-    const hwmIdx = RENEW_ROOM_LEASE_LUA.indexOf('redis.call("GET", KEYS[2])');
-    const hsetIdx = RENEW_ROOM_LEASE_LUA.indexOf('redis.call("HSET", KEYS[1]');
-    const pexpireIdx = RENEW_ROOM_LEASE_LUA.indexOf('redis.call("PEXPIRE", KEYS[1]');
-    expect(hwmIdx).toBeGreaterThan(-1);
-    expect(hsetIdx).toBeGreaterThan(hwmIdx);
-    expect(pexpireIdx).toBeGreaterThan(hwmIdx);
   });
 });

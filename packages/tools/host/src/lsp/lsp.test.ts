@@ -190,9 +190,14 @@ const startupDiagnostics = Effect.fnUntraced(function* (
   lsp: ProjectLspService,
   unpulled: readonly CodeDiagnostic[],
 ) {
-  while ((yield* SubscriptionRef.get(lsp.diagnostics)) === unpulled) {
-    yield* Effect.sleep("10 millis");
-  }
+  yield* SubscriptionRef.changes(lsp.diagnostics).pipe(
+    Stream.filter((list) => list !== unpulled),
+    Stream.runHead,
+    Effect.timeoutOrElse({
+      duration: "10 seconds",
+      orElse: () => Effect.die("timed out waiting for startup diagnostics"),
+    }),
+  );
 });
 
 /** Collects why the service restarted tsc, from now on. */
@@ -1110,9 +1115,8 @@ test("interrupting a delayed API connection neither strands callers nor leaks la
     }),
   );
 
-  // Give any late-resolving abandoned promise a microtask turn to run its close handler.
-  await Bun.sleep(20);
-  expect(liveApiCountA).toBe(0);
+  // Give any late-resolving abandoned promise a turn to run its close handler.
+  await expect.poll(() => liveApiCountA, { interval: 5, timeout: 2_000 }).toBe(0);
   expect(outcomeA.definition).toMatchObject({ file: "src/components.ts", line: 27 });
 
   // Case B: Caller 1 is interrupted while fromLSPConnection is delayed, then the LSP scope closes BEFORE gateB resolves
@@ -1163,8 +1167,7 @@ test("interrupting a delayed API connection neither strands callers nor leaks la
   // Scope.close must complete without waiting on gateB.
   await Effect.runPromise(Scope.close(scopeB, Exit.void));
   gateB.resolve();
-  await Bun.sleep(20);
-  expect(closedB).toBe(true);
+  await expect.poll(() => closedB, { interval: 5, timeout: 2_000 }).toBe(true);
 });
 
 test("killing tsc during the initial API initialize handshake does not wedge supervision and recovers on restart", async () => {
@@ -2228,13 +2231,7 @@ test("a file whose diagnostics tsc does not answer within the response deadline 
         yield* lsp.ready;
         const pid = yield* lsp.currentPid();
         // The pull that the service starts on its own asks for every file once, and ends without `src/main.ts`.
-        const started = Date.now();
-        while (
-          (yield* SubscriptionRef.get(lsp.diagnostics)) === unpulled &&
-          Date.now() < started + 10_000
-        ) {
-          yield* Effect.sleep("10 millis");
-        }
+        yield* startupDiagnostics(lsp, unpulled);
         const pull = yield* Effect.result(
           lsp.refreshDiagnostics().pipe(
             Effect.timeoutOrElse({

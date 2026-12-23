@@ -234,7 +234,6 @@ describe("tables codegen and bridgeContractHash", () => {
     expect(computeTablesBridgeContractHash(db, { ...baseData, weapons: valueEdited }, sub)).toBe(
       h0,
     );
-    expect(computeTableSchemaHash(weapons)).toBe(computeTableSchemaHash(weapons));
 
     // Reordering rows changes bridgeContractHash (ordered WEAPON_IDS changed!).
     const reordered = normalizeTableData(

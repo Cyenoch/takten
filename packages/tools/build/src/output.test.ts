@@ -254,12 +254,14 @@ test("a build is in place even if files of earlier builds cannot be removed: it 
 test("interrupting replaceOutput drains an un-abortable staging callback before removing the staging directory", async () => {
   const outDir = join(temp, "interrupt-late-write", "web");
   const entered = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   let stagingDir = "";
 
   const fiber = Effect.runFork(
-    replaceOutput(outDir, "web", async (staging) => {
+    replaceOutput(outDir, "web", async (staging, signal) => {
       stagingDir = staging;
+      signal.addEventListener("abort", () => aborted.resolve(), { once: true });
       entered.resolve();
       await gate.promise;
       await Bun.write(join(staging, "late"), "should-not-remain");
@@ -272,7 +274,7 @@ test("interrupting replaceOutput drains an un-abortable staging callback before 
   const containerDir = dirname(stagingDir);
 
   const interrupting = Effect.runFork(Fiber.interrupt(fiber));
-  await Bun.sleep(20);
+  await aborted.promise;
   gate.resolve();
   await Effect.runPromise(Fiber.join(interrupting));
 

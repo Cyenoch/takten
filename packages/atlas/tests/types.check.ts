@@ -1,5 +1,3 @@
-import { describe, expect, test } from "bun:test";
-
 import { createPixiAtlas } from "../pixi/index";
 import {
   type AtlasFrameId,
@@ -39,7 +37,7 @@ interface GeneratedSchema {
   };
 }
 
-function _typeChecks() {
+export function _typeChecks() {
   const staticClient = createAtlasClient<StaticSchema>(EMPTY_ATLAS_MANIFEST);
   const _okSeq0 = () => staticClient.frame("seq#0");
   const _okSeq2 = () => staticClient.frame("seq#2");
@@ -132,9 +130,3 @@ function _typeChecks() {
     _badLoadKey,
   ];
 }
-
-describe("atlas compile-time type safety", () => {
-  test("type check fixture compiles cleanly with strict @ts-expect-error guards", () => {
-    expect(typeof _typeChecks).toBe("function");
-  });
-});

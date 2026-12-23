@@ -198,7 +198,7 @@ test("generated types let overrides name only what the prefab has", async () => 
     // @ts-expect-error a wall has nothing to override
     spawnPrefab(app, prefabs.wall, { wall: { Solid: {} } });
   };
-  expect(wrong).toBeFunction();
+  void wrong;
 });
 
 test("overriding a child from code gives the same World as overriding it in a scene", () => {

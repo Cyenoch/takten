@@ -63,7 +63,9 @@ async function connect() {
     if (message.type === "reply") replies.get(message.id)?.(message.error);
     else if (message.type !== "assets") status = message.status;
   });
-  while (!status) await Bun.sleep(1);
+  await expect
+    .poll(() => status, { interval: 5, timeout: 10_000, message: "initial session status" })
+    .toBeDefined();
   return {
     close: () => socket.close(),
     get status() {
@@ -82,10 +84,30 @@ async function connect() {
       socket.send("{}");
       await reply;
     },
-    async until(condition: (status: SessionStatus) => boolean) {
-      while (!condition(status as SessionStatus)) await Bun.sleep(1);
+    until(condition: (status: SessionStatus) => boolean) {
+      return expect
+        .poll(() => Boolean(status && condition(status)), {
+          interval: 5,
+          timeout: 10_000,
+          message: "session status condition",
+        })
+        .toBe(true);
     },
   };
+}
+
+function waitForReconnect(client: SessionClient): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let sawLost = client.state.connection === "lost";
+    const stop = client.subscribe(() => {
+      const state = client.state.connection;
+      if (state === "lost") sawLost = true;
+      else if (sawLost && state === "open") {
+        stop();
+        resolve();
+      }
+    });
+  });
 }
 
 const move = (entity: string, x: number, file = ROOM) => ({
@@ -721,10 +743,9 @@ test("a restart with a changed registry keeps unsaved edits from being lost, and
   });
   const { revision } = await agent.client.request({ type: "list" });
   await agent.client.request({ type: "save", files: [ROOM], expectedRevision: revision });
+  const reconnected = waitForReconnect(agent.client);
   await Effect.runPromise(server.restart({ registry: more }));
-  const connection = () => agent.client.state.connection;
-  while (connection() !== "lost") await Bun.sleep(1);
-  while (connection() !== "open") await Bun.sleep(5);
+  await reconnected;
   await agent.client.run("component.add", armor);
   expect(server.documents.state.unsaved).toEqual([ROOM]);
   agent.close();
@@ -801,10 +822,9 @@ test("/_session/alive WebSocket survives session.restart(), closes on session.st
 
   // Restarting the session drops normal session sockets, while `/_session/alive` stays connected.
   const agent = await Effect.runPromise(openSession(host));
+  const reconnected = waitForReconnect(agent.client);
   await Effect.runPromise(server.restart({ registry }));
-  const connection = () => agent.client.state.connection;
-  while (connection() !== "lost") await Bun.sleep(1);
-  while (connection() !== "open") await Bun.sleep(5);
+  await reconnected;
   expect(aliveClosed).toBe(false);
   expect(aliveWs.readyState).toBe(WebSocket.OPEN);
   agent.close();
@@ -1121,10 +1141,9 @@ test("a command with an unrepresentable leaf keeps its enclosing JSON Schema and
   await expect(Effect.runPromise(server.restart({ registry, commands: [broken] }))).rejects.toThrow(
     /"test\.broken".*Duplicate schema id/,
   );
+  const reconnected = waitForReconnect(agent.client);
   await Effect.runPromise(server.restart({ registry, commands: [untold] }));
-  const connection = () => agent.client.state.connection;
-  while (connection() !== "lost") await Bun.sleep(1);
-  while (connection() !== "open") await Bun.sleep(5);
+  await reconnected;
   const info = agent.client.state.catalog.commands.find(({ name }) => name === "test.untold");
   expect(info).toEqual({
     name: "test.untold",

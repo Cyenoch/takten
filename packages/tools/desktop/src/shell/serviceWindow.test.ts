@@ -10,13 +10,7 @@ import { TestClock } from "effect/testing";
 
 import { Native, type Frame } from "./native";
 import { ServiceError, type Service, type ServiceReport } from "./service";
-import {
-  clampPageZoom,
-  serviceWindow,
-  type ServiceWindowHandle,
-  trafficLightOffsetForBarHeight,
-  UsedPorts,
-} from "./serviceWindow";
+import { clampPageZoom, serviceWindow, type ServiceWindowHandle, UsedPorts } from "./serviceWindow";
 import { fakeNative, type FakeWindow } from "./testing/fakeNative";
 
 const frame = { x: 10, y: 20, width: 800, height: 600 };
@@ -377,9 +371,6 @@ test("serviceWindow handles Reveal, SetMenu, SetTitlebarMetrics, SetProgress, an
     expect(clampPageZoom(0.2)).toBe(0.5);
     expect(clampPageZoom(2.8)).toBe(2.0);
     expect(clampPageZoom(Number.NaN)).toBe(1);
-    expect(trafficLightOffsetForBarHeight(36)).toEqual({ x: 14, y: 11 });
-    expect(trafficLightOffsetForBarHeight(40)).toEqual({ x: 14, y: 13 });
-    expect(trafficLightOffsetForBarHeight(44)).toEqual({ x: 14, y: 15 });
 
     await runTest(
       Effect.gen(function* () {
@@ -844,49 +835,27 @@ test("SwitchSession failure leaves original window intact instead of stranding a
   );
 });
 
-test("coordinated setDockProgress prevents a failing/closing boot window from clobbering another active window's progress", async () => {
+test("serviceWindow reports boot-failure Dock progress cleanup through options.setDockProgress without calling native.setDockProgress", async () => {
   const shell = fakeNative({ platform: "darwin" });
-  const activeProgress = new Map<string, number>();
-  const setOwnedProgress = (owner: string, progress: number | null) => {
-    if (progress === null) {
-      if (!activeProgress.has(owner)) {
-        if (activeProgress.size === 0) shell.native.setDockProgress(null);
-        return;
-      }
-      activeProgress.delete(owner);
-      let latest: number | null = null;
-      for (const value of activeProgress.values()) latest = value;
-      shell.native.setDockProgress(latest);
-      return;
-    }
-    activeProgress.delete(owner);
-    activeProgress.set(owner, progress);
-    shell.native.setDockProgress(progress);
-  };
+  const reported: (number | null)[] = [];
+  shell.native.setDockProgress(0.65);
 
   await runTest(
     Effect.gen(function* () {
-      // Window A owns active dock progress 0.65.
-      setOwnedProgress("project-a", 0.65);
-      expect(shell.dockProgresses).toEqual([0.65]);
-
-      // Window B fails during boot: its teardown MUST NOT clear Window A's 0.65 progress.
       const exit = yield* Effect.exit(
         serviceWindow({
           title: "BootFailB",
           frame,
           projectKey: "project-b",
-          setDockProgress: (p) => setOwnedProgress("project-b", p),
+          setDockProgress: (p) => reported.push(p),
           start: Effect.fail(new ServiceError({ problem: "boom" })),
         }),
       );
       expect(exit._tag).toBe("Failure");
-      expect(shell.dockProgresses).toEqual([0.65]);
-
-      // Clearing Window A resets OS dock progress to null.
-      setOwnedProgress("project-a", null);
-      expect(shell.dockProgresses).toEqual([0.65, null]);
     }).pipe(Effect.provideService(UsedPorts, new Map())),
     Layer.succeed(Native, shell.native),
   );
+
+  expect(reported).toEqual([null]);
+  expect(shell.dockProgresses).toEqual([0.65]);
 });

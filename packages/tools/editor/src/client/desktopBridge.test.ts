@@ -563,8 +563,7 @@ describe("createDesktopBridge", () => {
 
         // Simulate disconnect + reconnect
         sockets[0]!.onclose?.();
-        await Bun.sleep(40);
-        expect(sockets).toHaveLength(2);
+        await expect.poll(() => sockets, { interval: 5 }).toHaveLength(2);
         sockets[1]!.onopen?.();
         sockets[1]!.onmessage?.({
           data: JSON.stringify({ buildId: "b-reconnect", clearError: true, desktop: true }),

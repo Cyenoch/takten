@@ -1978,7 +1978,6 @@ describe("S3b-1 secrets/state schema hardening & zero-leak error redaction", () 
     await Effect.runPromise(
       servicesUp(project, { approve: true, approvalFile }).pipe(Effect.provide(envLayer)),
     );
-    const validState = await readFile(join(dir, ".takten/services.state.json"), "utf8");
     const validSecrets = await readFile(join(dir, ".takten/services.secrets.json"), "utf8");
 
     // Case 1: invalid secrets.json -> selective servicesDown(rustfs) while redis remains MUST fail with zero docker rm calls.
@@ -2038,9 +2037,6 @@ describe("S3b-1 secrets/state schema hardening & zero-leak error redaction", () 
     expect(
       docker.state.calls.slice(callsBeforeResetState).some((args) => args.includes("rm")),
     ).toBe(false);
-
-    // Restore valid state so subsequent assertions stay well-formed if extended.
-    await writeFile(join(dir, ".takten/services.state.json"), validState, "utf8");
   });
 
   test("R1 #1c: servicesUp validates state.json BEFORE writing services.secrets.json or creating Docker network", async () => {

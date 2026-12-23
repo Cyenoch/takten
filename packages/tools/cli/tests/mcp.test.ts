@@ -7,6 +7,7 @@ import { defineCommand } from "@takten/commands";
 import { ComponentRegistry } from "@takten/scene";
 import { describeCatalog } from "@takten/session";
 import { Effect, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import sharp from "sharp";
 
 import { editInputOf } from "../src/editing";
@@ -806,22 +807,24 @@ export const commands = [
     let closed = 0;
     const runs = new ScopedRuns<{ readonly id: string }>(100);
     const run = { id: "demo" };
-    const name = await Effect.runPromise(
-      runs.start(
-        Effect.acquireRelease(Effect.succeed(run), () =>
-          Effect.sync(() => {
-            closed++;
-          }),
-        ),
-      ),
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const name = yield* runs.start(
+          Effect.acquireRelease(Effect.succeed(run), () =>
+            Effect.sync(() => {
+              closed++;
+            }),
+          ),
+        );
+        yield* TestClock.adjust("99 millis");
+        expect(yield* runs.get(name)).toBe(run);
+        yield* TestClock.adjust("99 millis");
+        expect(closed).toBe(0);
+        yield* TestClock.adjust("1 millis");
+        expect(closed).toBe(1);
+        expect((yield* Effect.flip(runs.get(name))).message).toContain(`there is no ${name}`);
+      }).pipe(Effect.provide(TestClock.layer())),
     );
-    for (let i = 0; i < 4; i++) {
-      await Bun.sleep(50);
-      expect(await Effect.runPromise(runs.get(name))).toBe(run);
-    }
-    await Bun.sleep(300);
-    expect(closed).toBe(1);
-    await expect(Effect.runPromise(runs.get(name))).rejects.toThrow(`there is no ${name}`);
   });
 
   test("read returns standard CSV (LF line endings) for managed tables using the session's own schema generation, and JSON for scenes and custom .csv dataKinds", async () => {

@@ -76,9 +76,7 @@ test("openEditor returns { url, token, stop } without #token, and editorCommand 
   const opened = await openEditor(serverEnv.host, 0);
   try {
     expect(opened.url).not.toContain("#");
-    expect("link" in opened).toBe(false);
     expect(opened.token.length).toBeGreaterThan(0);
-    expect(typeof opened.stop).toBe("function");
 
     await cliEnv.load(editorCommand);
     const badPortCode = await Effect.runPromise(

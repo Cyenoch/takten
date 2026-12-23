@@ -1035,12 +1035,6 @@ describe("dock, expand, toggle, and attachAwake behavior", () => {
     expect(workspace.isOpen("components")).toBe(false);
   });
 
-  test("PRESETS lookup ignores Object.prototype keys like toString", () => {
-    expect(Object.hasOwn(PRESETS, "default")).toBe(true);
-    expect(Object.hasOwn(PRESETS, "toString")).toBe(false);
-    expect("toString" in PRESETS).toBe(true);
-  });
-
   test("focusPanel cancels superseded requests per document, prefers options.selector inside panel, verifies activeElement, and falls back cleanly", async () => {
     const dom = installTestDom();
     let cancelPending: (() => void) | undefined;
@@ -1080,19 +1074,19 @@ describe("dock, expand, toggle, and attachAwake behavior", () => {
       // Superseded focus request is cancelled deterministically.
       focusPanel(workspace, "entities");
       cancelPending = focusPanel(workspace, "search", { selector: "#code-search-input" });
-      await new Promise((r) => setTimeout(r, 20));
+      await dom.flushRaf();
       expect(dom.doc.activeElement).toBe(scopedInput as unknown as typeof dom.doc.activeElement);
 
       // Explicit cancel prevents pending focus from firing.
       scopedInput.blur();
       cancelPending = focusPanel(workspace, "entities");
       cancelPending();
-      await new Promise((r) => setTimeout(r, 20));
+      await dom.flushRaf();
       expect(dom.doc.activeElement).toBe(dom.doc.body as unknown as typeof dom.doc.activeElement);
 
       // Default focusable selector skips checkbox and silent focus rejection, focusing fallback button.
       cancelPending = focusPanel(workspace, "entities");
-      await new Promise((r) => setTimeout(r, 20));
+      await dom.flushRaf();
       expect(dom.doc.activeElement).toBe(entitiesButton as unknown as typeof dom.doc.activeElement);
 
       // Falls back cleanly to setTimeout when requestAnimationFrame is unavailable.

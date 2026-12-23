@@ -140,9 +140,17 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
     }
     serverSide.write(combined.subarray(frag1.byteLength));
 
-    await Bun.sleep(60);
-    expect(messages).toEqual(["hello", "world"]);
+    await expect
+      .poll(() => messages, { interval: 5, timeout: 5_000, message: "fragmented WS messages" })
+      .toEqual(["hello", "world"]);
     expect(closes).toEqual([]);
+    await expect
+      .poll(() => decodeClientMaskedFrame(Buffer.concat(receivedFromClient)), {
+        interval: 5,
+        timeout: 5_000,
+        message: "masked pong frame",
+      })
+      .toBeDefined();
 
     const echoed = Buffer.concat(receivedFromClient);
     const pong = decodeClientMaskedFrame(echoed);
@@ -158,8 +166,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       const bridge = new WsUpstreamBridge(clientSide, Buffer.alloc(0), () => {});
       const { closes } = attachCollector(bridge);
       serverSide.write(buildServerFrame(0x8, Buffer.alloc(0)));
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: undefined, reason: undefined }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: "0-byte close" })
+        .toEqual([{ code: undefined, reason: undefined }]);
     }
 
     // 2) 1-byte close payload -> 1002
@@ -168,8 +177,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       const bridge = new WsUpstreamBridge(clientSide, Buffer.alloc(0), () => {});
       const { closes } = attachCollector(bridge);
       serverSide.write(buildServerFrame(0x8, Buffer.from([0x03])));
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1002, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: "1-byte close" })
+        .toEqual([{ code: 1002, reason: expect.any(String) }]);
     }
 
     // 3) Invalid UTF-8 in close reason -> 1007
@@ -179,8 +189,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       const { closes } = attachCollector(bridge);
       const badClose = Buffer.from([0x03, 0xe8, 0xff, 0xfe]);
       serverSide.write(buildServerFrame(0x8, badClose));
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1007, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: "bad UTF-8 close" })
+        .toEqual([{ code: 1007, reason: expect.any(String) }]);
     }
 
     // 4) Reserved wire close code (1005 / 999 / 5000) -> 1002
@@ -191,8 +202,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       const buf = Buffer.allocUnsafe(2);
       buf.writeUInt16BE(badCode, 0);
       serverSide.write(buildServerFrame(0x8, buf));
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1002, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: `bad close code ${badCode}` })
+        .toEqual([{ code: 1002, reason: expect.any(String) }]);
     }
   });
 
@@ -205,8 +217,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       serverSide.write(
         buildServerFrame(0x1, Buffer.from("hi"), { mask: Buffer.from([1, 2, 3, 4]) }),
       );
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1002, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: "masked upstream frame" })
+        .toEqual([{ code: 1002, reason: expect.any(String) }]);
     }
 
     // Reserved control opcode 0xB -> 1002
@@ -215,8 +228,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       const bridge = new WsUpstreamBridge(clientSide, Buffer.alloc(0), () => {});
       const { closes } = attachCollector(bridge);
       serverSide.write(buildServerFrame(0x0b, Buffer.alloc(0)));
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1002, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: "reserved opcode 0xB" })
+        .toEqual([{ code: 1002, reason: expect.any(String) }]);
     }
 
     // 127 length with MSB bit 63 set -> 1002
@@ -229,8 +243,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       msbFrame[1] = 127;
       msbFrame.writeBigUInt64BE(1n << 63n, 2);
       serverSide.write(msbFrame);
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1002, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: "MSB length frame" })
+        .toEqual([{ code: 1002, reason: expect.any(String) }]);
     }
 
     // 127 length > 16 MiB without MSB -> 1009
@@ -243,8 +258,9 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
       bigFrame[1] = 127;
       bigFrame.writeBigUInt64BE(BigInt(16 * 1024 * 1024 + 1), 2);
       serverSide.write(bigFrame);
-      await Bun.sleep(40);
-      expect(closes).toEqual([{ code: 1009, reason: expect.any(String) }]);
+      await expect
+        .poll(() => closes, { interval: 5, timeout: 5_000, message: ">16 MiB frame" })
+        .toEqual([{ code: 1009, reason: expect.any(String) }]);
     }
   });
 
@@ -260,7 +276,13 @@ describe("WsUpstreamBridge RFC 6455 codec & backpressure", () => {
     const longUtf8Reason = "测".repeat(45);
     bridge.closeFromClient(1000, longUtf8Reason);
 
-    await Bun.sleep(60);
+    await expect
+      .poll(() => decodeClientMaskedFrame(Buffer.concat(serverSeen)), {
+        interval: 5,
+        timeout: 5_000,
+        message: "client close frame",
+      })
+      .toBeDefined();
     const frame = decodeClientMaskedFrame(Buffer.concat(serverSeen));
     expect(frame).toBeDefined();
     expect(frame!.opcode).toBe(0x8);
@@ -408,8 +430,9 @@ describe("upgradeUpstreamWebSocket protocol & passthrough edge cases", () => {
     expect(v6Out).not.toBeInstanceOf(Response);
     const bridge = (v6Out as { readonly data: WsUpstreamBridge }).data;
     const { messages } = attachCollector(bridge);
-    await Bun.sleep(40);
-    expect(messages).toEqual(["v6-hello"]);
+    await expect
+      .poll(() => messages, { interval: 5, timeout: 5_000, message: "IPv6 hello message" })
+      .toEqual(["v6-hello"]);
     bridge.destroy();
   });
 });

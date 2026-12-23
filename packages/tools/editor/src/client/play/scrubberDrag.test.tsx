@@ -447,7 +447,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
 
         // Populate 120 steps + override marker at step 60.
         await view.evaluate("window.__testApi.recordSteps(120)");
-        await Bun.sleep(40);
+        await waitFor(
+          view,
+          "window.__testApi.snapshot().end === 120 && !window.__testApi.snapshot().disabled",
+          "120 steps recorded",
+        );
 
         // 2. Paused drag across slow scrub-slice simulation (2ms/step):
         // Must have ZERO target reversals, actual readout follows the drawn step, and ZERO track left/width shift.
@@ -818,15 +822,24 @@ createRoot(document.getElementById("root")!).render(<Harness />);
         // 9. Re-grabbing / dragging while an active scrub-slice is still in flight keeps 0px track shift.
         // The game is at step 0, and the next state that was kept is no earlier than step 5: a jump to step 4
         // replays four steps, each longer than a slice.
+        const endBeforeAppend = (await snap(view)).end;
         await view.evaluate(`(() => {
           window.__testApi.appendUncachedSteps(24);
           window.__testApi.setDelay(60);
         })()`);
-        await Bun.sleep(30);
+        await waitFor(
+          view,
+          `window.__testApi.snapshot().end === ${endBeforeAppend + 24}`,
+          "uncached steps appended",
+        );
         const sBeforeRedrag = await snap(view);
         const redragY = sBeforeRedrag.thumbTop + sBeforeRedrag.thumbHeight / 2;
         await view.evaluate("window.__testApi.requestSeek(4)");
-        await Bun.sleep(30);
+        await waitFor(
+          view,
+          `window.__testApi.snapshot().lifecycleKind === "scrub-slice"`,
+          "scrub-slice active",
+        );
         const sDuringSlice = await snap(view);
         expect(sDuringSlice.lifecycleKind).toBe("scrub-slice");
         await view.cdp("Input.dispatchMouseEvent", {

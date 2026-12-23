@@ -171,7 +171,6 @@ describe("SandboxStorage & SandboxFileStore (R-4)", () => {
       const wrapped = wrapPlatformWithSandbox(Object.freeze(derived));
       try {
         expect(wrapped.platform.input).toBe(rootWithExtras.input);
-        expect(typeof wrapped.platform.input.onEvent).toBe("function");
         expect(wrapped.platform.clock).toBe(rootWithExtras.clock);
         expect(wrapped.platform.lifecycle).toBe(rootWithExtras.lifecycle);
         expect(wrapped.platform.getCanvas?.()).toBe(canvas);

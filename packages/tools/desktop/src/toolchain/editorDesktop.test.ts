@@ -270,8 +270,6 @@ test("unpackDevkit reuses verified core archive from fallback cache offline and 
   const tools = currentToolchainSync();
   if (!tools) return;
   const mainCoreArchive = join(CACHE, "archives", archiveName(tools.core.url));
-  if (!(await Bun.file(mainCoreArchive).exists())) return;
-
   const offlineHttp = Layer.succeed(
     HttpClient.HttpClient,
     HttpClient.make((request) =>
@@ -287,6 +285,12 @@ test("unpackDevkit reuses verified core archive from fallback cache offline and 
   );
   const testLayer = Layer.merge(BunServices.layer, offlineHttp);
 
+  const missing = await Effect.runPromise(
+    Effect.flip(unpackDevkit(join(tempRoot, "devkit-missing"))).pipe(Effect.provide(testLayer)),
+  );
+  expect(missing._tag).toBe("DownloadError");
+
+  if (!(await Bun.file(mainCoreArchive).exists())) return;
   const localCache = join(tempRoot, "devkit-local-cache");
   await Effect.runPromise(unpackDevkit(localCache, CACHE).pipe(Effect.provide(testLayer)));
   expect(await Bun.file(join(localCache, "api", "sdks", "main", "index.ts")).exists()).toBe(true);

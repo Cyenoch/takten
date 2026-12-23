@@ -506,12 +506,6 @@ describe("multi-source and body-clearance flowField", () => {
     expect(field1.next.length).toBe(31 * 19);
     expect(field1.dist.length).toBe(31 * 19);
 
-    const internals = active.app.get(NavigationInternals) as unknown as {
-      device: { fields: { flow: { dist: Float64Array }; cells: Uint8Array }[] };
-    };
-    expect(internals.device.fields[0]!.flow.dist.length).toBe(31 * 19);
-    expect(internals.device.fields[0]!.cells.length).toBe(31 * 19);
-
     const ref1 = grid(room1Map);
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 2; dx++) {

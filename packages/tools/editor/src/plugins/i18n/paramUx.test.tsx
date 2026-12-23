@@ -1036,7 +1036,6 @@ describe("i18n catalog inline param UX", () => {
 
       const scroller = container.querySelector("[data-scroll-fade]")!;
       expect(scroller).not.toBeNull();
-      expect(scroller.getAttribute).toBeDefined();
       const head = scroller.previousSibling;
       expect(head).not.toBeNull();
       expect(head!.textContent).toContain("Key");

@@ -1286,7 +1286,4 @@ test("menus, macOS Dock menu, SetMenu, page zoom, Cmd+W/Shift+W, reopen -> Launc
       }),
   );
   expect(winSession.shell.exitCodes).toEqual([0]);
-
-  // Verify ACTION_OPEN_LAUNCHER still focuses/opens Launcher cleanly.
-  expect(ACTION_OPEN_LAUNCHER).toBe("launcher:open");
 });

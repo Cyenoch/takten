@@ -306,9 +306,7 @@ describe("TabCloseWorkflow single-owner state machine", () => {
     expect(store.tabOf("src/bom.ts")?.dirty).toBe(false);
     expect(workflow.state.phase).toBe("idle");
 
-    // 4. Conflict revert handles delayed stale replies and failures recoverably, then succeeds cleanly.
-    const { setConflictGate } = { setConflictGate: undefined };
-    void setConflictGate;
+    // 4. Conflict revert succeeds cleanly.
     expect(workflow.requestRevert("src/conflict.ts")).toBe(true);
     await workflow.confirmRevert();
     expect(conflictReverts).toEqual(["src/conflict.ts"]);

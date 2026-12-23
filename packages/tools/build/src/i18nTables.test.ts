@@ -233,7 +233,7 @@ describe("i18n & tables build pipeline", () => {
   });
 
   test("subpackage tables and locales publish with forced content hash and zero raw CSV/messages leakage", async () => {
-    const { project, assets, build, root } = await makeProject("subpkg-publish", {
+    const { project, assets, build } = await makeProject("subpkg-publish", {
       subpackages: {
         data: { tables: ["enemies"] },
         "i18n-zh": { locales: ["zh-CN"] },
@@ -283,8 +283,6 @@ describe("i18n & tables build pipeline", () => {
     // Verify published file bytes match.
     const distTable = await Bun.file(join(report.outDir, tableFile!.path)).json();
     expect(distTable).toEqual(parsedTable);
-    // Ensure root exists cleanly.
-    expect(existsSync(root)).toBe(true);
   });
 
   test("editing table cell or message text keeps codeHash stable while changing runContentHash; devNote changes neither", async () => {

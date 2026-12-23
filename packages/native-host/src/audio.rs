@@ -911,33 +911,23 @@ mod tests {
     }
 
     #[test]
-    fn mixer_fade_out_stops_and_removes_voice() {
-        let mut mixer = Mixer::new(10_000);
-        mixer.insert_sound(1, constant_sound(10_000, 10_000, 0.8));
-        mixer.play(1, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
-        mixer.stop_voice(1, 0.01, 0.0); // 100 frames
+    fn mixer_fades_out_and_stops_even_if_sound_is_removed() {
+        for remove_sound in [false, true] {
+            let mut mixer = Mixer::new(10_000);
+            mixer.insert_sound(1, constant_sound(10_000, 10_000, 0.8));
+            mixer.play(1, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
+            mixer.stop_voice(1, 0.01, 0.0); // 100 frames
+            if remove_sound {
+                mixer.remove_sound(1);
+            }
 
-        let mut out = vec![0.0f32; 400]; // 200 stereo frames
-        mixer.render(&mut out, 2);
-        assert_eq!(mixer.active_voice_count(), 0);
-        assert!(out[0] > 0.7);
-        assert_eq!(out[398], 0.0);
-    }
-
-    #[test]
-    fn mixer_fade_out_continues_after_remove_sound() {
-        let mut mixer = Mixer::new(10_000);
-        mixer.insert_sound(1, constant_sound(10_000, 10_000, 0.8));
-        mixer.play(1, 1, 0, 1.0, 0.0, 1.0, true, 0.0).unwrap();
-        mixer.stop_voice(1, 0.01, 0.0); // 100 frames
-        mixer.remove_sound(1);
-
-        let mut out = vec![0.0f32; 400]; // 200 stereo frames
-        mixer.render(&mut out, 2);
-        assert_eq!(mixer.active_voice_count(), 0);
-        assert!(out[0] > 0.7, "expected non-zero fading start sample, got {}", out[0]);
-        assert!(out[100] > 0.2, "expected non-zero mid-fade sample, got {}", out[100]);
-        assert_eq!(out[398], 0.0);
+            let mut out = vec![0.0f32; 400]; // 200 stereo frames
+            mixer.render(&mut out, 2);
+            assert_eq!(mixer.active_voice_count(), 0);
+            assert!(out[0] > 0.7, "expected non-zero fading start sample, got {}", out[0]);
+            assert!(out[100] > 0.2, "expected non-zero mid-fade sample, got {}", out[100]);
+            assert_eq!(out[398], 0.0);
+        }
     }
 
     #[test]

@@ -594,7 +594,7 @@ describe("UiPreviewPanel DOM interactions, presets, state switching, hot reload,
         const lowHealthBtn = hostEl.querySelector(
           '[data-preview-state-btn="LowHealth"]',
         ) as unknown as HTMLElement;
-        expect(lowHealthBtn).toBeDefined();
+        expect(lowHealthBtn).not.toBeNull();
         await act(async () => {
           lowHealthBtn.click();
         });
@@ -2198,7 +2198,6 @@ describe("Center-stage UI workspace, UiPreviewContext, sorted discovery, and Pic
 
     try {
       const ctx1 = session.createPreviewContext();
-      expect(ctx1.createPortraitSource).toBeDefined();
       const s1 = ctx1.createPortraitSource!();
       let mount1SawAcquireBeforeRelease = false;
       const r1 = s1.resolve({ prefab: { file: "a.prefab" } as never });
@@ -2437,16 +2436,12 @@ describe("Center-stage UI workspace, UiPreviewContext, sorted discovery, and Pic
   test("TsxUiPreviewSession.make closes childScope and webPlatform on mid-init error (#2), gates input when hidden (#3), & AppBuilder.serviceBackend identifies Pixi without pixiUi (#4)", async () => {
     const { createApp } = await import("@takten/core");
     const { Render, headlessRender } = await import("@takten/render");
-    const { pixiRender, pixiText, pixiUi } = await import("@takten/render-pixi");
+    const { pixiRender } = await import("@takten/render-pixi");
     const { transformPlugin } = await import("@takten/transform");
     const { assetsPlugin } = await import("@takten/assets");
     const { spritePlugin } = await import("@takten/sprite");
-    const { textPlugin } = await import("@takten/text");
-    const { uiPlugin } = await import("@takten/ui");
-    const { headlessForTests } = await import("@takten/platform/testing");
 
     // #4: serviceBackend distinguishes pixi vs headless so pixiRender without pixiUi still gets pixiUi/pixiText.
-    const headlessPlat = headlessForTests();
     const bPixi = createApp()
       .use(transformPlugin)
       .use(assetsPlugin)
@@ -2454,13 +2449,6 @@ describe("Center-stage UI workspace, UiPreviewContext, sorted discovery, and Pic
       .use(pixiRender());
     expect(bPixi.serviceBackend(Render)).toBe("pixi");
     expect(bPixi.has("render-pixi.ui")).toBe(false);
-    bPixi.use(textPlugin({ platform: headlessPlat })).use(uiPlugin({ platform: headlessPlat }));
-    if (bPixi.serviceBackend(Render) === "pixi") {
-      if (!bPixi.has("render-pixi.text")) bPixi.use(pixiText());
-      if (!bPixi.has("render-pixi.ui")) bPixi.use(pixiUi());
-    }
-    expect(bPixi.has("render-pixi.text")).toBe(true);
-    expect(bPixi.has("render-pixi.ui")).toBe(true);
 
     const bHeadless = createApp()
       .use(transformPlugin)

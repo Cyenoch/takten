@@ -281,8 +281,7 @@ describe("@takten/server/db & u64/int8 codecs", () => {
         }
         expect(pendingLateResolve).toBeDefined();
         pendingLateResolve!(makeFakeHandle());
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 15)));
-        expect(closedDirtyCount).toBe(2);
+        yield* Effect.promise(() => expect.poll(() => closedDirtyCount, { interval: 5 }).toBe(2));
         expect(health.isHealthy()).toBe(true);
 
         // 4. Failed release() records defect and flips DbPoolHealth to unhealthy
@@ -297,6 +296,7 @@ describe("@takten/server/db & u64/int8 codecs", () => {
 
     // 5. Outer Scope close aborts queued reserve() waiters immediately via poolAbortController
     let scopeWaiterAborted = false;
+    const reserveEntered = Deferred.makeUnsafe<void>();
     await Effect.runPromise(
       Effect.gen(function* () {
         const scope = yield* Scope.make();
@@ -315,6 +315,7 @@ describe("@takten/server/db & u64/int8 codecs", () => {
                   },
                   { once: true },
                 );
+                Deferred.doneUnsafe(reserveEntered, Effect.void);
               }),
             close: async () => {},
           },
@@ -322,7 +323,7 @@ describe("@takten/server/db & u64/int8 codecs", () => {
         const ctx = yield* Layer.buildWithScope(bundleLayer, scope);
         const sql = Context.get(ctx, SqlClient.SqlClient);
         const waiterFiber = yield* Effect.forkChild(sql`SELECT 1`);
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
+        yield* Deferred.await(reserveEntered);
         yield* Scope.close(scope, Exit.void);
         const waiterExit = yield* Fiber.await(waiterFiber);
         expect(Exit.isFailure(waiterExit)).toBe(true);

@@ -601,7 +601,6 @@ test("PixiRender keeps static atlas region handles disjoint from live canvas han
           const live218 = batchCanvases[218]!;
           const live218Handle = live218.handle;
           expect(isCanvasTextureHandle(live218Handle)).toBe(true);
-          expect(live218Handle).toBe((0x8000_0000 | 218) >>> 0);
 
           const slice464221 = assets.texture("image464221.png#xywh=0,0,16,16");
           const atlasSlice = assets.texture("image523.png#xywh=0,0,16,16");
@@ -1050,70 +1049,71 @@ test("WebGPU device loss / renderer replacement invalidates uploaded CanvasTextu
     TRANSIENT_ATTACHMENT: 32,
   };
 
-  await runTest(
-    Effect.gen(function* () {
-      const gpu1 = makeWebGPUOpen(501);
-      const gpu2 = makeWebGPUOpen(502);
-      let openCount = 0;
+  await withHeadlessDomAdapter(() =>
+    runTest(
+      Effect.gen(function* () {
+        const gpu1 = makeWebGPUOpen(501);
+        const gpu2 = makeWebGPUOpen(502);
+        let openCount = 0;
 
-      const { platform } = createMockWebGPUPlatform();
-      const { app, pixiRender } = yield* buildCanvasRenderApp({
-        platform,
-        open: async () => (openCount++ === 0 ? gpu1.opened : gpu2.opened),
-      });
+        const { platform } = createMockWebGPUPlatform();
+        const { app, pixiRender } = yield* buildCanvasRenderApp({
+          platform,
+          open: async () => (openCount++ === 0 ? gpu1.opened : gpu2.opened),
+        });
 
-      const canvas = createFakeExternalCanvas(64, 64, 0x11);
-      const liveTex = createCanvasTexture(pixiRender, canvas, { minUploadIntervalMs: 500 });
-      const e = app.world.spawn();
-      addTransform(app.world, e, { x: 0, y: 0 });
-      app.world.add(e, Sprite, { texture: liveTex.handle });
+        const canvas = createFakeExternalCanvas(64, 64, 0x11);
+        const liveTex = createCanvasTexture(pixiRender, canvas, { minUploadIntervalMs: 500 });
+        const e = app.world.spawn();
+        addTransform(app.world, e, { x: 0, y: 0 });
+        app.world.add(e, Sprite, { texture: liveTex.handle });
 
-      app.step();
-      pixiRender.frame(1, 0.016);
-      expect(liveTex.uploads).toBe(1);
-      expect(liveTex.dirty).toBe(false);
-      expect(gpu1.getCopies()).toBe(1);
-      expect(gpu1.uploadedBytes).toEqual([0x11]);
-      expect(gpu2.getCopies()).toBe(0);
+        app.step();
+        pixiRender.frame(1, 0.016);
+        expect(liveTex.uploads).toBe(1);
+        expect(liveTex.dirty).toBe(false);
+        expect(gpu1.getCopies()).toBe(1);
+        expect(gpu1.uploadedBytes).toEqual([0x11]);
+        expect(gpu2.getCopies()).toBe(0);
 
-      // Simulate WebGPU device loss -> PixiRender destroys gpu1 (setting gpu1.texture._renderer = null) and recovers onto gpu2.
-      gpu1.triggerDeviceLost();
-      for (let i = 0; i < 10 && openCount < 2; i++) {
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 5)));
-      }
-      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 5)));
-      expect(openCount).toBe(2);
-      expect(liveTex.dirty).toBe(true);
+        // Simulate WebGPU device loss -> PixiRender destroys gpu1 (setting gpu1.texture._renderer = null) and recovers onto gpu2.
+        gpu1.triggerDeviceLost();
+        yield* Effect.promise(() =>
+          expect.poll(() => pixiRender.pixiRenderer === gpu2.opened.renderer).toBe(true),
+        );
+        expect(liveTex.dirty).toBe(true);
+        expect(openCount).toBe(2);
 
-      // First upload on new renderer (even within throttle window and without caller calling markDirty()).
-      canvas.pixels.fill(0x22);
-      pixiRender.frame(1, 0.016);
-      expect(liveTex.uploads).toBe(2);
-      expect(liveTex.dirty).toBe(false);
-      expect(gpu2.getCopies()).toBe(1);
-      expect(gpu2.uploadedBytes).toEqual([0x22]);
-      expect(gpu1.getCopies()).toBe(1);
+        // First upload on new renderer (even within throttle window and without caller calling markDirty()).
+        canvas.pixels.fill(0x22);
+        pixiRender.frame(1, 0.016);
+        expect(liveTex.uploads).toBe(2);
+        expect(liveTex.dirty).toBe(false);
+        expect(gpu2.getCopies()).toBe(1);
+        expect(gpu2.uploadedBytes).toEqual([0x22]);
+        expect(gpu1.getCopies()).toBe(1);
 
-      // Second dirty upload on new renderer emits `source.emit("update", source)`:
-      // retired gpu1 listener MUST have been cleanly unbound so `_renderer.gc` never throws, and gpu2 uploads a 2nd time!
-      canvas.pixels.fill(0x33);
-      markCanvasTextureDirty(liveTex);
-      expect(() => pixiRender.frame(1, 0.6)).not.toThrow();
-      expect(liveTex.uploads).toBe(3);
-      expect(liveTex.dirty).toBe(false);
-      expect(gpu2.getCopies()).toBe(2);
-      expect(gpu2.uploadedBytes).toEqual([0x22, 0x33]);
-      expect(gpu1.getCopies()).toBe(1);
+        // Second dirty upload on new renderer emits `source.emit("update", source)`:
+        // retired gpu1 listener MUST have been cleanly unbound so `_renderer.gc` never throws, and gpu2 uploads a 2nd time!
+        canvas.pixels.fill(0x33);
+        markCanvasTextureDirty(liveTex);
+        expect(() => pixiRender.frame(1, 0.6)).not.toThrow();
+        expect(liveTex.uploads).toBe(3);
+        expect(liveTex.dirty).toBe(false);
+        expect(gpu2.getCopies()).toBe(2);
+        expect(gpu2.uploadedBytes).toEqual([0x22, 0x33]);
+        expect(gpu1.getCopies()).toBe(1);
 
-      const source = (
-        pixiRender as unknown as { pixiCanvases: PixiCanvasTextureStore }
-      ).pixiCanvases.sourceOf(liveTex.handle)!;
-      const gpuDataKeys = Object.keys(
-        (source as unknown as { _gpuData: Record<string, unknown> })._gpuData,
-      );
-      expect(gpuDataKeys).toEqual(["502"]);
+        const source = (
+          pixiRender as unknown as { pixiCanvases: PixiCanvasTextureStore }
+        ).pixiCanvases.sourceOf(liveTex.handle)!;
+        const gpuDataKeys = Object.keys(
+          (source as unknown as { _gpuData: Record<string, unknown> })._gpuData,
+        );
+        expect(gpuDataKeys).toEqual(["502"]);
 
-      liveTex.dispose();
-    }),
+        liveTex.dispose();
+      }),
+    ),
   );
 });

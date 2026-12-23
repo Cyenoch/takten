@@ -84,7 +84,7 @@ import {
   layerSplitTokenAuthClientMiddleware,
 } from "@takten/api-client/rpc";
 import { Platform } from "@takten/platform";
-import { Context, Effect, Exit, Layer, Schedule, Schema, Stream } from "effect";
+import { Context, Deferred, Effect, Exit, Layer, Schedule, Schema, Stream } from "effect";
 import { Rpc, RpcGroup, RpcMiddleware, RpcSchema } from "effect/rpc";
 
 export class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", {
@@ -158,6 +158,7 @@ export const configure = (options) =>
       const result = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
+            const degraded = yield* Deferred.make<void>();
             const handle = yield* createManagedRpcClient(TestRpcs, {
               wsUrl: "wss://mock.takten.local/rpc",
               httpUrl: "https://mock.takten.local/rpc",
@@ -165,6 +166,9 @@ export const configure = (options) =>
               tokenManager: manager,
               onDegradeToHttp: (count) => {
                 degradedCallbackCount = count;
+                if (count >= 2) {
+                  Deferred.doneUnsafe(degraded, Exit.void);
+                }
               },
               wsOptions: {
                 format: opts.format,
@@ -205,9 +209,7 @@ export const configure = (options) =>
             // 5. Real consecutive WS handshake failures trigger automatic HTTP unary fallback via wx/tt.request (no manual degradeToHttpNow)
             opts.control.setFailConnects(10);
             opts.control.dropActiveSockets();
-            for (let wait = 0; wait < 100 && degradedCallbackCount < 2; wait += 1) {
-              yield* Effect.sleep("10 millis");
-            }
+            yield* Deferred.await(degraded).pipe(Effect.timeout("1 second"));
             const httpUnary = yield* handle.client.Echo({ message: "http-fallback-\u{1F95A}" });
             const modeAfterDegrade = handle.getMode();
             const httpStreamExit = yield* Effect.exit(
@@ -354,7 +356,7 @@ for (let i = 0; i < emojiBytes.length; i += 1) {
 streamed += streamDec.decode();
 
 // Load Effect RPC server dynamically AFTER game.js executed to verify Prelude alone protected module eval.
-const { Context, Effect, Layer, Queue, Schema, Scope, Stream } = await import(${JSON.stringify(join(effectDir, "dist/index.js"))});
+const { Context, Deferred, Effect, Exit, Layer, Queue, Schema, Scope, Stream } = await import(${JSON.stringify(join(effectDir, "dist/index.js"))});
 const { Rpc, RpcGroup, RpcMiddleware, RpcSchema, RpcSerialization, RpcServer } = await import(${JSON.stringify(join(effectDir, "dist/rpc/index.js"))});
 
 class Unauthorized extends Schema.TaggedError<Unauthorized>()("Unauthorized", {
@@ -553,6 +555,7 @@ syncHttpRequest = (opts) => {
         const serialization = RpcSerialization.json;
         const parser = serialization.makeUnsafe();
         const responses: any[] = [];
+        const exitReceived = yield* Deferred.make<void>();
         const reqs = parser.decode(opts.data) as ReadonlyArray<any>;
         const serverProto = yield* Scope.provide(
           RpcServer.Protocol.make(
@@ -560,7 +563,13 @@ syncHttpRequest = (opts) => {
               for (const req of reqs) yield* writeRequest(1, req);
               return {
                 disconnects: yield* Queue.unbounded<number>(),
-                send: (_id, res) => Effect.sync(() => { responses.push(res); }),
+                send: (_id, res) =>
+                  Effect.sync(() => {
+                    responses.push(res);
+                    if (res._tag === "Exit") {
+                      Deferred.doneUnsafe(exitReceived, Exit.void);
+                    }
+                  }),
                 end: () => Effect.void,
                 clientIds: Effect.succeed(new Set([1])),
                 initialMessage: Effect.succeedNone,
@@ -578,9 +587,7 @@ syncHttpRequest = (opts) => {
           Effect.provide(Layer.merge(handlersLayer, Layer.succeed(RpcServer.Protocol, serverProto))),
           Effect.forkIn(scope, { startImmediately: true }),
         );
-        while (!responses.some((r) => r._tag === "Exit")) {
-          yield* Effect.sleep("2 millis");
-        }
+        yield* Deferred.await(exitReceived);
         const encoded = parser.encode(responses);
         opts.success?.({ statusCode: 200, data: encoded, header: {} });
       } finally {

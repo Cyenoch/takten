@@ -53,7 +53,6 @@ test("a project with a refused import opens, and the page knows the place until 
   const openedEditor = await openEditor(env.host, 0);
   const { url, token, stop } = openedEditor;
   expect(url).not.toContain("#");
-  expect("link" in openedEditor).toBe(false);
   expect(token.length).toBeGreaterThan(0);
   const { origin } = new URL(url);
   const page = new WebSocket(`${origin.replace("http", "ws")}/_editor/code`, {
@@ -1228,7 +1227,6 @@ test("POST /_editor/code/rebuild enforces auth and reports build success or fail
 
 function assertBrandSvgFaviconHtml(html: string, cspHeader: string | null): string {
   if (cspHeader !== null) expect(cspHeader).toContain("img-src 'self' data:");
-  expect(html).not.toContain('href="data:,"');
   const match = /<link rel="icon" href="(data:image\/svg\+xml,[^"]+)"\s*\/>/.exec(html);
   expect(match).not.toBeNull();
   const decodedSvg = decodeURIComponent(match![1]!.slice("data:image/svg+xml,".length));
@@ -1423,7 +1421,6 @@ if (typeof document !== "undefined") {
     expect(decodeLockedPageHostMessage(message)._tag).toBe("Success");
     expect(decodeLockedPageHostMessage({ ...message, extra: true })._tag).toBe("Failure");
     expect(await view.evaluate("globalThis.blankDuringStartup")).toBe(false);
-    expect(await view.evaluate('document.getElementById("loading-titlebar") === null')).toBe(true);
     await view.navigate(`${normalOpened.url}?startup-error`);
     expect(
       await waitInView(view, 'document.querySelector("[role=alert]")?.textContent', 2000),
@@ -2059,7 +2056,6 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
     expect(scriptMatch).not.toBeNull();
     const bundleText = await (await fetch(`${origin}${scriptMatch![1]}`)).text();
     expect(bundleText.includes("InlineStats")).toBe(true);
-    expect(bundleText.includes("mergeDiscoveredComponents")).toBe(true);
     expect(/subpackages:\s*\[\s*"sfx",\s*"art"\s*\]/.test(bundleText)).toBe(true);
   } finally {
     await opened.stop?.();

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 
 import { badConnection, type BadConnectionOptions, type TransportEvent } from "./index";
 import type { Transport } from "./transport";
@@ -33,7 +33,15 @@ function wire(options: Partial<BadConnectionOptions>) {
 
 const numbers = (count: number) => Array.from({ length: count }, (_, i) => i);
 
-test("messages get lost and overtake each other, but never the reliable ones", async () => {
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+test("messages get lost and overtake each other, but never the reliable ones", () => {
   const { connection, sent } = wire({ latency: 5, jitter: 25, loss: 0.2, reorder: 0.1 });
   // One buffer for all, as sessions do it.
   const bytes = new Uint8Array(1);
@@ -42,7 +50,7 @@ test("messages get lost and overtake each other, but never the reliable ones", a
     connection.send(1, bytes, i % 2 === 0);
   }
   connection.disconnect(1, "bye");
-  await Bun.sleep(200);
+  vi.runAllTimers();
   const values = (kind: string) => sent.filter((s) => s.startsWith(kind)).map((s) => +s.slice(1));
   expect(values("r")).toEqual(numbers(50).map((i) => i * 2));
   expect(sent.indexOf("disconnect 1: bye")).toBeGreaterThan(sent.indexOf("r98"));
@@ -52,7 +60,7 @@ test("messages get lost and overtake each other, but never the reliable ones", a
   expect(unreliable).not.toEqual(unreliable.toSorted((a, b) => a - b));
 });
 
-test("nothing passes a cut connection, and afterwards the reliable messages arrive in order", async () => {
+test("nothing passes a cut connection, and afterwards the reliable messages arrive in order", () => {
   const { connection, sent, received, receive } = wire({});
   connection.cut();
   for (const i of [1, 2, 3]) {
@@ -60,11 +68,11 @@ test("nothing passes a cut connection, and afterwards the reliable messages arri
     connection.send(1, Uint8Array.of(i), false);
     receive(i);
   }
-  await Bun.sleep(20);
+  vi.advanceTimersByTime(20);
   expect([sent, received]).toEqual([[], []]);
   expect(connection.waitingBytes(1)).toBe(3);
   connection.restore();
-  await Bun.sleep(20);
+  vi.runAllTimers();
   expect(sent).toEqual(["r1", "r2", "r3"]);
   expect(received).toEqual([1, 2, 3]);
 });

@@ -12,7 +12,6 @@ import {
   createLayer,
   createTileSet,
   EMPTY,
-  FLIP_X,
   paintTerrain,
   parseCell,
   readPattern,
@@ -21,7 +20,6 @@ import {
   Tilemaps,
   tilemapPlugin,
   transformPattern,
-  TRANSPOSE,
   unpackCell,
   withChanges,
   writeTilemap,
@@ -228,7 +226,6 @@ test("turned tiles of wave function collapse are turned in the map", () => {
   const stamped = withChanges(layer, stampPattern(layer, MARCHING.grid, pattern, 4, 4));
   expect(stamped.get(4, 4)).toBe(parseCell("1:2,3tx"));
   expect(stamped.get(4, 5)).toBe(parseCell("1:2,3ty"));
-  expect(TRANSPOSE | FLIP_X).toBe(5);
 });
 
 test("prefabs are spawned at places, under a parent, and places may stay empty", () => {

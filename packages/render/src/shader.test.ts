@@ -55,7 +55,7 @@ test("uniforms keep their place when only some are set", () => {
   expect(world.get(e, Material).params.slice(0, 7)).toEqual([0.5, 7, 8, 9, 4, 5, 0]);
   // @ts-expect-error a vec2 takes two numbers
   const wrong = () => setUniforms(world, e, Material, dissolve, { offset: [1, 2, 3] });
-  expect(wrong).toBeFunction();
+  void wrong;
 });
 
 test("array uniforms exceed 16 floats, update cleanly on Material and PostShader, and round-trip via loadShader", async () => {

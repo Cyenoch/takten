@@ -20,7 +20,7 @@ import {
 describe("@takten/server/redis", () => {
   test("Typed cache, ZSET leaderboard (GT/LT), rate limiter, fenced distributed lock, and resilient PubSub", async () => {
     let nowMs = 1_700_000_000_000;
-    const { layer } = inMemoryRedisLayer({ nowMs: () => nowMs });
+    const { layer, state } = inMemoryRedisLayer({ nowMs: () => nowMs });
 
     const ProfileSchema = Schema.Struct({
       playerId: Schema.String,
@@ -100,7 +100,11 @@ describe("@takten/server/redis", () => {
             channel: "takten:auth:revoked",
             onMessage: (m) => Deferred.succeed(gotMsg, m.message).pipe(Effect.asVoid),
           });
-          yield* Effect.sleep("10 millis");
+          yield* Effect.promise(() =>
+            expect
+              .poll(() => state.subscribers.get("takten:auth:revoked")?.size ?? 0, { interval: 5 })
+              .toBeGreaterThan(0),
+          );
           const redis = yield* Redis.Redis;
           yield* redis.send("PUBLISH", "takten:auth:revoked", "ses_999");
           expect(yield* Deferred.await(gotMsg)).toBe("ses_999");

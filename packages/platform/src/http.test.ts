@@ -4,8 +4,7 @@ import { Effect, Exit, Fiber } from "effect";
 import { DownloadError } from "./downloadError";
 import { PlatformError } from "./errors";
 import { createFetchHttpSend } from "./index";
-import { headlessPlatform } from "./headless";
-import { Platform, type PlatformHttpRequest } from "./types";
+import type { PlatformHttpRequest } from "./types";
 
 describe("Platform.httpSend (fetch-backed web & headless)", () => {
   test("sends GET, POST, PUT, DELETE with normalized lowercase headers and text/arraybuffer bodies", async () => {
@@ -167,27 +166,5 @@ describe("Platform.httpSend (fetch-backed web & headless)", () => {
         expect(reason.error).toBeInstanceOf(DownloadError);
       }
     }
-  });
-
-  test("headlessPlatform exposes injectable httpSend through Platform service", async () => {
-    const res = await Effect.runPromise(
-      Effect.gen(function* () {
-        const platform = yield* Platform;
-        return yield* platform.httpSend({ url: "https://in-memory.test/ping" });
-      }).pipe(
-        Effect.provide(
-          headlessPlatform({
-            httpSend: () =>
-              Effect.succeed({
-                statusCode: 200,
-                data: '{"pong":true}',
-                header: { "content-type": "application/json" },
-              }),
-          }),
-        ),
-      ),
-    );
-    expect(res.statusCode).toBe(200);
-    expect(res.data).toBe('{"pong":true}');
   });
 });

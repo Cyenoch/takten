@@ -122,9 +122,6 @@ test("CanvasTexture does not block Assets.whenLoaded and never leaks metadata or
         // Disposed handle must not exist as a loadable or placeholder entry in Assets.
         expect(() => assets.status(tex.handle)).toThrow();
       }
-      expect(
-        (render as unknown as { canvasTextures: CanvasTextureRegistry }).canvasTextures.count,
-      ).toBe(0);
     }),
   );
 });
@@ -210,7 +207,6 @@ test("live CanvasTexture handles occupy bit-disjoint u32 space from static atlas
       const live218 = canvases[218]!;
       const old218Handle = live218.handle;
       expect(isCanvasTextureHandle(old218Handle)).toBe(true);
-      expect(old218Handle).toBe((0x8000_0000 | 218) >>> 0);
 
       const slice464221 = assets.texture("image464221.png#xywh=0,0,16,16");
       yield* assets.whenLoaded([slice464221]);

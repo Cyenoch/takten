@@ -1156,6 +1156,7 @@ test("concurrent client commands serialize behind an in-flight rename disk write
 
   const events: string[] = [];
   const exchange = ProjectFiles.prototype.exchange;
+  const writeStarted = Promise.withResolvers<void>();
   let releaseWrite!: () => void;
   const writeGate = new Promise<void>((resolve) => {
     releaseWrite = resolve;
@@ -1165,6 +1166,7 @@ test("concurrent client commands serialize behind an in-flight rename disk write
     ...args
   ) {
     events.push("write:start");
+    writeStarted.resolve();
     await writeGate;
     const out = await exchange.apply(this, args);
     events.push("write:end");
@@ -1175,7 +1177,7 @@ test("concurrent client commands serialize behind an in-flight rename disk write
       events.push("rename:done");
       return err;
     });
-    while (events.length === 0) await Bun.sleep(1);
+    await writeStarted.promise;
     const undoing = clientB({ type: "undo" }).then((err) => {
       events.push("undo:done");
       return err;

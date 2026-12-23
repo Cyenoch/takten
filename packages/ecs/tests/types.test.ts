@@ -345,9 +345,7 @@ export function _compileTimeTypeChecks(): void {
 }
 
 describe("Compile-time type safety suite", () => {
-  test("type-level verification module is well-formed and cursor inference works at runtime", () => {
-    expect(typeof _compileTimeTypeChecks).toBe("function");
-
+  test("cursor inference works at runtime", () => {
     const world = createWorld({
       maxEntities: 8,
       components: [Position, Velocity, Inventory, EnemyTag],

@@ -226,7 +226,13 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
   );
   const customProject = await loadProject(customRoot);
   const customBundle = await bundleStart(customProject);
-  const customHtml = await webPage(customProject, "./code/noop.js", customBundle);
+  // Hold the page clock at mount until the game signals ready, even on slow navigations.
+  const customHtml = await webPage(
+    customProject,
+    "./code/noop.js",
+    customBundle,
+    "<script>globalThis.realNow = Date.now; Date.now = () => 0;</script>",
+  );
 
   const server = Bun.serve({
     port: 0,
@@ -307,7 +313,7 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
 
     // 2. Custom splash options + minDisplayMs hold before fade/removal
     await view.navigate(`${server.url}custom`);
-    const customBefore = (await view.evaluate(`(() => {
+    const customCheck = (await view.evaluate(`(async () => {
       const s = globalThis.engineStart;
       s.show({ status: "loading", progress: 0.65 });
       const info = {
@@ -318,13 +324,20 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
         hasBadge: !!document.querySelector(".engine-start .tk-badge"),
         metaHidden: document.querySelector(".engine-start .tk-meta")?.hasAttribute("hidden") ?? false,
       };
+      const root = document.querySelector(".engine-start");
+      const fade = new Promise(resolve => {
+        const observer = new MutationObserver(() => {
+          if (root.classList.contains("tk-leaving")) {
+            observer.disconnect();
+            resolve(globalThis.realNow());
+          }
+        });
+        observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+      });
+      const readyAt = globalThis.realNow();
       s.show({ status: "started" });
-      return {
-        ...info,
-        stillMountedImmediately: !!document.querySelector(".engine-start"),
-        leavingImmediately:
-          document.querySelector(".engine-start")?.classList.contains("tk-leaving") ?? false,
-      };
+      Date.now = globalThis.realNow;
+      return { ...info, heldMs: (await fade) - readyAt };
     })()`)) as {
       logoSrc: string;
       hasEmblem: boolean;
@@ -332,25 +345,21 @@ test("default webStart renders Takten emblem, custom options, minDisplayMs, and 
       subtitle: string;
       hasBadge: boolean;
       metaHidden: boolean;
-      stillMountedImmediately: boolean;
-      leavingImmediately: boolean;
+      heldMs: number;
     };
 
-    expect(customBefore.logoSrc).toStartWith("data:image/svg+xml;base64,");
-    expect(customBefore.hasEmblem).toBe(false);
-    expect(customBefore.hasTitle).toBe(false);
-    expect(customBefore.subtitle).toBe("CAVERN EDITION");
-    expect(customBefore.hasBadge).toBe(false);
-    expect(customBefore.metaHidden).toBe(true);
-    expect(customBefore.stillMountedImmediately).toBe(true);
-    expect(customBefore.leavingImmediately).toBe(false);
-
-    // Wait for minDisplayMs (140ms) + fade-out (240ms) + small buffer
-    await Bun.sleep(460);
-    const stillThere = (await view.evaluate(
-      `!!document.querySelector(".engine-start")`,
-    )) as boolean;
-    expect(stillThere).toBe(false);
+    expect(customCheck.logoSrc).toStartWith("data:image/svg+xml;base64,");
+    expect(customCheck.hasEmblem).toBe(false);
+    expect(customCheck.hasTitle).toBe(false);
+    expect(customCheck.subtitle).toBe("CAVERN EDITION");
+    expect(customCheck.hasBadge).toBe(false);
+    expect(customCheck.metaHidden).toBe(true);
+    expect(customCheck.heldMs).toBeGreaterThanOrEqual(140);
+    await expect
+      .poll(() => view.evaluate('Boolean(document.querySelector(".engine-start"))'), {
+        timeout: 5000,
+      })
+      .toBe(false);
   } finally {
     server.stop(true);
   }

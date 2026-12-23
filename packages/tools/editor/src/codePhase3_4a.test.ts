@@ -226,12 +226,12 @@ describe("Phase 3 + Phase 4a real WebView end-to-end", () => {
         })()`,
         "open git panel",
       );
-      await Bun.sleep(300);
-      expect(await view.evaluate(`window.__gitStatusCalls`)).toBe(1);
       await evalWait(
         `Boolean([...document.querySelectorAll('button')].find((b) => b.textContent?.includes("Retry")))`,
         "GitPanel shows retry button on failure",
       );
+      await Bun.sleep(300);
+      expect(await view.evaluate(`window.__gitStatusCalls`)).toBe(1);
       await view.evaluate(`(() => {
         window.__failGitStatusOnce = false;
         const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes("Retry"));

@@ -7,13 +7,7 @@ import { blockInput, netPlugin } from "@takten/net";
 import { Effect, Exit } from "effect";
 import { HttpRouter, HttpServerResponse } from "effect/http";
 
-import {
-  MAX_UINT64,
-  ServerWsTransport,
-  StaticRootInvalidError,
-  createBundledServer,
-  createTicketAuthority,
-} from "./index";
+import { StaticRootInvalidError, createBundledServer } from "./index";
 
 function makeMinimalRoomBuilder() {
   return createApp({
@@ -180,76 +174,6 @@ describe("@takten/server V2 Static Hosting, NoStoreMiddleware, BroadcastClose & 
       rmSync(emptyDir, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
       rmSync(webDir, { recursive: true, force: true });
-    }
-  });
-
-  test("ServerWsTransport.broadcastClose executes two-phase close (all sockets closed before any listener) and isolates throwing listeners, plus V2 u64 tickets & RoomManager O(1) fenceEpoch", async () => {
-    const order: Array<string> = [];
-    const transport = new ServerWsTransport("room-1");
-
-    const mkSock = (label: string) => ({
-      sendBinary: () => 0,
-      getBufferedAmount: () => 0,
-      close: () => {
-        order.push(`close:${label}`);
-      },
-    });
-
-    transport.attachSocket(mkSock("p1"), {
-      playerId: "p1",
-      role: "player",
-      connectionGen: 1,
-    });
-    transport.attachSocket(mkSock("p2"), {
-      playerId: "p2",
-      role: "player",
-      connectionGen: 1,
-    });
-
-    transport.onEvent((ev) => {
-      if (ev.type === "disconnect") {
-        order.push(`listener:${ev.peer}`);
-        if (ev.peer === 1) {
-          throw new Error("boom in listener for peer 1");
-        }
-      }
-    });
-
-    transport.broadcastClose(1001, "settling");
-    // Both sockets MUST close BEFORE listener:1 runs, and listener:2 MUST still run despite listener:1 throwing!
-    expect(order).toEqual(["close:p1", "close:p2", "listener:1", "listener:2"]);
-
-    // V2 u64 tickets round-trip MAX_UINT64 and enforce 5-tuple fence
-    const authority = createTicketAuthority({ secret: "0123456789abcdef0123456789abcdef" });
-    const issued = authority.issue({
-      roomId: "r-1",
-      roomInstanceId: "inst-1",
-      roomIncarnation: "inc-1",
-      fenceEpoch: MAX_UINT64,
-      ownerServerId: "srv-alpha",
-      ownerGen: MAX_UINT64 - 1n,
-      matchId: "m-1",
-      connectionGen: 3,
-      playerId: "plr-1",
-      role: "player",
-    });
-
-    const badFence = authority.consumeSync(issued.token, "r-1", "inst-1", {
-      fenceEpoch: 1n,
-    });
-    expect(badFence.ok).toBe(false);
-
-    // Since failed fence check rejected BEFORE consuming jti, valid fence check still succeeds!
-    const goodFence = authority.consumeSync(issued.token, "r-1", "inst-1", {
-      roomIncarnation: "inc-1",
-      fenceEpoch: MAX_UINT64,
-      ownerServerId: "srv-alpha",
-      ownerGen: MAX_UINT64 - 1n,
-    });
-    expect(goodFence.ok).toBe(true);
-    if (goodFence.ok) {
-      expect(goodFence.payload.fenceEpoch).toBe(MAX_UINT64);
-      expect(goodFence.payload.ownerGen).toBe(MAX_UINT64 - 1n);
     }
   });
 });

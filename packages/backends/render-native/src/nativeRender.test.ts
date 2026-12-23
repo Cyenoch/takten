@@ -154,14 +154,13 @@ function makeFakeRenderBindings() {
 }
 
 describe("batcher.wgsl", () => {
-  test("defines expected bindings and entry points with zero pixi references", () => {
+  test("defines expected bindings and entry points", () => {
     const src = batchWgsl(1, false, false);
     expect(src).toContain("@group(0) @binding(0) var<uniform> globalUniforms: GlobalUniforms;");
     expect(src).toContain("@group(1) @binding(0) var uTexture0: texture_2d<f32>;");
     expect(src).toContain("@group(1) @binding(1) var uSampler0: sampler;");
     expect(src).toContain("@vertex fn mainVertex");
     expect(src).toContain("@fragment fn mainFragment");
-    expect(src.toLowerCase()).not.toContain("pixi");
 
     const flashing = batchWgsl(2, true, true);
     expect(flashing).toContain("@location(4) aFlash: vec4<f32>");
@@ -1498,11 +1497,13 @@ vec4 effect(vec2 uv) {
     };
 
     const loadCalls: string[] = [];
+    const slowStarted = Promise.withResolvers<void>();
     let releaseSlow: ((bytes: Uint8Array) => void) | undefined;
     const platformStub = {
       loadImage: (url: string) => {
         loadCalls.push(url);
         if (url === "slow.png") {
+          slowStarted.resolve();
           return Effect.promise(
             () =>
               new Promise<{ width: number; height: number; source: TexImageSource }>((resolve) => {
@@ -1566,7 +1567,7 @@ vec4 effect(vec2 uv) {
 
     // 3. Disposing while a load is in flight never calls uploadImageBytes (no FFI UAF).
     const slowPromise = Effect.runPromiseExit(texLoader.load("slow.png", (ask: any) => ask()));
-    await Bun.sleep(0);
+    await slowStarted.promise;
     render.dispose();
     releaseSlow?.(new Uint8Array([9, 9, 9, 9]));
     const exit = await slowPromise;

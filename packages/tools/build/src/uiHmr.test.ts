@@ -592,7 +592,6 @@ test("UI HMR timing includes module loading and dependency execution delays", as
     expect(loadRecords[0]?.ok).toBe(true);
     expect(loadRecords[0]?.urls[0]).toContain("/code/_hmr/1-");
     expect(loadRecords[0]?.duration).toBeGreaterThanOrEqual(290);
-    expect(loadRecords[0]?.duration).toBeGreaterThan(150);
     await page.evaluate("engine.app.frame(0)");
     expect(await page.evaluate<boolean>(`JSON.stringify(__inspectUi()).includes("HUD-v2")`)).toBe(
       true,
@@ -605,7 +604,6 @@ test("UI HMR timing includes module loading and dependency execution delays", as
     expect(depRecords[1]?.ok).toBe(true);
     expect(depRecords[1]?.urls[0]).toContain("/code/_hmr/2-");
     expect(depRecords[1]?.duration).toBeGreaterThanOrEqual(290);
-    expect(depRecords[1]?.duration).toBeGreaterThan(150);
     await page.evaluate("engine.app.frame(0)");
     expect(await page.evaluate<boolean>(`JSON.stringify(__inspectUi()).includes("HUD-v3")`)).toBe(
       true,
@@ -680,13 +678,7 @@ test("rapid UI edits with a delayed first response settle on the latest version"
     await Bun.write(join(root, "src/hud.tsx"), HUD_INITIAL.replace("HUD-v1", "HUD-v3"));
     await waitForHostCondition(() => secondUiMessageSent, "second UI HMR message");
     await page.until("globalThis.__swapRecords.length >= 2");
-    const settleDeadline = Date.now() + 1_500;
-    while (
-      Date.now() < settleDeadline &&
-      !(await page.evaluate<boolean>("globalThis.__swapRecords[1]?.duration !== undefined"))
-    ) {
-      await Bun.sleep(10);
-    }
+    // Swaps run in sequence. Release the first response once both edits are queued.
     releaseFirst();
 
     const records = await page.evaluate<SwapRecord[]>("globalThis.__armSwapWait(2)");

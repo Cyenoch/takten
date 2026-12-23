@@ -327,7 +327,7 @@ test("#19 prefabPart scopes development asset checks to the selected branch", ()
   expect(() => spawnPrefabPart(app, prefab, "mapBranch")).toThrow(/maps\/cave\.map/);
 });
 
-test("#19 generated prefab types constrain spawnPrefabPart and prefabPart to valid part IDs", () => {
+export function _checkPrefabPartTypes() {
   const prefabs = compilePrefabs(prefabFiles, {
     documents: prefabDocuments,
     registry: fixtureRegistry,
@@ -337,16 +337,13 @@ test("#19 generated prefab types constrain spawnPrefabPart and prefabPart to val
     createApp({ maxEntities: 16 }).use(transformPlugin).component(Health, Follow, Solid),
   );
 
-  const checkTypes = () => {
-    prefabPart(prefabs["enemies/nest"], "slime-1/body");
-    spawnPrefabPart(app, prefabs["enemies/nest"], "slime-1/eye");
-    // @ts-expect-error unknown part ID
-    prefabPart(prefabs["enemies/nest"], "slime-1/missing");
-    // @ts-expect-error unknown part ID
-    spawnPrefabPart(app, prefabs["enemies/nest"], "slime-1/missing");
-  };
-  expect(checkTypes).toBeFunction();
-});
+  prefabPart(prefabs["enemies/nest"], "slime-1/body");
+  spawnPrefabPart(app, prefabs["enemies/nest"], "slime-1/eye");
+  // @ts-expect-error unknown part ID
+  prefabPart(prefabs["enemies/nest"], "slime-1/missing");
+  // @ts-expect-error unknown part ID
+  spawnPrefabPart(app, prefabs["enemies/nest"], "slime-1/missing");
+}
 
 test("#19 queuedOwnership clears on flush, world.remove(SceneMember), destroy-before-flush, and snapshot rollback", () => {
   const reg = makeRegistry();

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import { Effect, Exit } from "effect";
 import { SqlClient } from "effect/sql";
 
@@ -110,15 +110,22 @@ describe("@takten/server V2 Split Snapshot Pin FOR SHARE & GC (R5-5)", () => {
         expect(Number(remainingPins[0]?.count ?? 0)).toBe(0);
 
         // 6. Watchdog aborts pin.signal on local monotonic deadline even when renew() hangs/is never called!
-        const shortPin = yield* acquireSnapshotPin({
-          snapshotId: "snap-active",
-          holderId: "restore-node-watchdog",
-          ttlMs: 40,
-        });
-        expect(shortPin.signal.aborted).toBe(false);
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 70)));
-        expect(shortPin.signal.aborted).toBe(true);
-        yield* shortPin.release;
+        yield* Effect.sync(() => vi.useFakeTimers()).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              const shortPin = yield* acquireSnapshotPin({
+                snapshotId: "snap-active",
+                holderId: "restore-node-watchdog",
+                ttlMs: 40,
+              });
+              expect(shortPin.signal.aborted).toBe(false);
+              vi.advanceTimersByTime(40);
+              expect(shortPin.signal.aborted).toBe(true);
+              yield* shortPin.release;
+            }),
+          ),
+          Effect.ensuring(Effect.sync(() => vi.useRealTimers())),
+        );
 
         // 7. Explicit graceWindowMs: 0 marks unpinned superseded snapshot immediately without waiting 1h
         yield* sql`

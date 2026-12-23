@@ -1873,6 +1873,7 @@ describe("MF-6 & SF-1 & SF-3 & SF-5: Authoritative Move HUD, scaleTool parity, o
       expect.objectContaining({ kind: "scale", scaleX: expect.any(Number) }),
     );
     const hud45 = mods.readDragHud(viewport);
+    expect(hud45?.kind).toBe("scale");
     if (hud45?.kind === "scale") expect(hud45.scaleX).toBeGreaterThan(1);
     center45!.cancel();
 
@@ -1888,6 +1889,7 @@ describe("MF-6 & SF-1 & SF-3 & SF-5: Authoritative Move HUD, scaleTool parity, o
     expect(centerMirrored).not.toBeNull();
     centerMirrored!.move(ptr(68, 68));
     const hudMir = mods.readDragHud(viewport);
+    expect(hudMir?.kind).toBe("scale");
     if (hudMir?.kind === "scale") expect(hudMir.scaleX).toBeGreaterThan(1);
     centerMirrored!.cancel();
   });

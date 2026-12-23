@@ -833,7 +833,10 @@ createRoot(document.getElementById("root")).render(
         `document.querySelector('#assets-wrap section[aria-label="theme.wav"] button[title^="scenes/main.scene"]')`,
         "30 asset uses rendered",
       );
-      await Bun.sleep(60);
+      await waitFor(
+        `getComputedStyle(document.querySelector('#assets-wrap [data-assets-folder-pane]')).display !== "none"`,
+        "dual-pane folder pane visible",
+      );
       const dual = (await view.evaluate(`(() => {
         const wrap = document.querySelector('#assets-wrap');
         const folderPane = document.querySelector('#assets-wrap [data-assets-folder-pane]');
@@ -889,7 +892,10 @@ createRoot(document.getElementById("root")).render(
 
       // 3. Tri-pane (960px): folder pane (left), content (center), vertical divider (width = 1), details (right).
       await view.evaluate(`window.__setBrowserWidth(960)`);
-      await Bun.sleep(60);
+      await waitFor(
+        `document.querySelector('#assets-wrap [data-assets-divider]').getBoundingClientRect().width === 1`,
+        "tri-pane vertical divider laid out",
+      );
       const tri = (await view.evaluate(`(() => {
         const folderPane = document.querySelector('#assets-wrap [data-assets-folder-pane]');
         const list = document.querySelector('#assets-wrap [role="tree"]');
@@ -1129,9 +1135,21 @@ createRoot(document.getElementById("root")).render(
           ),
         );
       });
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 200));
-      });
+      const waitForHost = async (predicate: () => boolean, label: string, timeoutMs = 2_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate() && Date.now() < deadline) {
+          await act(async () => {
+            await new Promise((r) => setTimeout(r, 10));
+          });
+        }
+        if (!predicate()) throw new Error(`Timed out waiting for ${label}`);
+      };
+      await waitForHost(
+        () =>
+          Boolean(host.querySelector("[data-font-preview]")?.textContent?.includes("AaBbCc")) &&
+          host.querySelector('button[aria-label="src/hud.ts:12"]') !== null,
+        "font preview and code usage loaded",
+      );
       expect(host.querySelector("[data-font-preview]")?.textContent).toContain("AaBbCc");
       expect(host.querySelector('button[aria-label="src/hud.ts:12"]')).not.toBeNull();
       expect(host.textContent).not.toContain("Not referenced");
@@ -1159,9 +1177,12 @@ createRoot(document.getElementById("root")).render(
           ),
         );
       });
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 200));
-      });
+      await waitForHost(
+        () =>
+          Boolean(host.querySelector("[data-skinset-preview]")?.textContent?.includes("hat")) &&
+          Boolean(host.textContent?.includes("Not referenced in scenes or prefabs")),
+        "skinset preview loaded",
+      );
       expect(host.querySelector("[data-skinset-preview]")?.textContent).toContain("hat");
       expect(host.textContent).toContain("Not referenced in scenes or prefabs");
     } finally {

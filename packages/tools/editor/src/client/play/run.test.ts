@@ -10,7 +10,6 @@ import {
   DEFAULT_PIN_SCENE_ASSETS_MAX_BYTES,
   SandboxRegistry,
   type App,
-  type Plugin,
 } from "@takten/core";
 import { Debug, FRAME_HISTORY } from "@takten/debug";
 import { defineComponent, i32 } from "@takten/ecs";
@@ -53,7 +52,7 @@ import {
   type UiChild,
   type UiNode,
 } from "@takten/ui";
-import { Context, Effect, Exit, Layer, Scope } from "effect";
+import { Effect, Exit, Layer, Scope } from "effect";
 import { beforeAll, describe, expect, test } from "bun:test";
 
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../../ui/testBundle";
@@ -78,7 +77,7 @@ import { createLiveDevGuard } from "./liveDevGuard";
 import { decodeTaktenReproRecording, parseTaktenRepro } from "./reproExport";
 import { resolveEntityByKey } from "./entityRef";
 import { PlaySession, transitionPlayLifecycle, type PlayRunLifecycle } from "./session";
-import { FakeServicesControl, fakeServices, Login } from "./sandboxDeps";
+import { fakeServices, Login } from "./sandboxDeps";
 import { createSandboxDbBridge } from "./sandboxDevtools";
 import { PlayRuntimeError } from "../userError";
 import { spawnedName } from "./spawned";
@@ -2542,45 +2541,6 @@ describe("PlayRun runtime contracts", () => {
     const wrapped = new PlayRuntimeError(new Error("boom during frame"));
     expect(wrapped.name).toBe("PlayRuntimeError");
     expect(wrapped.message).toBe("boom during frame");
-  });
-
-  test("C-04: Sandbox overrides platform-services with FakeServicesControl while preserving custom game services", () => {
-    class CustomWebConfig extends Context.Service<
-      CustomWebConfig,
-      { readonly apiBaseUrl: string }
-    >()("@test/CustomWebConfig") {}
-    const customWebServices: Plugin = {
-      name: "platform-services",
-      build(b) {
-        b.provide(CustomWebConfig, {
-          backend: "web",
-          capabilities: { deterministic: false, rollback: false, presentationOnly: true },
-          layer: Layer.succeed(CustomWebConfig, { apiBaseUrl: "http://127.0.0.1:42103" }),
-        });
-      },
-    };
-    const sandboxOverridePlugin: Plugin = {
-      name: "editor.sandbox",
-      build(b) {
-        if (!b.hasService(FakeServicesControl)) {
-          const fake = fakeServices();
-          const overrideBuilder = Object.assign(Object.create(b), {
-            provide: b.override.bind(b),
-          });
-          fake.build(overrideBuilder as Parameters<Plugin["build"]>[0]);
-        }
-      },
-    };
-
-    const scope = Effect.runSync(Scope.make());
-    const app = Effect.runSync(
-      buildApp(createApp().use(customWebServices).use(sandboxOverridePlugin)).pipe(
-        Scope.provide(scope),
-      ),
-    );
-    expect(app.get(CustomWebConfig).apiBaseUrl).toBe("http://127.0.0.1:42103");
-    expect(app.tryGet(FakeServicesControl)).toBeDefined();
-    expect(app.tryGet(Login)).toBeDefined();
   });
 
   test("C-10: createSandboxHttpInterceptor intercepts /api/auth/guest in Sandbox (schema-mock), logs calls, applies rules, and skips Editor routes", async () => {

@@ -1413,13 +1413,15 @@ createRoot(rootEl).render(
     });
 
     const view = await openWebView({ width: 900, height: 600 });
+    const waitFor = async (expr: string, label: string, timeoutMs = 10_000) => {
+      await expect
+        .poll(() => view.evaluate(expr), { interval: 20, timeout: timeoutMs, message: label })
+        .toBeTruthy();
+    };
+
     try {
       await view.navigate(`http://127.0.0.1:${server.port}/`);
-      for (let i = 0; i < 60; i++) {
-        const ready = await view.evaluate(`Boolean(document.querySelector('[data-visual-tabs]'))`);
-        if (ready) break;
-        await Bun.sleep(25);
-      }
+      await waitFor(`Boolean(document.querySelector('[data-visual-tabs]'))`, "visual tabs ready");
 
       // 1. Roving tabIndex & ArrowRight / ArrowLeft / End / Home keyboard navigation.
       const initialTabs = (await view.evaluate(`(() => {
@@ -1437,35 +1439,36 @@ createRoot(rootEl).render(
         first.focus();
         first.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
       })()`);
-      await Bun.sleep(20);
-      expect(await view.evaluate(`window.__test.editor.ui.state.file`)).toBe(
-        "scenes/f9/room-01.scene",
-      );
-      expect(await view.evaluate(`document.activeElement?.getAttribute('data-visual-tab')`)).toBe(
-        "scenes/f9/room-01.scene",
+      await waitFor(
+        `window.__test.editor.ui.state.file === "scenes/f9/room-01.scene" && document.activeElement?.getAttribute('data-visual-tab') === "scenes/f9/room-01.scene"`,
+        "ArrowRight selects room-01",
       );
 
       await view.evaluate(`(() => {
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
       })()`);
-      await Bun.sleep(20);
-      expect(await view.evaluate(`window.__test.editor.ui.state.file`)).toBe(
-        "scenes/f9/room-02.scene",
+      await waitFor(
+        `window.__test.editor.ui.state.file === "scenes/f9/room-02.scene"`,
+        "End selects room-02",
       );
 
       await view.evaluate(`(() => {
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
       })()`);
-      await Bun.sleep(20);
-      expect(await view.evaluate(`window.__test.editor.ui.state.file`)).toBe("scenes/main.scene");
+      await waitFor(
+        `window.__test.editor.ui.state.file === "scenes/main.scene"`,
+        "Home selects main.scene",
+      );
 
       // 2. Unsaved close dialog: re-entrancy guard + failed save reports notice & keeps dialog open + retry succeeds.
       await view.evaluate(`(() => {
         const btn = document.querySelector('[data-visual-tab="scenes/f9/room-01.scene"] button');
         btn.click();
       })()`);
-      await Bun.sleep(30);
-      expect(await view.evaluate(`Boolean(document.querySelector('[role="dialog"]'))`)).toBe(true);
+      await waitFor(
+        `Boolean(document.querySelector('[role="dialog"]'))`,
+        "unsaved close dialog opened",
+      );
       expect(await view.evaluate(`document.querySelector('[role="dialog"]').innerText`)).toContain(
         "scenes/f9/room-01.scene",
       );
@@ -1485,13 +1488,11 @@ createRoot(rootEl).render(
         const btns = [...document.querySelectorAll('[role="dialog"] button')];
         btns.find((b) => b.innerText.includes('Save & Close')).click();
       })()`);
-      await Bun.sleep(40);
+      await waitFor(
+        `window.__test.recordedNotices.some((n) => n.description?.includes('simulated save conflict'))`,
+        "save conflict notice recorded",
+      );
       expect(await view.evaluate(`Boolean(document.querySelector('[role="dialog"]'))`)).toBe(true);
-      expect(
-        await view.evaluate(
-          `window.__test.recordedNotices.some((n) => n.description?.includes('simulated save conflict'))`,
-        ),
-      ).toBe(true);
       expect(await view.evaluate(`window.__test.editor.ui.state.openTabs`)).toEqual([
         "scenes/main.scene",
         "scenes/f9/room-01.scene",
@@ -1504,14 +1505,10 @@ createRoot(rootEl).render(
         const btns = [...document.querySelectorAll('[role="dialog"] button')];
         btns.find((b) => b.innerText.includes('Save & Close')).click();
       })()`);
-      for (let i = 0; i < 30; i++) {
-        const openDialog = await view.evaluate(
-          `Boolean(document.querySelector('[role="dialog"]'))`,
-        );
-        if (!openDialog) break;
-        await Bun.sleep(20);
-      }
-      expect(await view.evaluate(`Boolean(document.querySelector('[role="dialog"]'))`)).toBe(false);
+      await waitFor(
+        `!document.querySelector('[role="dialog"]')`,
+        "unsaved close dialog closed after save succeeded",
+      );
       expect(await view.evaluate(`window.__test.editor.ui.state.openTabs`)).toEqual([
         "scenes/main.scene",
         "scenes/f9/room-02.scene",
@@ -1519,7 +1516,10 @@ createRoot(rootEl).render(
 
       // 3. SaveState popover: pinned header outside scroll container + click code file invokes openFile({ switchMode: true }).
       await view.evaluate(`document.querySelector('[data-save-state-trigger]').click()`);
-      await Bun.sleep(30);
+      await waitFor(
+        `Boolean(document.querySelector('[data-save-state-header]'))`,
+        "SaveState popover opened",
+      );
       const popoverInfo = (await view.evaluate(`(() => {
         const head = document.querySelector('[data-save-state-header]');
         const scroll = head?.parentElement?.querySelector('[data-scroll-fade]');
@@ -1528,7 +1528,10 @@ createRoot(rootEl).render(
         return { hasHeader: Boolean(head), hasSeparateScroll: Boolean(scroll && !scroll.contains(head)) };
       })()`)) as { hasHeader: boolean; hasSeparateScroll: boolean };
       expect(popoverInfo).toEqual({ hasHeader: true, hasSeparateScroll: true });
-      await Bun.sleep(20);
+      await waitFor(
+        `window.__test.openedCodeCalls.length === 1`,
+        "clicking code row opened src/player.ts",
+      );
       expect(await view.evaluate(`window.__test.openedCodeCalls`)).toEqual([
         { file: "src/player.ts", opts: { switchMode: true, activate: true } },
       ]);

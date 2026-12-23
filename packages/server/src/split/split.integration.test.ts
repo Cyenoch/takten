@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Deferred, Effect, Exit, Fiber, Layer, Redacted, Scope } from "effect";
+import { Redis } from "effect/persistence";
 import { SqlClient } from "effect/sql";
 
 import { runMigrations } from "../db";
@@ -7,20 +8,72 @@ import { bunSqlClientLayer } from "../db/bun";
 import { createLedgerAccount, ledgerMigration } from "../db/ledger";
 import { composeMigrations } from "../db/migrator";
 import { taktenBunRedisLayer } from "../redis";
+import { evaluateSplitRoomLuaInMemory, inMemoryRedisLayer } from "../testing";
 import { createTicketAuthority } from "../tickets";
 import {
   SplitRoomLeaseError,
-  SplitTicketUnavailableError,
   acquireSnapshotPin,
   claimAndPromoteSplitRoom,
   issueSplitRoomJoinTicket,
   markUnpinnedSupersededSnapshotsForGc,
+  renewRoomLeaseScript,
   splitRoomMigration,
 } from "./index";
 
 const RUN_SPLIT_INTEGRATION = process.env.TAKTEN_SPLIT_INTEGRATION === "1";
 const PG_URL = process.env.TAKTEN_PG_URL ?? "postgres://takten:takten@127.0.0.1:5432/takten";
 const REDIS_URL = process.env.TAKTEN_REDIS_URL ?? "redis://:takten@127.0.0.1:6379";
+
+test("a corrupt high-water mark rejects renewal without extending the lease", async () => {
+  const now = Date.now();
+  const redisLayer =
+    RUN_SPLIT_INTEGRATION || process.env.TAKTEN_REDIS_INTEGRATION === "1"
+      ? taktenBunRedisLayer({ url: Redacted.make(REDIS_URL) })
+      : inMemoryRedisLayer({ nowMs: () => now, customLuaEvaluator: evaluateSplitRoomLuaInMemory })
+          .layer;
+  const id = crypto.randomUUID();
+  const lease = "takten:room:lease:" + id;
+  const hwm = "takten:room:hwm:" + id;
+  const expires = String(now + 30_000);
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const redis = yield* Redis.Redis;
+      yield* redis.send(
+        "HSET",
+        lease,
+        "state",
+        "active",
+        "fence_epoch",
+        "5",
+        "owner_server_id",
+        "gs-1",
+        "owner_gen",
+        "1",
+        "room_incarnation",
+        "inc-5",
+        "lease_expires_at_ms",
+        expires,
+      );
+      yield* redis.send("PEXPIRE", lease, "30000");
+      yield* redis.send("SET", hwm, "not-a-valid-u64", "PX", "30000");
+      const reply = yield* redis.eval(renewRoomLeaseScript)(
+        lease,
+        hwm,
+        "5",
+        "gs-1",
+        "1",
+        "inc-5",
+        120_000,
+        now,
+      );
+      expect(reply).toEqual(["ERR_CORRUPT_FENCE_STATE"]);
+      expect(yield* redis.send("HGET", lease, "lease_expires_at_ms")).toBe(expires);
+      const ttl = yield* redis.send<number>("PTTL", lease);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(30_000);
+    }).pipe(Effect.provide(redisLayer)),
+  );
+});
 
 describe.skipIf(!RUN_SPLIT_INTEGRATION)(
   "@takten/server Split Chaos Integration (PG + Redis, TAKTEN_SPLIT_INTEGRATION=1)",
@@ -170,8 +223,6 @@ describe.skipIf(!RUN_SPLIT_INTEGRATION)(
               SELECT status FROM takten_room_fences WHERE room_id = ${lockRoomId}
             `;
             expect(rowsAfterRollback).toHaveLength(0);
-
-            void SplitTicketUnavailableError;
           }).pipe(Effect.provide(envLayer)),
         );
       }

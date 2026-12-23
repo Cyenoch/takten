@@ -62,7 +62,7 @@ const PingRpc = Rpc.make("Ping", {
   .middleware(AdmissionRpc);
 
 const SlowFinalizerRpc = Rpc.make("SlowFinalizer", {
-  payload: { delayMs: Schema.Int },
+  payload: {},
   success: Schema.String,
 })
   .middleware(AuthRpc)
@@ -161,7 +161,8 @@ describe("@takten/server/rpc", () => {
             providerSubject: "wx_1",
           });
 
-          let finalizerFinished = false;
+          const releaseFinalizer = Deferred.makeUnsafe<void>();
+          const finalizerDone = Deferred.makeUnsafe<void>();
           const handlersLayer = V2Group.toLayer(
             V2Group.of({
               Ping: ({ value }) =>
@@ -169,15 +170,11 @@ describe("@takten/server/rpc", () => {
                   reply: `pong:${value}`,
                   playerId: p.playerId,
                 })),
-              SlowFinalizer: ({ delayMs }) =>
+              SlowFinalizer: () =>
                 Effect.gen(function* () {
                   yield* Effect.addFinalizer(() =>
-                    Effect.sleep(`${delayMs} millis`).pipe(
-                      Effect.andThen(
-                        Effect.sync(() => {
-                          finalizerFinished = true;
-                        }),
-                      ),
+                    Deferred.await(releaseFinalizer).pipe(
+                      Effect.andThen(Deferred.succeed(finalizerDone, undefined)),
                     ),
                   );
                   return "wire-done-before-finalizer";
@@ -237,7 +234,11 @@ describe("@takten/server/rpc", () => {
           );
           expect(dupAuth.getClosed()?.code).toBe(1002);
 
-          // 5. Two-phase requestId reuse guard: wire Exit arrives BEFORE 60ms Scope finalizer finishes!
+          // 5. Two-phase requestId reuse guard: hold the finalizer open after the wire Exit.
+          yield* Scope.addFinalizer(
+            yield* Scope.Scope,
+            Deferred.succeed(releaseFinalizer, undefined).pipe(Effect.asVoid),
+          );
           const slowConn = createFakeWs(5, rpcServer.connBudget);
           rpcServer.wsHandlers.open(slowConn.ws);
           rpcServer.wsHandlers.message(
@@ -246,7 +247,7 @@ describe("@takten/server/rpc", () => {
               _tag: "Request",
               id: "reuse-id",
               tag: "SlowFinalizer",
-              payload: { delayMs: 60 },
+              payload: {},
               headers: [["authorization", `Bearer ${bundle.accessToken}`]],
             }),
           );
@@ -255,7 +256,7 @@ describe("@takten/server/rpc", () => {
           while (slowConn.sentFrames.length === 0) {
             yield* Effect.sleep("3 millis");
           }
-          expect(finalizerFinished).toBe(false);
+          expect(yield* Deferred.isDone(finalizerDone)).toBe(false);
 
           // Reusing "reuse-id" while async Scope finalizer is STILL running MUST close 1002!
           rpcServer.wsHandlers.message(
@@ -269,8 +270,8 @@ describe("@takten/server/rpc", () => {
             }),
           );
           expect(slowConn.getClosed()?.code).toBe(1002);
-          yield* Effect.sleep("75 millis");
-          expect(finalizerFinished).toBe(true);
+          yield* Deferred.succeed(releaseFinalizer, undefined);
+          yield* Deferred.await(finalizerDone);
 
           // 6. Push stream revocation cuts off outbound in < 1ms and sends single synthetic Unauthorized("revoked") Exit!
           const streamConn = createFakeWs(6, rpcServer.connBudget);
@@ -562,7 +563,7 @@ describe("@takten/server/rpc", () => {
               _tag: "Request",
               id: "hold-budget-1",
               tag: "SlowFinalizer",
-              payload: { delayMs: 0 },
+              payload: {},
               headers: [["authorization", `Bearer ${bundle.accessToken}`]],
             }),
           );
@@ -572,8 +573,9 @@ describe("@takten/server/rpc", () => {
           expect(rpcServer.workBudget.snapshot().activeUnary).toBe(1);
 
           yield* Deferred.succeed(finalizerReleaseGate, undefined);
-          yield* Effect.sleep("15 millis");
-          expect(rpcServer.workBudget.snapshot().activeUnary).toBe(0);
+          yield* Effect.promise(() =>
+            expect.poll(() => rpcServer.workBudget.snapshot().activeUnary, { interval: 5 }).toBe(0),
+          );
           rpcServer.wsHandlers.close(unaryConn.ws);
 
           // Defect 5(a) & 5(b): Two concurrent push streams -> N=2 consecutive patrol failures trip cross-stream circuit breaker + ws.close(1011) + O(1) bySessionId removal
@@ -612,11 +614,18 @@ describe("@takten/server/rpc", () => {
 
           // Flip patrol to failing and wait past N=2 patrol intervals: circuit breaker must close BOTH sockets with 1011 and clear bySessionId in O(1)!
           failPatrol = true;
-          yield* Effect.sleep("45 millis");
-          expect(streamConnA.getClosed()?.code).toBe(1011);
-          expect(streamConnB.getClosed()?.code).toBe(1011);
-          expect(rpcServer.streamLeaseRegistry.sessionBucketCount()).toBe(0);
-          expect(rpcServer.workBudget.snapshot().activeStreams).toBe(0);
+          yield* Effect.promise(() =>
+            expect
+              .poll(
+                () => ({
+                  codes: [streamConnA.getClosed()?.code, streamConnB.getClosed()?.code],
+                  buckets: rpcServer.streamLeaseRegistry.sessionBucketCount(),
+                  streams: rpcServer.workBudget.snapshot().activeStreams,
+                }),
+                { interval: 5 },
+              )
+              .toEqual({ codes: [1011, 1011], buckets: 0, streams: 0 }),
+          );
 
           // Defect 5(c): Post-encode / pre-ws.send expiry gate blocks expired Chunk after encode!
           let fakeNowMs = 1_000_000;
@@ -990,7 +999,8 @@ describe("@takten/server/rpc", () => {
     }).middleware(AdmissionRpc);
     const HangGroup = RpcGroup.make(HangRpc);
 
-    let handlerInterrupted = false;
+    const hangEntered = Deferred.makeUnsafe<void>();
+    const handlerInterrupted = Deferred.makeUnsafe<void>();
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -998,12 +1008,9 @@ describe("@takten/server/rpc", () => {
             HangGroup,
             HangGroup.toLayer({
               Hang: () =>
-                Effect.never.pipe(
-                  Effect.onInterrupt(() =>
-                    Effect.sync(() => {
-                      handlerInterrupted = true;
-                    }),
-                  ),
+                Deferred.succeed(hangEntered, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(handlerInterrupted, undefined)),
                 ),
             }),
             {
@@ -1024,15 +1031,14 @@ describe("@takten/server/rpc", () => {
             signal: ac.signal,
           });
           const pendingResponse = rpcServer.handleHttpRpcRequest(req);
-          yield* Effect.sleep("15 millis");
+          yield* Deferred.await(hangEntered);
           expect(rpcServer.workBudget.snapshot().activeHttpExchanges).toBe(1);
 
           ac.abort("client disconnected");
           const res = yield* Effect.promise(() => pendingResponse);
           expect(res.status).toBe(499);
           expect(rpcServer.workBudget.snapshot().activeHttpExchanges).toBe(0);
-          yield* Effect.sleep("15 millis");
-          expect(handlerInterrupted).toBe(true);
+          yield* Deferred.await(handlerInterrupted);
 
           // 2. WS unauthedTimeoutMs fires BEFORE wsHandlers.open(ws) runs -> late open() closes immediately with 4401 and releases permit!
           let capturedWsData: BunRpcWsData | undefined;

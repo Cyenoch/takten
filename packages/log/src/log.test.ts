@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -176,15 +176,21 @@ describe("what sinks receive", () => {
     expect([...ids]).toEqual([1, 2]);
   });
 
-  test("repeated messages are limited per text and then counted", async () => {
-    configureLogging({ level: "debug", sinks: [recent], repeatsPerSecond: 2 });
-    const log = logger("test");
-    for (let i = 0; i < 5; i++) log.warn("missing {name}", { name: "a" });
-    log.warn("missing {name}", { name: "b" });
-    expect(texts()).toEqual(["missing a", "missing a", "missing b"]);
-    await Bun.sleep(1010);
-    log.warn("missing {name}", { name: "a" });
-    expect(texts().slice(3)).toEqual(["(3 more times) missing a", "missing a"]);
+  test("repeated messages are limited per text and then counted", () => {
+    const start = Date.now();
+    setSystemTime(start);
+    try {
+      configureLogging({ level: "debug", sinks: [recent], repeatsPerSecond: 2 });
+      const log = logger("test");
+      for (let i = 0; i < 5; i++) log.warn("missing {name}", { name: "a" });
+      log.warn("missing {name}", { name: "b" });
+      expect(texts()).toEqual(["missing a", "missing a", "missing b"]);
+      setSystemTime(start + 1000);
+      log.warn("missing {name}", { name: "a" });
+      expect(texts().slice(3)).toEqual(["(3 more times) missing a", "missing a"]);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("once() is true one time per category and key", () => {

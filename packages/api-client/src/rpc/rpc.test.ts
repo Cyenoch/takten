@@ -20,6 +20,7 @@ import {
   Schema,
   Stream,
 } from "effect";
+import { TestClock } from "effect/testing";
 import {
   Rpc,
   RpcClient,
@@ -91,7 +92,7 @@ interface FakeWsPair {
     url: string,
     options?: { readonly protocols?: readonly string[] },
   ) => Effect.Effect<PlatformSocket, never, Scope.Scope>;
-  readonly getServerCancelledStreamCount: () => number;
+  readonly streamClosed: Effect.Effect<void>;
   readonly getSeenAuthHeaders: () => ReadonlyArray<string>;
 }
 
@@ -101,7 +102,7 @@ function createInMemoryRpcWsHarness(options: {
   readonly failHandshakeTimes?: number;
 }): FakeWsPair {
   let handshakeAttempts = 0;
-  let cancelledStreams = 0;
+  const streamClosed = Deferred.makeUnsafe<void>();
   const seenAuthHeaders: Array<string> = [];
 
   const ser =
@@ -214,13 +215,10 @@ function createInMemoryRpcWsHarness(options: {
             Stream.unwrap(
               Effect.gen(function* () {
                 yield* TestPlayer;
-                return Stream.range(1, count).pipe(
-                  Stream.tap(() => Effect.sleep("5 millis")),
-                  Stream.ensuring(
-                    Effect.sync(() => {
-                      cancelledStreams += 1;
-                    }),
-                  ),
+                return Stream.range(1, count, 1).pipe(
+                  // Keep the stream open so only client cancellation can finish it.
+                  Stream.concat(Stream.never),
+                  Stream.ensuring(Deferred.succeed(streamClosed, undefined)),
                 );
               }),
             ),
@@ -288,7 +286,7 @@ function createInMemoryRpcWsHarness(options: {
 
   return {
     connectSocket,
-    getServerCancelledStreamCount: () => cancelledStreams,
+    streamClosed: Deferred.await(streamClosed),
     getSeenAuthHeaders: () => seenAuthHeaders,
   };
 }
@@ -441,8 +439,9 @@ describe("@takten/api-client/rpc", () => {
         serverEvents.emit({ type: "open", protocol: "" });
         const reader = yield* Fiber.join(openFiber);
 
-        const blockedPull = yield* Effect.forkChild(Effect.exit(reader.pull));
-        yield* Effect.sleep("5 millis");
+        const blockedPull = yield* Effect.forkChild(Effect.exit(reader.pull), {
+          startImmediately: true,
+        });
         yield* Scope.close(readerScope, Exit.void);
         const pullExit = yield* Fiber.join(blockedPull);
         expect(Exit.isFailure(pullExit)).toBe(true);
@@ -474,6 +473,7 @@ describe("@takten/api-client/rpc", () => {
       accessExpiresAtMs: Date.now() + 5_000,
     };
 
+    const refreshStarted = Deferred.makeUnsafe<void>();
     const refreshGate = Deferred.makeUnsafe<void>();
     const tokenManager = createSingleFlightTokenManager({
       getTokens: Effect.sync(() => storedTokens),
@@ -488,6 +488,7 @@ describe("@takten/api-client/rpc", () => {
           expect(rt).toBe(
             refreshCalls === 1 ? "ref-secret-never-on-business-rpc" : "ref-secret-v2",
           );
+          yield* Deferred.succeed(refreshStarted, undefined);
           yield* Deferred.await(refreshGate);
           return {
             accessToken: validServerToken,
@@ -524,7 +525,7 @@ describe("@takten/api-client/rpc", () => {
               concurrency: "unbounded",
             }),
           );
-          yield* Effect.sleep("10 millis");
+          yield* Deferred.await(refreshStarted);
           yield* Deferred.succeed(refreshGate, undefined);
           const results = yield* Fiber.join(concurrentFiber);
           expect(results).toHaveLength(8);
@@ -549,8 +550,7 @@ describe("@takten/api-client/rpc", () => {
             client.TickStream({ count: 50 }).pipe(Stream.take(3)),
           );
           expect(Array.from(streamItems)).toEqual([1, 2, 3]);
-          yield* Effect.sleep("25 millis");
-          expect(wsHarness.getServerCancelledStreamCount()).toBeGreaterThanOrEqual(1);
+          yield* wsHarness.streamClosed;
         }).pipe(Effect.provide(clientLayer)),
       ),
     );
@@ -642,8 +642,7 @@ describe("@takten/api-client/rpc", () => {
       ),
     );
 
-    // Defect 8(b): When WS HAS previously opened (`wsEverOpened === true`) and later drops + fails 3 reconnects,
-    // an in-flight unary RPC MUST NOT be auto-replayed over HTTP (preventing duplicate writes); it degrades mode and fails with wsExit!
+    // A write on an established connection must never be replayed over HTTP.
     let dynamicFailHandshakes = 0;
     let activeServerSocketClose: (() => void) | undefined;
     let replayHttpCount = 0;
@@ -718,6 +717,8 @@ describe("@takten/api-client/rpc", () => {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
+          let opened = yield* Deferred.make<void>();
+          const degraded = yield* Deferred.make<void>();
           const managed = yield* createManagedRpcClient(TestRpcGroup, {
             wsUrl: "wss://game.test/rpc",
             httpUrl: "https://game.test/rpc",
@@ -726,41 +727,34 @@ describe("@takten/api-client/rpc", () => {
             wsOptions: {
               retryTransientErrors: true,
               retryPolicy: Schedule.recurs(4),
+              onOpenSuccess: () => Deferred.doneUnsafe(opened, Exit.void),
             },
+            onDegradeToHttp: () => Deferred.doneUnsafe(degraded, Exit.void),
           });
-
-          // Wait for initial WS connection to open so `wsEverOpened === true`!
-          yield* Effect.sleep("15 millis");
-          expect(managed.getMode()).toBe("ws");
-
-          // Send write on open WS: send() drops socket and reconnects 1..3 fail (`pendingDegradeTrigger = true` while `wsEverOpened === true`)!
+          yield* Deferred.await(opened);
           const writeExit = yield* Effect.exit(managed.client.Echo({ message: "mutate-coins" }));
-          yield* Effect.sleep("30 millis");
+          yield* Deferred.await(degraded);
           expect(Exit.isFailure(writeExit)).toBe(true);
           expect(replayHttpCount).toBe(0);
 
-          // Subsequent fresh call sees `pendingDegradeTrigger === true`, degrades to HTTP fallback, and succeeds cleanly!
           const freshRes = yield* managed.client.Echo({ message: "safe-next-call" });
           expect(freshRes.echoed).toBe("http-after:safe-next-call");
           expect(managed.getMode()).toBe("http_fallback");
           expect(replayHttpCount).toBe(1);
 
-          // Also cover the exact race where `pendingDegradeTrigger` becomes `true` BEFORE `wsExit` returns while `wsEverOpened === true`!
           dynamicFailHandshakes = 0;
+          opened = yield* Deferred.make<void>();
           yield* managed.recoverWebSocket;
-          yield* Effect.sleep("10 millis");
+          yield* Deferred.await(opened);
           expect(managed.getMode()).toBe("ws");
 
-          // Drop open WS and let 2 of 3 reconnects fail, then call Echo right as reconnect #3 fails (`pendingDegradeTrigger` flips true mid-wsExit):
-          dynamicFailHandshakes = 10;
-          activeServerSocketClose?.();
-          yield* Effect.sleep("20 millis"); // pendingDegradeTrigger is now true while state is still "ws" if tested via direct wsExit race!
-          // Even if degraded on entry for a brand-new post-degrade call, verify `recoverWebSocket` + mid-call degrade never replays:
-          dynamicFailHandshakes = 0;
-          yield* managed.recoverWebSocket;
-          yield* Effect.sleep("10 millis");
+          // Hold authentication until the live connection has actually degraded.
+          const raceOpened = yield* Deferred.make<void>();
+          const readingToken = yield* Deferred.make<void>();
+          const raceDegraded = yield* Deferred.make<void>();
           const slowTokenManager = createSingleFlightTokenManager({
-            getTokens: Effect.sleep("25 millis").pipe(
+            getTokens: Deferred.succeed(readingToken, undefined).pipe(
+              Effect.andThen(Deferred.await(raceDegraded)),
               Effect.as({
                 accessToken: "acc-slow",
                 refreshToken: "ref-slow",
@@ -781,18 +775,18 @@ describe("@takten/api-client/rpc", () => {
                 wsOptions: {
                   retryTransientErrors: true,
                   retryPolicy: Schedule.recurs(4),
+                  onOpenSuccess: () => Deferred.doneUnsafe(raceOpened, Exit.void),
                 },
+                onDegradeToHttp: () => Deferred.doneUnsafe(raceDegraded, Exit.void),
               });
-              yield* Effect.sleep("10 millis"); // WS Gen #1 is OPEN (`wsEverOpened === true`)!
-              // Start unary call (enters while `pendingDegradeTrigger === false`), then immediately drop WS so 3 reconnects fail during the 25ms auth middleware!
+              yield* Deferred.await(raceOpened);
               const raceFiber = yield* managedRace.client
                 .Echo({ message: "mid-call-degrade" })
                 .pipe(Effect.forkChild);
-              yield* Effect.sleep("2 millis");
+              yield* Deferred.await(readingToken);
               dynamicFailHandshakes = 10;
               activeServerSocketClose?.();
               const raceExit = yield* Fiber.await(raceFiber);
-              // Degraded mode MUST activate (`http_fallback`), `replayHttpCount` MUST stay 1 (NO HTTP replay!), and `raceExit` MUST fail!
               expect(Exit.isFailure(raceExit)).toBe(true);
               expect(managedRace.getMode()).toBe("http_fallback");
               expect(replayHttpCount).toBe(1);
@@ -885,7 +879,9 @@ describe("@takten/api-client/rpc", () => {
   });
 
   test("wrapClientWithReactiveRefresh refreshes on cold-start clock-skew Unauthorized(expired) without double-refreshing concurrent cold callers", async () => {
-    let validServerToken = "tok-v2";
+    const validServerToken = "tok-v2";
+    let rejected = 0;
+    const allRejected = Deferred.makeUnsafe<void>();
     let refreshCalls = 0;
 
     const wsHarness = createInMemoryRpcWsHarness({
@@ -893,6 +889,7 @@ describe("@takten/api-client/rpc", () => {
       acceptToken: (bearer) => {
         if (!bearer) return Effect.fail(new TestUnauthorized({ reason: "missing" }));
         if (bearer !== validServerToken) {
+          if (++rejected === 6) Deferred.doneUnsafe(allRejected, Exit.void);
           return Effect.fail(new TestUnauthorized({ reason: "expired" }));
         }
         return Effect.succeed("player-cold");
@@ -950,7 +947,7 @@ describe("@takten/api-client/rpc", () => {
               concurrency: "unbounded",
             }),
           );
-          yield* Effect.sleep("20 millis");
+          yield* Deferred.await(allRejected);
           yield* Deferred.succeed(refreshGate, undefined);
           const results = yield* Fiber.join(fiber);
 
@@ -969,11 +966,11 @@ describe("@takten/api-client/rpc", () => {
         connectAttempts += 1;
         const events = new Emitter<SocketEvent>();
         let state: "connecting" | "open" | "closed" = "connecting";
-        setTimeout(() => {
+        queueMicrotask(() => {
           if (state === "closed") return;
           state = "closed";
           events.emit({ type: "close", code: 1006, reason: "refused" });
-        }, 2);
+        });
         return {
           get state() {
             return state;
@@ -1041,16 +1038,17 @@ describe("@takten/api-client/rpc", () => {
           });
 
           // Stay completely idle while WS fails 3 handshakes
-          yield* Effect.sleep("60 millis");
+          yield* TestClock.adjust("6 millis");
           expect(idleDegraded).toBe(3);
           expect(managed.getMode()).toBe("http_fallback");
           const attemptsAfterDegrade = connectAttempts;
-          yield* Effect.sleep("40 millis");
+          yield* TestClock.adjust("40 millis");
           // WS scope was closed -> zero runaway reconnect attempts while idle!
           expect(connectAttempts).toBe(attemptsAfterDegrade);
         }).pipe(
           Effect.provide(
-            Layer.merge(
+            Layer.mergeAll(
+              TestClock.layer(),
               testPlatformLayer({ connectSocket: failingConnectSocket, httpSend }),
               authLayer,
             ),
@@ -1086,14 +1084,13 @@ describe("@takten/api-client/rpc", () => {
           expect(httpCount).toBe(4);
 
           // Concurrent call racing explicit degradeToHttpNow / recoverWebSocket awaits transition instead of failing with "switching modes"
-          const [switchRes, callRes] = yield* Effect.all(
+          const [, callRes] = yield* Effect.all(
             [
               managed.recoverWebSocket.pipe(Effect.andThen(managed.degradeToHttpNow)),
               managed.client.Echo({ message: "during-switch" }),
             ],
             { concurrency: "unbounded" },
           );
-          expect(switchRes).toBeUndefined();
           expect(callRes.echoed).toBe("http:during-switch");
         }).pipe(
           Effect.provide(

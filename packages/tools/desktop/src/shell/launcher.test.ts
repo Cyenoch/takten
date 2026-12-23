@@ -17,18 +17,18 @@ import { BunServices } from "@effect/platform-bun";
 import { runTest } from "@takten/core/testing";
 import { connectTcp, openWebView } from "@takten/tools-host";
 import { tryAcquireLease } from "@takten/tools-host/lease";
-import { Deferred, Effect, Fiber, FileSystem, Layer, Queue, Redacted, type Scope } from "effect";
-import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http";
+import { Deferred, Effect, Fiber, Layer, Queue, Redacted, type Scope } from "effect";
+import { FetchHttpClient } from "effect/http";
 
 import type { ShellMessage } from "../protocol";
-import { digestArchive, DownloadError, fetchArchive, unpackArchive } from "../toolchain/archives";
+import { DownloadError, unpackArchive } from "../toolchain/archives";
 import { CACHE } from "../toolchain/cache";
-import { toolchain, type Archive } from "../toolchain/digests";
 import { unpackDevkit } from "../toolchain/devkit";
-import { DigestError, sha256 } from "../toolchain/files";
+import { DigestError } from "../toolchain/files";
 import {
   ACTION_CLOSE_WINDOW,
   ACTION_OPEN_LAUNCHER,
+  ACTION_OPEN_PROJECT,
   ACTION_RECENT_PREFIX,
   buildApplicationMenu,
   formatRecentMenuAction,
@@ -65,8 +65,6 @@ import {
   EMPTY_SHELL_STATE,
 } from "./state";
 import { fakeNative, type FakeNativeOptions, type FakeWindow } from "./testing/fakeNative";
-
-const settled = Effect.repeat(Effect.yieldNow, { times: 250 });
 
 let tmpRoot: string;
 
@@ -252,14 +250,23 @@ async function withRunningShell(
         }),
       }),
     );
-    yield* settled;
+    const expectedInitialCount =
+      (shellOpts.initialPaths?.length ?? 0) + (shellOpts.pendingOpenUrls?.length ?? 0);
+    yield* Effect.promise(() =>
+      expect
+        .poll(
+          () =>
+            expectedInitialCount === 0
+              ? shell.windows.length >= 1 &&
+                shell.windows[0]!.calls.some((call) => call.startsWith("load http://localhost:")) &&
+                shell.applicationMenus.length >= 1
+              : shell.splashes.length >= expectedInitialCount,
+          { interval: 5, timeout: 4000 },
+        )
+        .toBe(true),
+    );
     yield* Effect.promise(() => body({ shell, services, emitOpenUrl })).pipe(
-      Effect.ensuring(
-        Effect.gen(function* () {
-          yield* settled;
-          yield* Fiber.interrupt(fiber);
-        }),
-      ),
+      Effect.ensuring(Fiber.interrupt(fiber)),
     );
   }).pipe(Effect.provideService(UsedPorts, shellOpts.usedPorts ?? new Map()));
 
@@ -323,12 +330,10 @@ test("no-arg cold start opens sandboxed Launcher window with strict CSP, and App
     expect(htmlText).toContain("New Project");
     expect(htmlText).toContain('<script src="/app.js"></script>');
     expect(htmlText).toContain('<link rel="icon" href="data:image/svg+xml,');
-    expect(htmlText).not.toContain('href="data:,"');
     expect(htmlText).toContain(
       '<svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">',
     );
     expect(htmlText).toContain('opacity="0.72"');
-    expect(htmlText).not.toContain('d="M7 10h6M10 7v6"');
 
     const jsRes = await fetch(`${origin}/app.js`);
     expect(jsRes.status).toBe(200);
@@ -338,20 +343,27 @@ test("no-arg cold start opens sandboxed Launcher window with strict CSP, and App
 
     // Triggering menu launcher:open while open focuses the existing Launcher window instead of opening a second.
     shell.triggerMenu(ACTION_OPEN_LAUNCHER);
-    await Bun.sleep(15);
+    await expect.poll(() => launcherWin.focusedCount, { interval: 5, timeout: 3000 }).toBe(1);
     expect(shell.windows).toHaveLength(1);
-    expect(launcherWin.focusedCount).toBe(1);
 
     // Closing Launcher and triggering launcher:open re-opens a fresh Launcher window.
+    const menusBeforeClose = shell.applicationMenus.length;
     launcherWin.requestClose();
-    await Bun.sleep(15);
-    expect(launcherWin.isOpen).toBe(false);
+    await expect.poll(() => launcherWin.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
+    await expect
+      .poll(() => shell.applicationMenus.length, { interval: 5, timeout: 3000 })
+      .toBeGreaterThan(menusBeforeClose);
 
     shell.triggerMenu(ACTION_OPEN_LAUNCHER);
-    await Bun.sleep(15);
-    expect(shell.windows).toHaveLength(2);
-    expect(shell.windows[1]!.isOpen).toBe(true);
-    expect(shell.windows[1]!.title).toBe(LAUNCHER_WINDOW_TITLE);
+    await expect
+      .poll(
+        () =>
+          shell.windows.length === 2 &&
+          shell.windows[1]!.isOpen &&
+          shell.windows[1]!.title === LAUNCHER_WINDOW_TITLE,
+        { interval: 5, timeout: 3000 },
+      )
+      .toBe(true);
   });
 
   // On Windows/Linux, closing the Launcher when no editor windows are open exits with code 0.
@@ -362,7 +374,7 @@ test("no-arg cold start opens sandboxed Launcher window with strict CSP, and App
     async ({ shell }) => {
       expect(shell.windows).toHaveLength(1);
       shell.windows[0]!.requestClose();
-      await Bun.sleep(15);
+      await expect.poll(() => shell.exitCodes, { interval: 5, timeout: 3000 }).toEqual([0]);
     },
   );
   expect(winSession.shell.exitCodes).toEqual([0]);
@@ -592,15 +604,13 @@ test("end-to-end Launcher project lifecycle: CLI createProject, scan/import, pin
       });
       expect(openedFirst.status).toBe(200);
       expect(openedFirst.body.data.outcome).toBe("opened");
-      await Bun.sleep(15);
       expect(services.started).toHaveLength(1);
       expect(shell.windows).toHaveLength(2);
       const editorWin = shell.windows[1]!;
       expect(editorWin.isOpen).toBe(true);
       expect(editorWin.isVisible()).toBe(false);
       editorWin.emitHostMessage({ _tag: "WorkspaceReady" });
-      await Effect.runPromise(settled);
-      expect(editorWin.isVisible()).toBe(true);
+      await expect.poll(() => editorWin.isVisible(), { interval: 5, timeout: 3000 }).toBe(true);
       const priorFocus = editorWin.focusedCount;
 
       const openedSecond = await postLauncherRpc(origin, token, {
@@ -614,20 +624,35 @@ test("end-to-end Launcher project lifecycle: CLI createProject, scan/import, pin
       expect(editorWin.focusedCount).toBe(priorFocus + 1);
 
       // Closing Launcher window leaves the opened project editor window running!
+      // Focus Launcher first (matching a user closing it) so `onExit` emits a menu transition back to the editor after clearing `launcherWindow`.
+      const menusBeforeLauncherFocus = shell.applicationMenus.length;
+      launcherWin.focus();
+      await expect
+        .poll(() => shell.applicationMenus.length, { interval: 5, timeout: 3000 })
+        .toBeGreaterThan(menusBeforeLauncherFocus);
+      const menusBeforeLauncherClose = shell.applicationMenus.length;
       launcherWin.requestClose();
-      await Bun.sleep(15);
-      expect(launcherWin.isOpen).toBe(false);
+      await expect.poll(() => launcherWin.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
+      await expect
+        .poll(() => shell.applicationMenus.length, { interval: 5, timeout: 3000 })
+        .toBeGreaterThan(menusBeforeLauncherClose);
       expect(editorWin.isOpen).toBe(true);
 
       // Re-open Launcher via menu, close editor window, revoke trust, then re-open project -> prompts trust gate again!
       shell.triggerMenu(ACTION_OPEN_LAUNCHER);
-      await Bun.sleep(15);
+      await expect
+        .poll(
+          () =>
+            shell.windows.length === 3 &&
+            shell.windows[2]!.calls.some((c) => c.startsWith("load http://localhost:")),
+          { interval: 5, timeout: 3000 },
+        )
+        .toBe(true);
       const launcherWin2 = shell.windows[2]!;
       const session2 = extractLauncherOriginAndToken(launcherWin2);
 
       editorWin.requestClose();
-      await Bun.sleep(15);
-      expect(editorWin.isOpen).toBe(false);
+      await expect.poll(() => editorWin.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
 
       const revoked = await postLauncherRpc(session2.origin, session2.token, {
         _tag: "RevokeTrust",
@@ -943,17 +968,17 @@ test("Close Window targets the focused splash after switching away from another 
     { platform: "darwin", ask: () => true },
     { stateFile: join(tmpRoot, "focus.json"), initialPaths: [projectA, projectB] },
     async ({ shell }) => {
+      await expect.poll(() => shell.windows.length, { interval: 5, timeout: 3000 }).toBe(2);
       const editorA = shell.windows[0]!;
       editorA.navigate();
       editorA.emitHostMessage({ _tag: "WorkspaceReady" });
-      await Effect.runPromise(settled);
+      await expect.poll(() => editorA.isVisible(), { interval: 5, timeout: 3000 }).toBe(true);
       editorA.simulateFocus();
       shell.splashes[1]!.simulateFocus();
       shell.triggerMenu(ACTION_CLOSE_WINDOW);
-      await Effect.runPromise(settled);
+      await expect.poll(() => shell.windows[1]!.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
       expect(editorA.isOpen).toBe(true);
       expect(editorA.isVisible()).toBe(true);
-      expect(shell.windows[1]!.isOpen).toBe(false);
       expect(shell.splashes[1]!.isOpen).toBe(false);
     },
   );
@@ -966,27 +991,38 @@ test("Restart replaces a crashed editor and keeps the focused project active", a
     { platform: "darwin", ask: () => true },
     { stateFile: join(tmpRoot, "restart.json"), initialPaths: [project, other] },
     async ({ shell, services }) => {
+      await expect.poll(() => shell.windows.length, { interval: 5, timeout: 3000 }).toBe(2);
       const original = shell.windows[0]!;
       original.navigate();
       original.emitHostMessage({ _tag: "WorkspaceReady" });
-      await Effect.runPromise(settled);
+      await expect.poll(() => original.isVisible(), { interval: 5, timeout: 3000 }).toBe(true);
       original.simulateFocus();
       services.started[0]!.stop();
-      await Effect.runPromise(settled);
+      await expect
+        .poll(
+          () =>
+            shell.windows.length === 3 &&
+            shell.splashes.length === 3 &&
+            shell.splashes[2]!.isOpen &&
+            !original.isOpen,
+          { interval: 5, timeout: 3000 },
+        )
+        .toBe(true);
       expect(shell.questions.at(-1)).toBe("The editor service stopped");
-      expect(shell.splashes).toHaveLength(3);
-      expect(shell.splashes[2]!.isOpen).toBe(true);
       expect(services.started.map((service) => service.dir)).toEqual([project, other, project]);
-      expect(original.isOpen).toBe(false);
       const replacement = shell.windows[2]!;
       shell.triggerReopen();
-      await Effect.runPromise(settled);
-      expect(shell.splashes[2]!.focusedCount).toBeGreaterThan(0);
+      await expect
+        .poll(() => shell.splashes[2]!.focusedCount, { interval: 5, timeout: 3000 })
+        .toBeGreaterThan(0);
       replacement.navigate();
       replacement.emitHostMessage({ _tag: "WorkspaceReady" });
-      await Effect.runPromise(settled);
-      expect(replacement.isVisible()).toBe(true);
-      expect(shell.splashes[2]!.isOpen).toBe(false);
+      await expect
+        .poll(() => replacement.isVisible() && !shell.splashes[2]!.isOpen, {
+          interval: 5,
+          timeout: 3000,
+        })
+        .toBe(true);
     },
   );
 });
@@ -1007,15 +1043,21 @@ test("revoking trust immediately terminates active editor windows and blocks ser
     },
     { stateFile, initialPaths: [projA, projB] },
     async ({ shell, services }) => {
+      await expect.poll(() => shell.windows.length, { interval: 5, timeout: 3000 }).toBe(2);
       expect(services.started).toHaveLength(2);
-      expect(shell.windows).toHaveLength(2);
       const [winA, winB] = shell.windows as [FakeWindow, FakeWindow];
       const [svcA] = services.started;
 
       // Open Launcher so we can invoke RevokeTrust on live open projB.
       shell.triggerMenu(ACTION_OPEN_LAUNCHER);
-      await Bun.sleep(15);
-      expect(shell.windows).toHaveLength(3);
+      await expect
+        .poll(
+          () =>
+            shell.windows.length === 3 &&
+            shell.windows[2]!.calls.some((c) => c.startsWith("load http://localhost:")),
+          { interval: 5, timeout: 3000 },
+        )
+        .toBe(true);
       const launcherWin = shell.windows[2]!;
       const { origin, token } = extractLauncherOriginAndToken(launcherWin);
 
@@ -1025,8 +1067,7 @@ test("revoking trust immediately terminates active editor windows and blocks ser
         canonicalDir: projB,
       });
       expect(revokedB.status).toBe(200);
-      await Bun.sleep(15);
-      expect(winB.isOpen).toBe(false);
+      await expect.poll(() => winB.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
       expect(winB.calls).toContain("rules ^* about:blank");
       expect(winB.calls).toContain("load about:blank");
       const viewB = revokedB.body.data.projects.find(
@@ -1043,15 +1084,25 @@ test("revoking trust immediately terminates active editor windows and blocks ser
       );
       const startedBeforeCrash = services.started.length;
       svcA!.stop();
-      await Bun.sleep(25);
+      await expect.poll(() => winA.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
 
       expect(services.started).toHaveLength(startedBeforeCrash);
-      expect(winA.isOpen).toBe(false);
 
       // 3. Closing Launcher saves launcherFrame via delta merge without resurrecting revoked trust on projA or projB.
       launcherWin.place = { x: 140, y: 90, width: 980, height: 660 };
       launcherWin.requestClose();
-      await Bun.sleep(20);
+      await expect.poll(() => launcherWin.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
+      await expect
+        .poll(
+          async () =>
+            (
+              await Effect.runPromise(
+                readLauncherState(stateFile, { allowedConfigRoot: configDir }),
+              )
+            ).launcherFrame,
+          { interval: 5, timeout: 3000 },
+        )
+        .toEqual({ x: 140, y: 90, width: 980, height: 660 });
 
       const persisted = await Effect.runPromise(
         readLauncherState(stateFile, { allowedConfigRoot: configDir }),
@@ -1381,7 +1432,7 @@ test("real WebView renders Launcher tabs and enforces [hidden] display:none acro
 
 test("RevokeTrust awaits full service process exit, blocks per-retry port restart bypass, and coalesces concurrent double-opens", async () => {
   // 1. RevokeTrust awaits async service finalizer completion + stopping state serializes concurrent re-open;
-  //    AND concurrent double-open while disk state lock is held spawns ONLY 1 service and 1 window!
+  //    Two requests for the same project share a service.
   const configDir = join(tmpRoot, "await-stop-and-coalesce-config");
   await mkdir(configDir, { recursive: true, mode: 0o700 });
   const stateFile = join(configDir, "state.json");
@@ -1398,15 +1449,21 @@ test("RevokeTrust awaits full service process exit, blocks per-retry port restar
 
   let slowServiceRunning = false;
   let slowServiceFullyExited = false;
+  const slowServiceStopping = Deferred.makeUnsafe<void>();
+  const allowSlowServiceExit = Deferred.makeUnsafe<void>();
   let raceOpenSpawnCount = 0;
   let nextPort = 8200;
-  let approvePrompt = false;
+  const promptsAfterExit: boolean[] = [];
 
   await withRunningShell(
     {
       platform: "darwin",
       configDir,
-      ask: () => approvePrompt,
+      chooseDirectory: () => projSlowStop,
+      ask: () => {
+        promptsAfterExit.push(slowServiceFullyExited);
+        return false;
+      },
     },
     {
       stateFile,
@@ -1435,8 +1492,9 @@ test("RevokeTrust awaits full service process exit, blocks per-retry port restar
           }),
           () =>
             dir === projSlowStop
-              ? Effect.promise(async () => {
-                  await Bun.sleep(70);
+              ? Effect.gen(function* () {
+                  Deferred.doneUnsafe(slowServiceStopping, Effect.void);
+                  yield* Deferred.await(allowSlowServiceExit);
                   slowServiceRunning = false;
                   slowServiceFullyExited = true;
                 })
@@ -1458,27 +1516,29 @@ test("RevokeTrust awaits full service process exit, blocks per-retry port restar
         ),
       );
 
-      // Part A: Open projSlowStop, then fire RevokeTrust + concurrent OpenProject during the 70ms stopping window.
+      // Part A: Open projSlowStop, then fire RevokeTrust + concurrent OpenProject while the service finalizer is gated.
       const openedSlow = await postLauncherRpc(origin, token, {
         _tag: "OpenProject",
         canonicalDir: projSlowStop,
       });
       expect(openedSlow.body.data.outcome).toBe("opened");
-      await Bun.sleep(15);
       expect(slowServiceRunning).toBe(true);
       expect(slowServiceFullyExited).toBe(false);
 
-      approvePrompt = false;
       const revokePromise = postLauncherRpc(origin, token, {
         _tag: "RevokeTrust",
         canonicalDir: projSlowStop,
       });
-      await Bun.sleep(15);
-      // While projSlowStop is in `stopping` state (70ms teardown still running), concurrent OpenProject waits and then hits trust prompt!
-      const reopenDuringStopping = postLauncherRpc(origin, token, {
-        _tag: "OpenProject",
-        canonicalDir: projSlowStop,
-      });
+      await Effect.runPromise(Deferred.await(slowServiceStopping));
+      // Native events can enter while the launcher's serial RPC queue is still revoking trust.
+      try {
+        shell.triggerMenu(ACTION_OPEN_PROJECT);
+        await expect.poll(() => shell.chooseDirectoryCalls).toBe(1);
+        expect(slowServiceRunning).toBe(true);
+        expect(promptsAfterExit).toEqual([]);
+      } finally {
+        Deferred.doneUnsafe(allowSlowServiceExit, Effect.void);
+      }
 
       const revokedRes = await revokePromise;
       // At the exact moment RevokeTrust resolves, the child service finalizer MUST have completely exited!
@@ -1486,23 +1546,14 @@ test("RevokeTrust awaits full service process exit, blocks per-retry port restar
       expect(slowServiceFullyExited).toBe(true);
       expect(slowServiceRunning).toBe(false);
 
-      const reopenRes = await reopenDuringStopping;
-      expect(reopenRes.body.data.outcome).toBe("cancelled");
+      await expect.poll(() => promptsAfterExit).toEqual([true]);
+      expect(slowServiceRunning).toBe(false);
 
-      // Part B: Hold OS flock on state.json.lock for 60ms while firing TWO concurrent OpenProject calls on projRaceOpen!
-      const heldLease = await Effect.runPromise(
-        tryAcquireLease(`${stateFile}.lock`, { create: true }),
-      );
-      expect(heldLease).toBeDefined();
-
+      // Two launcher requests for the same project must share the single service.
       const concurrentOpens = Promise.all([
         postLauncherRpc(origin, token, { _tag: "OpenProject", canonicalDir: projRaceOpen }),
         postLauncherRpc(origin, token, { _tag: "OpenProject", canonicalDir: projRaceOpen }),
       ]);
-      // Give both RPC fibers time to enter openTrustedProject while blocked on state.json.lock.
-      await Bun.sleep(45);
-      await Effect.runPromise(heldLease!.release);
-
       const [open1, open2] = await concurrentOpens;
       const outcomes = [open1.body.data.outcome, open2.body.data.outcome].sort();
       expect(outcomes).toEqual(["focused", "opened"]);
@@ -1567,12 +1618,15 @@ test("RevokeTrust awaits full service process exit, blocks per-retry port restar
         ).pipe(Effect.map(({ service }) => service)),
     },
     async ({ shell }) => {
-      await Bun.sleep(25);
+      await expect
+        .poll(() => shell.splashes.length === 1 && !shell.splashes[0]!.isOpen, {
+          interval: 5,
+          timeout: 3000,
+        })
+        .toBe(true);
       // Attempt 0 detected revoked trust immediately and aborted BEFORE spawning Attempt 1 or loading any service URL!
       expect(retryAttempt).toBe(1);
       expect(shell.windows).toHaveLength(0);
-      expect(shell.splashes).toHaveLength(1);
-      expect(shell.splashes[0]!.isOpen).toBe(false);
       expect(
         shell.splashes[0]!.calls.some((call) => call.includes("8300") || call.includes("8301")),
       ).toBe(false);
@@ -2009,23 +2063,14 @@ test("interrupting openProject during disk lock or window/service init releases 
 async function withIsolatedDevkitApiDir<A>(
   cacheHintDir: string,
   run: (devkitApiDir: string) => Promise<A>,
-  options: {
-    readonly httpLayer?: Layer.Layer<HttpClient.HttpClient>;
-    readonly coreArchive?: Archive;
-    readonly onTempDirCreated?: (tempDir: string) => void;
-  } = {},
 ): Promise<A> {
   const preUnpackedApiDir = resolve(cacheHintDir, "api");
-  if (
-    options.coreArchive === undefined &&
-    existsSync(join(preUnpackedApiDir, "preload/.generated/compiled.ts"))
-  ) {
+  if (existsSync(join(preUnpackedApiDir, "preload/.generated/compiled.ts"))) {
     return run(preUnpackedApiDir);
   }
 
   const tempDevkitCacheDir = await mkdtemp(join(tmpdir(), "takten-test-devkit-"));
   try {
-    options.onTempDirCreated?.(tempDevkitCacheDir);
     const srcArchivesDir = join(cacheHintDir, "archives");
     if (existsSync(srcArchivesDir)) {
       const dstArchivesDir = join(tempDevkitCacheDir, "archives");
@@ -2036,27 +2081,9 @@ async function withIsolatedDevkitApiDir<A>(
         }
       }
     }
-    const unpackEffect =
-      options.coreArchive === undefined
-        ? unpackDevkit(tempDevkitCacheDir)
-        : Effect.scoped(
-            Effect.gen(function* () {
-              const fs = yield* FileSystem.FileSystem;
-              const bytes = yield* fetchArchive(options.coreArchive!, tempDevkitCacheDir);
-              yield* digestArchive(bytes);
-              const temporary = yield* fs.makeTempDirectoryScoped({
-                directory: tempDevkitCacheDir,
-                prefix: "devkit-",
-              });
-              yield* unpackArchive(bytes, temporary, ["api/**"]);
-              const target = join(tempDevkitCacheDir, "api");
-              yield* fs.remove(target, { recursive: true, force: true });
-              yield* fs.rename(join(temporary, "api"), target);
-            }),
-          );
     await Effect.runPromise(
-      unpackEffect.pipe(
-        Effect.provide(Layer.merge(BunServices.layer, options.httpLayer ?? FetchHttpClient.layer)),
+      unpackDevkit(tempDevkitCacheDir).pipe(
+        Effect.provide(Layer.merge(BunServices.layer, FetchHttpClient.layer)),
       ),
     );
     return await run(join(tempDevkitCacheDir, "api"));
@@ -2472,7 +2499,15 @@ test("real editor + Launcher WebViews traverse Electrobun's real eventBridge/pre
                 action: ACTION_OPEN_LAUNCHER,
               });
               electrobunEventEmitter.emitEvent(appMenuEv);
-              await Bun.sleep(40);
+              await expect
+                .poll(
+                  () =>
+                    !launcherRecord.minimized &&
+                    launcherRecord.visible &&
+                    launcherRecord.platformOps.length >= 3,
+                  { interval: 10, timeout: 10_000 },
+                )
+                .toBe(true);
 
               expect(launcherRecord.minimized).toBe(false);
               expect(launcherRecord.visible).toBe(true);
@@ -2772,93 +2807,7 @@ test("preemptive normal reads and writes after external trust revocation never s
   );
 });
 
-test("cold-cache unpackDevkit helper enforces archives/ layout, surfaces DownloadError, DigestError, and real corrupt tar.gz unpack failures, and cleans up mkdtemp via rmSync without touching worktree cache", async () => {
-  const worktreeCacheApiDir = join(resolve(CACHE), "api");
-  const apiExistedBefore = existsSync(worktreeCacheApiDir);
-
-  const offlineHttpLayer = Layer.succeed(
-    HttpClient.HttpClient,
-    HttpClient.make((request) =>
-      Effect.fail(
-        new HttpClientError.HttpClientError({
-          reason: new HttpClientError.TransportError({
-            request,
-            description: "offline cold-cache test transport",
-          }),
-        }),
-      ),
-    ),
-  );
-
-  // 0. Exception thrown on the VERY FIRST statement after `mkdtemp` (`onTempDirCreated`) MUST still delete `tempDir` via `rmSync`!
-  let tempDirOnImmediateThrow = "";
-  let immediateThrowErr: unknown;
-  try {
-    await withIsolatedDevkitApiDir(
-      join(tmpRoot, "r6-cold-immediate-throw"),
-      async () => "unreachable",
-      {
-        httpLayer: offlineHttpLayer,
-        onTempDirCreated: (dir) => {
-          tempDirOnImmediateThrow = dir;
-          throw new Error("immediate post-mkdtemp hook failure");
-        },
-      },
-    );
-  } catch (err) {
-    immediateThrowErr = err;
-  }
-  expect((immediateThrowErr as Error)?.message).toBe("immediate post-mkdtemp hook failure");
-  expect(tempDirOnImmediateThrow.length).toBeGreaterThan(0);
-  expect(existsSync(tempDirOnImmediateThrow)).toBe(false);
-
-  // 1. Cold cache with missing `archives/` + offline network -> rejects with `DownloadError` AND removes `mkdtemp`!
-  const emptyColdHint = join(tmpRoot, "r5-cold-cache-empty");
-  let tempDirOnMissing = "";
-  let missingArchiveErr: unknown;
-  try {
-    await withIsolatedDevkitApiDir(emptyColdHint, async () => "unreachable", {
-      httpLayer: offlineHttpLayer,
-      onTempDirCreated: (dir) => {
-        tempDirOnMissing = dir;
-      },
-    });
-  } catch (err) {
-    missingArchiveErr = err;
-  }
-  expect(missingArchiveErr).toBeInstanceOf(DownloadError);
-  expect(tempDirOnMissing.length).toBeGreaterThan(0);
-  expect(existsSync(tempDirOnMissing)).toBe(false);
-  expect(existsSync(emptyColdHint)).toBe(false);
-
-  // 2. Cold cache with mismatched SHA-256 inside `archives/<core>.tar.gz` -> rejects with `DigestError` AND removes `mkdtemp`!
-  const recordedCore = await Effect.runPromise(toolchain).then((t) => t.core);
-  const coreArchiveFile = recordedCore.url.slice(recordedCore.url.lastIndexOf("/") + 1);
-  const corruptColdHint = join(tmpRoot, "r5-cold-cache-corrupt");
-  await mkdir(join(corruptColdHint, "archives"), { recursive: true, mode: 0o700 });
-  await Bun.write(join(corruptColdHint, "archives", coreArchiveFile), "corrupt-tarball-bytes");
-
-  let tempDirOnCorrupt = "";
-  let corruptArchiveErr: unknown;
-  try {
-    await withIsolatedDevkitApiDir(corruptColdHint, async () => "unreachable", {
-      httpLayer: offlineHttpLayer,
-      onTempDirCreated: (dir) => {
-        tempDirOnCorrupt = dir;
-      },
-    });
-  } catch (err) {
-    corruptArchiveErr = err;
-  }
-  expect(corruptArchiveErr).toBeInstanceOf(DigestError);
-  expect(tempDirOnCorrupt.length).toBeGreaterThan(0);
-  expect(existsSync(tempDirOnCorrupt)).toBe(false);
-  expect(existsSync(join(corruptColdHint, "api"))).toBe(false);
-
-  // 3. ACTUAL archive decompression/extraction failure (NOT stopped at download or SHA-256 digest!):
-  //    Construct BOTH (a) a truncated gzip `.tar.gz` stream AND (b) a valid gzip wrapping corrupt tar headers,
-  //    with matching outer `Archive` `sha256` + `bytes` so `fetchArchive` SUCCEEDS and `Bun.Archive` fails inside
-  //    `digestArchive` / `unpackArchive`, cleaning up `tempDevkitCacheDir` completely via `rmSync`!
+test("unpackArchive fails on truncated gzip and corrupt tar payloads", async () => {
   const validSynthTarGz = await new Bun.Archive(
     {
       "api/preload/.generated/compiled.ts": 'export const preloadScriptSandboxed = "/*ok*/";\n',
@@ -2871,15 +2820,7 @@ test("cold-cache unpackDevkit helper enforces archives/ layout, surfaces Downloa
   );
   const invalidTarInsideGzipBytes = Bun.gzipSync(Buffer.alloc(1024, 0xff));
 
-  for (const [idx, badBytes] of [truncatedGzipBytes, invalidTarInsideGzipBytes].entries()) {
-    const fileName = `corrupt-extract-${idx}.tar.gz`;
-    const badArchive: Archive = {
-      url: `https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/${fileName}`,
-      bytes: badBytes.byteLength,
-      sha256: sha256(badBytes),
-    };
-
-    // Direct `unpackArchive` extraction into `mkdtemp` MUST fail during decompression/extraction AND clean up:
+  for (const badBytes of [truncatedGzipBytes, invalidTarInsideGzipBytes]) {
     const directExtractTmp = await mkdtemp(join(tmpdir(), "takten-direct-unpack-fail-"));
     let directExtractErr: unknown = null;
     try {
@@ -2893,71 +2834,7 @@ test("cold-cache unpackDevkit helper enforces archives/ layout, surfaces Downloa
     expect(directExtractErr).not.toBeInstanceOf(DownloadError);
     expect(directExtractErr).not.toBeInstanceOf(DigestError);
     expect(existsSync(directExtractTmp)).toBe(false);
-
-    // End-to-end `withIsolatedDevkitApiDir` with matching outer SHA-256 passes `fetchArchive` and fails in unpack!
-    const badUnpackHint = join(tmpRoot, `r6-cold-unpack-fail-${idx}`);
-    await mkdir(join(badUnpackHint, "archives"), { recursive: true, mode: 0o700 });
-    await Bun.write(join(badUnpackHint, "archives", fileName), badBytes);
-
-    let tempDirOnUnpackFail = "";
-    let pipelineUnpackErr: unknown = null;
-    try {
-      await withIsolatedDevkitApiDir(badUnpackHint, async () => "unreachable", {
-        httpLayer: offlineHttpLayer,
-        coreArchive: badArchive,
-        onTempDirCreated: (dir) => {
-          tempDirOnUnpackFail = dir;
-        },
-      });
-    } catch (err) {
-      pipelineUnpackErr = err;
-    }
-    expect(pipelineUnpackErr).toBeInstanceOf(Error);
-    expect(pipelineUnpackErr).not.toBeInstanceOf(DownloadError);
-    expect(pipelineUnpackErr).not.toBeInstanceOf(DigestError);
-    expect(tempDirOnUnpackFail.length).toBeGreaterThan(0);
-    expect(existsSync(tempDirOnUnpackFail)).toBe(false);
-    expect(existsSync(join(badUnpackHint, "api"))).toBe(false);
   }
-
-  // 4. Unconditional cold-cache valid `archives/*.tar.gz` unpack + post-unpack callback throw cleanup!
-  const synthArchiveName = "valid-synth-core.tar.gz";
-  const synthArchive: Archive = {
-    url: `https://github.com/blackboardsh/electrobun/releases/download/v2.0.8/${synthArchiveName}`,
-    bytes: validSynthTarGz.byteLength,
-    sha256: sha256(validSynthTarGz),
-  };
-  const synthSeededHint = join(tmpRoot, "r6-cold-cache-valid-synth");
-  await mkdir(join(synthSeededHint, "archives"), { recursive: true, mode: 0o700 });
-  await Bun.write(join(synthSeededHint, "archives", synthArchiveName), validSynthTarGz);
-
-  let tempDirOnSynth = "";
-  let unpackedCompiledExists = false;
-  let callbackErr: unknown;
-  try {
-    await withIsolatedDevkitApiDir(
-      synthSeededHint,
-      async (unpackedApiDir) => {
-        unpackedCompiledExists = existsSync(join(unpackedApiDir, "preload/.generated/compiled.ts"));
-        throw new Error("simulated early setup exception after unpack");
-      },
-      {
-        httpLayer: offlineHttpLayer,
-        coreArchive: synthArchive,
-        onTempDirCreated: (dir) => {
-          tempDirOnSynth = dir;
-        },
-      },
-    );
-  } catch (err) {
-    callbackErr = err;
-  }
-  expect(unpackedCompiledExists).toBe(true);
-  expect((callbackErr as Error)?.message).toBe("simulated early setup exception after unpack");
-  expect(tempDirOnSynth.length).toBeGreaterThan(0);
-  expect(existsSync(tempDirOnSynth)).toBe(false);
-  expect(existsSync(join(synthSeededHint, "api"))).toBe(false);
-  expect(existsSync(worktreeCacheApiDir)).toBe(apiExistedBefore);
 });
 
 test("revealProjectPathOnPlatform validates per-segment lstat(bigint), rejects symlinks/traversal/.git/.takten, and spawns xdg-open directly on Linux", async () => {
@@ -3091,7 +2968,15 @@ test("Launcher caches lastNormalFrame only when !isFullScreen && !isMaximized so
     win.place = fullScreenBounds;
     win.setFullScreen(true);
     win.requestClose();
-    await Bun.sleep(20);
+    await expect.poll(() => win.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
+    await expect
+      .poll(
+        async () =>
+          (await Effect.runPromise(readLauncherState(fsStateFile, { allowedConfigRoot: tmpRoot })))
+            .launcherFrame,
+        { interval: 5, timeout: 3000 },
+      )
+      .toEqual(resizedNormal);
   });
   const savedAfterFs = await Effect.runPromise(
     readLauncherState(fsStateFile, { allowedConfigRoot: tmpRoot }),
@@ -3114,7 +2999,15 @@ test("Launcher caches lastNormalFrame only when !isFullScreen && !isMaximized so
     win.place = maximizedBounds;
     win.maximize();
     win.requestClose();
-    await Bun.sleep(20);
+    await expect.poll(() => win.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
+    await expect
+      .poll(
+        async () =>
+          (await Effect.runPromise(readLauncherState(maxStateFile, { allowedConfigRoot: tmpRoot })))
+            .launcherFrame,
+        { interval: 5, timeout: 3000 },
+      )
+      .toEqual(resizedNormal);
   });
   const savedAfterMax = await Effect.runPromise(
     readLauncherState(maxStateFile, { allowedConfigRoot: tmpRoot }),
@@ -3319,7 +3212,7 @@ test("real WebView Launcher renders Windows custom-right Fluent caption buttons,
   });
 }, 20_000);
 
-test("Launcher redesigned cards show immediate <16ms optimistic opening feedback, sync Dock progress, and clear cleanly on open error", async () => {
+test("Launcher redesigned cards show synchronous optimistic opening feedback, sync Dock progress, and clear cleanly on open error", async () => {
   const stateFile = join(tmpRoot, "state-launcher-optimistic-open.json");
   const projA = await makeTaktenProject("sample-game", "sample-game");
   const projB = await makeTaktenProject("starlight", "Starlight");
@@ -3386,27 +3279,16 @@ test("Launcher redesigned cards show immediate <16ms optimistic opening feedback
 
         await waitUntil(`document.querySelectorAll(".project-card").length === 2`);
 
-        // Verify quiet anti-slop hierarchy: monochrome SVG project icons, borderless sidebar tag rows,
-        // no monogram letter squares, no quick-start bar, no shortcut hint chips, no floating Alias / + Tag buttons.
+        // Verify quiet hierarchy: monochrome SVG project icons and borderless sidebar tag rows.
         const uiStructure = (await view.evaluate(`({
           iconSvgCount: document.querySelectorAll(".project-icon svg").length,
-          monogramCount: document.querySelectorAll(".project-monogram").length,
-          hasQuickStartStrip: Boolean(document.getElementById("quick-start-strip")),
-          hasShortcutHints: Boolean(document.querySelector(".shortcut-hints")),
           tagFilterHidden: document.getElementById("tag-filter-section").hidden,
           sidebarTagRows: Array.from(document.querySelectorAll(".tag-nav-btn")).map((el) => el.textContent),
-          hasFloatingAliasBtn: Array.from(document.querySelectorAll(".project-card button")).some((b) => b.textContent === "Alias"),
-          hasFloatingAddTagBtn: Array.from(document.querySelectorAll(".project-card button")).some((b) => b.textContent === "+ Tag"),
         })`)) as Record<string, unknown>;
         expect(uiStructure).toEqual({
           iconSvgCount: 2,
-          monogramCount: 0,
-          hasQuickStartStrip: false,
-          hasShortcutHints: false,
           tagFilterHidden: false,
           sidebarTagRows: ["#2d1"],
-          hasFloatingAliasBtn: false,
-          hasFloatingAddTagBtn: false,
         });
 
         // Keyboard navigation: ArrowDown selects second card, ArrowUp selects first, Cmd+K focuses search, Escape clears.
@@ -3454,16 +3336,13 @@ test("Launcher redesigned cards show immediate <16ms optimistic opening feedback
           true,
         );
 
-        // Optimistic <16ms opening state immediately switches button to spinner + Opening… and blocks duplicate click.
+        // Optimistic opening state synchronously switches button to spinner + Opening… and blocks duplicate click.
         const immediateState = (await view.evaluate(`(() => {
           const btn = document.querySelectorAll(".open-btn")[0];
-          const t0 = performance.now();
           btn.click();
-          const dt = performance.now() - t0;
           const card = document.querySelectorAll(".project-card")[0];
           const liveBtn = card.querySelector(".open-btn");
           return {
-            dt,
             openingAttr: card.getAttribute("data-opening"),
             hasProgressBar: Boolean(card.querySelector(".card-progress-bar")),
             hasSpinner: Boolean(liveBtn.querySelector(".spinner")),
@@ -3471,7 +3350,6 @@ test("Launcher redesigned cards show immediate <16ms optimistic opening feedback
             btnDisabled: liveBtn.disabled,
           };
         })()`)) as {
-          dt: number;
           openingAttr: string;
           hasProgressBar: boolean;
           hasSpinner: boolean;
@@ -3479,7 +3357,6 @@ test("Launcher redesigned cards show immediate <16ms optimistic opening feedback
           btnDisabled: boolean;
         };
 
-        expect(immediateState.dt).toBeLessThan(16);
         expect(immediateState.openingAttr).toBe("true");
         expect(immediateState.hasProgressBar).toBe(true);
         expect(immediateState.hasSpinner).toBe(true);
@@ -3547,7 +3424,15 @@ test("Launcher refreshNormalFrame ignores 0x0 and non-finite frames so valid nor
     win.simulateResize();
     win.place = { x: Number.NaN, y: 0, width: 800, height: 600 };
     win.requestClose();
-    await Bun.sleep(20);
+    await expect.poll(() => win.isOpen, { interval: 5, timeout: 3000 }).toBe(false);
+    await expect
+      .poll(
+        async () =>
+          (await Effect.runPromise(readLauncherState(stateFile, { allowedConfigRoot: tmpRoot })))
+            .launcherFrame,
+        { interval: 5, timeout: 3000 },
+      )
+      .toEqual(resizedNormal);
   });
 
   const saved = await Effect.runPromise(

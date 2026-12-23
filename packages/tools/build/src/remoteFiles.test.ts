@@ -143,6 +143,7 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
   /** What the player sees of the host, oldest first. */
   const titles: string[] = [];
   const dialogs: Dialog[] = [];
+  const firstDialog = Promise.withResolvers<Dialog>();
   const errors = new Set<HostError>();
   let started = () => {};
   let temps = 0;
@@ -188,7 +189,10 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
     getAppBaseInfo: () => ({ language: "zh_CN" }),
     showLoading: ({ title }: { title: string }) => void titles.push(title),
     hideLoading: () => {},
-    showModal: (dialog: Dialog) => void dialogs.push(dialog),
+    showModal(dialog: Dialog) {
+      dialogs.push(dialog);
+      firstDialog.resolve(dialog);
+    },
     onError: (listener: HostError) => void errors.add(listener),
     offError: (listener: HostError) => void errors.delete(listener),
     getWindowInfo: () => ({ windowWidth: 800, windowHeight: 400, pixelRatio: 2 }),
@@ -212,6 +216,7 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
       writeFile(join(folder, name), (await Bun.file(join(folder, name)).bytes()).subarray(0, 9)),
     titles,
     dialogs,
+    firstDialog: firstDialog.promise,
     /** Runs the script; `play` is what the game does in `configure`. */
     async run(
       play: ((
@@ -599,13 +604,12 @@ describe("the start of a mini game", () => {
       configured++;
       return platform.loadSubpackage("cave");
     });
-    while (phone.dialogs.length === 0) await Bun.sleep(5);
+    const dialog = await phone.firstDialog;
     expect(phone.titles[0]).toBe("加载中");
     expect(phone.titles).toContain("没有网络 正在重试…");
-    const [dialog] = phone.dialogs;
     expect(dialog).toMatchObject({ content: "没有网络", showCancel: false, confirmText: "重试" });
     game.startServer();
-    dialog?.success({ confirm: true });
+    dialog.success({ confirm: true });
     expect(await read(await start)).toEqual({ map: MAP, song: SONG });
     expect([configured, phone.dialogs.length]).toEqual([1, 1]);
   });

@@ -409,7 +409,6 @@ describe("Play transport polish and auto-switch to visual mode", () => {
         }),
       ),
     );
-    expect(playFromHost).toBeDefined();
     expect(actions.has("play.restart")).toBe(true);
     expect(actions.has("play.toggleRunEnv")).toBe(true);
     expect(actions.get("play.stepBackward")?.shortcut).toBe("Shift+F10");

@@ -92,9 +92,15 @@ test("a project plugin can be changed and removed while the tools run, and leave
             return response.status === 200 ? response.text() : response.status;
           });
         const changeSeen = (path: string) =>
-          Effect.promise(async () => {
-            while (!watched.includes(path)) await Bun.sleep(10);
-          });
+          Effect.promise(() =>
+            expect
+              .poll(() => watched.includes(path), {
+                interval: 10,
+                timeout: 15_000,
+                message: `watch event: ${path}`,
+              })
+              .toBe(true),
+          );
 
         expect(yield* greet()).toBe("hello egg");
         expect(Option.isSome(yield* host.cli.find("greet"))).toBe(true);
@@ -153,7 +159,13 @@ console.log("ready");`;
     stdout: out!,
     stderr: errors!,
   });
-  while (!(await out!.text()).includes("ready")) await Bun.sleep(10);
+  await expect
+    .poll(async () => (await out!.text()).includes("ready"), {
+      interval: 10,
+      timeout: 15_000,
+      message: "watcher child ready",
+    })
+    .toBe(true);
   await Bun.sleep(300);
   await Bun.write(join(root, "src/main.ts"), "1;");
   await child.exited;
@@ -173,7 +185,13 @@ test("a log that is written in the project is no change", async () => {
     await Bun.write(join(root, "dev.log"), "the build failed");
     await Bun.sleep(300);
     await Bun.write(join(root, "src/main.ts"), "1;");
-    while (!seen.includes("src/main.ts")) await Bun.sleep(10);
+    await expect
+      .poll(() => seen.includes("src/main.ts"), {
+        interval: 10,
+        timeout: 15_000,
+        message: "src/main.ts watch event",
+      })
+      .toBe(true);
     expect(seen).not.toContain("dev.log");
   } finally {
     stop();

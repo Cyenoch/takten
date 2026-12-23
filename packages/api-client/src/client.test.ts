@@ -509,11 +509,13 @@ describe("@takten/api-client", () => {
 
       const requests: HostRequest[] = [];
       let abortCount = 0;
+      const hangStarted = Promise.withResolvers<void>();
 
       const fakeApi = {
         request(opts: HostRequest) {
           requests.push(opts);
           if (opts.url.includes("/rooms/hang")) {
+            hangStarted.resolve();
             return {
               abort() {
                 abortCount += 1;
@@ -622,7 +624,7 @@ describe("@takten/api-client", () => {
       // Fiber interruption calls wx.request task.abort()
       token = "mg-secret";
       const hangingFiber = Effect.runFork(client.rooms.getOne({ params: { roomId: "hang" } }));
-      await new Promise((r) => setTimeout(r, 5));
+      await hangStarted.promise;
       await Effect.runPromise(Fiber.interrupt(hangingFiber));
       expect(abortCount).toBe(1);
     } finally {
@@ -630,20 +632,6 @@ describe("@takten/api-client", () => {
         if (desc) Object.defineProperty(globalThis, key, desc);
       }
     }
-  });
-
-  test("enforces compile-time payload and param types", () => {
-    const client = createApiClient(TestApi, {
-      baseUrl: "https://game.test",
-      httpSend: () => Effect.succeed({ statusCode: 200, data: "{}", header: {} }),
-    });
-    const _typeCheck = () => {
-      // @ts-expect-error invalid mode literal
-      void client.rooms.create({ payload: { mode: "invalid" } });
-      // @ts-expect-error missing required roomId param
-      void client.rooms.getOne({ params: {} });
-    };
-    expect(typeof _typeCheck).toBe("function");
   });
 
   test("strict status code, asNoContent decoding, and Content-Type codec selection (#12)", async () => {
@@ -770,3 +758,14 @@ describe("@takten/api-client", () => {
     }
   });
 });
+
+export function _compileTimeClientTypeChecks() {
+  const client = createApiClient(TestApi, {
+    baseUrl: "https://game.test",
+    httpSend: () => Effect.succeed({ statusCode: 200, data: "{}", header: {} }),
+  });
+  // @ts-expect-error invalid mode literal
+  void client.rooms.create({ payload: { mode: "invalid" } });
+  // @ts-expect-error missing required roomId param
+  void client.rooms.getOne({ params: {} });
+}

@@ -977,12 +977,6 @@ test("a bad effect names the field", () => {
   );
 });
 
-test("an effect that is not there when code plays it is named, with what to do", async () => {
-  const { world, particles, run } = setup({ "hit.particle.json": burst(1) });
-  emitEffect(world, particles.effects.file("hit.particle.json"));
-  expect(() => run(STEP)).toThrow(/"hit\.particle\.json" is not loaded yet\. Write its whole path/);
-});
-
 describe("images of effects", () => {
   const FILES = {
     "a.json": { max: 8, lifetime: 1, textures: ["a.png"] },
@@ -1666,7 +1660,9 @@ test("effects.require, burst, and emitEffect fail explicitly with asset path and
   );
   emitEffect(world, handle, { key: 1 });
   expect(() => run(STEP)).toThrow(
-    new RegExp(`emitEffect at step 0: "fx/hit\\.particle\\.json".*handle ${handle}`),
+    new RegExp(
+      `emitEffect at step 0: "fx/hit\\.particle\\.json" is not loaded yet\\. Write its whole path.*handle ${handle}`,
+    ),
   );
 
   const zeroCue = setup();

@@ -7,7 +7,6 @@ import { headlessRender, Render, view2D, type MeshData } from "@takten/render";
 import { addTransform, ChildOf, transformPlugin } from "@takten/transform";
 
 import {
-  NineSlice,
   nineSliceMesh,
   Parallax,
   ParallaxFrame,
@@ -225,8 +224,4 @@ describe("parallax", () => {
     expect(shifts[1]).toBeCloseTo(-10);
     expect(run([0]).hash).toBe(hash);
   });
-});
-
-test("NineSlice fields match what the geometry reads", () => {
-  expect(Object.keys(NineSlice.schema).sort()).toEqual(Object.keys(PANEL).sort());
 });

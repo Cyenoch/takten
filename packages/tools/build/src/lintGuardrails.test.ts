@@ -196,15 +196,11 @@ describe("R-1 four-level Bun lint guardrails", () => {
       "src/server/main.ts": [/zod/, /electrobun/],
     });
 
-    // Restore clean src/server/main.ts probe afterwards.
-    runLintProbe(sandboxDir, {
-      "src/server/main.ts": "export const main = 1;\n",
-    });
-
     // Verify tsconfig.games.json enforces ES2022 + types: [] and rejects Bun/node:fs in game files.
-    const gamesTsconfigRaw = readFileSync(join(REPO_ROOT, "tsconfig.games.json"), "utf8");
-    expect(gamesTsconfigRaw).toContain('"ES2022"');
-    expect(gamesTsconfigRaw).toContain('"types": []');
+    const gamesConfig = join(REPO_ROOT, "tsconfig.games.json");
+    expect(Bun.JSONC.parse(readFileSync(gamesConfig, "utf8"))).toMatchObject({
+      compilerOptions: { target: "ES2022", types: [] },
+    });
 
     const probeDir = join(sandboxDir, "games-ts-probe");
     mkdirSync(probeDir, { recursive: true });
@@ -218,15 +214,7 @@ describe("R-1 four-level Bun lint guardrails", () => {
     writeFileSync(
       probeConfig,
       JSON.stringify({
-        compilerOptions: {
-          target: "ES2022",
-          lib: ["ES2022", "DOM", "DOM.Iterable", "ESNext.Disposable"],
-          module: "ESNext",
-          moduleResolution: "bundler",
-          strict: true,
-          noEmit: true,
-          types: [],
-        },
+        extends: gamesConfig,
         include: ["bad-game.ts"],
       }),
       "utf8",

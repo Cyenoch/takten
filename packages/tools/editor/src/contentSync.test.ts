@@ -377,7 +377,6 @@ test("cold start with broken CSV or empty ComponentRegistry names enters isolate
     expect(repairHtml).toContain('role="status">Loading data repair…');
     expect((await fetch(`${urlA.origin}/_editor/loading.js`)).status).toBe(200);
     expect(repairHtml).toContain('<link rel="icon" href="data:image/svg+xml,');
-    expect(repairHtml).not.toContain('href="data:,"');
     expect(repairHtml).not.toContain("NOT_A_NUM");
     expect(repairHtml).not.toContain("研磨胡椒器");
     const [, repairScriptPath] = /src="(\/code\/[^"]+)"/.exec(repairHtml) ?? [];

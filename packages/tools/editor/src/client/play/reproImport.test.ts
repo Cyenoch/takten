@@ -304,15 +304,17 @@ test("import freezes live music, cancellation restores it and only takeover star
   expect(
     audio.calls.some((call) => call.type === "musicStart" || call.type === "musicResume"),
   ).toBe(false);
+  next.suspendFrames();
   play.takeOver();
   await next.whenSeekReady();
   next.stepFrame(0);
-  await new Promise<number>((resolve) => requestAnimationFrame(resolve));
-  expect(audio.calls).toContainEqual({
-    type: "musicSeek",
-    paths: ["ambience-4.wav"],
-    seconds: 3 / 60,
-  });
+  await expect
+    .poll(() => audio.calls, { interval: 5 })
+    .toContainEqual({
+      type: "musicSeek",
+      paths: ["ambience-4.wav"],
+      seconds: 3 / 60,
+    });
 });
 
 test("stopping during startup releases the game and its music while an asset is still loading", async () => {

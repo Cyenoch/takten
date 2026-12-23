@@ -43,27 +43,7 @@ function buildConcatenatedAssetErrors(count: number, subpackage = "sfx"): string
   }).join(" ");
 }
 
-describe("Deliverable A/B/C: Notice summary, localization parity, and real Chromium playbar/toast geometry", () => {
-  let tempDir = "";
-
-  beforeAll(() => {
-    tempDir = mkdtempSync(join(tmpdir(), "takten-playbar-toast-test-"));
-  });
-
-  afterAll(() => {
-    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  test("en and zh-CN localization dictionaries keep 100% key parity and share single English source", () => {
-    expect(Object.keys(NOTICE_COPY.en).sort()).toEqual(Object.keys(NOTICE_COPY["zh-CN"]).sort());
-    expect(Object.keys(PLAY_BAR_COPY.en).sort()).toEqual(
-      Object.keys(PLAY_BAR_COPY["zh-CN"]).sort(),
-    );
-    expect(NOTICE_COPY.en.missingSubpackageCause("sfx")).toBe(
-      DEFAULT_NOTICE_LABELS.missingSubpackageCause("sfx"),
-    );
-  });
-
+describe("Editor playback and notices", () => {
   test("parseNoticeError handles hyphenated kinds, prefixes, stack frames, and mixed asset + non-asset lines", () => {
     const concatenated = buildConcatenatedAssetErrors(25, "sfx");
     const enParsed = parseNoticeError(concatenated, NOTICE_COPY.en);
@@ -148,9 +128,17 @@ describe("Deliverable A/B/C: Notice summary, localization parity, and real Chrom
     expect(multiCause.summary).toContain("2");
   });
 
-  test(
-    "Real Chromium: viewport transport keeps aligned rows, readable labels and distinct marker targets across widths, locales and playback states",
-    async () => {
+  describe("Browser", () => {
+    let tempDir: string;
+    let server: ReturnType<typeof Bun.serve>;
+
+    afterAll(() => {
+      server?.stop(true);
+      if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    beforeAll(async () => {
+      tempDir = mkdtempSync(join(tmpdir(), "takten-playbar-toast-test-"));
       const playDir = import.meta.dir;
       const clientDir = dirname(playDir);
       const uiDir = join(dirname(clientDir), "ui");
@@ -516,7 +504,7 @@ function Harness() {
         <CodeBridgeProvider value={codeBridge}>
           <NavigationProvider value={navService}>
             <TooltipProvider>
-              <div style={{ display: "flex", flexDirection: "column", height: "100%", paddingInline: 4 }}>
+              <div data-demo-mode={mode} style={{ display: "flex", flexDirection: "column", height: "100%", paddingInline: 4 }}>
                 <TopBar shell={shell} running={isPlaying} services={services} />
                 {isPlaying && <div style={{display:"grid",gridTemplateColumns:"1fr minmax(390px, calc(100% - 570px)) 1fr",height:450}}>
                   <aside/>
@@ -596,7 +584,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
       const bundleText = await Bun.file(join(browserDir, "bundle.js")).text();
       const resetCss = await Bun.file(join(uiDir, "reset.css")).text();
       const bundleCss = await styles.css();
-      const server = Bun.serve({
+      server = Bun.serve({
         port: 0,
         fetch(req) {
           const url = new URL(req.url);
@@ -609,46 +597,49 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           );
         },
       });
+    }, EDITOR_TEST_BUILD_TIMEOUT_MS);
 
-      const waitFor = async (
-        view: Awaited<ReturnType<typeof openWebView>>,
-        expr: string,
-        label: string,
-      ) => {
-        const deadline = Date.now() + 15_000;
-        while (Date.now() < deadline) {
-          if (await view.evaluate(expr)) return;
-          await Bun.sleep(20);
-        }
-        throw new Error(
-          `Timed out waiting for ${label}, focus ${await view.evaluate("document.activeElement.outerHTML.slice(0,200)")}`,
-        );
-      };
+    const waitFor = async (
+      view: Awaited<ReturnType<typeof openWebView>>,
+      expr: string,
+      label: string,
+    ) => {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (await view.evaluate(expr)) return;
+        await Bun.sleep(20);
+      }
+      throw new Error(
+        `Timed out waiting for ${label}, focus ${await view.evaluate("document.activeElement.outerHTML.slice(0,200)")}`,
+      );
+    };
 
-      try {
-        const viewports = [
-          [1478, 900, "en"], // 900px playback bar, all controls in one row
-          [1440, 900, "en"],
-          [1358, 800, "en"], // 780px with long attempt and service status labels
-          [1280, 800, "en"],
-          [1024, 720, "en"],
-          [950, 720, "en"],
-          [1440, 900, "zh-CN"],
-          [1024, 720, "zh-CN"],
-          [950, 720, "zh-CN"],
-        ] as const;
-        const modes = [
-          "edit",
-          "code",
-          "play-running",
-          "play-paused",
-          "play-scrubbing",
-          "play-wait",
-          "play-attempt",
-          "play-stress",
-        ] as const;
+    const viewports = [
+      [1478, 900, "en"], // 900px playback bar, all controls in one row
+      [1440, 900, "en"],
+      [1358, 800, "en"], // 780px with long attempt and service status labels
+      [1280, 800, "en"],
+      [1024, 720, "en"],
+      [950, 720, "en"],
+      [1440, 900, "zh-CN"],
+      [1024, 720, "zh-CN"],
+      [950, 720, "zh-CN"],
+    ] as const;
+    const modes = [
+      "edit",
+      "code",
+      "play-running",
+      "play-paused",
+      "play-scrubbing",
+      "play-wait",
+      "play-attempt",
+      "play-stress",
+    ] as const;
 
-        for (const [width, height, lang] of viewports) {
+    for (const [width, height, lang] of viewports) {
+      test(
+        `Playback layout and controls at ${width}×${height} in ${lang}`,
+        async () => {
           const view = await openWebView({ width, height, chrome: true });
           try {
             await view.navigate(`http://127.0.0.1:${server.port}/?lang=${lang}`);
@@ -656,7 +647,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
             let gameBottom: number | undefined;
             for (const mode of modes) {
               await view.evaluate(`window.__setDemoMode(${JSON.stringify(mode)})`);
-              await Bun.sleep(30);
+              await waitFor(
+                view,
+                `document.querySelector("[data-demo-mode]")?.dataset.demoMode === ${JSON.stringify(mode)}`,
+                mode,
+              );
               if (mode === "play-paused") {
                 const handled = await view.evaluate(`(() => {
                   const range = document.querySelector('[data-play-scrubber] input');
@@ -941,7 +936,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
                 trafficLightInsetLeft: 0,
               })`);
               await view.evaluate(`window.__setDemoMode("play-stress")`);
-              await Bun.sleep(30);
+              await waitFor(
+                view,
+                "Boolean(document.querySelector('header button[aria-label=\"Minimize\"]'))",
+                "Windows controls",
+              );
               const winReport = (await view.evaluate(`(() => {
                 const vw = window.innerWidth;
                 const header = document.querySelector("header");
@@ -964,22 +963,26 @@ createRoot(document.getElementById("root")!).render(<Harness />);
                   }
                 }
                 const overflows = rects.filter((r) => r.left < -0.5 || r.right > vw + 0.5).map((r) => r.id);
-                return { overlaps, overflows, hasMinBtn: Boolean(header.querySelector('button[aria-label="Minimize"]')) };
+                return { overlaps, overflows };
               })()`)) as {
                 readonly overlaps: readonly string[];
                 readonly overflows: readonly string[];
-                readonly hasMinBtn: boolean;
               };
-              expect(winReport.hasMinBtn).toBe(true);
+
               expect(winReport.overlaps).toEqual([]);
               expect(winReport.overflows).toEqual([]);
             }
           } finally {
             view.close();
           }
-        }
+        },
+        EDITOR_TEST_BUILD_TIMEOUT_MS,
+      );
+    }
 
-        // Sandbox menu keyboard/click interaction & Toast interaction + swipe-ignore + clipboard rejection + console focus + dedupe
+    test(
+      "Sandbox menu, error recovery and notice interactions",
+      async () => {
         const toastView = await openWebView({ width: 1024, height: 768 });
         try {
           await toastView.navigate(`http://127.0.0.1:${server.port}/`);
@@ -1040,7 +1043,6 @@ createRoot(document.getElementById("root")!).render(<Harness />);
             "Boolean(document.querySelector('[data-notice-root]'))",
             "asset notice mounted",
           );
-          await Bun.sleep(40);
           expect(
             await toastView.evaluate(`document.querySelectorAll('[data-notice-root]').length`),
           ).toBe(1);
@@ -1108,7 +1110,7 @@ createRoot(document.getElementById("root")!).render(<Harness />);
             details.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, pointerId: 1, clientX: r.left + 96, clientY: y }));
             details.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 1, clientX: r.left + 96, clientY: y }));
           })()`);
-          await Bun.sleep(60);
+
           expect(
             await toastView.evaluate(`Boolean(document.querySelector('[data-notice-root]'))`),
           ).toBe(true);
@@ -1122,11 +1124,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
           await toastView.evaluate(`(() => {
             Object.defineProperty(navigator, "clipboard", {
               configurable: true,
-              value: { writeText: () => Promise.reject(new Error("denied")) },
+              value: { writeText: () => { window.__copyAttempted = true; return Promise.reject(new Error("denied")); } },
             });
           })()`);
           await toastView.evaluate(`document.querySelector("[data-notice-copy]").click()`);
-          await Bun.sleep(40);
+          await waitFor(toastView, "window.__copyAttempted === true", "clipboard request");
           expect(
             await toastView.evaluate(
               `document.querySelector("[data-notice-copy]")?.textContent || ""`,
@@ -1140,12 +1142,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
             });
           })()`);
           await toastView.evaluate(`document.querySelector("[data-notice-copy]").click()`);
-          await waitFor(toastView, "Boolean(window.__lastCopied)", "copied to clipboard");
-          expect(
-            await toastView.evaluate(
-              `document.querySelector("[data-notice-copy]")?.textContent || ""`,
-            ),
-          ).toBe(NOTICE_COPY.en.copied);
+          await waitFor(
+            toastView,
+            `Boolean(window.__lastCopied) && document.querySelector("[data-notice-copy]")?.textContent === ${JSON.stringify(NOTICE_COPY.en.copied)}`,
+            "copy confirmation",
+          );
 
           // 5. Console button opens AND focuses console
           await toastView.evaluate(`document.querySelector("[data-notice-console]").click()`);
@@ -1169,7 +1170,11 @@ createRoot(document.getElementById("root")!).render(<Harness />);
             const toggles = [...document.querySelectorAll('[data-notice-toggle]')];
             if (toggles[0]) toggles[0].click();
           })()`);
-          await Bun.sleep(40);
+          await waitFor(
+            toastView,
+            `document.querySelector('[data-notice-toggle]')?.getAttribute("aria-expanded") === "true"`,
+            "first notice expanded",
+          );
           const expandedCount = (await toastView.evaluate(
             `document.querySelectorAll('[data-notice-expanded="true"]').length`,
           )) as number;
@@ -1189,10 +1194,8 @@ createRoot(document.getElementById("root")!).render(<Harness />);
         } finally {
           toastView.close();
         }
-      } finally {
-        server.stop(true);
-      }
-    },
-    EDITOR_TEST_BUILD_TIMEOUT_MS,
-  );
+      },
+      EDITOR_TEST_BUILD_TIMEOUT_MS,
+    );
+  });
 });

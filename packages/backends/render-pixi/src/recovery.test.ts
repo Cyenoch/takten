@@ -70,12 +70,11 @@ test("late WebGPU renderer completing after recovery interruption is explicitly 
 
           // Now the late 2nd WebGPU initialization finishes after disposal/interruption.
           secondPending.resolve(second.opened);
-          // Allow microtasks from late Promise resolution cleanup to settle.
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
-
-          expect(second.destroyed.renderer).toBe(1);
-          expect(second.destroyed.bindGroup).toBe(1);
-          expect(second.destroyed.device).toBe(1);
+          yield* Effect.promise(() =>
+            expect
+              .poll(() => second.destroyed, { interval: 5 })
+              .toMatchObject({ renderer: 1, bindGroup: 1, device: 1 }),
+          );
           expect(getReplacedCanvas()).toBeGreaterThanOrEqual(1);
         }),
       ),
@@ -122,11 +121,11 @@ test("late WebGPU renderer completing after initial open interruption is destroy
 
         // Late Promise resolves AFTER the opening fiber was interrupted.
         pending.resolve(late.opened);
-        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
-
-        expect(late.destroyed.renderer).toBe(1);
-        expect(late.destroyed.bindGroup).toBe(1);
-        expect(late.destroyed.device).toBe(1);
+        yield* Effect.promise(() =>
+          expect
+            .poll(() => late.destroyed, { interval: 5 })
+            .toMatchObject({ renderer: 1, bindGroup: 1, device: 1 }),
+        );
         expect(getReplacedCanvas()).toBeGreaterThanOrEqual(1);
       }),
     ),

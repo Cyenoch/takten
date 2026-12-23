@@ -347,8 +347,7 @@ import { Effect } from "effect";
 import { publishRelease } from ${JSON.stringify(publishModule)};
 const root = ${JSON.stringify(root)};
 const stream = ${JSON.stringify(stream)};
-await Bun.write(${JSON.stringify(startedFile)}, "1");
-for (let i = 1; i <= 120; i++) {
+for (let i = 1; process.ppid === ${process.pid}; i++) {
   const tag = "v" + i;
   const appSrc = join(root, "gen-loop-app-" + i);
   const dmgSrc = join(root, "gen-loop-dmg-" + i, "app.dmg");
@@ -363,16 +362,27 @@ for (let i = 1; i <= 120; i++) {
       { boundaryRoot: ${JSON.stringify(project)} },
     ),
   );
+  if (i === 2) await Bun.write(${JSON.stringify(startedFile)}, tag);
 }`,
     ],
     { stdio: "ignore" },
   );
-  const childExited = new Promise<void>((done) => child.once("exit", () => done()));
-  while (!(await Bun.file(startedFile).exists())) await Bun.sleep(5);
-  // Let the publisher commit several generations, then SIGKILL it mid-flight without cleanup.
-  await Bun.sleep(90);
-  child.kill("SIGKILL");
-  await childExited;
+  const childExited = new Promise<NodeJS.Signals | null>((done) =>
+    child.once("exit", (_, signal) => done(signal)),
+  );
+  try {
+    await expect
+      .poll(() => Bun.file(startedFile).exists(), {
+        interval: 5,
+        timeout: 15_000,
+        message: "publisher committed two generations",
+      })
+      .toBe(true);
+  } finally {
+    child.kill("SIGKILL");
+    await childExited;
+  }
+  expect(await childExited).toBe("SIGKILL");
 
   const afterKill = await read();
   const app = await Bun.file(join(afterKill.bundle, "version.txt")).text();
@@ -397,7 +407,12 @@ for (let i = 1; i <= 120; i++) {
   expect(failure._tag).toBe("PublishStageError");
   expect((await read()).generation).toBe(afterKill.generation);
 
+  // A kill can also land between publishes. Exercise recovery from an unfinished generation every time.
+  const abandoned = join(stream.directory, `.stage-${crypto.randomUUID()}`);
+  await Bun.write(join(abandoned, ".publish-owner"), `${MARKER}\n`);
+  await Bun.write(join(abandoned, "incomplete"), "partial");
   const final = await publish(await makeSources("final"));
+  expect(await Bun.file(join(abandoned, "incomplete")).exists()).toBe(false);
   expect(await markedStaging(stream.directory)).toEqual([]);
   expect(await readdir(stream.directory)).toContain(afterKill.generation);
 

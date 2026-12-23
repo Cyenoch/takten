@@ -383,7 +383,6 @@ test("takten editor: a change of an engine file that only the tools or only the 
       (count) => count > 0,
     );
     for (const [index, file] of files.entries()) {
-      const seen = page.length;
       await Bun.write(file, `${texts[index]}\n// Changed.\n`);
       const told = await eventually(
         async () => errorOf(page.at(-1)),
@@ -391,8 +390,15 @@ test("takten editor: a change of an engine file that only the tools or only the 
       );
       expect(told).toContain(CHANGED);
       expect(told).toContain(file);
+      const seen = page.length;
       await Bun.write(file, texts[index] as string);
-      await eventually(async () => page.slice(seen).at(-1), isClearedError);
+      // The editor either clears the banner in place or loads a changed bundle.
+      await eventually(
+        async () => page.slice(seen),
+        (messages) => messages.some((message) => message === "reload" || isClearedError(message)),
+      );
+      const restored = followPage(sockets, link);
+      await eventually(async () => restored[0], isClearedError);
     }
   } finally {
     for (const socket of sockets) socket.close();
@@ -504,8 +510,16 @@ export default definePlugin({
     await Bun.write(text, `export const = ;`);
     await eventually(pageText, (body) => body.includes("plugins/text.ts:1:"));
     await Bun.write(text, `export const text = "three";`);
+    // The plugin route and the rebuilt page become available independently.
     await answer("three");
-    expect((await get("/")).status).toBe(200);
+    await eventually(
+      async () => {
+        const response = await get("/");
+        await response.body?.cancel();
+        return response.status;
+      },
+      (status) => status === 200,
+    );
 
     expect(await (await get("/assets/player.png")).bytes()).toEqual(
       await Bun.file(join(project, "assets/player.png")).bytes(),

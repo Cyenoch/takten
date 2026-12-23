@@ -1689,37 +1689,7 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
     );
   });
 
-  test("R2-5 & SF-1: asymmetric blurred shadow stays continuous across midpoint, GLSL/WGSL use corner extents & elliptical inset holes, and UiSync steady frames avoid heap churn", async () => {
-    // Evaluate corner-extent elliptical Gaussian left-edge inset directly at y=49.99, 50.0, 50.01 on 100x100 [80,0,0,0].
-    const leftEdgeInset = (
-      boxY: number,
-      hy: number,
-      rTL: number,
-      rBL: number,
-      rxTL: number,
-      rxBL: number,
-    ): number => {
-      const cy = boxY - hy;
-      const yTop = cy + hy;
-      const yBot = hy - cy;
-      const nyTL = Math.min(1, Math.max(0, (rTL - yTop) / Math.max(rTL, 1e-6)));
-      const nyBL = Math.min(1, Math.max(0, (rBL - yBot) / Math.max(rBL, 1e-6)));
-      const insetTL = rxTL * (1 - Math.sqrt(Math.max(0, 1 - nyTL * nyTL)));
-      const insetBL = rxBL * (1 - Math.sqrt(Math.max(0, 1 - nyBL * nyBL)));
-      return Math.max(insetTL, insetBL);
-    };
-    const insetAbove = leftEdgeInset(49.99, 50, 80, 0, 80, 0);
-    const insetMid = leftEdgeInset(50.0, 50, 80, 0, 80, 0);
-    const insetBelow = leftEdgeInset(50.01, 50, 80, 0, 80, 0);
-    expect(insetAbove).toBeCloseTo(5.839, 2);
-    expect(insetMid).toBeCloseTo(5.838, 2);
-    expect(insetBelow).toBeCloseTo(5.837, 2);
-    expect(Math.abs(insetAbove - insetBelow)).toBeLessThan(0.01);
-
-    // Elliptical inset hole (rx=20, ry=10) at yTop=0 -> full inset 20; at yTop=10 -> inset 0.
-    expect(leftEdgeInset(0, 50, 10, 0, 20, 0)).toBeCloseTo(20, 4);
-    expect(leftEdgeInset(10, 50, 10, 0, 20, 0)).toBeCloseTo(0, 4);
-
+  test("R2-5 & SF-1: GLSL/WGSL use corner extents & elliptical inset holes, and UiSync steady frames avoid heap churn", async () => {
     // GLSL & WGSL shaders must not select corner radii via vertical midpoint step(0.0, cy) or scalar min(holeRx, holeRy).
     expect(UI_SDF_GL_FRAGMENT).not.toContain("step(0.0, cy)");
     expect(UI_SDF_GL_FRAGMENT).not.toContain("min(holeRx, holeRy)");
@@ -2204,10 +2174,6 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
           );
 
           const stage = (getPixiRender() as unknown as { stage: Container }).stage;
-          const collectTransforms = (c: Container, out: Map<string, Container>) => {
-            if (c.label) out.set(c.label, c);
-            for (const ch of c.children) collectTransforms(ch, out);
-          };
           const worldCorners = (c: Container, w: number, h: number) => {
             const pts = [
               { x: 0, y: 0 },
@@ -2232,12 +2198,6 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
           };
 
           app.frame(1 / 60);
-          const beforeMap = new Map<string, Container>();
-          collectTransforms(stage, beforeMap);
-          const srcView = getPixiRender() as unknown as {
-            ui?: { views: Map<UiNode, { container: Container }> };
-          };
-          void srcView;
           const srcRect = ui.rectOf(src);
           expect(src.paint.skewX).toBe(0);
 

@@ -568,13 +568,11 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
             );
 
             // Next frame goes right back to steady-state zero overhead.
-            const encodersBefore = mock.metrics().createCommandEncoderCalls;
             const querySetsBefore = mock.metrics().createQuerySetCalls;
             app.step();
             render.frame(1, 1 / 60);
             expect(render.consumeFrameDiagnostic()).toBeUndefined();
             expect(mock.metrics().createQuerySetCalls).toBe(querySetsBefore);
-            expect(mock.metrics().createCommandEncoderCalls).toBeGreaterThanOrEqual(encodersBefore);
           }),
         ),
       );
@@ -932,6 +930,8 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
   test("GpuFrameCounter readTimestamps catches getMappedRange errors after mapAsync resolves without unhandled rejections", async () => {
     let unmapCalls = 0;
     let destroyCalls = 0;
+    const unmapped = Promise.withResolvers<void>();
+    const passDescriptors: GPURenderPassDescriptor[] = [];
     const mappedBuffer = {
       mapState: "unmapped" as GPUBufferMapState,
       destroy() {
@@ -946,9 +946,13 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       unmap() {
         unmapCalls++;
         mappedBuffer.mapState = "unmapped";
+        unmapped.resolve();
       },
     };
     const { device, counter } = makeTimestampCounter({
+      onBeginRenderPass: (descriptor) => {
+        passDescriptors.push(descriptor);
+      },
       onDestroyQuerySet: () => {
         destroyCalls++;
       },
@@ -984,16 +988,19 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
         },
       ];
       counter.readTimestamps(passes, [{ passIndex: 0, startSlot: 0, endSlot: 1 }]);
-      await new Promise((r) => setTimeout(r, 10));
+      await unmapped.promise;
 
       expect(unhandled).toHaveLength(0);
       expect(unmapCalls).toBe(1);
       expect(mappedBuffer.mapState).toBe("unmapped");
       expect(passes[0]!.gpuMs).toBeUndefined();
 
-      // State was reset cleanly so subsequent timestamp arming works.
+      // State was reset cleanly so subsequent timestamp arming attaches timestampWrites.
+      passDescriptors.length = 0;
       counter.beginTimestamps();
-      expect((counter as unknown as { timestampsArmed: boolean }).timestampsArmed).toBe(true);
+      device.createCommandEncoder().beginRenderPass({ colorAttachments: [] });
+      expect(passDescriptors).toHaveLength(1);
+      expect(passDescriptors[0]?.timestampWrites).toBeDefined();
       counter.stop();
       expect(destroyCalls).toBeGreaterThanOrEqual(2);
     } finally {
@@ -1122,7 +1129,11 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
         readBuf.mapState = "unmapped";
       },
     };
+    const passDescriptors: GPURenderPassDescriptor[] = [];
     const { device, counter } = makeTimestampCounter({
+      onBeginRenderPass: (descriptor) => {
+        passDescriptors.push(descriptor);
+      },
       createBuffer: ({ usage }) => ((usage & 0x0001) !== 0 ? readBuf : { destroy() {} }),
     });
     counter.beginTimestamps();
@@ -1145,9 +1156,12 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       [{ passIndex: 0, startSlot: 0, endSlot: 1 }],
     );
 
-    // readBuf.mapState is still "unmapped" in this mock, but readingTimestamps is true: must not arm!
+    // readBuf.mapState is still "unmapped" in this mock, but readingTimestamps is true: must not attach timestampWrites.
+    passDescriptors.length = 0;
     counter.beginTimestamps();
-    expect((counter as unknown as { timestampsArmed: boolean }).timestampsArmed).toBe(false);
+    device.createCommandEncoder().beginRenderPass({ colorAttachments: [] });
+    expect(passDescriptors).toHaveLength(1);
+    expect(passDescriptors[0]?.timestampWrites).toBeUndefined();
 
     resolveMap();
     counter.stop();
@@ -1214,7 +1228,7 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     expect(diag.batchBreaks.some((b) => b.detail.includes("entity 0"))).toBe(false);
   });
 
-  test("PixiRender preserves diagnostic request while renderer is unavailable and clears counter, request, and snapshot on dispose", async () => {
+  test("PixiRender defers diagnostics until recovery and clears an unread snapshot on dispose", async () => {
     await loadWebGPU();
     await withHeadlessDomAdapter(async () => {
       const mock = createMockDiagnosticWebGPU();
@@ -1235,8 +1249,6 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
             // Simulate transient !this.renderer (e.g. WebGPU device-loss recovery).
             const internal = render as unknown as {
               renderer: unknown;
-              counter: unknown;
-              diagnosticArmed: boolean;
             };
             const savedRenderer = internal.renderer;
             internal.renderer = undefined;
@@ -1245,34 +1257,23 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
             app.step();
             render.frame(1, 1 / 60);
             expect(render.consumeFrameDiagnostic()).toBeUndefined();
-            expect(internal.diagnosticArmed).toBe(true);
 
             // Once renderer recovers, the preserved request executes on the next frame.
             internal.renderer = savedRenderer;
             app.step();
             render.frame(1, 1 / 60);
-            expect(internal.diagnosticArmed).toBe(false);
+            expect(render.consumeFrameDiagnostic()).toBeDefined();
 
-            // Leave both a populated frameDiagnostic snapshot, an active counter, and a new pending request before scope exit (dispose).
-            const stopStats = render.collectStats();
+            // Leave the next snapshot unread when the scope closes.
+            render.requestFrameDiagnostic();
             app.step();
             render.frame(1, 1 / 60);
-            expect(internal.counter).toBeDefined();
             render.requestFrameDiagnostic();
-            expect(internal.diagnosticArmed).toBe(true);
-            stopStats();
           }),
         ),
       );
 
-      const postDispose = capturedRender as unknown as {
-        counter: unknown;
-        diagnosticArmed: boolean;
-        consumeFrameDiagnostic(): unknown;
-      };
-      expect(postDispose.counter).toBeUndefined();
-      expect(postDispose.diagnosticArmed).toBe(false);
-      expect(postDispose.consumeFrameDiagnostic()).toBeUndefined();
+      expect(capturedRender!.consumeFrameDiagnostic()).toBeUndefined();
     });
   });
 
