@@ -29,7 +29,7 @@ export const toolOptions = (state: ToolStore) =>
         ))}
         <Separator />
         <IconButton
-          icon={ERASER}
+          icon={ERASER.icon}
           label={words.erase}
           shortcut={ERASER.shortcut}
           pressed={erase}

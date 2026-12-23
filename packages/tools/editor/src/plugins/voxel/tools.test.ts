@@ -31,6 +31,32 @@ function draw(grid: VoxelGrid, from: VoxelPoint, to: VoxelPoint, patch: Partial<
   return propose(grid, intent.changes);
 }
 
+test("a global color preview identifies covered paint even when the visible grid is unchanged", () => {
+  const doc = recipeDocument("blank", size, pivot, 0.05);
+  const shape = { kind: "point", at: [1, 1, 1] };
+  const grid = evaluateVoxel(
+    readVoxel(
+      {
+        ...doc,
+        parts: {
+          body: {
+            ops: [
+              { id: "base", action: "add", color: "gold", shape },
+              { id: "coat", action: "paint", color: "ink", shape },
+            ],
+          },
+        },
+      },
+      "covered.voxel",
+    ),
+  );
+  const merge = propose(grid, [{ kind: "merge", mapping: { gold: "ink" } }]);
+  expect(merge.diff.recolored).toBe(0);
+  expect(merge.summary).toContain("1 hidden operation");
+  const tint = propose(grid, [{ kind: "swatch", id: "gold", color: "#FA1A4E" }]);
+  expect(tint.summary).toContain("1 hidden operation");
+});
+
 test("a mirrored fast drag on the initial plane is continuous and leaves its base untouched", () => {
   const grid = blank();
   const { next, diff, changes } = draw(grid, [0, 0, 3], [4, 0, 3], { mirror: { x: 4.5 } });

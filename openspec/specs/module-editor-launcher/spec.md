@@ -22,6 +22,16 @@ The system SHALL use one design token set and shared controls across panels and 
 - **WHEN** a user reopens a project with a saved layout and triggers reset from the keyboard
 - **THEN** The saved layout is restored on open and the default layout is restored on reset.
 
+### Requirement: Concise controls and contextual help
+
+The Editor SHALL communicate capabilities through shared controls, selection states and direct feedback. Visible text SHALL serve the current decision or identify an ambiguous action. Icon controls SHALL have accessible names and concise tooltips. Supplementary instructions SHALL use a nearby small question-mark control with on-demand help. Errors and consequences needed to confirm an edit SHALL remain visible.
+
+#### Scenario: Learn a gesture while editing
+
+- **WHEN** an author opens help by pointer or keyboard and dismisses it with Escape
+- **THEN** the relevant gestures appear on demand, focus returns to the trigger and the layout, selection and viewport framing stay stable
+- **AND** the idle canvas and status area avoid repeated instructions and tool labels
+
 ### Requirement: Viewport picking and editing
 
 The system SHALL give the viewport consistent selection, snapping in screen pixels, align/distribute controls and lock/hide behavior and draw outlines, gizmos and handles for authorable objects, including empty entities. The system SHALL use the same displayed geometry for rendering and picking.

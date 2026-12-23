@@ -11,6 +11,7 @@ import {
   voxelExtrusion,
   voxelRuns,
   voxelStroke,
+  voxelUsage,
   type VoxelAxis,
   type VoxelChange,
   type VoxelGrid,
@@ -296,6 +297,17 @@ export function propose(grid: VoxelGrid, changes: readonly VoxelChange[]) {
     diff.recolored +
     " " +
     words.recolored;
+  if (changes.some((c) => c.kind === "merge" || c.kind === "swatch" || c.kind === "palette")) {
+    const hidden = voxelUsage(grid).reduce((total, row) => {
+      const remapped = changes.some(
+        (c) => c.kind === "palette" && c.mapping && c.mapping[row.id] !== row.id,
+      );
+      return total + (remapped || doc.palette[row.id] !== row.color ? row.hidden : 0);
+    }, 0);
+    if (hidden)
+      summary +=
+        " · " + hidden + " " + (hidden === 1 ? words.hiddenOperation : words.hiddenOperations);
+  }
   for (const change of changes) {
     if (change.kind === "distribute")
       summary += " · " + words.gap + " " + spacing(doc, change).join(", ");

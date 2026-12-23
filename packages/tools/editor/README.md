@@ -377,6 +377,14 @@ Lists, texts, what systems write themselves and files that steps read cannot be 
 
 `src/ui` is the only place that uses Base UI. The rest of the editor and its plugins take every button, field, list and popup from there, so that keyboard, focus and looks are the same everywhere. What is missing is added there, not next to the panel that needs it.
 
+### Labels and contextual help
+
+Show what a tool does through its control, selection state and direct feedback. Keep visible text for decisions, ambiguous actions, measurements and consequences. Give icon buttons accessible names and short tooltips. Avoid repeating the tool, selection or instructions across the toolbar, canvas and status area.
+
+Put extra guidance behind a small **?** button near the relevant controls. Use the shared popover with short action and gesture pairs. Support pointer and keyboard activation, Escape and focus return. Opening help must preserve the canvas, selection and layout. Keep errors and the impact of a pending edit visible at the decision point.
+
+### Style tokens
+
 Styles are written with StyleX and use only the tokens:
 
 ```tsx

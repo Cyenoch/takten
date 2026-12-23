@@ -13,7 +13,7 @@ import {
   type Plane,
   type VoxelScene,
 } from "./scene";
-import { propose, strokeIntent, strokePlane, targetCell, type Brush } from "./tools";
+import { propose, shapes, strokeIntent, strokePlane, targetCell, type Brush } from "./tools";
 import { runJob } from "./jobs";
 
 const styles = stylex.create({
@@ -141,7 +141,7 @@ export function Canvas({
   measure(text: string): void;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [ghost, setGhost] = useState<Ghost>();
+  const [ghost, setGhost] = useState<Ghost & { plane: ReturnType<typeof strokePlane> }>();
   const [hover, setHover] = useState("");
   const [surfaceError, setSurfaceError] = useState("");
   const visible = useMemo(
@@ -257,7 +257,7 @@ export function Canvas({
     function show(stroke: Drawing) {
       stroke.preview = preview(stroke);
       scene.mark(stroke.to, stroke.preview.error);
-      setGhost(stroke.preview);
+      setGhost({ ...stroke.preview, plane: strokePlane(stroke.first, stroke.from, plane) });
     }
     function update(event: PointerEvent, stroke: Drawing) {
       if (
@@ -367,12 +367,9 @@ export function Canvas({
                 hit.owner.part +
                 "/" +
                 hit.owner.id +
-                " · " +
-                words.writer +
-                " " +
-                hit.writer.part +
-                "/" +
-                hit.writer.id
+                (hit.owner === hit.writer
+                  ? ""
+                  : " · " + words.writer + " " + hit.writer.part + "/" + hit.writer.id)
               : "") +
             (invalid ? " · " + at.join(", ") + " outside grid" : ""),
         );
@@ -423,6 +420,24 @@ export function Canvas({
       cancel();
     };
   }, [sceneRef, visible, revision, grid, plane, brush, fg, part, selection, readOnly]);
+  const activePlane = ghost?.plane ?? plane;
+  const patterned =
+    brush.action === "stamp" ||
+    ["add", "cut", "paint"].includes(brush.action) ||
+    (brush.action === "select" && shapes.some((shape) => shape === brush.shape));
+  const feedback = [
+    surfaceError,
+    ghost?.message,
+    plane.slice && words.slice,
+    plane.lock && words.lockPlane,
+    (ghost || plane.lock || plane.slice) &&
+      activePlane.axis.toUpperCase() + " " + activePlane.layer,
+    ...Object.entries(patterned ? brush.mirror : {}).map(
+      ([axis, n]) => words.mirror + " " + axis.toUpperCase() + " " + n,
+    ),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <div {...stylex.props(styles.stage)}>
       <canvas
@@ -433,8 +448,8 @@ export function Canvas({
         aria-label={words.title}
         {...stylex.props(styles.canvas, shared.focus)}
       />
-      {!readOnly && <div {...stylex.props(styles.info)}>{hover || words.hint}</div>}
-      {(ghost || surfaceError) && (
+      {!readOnly && hover && <div {...stylex.props(styles.info)}>{hover}</div>}
+      {feedback && (
         <div
           role="status"
           {...stylex.props(
@@ -443,7 +458,7 @@ export function Canvas({
             (ghost?.error || !!surfaceError) && styles.error,
           )}
         >
-          {ghost?.message || surfaceError}
+          {feedback}
         </div>
       )}
     </div>

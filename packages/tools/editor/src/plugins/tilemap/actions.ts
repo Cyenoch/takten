@@ -23,11 +23,7 @@ export const MODES: readonly {
   readonly shortcut: string;
   readonly icon: IconSource;
 }[] = [
-  {
-    id: "select",
-    shortcut: "S",
-    icon: { path: "M3 3h3M10 3h3v3M13 10v3h-3M6 13H3v-3M3 6V3M8 3v.1M8 13v.1M3 8h.1M13 8h.1" },
-  },
+  { id: "select", shortcut: "S", icon: "marquee" },
   { id: "pencil", shortcut: "D", icon: "brush" },
   {
     id: "line",
@@ -37,18 +33,8 @@ export const MODES: readonly {
     },
   },
   { id: "rectangle", shortcut: "R", icon: { path: "M2.5 4h11v8h-11z" } },
-  {
-    id: "fill",
-    shortcut: "B",
-    icon: {
-      path: "M7 2.5 12.5 8 7.5 13 2.5 8zM4 8h7.5M13.5 10.5c.8 1.2.8 2.3 0 2.5-.9-.2-.9-1.3 0-2.5",
-    },
-  },
-  {
-    id: "pick",
-    shortcut: "P",
-    icon: { path: "M3 13l1-3 5-5 2 2-5 5zM8 4l4 4M10 6l1.8-1.8a1.2 1.2 0 0 0-1.7-1.7L8.3 4.3" },
-  },
+  { id: "fill", shortcut: "B", icon: "bucket" },
+  { id: "pick", shortcut: "P", icon: "eyedropper" },
 ];
 
 /** Turns of the brush, in the order of their buttons. */
@@ -64,10 +50,7 @@ export const TURNS = [
   { id: "flipY", shortcut: "V", by: FLIP_Y, path: "M2.5 8h11M5 6l6-3.5V6zM5 10l6 3.5V10z" },
 ] as const;
 
-export const ERASER = {
-  shortcut: "E",
-  path: "M6 13 2.5 9.5 9 3l4.5 4.5L8 13zM5.5 6.5 10 11M8 13h5.5",
-};
+export const ERASER = { shortcut: "E", icon: "eraser" } as const;
 
 /** Whoever chooses what to paint wants to paint, also if it was chosen already. */
 export function choosePaint(
@@ -125,7 +108,7 @@ export function tileActions(
     yield* editor.action(
       {
         id: "tiles.erase",
-        icon: { path: ERASER.path },
+        icon: ERASER.icon,
         title: words.erase,
         shortcut: ERASER.shortcut,
         tool: TOOL,

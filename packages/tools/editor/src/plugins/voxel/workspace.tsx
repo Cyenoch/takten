@@ -9,9 +9,25 @@ import {
   type VoxelDocument,
   type VoxelGrid,
 } from "@takten/voxel";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { assetNames, useEditor, useSession, type EditorService } from "../../client/api";
-import { Button, Dialog, Empty, IconButton, Select } from "../../ui";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  assetNames,
+  shortcutLabel,
+  useEditor,
+  useSession,
+  type EditorService,
+} from "../../client/api";
+import {
+  Button,
+  Dialog,
+  Empty,
+  IconButton,
+  Popover,
+  Select,
+  Toolbar,
+  Tooltip,
+  type IconSource,
+} from "../../ui";
 import { color, radius, size, space } from "../../ui/tokens.stylex";
 import { openModelInAnimationEditing } from "../animation/editing";
 import { Canvas, type Proposal } from "./canvas";
@@ -19,7 +35,7 @@ import { axes, Options, point, styles, words, zero } from "./controls";
 import { Delivery, ImportColors, type Result } from "./delivery";
 import { ModelOptions, SelectionOptions, ToolOptions } from "./options";
 import { Palette } from "./palette";
-import { dimensions, uniqueId } from "./model";
+import { uniqueId } from "./model";
 import { runJob } from "./jobs";
 import { useStrokes } from "./strokes";
 import type { Cleanup } from "./work";
@@ -41,7 +57,7 @@ const layout = stylex.create({
     height: "100%",
     minHeight: 260,
     display: "grid",
-    gridTemplateRows: "auto minmax(0,1fr) auto",
+    gridTemplateRows: "auto minmax(0,1fr)",
     padding: space.s,
     gap: space.s,
     containerType: "inline-size",
@@ -65,29 +81,23 @@ const layout = stylex.create({
   },
   tools: { display: "flex", flexDirection: "column", minHeight: 0, minWidth: 0, gap: space.s },
   scroll: { overflowY: "auto", minHeight: 0, padding: space.s },
-  bar: {
-    display: "flex",
+  bar: { flexWrap: "wrap", columnGap: space.l, rowGap: space.s, padding: space.xs },
+  group: { display: "flex", alignItems: "center", gap: space.xs, flexWrap: "wrap" },
+  command: { paddingInline: space.m },
+  view: { display: "flex", flexWrap: "wrap", flexGrow: 1, columnGap: space.l, rowGap: space.s },
+  end: { marginInlineStart: "auto" },
+  swap: { paddingInline: space.xs, gap: space.xs, color: color.muted },
+  secondary: { width: 14, height: 14 },
+  colorButton: { width: size.control, paddingInline: 0 },
+  gestures: {
+    display: "grid",
+    gridTemplateColumns: "auto auto",
+    columnGap: space.xl,
+    rowGap: space.m,
+    padding: space.m,
     alignItems: "center",
-    gap: space.s,
-    overflowX: "auto",
-    minWidth: 0,
-    padding: space.xs,
-    whiteSpace: "nowrap",
-    flexShrink: 0,
   },
-  status: {
-    display: "flex",
-    alignItems: "center",
-    minWidth: 0,
-    minHeight: size.control,
-    gap: space.m,
-    fontVariantNumeric: "tabular-nums",
-    fontSize: size.small,
-    color: color.muted,
-    paddingInline: space.s,
-  },
-  colorButton: { width: 84 },
-  text: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 },
+  shortcut: { textAlign: "end", color: color.muted, fontSize: size.small },
   overlay: {
     position: "absolute",
     insetInline: space.m,
@@ -106,6 +116,46 @@ const layout = stylex.create({
     overflowY: "auto",
   },
 });
+const toolIcons: Record<Brush["action"], IconSource> = {
+  add: "plus",
+  cut: "eraser",
+  paint: "brush",
+  select: "marquee",
+  sample: "eyedropper",
+  extrude: { path: "M8 10V2M5 5l3-3 3 3M5 8 2 10l6 3.5 6-3.5-3-2" },
+  flood: "bucket",
+  measure: { path: "M2 10.5 10.5 2 14 5.5 5.5 14zM5 8l1.5 1.5M7.5 5.5l1.5 1.5M10 3l1.5 1.5" },
+  stamp: { path: "M2 14h12M3 11V9l3-1V6a2.5 2.5 0 1 1 4 0v2l3 1v2z" },
+};
+
+function CanvasHelp() {
+  return (
+    <Popover label={words.help} align="end" trigger={<IconButton icon="help" label={words.help} />}>
+      {() => (
+        <div {...stylex.props(layout.gestures)}>
+          {(
+            [
+              [words.draw, words.drag],
+              [words.orbit, "Alt+" + words.drag],
+              [words.pan, words.rightDrag],
+              [words.zoom, words.wheel],
+              [words.sample, "Shift+" + words.click],
+              [words.locate, "Mod+" + words.click],
+              [words.frame, "F"],
+              [words.swap, "X"],
+            ] as const
+          ).map(([action, shortcut]) => (
+            <Fragment key={action}>
+              <span>{action}</span>
+              <span {...stylex.props(layout.shortcut)}>{shortcutLabel(shortcut)}</span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+    </Popover>
+  );
+}
+
 type LocalView = {
   camera?: CameraView | undefined;
   plane: Plane;
@@ -286,6 +336,8 @@ function ModelView({
     setRecent((previous) => [id, ...previous.filter((item) => item !== id)].slice(0, 7));
   }
   const swap = () => setPair([bg, fg]);
+  const colorHint = (label: string, id: string) =>
+    id ? label + " · " + id + " " + doc.palette[id] : label;
   const report = (error: unknown) => setReview({ kind: "error", text: errorMessage(error) });
   const measure = (text: string) => setReview({ kind: "message", text });
   const singleSource = !draft && brush.action !== "stamp" && !!globalThis.crypto?.subtle;
@@ -446,16 +498,20 @@ function ModelView({
   function showCanvas() {
     if (panel === "delivery") setPanel("tools");
   }
-  const statusText = [
-    part,
-    words[brush.action],
-    words[brush.shape],
-    plane.axis.toUpperCase() + " " + plane.layer,
-    ...Object.entries(brush.mirror).map(
-      ([axis, n]) => words.mirror + " " + axis.toUpperCase() + " " + n,
-    ),
-    dimensions(doc.size, doc.cellSize),
-  ].join(" · ");
+  function chooseTool(action: Brush["action"]) {
+    setPanel("tools");
+    if (action === brush.action) return;
+    if (action === "sample") previousBrush.current = brush;
+    update({
+      action,
+      shape:
+        action === "flood"
+          ? "connected"
+          : action === "select" || shapes.some((shape) => shape === brush.shape)
+            ? brush.shape
+            : "brush",
+    });
+  }
   const activePart = solo ? part : undefined;
   return (
     <div
@@ -464,6 +520,7 @@ function ModelView({
       aria-busy={strokes.loading}
       {...stylex.props(layout.root)}
       onKeyDown={(event) => {
+        if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
         if (event.key === "Escape" && review.kind !== "idle") {
           setReview({ kind: "idle" });
           event.stopPropagation();
@@ -477,85 +534,120 @@ function ModelView({
         }
       }}
     >
-      <div {...stylex.props(layout.bar)}>
-        <Options
-          compact
-          label={words.action}
-          items={actions}
-          value={brush.action}
-          onChange={(action) => {
-            if (action === "sample") previousBrush.current = brush;
-            update({
-              action,
-              shape:
-                action === "flood"
-                  ? "connected"
-                  : action === "select" || shapes.some((shape) => shape === brush.shape)
-                    ? brush.shape
-                    : "brush",
-            });
-            setPanel("tools");
-          }}
-        />
-        <Button
-          style={layout.colorButton}
-          title={fg + " " + doc.palette[fg]}
-          aria-label={words.foreground}
-          pressed={panel === "palette"}
-          onClick={() => setPanel("palette")}
-        >
-          <span {...stylex.props(styles.swatch(doc.palette[fg] ?? "transparent"))} />
-          <span {...stylex.props(layout.text)}>{fg || words.palette}</span>
-        </Button>
-        <Button
-          style={layout.colorButton}
-          title={words.swap + " (X)"}
-          aria-label={words.swap}
-          onClick={swap}
-        >
-          <span {...stylex.props(styles.swatch(doc.palette[bg] ?? "transparent"))} />
-          <span {...stylex.props(layout.text)}>{bg}</span>
-        </Button>
-        <Options
-          compact
-          label={words.view}
-          value={projection}
-          items={projections}
-          onChange={(next) => {
-            showCanvas();
-            setProjection(next);
-            sceneRef.current?.frame(next, { min: zero, max: doc.size });
-          }}
-        />
-        <Options
-          compact
-          label={words.surface}
-          value={finish}
-          items={["shaded", "raw", "wire", "silhouette", "contacts", "components"] as const}
-          onChange={(next) => {
-            showCanvas();
-            setFinish(next);
-          }}
-        />
-        <IconButton icon="frame" label={words.frame} shortcut="F" onClick={() => frame(selected)} />
-        <IconButton
-          icon="save"
-          label={words.bookmark}
-          onClick={() => setBookmark(sceneRef.current?.capture())}
-        />
-        <IconButton
-          icon="reset"
-          label={words.restore}
-          disabled={!bookmark}
-          onClick={() => {
-            if (bookmark) {
-              showCanvas();
-              setProjection(bookmark.projection);
-              sceneRef.current?.frame(bookmark.projection, undefined, bookmark);
-            }
-          }}
-        />
-      </div>
+      <Toolbar label={words.action} style={layout.bar}>
+        <div {...stylex.props(layout.group)}>
+          {actions.map((action) => (
+            <IconButton
+              key={action}
+              icon={toolIcons[action]}
+              label={words[action]}
+              pressed={brush.action === action}
+              onClick={() => chooseTool(action)}
+            />
+          ))}
+        </div>
+        <div {...stylex.props(layout.group)}>
+          <Tooltip text={colorHint(words.foreground, fg)}>
+            <Button
+              look="quiet"
+              style={layout.colorButton}
+              aria-label={words.foreground}
+              pressed={panel === "palette"}
+              onClick={() => setPanel("palette")}
+            >
+              <span {...stylex.props(styles.swatch(doc.palette[fg] ?? "transparent"))} />
+            </Button>
+          </Tooltip>
+          <Tooltip text={colorHint(words.swap, bg)} hint="X">
+            <Button
+              look="quiet"
+              style={layout.swap}
+              aria-label={words.swap}
+              icon={{ path: "M2 5h11l-3-3M14 11H3l3 3" }}
+              onClick={swap}
+            >
+              <span
+                {...stylex.props(styles.swatch(doc.palette[bg] ?? "transparent"), layout.secondary)}
+              />
+            </Button>
+          </Tooltip>
+        </div>
+        <div {...stylex.props(layout.view)}>
+          <div {...stylex.props(layout.group)}>
+            <Options
+              compact
+              label={words.view}
+              value={projection}
+              items={projections}
+              onChange={(next) => {
+                showCanvas();
+                setProjection(next);
+                sceneRef.current?.frame(next, { min: zero, max: doc.size });
+              }}
+            />
+            <Options
+              compact
+              label={words.surface}
+              value={finish}
+              items={["shaded", "raw", "wire", "silhouette", "contacts", "components"] as const}
+              onChange={(next) => {
+                showCanvas();
+                setFinish(next);
+              }}
+            />
+          </div>
+          <div {...stylex.props(layout.group)}>
+            <IconButton
+              icon="frame"
+              label={words.frame}
+              shortcut="F"
+              onClick={() => frame(selected)}
+            />
+            <IconButton
+              icon="save"
+              label={words.bookmark}
+              onClick={() => setBookmark(sceneRef.current?.capture())}
+            />
+            <IconButton
+              icon="reset"
+              label={words.restore}
+              disabled={!bookmark}
+              onClick={() => {
+                if (bookmark) {
+                  showCanvas();
+                  setProjection(bookmark.projection);
+                  sceneRef.current?.frame(bookmark.projection, undefined, bookmark);
+                }
+              }}
+            />
+          </div>
+          <div {...stylex.props(layout.group, layout.end)}>
+            {!draft && (
+              <>
+                <Button
+                  look="quiet"
+                  style={layout.command}
+                  icon="animation"
+                  onClick={() =>
+                    openModelInAnimationEditing(editor, editor.assetPathOf(file)!, part)
+                  }
+                >
+                  {words.animate}
+                </Button>
+                <Button
+                  look="quiet"
+                  style={layout.command}
+                  pressed={panel === "delivery"}
+                  onClick={() => setPanel(panel === "delivery" ? "tools" : "delivery")}
+                >
+                  {words.delivery}
+                </Button>
+              </>
+            )}
+            <CanvasHelp />
+          </div>
+        </div>
+      </Toolbar>
       <div {...stylex.props(layout.main)}>
         <div
           ref={setStage}
@@ -665,44 +757,17 @@ function ModelView({
             )}
             {panel === "model" && <ModelOptions key={status} {...{ grid, preview }} />}
             {panel === "palette" && (
-              <>
-                <Palette
-                  {...{ grid, selected, paint, pick, preview, swap }}
-                  select={scope}
-                  recent={recent.filter((id) => ids.includes(id))}
-                />
+              <Palette {...{ grid, selected, paint, pick, preview, recent }} select={scope}>
                 {revision && (
                   <ImportColors {...{ file, doc, revision, bg }} accept={previewChanges} />
                 )}
-              </>
+              </Palette>
             )}
             {panel === "delivery" && revision && (
               <Delivery {...{ file, doc, revision, stage, preview, previous }} />
             )}
           </div>
         </aside>
-      </div>
-      <div {...stylex.props(layout.status)}>
-        <span title={statusText} {...stylex.props(layout.text, styles.grow)}>
-          {statusText}
-        </span>
-        {!draft && (
-          <>
-            <Button
-              look="quiet"
-              icon="animation"
-              onClick={() => openModelInAnimationEditing(editor, editor.assetPathOf(file)!, part)}
-            >
-              {words.animate}
-            </Button>
-            <Button
-              pressed={panel === "delivery"}
-              onClick={() => setPanel(panel === "delivery" ? "tools" : "delivery")}
-            >
-              {words.delivery}
-            </Button>
-          </>
-        )}
       </div>
     </div>
   );

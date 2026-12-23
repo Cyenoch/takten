@@ -60,7 +60,30 @@ try {
       event,
     );
   }
+  const slice = { role: "checkbox", name: t.voxel.slice, within: workspace };
+  const mirror = { role: "button", name: "Y", within: workspace + " aside" };
+  await click(slice);
+  await click(mirror);
+  await click(button(t.voxel.foreground));
+  await page.evaluate(() => {
+    const surface = document.querySelector<HTMLElement>("[data-voxel-canvas]")!;
+    surface.addEventListener(
+      "pointerup",
+      () => {
+        surface.dataset.beforeRelease = surface.parentElement!.innerText;
+      },
+      { capture: true, once: true },
+    );
+  });
   await page.drag({ x: spot.x - 55, y: spot.y }, { x: spot.x + 50, y: spot.y });
+  const feedback = await page.evaluate(
+    () => document.querySelector<HTMLElement>("[data-voxel-canvas]")!.dataset.beforeRelease!,
+  );
+  assert.ok(feedback.includes(t.voxel.slice) && feedback.includes(t.voxel.mirror + " Y"), feedback);
+  assert.match(feedback, /\+[1-9]/);
+  await click({ role: "button", name: t.voxel.add, within: workspace });
+  await click(mirror);
+  await click(slice);
   await key("Meta+s");
   await until(
     "Save first stroke",
@@ -94,6 +117,15 @@ try {
   const original = saved.palette.gold!;
   await fill(input(hex), "#FA1A4E");
   await click(button(t.voxel.review));
+  await click(button(t.voxel.help));
+  await page.waitFor({ role: "dialog", name: t.voxel.help });
+  await page.press("Escape");
+  await until("Return focus to canvas help", () =>
+    page.evaluate(
+      (label) => document.activeElement?.getAttribute("aria-label") === label,
+      t.voxel.help,
+    ),
+  );
   await click(button(t.voxel.apply));
   await until(
     "Apply gold",
@@ -129,8 +161,7 @@ try {
   await until("Pick the front face", async () =>
     (await textOf(workspace)).includes("6, 4, 5 · +Z"),
   );
-  await page.click({ css: `[aria-label="${t.voxel.action}"]`, within: workspace });
-  await page.click({ role: "option", name: t.voxel.cut });
+  await page.click({ role: "button", name: t.voxel.cut, within: workspace });
   const occupied = async () => {
     const head = readVoxel(await Bun.file(editor.file("assets/head.voxel")).json());
     return evaluateVoxel(head).cells.filter(Boolean).length;

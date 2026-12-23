@@ -1,26 +1,51 @@
 import * as stylex from "@stylexjs/stylex";
+import { voxelUsage, type VoxelChange, type VoxelGrid, type VoxelSelector } from "@takten/voxel";
 import {
-  voxelColors,
-  voxelUsage,
-  type VoxelChange,
-  type VoxelGrid,
-  type VoxelSelector,
-} from "@takten/voxel";
-import { useMemo, useState } from "react";
-import { Button, ColorInput, FieldLabel, FieldRow, TextInput } from "../../ui";
-import { color, radius, space } from "../../ui/tokens.stylex";
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
+import {
+  Button,
+  ColorInput,
+  FieldLabel,
+  FieldList,
+  IconButton,
+  Menu,
+  MenuItems,
+  MenuSeparator,
+  SearchInput,
+  shared,
+  Subsection,
+  TextInput,
+} from "../../ui";
+import { color, font, radius, space } from "../../ui/tokens.stylex";
 import { dragValue, NumberControl, Options, styles, words } from "./controls";
 
+import { uniqueId } from "./model";
+
+const filters = ["all", "used", "unused", "recent"] as const;
 const paletteStyles = stylex.create({
   slots: {
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fill,minmax(28px,1fr))",
+    gridTemplateColumns: "repeat(auto-fill,minmax(23px,1fr))",
     gap: space.xs,
   },
-  chip: { width: "100%", minWidth: 0, paddingInline: 0 },
+  search: { display: "grid", gridTemplateColumns: "minmax(0,1fr) 82px", gap: space.s },
+  library: { maxHeight: "min(32vh, 240px)", overflowY: "auto", padding: space.xs },
+  chip: { width: "100%", minWidth: 0, paddingInline: 0, outlineOffset: 0, height: 24 },
+  name: { fontWeight: font.strong },
+  // Subsection puts the inspector chevron in the left margin.
+  sections: { paddingInlineStart: 16 },
+  section: { paddingTop: space.s },
+  actions: { gap: space.xs },
+  create: { flexGrow: 1 },
   well: (value: string) => ({
     width: "100%",
-    height: 22,
+    height: "100%",
     display: "grid",
     placeItems: "center",
     backgroundColor: value,
@@ -39,7 +64,44 @@ const paletteStyles = stylex.create({
   },
 });
 
-import { uniqueId } from "./model";
+function PaletteSection({ title, children }: { title: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Subsection title={title} open={open} hidden={0} onToggle={setOpen}>
+      <div hidden={!open}>
+        <FieldList>{children}</FieldList>
+      </div>
+    </Subsection>
+  );
+}
+
+function navigateSwatches(event: KeyboardEvent<HTMLButtonElement>) {
+  const { key, currentTarget } = event;
+  if (!["ArrowLeft", "ArrowRight", "ArrowDown", "ArrowUp"].includes(key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const buttons = Array.from(
+    currentTarget
+      .closest("[data-swatches]")!
+      .querySelectorAll<HTMLButtonElement>("button[aria-pressed]"),
+  );
+  const delta = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
+  let target: HTMLButtonElement;
+  if (key === "ArrowLeft" || key === "ArrowRight") {
+    target = buttons[(buttons.indexOf(currentTarget) + delta + buttons.length) % buttons.length]!;
+  } else {
+    // Named groups can end with a short row. Keep the column when it exists.
+    const rows = [...new Set(buttons.map((button) => button.offsetTop))];
+    if (rows.length === 1) return;
+    const y = rows[(rows.indexOf(currentTarget.offsetTop) + delta + rows.length) % rows.length];
+    const row = buttons.filter((button) => button.offsetTop === y);
+    target = row.find((button) => button.offsetLeft === currentTarget.offsetLeft) ?? row.at(-1)!;
+  }
+  if (target !== currentTarget) {
+    target.focus();
+    target.click();
+  }
+}
 
 export function Palette({
   grid,
@@ -49,7 +111,7 @@ export function Palette({
   pick,
   preview,
   recent,
-  swap,
+  children,
 }: {
   grid: VoxelGrid;
   selected: Uint8Array;
@@ -58,15 +120,15 @@ export function Palette({
   pick(id: string): void;
   preview(...changes: VoxelChange[]): void;
   recent: readonly string[];
-  swap(): void;
+  children?: ReactNode;
 }) {
   const { doc } = grid;
   const { fg, bg } = paint;
-  const colors = useMemo(() => voxelColors(doc), [doc]);
   const rows = useMemo(() => voxelUsage(grid), [grid]);
+  const colors = rows.map((row) => row.id);
   const usage = rows.find((row) => row.id === fg);
   const [filter, setFilter] = useState("");
-  const [show, setShow] = useState<"all" | "used" | "unused">("all");
+  const [show, setShow] = useState<(typeof filters)[number]>("all");
   const [steps, setSteps] = useState(5);
   // Taking another sample, even from the same swatch, starts a new edit.
   const [draft, setDraft] = useState<{ paint: typeof paint; color: string }>();
@@ -76,7 +138,6 @@ export function Palette({
   const nextId = uniqueId(colors, "paint");
   const [name, setName] = useState("");
   const group = groups.find((g) => g.swatches.includes(fg));
-  const family = group?.swatches ?? colors;
   const used = useMemo(() => {
     const counts = new Map<string, number>();
     for (let i = 0; i < selected.length; i++)
@@ -86,134 +147,164 @@ export function Palette({
       }
     return counts;
   }, [selected, grid]);
-  function slots(ids: readonly string[]) {
-    const shown = ids.filter((id) => {
-      const row = rows.find((r) => r.id === id);
-      return (
-        row &&
-        (show === "all" || (show === "used") === row.operations > 0) &&
-        (id + " " + row.color).toLowerCase().includes(filter.toLowerCase())
-      );
-    });
+  const query = filter.trim().toLowerCase();
+  const visible = new Set(
+    rows
+      .filter((row) => {
+        if (show === "recent" && !recent.includes(row.id)) return false;
+        if (show === "used" && !row.operations) return false;
+        if (show === "unused" && row.operations) return false;
+        return (row.id + " " + row.color).toLowerCase().includes(query);
+      })
+      .map((row) => row.id),
+  );
+  const active = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    active.current?.scrollIntoView({ block: "nearest" });
+  }, [fg, query, show, doc.paletteGroups]);
+  function slots(ids: readonly string[], label?: string, key?: string) {
+    const shown = ids.filter((id) => visible.has(id));
     if (!shown.length) return null;
     return (
-      <div {...stylex.props(paletteStyles.slots)}>
-        {shown.map((id) => {
-          const label = id + " " + doc.palette[id];
-          return (
-            <Button
-              key={id}
-              title={label}
-              aria-label={label}
-              pressed={id === fg}
-              look="quiet"
-              style={paletteStyles.chip}
-              onClick={() => pick(id)}
-              onKeyDown={(event) => {
-                const { key, currentTarget } = event;
-                if (!["ArrowLeft", "ArrowRight", "ArrowDown", "ArrowUp"].includes(key)) return;
-                event.preventDefault();
-                event.stopPropagation();
-                const buttons = Array.from(
-                  currentTarget
-                    .closest("[data-swatches]")!
-                    .querySelectorAll<HTMLButtonElement>("button[aria-pressed]"),
-                );
-                const columns = Math.max(
-                  1,
-                  Math.round(currentTarget.parentElement!.clientWidth / currentTarget.offsetWidth),
-                );
-                const step =
-                  key === "ArrowRight"
-                    ? 1
-                    : key === "ArrowLeft"
-                      ? -1
-                      : key === "ArrowDown"
-                        ? columns
-                        : -columns;
-                const target =
-                  buttons[
-                    (buttons.indexOf(currentTarget) + step + buttons.length) % buttons.length
-                  ];
-                target?.focus();
-                target?.click();
-              }}
-            >
-              <span {...stylex.props(paletteStyles.well(doc.palette[id]!))}>
-                {(id === fg || id === bg) && (
-                  <span {...stylex.props(paletteStyles.tick)}>{id === fg ? "A" : "B"}</span>
-                )}
-              </span>
-            </Button>
-          );
-        })}
+      <div key={key}>
+        {label && <FieldLabel>{label}</FieldLabel>}
+        <div {...stylex.props(paletteStyles.slots)}>
+          {shown.map((id) => {
+            const label = id + " " + doc.palette[id];
+            return (
+              <Button
+                key={id}
+                title={label}
+                aria-label={label}
+                ref={id === fg ? active : undefined}
+                pressed={id === fg}
+                look="quiet"
+                style={paletteStyles.chip}
+                onClick={() => pick(id)}
+                onKeyDown={navigateSwatches}
+              >
+                <span {...stylex.props(paletteStyles.well(doc.palette[id]!))}>
+                  {(id === fg || id === bg) && (
+                    <span {...stylex.props(paletteStyles.tick)}>{id === fg ? "A" : "B"}</span>
+                  )}
+                </span>
+              </Button>
+            );
+          })}
+        </div>
       </div>
     );
   }
   const change = (value: string) => setDraft({ paint, color: value.toUpperCase() });
   const id = name.trim() || nextId;
   const duplicates = rows.filter((row) => row.color === doc.palette[fg] && row.id !== fg);
-  const remaining = colors.filter((id) => !groups.some((g) => g.swatches.includes(id)));
+  const grouped = new Set(groups.flatMap((g) => g.swatches));
+  const remaining = colors.filter((id) => !grouped.has(id));
+  const cellLabel = usage?.cells === 1 ? words.cell.toLowerCase() : words.cells;
+  const partLabel = usage?.parts.length === 1 ? words.part : words.parts;
+  const unused = rows.filter((row) => !row.operations).length;
+  const family = query || show !== "all" ? [...visible] : (group?.swatches ?? colors);
+  const position = family.indexOf(fg);
+  const canCycle = family.length > 0 && (family.length > 1 || position === -1);
+  const shownGroups = groups.filter((g) => g.swatches.some((id) => visible.has(id)));
+  const groupIndex = group ? shownGroups.indexOf(group) : -1;
+  function moveGroup(delta: number) {
+    const sorted = [...groups];
+    const from = groups.indexOf(group!);
+    const to = groups.indexOf(shownGroups[groupIndex + delta]!);
+    sorted[from] = groups[to]!;
+    sorted[to] = group!;
+    preview({ kind: "groups", groups: sorted });
+  }
   return (
     <div {...stylex.props(styles.column)}>
-      <div {...stylex.props(styles.pair)}>
-        <TextInput
+      <div {...stylex.props(paletteStyles.search)}>
+        <SearchInput
           label={words.filter}
           placeholder={words.filter}
+          clearLabel={words.clear}
           value={filter}
           onChange={setFilter}
         />
-        <Options
-          label={words.filter}
-          value={show}
-          items={["all", "used", "unused"] as const}
-          onChange={setShow}
+        <Options label={words.swatchFilter} value={show} items={filters} onChange={setShow} />
+      </div>
+      <div data-swatches {...stylex.props(styles.column, paletteStyles.library)}>
+        {shownGroups.map((g) => slots(g.swatches, g.label, g.id))}
+        {slots(remaining, groups.length ? words.ungrouped : undefined)}
+        {!visible.size && <span {...stylex.props(styles.hint)}>{words.noColors}</span>}
+      </div>
+      <div {...stylex.props(styles.line, paletteStyles.actions)}>
+        <span {...stylex.props(styles.hint, styles.grow)}>
+          {colors.length}/255 · {unused} {words.unused.toLowerCase()}
+        </span>
+        <IconButton
+          small
+          icon="back"
+          label={words.previous}
+          disabled={!canCycle}
+          onClick={() => pick(family[position > 0 ? position - 1 : family.length - 1]!)}
+        />
+        <IconButton
+          small
+          icon="forward"
+          label={words.next}
+          disabled={!canCycle}
+          onClick={() => pick(family[(position + 1) % family.length]!)}
         />
       </div>
-      <div data-swatches {...stylex.props(styles.column)}>
-        {recent.length > 0 && (
-          <>
-            <FieldLabel>{words.recent}</FieldLabel>
-            {slots(recent)}
-          </>
-        )}
-        {groups.map((g) => (
-          <div key={g.id}>
-            <FieldLabel>{g.label}</FieldLabel>
-            {slots(g.swatches)}
-          </div>
-        ))}
-        {remaining.length > 0 && (
-          <>
-            <FieldLabel>{words.ungrouped}</FieldLabel>
-            {slots(remaining)}
-          </>
-        )}
-      </div>
-      <div {...stylex.props(styles.row)}>
-        <Button onClick={swap} disabled={!bg}>
-          {words.swap}
-        </Button>
-        <Button
-          aria-label={words.previous}
-          disabled={!fg}
-          onClick={() => pick(family[(family.indexOf(fg) + family.length - 1) % family.length]!)}
-        >
-          −
-        </Button>
-        <Button
-          aria-label={words.next}
-          disabled={!fg}
-          onClick={() => pick(family[(family.indexOf(fg) + 1) % family.length]!)}
-        >
-          +
-        </Button>
-        <span {...stylex.props(styles.hint)}>
-          {colors.length}/255 · {rows.filter((row) => !row.operations).length} unused
+      <div {...stylex.props(styles.line, paletteStyles.section)}>
+        <span title={fg} {...stylex.props(shared.ellipsis, styles.grow, paletteStyles.name)}>
+          {fg || words.color}
         </span>
+        <IconButton
+          icon="lock"
+          label={lock ? words.unlock : words.lock}
+          pressed={lock}
+          disabled={!fg}
+          onClick={() => preview({ kind: "lockSwatch", id: fg, locked: !lock })}
+        />
+        <Menu trigger={<IconButton icon="more" label={words.swatchActions} />}>
+          {groupIndex >= 0 && shownGroups.length > 1 && (
+            <>
+              <MenuItems
+                items={[
+                  {
+                    id: "earlier",
+                    title: words.groupEarlier,
+                    disabled: groupIndex === 0,
+                    run: () => moveGroup(-1),
+                  },
+                  {
+                    id: "later",
+                    title: words.groupLater,
+                    disabled: groupIndex === shownGroups.length - 1,
+                    run: () => moveGroup(1),
+                  },
+                ]}
+              />
+              <MenuSeparator />
+            </>
+          )}
+          <MenuItems
+            items={[
+              {
+                id: "merge",
+                title: words.merge,
+                disabled: !fg || lock || fg === bg,
+                run: () => preview({ kind: "merge", mapping: { [fg]: bg } }),
+              },
+              {
+                id: "remove",
+                title: words.remove,
+                icon: "trash",
+                disabled: !fg || lock,
+                run: () => preview({ kind: "removeSwatch", id: fg }),
+              },
+            ]}
+          />
+        </Menu>
       </div>
-      <FieldRow>
-        <FieldLabel>{fg || words.color}</FieldLabel>
+      <div {...stylex.props(styles.line)}>
         <ColorInput
           key={paint.revision + ":" + fg}
           label={words.color}
@@ -221,102 +312,82 @@ export function Palette({
           onChange={change}
           onDrag={() => dragValue(rgb, change)}
         />
-      </FieldRow>
-      {usage && (
-        <div {...stylex.props(styles.hint)}>
-          {usage.cells} cells · {used.get(fg) ?? 0} selected · {usage.operations} operations ·{" "}
-          {usage.hidden} hidden
-          <br />
-          {usage.parts.join(", ")}
-          {duplicates.length > 0 && (
-            <div>Same RGB · {duplicates.map((row) => row.id).join(", ")}</div>
-          )}
-        </div>
-      )}
-      <div {...stylex.props(styles.row)}>
         <Button
           disabled={!fg || lock || rgb === doc.palette[fg]}
           onClick={() => preview({ kind: "swatch", id: fg, color: rgb })}
         >
           {words.review}
         </Button>
-        <Button
-          disabled={!fg}
-          onClick={() => preview({ kind: "lockSwatch", id: fg, locked: !lock })}
-        >
-          {lock ? words.unlock : words.lock}
-        </Button>
-        <Button disabled={!fg || lock} onClick={() => preview({ kind: "removeSwatch", id: fg })}>
-          {words.remove}
-        </Button>
-        <Button
-          disabled={!fg || lock || fg === bg}
-          onClick={() => preview({ kind: "merge", mapping: { [fg]: bg } })}
-        >
-          {words.merge}
-        </Button>
       </div>
-      <TextInput label={words.swatchId} value={name} placeholder={nextId} onChange={setName} />
-      <div {...stylex.props(styles.row)}>
-        <Button
-          disabled={colors.includes(id)}
-          onClick={() => preview({ kind: "swatch", id, color: rgb })}
-        >
-          {words.duplicate}
-        </Button>
-        <Button
-          disabled={colors.includes(id) || !used.has(fg)}
-          onClick={() =>
-            preview(
-              { kind: "swatch", id, color: rgb },
-              { kind: "remap", select, mapping: { [fg]: id } },
-            )
-          }
-        >
-          {words.fork}
-        </Button>
-      </div>
-      <NumberControl label={words.count} value={steps} min={2} max={16} onChange={setSteps} />
-      <Button
-        disabled={!bg}
-        onClick={() => {
-          const group = uniqueId(
-            groups.map((g) => g.id),
-            "ramp",
-          );
-          preview({
-            kind: "ramp",
-            group,
-            from: rgb,
-            to: doc.palette[bg]!,
-            ids: Array.from({ length: steps }, (_, i) => group + "." + i),
-          });
-        }}
-      >
-        {words.ramp}
-      </Button>
-      {group && (
-        <div {...stylex.props(styles.row)}>
-          <FieldLabel>{group.label}</FieldLabel>
-          {[-1, 1].map((delta) => {
-            const index = groups.indexOf(group);
-            return (
+      <div {...stylex.props(paletteStyles.sections)}>
+        <FieldList>
+          {usage && (
+            <PaletteSection
+              title={`${usage.cells} ${cellLabel} · ${usage.parts.length} ${partLabel.toLowerCase()}`}
+            >
+              <div {...stylex.props(styles.hint)}>
+                {used.get(fg) ?? 0} selected · {usage.operations}{" "}
+                {usage.operations === 1 ? "operation" : "operations"} · {usage.hidden} hidden
+                <div>{usage.parts.join(", ")}</div>
+                {duplicates.length > 0 && (
+                  <div>Same RGB · {duplicates.map((row) => row.id).join(", ")}</div>
+                )}
+              </div>
+            </PaletteSection>
+          )}
+          <PaletteSection title={words.newSwatch}>
+            <TextInput
+              label={words.swatchId}
+              value={name}
+              placeholder={nextId}
+              onChange={setName}
+            />
+            <div {...stylex.props(styles.row)}>
               <Button
-                key={delta}
-                disabled={!groups[index + delta]}
-                onClick={() => {
-                  const sorted = [...groups];
-                  sorted.splice(index, 1);
-                  sorted.splice(index + delta, 0, group);
-                  preview({ kind: "groups", groups: sorted });
-                }}
+                style={paletteStyles.create}
+                disabled={colors.includes(id)}
+                onClick={() => preview({ kind: "swatch", id, color: rgb })}
               >
-                {delta < 0 ? words.earlier : words.later}
+                {words.duplicate}
               </Button>
-            );
-          })}
-        </div>
-      )}
+              <Button
+                style={paletteStyles.create}
+                disabled={colors.includes(id) || !used.has(fg)}
+                onClick={() =>
+                  preview(
+                    { kind: "swatch", id, color: rgb },
+                    { kind: "remap", select, mapping: { [fg]: id } },
+                  )
+                }
+              >
+                {words.fork}
+              </Button>
+            </div>
+          </PaletteSection>
+          <PaletteSection title={words.colorRamp}>
+            <NumberControl label={words.count} value={steps} min={2} max={16} onChange={setSteps} />
+            <Button
+              disabled={!bg}
+              onClick={() => {
+                const group = uniqueId(
+                  groups.map((g) => g.id),
+                  "ramp",
+                );
+                preview({
+                  kind: "ramp",
+                  group,
+                  from: rgb,
+                  to: doc.palette[bg]!,
+                  ids: Array.from({ length: steps }, (_, i) => group + "." + i),
+                });
+              }}
+            >
+              {words.ramp}
+            </Button>
+          </PaletteSection>
+          {children && <PaletteSection title={words.importPalette}>{children}</PaletteSection>}
+        </FieldList>
+      </div>
     </div>
   );
 }
