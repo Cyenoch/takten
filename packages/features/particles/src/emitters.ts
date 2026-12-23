@@ -15,14 +15,16 @@ import {
 import {
   ParticleKernel,
   type DeathSink,
+  type EmissionBatch,
   type EmitterState,
   type ParticleColumns,
   type ParticleWalls,
 } from "./kernel";
 import { flightSeconds, heightAt } from "./lift";
+import { whyMissing } from "./missing";
 import type { BurstOptions, ParticleLift } from "./playEffect";
 import { ParticleTrails } from "./trails";
-import { createView, IDENTITY, sizeOf, type ParticleView } from "./view";
+import { createView, IDENTITY, rememberHeadings, sizeOf, type ParticleView } from "./view";
 
 export interface ParticleEffects extends DataAssets<ParticleEffectDef, ParticleEffect> {
   /**
@@ -39,6 +41,7 @@ export interface ParticleEffects extends DataAssets<ParticleEffectDef, ParticleE
   register(name: string, def: ParticleEffectDef): number;
   /**
    * Returns the handle of a named TS recipe registered via `particlesPlugin({ effects })` or `effects.register(...)`.
+   * Starts loading its textures and children. Load their subpackages first, then await `assets.whenLoaded([handle])`.
    * Throws an explicit error if no recipe with `name` has been registered.
    */
   handle(name: string): number;
@@ -68,7 +71,7 @@ function createColumns(size: number, trackHeading: boolean): ParticleColumns {
 }
 
 /** A chain of effects this long is a loop: each one starts the next. */
-const MAX_DEPTH = 8;
+export const MAX_DEPTH = 8;
 
 const CATCH_UP_TICK = 1 / 30;
 
@@ -84,6 +87,53 @@ interface Second {
   readonly onDeath: DeathSink;
 }
 
+interface Child {
+  readonly handle: number;
+  readonly effect: ParticleEffect;
+}
+
+interface PlaybackOptions {
+  readonly depth?: number;
+  readonly children?: readonly Child[];
+  readonly lift?: ParticleLift;
+  readonly tuning?: BurstOptions;
+}
+
+export interface PlaybackBatch extends EmissionBatch {
+  readonly copies: readonly ReturnType<Playback["stationary"]>[];
+}
+
+function deathChild(shared: Presentation, source: string | ParticleEffectDef, depth: number) {
+  if (depth >= MAX_DEPTH) {
+    throw new Error("[particles] onDeath: the effects start each other in a loop");
+  }
+  const handle =
+    typeof source === "string" ? shared.effects.file(source) : shared.effects.register(source);
+  const effect = shared.effects.get(handle);
+  const placement = effect && authoredPlacement(effect);
+  if (placement) {
+    const name = shared.app.get(Assets).nameOf(handle);
+    throw new Error(`[particles] onDeath cannot play "${name}" with authored ${placement}`);
+  }
+  return { handle, effect };
+}
+
+/** Pin the whole chain before admission so a rewind sees the original generation. */
+export function controlledChildren(shared: Presentation, root: ParticleEffect): Child[] {
+  const children: Child[] = [];
+  let effect = root;
+  while (true) {
+    if (effect.walls)
+      throw new Error("[particles] control: collision.walls requires scene history");
+    if (!effect.onDeath) return children;
+    const { handle, effect: next } = deathChild(shared, effect.onDeath.effect, children.length);
+    if (!next)
+      throw new Error(`[particles] control onDeath: ${whyMissing(shared.app.get(Assets), handle)}`);
+    children.push({ handle, effect: next });
+    effect = next;
+  }
+}
+
 /** One effect being played, with the effects that start where its particles end. */
 export class Playback {
   readonly view: ParticleView;
@@ -92,6 +142,8 @@ export class Playback {
   private readonly kernel: ParticleKernel;
   private readonly at = mat2d.identity();
   private readonly drawnMatrix = mat2d.identity();
+  private readonly depth: number;
+  private readonly children: readonly Child[] | undefined;
   private started = false;
   /** Seconds not played yet by an effect with a fixed rate. */
   private owed = 0;
@@ -103,14 +155,14 @@ export class Playback {
   constructor(
     readonly handle: number,
     readonly effect: ParticleEffect,
-    seed: number,
+    private readonly seed: number,
     private readonly shared: Presentation,
     /** Also of the effects after it. */
     private readonly priority: ParticlePriority,
-    private readonly depth = 0,
-    lift?: ParticleLift,
-    tuning?: BurstOptions,
+    { depth = 0, children, lift, tuning }: PlaybackOptions = {},
   ) {
+    this.depth = depth;
+    this.children = children;
     const columns = createColumns(effect.max, effect.faceVelocity || effect.velocityStretch > 0);
     this.view = createView(effect, columns);
     this.view.sizeScale = tuning?.sizeScale ?? 1;
@@ -137,6 +189,7 @@ export class Playback {
         : undefined;
     this.kernel = new ParticleKernel(columns).select(effect, 0, this.state, random, {
       allow,
+      release: budget.release,
       walls,
       ...(onMove && { onMove }),
       speedScale: tuning?.speedScale ?? 1,
@@ -146,12 +199,18 @@ export class Playback {
       spreadScale: tuning?.spreadScale ?? 1,
       stopOnFull: tuning?.countScale !== undefined && tuning.countScale !== 1,
     });
+    // Controlled copies set their draw properties once, before the first tick.
+    if (children) this.deathSink();
   }
 
   /** Every view of this effect and the ones after it. */
   appendViews(out: ParticleView[]): void {
     out.push(this.view);
     this.second?.playback.appendViews(out);
+  }
+
+  get particles(): number {
+    return this.state.count + (this.second?.playback.particles ?? 0);
   }
 
   get empty(): boolean {
@@ -213,49 +272,69 @@ export class Playback {
     }
     const seconds = totalSeconds - skipped;
     const ticks = Math.ceil(seconds / CATCH_UP_TICK);
-    if (ticks > 0) {
-      this.shared.budget.without(() => {
-        for (let i = 0; i < ticks; i++) this.advance(seconds / ticks, matrix, amount);
-      });
-    }
+    for (let i = 0; i < ticks; i++) this.advance(seconds / ticks, matrix, amount);
     this.played = totalSeconds;
   }
 
   /** Plays up to where `other` is, as if this had been there in its place. */
   catchUp(other: Playback, matrix: Readonly<Mat2d>, amount: number): void {
+    // The frame began with the previous generation's particles in the budget.
+    for (let old: Playback | undefined = other; old; old = old.second?.playback) {
+      this.shared.budget.release(old.view.count);
+    }
     this.seekToSeconds(other.played, matrix, amount);
   }
 
+  stationary(at: Readonly<Mat2d>) {
+    Object.assign(this.at, at);
+    return { playback: this, at: this.at, kernel: this.kernel, onDeath: this.second?.onDeath };
+  }
+
   /** `matrix` is where the emitter is now, or undefined when it is gone. */
-  advance(dt: number, matrix: Readonly<Mat2d> | undefined, amount: number): void {
-    const { effect, kernel, view, at } = this;
+  advance(
+    dt: number,
+    matrix: Readonly<Mat2d> | undefined,
+    amount: number,
+    batch?: PlaybackBatch,
+  ): void {
+    const { effect, kernel, at } = this;
     const onDeath = this.deathSink();
     this.played += dt;
     if (matrix && !this.started) {
       this.started = true;
       Object.assign(at, matrix);
-      if (effect.prewarm > 0) kernel.prewarm(at, amount, onDeath);
-      kernel.emitStart(at, amount);
+      if (effect.prewarm > 0) kernel.prewarm(at, amount, onDeath, batch);
+      kernel.emitStart(at, amount, batch);
     }
     const to = matrix ?? at;
     const emitted = matrix ? amount : 0;
     if (effect.fps === 0) {
-      kernel.advance(dt, at, to, emitted, onDeath);
+      kernel.advance(dt, at, to, emitted, onDeath, batch);
       Object.assign(at, to);
     } else {
       this.owed += dt;
       const ticks = Math.floor(this.owed * effect.fps);
       if (ticks > 0) {
         this.owed -= ticks / effect.fps;
-        kernel.advance(ticks / effect.fps, at, to, emitted, onDeath);
+        kernel.advance(ticks / effect.fps, at, to, emitted, onDeath, batch);
         Object.assign(at, to);
       }
     }
+    if (batch) {
+      for (const copy of batch.copies) copy.playback.finishTick(dt, copy.at);
+    } else {
+      this.finishTick(dt, to);
+    }
+  }
+
+  private finishTick(dt: number, to: Readonly<Mat2d>): void {
+    const { view, effect } = this;
     view.count = this.state.count;
     // Local particles follow the emitter every frame, also when they move in steps themselves.
     if (effect.local) Object.assign(this.drawnMatrix, to);
     view.matrix = effect.local ? this.drawnMatrix : IDENTITY;
     view.scale = effect.local ? 1 : sizeOf(to);
+    rememberHeadings(view);
     view.trails?.record(dt, view);
     this.second?.playback.advance(dt, undefined, 0);
   }
@@ -278,23 +357,15 @@ export class Playback {
     const { onDeath } = this.effect;
     if (!onDeath) return undefined;
     if (this.second) return this.second.onDeath;
-    if (this.depth >= MAX_DEPTH) {
-      throw new Error("[particles] onDeath: the effects start each other in a loop");
-    }
-    const { effect, count, inheritVelocity } = onDeath;
-    const handle =
-      typeof effect === "string"
-        ? this.shared.effects.file(effect)
-        : this.shared.effects.register(effect);
-    const loaded = this.shared.effects.get(handle);
-    if (!loaded) return undefined;
-    const placement = authoredPlacement(loaded);
-    if (placement) {
-      const name = this.shared.app.get(Assets).nameOf(handle);
-      throw new Error(`[particles] onDeath cannot play "${name}" with authored ${placement}`);
-    }
-    const { shared, priority, depth } = this;
-    const playback = new Playback(handle, loaded, depth + 1, shared, priority, depth + 1);
+    const { count, inheritVelocity } = onDeath;
+    const { shared, priority, depth, children } = this;
+    const child = children ? children[depth] : deathChild(shared, onDeath.effect, depth);
+    if (!child?.effect) return undefined;
+    const seed = children ? Math.imul(this.seed ^ (depth + 1), 0x85ebca6b) : depth + 1;
+    const playback = new Playback(child.handle, child.effect, seed, shared, priority, {
+      depth: depth + 1,
+      children,
+    });
     const point = { x: 0, y: 0 };
     const sink: DeathSink = (x, y, vx, vy, row) => {
       // The second effect always lives in the world, wherever the first one does.
@@ -342,20 +413,20 @@ export function createEmitters(
     if (current?.handle === emitter.effect && !current.replaced) return current;
     const effect = effects.get(emitter.effect);
     if (!effect) return undefined;
-    const playback = new Playback(
-      emitter.effect,
-      effect,
-      e,
-      shared,
-      effect.priority,
-      0,
-      effect.lift,
-    );
+    const playback = new Playback(emitter.effect, effect, e, shared, effect.priority, {
+      lift: effect.lift,
+    });
     playback.restart = emitter.restart;
     return playback;
   };
 
   return {
+    get particles(): number {
+      let alive = 0;
+      for (const playback of playing.values()) alive += playback.particles;
+      for (const playback of leaving) alive += playback.particles;
+      return alive;
+    },
     update({ dt, alpha }: FrameInfo, out: ParticleView[]): void {
       const still = new Map<EntityId, Playback>();
       // The World of an edit view: no time passes in which what is left somewhere could end.

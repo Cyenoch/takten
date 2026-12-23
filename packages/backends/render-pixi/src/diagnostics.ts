@@ -1,5 +1,6 @@
 import {
   shaderParamSize,
+  showsLayer,
   type BatchBreakReason,
   type BatchBreakRecord,
   type GpuBackend,
@@ -7,8 +8,19 @@ import {
   type RenderFrameDiagnostic,
   type RenderPassRecord,
   type RenderStats,
+  type View2D,
 } from "@takten/render";
-import type { Batch, Container, Mesh, Renderer, Shader, TextureSource } from "pixi.js";
+import {
+  Bounds,
+  Matrix,
+  Rectangle,
+  type Batch,
+  type Container,
+  type Mesh,
+  type Renderer,
+  type Shader,
+  type TextureSource,
+} from "pixi.js";
 
 import { ColorMesh } from "./batchNodes";
 import { isBatchedSpriteShader } from "./customUniforms";
@@ -76,6 +88,12 @@ export class DiagnosticSession {
   readonly passes: RenderPassRecord[] = [];
   readonly batchBreaks: BatchBreakRecord[] = [];
   readonly passTimestampRanges: PassTimestampRange[] = [];
+  particles = 0;
+  culledParticles = 0;
+  private readonly particleMeshes: { mesh: ColorMesh; layer: number; count: number }[] = [];
+  private readonly planarViews: NonNullable<RenderFrameDiagnostic["planar"]>["views"][number][] =
+    [];
+  private materialSwitches = 0;
   uiSdfDraws = 0;
   uiTextDraws = 0;
   uiStencilMasks = 0;
@@ -107,6 +125,54 @@ export class DiagnosticSession {
 
   recordOutput(source: TextureSource, handle: number) {
     this.outputs.set(source, `output:${handle}`);
+  }
+
+  recordParticleMesh(mesh: ColorMesh, layer: number, count: number): void {
+    this.particleMeshes.push({ mesh, layer, count });
+  }
+
+  recordPlanar(view: View2D, target: number | undefined, draw?: () => void): void {
+    const { counter } = this;
+    if (!counter) return draw?.();
+    const draws = counter.drawCount;
+    const vertices = counter.vertexCount;
+    const switches = this.materialSwitches;
+    const visibility = draw
+      ? this.particleVisibility(view)
+      : { particlesInView: 0, particlesOutsideView: 0 };
+    draw?.();
+    this.planarViews.push({
+      camera: view.camera,
+      world: view.cameraWorld ? "presentation" : "game",
+      ...(target !== undefined && { target }),
+      refreshed: !!draw,
+      draws: counter.drawCount - draws,
+      vertices: counter.vertexCount - vertices,
+      materialSwitches: this.materialSwitches - switches,
+      ...visibility,
+    });
+  }
+
+  /** After beforeView has applied parallax. A shared mesh can straddle the viewport. */
+  private particleVisibility(view: View2D) {
+    let particlesInView = 0;
+    let particlesOutsideView = 0;
+    const { x, y, width, height } = view.viewport;
+    const viewport = new Rectangle(x, y, width, height);
+    const bounds = new Bounds();
+    const projected = new Matrix();
+    const { a, b, c, d, tx, ty } = view.matrix;
+    for (const { mesh, layer, count } of this.particleMeshes) {
+      if (!mesh.visible || !showsLayer(view, layer)) continue;
+      projected.set(a, b, c, d, tx, ty).append(mesh.localTransform);
+      for (let offset = 0; offset < 8 * count; offset += 8) {
+        bounds.clear();
+        bounds.addVertexData(mesh.geometry.positions, offset, offset + 8, projected);
+        if (viewport.intersects(bounds.rectangle)) particlesInView++;
+        else particlesOutsideView++;
+      }
+    }
+    return { particlesInView, particlesOutsideView };
   }
 
   beginPass(
@@ -199,11 +265,14 @@ export class DiagnosticSession {
     }
   }
 
-  onBatcherExecute(batch: Batch, shader: Shader): void {
+  onBatcherExecute(batch: Batch, shader: Shader, split = false): void {
     let reason: BatchBreakReason;
     let detail: string;
 
-    if (this.pendingReason) {
+    if (split) {
+      reason = "non_opaque_additive";
+      detail = `non-opaque target split (${batch.blendMode})`;
+    } else if (this.pendingReason) {
       ({ reason, detail } = this.pendingReason);
       this.pendingReason = undefined;
     } else if (
@@ -212,9 +281,9 @@ export class DiagnosticSession {
       this.lastBatch &&
       this.lastBatch.batcher === batch.batcher
     ) {
-      if (this.lastBatch.blendMode !== batch.blendMode) {
+      if (this.lastBlendMode !== batch.blendMode) {
         reason = "blend_mode";
-        detail = `blend ${this.lastBatch.blendMode} -> ${batch.blendMode}`;
+        detail = `blend ${this.lastBlendMode} -> ${batch.blendMode}`;
       } else if (this.lastBatch.topology !== batch.topology) {
         reason = "pipeline_switch";
         detail = `topology ${this.lastBatch.topology} -> ${batch.topology}`;
@@ -237,18 +306,6 @@ export class DiagnosticSession {
     }
 
     this.recordDraw(reason, detail, "batch", shader, batch.blendMode, batch, batch.size);
-  }
-
-  onNonOpaqueAdditive(additive: boolean): void {
-    this.recordDraw(
-      "non_opaque_additive",
-      `non-opaque target split (${additive ? "add" : "normal"})`,
-      "batch",
-      this.lastShader,
-      additive ? "add" : "normal",
-      this.lastBatch,
-      0,
-    );
   }
 
   onShadedExecute(
@@ -463,6 +520,12 @@ export class DiagnosticSession {
       backend,
       tier,
       stats,
+      planar: {
+        particles: this.particles,
+        culledParticles: this.culledParticles,
+        materialSwitches: this.materialSwitches,
+        views: this.planarViews,
+      },
       passes: this.passes,
       ...(this.outputs.size && {
         outputs: Array.from(this.outputs, ([source, targetName]) => ({
@@ -511,6 +574,14 @@ export class DiagnosticSession {
       detail,
     });
     if (this.activePass) {
+      if (
+        this.lastDrawKind !== "none" &&
+        // Built-in pipes such as UI text and SDF each own an implicit shader.
+        ((this.lastShader ?? this.lastDrawKind) !== (shader ?? drawKind) ||
+          this.lastBlendMode !== blendMode)
+      ) {
+        this.materialSwitches++;
+      }
       this.activePass.localDraws++;
       this.activePass.localVertices += vertices;
     }

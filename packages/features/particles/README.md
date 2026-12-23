@@ -70,7 +70,9 @@ world.add(hit, ParticleEmitter, { effect: sparksHandle });
 
 - `defineEffect(config)` and `defineEffect(name, config)` validate all fields eagerly (rejecting `NaN`, `Infinity`, negative counts, invalid `[min, max]` ranges, and unknown keys with field-path diagnostics) and return a deeply frozen recipe carrying a frozen `source` config snapshot (`effect.source`) and optional `effect.name`.
 - `extendEffect(base, ...overrides)` and `extendEffect(name, base, ...overrides)` derive variants without mutating `base` or overrides. Nested sections (`lift`, `turbulence`, `collision`, `outline`, `trail`, `onDeath`) merge cleanly; setting an optional field to `undefined` removes it.
-- Register recipes at startup via `particlesPlugin({ effects: [namedA, namedB] })` or `particlesPlugin({ effects: { keyA: defA } })`, or on demand via `effects.register(recipe)` / `effects.register(name, def)` / `effects.inline(def)`. Registered recipes are immediately available before step 0, while referenced `textures` resolve through `@takten/assets` (`assets.whenLoaded([handle])`).
+- Register recipes at startup via `particlesPlugin({ effects: [namedA, namedB] })` or `particlesPlugin({ effects: { keyA: defA } })`. The plugin validates and installs each recipe synchronously before step 0. It requests textures and death children only when you select the recipe with `effects.handle(name)`, `effects.file(name)` or `effects.register(...)`. Use `effects.handle(name)` for named recipes so the asset registry records the dependencies. The general `assets.byPath` lookup alone skips this step.
+- For a recipe in an optional subpackage, load that package before selecting the recipe. In an Effect generator, run `yield* platform.loadSubpackage("optional")`, then `const handle = effects.handle("bonus")` and `yield* assets.whenLoaded([handle])`. The wait includes nested child textures. Calling `assets.whenLoaded()` at startup waits only for dependencies already requested.
+- To add a recipe during play, use `effects.register(recipe)`, `effects.register(name, def)` or `effects.inline(def)`. These return a handle and request its dependencies immediately.
 
 Play a non-looping effect directly with `app.get(Particles).burst(handle, options)`. Use `countScale`, `speedScale`, `spreadScale`, `spread`, and `sizeScale` to reuse a recipe at different intensities. `rotation` turns its launch direction. Capacity and the presentation budget still apply. Bursts run in real time by default. Set `clock: "scaled"` to follow `App.time`.
 
@@ -126,6 +128,32 @@ emitEffect(world, sparks, { x, y, rotation: away, key: target });
 - An effect shown late starts as far into its life as it is late. After a correction it is a little shorter; after a jump in a replay, what has ended shows nothing.
 - A hit that was predicted and then corrected away plays to its end.
 - The effect must not loop and must be loaded; anything else is an error.
+
+## Sampling simultaneous bursts
+
+Use `control` when a timeline owns the clock and lifetime of several copies of one non-looping effect. Load the effect and its dependencies first. Supply positions in world units, rotations in radians and an independent seed per copy. The group captures its inputs, including the loaded death children.
+
+```ts
+const sparks = app.get(Particles).control(sparksHandle, [
+  { x: 12, y: 0, rotation: 0, seed: 7 },
+  { x: -12, y: 0, rotation: Math.PI, seed: 8 },
+]);
+sparks.sample(0);
+```
+
+For a delayed start, call `const start = particles.prepareControl(handle)` when validating the timeline. It captures the loaded recipe and its complete death chain. Each later `start(copies)` creates an independent group from that generation, even after `replaceEffect`. Cancelling a group leaves the factory available for a rewind.
+
+Call `sparks.sample(localSeconds, visible)` before the particle pass. The last request wins. The pass emits at zero once and advances to the last completed 60 Hz tick. It holds there until another request. Sampling an earlier tick rebuilds from the captured seeds under the current budget. A group can rewind even after its last trail expires. The caller supplies absolute nonnegative seconds, so each copy's `clock` has no effect.
+
+When a preview crosses several layer boundaries in one frame, sample the active groups at each boundary and call `particles.flushControls()` before moving on. This advances queued samples together and updates their costs immediately. Ordinary bursts, emitter clocks and view collection wait for the regular particle pass.
+
+Visibility defaults to true. Pass `false` to hide the particles, trails and children while preserving their motion and budget. Controlled playback is silent, including `lift.onGroundContact`. Use collision planes for repeatable contact. Scene-dependent `collision.walls` requires history outside the effect and is rejected.
+
+The most recent birth at each priority and count scale determines `admitted` and `dropped`. A delayed burst uses the slots available when it fires. Simultaneous copies with equal cost share those slots evenly around the ring. When six of twelve fit, slots 0, 2, 4, 6, 8 and 10 play. The limiting `reason` is `"priority"` when the priority ceiling blocks another copy or `"capacity"` when the tier or recipe lacks room. Full admission clears the reason. The live `particles` count includes children.
+
+Call `sparks.cancel()` when the timeline leaves the interval. Repeated cancellation is safe. Global `Particles.clear()`, a recording jump and app shutdown also set `cancelled` and release the group. A cancelled handle ignores further samples.
+
+Use `particles.onClear(listener)` to cancel pending timeline entries, including those whose first burst has yet to start. The listener runs synchronously after every global clear, even if the particle list was empty. A single-emitter clear affects only that emitter. Call the returned function to unsubscribe.
 
 ## Budget
 

@@ -1,9 +1,22 @@
+import type { TimelineKey } from "./timeline";
 import { secondsAt, tickOf, ticksIn, xOf, type TimeView } from "./timelineScale";
+
+export function groupedKeys(keys: readonly TimelineKey[]) {
+  const rows = new Map<string, Set<number>>();
+  for (const { row, time } of keys) {
+    let times = rows.get(row);
+    if (!times) rows.set(row, (times = new Set()));
+    times.add(time);
+  }
+  return rows;
+}
 
 export interface TimelineRow {
   readonly id: string;
   /** Seconds of its keys, in order. */
   readonly times: readonly number[];
+  /** A movable interval anchored to the first key, in seconds. */
+  readonly interval?: number;
   /** Its keys stand for those of the rows below it. */
   readonly summary?: boolean;
   /** Its keys are moments, and nothing goes from one to the next. */
@@ -193,7 +206,18 @@ export function drawRows(
       return x > -KEY_RADIUS && x < width + KEY_RADIUS;
     });
     const [first, last] = [row.times[0], row.times.at(-1)];
-    if (!row.moments && !row.curve && first !== undefined && last !== undefined && last > first) {
+    if (row.interval !== undefined && first !== undefined) {
+      g.fillStyle = chosen?.has(first) ? palette.accent : palette.accentSoft;
+      g.beginPath();
+      g.roundRect(xOf(view, first), top + 5, row.interval * view.scale, rowHeight - 10, 4);
+      g.fill();
+    } else if (
+      !row.moments &&
+      !row.curve &&
+      first !== undefined &&
+      last !== undefined &&
+      last > first
+    ) {
       g.fillStyle = palette.line;
       g.fillRect(xOf(view, first), middle - 1, (last - first) * view.scale, 2);
     }

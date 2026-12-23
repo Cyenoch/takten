@@ -8,6 +8,7 @@ import { addTransform, transformPlugin } from "@takten/transform";
 import { Deferred, Effect, Fiber } from "effect";
 
 import {
+  configuredParticles,
   defineEffect,
   eachSimParticle,
   emitEffect,
@@ -52,6 +53,16 @@ function createTestApp(options: ParticlesPluginOptions = {}, extra: readonly Any
   for (const plugin of extra) builder.use(plugin);
   return buildTestApp(builder);
 }
+
+test("build inspection reads the selected particle recipes before opening the app", () => {
+  const effects = { sparks: { max: 2, lifetime: 1 } };
+  const builder = createApp({
+    defaultPlugins: [transformPlugin, assetsPlugin, particlesPlugin()],
+  }).use(particlesPlugin({ effects }));
+  expect(builder.checkCapabilities()).toBeUndefined();
+  expect(configuredParticles(builder)?.effects).toEqual(effects);
+  expect(configuredParticles(createApp())).toBeUndefined();
+});
 
 describe("defineEffect TS-as-Data authoring", () => {
   test("eagerly validates fields and rejects NaN, Infinity, negative counts, invalid ranges, and bad names", () => {
@@ -312,46 +323,87 @@ describe("synchronous TS-as-Data registration and playback", () => {
     expect(particles.views.some((view) => view.effect === effects.require(smokeHandle))).toBe(true);
   });
 
-  test("resolves referenced textures via Assets without DataFiles.fetchText", async () => {
+  test("deferred registration keeps the validated child definition and honors a replacement before first use", async () => {
+    const child = { max: 1, lifetime: 1, speed: 20 };
+    const parent = {
+      max: 1,
+      lifetime: 0.05,
+      loop: false,
+      bursts: [{ at: 0, count: 1 }],
+      onDeath: { effect: child, count: 1 },
+    };
+    const app = createTestApp({ effects: { parent, replaced: parent } });
+    const particles = app.get(Particles);
+    child.speed = -1;
+    await particles.replaceEffect("replaced", { max: 8, lifetime: 1 });
+    const { effects } = particles;
+    expect(effects.require(effects.handle("replaced")).max).toBe(8);
+    const group = particles.control(effects.handle("parent"), [{}]);
+    group.sample(0.1);
+    app.frame(0);
+    expect(particles.views.find((view) => view.count)?.columns.vx[0]).toBe(20);
+  });
+
+  test("only requested recipes load textures, and a parent waits for its named child", async () => {
     const PNG = new Uint8Array(33);
     PNG.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     new DataView(PNG.buffer).setUint32(16, 8);
     new DataView(PNG.buffer).setUint32(20, 8);
 
+    const plain = defineEffect("fx/plain", { max: 1, lifetime: 1, textures: ["dust.png"] });
     const textured = defineEffect("fx/textured", {
       max: 4,
       lifetime: 0.4,
       loop: false,
       bursts: [{ at: 0, count: 2 }],
-      textures: ["spark.png"],
+      onDeath: { effect: "fx/child", count: 1 },
+    });
+    const child = defineEffect("fx/child", {
+      max: 1,
+      lifetime: 1,
+      textures: ["optional/spark.png"],
     });
 
     await runTest(
       Effect.gen(function* () {
         const image = yield* Deferred.make<Uint8Array<ArrayBuffer>, PlatformError>();
+        const requested: string[] = [];
         let textFetched = false;
         const platform = {
-          fetchBytes: () => Deferred.await(image),
+          fetchBytes: (path: string) => {
+            requested.push(path);
+            return path === "dust.png" ? Effect.succeed(PNG) : Deferred.await(image);
+          },
           fetchText: () => {
             textFetched = true;
             return Effect.fail(new PlatformError({ detail: "unexpected fetchText" }));
           },
           texturePath: (path: string) => path,
         };
-        const app = createTestApp({ effects: [textured] }, [headlessRender({ platform })]);
+        const app = createTestApp({ effects: [plain, textured, child], platform }, [
+          headlessRender({ platform }),
+        ]);
         const assets = app.get(Assets);
-        const particles = app.get(Particles);
-        const handle = particles.effects.handle("fx/textured");
+        const { effects } = app.get(Particles);
+        yield* Effect.yieldNow;
+        expect(requested).toEqual([]);
+        yield* assets.whenLoaded([effects.register(plain)]);
+        expect(requested).toEqual(["dust.png"]);
+        const handle = effects.handle("fx/textured");
 
-        expect(particles.effects.require(handle).textures).toEqual(["spark.png"]);
+        expect(effects.require(handle).onDeath?.effect).toBe("fx/child");
         expect(textFetched).toBe(false);
 
         const waiting = yield* assets.whenLoaded([handle]).pipe(Effect.forkScoped);
         for (let i = 0; i < 4; i++) yield* Effect.yieldNow;
         expect(waiting.pollUnsafe()).toBeUndefined();
+        expect(requested).toEqual(["dust.png", "optional/spark.png"]);
 
         yield* Deferred.succeed(image, PNG);
         yield* Fiber.join(waiting);
+        expect(effects.require(effects.handle("fx/child")).textures).toEqual([
+          "optional/spark.png",
+        ]);
         expect(textFetched).toBe(false);
       }),
     );

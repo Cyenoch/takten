@@ -17,6 +17,7 @@ const PLUGINS: ReadonlyMap<string, string> = new Map([
   ["gradient", SHAPES],
   ["mesh", SHAPES],
   ["particle", "particlesPlugin of @takten/particles"],
+  ["vfx", "visualEffectsPlugin of @takten/animation/vfx"],
   ["path", "pathPlugin of @takten/path"],
   ["shader", RENDER],
   ["shape", SHAPES],

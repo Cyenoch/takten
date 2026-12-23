@@ -96,6 +96,7 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
         modified,
         snapshot: { ...content.snapshot, assetSubpackages },
         animations: Object.fromEntries(generated.animations),
+        playedByCode: await game.playedByCode(generated, "web"),
         documents: Object.fromEntries(docs.session.documents),
         geometry3D: captureGeometry(docs.session, geometryFingerprint),
         data: Object.fromEntries(docs.session.data),

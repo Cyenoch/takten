@@ -722,20 +722,21 @@ export function readEffect(
         (d) => {
           d.only("effect", "count", "inheritVelocity");
           const effect = d.at("effect");
-          if (typeof effect.value === "string") {
-            if (effect.value.trim() === "") effect.fail("expected a non-empty effect name or path");
+          let source = effect.value as string | ParticleEffectDef;
+          if (typeof source === "string") {
+            if (source.trim() === "") effect.fail("expected a non-empty effect name or path");
           } else {
-            if (
-              typeof effect.value === "object" &&
-              effect.value !== null &&
-              seen.has(effect.value)
-            ) {
+            if (seen.has(source)) {
               effect.fail("onDeath.effect cannot reference itself in a cycle");
             }
             readEffect(effect, named, inline, seen);
+            // Only the root retains a child definition for later registration. Named recipes are already frozen.
+            if (inline && seen.size === 1 && effectNameOf(source) === undefined) {
+              source = cloneSourceValue(source);
+            }
           }
           return {
-            effect: effect.value as string | ParticleEffectDef,
+            effect: source,
             count: d.at("count").integer(1),
             inheritVelocity: d.optional("inheritVelocity", (v) => v.number(), 0),
           };

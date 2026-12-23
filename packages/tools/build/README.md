@@ -24,6 +24,24 @@ Disk sessions resolve authoring modules with isolated imports. Importers can ref
 
 Before publishing development modules, the build compares the compiled scene and prefab paths and their input bytes with the current project. A new path invalidates a pending generation even if its bytes match an existing file. Platform override directories supply replacements for logical assets and stay outside the development document list.
 
+## Visual effect delivery
+
+The build selects whole `.vfx.json` paths from each target's bundled code. Play uses Web imports, and headless runs use headless imports. A selected effect loads before step 0 when its entire dependency chain is in the main package. This includes particle children, textures, curves, gradients and models. Export named recipes as `particleEffects` from `src/authoring.ts` and pass the same definitions to `particlesPlugin({ platform, effects: particleEffects })`. Register `visualEffectsPlugin({ platform })` to load compositions.
+
+For paths computed at runtime, export the exact set of logical paths as `includedEffects` from the game entry. The build packages those effects and their dependencies for that target. The game controls when they load. Use a platform-specific import or `import.meta.env.PLATFORM` to choose different sets per target.
+
+```ts
+export const includedEffects = ["fx/spark.vfx.json", "fx/smoke.vfx.json"];
+```
+
+For a declared effect or any effect with dependencies in a subpackage, first load the required packages, then wait for the composition before playing it.
+
+```ts
+yield * platform.loadSubpackage("bonus");
+const handle = assets.asset("vfx", `fx/${name}.vfx.json`);
+yield * assets.whenLoaded([handle]);
+```
+
 ## Spatial builds and model files
 
 Register `graphics3D()` before the renderer on each client that draws 3D. The build reads the selected Render provider's capabilities during configuration. A WebGL2 game includes Three's WebGL renderer. Choosing `backend: "webgpu"` on the web additionally includes the WebGPU modules. Use a 2D configuration on native targets.

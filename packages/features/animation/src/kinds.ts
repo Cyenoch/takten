@@ -1,5 +1,6 @@
 import {
   findAssets,
+  readerKind,
   isFileKind,
   type DataAsset,
   type DataKind,
@@ -18,6 +19,22 @@ import { CLIP_SUFFIX, MACHINE_SUFFIX, SKIN_SET_SUFFIX, SKIN_SUFFIX } from "./com
 import { normalizeMachine, serializeMachine, type MachineDoc } from "./machineDoc";
 import { normalizeSkin, serializeSkin, type SkinDoc } from "./skinDoc";
 import { normalizeSkinSet, serializeSkinSet, type SkinSetDoc } from "./skinSetDoc";
+
+import { readComposition } from "./vfx/document";
+import { VFX_SUFFIX } from "./vfx/types";
+
+export const vfxKind = readerKind({
+  suffix: VFX_SUFFIX,
+  read: readComposition,
+  assets: (data) =>
+    findAssets(
+      data,
+      ([root, , section, field]) =>
+        root === "layers" &&
+        section === "source" &&
+        ["particle", "plane", "billboard", "model", "texture"].includes(String(field)),
+    ),
+});
 
 type Entries<T> = { readonly [id: string]: T };
 
@@ -119,5 +136,6 @@ export function animationKinds(schema: AnimationSchema): readonly DataKind[] {
       serialize: (data) => serializeSkinSet(data as unknown as SkinSetDoc, "the skin set"),
       assets: (data) => findAssets(data, ([, , field]) => field === "texture" || field === "skin"),
     },
+    vfxKind,
   ];
 }

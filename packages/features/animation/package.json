@@ -10,6 +10,14 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./vfx": {
+      "types": "./src/vfx/index.ts",
+      "default": "./src/vfx/index.ts"
+    },
+    "./vfx/spatial": {
+      "types": "./src/vfx/spatial.ts",
+      "default": "./src/vfx/spatial.ts"
+    },
     "./authoring": {
       "types": "./src/authoring.ts",
       "default": "./src/authoring.ts"

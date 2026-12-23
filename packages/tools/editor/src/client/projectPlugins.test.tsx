@@ -108,7 +108,6 @@ function makeEditor(registry = new ComponentRegistry()): EditorService {
     startScene: "scenes/main.scene",
     codeHash: "hash",
     viewSize: { width: 640, height: 360 },
-    playedByCode: [],
     registry,
     dataKinds: [],
     commands: new Set(),

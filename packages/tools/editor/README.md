@@ -228,6 +228,16 @@ editor.fileKind({
 - `AssetField` chooses a file, with pictures, new ones and drops. `assetNames(editor)` has every file of the assets folder, also what is not saved yet; `assetsOfKind(editor, "texture")` those of one kind.
 - `framesOf` cuts an image into columns and rows, `sheetOf` finds them again in a list of frames, and `SheetRows` are the two fields for that.
 
+### Layered visual effects
+
+In projects that include `vfxKind` from `@takten/animation/authoring` (also in `animationKinds`), open a `.vfx.json` file or use **Layered Effect** in the command palette. Choose **Planar** for particle files and registered recipes or **Spatial** for models, textured planes and billboards. **Add layer** picks the source. The arrow beside **Source** opens the asset or the recipe registration entry in `src/authoring.ts`. A registration may import the recipe from another module.
+
+Drag an interval to move its start. Alt-drag copies it, Shift-click toggles selection and dragging empty space selects a range. The inspector edits the duration, copy count, ring radii and angle in radians. Each copy starts one delay after the preceding copy. Expand a spatial layer to see its channels. Choose a channel and press **+** at the playhead, then edit the key's local time, value and easing. The layer keeps its keys when its start moves. Each completed gesture is one undo step. Escape cancels a drag, and a concurrent revision discards the draft.
+
+With keyboard focus on the timeline, Space toggles playback, Left and Right step one frame, Shift steps ten, and Home and End seek to the boundaries. Alt with an arrow nudges a selection. Cmd/Ctrl+D duplicates the active layer, K adds a spatial key and Delete removes the selection. Use the project save and undo shortcuts as usual.
+
+The silent preview uses the game's effect player with a locked seed. M hides a layer and S isolates it. Change the quality tier to compare admitted copies, particle or triangle counts and drops for the active layer. Drag the spatial preview to orbit and scroll to zoom. These controls are local to the preview. During a seek or dependency replacement the playhead marks the requested time and the counter reports the last completed frame. If loading fails, correct the reported asset to resume from the requested time.
+
 ## The canvas
 
 `Viewport` and the types of tools and handles are in `src/client/viewport/types.ts`. The world in `viewport.app` is made from the documents and never saved, and its entities can be replaced after each change, so ask for them by id every time. A tool may change how something looks there (dim the other layers): set it in `draw`, which runs every frame, and put it back in `dispose`. Anything else goes through a command.

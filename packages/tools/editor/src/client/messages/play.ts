@@ -309,11 +309,13 @@ export const PLAY_BAR_COPY = {
 const requestedLocale = globalThis.location
   ? new URLSearchParams(globalThis.location.search).get("lang")
   : null;
-const labels = /^(zh|zh-CN|zh-Hans.*|zh-SG)$/i.test(
+export const editorLocale = /^(zh|zh-CN|zh-Hans.*|zh-SG)$/i.test(
   requestedLocale ?? globalThis.navigator?.language ?? "",
 )
-  ? PLAY_BAR_ZH
-  : PLAY_BAR_EN;
+  ? "zh-CN"
+  : "en";
+
+const labels = PLAY_BAR_COPY[editorLocale];
 
 export const play = {
   ...labels,

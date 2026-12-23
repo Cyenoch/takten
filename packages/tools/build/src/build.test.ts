@@ -3700,3 +3700,337 @@ export function Hud() {
     });
   });
 });
+
+describe("layered visual effects", () => {
+  const layer = (id: string, source: object) => ({ id, source, start: 0, duration: 1 });
+  const planar = (layers: object[]) => ({ formatVersion: 1, space: "planar", layers });
+  const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
+  const puff = { max: 1, lifetime: 0.2, loop: false, bursts: [{ at: 0, count: 1 }] };
+  const authoring =
+    AUTHORING +
+    `
+import { animationKinds } from "@takten/animation/authoring";
+import { particleKind } from "@takten/particles/authoring";
+export const dataKinds = [...animationKinds({registry}), particleKind];
+export { particleEffects } from "./recipes";`;
+  const recipes = `import { defineEffect } from "@takten/particles";
+const puff = ${JSON.stringify(puff)};
+export const particleEffects = [
+  defineEffect("dust", { ...puff, textures: ["dust.png"] }),
+  defineEffect("rare", { ...puff, textures: ["optional/star.png"] }),
+];`;
+  const inspecting = (inspect: string) => `
+import { createApp } from "@takten/core";
+import { Assets, assetsPlugin } from "@takten/assets";
+import { visualEffectsPlugin } from "@takten/animation/vfx";
+import { particlesPlugin } from "@takten/particles";
+import { pixiRender, pixiParticles } from "@takten/render-pixi";
+import { spritePlugin } from "@takten/sprite";
+import { Platform } from "@takten/platform";
+import { transformPlugin } from "@takten/transform";
+import { headlessRender } from "@takten/render";
+import { Effect } from "effect";
+import { particleEffects } from "./recipes";
+export const inputs = [];
+export const configure = options => Effect.gen(function*() {
+  const platform = yield* Platform;
+  const headless = platform.name === "headless";
+  const builder = createApp(options).use(assetsPlugin).use(transformPlugin).use(spritePlugin)
+    .use(headless ? headlessRender({platform}) : pixiRender())
+    .use(particlesPlugin({platform, effects: particleEffects}))
+    .use(visualEffectsPlugin({platform}));
+  if (!headless) builder.use(pixiParticles());
+  return builder
+    .system("update", "inspect", app => () => {
+      const files = app.get(Assets);
+      const status = (path, kind = "vfx") => files.status(files.asset(kind, path)).state;
+      ${inspect}
+    });
+});`;
+  const game = inspecting(`
+    const local = import.meta.env.PLATFORM === "douyin" ? "bloom.vfx.json" : "land.vfx.json";
+    throw new Error("vfx states " + [status(local), status("late.vfx.json"), status("bonus.vfx.json")]);
+  `);
+
+  test("a project validates named and file recipes, including children, before expanding a ring", async () => {
+    const dust = layer("dust", { recipe: "dust" });
+    const chips = layer("chips", { particle: "chips.particle.json" });
+    const ctx = await newProject(
+      "invalid-vfx",
+      [],
+      {
+        "dust.png": await image(4, 4, BLUE).png().toBuffer(),
+        "chips.particle.json": encode(puff),
+        "land.vfx.json": encode(planar([dust, chips])),
+      },
+      {},
+      { "src/authoring.ts": authoring, "src/recipes.ts": recipes },
+    );
+    const dir = ctx.project.current.assetsDir;
+    const validate = async (layers: object[]) => {
+      await Bun.write(join(dir, "land.vfx.json"), encode(planar(layers)));
+      return ctx.build.generate();
+    };
+    await expect(validate([dust, dust])).rejects.toThrow(/land.vfx.json.*layers\/1\/id.*duplicate/);
+    await expect(validate([dust, layer("lost", { recipe: "missing" })])).rejects.toThrow(
+      /layers\/1\/source\/recipe.*missing/,
+    );
+    await expect(validate([dust, layer("lost", { recipe: "rare" })])).rejects.toThrow(
+      /layers\/1\/source\/recipe.*optional\/star.png/,
+    );
+    await expect(validate([layer("wrong", { plane: "dust.png" })])).rejects.toThrow(
+      /land.vfx.json.*layers\/0\/source/,
+    );
+    const file = join(dir, "chips.particle.json");
+    await Bun.write(
+      file,
+      encode({ ...puff, onDeath: { count: 2, effect: "chips.particle.json" } }),
+    );
+    await expect(validate([dust, chips])).rejects.toThrow(/layers\/1\/source\/particle.*cycle/);
+    await Bun.write(
+      file,
+      encode({ ...puff, bursts: [{ at: 0, count: 1, times: 1e12, every: 0 }] }),
+    );
+    await expect(validate([dust, chips])).rejects.toThrow(/layers\/1\/source\/particle.*bursts/);
+    await Bun.write(file, encode({ ...puff, max: 1024 }));
+    await expect(
+      validate([{ ...chips, placement: { kind: "ring", count: 32, radii: [10, 8] } }]),
+    ).rejects.toThrow(/chips.*capacity/);
+    await Bun.write(
+      join(ctx.project.current.root, "src/recipes.ts"),
+      recipes.replace('"rare"', '"dust"'),
+    );
+    await expect(validate([dust])).rejects.toThrow(
+      /authoring.ts.*particleEffects.*dust.*different/,
+    );
+  });
+
+  test("the startup package follows a named texture and file children, and a planar release omits the unused 3D effect", async () => {
+    const texture = await image(4, 4, BLUE).png().toBuffer();
+    const ctx = await newProject(
+      "vfx-closure",
+      [],
+      {
+        "dust.png": texture,
+        "optional/star.png": texture,
+        "optional/tail.gradient.json": encode([{ t: 0, color: "#ffffff" }]),
+        "fade.curve.json": encode([{ t: 0, v: 1 }]),
+        "chips.particle.json": encode({
+          ...puff,
+          textures: ["dust.png"],
+          alpha: { min: 1, curve: "fade.curve.json" },
+          onDeath: { count: 1, effect: "dust" },
+        }),
+        "tail.particle.json": encode({ ...puff, color: "optional/tail.gradient.json" }),
+        "late.particle.json": encode({
+          ...puff,
+          onDeath: { count: 1, effect: "tail.particle.json" },
+        }),
+        "land.vfx.json": encode(
+          planar([
+            layer("dust", { recipe: "dust" }),
+            layer("chips", { particle: "chips.particle.json" }),
+          ]),
+        ),
+        "late.vfx.json": encode(planar([layer("late", { particle: "late.particle.json" })])),
+        "bonus.vfx.json": encode(planar([layer("bonus", { recipe: "rare" })])),
+        "unused.vfx.json": encode(planar([layer("unused", { particle: "unused.particle.json" })])),
+        "unused.particle.json": encode({
+          ...puff,
+          textures: ["dust.png"],
+          color: "unused.gradient.json",
+        }),
+        "unused.gradient.json": encode([{ t: 0, color: "#ffaa00" }]),
+        "bloom.vfx.json": encode({
+          formatVersion: 1,
+          space: "spatial",
+          layers: [layer("petal", { model: "petal.glb", slot: "shell", texture: "petal.png" })],
+        }),
+        "petal.glb": Buffer.from("not imported"),
+        "petal.png": texture,
+      },
+      { subpackages: { optional: ["optional/**"] } },
+      { "src/authoring.ts": authoring, "src/main.ts": game, "src/recipes.ts": recipes },
+    );
+    const docs = await ctx.build.generate();
+    expect(docs.effects.get("land.vfx.json")?.dependencies).toEqual(
+      new Set(["dust.png", "chips.particle.json", "fade.curve.json"]),
+    );
+    const code = await hashCode(ctx.project.current, new Map(), docs.modules);
+    expect(await code.playedByCode(docs, "web")).toEqual([{ kind: "vfx", path: "land.vfx.json" }]);
+    await expect(Effect.runPromise(runHeadless(ctx.host, { steps: 1 }))).rejects.toThrow(
+      "vfx states loaded,pending,pending",
+    );
+    const service = await Effect.runPromise(ctx.host.service(BuildServiceKey));
+    const candidate = await Effect.runPromise(service.prepareDev());
+    const added = join(ctx.project.current.assetsDir, "new.vfx.json");
+    await Bun.write(added, encode(planar([layer("dust", { recipe: "dust" })])));
+    expect(candidate.publish(candidate.documents.models)).toBeFalse();
+    await rm(added);
+    const curve = "fade.curve.json";
+    await Bun.write(join(ctx.project.current.assetsDir, curve), encode([{ t: 0, v: 0.5 }]));
+    expect(candidate.publish(candidate.documents.models)).toBeFalse();
+    expect(JSON.parse(candidate.documents.compiled!.get(curve)!)).toEqual([{ t: 0, v: 1 }]);
+    const out = join(temp, "vfx-release");
+    const built = await ctx.build.run("wechat", out);
+    const assets = built.files.filter(({ asset }) => asset);
+    expect(assets.map(({ asset }) => asset).sort()).toEqual([
+      "bonus.vfx.json",
+      "chips.particle.json",
+      "dust.png",
+      "fade.curve.json",
+      "land.vfx.json",
+      "late.particle.json",
+      "late.vfx.json",
+      "optional/star.png",
+      "optional/tail.gradient.json",
+      "tail.particle.json",
+    ]);
+    expect(assets.find(({ asset }) => asset === "optional/star.png")?.path).toStartWith(
+      "subpackages/optional/",
+    );
+    expect(built.modules.join("\n")).not.toMatch(
+      /\/three\/|\/vfx\/spatial\.|\/tools\/editor\/|gltf-validator|@gltf-transform/,
+    );
+    const original = await Bun.file(join(out, "game.js")).bytes();
+    const entry = join(ctx.project.current.root, "src/main.ts");
+    await Bun.write(
+      entry,
+      game.replace("visualEffectsPlugin({platform})", "visualEffectsPlugin()"),
+    );
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /\.vfx.json.*wechat.*visualEffectsPlugin.*platform/,
+    );
+    await Bun.write(entry, game.replace("platform, effects:", "effects:"));
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /land.vfx.json.*layers\/1.*wechat.*chips.*particlesPlugin.*platform/,
+    );
+    await Bun.write(
+      entry,
+      game.replace("effects: particleEffects", "effects: particleEffects.slice(1)"),
+    );
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /land.vfx.json.*layers\/0.*wechat.*dust.*particlesPlugin/,
+    );
+    await Bun.write(
+      entry,
+      game.replace(
+        "effects: particleEffects",
+        "effects: { dust: particleEffects[1], rare: particleEffects[1] }",
+      ),
+    );
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /land.vfx.json.*wechat.*dust.*same definition/,
+    );
+    await Bun.write(entry, game.replace("if (!headless) builder.use(pixiParticles());", ""));
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(/\.vfx.json.*wechat.*pixiParticles/);
+    await Bun.write(entry, game.replace('=== "douyin"', '=== "wechat"'));
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /bloom.vfx.json.*wechat.*petal.*graphics3D/,
+    );
+    expect(await Bun.file(join(out, "game.js")).bytes()).toEqual(original);
+  });
+
+  test("Play and headless follow their imports, and manual effects and child recipes wait for their package", async () => {
+    const texture = await image(4, 4, BLUE).png().toBuffer();
+    const local = encode(planar([layer("dust", { recipe: "dust" })]));
+    const main =
+      'import { local } from "./landing";\n' +
+      inspecting(`
+        const name = names[0];
+        const manual = status(\`fx/\${name}.vfx.json\`);
+        const body = status("body.particle.json", "particle");
+        throw new Error("vfx states " + [status(local), status("body.vfx.json"), body, manual]);
+      `);
+    const manifest =
+      'const names = ["manual"]; export const includedEffects = names.map(name => `fx/${name}.vfx.json`);';
+    const ctx = await newProject(
+      "vfx-platform",
+      [],
+      {
+        "dust.png": texture,
+        "optional/star.png": texture,
+        "web.vfx.json": local,
+        "headless.vfx.json": local,
+        "fx/manual.vfx.json": local,
+        "fx/unused.vfx.json": local,
+        "body.vfx.json": encode(planar([layer("body", { particle: "body.particle.json" })])),
+        "body.particle.json": encode({ ...puff, onDeath: { count: 1, effect: "rare" } }),
+        "fallback.vfx.json": encode({
+          formatVersion: 1,
+          space: "spatial",
+          layers: [layer("halo", { billboard: "dust.png" })],
+        }),
+      },
+      { subpackages: { optional: ["optional/**"] } },
+      {
+        "src/main.ts": main + manifest,
+        "src/authoring.ts": authoring,
+        "src/recipes.ts": recipes,
+        "src/landing.ts": 'export const local = "fallback.vfx.json";',
+        "src/landing.web.ts": 'export const local = "web.vfx.json";',
+        "src/landing.headless.ts": 'export const local = "headless.vfx.json";',
+        "src/unrelated.ts": 'export const unused = "fx/unused.vfx.json";',
+      },
+    );
+    const docs = await ctx.build.generate();
+    const code = await hashCode(ctx.project.current, new Map(), docs.modules);
+    expect(await code.playedByCode(docs, "web")).toEqual([{ kind: "vfx", path: "web.vfx.json" }]);
+    expect(await code.playedByCode(docs, "headless")).toEqual([
+      { kind: "vfx", path: "headless.vfx.json" },
+    ]);
+    await expect(Effect.runPromise(runHeadless(ctx.host, { steps: 1 }))).rejects.toThrow(
+      "vfx states loaded,pending,pending,pending",
+    );
+    const out = join(temp, "vfx-platform-web");
+    const built = await ctx.build.run("web", out);
+    expect(
+      built.files.flatMap(({ asset }) => (asset?.endsWith(".vfx.json") ? [asset] : [])).sort(),
+    ).toEqual(["body.vfx.json", "fx/manual.vfx.json", "web.vfx.json"]);
+    const audit = await Effect.runPromise(
+      ctx.host.service(AuditServiceKey).pipe(Effect.flatMap((service) => service.run())),
+    );
+    expect(
+      audit.filter(
+        (issue) => issue.severity === "error" || issue.file === "assets/fx/manual.vfx.json",
+      ),
+    ).toEqual([]);
+    const entry = join(ctx.project.current.root, "src/main.ts");
+    await Bun.write(entry, main + manifest.replace("manual", "missing"));
+    await expect(ctx.build.run("web", out)).rejects.toThrow(
+      /web.*includedEffects.*fx\/missing.vfx.json/,
+    );
+    await Bun.write(
+      entry,
+      main.replace("effects: particleEffects", "effects: particleEffects.slice(0,1)") + manifest,
+    );
+    await expect(ctx.build.run("web", out)).rejects.toThrow(/body.vfx.json.*web.*body.*rare/);
+  });
+
+  test("model material slots are checked against the imported scene before preview", async () => {
+    const plate = Bun.file(
+      new URL("../../../backends/render-pixi/pixels/fixtures/vfx/fx/plate.glb", import.meta.url),
+    );
+    const composition = (slot: string) =>
+      encode({
+        formatVersion: 1,
+        space: "spatial",
+        layers: [layer("armor", { model: "plate.glb", slot })],
+      });
+    const ctx = await newProject(
+      "vfx-slot",
+      [{ use: "@takten/media/models" }],
+      {
+        "plate.glb": await plate.bytes(),
+        "land.vfx.json": composition("Missing"),
+      },
+      {},
+      { "src/main.ts": game, "src/authoring.ts": authoring, "src/recipes.ts": recipes },
+    );
+    await expect(ctx.build.generate()).rejects.toThrow(
+      /land.vfx.json.*layers\/0\/source\/slot.*armor.*Missing/,
+    );
+    await Bun.write(join(ctx.project.current.assetsDir, "land.vfx.json"), composition("Shell"));
+    expect((await ctx.build.generate()).models.assets.has("plate.glb")).toBeTrue();
+  });
+});

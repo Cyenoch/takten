@@ -60,6 +60,7 @@ const styles = stylex.create({
     alignItems: "center",
     gap: space.xs,
     minHeight: 30,
+    overflowX: "auto",
     paddingInline: space.m,
     paddingBlock: space.xs,
     backgroundColor: color.rail,
@@ -279,6 +280,11 @@ export interface TimelineProps {
     steps(value: string): string;
     /** Beside what is dragged. */
     at(seconds: number, row: TimelineRow | null): string;
+    controls?: string;
+    snap?: string;
+    snapTitle?(enabled: boolean): string;
+    fit?: string;
+    fitTitle?: string;
   };
   readonly headWidth: number;
   readonly corner: ReactNode;
@@ -291,7 +297,7 @@ export interface TimelineProps {
   readonly menu: ReactNode;
   /** Something that it takes is over it. */
   readonly isOver?: boolean;
-  head(row: TimelineRow): ReactNode;
+  head(row: TimelineRow, focus: () => void): ReactNode;
   onSeek(seconds: number, exact: boolean): void;
   onActivate(row: string): void;
   onSelect(keys: readonly TimelineKey[], how: "replace" | "add" | "toggle"): void;
@@ -299,7 +305,7 @@ export interface TimelineProps {
   /** Null if what is selected cannot be moved or cloned. */
   onDragKeys(options?: { readonly clone?: boolean }): TimelineDrag | null;
   /** Null if the length cannot be changed. */
-  onDragLength(): Drag<number> | null;
+  onDragLength?(): Drag<number> | null;
   /** Keys that this does not know. */
   onKeyDown(event: KeyboardEvent): void;
 }
@@ -421,6 +427,7 @@ export function Timeline(props: TimelineProps) {
   const { rows, selected, active, time, length, stepDt, words } = props;
   const probe = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
+  const focus = () => box.current?.focus({ preventScroll: true });
   const scroller = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const ruler = useRef<HTMLDivElement>(null);
@@ -446,6 +453,7 @@ export function Timeline(props: TimelineProps) {
     null,
   );
   const press = useRef<Press | null>(null);
+  useEffect(() => () => press.current?.listening.abort(), []);
   /** While something is dragged, what is below the pointer must not move away. */
   const [held, setHeld] = useState<TimeView | null>(null);
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
@@ -569,6 +577,15 @@ export function Timeline(props: TimelineProps) {
   const keyAt = ({ x, y }: Point): TimelineKey | null => {
     const at = rowAt(y);
     if (!at) return null;
+    const start = at.row.times[0];
+    if (
+      at.row.interval !== undefined &&
+      start !== undefined &&
+      x >= xOf(view, start) &&
+      x <= xOf(view, start + at.row.interval)
+    ) {
+      return { row: at.row.id, time: start };
+    }
     const distance = (seconds: number) => Math.abs(xOf(view, seconds) - x);
     const [closest] = at.row.times
       .filter((seconds) => distance(seconds) <= REACH)
@@ -601,15 +618,14 @@ export function Timeline(props: TimelineProps) {
     element.ownerDocument.addEventListener(
       "keydown",
       (key) => {
-        if (key.key !== "Escape") return;
         key.preventDefault();
         key.stopPropagation();
-        end("bail");
+        if (key.key === "Escape") end("bail");
       },
       { capture: true, signal: listening.signal },
     );
     press.current = { ...what, pointer, from: pointOf(event), listening, isDrag: false };
-    box.current?.focus({ preventScroll: true });
+    focus();
     if (isDrag) {
       press.current.isDrag = what.begin();
       setHeld(view);
@@ -635,6 +651,9 @@ export function Timeline(props: TimelineProps) {
     onPointerCancel(event: PointerEvent<HTMLElement>) {
       if (press.current?.pointer === event.pointerId) end("bail");
     },
+    onLostPointerCapture(event: PointerEvent<HTMLElement>) {
+      if (press.current?.pointer === event.pointerId) end("bail");
+    },
   };
 
   const pressRuler = (event: PointerEvent<HTMLElement>) => {
@@ -655,7 +674,7 @@ export function Timeline(props: TimelineProps) {
     event.stopPropagation();
     let drag: Drag<number> | null = null;
     start(event, {
-      begin: () => (drag = props.onDragLength()) !== null,
+      begin: () => (drag = props.onDragLength?.() ?? null) !== null,
       move(to, now) {
         const seconds = timeAt(to.x, isExact(now));
         drag?.update(seconds);
@@ -763,14 +782,17 @@ export function Timeline(props: TimelineProps) {
       event.preventDefault();
       event.stopPropagation();
     };
+    if (press.current) return used();
     const { key } = event;
     const across = key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0;
     if (key === "Escape" && heldKeys.end("bail")) return used();
     if (across !== 0 && event.altKey && !event.metaKey && !event.ctrlKey) {
       used();
-      if (times.length > 0) heldKeys.press(0, 0, (n) => n + across * (event.shiftKey ? 10 : 1));
+      if (times.length > 0)
+        heldKeys.press(key, 0, 0, (n) => n + across * (event.shiftKey ? 10 : 1));
       return;
     }
+    if (heldKeys.active) return used();
     const isPlain = !event.metaKey && !event.ctrlKey && !event.altKey;
     const factor = key === "+" || key === "=" ? 1.5 : key === "-" ? 1 / 1.5 : null;
     if (isPlain && factor !== null) {
@@ -802,7 +824,7 @@ export function Timeline(props: TimelineProps) {
         props.isOver && styles.over,
       )}
       onKeyDown={keyDown}
-      onKeyUp={() => void heldKeys.end("commit")}
+      onKeyUp={heldKeys.release}
       onBlur={() => void heldKeys.end("commit")}
     >
       <div ref={probe} aria-hidden {...stylex.props(styles.probe)}>
@@ -811,24 +833,28 @@ export function Timeline(props: TimelineProps) {
           <span key={name} {...stylex.props(styles.swatch(color[name]))} />
         ))}
       </div>
-      <div role="toolbar" aria-label="Timeline controls" {...stylex.props(styles.toolbar)}>
+      <div
+        role="toolbar"
+        aria-label={words.controls ?? "Timeline controls"}
+        {...stylex.props(styles.toolbar)}
+      >
         {props.toolbar}
         <Button
           look="quiet"
           icon="snap"
           pressed={snap}
-          title={snap ? "Snap to step (on)" : "Snap to step (off)"}
+          title={words.snapTitle?.(snap) ?? (snap ? "Snap to step (on)" : "Snap to step (off)")}
           onClick={toggleSnap}
         >
-          Snap
+          {words.snap ?? "Snap"}
         </Button>
         <Button
           look="quiet"
           icon="frame"
-          title="Fit clip to view (0)"
+          title={words.fitTitle ?? "Fit clip to view (0)"}
           onClick={() => setZoom(null)}
         >
-          Fit
+          {words.fit ?? "Fit"}
         </Button>
       </div>
       <div {...stylex.props(styles.corner)}>{props.corner}</div>
@@ -840,12 +866,14 @@ export function Timeline(props: TimelineProps) {
         {...handlers}
       >
         <canvas ref={rulerCanvas} {...stylex.props(styles.canvas, styles.sized(width, RULER))} />
-        <span
-          data-end
-          {...stylex.props(styles.end, styles.x(xOf(view, length)))}
-          onPointerDown={pressEnd}
-          {...handlers}
-        />
+        {props.onDragLength && (
+          <span
+            data-end
+            {...stylex.props(styles.end, styles.x(xOf(view, length)))}
+            onPointerDown={pressEnd}
+            {...handlers}
+          />
+        )}
         {span && (
           <>
             <span
@@ -906,7 +934,7 @@ export function Timeline(props: TimelineProps) {
                     at.row.id === active && styles.active,
                   )}
                 >
-                  {props.head(at.row)}
+                  {props.head(at.row, focus)}
                 </div>
               );
             })}

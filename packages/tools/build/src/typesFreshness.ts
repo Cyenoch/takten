@@ -10,7 +10,7 @@ import { discoverComponentFiles } from "./componentDiscovery";
 import { managedLocaleFiles } from "./i18n";
 import { collisionInputs, hasCollisionTools } from "./modelSources";
 import { listDocumentInputs } from "./overrides";
-import { isProjectInput, listProjectFiles } from "./projectFiles";
+import { isAnimationAsset, isProjectInput, listProjectFiles } from "./projectFiles";
 import type { GeneratedDocuments, TypeGenTarget } from "./projectTypes";
 import { discoverProjectShaders } from "./shaders";
 
@@ -49,8 +49,6 @@ export interface TypesFreshnessResult {
   readonly staleOutputs: readonly string[];
   readonly reason: string | undefined;
 }
-
-const ANIMATION_SUFFIXES = [".clip.json", ".machine.json", ".skin.json", ".skinset.json"] as const;
 
 function sha256Text(text: string): string {
   return new Bun.CryptoHasher("sha256").update(text).digest("hex");
@@ -142,10 +140,7 @@ function collectGroupInputs(
       }
       const assetsRelDir = projectRel(project, project.assetsDir);
       for (const asset of scanAssets(project)) {
-        if (
-          ANIMATION_SUFFIXES.some((suffix) => asset.path.endsWith(suffix)) ||
-          /\.(?:voxel|glb)$/i.test(asset.path)
-        ) {
+        if (isAnimationAsset(asset.path)) {
           addFile(`${assetsRelDir}/${asset.path}`);
         }
       }
@@ -279,9 +274,17 @@ export function bakeInputsCurrent(
       return false;
   }
   if (documents) {
-    const paths = hashes
-      ? Object.keys(hashes).filter((file) => documentKind(file))
-      : listDocumentInputs(project, /\.(?:scene|prefab)$/);
+    const files = hashes
+      ? Object.keys(hashes)
+      : listDocumentInputs(project, /\.(?:scene|prefab|vfx\.json)$/);
+    const folder = projectRel(project, project.assetsDir) + "/";
+    if (
+      files.some(
+        (file) => file.startsWith(folder) && file.endsWith(".vfx.json") && !inputs.has(file),
+      )
+    )
+      return false;
+    const paths = files.filter((file) => documentKind(file));
     if (
       paths.length !== Object.keys(documents.data).length ||
       paths.some((file) => !Object.hasOwn(documents.data, file) || !inputs.has(file))

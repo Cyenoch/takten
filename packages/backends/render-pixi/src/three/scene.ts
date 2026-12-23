@@ -312,9 +312,9 @@ export class SpatialScene {
       mesh.frustumCulled = !hasShear(mesh.matrixWorld);
       return mesh;
     };
-    const surfaceOf = (entity: EntityId) =>
+    const surfaceOf = (entity: EntityId, plane = false) =>
       world.has(entity, Surface3D)
-        ? world.read(entity, Surface3D, (data) => this.surfaces.surface(data))
+        ? world.read(entity, Surface3D, (data) => this.surfaces.surface(data, plane))
         : undefined;
 
     state.primitives.each((entity, data) => {
@@ -324,7 +324,7 @@ export class SpatialScene {
       }
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform) return;
-      const surface = surfaceOf(entity) ?? this.surfaces.surface();
+      const surface = surfaceOf(entity, data.kind === "plane") ?? this.surfaces.surface();
       const root = meshFor(
         entity,
         data.kind,
@@ -343,7 +343,9 @@ export class SpatialScene {
       }
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform) return;
-      const surface = this.surfaces.billboard(data.texture);
+      const surface = world.has(entity, Surface3D)
+        ? world.read(entity, Surface3D, (tint) => this.surfaces.billboard(data.texture, tint))
+        : this.surfaces.billboard(data.texture);
       const root = meshFor(
         entity,
         "plane",

@@ -1211,6 +1211,7 @@ export class PixiRender extends RenderBase {
       diagnostic?.recordOutput(texture.source, target.texture);
       const held = this.holdTarget(target, texture);
       if (held) {
+        if (target.view.kind === "2d") diagnostic?.recordPlanar(target.view, target.texture);
         if (target.view.kind === "3d" && this.counter) {
           this.spatialFrame?.record(target.view, target.texture, this.counter);
         }
@@ -1254,7 +1255,10 @@ export class PixiRender extends RenderBase {
     if (view.kind === "2d") this.syncContext.drawList.beforeView(view);
     for (const sync of this.syncs) sync.beforeView?.(view);
     for (const sync of this.visualSyncs) sync.beforeView?.(view);
-    if (view.kind === "3d" && this.counter && this.spatialFrame && !out.capture) {
+    const diagnostic = this.renderer && !out.capture && activeDiagnostic(this.renderer);
+    if (view.kind === "2d" && diagnostic) {
+      diagnostic.recordPlanar(view, out.destination, () => this.compositor?.draw(view, out));
+    } else if (view.kind === "3d" && this.counter && this.spatialFrame && !out.capture) {
       this.spatialFrame.record(view, out.destination, this.counter, () =>
         this.compositor?.draw(view, out),
       );

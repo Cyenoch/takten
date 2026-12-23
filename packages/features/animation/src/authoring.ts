@@ -20,7 +20,7 @@ import {
 } from "./index";
 
 export { animationCommands } from "./commands";
-export { animationKinds } from "./kinds";
+export { animationKinds, vfxKind } from "./kinds";
 
 const clip = { asset: "animation", inSteps: true };
 const machine = { asset: "stateMachine", inSteps: true };

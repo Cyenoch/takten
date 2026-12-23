@@ -29,19 +29,40 @@ const { values: options, positionals } = parseArgs({
   },
 });
 const print = (line: string) => process.stdout.write(`${line}\n`);
+const measureEffects = options.perf && "spatial-perf-vfx".includes(positionals[0] ?? "");
 
 /** Publishes the `PACKED` images the way a game's are, onto an atlas page, which can have an ASTC form. */
 async function publishAtlas(root: string, out: string, astc: boolean) {
   const fox = !astc && !options.compare && "spatial-pick-model-fox".includes(positionals[0] ?? "");
+  const vfx = !astc && measureEffects;
   const plugins = [
-    { use: "@takten/build/atlas" },
-    ...(fox ? [{ use: "@takten/media/models" }] : []),
+    {
+      use: "@takten/build/atlas",
+      ...(vfx && {
+        config: { groups: { main: { include: PACKED.map((name) => `${name}.png`) } } },
+      }),
+    },
+    ...(fox || vfx ? [{ use: "@takten/media/models" }] : []),
     ...(astc
       ? [{ use: "@takten/media/textures", config: { astc: [{ include: ["atlas/**"] }] } }]
       : []),
   ];
   await Bun.write(join(root, "takten.json"), JSON.stringify({ name: "pixels", plugins }));
   await Bun.write(join(root, "src/main.ts"), "");
+  if (vfx) {
+    const source = join(import.meta.dir, "fixtures/vfx");
+    for (const file of [
+      "fx/elimination.vfx.json",
+      "fx/plate.glb",
+      "fx/fracture.png",
+      "flare.png",
+      "pulse.png",
+      "glow.png",
+      "mist.png",
+    ]) {
+      await Bun.write(join(root, "assets", file), Bun.file(join(source, file)));
+    }
+  }
   if (fox) {
     await Bun.write(
       join(root, "assets/Fox.glb"),
@@ -107,7 +128,13 @@ using server = Bun.serve({
   maxRequestBodySize: 2 ** 30,
   routes: {
     "/": new Response(`<!doctype html><body><script type="module" src="/page.js"></script>`, {
-      headers: { "content-type": "text/html" },
+      headers: {
+        "content-type": "text/html",
+        ...(measureEffects && {
+          "Cross-Origin-Opener-Policy": "same-origin",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+        }),
+      },
     }),
     "/:script": ({ params }) => {
       const script = scripts.get(params.script);

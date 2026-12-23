@@ -3,6 +3,7 @@ import {
   createContext,
   use,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,7 +16,7 @@ import {
 import { IconButton } from "./button";
 import { isComposing } from "./formValidation";
 import { hexOf, hsvOf, type Hsv } from "./hsv";
-import { TextInput } from "./input";
+import { DraftRevision, TextInput } from "./input";
 import type { Drag } from "./numberField";
 import { usePopoverOpen } from "./popover";
 import { shared } from "./shared";
@@ -305,12 +306,33 @@ function Area({
   onMove(x: number, y: number): void;
   onEnd(how: "commit" | "bail"): void;
 }) {
+  const owner = useRef<number | string | null>(null);
+  const revision = use(DraftRevision);
+  const open = usePopoverOpen();
+  const end = (how: "commit" | "bail") => {
+    if (owner.current === null) return;
+    owner.current = null;
+    onEnd(how);
+  };
+  useLayoutEffect(() => () => end("bail"), [revision, open]);
+
   const drag = (event: PointerEvent<HTMLElement>) => {
-    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    if (
+      owner.current !== event.pointerId ||
+      !event.currentTarget.hasPointerCapture(event.pointerId)
+    )
+      return;
     const box = event.currentTarget.getBoundingClientRect();
     onMove(clamp((event.clientX - box.x) / box.width), clamp((event.clientY - box.y) / box.height));
   };
   const key = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && owner.current !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      end("bail");
+      return;
+    }
+    if (owner.current !== null && owner.current !== event.key) return;
     const step = event.shiftKey ? 0.1 : 0.01;
     const way = (
       { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Readonly<
@@ -318,6 +340,7 @@ function Area({
       >
     )[event.key];
     if (!way) return;
+    owner.current = event.key;
     event.preventDefault();
     const [dx, dy] = y === null ? [way[0] - way[1], 0] : way;
     onMove(clamp(x + dx * step), clamp((y ?? 0) + dy * step));
@@ -330,16 +353,27 @@ function Area({
       aria-valuenow={Math.round(x * 100)}
       aria-valuetext={text}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || owner.current !== null) return;
+        event.currentTarget.focus({ preventScroll: true });
         event.currentTarget.setPointerCapture(event.pointerId);
+        owner.current = event.pointerId;
         drag(event);
       }}
       onPointerMove={drag}
-      onPointerUp={() => onEnd("commit")}
-      onPointerCancel={() => onEnd("bail")}
+      onPointerUp={(event) => {
+        if (owner.current === event.pointerId) end("commit");
+      }}
+      onPointerCancel={(event) => {
+        if (owner.current === event.pointerId) end("bail");
+      }}
+      onLostPointerCapture={(event) => {
+        if (owner.current === event.pointerId) end("bail");
+      }}
       onKeyDown={key}
-      onKeyUp={() => onEnd("commit")}
-      onBlur={() => onEnd("commit")}
+      onKeyUp={(event) => {
+        if (owner.current === event.key) end("commit");
+      }}
+      onBlur={() => end(typeof owner.current === "string" ? "commit" : "bail")}
       {...stylex.props(styles.field, shared.focus, style)}
     >
       <span {...stylex.props(styles.thumb(`${x * 100}%`, y === null ? "50%" : `${y * 100}%`))} />
@@ -423,6 +457,12 @@ export function ColorPicker({
     setInputError(null);
     setSampleError(null);
   };
+
+  const revision = use(DraftRevision);
+  useLayoutEffect(() => {
+    clearDrafts();
+    abortRef.current?.abort();
+  }, [revision]);
 
   const commitColor = (next: string) => {
     const normalized = normalizePickerValue(next, hasAlpha);

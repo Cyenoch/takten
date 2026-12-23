@@ -47,6 +47,7 @@ import { SCENE_DATA, sceneDataPath, type ScenesInSubpackages } from "./runtime/s
 import { assignedWasm, resolveCodeSubpackages } from "./subpackages";
 import { isManagedShaderFile } from "./shaders";
 import { TABLE_DATA, tableDataPath, tablesInSubpackages } from "./tables";
+import { checkEffectModel, effectModels, type CompiledEffect } from "./visualEffects";
 
 export interface Asset {
   /** Relative to the assets folder, with forward slashes: the name game code uses. */
@@ -165,6 +166,10 @@ export interface RemoteFile {
 }
 
 export interface PublishOptions extends Pick<AssetContext, "scenes" | "i18n"> {
+  readonly effects?: {
+    readonly selected: ReadonlyMap<string, CompiledEffect>;
+    readonly omitted: ReadonlySet<string>;
+  };
   readonly hashNames: boolean;
   /** A configured 2D variant omits the model importer's source assets. */
   readonly graphics3D?: boolean;
@@ -687,6 +692,7 @@ function createAssetsService(): AssetsServiceShape {
         hashNames,
         graphics3D,
         animation,
+        effects,
         scenes,
         wasm = new Map(),
         compiled: batchCompiled,
@@ -726,6 +732,7 @@ function createAssetsService(): AssetsServiceShape {
           ? await diskMotions(project, new Map(all.map(({ path, file }) => [path, file])))
           : undefined;
       const pending: PendingFile[] = [];
+      const modelUsers = effects && effectModels(effects.selected.values());
       for (const subpackage of [null, ...Object.keys(project.config.subpackages)]) {
         const assets = all.filter((asset) => subpackageOf(project, asset.path) === subpackage);
         const onlyScenes = project.config.subpackages[subpackage ?? ""]?.assets.length === 0;
@@ -735,11 +742,14 @@ function createAssetsService(): AssetsServiceShape {
           );
         }
         const combined = await combineAll(
-          runtimeAssets(assets, {
-            ...(graphics3D !== undefined && { graphics3D }),
-            ...(animation !== undefined && { animation }),
-            ...(generation && { models: generation }),
-          }),
+          runtimeAssets(
+            effects ? assets.filter(({ path }) => !effects.omitted.has(path)) : assets,
+            {
+              ...(graphics3D !== undefined && { graphics3D }),
+              ...(animation !== undefined && { animation }),
+              ...(generation && { models: generation }),
+            },
+          ),
           subpackage,
           { project, target, ...(scenes !== undefined && { scenes }) },
           compiledPayloads,
@@ -818,8 +828,10 @@ function createAssetsService(): AssetsServiceShape {
           ...(scenes !== undefined && { scenes }),
           ...(i18n !== undefined && { i18n }),
         };
-        const { file, changes: own } =
-          generation?.assets.get(name) ?? (await convert(name, content, context));
+        const converted = generation?.assets.get(name) ?? (await convert(name, content, context));
+        const layers = modelUsers?.get(name);
+        if (layers) await checkEffectModel(name, converted, layers);
+        const { file, changes: own } = converted;
         changes.push(...own);
         for (const part of file.siblings ?? []) {
           await write(

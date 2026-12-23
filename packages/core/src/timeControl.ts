@@ -52,6 +52,16 @@ export class TimeControl {
   /** When time stood still because of `freeze`, during the last second. */
   private frozen: { readonly from: number; readonly to: number }[] = [];
   private ignored = false;
+  private readonly frameParts: number[] = [];
+
+  /** Visit constant-speed intervals of the last playing frame in chronological order.
+   * A freeze consumes real time with zero scaled time. No requests are re-evaluated.
+   */
+  forEachFramePart(visit: (real: number, scaled: number, last: boolean) => void): void {
+    const parts = this.frameParts;
+    for (let i = 0; i < parts.length; i += 2)
+      visit(parts[i]!, parts[i + 1]!, i + 2 === parts.length);
+  }
 
   /** The scale that applies now, 0 to 1. */
   get scale(): number {
@@ -91,6 +101,8 @@ export class TimeControl {
 
   /** @internal Real time passes. Returns how much of it the game gets; a request may end in the middle. */
   advance(realSeconds: number): number {
+    this.frameParts.length = 0;
+    if (this.ignored || realSeconds === 0) this.frameParts.push(realSeconds, realSeconds);
     let left = realSeconds;
     let scaled = 0;
     while (left > 0) {
@@ -99,6 +111,7 @@ export class TimeControl {
       const freeze = freezeLeft > 0 ? Math.min(freezeLeft, this.freezeBudget()) : 0;
       if (freeze > EPSILON) {
         const part = Math.min(left, freeze);
+        if (!this.ignored) this.frameParts.push(part, 0);
         this.frozen.push({ from: this.now, to: this.now + part });
         this.pass(part);
         left -= part;
@@ -110,7 +123,9 @@ export class TimeControl {
         const untilEase = slow.left - slow.easeOut;
         part = Math.min(part, untilEase > EPSILON ? untilEase : Math.min(slow.left, EASE_PART));
       }
-      scaled += part * this.slowest(part / 2);
+      const gameSeconds = part * this.slowest(part / 2);
+      if (!this.ignored) this.frameParts.push(part, gameSeconds);
+      scaled += gameSeconds;
       this.pass(part);
       left -= part;
     }

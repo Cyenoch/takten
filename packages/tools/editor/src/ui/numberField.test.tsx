@@ -22,7 +22,8 @@ beforeAll(async () => {
     `
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AxisField, FieldRow, NumberField, Pair } from ${JSON.stringify(join(uiDir, "index.ts"))};
+import { flushSync } from "react-dom";
+import { AxisField, DraftRevision, FieldRow, NumberField, Pair } from ${JSON.stringify(join(uiDir, "index.ts"))};
 
 const logs = {
   changes: [],
@@ -56,6 +57,7 @@ function makeDrag(label, current, setVal) {
 function Harness() {
   const [mounted, setMounted] = useState(true);
   const [width, setWidth] = useState(100);
+  const [revision, setRevision] = useState(0);
   const [mixed, setMixed] = useState(undefined);
   const [angle, setAngle] = useState(Math.PI / 2);
   const [x, setX] = useState(10);
@@ -65,6 +67,10 @@ function Harness() {
   window.__nf = {
     logs,
     getValues: () => ({ width, mixed, angle, x, y, plain }),
+    receiveWidth: (value) => flushSync(() => {
+      setRevision((n) => n + 1);
+      setWidth(value);
+    }),
     setMounted,
     resetAll: () => {
       logs.changes.length = 0;
@@ -148,6 +154,7 @@ function Harness() {
 
   return (
     <div style={{ width: "320px", padding: "12px" }}>
+      <DraftRevision value={revision}>
       <div id="row-width">
         <FieldRow>
           <NumberField
@@ -167,6 +174,7 @@ function Harness() {
           />
         </FieldRow>
       </div>
+      </DraftRevision>
       <div id="row-mixed">
         <FieldRow>
           <NumberField
@@ -333,7 +341,22 @@ describe("NumberField & AxisField precision scrubbing, expressions, and label re
           return { invalidWhileTyping, valueAfter: input.value };
         })()`);
 
-      // Signed literal -8 from nonzero 100 commits absolute -8 (NOT 92)
+      // A new session revision discards an unfinished field, even while it keeps keyboard focus.
+      const concurrent = await view.evaluate(`(async () => {
+        const input = document.querySelector("#row-width input");
+        input.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "42");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        await new Promise(requestAnimationFrame);
+        window.__nf.receiveWidth(75);
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        input.blur();
+        await new Promise(requestAnimationFrame);
+        return [window.__nf.getValues().width, input.value, window.__nf.logs.changes.length];
+      })()`);
+      expect(concurrent).toEqual([75, "75", 0]);
+
+      // Signed literals commit absolute values.
       const signedAbs = (await typeAndKey("#row-width input", "-8", "Enter")) as {
         invalidWhileTyping: string;
         valueAfter: string;
@@ -431,6 +454,19 @@ describe("NumberField & AxisField precision scrubbing, expressions, and label re
       })()`);
       expect((await view.evaluate(`window.__nf.logs.lockAttempts`)) as number).toBe(0);
       expect((await view.evaluate(`window.__nf.logs.drags.length`)) as number).toBe(0);
+
+      // A remote edit between pointer-down and the first movement invalidates the pressed value.
+      expect(
+        await view.evaluate(`(async () => {
+        const label = document.querySelector("#row-width span");
+        label.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 10, button: 0, clientX: 50, bubbles: true }));
+        window.__nf.receiveWidth(72);
+        label.dispatchEvent(new PointerEvent("pointermove", { pointerId: 10, clientX: 70, bubbles: true }));
+        label.dispatchEvent(new PointerEvent("pointerup", { pointerId: 10, clientX: 70, bubbles: true }));
+        await new Promise(requestAnimationFrame);
+        return [window.__nf.getValues().width, window.__nf.logs.drags.length];
+      })()`),
+      ).toEqual([72, 0]);
 
       // 2. Scrubbing requests pointer lock after threshold, accumulates movementX with Shift/Alt, commits once on release
       await view.evaluate(`(async () => {

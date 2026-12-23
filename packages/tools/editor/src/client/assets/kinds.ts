@@ -1,5 +1,5 @@
 import { isFileKind, type DataRoot, type DataSet } from "@takten/commands";
-import { documentKind, prefabFile, type FieldType, type JsonObject } from "@takten/scene";
+import { documentKind, prefabFile, type FieldType } from "@takten/scene";
 import type { DuplicateRegistrationError } from "@takten/tools-host/plugins";
 import { Effect, type Scope } from "effect";
 import type { ComponentType as ReactComponent } from "react";
@@ -12,7 +12,7 @@ import { t } from "../messages";
 /** The content a new file begins with. */
 export interface Template {
   readonly title: string;
-  readonly document: JsonObject;
+  readonly document: DataRoot;
 }
 
 /** Everything the editor knows about one kind of file of the project. */

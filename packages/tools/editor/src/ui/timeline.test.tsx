@@ -192,7 +192,7 @@ function makeRows(): TimelineRow[] {
 }
 
 function makePointerEvent(
-  type: "pointerdown" | "pointermove" | "pointerup",
+  type: "pointerdown" | "pointermove" | "pointerup" | "lostpointercapture" | "keydown" | "keyup",
   clientX: number,
   clientY: number,
   extra: Record<string, unknown> = {},
@@ -374,12 +374,12 @@ describe("Timeline pinned category geometry & fold-button focus", () => {
 
       const activated: string[] = [];
       const selections: Array<{ keys: readonly TimelineKey[]; how: string }> = [];
-      const dragged: Array<{ op: "move" | "commit"; value?: number }> = [];
+      const dragged: Array<{ op: "move" | "commit" | "bail"; value?: number }> = [];
       const dragHandle: TimelineDrag = {
         move: (seconds) => dragged.push({ op: "move", value: seconds }),
         scale() {},
         commit: () => dragged.push({ op: "commit" }),
-        bail() {},
+        bail: () => dragged.push({ op: "bail" }),
       };
 
       const rows = makeRows();
@@ -409,7 +409,7 @@ describe("Timeline pinned category geometry & fold-button focus", () => {
               onAdd() {},
               onDragKeys: () => dragHandle,
               onDragLength: () => null,
-              onKeyDown() {},
+              onKeyDown: (event) => activated.push(event.key),
             }),
           );
         });
@@ -488,6 +488,33 @@ describe("Timeline pinned category geometry & fold-button focus", () => {
       expect(dragged[0]?.op).toBe("move");
       expect(dragged[0]?.value).toBeCloseTo(0.1, 6);
       expect(dragged[1]).toEqual({ op: "commit" });
+
+      for (const cancel of ["lostpointercapture", "Escape"]) {
+        dragged.length = 0;
+        await act(async () => {
+          const x = gridBox.left + key500X,
+            y = gridBox.top + 13;
+          grid.dispatchEvent(makePointerEvent("pointerdown", x, y));
+          grid.dispatchEvent(makePointerEvent("pointermove", x + dragDeltaPx, y));
+          app.dispatchEvent(makePointerEvent("keydown", x, y, { key: "d", metaKey: true }));
+          if (cancel === "Escape") {
+            grid.dispatchEvent(makePointerEvent("keydown", x, y, { key: "Escape" }));
+          } else grid.dispatchEvent(makePointerEvent("lostpointercapture", x, y));
+          grid.dispatchEvent(makePointerEvent("pointerup", x + dragDeltaPx, y));
+        });
+        expect(activated).not.toContain("d");
+        expect(dragged.map((event) => event.op)).toEqual(["move", "bail"]);
+      }
+
+      // Releasing a modifier during a key repeat must leave Escape able to cancel the edit.
+      dragged.length = 0;
+      await act(async () => {
+        app.dispatchEvent(makePointerEvent("keydown", 0, 0, { key: "ArrowRight", altKey: true }));
+        app.dispatchEvent(makePointerEvent("keyup", 0, 0, { key: "Shift" }));
+        app.dispatchEvent(makePointerEvent("keydown", 0, 0, { key: "Escape" }));
+        app.dispatchEvent(makePointerEvent("keyup", 0, 0, { key: "ArrowRight" }));
+      });
+      expect(dragged.map((event) => event.op)).toEqual(["move", "bail"]);
 
       // Box selection at scrollTop = 26 covering x=0.2..0.8 and viewport y=10..40 (content y=36..66 -> child-1 + child-2).
       selections.length = 0;

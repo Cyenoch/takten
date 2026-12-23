@@ -39,6 +39,7 @@ const PERF: Record<string, () => Promise<unknown>> = {
   "perf-work": gpuWork,
   "perf-batching": batching,
   "perf-first-use": firstUses,
+  "spatial-perf-vfx": async () => (await import("./vfxPerf")).measureEffects(),
 };
 
 const errors: string[] = [];

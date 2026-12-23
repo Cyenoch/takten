@@ -50,7 +50,8 @@ export { distributeGradientStops, GRADIENT_PRESETS, reverseGradientStops } from 
     `
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ColorInput, CurveInput, GradientInput, TooltipProvider } from ${JSON.stringify(join(uiDir, "index.ts"))};
+import { flushSync } from "react-dom";
+import { ColorInput, CurveInput, DraftRevision, GradientInput, TooltipProvider } from ${JSON.stringify(join(uiDir, "index.ts"))};
 import { clearRecentColors, ColorPicker, getRecentColors, recordRecentColor } from ${JSON.stringify(join(uiDir, "colorPicker.tsx"))};
 
 const logs = {
@@ -70,6 +71,7 @@ const easingName = (name) => name;
 
 function Harness() {
   const [color, setColor] = useState("#ff440080");
+  const [revision, setRevision] = useState(0);
   const [opaqueColor, setOpaqueColor] = useState("#224466");
   const [showStandalone, setShowStandalone] = useState(true);
   const [curve, setCurve] = useState([
@@ -108,6 +110,10 @@ function Harness() {
     logs,
     getState: () => ({ color, opaqueColor, showStandalone, curve, stops, recent: getRecentColors() }),
     setColor,
+    receiveColor: (value) => flushSync(() => {
+      setRevision((current) => current + 1);
+      setColor(value);
+    }),
     setOpaqueColor,
     setShowStandalone,
     setCurve,
@@ -147,6 +153,7 @@ function Harness() {
   return (
     <TooltipProvider>
       <div style={{ width: "300px", padding: "12px", display: "grid", gap: "16px" }}>
+        <DraftRevision value={revision}>
         <div id="color-input-box">
           <ColorInput
             label="Tint"
@@ -159,6 +166,7 @@ function Harness() {
             onDrag={makeColorDrag}
           />
         </div>
+        </DraftRevision>
         <div id="opaque-picker">
           <ColorPicker
             key={"opaque-" + pickerKey}
@@ -641,6 +649,7 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
         slider.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, width: 200, height: 140, right: 200, bottom: 140 });
         slider.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, button: 0, clientX: 20, clientY: 70, bubbles: true }));
         slider.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientX: 60, clientY: 70, bubbles: true }));
+        slider.dispatchEvent(new KeyboardEvent("keyup", { key: "Shift", bubbles: true }));
         slider.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientX: 100, clientY: 70, bubbles: true }));
         slider.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientX: 150, clientY: 70, bubbles: true }));
         window.__midDragRecentCount = window.__rw.getState().recent.length;
@@ -660,6 +669,22 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
       expect(await view.evaluate(`window.__rw.getState().color`)).toBe(committedAfterDrag);
       expect(await view.evaluate(`window.__rw.getState().recent.length`)).toBe(1);
       expect(await view.evaluate(`window.__rw.logs.colorDrags[1]?.outcome`)).toBe("bail");
+
+      for (const cancel of ["Escape", "lostpointercapture"]) {
+        await view.evaluate(`(() => {
+          const slider = document.querySelector('#standalone-picker [role="slider"][aria-label="Accent"]');
+          const pointer = { pointerId: 3, button: 0, clientX: 75, clientY: 20, bubbles: true };
+          slider.dispatchEvent(new PointerEvent("pointerdown", pointer));
+          slider.dispatchEvent("${cancel}" === "Escape"
+            ? new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+            : new PointerEvent("lostpointercapture", pointer));
+          slider.dispatchEvent(new PointerEvent("pointermove", pointer));
+          slider.dispatchEvent(new PointerEvent("pointerup", pointer));
+        })()`);
+        expect(await view.evaluate(`window.__rw.logs.colorDrags.at(-1).outcome`)).toBe("bail");
+        expect(await view.evaluate(`window.__rw.getState().color`)).toBe(committedAfterDrag);
+        expect(await view.evaluate(`window.__rw.getState().recent.length`)).toBe(1);
+      }
 
       // 5c. ColorInput Popover: Escape on dirty Hex and RGB drafts keeps popover open past the 120ms transition,
       //     reopening after an external color change refreshes Old swatch, and closing aborts pending EyeDropper!
@@ -702,6 +727,27 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
         })()`),
       ).toEqual({ open: true, ending: false, value: "#12ab3480" });
 
+      const replaceDuringInput = (label: string, draft: string, incoming: string, enter: boolean) =>
+        view.evaluate(`(async () => {
+          const input = document.querySelector('[role="dialog"] input[aria-label="Tint ${label}"]');
+          const count = window.__rw.logs.colorChanges.length;
+          input.focus();
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "${draft}");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          await new Promise(requestAnimationFrame);
+          window.__rw.receiveColor("${incoming}");
+          const focused = document.activeElement === input;
+          if (${enter}) input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+          input.blur();
+          await new Promise(requestAnimationFrame);
+          return [focused, window.__rw.getState().color, window.__rw.logs.colorChanges.length - count];
+        })()`);
+      expect(await replaceDuringInput("hex value", "#33445580", "#12bb6680", true)).toEqual([
+        true,
+        "#12bb6680",
+        0,
+      ]);
+
       // First Escape in RGB mode also reverts draft and keeps popover open past 120ms transition
       await view.evaluate(`(() => {
         const btn = [...document.querySelectorAll('[role="dialog"] [role="group"][aria-label="Tint format"] button')]
@@ -731,6 +777,12 @@ describe("Browser interaction: ColorPicker, ColorInput, CurveInput, and Gradient
           };
         })()`),
       ).toEqual({ open: true, ending: false, value: "18" });
+
+      expect(await replaceDuringInput("R", "35", "#12ab3480", false)).toEqual([
+        true,
+        "#12ab3480",
+        0,
+      ]);
 
       // Pending EyeDropper inside ColorInput popover is aborted and ignored when popover closes (even during 120ms exit anim)
       await view.evaluate(`(() => {

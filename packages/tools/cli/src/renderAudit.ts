@@ -4,6 +4,7 @@ import {
   AssetsServiceKey,
   BuildServiceKey,
   bundleCode,
+  bundledPreloads,
   capturedCameras,
   type DisplayedFrame,
   PlayedGame,
@@ -411,6 +412,10 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
       }),
     catch: (cause) => cause,
   });
+  const playedByCode = yield* Effect.tryPromise({
+    try: () => bundledPreloads(project, documents, bundle.files),
+    catch: (cause) => cause,
+  });
   const { game, mainTableData, codeLoaders } = yield* Effect.tryPromise({
     try: () => importCode<LoadedGameEntry>(bundle.entry),
     catch: (cause) => cause,
@@ -455,7 +460,7 @@ export const auditRender = Effect.fn("Cli.auditRender")(function* (
         names: documents.names,
         startScene: selection,
         asked: options.scene !== undefined,
-        playedByCode: documents.playedByCode,
+        playedByCode,
         ...(Object.keys(scenePackages).length > 0 ? { scenesInSubpackages: scenePackages } : {}),
         ...(mainTableData !== undefined ? { tablesData: mainTableData } : {}),
         loadAllScenes: true,

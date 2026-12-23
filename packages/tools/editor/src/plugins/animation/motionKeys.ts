@@ -9,19 +9,10 @@ import {
   type MotionTransform,
 } from "@takten/animation/motion";
 import type { TimelineKey } from "../../ui/timeline";
+import { groupedKeys } from "../../ui/timelineDraw";
 
 export function channel(track: Pick<MotionTrack, "target" | "path">) {
   return track.target + ":" + track.path;
-}
-
-export function groupedKeys(keys: readonly TimelineKey[]) {
-  const rows = new Map<string, Set<number>>();
-  for (const { row, time } of keys) {
-    let times = rows.get(row);
-    if (!times) rows.set(row, (times = new Set()));
-    times.add(time);
-  }
-  return rows;
 }
 
 export function selectedKeys(clip: MotionClip, keys: readonly TimelineKey[]) {

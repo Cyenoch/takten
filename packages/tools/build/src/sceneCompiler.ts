@@ -1,13 +1,22 @@
 import type { AnimationEventDef } from "@takten/animation";
-import { animationKinds } from "@takten/animation/authoring";
+import { animationKinds, vfxKind } from "@takten/animation/authoring";
 import {
   compileAnimations,
   skinSetConflicts,
   validateModelDrivers,
 } from "@takten/animation/documents";
 import type { MotionDocument } from "@takten/animation/motion";
+import type { ParticleEffectsInput } from "@takten/particles";
+import { particleKind, particleKindFor } from "@takten/particles/authoring";
+import { curveKind, gradientKind } from "@takten/tween/authoring";
 import { fixedOccurrences3D, type FixedOccurrence3D } from "@takten/physics3d/authoring";
-import { findDataKind, parseData, type DataAsset, type DataKind } from "@takten/commands";
+import {
+  findDataKind,
+  parseData,
+  type DataAsset,
+  type DataKind,
+  type DataRoot,
+} from "@takten/commands";
 import {
   buildScene,
   DocumentError,
@@ -30,9 +39,11 @@ import {
 import type { PreparedModels } from "./assets";
 import { runContentHash } from "./content";
 import { validatePhysicsTracks } from "./physicsTracks";
+import { compileVisualEffects, type CompiledEffect } from "./visualEffects";
 
 /** What the build uses of `src/authoring.ts`. */
 export interface Authoring {
+  readonly particleEffects?: ParticleEffectsInput;
   readonly navigation3D?: readonly import("@takten/navigation/spatial/map").MapRecipe3D[];
   readonly registry: ComponentRegistry;
   readonly dataKinds?: readonly DataKind[];
@@ -59,6 +70,7 @@ export interface NamedByData {
 }
 
 export interface CompiledDocuments {
+  readonly effects: ReadonlyMap<string, CompiledEffect>;
   readonly navigation3D?: Readonly<
     Record<string, import("@takten/navigation/spatial/map").NavigationAsset3D>
   >;
@@ -86,7 +98,7 @@ export interface CompiledDocuments {
 async function checkData(
   kinds: readonly DataKind[],
   { folder, paths, readText }: TextFiles,
-  motions?: Map<string, MotionDocument>,
+  parsed: Map<string, DataRoot>,
 ): Promise<NamedByData[]> {
   const issues: DocumentIssue[] = [];
   const named: NamedByData[] = [];
@@ -95,7 +107,13 @@ async function checkData(
     if (!kind) continue;
     try {
       const data = parseData(kind, await readText(path), folder + path);
-      if (kind.suffix === ".motion3d.json") motions?.set(folder + path, data as MotionDocument);
+      if (
+        kind.suffix === ".motion3d.json" ||
+        kind.suffix === vfxKind.suffix ||
+        kind.suffix === particleKind.suffix
+      ) {
+        parsed.set(folder + path, data);
+      }
       for (const { path: keys, asset, key, projectFile } of kind.assets?.(data) ?? []) {
         // A key is for when that file is used too, e.g. how long to fade from that clip.
         if (asset !== "" && !key) {
@@ -156,7 +174,13 @@ export function compileSceneData(
 
 /** Runs in a bundle together with the project's `src/authoring.ts`, so both use one copy of the engine. */
 export async function compileDocuments(
-  { registry, dataKinds = [], animationEvents: events = [], navigation3D: recipes = [] }: Authoring,
+  {
+    registry,
+    dataKinds = [],
+    animationEvents: events = [],
+    navigation3D: recipes = [],
+    particleEffects,
+  }: Authoring,
   /** Every JSON and CSV file of the project. */
   project: TextFiles,
   assets: TextFiles,
@@ -165,23 +189,33 @@ export async function compileDocuments(
     motions: ReadonlyMap<string, MotionDocument>,
     references: readonly NamedByData[],
     scenes: CompiledDocuments["data"],
+    effects: CompiledDocuments["effects"],
   ) => Promise<PreparedModels>,
 ): Promise<CompiledDocuments> {
   const scenes = project.paths.filter((path) => documentKind(path) !== null);
   const schema = { registry, events };
   // Clips need no kind in the project to be compiled, only to be edited.
-  const others = animationKinds(schema).filter(
-    ({ suffix }) => !dataKinds.some((kind) => kind.suffix === suffix),
-  );
-  const motions = new Map<string, MotionDocument>();
+  const builtins = [...animationKinds(schema)];
+  if (assets.paths.some((path) => path.endsWith(vfxKind.suffix))) {
+    builtins.push(particleKindFor(particleEffects), curveKind, gradientKind);
+  }
+  const others = builtins.filter(({ suffix }) => !dataKinds.some((kind) => kind.suffix === suffix));
+  const parsed = new Map<string, DataRoot>();
   const [{ documents }, named, more] = await allValid([
     { folder: project.folder, run: () => loadDocuments(project, registry, scenes) },
-    { folder: project.folder, run: () => checkData(dataKinds, project, motions) },
-    { folder: "", run: () => checkData(others, assets) },
+    { folder: project.folder, run: () => checkData(dataKinds, project, parsed) },
+    { folder: "", run: () => checkData(others, assets, parsed) },
   ]);
-  const namedByData = [...named, ...more];
+  const motions = new Map<string, MotionDocument>();
+  for (const [file, data] of parsed) {
+    if (file.endsWith(".motion3d.json")) motions.set(file, data as MotionDocument);
+  }
+  const { effects, namedByData } = compileVisualEffects(assets, parsed, particleEffects, [
+    ...named,
+    ...more,
+  ]);
   const sceneData = compileSceneData(documents, registry);
-  const models = await prepareModels(motions, namedByData, sceneData.data);
+  const models = await prepareModels(motions, namedByData, sceneData.data, effects);
   const curves = new Map(
     [...models.assets].flatMap(([path, { file }]) =>
       file.modelAnimation ? [[path, file.modelAnimation] as const] : [],
@@ -212,6 +246,7 @@ export async function compileDocuments(
   const catalog = registry.geometry3D;
   return {
     ...sceneData,
+    effects,
     ...(navigation3D && { navigation3D }),
     ...(fixed.size && { fixedOccurrences3D: fixed }),
     models,

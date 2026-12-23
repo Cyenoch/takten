@@ -8,6 +8,7 @@ import { assets, assetsCommands } from "./messages/assets";
 import { console } from "./messages/console";
 import { NOTICE_COPY } from "./messages/notices";
 import { particles, particlesCommands } from "./messages/particles";
+import { vfx } from "./messages/vfx";
 import { paths, pathsCommands } from "./messages/paths";
 import { performance } from "./messages/performance";
 import { play, playCommands } from "./messages/play";
@@ -505,6 +506,7 @@ export const t = {
     ...animationCommands,
     ...assetsCommands,
     ...particlesCommands,
+    "vfx.edit": vfx.edit,
     ...pathsCommands,
     ...playCommands,
     ...tilemapCommands,

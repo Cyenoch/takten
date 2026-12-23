@@ -2,7 +2,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
 import { Worker } from "node:worker_threads";
+import { VisualEffects } from "@takten/animation/vfx";
 import type { AnyAppBuilder, AnyPlugin, Capabilities } from "@takten/core";
+import type { configuredParticles } from "@takten/particles";
+import { particleRecipeEntries } from "@takten/particles/authoring";
 import { Physics3D } from "@takten/physics3d";
 import { Render } from "@takten/render";
 import { Platform, type PlatformApi } from "@takten/platform";
@@ -32,6 +35,12 @@ export interface Seen {
   readonly geometry3D?: Capabilities["geometry3D"];
   readonly transform3D?: true;
   readonly animation?: true;
+  readonly includedEffects?: readonly string[];
+  readonly visualEffects?: { readonly files: boolean; readonly spatial: boolean };
+  readonly particles?: {
+    readonly files: boolean;
+    readonly recipes: readonly (readonly [string, string])[];
+  };
   /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
   readonly graphics3D?: boolean;
   readonly entry?: {
@@ -181,11 +190,22 @@ async function configure(): Promise<void> {
   try {
     const code = (await import(bundle)) as {
       readonly game: GameModule;
+      readonly configuredParticles: typeof configuredParticles;
       readonly start: GameStart;
       readonly seen: Seen;
       readonly defaultPlugins: readonly AnyPlugin[];
     };
     ({ seen } = code);
+    const { includedEffects } = code.game;
+    if (includedEffects !== undefined) {
+      if (
+        !Array.isArray(includedEffects) ||
+        !includedEffects.every((path) => typeof path === "string")
+      ) {
+        throw new Error("[game] includedEffects must be an array of .vfx.json paths");
+      }
+      seen = { ...seen, includedEffects };
+    }
     if (typeof code.game.configure !== "function") {
       throw new Error("[game] the entry module of the project does not export `configure`");
     }
@@ -211,7 +231,7 @@ async function configure(): Promise<void> {
       return;
     }
     const builder = exit.value;
-    if (builder.has("physics3d") || builder.has("graphics3D")) {
+    if (builder.has("physics3d") || builder.has("graphics3D") || builder.has("visualEffects")) {
       // Resolve pending providers before inspecting either service. Their Layers remain unopened.
       const error = builder.checkCapabilities();
       if (error) throw error;
@@ -219,6 +239,30 @@ async function configure(): Promise<void> {
     const geometry3D = builder.serviceCapabilities(Physics3D)?.geometry3D;
     if (geometry3D) seen = { ...seen, geometry3D };
     if (builder.has("animation")) seen = { ...seen, animation: true };
+    if (builder.has("visualEffects")) {
+      const extra = builder.serviceCapabilities(VisualEffects)?.extra;
+      const spatial = !!(extra?.["spatial"] && builder.options.presentationEntities);
+      seen = { ...seen, visualEffects: { spatial, files: !!extra?.["files"] } };
+      const backend = builder.serviceBackend(Render);
+      const drawsParticles =
+        backend === "pixi" || backend === "native"
+          ? builder.has(`render-${backend}.particles`)
+          : backend && backend !== "headless";
+      // The options live in the configured bundle's own plugin registry.
+      const particles = code.configuredParticles(builder);
+      if (particles && drawsParticles) {
+        const recipes = new Map<string, string>();
+        for (const [name, def] of particleRecipeEntries(particles.effects ?? [])) {
+          if (!name?.trim()) throw new Error("[particles] expected a named recipe");
+          const key = JSON.stringify(def);
+          if (recipes.has(name) && recipes.get(name) !== key) {
+            throw new Error(`[particles] conflicting definitions for "${name}"`);
+          }
+          recipes.set(name, key);
+        }
+        seen = { ...seen, particles: { files: !!particles.platform, recipes: [...recipes] } };
+      }
+    }
     if (builder.has("transform3D")) seen = { ...seen, transform3D: true };
     if (builder.has("graphics3D")) {
       // This runner only configures client targets. Headless inspection and servers skip packaging.

@@ -1,7 +1,14 @@
 import { Input as Base } from "@base-ui/react/input";
 import * as stylex from "@stylexjs/stylex";
 import type { StyleXStyles } from "@stylexjs/stylex";
-import { useState, type ComponentProps, type KeyboardEvent, type RefCallback } from "react";
+import {
+  createContext,
+  useContext,
+  useState,
+  type ComponentProps,
+  type KeyboardEvent,
+  type RefCallback,
+} from "react";
 
 import { IconButton } from "./button";
 import { isComposing } from "./formValidation";
@@ -103,25 +110,31 @@ export function SearchInput({
   );
 }
 
+/** A revision change invalidates unfinished field edits without moving keyboard focus. */
+export const DraftRevision = createContext<number | undefined>(undefined);
+
 /** Text that counts as one change: when the focus leaves it, or with Enter. Escape takes it back. */
 export function useDraft(shown: string, commit: (text: string) => void) {
-  const [text, setText] = useState<string | null>(null);
+  const revision = useContext(DraftRevision);
+  const [draft, setDraft] = useState<{ text: string; revision: number | undefined } | null>(null);
+  const text = draft && draft.revision === revision ? draft.text : null;
+  const discard = () => setDraft(null);
   const finish = () => {
     if (text !== null && text !== shown) commit(text);
-    setText(null);
+    discard();
   };
   return {
     /** The text that was not committed yet. */
     text,
-    discard: () => setText(null),
+    discard,
     input: {
       value: text ?? shown,
-      onChange: setText,
+      onChange: (text: string) => setDraft({ text, revision }),
       onBlur: finish,
       onKeyDown(event: KeyboardEvent<HTMLElement>) {
         if (isComposing(event)) return;
         if (event.key === "Enter") finish();
-        else if (event.key === "Escape") setText(null);
+        else if (event.key === "Escape") discard();
       },
     },
   };

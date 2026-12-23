@@ -13,6 +13,8 @@ import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { defineComponent, u32 } from "@takten/ecs";
+import { loadAuthoring } from "@takten/build";
+import { loadProject } from "@takten/tools-host";
 import type { DataKind, DataObject } from "@takten/commands";
 import { ComponentRegistry } from "@takten/scene";
 
@@ -312,16 +314,93 @@ const setBlend = (asset: string, value?: number): SessionRequest => ({
 });
 const BLOB = "assets/blob.png";
 
-async function openWith(files: Readonly<Record<string, string>>): Promise<void> {
+async function openWith(
+  files: Readonly<Record<string, string>>,
+  formats: readonly DataKind[] = authoring.dataKinds,
+): Promise<void> {
   for (const [file, text] of Object.entries(files)) await Bun.write(at(file), text);
   hub.dispose();
   const project = { root, assetsDir: at("assets") };
-  documents = await ProjectDocuments.open(project, authoring, () => undefined);
+  documents = await ProjectDocuments.open(
+    project,
+    { registry, dataKinds: formats },
+    () => undefined,
+  );
   hub = new SessionHub(documents, (error) => {
     if (!String(error).includes("read-only")) throw error;
   });
   send = connect();
 }
+
+test("a VFX folder rename follows file sources and undo preserves recipe identities", async () => {
+  await Bun.write(at("takten.json"), '{"name":"vfx"}');
+  await Bun.write(at("src/main.ts"), "export const inputs = [];");
+  await Bun.write(
+    at("src/authoring.ts"),
+    `
+    import { ComponentRegistry } from "@takten/scene";
+    import { animationKinds } from "@takten/animation/authoring";
+    export const registry = new ComponentRegistry();
+    import { particleKind } from "@takten/particles/authoring";
+    export const particleEffects = { "fx/dust": { max: 1, lifetime: 1 } };
+    export const dataKinds = [...animationKinds({ registry, events: [] }), particleKind];
+  `,
+  );
+  const { dataKinds } = await loadAuthoring(await loadProject(root));
+  const layer = (id: string, source: DataObject) => ({ id, source, start: 0, duration: 1 });
+  const planar = "assets/landing.vfx.json";
+  const spatial = "assets/bloom.vfx.json";
+  const documentsAt = (folder: string): Record<string, DataObject> => ({
+    [`assets/${folder}/chips.particle.json`]: {
+      max: 1,
+      lifetime: 1,
+      onDeath: { effect: "fx/dust", count: 1 },
+    },
+    [planar]: {
+      formatVersion: 1,
+      space: "planar",
+      layers: [
+        layer("dust", { recipe: "fx/dust" }),
+        layer("chips", { particle: folder + "/chips.particle.json" }),
+      ],
+    },
+    [spatial]: {
+      formatVersion: 1,
+      space: "spatial",
+      layers: [
+        layer("petal", {
+          model: folder + "/petal.glb",
+          slot: "leaf",
+          texture: folder + "/leaf.png",
+        }),
+        layer("halo", { plane: folder + "/leaf.png" }),
+        layer("light", { billboard: folder + "/leaf.png" }),
+      ],
+    },
+  });
+  await openWith(
+    {
+      "assets/fx/petal.glb": "",
+      "assets/fx/leaf.png": "",
+      ...Object.fromEntries(
+        Object.entries(documentsAt("fx")).map(([file, data]) => [file, JSON.stringify(data)]),
+      ),
+    },
+    dataKinds,
+  );
+  const verify = (folder: string) => {
+    for (const [file, expected] of Object.entries(documentsAt(folder))) {
+      expect(documents.session.data.get(file)).toEqual(expected);
+      expect(JSON.parse(read(file)!)).toEqual(expected);
+    }
+  };
+  expect(await send(rename("assets/fx", "assets/moved"))).toBeNull();
+  verify("moved");
+  expect(await send({ type: "undo" })).toBeNull();
+  verify("fx");
+  expect(await send({ type: "redo" })).toBeNull();
+  verify("moved");
+});
 
 test("undoing and redoing the rename of a folder changes nothing about files that did not move with it", async () => {
   await openWith({

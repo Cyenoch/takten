@@ -1,3 +1,5 @@
+import { VisualEffects, visualEffectsPlugin, type VfxDoc } from "@takten/animation/vfx";
+import { spatialEffects } from "@takten/animation/vfx/spatial";
 import { Camera2D, Camera3D } from "@takten/camera";
 import { authoring as cameras } from "@takten/camera/authoring";
 import { startLoop } from "@takten/core";
@@ -20,6 +22,7 @@ import { Effect } from "effect";
 import { check, close, shots } from "./report";
 import { BACKEND, makeApp, type Scene } from "./scene";
 import { GpuWorkCounter } from "./gpuWork";
+import { imageAt } from "./images";
 
 async function roundTrip() {
   const s = await makeApp(128, 64, { graphics3D: true });
@@ -597,9 +600,9 @@ async function repeatedProps() {
   }
 }
 
-async function modelSlots() {
+function propPlatform() {
   const vertices = new Float32Array([
-    -0.8, -0.8, 0, 0.8, -0.8, 0, 0, 0.8, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
+    -0.8, -0.8, 0, 0.8, -0.8, 0, 0, 0.8, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0.5, 1,
   ]);
   const descriptor = {
     version: 1,
@@ -621,7 +624,7 @@ async function modelSlots() {
         { name: "Moving", mesh: 1 },
       ],
       meshes: [
-        { primitives: [{ attributes: { POSITION: 0 }, material: 0 }] },
+        { primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 2 }, material: 0 }] },
         {
           weights: [5],
           primitives: [{ attributes: { POSITION: 0 }, material: 0, targets: [{ POSITION: 1 }] }],
@@ -653,17 +656,22 @@ async function modelSlots() {
           min: [-1, 0, 0],
           max: [-1, 0, 0],
         },
+        { componentType: 5126, type: "VEC2", count: 3, bufferView: 0, byteOffset: 72 },
       ],
       bufferViews: [{ buffer: 0, byteLength: vertices.byteLength }],
       buffers: [{ uri: "0.bin", byteLength: vertices.byteLength }],
     },
   };
+  return {
+    fetchText: () => Effect.succeed(JSON.stringify(descriptor)),
+    fetchBytes: () => Effect.succeed(new Uint8Array(vertices.buffer)),
+  };
+}
+
+async function modelSlots() {
   const s = await makeApp(128, 64, {
     graphics3D: true,
-    platform: {
-      fetchText: () => Effect.succeed(JSON.stringify(descriptor)),
-      fetchBytes: () => Effect.succeed(new Uint8Array(vertices.buffer)),
-    },
+    platform: propPlatform(),
   });
   const { world, assets } = s;
   try {
@@ -721,7 +729,363 @@ async function modelSlots() {
   }
 }
 
+async function spatialEffectsScene() {
+  const petal = {
+    model: "prop.glb",
+    slot: "Shell",
+    texture: "ramp.png",
+    alphaMode: "mask",
+  } as const;
+  const doc: VfxDoc = {
+    formatVersion: 1,
+    space: "spatial",
+    layers: [
+      {
+        id: "petal",
+        start: 0,
+        duration: 2,
+        source: petal,
+        keys: {
+          y: { 0: 1.15 },
+          tint: { 0: "#ffff00" },
+          cutoff: { 0: 0.25, 1: 0.75 },
+          yaw: { 0: 0, 1: 0.4 },
+        },
+      },
+      {
+        id: "red",
+        start: 0,
+        duration: 2,
+        source: { plane: "white" },
+        keys: {
+          x: { 0: 1 },
+          z: { 0: 0.5 },
+          scaleX: { 0: 1.6 },
+          tint: { 0: "#ff0000" },
+          opacity: { 0: 0.5, 1: 0 },
+        },
+      },
+      {
+        id: "blue",
+        start: 0,
+        duration: 2,
+        source: { plane: "white" },
+        keys: {
+          x: { 0: 1 },
+          z: { 0: -0.5 },
+          scaleX: { 0: 1.6 },
+          tint: { 0: "#0000ff" },
+          opacity: { 0: 0.5 },
+        },
+      },
+      {
+        id: "green",
+        start: 0,
+        duration: 2,
+        source: { billboard: "white" },
+        keys: { x: { 0: 1 }, scaleX: { 0: 1.6 }, tint: { 0: "#00ff00" }, opacity: { 0: 0.5 } },
+      },
+      {
+        id: "marker",
+        start: 0,
+        duration: 2,
+        source: { billboard: "halves" },
+        keys: { x: { 0: 1 }, y: { 0: -1.2 }, scaleX: { 0: 1.5 }, scaleY: { 0: 0.75 } },
+      },
+      ...[0.7, 0.4].map((radius, index) => ({
+        id: "ring" + index,
+        start: 1.2 + 0.04 * index,
+        duration: 0.5,
+        source: petal,
+        placement: {
+          kind: "ring",
+          count: index ? 4 : 6,
+          radii: [radius, radius],
+          radial: true,
+          stagger: 0.03,
+        } as const,
+        keys: {
+          y: { 0: -0.85 },
+          scale: { 0: 0.12, 0.5: 0.4 },
+          roll: { 0: 0, 0.5: 1 },
+          cutoff: { 0: 0.55, 0.5: 0.1 },
+          tint: { 0: "#ffff00" },
+        },
+      })),
+      {
+        id: "floor",
+        start: 1.2,
+        duration: 0.6,
+        source: { plane: "white" },
+        keys: {
+          y: { 0: -1.25 },
+          pitch: { 0: -Math.PI / 2 },
+          scale: { 0: 1, 0.6: 2.4 },
+          tint: { 0: "#00ffff" },
+          opacity: { 0: 0.5 },
+        },
+      },
+    ],
+  };
+  const s = await makeApp(192, 96, {
+    graphics3D: true,
+    presentationEntities: 16,
+    plugins: [
+      visualEffectsPlugin({
+        spatial: spatialEffects,
+        platform: { fetchText: () => Effect.succeed(JSON.stringify(doc)) },
+      }),
+    ],
+    platform: propPlatform(),
+    images(path) {
+      if (path !== "ramp.png") return imageAt(path);
+      const image = imageAt("white")!;
+      for (let i = 3; i < image.data.length; i += 4) {
+        image.data[i] = (Math.floor(i / 4) % image.width) * 17;
+      }
+      return image;
+    },
+  });
+  const { world, assets, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const camera = (back: boolean, target = false) => {
+      const entity = world.spawn();
+      addTransform3D(world, entity, back ? { z: -4, qy: 1, qw: 0 } : { z: 4 });
+      world.add(entity, Camera3D, {
+        projection: "orthographic",
+        height: 4,
+        viewportX: back ? 0.5 : 0,
+        viewportWidth: target ? 1 : 0.5,
+        order: back ? 1 : 0,
+      });
+      return entity;
+    };
+    const front = camera(false);
+    const rear = camera(true);
+    const prop = world.spawn();
+    addTransform3D(world, prop, { x: -0.5, z: 1, scaleX: 0.35, scaleY: 0.35, scaleZ: 0.35 });
+    world.add(prop, Primitive3D, { kind: "box" });
+    world.add(prop, Surface3D, { kind: "basic" });
+    render.requestFrameDiagnostic();
+    s.frame();
+    const baseline = render.consumeFrameDiagnostic()!.spatial!;
+    const portrait = camera(false, true);
+    world.add(portrait, RenderTarget2D, {
+      texture: targetTexture(assets, "frozen"),
+      width: 96,
+      height: 96,
+      everyFrames: 0,
+    });
+    const handle = assets.asset("vfx", "studio.vfx.json");
+    await Effect.runPromise(assets.whenLoaded([handle]));
+    const fx = s.app.get(VisualEffects);
+    const left = fx.preview(handle, { x: -1, seed: 5 });
+    const right = fx.preview(handle, { x: 1, seed: 5 });
+    const muted = new Set(["blue", "green", "marker"]);
+    left.sample(0);
+    right.sample(0, muted);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const initial = render.consumeFrameDiagnostic()!.spatial!;
+    // One masked batch, three separate planes, two billboards.
+    check(
+      "each live view adds six draws and twelve triangles",
+      baseline.views.every((prior) => {
+        const view = initial.views.find((item) => item.camera === prior.camera)!;
+        return view.draws === prior.draws + 6 && view.triangles === prior.triangles! + 12;
+      }),
+      { baseline, initial },
+    );
+    const first = await s.pixels();
+    shots["spatial-vfx-opposite"] = first.png;
+    const samples = [
+      first.at(48, 48),
+      first.at(144, 48),
+      first.at(36, 48),
+      first.at(156, 48),
+      first.at(39, 77),
+      first.at(135, 77),
+      first.at(24, 21),
+      first.at(72, 21),
+    ];
+    check(
+      "opposite views reverse translucent depth, preserve billboard orientation and occlude only the far side",
+      close(samples, [
+        [188, 137, 99],
+        [99, 137, 188],
+        [255, 255, 255],
+        [137, 165, 207],
+        [255, 0, 0],
+        [255, 0, 0],
+        [255, 255, 0],
+        [255, 255, 0],
+      ]) && !!initial?.instances,
+      { samples, initial },
+    );
+    const reference = first.all();
+    for (const [hidden, visibleX] of [
+      [left, 72],
+      [right, 24],
+    ] as const) {
+      hidden.sample(0, new Set(["petal"]));
+      render.requestFrameDiagnostic();
+      s.frame();
+      const single = render.consumeFrameDiagnostic()?.spatial;
+      const image = (await s.pixels()).all();
+      const agrees = [visibleX, 192 - visibleX].every((center) => {
+        for (let y = 1; y < 39; y++) {
+          const start = (y * 192 + center - 19) * 4;
+          if (
+            !image
+              .subarray(start, start + 38 * 4)
+              .every((value, i) => value === reference[start + i])
+          )
+            return false;
+        }
+        return true;
+      });
+      check(
+        "masked batch agrees with individually drawn petal at x=" + visibleX,
+        single?.instances === 0 && agrees,
+        single,
+      );
+      hidden.sample(0, hidden === right ? muted : undefined);
+    }
+    for (const [other, offset] of [
+      [rear, 0],
+      [front, 96],
+    ] as const) {
+      world.set(other, Camera3D, { active: false });
+      s.frame();
+      const single = (await s.pixels()).all();
+      check(
+        "spatial effect agrees with isolated view at x=" + offset,
+        single.every(
+          (v, i) =>
+            Math.floor(i / 4) % 192 < offset ||
+            Math.floor(i / 4) % 192 >= offset + 96 ||
+            reference[i] === v,
+        ),
+        offset,
+      );
+      world.set(other, Camera3D, { active: true });
+    }
+    world.set(front, Camera3D, { order: 2 });
+    s.frame();
+    const reverse = (await s.pixels()).all();
+    check(
+      "exchanging the two cameras preserves the complete image",
+      reverse.every((v, i) => reference[i] === v),
+      reverse.length,
+    );
+    left.sample(1);
+    s.frame();
+    const changed = await s.pixels();
+    const pixels = [changed.at(24, 21), changed.at(72, 21), changed.at(48, 48), changed.at(88, 48)];
+    check(
+      "independent mask and opacity leave the other petal and blue plane visible",
+      close(pixels, [
+        [0, 0, 0],
+        [255, 255, 0],
+        [0, 188, 137],
+        [188, 0, 0],
+      ]),
+      pixels,
+    );
+    const { spatial } = render;
+    const held = render.targetViews[0]!.view;
+    const live = render.views.find((view) => view.camera === front);
+    if (held.kind !== "3d" || live?.kind !== "3d" || spatial.kind !== "rendered")
+      throw new Error("missing effect views");
+    const old = await spatial.pick(held, 24, 21);
+    const current = await spatial.pick(live, 24, 21);
+    check(
+      "held coverage and the new mask select independently",
+      old.kind === "hit" && old.world === s.app.presentation && current.kind === "miss",
+      [old.kind, current.kind],
+    );
+    left.cancel();
+    const replacement = fx.preview(handle, { x: -1, seed: 5 });
+    replacement.sample(0);
+    s.frame();
+    const stale = await spatial.pick(held, 24, 21);
+    check(
+      "a reused presentation slot cannot inherit a frozen pick",
+      stale.kind === "stale",
+      stale.kind,
+    );
+    replacement.cancel();
+    // Tilt both cameras down 30 degrees to see the horizontal plane and both rings.
+    const sin = Math.sin(Math.PI / 12),
+      cos = Math.cos(Math.PI / 12);
+    world.set(front, Transform3D, { y: 2, z: Math.sqrt(12), qx: -sin, qw: cos });
+    world.set(rear, Transform3D, { y: 2, z: -Math.sqrt(12), qy: cos, qz: sin });
+    right.sample(1.285);
+    const opening = right.costs.filter((layer) => layer.id.startsWith("ring"));
+    right.sample(1.43);
+    const open = right.costs.filter((layer) => layer.id.startsWith("ring"));
+    check(
+      "staggered rings admit three and two petals, then all ten",
+      opening[0]?.admitted === 3 &&
+        opening[1]?.admitted === 2 &&
+        open[0]?.admitted === 6 &&
+        open[1]?.admitted === 4,
+      { opening, open },
+    );
+    s.frame();
+    s.frame();
+    const bloom = await s.pixels();
+    shots["spatial-vfx-bloom"] = bloom.png;
+    const ground = [bloom.at(72, 74), bloom.at(120, 74)];
+    check(
+      "both tilted views see the expanding floor",
+      close(ground, [
+        [0, 188, 188],
+        [0, 188, 188],
+      ]),
+      ground,
+    );
+    const beforeLoss = bloom.all();
+    world.set(front, Camera3D, { order: 0 });
+    s.frame();
+    const swapped = (await s.pixels()).all();
+    check(
+      "camera order preserves the unfolding rings",
+      swapped.every((v, i) => v === beforeLoss[i]),
+      swapped.length,
+    );
+    await s.loseGpu();
+    s.frame();
+    const restored = (await s.pixels()).all();
+    check(
+      "device recovery restores only surviving effect samples and their textures",
+      restored.every((v, i) => v === beforeLoss[i]),
+      restored.length,
+    );
+    right.cancel();
+    world.destroyImmediate(portrait);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const empty = render.consumeFrameDiagnostic()?.spatial;
+    check(
+      "last release retires all effect draws and texture bindings",
+      s.app.presentation.aliveCount === 0 &&
+        empty?.textureBytes === baseline.textureBytes &&
+        empty.views.length === baseline.views.length &&
+        empty.views.every(
+          (view) =>
+            view.draws === baseline.views.find((other) => other.camera === view.camera)?.draws,
+        ),
+      { empty, baseline },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export const SPATIAL_SCENE_SUITES = {
+  "spatial-vfx": spatialEffectsScene,
   "spatial-scene-roundtrip": roundTrip,
   "spatial-scene-surfaces": surfaces,
   "spatial-scene-materials": materialMaps,

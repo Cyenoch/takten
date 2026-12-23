@@ -1094,7 +1094,6 @@ describe("commandDialog domain providers & sub-pages", () => {
           startScene: "scenes/main.scene",
           codeHash: "h",
           assetsFolder: "assets/",
-          playedByCode: [],
           generatedFiles: [],
           viewSize: { width: 800, height: 600 },
           registry,

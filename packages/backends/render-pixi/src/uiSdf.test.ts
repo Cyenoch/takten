@@ -266,6 +266,12 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
             expect(diag.uiTextDraws).toBeGreaterThanOrEqual(1);
             expect(diag.uiTextDraws).toBeLessThanOrEqual(2);
             expect(diag.uiSdfDraws + diag.uiTextDraws).toBe(totalUiDraws);
+            const switches = rec.draws.filter(
+              (draw, i) => i > 0 && rec.draws[i - 1]!.pipe !== draw.pipe,
+            );
+            expect(diag.finish(pr.backend, pr.quality, pr.stats).planar?.materialSwitches).toBe(
+              switches.length,
+            );
             expect(diag.uiStencilMasks).toBe(0);
             expect(diag.uiCanvasGroups).toBe(0);
             // Check no ShapeAtlas textures exist anywhere in UI tree.

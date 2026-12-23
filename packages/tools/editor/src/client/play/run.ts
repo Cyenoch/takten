@@ -1247,7 +1247,7 @@ export class PlayRun {
               startScene: target,
               asked: scene !== undefined,
               names: registry.nameLists,
-              playedByCode: project.playedByCode,
+              playedByCode: input.playedByCode,
               ...(verifiedContent.meta.tables.length > 0 ||
               Object.keys(frozen.mainTables).length > 0
                 ? { tablesData: frozen.mainTables }

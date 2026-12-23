@@ -36,6 +36,70 @@ Clips (`*.clip.json`), state machines (`*.machine.json`), skins (`*.skin.json`) 
 
 Set `capacity` to have more of a component than it has room for by default, e.g. `animationPlugin({ capacity: { JiggleBone2D: 1024 } })`. `IkChain2D`, `JiggleBone2D`, `SkinnedMesh2D` and `PhysicalBone2D` have 512, `RootMotion2D` and `AnimationCapture` 256, players, state machines and one-shots 1024, `AnimationPart` and `Bone2D` 4096. The Arena and every snapshot hold all of it, used or not.
 
+## Layered visual effects
+
+A `.vfx.json` asset describes a short presentation event at a fixed origin. Add `animationKinds({ registry, events })` in project authoring, or register just `vfxKind` from `@takten/animation/authoring`. For named particles, export the same `particleEffects` collection from project authoring that the game supplies to `particlesPlugin`. The [landing fixture](src/vfx/player.test.ts) plays twelve puffs and a separate shard burst.
+
+```json
+{
+  "formatVersion": 1,
+  "space": "planar",
+  "layers": [
+    {
+      "id": "dust",
+      "source": { "recipe": "landing-dust" },
+      "start": 0,
+      "duration": 0.75,
+      "placement": { "kind": "ring", "count": 12, "radii": [130, 75], "radial": true }
+    },
+    {
+      "id": "shards",
+      "source": { "recipe": "landing-shards" },
+      "start": 0,
+      "duration": 0.95,
+      "countScale": 12
+    }
+  ]
+}
+```
+
+```ts
+import { VisualEffects, visualEffectsPlugin } from "@takten/animation/vfx";
+import { Assets } from "@takten/assets";
+import { particlesPlugin } from "@takten/particles";
+
+// Configure after assets and transform. Install the particle renderer for the target.
+builder
+  .use(particlesPlugin({ platform, effects: particleEffects }))
+  .use(visualEffectsPlugin({ platform }));
+
+// In scoped loading code, after loading any optional package that owns the files
+const assets = app.get(Assets);
+const landing = assets.asset("vfx", "landing.vfx.json");
+yield * assets.whenLoaded([landing]);
+
+// From presentation, for example inside app.onceEvent
+const cancel = app.get(VisualEffects).play(landing, {
+  seed: 42,
+  x: 320,
+  y: 180,
+  clock: "scaled",
+  overrides: { dust: { tint: 0xf1e1c9, sizeScale: 1.2 } },
+});
+```
+
+Requesting a registered recipe for the first time connects its dependencies. Waiting on the composition includes textures and death children. A play requires the complete generation. A failed reload keeps the previous generation available. Use a stable event key, step and occurrence to seed simulation-driven presentation. Each direct call plays independently. Call `cancel()` as often as needed. Scene exit, recording jumps and app disposal release all plays. Clearing all particles also cancels delayed planar starts.
+
+The first presentation frame samples time zero. The default real clock continues during a simulation pause. The scaled clock follows game time. Each layer spans `[start, start + duration)` in seconds, including its tail. Particle history uses completed 60 Hz ticks. A ring uses XY game units or XZ meters, with angles in radians. Slot i starts at `start + i * stagger` and uses `phase + 2πi/count` plus signed jitter below π/count. Radial placement turns the local launch direction with each slot. `placementScale` scales the radii. The planar options `zIndex` and per-ID `sizeScale`, `speedScale`, `countScale` and RGB `tint` control the bursts. The two count scales multiply. A file binding uses `{ "particle": "dust.particle.json" }`.
+
+For spatial games, register graphics3D, a spatial renderer and presentation capacity. Pass `spatialEffects` from `@takten/animation/vfx/spatial` as the plugin's `spatial` option. Use a world layer. The [spatial fixture](../../backends/render-pixi/pixels/fixtures/vfx/fx/elimination.vfx.json) combines a masked rigid model, floor plane and camera-facing sparks. Model sources accept a scene and require a material slot for overrides. Animate `keys` with local seconds mapped to numbers, RGB hex strings or timeline keys with easing. `allowedChannels(source)` reports the supported transforms and material fields. Blend enables opacity. A mask and texture enable cutoff. Billboards face each camera.
+
+A composition supports 32 unique layers, 128 placements, 10 seconds through the last copy, 256 keys per track and 2,048 keys total. Each app permits 128 concurrent plays. Planar work is bounded by 16,384 capacity, 65,536 births including children, 262,144 trail points, 1,024 burst occurrences and 10 seconds of prewarm per recipe. Across the composition, prewarm is limited to 16,384 particle steps, summing each recipe’s capacity × placement count × prewarm ticks (30 Hz, rounded up). Use finite recipes and static collision planes. Scene wall queries require historical geometry. Low, medium and high tiers allow 32, 64 and 128 spatial drawables and 16,384, 65,536 and 262,144 triangles respectively, subject to available presentation entities.
+
+In an isolated editor app, use `const handle = yield* effects.prepare(doc, file)` inside `Effect.gen`. Only the latest fully loaded and validated candidate replaces the scratch handle. Call `effects.preview(handle, options)` to sample it. Use `sample(seconds, mutedIds)` before `app.frame(0)`, read `costs` afterwards and call `cancel()` on close. Muting hides output while preserving admission.
+
+A play captures particle definitions, including death children, before its first frame. Later edits affect subsequent plays. Replacing the underlying model retires plays that use the old geometry. Changing quality reallocates spatial copies at their current age. When a ring exceeds capacity, the admitted slots still span the full turn.
+
 ## Clips
 
 A clip is a JSON file. Tests and tools can also write it in TypeScript, with every path, value, event and payload checked:

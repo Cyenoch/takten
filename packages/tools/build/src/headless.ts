@@ -8,7 +8,7 @@ import { Effect } from "effect";
 
 import { looseAssets, type AssetsServiceShape } from "./assets";
 import { bundleLoose, gameEntry, type Bundle } from "./bundle";
-import { hasWebPlatformOverrides, hashCode } from "./codeHash";
+import { codeForRun, hasWebPlatformOverrides } from "./codeHash";
 import type { HeadlessGame, ReadFile, RunResult } from "./runtime/headless";
 import { askedTarget, reproScene } from "./runtime/runHashes";
 import { resolveBuildServices, type BuildServices } from "./services";
@@ -66,7 +66,7 @@ function load(
     const samePath = (path: string) => path;
     const assets = build.files.publish(looseAssets(project, samePath), samePath);
     const code = yield* Effect.tryPromise({
-      try: () => hashCode(project, new Map(), documents.modules),
+      try: () => codeForRun(project, documents, "headless"),
       catch: (cause) => cause,
     });
     const hashes = {
@@ -94,7 +94,7 @@ function load(
           assets,
           samePath,
           (published) => gameEntry(project, "headless", published, run),
-          { files: code.files, modules: documents.modules },
+          { files: code.files, modules: code.modules },
         ),
       catch: (cause) => cause,
     });

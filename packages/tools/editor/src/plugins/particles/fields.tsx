@@ -84,7 +84,7 @@ export function Group({
   children,
 }: {
   readonly title: string;
-  readonly toggle?: { readonly on: boolean; onChange(on: boolean): void };
+  readonly toggle?: { readonly label?: string; readonly on: boolean; onChange(on: boolean): void };
   readonly startsOpen?: boolean;
   readonly children: ReactNode;
 }) {
@@ -99,7 +99,7 @@ export function Group({
           <IconButton
             small
             icon={toggle.on ? "close" : "plus"}
-            label={`${toggle.on ? words.remove : words.add} ${title}`}
+            label={toggle.label ?? `${toggle.on ? words.remove : words.add} ${title}`}
             onClick={() => {
               setOpen(true);
               toggle.onChange(!toggle.on);

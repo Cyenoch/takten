@@ -1705,20 +1705,22 @@ export class EditorService {
   async sendAll(
     label: string,
     commands: readonly CommandCall[],
-    expectedRevision?: string,
+    expectedRevision?: string | Promise<string>,
   ): Promise<boolean> {
     const [only] = commands;
     if (!only) return true;
     if (expectedRevision !== undefined) {
       const json = Schema.decodeUnknownSync(Schema.Json);
-      return this.attempt(
-        this.connection.request({
-          type: "edit",
-          label,
-          expectedRevision,
-          commands: commands.map(({ name, input }) => ({ name, input: json(input) })),
-        }),
-      );
+      const edit = (revision: string) => ({
+        type: "edit" as const,
+        label,
+        expectedRevision: revision,
+        commands: commands.map(({ name, input }) => ({ name, input: json(input) })),
+      });
+      if (typeof expectedRevision === "string")
+        return this.attempt(this.connection.request(edit(expectedRevision)));
+      const work = this.connection.requestOrdered(async () => edit(await expectedRevision));
+      return this.attempt(Promise.all([expectedRevision, work]));
     }
     // A step of one command is named like it; any other label needs a group.
     if (commands.length === 1 && only.name === label) {

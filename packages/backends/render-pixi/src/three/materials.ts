@@ -15,14 +15,12 @@ import type { SpatialDevice } from "./device";
 type Surface = ReadonlyCursor<typeof Surface3D.schema>;
 const sides = { front: FrontSide, back: BackSide, double: DoubleSide };
 
-function createMaterial(data: Surface) {
+function createMaterial(data: Surface, forceSinglePass: boolean) {
   const common = {
-    color: data.color,
     side: sides[data.side],
     transparent: data.alphaMode === "blend",
     depthWrite: data.alphaMode !== "blend",
-    alphaTest: data.alphaMode === "mask" ? data.alphaCutoff : 0,
-    opacity: data.opacity,
+    forceSinglePass,
   };
   if (data.kind === "basic") return new MeshBasicMaterial(common);
   const lit = {
@@ -43,14 +41,18 @@ function createMaterial(data: Surface) {
 export interface SurfaceBinding {
   readonly material: MeshBasicMaterial | MeshStandardMaterial;
   readonly handles: readonly number[];
-  used: boolean;
   view: number;
   ready: boolean;
 }
 
-/** Share identical descriptions. Only texture bindings change, after earlier views have published their targets. */
+interface SurfaceGroup {
+  readonly bindings: SurfaceBinding[];
+  readonly samples: Map<string, SurfaceBinding>;
+}
+
+/** Reuse each material across frames, sharing only equal samples within a frame. */
 export class Surfaces {
-  private readonly entries = new Map<string, SurfaceBinding>();
+  private readonly entries = new Map<string, SurfaceGroup>();
   private view = 0;
 
   constructor(
@@ -58,11 +60,12 @@ export class Surfaces {
     private readonly textureOf: (handle: number) => PixiTexture | undefined,
   ) {}
 
-  surface(data?: Surface): SurfaceBinding {
+  surface(data?: Surface, plane = false): SurfaceBinding {
     if (!data) return this.acquire("default", () => new MeshStandardMaterial(), 0);
+    // A flat quad has only one visible side per camera, even when both sides are enabled.
+    const singlePass = plane && data.side === "double" && data.alphaMode === "blend";
     const key = [
       data.kind,
-      data.color,
       data.texture,
       data.roughness,
       data.metalness,
@@ -74,23 +77,25 @@ export class Surfaces {
       data.clearcoatRoughness,
       data.side,
       data.alphaMode,
-      data.opacity,
-      data.alphaCutoff,
+      singlePass,
     ].join("/");
     return this.acquire(
       key,
-      () => createMaterial(data),
+      () => createMaterial(data, singlePass),
       data.texture,
+      data,
+      data.alphaMode === "mask" ? data.alphaCutoff : 0,
       data.kind === "basic" ? 0 : data.normalMap,
       data.kind === "basic" ? 0 : data.emissiveMap,
     );
   }
 
-  billboard(texture: number): SurfaceBinding {
+  billboard(texture: number, tint?: Surface): SurfaceBinding {
     return this.acquire(
       `billboard/${texture}`,
       () => new MeshBasicMaterial({ transparent: true, depthWrite: false }),
       texture,
+      tint,
     );
   }
 
@@ -98,21 +103,34 @@ export class Surfaces {
     key: string,
     create: () => SurfaceBinding["material"],
     texture: number,
+    tint?: Surface,
+    cutoff = 0,
     normal = 0,
     emissive = 0,
   ) {
-    let entry = this.entries.get(key);
+    let group = this.entries.get(key);
+    if (!group) {
+      group = { bindings: [], samples: new Map() };
+      this.entries.set(key, group);
+    }
+    const { color = 0xffffff, opacity = 1 } = tint ?? {};
+    const sample = `${color}/${opacity}/${cutoff}`;
+    const shared = group.samples.get(sample);
+    if (shared) return shared;
+    let entry = group.bindings[group.samples.size];
     if (!entry) {
       entry = {
         material: create(),
         handles: [texture, normal, emissive],
-        used: true,
         view: -1,
         ready: false,
       };
-      this.entries.set(key, entry);
+      group.bindings.push(entry);
     }
-    entry.used = true;
+    entry.material.color.setHex(color);
+    entry.material.opacity = opacity;
+    entry.material.alphaTest = cutoff;
+    group.samples.set(sample, entry);
     return entry;
   }
 
@@ -148,17 +166,17 @@ export class Surfaces {
   }
 
   endFrame(): void {
-    for (const [key, entry] of this.entries) {
-      if (!entry.used) {
-        entry.material.dispose();
-        this.entries.delete(key);
-      }
-      entry.used = false;
+    for (const [key, { bindings, samples }] of this.entries) {
+      while (bindings.length > samples.size) bindings.pop()!.material.dispose();
+      if (!bindings.length) this.entries.delete(key);
+      samples.clear();
     }
   }
 
   dispose(): void {
-    for (const { material } of this.entries.values()) material.dispose();
+    for (const { bindings } of this.entries.values()) {
+      for (const { material } of bindings) material.dispose();
+    }
     this.entries.clear();
   }
 }

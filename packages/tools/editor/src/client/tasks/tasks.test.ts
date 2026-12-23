@@ -213,7 +213,6 @@ function makeEditorHarness(
     startScene: "scenes/main.scene",
     codeHash: "hash",
     viewSize: { width: 640, height: 360 },
-    playedByCode: [],
     services: options.services ? [...options.services] : [],
     registry: new ComponentRegistry(),
     dataKinds: [],

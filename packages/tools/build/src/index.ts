@@ -163,7 +163,7 @@ export { formatRemote, remoteFolder } from "./remoteFolder";
 export { isRemoteFile, remoteName } from "./runtime/remoteFiles";
 export type { FinishedCode, GeneratedFile } from "./generatedFiles";
 export { hashCode, type HashedCode } from "./codeHash";
-export { playedByCode } from "./references";
+export { bundledPreloads, playedByCode } from "./references";
 export { runContentHash, type RunContent } from "./content";
 export { toolsEffect } from "./engineResolver";
 export {

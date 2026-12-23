@@ -1,7 +1,8 @@
 import * as stylex from "@stylexjs/stylex";
 import {
   useCallback,
-  useEffect,
+  useContext,
+  useLayoutEffect,
   useRef,
   useState,
   type FocusEvent,
@@ -16,7 +17,7 @@ import { evaluateExpression } from "./expression";
 import { FieldLabel } from "./field";
 import { numberArrowSign } from "./formValidation";
 import { useHeldKey } from "./held";
-import { TextInput, useDraft } from "./input";
+import { DraftRevision, TextInput, useDraft } from "./input";
 import { shared } from "./shared";
 import { color, size, space } from "./tokens.stylex";
 
@@ -324,6 +325,8 @@ const typedWidth = (room: Room | null, text: string) =>
   room && Math.ceil(textWidth(text, room.font) + SPARE + room.padding);
 
 export interface NumberProps {
+  /** A provisional document gesture needs an explicit pointer-up to commit. */
+  readonly cancelOnCaptureLoss?: boolean;
   readonly label: string;
   /** Undefined shows the placeholder, e.g. for several values at once. */
   readonly value: number | undefined;
@@ -346,6 +349,7 @@ export interface NumberProps {
 
 /** Its name can be dragged to change it. The input takes calculations, and the arrow keys. */
 function useNumber({
+  cancelOnCaptureLoss = false,
   label,
   value,
   min,
@@ -410,7 +414,9 @@ function useNumber({
     }
   }, []);
 
-  useEffect(() => () => settle(false), [settle]);
+  // Pointer-down captures the starting value before the drag threshold is reached.
+  const revision = useContext(DraftRevision);
+  useLayoutEffect(() => () => settle(false), [revision, settle]);
 
   const down = (event: PointerEvent<HTMLElement>) => {
     if (readOnly || event.button !== 0 || event.detail >= 2 || gestureRef.current.kind !== "idle") {
@@ -432,12 +438,12 @@ function useNumber({
     const onLostCapture = () => {
       const active = gestureRef.current;
       if (active.kind === "idle" || active.gestureId !== gestureId) return;
-      settle(true);
+      settle(!cancelOnCaptureLoss);
     };
     const onWindowBlur = () => {
       const active = gestureRef.current;
       if (active.kind === "idle" || active.gestureId !== gestureId) return;
-      settle(true);
+      settle(!cancelOnCaptureLoss);
     };
 
     // The label has no focus, so Escape and blur are observed on document and window.
@@ -497,10 +503,12 @@ function useNumber({
         lockToken: null,
       };
       gestureRef.current = scrubbing;
-      scrubbing.lockToken = coordinatorFor(gesture.target.ownerDocument).acquire(
-        gesture.target,
-        () => settle(true),
-      );
+      if (!cancelOnCaptureLoss) {
+        scrubbing.lockToken = coordinatorFor(gesture.target.ownerDocument).acquire(
+          gesture.target,
+          () => settle(true),
+        );
+      }
       drag.update(tidy(nextValue));
       return;
     }
@@ -559,7 +567,7 @@ function useNumber({
         held.end("commit");
         input.onBlur();
       },
-      onKeyUp: () => void held.end("commit"),
+      onKeyUp: held.release,
       onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
         if (event.key === "Escape" && held.end("bail")) return event.stopPropagation();
         input.onKeyDown(event);
@@ -570,7 +578,7 @@ function useNumber({
         const from = text === null ? value : (numberIn(text) ?? undefined);
         discard();
         if (from === undefined || !Number.isFinite(from)) return;
-        held.press(value, from, (last) => tidy(last + sign * speed * step));
+        held.press(event.key, value, from, (last) => tidy(last + sign * speed * step));
       },
     },
   };

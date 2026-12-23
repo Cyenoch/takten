@@ -1,3 +1,4 @@
+import { VFX_SUFFIX } from "@takten/animation/vfx";
 import type { App } from "@takten/core";
 import {
   ParticleEmitter,
@@ -8,6 +9,8 @@ import {
 import { Effect, Layer } from "effect";
 
 import { definePlugin, EditCamera, EditorServiceKey, Store, t } from "../../client/api";
+import { vfx } from "../../client/messages/vfx";
+import { VfxView } from "./vfxView";
 import { EffectView } from "./effectView";
 import {
   CURVE_SUFFIX,
@@ -32,6 +35,25 @@ export const particlesPlugin = definePlugin({
       Effect.gen(function* () {
         const editor = yield* EditorServiceKey;
         const owner = "editor-particles";
+        if (editor.project.dataKinds.some((kind) => kind.suffix === VFX_SUFFIX)) {
+          yield* editor.fileKind(
+            {
+              files: VFX_SUFFIX,
+              asset: "vfx",
+              title: vfx.title,
+              icon: ICON,
+              view: ({ file }) => <VfxView key={file} file={file} />,
+              create: {
+                path: editor.assetFileOf("particles/composition"),
+                templates: (["planar", "spatial"] as const).map((space) => ({
+                  title: vfx[space],
+                  document: { formatVersion: 1, space, layers: [] },
+                })),
+              },
+            },
+            owner,
+          );
+        }
         const camera = new EditCamera(sessionStorage, "takten-editor.particles");
         yield* Effect.acquireRelease(
           Effect.sync(() => camera.persist()),
@@ -70,10 +92,13 @@ export const particlesPlugin = definePlugin({
           {
             suffix: EFFECT_SUFFIX,
             valueName,
-            apply(app, path, content) {
+            apply(app, path, content, options) {
+              // Play loads the captured file and its dependencies lazily through the asset registry.
+              if (!options?.forEdit) return;
               replaceInApp(app, path, content as unknown as ParticleEffectDef);
             },
-            remove(app, path) {
+            remove(app, path, options) {
+              if (!options?.forEdit) return;
               const particles = app.tryGet(Particles);
               if (!particles) return;
               const handle = particles.effects.file(path);
@@ -122,8 +147,12 @@ export const particlesPlugin = definePlugin({
           yield* editor.dataFiles(
             {
               suffix,
-              apply: refreshAffected,
-              remove: refreshAffected,
+              apply(app, path, _content, options) {
+                if (options?.forEdit) refreshAffected(app, path);
+              },
+              remove(app, path, options) {
+                if (options?.forEdit) refreshAffected(app, path);
+              },
             },
             owner,
           );

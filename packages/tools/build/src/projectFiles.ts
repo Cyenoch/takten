@@ -2,8 +2,11 @@ import { readdirSync, type Dirent } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
 
+export const isEffectAsset = (file: string) =>
+  /\.(?:vfx|particle|curve|gradient)\.json$/.test(file);
+
 export const isAnimationAsset = (file: string) =>
-  /\.(?:(?:clip|machine|skin|skinset)\.json|voxel|glb)$/i.test(file);
+  isEffectAsset(file) || /\.(?:(?:clip|machine|skin|skinset)\.json|voxel|glb)$/i.test(file);
 
 function skipsDirectory(name: string): boolean {
   return name.startsWith(".") || name === "node_modules" || name === "dist";

@@ -22,6 +22,10 @@ The asset registry owns model sources. Instances own their animation state, and 
 
 ## Cost per frame
 
+The [single-frame diagnostic](../../render/README.md#numbers-and-parts-for-tools) reads WebGL2 or WebGPU counters around each 2D camera's compositor work. A shared batch contributes one draw per submission. `vertices` includes indices, instances and spare zero-area quads. Divide by three only for triangle lists. Held textures report `refreshed: false` and zero new work. The frame total also includes work outside the camera passes, such as inset backgrounds and screen layers.
+
+`materialSwitches` counts transitions in shader identity or effective blend mode between consecutive recorded Pixi draws within a pass. Each pass starts fresh. Texture limits appear separately in `batchBreaks`. The [two-camera check](pixels/particleChecks.ts) compares the counters with the frame totals and reads pixels before and after ribbon cancellation.
+
 The render audit estimates resident target bytes across camera outputs, compositor passes and the spatial device. A held camera still owns its output. Its pass and output share one resource key when it refreshes. The target budget includes directional shadow attachments, each filtered environment cube and the shared source cube with all mip levels. Imported image and bone textures count toward scene texture bytes. A converted input shared by materials counts once as a device target.
 
 A scene of 1280 x 720 in which everything moves, on the tier `high`, in WebKit on an Apple M5 Pro with other programs running. CPU is the time of `app.frame`. GPU is the time of the render passes by their timestamps, without the copies in front of them and without what the browser adds. Every number is the mean of three runs of 300 frames (120 for the GPU), old and new code in turn; "before" is the code before instancing and the single submit. `lampwright` was played for 3,000 steps, the same game to the last state hash, two pairs of runs on WebGL2 and one on WebGPU; its CPU time is the whole frame with the game, and the difference is within the noise.

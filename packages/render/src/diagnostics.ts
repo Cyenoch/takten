@@ -49,6 +49,28 @@ export interface UiFrameDiagnostic {
 export interface RenderFrameDiagnostic {
   /** Named camera textures remain resident between refreshes, even without a pass. */
   readonly outputs?: readonly { readonly targetName: string; readonly targetBytes: number }[];
+  readonly planar?: {
+    /** Live particles across all layers, counted once before camera selection. */
+    readonly particles: number;
+    /** Live quads in meshes rejected by the renderer's whole-mesh visibility test. */
+    readonly culledParticles: number;
+    /** Shader or blend changes within recorded Pixi passes, including screen layers. */
+    readonly materialSwitches: number;
+    readonly views: readonly {
+      readonly camera: number;
+      readonly world: "game" | "presentation";
+      readonly target?: number;
+      readonly refreshed: boolean;
+      /** Backend calls and vertices or indices (including instances) for the camera's compositor passes. */
+      readonly draws: number;
+      readonly vertices: number;
+      /** Shader or blend changes between consecutive Pixi draws within a pass. */
+      readonly materialSwitches: number;
+      /** Projected bounds of live quads in eligible world meshes, independent of batch size. */
+      readonly particlesInView: number;
+      readonly particlesOutsideView: number;
+    }[];
+  };
   /** Spatial draws for this frame and resident scene resources counted once across cameras. */
   readonly spatial?: {
     readonly instances: number;

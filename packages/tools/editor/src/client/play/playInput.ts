@@ -24,6 +24,9 @@ const decodeInput = Schema.decodeUnknownSync(
     revision: Schema.NonEmptyString,
     snapshot: EditorContentSnapshotSchema,
     animations: Schema.Record(Schema.String, Schema.String),
+    playedByCode: Schema.Array(
+      Schema.Struct({ kind: Schema.NonEmptyString, path: Schema.NonEmptyString }),
+    ),
     documents: Schema.Record(Schema.String, Schema.Unknown),
     geometry3D: Schema.optionalKey(capturedGeometry),
     data: Schema.Record(Schema.String, dataRoot),

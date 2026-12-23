@@ -5,6 +5,8 @@ import { ENGINE_ROOT, type Project } from "@takten/tools-host";
 import { bundleCode, gameEntry, type Bundle } from "./bundle";
 import { DOC_STUBS, generatedEntry, generatedModule } from "./engineResolver";
 import { hasCollisionTools } from "./modelSources";
+import { documentsInCode, documentsModule, type GeneratedDocuments } from "./projectTypes";
+import { bundledPreloads } from "./references";
 import {
   generateSubpackagesModule,
   resolveCodeSubpackages,
@@ -100,6 +102,11 @@ export function hasWebPlatformOverrides(project: Project): boolean {
 }
 
 export interface HashedCode {
+  /** Select only references in the target's frozen graph, before any asset manifest is injected. */
+  playedByCode(
+    documents: GeneratedDocuments,
+    platform: "web" | "headless",
+  ): Promise<GeneratedDocuments["playedByCode"]>;
   /**
    * Identifies the code a game runs, so that a replay can say whether it changed: the sources of a
    * headless run, additional sources selected by web overrides and the WASM used by either target.
@@ -194,5 +201,29 @@ export async function hashCode(
     const name = shared === undefined ? key : `web:${key}`;
     extra.push(`${name} ${Bun.SHA256.hash(web.read.get(file)!, "hex")}`);
   }
-  return { hash: digest([...hashes, ...extra]), files: frozen, webWasm: web.wasm };
+  return {
+    hash: digest([...hashes, ...extra]),
+    files: frozen,
+    webWasm: web.wasm,
+    playedByCode: (documents, platform) =>
+      bundledPreloads(project, documents, platform === "headless" ? headless.files : web.files),
+  };
+}
+
+/** Loose runs consume the exact sources and target preloads discovered together above. */
+export async function codeForRun(
+  project: Project,
+  documents: GeneratedDocuments,
+  platform: "web" | "headless",
+) {
+  const code = await hashCode(project, new Map(), documents.modules);
+  const playedByCode = await code.playedByCode(documents, platform);
+  const modules = new Map(documents.modules);
+  if (documents.effects.size) {
+    modules.set(
+      "documents",
+      documentsModule(documentsInCode(project, documents.data), { ...documents, playedByCode }),
+    );
+  }
+  return { hash: code.hash, files: code.files, webWasm: code.webWasm, modules, playedByCode };
 }

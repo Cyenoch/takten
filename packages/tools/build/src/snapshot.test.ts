@@ -337,6 +337,44 @@ test("accepted text, removals and lazy bytes stay private until the scope closes
   expect(await Bun.file(join(root, ".takten/documents.ts")).text()).toBe("original");
 });
 
+test("a composition and its named recipe resolve from the same saved or unsaved revision", async () => {
+  const inputs = (name: string) => ({
+    "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { animationKinds } from "@takten/animation/authoring";
+export const registry = new ComponentRegistry();
+export const dataKinds = animationKinds({ registry });
+export const particleEffects = { ${name}: { max: 1, loop: false, lifetime: 1, textures: ["${name}.png"] } };`,
+    "assets/impact.vfx.json": JSON.stringify({
+      formatVersion: 1,
+      space: "planar",
+      layers: [{ id: "impact", start: 0, duration: 1, source: { recipe: name } }],
+    }),
+  });
+  for (const [file, text] of Object.entries(inputs("saved")))
+    await Bun.write(join(root, file), text);
+  await Bun.write(join(root, "scenes/main.scene"), '{"entities":{}}');
+  for (const name of ["saved", "draft"]) await Bun.write(join(root, "assets", name + ".png"), "");
+  const select = Effect.succeed({
+    source: "session" as const,
+    revision: "r2",
+    files: inputs("draft"),
+    deleted: [],
+  });
+  for (const name of ["draft", "saved"]) {
+    const dependencies = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const view = yield* captureBuildInputs(root, name === "draft" ? select : undefined);
+          const build = yield* view.host.service(BuildServiceKey);
+          const documents = yield* build.generate();
+          return documents.effects.get("impact.vfx.json")?.dependencies;
+        }),
+      ),
+    );
+    expect(dependencies).toEqual(new Set([name + ".png"]));
+  }
+});
+
 test("cancelling a staged build drains its importer and releases only its private files", async () => {
   const entered = Promise.withResolvers<string>();
   const resume = Promise.withResolvers<void>();

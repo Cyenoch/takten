@@ -128,7 +128,9 @@ export function KeyTrack<K extends Key>({
     if (!arrow) return remove(i);
     const [right, up] = arrow as [number, number];
     const by = ARROW * (event.shiftKey ? 10 : event.altKey ? 0.1 : 1);
-    held.press(keys, keys, (last) => withKey(last, i, move(last[i] as K, right * by, up * by)));
+    held.press(event.key, keys, keys, (last) =>
+      withKey(last, i, move(last[i] as K, right * by, up * by)),
+    );
   };
   return (
     <div {...stylex.props(styles.box)}>
@@ -176,7 +178,7 @@ export function KeyTrack<K extends Key>({
             onPointerUp={(event) => release(event, "commit")}
             onPointerCancel={(event) => release(event, "bail")}
             onKeyDown={(event) => keyDown(event, i)}
-            onKeyUp={() => held.end("commit")}
+            onKeyUp={held.release}
             onBlur={() => held.end("commit")}
           />
         ))}

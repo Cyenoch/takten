@@ -4,6 +4,8 @@ import { existsSync, realpathSync } from "node:fs";
 import { join, posix } from "node:path";
 import type { AnimationEventDef } from "@takten/animation";
 import { findDataKind, projectCommands, type Command, type DataKind } from "@takten/commands";
+import { bindParticleRecipes } from "@takten/particles/authoring";
+import type { ParticleEffectsInput } from "@takten/particles";
 import { ComponentRegistry, FieldContractError } from "@takten/scene";
 import {
   changedEngineSources,
@@ -35,6 +37,8 @@ export const authoringFile = (project: Project): string =>
 
 /** What `src/authoring.ts` exports, as the tools use it. */
 export interface LoadedAuthoring {
+  /** The same recipe collection passed to particlesPlugin({ effects }). */
+  readonly particleEffects?: ParticleEffectsInput;
   readonly navigation3D?: readonly import("@takten/navigation/spatial/map").MapRecipe3D[];
   readonly registry: ComponentRegistry;
   /** Formats of files that are edited besides scenes and prefabs, e.g. tile sets. */
@@ -225,7 +229,9 @@ export function editorAuthoringSource(
     `export const navigation3D = ${hasAuthoringFile ? "__authoring.navigation3D ?? " : ""}[];`,
     `export const commands = ${hasAuthoringFile ? "__authoring.commands ?? " : ""}[];`,
     `export const animationEvents = ${hasAuthoringFile ? "__authoring.animationEvents ?? " : ""}[];`,
-    `const authored = [...(${hasAuthoringFile ? "__authoring.dataKinds ?? " : ""}[])];`,
+    'import { bindParticleRecipes } from "@takten/particles/authoring";',
+    `export const particleEffects = ${hasAuthoringFile ? "__authoring.particleEffects" : "undefined"};`,
+    `const authored = bindParticleRecipes(${hasAuthoringFile ? "__authoring.dataKinds ?? " : ""}[], particleEffects);`,
     `export const dataKinds = ${models ? "modelDataKinds(authored, { registry, events: animationEvents })" : "authored"};`,
     ...(hasCollisionTools(project) ? ["dataKinds.push(collisionKind);"] : []),
   ];
@@ -325,13 +331,19 @@ async function readAuthoring(
   let authoredKinds: readonly DataKind[] = [];
   let commands: readonly Command[] = [];
   let animationEvents: readonly AnimationEventDef[] | undefined;
+  let particleEffects: ParticleEffectsInput | undefined;
 
   if (entryBlob !== undefined) {
     const imported = await importCode<{
       readonly __authoring?: Partial<
         Pick<
           LoadedAuthoring,
-          "registry" | "dataKinds" | "commands" | "animationEvents" | "navigation3D"
+          | "registry"
+          | "dataKinds"
+          | "commands"
+          | "animationEvents"
+          | "navigation3D"
+          | "particleEffects"
         >
       >;
       readonly __discovered?: readonly DiscoveredComponentRuntimeEntry[];
@@ -357,6 +369,8 @@ async function readAuthoring(
       authoredKinds = exported.dataKinds ?? [];
       commands = exported.commands ?? [];
       animationEvents = exported.animationEvents;
+      particleEffects = exported.particleEffects;
+      authoredKinds = bindParticleRecipes(authoredKinds, particleEffects);
     } else {
       registry = new ComponentRegistry();
     }
@@ -409,6 +423,7 @@ async function readAuthoring(
     commands: checked,
     ...(navigation3D && { navigation3D }),
     ...(animationEvents && { animationEvents }),
+    ...(particleEffects && { particleEffects }),
     ...made,
   };
 }

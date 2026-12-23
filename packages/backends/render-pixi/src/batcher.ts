@@ -479,9 +479,10 @@ export class EngineBatcherPipe extends BatcherPipe {
   override execute(batch: Batch): void {
     const shader = this.start(batch);
     const diag = activeDiagnostic(this.renderer);
-    diag?.onBatcherExecute(batch, shader);
-    if (this.merging || batch.blendMode !== "normal") this.adaptor.execute(this, batch);
-    else this.executeRuns(batch, diag);
+    if (this.merging || batch.blendMode !== "normal") {
+      diag?.onBatcherExecute(batch, shader);
+      this.adaptor.execute(this, batch);
+    } else this.executeRuns(batch, shader, diag);
   }
 
   private bindTextures(batch: Batch): void {
@@ -533,24 +534,23 @@ export class EngineBatcherPipe extends BatcherPipe {
     (this.renderer as WebGLRenderer).shader.updateUniformGroup(merge);
   }
 
-  private executeRuns(batch: Batch, diag?: DiagnosticSession): void {
+  private executeRuns(batch: Batch, shader: Shader, diag?: DiagnosticSession): void {
     const { elements, start, size } = batch;
     const end = start + size;
     let from = start;
-    let runIndex = 0;
     for (let i = 0; i < elements.length; i++) {
       const element = elements[i] as BatchableElement;
       const next = elements[i + 1];
       const { additive } = effectsOf(element);
       if (next && effectsOf(next).additive === additive) continue;
-      if (runIndex > 0 && diag) diag.onNonOpaqueAdditive(additive);
       const to = next ? next._indexStart : end;
       batch.start = from;
       batch.size = to - from;
       batch.blendMode = additive ? "add" : "normal";
+      // The first run can itself be additive on a transparent target.
+      diag?.onBatcherExecute(batch, shader, from !== start);
       this.adaptor.execute(this, batch);
       from = to;
-      runIndex++;
     }
     batch.start = start;
     batch.size = size;

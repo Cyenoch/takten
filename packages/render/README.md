@@ -83,6 +83,10 @@ Entities whose picture no view shows are not drawn. They come back 32 px before 
 
 `const stop = render.collectStats()` makes `render.stats` count draw calls, vertices, passes, uploads, texture memory, and what was drawn and left out, until `stop()` is called. Without a collector nothing is counted.
 
+For a single frame, call `render.requestFrameDiagnostic()` before drawing and `render.consumeFrameDiagnostic()` afterwards. Pixi reports live particles once in `planar.particles`. A rejected particle mesh adds one to `stats.culled` and its live quad count to `planar.culledParticles`.
+
+Each entry in `planar.views` identifies the camera, its world and any output texture. `particlesInView` and `particlesOutsideView` compare projected quad bounds with that viewport for world meshes accepted by the renderer and camera mask. A quad outside the viewport can still share a submission with a visible neighbor. Ribbons can keep drawing after their last particle dies. Screen layers draw once after the cameras.
+
 `render.drawnParts()` lists what the last frame drew, back to front, with matrix, bounds and a hit test; `drawnPartsOf(entity)` also finds what is out of view. They are worked out when asked.
 
 ## Debug drawing

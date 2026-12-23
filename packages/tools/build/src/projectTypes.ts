@@ -255,6 +255,8 @@ async function writeWfcTypes(
 }
 
 export interface GeneratedDocuments extends CompiledDocuments {
+  /** Composition, particle and curve documents from this exact generation. */
+  readonly effectFiles: ReadonlyMap<string, string>;
   /** Input paths of the registry bundle, for type freshness checks. */
   readonly authoringSources: readonly string[];
   readonly playedByCode: readonly NamedAsset[];

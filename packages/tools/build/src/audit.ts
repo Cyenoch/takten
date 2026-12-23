@@ -74,10 +74,12 @@ const unreferencedAssets: AuditCheck = async ({ project, assets, builds, unusedA
     ...tableFiles,
   ]);
   for (const [file, data] of scenes) texts.set(file, JSON.stringify(data));
+  const included = new Set(builds.flatMap(({ configured }) => configured.includedEffects ?? []));
+  const used = (asset: Asset) => included.has(asset.path) || isReferred(asset, texts);
   const byPath = new Map(assets.map((asset) => [asset.path, asset]));
   const aliasTargets = referredAliasTargets(project, (assetPath) => {
     const src = byPath.get(assetPath);
-    return src !== undefined && isReferred(src, texts);
+    return src !== undefined && used(src);
   });
   const ignorePatterns = (unusedAssetRule?.ignoreUnusedAssets ?? [])
     .map(normalizeIgnorePattern)
@@ -85,7 +87,7 @@ const unreferencedAssets: AuditCheck = async ({ project, assets, builds, unusedA
   const severity = unusedAssetRule?.unusedAssetSeverity ?? "info";
   return assets
     .filter((a) => {
-      if (aliasTargets.has(a.path) || isReferred(a, texts)) return false;
+      if (aliasTargets.has(a.path) || used(a)) return false;
       if (ignorePatterns.length === 0) return true;
       const relFile = problemFile(project, a.file);
       return !matchesAny(ignorePatterns, a.path) && !matchesAny(ignorePatterns, relFile);

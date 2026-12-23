@@ -1,6 +1,6 @@
 import type { EntityId } from "@takten/ecs";
 import { createDataAssets, DataReader, type DataFiles } from "@takten/assets";
-import type { App, Plugin } from "@takten/core";
+import type { AnyAppBuilder, App, Plugin } from "@takten/core";
 import { Render } from "@takten/render";
 
 import { DEFAULT_BUDGETS, ParticleBudget, type ParticleBudgets } from "./budget";
@@ -18,7 +18,7 @@ import { createNamedCurves, Particles, provideParticles, runReplaceEffect } from
 import { whyMissing } from "./missing";
 import { checkedNames, noNames } from "./namedCurves";
 import { PlayEffect, type BurstOptions } from "./playEffect";
-import { createShots } from "./shots";
+import { createShots, type ControlledBurst } from "./shots";
 import { createSimViews, simParticlesSystem, validateSimParticleAttachments } from "./sim";
 import type { ParticleView } from "./view";
 
@@ -31,6 +31,12 @@ export interface ParticlesApi {
   readonly views: readonly ParticleView[];
   /** Queues a non-looping effect from presentation code. Uses real time by default. */
   burst(effect: number, options?: BurstOptions): void;
+  /** Sample simultaneous, non-looping copies on a shared local timeline. */
+  control(effect: number, copies: readonly BurstOptions[]): ControlledBurst;
+  /** Capture the loaded recipe and its death chain now. Each call later creates an independent group. */
+  prepareControl(effect: number): (copies: readonly BurstOptions[]) => ControlledBurst;
+  /** Apply pending samples and update costs between timeline boundaries. Ordinary playback waits for the frame. */
+  flushControls(): void;
   /**
    * For editors: shows another version of an effect file, such as one with unsaved changes. Emitters that play it
    * go on as if they had always played this one. Rejects, and changes nothing, if the effect is not valid.
@@ -47,6 +53,8 @@ export interface ParticlesApi {
    * starts again.
    */
   clear(emitter?: EntityId): void;
+  /** Called synchronously after a global clear, even when there were no particles. Returns an unsubscribe function. */
+  onClear(listener: () => void): () => void;
   /**
    * Called during a frame when the effect of a `ParticleEmitter` that does not loop has ended and its last particle
    * is gone. Presentation only: it happens at another step on every machine. Returns a function that stops it.
@@ -61,7 +69,7 @@ export type ParticleEffectsInput =
 export interface ParticlesPluginOptions {
   /** Loads `.particle.json` effect files. Without it only TypeScript recipes (`defineEffect` / `inline`) work. */
   readonly platform?: DataFiles;
-  /** TypeScript particle recipes (`defineEffect` / `extendEffect`) to register synchronously at startup. */
+  /** Register recipes synchronously at startup. Request their textures and children on first use. */
   readonly effects?: ParticleEffectsInput;
   /**
    * Most presentation particles alive at once, by the renderer's quality tier; default 600, 1200 and 2500.
@@ -75,17 +83,27 @@ export interface ParticlesPluginOptions {
   readonly walls?: (app: App) => ParticleWalls;
 }
 
+const configurations = new WeakMap<AnyAppBuilder, ParticlesPluginOptions>();
+
+/** Inspect a configured game after checkCapabilities has installed its default plugins. */
+export function configuredParticles(builder: AnyAppBuilder): ParticlesPluginOptions | undefined {
+  return configurations.get(builder);
+}
+
 /** Emits and moves particles. Add the renderer's plugin as well (`pixiParticles()`) to see them. */
 export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
   return {
     name: "particles",
     requires: ["transform", "assets"],
     build(b) {
+      configurations.set(b, options);
       const views: ParticleView[] = [];
       const listeners = new Set<(entity: EntityId) => void>();
+      const clearListeners = new Set<() => void>();
       let clear: ParticlesApi["clear"] = () => {};
       let play: ParticlesApi["play"] = () => true;
-      let burst: ReturnType<typeof createShots>["burst"];
+      let shots: ReturnType<typeof createShots>;
+      let flushControls: ParticlesApi["flushControls"];
       // Without the check on `inline`, which effects in files may give curve files to. Set before systems are made.
       let loaded: ParticleEffects | undefined;
 
@@ -98,10 +116,8 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
         const replacedBy = new Map<string, number>();
         let calls = 0;
         const curves = createNamedCurves(options.platform);
-        const registered = new Map<string, { readonly handle: number; readonly key: string }>();
-        const parseWith = (r: DataReader, named: typeof curves.named): ParticleEffect => {
-          // File data is checked by prepare before it reaches this parser.
-          const effect = readEffect(r, named, true);
+        const registered = new Map<string, { key: string; pending?: ParticleEffect }>();
+        const withDependencies = (effect: ParticleEffect): ParticleEffect => {
           // `whenLoaded` of an effect waits for what is asked for here: its images, and the effect after it.
           if (isDrawn) for (const path of effect.textures) assets.byPath("texture", path);
           const next = effect.onDeath?.effect;
@@ -109,32 +125,36 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           else if (next) effects.register(next);
           return effect;
         };
-        const parse = (r: DataReader): ParticleEffect => parseWith(r, curves.named);
+        const parse = (r: DataReader): ParticleEffect =>
+          withDependencies(readEffect(r, curves.named, true));
         const dataAssets = createDataAssets<ParticleEffectDef, ParticleEffect>(
           assets,
           "particle",
           parse,
           curves.files,
         );
-        const registerNamed = (name: string, def: ParticleEffectDef): number => {
+        const declare = (name: string, def: ParticleEffectDef): void => {
           if (name.trim().length === 0) {
             throw new Error("[particles] register: effect name must be a non-empty string");
           }
           // Validate before JSON.stringify so NaN/Infinity or invalid fields fail explicitly.
-          readEffect(new DataReader(def, `"${name}"`), noNames, true);
+          const effect = readEffect(new DataReader(def, `"${name}"`), noNames, true);
           const key = JSON.stringify(def);
           const existing = registered.get(name);
           if (existing) {
-            if (existing.key === key) return assets.byPath("particle", name);
+            if (existing.key === key) return;
             throw new Error(
               `[particles] effect "${name}" is already registered with a different definition`,
             );
           }
-          const handle = dataAssets.replace(name, () =>
-            parseWith(new DataReader(def, `"${name}"`), noNames),
-          );
-          registered.set(name, { handle, key });
-          return handle;
+          // The simulation can read the recipe immediately, even if its images are in a later subpackage.
+          dataAssets.replace(name, () => effect);
+          const needsAssets = effect.onDeath || (isDrawn && effect.textures.length > 0);
+          registered.set(name, needsAssets ? { key, pending: effect } : { key });
+        };
+        const registerNamed = (name: string, def: ParticleEffectDef): number => {
+          declare(name, def);
+          return effects.file(name);
         };
         const register = (
           nameOrDef: string | ParticleEffectDef | DefinedParticleEffect,
@@ -155,19 +175,31 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
         };
         const effects: ParticleEffects = {
           ...dataAssets,
+          file(path) {
+            const entry = registered.get(path);
+            if (!entry?.pending) return dataAssets.file(path);
+            // A named child can refer back to an ancestor. Resolve that edge to the existing handle.
+            const effect = entry.pending;
+            delete entry.pending;
+            try {
+              return dataAssets.replace(path, () => withDependencies(effect));
+            } catch (error) {
+              entry.pending = effect;
+              throw error;
+            }
+          },
           inline(def) {
             readEffect(new DataReader(def, "inline particle"), noNames, true);
             return dataAssets.inline(def);
           },
           register,
           handle(name) {
-            const entry = registered.get(name);
-            if (!entry) {
+            if (!registered.has(name)) {
               throw new Error(
                 `[particles] effect "${name}" is not registered; pass it to particlesPlugin({ effects }) or call effects.register(...)`,
               );
             }
-            return entry.handle;
+            return effects.file(name);
           },
           require(handle) {
             const effect = dataAssets.get(handle);
@@ -185,16 +217,24 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
                   "[particles] particlesPlugin({ effects: [...] }) requires named recipes from defineEffect(name, config); pass a { name: effect } record for unnamed recipes",
                 );
               }
-              registerNamed(name, entry);
+              declare(name, entry);
             }
           } else {
             for (const [name, def] of Object.entries(options.effects)) {
-              registerNamed(name, def);
+              declare(name, def);
             }
           }
         }
         return {
-          release: () => effects.release(),
+          release: () => {
+            try {
+              clear();
+            } finally {
+              clearListeners.clear();
+              listeners.clear();
+              effects.release();
+            }
+          },
           replaceEffect: (path, def) =>
             runReplaceEffect(
               path,
@@ -202,9 +242,8 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
               (r) => readEffect(r, checkedNames),
               curves.prepare,
               (r) => {
-                const handle = effects.replace(path, () => parse(r));
-                if (registered.has(path))
-                  registered.set(path, { handle, key: JSON.stringify(def) });
+                effects.replace(path, () => parse(r));
+                if (registered.has(path)) registered.set(path, { key: JSON.stringify(def) });
               },
               () => ++calls,
               replacedBy,
@@ -212,9 +251,16 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           api: {
             effects,
             views,
-            burst: (effect, options = {}) => burst(effect, options),
+            burst: (effect, options = {}) => shots.burst(effect, options),
+            control: (effect, copies) => shots.prepareControl(effect)(copies),
+            prepareControl: (effect) => shots.prepareControl(effect),
+            flushControls: () => flushControls(),
             play: (emitter, seconds) => play(emitter, seconds),
             clear: (emitter) => clear(emitter),
+            onClear(listener) {
+              clearListeners.add(listener);
+              return () => clearListeners.delete(listener);
+            },
             onFinished(listener) {
               listeners.add(listener);
               return () => listeners.delete(listener);
@@ -235,11 +281,15 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
         const emitters = createEmitters(app, shared, (entity) => {
           for (const listener of listeners) listener(entity);
         });
-        const shots = createShots(app, shared);
-        burst = shots.burst;
+        shots = createShots(app, shared);
         const simViews = createSimViews(app, effects);
-        // The views of the presentation come first, the ones of `SimParticles` after them.
-        let presentation = 0;
+        // Controls can change between rendered frames. Count live owners, including hidden children.
+        const begin = () =>
+          budget.begin(render?.quality ?? "high", emitters.particles + shots.particles);
+        flushControls = () => {
+          begin();
+          shots.flushControls();
+        };
         let pendingStepDt = 0;
         play = emitters.play;
         clear = (emitter) => {
@@ -247,7 +297,7 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           if (emitter !== undefined) return;
           shots.clear();
           views.length = 0;
-          presentation = 0;
+          for (const listener of clearListeners) listener();
         };
         app.onTimelineSeek((deltaSteps) => {
           if (deltaSteps === 1 && app.executionPhase === "stepping_once") {
@@ -264,13 +314,10 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
               ? { ...rawFrame, dt: pendingStepDt, realDt: pendingStepDt }
               : rawFrame;
           pendingStepDt = 0;
-          let alive = 0;
-          for (let i = 0; i < presentation; i++) alive += (views[i] as ParticleView).count;
-          budget.begin(render?.quality ?? "high", alive);
+          begin();
           views.length = 0;
           shots.update(frame, views);
           emitters.update(frame, views);
-          presentation = views.length;
           simViews(frame, views);
           shots.deliverContacts();
         };

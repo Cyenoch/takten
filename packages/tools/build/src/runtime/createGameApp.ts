@@ -47,6 +47,8 @@ export interface GameStart {
 
 /** What `src/main.ts` of a project exports. */
 export interface GameModule {
+  /** File paths selected at runtime. The game explicitly loads these after their packages arrive. */
+  readonly includedEffects?: readonly string[];
   /** Public entry points. Private in-game transitions can register additional definitions. */
   readonly scenes?: readonly AnySceneDefinition[];
   /** The game with all its plugins, not built yet and without the entities of any scene. */
@@ -270,8 +272,10 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
     });
     onSceneRequested?.();
     for (const { kind, path } of playedByCode) {
+      if (kind === "vfx" && game.includedEffects?.includes(path)) continue;
       // Without the plugin nothing loads or plays them.
-      const plugin = kind === "particle" ? "particles" : "animation";
+      const plugin =
+        kind === "vfx" ? "visualEffects" : kind === "particle" ? "particles" : "animation";
       if (app.plugins.includes(plugin)) app.get(Assets).byPath(kind, path);
     }
     const scene = yield* Effect.try({

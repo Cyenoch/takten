@@ -383,7 +383,6 @@ function makeProject(
       assetsFolder: "assets/",
       startScene: "scenes/main.scene",
       codeHash: "hash",
-      playedByCode: [],
       viewSize: { width: 640, height: 360 },
       authoring: { registry, dataKinds },
       commands: [...builtinCommands, ...commands].map(({ name }) => name),

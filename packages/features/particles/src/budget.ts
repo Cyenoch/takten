@@ -22,7 +22,6 @@ export const DEFAULT_BUDGETS: ParticleBudgets = { low: 600, medium: 1200, high: 
 export class ParticleBudget {
   private alive = 0;
   private limit: number;
-  private off = false;
 
   constructor(private readonly budgets: ParticleBudgets) {
     this.limit = budgets.high;
@@ -34,26 +33,19 @@ export class ParticleBudget {
     this.alive = alive;
   }
 
-  /** Whether `count` more of `priority` fit. */
-  fits(priority: ParticlePriority, count: number): boolean {
-    return this.alive + count <= this.limit * CEILING[priority];
-  }
-
-  /** Runs `work` without counting: particles that start and end within it are never alive in a frame. */
-  without(work: () => void): void {
-    this.off = true;
-    try {
-      work();
-    } finally {
-      this.off = false;
-    }
+  remaining(priority: ParticlePriority): number {
+    return Math.max(0, Math.floor(this.limit * CEILING[priority]) - this.alive);
   }
 
   /** Counts one particle, or says there is no room for it. */
   take(priority: ParticlePriority): boolean {
-    if (this.off) return true;
-    if (!this.fits(priority, 1)) return false;
+    if (this.remaining(priority) < 1) return false;
     this.alive++;
     return true;
   }
+
+  /** A death can fund its child or a later birth in the same frame. */
+  readonly release = (count = 1): void => {
+    this.alive -= count;
+  };
 }

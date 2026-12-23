@@ -352,6 +352,85 @@ describe("releasing", () => {
       }),
     ));
 
+  test("independent holds follow replaced dependencies and stop retaining a detached loader's images", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, maps, pass, state } = yield* mapsAndImages;
+        assets.setLoader("bundle", {
+          load: (_, needs) => Effect.succeed(needs(() => maps.file("cave.json"))),
+          unload() {},
+          inUse: () => false,
+        });
+        const root = assets.asset("bundle", "level");
+        const leave = assets.retain([root]);
+        const close = assets.retain([root]);
+        const old = assets.texture("cave.png");
+        yield* assets.whenLoaded();
+        leave();
+        leave();
+        pass();
+        expect([root, old].map(state)).toEqual(["loaded", "loaded"]);
+
+        const next = maps.replace("cave.json", () => assets.texture("night.png"));
+        const night = maps.get(next)!;
+        yield* assets.whenLoaded();
+        pass();
+        assets.releaseUnused(0);
+        expect([old, night].map(state)).toEqual(["released", "loaded"]);
+        maps.release();
+        assets.releaseUnused(0);
+        expect(state(night)).toBe("released");
+        close();
+        pass();
+        expect(state(root)).toBe("released");
+      }),
+    ));
+
+  test("a retained asset protects both generations until a reload publishes", () =>
+    runTest(
+      Effect.gen(function* () {
+        const { assets, draw } = yield* setup;
+        const discovered = yield* Deferred.make<number>();
+        const finish = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void>();
+        const maps = assets.setLoader("map", {
+          load: (_, needs) =>
+            Effect.gen(function* () {
+              const texture = needs(() => assets.texture("night.png"));
+              yield* Deferred.succeed(discovered, texture);
+              yield* Deferred.await(finish);
+              return texture;
+            }),
+          fileChanged() {},
+          unload() {},
+        });
+        const map = maps.replace("level", () => assets.texture("day.png"));
+        const day = maps.get(map)!;
+        const leave = assets.retain([map]);
+        yield* assets.whenLoaded();
+        assets.reload("map", "level", {
+          ready: () => Deferred.doneUnsafe(ready, Effect.void),
+          commit: () => true,
+          failed: (error) => Deferred.doneUnsafe(ready, Effect.die(error)),
+        });
+        const night = yield* Deferred.await(discovered);
+        yield* assets.whenLoaded([night]);
+        draw();
+        draw();
+        assets.releaseUnused(0);
+        expect(maps.getReady(map)).toBe(day);
+        expect(assets.status(night).state).toBe("loaded");
+        yield* Deferred.succeed(finish, undefined);
+        yield* Deferred.await(ready);
+        draw();
+        draw();
+        assets.releaseUnused(0);
+        expect(maps.getReady(map)).toBe(night);
+        expect(assets.status(day).state).toBe("released");
+        leave();
+      }),
+    ));
+
   test("content that an editor replaced counts with what it names, whatever still loads of the file", () =>
     runTest(
       Effect.gen(function* () {

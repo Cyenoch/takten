@@ -1,5 +1,5 @@
 import { NULL_ENTITY, type EntityId } from "@takten/ecs";
-import { mat2d, multiplyColors, WHITE, type Mat2d } from "@takten/math";
+import { detAtan2, detHypot, mat2d, multiplyColors, WHITE, type Mat2d } from "@takten/math";
 
 import { readColors, type ParticleEffect } from "./effect";
 import { paramAt, Roll, roll, windAt, type ParticleColumns } from "./kernel";
@@ -121,6 +121,31 @@ function goBack(out: ParticleLook, view: ParticleView, row: number, seed: number
   out.y = y - (vy + turn * (x - view.originX)) * ahead;
 }
 
+const velocity = { x: 0, y: 0 };
+
+function projectedVelocity(view: ParticleView, row: number): void {
+  const { columns, lift, matrix } = view;
+  velocity.x = columns.vx[row]!;
+  velocity.y = columns.vy[row]!;
+  if (!lift) return;
+  const { a, b, c, d } = matrix;
+  const determinant = a * d - b * c;
+  if (determinant === 0) return;
+  const vertical = liftVelocityAt(lift, columns.seed[row]!, columns.age[row]!);
+  velocity.x += (c * vertical) / determinant;
+  velocity.y -= (a * vertical) / determinant;
+}
+
+/** Stopped particles retain the last moving pose, even across ticks that nobody renders. */
+export function rememberHeadings(view: ParticleView): void {
+  const { heading } = view.columns;
+  if (!heading) return;
+  for (let i = view.base; i < view.base + view.count; i++) {
+    projectedVelocity(view, i);
+    if (velocity.x !== 0 || velocity.y !== 0) heading[i] = detAtan2(velocity.y, velocity.x);
+  }
+}
+
 /** Everything about particle `i` (0 to `count` - 1) that follows from its age and seed. */
 export function particleLook(out: ParticleLook, view: ParticleView, i: number): ParticleLook {
   const { effect: e, columns: c } = view;
@@ -128,8 +153,6 @@ export function particleLook(out: ParticleLook, view: ParticleView, i: number): 
   const age = c.age[row] as number;
   const t = age / (c.life[row] as number);
   const seed = c.seed[row] as number;
-  let vx = c.vx[row] as number;
-  let vy = c.vy[row] as number;
   out.x = c.x[row] as number;
   out.y = c.y[row] as number;
   if (view.ahead !== 0) goBack(out, view, row, seed, t);
@@ -141,21 +164,20 @@ export function particleLook(out: ParticleLook, view: ParticleView, i: number): 
     if (determinant !== 0) {
       out.x += (c * height) / determinant;
       out.y -= (a * height) / determinant;
-      if (e.faceVelocity || e.velocityStretch > 0) {
-        const liftVelocity = liftVelocityAt(view.lift, seed, age);
-        vx += (c * liftVelocity) / determinant;
-        vy -= (a * liftVelocity) / determinant;
-      }
     }
   }
-  const stretch = e.velocityStretch > 0 ? e.velocityStretch * Math.hypot(vx, vy) : 0;
+  let stretch = 0;
   const rotation = c.rotation[row]!;
   out.rotation = rotation;
   if (e.faceVelocity || e.velocityStretch > 0) {
+    // Simulation particles have no presentation history.
     let heading = c.heading?.[row] ?? NaN;
-    if (vx !== 0 || vy !== 0) {
-      heading = Math.atan2(vy, vx);
-      if (c.heading) c.heading[row] = heading;
+    if (!c.heading || e.velocityStretch > 0) {
+      projectedVelocity(view, row);
+      if (!c.heading && (velocity.x !== 0 || velocity.y !== 0)) {
+        heading = detAtan2(velocity.y, velocity.x);
+      }
+      if (e.velocityStretch > 0) stretch = detHypot(velocity.x, velocity.y) * e.velocityStretch;
     }
     if (!Number.isNaN(heading)) out.rotation = e.velocityStretch > 0 ? heading : rotation + heading;
   }

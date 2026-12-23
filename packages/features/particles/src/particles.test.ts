@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ComponentInit, EntityId, World } from "@takten/ecs";
+import { defineEvent, type ComponentInit, type EntityId, type World } from "@takten/ecs";
 import { Assets, assetsPlugin, regionPath } from "@takten/assets";
 import { parseData } from "@takten/commands";
 import { createApp, type AnyPlugin, type AppBuilder, type Plugin } from "@takten/core";
@@ -16,7 +16,7 @@ import {
   Transform2D,
   transformPlugin,
 } from "@takten/transform";
-import { Deferred, Effect, Fiber } from "effect";
+import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
 
 import {
   DEFAULT_BUDGETS,
@@ -28,6 +28,7 @@ import {
   particlesPlugin,
   SimParticles,
   neededMax,
+  type ControlledBurst,
   type GradientFile,
   type ParticleEffectDef,
   type ParticlesApi,
@@ -452,6 +453,413 @@ const burst = (count: number, more: Partial<ParticleEffectDef> = {}): ParticleEf
   loop: false,
   bursts: [{ at: 0, count }],
   ...more,
+});
+
+describe("controlled bursts", () => {
+  test("flushing a preview shares live capacity without playing ordinary requests or charging twice", () => {
+    const { app, particles, emitter, all } = setup();
+    const existing = DEFAULT_BUDGETS.high - 3;
+    const entity = emitter(burst(existing, { max: existing, priority: "impact", speed: 10 }));
+    app.frame(0);
+    particles.play(entity, 0.2);
+    const effect = particles.effects.inline(burst(1, { max: 1, priority: "impact", speed: 20 }));
+    particles.burst(effect, { x: -1 });
+    const first = particles.control(effect, [{ x: 10 }, { x: 20 }]);
+    first.sample(0.5);
+    particles.flushControls();
+    particles.flushControls();
+    expect(first.particles).toBe(2);
+    expect(all()[0]!.x).toBe(0);
+    const next = particles.control(effect, [{ x: 30 }, { x: 40 }]);
+    next.sample(0);
+    particles.flushControls();
+    expect(next).toMatchObject({ admitted: 1, dropped: 1, particles: 1 });
+    first.cancel();
+    const last = particles.control(effect, [{ x: 50 }]);
+    last.sample(0);
+    particles.flushControls();
+    expect(last.particles).toBe(1);
+    app.frame(0);
+    expect(
+      all()
+        .filter((p) => p.x !== 2)
+        .map((p) => p.x),
+    ).toEqual([-1, 30, 50]);
+    expect(all()).toHaveLength(DEFAULT_BUDGETS.high);
+  });
+
+  test("a delayed ring shares the slots still free at birth across a full turn", () => {
+    const app = buildTestApp(
+      createApp()
+        .use(transformPlugin)
+        .use(assetsPlugin)
+        .use(particlesPlugin({ budget: { high: 12 } })),
+    );
+    const particles = app.get(Particles);
+    const effect = particles.effects.inline(
+      burst(1, { max: 1, priority: "impact", bursts: [{ at: 0.1, count: 1 }] }),
+    );
+    const ring = particles.control(
+      effect,
+      Array.from({ length: 12 }, (_, x) => ({ x })),
+    );
+    ring.sample(0);
+    app.frame(0);
+    particles.burst(particles.effects.inline(burst(6, { priority: "ambient" })), { x: -1 });
+    app.frame(0);
+    ring.sample(0.15);
+    app.frame(0);
+    const slots = particles.views.flatMap(looks).map((p) => p.x);
+    expect({ slots, admitted: ring.admitted, dropped: ring.dropped, reason: ring.reason }).toEqual({
+      slots: [-1, -1, -1, -1, -1, -1, 0, 2, 4, 6, 8, 10],
+      admitted: 6,
+      dropped: 6,
+      reason: "capacity",
+    });
+  });
+
+  test("coincident bursts share a single admission and repeated waves skip full slots", () => {
+    const { app, particles, emitter, all } = setup();
+    const existing = DEFAULT_BUDGETS.high - 6;
+    const entity = emitter(burst(existing, { max: existing, priority: "impact" }), {}, { x: -1 });
+    app.frame(0);
+    const fx = particles.effects.inline(
+      burst(1, {
+        priority: "impact",
+        max: 2,
+        bursts: [
+          { at: 0.1, count: 1, times: 2, every: 0 },
+          { at: 0.2, count: 2 },
+        ],
+      }),
+    );
+    const group = particles.control(
+      fx,
+      Array.from({ length: 6 }, (_, x) => ({ x })),
+    );
+    group.sample(0.15);
+    app.frame(0);
+    expect(
+      all()
+        .filter((p) => p.x >= 0)
+        .map((p) => p.x),
+    ).toEqual([0, 0, 2, 2, 4, 4]);
+    expect(group).toMatchObject({ admitted: 3, dropped: 3, particles: 6 });
+    particles.clear(entity);
+    group.sample(0.25);
+    particles.flushControls();
+    expect(group).toMatchObject({ admitted: 3, dropped: 3, particles: 12, reason: "capacity" });
+  });
+
+  test("a jump visits earlier births before sorting simultaneous ones by priority", () => {
+    const { app, particles, emitter } = setup();
+    const existing = Math.floor(DEFAULT_BUDGETS.high * 0.6) - 2;
+    emitter(burst(existing, { max: existing, priority: "impact" }));
+    app.frame(0);
+    const early = particles.effects.inline(burst(1, { bursts: [{ at: 0.05, count: 1 }] }));
+    const late = particles.effects.inline(burst(1));
+    const ambient = particles.control(early, [{ priority: "ambient" }]);
+    const blocked = particles.control(late, [{ priority: "ambient" }]);
+    const impact = particles.control(late, [{ priority: "impact" }]);
+    ambient.sample(0.3);
+    blocked.sample(0.2);
+    impact.sample(0.2);
+    particles.flushControls();
+    expect(ambient.particles).toBe(1);
+    expect(impact.particles).toBe(1);
+    expect(blocked).toMatchObject({ dropped: 1, reason: "priority" });
+  });
+
+  test("global clear synchronously cancels pending owners, even before their first particle", () => {
+    const { particles, emitter } = setup();
+    const entity = emitter(burst(1));
+    let clears = 0;
+    const unsubscribe = particles.onClear(() => clears++);
+    particles.clear(entity);
+    expect(clears).toBe(0);
+    particles.clear();
+    expect(clears).toBe(1);
+    unsubscribe();
+    particles.clear();
+    expect(clears).toBe(1);
+  });
+
+  test("a stopped shard keeps its last heading even when no intermediate frame was drawn", () => {
+    const { app, particles, all } = setup();
+    const effect = particles.effects.inline(
+      burst(1, { speed: 5, direction: 0.9, damping: 100, velocityStretch: 0.2 }),
+    );
+    const group = particles.control(effect, [{}]);
+    group.sample(0.2);
+    app.frame(0);
+    expect(all()[0]!.rotation).toBeCloseTo(0.9);
+  });
+
+  test("one budget for an emitter, queued impacts and evenly reduced copies, even while hidden", () => {
+    const { app, particles, emitter, all } = setup();
+    const existing = DEFAULT_BUDGETS.high - 7;
+    emitter(burst(existing, { max: existing, priority: "impact" }), {}, { x: -1 });
+    app.frame(0);
+    const fx = particles.effects.inline(burst(1, { max: 1, priority: "impact", speed: 10 }));
+    const copies = Array.from({ length: 12 }, (_, i) => ({
+      x: i,
+      rotation: (i * Math.PI) / 6,
+      seed: 1 + i,
+    }));
+    const ambient = particles.control(fx, [{ priority: "ambient" }]);
+    ambient.sample(0);
+    particles.burst(fx, { x: -2 });
+    const ring = particles.control(fx, copies);
+    ring.sample(0, false);
+    app.frame(0);
+    expect(ring).toMatchObject({ admitted: 6, particles: 6, dropped: 6, reason: "capacity" });
+    expect(all().filter((p) => p.x === -1)).toHaveLength(existing);
+    expect(particles.views.filter((v) => !v.visible)).toHaveLength(6);
+    expect(ambient).toMatchObject({ admitted: 0, dropped: 1, reason: "capacity" });
+    const blocked = particles.control(fx, copies);
+    blocked.sample(0);
+    ring.sample(0);
+    app.frame(0.1);
+    expect(blocked).toMatchObject({ admitted: 0, particles: 0, dropped: 12, reason: "capacity" });
+    const shown = all().filter((p) => p.x >= 0);
+    expect(shown.map((p) => p.x)).toEqual([0, 2, 4, 6, 8, 10]);
+    expect(shown[3]!.vx).toBeCloseTo(-10);
+    ring.cancel();
+    ring.cancel();
+    const reduced = particles.control(
+      fx,
+      copies.map((p) => ({ ...p, priority: "secondary" })),
+    );
+    reduced.sample(0);
+    app.frame(0);
+    expect(reduced).toMatchObject({ admitted: 0, dropped: 12, reason: "priority" });
+    expect(all()).toHaveLength(existing + 1);
+  });
+
+  test("a fixed sample reproduces collision, lifted trails and a death child through a silent rewind", () => {
+    const { app, particles, all } = setup();
+    const fx = particles.effects.inline(
+      burst(1, {
+        max: 1,
+        lifetime: 0.23,
+        speed: [40, 60],
+        trail: { seconds: 0.5, width: 3 },
+        collision: { planes: [{ x: 3, y: 0, normal: [-1, 0] }], bounce: 1 },
+        lift: { speed: 1, gravity: 20 },
+        onDeath: { count: 2, effect: { max: 2, lifetime: 0.5, speed: [5, 10], spread: 1 } },
+      }),
+    );
+    let contacts = 0;
+    const play = (seed: number) =>
+      particles.control(fx, [
+        {
+          seed,
+          layer: 4,
+          tint: 0xabc123,
+          zIndex: 7,
+          lift: { onGroundContact: () => contacts++ },
+        },
+      ]);
+    const picture = () => ({
+      particles: all(),
+      ribbon: particles.views[0]?.trails?.mesh(1, 0)?.positions.slice(),
+    });
+    const atRate = (fps: number, seed = 4) => {
+      const group = play(seed);
+      for (let frame = 0; frame <= fps / 2; frame++) {
+        group.sample(frame / fps);
+        app.frame(1 / fps);
+      }
+      const result = picture();
+      group.cancel();
+      return result;
+    };
+    const reference = atRate(60);
+    expect(reference.particles).toHaveLength(2);
+    expect(reference.ribbon?.some((value) => value !== 0)).toBe(true);
+    expect(atRate(30)).toEqual(reference);
+    expect(atRate(120)).toEqual(reference);
+    expect(atRate(60, 5)).not.toEqual(reference);
+
+    const group = play(4);
+    group.sample(0.5);
+    app.frame(0.65);
+    expect(picture()).toEqual(reference);
+    expect(group.particles).toBe(2);
+    for (const view of particles.views)
+      expect(view).toMatchObject({ layer: 4, tint: 0xabc123, zIndex: 7 });
+    group.sample(0.15, false);
+    app.frame(0);
+    expect(all()).toHaveLength(1);
+    expect(all()[0]!.vx).toBeLessThan(0);
+    expect(particles.views.every((view) => !view.visible)).toBe(true);
+    group.sample(0.5);
+    app.frame(0.3);
+    expect(picture()).toEqual(reference);
+    group.sample(1);
+    app.frame(0);
+    expect(particles.views).toHaveLength(0);
+    group.sample(0);
+    app.frame(1);
+    expect(all()).toMatchObject([{ x: 0, y: 0 }]);
+    expect(contacts).toBe(0);
+  });
+
+  test("a death frees the last slot for its child, including during a long frame", () => {
+    const app = buildTestApp(
+      createApp()
+        .use(transformPlugin)
+        .use(assetsPlugin)
+        .use(particlesPlugin({ budget: { high: 1 } })),
+    );
+    const particles = app.get(Particles);
+    const effect = particles.effects.inline(
+      burst(1, {
+        max: 1,
+        priority: "impact",
+        lifetime: 0.05,
+        onDeath: { count: 1, effect: { max: 1, lifetime: 1, speed: 20 } },
+      }),
+    );
+    const group = particles.control(effect, [{}]);
+    group.sample(0.2);
+    app.frame(0);
+    const child = particles.views.flatMap(looks);
+    expect(child[0]?.vx).toBe(20);
+    group.sample(0);
+    app.frame(0);
+    expect(particles.views.flatMap(looks)[0]?.vx).toBe(0);
+    group.sample(0.2);
+    app.frame(0);
+    expect(particles.views.flatMap(looks)).toEqual(child);
+  });
+
+  test("a prepared control pins the root and death chain across replacements and cancellation", async () => {
+    const root = "fx/root.particle.json";
+    const child = "fx/child.particle.json";
+    const middle = burst(1, { lifetime: 0.02, onDeath: { effect: child, count: 1 } });
+    const recipe = (speed: number) =>
+      burst(1, { speed, lifetime: 0.05, onDeath: { effect: middle, count: 1 } });
+    const { app, particles, all } = setup({ [root]: recipe(1), [child]: burst(1, { speed: 10 }) });
+    const handle = particles.effects.file(root);
+    await runTest(app.get(Assets).whenLoaded([handle]));
+    const prepared = particles.prepareControl(handle);
+    await particles.replaceEffect(root, recipe(2));
+    await particles.replaceEffect(child, burst(1, { speed: 20 }));
+    prepared([{}]).cancel();
+    const original = prepared([{ layer: 7 }]);
+    const edited = particles.control(handle, [{ layer: 8 }]);
+    for (const group of [original, edited]) group.sample(0);
+    app.frame(0);
+    expect(all().map((p) => p.vx)).toEqual([1, 2]);
+    for (const group of [original, edited]) group.sample(0.1);
+    app.frame(0);
+    expect(all().map((p) => p.vx)).toEqual([10, 20]);
+    expect(particles.views.filter((v) => v.count > 0).map((v) => v.layer)).toEqual([7, 8]);
+  });
+
+  test("a rewind keeps the original child after a file replacement, a new play sees the edit", async () => {
+    const path = "fx/ember.particle.json";
+    const child = (speed: number) => ({ max: 1, lifetime: 1, loop: false, speed });
+    const { app, particles, all } = setup({ [path]: child(10) });
+    const effect = particles.effects.inline(
+      burst(1, { lifetime: 0.05, onDeath: { effect: path, count: 1 } }),
+    );
+    await runTest(app.get(Assets).whenLoaded([effect]));
+    const first = particles.control(effect, [{}]);
+    first.sample(0.25);
+    app.frame(0);
+    expect(all()[0]!.vx).toBe(10);
+    await particles.replaceEffect(path, child(20));
+    first.sample(0.1);
+    const second = particles.control(effect, [{}]);
+    second.sample(0.1);
+    app.frame(0);
+    expect(all().map((p) => p.vx)).toEqual([10, 20]);
+    first.cancel();
+    app.frame(0);
+    expect(all().map((p) => p.vx)).toEqual([20]);
+  });
+
+  test("validates before output, snapshots copies and clears queued and live groups on seek or shutdown", async () => {
+    const scope = Scope.makeUnsafe();
+    const app = buildTestApp(
+      createApp().use(transformPlugin).use(assetsPlugin).use(particlesPlugin()),
+      scope,
+    );
+    const particles = app.get(Particles);
+    const effect = particles.effects.inline(burst(1, { speed: 60 }));
+    expect(() => particles.control(effect, [{}, { speedScale: -1 }])).toThrow(
+      /copies\[1\].*speedScale/,
+    );
+    const walls = particles.effects.inline(burst(1, { collision: { walls: true } }));
+    expect(() => particles.control(walls, [{}])).toThrow(/collision.walls/);
+    const options = { x: 8, seed: 51 };
+    const active = particles.control(effect, [options]);
+    options.x = 32;
+    expect(() => active.sample(NaN)).toThrow(/seconds/);
+    const queued = particles.control(effect, [{}]);
+    active.sample(0.5);
+    active.sample(STEP);
+    app.frame(0.6);
+    expect(particles.views.flatMap(looks)).toMatchObject([{ x: 9 }]);
+    app.frame(0.6);
+    expect(particles.views.flatMap(looks)).toMatchObject([{ x: 9 }]);
+    app.notifyTimelineSeek(-2);
+    expect(active.cancelled && queued.cancelled).toBe(true);
+    active.sample(0);
+    queued.sample(0);
+    app.frame(0);
+    expect(particles.views).toHaveLength(0);
+    const last = particles.control(effect, [{}]);
+    last.sample(0);
+    app.frame(0);
+    await runTest(Scope.close(scope, Exit.void));
+    expect(last.cancelled).toBe(true);
+    expect(particles.views).toHaveLength(0);
+  });
+
+  test("a corrected step keeps both same-key occurrences once without affecting simulation", () => {
+    const hit = defineEvent("Hit", () => ({ key: 1 }));
+    const run = (enabled: boolean) => {
+      const { app, particles, world, all } = setup(undefined, [
+        {
+          name: "hits",
+          build(b) {
+            b.event(hit).system("update", "hits", (app) => (world) => {
+              if (app.stepIndex !== 1) return;
+              world.events.alloc(hit);
+              world.events.alloc(hit);
+            });
+          },
+        },
+      ]);
+      const effect = particles.effects.inline(burst(1));
+      const plays: ControlledBurst[] = [];
+      app.onceEvent(
+        hit,
+        (ev) => ev.key,
+        (_, step, nth) => {
+          if (!enabled) return;
+          const group = particles.control(effect, [{ x: nth, seed: step * 10 + nth }]);
+          group.sample(0);
+          plays.push(group);
+        },
+      );
+      app.step();
+      const past = world.snapshot();
+      app.stepN(2);
+      app.frame(0);
+      world.restore(past);
+      app.stepN(2);
+      app.frame(0);
+      expect(all().map((p) => p.x)).toEqual(enabled ? [1, 2] : []);
+      particles.clear();
+      expect(plays.every((play) => play.cancelled)).toBe(true);
+      return world.stateHash();
+    };
+    expect(run(true)).toBe(run(false));
+  });
 });
 
 describe("emission", () => {

@@ -1,18 +1,20 @@
 import { realpathSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 import { sceneAssets } from "@takten/scene/runtime";
-import { indexMotions } from "./modelSources";
+import { hasModelTools, indexMotions } from "./modelSources";
+import { checkEffectModel, effectModels } from "./visualEffects";
 import { DocumentError, documentKind, loadDocuments } from "@takten/scene";
 import { configFile, platformOf, problemFile, type Project, type Target } from "@takten/tools-host";
 
 import { scanAssets, subpackageOf, type AssetsService, type ConvertedAsset } from "./assets";
 import { loadAuthoring } from "./authoring";
 import { resolveAssetsForTarget, listDocumentInputs } from "./overrides";
-import { isProjectInput } from "./projectFiles";
+import { isEffectAsset, isProjectInput } from "./projectFiles";
+import { playedByCode } from "./references";
+import type { GeneratedDocuments } from "./projectTypes";
 import {
   compileDocuments,
   compileSceneData,
-  type CompiledDocuments,
   type ExtraRunContent,
   type TextFiles,
 } from "./sceneCompiler";
@@ -45,7 +47,7 @@ export async function compileScenes(
   extraContent: ExtraRunContent = {},
   modules?: ReadonlyMap<string, string>,
   recordBakeInput?: (file: string, bytes: Uint8Array) => void,
-): Promise<CompiledDocuments & { readonly authoringSources: readonly string[] }> {
+): Promise<GeneratedDocuments> {
   const paths = listDocumentInputs(project);
   const { startScene } = project.config;
   if (typeof startScene === "string" && !paths.includes(startScene)) {
@@ -62,7 +64,10 @@ export async function compileScenes(
   const readText = (file: string) => {
     let text = texts.get(file);
     if (!text) {
-      if (recordBakeInput && documentKind(file)) {
+      if (
+        recordBakeInput &&
+        (documentKind(file) || (file.startsWith(project.assetsDir + sep) && isEffectAsset(file)))
+      ) {
         text = Bun.file(file)
           .bytes()
           .then((bytes) => {
@@ -87,7 +92,7 @@ export async function compileScenes(
     { ...projectFiles, readText: (path) => readText(logicalFile(path)) },
     { ...assetFiles, readText: (path) => readText(sources.get(path)!) },
     extraContent,
-    async (motions, references, scenes) => {
+    async (motions, references, scenes, effects) => {
       const linked = new Set(
         references
           .filter(({ file, path }) => file.endsWith(".clip.json") && path === "/model/source")
@@ -135,11 +140,15 @@ export async function compileScenes(
           .map(({ path }) => path),
       );
       const voxel = authoring.dataKinds.some((kind) => kind.suffix === ".voxel");
+      // Releases defer model validation until the target bundle selects its compositions.
+      const previews =
+        target === "dev" && hasModelTools(project) ? effectModels(effects.values()) : undefined;
       for (const [path, file] of sources) {
         const sidecar = edited.get(path);
         const readModelAnimation = linked.has(path);
         const recipe = voxel && path.endsWith(".voxel");
-        if (!sidecar && !readModelAnimation && !(voxel && placed.has(path))) continue;
+        const layers = previews?.get(path);
+        if (!layers && !sidecar && !readModelAnimation && !(voxel && placed.has(path))) continue;
         const content = recipe ? new Blob([await readText(file)]) : Bun.file(file);
         const result = await assets
           .convert(path, content, {
@@ -164,20 +173,35 @@ export async function compileScenes(
         if (!result.changes.length) {
           throw new Error(`[models] ${path}: enable @takten/media/models in takten.json`);
         }
+        if (layers) await checkEffectModel(path, result, layers);
         models.set(path, result);
       }
       return { assets: models, animations };
     },
   );
   const root = realpathSync(project.root);
+  // Keep the bytes validated above even if a source is saved during importer work.
+  const effectFiles = new Map<string, string>();
+  for (const [path, file] of sources) {
+    const text = texts.get(file);
+    if (text && isEffectAsset(path)) effectFiles.set(path, await text);
+  }
   const authoringSources = authoring.sources
     .map((path) => relative(root, path).replaceAll("\\", "/"))
     .filter(isProjectInput);
-  if (recordBakeInput && (authoring.navigation3D?.length || modules?.has("collision"))) {
+  if (
+    recordBakeInput &&
+    (authoring.navigation3D?.length || modules?.has("collision") || documents.effects.size)
+  ) {
     for (const file of authoringSources) {
       const bytes = authoring.files.get(join(root, file));
       if (bytes) recordBakeInput(file, bytes);
     }
   }
-  return { ...documents, authoringSources };
+  return {
+    ...documents,
+    effectFiles,
+    authoringSources,
+    playedByCode: playedByCode(project, documents.effects),
+  };
 }

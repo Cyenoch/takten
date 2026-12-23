@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import { looseAssets, scanAssets, toUrl } from "./assets";
 import { assertEngineCurrent } from "./authoring";
 import { bundleCode, bundleCodeEntries, gameEntry } from "./bundle";
-import { hashCode } from "./codeHash";
+import { codeForRun } from "./codeHash";
 import { withFiles } from "./generatedFiles";
 import { buildDevUiHmrPlan, prepareHotDevEntries, type DevUiHmrPlan } from "./hmrUi";
 import { devRenderer } from "./renderChoice";
@@ -66,11 +66,12 @@ export function prepareDevPage(
     } = yield* resolveBuildServices(host);
     const project = yield* projectService.current;
     const { documents, publish } = yield* build.prepareDev();
-    const { contentHashFrom, modules: batchModules } = documents;
+    const { contentHashFrom } = documents;
     const code = yield* Effect.tryPromise({
-      try: () => hashCode(project, new Map(), batchModules),
+      try: () => codeForRun(project, documents, "web"),
       catch: (cause) => cause,
     });
+    const batchModules = code.modules;
     const renderer = yield* Effect.tryPromise({
       try: (signal) =>
         devRenderer(project, assetsService, code.files, batchModules, signal, documents),

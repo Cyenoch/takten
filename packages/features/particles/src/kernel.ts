@@ -62,6 +62,7 @@ export interface ParticleWalls {
 export interface KernelOptions {
   /** Asked before each new particle; the simulation passes none, so it never loses one. */
   readonly allow?: () => boolean;
+  readonly release?: () => void;
   /** For effects with `collision.walls`. */
   readonly walls?: ParticleWalls;
   readonly speedScale?: number;
@@ -81,6 +82,18 @@ const SKIN = 1e-3;
 
 /** Called with the place and velocity of every particle that ends. */
 export type DeathSink = (x: number, y: number, vx: number, vy: number, row: number) => void;
+
+interface StationaryCopy {
+  readonly kernel: ParticleKernel;
+  readonly at: Readonly<Mat2d>;
+  readonly onDeath: DeathSink | undefined;
+}
+
+/** Stationary copies share one emission clock. Each still has its own motion, seed and deaths. */
+export interface EmissionBatch {
+  readonly copies: readonly StationaryCopy[];
+  admit(count: number): readonly StationaryCopy[];
+}
 
 /** Which random number of a particle is meant. The order is part of how effects look; append only. */
 export const Roll = {
@@ -139,7 +152,9 @@ const isZero = (p: Param): boolean => p.min === 0 && p.span === 0;
 
 /** Longest stretch moved at once; longer ones are split so that fast particles do not overshoot walls. */
 const MAX_TICK = 1 / 20;
-const PREWARM_TICK = 1 / 30;
+export function prewarmTicks(seconds: number): number {
+  return Math.ceil(seconds / (1 / 30));
+}
 
 /**
  * Emits and moves the particles of one emitter at a time. The presentation and the simulation run this same code,
@@ -151,6 +166,7 @@ export class ParticleKernel {
   private state!: EmitterState;
   private random!: ParticleRandom;
   private allow: (() => boolean) | undefined;
+  private release: (() => void) | undefined;
   private walls: ParticleWalls | undefined;
   private onMove: KernelOptions["onMove"];
   private speedScale = 1;
@@ -171,6 +187,10 @@ export class ParticleKernel {
 
   constructor(private readonly columns: ParticleColumns) {}
 
+  get remaining(): number {
+    return this.effect.max - this.state.count;
+  }
+
   select(
     effect: ParticleEffect,
     base: number,
@@ -178,6 +198,7 @@ export class ParticleKernel {
     random: ParticleRandom,
     {
       allow,
+      release,
       walls,
       onMove,
       speedScale = 1,
@@ -193,6 +214,7 @@ export class ParticleKernel {
     this.state = state;
     this.random = random;
     this.allow = allow;
+    this.release = release;
     this.walls = effect.walls ? walls : undefined;
     this.onMove = onMove;
     this.speedScale = speedScale;
@@ -210,10 +232,10 @@ export class ParticleKernel {
   }
 
   /** Runs `prewarm` seconds with the emitter standing still at `at`. */
-  prewarm(at: Readonly<Mat2d>, amount: number, onDeath?: DeathSink): void {
-    const ticks = Math.ceil(this.effect.prewarm / PREWARM_TICK);
+  prewarm(at: Readonly<Mat2d>, amount: number, onDeath?: DeathSink, batch?: EmissionBatch): void {
+    const ticks = prewarmTicks(this.effect.prewarm);
     for (let i = 0; i < ticks; i++) {
-      this.tick(this.effect.prewarm / ticks, at, at, 0, 1, amount, onDeath);
+      this.tick(this.effect.prewarm / ticks, at, at, 0, 1, amount, onDeath, batch);
     }
   }
 
@@ -227,26 +249,34 @@ export class ParticleKernel {
     to: Readonly<Mat2d>,
     amount: number,
     onDeath?: DeathSink,
+    batch?: EmissionBatch,
   ): void {
     const ticks = Math.ceil(dt / MAX_TICK);
     for (let i = 0; i < ticks; i++) {
-      this.tick(dt / ticks, from, to, i / ticks, (i + 1) / ticks, amount, onDeath);
+      this.tick(dt / ticks, from, to, i / ticks, (i + 1) / ticks, amount, onDeath, batch);
     }
   }
 
   /** Emits the bursts due at the start, where `at` is and with age 0, so they show before any time passes. */
-  emitStart(at: Readonly<Mat2d>, amount: number): void {
+  emitStart(at: Readonly<Mat2d>, amount: number, batch?: EmissionBatch): void {
     const { effect, state } = this;
     if (state.time !== 0 || amount <= 0) return;
+    let total = 0;
     for (const burst of effect.bursts) {
       if (burst.at !== 0) continue;
       const times = burst.every === 0 ? burst.times : 1;
-      for (let i = 0, n = Math.round(burst.count * amount) * times; i < n; i++) {
+      const count = Math.round(burst.count * amount) * times;
+      if (batch) {
+        total += count;
+        continue;
+      }
+      for (let i = 0; i < count; i++) {
         const row = this.spawn();
         if (row < 0 && this.stopOnFull) break;
         if (row >= 0 && !effect.local) this.toWorld(row, at, at, 1, 0, 0);
       }
     }
+    if (batch && total > 0) this.emitBatch(batch, total, 0);
     // Just after the start, so that the next tick does not emit them again.
     state.time = Number.MIN_VALUE;
   }
@@ -271,10 +301,36 @@ export class ParticleKernel {
     f1: number,
     amount: number,
     onDeath: DeathSink | undefined,
+    batch?: EmissionBatch,
   ): void {
-    const { state, base, columns: c, effect } = this;
+    const { effect } = this;
     const ox = effect.local ? 0 : v2.lerpScalar(from.tx, to.tx, f1);
     const oy = effect.local ? 0 : v2.lerpScalar(from.ty, to.ty, f1);
+    if (batch) {
+      for (const copy of batch.copies) {
+        const { at } = copy;
+        copy.kernel.moveRows(
+          dt,
+          at,
+          effect.local ? 0 : at.tx,
+          effect.local ? 0 : at.ty,
+          copy.onDeath,
+        );
+      }
+    } else {
+      this.moveRows(dt, to, ox, oy, onDeath);
+    }
+    if (amount > 0) this.emit(dt, from, to, f0, f1, amount, ox, oy, batch);
+  }
+
+  private moveRows(
+    dt: number,
+    to: Readonly<Mat2d>,
+    ox: number,
+    oy: number,
+    onDeath?: DeathSink,
+  ): void {
+    const { state, base, columns: c } = this;
     state.clock += dt;
     this.placePlanes(to, ox, oy);
     this.placeAttractors(to, ox, oy);
@@ -283,6 +339,7 @@ export class ParticleKernel {
     let kept = base;
     for (let i = base, end = base + state.count; i < end; i++) {
       if (!this.move(i, dt, ox, oy)) {
+        this.release?.();
         onDeath?.(c.x[i] as number, c.y[i] as number, c.vx[i] as number, c.vy[i] as number, i);
         continue;
       }
@@ -290,7 +347,6 @@ export class ParticleKernel {
       kept++;
     }
     state.count = kept - base;
-    if (amount > 0) this.emit(dt, from, to, f0, f1, amount, ox, oy);
   }
 
   private emit(
@@ -302,6 +358,7 @@ export class ParticleKernel {
     amount: number,
     ox: number,
     oy: number,
+    batch?: EmissionBatch,
   ): void {
     const { effect, state } = this;
     const { duration, loop, bursts } = effect;
@@ -310,6 +367,8 @@ export class ParticleKernel {
     const evx = (to.tx - from.tx) * (f1 - f0) * inherit;
     const evy = (to.ty - from.ty) * (f1 - f0) * inherit;
 
+    // Bursts may be unsorted, repeated or coincide with each other and the steady rate.
+    let waves: Map<number, number> | undefined;
     let left = dt;
     while (left > 0 && (loop || state.time < duration)) {
       const step = Math.min(left, duration - state.time);
@@ -322,6 +381,13 @@ export class ParticleKernel {
           const asked = Math.round(burst.count * amount);
           const count = this.stopOnFull ? Math.min(effect.max, asked) : asked;
           const late = left - (at - t0);
+          if (batch) {
+            if (count > 0) {
+              waves ??= new Map();
+              waves.set(late, (waves.get(late) ?? 0) + count);
+            }
+            continue;
+          }
           const fraction = v2.lerpScalar(f1, f0, late / dt);
           for (let i = 0; i < count; i++) {
             if (!this.emitOne(late, from, to, fraction, evx, evy, ox, oy) && this.stopOnFull) break;
@@ -334,6 +400,11 @@ export class ParticleKernel {
         const count = this.stopOnFull ? Math.min(whole, effect.max) : whole;
         for (let i = 1; i <= count; i++) {
           const late = Math.max(0, left - (i - state.carry) / rate);
+          if (batch) {
+            if (waves) waves.set(late, (waves.get(late) ?? 0) + 1);
+            else this.emitBatch(batch, 1, late);
+            continue;
+          }
           if (
             !this.emitOne(late, from, to, v2.lerpScalar(f1, f0, late / dt), evx, evy, ox, oy) &&
             this.stopOnFull
@@ -344,6 +415,21 @@ export class ParticleKernel {
       }
       left -= step;
       state.time = loop && t1 >= duration ? 0 : t1;
+    }
+    if (batch && waves) {
+      for (const [late, count] of [...waves].sort(([a], [b]) => b - a)) {
+        this.emitBatch(batch, count, late);
+      }
+    }
+  }
+
+  private emitBatch(batch: EmissionBatch, count: number, late: number): void {
+    const { local } = this.effect;
+    for (const { kernel, at } of batch.admit(count)) {
+      const births = Math.min(kernel.remaining, count);
+      for (let j = 0; j < births; j++) {
+        kernel.emitOne(late, at, at, 1, 0, 0, local ? 0 : at.tx, local ? 0 : at.ty);
+      }
     }
   }
 
@@ -361,7 +447,10 @@ export class ParticleKernel {
     const at = this.spawn();
     if (at < 0) return false;
     if (!this.effect.local) this.toWorld(at, from, to, fraction, evx, evy);
-    if (late > 0 && !this.move(at, late, ox, oy)) this.state.count--;
+    if (late > 0 && !this.move(at, late, ox, oy)) {
+      this.state.count--;
+      this.release?.();
+    }
     return true;
   }
 

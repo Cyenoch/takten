@@ -48,17 +48,21 @@ async function compile(path: string): Promise<Compiled> {
 }
 
 /**
- * Compiles the StyleX styles of the editor. Nothing outside of `src` is touched: neither the engine nor the
- * project may use them.
+ * Compile the editor UI and, when supplied, the host page that uses its components.
  */
-export function editorStyles(): { readonly plugin: BunPlugin; css(): Promise<string> } {
+export function editorStyles(host?: { src: string; reset: string }): {
+  readonly plugin: BunPlugin;
+  css(): Promise<string>;
+} {
   const used = new Set<string>();
   return {
     plugin: {
       name: "editor-styles",
       setup(build) {
         build.onStart(() => used.clear());
-        const inSrc = `^${SRC.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/.*\\.[jt]sx?$`;
+        const roots = host ? [SRC, host.src] : [SRC];
+        const pattern = roots.map((root) => root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+        const inSrc = `^(${pattern})/.*\\.[jt]sx?$`;
         build.onLoad({ filter: new RegExp(inSrc) }, async ({ path }) => {
           if (path.endsWith(".d.ts")) return undefined;
           used.add(path);
@@ -93,7 +97,8 @@ export function editorStyles(): { readonly plugin: BunPlugin; css(): Promise<str
       const files = await Promise.all([...used].sort().map(compile));
       const rules = files.flatMap((file) => file.rules);
       return (
-        (await Bun.file(RESET).text()) + stylex.processStylexRules(rules, { useLayers: false })
+        (await Bun.file(host?.reset ?? RESET).text()) +
+        stylex.processStylexRules(rules, { useLayers: false })
       );
     },
   };

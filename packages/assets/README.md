@@ -16,6 +16,14 @@ The backend that uses a kind of file loads it: `setLoader("texture", loader)`. S
 
 ## Freeing memory
 
+For effects that must play immediately even after a memory warning, retain their handles on scene entry.
+
+```ts
+context.onCleanup(assets.retain([impact, pickup]));
+```
+
+Each call protects the handles and their dependencies until its cleanup runs. Replacement loads keep both generations protected until the swap. The last cleanup schedules the usual scene release. Retaining restarts released files, so wait for `whenLoaded` before playback.
+
 ```ts
 assets.release(oldScene, nextScene); // handles; frees what only the old one needs, and what is still drawn stays
 assets.releaseUnused(30); // everything that was not used for 30 seconds

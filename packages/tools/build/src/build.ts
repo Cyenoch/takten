@@ -85,7 +85,7 @@ import {
   type TypeGenTarget,
 } from "./projectTypes";
 import { isAnimationAsset } from "./projectFiles";
-import { playedByCode } from "./references";
+import { selectEffectAssets } from "./references";
 import { renderChoice, rendererModules, type RenderChoice } from "./renderChoice";
 import { sceneDataPath } from "./runtime/sceneData";
 import { compileScenes, compileServerDocuments } from "./scenes";
@@ -907,17 +907,15 @@ const createBuildService = (
           ...(i18n !== undefined && { messages: i18n.runtimeMessages }),
         };
         const documents: GeneratedDocuments = yield* Effect.tryPromise({
-          try: async () => ({
-            ...(await compileScenes(
+          try: () =>
+            compileScenes(
               project,
               assetsService,
               target,
               extraContent,
               generatedModules,
               generation?.record,
-            )),
-            playedByCode: playedByCode(project),
-          }),
+            ),
           catch: (cause) => cause,
         }).pipe(
           Effect.catch((error) =>
@@ -962,7 +960,11 @@ const createBuildService = (
         const sceneData = inSubpackages.map(
           (file) => [sceneDataPath(file), JSON.stringify(documents.data[file])] as const,
         );
-        const scenesAndAnimations = new Map([...documents.animations, ...sceneData]);
+        const scenesAndAnimations = new Map([
+          ...documents.animations,
+          ...documents.effectFiles,
+          ...sceneData,
+        ]);
         const compiled = new Map<string, string>([...scenesAndAnimations, ...compiledData]);
         const snapshot = {
           ...documents,
@@ -1188,16 +1190,13 @@ const createBuildService = (
                 ...(compiledI18n !== undefined && { messages: compiledI18n.runtimeMessages }),
               };
               const compileProjectDocuments = async () => {
-                const documents: GeneratedDocuments = {
-                  ...(await compileScenes(
-                    project,
-                    assetsService,
-                    target,
-                    extraContent,
-                    batchModMap,
-                  )),
-                  playedByCode: playedByCode(project),
-                };
+                const documents = await compileScenes(
+                  project,
+                  assetsService,
+                  target,
+                  extraContent,
+                  batchModMap,
+                );
                 abortSignal.throwIfAborted();
                 const inSubpackages = Object.keys(scenesInSubpackages(project));
                 const missing = inSubpackages.find((file) => !Object.hasOwn(documents.data, file));
@@ -1219,6 +1218,7 @@ const createBuildService = (
                 batchModels = documents.models;
                 compiledDocuments = documents;
                 for (const [k, v] of documents.animations) batchCompiled.set(k, v);
+                for (const [k, v] of documents.effectFiles) batchCompiled.set(k, v);
                 for (const file of inSubpackages) {
                   batchCompiled.set(sceneDataPath(file), JSON.stringify(documents.data[file]));
                 }
@@ -1230,6 +1230,31 @@ const createBuildService = (
                 warnings.push(
                   ...documents.warnings.map((issue) => documentProblem(issue, "warning")),
                 );
+              };
+              const selectEffects = async (
+                configured: ConfiguredGame,
+                chunks: readonly Bun.BuildArtifact[],
+              ) => {
+                if (
+                  !compiledDocuments ||
+                  (!compiledDocuments.effects.size && !configured.includedEffects?.length)
+                )
+                  return;
+                const effects = await selectEffectAssets(
+                  project,
+                  compiledDocuments,
+                  target,
+                  configured,
+                  chunks,
+                );
+                batchModMap.set(
+                  "documents",
+                  documentsModule(documentsInCode(project, scenesData), {
+                    ...compiledDocuments,
+                    playedByCode: effects.playedByCode,
+                  }),
+                );
+                return effects;
               };
               if (!isWorkerOnly) {
                 try {
@@ -1311,6 +1336,7 @@ const createBuildService = (
                 abortSignal.throwIfAborted();
                 const renderer = rendererModules(configuredResult);
                 const {
+                  files: chunks,
                   wasm,
                   read,
                   inputs: entryInputs,
@@ -1329,7 +1355,9 @@ const createBuildService = (
                 );
                 abortSignal.throwIfAborted();
                 const publicDir = join(dir, "public");
+                const effects = await selectEffects(configuredResult, chunks);
                 const assetsResult = await assetsService.publish(project, "web", publicDir, {
+                  ...(effects && { effects }),
                   graphics3D: renderer.graphics3D,
                   hashNames: true,
                   scenes: scenesData,
@@ -1395,6 +1423,7 @@ const createBuildService = (
               const renderer = rendererModules(configuredResult);
               const {
                 entries: prePassEntries,
+                files: chunks,
                 wasm,
                 read,
                 inputs: entryInputs,
@@ -1413,7 +1442,9 @@ const createBuildService = (
               );
               abortSignal.throwIfAborted();
               const platform = platformOf(target);
+              const effects = await selectEffects(configuredResult, chunks);
               const assetsResult = await assetsService.publish(project, platform, dir, {
+                ...(effects && { effects }),
                 graphics3D: renderer.graphics3D,
                 hashNames: platform === "web",
                 scenes: scenesData,
@@ -1721,17 +1752,15 @@ const createBuildService = (
               if (targets.has("documents")) {
                 const compiledExit = yield* Effect.exit(
                   Effect.tryPromise({
-                    try: async () => ({
-                      ...(await compileScenes(
+                    try: () =>
+                      compileScenes(
                         project,
                         assetsService,
                         "dev",
                         {},
                         batch?.modules,
                         generation?.record,
-                      )),
-                      playedByCode: playedByCode(project),
-                    }),
+                      ),
                     catch: (cause) => cause,
                   }),
                 );

@@ -207,3 +207,53 @@ test("batched readers keep their layer, exclude self and share a sampled texture
   spatial.dispose();
   map.dispose();
 });
+
+test("animated samples share equal bindings, split on divergence and retire after the last frame", () => {
+  const { visuals, spatial, map } = setup("presentation");
+  const petals = [0, 1].map((x) => {
+    const entity = visuals.spawn();
+    addTransform3D(visuals, entity, { x });
+    visuals.add(entity, Primitive3D, { kind: "plane" });
+    visuals.add(entity, Surface3D, { kind: "basic", alphaMode: "mask", texture: 1 });
+    return entity;
+  });
+  const glow = visuals.spawn();
+  addTransform3D(visuals, glow);
+  visuals.add(glow, Billboard3D, { texture: 1 });
+  visuals.add(glow, Surface3D, { alphaMode: "blend" });
+  const materials = new Set<number>();
+  const disposed: number[] = [];
+  function sample() {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view);
+    const meshes = scene.children.filter(
+      (child): child is Mesh => child.visible && child instanceof Mesh,
+    );
+    for (const mesh of meshes) {
+      const material = mesh.material;
+      if (Array.isArray(material)) throw new Error("Expected a single surface");
+      if (materials.has(material.id)) continue;
+      materials.add(material.id);
+      material.addEventListener("dispose", () => disposed.push(material.id));
+    }
+    return meshes;
+  }
+  expect(sample()).toHaveLength(2);
+  for (let frame = 1; frame <= 120; frame++) {
+    visuals.set(petals[0]!, Surface3D, { color: frame, alphaCutoff: frame / 120 });
+    visuals.set(glow, Surface3D, { color: frame, opacity: 1 - frame / 120 });
+    sample();
+  }
+  expect(materials.size).toBe(3);
+  expect(disposed).toHaveLength(0);
+  visuals.destroyImmediate(petals[0]!);
+  expect(sample()).toHaveLength(2);
+  expect(disposed).toHaveLength(1);
+  visuals.destroyImmediate(glow);
+  visuals.destroyImmediate(petals[1]!);
+  expect(sample()).toHaveLength(0);
+  expect(new Set(disposed)).toEqual(materials);
+  expect(spatial.measure().textureBytes).toBe(0);
+  spatial.dispose();
+  map.dispose();
+});

@@ -180,7 +180,6 @@ describe("Animation timeline UX (B-12)", () => {
       startScene: FILE,
       codeHash: "h",
       viewSize: { width: 640, height: 360 },
-      playedByCode: [],
       services: [],
       generatedFiles: [],
       commands: new Set(),

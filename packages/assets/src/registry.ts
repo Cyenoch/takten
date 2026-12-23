@@ -179,13 +179,15 @@ export interface AssetLoader<T, E = unknown, K extends string = string> {
 export interface LoaderBinding<T> {
   /** The loaded value, or undefined while it loads or after a failure. Counts as use and loads a released one again. */
   get(handle: number): T | undefined;
+  /** Returns a value only when all its transitive dependencies are available too. */
+  getReady(handle: number): T | undefined;
   /**
    * Puts what `make` returns in the place of the asset at this path, loaded or not, with what `make` asks for as what it
-   * needs. For content that does not come from `load`: written in code, or not saved yet in an editor. It is there at
+   * needs, plus any explicit dependencies resolved before the call. For content that does not come from `load`: written in code, or not saved yet in an editor. It is there at
    * once, so not during a step if steps read it, and the old value is unloaded at once, so not for what a frame may
    * still draw. A load that still runs no longer counts. If `make` throws, nothing changes.
    */
-  replace(path: string, make: () => T): number;
+  replace(path: string, make: () => T, dependencies?: Iterable<number>): number;
   /** Unloads every value, including ones still on their way, and detaches the loader. */
   release(): void;
 }
@@ -213,6 +215,11 @@ export interface AssetsApi {
   /** The path or sequence name behind a handle. */
   nameOf(handle: number): string;
   status(handle: number): AssetStatus;
+  /**
+   * Keeps these assets and their current dependencies resident, including across replacements.
+   * Restarts released files. Call the returned function to release this hold, e.g. on scene exit.
+   */
+  retain(handles: Iterable<number>): () => void;
   /**
    * Frees these assets and what they need, e.g. of a scene that was left, after a whole frame in which nothing used them;
    * those that were used in it stay. So does `keep`, e.g. the next scene, with what it needs, used or not. If some of
@@ -297,6 +304,8 @@ interface AssetEntry {
   failure: LoadFailure | undefined;
   /** Handles it asked for while it loaded. */
   needs: ReadonlySet<number>;
+  /** Dependencies discovered by the current load, before publication. */
+  loadingNeeds: ReadonlySet<number> | undefined;
   usedFrame: number;
   /** Seconds. */
   usedAt: number;
@@ -373,6 +382,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     const sequences = new Map<number, SequenceEntry>();
     /** Those with a `failure`. */
     const failing = new Set<AssetEntry>();
+    const holds = new Set<readonly number[]>();
     let signals: RetrySignals | undefined;
     let leaving: Leaving[] = [];
     /** For the start of the next frame: in between, the last one may be drawn again with the old values. */
@@ -429,6 +439,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     /** Invalidate the load before interrupting it. Its successor owns any pending waiters. */
     const abandon = (entry: AssetEntry): number => {
       const next = ++entry.load;
+      entry.loadingNeeds = undefined;
       entry.wakePause = undefined;
       const { replacement } = entry;
       entry.replacement = undefined;
@@ -477,17 +488,25 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
 
     const request = <T, E>(
       loader: AssetLoader<T, E>,
-      path: string,
+      entry: AssetEntry,
+      load: number,
     ): Effect.Effect<{ readonly value: T; readonly needs: Set<number> }, E> =>
       Effect.suspend(() => {
         const needs = new Set<number>();
+        if (entry.load === load) entry.loadingNeeds = needs;
         return loader
-          .load(path, (ask) => collect(needs, ask))
+          .load(entry.path, (ask) => collect(needs, ask))
           .pipe(Effect.map((value) => ({ value, needs })));
-      });
+      }).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            if (entry.load === load) entry.loadingNeeds = undefined;
+          }),
+        ),
+      );
 
     /** These assets and everything they need. */
-    const closure = (handles: Iterable<number>): Set<AssetEntry> => {
+    const closure = (handles: Iterable<number>, includeLoading = false): Set<AssetEntry> => {
       const found = new Set<AssetEntry>();
       const visit = (handle: number) => {
         const frames = sequences.get(handle)?.frames;
@@ -497,6 +516,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         if (found.has(entry)) return;
         found.add(entry);
         entry.needs.forEach(visit);
+        if (includeLoading) entry.loadingNeeds?.forEach(visit);
       };
       for (const handle of handles) visit(handle);
       return found;
@@ -530,6 +550,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
       isUnused: (entry: AssetEntry) => boolean,
       among: (entry: AssetEntry) => boolean = () => true,
     ) => {
+      // Resolve at eviction time so loads and replacements change what each owner keeps.
+      const retained = closure([...holds].flat(), true);
       for (const [kind, { loader }] of starters) {
         const { inUse } = loader;
         if (!inUse) continue;
@@ -538,7 +560,10 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
           if (!members.some(among)) continue;
           if (
             members.some(
-              (e) => !isUnused(e) || (e.status === LOADED && inUse.call(loader, e.value)),
+              (e) =>
+                retained.has(e) ||
+                !isUnused(e) ||
+                (e.status === LOADED && inUse.call(loader, e.value)),
             )
           ) {
             continue;
@@ -565,6 +590,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         replacement: undefined,
         failure: undefined,
         needs: new Set(),
+        loadingNeeds: undefined,
         usedFrame: frame,
         usedAt: now,
       };
@@ -576,6 +602,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
     const install = (entry: AssetEntry, value: unknown, needs: ReadonlySet<number>) => {
       entry.value = value;
       entry.needs = needs;
+      entry.loadingNeeds = undefined;
       entry.status = LOADED;
       entry.failure = undefined;
       failing.delete(entry);
@@ -680,6 +707,14 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         if (!entry) throw new Error(`[assets] handle ${handle} is not a loadable asset`);
         return entry.status;
       },
+      retain(handles) {
+        const roots = [...handles];
+        closure(roots, true).forEach(use);
+        holds.add(roots);
+        return () => {
+          if (holds.delete(roots)) leaving.push({ handles: roots, keep: [], since: frame });
+        };
+      },
       release(handles, keep = []) {
         const call = { handles: [...handles], keep: [...keep], since: frame };
         // An unknown handle throws here and not in a later frame.
@@ -719,6 +754,8 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
             replacement?.failed(error);
             log.error("{error}", { error });
             continue;
+          } finally {
+            if (entry.load === load) entry.loadingNeeds = undefined;
           }
           if (!accepted || entry.load !== load) {
             loader.unload(value);
@@ -826,7 +863,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
           entry.settled ??= Deferred.makeUnsafe<void>();
           const isCurrent = () => !released && load === entry.load;
 
-          const attemptLoad = request(loader, entry.path).pipe(
+          const attemptLoad = request(loader, entry, load).pipe(
             Effect.tap(({ value, needs }) =>
               Effect.sync(() => {
                 if (closed || !isCurrent()) {
@@ -898,7 +935,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
           const load = abandon(entry);
           entry.replacement = replacement;
           runSwap(
-            request(loader, entry.path).pipe(
+            request(loader, entry, load).pipe(
               Effect.matchCauseEffect({
                 onSuccess: ({ value, needs }) =>
                   Effect.sync(() => {
@@ -921,15 +958,24 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
         };
 
         const binding: LoaderBinding<T> = {
+          getReady(handle) {
+            const value = binding.get(handle);
+            if (value === undefined) return;
+            for (const entry of closure([handle])) {
+              use(entry);
+              if (entry.status !== LOADED) return;
+            }
+            return value;
+          },
           get(handle) {
             const entry = entries.get(handle);
             if (released || entry?.kind !== kind) return undefined;
             use(entry);
             return entry.value as T | undefined;
           },
-          replace(path, make) {
+          replace(path, make, dependencies) {
             if (released) throw new Error(`[assets] the loader of kind "${kind}" was released`);
-            const needs = new Set<number>();
+            const needs = new Set(dependencies);
             const value = collect(needs, make);
             const handle = claim(assetKey(kind, path));
             asking?.add(handle);
@@ -955,6 +1001,7 @@ export const createAssets: Effect.Effect<AssetRegistry, never, Scope.Scope> = Ef
               const { value, status } = entry;
               abandon(entry);
               entry.status = PENDING;
+              entry.needs = new Set();
               entry.value = undefined;
               entry.failure = undefined;
               failing.delete(entry);

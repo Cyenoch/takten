@@ -1,5 +1,12 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { dirname, join } from "node:path";
+import { VisualEffects, visualEffectsPlugin } from "@takten/animation/vfx";
+import { Assets, assetsPlugin } from "@takten/assets";
+import { createApp, buildApp } from "@takten/core";
+import { particleLook, Particles, particlesPlugin } from "@takten/particles";
+import { headlessForTests } from "@takten/platform/testing";
+import { headlessRender } from "@takten/render";
+import { transformPlugin } from "@takten/transform";
 import { ComponentRegistry } from "@takten/scene";
 import type { ClientState, SessionClient } from "@takten/session/client";
 import {
@@ -11,6 +18,7 @@ import {
 } from "@takten/tools-host/plugins";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
+import type { display, Transport } from "../plugins/particles/vfxPreview";
 import type { EditableProject } from "../project";
 import { compileEditorTestModule, EDITOR_TEST_BUILD_TIMEOUT_MS } from "../ui/testBundle";
 import type { ConsoleLog } from "./console/log";
@@ -28,6 +36,8 @@ import type {
   closeEditorScope as CloseEditorScopeType,
   openScopedEditor as OpenScopedEditorType,
 } from "./runtime";
+import { withEditorDataFiles } from "./platform";
+import type { createPlaySubpackageDataFiles } from "./play/run";
 import type { ServiceClient } from "./service";
 import { Store } from "./store";
 import type { createConsolePlugin as CreateConsolePluginType } from "./console/plugin";
@@ -48,6 +58,9 @@ interface CompiledEditorModules {
   readonly playPlugin: typeof PlayPluginType;
   readonly createConsolePlugin: typeof CreateConsolePluginType;
   readonly createViewportPlugin: typeof CreateViewportPluginType;
+  readonly display: typeof display;
+  readonly Transport: typeof Transport;
+  readonly createPlaySubpackageDataFiles: typeof createPlaySubpackageDataFiles;
   readonly plugins: readonly AnyToolPlugin[];
 }
 
@@ -67,6 +80,8 @@ export { ConsoleLog } from ${JSON.stringify(join(clientDir, "console/log.ts"))};
 export { createPlayServicePlugin, playPlugin } from ${JSON.stringify(join(clientDir, "play/plugin.tsx"))};
 export { createConsolePlugin } from ${JSON.stringify(join(clientDir, "console/plugin.tsx"))};
 export { createViewportPlugin } from ${JSON.stringify(join(clientDir, "viewport/plugin.tsx"))};
+export { display, Transport } from ${JSON.stringify(join(srcDir, "plugins/particles/vfxPreview.ts"))};
+export { createPlaySubpackageDataFiles } from ${JSON.stringify(join(clientDir, "play/run.ts"))};
 export { plugins } from ${JSON.stringify(join(srcDir, "plugins/index.ts"))};
 `,
   }));
@@ -122,7 +137,6 @@ function makeEditor(): EditorService {
     startScene: "scenes/main.scene",
     codeHash: "hash",
     viewSize: { width: 640, height: 360 },
-    playedByCode: [],
     registry: new ComponentRegistry(),
     dataKinds: [],
     commands: new Set(["tilemap.paint", "tilemap.createTileset"]),
@@ -194,6 +208,211 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
     const names = mods.plugins.map((plugin) => plugin.name);
     expect(names.length).toBeGreaterThan(0);
     expect(new Set(names).size).toBe(names.length);
+  });
+
+  test("a superseded effect seek publishes only the game frame and closing releases the burst", async () => {
+    let pending: FrameRequestCallback | undefined;
+    Object.assign(globalThis, {
+      requestAnimationFrame(callback: FrameRequestCallback) {
+        pending = callback;
+        return 1;
+      },
+      cancelAnimationFrame() {
+        pending = undefined;
+      },
+    });
+    const tick = () => {
+      const draw = pending!;
+      pending = undefined;
+      draw(performance.now());
+    };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const platform = headlessForTests({}, yield* Effect.scope);
+          const app = yield* buildApp(
+            createApp({ maxEntities: 8 })
+              .use(transformPlugin)
+              .use(assetsPlugin)
+              .use(
+                particlesPlugin({
+                  effects: {
+                    sparkle: {
+                      max: 4,
+                      lifetime: 2,
+                      loop: false,
+                      speed: 80,
+                      bursts: [{ at: 0, count: 4 }],
+                    },
+                  },
+                }),
+              )
+              .use(visualEffectsPlugin()),
+          );
+          const doc = {
+            formatVersion: 1,
+            space: "planar",
+            layers: [{ id: "star", source: { recipe: "sparkle" }, start: 0, duration: 10 }],
+          } as const;
+          const effects = app.get(VisualEffects);
+          const handle = yield* effects.prepare(doc, "star.vfx.json");
+          const particles = app.get(Particles);
+          const positions = () =>
+            particles.views.flatMap((view) =>
+              Array.from({ length: view.count }, (_, i) =>
+                particleLook(
+                  { x: 0, y: 0, scaleX: 0, scaleY: 0, rotation: 0, color: 0, frame: 0 },
+                  view,
+                  i,
+                ),
+              ),
+            );
+          const cancel = effects.play(handle, { seed: 7 });
+          app.frame(0);
+          app.frame(1 / 60);
+          const game = positions();
+          expect(game).toHaveLength(4);
+          cancel();
+          app.frame(0);
+          const clock = new mods.Transport();
+          const controller = new AbortController();
+          const frames: (typeof game)[] = [];
+          const preview = effects.preview(handle, { seed: 7 });
+          const canvas = new EventTarget();
+          let drawable = false;
+          mods.display(
+            {
+              app,
+              platform,
+              canvas,
+              orbit: undefined,
+              present: () => {
+                if (!drawable) return false;
+                frames.push(positions());
+                return true;
+              },
+            },
+            preview,
+            doc,
+            clock,
+            controller.signal,
+          );
+          tick();
+          expect(clock.state.displayed).toBeNull();
+          expect(pending).toBeUndefined();
+          clock.seek(1 / 120, 10);
+          tick();
+          expect(pending).toBeUndefined();
+          drawable = true;
+          canvas.dispatchEvent(new Event("webglcontextrestored"));
+          tick();
+          expect(clock.state.displayed).toBe(1 / 120);
+          clock.seek(9, 10);
+          tick();
+          expect(clock.state.displayed).toBe(1 / 120);
+          expect(frames).toHaveLength(1);
+          clock.seek(1 / 60, 10);
+          for (let i = 0; i < 2 && pending; i++) tick();
+          expect(clock.state.displayed).toBe(1 / 60);
+          expect(frames).toHaveLength(2);
+          expect(frames[1]).toEqual(game);
+          clock.seek(8, 10);
+          tick();
+          controller.abort();
+          canvas.dispatchEvent(new Event("webglcontextrestored"));
+          expect(pending).toBeUndefined();
+          app.frame(0);
+          expect(positions()).toHaveLength(0);
+        }),
+      ),
+    );
+  });
+
+  test("Play keeps unsaved particles behind their texture gate and uses the captured curve", async () => {
+    const editor = makeEditor();
+    const file = "assets/late.particle.json";
+    const curve = "assets/size.curve.json";
+    const def = {
+      max: 1,
+      lifetime: 1,
+      loop: false,
+      bursts: [{ at: 0, count: 1 }],
+      textures: ["optional/star.png"],
+      scale: { min: 1, curve: "size.curve.json" },
+    };
+    const captured = [{ t: 0, v: 2 }];
+    const data = new Map<string, typeof def | typeof captured>([
+      [file, def],
+      [curve, captured],
+    ]);
+    const status = { ...editor.connection.state.status, unsaved: [file, curve] };
+    const live = new Map(data).set(curve, [{ t: 0, v: 9 }]);
+    (editor.connection as unknown as Store<ClientState>).set({ data: live, status });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = Context.get(yield* Layer.build(PluginHost.layer), PluginHost);
+          yield* host.loadAll([
+            {
+              plugin: definePlugin({
+                name: "editor-service",
+                provides: [mods.EditorServiceKey],
+                layer: () => Layer.succeed(mods.EditorServiceKey, editor),
+              }),
+            },
+            { plugin: mods.plugins.find((plugin) => plugin.name === "editor-particles")! },
+          ]);
+          const subpackages = { "optional/star.png": "optional" };
+          const png = new Uint8Array(33);
+          png.set([137, 80, 78, 71, 13, 10, 26, 10]);
+          new DataView(png.buffer).setUint32(16, 8);
+          new DataView(png.buffer).setUint32(20, 8);
+          const base = headlessForTests({ readFile: async () => png }, yield* Effect.scope);
+          const files = withEditorDataFiles(base, Object.keys(subpackages), [], {
+            subpackages,
+            dataFiles: {
+              "late.vfx.json": JSON.stringify({
+                formatVersion: 1,
+                space: "planar",
+                layers: [
+                  { id: "star", source: { particle: "late.particle.json" }, start: 0, duration: 1 },
+                ],
+              }),
+              "late.particle.json": JSON.stringify(def),
+              "size.curve.json": JSON.stringify(captured),
+            },
+          });
+          const { platform, plugin } = mods.createPlaySubpackageDataFiles(
+            editor,
+            files,
+            subpackages,
+            { data, status },
+          );
+          const app = yield* buildApp(
+            createApp({ maxEntities: 8 })
+              .use(transformPlugin)
+              .use(assetsPlugin)
+              .use(particlesPlugin({ platform }))
+              .use(headlessRender({ platform }))
+              .use(visualEffectsPlugin({ platform }))
+              .use(plugin),
+          );
+          const assets = app.get(Assets);
+          yield* assets.whenLoaded();
+          expect(assets.failures()).toEqual([]);
+          yield* platform.loadSubpackage("optional");
+          const handle = assets.byPath("vfx", "late.vfx.json");
+          yield* assets.whenLoaded([handle]);
+          app.get(VisualEffects).play(handle, { seed: 1 });
+          app.frame(0);
+          const view = app.get(Particles).views[0]!;
+          expect(view.count).toBe(1);
+          const look = { x: 0, y: 0, rotation: 0, scaleX: 0, scaleY: 0, color: 0, frame: 0 };
+          particleLook(look, view, 0);
+          expect(look.scaleX).toBe(2);
+        }),
+      ),
+    );
   });
 
   test("loads all built-in editor plugins, cascades unload from PlayService, and empties all extensions on Scope close", async () => {

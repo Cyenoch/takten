@@ -16,7 +16,7 @@ import { Context as EffectContext, Effect, Exit, Layer, Scope } from "effect";
 
 import { AssetsServiceKey, looseAssets, type AssetsServiceShape } from "./assets";
 import { BuildServiceKey, type BuildServiceShape } from "./build";
-import { hashCode } from "./codeHash";
+import { codeForRun } from "./codeHash";
 import { generatedModule } from "./engineResolver";
 import { compileProjectI18n } from "./i18n";
 import { buildTools } from "./index";
@@ -186,7 +186,7 @@ async function open(root: string, frozen: boolean): Promise<TestProject> {
           catch: (cause) => cause,
         });
         const code = yield* Effect.tryPromise({
-          try: () => hashCode(project, new Map(), documents.modules),
+          try: () => codeForRun(project, documents, "headless"),
           catch: (cause) => cause,
         });
         return {
@@ -194,7 +194,7 @@ async function open(root: string, frozen: boolean): Promise<TestProject> {
           project,
           assets,
           build,
-          documents,
+          documents: { ...documents, playedByCode: code.playedByCode },
           codeHash: code.hash,
           wasm: new Map([...code.files].filter(([file]) => file.endsWith(".wasm"))),
           projectOpen: true,

@@ -30,7 +30,7 @@ export {
   type PaletteTone,
 } from "./fileIconModel";
 export { Icon, type IconName, type IconSource } from "./icon";
-export { SearchInput, TextArea, TextInput, useDraft } from "./input";
+export { DraftRevision, SearchInput, TextArea, TextInput, useDraft } from "./input";
 export { Badge, Empty, ListHead, Row, RowButton } from "./list";
 export {
   ContextMenu,

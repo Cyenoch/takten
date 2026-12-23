@@ -13,7 +13,8 @@ import { Button, IconButton, MenuItems } from "../../ui";
 import { Timeline, type TimelineKey, type TimelineRow } from "../../ui/timeline";
 import { freeName } from "@takten/commands";
 import { newTakeId, takeNameInUse } from "./motionCommands";
-import { channel, editKeys, groupedKeys, selectedKeys, type KeyEdit } from "./motionKeys";
+import { groupedKeys } from "../../ui/timelineDraw";
+import { channel, editKeys, selectedKeys, type KeyEdit } from "./motionKeys";
 import { Choice, Numbers, Scalar, styles } from "./motionUi";
 
 export interface Transport {

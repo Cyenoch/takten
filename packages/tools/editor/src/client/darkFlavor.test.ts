@@ -176,7 +176,6 @@ function makeEditorFixture() {
     startScene: "scenes/main.scene",
     codeHash: "hash",
     viewSize: { width: 640, height: 360 },
-    playedByCode: [],
     services: [],
     generatedFiles: [],
     commands: new Set(),

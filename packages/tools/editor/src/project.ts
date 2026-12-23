@@ -1,6 +1,7 @@
 import type { AnimationEventDef } from "@takten/animation";
-import type { CodeSubpackageLoaders, GameModule, NamedAsset } from "@takten/build/runtime";
+import type { CodeSubpackageLoaders, GameModule } from "@takten/build/runtime";
 import type { DataKind } from "@takten/commands";
+import type { ParticleEffectsInput } from "@takten/particles";
 import {
   sceneCatalog,
   type SceneCatalogEntry,
@@ -23,7 +24,6 @@ export interface ProjectModules {
   readonly startScene: SceneTarget;
   /** Of `@takten/build`, for recordings. */
   readonly codeHash: string;
-  readonly playedByCode: readonly NamedAsset[];
   /** Logical pixels of the canvas that the frame of a camera is drawn for. */
   readonly viewSize: { readonly width: number; readonly height: number };
   /** Declared local Docker service names from `takten.json` (empty/omitted when unconfigured). */
@@ -42,7 +42,7 @@ export interface ProjectModules {
 
 export interface EditableProject extends Pick<
   ProjectModules,
-  "name" | "codeHash" | "assetsFolder" | "playedByCode" | "viewSize"
+  "name" | "codeHash" | "assetsFolder" | "viewSize"
 > {
   /** Authored file to open, if the project entry has one. */
   readonly startScene: string;
@@ -55,6 +55,7 @@ export interface EditableProject extends Pick<
   readonly commands: ReadonlySet<string>;
   readonly navigation3D?: readonly import("@takten/navigation/spatial").MapRecipe3D[];
   readonly animationEvents: readonly AnimationEventDef[];
+  readonly particleEffects?: ParticleEffectsInput;
   readonly game: GameModule;
   readonly services?: readonly string[];
   readonly subpackages?: readonly string[];
@@ -74,8 +75,7 @@ export function editableProject(
     configure === undefined && "the entry module does not export configure",
   ].filter((problem) => problem !== false);
   if (missing.length > 0) throw new Error(`[editor] ${missing.join("; ")}`);
-  const { name, startScene, codeHash, assetsFolder, playedByCode, viewSize, game, codeLoaders } =
-    modules;
+  const { name, startScene, codeHash, assetsFolder, viewSize, game, codeLoaders } = modules;
   const commands = new Set(modules.commands);
   const modes = sceneCatalog((game as unknown as GameModule).scenes ?? [], []);
   const entry =
@@ -88,7 +88,6 @@ export function editableProject(
       typeof startScene === "string" ? startScene : entry?.embedded ? "" : (entry?.layout ?? ""),
     codeHash,
     assetsFolder,
-    playedByCode,
     generatedFiles,
     viewSize,
     registry,
@@ -96,6 +95,7 @@ export function editableProject(
     commands,
     animationEvents,
     navigation3D: modules.authoring.navigation3D,
+    particleEffects: modules.authoring.particleEffects,
     game,
     services: modules.services ?? [],
     subpackages: modules.subpackages ?? [],

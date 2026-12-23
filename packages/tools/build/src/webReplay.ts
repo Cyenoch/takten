@@ -6,7 +6,7 @@ import { Effect } from "effect";
 
 import { looseAssets, toUrl } from "./assets";
 import { bundleLoose, webReplayEntry } from "./bundle";
-import { hashCode } from "./codeHash";
+import { codeForRun } from "./codeHash";
 import { looseFiles } from "./headless";
 import { devRenderer } from "./renderChoice";
 import { resolveBuildServices, type BuildServices } from "./services";
@@ -41,12 +41,12 @@ export function replayWeb(
       (path) => `code/${path}`,
     );
     const code = yield* Effect.tryPromise({
-      try: () => hashCode(project, new Map(), documents.modules),
+      try: () => codeForRun(project, documents, "web"),
       catch: (cause) => cause,
     });
     const renderer = yield* Effect.tryPromise({
       try: (signal) =>
-        devRenderer(project, assetsService, code.files, documents.modules, signal, documents),
+        devRenderer(project, assetsService, code.files, code.modules, signal, documents),
       catch: (cause) => cause,
     });
     const hashes = {
@@ -71,7 +71,7 @@ export function replayWeb(
           {
             ...renderer,
             files: code.files,
-            modules: documents.modules,
+            modules: code.modules,
             splitting: false,
           },
         ),

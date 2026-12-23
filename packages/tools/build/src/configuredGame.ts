@@ -35,6 +35,9 @@ export interface ConfiguredGame {
   readonly geometry3D?: Seen["geometry3D"];
   readonly transform3D?: true;
   readonly animation?: true;
+  readonly visualEffects?: NonNullable<Seen["visualEffects"]>;
+  readonly includedEffects?: readonly string[];
+  readonly particles?: { readonly files: boolean; readonly recipes: ReadonlyMap<string, string> };
   readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
   readonly entry?: NonNullable<Seen["entry"]>;
@@ -164,6 +167,16 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
     seen: Schema.Struct({
       transform3D: Schema.optionalKey(Schema.Literal(true)),
       animation: Schema.optionalKey(Schema.Literal(true)),
+      includedEffects: Schema.optionalKey(Schema.Array(Schema.String)),
+      visualEffects: Schema.optionalKey(
+        Schema.Struct({ files: Schema.Boolean, spatial: Schema.Boolean }),
+      ),
+      particles: Schema.optionalKey(
+        Schema.Struct({
+          files: Schema.Boolean,
+          recipes: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+        }),
+      ),
       geometry3D: Schema.optionalKey(
         Schema.Struct({
           fingerprint: Schema.String,
@@ -310,6 +323,7 @@ export async function configureGame(
 import { seen } from "@project/${SEEN_MODULE}";
 import { runtimeDefaults } from ${JSON.stringify(defaults)};
 import * as game from ${JSON.stringify(project.entry)};
+export { configuredParticles } from "@takten/particles";
 import { resolveSceneLaunch, sceneCatalog, sceneSource, sceneAssets } from "@takten/scene/runtime";
 const definitions = game.scenes ?? [];
 const files = ${JSON.stringify(layouts)};
@@ -380,6 +394,11 @@ export { game, seen };`;
     ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),
     ...(seen.animation && { animation: true }),
+    ...(seen.visualEffects && { visualEffects: seen.visualEffects }),
+    ...(seen.includedEffects && { includedEffects: seen.includedEffects }),
+    ...(seen.particles && {
+      particles: { files: seen.particles.files, recipes: new Map(seen.particles.recipes) },
+    }),
     ...(seen.entry && { entry: seen.entry }),
     pixiRender: calls(seen.pixiRender),
     defineShader: calls(seen.defineShader),

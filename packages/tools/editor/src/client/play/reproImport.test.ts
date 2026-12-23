@@ -244,6 +244,7 @@ async function fixture({
           documents: Object.fromEntries(selected.documents),
           data: Object.fromEntries(selected.data),
           animations: {},
+          playedByCode: [],
           modified: [],
           assets: [],
         };

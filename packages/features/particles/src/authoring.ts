@@ -1,23 +1,42 @@
-import { findAssets, readerKind } from "@takten/commands";
+import { findAssets, readerKind, type DataKind } from "@takten/commands";
 import { defineBuiltinAuthoring, definePreset } from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
+import type { ParticleEffectsInput, ParticleEffectDef } from "./index";
 import { readEffect } from "./effect";
 import { ParticleEmitter, SimParticles } from "./index";
 import { checkedNames } from "./namedCurves";
 
-export const particleKind = readerKind({
-  suffix: ".particle.json",
-  read: (r) => readEffect(r, checkedNames),
-  assets: (data) =>
-    findAssets(
-      data,
-      (path, text) =>
-        /\.(?:curve|gradient)\.json$/.test(text) ||
-        path.at(-2) === "textures" ||
-        (path.at(-2) === "onDeath" && path.at(-1) === "effect"),
-    ),
-});
+export { readEffect } from "./effect";
+export { checkedNames, noNames } from "./namedCurves";
+
+export function particleRecipeEntries(
+  input: ParticleEffectsInput,
+): readonly [string, ParticleEffectDef][] {
+  return Array.isArray(input) ? input.map((def) => [def.name, def]) : Object.entries(input);
+}
+
+/** Resolve names once for the whole authoring session, including folder moves and undo. */
+export function particleKindFor(input?: ParticleEffectsInput): DataKind {
+  const recipes = new Set(input && particleRecipeEntries(input).map(([name]) => name));
+  return readerKind({
+    suffix: ".particle.json",
+    read: (r) => readEffect(r, checkedNames),
+    assets: (data) =>
+      findAssets(data, (path, text) => {
+        if (path.at(-2) === "onDeath" && path.at(-1) === "effect") return !recipes.has(text);
+        return /\.(?:curve|gradient)\.json$/.test(text) || path.at(-2) === "textures";
+      }),
+  });
+}
+
+export const particleKind = particleKindFor();
+
+export function bindParticleRecipes(kinds: readonly DataKind[], input?: ParticleEffectsInput) {
+  return kinds.map((kind) =>
+    input && kind.suffix === particleKind.suffix ? particleKindFor(input) : kind,
+  );
+}
 
 const state = { state: true } as const;
 const effect = {

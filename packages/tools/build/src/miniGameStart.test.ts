@@ -21,6 +21,7 @@ const solverKey = "wasm/rapier_wasm3d_bg.wasm";
 const main = (
   mode: string,
   solver: boolean,
+  effects: boolean,
 ) => `import { Assets, assetsPlugin } from "@takten/assets";
 import { Camera2D, cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
@@ -32,6 +33,18 @@ import { addTransform, addTransform3D, transformPlugin } from "@takten/transform
 import { physics3dPlugin, Physics3D, RigidBody3D, Collider3D } from "@takten/physics3d";
 import { rapierPhysics3d } from "@takten/physics3d-rapier";
 import { Effect } from "effect";
+${
+  effects
+    ? `import { VisualEffects, visualEffectsPlugin } from "@takten/animation/vfx";
+${
+  mode === "spatial"
+    ? 'import { spatialEffects } from "@takten/animation/vfx/spatial";'
+    : `import { particlesPlugin } from "@takten/particles";
+import { pixiParticles } from "@takten/render-pixi";
+import { particleEffects } from "./recipes";`
+}`
+    : ""
+}
 ${
   mode === "transform-only"
     ? `import { defineScene, sceneEntity } from "@takten/scene/runtime";
@@ -92,7 +105,7 @@ export const inputs = [];
 export const configure = (options) =>
   Effect.gen(function* () {
     const platform = yield* Platform;
-    return createApp(options)
+    return createApp(${effects ? "{ ...options, presentationEntities: 16 }" : "options"})
       .use(transformPlugin)
       .use(assetsPlugin)
       .use(spritePlugin)
@@ -101,6 +114,21 @@ export const configure = (options) =>
       ${mode === "spatial" ? ".use(graphics3D())" : ""}
       ${solver ? ".use(physics3dPlugin({ backend: rapierPhysics3d() }))" : ""}
       .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
+      ${
+        effects
+          ? `${
+              mode === "spatial"
+                ? ".use(visualEffectsPlugin({platform, spatial: spatialEffects}))"
+                : ".use(particlesPlugin({platform, effects: particleEffects})).use(pixiParticles()).use(visualEffectsPlugin({platform}))"
+            }
+      .presentationFrame("impact", app => {
+        let stop;
+        return () => {
+          stop ??= app.get(VisualEffects).play(app.get(Assets).asset("vfx", "impact.vfx.json"), {seed: 7});
+        };
+      })`
+          : ""
+      }
       .startup((app) => {
         const handle = platform.clock.requestFrame(() => { throw new Error("cancelled frame ran"); });
         platform.clock.cancelFrame(handle);
@@ -228,6 +256,8 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
     }
   }
   const view = { windowWidth: 800, windowHeight: 400, pixelRatio: 2 };
+  let hide: () => void;
+  let show: () => void;
   const known = {
     env: { USER_DATA_PATH: "wxfile://usr" },
     getPerformance: () => performance,
@@ -236,6 +266,26 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
     getAppBaseInfo: () => ({ language: "zh_CN" }),
     createCanvas,
     createImage: () => new HostImage(),
+    onHide: (listener: () => void) => {
+      hide = listener;
+    },
+    onShow: (listener: () => void) => {
+      show = listener;
+    },
+    getFileSystemManager: () => ({
+      readFile({
+        filePath,
+        success,
+      }: {
+        filePath: string;
+        success(result: { data: string }): void;
+      }) {
+        loaded.push(filePath);
+        void Bun.file(join(dir, filePath))
+          .text()
+          .then((data) => success({ data }));
+      },
+    }),
     loadSubpackage({ name, success }: { name: string; success(): void }) {
       loaded.push(name);
       success();
@@ -268,7 +318,7 @@ async function play(code: string, name: "wx" | "tt", dir: string) {
     await Bun.sleep(1);
     advance();
   }
-  return { gpu, advance, draws: () => draws, loaded };
+  return { gpu, advance, draws: () => draws, loaded, hide: () => hide(), show: () => show() };
 }
 
 test.each([
@@ -283,6 +333,7 @@ test.each([
   async (mode, split, solver) => {
     const spatial = mode === "spatial";
     const transformOnly = mode === "transform-only";
+    const effects = !transformOnly && !solver && !split;
     const projectName = mode + (split ? "-split" : "") + (solver ? "-solver" : "");
     const root = join(temp, projectName);
     const files = {
@@ -304,12 +355,30 @@ test.each([
             : [],
         ...(transformOnly && { startScene: { id: "main" } }),
       }),
-      "src/main.ts": main(mode, solver),
+      "src/main.ts": main(mode, solver, effects),
+      ...(effects && {
+        "assets/impact.vfx.json": JSON.stringify({
+          formatVersion: 1,
+          space: spatial ? "spatial" : "planar",
+          layers: [
+            {
+              id: "glow",
+              start: 0,
+              duration: 1,
+              source: spatial ? { billboard: "egg.png" } : { recipe: "flash" },
+            },
+          ],
+        }),
+        "src/recipes.ts": `export const particleEffects = {
+          flash: {max:1,loop:false,lifetime:1,bursts:[{at:0,count:1}],textures:["egg.png"]}
+        };`,
+      }),
       ...(split && { "src/extra.ts": "export const score = 5;" }),
       "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
 import { authoring } from "@takten/transform/authoring";
 ${solver ? 'import { authoring as physics } from "@takten/physics3d/authoring";' : ""}
 export const registry = new ComponentRegistry({ names: { physics3d: ["world"] } }).use(authoring${solver ? ", physics" : ""});
+${effects && !spatial ? 'export { particleEffects } from "./recipes";' : ""}
 `,
       "scenes/main.scene": JSON.stringify({
         entities: transformOnly ? { box: { Transform3D: { x: 8 } } } : {},
@@ -353,9 +422,20 @@ export const registry = new ComponentRegistry({ names: { physics3d: ["world"] } 
                     ).toThrow(`${target} graphics3D requires ${missing}`);
                   }
                 }
-                const { gpu, advance, draws, loaded } = await play(script, name, dir);
+                const { gpu, advance, draws, loaded, hide, show } = await play(script, name, dir);
                 const file = "subpackages/physics/" + solverKey + (name === "tt" ? ".br" : "");
-                expect(loaded).toEqual(solver ? ["physics", file] : []);
+                expect(loaded).toEqual(
+                  solver ? ["physics", file] : effects ? ["assets/impact.vfx.json"] : [],
+                );
+                if (effects) {
+                  const visible = draws();
+                  hide();
+                  advance();
+                  expect(draws()).toBe(visible);
+                  show();
+                  advance();
+                  expect(draws()).toBeGreaterThan(visible);
+                }
                 const hasEgg = () =>
                   gpu.images.some((image) => image?.constructor.name === "HostImage");
                 expect(hasEgg()).toBe(true);

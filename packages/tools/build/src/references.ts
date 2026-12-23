@@ -1,10 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { CLIP_SUFFIX, MACHINE_SUFFIX } from "@takten/animation/documents";
-import type { Project } from "@takten/tools-host";
+import { VFX_SUFFIX } from "@takten/animation/vfx";
+import { splitReference } from "@takten/assets";
+import { sceneAssets } from "@takten/scene/runtime";
+import type { Project, Target } from "@takten/tools-host";
 
 import { scanAssets, subpackageOf, type Asset } from "./assets";
 import type { NamedAsset } from "./runtime/createGameApp";
+import type { ConfiguredGame } from "./configuredGame";
+import { hasModelTools } from "./modelSources";
+import { extractJsStringLiterals } from "./overlayGate";
+import type { GeneratedDocuments } from "./projectTypes";
+import { checkEffectTarget, type CompiledEffect } from "./visualEffects";
 
 /** Files that can name an asset: code, and text formats such as scenes, atlases and bitmap fonts. */
 const REFERRING_FILE =
@@ -48,7 +56,10 @@ const PLAYED = [
  * subpackages, and those that name something there, also through other files: at the start of a game it is not there
  * yet.
  */
-export function playedByCode(project: Project): NamedAsset[] {
+export function playedByCode(
+  project: Project,
+  effects?: ReadonlyMap<string, CompiledEffect>,
+): NamedAsset[] {
   const assets = scanAssets(project);
   const sources = referringTexts(sourceFiles(project));
   const texts = referringTexts(assets.map((asset) => asset.file));
@@ -62,9 +73,115 @@ export function playedByCode(project: Project): NamedAsset[] {
       assets.every((other) => !text.includes(other.path) || isInMainPackage(other, seen))
     );
   };
+  // A file linked by a composition can reach textures through a registered recipe.
+  // Select it with its resolved dependencies once the target code is available.
+  const linked = new Set<string>();
+  for (const effect of effects?.values() ?? []) {
+    for (const path of effect.particleFiles.keys()) linked.add(path);
+  }
   return assets.flatMap((asset) => {
+    if (linked.has(asset.path)) return [];
     const kind = PLAYED.find(([suffix]) => asset.path.endsWith(suffix))?.[1];
     if (kind === undefined || !isReferred(asset, sources) || !isInMainPackage(asset)) return [];
     return [{ kind, path: asset.path }];
   });
+}
+
+async function bundledPaths(chunks: readonly Bun.BuildArtifact[]) {
+  const paths = new Set<string>();
+  for (const chunk of chunks) {
+    if (chunk.kind !== "entry-point" && chunk.kind !== "chunk") continue;
+    for (const literal of extractJsStringLiterals(await chunk.text())) {
+      if (literal.includes(".")) paths.add(splitReference(literal).file);
+    }
+  }
+  return paths;
+}
+
+/** The same target-specific discovery bundles supply preloads for Play, replay and release. */
+function startupEffects(
+  project: Project,
+  documents: GeneratedDocuments,
+  paths: ReadonlySet<string>,
+): NamedAsset[] {
+  const startup = [...documents.playedByCode];
+  const particles = new Map<string, ReadonlySet<string>>();
+  const consider = (kind: string, path: string, dependencies: ReadonlySet<string>) => {
+    if (!paths.has(path) || subpackageOf(project, path) !== null) return;
+    for (const file of dependencies) {
+      if (subpackageOf(project, file) !== null) return;
+    }
+    startup.push({ kind, path });
+  };
+  for (const [path, effect] of documents.effects) {
+    consider("vfx", path, effect.dependencies);
+    for (const [file, dependencies] of effect.particleFiles) particles.set(file, dependencies);
+  }
+  for (const [file, dependencies] of particles) consider("particle", file, dependencies);
+  return startup;
+}
+
+export async function bundledPreloads(
+  project: Project,
+  documents: GeneratedDocuments,
+  chunks: readonly Bun.BuildArtifact[],
+) {
+  if (!documents.effects.size) return documents.playedByCode;
+  return startupEffects(project, documents, await bundledPaths(chunks));
+}
+
+/** The first bundle has already applied platform overrides and removed dead branches.
+ * Its generated documents deliberately omit VFX preloads until this selection is known. */
+export async function selectEffectAssets(
+  project: Project,
+  documents: GeneratedDocuments,
+  target: Target,
+  configured: ConfiguredGame,
+  chunks: readonly Bun.BuildArtifact[],
+) {
+  const selected = new Map<string, CompiledEffect>();
+  const omitted = new Set<string>();
+  const retained = await bundledPaths(chunks);
+  for (const path of configured.includedEffects ?? []) {
+    if (!documents.effects.has(path)) {
+      throw new Error(`[build] ${target} includedEffects names unknown composition "${path}"`);
+    }
+    retained.add(path);
+  }
+  const playedByCode = startupEffects(project, documents, retained);
+  for (const { path } of sceneAssets(Object.values(documents.data)))
+    retained.add(splitReference(path).file);
+  const folder = relative(project.root, project.assetsDir).replaceAll("\\", "/") + "/";
+  const particleFiles = new Map<string, readonly string[]>();
+  for (const ref of documents.namedByData) {
+    if (ref.file.endsWith(VFX_SUFFIX)) continue;
+    const path = splitReference(ref.asset).file;
+    if (ref.file.startsWith(folder) && ref.file.endsWith(".particle.json")) {
+      const particle = ref.file.slice(folder.length);
+      particleFiles.set(particle, [...(particleFiles.get(particle) ?? []), path]);
+    } else {
+      retained.add(path);
+    }
+  }
+  for (const [path, effect] of documents.effects) {
+    for (const [file, dependencies] of effect.particleFiles)
+      particleFiles.set(file, [...dependencies]);
+    if (retained.has(path)) {
+      checkEffectTarget(effect, target, configured, hasModelTools(project));
+      selected.set(path, effect);
+      for (const dependency of effect.dependencies) retained.add(dependency);
+    } else {
+      omitted.add(path);
+      for (const dependency of effect.dependencies) omitted.add(dependency);
+    }
+  }
+  // Leave standalone emitters intact, including shared descendants of an omitted composition.
+  for (const path of particleFiles.keys()) {
+    if (!omitted.has(path)) retained.add(path);
+  }
+  for (const path of retained) {
+    for (const dependency of particleFiles.get(path) ?? []) retained.add(dependency);
+    omitted.delete(path);
+  }
+  return { selected, omitted, playedByCode };
 }

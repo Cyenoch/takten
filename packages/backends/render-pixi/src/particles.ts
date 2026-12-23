@@ -4,7 +4,7 @@ import { logger } from "@takten/log";
 import { NULL_ENTITY } from "@takten/ecs";
 import { mat2d, multiplyColors, WHITE } from "@takten/math";
 import { particleLook, Particles, type ParticleLook, type ParticleView } from "@takten/particles";
-import { Render, TextureWrap } from "@takten/render";
+import { Render, TextureWrap, type Layers } from "@takten/render";
 import {
   MeshGeometry,
   Texture,
@@ -17,6 +17,7 @@ import { PixiRender, type PixiSync, type PixiSyncContext } from "./backend";
 import { BLENDS } from "./blend";
 import { ColorMesh } from "./batchNodes";
 import { aroundVertices, measureWith } from "./bounds";
+import { activeDiagnostic, type DiagnosticSession } from "./diagnostics";
 import { Part } from "./drawList";
 import { NodeMap, pixelsPerUnit } from "./drawn";
 import { MeshNode } from "./meshNode";
@@ -156,6 +157,12 @@ class ParticleNode {
     geometry.getBuffer("aPosition").update();
   }
 
+  record(diagnostic: DiagnosticSession, layers: Layers, layer: number, culled: boolean): void {
+    if (culled) diagnostic.culledParticles += this.count;
+    else if (layers.defs[layer]?.space !== "screen")
+      diagnostic.recordParticleMesh(this.mesh, layer, this.count);
+  }
+
   outline(view: ParticleView, width: number, color: number): ColorMesh {
     const node = (this.ink ??= new OutlineNode());
     this.inkVertices.vertices = 4 * view.count;
@@ -211,6 +218,7 @@ class ParticleNode {
 export function createParticleSync({
   app,
   drawList,
+  renderer,
   textureOf,
   textureSize,
 }: PixiSyncContext): PixiSync {
@@ -326,7 +334,7 @@ export function createParticleSync({
     show(node.mesh, view, Part.Trails);
   };
 
-  const drawGroups = () => {
+  const drawGroups = (diagnostic: DiagnosticSession | undefined) => {
     let kept = 0;
     for (const node of groups) {
       if (node.seenAt !== frame) {
@@ -337,19 +345,17 @@ export function createParticleSync({
       groups[kept++] = node;
       node.end(node.source as TextureSource);
       const { circle, mesh } = node;
-      if (
-        drawList.leaveOut(
-          mesh,
-          NULL_ENTITY,
-          node.layer,
-          IDENTITY,
-          circle.x,
-          circle.y,
-          circle.radius,
-        )
-      ) {
-        continue;
-      }
+      const culled = drawList.leaveOut(
+        mesh,
+        NULL_ENTITY,
+        node.layer,
+        IDENTITY,
+        circle.x,
+        circle.y,
+        circle.radius,
+      );
+      if (diagnostic) node.record(diagnostic, render.layers, node.layer, culled);
+      if (culled) continue;
       mesh.tint = 0xffffff;
       mesh.alpha = 1;
       mesh.blendMode = node.blend;
@@ -361,6 +367,9 @@ export function createParticleSync({
   return {
     update() {
       frame++;
+      const device = renderer();
+      const diagnostic = device && activeDiagnostic(device);
+      if (diagnostic) diagnostic.particles = particles.views.reduce((n, view) => n + view.count, 0);
       for (const view of particles.views) {
         drawTrails(view);
         const textures = view.visible ? texturesOf(view) : undefined;
@@ -384,7 +393,9 @@ export function createParticleSync({
           (circle.radius + width) *
           Math.sqrt(Math.max(matrix.a ** 2 + matrix.b ** 2, matrix.c ** 2 + matrix.d ** 2));
         const { x, y } = centre;
-        if (drawList.leaveOut(mesh, entity, view.layer, matrix, x, y, radius)) {
+        const culled = drawList.leaveOut(mesh, entity, view.layer, matrix, x, y, radius);
+        if (diagnostic) node.record(diagnostic, render.layers, view.layer, culled);
+        if (culled) {
           node.detachInk();
           continue;
         }
@@ -400,7 +411,7 @@ export function createParticleSync({
         } else node.detachInk();
         show(mesh, view, Part.Particles);
       }
-      drawGroups();
+      drawGroups(diagnostic);
       trails.endFrame();
       for (const [view, node] of nodes) {
         if (node.seenAt === frame) continue;

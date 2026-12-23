@@ -344,6 +344,7 @@
         "packages/features/save/**",
         "packages/features/ai/src/layer.ts",
         "packages/features/animation/src/layer.ts",
+        "packages/features/animation/src/vfx/layer.ts",
         "packages/features/audio/src/layer.ts",
         "packages/features/camera/src/layer.ts",
         "packages/features/debug/src/layer.ts",
