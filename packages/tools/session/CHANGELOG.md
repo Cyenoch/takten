@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.6](https://github.com/Cyenoch/takten/compare/@takten/session@0.1.0-alpha.5...@takten/session@0.1.0-alpha.6) (2026-12-23)
+
+
+### Features
+
+* add voxel modeling and 3D animation authoring ([e0bce65](https://github.com/Cyenoch/takten/commit/e0bce65ac58c6886d8fd72a960f43fd36f6fb42b))
+
 ## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/session@0.1.0-alpha.4...@takten/session@0.1.0-alpha.5) (2026-12-22)
 
 

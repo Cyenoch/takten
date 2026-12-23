@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/graphics3d@0.1.0-alpha.2...@takten/graphics3d@0.1.0-alpha.3) (2026-12-23)
+
+
+### Features
+
+* add voxel modeling and 3D animation authoring ([e0bce65](https://github.com/Cyenoch/takten/commit/e0bce65ac58c6886d8fd72a960f43fd36f6fb42b))
+* **physics:** add deterministic 3D simulation and Rapier subpackages ([6496a15](https://github.com/Cyenoch/takten/commit/6496a15c43010a0b8b514ad4029d2105ffa28b64))
+
 ## [0.1.0-alpha.2](https://github.com/Cyenoch/takten/compare/@takten/graphics3d@0.1.0-alpha.1...@takten/graphics3d@0.1.0-alpha.2) (2026-12-22)
 
 

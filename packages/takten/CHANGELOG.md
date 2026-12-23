@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.4...takten@0.1.0-alpha.5) (2026-12-23)
+
+
+### Features
+
+* launch the native Takten editor from npm with verified desktop bundles ([d16f174](https://github.com/Cyenoch/takten/commit/d16f17491576ae01b94da320b8af1fbc49fae566))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/takten@0.1.0-alpha.3...takten@0.1.0-alpha.4) (2026-12-22)
 
 

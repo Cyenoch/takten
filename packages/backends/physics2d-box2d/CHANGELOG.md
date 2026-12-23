@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.3...@takten/physics2d-box2d@0.1.0-alpha.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **physics:** enforce live constraints and consistent collision geometry ([8735f99](https://github.com/Cyenoch/takten/commit/8735f99f160d49fc45930dc117e74a784b809dcc))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/physics2d-box2d@0.1.0-alpha.2...@takten/physics2d-box2d@0.1.0-alpha.3) (2026-12-21)
 
 
