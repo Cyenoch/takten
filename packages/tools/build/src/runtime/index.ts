@@ -1,4 +1,9 @@
-export { withAssetPaths, type CodeSubpackageLoaders, type PublishedAssets } from "./assetPaths";
+export {
+  siblingSource,
+  withAssetPaths,
+  type CodeSubpackageLoaders,
+  type PublishedAssets,
+} from "./assetPaths";
 export {
   createOpaqueBoundsClient,
   EMPTY_OPAQUE_BOUNDS_MANIFEST,

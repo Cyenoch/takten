@@ -1,12 +1,14 @@
 import { join } from "node:path";
-import { replaceFile, type Project } from "@takten/tools-host";
+import { enginePackageDir, replaceFile, type Project } from "@takten/tools-host";
 
-let version: Promise<string> | undefined;
+const versions = new Map<string, Promise<string>>();
 
 /** Changes with the code of this package and the versions of the packages it uses, so old results are not reused. */
-async function toolVersion(): Promise<string> {
-  const root = join(import.meta.dir, "..");
+async function toolVersion(name: string): Promise<string> {
+  const root = enginePackageDir(name);
+  if (!root) throw new Error(`[media] Cannot resolve tool package ${name}`);
   const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update(name);
   for (const path of [
     "package.json",
     ...new Bun.Glob("src/**/*.ts").scanSync(root),
@@ -28,9 +30,29 @@ export async function cached(
   options: unknown,
   make: () => Promise<Uint8Array>,
 ): Promise<Uint8Array> {
-  version ??= toolVersion();
+  const tools =
+    kind === "models"
+      ? [
+          "@takten/media",
+          "@takten/atlas",
+          "@takten/voxel",
+          "@takten/animation",
+          "@takten/math",
+          "@takten/tween",
+        ]
+      : ["@takten/media"];
+  const hashes = await Promise.all(
+    tools.map((name) => {
+      let value = versions.get(name);
+      if (!value) {
+        value = toolVersion(name);
+        versions.set(name, value);
+      }
+      return value;
+    }),
+  );
   const key = new Bun.CryptoHasher("sha256")
-    .update(`${await version}\0${JSON.stringify(options)}\0`)
+    .update(`${hashes.join("")}\0${JSON.stringify(options)}\0`)
     .update(content)
     .digest("hex")
     .slice(0, 32);

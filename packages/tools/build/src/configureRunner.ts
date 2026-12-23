@@ -31,6 +31,7 @@ export interface Failure {
 export interface Seen {
   readonly geometry3D?: Capabilities["geometry3D"];
   readonly transform3D?: true;
+  readonly animation?: true;
   /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
   readonly graphics3D?: boolean;
   readonly entry?: {
@@ -216,6 +217,7 @@ async function configure(): Promise<void> {
     }
     const geometry3D = builder.serviceCapabilities(Physics3D)?.geometry3D;
     if (geometry3D) seen = { ...seen, geometry3D };
+    if (builder.has("animation")) seen = { ...seen, animation: true };
     if (builder.has("transform3D")) seen = { ...seen, transform3D: true };
     if (builder.has("graphics3D")) {
       // This runner only configures client targets. Headless inspection and servers skip packaging.

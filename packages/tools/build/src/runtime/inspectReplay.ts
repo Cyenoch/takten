@@ -14,7 +14,7 @@ import {
 import { currentScene, sceneEntity, sceneSourceOf } from "@takten/scene/runtime";
 import { Effect } from "effect";
 
-import type { GameModule } from "./createGameApp";
+import type { GameModule, StartOptions } from "./createGameApp";
 import { resolveEntityByKey, trackerForWorld } from "./entityRef";
 import {
   inspectionLimits,
@@ -25,6 +25,7 @@ import {
   type PlaybackResult,
 } from "./inspectionQuery";
 import { inspectPhysics3d } from "./inspectPhysics3d";
+import { motionLayers } from "./inspectModelLayers";
 import { reproductionSteps, type ReproductionOptions } from "./reproduction";
 import type { RunHashes } from "./runHashes";
 
@@ -154,6 +155,7 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
   options: ReproductionOptions,
   request: InspectionRequest,
   target: string,
+  modelSampler?: StartOptions["modelLayers"],
 ): Effect.fn.Return<PlaybackResult, unknown> {
   const { query, offset } = request;
   const { recording } = parsed;
@@ -294,6 +296,11 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
       query.kinds,
     );
     details = inspectionPage(rows, offset, query.limit ?? 50);
+  } else if (cursor === through && query.op === "motion.layers") {
+    details = yield* Effect.try({
+      try: () => motionLayers(app, modelSampler, query.query, offset, query.limit ?? 16, true),
+      catch: (cause) => cause,
+    });
   } else if (cursor === through && query.op === "physics3d.inspect") {
     details = yield* Effect.try({
       try: () => inspectPhysics3d(app, query.query, offset, query.limit ?? 50),

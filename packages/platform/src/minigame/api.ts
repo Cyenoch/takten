@@ -209,10 +209,19 @@ export interface HostDownloadTask {
   onProgressUpdate(listener: (progress: { readonly totalBytesWritten: number }) => void): void;
 }
 
-/** With `recursive`, `stats` is a list for a folder, which can contain the folder itself. */
-export interface HostFileStat {
-  readonly path: string;
-  readonly stat: { readonly size: number; isFile(): boolean };
+interface HostFileStat {
+  readonly size: number;
+  isFile(): boolean;
+}
+
+/** WeChat returns the directory itself for an empty folder and uses `stats` on each entry. */
+export interface HostDirectoryStat {
+  readonly stats:
+    | HostFileStat
+    | readonly (
+        | { readonly path: string; readonly stats: HostFileStat }
+        | { readonly path: string; readonly stat: HostFileStat }
+      )[];
 }
 
 export interface HostFileSystem {
@@ -222,7 +231,7 @@ export interface HostFileSystem {
     options: HostCallbacks<unknown> & { readonly dirPath: string; readonly recursive: true },
   ): void;
   stat(
-    options: HostCallbacks<{ readonly stats: readonly HostFileStat[] }> & {
+    options: HostCallbacks<HostDirectoryStat> & {
       readonly path: string;
       readonly recursive: true;
     },

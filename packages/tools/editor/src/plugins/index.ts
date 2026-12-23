@@ -13,6 +13,7 @@ import { tilemapPlugin } from "./tilemap";
 import { transformPlugin } from "./transform";
 import { uiInspectorPlugin } from "./uiInspector";
 import { uiPreviewPlugin } from "./uiPreview";
+import { voxelPlugin } from "./voxel";
 import { wfcPlugin } from "./wfc";
 
 /** Parts of the editor for single features, one folder each. They import only `../client/api` and each other. */
@@ -29,6 +30,7 @@ export const plugins: readonly AnyToolPlugin[] = [
   animationPlugin,
   particlesPlugin,
   tilemapPlugin,
+  voxelPlugin,
   wfcPlugin,
   tablesPlugin,
   i18nPlugin,

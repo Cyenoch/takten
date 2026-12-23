@@ -1,0 +1,53 @@
+{
+  "parameters": {
+    "moving": false,
+    "caught": "trigger"
+  },
+  "start": "watch",
+  "states": {
+    "watch": {
+      "clip": "watch.clip.json"
+    },
+    "flutter": {
+      "clip": "flutter.clip.json"
+    },
+    "cheer": {
+      "clip": "cheer.clip.json"
+    }
+  },
+  "transitions": {
+    "chase": {
+      "from": "watch",
+      "to": "flutter",
+      "when": "moving",
+      "duration": 0.08
+    },
+    "settle": {
+      "from": "flutter",
+      "to": "watch",
+      "when": "!moving",
+      "duration": 0.12
+    },
+    "catch": {
+      "from": "*",
+      "to": "cheer",
+      "when": "caught",
+      "priority": 2,
+      "duration": 0.05
+    },
+    "resume": {
+      "from": "cheer",
+      "to": "flutter",
+      "when": "moving",
+      "atEnd": true,
+      "priority": 1,
+      "duration": 0.08
+    },
+    "rest": {
+      "from": "cheer",
+      "to": "watch",
+      "atEnd": true,
+      "duration": 0.08
+    }
+  }
+}

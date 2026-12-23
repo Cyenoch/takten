@@ -114,6 +114,42 @@ test("what follows a drag before the service has answered is not lost", async ()
   expect(connection.state.history).toHaveLength(steps + 3);
 });
 
+test("a queued gesture sees its predecessor and a following save and undo see the gesture", async () => {
+  const drag = connection.drag("move");
+  drag.update(move(1));
+  const previous = drag.commit();
+  const gate = Promise.withResolvers<void>();
+  const gesture = connection.requestOrdered(async () => {
+    await gate.promise;
+    expect(key()).toEqual({ Transform2D: { x: 1 } });
+    return {
+      type: "run" as const,
+      name: "component.set",
+      input: { file: ROOM, entity: "key", component: "Transform2D", fields: { x: 2 } },
+    };
+  });
+  const saved = connection.request({ type: "save" });
+  const undone = connection.request({ type: "undo" });
+  await previous;
+  expect(connection.isWaiting).toBeTrue();
+  gate.resolve();
+  await Promise.all([gesture, saved, undone]);
+  expect((await Bun.file(join(root, ROOM)).json()).entities.key.Transform2D.x).toBe(2);
+  expect(key()).toEqual({ Transform2D: { x: 1 } });
+  expect(connection.isWaiting).toBeFalse();
+});
+
+test("a rejected edit preparation releases later commands", async () => {
+  const failed = connection.requestOrdered(async () => {
+    throw new Error("stale edit");
+  });
+  const edit = connection.run("entity.delete", { file: ROOM, entity: "wall" });
+  await expect(failed).rejects.toThrow("stale edit");
+  await edit;
+  expect(received).toEqual(["run"]);
+  expect(connection.isWaiting).toBeFalse();
+});
+
 test("everything asked for is in the state once it has settled", async () => {
   const before = key();
   const drag = connection.drag("move");

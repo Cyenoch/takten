@@ -22,6 +22,18 @@ export {
   type PresentationAnimationTarget,
   type SeekOptions,
 } from "./api";
+export {
+  bindModelSocket,
+  modelPoseOf,
+  modelSocketOf,
+  modelAttachmentOf,
+  type SampledModelPose,
+  type JointPose,
+} from "./api";
+export type * from "./modelData";
+export { solveModelControls, type ModelControl3D, type ModelControlResult } from "./modelIk";
+export { SocketAttachment3D, type ModelControls } from "./modelPlayback";
+export { RootMotion3D, type ModelDisplacement } from "./modelRoot";
 export type { Channel, Clip, Cue, Track } from "./clip";
 export type { AnimationEventDef } from "./clipDoc";
 export {

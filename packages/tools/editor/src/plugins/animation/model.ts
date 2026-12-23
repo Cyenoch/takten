@@ -1,6 +1,7 @@
 import { AnimationPart, AnimationPlayer, AnimationStateMachine } from "@takten/animation";
 import {
   compileClip,
+  normalizeClip,
   insertKey,
   unknownSequences,
   type AnimationSchema,
@@ -473,7 +474,8 @@ export function clipProblems(
 ): readonly Problem[] {
   const issues: Problem[] = [];
   try {
-    compileClip(doc, file, schema);
+    if (doc.model) normalizeClip(doc, file, schema);
+    else compileClip(doc, file, schema);
   } catch (error) {
     if (!(error instanceof DocumentError)) throw error;
     for (const issue of error.issues) issues.push({ ...issue, severity: "error" });

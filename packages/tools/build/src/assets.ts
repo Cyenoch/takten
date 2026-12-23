@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, realpathSync, type Dirent } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import type { ModelAnimationData } from "@takten/animation/documents";
+import type { MotionDocument } from "@takten/animation/motion";
 import {
   createOpaqueBoundsManifest,
   type OpaqueBounds,
@@ -32,6 +34,7 @@ import {
   type CompiledProjectI18n,
 } from "./i18n";
 import { isInsideAnyDir, overrideExcludedDirs, resolveAssetsForTarget } from "./overrides";
+import { diskMotions, hasModelTools } from "./modelSources";
 import { listProjectFiles } from "./projectFiles";
 import { siblingSource, type PublishedAssets } from "./runtime/assetPaths";
 import { compressedPath } from "./runtime/compressedTextures";
@@ -58,12 +61,18 @@ export interface AssetContext {
   readonly scenes?: Readonly<Record<string, SceneData>>;
   /** Target-resolved i18n compilation from Batch 1 of the active build batch (avoids re-reading disk). */
   readonly i18n?: CompiledProjectI18n;
+  /** The selected action document and whether a game clip consumes the decoded curves. */
+  readonly motion?: MotionDocument;
+  readonly readModelAnimation?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export interface ImportedFile {
   /** Where it goes, relative to the assets folder of the build. */
   readonly name: string;
   readonly content: Blob;
+  /** Game animation data from exactly the bytes used to create this descriptor. */
+  readonly modelAnimation?: ModelAnimationData;
   /** Private outputs at `<logical source>.parts/<revision>/<file>`, already converted. */
   readonly siblings?: readonly { readonly path: string; readonly bytes: Uint8Array }[];
   /** What the game has to load, if the platform adds something to the name itself. */
@@ -73,6 +82,19 @@ export interface ImportedFile {
    * it from `platform.compressedTexture`.
    */
   readonly compressed?: Blob;
+}
+
+export interface ConvertedAsset {
+  readonly file: ImportedFile;
+  readonly changes: readonly AssetChange[];
+}
+
+export interface PreparedModels {
+  readonly assets: ReadonlyMap<string, ConvertedAsset>;
+  /** Game clips and controllers linked to model curves, also usable without a renderer. */
+  readonly animations: ReadonlySet<string>;
+  /** A complete dev page owns these extensions, including the absence of a newly added file. */
+  readonly frozenExtensions?: ReadonlySet<string>;
 }
 
 /** Knows a type of file: which asset kind it is, and what to turn it into. */
@@ -142,8 +164,10 @@ export interface PublishOptions extends Pick<AssetContext, "scenes" | "i18n"> {
   readonly hashNames: boolean;
   /** A configured 2D variant omits the model importer's source assets. */
   readonly graphics3D?: boolean;
+  readonly animation?: boolean;
   /** Immutable compiled payload snapshot for this build batch (overrides shared `this.compiled`). */
   readonly compiled?: ReadonlyMap<string, string>;
+  readonly models?: PreparedModels;
   /** Frozen imported binaries by logical key. */
   readonly wasm?: ReadonlyMap<string, Blob>;
   /** Cancels in-flight asset writes when the owning build is interrupted. */
@@ -287,8 +311,12 @@ const folderOf = (subpackage: string | null): string =>
   subpackage === null ? "assets" : `subpackages/${subpackage}`;
 
 /** The assets as they are on disk, for running a project without building it. */
-export function looseAssets(project: Project, locate: (path: string) => string): PublishedAssets {
-  const paths = scanAssets(project).map((asset) => asset.path);
+export function looseAssets(
+  project: Project,
+  locate: (path: string) => string,
+  assets: readonly Asset[] = scanAssets(project),
+): PublishedAssets {
+  const paths = assets.map((asset) => asset.path);
   const packages = paths.map((path) => [path, subpackageOf(project, path)] as const);
   const scenes = Object.entries(scenesInSubpackages(project)).map(
     ([file, name]) => [sceneDataPath(file), name] as const,
@@ -371,7 +399,25 @@ export interface AssetsServiceShape {
    * Texts that games get instead of the files with these paths, or where there is no file, from
    * `BuildService.generate`.
    */
-  readonly setCompiled: (texts: ReadonlyMap<string, string>) => void;
+  readonly setCompiled: (texts: ReadonlyMap<string, string>, models?: PreparedModels) => void;
+  /** Convert with the same scoped importer chain used by dev and publication. */
+  readonly convert: (
+    path: string,
+    original: Blob,
+    context: AssetContext,
+  ) => Promise<ConvertedAsset>;
+  /** Select the same runtime inputs for editor Play and a packaged game. */
+  readonly runtimeAssets: (
+    assets: readonly Asset[],
+    options: Pick<PublishOptions, "graphics3D" | "animation" | "models">,
+  ) => readonly Asset[];
+  /** Include models requested by game code even when no scene or clip refers to them. */
+  readonly prepareDevModels: (
+    project: Project,
+    assets: readonly Asset[],
+    linked: PreparedModels,
+    signal: AbortSignal,
+  ) => Promise<PreparedModels>;
   /** Every path per asset kind, for the generated types. */
   readonly kinds: (
     project: Project,
@@ -404,6 +450,7 @@ function createAssetsService(): AssetsServiceShape {
   const importers = new ScopedRegistry<string, AssetImporter>("importer");
   const steps = new ScopedRegistry<string, CombineStep>("combine step");
   let compiled: ReadonlyMap<string, string> = new Map();
+  let prepared: PreparedModels | undefined;
 
   const contentOf = (
     path: string,
@@ -421,8 +468,10 @@ function createAssetsService(): AssetsServiceShape {
   ): Promise<{ file: ImportedFile; changes: AssetChange[] }> => {
     let file: ImportedFile = { name: path, content: original };
     const changes: AssetChange[] = [];
-    for (const [by, { extensions, convert: runConvert }] of importers.entries()) {
+    const voxel = extensionOf(path) === "voxel";
+    for (const [by, { kind, extensions, convert: runConvert }] of importers.entries()) {
       if (!runConvert || !extensions.includes(extensionOf(file.name))) continue;
+      if (voxel && kind !== "model3d") continue;
       const next = await runConvert({ path: file.name, content: file.content }, context);
       if (!next) continue;
       const { name, compressed } = next;
@@ -443,6 +492,12 @@ function createAssetsService(): AssetsServiceShape {
         compressed: compressed ?? file.compressed,
         ...(file.siblings && { siblings: [...file.siblings, ...(next.siblings ?? [])] }),
       };
+      if (kind === "model3d") break;
+    }
+    if (voxel && !changes.length) {
+      throw new Error(
+        `[assets] ${path}: enable @takten/media/models in takten.json to import .voxel files`,
+      );
     }
     if (file.siblings?.length) {
       const seen = new Set<string>();
@@ -518,8 +573,33 @@ function createAssetsService(): AssetsServiceShape {
     return { files, regions, opaqueBounds, changes };
   };
 
+  const modelExtensions = () => {
+    const extensions = new Set(["voxel"]);
+    for (const [, importer] of importers.entries()) {
+      if (importer.kind === "model3d")
+        for (const extension of importer.extensions) extensions.add(extension);
+    }
+    return extensions;
+  };
+
+  const runtimeAssets: AssetsServiceShape["runtimeAssets"] = (
+    assets,
+    { graphics3D, animation, models },
+  ) => {
+    if (graphics3D !== false) return assets;
+    const excluded = modelExtensions();
+    return assets.filter(
+      ({ path }) =>
+        !excluded.has(extensionOf(path)) && (animation || !models?.animations.has(path)),
+    );
+  };
+
   const readImport: AssetsServiceShape["readImport"] = async (project, path) => {
+    const model = prepared?.assets.get(path);
+    if (model) return model.file;
+    if (prepared?.frozenExtensions?.has(extensionOf(path))) return undefined;
     if (
+      prepared?.animations.has(path) ||
       path.startsWith(SCENE_DATA) ||
       path.startsWith(TABLE_DATA) ||
       path.startsWith(LOCALE_DATA)
@@ -544,14 +624,22 @@ function createAssetsService(): AssetsServiceShape {
       return undefined;
     }
     const content = contentOf(path, file);
-    return (await convert(path, content, { project, target: "dev" })).file;
+    let motion: MotionDocument | undefined;
+    if (!prepared && hasModelTools(project) && /\.(voxel|glb)$/i.test(path)) {
+      const files = new Map(scanAssets(project).map(({ path, file }) => [path, file]));
+      motion = (await diskMotions(project, files)).get(path)?.motion;
+    }
+    return (await convert(path, content, { project, target: "dev", ...(motion && { motion }) }))
+      .file;
   };
 
   return {
     importer: (name, importer, owner = "assets") => importers.add(name, importer, owner),
     combine: (name, step, owner = "assets") => steps.add(name, step, owner),
-    setCompiled(texts) {
+    convert,
+    setCompiled(texts, models) {
       compiled = texts;
+      prepared = models;
     },
     kinds(project, onUnreadable) {
       const result = new Map<string, string[]>();
@@ -565,6 +653,17 @@ function createAssetsService(): AssetsServiceShape {
       return result;
     },
     readImport,
+    runtimeAssets,
+    async prepareDevModels(project, assets, linked, signal) {
+      const frozenExtensions = modelExtensions();
+      const models = new Map(linked.assets);
+      for (const { path, file } of assets) {
+        if (!frozenExtensions.has(extensionOf(path)) || models.has(path)) continue;
+        signal.throwIfAborted();
+        models.set(path, await convert(path, Bun.file(file), { project, target: "dev", signal }));
+      }
+      return { assets: models, animations: linked.animations, frozenExtensions };
+    },
     async read(project, path) {
       const source = siblingSource(path);
       if (source) {
@@ -580,10 +679,21 @@ function createAssetsService(): AssetsServiceShape {
       project,
       target,
       outDir,
-      { hashNames, graphics3D, scenes, wasm = new Map(), compiled: batchCompiled, i18n, signal },
+      {
+        hashNames,
+        graphics3D,
+        animation,
+        scenes,
+        wasm = new Map(),
+        compiled: batchCompiled,
+        models,
+        i18n,
+        signal,
+      },
     ) {
       signal?.throwIfAborted();
       const compiledPayloads = batchCompiled ?? compiled;
+      const generation = batchCompiled ? models : (models ?? prepared);
       const files: Record<string, string> = {};
       const regions: Record<string, PublishedAssets["regions"][string]> = {};
       const opaqueBoundsEntries: Record<string, OpaqueBounds> = {};
@@ -607,12 +717,10 @@ function createAssetsService(): AssetsServiceShape {
         );
       }
       const all = resolveAssetsForTarget(project, target, baseAll);
-      const excluded =
-        graphics3D === false
-          ? importers
-              .entries()
-              .flatMap(([, importer]) => (importer.kind === "model3d" ? importer.extensions : []))
-          : [];
+      const motions =
+        !generation && hasModelTools(project)
+          ? await diskMotions(project, new Map(all.map(({ path, file }) => [path, file])))
+          : undefined;
       const pending: PendingFile[] = [];
       for (const subpackage of [null, ...Object.keys(project.config.subpackages)]) {
         const assets = all.filter((asset) => subpackageOf(project, asset.path) === subpackage);
@@ -623,9 +731,11 @@ function createAssetsService(): AssetsServiceShape {
           );
         }
         const combined = await combineAll(
-          excluded.length
-            ? assets.filter(({ path }) => !excluded.includes(extensionOf(path)))
-            : assets,
+          runtimeAssets(assets, {
+            ...(graphics3D !== undefined && { graphics3D }),
+            ...(animation !== undefined && { animation }),
+            ...(generation && { models: generation }),
+          }),
           subpackage,
           { project, target, ...(scenes !== undefined && { scenes }) },
           compiledPayloads,
@@ -696,13 +806,16 @@ function createAssetsService(): AssetsServiceShape {
       for (const asset of pending) {
         signal?.throwIfAborted();
         const { path, name, content } = asset;
+        const motion = motions?.get(name)?.motion;
         const context: AssetContext = {
           project,
           target,
+          ...(motion && { motion }),
           ...(scenes !== undefined && { scenes }),
           ...(i18n !== undefined && { i18n }),
         };
-        const { file, changes: own } = await convert(name, content, context);
+        const { file, changes: own } =
+          generation?.assets.get(name) ?? (await convert(name, content, context));
         changes.push(...own);
         for (const part of file.siblings ?? []) {
           await write(

@@ -1930,13 +1930,29 @@ function openLeafErrorOutcome(
 export async function writeProjectRegularFileAtomicAsync(
   realRoot: string,
   canonicalRelPath: string,
-  text: string,
+  content: string | Uint8Array,
   options: WriteProjectRegularFileOptions = {},
 ): Promise<AtomicProjectWriteOutcome> {
   const maxBytes = options.maxBytes ?? MAX_CODE_FILE_BYTES;
-  const preserveBom = Boolean(options.preserveBom);
+  const binary = typeof content !== "string";
+  const preserveBom = !binary && Boolean(options.preserveBom);
   const renameImpl = getRenameAtomicAtOverride() ?? renameAtomicAt;
-  const contentBytes = encodeUtf8WithBom(text, preserveBom);
+  const contentBytes = binary ? Buffer.from(content) : encodeUtf8WithBom(content, preserveBom);
+  const hashBytes = (bytes: Buffer) =>
+    !binary && options.hashText
+      ? options.hashText(decodeUtf8Verbatim(bytes, { fatal: false }))
+      : sha256Hex(bytes);
+  function conflict(bytes: Buffer | null, baseHash: string | null): AtomicProjectWriteOutcome {
+    const decoded =
+      bytes === null || binary ? null : decodeUtf8LogicalText(bytes, { fatal: false });
+    return {
+      kind: "conflict",
+      file: canonicalRelPath,
+      diskText: decoded?.text ?? null,
+      baseHash,
+      ...(decoded && { hasBom: decoded.hasBom }),
+    };
+  }
   if (contentBytes.byteLength > maxBytes) {
     return invalidTarget(413, "too-large", `File exceeds ${maxBytes} bytes limit`);
   }
@@ -2005,13 +2021,7 @@ export async function writeProjectRegularFileAtomicAsync(
       }
     }
 
-    const decodedOld = oldBytes === null ? null : decodeUtf8LogicalText(oldBytes, { fatal: false });
-    const currentHash =
-      oldBytes === null
-        ? null
-        : options.hashText
-          ? options.hashText(decodeUtf8Verbatim(oldBytes, { fatal: false }))
-          : decodedOld!.rawSha256;
+    const currentHash = oldBytes === null ? null : hashBytes(oldBytes);
     const matchesExpected =
       options.expectedBytes !== undefined
         ? (oldBytes === null && options.expectedBytes === null) ||
@@ -2021,13 +2031,7 @@ export async function writeProjectRegularFileAtomicAsync(
         : options.expectedHash === currentHash;
     if (!matchesExpected) {
       ctx.rollbackCreatedDirs();
-      return {
-        kind: "conflict",
-        file: canonicalRelPath,
-        diskText: decodedOld?.text ?? null,
-        baseHash: currentHash,
-        ...(decodedOld ? { hasBom: decodedOld.hasBom } : {}),
-      };
+      return conflict(oldBytes, currentHash);
     }
 
     sweepStaleTempParts(ctx.stagingDirAbs);
@@ -2099,16 +2103,7 @@ export async function writeProjectRegularFileAtomicAsync(
           return { kind: "conflict", file: canonicalRelPath, diskText: null, baseHash: null };
         }
         const latestBytes = readFileSync(latest.fd);
-        const dec = decodeUtf8LogicalText(latestBytes, { fatal: false });
-        return {
-          kind: "conflict",
-          file: canonicalRelPath,
-          diskText: dec.text,
-          baseHash: options.hashText
-            ? options.hashText(decodeUtf8Verbatim(latestBytes, { fatal: false }))
-            : dec.rawSha256,
-          hasBom: dec.hasBom,
-        };
+        return conflict(latestBytes, hashBytes(latestBytes));
       } finally {
         closeFdQuietly(latest.fd);
       }
@@ -2337,9 +2332,7 @@ export async function writeProjectRegularFileAtomicAsync(
     return {
       kind: "saved",
       file: canonicalRelPath,
-      baseHash: options.hashText
-        ? options.hashText(decodeUtf8Verbatim(contentBytes, { fatal: false }))
-        : sha256Hex(contentBytes),
+      baseHash: hashBytes(contentBytes),
       hasBom: preserveBom,
       existed,
       identity: writtenIdentity,

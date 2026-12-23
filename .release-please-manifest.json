@@ -60,5 +60,6 @@
   "packages/tools/relay": "0.1.0-alpha.2",
   "packages/tools/release": "0.1.0-alpha.4",
   "packages/tools/save-server": "0.1.0-alpha.2",
-  "packages/tools/session": "0.1.0-alpha.5"
+  "packages/tools/session": "0.1.0-alpha.5",
+  "packages/tools/voxel": "0.1.0-alpha.1"
 }

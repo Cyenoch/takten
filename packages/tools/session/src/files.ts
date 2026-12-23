@@ -114,6 +114,12 @@ export interface StagedVersion {
   readonly after: string | null;
 }
 
+/** Keep one binary input from the same read that determines the project revision. */
+export interface BinarySelection {
+  readonly path: string;
+  result?: { bytes: Uint8Array; digest: string };
+}
+
 /** The files of one project, by path relative to its root with forward slashes. Nothing outside is reachable. */
 export class ProjectFiles {
   private constructor(
@@ -130,6 +136,7 @@ export class ProjectFiles {
   revision(
     accepted?: ReadonlyMap<string, string | null>,
     staged?: ReadonlyMap<string, StagedVersion>,
+    selected?: BinarySelection,
   ): string {
     const { files, closed } = this.scan();
     if (closed.length) throw refused(closed[0]!, "may not be read");
@@ -145,7 +152,9 @@ export class ProjectFiles {
         throw new FileChangedError(file);
       }
       remaining.delete(file);
-      inputs.set(file, sha256Hex(bytes));
+      const digest = sha256Hex(bytes);
+      inputs.set(file, digest);
+      if (selected?.path === file) selected.result = { bytes, digest };
     }
     for (const [file, { before, after }] of staged ?? []) {
       if ((inputs.get(file) ?? null) !== after) throw new FileChangedError(file);
@@ -353,6 +362,13 @@ export class ProjectFiles {
     });
   }
 
+  digest(path: string, draft?: string): string | null {
+    assertProjectPath(path);
+    const bytes =
+      draft ?? this.bytes(path, /\.glb$/i.test(path) ? Number.MAX_SAFE_INTEGER : undefined);
+    return bytes === null ? null : sha256Hex(bytes);
+  }
+
   /** Another text for each content; null if there is no such file, also if there is a folder. */
   version(path: string): string | null {
     try {
@@ -372,11 +388,11 @@ export class ProjectFiles {
     return stats?.isFile() ? stats.size : null;
   }
 
-  private bytes(path: string): Uint8Array | null {
+  private bytes(path: string, maxBytes = MAX_CODE_FILE_BYTES * 16): Uint8Array | null {
     try {
       const file = this.locate(path);
       if (this.spelledAs(path, file) !== path) return null;
-      const readRes = readRegularFileWithMeta(file, MAX_CODE_FILE_BYTES * 16, path, {
+      const readRes = readRegularFileWithMeta(file, maxBytes, path, {
         boundaryRoot: this.root,
       });
       if (Result.isSuccess(readRes)) {

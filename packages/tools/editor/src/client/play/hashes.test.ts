@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadAuthoring, scanAssets } from "@takten/build";
+import { loadAuthoring } from "@takten/build";
 import { Effect } from "effect";
 
 import { createEditorTestHost } from "../../testing";
@@ -41,20 +41,19 @@ test("a run in the editor has the content hash of takten replay, asked for a sce
   try {
     const project = await env.currentProject();
     const build = await env.build();
-    const { contentHashFrom } = await Effect.runPromise(build.generate());
+    const { contentHashFrom, animations } = await Effect.runPromise(build.generate());
     const { registry } = await loadAuthoring(project);
     const { client, close } = await env.openSession();
     try {
-      const { documents, data } = client.state;
-      const assets = scanAssets(project).map(({ path }) => path);
+      const { documents } = client.state;
       const editor = {
         registry,
         project: { startScene: START, codeHash: "code", animationEvents: [] },
-        connection: { state: { documents, data, assets } },
-        assetFileOf: (path: string) => `assets/${path}`,
+        documents,
+        animations: Object.fromEntries(animations),
       };
       for (const scene of [undefined, START, "scenes/cave.scene"]) {
-        expect((await runHashes(editor, scene)).contentHash).toBe(contentHashFrom(START, scene));
+        expect(runHashes(editor, scene).contentHash).toBe(contentHashFrom(START, scene));
       }
     } finally {
       close();

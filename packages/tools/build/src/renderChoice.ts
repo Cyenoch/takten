@@ -24,7 +24,7 @@ export async function devRenderer(
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
   documents?: CompiledDocuments,
-): Promise<RendererModules> {
+): Promise<RendererModules & { modelLayers: boolean }> {
   const configured = await configureGame(
     project,
     "web",
@@ -34,7 +34,14 @@ export async function devRenderer(
     documents,
     files,
   );
-  return rendererModules(configured);
+  // A game can consume a model clip through its animator without rendering a 3D view.
+  return {
+    ...rendererModules(configured),
+    modelLayers: !!(
+      configured.graphics3D ||
+      (configured.animation && documents?.models.animations.size)
+    ),
+  };
 }
 
 export interface RenderChoice {

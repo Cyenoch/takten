@@ -45,7 +45,7 @@ You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `
 
 For rigid bodies, characters and collisions, run `bun run takten dev examples/physics3d --no-server`. The [physics plugin](packages/features/physics3d/README.md) runs the same fixed steps with a renderer or in a headless game. The [Rapier backend](packages/backends/physics3d-rapier/README.md) covers rollback costs and mini-game packaging.
 
-[Foxfire](examples/spatial/README.md) follows a fox through a clearing. Tap the glowing stone to move the fox, or press its number. Both inputs record the same command for replay. A second camera draws a live portrait of the [animated fox](examples/spatial/README.md#art).
+[Foxfire](examples/spatial/README.md) follows a fox through a clearing. Tap the glowing stone to move the fox, or press its number. Both inputs record the same command for replay. An owl opens its wings as the fox runs. A second camera draws a live portrait of the [animated fox](examples/spatial/README.md#art).
 
 ![Foxfire after the first catch, with the fox on stone 2 and a gold firefly above stone 3.](docs/images/foxfire.png)
 
@@ -61,6 +61,8 @@ To edit the clearing, run `bun run takten editor examples/spatial`, open `scenes
 To add 3D to a game, register [`graphics3D()`](packages/features/graphics3d/README.md#registration) after `cameraPlugin` and before the renderer. Three.js draws the 3D views and PixiJS composites them with sprites and UI on one GPU device. A 2D build omits the 3D renderer and models registered through `@takten/media/models`.
 
 - **Bring in a model.** Enable [`@takten/media/models`](packages/tools/media/README.md#taktenmediamodels), drop a self-contained GLB into the [3D viewport](packages/tools/editor/README.md#spatial-editing) and preview its animation clips.
+- **Build and paint a prop.** Open `assets/head.voxel` in Assets. [Move one eye](examples/spatial/README.md#edit-one-eye), inspect the 12-triangle result in **Delivery**, then place it in the scene. The [CLI and MCP tools](packages/tools/cli/README.md#voxel-models-and-motion) can review the same change by part, color and budget.
+- **Animate a model.** Open `owl.voxel` or `Fox.glb` and choose **Animate**. [Bind the wings or key a head turn](examples/spatial/README.md#animate-the-owl-and-fox), then use a [game clip](packages/features/animation/README.md#game-clips-for-3d-models) for events, layers and transitions.
 - **Choose a target.** Use WebGL2 on the web and in WeChat and Douyin Mini Games. Browser WebGPU is opt-in. The native desktop example uses a 2D configuration.
 - **Upgrade existing code.** Check `view.kind` before using 2D coordinates. Custom renderers declare `RenderApi.spatial`. See the [mixed-view migration guide](packages/render/README.md#migrating-to-mixed-views).
 
@@ -129,7 +131,7 @@ Open the editor URL and press **Play**. Pause the game and scrub the timeline to
 | [Lampwright](examples/lampwright/README.md)     | Carry a flame through a cellar. Watch how walls cast shadows and enemies coordinate attacks. |
 | [Tether](examples/tether/README.md)             | Swing a weight at another player. Play on one keyboard or over the network with rollback.    |
 | [Mapmaker](examples/mapmaker/README.md)         | Press Space to generate another tilemap from a painted sample.                               |
-| [Foxfire](examples/spatial/README.md)           | Chase fireflies with a 3D fox. Replay the hunt or watch the portrait camera.                 |
+| [Foxfire](examples/spatial/README.md)           | Chase fireflies with a 3D fox. Paint the owl, animate its wings and replay the hunt.         |
 | [Sunshift](examples/physics3d/README.md)        | Push a crate onto a plate, cross the moving lift and fire a flare on the rooftop.            |
 | [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                              |
 
@@ -218,7 +220,8 @@ Each capability belongs to one package. Extend its owner when adding behavior. S
 | Project files (`takten.json`), builds, dev server, atlas packing, audits                                                                                                                                       | `@takten/build` (packing itself: `@takten/atlas`)                 |
 | Tool plugins (`PluginHost`, `definePlugin`, `ScopedRegistry`), LSP, local Docker services                                                                                                                      | `@takten/tools-host`                                              |
 | The `takten` CLI and MCP server                                                                                                                                                                                | `@takten/cli`                                                     |
-| Font subsets, sound conversion, loudness and loop checks in builds                                                                                                                                             | `@takten/media`                                                   |
+| Voxel documents, palette edits, grid evaluation, selection, topology, surface generation and constrained fitting                                                                                               | `@takten/voxel`                                                   |
+| Model import, rig and animation export, image encoding, font subsets, sound conversion, loudness and loop checks                                                                                               | `@takten/media`                                                   |
 | Release archives, source lines of minified errors, preview and upload to mini-game hosts                                                                                                                       | `@takten/release`                                                 |
 | The live edit session of a project: loading and saving documents, disk changes, conflicts, connecting clients                                                                                                  | `@takten/session`                                                 |
 | Optional host services: login, privacy consent, share, ads, payment, leaderboards, updates, vibration, analytics, crash reports                                                                                | `@takten/platform-services`                                       |
@@ -257,7 +260,7 @@ packages/
   api-client/  typed Effect HttpApi client over @takten/platform httpSend
   features/    one package per feature contract (transform, sprite, camera, graphics3d, physics2d, tilemap, ...)
   backends/    implementations of feature contracts (render-pixi, physics2d-box2d, physics2d-rapier, audio-*, ...)
-  tools/       host, build, session, cli, editor, desktop, media, release, relay, save-server
+  tools/       host, build, session, cli, editor, desktop, media, voxel, release, relay, save-server
 examples/      device-check, lampwright, mapmaker, spatial, tether
 docs/          generated component/command docs (llms.txt, commands/, components/) and the specification catalog (specs/)
 openspec/      canonical specifications (specs/) and change proposals (changes/)

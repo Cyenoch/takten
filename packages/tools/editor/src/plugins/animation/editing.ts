@@ -85,6 +85,14 @@ export const rowOf = ({ section, id }: TrackRef): string => `${section}/${id}`;
 
 const clipEditingByEditor = new WeakMap<EditorService, ClipEditing>();
 
+export function openModelInAnimationEditing(editor: EditorService, model: string, part = ""): void {
+  const editing = clipEditingByEditor.get(editor);
+  if (!editing) throw new UserError("The Animation workspace is unavailable");
+  editing.model.set({ source: model, part });
+  editor.workspace.look();
+  editor.showPanel("animation");
+}
+
 /** Opens `clipPath` (asset-relative) in the Animation timeline if an active `ClipEditing` controller exists. */
 export function openClipInAnimationEditing(editor: EditorService, clipPath: string): void {
   const editing = clipEditingByEditor.get(editor);
@@ -94,6 +102,7 @@ export function openClipInAnimationEditing(editor: EditorService, clipPath: stri
 
 /** The clip that is open in the time line, its playhead, and everything that changes it. */
 export class ClipEditing {
+  readonly model = new Store<{ source: string | null; part: string }>({ source: null, part: "" });
   readonly state = new Store<ClipState>({ open: false, file: null, root: null, ...CLOSED });
   private pose: Pose | null = null;
   private posed: { readonly clip: string; readonly root: string; readonly time: number } | null =

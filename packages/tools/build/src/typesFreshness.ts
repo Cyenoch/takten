@@ -121,7 +121,7 @@ function collectGroupInputs(
       break;
     }
     case "documents": {
-      for (const rel of listProjectFiles(project.root, /\.(?:scene|prefab)$/)) {
+      for (const rel of listProjectFiles(project.root, /\.(?:scene|prefab|motion3d\.json)$/)) {
         addFile(rel);
       }
       const authoringRel = projectRel(project, authoringFile(project));
@@ -140,7 +140,10 @@ function collectGroupInputs(
       }
       const assetsRelDir = projectRel(project, project.assetsDir);
       for (const asset of scanAssets(project)) {
-        if (ANIMATION_SUFFIXES.some((suffix) => asset.path.endsWith(suffix))) {
+        if (
+          ANIMATION_SUFFIXES.some((suffix) => asset.path.endsWith(suffix)) ||
+          /\.(?:voxel|glb)$/i.test(asset.path)
+        ) {
           addFile(`${assetsRelDir}/${asset.path}`);
         }
       }

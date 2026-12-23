@@ -228,6 +228,20 @@ export async function placeFiles(
   ) {
     return;
   }
+  const checks = files.flatMap((file) => {
+    const verify = editor.kindOf(file)?.validatePlacement;
+    return verify ? [(revision: string) => verify(file, revision)] : [];
+  });
+  if (checks.length) {
+    try {
+      const { revision } = await editor.connection.request({ type: "list" });
+      await Promise.all(checks.map((check) => check(revision)));
+      place = { ...place, expectedRevision: revision };
+    } catch (error) {
+      editor.report(error);
+      return;
+    }
+  }
   const widths = await Promise.all(
     files.map(async (file) => {
       const path = editor.assetPathOf(file);

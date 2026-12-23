@@ -1,4 +1,10 @@
-import type { World } from "@takten/ecs";
+import type { EntityId, World } from "@takten/ecs";
+import type { App } from "@takten/core";
+import { machineModel, sceneKey } from "./modelLibrary";
+import { ModelPoseCapture, modelRigKey } from "./modelPose";
+import { ModelHold, validateModelOwner } from "./modelPlayback";
+import type { ModelBindingData } from "./modelData";
+import { oneShotCount } from "./oneShots";
 
 import type { Clip } from "./clip";
 import {
@@ -38,6 +44,7 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
   const players = world.query(AnimationPlayer);
   const machines = world.query(AnimationStateMachine);
   const oneShots = world.query(AnimationOneShot);
+  const held = world.query(ModelHold);
 
   const periodOfState = ({ motion, loop }: State): number =>
     periodOf(lengthOfMotion(motion, clipOf), loop ?? loopModeOf(motion, clipOf));
@@ -56,28 +63,60 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
   };
 
   return {
-    /**
-     * Moves everything that plays the clip and is past its end to its end. Throws before anything changes if a state
-     * machine in use cannot play it.
-     */
+    /** An independent shot, a player fade and a pending capture may all share one actor. */
+    validateModels(
+      app: App,
+      proposed: (handle: number) => Pick<Clip, "name" | "model"> | undefined,
+      machineOf: (handle: number) => Machine | undefined,
+    ) {
+      const bindings = new Map<EntityId, ModelBindingData>();
+      const accept = (entity: EntityId, model: ModelBindingData | null | undefined) => {
+        if (!model) return;
+        const previous = bindings.get(entity);
+        const { source, scene } = model;
+        if (previous) {
+          if (previous.source !== source || sceneKey(previous.scene) !== sceneKey(scene))
+            throw new Error(
+              `[animation] entity ${entity} has incompatible model layers for ${source} scene "${scene.name}"`,
+            );
+          return;
+        }
+        validateModelOwner(app, world, entity, model);
+        if (
+          world.has(entity, ModelPoseCapture) &&
+          world.getField(entity, ModelPoseCapture, "rig") !== modelRigKey(source, scene)
+        )
+          throw new Error(
+            `[animation] entity ${entity} captured another rig for ${source} scene "${scene.name}"`,
+          );
+        bindings.set(entity, model);
+      };
+      held.each((entity, h) => {
+        for (let i = 0; i < h.depth; i++) accept(entity, proposed(h.clips.get(i))?.model);
+      });
+      players.each((entity, p) => {
+        if (p.clip) accept(entity, proposed(p.clip)?.model);
+        for (let i = 0; i < p.depth; i++) accept(entity, proposed(p.source.get(i))?.model);
+      });
+      machines.each((entity, m) => {
+        const machine = m.machine && machineOf(m.machine);
+        if (machine) accept(entity, machineModel(machine, proposed));
+      });
+      oneShots.each((entity, o) => {
+        for (let i = 0; i < oneShotCount(o); i++) accept(entity, proposed(o.clip.get(i))?.model);
+      });
+      return bindings;
+    },
+
+    /** Move active playheads into the validated, published clip generation. */
     clip(handle: number, old: Clip, next: Clip, machineOf: (handle: number) => Machine): void {
       const { length, loop } = next;
       const [m] = machines.cursors;
-      const inUse = new Set<Machine>();
-      for (let i = 0, n = machines.count(); i < n; i++) {
-        machines.seek(i);
-        if (m.running !== 0) inUse.add(machineOf(m.running));
-      }
-      const clipAfter = (clip: number) => (clip === handle ? next : clipOf(clip));
-      if (loop !== old.loop) {
-        for (const machine of inUse) {
-          for (const state of machine.states) {
-            if (clipsOf(state.motion).includes(handle)) loopModeOfState(machine, state, clipAfter);
-          }
-        }
-      }
-
       const inside = (time: number) => (time > periodOf(length, loop) ? length : time);
+      held.each((_, h) => {
+        for (let i = 0; i < h.depth; i++)
+          if (h.clips.get(i) === handle) h.ticks.set(i, inside(h.ticks.get(i)));
+      });
       const clamp = (l: LayerStack, clipAt: (source: number) => number) => {
         for (let i = 0; i < l.depth; i++) {
           if (clipAt(l.source.get(i)) === handle) l.time.set(i, inside(l.time.get(i)));
@@ -91,7 +130,7 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
         players.seek(i);
         clamp(p, (source) => source);
         if (!usesClip(p, handle, (source) => source === handle)) continue;
-        show(p, p.ended && clipAfter(p.source.get(p.depth - 1)).loop === "none");
+        show(p, p.ended && clipOf(p.source.get(p.depth - 1)).loop === "none");
       }
       for (let i = 0, n = machines.count(); i < n; i++) {
         machines.seek(i);
@@ -119,7 +158,7 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
      * States, parameters and the goal of `travel` are the ones of the same name. Where the current state is gone, the
      * machine starts over with its parameters as they are. Throws before anything changes if a clip cannot be used.
      */
-    machine(handle: number, old: Machine, next: Machine): void {
+    prepareMachine(handle: number, old: Machine, next: Machine): (() => void) | undefined {
       const [m] = machines.cursors;
       const running: number[] = [];
       let starting = false;
@@ -144,59 +183,68 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
       );
       for (const i of running) {
         machines.seek(i);
-        const values = old.parameterNames.map((_, k) => m.parameters.get(k));
-        m.parameters.fill(0);
-        next.parameterNames.forEach((name, k) => {
-          const oldIdx = parameterIn[k] as number;
-          if (oldIdx < 0) {
-            m.parameters.set(k, startValue(next, name));
-            return;
-          }
-          const nextDef = next.parameters[name];
-          if (typeof nextDef === "object" && nextDef !== null && "enum" in nextDef) {
-            const oldDef = old.parameters[name];
-            const oldSym =
-              typeof oldDef === "object" && oldDef !== null && "enum" in oldDef
-                ? oldDef.enum[values[oldIdx] as number]
-                : undefined;
-            const mapped =
-              oldSym === undefined ? undefined : next.enumIndices.get(name)?.get(oldSym);
-            m.parameters.set(k, mapped ?? startValue(next, name));
-            return;
-          }
-          m.parameters.set(k, values[oldIdx] as number);
-        });
-        m.destination = m.destination === 0 ? 0 : (stateIn[m.destination - 1] as number) + 1;
-
-        m.taken =
-          m.taken === 0 ? 0 : next.transitionIds.indexOf(old.transitionIds[m.taken - 1] ?? "") + 1;
-
-        const moved = (layer: number) => stateIn[m.source.get(layer)] as number;
-        if (moved(m.depth - 1) < 0) {
-          pushLayer(m, { source: next.start, time: 0, rate: 1, fadeSteps: 0, ease: 0 });
-          m.stateSteps = 0;
-          m.taken = 0;
-          m.destination = 0;
-        } else {
-          // What fades out below a state that is gone goes with it.
-          let gone = m.depth - 1;
-          while (gone >= 0 && moved(gone) >= 0) gone--;
-          dropBottom(m, gone + 1);
-          for (let k = 0; k < m.depth; k++) {
-            const from = old.states[m.source.get(k)] as State;
-            const to = moved(k);
-            m.time.set(k, timeIn(m.time.get(k), from, next.states[to] as State));
-            m.source.set(k, to);
-          }
-        }
-        m.fading.fill(0);
-        for (let k = 0; k < m.depth; k++) {
-          for (const blend of (next.states[m.source.get(k)] as State).fading) {
-            advanceFading(blend, m.parameters, m.fading, true);
-          }
-        }
-        show(m, false);
+        for (let layer = 0; layer < m.depth; layer++)
+          periodOfState(old.states[m.source.get(layer)]!);
       }
+      return () => {
+        for (const i of running) {
+          machines.seek(i);
+          const values = old.parameterNames.map((_, k) => m.parameters.get(k));
+          m.parameters.fill(0);
+          next.parameterNames.forEach((name, k) => {
+            const oldIdx = parameterIn[k] as number;
+            if (oldIdx < 0) {
+              m.parameters.set(k, startValue(next, name));
+              return;
+            }
+            const nextDef = next.parameters[name];
+            if (typeof nextDef === "object" && nextDef !== null && "enum" in nextDef) {
+              const oldDef = old.parameters[name];
+              const oldSym =
+                typeof oldDef === "object" && oldDef !== null && "enum" in oldDef
+                  ? oldDef.enum[values[oldIdx] as number]
+                  : undefined;
+              const mapped =
+                oldSym === undefined ? undefined : next.enumIndices.get(name)?.get(oldSym);
+              m.parameters.set(k, mapped ?? startValue(next, name));
+              return;
+            }
+            m.parameters.set(k, values[oldIdx] as number);
+          });
+          m.destination = m.destination === 0 ? 0 : (stateIn[m.destination - 1] as number) + 1;
+
+          m.taken =
+            m.taken === 0
+              ? 0
+              : next.transitionIds.indexOf(old.transitionIds[m.taken - 1] ?? "") + 1;
+
+          const moved = (layer: number) => stateIn[m.source.get(layer)] as number;
+          if (moved(m.depth - 1) < 0) {
+            pushLayer(m, { source: next.start, time: 0, rate: 1, fadeSteps: 0, ease: 0 });
+            m.stateSteps = 0;
+            m.taken = 0;
+            m.destination = 0;
+          } else {
+            // What fades out below a state that is gone goes with it.
+            let gone = m.depth - 1;
+            while (gone >= 0 && moved(gone) >= 0) gone--;
+            dropBottom(m, gone + 1);
+            for (let k = 0; k < m.depth; k++) {
+              const from = old.states[m.source.get(k)] as State;
+              const to = moved(k);
+              m.time.set(k, timeIn(m.time.get(k), from, next.states[to] as State));
+              m.source.set(k, to);
+            }
+          }
+          m.fading.fill(0);
+          for (let k = 0; k < m.depth; k++) {
+            for (const blend of (next.states[m.source.get(k)] as State).fading) {
+              advanceFading(blend, m.parameters, m.fading, true);
+            }
+          }
+          show(m, false);
+        }
+      };
     },
   };
 }

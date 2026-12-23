@@ -25,12 +25,13 @@ test("release-please config, manifest, and publishable package.json versions are
   const result = validateReleaseMetadataSync();
   expect(result.errors).toEqual([]);
   expect(result.ok).toBe(true);
-  expect(result.packageCount).toBe(62);
+  expect(result.packageCount).toBe(63);
 });
 
 test("topological ordering places dependencies before dependents and takten last", () => {
   const ordered = sortTopologically(discoverPublishablePackages());
   const indexOf = new Map(ordered.map((p, i) => [p.name, i]));
+  expect(indexOf.get("@takten/voxel")!).toBeLessThan(indexOf.get("@takten/media")!);
   expect(indexOf.get("@takten/graphics3d")!).toBeLessThan(indexOf.get("@takten/render-pixi")!);
   expect(indexOf.get("@takten/ecs")!).toBeLessThan(indexOf.get("@takten/core")!);
   expect(indexOf.get("@takten/core")!).toBeLessThan(indexOf.get("@takten/cli")!);

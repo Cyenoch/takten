@@ -1,32 +1,15 @@
 import { Logger, NodeIO, type JSONDocument, type Node } from "@gltf-transform/core";
 import { readModelDescriptor3D } from "@takten/assets";
-import { validateBytes } from "gltf-validator";
 
-import { checkInstances, checkProfile, extensions, selectors, splitTextureRoles } from "./profile";
-
-async function validate(bytes: Uint8Array, resources?: JSONDocument["resources"]) {
-  const { issues } = await validateBytes(bytes, {
-    format: resources ? "gltf" : "glb",
-    maxIssues: 128,
-    ignoredIssues: ["UNUSED_OBJECT"],
-    ...(resources && {
-      externalResourceFunction: async (uri: string) => {
-        if (!Object.hasOwn(resources, uri)) throw new Error(`unknown generated resource "${uri}"`);
-        return resources[uri]!;
-      },
-    }),
-  });
-  const errors = issues.messages.filter((message) => message.severity === 0);
-  if (errors.length) {
-    throw new Error(
-      errors
-        .slice(0, 8)
-        .map(({ pointer, offset, message }) => `${pointer ?? "byte " + (offset ?? 0)}: ${message}`)
-        .join("\n"),
-    );
-  }
-  if (issues.truncated) throw new Error("validation incomplete after 128 issues");
-}
+import { animationData, type AnimationInputs } from "./animationData";
+import {
+  checkInstances,
+  checkProfile,
+  extensions,
+  selectors,
+  splitTextureRoles,
+  validateModelBytes,
+} from "./profile";
 
 function parts(path: string, source: Uint8Array, { json, resources }: JSONDocument) {
   const hash = new Bun.CryptoHasher("sha256").update(source);
@@ -42,8 +25,8 @@ function parts(path: string, source: Uint8Array, { json, resources }: JSONDocume
   return files.map(({ uri, bytes }) => ({ uri, path: `${path}.parts/${revision}/${uri}`, bytes }));
 }
 
-export async function compileModel(path: string, bytes: Uint8Array) {
-  await validate(bytes);
+export async function compileModel(path: string, bytes: Uint8Array, animation?: AnimationInputs) {
+  await validateModelBytes(bytes);
   const io = new NodeIO()
     .registerExtensions(extensions)
     .setLogger(new Logger(Logger.Verbosity.ERROR));
@@ -63,6 +46,8 @@ export async function compileModel(path: string, bytes: Uint8Array) {
     }
   }
   checkValues(root);
+  const defaultScene = scenes[source.scene ?? 0]!;
+  const modelAnimation = animation && animationData(root, scenes, defaultScene, names, animation);
   const nodeNames = root.listNodes().map((node, index) => {
     const display = node.getName();
     node.setName("node_" + index);
@@ -107,7 +92,7 @@ export async function compileModel(path: string, bytes: Uint8Array) {
   splitTextureRoles(gltf);
   const files = parts(path, bytes, output);
   const encoded = JSON.stringify(gltf);
-  await validate(
+  await validateModelBytes(
     Buffer.from(encoded),
     Object.fromEntries(files.map(({ uri, bytes }) => [uri, bytes])),
   );
@@ -115,12 +100,16 @@ export async function compileModel(path: string, bytes: Uint8Array) {
     version: 1,
     gltf,
     scenes,
-    defaultScene: scenes[source.scene ?? 0],
+    defaultScene,
     materials,
     clips,
     nodeNames,
     bounds: null,
     resources: files.map(({ uri, path }) => ({ uri, path })),
   });
-  return { descriptor, siblings: files.map(({ path, bytes }) => ({ path, bytes })) };
+  return {
+    descriptor,
+    siblings: files.map(({ path, bytes }) => ({ path, bytes })),
+    modelAnimation,
+  };
 }

@@ -16,6 +16,9 @@ import { IkChain2D, solveChain } from "./ik";
 import { JiggleBone2D, createJiggle } from "./jiggle";
 import { provideAnimation } from "./layer";
 import { Animations, createAnimations, type AnimationLibraryOptions } from "./library";
+import { ModelHold, SocketAttachment3D, type ModelControls } from "./modelPlayback";
+import { ModelPoseCapture } from "./modelPose";
+import { RootMotion3D } from "./modelRoot";
 import { AnimationPart } from "./parts";
 import { PhysicalBone2D, PhysicalBoneMotion2D } from "./physicalBone";
 import { RootMotion2D } from "./rootMotion";
@@ -35,11 +38,17 @@ const COMPONENTS = [
   PhysicalBone2D,
   PhysicalBoneMotion2D,
   RootMotion2D,
+  RootMotion3D,
+  SocketAttachment3D,
+  ModelPoseCapture,
+  ModelHold,
   SkinnedMesh2D,
   SkinSet,
 ] as const;
 
 export interface AnimationPluginOptions extends AnimationLibraryOptions {
+  /** Pure read of model-space reach and aim inputs from restorable game state. */
+  readonly modelControls?: ModelControls;
   /** Clock for authored playback on the presentation World. Defaults to real time. */
   readonly presentationClock?: "real" | "scaled";
   readonly onPresentationMarker?: (marker: AnimationMarker) => void;
@@ -71,13 +80,22 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
         capabilities,
         (app, assets) => createAnimations(app, assets, options),
         (app, animations) => ({
-          simulation: new Animator(app.world, animations, app.stepDt, () => app.tryGet(Tweens)),
+          simulation: new Animator(
+            app,
+            app.world,
+            animations,
+            app.stepDt,
+            () => app.tryGet(Tweens),
+            options.modelControls,
+          ),
           presentation: app.hasPresentation
             ? new Animator(
+                app,
                 app.presentation,
                 animations,
                 app.stepDt,
                 () => undefined,
+                options.modelControls,
                 true,
                 options.onPresentationMarker,
               )

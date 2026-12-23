@@ -4,6 +4,7 @@ import {
   jsonPointer,
   unknownNames,
   type DocumentIssue,
+  type ResolvedEntity,
   type ScalarFieldType,
 } from "@takten/scene";
 
@@ -26,7 +27,10 @@ import {
   type SkinSetData,
   type TrackData,
 } from "./data";
-import { normalizeMachine, type MachineDoc } from "./machineDoc";
+import type { ModelAnimationData, ModelBindingData, ModelBindingDoc } from "./modelData";
+import { ModelRoot } from "./modelRoot";
+import { validateModelBinding } from "./modelValidation";
+import { normalizeMachine, type MachineDoc, type MotionDoc } from "./machineDoc";
 import { normalizeSkin, type SkinDoc } from "./skinDoc";
 import { normalizeSkinSet, type SkinSetDoc } from "./skinSetDoc";
 import { inlineMachines } from "./subMachines";
@@ -39,8 +43,18 @@ export const SKIN_SET_SUFFIX = ".skinset.json";
 const version = ANIMATION_DATA_VERSION;
 
 /** Values as the field stores them; paths and names of project lists stay text. Throws `DocumentError`. */
-export function compileClip(doc: ClipDoc, file: string, schema: AnimationSchema): ClipData {
-  const { tracks, imported: _, ...rest } = normalizeClip(doc, file, schema);
+export function compileClip(
+  doc: ClipDoc,
+  file: string,
+  schema: AnimationSchema,
+  models?: ReadonlyMap<string, ModelAnimationData>,
+): ClipData {
+  const { tracks, imported: _, model, ...rest } = normalizeClip(doc, file, schema);
+  const linked = model && linkModel(file, model, models);
+  if (linked && rest.length === 0)
+    throw new DocumentError({
+      issues: [{ file, path: "/length", message: "model clip duration must be positive" }],
+    });
   const compiled: Record<string, TrackData> = {};
   const issues: DocumentIssue[] = [];
   for (const [path, track] of Object.entries(tracks ?? {})) {
@@ -87,8 +101,56 @@ export function compileClip(doc: ClipDoc, file: string, schema: AnimationSchema)
     version,
     kind: "clip",
     ...rest,
+    ...(linked && { model: linked, length: rest.length ?? linked.take.duration }),
     ...(Object.keys(compiled).length > 0 && { tracks: compiled }),
   };
+}
+
+function linkModel(
+  file: string,
+  doc: ModelBindingDoc,
+  models?: ReadonlyMap<string, ModelAnimationData>,
+): ModelBindingData {
+  const fail = (key: string, message: string): never => {
+    throw new DocumentError({
+      issues: [{ file, path: "/model/" + key, message: doc.source + ": " + message }],
+    });
+  };
+  const data = models?.get(doc.source) ?? fail("source", "missing model animation data");
+  const name = doc.scene ?? data.defaultScene;
+  const scene =
+    data.scenes.find((s) => s.name === name) ?? fail("scene", `unknown scene "${name}"`);
+  const take =
+    data.clips.find((t) => t.name === doc.clip) ?? fail("clip", `unknown take "${doc.clip}"`);
+  const selected = new Set<number>();
+  if (doc.mask) {
+    for (const id of doc.mask) {
+      const target =
+        scene.nodes.find((node) => node.id === id) ?? fail("mask", `unknown target "${id}"`);
+      selected.add(target.index);
+    }
+    if (doc.includeDescendants)
+      for (const node of scene.nodes) if (selected.has(node.parent)) selected.add(node.index);
+  }
+  const binding = {
+    source: doc.source,
+    scene,
+    take,
+    ...(doc.mask && {
+      mask: scene.nodes.filter((node) => selected.has(node.index)).map((node) => node.index),
+    }),
+    ...(doc.rootMotion && { rootMotion: doc.rootMotion }),
+  };
+  validateModelBinding(binding, fail);
+  if (binding.rootMotion?.yaw) {
+    try {
+      return { ...binding, yaw: new ModelRoot(binding).yaw };
+    } catch (cause) {
+      if (cause instanceof Error) fail("rootMotion", cause.message);
+      throw cause;
+    }
+  }
+  return binding;
 }
 
 /** Sprite keys whose sequence is not defined in the app. */
@@ -199,6 +261,7 @@ export async function compileAnimations(
   schema: AnimationSchema,
   readText: (path: string) => Promise<string>,
   paths: readonly string[],
+  models?: ReadonlyMap<string, ModelAnimationData>,
 ): Promise<Record<string, AnimationData>> {
   const issues: DocumentIssue[] = [];
   const attempt = <T>(run: () => T): T | undefined => {
@@ -223,13 +286,95 @@ export async function compileAnimations(
       kindOf(name) === "machine" ? (docs.get(name) as MachineDoc | undefined) : undefined;
     const data = attempt((): AnimationData => {
       const kind = kindOf(path);
-      if (kind === "clip") return compileClip(doc as ClipDoc, path, schema);
+      if (kind === "clip") return compileClip(doc as ClipDoc, path, schema, models);
       if (kind === "machine") return compileMachine(doc as MachineDoc, path, machineOf);
       if (kind === "skinSet") return compileSkinSet(doc as SkinSetDoc, path);
       return compileSkin(doc as SkinDoc, path);
     });
     if (data) out[path] = data;
   }
+  for (const [file, data] of Object.entries(out)) {
+    if (data.kind === "machine") machineBinding(file, data, out, issues);
+  }
   if (issues.length > 0) throw new DocumentError({ issues });
   return out;
+}
+
+function machineBinding(
+  file: string,
+  machine: MachineData,
+  compiled: Readonly<Record<string, AnimationData>>,
+  issues: DocumentIssue[],
+): ModelBindingData | undefined {
+  let binding: ModelBindingData | undefined;
+  function visit(motion: MotionDoc, path: string[]) {
+    if (motion.blend) {
+      for (const [id, point] of Object.entries(motion.blend.points))
+        visit(point, [...path, "blend", "points", id]);
+    } else if (motion.add) {
+      visit(motion.add.base, [...path, "add", "base"]);
+      visit(motion.add.delta, [...path, "add", "delta"]);
+    } else {
+      const clip = compiled[motion.clip];
+      if (clip?.kind !== "clip" || !clip.model) return;
+      const model = clip.model;
+      if (binding && (model.source !== binding.source || model.scene.name !== binding.scene.name)) {
+        issues.push({
+          file,
+          path: jsonPointer([...path, "clip"]),
+          message: `${motion.clip} uses ${model.source} scene "${model.scene.name}", expected ${binding.source} scene "${binding.scene.name}"`,
+        });
+      }
+      binding ??= model;
+    }
+  }
+  for (const [id, state] of Object.entries(machine.states))
+    if (state.machine === undefined) visit(state, ["states", id]);
+  return binding;
+}
+
+/** Validate the effective prefab overrides after resolving the project's compiled clip dependencies. */
+export function validateModelDrivers(
+  file: string,
+  entities: ReadonlyMap<string, ResolvedEntity>,
+  compiled: Readonly<Record<string, AnimationData>>,
+): void {
+  const issues: DocumentIssue[] = [];
+  for (const [entity, { components }] of entities) {
+    const visual = components["Model3D"];
+    for (const [owner, field] of [
+      ["AnimationPlayer", "clip"],
+      ["AnimationStateMachine", "machine"],
+    ] as const) {
+      const name = components[owner]?.[field];
+      if (typeof name !== "string" || !name) continue;
+      const data = compiled[name];
+      const binding =
+        data?.kind === "clip"
+          ? data.model
+          : data?.kind === "machine"
+            ? machineBinding(name, data, compiled, issues)
+            : undefined;
+      if (!binding) continue;
+      const path = jsonPointer(["entities", entity, owner, field]);
+      if (components["ModelAnimation3D"])
+        issues.push({
+          file,
+          path,
+          message: `entity ${entity}: ${owner} conflicts with ModelAnimation3D`,
+        });
+      if (
+        visual &&
+        ((visual["source"] && visual["source"] !== binding.source) ||
+          (visual["scene"] && visual["scene"] !== binding.scene.name))
+      ) {
+        issues.push({
+          file,
+          path,
+          message: `entity ${entity}: ${owner} needs Model3D ${binding.source} scene "${binding.scene.name}"`,
+        });
+      }
+    }
+  }
+  if (issues.length) throw new DocumentError({ issues });
 }

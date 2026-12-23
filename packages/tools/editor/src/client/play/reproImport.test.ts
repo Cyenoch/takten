@@ -154,6 +154,7 @@ async function fixture({
               snapshot: content.snapshot,
               documents: Object.fromEntries(project.documents),
               data: {},
+              animations: {},
               modified: [],
               assets: [],
             }

@@ -72,6 +72,7 @@ function renameInClip(
 /** Keys of `fadeFrom` are clips too. A `sprites` track names sequences, which are no files. */
 function assetsOfClip(data: DataRoot, { registry }: AnimationSchema): DataAsset[] {
   const named = findAssets(data, ([section, track = "", keys, , part]) => {
+    if (section === "model") return track === "source";
     if (keys !== "keys") return false;
     if (section === "effects" || section === "clips") return true;
     if (section === "sounds") return part === undefined || part === "sound";

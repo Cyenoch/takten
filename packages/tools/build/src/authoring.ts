@@ -1,3 +1,4 @@
+import { hasModelTools } from "./modelSources";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, realpathSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -123,13 +124,17 @@ function mergeImports(a: Bundle["imports"], b: Bundle["imports"]): Bundle["impor
   return out;
 }
 
-function mergeDerivedDataKinds(
+async function mergeDerivedDataKinds(
   project: Project,
   authored: readonly DataKind[],
   derivedTableKinds: readonly DataKind[],
-): readonly DataKind[] {
-  const merged: DataKind[] = [...authored];
+  registry: ComponentRegistry,
+  events: readonly AnimationEventDef[],
+): Promise<readonly DataKind[]> {
   const { i18n, tables } = project.config;
+  const merged = hasModelTools(project)
+    ? (await import("@takten/voxel/authoring")).modelDataKinds(authored, { registry, events })
+    : [...authored];
   if (i18n) {
     const dir = i18n.dir.replace(/^\/+|\/+$/g, "");
     const sample = posix.normalize(`${dir}/${i18n.source}.messages`);
@@ -206,17 +211,20 @@ export function editorAuthoringSource(
 ): string {
   const file = authoringFile(project);
   const hasAuthoringFile = existsSync(file);
+  const models = hasModelTools(project);
   const lines = [
     buildAuthoringEntrySource(hasAuthoringFile ? file : undefined, discovered),
+    ...(models ? ['import { modelDataKinds } from "@takten/voxel/authoring";'] : []),
     `import { ComponentRegistry } from "@takten/scene";`,
     `import { mergeDiscoveredComponents } from ${JSON.stringify(REGISTER_DISCOVERED)};`,
     hasAuthoringFile
       ? `export const registry = __authoring.registry ?? new ComponentRegistry();`
       : `export const registry = new ComponentRegistry();`,
     `if (__discovered.length > 0) mergeDiscoveredComponents(registry, __discovered, ${hasAuthoringFile ? JSON.stringify("src/authoring.ts") : "undefined"});`,
-    hasAuthoringFile
-      ? `export const dataKinds = __authoring.dataKinds ?? [];\nexport const commands = __authoring.commands ?? [];\nexport const animationEvents = __authoring.animationEvents ?? [];`
-      : `export const dataKinds = [];\nexport const commands = [];\nexport const animationEvents = [];`,
+    `export const commands = ${hasAuthoringFile ? "__authoring.commands ?? " : ""}[];`,
+    `export const animationEvents = ${hasAuthoringFile ? "__authoring.animationEvents ?? " : ""}[];`,
+    `const authored = ${hasAuthoringFile ? "__authoring.dataKinds ?? " : ""}[];`,
+    `export const dataKinds = ${models ? "modelDataKinds(authored, { registry, events: animationEvents })" : "authored"};`,
   ];
   return `${lines.join("\n")}\n`;
 }
@@ -294,6 +302,7 @@ async function readAuthoring(
     : imports;
 
   const configSignature = JSON.stringify({
+    models: hasModelTools(project),
     i18n: project.config.i18n ?? null,
     tables: project.config.tables ?? null,
   });
@@ -365,7 +374,13 @@ async function readAuthoring(
           return !findDataKind(authoredKinds, posix.normalize(`${dir}/${table.name}.csv`));
         })
       : [];
-  const dataKinds = mergeDerivedDataKinds(project, authoredKinds, derivedTableKinds);
+  const dataKinds = await mergeDerivedDataKinds(
+    project,
+    authoredKinds,
+    derivedTableKinds,
+    registry,
+    animationEvents ?? [],
+  );
 
   let checked: readonly Command[];
   try {

@@ -106,6 +106,8 @@ export {
   type AssetPath,
   type AssetPathMap,
   type AssetRegistry,
+  type AssetReplacement,
+  type AssetReplacementMap,
   type AssetStatus,
   type AssetsApi,
   type FailedAssetItem,

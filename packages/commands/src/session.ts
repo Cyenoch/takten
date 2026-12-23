@@ -46,6 +46,8 @@ import {
   type DataKind,
   type DataRoot,
   type DataSet,
+  type ProjectView,
+  type RemovalCheck,
 } from "./data";
 import { Draft, ResolveCache } from "./draft";
 import { CommandError } from "./errors";
@@ -733,6 +735,7 @@ export class EditSession {
     const calls: CommandCall[] = [];
     const marks: Mark[] = [];
     const txAllowedTargets = new Set<string>();
+    const checks: RemovalCheck[][] = [];
     const isOpen = () => this.transaction === token;
     const assertOpen = () => {
       if (!isOpen())
@@ -746,6 +749,7 @@ export class EditSession {
       this.current = { documents: mark.documents, data: mark.data };
       this.revision++;
       calls.length = mark.commands;
+      checks.length = mark.commands;
       txAllowedTargets.clear();
       for (const key of mark.allowedIncompleteTargets ?? []) {
         txAllowedTargets.add(key);
@@ -758,13 +762,8 @@ export class EditSession {
       },
       run: (name, input) => {
         assertOpen();
-        const { call, moves, diskMoves, ops, files, allowedIncompleteTargets } = this.evaluateOn(
-          this.current,
-          name,
-          input,
-          source,
-          false,
-        );
+        const { call, moves, diskMoves, ops, files, allowedIncompleteTargets, removalChecks } =
+          this.evaluateOn(this.current, name, input, source, false);
         if (moves.length > 0 || diskMoves.length > 0) {
           const message = `${name} moves files on disk, so it has to be a step of its own`;
           throw new CommandError({ code: "NOT_ALLOWED", message });
@@ -777,6 +776,7 @@ export class EditSession {
         );
         if (ops.length === 0) return;
         calls.push(call);
+        checks.push(removalChecks);
         this.current = files;
         this.revision++;
         this.emit({ kind: "update", source, moves, ops });
@@ -825,6 +825,7 @@ export class EditSession {
             this.current,
             undefined,
             committedAllowed.size > 0 ? committedAllowed : undefined,
+            checks.flat(),
           );
         }
         this.transaction = null;
@@ -1215,6 +1216,35 @@ export class EditSession {
     return filtered;
   }
 
+  private projectView(files: Files): ProjectView {
+    return new Draft(
+      files.documents,
+      files.data,
+      this.registry,
+      this.cache,
+      this.kindOf,
+      this.assetsDir,
+      null,
+    );
+  }
+
+  /** Commands already know the changed files. Undo and redo apply operations directly. */
+  private removalChecks(
+    before: Files,
+    next: Files,
+    files: Iterable<string> = before.data.keys(),
+  ): RemovalCheck[] {
+    const checks: RemovalCheck[] = [];
+    for (const file of files) {
+      const previous = before.data.get(file);
+      const current = next.data.get(file);
+      if (!previous || previous === current) continue;
+      const check = this.kindOf(file)?.removalCheck?.(previous, current);
+      if (check) checks.push(check);
+    }
+    return checks;
+  }
+
   /**
    * Ensures removing any defined content target (table row ID or source message key) leaves zero
    * residual references in documents/data and satisfies the external disk/code-coverage guard.
@@ -1226,7 +1256,13 @@ export class EditSession {
     next: Files,
     goal?: Files,
     allowIncompleteCoverageTargets?: ReadonlySet<string>,
+    checks = this.removalChecks(before, next),
   ): void {
+    if (checks.length) {
+      const final = this.projectView(next);
+      const historyGoal = goal && this.projectView(goal);
+      for (const check of checks) check(final, historyGoal);
+    }
     const beforeTargets = definedTargetsIn(before.data, this.kindOf);
     if (beforeTargets.size === 0) return;
     const afterTargets = definedTargetsIn(next.data, this.kindOf);
@@ -1763,6 +1799,7 @@ export class EditSession {
     diskRefEdits: ReadonlyMap<string, readonly RefEdit[]>;
     diskContents: ReadonlyMap<string, SourceDocument | DataRoot>;
     allowedIncompleteTargets: readonly string[] | undefined;
+    removalChecks: RemovalCheck[];
   } {
     const command = this.commands.get(name);
     if (!command)
@@ -1806,7 +1843,8 @@ export class EditSession {
       this.assertNoNewErrors(base.documents, documents, new Set(ops.map((op) => op.file)), moves);
 
       const data = new Map(current.data);
-      for (const file of changedFiles(current.data, draft.data)) {
+      const changedData = changedFiles(current.data, draft.data);
+      for (const file of changedData) {
         const now = current.data.get(file);
         const next = this.normalizeData(file, now, draft.data.get(file));
         ops.push(...diffData(file, now, next));
@@ -1814,6 +1852,7 @@ export class EditSession {
         else data.delete(file);
       }
       const files = { documents, data };
+      const removalChecks = this.removalChecks(base, files, moves.length ? undefined : changedData);
       const allowedIncompleteTargets = draft.incompleteCoverageAllowed
         ? this.removedTargetKeysBetween(base, files)
         : undefined;
@@ -1829,6 +1868,7 @@ export class EditSession {
             allowedIncompleteTargets && allowedIncompleteTargets.length > 0
               ? new Set(allowedIncompleteTargets)
               : undefined,
+            removalChecks,
           );
         }
         this.assertNameable(base, files, moves, draft.editorRefEdits);
@@ -1836,6 +1876,7 @@ export class EditSession {
       }
       return {
         call,
+        removalChecks,
         moves,
         diskMoves,
         ops,
@@ -1904,6 +1945,7 @@ export class EditSession {
     let working = this.current;
     const calls: CommandCall[] = [];
     const batchAllowedTargets = new Set<string>();
+    const checks: RemovalCheck[] = [];
     for (const { name, input } of commands) {
       const step = this.evaluateOn(working, name, input, source, false, trackRename);
       if (step.moves.length > 0 || step.diskMoves.length > 0) {
@@ -1919,6 +1961,7 @@ export class EditSession {
         step.allowedIncompleteTargets,
       );
       calls.push(step.call);
+      checks.push(...step.removalChecks);
       working = step.files;
     }
     const committedAllowed = this.filterAllowedRemovedTargets(
@@ -1934,6 +1977,7 @@ export class EditSession {
         working,
         undefined,
         committedAllowed.size > 0 ? committedAllowed : undefined,
+        checks,
       );
     }
     const ops = diffFiles(this.current, working);

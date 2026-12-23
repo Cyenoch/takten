@@ -34,6 +34,7 @@ export const runDev = Effect.fn("Dev.run")(function* (
   start: StartOptions,
   hashes: RunHashes,
   screen: Start,
+  subpackages: readonly string[],
 ): Effect.fn.Return<void, unknown, Scope.Scope | Platform> {
   const query = new URLSearchParams(location.search);
   const seed = query.get("seed");
@@ -47,6 +48,15 @@ export const runDev = Effect.fn("Dev.run")(function* (
   const recorder = createRecorder({ inputs: game.inputs, ...hashes });
   const app = yield* startBehindScreen(screen, (on) =>
     Effect.gen(function* () {
+      if (kept) {
+        // createGameApp loads scene packages. A replay can also switch to a bundled
+        // layout whose maps, model actions or game code live in other packages.
+        const scenePackages = new Set(Object.values(start.scenesInSubpackages ?? {}));
+        const tracked = yield* Platform;
+        for (const name of subpackages) {
+          if (!scenePackages.has(name)) yield* tracked.loadSubpackage(name);
+        }
+      }
       const created = yield* createGameApp(
         game,
         {

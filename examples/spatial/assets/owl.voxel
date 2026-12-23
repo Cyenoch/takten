@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "size": [12, 8, 6],
+  "cellSize": 0.05,
+  "pivot": [6, 0, 3],
+  "palette": {
+    "teal": "#204556",
+    "plume": "#539BA1",
+    "gold": "#FFA523",
+    "chest": "#FFC767",
+    "cream": "#FFE5A9"
+  },
+  "order": [
+    "body",
+    "wing.left",
+    "wing.right"
+  ],
+  "parts": {
+    "body": {
+      "ops": [
+        {
+          "id": "chest",
+          "action": "add",
+          "color": "teal",
+          "shape": { "kind": "box", "min": [2, 1, 0], "max": [10, 8, 6] }
+        },
+        {
+          "id": "bib",
+          "action": "paint",
+          "target": "body",
+          "color": "cream",
+          "shape": { "kind": "box", "min": [3, 3, 5], "max": [9, 8, 6] }
+        },
+        {
+          "id": "heart",
+          "action": "paint",
+          "target": "body",
+          "color": "chest",
+          "shape": { "kind": "box", "min": [5, 5, 5], "max": [7, 7, 6] }
+        },
+        {
+          "id": "foot.left",
+          "action": "add",
+          "color": "gold",
+          "shape": { "kind": "box", "min": [7, 0, 2], "max": [9, 1, 6] }
+        },
+        {
+          "id": "foot.right",
+          "action": "add",
+          "color": "gold",
+          "shape": { "kind": "box", "min": [3, 0, 2], "max": [5, 1, 6] }
+        }
+      ]
+    },
+    "wing.left": {
+      "offset": [10, 0, 0],
+      "ops": [
+        {
+          "id": "wing",
+          "action": "add",
+          "color": "teal",
+          "shape": { "kind": "box", "min": [0, 1, 1], "max": [2, 6, 5] }
+        },
+        {
+          "id": "stripe",
+          "action": "paint",
+          "target": "wing.left",
+          "color": "plume",
+          "shape": { "kind": "box", "min": [0, 3, 1], "max": [2, 4, 5] }
+        },
+        {
+          "id": "tip",
+          "action": "paint",
+          "target": "wing.left",
+          "color": "gold",
+          "shape": { "kind": "box", "min": [0, 1, 1], "max": [2, 2, 5] }
+        }
+      ]
+    },
+    "wing.right": {
+      "offset": [0, 0, 0],
+      "ops": [
+        {
+          "id": "wing",
+          "action": "add",
+          "color": "teal",
+          "shape": { "kind": "box", "min": [0, 1, 1], "max": [2, 6, 5] }
+        },
+        {
+          "id": "stripe",
+          "action": "paint",
+          "target": "wing.right",
+          "color": "plume",
+          "shape": { "kind": "box", "min": [0, 3, 1], "max": [2, 4, 5] }
+        },
+        {
+          "id": "tip",
+          "action": "paint",
+          "target": "wing.right",
+          "color": "gold",
+          "shape": { "kind": "box", "min": [0, 1, 1], "max": [2, 2, 5] }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 256
+  }
+}

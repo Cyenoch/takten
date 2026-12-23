@@ -1,3 +1,4 @@
+import { Animations, type AnimationData } from "@takten/animation";
 import type { DataSet } from "@takten/commands";
 import type { App } from "@takten/core";
 import type { I18n } from "@takten/i18n";
@@ -11,6 +12,7 @@ import type { EditorService } from "../editor";
 const AnyI18n = Context.Service<I18n>("@takten/i18n/I18n");
 
 export interface AppDataFilesOptions {
+  readonly animations?: Readonly<Record<string, string>>;
   /** Maps an asset-relative path (e.g. `"enemies/slime/slime.skinset.json"`) to its declaring subpackage. */
   readonly subpackageOf?: (assetPath: string) => string | undefined;
   /** Returns whether `subpackage` is currently loaded in the target `App`. */
@@ -127,6 +129,27 @@ export class AppDataFiles {
     content: NonNullable<ReturnType<DataSet["get"]>>,
   ): void {
     try {
+      const payload = this.options?.animations?.[path];
+      if (payload !== undefined) {
+        const player = this.app.tryGet(Animations);
+        if (!player) return;
+        const animation = JSON.parse(payload) as AnimationData;
+        switch (animation.kind) {
+          case "clip":
+            player.replaceClip(path, animation);
+            break;
+          case "machine":
+            player.replaceMachine(path, animation);
+            break;
+          case "skin":
+            player.replaceSkin(path, animation);
+            break;
+          case "skinSet":
+            player.replaceSkinSet(path, animation);
+            break;
+        }
+        return;
+      }
       def.apply(this.app, path, content, { forEdit: this.forEdit });
     } catch (error) {
       this.editor.report(error);

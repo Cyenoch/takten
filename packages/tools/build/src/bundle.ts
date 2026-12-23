@@ -72,6 +72,7 @@ registerSubpackageModule(${JSON.stringify(name)}, subpkg);
 /** How the tools start a game, which are the only ones to record and to start elsewhere. */
 export interface LooseRun {
   readonly hashes: RunHashes;
+  readonly modelLayers?: boolean;
   readonly geometry3D?: CompiledDocuments["geometry3D"];
   readonly inputScript?: string | undefined;
   readonly replayAuthoring?: string | undefined;
@@ -84,6 +85,7 @@ function entryPrelude(
   target: BundleTarget,
   assetPaths: PublishedAssets,
   scene?: SceneSelection,
+  modelLayers = false,
 ): { readonly imports: string; readonly wrapScope: string } {
   // Only games that need them contain the code that unpacks textures, and the code that downloads files.
   const { compressed, remote } = assetPaths;
@@ -114,9 +116,16 @@ const withAssetPaths = <P extends PlatformApi>(platform: P, { compressed, remote
   const hasTables = project.config.tables !== undefined;
   const tablesImport = hasTables ? '\nimport { mainTableData } from "@project/tables.data";' : "";
   const tablesField = hasTables ? ", tablesData: mainTableData" : "";
-  const start = `{ documents, names, startScene: ${startScene}${asked}, playedByCode${scenes}${tablesField} }`;
+  const modelPaths = modelLayers
+    ? Object.keys(assetPaths.files).filter((path) => /\.(?:glb|voxel)$/i.test(path))
+    : [];
+  const inspector = modelPaths.length
+    ? ", modelLayers: { sample: inspectModelLayers, files: " + JSON.stringify(modelPaths) + " }"
+    : "";
+  const start = `{ documents, names, startScene: ${startScene}${asked}, playedByCode${scenes}${tablesField}${inspector} }`;
   const imports = `
 import * as game from ${JSON.stringify(project.entry)};
+${modelPaths.length ? 'import { inspectModelLayers } from "@takten/animation/debug";' : ""}
 import { documents, names, playedByCode } from ${JSON.stringify(DOCUMENTS)};${tablesImport}
 ${runtime}
 const published: PublishedAssets = ${JSON.stringify(assetPaths)};
@@ -137,9 +146,14 @@ export function entrySubpackages(assetPaths: PublishedAssets): readonly string[]
 export function webReplayEntry(
   project: Project,
   assetPaths: PublishedAssets,
-  { hashes = { contentHash: "", codeHash: "" }, scene, replayAuthoring }: Partial<LooseRun> = {},
+  {
+    hashes = { contentHash: "", codeHash: "" },
+    scene,
+    replayAuthoring,
+    modelLayers,
+  }: Partial<LooseRun> = {},
 ): string {
-  const { imports, wrapScope } = entryPrelude(project, "web-dev", assetPaths, scene);
+  const { imports, wrapScope } = entryPrelude(project, "web-dev", assetPaths, scene, modelLayers);
   return `
 import { webPlatform } from "@takten/platform/web";
 import { runWebReplay } from ${JSON.stringify(WEB_REPLAY)};${imports}
@@ -167,9 +181,10 @@ export function gameEntry(
     inputScript,
     replayAuthoring,
     geometry3D,
+    modelLayers,
   }: Partial<LooseRun> = {},
 ): string {
-  const { imports, wrapScope } = entryPrelude(project, target, assetPaths, scene);
+  const { imports, wrapScope } = entryPrelude(project, target, assetPaths, scene, modelLayers);
   switch (target) {
     case "web":
     case "cloudflare":
@@ -190,7 +205,7 @@ import { runDev, withFreshPictures } from ${JSON.stringify(DEV)};
 await runWeb(
   webPlatform({ container: document.getElementById("game") }),
   (platform${wrapScope}) => withAssetPaths(withFreshPictures(platform), published${wrapScope}),
-  runDev(game, start, ${JSON.stringify(hashes)}, globalThis.engineStart),
+  runDev(game, start, ${JSON.stringify(hashes)}, globalThis.engineStart, ${JSON.stringify(entrySubpackages(assetPaths))}),
 );
 `;
     case "wechat":

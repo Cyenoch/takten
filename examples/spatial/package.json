@@ -6,6 +6,7 @@
   "type": "module",
   "description": "A fox hunts fireflies in a 3D clearing with a live portrait and replayable controls.",
   "dependencies": {
+    "@takten/animation": "workspace:*",
     "@takten/assets": "workspace:*",
     "@takten/camera": "workspace:*",
     "@takten/core": "workspace:*",

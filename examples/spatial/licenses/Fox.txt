@@ -10,5 +10,6 @@ https://creativecommons.org/licenses/by/4.0/
 Khronos Group glTF Sample Assets
 https://github.com/KhronosGroup/glTF-Sample-Assets/tree/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/Fox
 
-The source GLB is unchanged. Takten repackages its scene, buffers and image
-for distribution and blends the Survey and Run clips at runtime.
+Takten repackages the original scene, buffers and image for distribution.
+Foxfire adds the Head turn clip to the original rig at build time and blends
+Survey or Head turn with Run during play. The source GLB is unchanged.

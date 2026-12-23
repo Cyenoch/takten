@@ -53,8 +53,10 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [JiggleBone2D](components/JiggleBone2D.md): The end of this bone hangs on a spring: it lags behind when the bone moves and swings until it is still.
 - [PhysicalBone2D](components/PhysicalBone2D.md): A bone that physics can take over: a body that follows the animation until `setPhysicalBones` lets it fall.
 - [RootMotion2D](components/RootMotion2D.md): On an animated entity: the `Transform2D` position and rotation tracks of one part do not move that part.
+- [RootMotion3D](components/RootMotion3D.md): Requested rigid displacement in the actor's local frame for this fixed step.
 - [SkinSet](components/SkinSet.md): The look of an animated entity: textures, anchors and meshes of its parts.
 - [SkinnedMesh2D](components/SkinnedMesh2D.md): A mesh bent by bones.
+- [SocketAttachment3D](components/SocketAttachment3D.md): The item's Transform3D is the offset from the socket.
 
 ## Components of @takten/audio
 

@@ -248,7 +248,7 @@ describe("Animation timeline UX (B-12)", () => {
       expect(editing.state.state.clip).toBe(IDLE_CLIP);
       expect(editing.doc).toEqual(idleDoc);
     } finally {
-      stop();
+      await act(stop);
       if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
       else Reflect.deleteProperty(globalThis, "localStorage");
     }

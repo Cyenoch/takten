@@ -15,6 +15,10 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+function sourceMap(file: string, mappings = "AAAA") {
+  return new Blob([JSON.stringify({ version: 3, sources: [file], names: [], mappings })]);
+}
+
 test("/_editor/open rejects symlinks escaping project root, directories, and out-of-root sourcemap targets", async () => {
   const project = join(root, "proj");
   const outsideFile = join(root, "secret.txt");
@@ -30,32 +34,10 @@ test("/_editor/open rejects symlinks escaping project root, directories, and out
   await Bun.write(fakeEditor, `#!/bin/sh\nprintf %s "$1" > "${opened}"\n`);
   chmodSync(fakeEditor, 0o755);
 
-  // Build a minimal script with a v3 inline sourcemap pointing at `outsideFile` (line 1, col 1).
-  const rawMap = JSON.stringify({
-    version: 3,
-    sources: [outsideFile],
-    names: [],
-    mappings: "AAAA",
-  });
-  const evilScript = new Blob([
-    `console.log(1);\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(rawMap).toString("base64")}\n`,
-  ]);
-
-  // Also build a valid script pointing at `src/ok.ts` inside the project.
-  const okMap = JSON.stringify({
-    version: 3,
-    sources: [join(project, "src/ok.ts")],
-    names: [],
-    mappings: "AAAA",
-  });
-  const okScript = new Blob([
-    `console.log(1);\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(okMap).toString("base64")}\n`,
-  ]);
-
   const token = "test-token";
-  const scripts = new Map<string, Blob>([
-    ["evil.js", evilScript],
-    ["ok.js", okScript],
+  const maps = new Map([
+    ["evil.js.map", sourceMap(outsideFile)],
+    ["ok.js.map", sourceMap(join(project, "src/ok.ts"))],
   ]);
 
   const prevEditor = process.env["LAUNCH_EDITOR"];
@@ -69,7 +51,7 @@ test("/_editor/open rejects symlinks escaping project root, directories, and out
           const listening = yield* host.server.listen({ port: 0, hostname: "127.0.0.1" });
           const origin = new URL(listening.url).origin;
           yield* host.host.load({
-            plugin: sourceRoutes({ origin, token, code: (name) => scripts.get(name) }),
+            plugin: sourceRoutes({ origin, token, code: (name) => maps.get(name) }),
           });
 
           const postOpen = (body: unknown) =>
@@ -130,7 +112,7 @@ test("/_editor/open rejects symlinks escaping project root, directories, and out
   }
 });
 
-test("/_editor/stack resolves both 1-based line and column from inline sourcemaps", async () => {
+test("/_editor/stack resolves both 1-based line and column from linked source maps", async () => {
   const project = join(root, "proj-stack");
   mkdirSync(join(project, "src"), { recursive: true });
   await Bun.write(join(project, "takten.json"), JSON.stringify({ name: "stack-test" }));
@@ -138,14 +120,9 @@ test("/_editor/stack resolves both 1-based line and column from inline sourcemap
   await Bun.write(join(project, "src/hero.ts"), "export const a = 1;\nexport const two = 2;\n");
 
   // VLQ "UACc": genLine 0, genCol 10 (1-based 1:11) -> source 0, origLine 1, origCol 14 (1-based 2:15).
-  const rawMap = JSON.stringify({
-    version: 3,
-    sources: [join(project, "src/hero.ts")],
-    names: [],
-    mappings: "UACc",
-  });
-  const script = new Blob([
-    `const x = 1 + 2;\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(rawMap).toString("base64")}\n`,
+  const maps = new Map([
+    ["hero.js.map", sourceMap(join(project, "src/hero.ts"), "UACc")],
+    ["nm.js.map", sourceMap(`C:\\repo\\node_modules\\pkg\\index.js`)],
   ]);
   const token = "stack-token";
 
@@ -156,21 +133,8 @@ test("/_editor/stack resolves both 1-based line and column from inline sourcemap
         yield* host.project.open(project);
         const listening = yield* host.server.listen({ port: 0, hostname: "127.0.0.1" });
         const origin = new URL(listening.url).origin;
-        const nmRawMap = JSON.stringify({
-          version: 3,
-          sources: [`C:\\repo\\node_modules\\pkg\\index.js`],
-          names: [],
-          mappings: "AAAA",
-        });
-        const nmScript = new Blob([
-          `const nm = 1;\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(nmRawMap).toString("base64")}\n`,
-        ]);
         yield* host.host.load({
-          plugin: sourceRoutes({
-            origin,
-            token,
-            code: (name) => (name === "hero.js" ? script : name === "nm.js" ? nmScript : undefined),
-          }),
+          plugin: sourceRoutes({ origin, token, code: (name) => maps.get(name) }),
         });
 
         const res = yield* Effect.promise(() =>

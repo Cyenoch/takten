@@ -1,4 +1,13 @@
 import { expect, test } from "bun:test";
+import {
+  Animations,
+  animationPlugin,
+  AnimationPlayer,
+  type ClipData,
+  play,
+  seek,
+  stopAnimation,
+} from "@takten/animation";
 import { Assets, assetsPlugin, createAssets, type AssetRegistry } from "@takten/assets";
 import { Camera3D, cameraPlugin } from "@takten/camera";
 import { buildApp, createApp } from "@takten/core";
@@ -7,12 +16,13 @@ import {
   graphics3D,
   Model3D,
   ModelAnimation3D,
+  sampleModelPose3D,
   Surface3D,
   type ModelSample3D,
 } from "@takten/graphics3d";
 import { configureLogging, ringSink } from "@takten/log";
 import { PlatformError } from "@takten/platform";
-import { headlessRender, Render, type View3D } from "@takten/render";
+import { headlessRender, registerRenderComponents, Render, type View3D } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { addTransform3D, transformPlugin } from "@takten/transform";
 import { Deferred, Effect } from "effect";
@@ -27,10 +37,13 @@ import {
   RepeatWrapping,
   SkinnedMesh,
   SRGBColorSpace,
+  type Scene,
   Vector3,
 } from "three";
 
 import { modelDescriptor, modelInstance, registerModels } from "./models";
+import { SpatialPicker } from "./pick";
+import type { SpatialDevice } from "./device";
 import { SpatialScene } from "./scene";
 
 const path = "actor.glb";
@@ -558,5 +571,375 @@ test("two cameras see independent poses and overrides for scenes sharing mesh an
       expect(positions(views[1]!)).toEqual([2.5, 3]);
       scene.dispose();
       loader.release();
+    }),
+  ));
+
+test("a reimport validates each actor against its own replacement clip before switching node indices", () =>
+  runTest(
+    Effect.gen(function* () {
+      const errors = yield* captureErrors();
+      const { files, descriptor, closed } = fixture();
+      const { gltf } = descriptor;
+      const wave = gltf.animations[0]!;
+      wave.name = "Wave";
+      wave.channels.length = wave.samplers.length = 1;
+      gltf.animations = [wave];
+      descriptor.clips = [{ name: "Wave", duration: 1 }];
+      function generation(body: number): ClipData {
+        const hand = 1 - body;
+        const root = { name: "body", children: [hand] };
+        gltf.nodes[body] = root;
+        gltf.nodes[hand] = { name: "hand" };
+        descriptor.nodeNames = gltf.nodes.map((node) => node.name);
+        gltf.scenes[0]!.nodes = [body];
+        wave.channels[0]!.target.node = hand;
+        const rest = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
+        return {
+          version: 1,
+          kind: "clip",
+          model: {
+            source: path,
+            scene: {
+              name: "Main",
+              nodes: [
+                { ...rest, id: "body", index: body, parent: -1 },
+                { ...rest, id: "hand", index: hand, parent: body },
+              ],
+            },
+            take: {
+              name: "Wave",
+              duration: 1,
+              channels: [
+                {
+                  node: hand,
+                  path: "translation",
+                  interpolation: "LINEAR",
+                  times: [0, 1],
+                  values: [0, 0, 0, 4, 0, 0],
+                },
+              ],
+            },
+          },
+        };
+      }
+      const original = generation(0);
+      const app = yield* buildApp(
+        createApp({ maxEntities: 4, stepRate: 4, rollback: true })
+          .use(transformPlugin)
+          .use(assetsPlugin)
+          .use(spritePlugin)
+          .use(cameraPlugin)
+          .use(graphics3D())
+          .use(animationPlugin({ capacity: { ModelPoseCapture: 1, AnimationCapture: 1 } }))
+          .use({ name: "render", build: registerRenderComponents }),
+      );
+      const assets = app.get(Assets) as AssetRegistry;
+      const loader = registerModels(assets, files, app);
+      const handle = assets.byPath("model3d", path);
+      yield* assets.whenLoaded([handle]);
+      const { world } = app;
+      const animations = app.get(Animations);
+      const actor = world.spawn();
+      addTransform3D(world, actor);
+      world.add(actor, Model3D, { source: handle });
+      const clip = animations.defineClip("wave", original);
+      world.add(actor, AnimationPlayer, { clip });
+      const held = world.spawn();
+      addTransform3D(world, held);
+      world.add(held, Model3D, { source: handle });
+      world.add(held, AnimationPlayer, { clip });
+      world.flush();
+      app.step();
+      seek(app, actor, 0.5, { sampleNow: true });
+      const first = modelInstance(assets, handle, "Main")!;
+      first.sample(sampleModelPose3D(world, actor, 1));
+      expect(first.root.getObjectByName("hand")!.position.x).toBeCloseTo(2);
+      world.set(actor, AnimationPlayer, { playing: false });
+      seek(app, held, 0.5, { sampleNow: true });
+      play(app, held, clip, { capture: true, restart: true, fade: 1 });
+      app.step();
+      stopAnimation(app, held);
+      app.stepN(8);
+      const saved = world.snapshot();
+      const next = generation(1);
+      const failures: string[] = [];
+      const reload = (name: string, data: ClipData) => {
+        const ready = Deferred.makeUnsafe<void>();
+        const clips = new Map([[name, data]]);
+        assets.reload("model3d", path, {
+          related: { clips, animations },
+          ready: () => Deferred.doneUnsafe(ready, Effect.void),
+          commit() {
+            animations.replaceClips(clips);
+            return true;
+          },
+          failed(error) {
+            failures.push(error.message);
+            Deferred.doneUnsafe(ready, Effect.die(error));
+          },
+        });
+        return Deferred.await(ready);
+      };
+      yield* reload("unrelated", next);
+      assets.advance(0);
+      expect(errors()).toContain("missing posed node 0 under parent -1");
+      expect(animations.revision).toBe(0);
+      expect(closed()).toBe(1);
+      yield* reload("wave", original);
+      assets.advance(0);
+      expect(failures[1]).toContain('clip "wave" scene "Main" missing posed node 0');
+      expect(animations.revision).toBe(0);
+      yield* reload("wave", next);
+      world.restore(saved);
+      expect(animations.revision).toBe(0);
+      assets.advance(0);
+      expect(failures).toHaveLength(2);
+      expect(animations.revision).toBe(1);
+      expect(modelDescriptor(assets, handle)?.nodeNames).toEqual(["hand", "body"]);
+      const actorModel = modelInstance(assets, handle, "Main")!;
+      actorModel.sample(sampleModelPose3D(world, actor, 1));
+      expect(actorModel.root.getObjectByName("hand")!.position.x).toBeCloseTo(2);
+      expect(actorModel.root.getObjectByName("body")!.position.x).toBe(0);
+      expect(first.current()).toBe(false);
+      expect(first.root.getObjectByName("hand")!.position.x).toBeCloseTo(2);
+      expect(closed()).toBe(2);
+      first.dispose();
+      expect(closed()).toBe(3);
+      const takeover = () => {
+        actorModel.sample(sampleModelPose3D(world, held, 1));
+        expect(actorModel.root.getObjectByName("hand")!.position.x).toBeCloseTo(1.5);
+        world.add(held, ModelAnimation3D, { clip: "Wave", playing: false, seconds: 0.25 });
+        world.flush();
+        expect(sampleModelPose3D(world, held, 1)).toBeUndefined();
+        play(app, actor, clip, { capture: true, restart: true, fade: 1 });
+        app.step();
+        actorModel.sample(sampleModelPose3D(world, actor, 1));
+        expect(actorModel.root.getObjectByName("hand")!.position.x).toBeCloseTo(1.5);
+        return world.stateHash();
+      };
+      const hash = takeover();
+      world.restore(saved);
+      expect(takeover()).toBe(hash);
+      actorModel.dispose();
+      loader.release();
+      expect(closed()).toBe(4);
+    }),
+  ));
+
+test("late clones, shadows and held ID pictures use the controller pose and return to direct playback", () =>
+  runTest(
+    Effect.gen(function* () {
+      const errors = yield* captureErrors();
+      const { files, closed, descriptor } = fixture();
+      descriptor.scenes.push("Backdrop");
+      descriptor.nodeNames.push("extra");
+      descriptor.gltf.nodes.push({ name: "extra" });
+      descriptor.gltf.scenes.push({ name: "Backdrop", nodes: [2] });
+      const app = yield* buildApp(
+        createApp({ maxEntities: 8, stepRate: 4, rollback: true })
+          .use(transformPlugin)
+          .use(assetsPlugin)
+          .use(spritePlugin)
+          .use(cameraPlugin)
+          .use(graphics3D())
+          .use(animationPlugin())
+          .use(headlessRender({ platform: files })),
+      );
+      const assets = yield* createAssets;
+      const loader = registerModels(assets, files, app);
+      const handle = assets.asset("model3d", path);
+      expect(app.get(Assets).asset("model3d", path)).toBe(handle);
+      const { world } = app;
+      const rest = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1], parent: -1 };
+      const animations = app.get(Animations);
+      const move: ClipData = {
+        version: 1,
+        kind: "clip",
+        model: {
+          source: path,
+          scene: {
+            name: "Main",
+            nodes: [
+              { ...rest, index: 1, id: "joint" },
+              { ...rest, index: 0, id: "body", weights: [0.25] },
+            ],
+          },
+          take: {
+            name: "Move",
+            duration: 1,
+            channels: [
+              {
+                node: 1,
+                path: "translation",
+                interpolation: "LINEAR",
+                times: [0, 1],
+                values: [0, 0, 0, 4, 0, 0],
+              },
+              { node: 0, path: "weights", interpolation: "LINEAR", times: [0, 1], values: [0, 1] },
+            ],
+          },
+        },
+      };
+      const clip = animations.defineClip("move", move);
+      const actor = world.spawn();
+      addTransform3D(world, actor);
+      world.add(actor, Model3D, { source: handle, castShadow: true });
+      world.add(actor, AnimationPlayer, { clip });
+      for (const z of [4, 8]) {
+        const camera = world.spawn();
+        addTransform3D(world, camera, { z });
+        world.add(camera, Camera3D);
+      }
+      world.flush();
+      app.stepN(3);
+      app.frame(0);
+      const [live, portrait] = app.get(Render).views.filter((view) => view.kind === "3d");
+      // Observe actual skinned ID geometry at the device boundary, before rasterization.
+      const samples: number[][] = [];
+      const device = {
+        available: true,
+        enter() {},
+        leave() {},
+        retainCoverage() {},
+        renderer: {
+          shadowMap: { enabled: false },
+          setRenderTarget() {},
+          setClearColor() {},
+          clear() {},
+          render(scene: Scene) {
+            scene.updateMatrixWorld(true);
+            scene.traverseVisible((mesh) => {
+              if (mesh instanceof SkinnedMesh)
+                samples.push([
+                  mesh.getVertexPosition(0, new Vector3()).x,
+                  mesh.morphTargetInfluences![0]!,
+                ]);
+            });
+          },
+          async readRenderTargetPixelsAsync() {
+            return new Uint8Array(4);
+          },
+        },
+      } as unknown as SpatialDevice;
+      const spatial = new SpatialScene(
+        app,
+        assets,
+        device,
+        () => undefined,
+        () => true,
+      );
+      const picker = new SpatialPicker(app, device, () => true);
+      spatial.beginFrame(0.5);
+      expect(spatial.complete).toBe(false);
+      yield* assets.whenLoaded([handle]);
+      spatial.beginFrame(0.5);
+      const publish = (view: View3D) => {
+        const { scene, camera } = spatial.prepareView(view);
+        picker.publish(view, scene, camera, 32, 32);
+        return scene.getObjectByName("body") as SkinnedMesh;
+      };
+      const body = publish(portrait!);
+      expect(body.castShadow).toBe(true);
+      const direct = modelInstance(assets, handle, "Main")!;
+      const reference = direct.root.getObjectByName("body") as SkinnedMesh;
+      for (const alpha of [0, 0.5, 1]) {
+        spatial.beginFrame(alpha);
+        direct.sample({
+          clip: "Move",
+          seconds: (1 + alpha) / 4,
+          clip2: "",
+          seconds2: 0,
+          weight: 0,
+        });
+        direct.root.updateMatrixWorld(true);
+        expect(body.morphTargetInfluences).toEqual(reference.morphTargetInfluences);
+        expect(body.getVertexPosition(1, new Vector3())).toEqual(
+          reference.getVertexPosition(1, new Vector3()),
+        );
+      }
+      direct.dispose();
+      spatial.beginFrame(0.5);
+      expect(body.getVertexPosition(0, new Vector3()).x).toBeCloseTo(1.5);
+      expect(spatial.measure()).toMatchObject({
+        skeletons: 1,
+        posedModels: 1,
+        sampledChannels: 2,
+        skinnedVertices: 3,
+      });
+      const snapshot = world.snapshot();
+      descriptor.gltf.scenes[0]!.nodes = [0];
+      descriptor.gltf.scenes[1]!.nodes = [1, 2];
+      assets.reload("model3d", path);
+      yield* drain;
+      assets.advance(0);
+      expect(errors()).toContain("missing posed node 1");
+      expect(closed()).toBe(1);
+      seek(app, actor, 0.75, { sampleNow: true });
+      spatial.beginFrame(0);
+      expect(publish(live!)).toBe(body);
+      for (const view of [live!, portrait!]) {
+        const { x, y } = view.viewport;
+        const result = yield* Effect.promise(() => picker.pick(view, x, y));
+        expect(result.kind).toBe("miss");
+      }
+      expect(samples).toEqual([
+        [3, 0.75],
+        [1.5, 0.375],
+      ]);
+      world.restore(snapshot);
+      spatial.beginFrame(0);
+      expect(body.getVertexPosition(0, new Vector3()).x).toBeCloseTo(2);
+      descriptor.gltf.scenes[0]!.nodes = [0, 1];
+      descriptor.gltf.scenes[1]!.nodes = [2];
+      const failures: Error[] = [];
+      const reload = (length: number) =>
+        assets.reload("model3d", path, {
+          ready() {},
+          commit() {
+            animations.replaceClips(new Map([["move", { ...move, length }]]));
+            return true;
+          },
+          failed(error) {
+            failures.push(error);
+          },
+        });
+      expect(reload(1e-8)).toBe(true);
+      yield* drain;
+      assets.advance(0);
+      expect(failures[0]?.message).toContain("zero ticks");
+      expect(animations.revision).toBe(0);
+      expect(closed()).toBe(2);
+      spatial.beginFrame(1);
+      expect(publish(live!)).toBe(body);
+      expect(reload(2)).toBe(true);
+      yield* drain;
+      expect(animations.revision).toBe(0);
+      assets.advance(0);
+      expect(animations.revision).toBe(1);
+      spatial.beginFrame(1);
+      const replacement = publish(live!);
+      expect(replacement).not.toBe(body);
+      expect(replacement.getVertexPosition(0, new Vector3()).x).toBeCloseTo(1);
+      // The old portrait still owns its source.
+      expect(closed()).toBe(2);
+      stopAnimation(app, actor);
+      world.add(actor, ModelAnimation3D, {
+        clip: "Step",
+        seconds: 1,
+        mode: "clamp",
+        playing: false,
+      });
+      world.flush();
+      spatial.beginFrame(1);
+      expect(replacement.morphTargetInfluences).toEqual([0.25]);
+      expect(replacement.skeleton.bones[0]!.position.x).toBe(4);
+      world.remove(actor, ModelAnimation3D);
+      spatial.beginFrame(1);
+      expect(replacement.skeleton.bones[0]!.position.x).toBe(0);
+      spatial.dispose();
+      loader.release();
+      expect(closed()).toBe(2);
+      picker.dispose();
+      expect(closed()).toBe(4);
     }),
   ));

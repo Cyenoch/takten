@@ -23,6 +23,7 @@ import { TestClock } from "effect/testing";
 
 import { withAssetPaths } from "./runtime/assetPaths";
 import { runDev } from "./runtime/dev";
+import { RESUME, type HotPage } from "./runtime/hotReload";
 import { runNative } from "./runtime/start/native";
 import type { Start } from "./runtime/start/start";
 import { startGame } from "./runtime/startGame";
@@ -671,6 +672,103 @@ test("a native window keeps polling for focus and quit after losing focus", asyn
   expect(seen).toEqual(["hidden", "shown", "closed"]);
 });
 
+test("a dev replay prepares a second layout whose step data is in an asset-only package", async () => {
+  const storage = new Map<string, string>();
+  const globals = ["location", "sessionStorage", "engineHot", "document"].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+  );
+  Object.assign(globalThis, {
+    location: { search: "" },
+    document: { createElement: () => ({ style: {}, remove() {} }), body: { append() {} } },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      removeItem: (key: string) => storage.delete(key),
+      setItem: (key: string, value: string) => storage.set(key, value),
+    },
+  });
+  const game = {
+    inputs: [],
+    configure: (appOptions: AppOptions) =>
+      Effect.gen(function* () {
+        const platform = yield* Platform;
+        return createApp(appOptions)
+          .use(transformPlugin)
+          .use(assetsPlugin)
+          .component(Ground)
+          .startup((app) => {
+            app.get(Assets).setLoader("map", {
+              load: (path) => platform.fetchBytes(path),
+              unload() {},
+            });
+          });
+      }),
+  };
+  const arena = parseDocument(
+    JSON.stringify({ entities: { ground: ENTITIES.ground } }),
+    FILE,
+    registry,
+  );
+  const room = buildScene(FILE, { documents: new Map([[FILE, arena]]), registry });
+  const menu = { ...room, file: "menu.scene", entities: [] };
+  const start = {
+    documents: { [FILE]: room, [menu.file]: menu },
+    startScene: menu.file,
+    names: {},
+  };
+  const requested: string[] = [];
+  async function boot() {
+    const scope = Scope.makeUnsafe();
+    openScopes.push(scope);
+    const ctx = Effect.runSync(
+      Layer.buildWithScope(
+        headlessPlatform({
+          async readFile(path) {
+            requested.push(path);
+            return new Uint8Array([1]);
+          },
+        }),
+        scope,
+      ),
+    );
+    const host = Context.get(ctx, Headless);
+    const platform = withAssetPaths(host, {
+      files: { "room.map": "arena/room.map" },
+      regions: {},
+      subpackages: { "room.map": "arena" },
+    });
+    const tick = setInterval(() => host.clock.advance(16), 1);
+    try {
+      await Effect.runPromise(
+        runDev(
+          game,
+          start,
+          { contentHash: "a", codeHash: "b" },
+          { texts, show() {}, takeOver() {} },
+          ["arena"],
+        ).pipe(Effect.provideService(Platform, platform), Scope.provide(scope)),
+      );
+    } finally {
+      clearInterval(tick);
+    }
+    host.clock.advance(20);
+    return scope;
+  }
+  try {
+    const first = await boot();
+    expect(requested).toEqual([]);
+    (Reflect.get(globalThis, "engineHot") as HotPage).keep();
+    storage.set(RESUME, "true");
+    await Effect.runPromise(Scope.close(first, Exit.void));
+    await boot();
+    expect(requested).toEqual(["arena/room.map"]);
+  } finally {
+    for (const [key, prior] of globals) {
+      if (prior) Object.defineProperty(globalThis, key, prior);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
 test("closing the scope of a running game stops its frame loop before disposing the World", async () => {
   const release = play();
   await release.wait(1);
@@ -710,7 +808,7 @@ test("closing the scope of a running game stops its frame loop before disposing 
       names: {},
     };
     const devFiber = Effect.runForkWith(ctx)(
-      runDev(devGame, empty, { contentHash: "a", codeHash: "b" }, devStart).pipe(
+      runDev(devGame, empty, { contentHash: "a", codeHash: "b" }, devStart, []).pipe(
         Scope.provide(devScope),
       ),
     );

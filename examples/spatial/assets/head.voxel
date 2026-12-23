@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "size": [12, 10, 6],
+  "cellSize": 0.05,
+  "pivot": [6, 0, 3],
+  "palette": {
+    "crown": "#284557",
+    "plume": "#487D86",
+    "cream": "#FFE5A9",
+    "gold": "#FFAD23",
+    "beak": "#E96020",
+    "ink": "#101529"
+  },
+  "order": [
+    "head",
+    "eye.left",
+    "eye.right"
+  ],
+  "parts": {
+    "head": {
+      "ops": [
+        {
+          "id": "solid",
+          "action": "add",
+          "color": "crown",
+          "shape": { "kind": "box", "min": [0, 0, 0], "max": [12, 10, 6] }
+        },
+        {
+          "id": "cap",
+          "action": "paint",
+          "target": "head",
+          "color": "plume",
+          "shape": { "kind": "box", "min": [0, 9, 0], "max": [12, 10, 6] }
+        },
+        {
+          "id": "mask",
+          "action": "paint",
+          "target": "head",
+          "color": "cream",
+          "shape": { "kind": "box", "min": [1, 2, 5], "max": [11, 7, 6] }
+        },
+        {
+          "id": "bib",
+          "action": "paint",
+          "target": "head",
+          "color": "cream",
+          "shape": { "kind": "box", "min": [3, 1, 5], "max": [9, 3, 6] }
+        },
+        {
+          "id": "beak",
+          "action": "paint",
+          "target": "head",
+          "color": "beak",
+          "shape": { "kind": "box", "min": [5, 2, 5], "max": [7, 4, 6] }
+        },
+        {
+          "id": "bridge",
+          "action": "paint",
+          "target": "head",
+          "color": "gold",
+          "shape": { "kind": "box", "min": [5, 3, 5], "max": [7, 5, 6] }
+        },
+        {
+          "id": "iris",
+          "action": "paint",
+          "target": "head",
+          "color": "gold",
+          "mirror": {
+            "x": 6
+          },
+          "shape": { "kind": "box", "min": [1, 4, 5], "max": [5, 8, 6] }
+        },
+        {
+          "id": "tuft",
+          "action": "paint",
+          "target": "head",
+          "color": "cream",
+          "mirror": {
+            "x": 6
+          },
+          "shape": { "kind": "box", "min": [0, 8, 5], "max": [3, 9, 6] }
+        }
+      ]
+    },
+    "eye.left": {
+      "parent": "head",
+      "offset": [8, 5, 5],
+      "ops": [
+        {
+          "id": "pupil",
+          "action": "paint",
+          "target": "head",
+          "color": "ink",
+          "shape": { "kind": "box", "min": [0, 0, 0], "max": [2, 2, 1] }
+        }
+      ]
+    },
+    "eye.right": {
+      "parent": "head",
+      "offset": [2, 5, 5],
+      "ops": [
+        {
+          "id": "pupil",
+          "action": "paint",
+          "target": "head",
+          "color": "ink",
+          "shape": { "kind": "box", "min": [0, 0, 0], "max": [2, 2, 1] }
+        }
+      ]
+    }
+  },
+  "delivery": {
+    "mode": "exact",
+    "maxTriangles": 12
+  }
+}

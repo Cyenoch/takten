@@ -18,6 +18,7 @@ import { devCommand } from "./commands/dev";
 import { docsCommand } from "./commands/docs";
 import { inspectionCommand } from "./commands/inspection";
 import { mcpCommand } from "./commands/mcp";
+import { modelsCommand } from "./commands/models";
 import { newCommand } from "./commands/new";
 import { queryCommand } from "./commands/query";
 import { replayCommand } from "./commands/replay";
@@ -46,6 +47,7 @@ export const builtinTools: readonly AnyToolPlugin[] = [
   docsCommand,
   applyCommand,
   inspectionCommand,
+  modelsCommand,
   scriptCommand,
   queryCommand,
   mcpCommand,

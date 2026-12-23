@@ -1,4 +1,4 @@
-import type { AnyDataComponentDef } from "@takten/ecs";
+import type { AnyDataComponentDef, EntityId, World } from "@takten/ecs";
 import type { AssetsApi, LoaderBinding } from "@takten/assets";
 import { DEFAULT_BUSES, type Buses } from "@takten/audio";
 import type { App } from "@takten/core";
@@ -27,13 +27,16 @@ import {
   type SkinSetData,
 } from "./data";
 import { Animations, TextServiceKey, makeShelfLoader, type TextEffectReader } from "./layer";
-import { loadDefinedMachine, loadMachine, type Machine } from "./machine";
+import { clipsOf, loadDefinedMachine, loadMachine, loopModeOfState, type Machine } from "./machine";
 import {
   isDefinedMachine,
   type AnyDefinedMachine,
   type MachineParamsOf,
   type MachineParamsSchema,
 } from "./machineDef";
+import type { ModelBindingData } from "./modelData";
+import { machineModel, shareModelTables } from "./modelLibrary";
+import { rootOf } from "./modelPose";
 import { partId } from "./parts";
 import { createReplacing } from "./replace";
 import { AXES } from "./rootMotion";
@@ -90,6 +93,13 @@ export interface AnimationsApi {
    * one is longer. A loop mode that does not fit a blend space in use is refused.
    */
   replaceClip(name: string, data: ClipData): number;
+  /** Inspect the effective rig of each actor in both Worlds before publishing a replacement. */
+  proposedModels(
+    clips: ReadonlyMap<string, ClipData>,
+    inspect: (world: World, entity: EntityId, model: ModelBindingData) => void,
+  ): void;
+  /** Validate linked clips and machines together, then publish them under one revision. */
+  replaceClips(clips: ReadonlyMap<string, ClipData>): void;
   /**
    * The same for a machine. Its clips must have loaded if it is in use. States, parameters and the goal of `travel`
    * go on under their names. An entity whose state is gone starts over, with its parameters as they are.
@@ -101,8 +111,11 @@ export interface AnimationsApi {
   replaceSkinSet(name: string, data: SkinSetData): number;
   /** Goes up with everything that is replaced, for caches. */
   readonly revision: number;
+  /** @internal */
+  readonly hasModelClips: boolean;
   /** The loaded asset; throws if it has not finished loading. */
   clipOf(handle: number): Clip;
+  peekClip(handle: number): Clip | undefined;
   machineOf(handle: number): Machine;
   /** Undefined until it has loaded. */
   peekMachine(handle: number): Machine | undefined;
@@ -143,10 +156,21 @@ class Shelf<T> {
     private readonly load: (data: AnimationData, name: string) => T,
     readText: AnimationLibraryOptions["readText"],
     readInSteps: boolean,
+    private readonly installed?: (name: string, value: T) => void,
   ) {
     this.files = assets.setLoader<T>(
       kind,
-      makeShelfLoader(dataKind, this.defined, load, readText, readInSteps),
+      makeShelfLoader(
+        dataKind,
+        this.defined,
+        (data, name) => {
+          const value = load(data, name);
+          installed?.(name, value);
+          return value;
+        },
+        readText,
+        readInSteps,
+      ),
     );
   }
 
@@ -177,15 +201,22 @@ class Shelf<T> {
       const value = this.load(checkData(data, name, this.dataKind), name);
       bringOver?.(value);
       this.defined.set(name, { key: JSON.stringify(data), value });
+      this.installed?.(name, value);
       return value;
     });
   }
 
-  replaceRaw(name: string, source: object, make: () => T, bringOver?: (value: T) => void): number {
+  replaceRaw(
+    name: string,
+    source: string | object,
+    make: () => T,
+    bringOver?: (value: T) => void,
+  ): number {
     return this.files.replace(name, () => {
       const value = make();
       bringOver?.(value);
       this.defined.set(name, { key: source, value });
+      this.installed?.(name, value);
       return value;
     });
   }
@@ -270,11 +301,29 @@ export function createAnimations(
     hasPlugin: (name) => app.plugins.includes(name),
     channel,
   };
+  let hasModelClips = false;
+  const share = shareModelTables();
+  const loadedMachines = new Map<string, Machine>();
+  function checkMachine(machine: Machine) {
+    machineModel(machine, (handle) => clips.peek(handle));
+    return machine;
+  }
   const clips = new Shelf<Clip>(
     "animation",
     "clip",
     assets,
-    (data, name) => loadClip(name, data as ClipData, context),
+    (data, name) => {
+      const clip = share(loadClip(name, data as ClipData, context));
+      if (!clip.model) return clip;
+      if (clip.model.rootMotion) rootOf(clip.model);
+      for (const machine of loadedMachines.values()) {
+        machineModel(machine, (handle) =>
+          assets.nameOf(handle) === name ? clip : clips.peek(handle),
+        );
+      }
+      hasModelClips = true;
+      return clip;
+    },
     readText,
     true,
   );
@@ -282,9 +331,11 @@ export function createAnimations(
     "stateMachine",
     "machine",
     assets,
-    (data, name) => loadMachine(name, data as MachineData, stepDt, (clip) => clips.handle(clip)),
+    (data, name) =>
+      checkMachine(loadMachine(name, data as MachineData, stepDt, (clip) => clips.handle(clip))),
     readText,
     true,
+    (name, machine) => loadedMachines.set(name, machine),
   );
   const skins = new Shelf<Skin>(
     "skin",
@@ -305,10 +356,69 @@ export function createAnimations(
   );
   let revision = 0;
   const replacing = createReplacing(world, (handle) => clips.get(handle));
+  const presentation = app.hasPresentation
+    ? createReplacing(app.presentation, (handle) => clips.get(handle))
+    : undefined;
+
+  function replaceClips(changes: ReadonlyMap<string, ClipData>) {
+    if (!changes.size) return;
+    const staged = new Map<string, { clip: Clip; key: string; dependencies: [string, string][] }>();
+    for (const [name, data] of changes) {
+      const dependencies: [string, string][] = [];
+      const clip = share(
+        loadClip(name, checkData(data, name, "clip"), {
+          ...context,
+          resolveAsset(kind, path) {
+            const handle = resolveAsset(kind, path);
+            if (kind !== "part" && kind !== "string") dependencies.push([kind, path]);
+            return handle;
+          },
+        }),
+      );
+      if (clip.model?.rootMotion) rootOf(clip.model);
+      staged.set(name, { clip, key: JSON.stringify(data), dependencies });
+    }
+    const proposed = (handle: number) =>
+      staged.get(assets.nameOf(handle))?.clip ?? clips.peek(handle);
+    for (const machine of loadedMachines.values()) {
+      machineModel(machine, proposed);
+      for (const state of machine.states) {
+        const handles = clipsOf(state.motion);
+        if (handles.some((handle) => staged.has(assets.nameOf(handle))) && handles.every(proposed))
+          loopModeOfState(machine, state, (handle) => proposed(handle)!);
+      }
+    }
+
+    if (hasModelClips || Array.from(staged.values()).some(({ clip }) => clip.model)) {
+      const currentMachine = (handle: number) => machines.peek(handle);
+      replacing.validateModels(app, proposed, currentMachine);
+      presentation?.validateModels(app, proposed, currentMachine);
+    }
+
+    // Claim every handle before any replacement. Only the registry can check for collisions.
+    const pending = Array.from(staged, ([name, entry]) => {
+      const handle = clips.handle(name);
+      return { name, handle, old: clips.peek(handle), ...entry };
+    });
+    for (const { name, key, clip, dependencies } of pending) {
+      clips.replaceRaw(name, key, () => {
+        // Register the pre-resolved dependencies in this file's own asset scope.
+        for (const [kind, path] of dependencies) resolveAsset(kind, path);
+        return clip;
+      });
+      if (clip.model) hasModelClips = true;
+    }
+    for (const { handle, old, clip } of pending) {
+      if (!old) continue;
+      replacing.clip(handle, old, clip, (machine) => machines.get(machine));
+      presentation?.clip(handle, old, clip, (machine) => machines.get(machine));
+    }
+    revision++;
+  }
 
   const registerDefinedMachine = (name: string, def: AnyDefinedMachine): number =>
     machines.defineRaw(name, def, () =>
-      loadDefinedMachine(name, def, stepDt, (clip) => clips.handle(clip)),
+      checkMachine(loadDefinedMachine(name, def, stepDt, (clip) => clips.handle(clip))),
     );
 
   if (options.machines) {
@@ -365,24 +475,46 @@ export function createAnimations(
       skinSet: (name) => skinSets.handle(name),
       defineClip: (name, data) => clips.define(name, data),
       replaceClip(name, data) {
-        const handle = clips.replace(name, data, (next) => {
-          const old = clips.peek(clips.handle(name));
-          if (old)
-            replacing.clip(clips.handle(name), old, next, (machine) => machines.get(machine));
-        });
-        revision++;
-        return handle;
+        replaceClips(new Map([[name, data]]));
+        return clips.handle(name);
       },
+      proposedModels(changes, inspect) {
+        const proposed = (handle: number) => {
+          const name = assets.nameOf(handle);
+          const candidate = changes.get(name);
+          if (!candidate) return clips.peek(handle);
+          return candidate.model ? { name, model: candidate.model } : { name };
+        };
+        const current = (handle: number) => machines.peek(handle);
+        const simulation = replacing.validateModels(app, proposed, current);
+        const portraits = presentation?.validateModels(app, proposed, current);
+        for (const [entity, model] of simulation) inspect(world, entity, model);
+        if (portraits)
+          for (const [entity, model] of portraits) inspect(app.presentation, entity, model);
+      },
+      replaceClips,
       replaceMachine(name, data) {
         const bringOver = (next: Machine) => {
-          const old = machines.peek(machines.handle(name));
-          if (old) replacing.machine(machines.handle(name), old, next);
+          const handle = machines.handle(name);
+          const old = machines.peek(handle);
+          if (!old) return;
+          if (hasModelClips) {
+            const proposed = (id: number) => (id === handle ? next : machines.peek(id));
+            const current = (id: number) => clips.peek(id);
+            replacing.validateModels(app, current, proposed);
+            presentation?.validateModels(app, current, proposed);
+          }
+          const migrate = replacing.prepareMachine(handle, old, next);
+          const migratePresentation = presentation?.prepareMachine(handle, old, next);
+          migrate?.();
+          migratePresentation?.();
         };
         const handle = isDefinedMachine(data)
           ? machines.replaceRaw(
               name,
               data,
-              () => loadDefinedMachine(name, data, stepDt, (clip) => clips.handle(clip)),
+              () =>
+                checkMachine(loadDefinedMachine(name, data, stepDt, (clip) => clips.handle(clip))),
               bringOver,
             )
           : machines.replace(name, data, bringOver);
@@ -405,6 +537,9 @@ export function createAnimations(
         }
         return handle;
       },
+      get hasModelClips() {
+        return hasModelClips;
+      },
       get revision() {
         return revision;
       },
@@ -423,6 +558,7 @@ export function createAnimations(
       defineSkin: (name, data) => skins.define(name, data),
       defineSkinSet: (name, data) => skinSets.define(name, data),
       clipOf: (handle) => clips.get(handle),
+      peekClip: (handle) => clips.peek(handle),
       machineOf: (handle) => machines.get(handle),
       peekMachine: (handle) => machines.peek(handle),
       skinOf: (handle) => skins.get(handle),

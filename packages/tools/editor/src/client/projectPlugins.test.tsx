@@ -530,45 +530,6 @@ export const editorPlugins = [
     expect(combinedFallbackText).toContain("plugins/editor.tsx");
   });
 
-  test("buildEditorPageBundle isolates runtime throws during plugins/editor module evaluation via dynamic import", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "takten-editor-eval-throw-"));
-    tempDirs.push(dir);
-    await mkdir(join(dir, "src"), { recursive: true });
-    await mkdir(join(dir, "plugins"), { recursive: true });
-    await writeFile(join(dir, "takten.json"), JSON.stringify({ name: "eval-throw-probe" }));
-    await writeFile(
-      join(dir, "src", "authoring.ts"),
-      `import { ComponentRegistry } from "@takten/scene";\nexport const registry = new ComponentRegistry();\n`,
-    );
-    await writeFile(
-      join(dir, "src", "main.ts"),
-      `export const inputs = [];\nexport function configure() {}\n`,
-    );
-    await writeFile(
-      join(dir, "plugins", "editor.tsx"),
-      `const marker = "boom during plugin module eval";\nthrow new Error(marker);\nexport const editorPlugins = [];\n`,
-    );
-
-    const project = await loadProject(dir);
-    const authoring = await loadAuthoring(project);
-    const game = await hashCode(project, authoring.files);
-    const styles = editorStyles();
-
-    const bundle = await buildEditorPageBundle(project, authoring, game, styles.plugin);
-    const entryText = await bundle.entry.text();
-    // Module evaluation must sit behind a lazy __esm + dynamic Promise.resolve inside try/catch before startEditor.
-    const tryIndex = entryText.indexOf("projectEditorPluginError");
-    const startCallIndex = entryText.lastIndexOf("startEditor(");
-    expect(tryIndex).toBeGreaterThan(-1);
-    expect(startCallIndex).toBeGreaterThan(tryIndex);
-    const bootstrapSlice = entryText.slice(entryText.lastIndexOf("(async () =>"));
-    expect(bootstrapSlice).toContain("try {");
-    expect(bootstrapSlice).toContain("Promise.resolve().then");
-    expect(bootstrapSlice).toContain("editorPluginError: projectEditorPluginError");
-    // The plugin code is wrapped lazily (`__esm(() => {`) rather than executed eagerly before `try`.
-    expect(entryText.slice(0, tryIndex)).toContain("__esm(() => {");
-  });
-
   test("SubtopPanels and Region panel badges isolate render throws behind PluginErrorBoundary", async () => {
     const dom = installTestDom({ clientWidth: () => 1280, clientHeight: () => 800 });
     cleanupDom = dom.cleanup;

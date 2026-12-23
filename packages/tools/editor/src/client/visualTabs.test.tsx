@@ -645,14 +645,17 @@ describe("Visual document tabs, document switcher, and Save All", () => {
     dataGuardEditor.ui.set({ file: "scenes/missing.scene" });
     dataGuardEditor.syncOpenDocuments();
     expect(dataGuardEditor.ui.state.file).toBe("scenes/main.scene");
+    expect(dataGuardEditor.ui.state.openTabs).toEqual([
+      "assets/ease.curve.json",
+      "scenes/main.scene",
+    ]);
 
     const codeStore = new mods.CodeWorkspaceStore();
-    const mounted = await mountTestPlugins(
-      dataGuardEditor,
-      { store: codeStore } as unknown as CodeLspBridge,
-      [{ files: ".curve.json", asset: "curve", title: "Curve", icon: "line" }],
-    );
+    const mounted = await mountTestPlugins(dataGuardEditor, {
+      store: codeStore,
+    } as unknown as CodeLspBridge);
     try {
+      expect(dataGuardEditor.kindOf("assets/ease.curve.json")?.asset).toBe("curve");
       dataGuardEditor.syncOpenDocuments();
       expect(dataGuardEditor.ui.state.openTabs).toEqual(["scenes/main.scene"]);
     } finally {

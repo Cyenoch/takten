@@ -61,7 +61,7 @@ export function eachCue<T extends { readonly time: number }>(
   from: number,
   delta: number,
   scale: number,
-  visit: (cue: T, position: number) => void,
+  visit: (cue: T, position: number, ascending: boolean) => void,
 ): void {
   if (cues.length === 0 || delta === 0) return;
   const forward = delta > 0;
@@ -85,7 +85,7 @@ export function eachCue<T extends { readonly time: number }>(
       const x = mirrored ? length - at : at;
       const entered = inclusive || (forward ? x > entry : x < entry);
       const reached = forward ? start + x <= to : start + x >= to;
-      if (entered && reached) visit(cue, start + x);
+      if (entered && reached) visit(cue, start + x, ascending);
     }
   }
 }

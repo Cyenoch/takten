@@ -4,6 +4,8 @@ import { cueStep } from "@takten/animation/editing";
 import * as stylex from "@stylexjs/stylex";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  lazy,
+  Suspense,
   memo,
   useCallback,
   useEffect,
@@ -182,7 +184,39 @@ function OpenClipPopover({
   );
 }
 
+const ModelAnimation = lazy(() => import("./motionPanel"));
+
+export function MotionFile({ file, editing }: { file: string; editing: ClipEditing }) {
+  const data = useSession((state) => state.data.get(file));
+  const model = data && "model" in data ? data.model : null;
+  if (typeof model !== "string") return <Empty>{words.missing(file)}</Empty>;
+  return (
+    <Suspense fallback={<Empty>Loading animation…</Empty>}>
+      <ModelAnimation key={model} model={model} close={() => editing.editor.closeTab(file)} />
+    </Suspense>
+  );
+}
+
 export function AnimationPanel({ editing }: { readonly editing: ClipEditing }) {
+  const source = useStore(editing.model, (state) => state.source);
+  const part = useStore(editing.model, (state) => state.part);
+  if (source === null) return <ClipPanel editing={editing} />;
+  return (
+    <Suspense fallback={<Empty>Loading animation…</Empty>}>
+      <ModelAnimation
+        key={source}
+        model={source}
+        part={part}
+        close={() => {
+          editing.model.set({ source: null });
+          editing.editor.workspace.look();
+        }}
+      />
+    </Suspense>
+  );
+}
+
+function ClipPanel({ editing }: { readonly editing: ClipEditing }) {
   const root = useStore(editing.state, (state) => state.root);
   const clip = useStore(editing.state, (state) => state.clip);
   useDocument();

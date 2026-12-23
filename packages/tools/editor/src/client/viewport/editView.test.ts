@@ -70,6 +70,7 @@ test("the edit viewport opens a presentation-only prefab and scrubs its clip", a
   const editor = {
     registry,
     project: {
+      dataKinds: [],
       generatedFiles: [],
       viewSize: { width: 640, height: 360 },
       game: {
@@ -778,6 +779,7 @@ describe("EditView ergonomics & lifecycle guards", () => {
     const editor = {
       registry,
       project: {
+        dataKinds: [],
         generatedFiles: [],
         viewSize: { width: 640, height: 360 },
         subpackages: ["sfx", "art"],

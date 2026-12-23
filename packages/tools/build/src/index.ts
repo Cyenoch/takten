@@ -337,6 +337,7 @@ export {
   inspectionPage,
   inspectionPageFields,
   physicsInspectionQuery,
+  motionLayersInspection,
   type PhysicsInspectionQuery,
   type InspectionQuery,
   type PlaybackResult,

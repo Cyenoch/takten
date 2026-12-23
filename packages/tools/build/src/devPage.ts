@@ -2,7 +2,7 @@ import type { SceneSelection } from "@takten/scene/runtime";
 import type { Problem, ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
-import { looseAssets, toUrl } from "./assets";
+import { looseAssets, scanAssets, toUrl } from "./assets";
 import { assertEngineCurrent } from "./authoring";
 import { bundleCode, bundleCodeEntries, gameEntry } from "./bundle";
 import { hashCode } from "./codeHash";
@@ -46,6 +46,18 @@ export function buildDevPage(
   scene?: SceneSelection,
   options: DevBuildOptions = {},
 ): Effect.Effect<DevBuild, unknown> {
+  return Effect.map(prepareDevPage(host, head, scene, options), ({ page, publish }) => {
+    publish();
+    return page;
+  });
+}
+
+export function prepareDevPage(
+  host: ToolHost | BuildServices,
+  head: string,
+  scene: SceneSelection | undefined,
+  options: DevBuildOptions,
+): Effect.Effect<{ page: DevBuild; publish: () => boolean }, unknown> {
   return Effect.gen(function* () {
     const {
       project: projectService,
@@ -53,7 +65,7 @@ export function buildDevPage(
       assets: assetsService,
     } = yield* resolveBuildServices(host);
     const project = yield* projectService.current;
-    const documents = yield* build.generate();
+    const { documents, publish } = yield* build.prepareDev();
     const { contentHashFrom, modules: batchModules } = documents;
     const code = yield* Effect.tryPromise({
       try: () => hashCode(project, new Map(), batchModules),
@@ -64,8 +76,17 @@ export function buildDevPage(
         devRenderer(project, assetsService, code.files, batchModules, signal, documents),
       catch: (cause) => cause,
     });
+    const selected = assetsService.runtimeAssets(scanAssets(project), {
+      graphics3D: !!renderer.graphics3D,
+      animation: renderer.modelLayers,
+      models: documents.models,
+    });
+    const models = yield* Effect.tryPromise({
+      try: (signal) => assetsService.prepareDevModels(project, selected, documents.models, signal),
+      catch: (cause) => cause,
+    });
     const assets = build.files.publish(
-      looseAssets(project, (path) => `assets/${path}`),
+      looseAssets(project, (path) => `assets/${path}`, selected),
       (path) => `code/${path}`,
     );
     const contentHash = contentHashFrom(project.config.startScene, scene);
@@ -77,6 +98,7 @@ export function buildDevPage(
     const entry = gameEntry(project, "web-dev", published, {
       hashes: { contentHash, codeHash: code.hash },
       scene,
+      modelLayers: renderer.modelLayers,
     });
     const bundleOptions = { ...renderer, files: code.files, modules: batchModules };
     const baseBundle = yield* Effect.tryPromise({
@@ -140,7 +162,7 @@ export function buildDevPage(
       catch: (cause) => cause,
     });
     yield* Effect.try({ try: () => assertEngineCurrent(project, inputs), catch: (error) => error });
-    return {
+    const page: DevBuild = {
       html,
       code: new Map([
         ...bundle.files.map((file): [string, Blob] => [nameOf(file), file]),
@@ -153,5 +175,6 @@ export function buildDevPage(
       ...(hmr !== undefined && { hmr }),
       ...(systemHmr !== undefined && { systemHmr }),
     };
+    return { page, publish: () => publish(models) };
   });
 }

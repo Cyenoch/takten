@@ -2,6 +2,9 @@ import { readdirSync, type Dirent } from "node:fs";
 import { join } from "node:path";
 import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
 
+export const isAnimationAsset = (file: string) =>
+  /\.(?:(?:clip|machine|skin|skinset)\.json|voxel|glb)$/i.test(file);
+
 function skipsDirectory(name: string): boolean {
   return name.startsWith(".") || name === "node_modules" || name === "dist";
 }
@@ -27,7 +30,7 @@ export function isSharedAdminSource(path: string): boolean {
 /** Project files matching `suffix`, excluding links, generated files, and unreadable child directories. */
 export function listProjectFiles(
   root: string,
-  suffix = /\.(?:json|csv|scene|prefab|messages)$/,
+  suffix = /\.(?:json|csv|scene|prefab|messages|voxel)$/,
   onUnreadable: (problems: readonly Problem[]) => void = failUnreadable,
   capture?: { onDirectory(path: string): void },
 ): string[] {

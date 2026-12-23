@@ -943,6 +943,117 @@ describe("loading", () => {
       }),
     ));
 
+  test("a staged reload during the first load waits for decoding and frame validation", () =>
+    runTest(
+      Effect.gen(function* () {
+        configureLogging({ level: "error", sinks: [ringSink(2)] });
+        yield* Effect.addFinalizer(() => Effect.sync(() => configureLogging({ level: "warning" })));
+        const assets = yield* createAssets;
+        const events: string[] = [];
+        const unloaded: number[] = [];
+        let version = 0;
+        const binding = assets.setLoader("model3d", {
+          load: () =>
+            version === 1 ? Effect.fail(new Error("decode failed")) : Effect.succeed(version),
+          unload: (value) => void unloaded.push(value),
+          fileChanged: () => void version++,
+          validateReplacement(_, value) {
+            events.push("validate " + value);
+            if (value === 2) throw new Error("incompatible");
+          },
+        });
+        const path = "a.glb";
+        const handle = assets.byPath("model3d", path);
+        const reload = () => {
+          const ready = Deferred.makeUnsafe<void>();
+          assets.reload("model3d", path, {
+            ready() {
+              events.push("ready");
+              Deferred.doneUnsafe(ready, Effect.void);
+            },
+            commit() {
+              events.push("commit");
+              return true;
+            },
+            failed(error) {
+              events.push(error.message);
+            },
+            cancelled() {
+              events.push("cancelled");
+            },
+          });
+          return Deferred.await(ready);
+        };
+        reload();
+        expect(yield* Effect.flip(assets.whenLoaded())).toBeInstanceOf(AssetLoadError);
+        assets.advance(0);
+        expect(events).toEqual([expect.stringContaining("decode failed")]);
+        expect(assets.status(handle).state).toBe("failed");
+
+        events.length = 0;
+        yield* reload();
+        expect(binding.get(handle)).toBeUndefined();
+        assets.advance(0);
+        expect(events).toEqual(["ready", "validate 2", expect.stringContaining("incompatible")]);
+        expect(assets.status(handle).state).toBe("failed");
+        expect(unloaded).toEqual([2]);
+
+        events.length = 0;
+        yield* reload();
+        const waiter = yield* Effect.forkScoped(assets.whenLoaded([handle]));
+        yield* Effect.yieldNow;
+        expect(waiter.pollUnsafe()).toBeUndefined();
+        yield* reload();
+        expect(events).toEqual(["ready", "cancelled", "ready"]);
+        expect(assets.status(handle).state).toBe("pending");
+        assets.advance(0);
+        yield* Fiber.join(waiter);
+        expect(events).toEqual(["ready", "cancelled", "ready", "validate 4", "commit"]);
+        expect(binding.get(handle)).toBe(4);
+        expect(unloaded).toEqual([2, 3]);
+        expect(assets.failures()).toEqual([]);
+      }),
+    ));
+
+  test("releasing a staged first load cancels publication and frees the decoded value once", () =>
+    runTest(
+      Effect.gen(function* () {
+        const assets = yield* createAssets;
+        const events: string[] = [];
+        const ready = yield* Deferred.make<void>();
+        const loader = assets.setLoader("model3d", {
+          load: () => Effect.succeed("model"),
+          unload: (value) => void events.push("unload " + value),
+          fileChanged() {},
+          inUse: () => false,
+        });
+        const handle = assets.byPath("model3d", "a.glb");
+        const staged = {
+          ready: () => Deferred.doneUnsafe(ready, Effect.void),
+          commit() {
+            events.push("commit");
+            return true;
+          },
+          failed: (error: Error) => events.push(error.message),
+          cancelled: () => events.push("cancelled"),
+        };
+        assets.reload("model3d", "a.glb", staged);
+        assets.advance(1);
+        assets.advance(1);
+        yield* Deferred.await(ready);
+        const waiter = yield* Effect.forkScoped(assets.whenLoaded());
+        yield* Effect.yieldNow;
+        expect(waiter.pollUnsafe()).toBeUndefined();
+        assets.releaseUnused();
+        yield* Fiber.join(waiter);
+        assets.advance(0);
+        expect(assets.status(handle).state).toBe("released");
+        expect(assets.reload("model3d", "a.glb", staged)).toBe(false);
+        loader.release();
+        expect(events).toEqual(["cancelled", "unload model"]);
+      }),
+    ));
+
   test("a file that changes while its scene is left frees the old and the new value", () =>
     runTest(
       Effect.gen(function* () {

@@ -1,4 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
+import {
+  AnimationStateMachine,
+  currentState,
+  modelAttachmentOf,
+  modelSocketOf,
+  SocketAttachment3D,
+} from "@takten/animation";
 import { createTestGame, type GameRun } from "@takten/build/testing";
 import { Camera3D } from "@takten/camera";
 import type { EntityId } from "@takten/ecs";
@@ -212,6 +219,7 @@ for (const mode of ["simulation", "presentation"] as const) {
         const actor = actors[0]!;
         const portrait = actors[1]!;
         const clips = spatial.model(world.getField(actor, Model3D, "source"))!.clips;
+        expect(clips.map((clip) => clip.name)).toEqual(["Survey", "Walk", "Run", "Head turn"]);
         const duration = (name: string) => clips.find((c) => c.name === name)?.duration;
         const frame = (steps: number) => {
           const { alpha } = app.frame(steps * app.stepDt);
@@ -258,14 +266,16 @@ for (const mode of ["simulation", "presentation"] as const) {
         game.frame(30);
         app.setExecutionPhase("paused_idle");
         const tail = frame(0);
+        expect(single.clip).toBe("Survey");
+        expect(tail.clip).toBe("Head turn");
         const hash = game.stateHash;
         expect(cues).toBe(1);
         app.setExecutionPhase("scrub_resim");
         app.world.restore(before);
         app.notifyTimelineSeek(-30);
-        // The stride rolls back with Hunt even when the presentation clip clock holds.
+        // The selected take and stride follow Hunt even when the presentation clock holds.
         expect(frame(20)).toEqual(
-          mode === "simulation" ? single : { ...tail, weight: single.weight },
+          mode === "simulation" ? single : { ...tail, clip: single.clip, weight: single.weight },
         );
         game.step(30);
         app.notifyTimelineSeek(30);
@@ -279,6 +289,43 @@ for (const mode of ["simulation", "presentation"] as const) {
     },
   );
 }
+
+test("the owl follows the hunt and carries its painted head through a restored crossfade", async () => {
+  const game = await open();
+  try {
+    const { app } = game;
+    const owl = game.entities(AnimationStateMachine, Model3D)[0]!;
+    const head = game.entities(SocketAttachment3D, Model3D)[0]!;
+    game.step();
+    expect(currentState(app, owl)).toBe("watch");
+    const perch = modelSocketOf(app, owl, "head");
+    press(game, "Digit2");
+    game.step(10);
+    expect(currentState(app, owl)).toBe("flutter");
+    game.step(18);
+    expect(currentState(app, owl)).toBe("cheer");
+    const transition = game.stepIndex;
+    game.step(10);
+    const peak = modelSocketOf(app, owl, "head");
+    expect(peak.m13).toBeGreaterThan(perch.m13 + 0.25);
+    expect(modelAttachmentOf(app, head)).toEqual(peak);
+    const hash = game.stateHash;
+    game.goTo(transition);
+    game.frame(10);
+    expect(game.stateHash).toBe(hash);
+    expect(modelAttachmentOf(app, head)).toEqual(peak);
+    game.step(30);
+    expect(currentState(app, owl)).toBe("watch");
+    expect(modelSocketOf(app, owl, "head").m13).toBeCloseTo(perch.m13);
+    press(game, "KeyR");
+    game.step(2);
+    expect(app.world.isAlive(owl)).toBe(false);
+    expect(app.world.isAlive(head)).toBe(false);
+    expect(game.entities(Model3D)).toHaveLength(2);
+  } finally {
+    await game.close();
+  }
+});
 
 test("only the first move starts the countdown and a new round can be won after a timeout", async () => {
   const game = await open();

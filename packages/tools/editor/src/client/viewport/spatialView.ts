@@ -15,9 +15,12 @@ import {
 import type { PixiRender } from "@takten/render-pixi";
 import { addTransform3D, GlobalTransform3D } from "@takten/transform";
 import {
+  AmbientLight,
   Box3,
   Box3Helper,
+  DirectionalLight,
   Group,
+  Light,
   LineBasicMaterial,
   LineSegments,
   Mesh,
@@ -95,7 +98,11 @@ function controls(
   const gesture = new SpatialGesture(view, transform);
   const orbit = new OrbitControls(camera, element);
   const group = new Group();
-  group.add(gesture.proxy, transform.getHelper());
+  const inspectionLight = new Group();
+  const key = new DirectionalLight(0xffffff, 2.2);
+  key.position.set(3, 5, 4);
+  inspectionLight.add(new AmbientLight(0xffffff, 1.55), key);
+  group.add(gesture.proxy, transform.getHelper(), inspectionLight);
   const events = new AbortController();
   const { signal } = events;
   const selection = new SpatialSelection(view.editor);
@@ -198,6 +205,7 @@ function controls(
     gesture,
     orbit,
     group,
+    inspectionLight,
     cancel,
     dispose() {
       cancel();
@@ -205,6 +213,7 @@ function controls(
       transform.detach();
       transform.dispose();
       orbit.dispose();
+      key.dispose();
       group.removeFromParent();
       group.clear();
     },
@@ -534,7 +543,9 @@ export class SpatialView {
     const { world } = view.app;
     const { editor } = view;
     this.roots.clear();
+    let lit = scene.environment !== null;
     for (const root of scene.children) {
+      if (root instanceof Light && root.visible) lit = true;
       if (
         (root instanceof Mesh || root instanceof Group) &&
         root.userData.world === world &&
@@ -543,6 +554,7 @@ export class SpatialView {
         this.roots.set(root.userData.entity, root);
       }
     }
+    active.inspectionLight.visible = this.settings.state.mode === "3d" && !lit;
     const [id] = editor.ui.state.selection;
     const entity = id ? view.entity(id) : undefined;
     const selected = entity !== undefined ? this.roots.get(entity) : undefined;

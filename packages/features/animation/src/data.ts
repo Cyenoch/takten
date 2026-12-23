@@ -13,6 +13,7 @@ import type { ParameterDocs } from "./condition";
 import type { MachineDoc } from "./machineDoc";
 import type { SkinDoc } from "./skinDoc";
 import type { SkinSetDoc } from "./skinSetDoc";
+import type { ModelBindingData } from "./modelData";
 import type { LoopMode } from "./time";
 
 // What games load. `@takten/animation/documents` makes it from the files the tools edit.
@@ -40,6 +41,7 @@ export interface TrackData {
 export interface ClipData {
   readonly version: typeof ANIMATION_DATA_VERSION;
   readonly kind: "clip";
+  readonly model?: ModelBindingData;
   /** Seconds. */
   readonly length?: number;
   readonly loop?: LoopMode;

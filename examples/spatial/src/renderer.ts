@@ -1,3 +1,9 @@
+import {
+  animationPlugin,
+  Animations,
+  AnimationStateMachine,
+  machineParameters,
+} from "@takten/animation";
 import { Assets } from "@takten/assets";
 import { Camera3D } from "@takten/camera";
 import type { AnyAppBuilder, App, FrameInfo } from "@takten/core";
@@ -14,9 +20,16 @@ import {
   Surface3D,
 } from "@takten/graphics3d";
 import { detCos, detHypot, detSin, type Pose3D } from "@takten/math";
+import type { PlatformApi } from "@takten/platform";
 import { Render, RenderTarget2D, targetTexture } from "@takten/render";
 import { pixiRender, pixiText, pixiUi } from "@takten/render-pixi";
-import { loadScene, providedScene, spawnScene, type SceneEnterEvent } from "@takten/scene/runtime";
+import {
+  loadScene,
+  onSceneEnter,
+  providedScene,
+  spawnScene,
+  type SceneEnterEvent,
+} from "@takten/scene/runtime";
 import { Sprite } from "@takten/sprite";
 import { addTransform, addTransform3D, Transform2D, Transform3D } from "@takten/transform";
 import { UiApi } from "@takten/ui";
@@ -24,20 +37,56 @@ import { UiApi } from "@takten/ui";
 import type { Controls } from "./controls";
 import { layers, names } from "./layers";
 import type { Mode } from "./main";
-import { Caught, Hunt, stones } from "./rules";
+import { Caught, clearing, Hunt, stones } from "./rules";
 
 export { layers };
 const portraitLayer = layers.index("portrait");
 const facing = (yaw: number) => ({ qy: detSin(yaw / 2), qw: detCos(yaw / 2) });
 
-export function renderer(builder: AnyAppBuilder, mode: Mode) {
+export function renderer(builder: AnyAppBuilder, mode: Mode, platform: PlatformApi) {
   if (mode !== "planar") builder.use(graphics3D({ storage: mode }));
   if (mode === "simulation") {
+    builder.use(animationPlugin({ names, readText: platform.fetchText }));
+    builder.system("update", "foxfire.owl", (app) => {
+      const { world } = app;
+      const animations = app.get(Animations);
+      const assets = app.get(Assets);
+      const params = machineParameters(app, animations.machine("owl.machine.json"));
+      const owls = world.query(AnimationStateMachine);
+      const foxes = world.query(Hunt);
+      onSceneEnter(app, (event) => {
+        const closeup = event.file === "scenes/perch.scene";
+        if (event.reason !== "enter" || (event.file !== clearing && !closeup)) return;
+        const roost = loadScene(providedScene(world, "scenes/roost.scene"), {
+          components: app.components,
+          relations: app.relations,
+          resolveAsset: animations.resolveAsset,
+          names,
+        });
+        const { entities } = spawnScene(world, roost);
+        const owl = entities.get("owl");
+        const head = entities.get("head");
+        if (!owl || !head) throw new Error(roost.file + " requires owl and head entities");
+        world.add(owl, Model3D, { source: assets.asset("model3d", "owl.voxel"), castShadow: true });
+        world.add(head, Model3D, {
+          source: assets.asset("model3d", "head.voxel"),
+          castShadow: true,
+        });
+      });
+      return () => {
+        if (!owls.count() || !foxes.count()) return;
+        const owl = owls.first();
+        const fox = world.get(foxes.first(), Hunt);
+        params.set(owl, "moving", fox.phase === "running" && fox.destination !== 0);
+        if (world.events.count(Caught)) params.trigger(owl, "caught");
+      };
+    });
     builder.system("postUpdate", "foxfire.pose", ({ world }) => {
       const actors = world.query(Hunt, ModelAnimation3D);
       return () =>
         actors.each((_, fox, animation) => {
           animation.weight = fox.stride;
+          if (world.events.count(Caught)) animation.clip = "Head turn";
         });
     });
   }
@@ -142,11 +191,13 @@ export function stage(
   }
 
   // Ripples catch the last of the light beyond the shoreline.
+  const slate = 0x3e6c80;
+  const leaves = 0x308971;
   for (let i = 0; i < 146; i++) {
     const x = ((i * 7.729) % 24) - 12;
     const z = ((i * 4.33) % 16) - 9;
     if (x * x + z * z < 32) continue;
-    prop("sphere", i % 4 ? 0x356080 : 0x508998, x, -0.72, z, 0.28 + (i % 7) * 0.12, 0.024, 0.055);
+    prop("sphere", slate, x, -0.72, z, 0.28 + (i % 7) * 0.12, 0.024, 0.055);
   }
   for (let i = 0; i < 88; i++) {
     const angle = i * 2.4;
@@ -154,8 +205,9 @@ export function stage(
     const x = detCos(angle) * radius,
       z = detSin(angle) * radius * 0.92;
     if (stones.some((p) => (x - p.x) ** 2 + (z - p.z) ** 2 < 1.15)) continue;
+    if (simulated && (x + 4.45) ** 2 + z * z < 0.8) continue;
     const s = 0.14 + (i % 4) * 0.07;
-    prop("sphere", i % 3 ? 0x388762 : 0x97c765, x, 0.1, z, s * 1.7, s, s * 1.45, angle);
+    prop("sphere", i % 3 ? leaves : 0x97c765, x, 0.1, z, s * 1.7, s, s * 1.45, angle);
     if (i % 4 === 0) prop("sphere", 0xffd58e, x, 0.12 + s / 2, z, 0.09, 0.09, 0.09);
   }
   for (let i = 0; i < 34; i++) {
@@ -164,16 +216,16 @@ export function stage(
     const x = detCos(angle) * radius,
       z = detSin(angle) * radius;
     const size = 0.4 + (i % 4) * 0.18;
-    prop("sphere", 0x35596a, x, -0.65, z, size * 2.5, size, size * 1.9);
+    prop("sphere", slate, x, -0.65, z, size * 2.5, size, size * 1.9);
     if (z > 1 || i % 3 === 0) continue;
     prop("cylinder", 0x664236, x, 0.06, z, 0.28, 1.45, 0.28);
     const autumn = i % 4 === 1;
     prop("sphere", autumn ? 0xb35233 : 0x165d56, x, 0.94, z, size * 2.4, 1.9, size * 2.3);
-    prop("sphere", autumn ? 0xeb9142 : 0x258570, x + 0.1, 1.52, z, size * 1.95, 1.82, size * 1.96);
+    prop("sphere", autumn ? 0xeb9142 : leaves, x + 0.1, 1.52, z, size * 1.95, 1.82, size * 1.96);
   }
 
   const caps = stones.map(({ x, z }, i) => {
-    const base = prop("cylinder", 0x233f4d, x, 0.14, z, 1.38, 0.17, 1.38);
+    const base = prop("cylinder", 0x183345, x, 0.14, z, 1.38, 0.17, 1.38);
     const cap = prop("cylinder", 0x6fb5a2, x, 0.245, z, 1.15, 0.08, 1.15);
     for (const id of [base, cap]) input.targets.set(id, i + 1);
     return cap;
@@ -208,7 +260,7 @@ export function stage(
       camera,
       Camera3D,
       "height",
-      Math.max(height, (10 * render.size.height) / render.size.width),
+      Math.max(height, ((simulated ? 11 : 10) * render.size.height) / render.size.width),
     );
     let lift = 0;
     for (const stone of stones) {
@@ -221,7 +273,11 @@ export function stage(
       z: state.z,
       ...facing(state.yaw),
     });
-    if (!simulated) world.setField(actor, ModelAnimation3D, "weight", state.stride);
+    if (!simulated)
+      world.set(actor, ModelAnimation3D, {
+        clip: state.score > 0 ? "Head turn" : playback.clip,
+        weight: state.stride,
+      });
     const metadata = clips();
     if (metadata) {
       const pose = sampleModelAnimation3D(

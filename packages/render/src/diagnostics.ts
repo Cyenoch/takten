@@ -53,6 +53,13 @@ export interface RenderFrameDiagnostic {
   readonly spatial?: {
     readonly instances: number;
     readonly geometryBytes: number;
+    readonly skeletons?: number;
+    readonly skeletonBytes?: number;
+    readonly skinnedVertices?: number;
+    readonly posedModels?: number;
+    readonly paletteUploads?: number;
+    readonly paletteUploadBytes?: number;
+    readonly sampledChannels?: number;
     readonly textureBytes: number;
     /** Estimated storage for spatial targets outside the compositor's pass graph. */
     readonly targetBytes: number;
@@ -62,6 +69,7 @@ export interface RenderFrameDiagnostic {
       readonly target?: number;
       readonly instances: number;
       readonly draws: number;
+      readonly triangles?: number;
       readonly refreshed: boolean;
     }[];
   };

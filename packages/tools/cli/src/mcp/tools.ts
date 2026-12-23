@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
+  AssetsServiceKey,
   loadAuthoring,
   runHeadless,
   captureScreenshot,
@@ -8,15 +9,23 @@ import {
   type LoadedAuthoring,
 } from "@takten/build";
 import { logger } from "@takten/log";
+import {
+  modelCapabilities,
+  modelTools,
+  modelError,
+  runModelTool,
+  summaryOf,
+} from "@takten/media/model-tools";
 import { explainTiles, generateTiles, wfcExplainInput } from "@takten/procgen/authoring";
 import { findSession, saveScope, type SessionAddress, type SessionCatalog } from "@takten/session";
 import { contentCatalog, openWebSocket, SessionClient, SOCKET_PATH } from "@takten/session/client";
 import { loopbackOrigin } from "@takten/session/loopback";
 import { watchFolder, type Project, type ToolHost } from "@takten/tools-host";
-import { Effect, Fiber, Queue, Schema, Semaphore, Stream } from "effect";
+import { Effect, Fiber, Predicate, Queue, Schema, Semaphore, Stream } from "effect";
 
 import { answerText, hashText } from "../answer";
 import { checkProject } from "../checkProject";
+import { activeLayers } from "../modelLayers";
 import { inspectPhysics, physicsInspectionInput } from "../physicsInspection";
 import { sceneInput } from "../sceneSelection";
 import { auditRender } from "../renderAudit";
@@ -473,9 +482,6 @@ export function projectTools(
       yield* host.project.refresh(new Set([""]));
       refused = yield* importProject(host);
     });
-    const refreshIfOffline: Effect.Effect<void, unknown> = Effect.gen(function* () {
-      if (!(yield* isLive())) yield* refresh;
-    });
 
     const play = playTools(host);
     const replay = replayTools(host);
@@ -538,25 +544,36 @@ export function projectTools(
         ),
       }),
       ({ includeSources, ...selection }) =>
-        withSession(
-          host,
-          async ({ client, live }) => {
-            const { expectedRevision } = selection;
-            const listing = await client.request({
-              type: "list",
-              ...(expectedRevision !== undefined && { expectedRevision }),
-            });
-            const { assets, startTarget, startScene } = client.state;
-            return structured({
-              ...listing,
-              startScene: startTarget ?? startScene,
-              assets,
-              ...(includeSources && { sources: contentCatalog(client.state) }),
-              openInEditor: live,
-            });
-          },
-          { ...selection, pinUntilClose: true },
-        ),
+        Effect.gen(function* () {
+          const project = yield* host.project.current;
+          const registry = yield* host.service(AssetsServiceKey);
+          return yield* withSession(
+            host,
+            async ({ client, live }) => {
+              const { expectedRevision } = selection;
+              const listing = await client.request({
+                type: "list",
+                ...(expectedRevision !== undefined && { expectedRevision }),
+              });
+              const { assets, startTarget, startScene, catalog } = client.state;
+              const registered = live ? "session" : registry.kinds(project).has("model3d");
+              return structured({
+                ...listing,
+                startScene: startTarget ?? startScene,
+                assets,
+                ...(includeSources && {
+                  sources: contentCatalog(client.state),
+                  models: {
+                    voxel: modelCapabilities(catalog, registered, "voxel"),
+                    motion: modelCapabilities(catalog, registered, "motion"),
+                  },
+                }),
+                openInEditor: live,
+              });
+            },
+            { ...selection, pinUntilClose: true },
+          );
+        }),
       Schema.Struct({
         ...projectIdentity,
         files: paths,
@@ -633,9 +650,23 @@ export function projectTools(
     );
     const scripts = trustScripts ? scriptTools(host) : [];
     const inspections = inspectionTools(host);
+    const models: McpTool[] = modelTools.map((tool) => ({
+      ...tool,
+      cancellable: true,
+      diagnostic: (error) => JSON.stringify(modelError(error).problems[0]),
+      output: Schema.Struct(projectIdentity),
+      run: (input) =>
+        runModelTool(host, tool, input, { activeLayers: activeLayers(host, play.getRun) }).pipe(
+          Effect.map(({ result, png: image }) => [
+            ...structured(JSON.parse(JSON.stringify(result)), summaryOf(result)),
+            ...(image ? png(image) : []),
+          ]),
+        ),
+    }));
     const tools: readonly McpTool[] = [
       ...scripts,
       ...inspections,
+      ...models,
       ...play.tools,
       ...replay.tools,
       explain,
@@ -962,6 +993,7 @@ export function projectTools(
       save,
       ...scripts,
       ...inspections,
+      ...models,
     ]);
     const projectTurn = yield* Semaphore.make(1);
     const inProjectTurn = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
@@ -1092,7 +1124,17 @@ export function projectTools(
           run: (input: unknown) =>
             inProjectTurn(
               Effect.gen(function* () {
-                yield* refreshIfOffline;
+                // Active layer queries own a snapshot or a run pinned before the latest edits.
+                if (
+                  tool.name === "motion.inspect" &&
+                  Predicate.isObject(input) &&
+                  (input.run !== undefined ||
+                    input.step !== undefined ||
+                    input.recording !== undefined)
+                )
+                  return yield* runTool(tool, input);
+                const disk = Predicate.isObject(input) && input.source === "disk";
+                if (disk || !(yield* isLive())) yield* refresh;
                 return yield* runTool(tool, input);
               }),
             ),

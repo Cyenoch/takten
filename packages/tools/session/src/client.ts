@@ -179,12 +179,9 @@ export class SessionClient {
   private disposed = false;
   private readonly pending = new Map<number, Reply>();
   private readonly listeners = new Set<() => void>();
-  /**
-   * Settles when every drag so far has ended. The service has room for one at a time, and the next click can come
-   * before it has answered the last one.
-   */
-  private dragged: Promise<void> = Promise.resolve();
-  private openDrags = 0;
+  /** Drags and edits that need the previous result reserve their position at input time. */
+  private ordered: Promise<void> = Promise.resolve();
+  private reserved = 0;
 
   /** `previous` is the source this page had before it was reloaded. */
   constructor(
@@ -218,9 +215,9 @@ export class SessionClient {
     });
   }
 
-  /** Waits for the end of a drag that began before it. */
+  /** Waits for earlier drags and prepared requests. */
   async request<R extends SessionRequest>(request: R): Promise<ReplyFor<R>> {
-    await this.dragged;
+    await this.ordered;
     return (await this.send(request)) as ReplyFor<R>;
   }
 
@@ -243,25 +240,45 @@ export class SessionClient {
 
   /** Something was asked for or is being dragged that `state` does not fully have yet. */
   get isWaiting(): boolean {
-    return this.openDrags > 0 || this.pending.size > 0;
+    return this.reserved > 0 || this.pending.size > 0;
   }
 
   /** Settles when `state` has everything that was asked for until now; never rejects. */
   async settled(): Promise<void> {
-    await this.dragged;
+    await this.ordered;
     await Promise.allSettled([...this.pending.values()].map(({ promise }) => promise));
+  }
+
+  private reserve() {
+    const before = this.ordered;
+    const { promise, resolve } = deferredPromise<void>();
+    this.ordered = promise;
+    this.reserved++;
+    const ended = () => {
+      this.reserved--;
+      resolve();
+    };
+    return { before, ended };
+  }
+
+  /** Prepare against the previous reply before a later save, undo or gesture can overtake this edit. */
+  async requestOrdered<R extends SessionRequest>(prepare: () => Promise<R>): Promise<ReplyFor<R>> {
+    const wire = this.wire;
+    const { before, ended } = this.reserve();
+    try {
+      await before;
+      if (!wire || wire !== this.wire) throw connectionLost();
+      const request = await prepare();
+      if (wire !== this.wire) throw connectionLost();
+      return (await this.send(request)) as ReplyFor<R>;
+    } finally {
+      ended();
+    }
   }
 
   /** Waits for the end of the drag before it, and then sends what it has become by then. */
   drag(label: string): Drag {
-    const before = this.dragged;
-    const { promise, resolve } = deferredPromise<void>();
-    this.dragged = promise;
-    this.openDrags++;
-    const ended = () => {
-      this.openDrags--;
-      resolve();
-    };
+    const { before, ended } = this.reserve();
     let failure: unknown;
     let waiting: readonly CommandCall[] | null = null;
     /** Settles when nothing is on its way and nothing waits; never rejects. */

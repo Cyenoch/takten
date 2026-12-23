@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { builtinModules } from "node:module";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Deferred, Duration, Effect, Ref, Stream } from "effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -60,12 +60,6 @@ function packageNameOfSpecifier(spec: string): string {
   return spec.split("/")[0]!;
 }
 
-function isAllowedExternalOrBuiltin(spec: string, selfName: string): boolean {
-  if (spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("#")) return true;
-  if (spec === "bun" || spec.startsWith("bun:") || NODE_BUILTINS.has(spec)) return true;
-  return packageNameOfSpecifier(spec) === selfName;
-}
-
 function verifyStagedImportClosure(
   pkgDir: string,
   pkgName: string,
@@ -74,6 +68,22 @@ function verifyStagedImportClosure(
 ): void {
   const undeclared = new Set<string>();
 
+  function checkImport(spec: string, rel: string): void {
+    if (spec.startsWith(".")) {
+      const target = join(dirname(rel), spec);
+      if (target === ".." || target.startsWith(`..${sep}`)) {
+        throw new Error(`Tarball ${tarballRel} import ${spec} in ${rel} escapes the package root`);
+      }
+      return;
+    }
+    if (spec.startsWith("/") || spec.startsWith("#")) return;
+    if (spec === "bun" || spec.startsWith("bun:") || NODE_BUILTINS.has(spec)) return;
+    const depPkg = packageNameOfSpecifier(spec);
+    if (depPkg !== pkgName && !declared.has(depPkg)) {
+      undeclared.add(`${depPkg} (from ${spec} in ${rel})`);
+    }
+  }
+
   for (const rel of new Bun.Glob("dist/**/*.js").scanSync({ cwd: pkgDir })) {
     let text = readFileSync(join(pkgDir, rel), "utf8");
     if (text.startsWith("#!")) {
@@ -81,22 +91,14 @@ function verifyStagedImportClosure(
       text = nl === -1 ? "" : text.slice(nl + 1);
     }
     for (const imp of JS_TRANSPILER.scanImports(text)) {
-      if (isAllowedExternalOrBuiltin(imp.path, pkgName)) continue;
-      const depPkg = packageNameOfSpecifier(imp.path);
-      if (!declared.has(depPkg)) {
-        undeclared.add(`${depPkg} (from ${imp.path} in ${rel})`);
-      }
+      checkImport(imp.path, rel);
     }
   }
 
   for (const rel of new Bun.Glob("dist/**/*.d.ts").scanSync({ cwd: pkgDir })) {
     const text = readFileSync(join(pkgDir, rel), "utf8");
     for (const spec of scanModuleSpecifiers(text)) {
-      if (isAllowedExternalOrBuiltin(spec, pkgName)) continue;
-      const depPkg = packageNameOfSpecifier(spec);
-      if (!declared.has(depPkg)) {
-        undeclared.add(`${depPkg} (from ${spec} in ${rel})`);
-      }
+      checkImport(spec, rel);
     }
   }
 

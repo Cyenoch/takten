@@ -34,6 +34,9 @@ export function measureScene(scene: Scene, primitives: Iterable<BufferGeometry>)
   const materials = new Set<Material>();
   const textures = new Set<Texture>();
   const attachments = new Set<Texture>();
+  const skeletons = new Set<SkinnedMesh["skeleton"]>();
+  let skeletonBytes = 0;
+  let skinnedVertices = 0;
   let geometryBytes = 0;
   function count(attribute: BufferAttribute | InterleavedBufferAttribute) {
     const buffer = attribute instanceof InterleavedBufferAttribute ? attribute.data : attribute;
@@ -54,8 +57,13 @@ export function measureScene(scene: Scene, primitives: Iterable<BufferGeometry>)
       if (object.instanceColor) count(object.instanceColor);
       if (object.morphTexture) textures.add(object.morphTexture);
     }
-    if (object instanceof SkinnedMesh && object.skeleton.boneTexture) {
-      textures.add(object.skeleton.boneTexture);
+    if (object instanceof SkinnedMesh) {
+      skinnedVertices += object.geometry.getAttribute("position").count;
+      if (!skeletons.has(object.skeleton)) {
+        skeletons.add(object.skeleton);
+        skeletonBytes += object.skeleton.boneMatrices?.byteLength ?? 0;
+      }
+      if (object.skeleton.boneTexture) textures.add(object.skeleton.boneTexture);
     }
     if (Array.isArray(object.material)) {
       for (const material of object.material) materials.add(material);
@@ -80,5 +88,12 @@ export function measureScene(scene: Scene, primitives: Iterable<BufferGeometry>)
   for (const texture of textures) if (!texture.renderTarget) textureBytes += bytesOf(texture);
   let targetBytes = 0;
   for (const texture of attachments) targetBytes += bytesOf(texture);
-  return { geometryBytes, textureBytes, targetBytes };
+  return {
+    geometryBytes,
+    textureBytes,
+    targetBytes,
+    skeletonBytes,
+    skinnedVertices,
+    skeletons: skeletons.size,
+  };
 }

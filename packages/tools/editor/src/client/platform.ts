@@ -8,6 +8,7 @@ const toUrl = (path: string) => path.split("/").map(encodeURIComponent).join("/"
 export const assetUrl = (path: string) => `/assets/${toUrl(path)}`;
 
 export interface EditorPlatformOptions {
+  readonly models?: Pick<import("./viewport/editModels").EditModels, "text" | "url">;
   /** Select the imported WASM from the same generation as the game script. */
   readonly codeHash?: string;
   /** Versioned asset URLs of a captured Play run. */
@@ -133,7 +134,15 @@ export function withEditorDataFiles<P extends PlatformApi>(
         }
         return Effect.succeed(currentFiles[path]!);
       }
-      return assetPlatform.fetchText(path);
+      return options.models?.text(path) ?? assetPlatform.fetchText(path);
+    },
+    fetchBytes: (path: string) => {
+      const url = options.models?.url(path);
+      return url ? base.fetchBytes(url) : assetPlatform.fetchBytes(path);
+    },
+    loadImage: (path: string) => {
+      const url = options.models?.url(path);
+      return url ? base.loadImage(url) : assetPlatform.loadImage(path);
     },
     loadSubpackage: (name: string, onProgress?: Parameters<PlatformApi["loadSubpackage"]>[1]) => {
       const currentSubpkgs = resolveSubpackages?.();

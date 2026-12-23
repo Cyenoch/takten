@@ -9,6 +9,8 @@ import {
   Primitive3D,
   Surface3D,
   sampleModelAnimation3D,
+  sampleDrawable3D,
+  sampleModelPose3D,
 } from "@takten/graphics3d";
 import { affine3D, type Affine3D } from "@takten/math";
 import {
@@ -208,6 +210,10 @@ export class SpatialScene {
   private readonly cameras = new Map<string, ViewCamera>();
   private readonly usedCameras = new Set<string>();
   private instances = 0;
+  private posedModels = 0;
+  private paletteUploads = 0;
+  private paletteUploadBytes = 0;
+  private sampledChannels = 0;
   private missingModel = false;
   private activeCamera: Camera | undefined;
 
@@ -226,6 +232,10 @@ export class SpatialScene {
   measure() {
     return {
       instances: this.instances,
+      posedModels: this.posedModels,
+      paletteUploads: this.paletteUploads,
+      paletteUploadBytes: this.paletteUploadBytes,
+      sampledChannels: this.sampledChannels,
       ...measureScene(this.scene, this.geometry.values()),
     };
   }
@@ -253,6 +263,8 @@ export class SpatialScene {
 
   beginFrame(alpha: number): void {
     this.instances = 0;
+    this.posedModels = this.sampledChannels = 0;
+    this.paletteUploads = this.paletteUploadBytes = 0;
     this.missingModel = false;
     for (const [key, camera] of this.cameras) {
       if (this.usedCameras.has(key)) continue;
@@ -277,6 +289,7 @@ export class SpatialScene {
       surface: SurfaceBinding,
       cast: boolean,
       receive: boolean,
+      transform: Affine3D,
     ) => {
       let geometry = this.geometry.get(kind);
       if (!geometry) {
@@ -295,7 +308,7 @@ export class SpatialScene {
       mesh.material = surface.material;
       mesh.castShadow = cast;
       mesh.receiveShadow = receive;
-      place(mesh, sampleTransform3D(world, entity, alpha));
+      place(mesh, transform);
       mesh.frustumCulled = !hasShear(mesh.matrixWorld);
       return mesh;
     };
@@ -309,8 +322,17 @@ export class SpatialScene {
       if (world.has(entity, Billboard3D) || world.has(entity, Model3D)) {
         throw new Error(`[render-pixi] entity ${entity} Primitive3D requires a single drawable`);
       }
+      const transform = sampleDrawable3D(world, entity, alpha);
+      if (!transform) return;
       const surface = surfaceOf(entity) ?? this.surfaces.surface();
-      const root = meshFor(entity, data.kind, surface, data.castShadow, data.receiveShadow);
+      const root = meshFor(
+        entity,
+        data.kind,
+        surface,
+        data.castShadow,
+        data.receiveShadow,
+        transform,
+      );
       instances.add(entity, { root, layer: data.layer, surface }, root, this.draws);
     });
 
@@ -319,8 +341,17 @@ export class SpatialScene {
       if (world.has(entity, Model3D)) {
         throw new Error(`[render-pixi] entity ${entity} Billboard3D requires a single drawable`);
       }
+      const transform = sampleDrawable3D(world, entity, alpha);
+      if (!transform) return;
       const surface = this.surfaces.billboard(data.texture);
-      const root = meshFor(entity, "plane", surface, data.castShadow, data.receiveShadow);
+      const root = meshFor(
+        entity,
+        "plane",
+        surface,
+        data.castShadow,
+        data.receiveShadow,
+        transform,
+      );
       root.position.setFromMatrixPosition(root.matrix);
       this.draws.push({
         root,
@@ -338,6 +369,8 @@ export class SpatialScene {
 
     state.models.each((entity, data) => {
       if (!data.visible || !data.source || !shown(entity)) return;
+      const transform = sampleDrawable3D(world, entity, alpha);
+      if (!transform) return;
       let actor = actors.get(entity);
       if (
         !actor ||
@@ -352,15 +385,30 @@ export class SpatialScene {
         }
         if (actor) releaseActor(actor);
         actor = createActor(model, data.source, data.scene);
-        for (const { mesh } of actor.parts)
+        for (const { mesh } of actor.parts) {
           if (mesh instanceof InstancedMesh) this.countBatch(mesh);
+          if (mesh instanceof SkinnedMesh) {
+            const skeleton = mesh.skeleton;
+            if (!skeleton.boneTexture) skeleton.computeBoneTexture();
+            skeleton.boneTexture!.onUpdate = () => {
+              this.paletteUploads++;
+              this.paletteUploadBytes += skeleton.boneMatrices!.byteLength;
+            };
+          }
+        }
         actor.root.userData = { world, entity, modelInstance: model };
         this.scene.add(actor.root);
         actors.set(entity, actor);
       }
       seen.add(entity);
       const { root, model, parts } = actor;
-      const pose = sampleModelAnimation3D(this.app, world, entity, alpha, model.durationOf);
+      const controlled = sampleModelPose3D(world, entity, alpha);
+      const pose =
+        controlled ?? sampleModelAnimation3D(this.app, world, entity, alpha, model.durationOf);
+      if (controlled) {
+        this.posedModels++;
+        this.sampledChannels += controlled.sampledChannels;
+      }
       model.sample(pose);
       const surface = surfaceOf(entity);
       updateActor(
@@ -370,7 +418,7 @@ export class SpatialScene {
         surface ? world.getField(entity, Surface3D, "slot") : "",
         surface,
       );
-      place(root, sampleTransform3D(world, entity, alpha));
+      place(root, transform);
       for (const { mesh } of parts) {
         mesh.frustumCulled = !(
           mesh instanceof SkinnedMesh ||

@@ -24,7 +24,7 @@ export const playSelection = Schema.Struct({
 export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
   session: LiveSession<LoadedAuthoring>,
   { source, expectedRevision }: typeof playSelection.Type,
-  pageCodeHash: string | null,
+  page: { hash: string; graphics3D: boolean } | null,
 ) {
   const { root } = session.project;
   const select = Effect.tryPromise({
@@ -50,12 +50,12 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
   const project = yield* host.project.current;
   const build = yield* host.service(BuildServiceKey);
   const assetsService = yield* host.service(AssetsServiceKey);
-  yield* build.generate();
+  const generated = yield* build.generate();
   return yield* Effect.tryPromise({
     try: async () => {
       const authoring = await loadAuthoring(project);
       const game = await hashCode(project, authoring.files);
-      if (game.hash !== pageCodeHash) {
+      if (!page || game.hash !== page.hash) {
         throw new Error("[play] game code changed. Reload the project before starting Play.");
       }
       const content = await computeProjectContentState(project, { authoring });
@@ -63,11 +63,18 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
       const changed = new Set(modified);
       const assets = [];
       const assetSubpackages = { ...content.snapshot.assetSubpackages };
-      for (const { path, file } of scanAssets(project)) {
+      const playable = assetsService.runtimeAssets(scanAssets(project), {
+        graphics3D: page.graphics3D,
+      });
+      for (const { path, file } of playable) {
+        // The compiled payload is already included once below, including its linked curves.
+        if (generated.animations.has(path)) continue;
         const asset = await assetsService.readImport(project, path);
         if (!asset) throw new Error(`[play] missing asset: ${path}`);
         // Accepted asset buffers may have no matching bytes on disk.
-        const inline = changed.has(relative(project.root, file).replaceAll("\\", "/"));
+        const inline =
+          generated.models.assets.has(path) ||
+          changed.has(relative(project.root, file).replaceAll("\\", "/"));
         const capture = (key: string, bytes: Uint8Array, type: string) => ({
           path: key,
           version: sha256Hex(bytes),
@@ -86,6 +93,7 @@ export const captureEditorPlay = Effect.fn("Editor.capturePlay")(function* (
         ...receipt,
         modified,
         snapshot: { ...content.snapshot, assetSubpackages },
+        animations: Object.fromEntries(generated.animations),
         documents: Object.fromEntries(docs.session.documents),
         data: Object.fromEntries(docs.session.data),
         assets,

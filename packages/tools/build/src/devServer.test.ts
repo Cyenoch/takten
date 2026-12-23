@@ -3,6 +3,7 @@ import { appendFileSync, realpathSync } from "node:fs";
 import { cp, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readModelDescriptor3D } from "@takten/assets";
 import { createHostEffect, DockerRunner, ENGINE_ROOT, ServiceProber } from "@takten/tools-host";
 import { Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect";
 
@@ -78,6 +79,174 @@ async function serve(root: string, print: (error: unknown) => void = () => {}) {
 
 const RELOAD = "data: {}";
 
+test("code-only models and their private resources follow successful dev pages", async () => {
+  const root = join(temp, "code-model");
+  for (const dir of ["takten.json", "src", "assets", "scenes", "motions"]) {
+    await cp(join(ENGINE_ROOT, "../examples/spatial", dir), join(root, dir), { recursive: true });
+  }
+  const plugin = join(root, "plugins/pending.ts");
+  const pendingPlugin = `import { definePlugin } from "@takten/tools-host";
+import { Effect, Layer } from "effect";
+export default definePlugin({
+  name: "pending-model-refresh",
+  layer: () => Layer.effectDiscard(Effect.gen(function* () {
+    const hooks = globalThis.__modelRefresh;
+    hooks.entered();
+    yield* Effect.promise(() => hooks.wait);
+    return yield* Effect.fail(new Error("Model plugin failed"));
+  })),
+});`;
+  await Bun.write(plugin, pendingPlugin);
+  await using server = await serve(root);
+  const page = await server.get("/");
+  expect(page.status).toBe(200);
+  const next = await server.listen(await page.text());
+  await next();
+  const asset = async (path: string) => {
+    const response = await server.get("/assets/" + path);
+    expect(response.status).toBe(200);
+    return response.bytes();
+  };
+  const model = "head.voxel";
+  const source = Bun.file(join(root, "assets", model));
+  const entry = Bun.file(join(root, "src/main.ts"));
+  const game = await entry.text();
+  const old = await asset(model);
+  const parts = (bytes: Uint8Array) => {
+    const { resources } = readModelDescriptor3D(model, JSON.parse(new TextDecoder().decode(bytes)));
+    expect(resources).toHaveLength(2);
+    return Promise.all(resources.map(({ path }) => asset(path)));
+  };
+  const before = await parts(old);
+  const head = await source.json();
+  head.palette.crown = "#A01123";
+  await Bun.write(source, JSON.stringify(head));
+  await Bun.write(join(root, "assets/new.voxel"), JSON.stringify(head));
+  await Bun.write(entry, game + "\nexport const invalid = ;");
+  expect(await next()).toBe(RELOAD);
+  expect((await server.get("/")).status).toBe(500);
+  expect(await asset(model)).toEqual(old);
+  expect((await server.get("/assets/new.voxel")).status).toBe(404);
+  expect(await parts(old)).toEqual(before);
+
+  await Bun.write(entry, game);
+  await Bun.write(
+    source,
+    JSON.stringify({ ...head, delivery: { ...head.delivery, maxTriangles: 1 } }),
+  );
+  expect(await next()).toBe(RELOAD);
+  const failed = await server.get("/");
+  expect(failed.status).toBe(500);
+  expect(await failed.text()).toContain("BUDGET_UNMET");
+  expect(await parts(old)).toEqual(before);
+
+  await Bun.write(source, JSON.stringify(head));
+  expect(await next()).toBe(RELOAD);
+  expect((await server.get("/")).status).toBe(200);
+  const latest = await asset(model);
+  expect(latest).not.toEqual(old);
+  expect((await server.get("/assets/new.voxel")).status).toBe(200);
+  const latestParts = await parts(latest);
+
+  // Suspend the candidate after conversion, while a newer input invalidates it.
+  const changes = await Effect.runPromise(
+    server.host.project.subscribe().pipe(Scope.provide(server.scope)),
+  );
+  let reached = Promise.withResolvers<void>();
+  let release = Promise.withResolvers<void>();
+  await Effect.runPromise(
+    server.build.files
+      .add("pause.txt", {
+        async content() {
+          reached.resolve();
+          await release.promise;
+          return "";
+        },
+      })
+      .pipe(Scope.provide(server.scope)),
+  );
+  head.palette.crown = "#57A345";
+  await Bun.write(source, JSON.stringify(head));
+  expect(await next()).toBe(RELOAD);
+  await Effect.runPromise(changes.take);
+  const pending = server.get("/");
+  try {
+    await Promise.race([
+      reached.promise,
+      pending.then(() => {
+        throw new Error("Expected a suspended page build");
+      }),
+    ]);
+    await Bun.write(
+      source,
+      JSON.stringify({ ...head, delivery: { ...head.delivery, maxTriangles: 1 } }),
+    );
+    const batch = await Effect.runPromise(changes.take);
+    expect(batch.paths.has("assets/" + model)).toBe(true);
+  } finally {
+    release.resolve();
+  }
+  expect((await pending).status).toBe(200);
+  expect(await next()).toBe(RELOAD);
+  const overBudget = await server.get("/");
+  expect(overBudget.status).toBe(500);
+  expect(await overBudget.text()).toContain("BUDGET_UNMET");
+  expect(await asset(model)).toEqual(latest);
+  expect(await parts(latest)).toEqual(latestParts);
+
+  await Bun.write(source, JSON.stringify(head));
+  expect(await next()).toBe(RELOAD);
+  expect((await server.get("/")).status).toBe(200);
+  const restored = await asset(model);
+  expect(restored).not.toEqual(latest);
+  const restoredParts = await parts(restored);
+
+  // A config or plugin change can still be loading when the older page finishes.
+  const config = Bun.file(join(root, "takten.json"));
+  const settings = await config.json();
+  settings.plugins.push({ use: "./plugins/pending.ts" });
+  const hooks = globalThis as { __modelRefresh?: { entered(): void; wait: Promise<void> } };
+  for (const change of ["config", "plugin"]) {
+    reached = Promise.withResolvers<void>();
+    release = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const fail = Promise.withResolvers<void>();
+    head.palette.crown = change === "config" ? "#6644DD" : "#5577DD";
+    await Bun.write(source, JSON.stringify(head));
+    expect(await next()).toBe(RELOAD);
+    const superseded = server.get("/");
+    hooks.__modelRefresh = { entered: entered.resolve, wait: fail.promise };
+    try {
+      await reached.promise;
+      if (change === "config") await Bun.write(config, JSON.stringify(settings));
+      else await Bun.write(plugin, pendingPlugin);
+      await entered.promise;
+      release.resolve();
+      expect((await superseded).status).toBe(200);
+    } finally {
+      release.resolve();
+      fail.resolve();
+      delete hooks.__modelRefresh;
+    }
+    expect(await next()).toBe(RELOAD);
+    expect((await server.get("/")).status).toBe(500);
+    expect(await asset(model)).toEqual(restored);
+    expect(await parts(restored)).toEqual(restoredParts);
+
+    head.palette.crown = "#57A345";
+    await Bun.write(source, JSON.stringify(head));
+    await Bun.write(
+      plugin,
+      `import { definePlugin } from "@takten/tools-host";
+import { Layer } from "effect";
+export default definePlugin({ name: "pending-model-refresh", layer: () => Layer.empty });`,
+    );
+    expect(await next()).toBe(RELOAD);
+    expect((await server.get("/")).status).toBe(200);
+    expect(await asset(model)).toEqual(restored);
+  }
+});
+
 test("a page of a server that was stopped loads again when the next one runs", async () => {
   const root = await newProject("restart");
   let old: string;
@@ -121,7 +290,7 @@ test("a build that takes longer than the next one does not take away its scripts
   expect(await next()).toBe(RELOAD);
   const page = await server.page();
   release.resolve();
-  await first;
+  expect(await first).toBe(page);
   const scripts = [...page.matchAll(/code\/[\w.-]+/g)].map(([path]) => `/${path}`);
   expect(scripts.length).toBeGreaterThan(0);
   for (const path of scripts) expect((await server.get(path)).status).toBe(200);

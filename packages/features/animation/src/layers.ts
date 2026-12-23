@@ -52,45 +52,63 @@ export function pushLayer(l: LayerStack, start: LayerStart): void {
 }
 
 /** Moves every crossfade on by one step and drops the layers that are completely covered. */
-export function advanceFades(l: LayerStack, steps: number): void {
-  if (steps === 0) return;
+export function advanceFades(l: LayerStack, steps: number, keepCovered = false): number {
+  if (steps === 0) return 0;
   let covered = 0;
   for (let i = 1; i < l.depth; i++) {
     const elapsed = l.fadeElapsed.get(i) + steps;
     l.fadeElapsed.set(i, Math.min(elapsed, l.fadeLength.get(i)));
     if (elapsed >= l.fadeLength.get(i)) covered = i;
   }
-  dropBottom(l, covered);
+  if (!keepCovered) dropBottom(l, covered);
   if (l.captureElapsed < l.captureLength)
     l.captureElapsed = Math.min(l.captureElapsed + steps, l.captureLength);
   else l.captureLength = l.captureElapsed = 0;
+  return covered;
+}
+
+/** Release a fully covered layer after the display sampler has retained its final interval. */
+export function releaseCovered(l: LayerStack) {
+  for (let i = l.depth - 1; i > 0; i--) {
+    if (l.fadeElapsed.get(i) < l.fadeLength.get(i)) continue;
+    dropBottom(l, i);
+    return;
+  }
 }
 
 /** The first step of the newest crossfade, for a layer that started after the others had been moved on. */
-export function beginFade(l: LayerStack): void {
+export function beginFade(l: LayerStack, keepCovered = false): boolean {
   const top = l.depth - 1;
   if (top === 0) {
     if (l.captureLength > 0) l.captureElapsed = 1;
-    return;
+    return false;
   }
   l.fadeElapsed.set(top, 1);
-  if (l.fadeLength.get(top) <= 1) dropBottom(l, top);
+  if (l.fadeLength.get(top) > 1) return false;
+  if (!keepCovered) dropBottom(l, top);
+  return keepCovered;
 }
 
 const easedShare = (ease: number, elapsed: number, length: number): number =>
   v2.clamp((easeFns[ease] as EaseFn)(elapsed / length), 0, 1);
 
 /** Share of the pose over what was captured; 1 without a capture. */
-export const captureShare = (l: LayerView): number =>
-  l.captureLength === 0 ? 1 : easedShare(l.captureEase, l.captureElapsed, l.captureLength);
+export const captureShare = (l: LayerView, rewind = 0): number =>
+  l.captureLength === 0
+    ? 1
+    : easedShare(l.captureEase, Math.max(0, l.captureElapsed - rewind), l.captureLength);
 
 /** Share of every layer in the pose, adding up to 1. */
-export function layerWeights(l: LayerView, out: number[]): number[] {
+export function layerWeights(l: LayerView, out: number[], rewind = 0): number[] {
   let left = 1;
   for (let i = l.depth - 1; i >= 0; i--) {
     let cover = 1;
     if (i > 0) {
-      cover = easedShare(l.fadeEase.get(i), l.fadeElapsed.get(i), l.fadeLength.get(i));
+      cover = easedShare(
+        l.fadeEase.get(i),
+        Math.max(0, l.fadeElapsed.get(i) - rewind),
+        l.fadeLength.get(i),
+      );
     }
     out[i] = left * cover;
     left *= 1 - cover;

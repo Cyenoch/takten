@@ -26,7 +26,7 @@ export type ModelFiles = Pick<PlatformApi, "fetchText" | "fetchBytes" | "loadIma
 export interface ModelSource {
   readonly path: string;
   readonly descriptor: ModelDescriptor3D;
-  readonly cloneScene: (index: number) => Object3D;
+  readonly cloneScene: (index: number) => { root: Object3D; nodes: ReadonlyMap<number, Object3D> };
   readonly clips: ReadonlyMap<string, AnimationClip>;
   readonly slots: ReadonlyMap<Material, string>;
   readonly bytes: number;
@@ -170,16 +170,30 @@ async function parseModel(
     );
   const ids = roots.flat();
   const unique = new Set(ids);
-  const shared = unique.size !== ids.length;
-  // GLTFLoader clones reused roots individually, losing joints in sibling roots.
-  // Parse each root once, then clone each complete scene with its skeletons.
-  const input = shared
+  // GLTFLoader reduces its node associations to one scene and clones reused roots
+  // individually. Parse every root once, then clone each complete scene with its skeletons.
+  const combinedScenes = roots.length > 1;
+  const input = combinedScenes
     ? { ...descriptor.gltf, scene: 0, scenes: [{ nodes: [...unique] }] }
     : descriptor.gltf;
   const model = await loader.parseAsync(JSON.stringify(input), "");
   const slots = collectSource(model, descriptor, resources);
   const { scenes, animations } = model;
-  if (!shared) return { cloneScene: (index: number) => clone(scenes[index]!), slots, animations };
+  // SkeletonUtils clones in child order. Carry GLTFLoader's actual node associations across the clone.
+  function cloneWithNodes(scene: Object3D) {
+    const root = clone(scene);
+    const nodes = new Map<number, Object3D>();
+    function bind(original: Object3D, copy: Object3D) {
+      const index = model.parser.associations.get(original)?.nodes;
+      if (index !== undefined) nodes.set(index, copy);
+      for (let i = 0; i < original.children.length; i++)
+        bind(original.children[i]!, copy.children[i]!);
+    }
+    bind(scene, root);
+    return { root, nodes };
+  }
+  if (!combinedScenes)
+    return { cloneScene: (index: number) => cloneWithNodes(scenes[index]!), slots, animations };
 
   const combined = model.scene;
   const nodes = new Map<number, Object3D>();
@@ -192,7 +206,7 @@ async function parseModel(
   function cloneScene(index: number) {
     for (const id of roots[index]!) combined.add(nodes.get(id)!);
     try {
-      return clone(combined);
+      return cloneWithNodes(combined);
     } finally {
       combined.clear();
     }

@@ -1,0 +1,30 @@
+{
+  "name": "@takten/voxel",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Voxel model editing, grid evaluation and textured surface generation for Takten tools.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./authoring": {
+      "types": "./src/authoring.ts",
+      "default": "./src/authoring.ts"
+    },
+    "./mesh": {
+      "types": "./src/mesh/index.ts",
+      "default": "./src/mesh/index.ts"
+    }
+  },
+  "dependencies": {
+    "@takten/animation": "workspace:*",
+    "@takten/commands": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/tween": "workspace:*",
+    "effect": "4.2.0"
+  }
+}

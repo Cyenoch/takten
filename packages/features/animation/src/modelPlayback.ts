@@ -1,0 +1,470 @@
+import { Assets } from "@takten/assets";
+import type { App } from "@takten/core";
+import {
+  defineComponent,
+  eid,
+  f64,
+  fixedArray,
+  i32,
+  u8,
+  u32,
+  isNullEntity,
+  shortString,
+  type EntityId,
+  type World,
+} from "@takten/ecs";
+import { Model3D, ModelAnimation3D, registerModelPoseSource3D } from "@takten/graphics3d";
+import { affine3D, type Affine3D } from "@takten/math";
+import { ChildOf, currentTransform3D, sampleTransform3D, Transform3D } from "@takten/transform";
+import type { Clip } from "./clip";
+import {
+  AnimationCapture,
+  AnimationOneShot,
+  AnimationPlayer,
+  AnimationStateMachine,
+  MAX_LAYERS,
+} from "./components";
+import type { AnimationsApi } from "./library";
+import type { Machine } from "./machine";
+import { machineModel, sceneKey } from "./modelLibrary";
+import type { ModelBindingData } from "./modelData";
+import type { ModelControl3D } from "./modelIk";
+import {
+  ModelPose,
+  ModelPoseCapture,
+  rootOf,
+  type ModelContribution,
+  type ModelInterval,
+} from "./modelPose";
+import { RootMotion3D } from "./modelRoot";
+import type { LoopMode } from "./time";
+
+/** The item's Transform3D is the offset from the socket. */
+export const SocketAttachment3D = defineComponent(
+  "SocketAttachment3D",
+  {
+    actor: eid(),
+    socket: shortString(128),
+  },
+  { storage: "sparse", capacity: 256 },
+);
+
+/** A stopped player keeps its base pose while independent shots can still advance. */
+export const ModelHold = defineComponent(
+  "ModelHold",
+  {
+    depth: u8(0),
+    clips: fixedArray(u32(0), MAX_LAYERS),
+    ticks: fixedArray(i32(0), MAX_LAYERS),
+    weights: fixedArray(f64(0), MAX_LAYERS),
+    share: f64(1),
+  },
+  { storage: "sparse", capacity: 256 },
+);
+
+export type ModelControls = (world: World, entity: EntityId) => readonly ModelControl3D[];
+
+interface Actor {
+  status: "pending" | "solving" | "ready";
+  readonly layers: ModelContribution[];
+  readonly intervals: Map<number, ModelInterval>;
+  readonly available: ModelInterval[];
+  readonly fixed: ModelPose;
+  display: ModelPose | undefined;
+  alpha: number;
+  share: number;
+  previousShare: number;
+  controls: readonly ModelControl3D[];
+  count: number;
+}
+
+function compatible(pose: ModelPose, binding: ModelBindingData): boolean {
+  return pose.source === binding.source && sceneKey(pose.sceneData) === sceneKey(binding.scene);
+}
+const empty: readonly ModelControl3D[] = [];
+
+export function validateModelOwner(
+  app: App,
+  world: World,
+  entity: EntityId,
+  binding: ModelBindingData,
+) {
+  const components = app.world === world ? app.components : app.presentationComponents;
+  if (components.has(ModelAnimation3D.name) && world.has(entity, ModelAnimation3D)) {
+    const owner = world.has(entity, AnimationStateMachine)
+      ? "AnimationStateMachine"
+      : world.has(entity, AnimationPlayer)
+        ? "AnimationPlayer"
+        : "AnimationOneShot";
+    throw new Error(`[animation] entity ${entity}: ModelAnimation3D conflicts with ${owner}`);
+  }
+  if (!components.has(Model3D.name) || !world.has(entity, Model3D)) return;
+  const model = world.get(entity, Model3D);
+  if (
+    (model.source && app.get(Assets).nameOf(model.source) !== binding.source) ||
+    (model.scene && model.scene !== binding.scene.name)
+  )
+    throw new Error(
+      `[animation] entity ${entity}: Model3D does not match ${binding.source} scene "${binding.scene.name}"`,
+    );
+}
+
+export function releaseCapture(world: World, entity: EntityId) {
+  if (world.has(entity, AnimationCapture)) world.remove(entity, AnimationCapture);
+  if (world.has(entity, ModelPoseCapture)) world.remove(entity, ModelPoseCapture);
+}
+
+export class ModelPlayback {
+  private readonly actors = new Map<EntityId, Actor>();
+  private machines = new WeakMap<Machine, ModelBindingData | null>();
+  private readonly spatial: boolean;
+  private restored = -1;
+  private epoch = -1;
+  private revision = -1;
+  private installed = false;
+
+  constructor(
+    private readonly app: App,
+    private readonly world: World,
+    private readonly library: AnimationsApi,
+    private readonly rebuild: (entity: EntityId) => void,
+    private readonly controls?: ModelControls,
+  ) {
+    const components = app.world === world ? app.components : app.presentationComponents;
+    this.spatial = components.has(Transform3D.name);
+    if (components.has(ModelAnimation3D.name))
+      world.onAdd(ModelAnimation3D, (_, entity) => {
+        if (world.has(entity, ModelHold)) {
+          world.remove(entity, ModelHold);
+          if (
+            world.has(entity, AnimationPlayer) &&
+            !world.getField(entity, AnimationPlayer, "clip")
+          )
+            releaseCapture(world, entity);
+          this.clear(entity);
+        }
+      });
+    if (this.spatial) world.onAdd(SocketAttachment3D, () => this.install());
+  }
+
+  private refresh() {
+    if (this.restored === this.world.restoreCount && this.revision === this.library.revision)
+      return;
+    this.actors.clear();
+    if (this.revision !== this.library.revision) this.machines = new WeakMap();
+    this.restored = this.world.restoreCount;
+    this.revision = this.library.revision;
+  }
+
+  beginStep() {
+    this.install();
+    this.refresh();
+    this.epoch = this.app.timelineEpoch;
+    for (const actor of this.actors.values()) {
+      for (const interval of actor.intervals.values()) actor.available.push(interval);
+      actor.intervals.clear();
+      actor.alpha = 1;
+      actor.previousShare = actor.share;
+      for (const layer of actor.layers) {
+        layer.previousWeight = layer.weight;
+        layer.interval = undefined;
+      }
+    }
+  }
+
+  private install() {
+    if (this.installed) return;
+    this.installed = true;
+    const { world } = this;
+    if (this.spatial) registerModelPoseSource3D(world, this);
+    const forget = (_: World, e: EntityId) => {
+      this.actors.delete(e);
+    };
+    world.onDestroy(forget);
+    const release = (w: World, e: EntityId) => {
+      forget(w, e);
+      if (w.has(e, ModelHold)) w.remove(e, ModelHold);
+      releaseCapture(w, e);
+    };
+    world.onRemove(AnimationPlayer, release);
+    world.onRemove(AnimationStateMachine, release);
+    world.onRemove(AnimationOneShot, (_, entity) => {
+      const actor = this.actors.get(entity);
+      if (!actor) return;
+      // The last shot can expire after this step has already moved the base layers.
+      if (world.has(entity, AnimationPlayer) || world.has(entity, AnimationStateMachine))
+        actor.count = 0;
+      else this.actors.delete(entity);
+    });
+    this.app.onExecutionPhaseChange(() => {
+      this.epoch = -1;
+    });
+    this.epoch = this.app.timelineEpoch;
+  }
+
+  private actor(entity: EntityId, binding: ModelBindingData): Actor {
+    this.install();
+    this.refresh();
+    const old = this.actors.get(entity);
+    if (old && compatible(old.fixed, binding)) return old;
+    validateModelOwner(this.app, this.world, entity, binding);
+    const actor: Actor = {
+      status: "pending",
+      fixed: new ModelPose(binding.source, binding.scene),
+      layers: [],
+      intervals: new Map(),
+      available: [],
+      share: 1,
+      previousShare: 1,
+      alpha: 1,
+      controls: empty,
+      count: 0,
+      display: undefined,
+    };
+    this.actors.set(entity, actor);
+    return actor;
+  }
+
+  checkClip(entity: EntityId, clip: Clip) {
+    if (!clip.model) return false;
+    validateModelOwner(this.app, this.world, entity, clip.model);
+    return !!clip.model.rootMotion;
+  }
+
+  modelOf(machine: Machine) {
+    let model = this.machines.get(machine);
+    if (model === undefined) {
+      model = machineModel(machine, (handle) => this.library.clipOf(handle));
+      this.machines.set(machine, model);
+    }
+    return model;
+  }
+
+  checkMachine(entity: EntityId, machine: Machine) {
+    const model = this.modelOf(machine);
+    if (model) validateModelOwner(this.app, this.world, entity, model);
+    return !!model?.rootMotion;
+  }
+
+  move(
+    entity: EntityId,
+    slot: number,
+    binding: ModelBindingData,
+    length: number,
+    loop: LoopMode,
+    from: number,
+    delta: number,
+    weight: number,
+    cover: boolean,
+    previousWeight?: number,
+  ) {
+    const actor = this.actor(entity, binding);
+    if (!actor.intervals.has(slot)) {
+      const interval = actor.available.pop() ?? { length, loop, from, delta, previousWeight };
+      interval.previousWeight = previousWeight;
+      interval.from = from;
+      interval.delta = delta;
+      interval.length = length;
+      interval.loop = loop;
+      actor.intervals.set(slot, interval);
+    }
+    const policy = binding.rootMotion;
+    if (!policy || !delta || !weight || !this.world.has(entity, RootMotion3D)) return;
+    const moved = rootOf(binding).measure(length, loop, from, delta);
+    const remain = cover ? 1 - weight : 1;
+    this.world.mutate(entity, RootMotion3D, (out) => {
+      const turns = policy.yaw && (policy.x || policy.z);
+      if (policy.x || turns) out.x = remain * out.x + weight * moved.x;
+      if (policy.y) out.y = remain * out.y + weight * moved.y;
+      if (policy.z || turns) out.z = remain * out.z + weight * moved.z;
+      if (policy.yaw) out.yaw = remain * out.yaw + weight * moved.yaw;
+    });
+  }
+
+  begin(entity: EntityId) {
+    this.refresh();
+    const actor = this.actors.get(entity);
+    if (actor) actor.count = 0;
+  }
+
+  add(
+    entity: EntityId,
+    clip: Clip,
+    ticks: number,
+    weight: number,
+    mode: ModelContribution["mode"],
+    slot?: number,
+    previousWeight?: number,
+  ) {
+    const { model } = clip;
+    if (!model) return;
+    const previous = this.actors.get(entity);
+    if (previous?.count && !compatible(previous.fixed, model))
+      throw new Error(
+        `[animation] entity ${entity} cannot mix ${previous.fixed.source} with ${clip.name} from ${model.source}`,
+      );
+    const actor = this.actor(entity, model);
+    const interval = slot === undefined ? undefined : actor.intervals.get(slot);
+    const prior = previousWeight ?? interval?.previousWeight;
+    if (weight === 0 && !prior && mode === "mix") return;
+    const index = actor.count++;
+    const layer = (actor.layers[index] ??= { binding: model, phase: 0, weight, mode, interval });
+    layer.binding = model;
+    layer.phase = ticks / clip.length;
+    layer.weight = weight;
+    layer.previousWeight = prior;
+    layer.mode = mode;
+    layer.interval = interval;
+  }
+
+  finish(entity: EntityId, share: number, previousShare = share, deferControls = false) {
+    const actor = this.actors.get(entity);
+    if (!actor) return;
+    if (!actor.count) {
+      this.actors.delete(entity);
+      return;
+    }
+    actor.layers.length = actor.count;
+    actor.alpha = 1;
+    actor.share = share;
+    actor.previousShare = previousShare;
+    if (!deferControls || !this.controls) this.evaluate(entity, actor);
+  }
+
+  /** Targets may move while the playhead holds, or refer to a later actor's socket. */
+  solveControls() {
+    if (!this.controls) return;
+    this.refresh();
+    for (const [entity, actor] of this.actors)
+      if (actor.count && this.world.isActive(entity)) actor.status = "pending";
+    for (const [entity, actor] of this.actors)
+      if (actor.status === "pending" && actor.count && this.world.isActive(entity))
+        this.evaluate(entity, actor);
+  }
+
+  private evaluate(entity: EntityId, actor: Actor) {
+    actor.status = "solving";
+    if (this.controls) actor.controls = this.controls(this.world, entity);
+    actor.fixed.evaluate(actor.layers, 1, actor.controls, this.world, entity, actor.share);
+    actor.status = "ready";
+  }
+
+  sample(entity: EntityId, alpha = 1): ModelPose | undefined {
+    const { world, app } = this;
+    if (!this.library.hasModelClips || !world.isActive(entity)) return undefined;
+    this.refresh();
+    if (!this.actors.get(entity)?.count) {
+      if (
+        !world.has(entity, AnimationPlayer) &&
+        !world.has(entity, AnimationStateMachine) &&
+        !world.has(entity, AnimationOneShot) &&
+        !world.has(entity, ModelHold)
+      )
+        return undefined;
+      this.rebuild(entity);
+    }
+    const actor = this.actors.get(entity);
+    if (!actor) return undefined;
+    if (actor.status === "solving")
+      throw new Error(`[animation] entity ${entity} has a cyclic model control target`);
+    if (actor.status === "pending") this.evaluate(entity, actor);
+    if (
+      alpha === 1 ||
+      app.world !== world ||
+      app.executionPhase !== "playing" ||
+      this.epoch !== app.timelineEpoch ||
+      (!actor.intervals.size &&
+        actor.previousShare === actor.share &&
+        !actor.layers.some(
+          (layer) => layer.previousWeight !== undefined && layer.previousWeight !== layer.weight,
+        ))
+    )
+      return actor.fixed;
+    if (actor.alpha !== alpha) {
+      const display = (actor.display ??= new ModelPose(actor.fixed.source, actor.fixed.sceneData));
+      const share = actor.previousShare + (actor.share - actor.previousShare) * alpha;
+      display.evaluate(actor.layers, alpha, actor.controls, world, entity, share);
+      actor.alpha = alpha;
+    }
+    return actor.display;
+  }
+
+  /** A controller changed the playhead after movement was already consumed this step. */
+  restart(entity: EntityId, slot: number) {
+    this.actors.get(entity)?.intervals.delete(slot);
+  }
+
+  clear(entity: EntityId) {
+    this.actors.delete(entity);
+  }
+
+  socket(entity: EntityId, id: string, alpha?: number): Affine3D | undefined {
+    const pose = this.sample(entity, alpha);
+    const local = pose?.sockets.get(id);
+    if (!local) return undefined;
+    if (!this.spatial || !this.world.has(entity, Transform3D)) return { ...local };
+    const actor = this.attachment(entity, alpha);
+    if (actor === null) return undefined;
+    const transform = actor ?? this.transform(entity, alpha);
+    return affine3D.multiply(transform, transform, local);
+  }
+
+  private transform(entity: EntityId, alpha: number | undefined) {
+    return alpha === undefined
+      ? currentTransform3D(this.world, entity)
+      : sampleTransform3D(this.world, entity, alpha);
+  }
+
+  validateAttachment(item: EntityId, actor: EntityId, socket: string) {
+    if (!this.spatial || !this.world.has(item, Transform3D) || !this.world.has(actor, Transform3D))
+      throw new Error(
+        `[animation] socket attachment ${item} and actor ${actor} require Transform3D`,
+      );
+    if (!this.resolveAttachment(item, undefined, { actor, socket }))
+      throw new Error(
+        `[animation] socket attachment ${item}: actor ${actor} has no active socket "${socket}"`,
+      );
+  }
+
+  attachment(entity: EntityId, alpha?: number): Affine3D | null | undefined {
+    const { world } = this;
+    if (!world.has(entity, SocketAttachment3D)) return undefined;
+    if (!this.spatial || !world.isActive(entity) || !world.has(entity, Transform3D)) return null;
+    return this.resolveAttachment(entity, alpha);
+  }
+
+  private resolveAttachment(
+    entity: EntityId,
+    alpha?: number,
+    proposed?: { actor: EntityId; socket: string },
+  ) {
+    const { world } = this;
+    const visited = new Set<EntityId>();
+    let item = entity;
+    const result = this.transform(item, alpha);
+    while (proposed || world.has(item, SocketAttachment3D)) {
+      visited.add(item);
+      for (
+        let at = world.getTarget(item, ChildOf);
+        !isNullEntity(at);
+        at = world.getTarget(at, ChildOf)
+      ) {
+        if (world.has(at, Transform3D))
+          throw new Error(`[animation] socket attachment ${item} already has spatial parent ${at}`);
+      }
+      const { actor, socket } = proposed ?? world.get(item, SocketAttachment3D);
+      proposed = undefined;
+      if (!world.isActive(actor) || !world.has(actor, Transform3D)) return null;
+      for (let at = actor; !isNullEntity(at); at = world.getTarget(at, ChildOf)) {
+        if (visited.has(at))
+          throw new Error(`[animation] cyclic socket hierarchy ${item} → ${actor}`);
+      }
+      const local = this.sample(actor, alpha)?.sockets.get(socket);
+      if (!local) return null;
+      affine3D.multiply(result, local, result);
+      affine3D.multiply(result, this.transform(actor, alpha), result);
+      item = actor;
+    }
+    return result;
+  }
+}

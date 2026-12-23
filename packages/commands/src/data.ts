@@ -3,6 +3,7 @@ import { Schema } from "effect";
 
 import type { DataAsset } from "./assetUses";
 import type { Command } from "./command";
+import type { Draft } from "./draft";
 import type { DocumentOp } from "./ops";
 
 /** JSON as data files hold it: unlike scenes, with lists. */
@@ -13,6 +14,22 @@ export interface DataObject {
 /** A whole data file. */
 export type DataRoot = DataObject | readonly DataValue[];
 export type DataSet = ReadonlyMap<string, DataRoot>;
+
+/** Key insertion order can differ after applying a patch. Keep list order and emit identical file bytes. */
+export function serializeDataJson(data: DataRoot): string {
+  return (
+    JSON.stringify(data, (_, value: unknown) =>
+      isObject(value)
+        ? Object.fromEntries(sortedKeys(value).map((key) => [key, value[key]]))
+        : value,
+    ) + "\n"
+  );
+}
+
+export type ProjectView = Readonly<
+  Pick<Draft, "data" | "documents" | "registry" | "resolve" | "get" | "document">
+>;
+export type RemovalCheck = (final: ProjectView, historyGoal?: ProjectView) => void;
 
 /** Globally addressable content key defined by a data file (table row ID or source message key). */
 export type ContentTarget =
@@ -57,6 +74,8 @@ export interface DataKind {
   renameName?(data: DataRoot, names: string, from: string, to: string): DataRoot;
   /** For formats that name other files; see `asset.rename` and `assetUses`. */
   assets?(data: DataRoot): readonly DataAsset[];
+  /** Capture removed identifiers per step. Check their users only after the entire edit is normalized. */
+  removalCheck?(before: DataRoot, after: DataRoot | undefined): RemovalCheck | undefined;
   /** Globally addressable keys defined by this file (table row IDs, source-locale message keys). */
   definedTargets?(data: DataRoot, file: string): readonly ContentTarget[];
   /** Static references from this data file to table rows or message keys. */

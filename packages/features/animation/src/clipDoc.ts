@@ -18,6 +18,7 @@ import { easeNames, type EaseName, type PropertyPath } from "@takten/tween";
 
 import { parseTrackPath } from "./clip";
 import type { Blend } from "./data";
+import type { ModelBindingDoc } from "./modelData";
 import { DocReader, type Section } from "./reader";
 import { LOOP_MODES, type LoopMode } from "./time";
 
@@ -67,6 +68,7 @@ export interface SpriteTrackDoc {
 
 export interface EventTrackDoc<TName extends string = string, TPayload = JsonObject> {
   readonly event: TName;
+  readonly direction?: "forward" | "reverse" | "both";
   /** Whose id the event's `entity` gets. */
   readonly part?: string;
   readonly keys: Timeline<TPayload>;
@@ -156,6 +158,7 @@ export interface ClipImport {
  * edits merge. Property tracks are keyed by path: `Transform2D.x`, or `arm:Transform2D.x` for the part `arm`.
  */
 export interface ClipDoc {
+  readonly model?: ModelBindingDoc;
   /** Seconds; default: the time of the last key. At least one step. */
   readonly length?: number;
   /** Default `none`. */
@@ -352,6 +355,7 @@ function readTrack(section: Section, type: ScalarFieldType): JsonValue {
 function readEventTrack(section: Section, events: readonly AnimationEventDef[]): JsonValue {
   const { reader } = section;
   section.text("part", "");
+  section.choice("direction", ["both", "forward", "reverse"], "both");
   const name = section.text("event");
   const def = events.find((e) => e.name === name);
   if (!def) {
@@ -459,6 +463,7 @@ export function normalizeClip(
   const doc = reader.section([], raw, [
     "length",
     "loop",
+    "model",
     "fadeFrom",
     "tracks",
     "sprites",
@@ -470,6 +475,46 @@ export function normalizeClip(
     "imported",
   ]);
   if (doc.has("length")) doc.number("length", undefined, 0);
+  if (doc.has("model")) {
+    const model = reader.section(["model"], doc.source["model"], [
+      "source",
+      "scene",
+      "clip",
+      "mask",
+      "includeDescendants",
+      "rootMotion",
+    ]);
+    model.text("source");
+    model.text("clip");
+    model.text("scene", "");
+    if (model.has("mask")) {
+      const mask = model.source["mask"];
+      if (
+        !Array.isArray(mask) ||
+        !mask.length ||
+        !mask.every((id) => typeof id === "string" && id.length > 0) ||
+        new Set(mask).size !== mask.length
+      )
+        model.fail("mask", "expected a nonempty list of distinct target IDs");
+      else model.out["mask"] = mask;
+    }
+    if (model.flag("includeDescendants") && !model.has("mask"))
+      model.fail("includeDescendants", "requires a mask");
+    if (model.has("rootMotion")) {
+      const root = reader.section(["model", "rootMotion"], model.source["rootMotion"], [
+        "node",
+        "x",
+        "y",
+        "z",
+        "yaw",
+      ]);
+      root.text("node");
+      const axes = ["x", "y", "z", "yaw"].map((axis) => root.flag(axis));
+      if (!axes.includes(true)) model.fail("rootMotion", "select a translation axis or yaw");
+      model.out["rootMotion"] = root.out;
+    }
+    doc.out["model"] = model.out;
+  }
   doc.choice("loop", LOOP_MODES, "none");
   doc.map("fadeFrom", (path, _clip, seconds) => {
     if (typeof seconds === "number" && seconds >= 0) return seconds;
@@ -509,7 +554,7 @@ export function normalizeClip(
     const section = reader.trackSection(
       path,
       track,
-      ["event", "part", "keys"],
+      ["event", "part", "keys", "direction"],
       '{ "event": "Hit", "keys": { "0.2": {} } }',
     );
     return section && readEventTrack(section, schema.events ?? []);

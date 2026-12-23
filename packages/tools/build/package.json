@@ -98,6 +98,7 @@
     "@takten/tables": "workspace:*",
     "@takten/tools-host": "workspace:*",
     "@takten/transform": "workspace:*",
+    "@takten/voxel": "workspace:*",
     "@types/bun": "1.5.0",
     "effect": "4.2.0",
     "esbuild": "0.28.2",

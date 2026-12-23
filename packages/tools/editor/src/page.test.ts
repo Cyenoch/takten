@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { hashCode } from "@takten/build";
+import { createVoxel } from "@takten/voxel";
 import { findSession } from "@takten/session";
 import { ENGINE_ROOT, openWebView, type Problem } from "@takten/tools-host";
 import { Effect } from "effect";
@@ -292,14 +293,12 @@ ${FILES["src/authoring.ts"].replace('"world"', "layer")}`,
   }
 });
 
-/** The script of the page that is shown now, without its source map: megabytes that no pattern should have to walk. */
+/** The script served to the currently open page. */
 async function shownCode(link: string): Promise<string> {
   const { origin } = new URL(link);
   const [, script] = /src="(\/code\/[^"]+)"/.exec(await (await fetch(origin)).text()) ?? [];
   if (script === undefined) return "";
-  const code = await (await fetch(`${origin}${script}`)).text();
-  const map = code.lastIndexOf("//# sourceMappingURL=");
-  return map === -1 ? code : code.slice(0, map);
+  return (await fetch(`${origin}${script}`)).text();
 }
 
 /** How the code names the constant that has `text`. */
@@ -323,7 +322,7 @@ ${FILES["src/main.ts"]}`,
   };
   for (const [path, text] of Object.entries(files)) await Bun.write(join(project, path), text);
   const env = await createEditorTestHost(project);
-  const { url, stop } = await openEditor(env.host, 0);
+  const { url, token, stop } = await openEditor(env.host, 0);
   const { client, close } = await env.openSession();
   try {
     const code = await shownCode(url);
@@ -331,6 +330,29 @@ ${FILES["src/main.ts"]}`,
     expect(offered).toBe(constantOf(code, "layer-headless"));
     const [, played] = /playedLayer = (\w+)/.exec(code) ?? [];
     expect(played).toBe(constantOf(code, "layer-for-web"));
+
+    // DevTools and the editor's stack view must agree on the platform file.
+    const { origin } = new URL(url);
+    const [, script] = /\/\/# sourceMappingURL=([\w.-]+\.js)\.map\s*$/.exec(code.slice(-256)) ?? [];
+    expect(script).toBeDefined();
+    const map = await fetch(`${origin}/code/${script}.map`);
+    expect(map.headers.get("content-type")).toStartWith("application/json");
+    const { sources } = (await map.json()) as { sources: string[] };
+    expect(sources.some((file) => file.endsWith("/src/game/names.web.ts"))).toBe(true);
+    const offset = code.indexOf('"layer-for-web"');
+    const line = code.slice(0, offset).split("\n").length;
+    const column = offset - code.lastIndexOf("\n", offset);
+    const stack = await fetch(`${origin}/_editor/stack`, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ stack: `at game (${origin}/code/${script}:${line}:${column})` }),
+    });
+    expect(await stack.json()).toMatchObject({ main: { file: "src/game/names.web.ts", line: 1 } });
+
     const entity = { file: "scenes/main.scene", entity: "a" };
     await client.run("entity.create", entity);
     const sprite = (layer: string) =>
@@ -1683,7 +1705,82 @@ test("desktopBridge enables desktop WS hello, menu command push, and authenticat
   expect(unsubscribed).toBe(true);
 });
 
-test("editor page wires codeLoaders into entry bundle and exposes asset/scene subpackages only in PlayRun metadata", async () => {
+test("editor startup isolates runtime throws during plugins/editor module evaluation and reports the error", async () => {
+  const dir = join(root, "plugin-eval-throw");
+  const files = {
+    ...FILES,
+    "takten.json": `{"name":"plugin-eval-throw"}`,
+    "plugins/editor.tsx": `throw new Error("boom during plugin module eval");\nexport const editorPlugins = [];\n`,
+  };
+  for (const [path, text] of Object.entries(files)) await Bun.write(join(dir, path), text);
+  const env = await createEditorTestHost(dir);
+  const opened = await openEditor(env.host, 0);
+  try {
+    await using view = await openWebView({ width: 1280, height: 800 });
+    await view.navigate(`${opened.url}#${opened.token}`);
+    await view.evaluate(CLICK_HELPER);
+    await waitInView(view, 'window.__clickByLabel("^Problems")');
+    const diagnostic = await waitInView<string>(
+      view,
+      `[...document.querySelectorAll("[data-panel=problems] li")]
+        .find(row => row.innerText.includes("boom during plugin module eval"))?.innerText`,
+    );
+    expect(diagnostic).toContain("plugins/editor.tsx");
+  } finally {
+    await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("Play in a planar game leaves empty model drafts editable in session and on disk", async () => {
+  const dir = join(root, "planar");
+  for (const [path, text] of Object.entries({
+    ...FILES,
+    "takten.json": JSON.stringify({ name: "planar", plugins: [{ use: "@takten/media/models" }] }),
+    "assets/icon.txt": "icon",
+  }))
+    await Bun.write(join(dir, path), text);
+  const env = await createEditorTestHost(dir);
+  const opened = await openEditor(env.host, 0);
+  const { origin } = new URL(opened.url);
+  const { client, close } = await env.openSession();
+  try {
+    expect((await fetch(origin)).status).toBe(200);
+    const file = "assets/blank.voxel";
+    await client.request({
+      type: "run",
+      name: "voxel.edit",
+      input: { file, create: createVoxel() },
+    });
+    for (const source of ["session", "disk"]) {
+      if (source === "disk")
+        await client.request({
+          type: "save",
+          files: [file],
+          expectedRevision: (await client.request({ type: "snapshot" })).revision,
+        });
+      const result = await fetch(origin + "/api/content/play", {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          Authorization: `Bearer ${opened.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ source }),
+      });
+      if (!result.ok) throw new Error(await result.text());
+      const play = (await result.json()) as { assets: { path: string }[] };
+      expect(play.assets.map((item) => item.path)).toEqual(["icon.txt"]);
+      expect(client.state.data.has(file)).toBe(true);
+    }
+  } finally {
+    close();
+    await opened.stop?.();
+    await env.dispose();
+  }
+});
+
+test("editor page wires codeLoaders into Play and exposes asset/scene subpackages only in PlayRun metadata", async () => {
   const dir = join(root, "subpackages-wiring");
   const files = {
     "takten.json": JSON.stringify(
@@ -1708,11 +1805,19 @@ test("editor page wires codeLoaders into entry bundle and exposes asset/scene su
     "tsconfig.json": JSON.stringify({ extends: "./.takten/tsconfig.json" }, null, 2),
     "src/playSubpackage.ts": `export const playMarker = "loaded-play-subpackage";\n`,
     "src/main.ts": `import { createApp } from "@takten/core";
+import type { GameModule } from "@takten/build/runtime";
+import { Platform } from "@takten/platform";
 import { requireSubpackage } from "@project/subpackages";
 import { Effect } from "effect";
 export const inputs = [];
-export const getMarker = () => requireSubpackage("play").playMarker;
-export const configure = (options) => Effect.succeed(createApp(options));
+export const configure: GameModule["configure"] = (options, start) => Effect.gen(function* () {
+  if (start.scene) {
+    const platform = yield* Platform;
+    yield* platform.loadSubpackage("play");
+    Object.assign(globalThis, { playMarker: requireSubpackage("play").playMarker });
+  }
+  return createApp(options);
+});
 `,
     "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
 import { authoring as transform } from "@takten/transform/authoring";
@@ -1739,12 +1844,11 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
   };
 
   try {
-    const html = await (await fetch(origin)).text();
-    const scriptMatch = /src="(\/code\/[^"]+)"/.exec(html);
-    expect(scriptMatch).not.toBeNull();
-    const bundleText = await (await fetch(`${origin}${scriptMatch![1]}`)).text();
-    expect(bundleText).toContain("codeLoaders");
-    expect(bundleText).toContain("loaded-play-subpackage");
+    await using view = await openWebView({ width: 1280, height: 800 });
+    await view.navigate(`${opened.url}#${opened.token}`);
+    await view.evaluate(CLICK_HELPER);
+    await waitInView(view, 'window.__clickByLabel("Play")');
+    expect(await waitInView<string>(view, "window.playMarker")).toBe("loaded-play-subpackage");
 
     const state1 = (await (
       await fetch(`${origin}/api/content/state`, { headers })
@@ -2013,14 +2117,14 @@ export const registry = new ComponentRegistry({ names: { layer: ["world"] } }).u
   }
 });
 
-test("bundleScriptDigest ignores Bun module-banner path comments and inline sourcemap footers while catching code changes", async () => {
+test("bundleScriptDigest ignores Bun module paths and source map links while catching code changes", async () => {
   const baseline = await bundleScriptDigest({
     text: async () =>
       [
         "// ../tmp/engine-cli-test/proj/src/components.ts",
         'var Player = "ok";',
         "//# debugId=1111111111111111",
-        "//# sourceMappingURL=data:application/json;base64,AAAA",
+        "//# sourceMappingURL=main-aaaa.js.map",
       ].join("\n"),
   });
   const pathVariants = await bundleScriptDigest({
@@ -2029,7 +2133,7 @@ test("bundleScriptDigest ignores Bun module-banner path comments and inline sour
         "// /tmp/engine-cli-test/proj/src/components.ts",
         'var Player = "ok";',
         "//# debugId=2222222222222222",
-        "//# sourceMappingURL=data:application/json;base64,BBBB",
+        "//# sourceMappingURL=main-bbbb.js.map",
       ].join("\n"),
   });
   const codeChanged = await bundleScriptDigest({
@@ -2038,7 +2142,7 @@ test("bundleScriptDigest ignores Bun module-banner path comments and inline sour
         "// /tmp/engine-cli-test/proj/src/components.ts",
         'var Player = "changed";',
         "//# debugId=2222222222222222",
-        "//# sourceMappingURL=data:application/json;base64,BBBB",
+        "//# sourceMappingURL=main-bbbb.js.map",
       ].join("\n"),
   });
   expect(pathVariants).toBe(baseline);

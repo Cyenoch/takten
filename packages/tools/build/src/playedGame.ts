@@ -256,6 +256,12 @@ export class PlayedGame {
     return this.call("pick", args);
   }
 
+  motionLayers(
+    ...args: Parameters<PlayCalls["motionLayers"]>
+  ): Promise<ReturnType<PlayCalls["motionLayers"]>> {
+    return this.call("motionLayers", args);
+  }
+
   physics3d(
     ...args: Parameters<PlayCalls["physics3d"]>
   ): Promise<ReturnType<PlayCalls["physics3d"]>> {

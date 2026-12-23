@@ -53,6 +53,7 @@ function load(
   scene?: SceneSelection,
   inputScript?: string,
   replayAuthoring?: string,
+  modelLayers = false,
 ): Effect.Effect<{ readonly game: HeadlessGame; readonly readFile: ReadFile }, unknown> {
   return Effect.gen(function* () {
     const {
@@ -82,6 +83,7 @@ function load(
       replayAuthoring,
       inputScript: script?.absPath,
       geometry3D: documents.geometry3D,
+      modelLayers,
     };
     const bundle = yield* Effect.tryPromise({
       try: () =>
@@ -214,6 +216,7 @@ export const openReplay = Effect.fn("Build.openReplay")(function* (
   const authoring = bundle && hasReproEdits(bundle) ? editorAuthoringSource(project) : undefined;
   const webOverrides = hasWebPlatformOverrides(project);
   const loaded = yield* Effect.cached(load(host, scene, undefined, authoring));
+  const withModelLayers = yield* Effect.cached(load(host, scene, undefined, authoring, true));
   const play = (inspection?: InspectionRequest): Effect.Effect<PlaybackResult, unknown> =>
     Effect.gen(function* () {
       if (target && !web && target !== "headless")
@@ -221,7 +224,9 @@ export const openReplay = Effect.fn("Build.openReplay")(function* (
           `[replay:SETUP_MISMATCH] platformTarget ${target} requires a matching playback host`,
         );
       if (webOverrides && web) return yield* replayWeb(host, bytes, scene, authoring, inspection);
-      const { game, readFile } = yield* loaded;
+      const { game, readFile } = yield* inspection?.query.op === "motion.layers"
+        ? withModelLayers
+        : loaded;
       const result = yield* Effect.callback<PlaybackResult, unknown>((resume, signal) => {
         const done = game
           .replay({ bytes, readFile, signal, ...(inspection && { inspection }) })

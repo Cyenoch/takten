@@ -154,7 +154,7 @@ function receiptOf(
     }
     if (path.startsWith(assets)) media.push(item);
     if (
-      /\.(?:scene|prefab|messages|csv|json)$/.test(path) &&
+      /\.(?:scene|prefab|messages|csv|json|voxel)$/.test(path) &&
       path !== "takten.json" &&
       path !== "package.json" &&
       !path.endsWith("tsconfig.json")

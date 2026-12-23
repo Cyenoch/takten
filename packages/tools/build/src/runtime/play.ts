@@ -14,7 +14,8 @@ import { capturedCameras, type DisplayedFrame } from "./capturedCameras";
 import type { GameModule, StartOptions } from "./createGameApp";
 import { openRun } from "./gameRun";
 import { inspectPhysics3d } from "./inspectPhysics3d";
-import type { PhysicsInspectionQuery } from "./inspectionQuery";
+import { motionLayers } from "./inspectModelLayers";
+import type { MotionLayersQuery, PhysicsInspectionQuery } from "./inspectionQuery";
 import { loadFiles } from "./loadFiles";
 import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
 import type { RunHashes } from "./runHashes";
@@ -99,6 +100,16 @@ const UiApiService = Context.Service<UiApiShape>("@takten/ui/UiApi");
 
 /** What the tools call in the page, by name. */
 export interface PlayCalls {
+  motionLayers(
+    query: MotionLayersQuery,
+    offset: number,
+    limit: number,
+  ): ReturnType<typeof motionLayers> & {
+    step: number;
+    hash: number;
+    restoreCount: number;
+    world: string;
+  };
   physics3d(
     query: PhysicsInspectionQuery,
     offset: number,
@@ -370,6 +381,15 @@ export const play = Effect.fn("Dev.play")(function* (
       opened.goTo(step);
       return state();
     },
+    motionLayers(query, offset, limit) {
+      return {
+        ...motionLayers(app, start.modelLayers, query, offset, limit),
+        step: app.stepIndex,
+        hash: app.world.stateHash(),
+        restoreCount: app.world.restoreCount,
+        world: (worldId ??= crypto.randomUUID()),
+      };
+    },
     physics3d(query, offset, limit) {
       return {
         ...inspectPhysics3d(app, query, offset, limit),
@@ -521,7 +541,9 @@ export const play = Effect.fn("Dev.play")(function* (
       answer = { value: await method(...args) };
     } catch (error) {
       // Our own refusals are not about code.
-      const refused = error instanceof Error && error.message.startsWith("[run]");
+      const refused =
+        error instanceof Error &&
+        (error.message.startsWith("[run]") || error.message.startsWith("[motion.inspect]"));
       answer = { error: refused ? error.message : describe(error) };
     }
     return JSON.stringify(answer);

@@ -99,6 +99,14 @@ export const physicsInspectionQuery = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("overlap"), ...volume, filter }),
 ]);
 export type PhysicsInspectionQuery = typeof physicsInspectionQuery.Type;
+const motionLayersQuery = Schema.Struct({
+  model: name,
+  clip: Schema.optionalKey(name),
+  layer: Schema.optionalKey(name),
+  ids: Schema.optionalKey(Schema.Array(name).check(Schema.isMaxLength(inspectionLimits.rows))),
+  fields: Schema.optionalKey(Schema.Array(name).check(Schema.isMaxLength(inspectionLimits.fields))),
+});
+export type MotionLayersQuery = typeof motionLayersQuery.Type;
 const reference = Schema.Struct({
   step,
   hash: step,
@@ -108,7 +116,15 @@ const reference = Schema.Struct({
   ),
 });
 
+export const motionLayersInspection = Schema.Struct({
+  op: Schema.Literal("motion.layers"),
+  step,
+  query: motionLayersQuery,
+  ...inspectionPageFields,
+});
+
 export const inspectionQuery = Schema.Union([
+  motionLayersInspection,
   Schema.Struct({
     op: Schema.Literal("physics3d.inspect"),
     step,
@@ -176,6 +192,7 @@ export interface PlaybackResult extends ReplayResult {
     readonly rows?: readonly object[];
     readonly nextOffset?: number;
     readonly physics?: { readonly stepIndex: number; readonly total: number };
+    readonly motion?: { readonly total: number; readonly worlds: readonly string[] };
     readonly state?: object | null;
     readonly before?: object | null;
     readonly after?: object | null;

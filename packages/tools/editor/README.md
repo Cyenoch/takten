@@ -265,11 +265,25 @@ editor.viewportHandles(
 
 ### Spatial editing
 
-Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB files, add `@takten/media/models` to the project plugins. See `examples/spatial`.
+Register `graphics3D()` before the renderer and include the authoring definitions from `@takten/transform/authoring`, `@takten/camera/authoring` and `@takten/graphics3d/authoring`. For GLB and voxel models, add `@takten/media/models` to the project plugins. See `examples/spatial`.
 
 - Choose **3D** or **2D** in the viewport. Drag to orbit, right-drag to pan and scroll to dolly. Press **F** to frame the selection or **Shift+F** to frame everything. Switch between perspective and orthographic projection. Select an active game camera and toggle the camera button to preview its view and return to the inspection pose.
 - Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
-- Drag a GLB from Assets onto the XZ plane at Y = 0. Drops outside the camera's clip range or beyond the horizon create nothing. Open the GLB to choose a scene, scrub two clips and blend their poses without starting the game. The Inspector offers clips and material slots for the selected model scene. Set the environment image on the camera's Environment 3D component.
+- Drag a GLB or voxel model from Assets onto the XZ plane at Y = 0. Drops outside the camera's clip range or beyond the horizon create nothing. Open the GLB to choose a scene, scrub two clips and blend their poses without starting the game. The Inspector offers clips and material slots for the selected model scene. Set the environment image on the camera's Environment 3D component.
+
+#### Paint and deliver a voxel model
+
+Open `assets/head.voxel` in [Foxfire](../../../examples/spatial/README.md#edit-one-eye). Select the part to edit and a palette swatch. Drag to draw, Alt-drag to orbit, right-drag to pan and scroll to zoom. On an empty grid, choose a plane and layer for the first stroke. Use a slice to reach a covered cell. Select a color role to change every use, or remap only the selected cells. The [voxel recipes](../voxel/README.md#edit-recipes) cover repeated parts, stamps, extrusion and protected regions.
+
+Choose **Delivery** to compare the drawing with the mesh, inspect changed cells and check triangles, geometry and texture bytes. The default exact profile preserves every cell. For a fitted copy, set a ceiling and review the differences before export. A failed fit leaves the drawing available for edits. Save the model and drag it from Assets into the scene.
+
+#### Key a model action
+
+Choose **Animate** from a model or its placement. A selected voxel part leads to its joint. Use **Rig** to set pivots, assign parts and add sockets. For imported characters, use **Copy take** to start from a supplied action. Author smooth skin weights in a DCC tool such as Blender before importing the GLB.
+
+Select a joint, move the playhead and adjust a local transform under **Pose**. **Key** writes that channel. **Auto Key** records subsequent changes. Drag selected keys together or use **Curve** to inspect interpolation. Compare neighboring poses with **Ghosts** and check the trajectory with **Path**. Save, reopen the take and scrub it to check the result. If the imported skeleton changes, inspect the target mapping before **Confirm remap**.
+
+**Game** links a take to a game clip or state machine and previews its parameters. The [owl and fox](../../../examples/spatial/README.md#animate-the-owl-and-fox) show how a socket follows the head, how a transition responds to movement and how to sample a head turn from the CLI. The [runtime guide](../../features/animation/README.md#game-clips-for-3d-models) describes masks, cues, root movement and fixed-step playback.
 
 #### 3D physics
 

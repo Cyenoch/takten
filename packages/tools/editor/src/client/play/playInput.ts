@@ -22,6 +22,7 @@ const decodeInput = Schema.decodeUnknownSync(
     source: Schema.Literals(["session", "disk"]),
     revision: Schema.NonEmptyString,
     snapshot: EditorContentSnapshotSchema,
+    animations: Schema.Record(Schema.String, Schema.String),
     documents: Schema.Record(Schema.String, Schema.Unknown),
     data: Schema.Record(Schema.String, dataRoot),
     modified: Schema.Array(Schema.String),
@@ -77,7 +78,7 @@ export async function playInput(
     documents,
     data,
     assetUrls,
-    assets: input.assets.map(({ path }) => path),
+    assets: [...input.assets.map(({ path }) => path), ...Object.keys(input.animations)],
     status: { ...current.status, unsaved: input.modified, conflicts: [] },
   };
 }

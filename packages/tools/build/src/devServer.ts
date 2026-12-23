@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { logger } from "@takten/log";
+import { documentKind } from "@takten/scene";
 import {
   acquireWatchFolder,
   allServicesConfigHash,
@@ -46,10 +47,10 @@ import { ChildProcessSpawner } from "effect/process";
 
 import { AssetsServiceKey } from "./assets";
 import { assertEngineCurrent, EngineRestartRequired } from "./authoring";
-import { buildDevPage, type DevBuild } from "./devPage";
+import { prepareDevPage, type DevBuild } from "./devPage";
 import { bundleIncrementalUiModules, type DevUiHmrPlan } from "./hmrUi";
 import { runCancellablePromise } from "./output";
-import { isAdminOnlyPath } from "./projectFiles";
+import { isAdminOnlyPath, isAnimationAsset } from "./projectFiles";
 import { RESUME, type HotSystemModuleChange, type HotUiModuleChange } from "./runtime/hotReload";
 import { resolveDevServerServices, type DevServerServices } from "./services";
 import { bundleIncrementalSystemModules, type DevSystemHmrPlan } from "./systemHmr";
@@ -319,7 +320,7 @@ function registerGameRoutes(
     const runPromise = Effect.runPromiseWith(ambient);
     const watchers = yield* FiberSet.make<void, unknown>();
 
-    let current: Promise<DevBuild> | undefined;
+    let current: { page: Promise<DevBuild>; inputs: Set<string> } | undefined;
     let restartRequired: EngineRestartRequired | undefined;
     let reported: string | undefined;
     /** Once: if what is printed goes into a file of the project, each time would be a change that builds again. */
@@ -358,7 +359,8 @@ function registerGameRoutes(
     let refreshGate = Deferred.makeUnsafe<void, unknown>();
     Deferred.doneUnsafe(refreshGate, Exit.void);
     /** Kept while a broken build is on screen, so requests of the page being replaced still work. */
-    let served: DevBuild["code"] = new Map();
+    let served: DevBuild | undefined;
+    // An in-flight request from the page being replaced must get its own module.
     let previousWasm = new Map<string, Blob>();
     let engineInputs: DevBuild["inputs"] = [];
     const clients = new Set<ReadableStreamDefaultController<string>>();
@@ -438,36 +440,56 @@ function registerGameRoutes(
         }
       });
 
-    let startedBuilds = 0;
-    /** Number of the build that `served`, `pictures` and `readAt` are of. */
-    let servedBuild = 0;
-    const buildGameEffect = (): Effect.Effect<DevBuild, unknown> =>
+    // Delayed notifications from the importer's own writes belong to this build.
+    const included = ({ root }: Project, paths: ChangedPaths, cutoff: number) =>
+      [...paths].every((path) => {
+        // The time at which it got its name counts too, unlike in `mtimeMs`.
+        const stats =
+          path === "" ? undefined : statSync(join(root, path), { throwIfNoEntry: false });
+        return stats !== undefined && stats.ctimeMs < cutoff;
+      });
+
+    const buildGameEffect = (inputs: ChangedPaths): Effect.Effect<DevBuild, unknown> =>
       Effect.gen(function* () {
-        const number = ++startedBuilds;
         const builtVersion = pageVersion();
         yield* Deferred.await(refreshGate);
-        const build = yield* buildDevPage(services, devClient(builtVersion), scene, {
-          hotUi: true,
-          hotSystems: true,
-        });
-        // A later one was faster.
-        if (number < servedBuild) return build;
-        servedBuild = number;
-        reported = undefined;
-        readAt = services.build.importedAt;
+        const { page: build, publish } = yield* prepareDevPage(
+          services,
+          devClient(builtVersion),
+          scene,
+          {
+            hotUi: true,
+            hotSystems: true,
+          },
+        );
         const project = yield* services.project.current;
+        const nextPictures = new Set(services.assets.kinds(project).get("texture"));
         yield* watchOutside(project, build.modules);
         if (restartRequired) return yield* Effect.fail(restartRequired);
-        // Requests from the page being replaced still need their original WASM.
-        previousWasm = new Map([...served].filter(([name]) => name.endsWith(".wasm")));
-        served = build.code;
+        // A plugin refresh advances the page version only after its layer settles.
+        if (
+          !Deferred.isDoneUnsafe(refreshGate) ||
+          builtVersion !== pageVersion() ||
+          !included(project, inputs, services.build.importedAt) ||
+          !publish()
+        ) {
+          // Only serve HTML whose code and model resources are available together.
+          if (served) return served;
+          return yield* Effect.fail(new Error("[dev] Initial page superseded before publication"));
+        }
+        reported = undefined;
+        readAt = services.build.importedAt;
+        previousWasm = new Map(
+          [...(served?.code ?? [])].filter(([name]) => name.endsWith(".wasm")),
+        );
+        served = build;
         engineInputs = build.inputs;
         currentHmr = build.hmr;
         currentSystemHmr = build.systemHmr;
         for (const warning of build.warnings) {
           logger("build").warn("{warning}", { warning: formatProblem(warning), problem: warning });
         }
-        pictures = new Set(services.assets.kinds(project).get("texture"));
+        pictures = nextPictures;
         return build;
       });
 
@@ -492,18 +514,11 @@ function registerGameRoutes(
     const isBuilt = async (project: Project, paths: ChangedPaths): Promise<boolean> => {
       const build = current;
       if (!build) return false;
-      const worked = await build.then(
+      const worked = await build.page.then(
         () => true,
         () => false,
       );
-      if (!worked || build !== current) return false;
-      const { root } = project;
-      return [...paths].every((path) => {
-        // The time at which it got its name counts too, unlike in `mtimeMs`.
-        const stats =
-          path === "" ? undefined : statSync(join(root, path), { throwIfNoEntry: false });
-        return stats !== undefined && stats.ctimeMs < readAt;
-      });
+      return worked && build === current && included(project, paths, readAt);
     };
 
     const refreshBatchEffect = (
@@ -512,6 +527,14 @@ function registerGameRoutes(
       Result.Result<{ readonly paths: ChangedPaths; readonly seenReload: number }, void>
     > =>
       Effect.gen(function* () {
+        // isBuilt waits for the page. Record inputs here so an obsolete page cannot publish meanwhile.
+        if (current) {
+          for (const path of paths) {
+            if (isAnimationAsset(path) || path.endsWith(".motion3d.json") || documentKind(path)) {
+              current.inputs.add(path);
+            }
+          }
+        }
         const gate = yield* Deferred.make<void, unknown>();
         refreshGate = gate;
         const refreshExit = yield* Effect.exit(services.project.refresh(paths)).pipe(
@@ -694,6 +717,9 @@ function registerGameRoutes(
                 ]),
               catch: (error) => error,
             });
+            // The first page checks its own inputs before publication. A same-content
+            // engine notification has no open page or diagnostic to refresh yet.
+            if (!served && !restartRequired && reported === undefined) return;
             if (restartRequired) {
               restartRequired = undefined;
               onEngineChange?.(undefined);
@@ -718,8 +744,11 @@ function registerGameRoutes(
         const builtVersion = pageVersion();
         try {
           if (restartRequired) throw restartRequired;
-          current ??= runPromise(buildGameEffect());
-          const build = await current;
+          if (!current) {
+            const inputs = new Set<string>();
+            current = { page: runPromise(buildGameEffect(inputs)), inputs };
+          }
+          const build = await current.page;
           if (restartRequired) throw restartRequired;
           return new Response(build.html, { headers });
         } catch (error) {
@@ -735,7 +764,7 @@ function registerGameRoutes(
     yield* services.server.route(
       "/code/*",
       (_request, name) => {
-        const file = served.get(name) ?? previousWasm.get(name) ?? hmrBlobs.get(name);
+        const file = served?.code.get(name) ?? previousWasm.get(name) ?? hmrBlobs.get(name);
         if (!file) return new Response(`Not found: ${name}`, { status: 404 });
         return new Response(file, { headers: NO_STORE });
       },

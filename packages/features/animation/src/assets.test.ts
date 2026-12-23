@@ -22,6 +22,7 @@ function assetsIn(suffix: string, raw: object): string[] {
 test("clips, state machines and skin sets list the files they name, and no names of other things", () => {
   const clip = {
     length: 1,
+    model: { source: "hero.glb", scene: "Stage", clip: "Walk", mask: ["hip"] },
     fadeFrom: { "run.clip.json": 0.2 },
     tracks: {
       "Sprite.texture": { keys: { 0: "a.png", 0.5: { value: "b.png" } } },
@@ -37,6 +38,7 @@ test("clips, state machines and skin sets list the files they name, and no names
     "b.png",
     "dust.particle.json",
     "flap.clip.json",
+    "hero.glb",
     "run.clip.json",
     "step.wav",
     "stone.wav",

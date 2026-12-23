@@ -47,7 +47,6 @@ const openSchema = Schema.Union([
 type OpenBody = Schema.Schema.Type<typeof openSchema>;
 
 const POSITION = /\/code\/([\w.-]+\.js)(?:\?[^:#\s)]*)?(?:#[^:\s)]*)?:(\d+):(\d+)/;
-const MAP = "sourceMappingURL=data:application/json;base64,";
 
 const inside = (root: string, file: string): string | null => {
   const path = relative(root, file);
@@ -84,7 +83,7 @@ function resolveContainedFile(candidate: string, roots: readonly string[]): stri
 export interface SourceRoutes {
   readonly origin: string;
   readonly token: string;
-  /** A script of the page, by name. */
+  /** Published code and its source maps, by file name. */
   readonly code: (name: string) => Blob | undefined;
 }
 
@@ -104,23 +103,20 @@ export const mountSourceRoutes = ({
     const services = yield* Effect.context<never>();
     const runPromise = Effect.runPromiseWith(services);
     const currentRoot = async () => (await runPromise(projectService.current)).root;
-    const maps = new WeakMap<Blob, Promise<SourceMap | null>>();
-    const read = async (script: Blob) => {
-      const text = await script.text();
-      const at = text.lastIndexOf(MAP);
-      if (at < 0) return null;
-      return new SourceMap(
-        JSON.parse(Buffer.from(text.slice(at + MAP.length).trim(), "base64").toString()),
-      );
-    };
+    const maps = new WeakMap<Blob, Promise<SourceMap>>();
+    const read = async (file: Blob) => new SourceMap(JSON.parse(await file.text()));
     /** Null for code without a source, e.g. what the bundler adds. */
     const locate = async (position: string) => {
-      const [, name = "", line, column] = POSITION.exec(position) ?? [];
-      const script = code(name);
-      if (!script) return null;
-      let map = maps.get(script);
-      if (!map) maps.set(script, (map = read(script)));
-      const found = (await map)?.findEntry(Number(line) - 1, Number(column) - 1);
+      const [, name, line, column] = POSITION.exec(position) ?? [];
+      if (!name) return null;
+      const file = code(`${name}.map`);
+      if (!file) return null;
+      let map = maps.get(file);
+      if (!map) {
+        map = read(file);
+        maps.set(file, map);
+      }
+      const found = (await map).findEntry(Number(line) - 1, Number(column) - 1);
       if (!found || !("originalSource" in found)) return null;
       return {
         path: resolve(found.originalSource),

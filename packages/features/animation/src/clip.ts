@@ -9,6 +9,8 @@ import type { TweenOutput } from "@takten/tween";
 import type { AnimationEventDef, KeyDoc, SoundTrackDoc, SpriteTrackDoc, Timeline } from "./clipDoc";
 import { Curve, unwrapAngles, wrapKeys, type CurveKey } from "./curve";
 import type { Blend, ClipData, TrackData } from "./data";
+import type { ModelBindingData } from "./modelData";
+import { validateModelBinding } from "./modelValidation";
 import { partId } from "./parts";
 import type { Axis } from "./rootMotion";
 import { TICKS_PER_STEP, toFadeSteps, toTicks, type LoopMode } from "./time";
@@ -55,6 +57,7 @@ export interface Track {
 export type Cue = { readonly time: number; readonly part: number } & (
   | {
       readonly kind: "event";
+      readonly direction?: "forward" | "reverse" | "both";
       readonly event: AnimationEventDef;
       readonly payload: Readonly<Record<string, unknown>>;
     }
@@ -77,6 +80,7 @@ export type Cue = { readonly time: number; readonly part: number } & (
 
 /** A clip ready to play. Immutable, so it needs no place in the Arena. */
 export interface Clip {
+  readonly model?: ModelBindingData;
   readonly name: string;
   /** Ticks. */
   readonly length: number;
@@ -177,7 +181,7 @@ export function loadClip(name: string, doc: ClipData, context: ClipContext): Cli
   }));
 
   const cues: Cue[] = [];
-  for (const [id, { part, event, keys }] of entries(doc.events)) {
+  for (const [id, { part, event, keys, direction }] of entries(doc.events)) {
     const def = context.events.find((e) => e.name === event);
     if (!def) {
       throw new Error(
@@ -185,7 +189,14 @@ export function loadClip(name: string, doc: ClipData, context: ClipContext): Cli
       );
     }
     for (const { time, value } of timeline(id, keys)) {
-      cues.push({ kind: "event", time, part: partId(part ?? ""), event: def, payload: value });
+      cues.push({
+        kind: "event",
+        ...(direction && { direction }),
+        time,
+        part: partId(part ?? ""),
+        event: def,
+        payload: value,
+      });
     }
   }
   for (const [id, { part, keys }] of entries(doc.markers)) {
@@ -229,7 +240,16 @@ export function loadClip(name: string, doc: ClipData, context: ClipContext): Cli
     ...[...property, ...sprites].map(({ keys }) => keys.at(-1)?.time ?? 0),
     cues.at(-1)?.time ?? 0,
   );
-  const length = Math.max(TICKS_PER_STEP, doc.length === undefined ? lastKey : ticks(doc.length));
+  const duration = doc.length ?? doc.model?.take?.duration;
+  const requested = duration === undefined ? lastKey : ticks(duration);
+  const length = doc.model ? requested : Math.max(TICKS_PER_STEP, requested);
+  if (doc.model) {
+    const fail = (field: string, reason: string): never => {
+      throw new Error(`[animation] ${name} model.${field} (${doc.model?.source}): ${reason}`);
+    };
+    validateModelBinding(doc.model, fail);
+    if (length === 0) fail("clip", "duration rounds to zero ticks");
+  }
   if (lastKey > length) throw new Error(`[animation] ${name}: there are keys after its end`);
   const loop = doc.loop ?? "none";
 
@@ -253,7 +273,7 @@ export function loadClip(name: string, doc: ClipData, context: ClipContext): Cli
   const fadeFrom = new Map(
     entries(doc.fadeFrom).map(([from, seconds]) => [from, toFadeSteps(seconds, stepDt)]),
   );
-  return { name, length, loop, tracks, cues, fadeFrom };
+  return { name, length, loop, tracks, cues, fadeFrom, ...(doc.model && { model: doc.model }) };
 }
 
 /** A value as the field stores it. */
@@ -327,7 +347,7 @@ function compileSprites(
   id: string,
   track: SpriteTrackDoc,
   keys: readonly { readonly time: number; readonly value: SpriteTrackDoc["keys"][number] }[],
-  { assets, channel, stepDt }: ClipContext,
+  { assets, channel, stepDt, resolveAsset }: ClipContext,
 ): Track {
   const path = { part: track.part ?? "", component: Sprite.name, field: "texture" };
   return new SpriteTrack(
@@ -340,7 +360,7 @@ function compileSprites(
       }
       return {
         time,
-        frames: assets.frames(assets.sequence(sequence)) as readonly number[],
+        frames: assets.frames(resolveAsset("sequence", sequence)) as readonly number[],
         fps,
         loop,
       };

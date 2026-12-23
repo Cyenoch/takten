@@ -28,6 +28,8 @@ export interface Place {
   /** In the world. By default the middle of the view, or where `parent` is. */
   readonly at?: Vec2;
   readonly spatialAt?: Vec3;
+  /** When the asset has been verified, guard the edit against intervening changes. */
+  readonly expectedRevision?: string;
   /** As commands take it. By default the root of a prefab, and nothing in a scene. */
   readonly parent?: string;
   /** When set, cancels placement if the open document changed before commands are dispatched. */
@@ -151,7 +153,8 @@ export async function createEntities(
       },
     };
   });
-  if (!(await editor.runAll("entity.create", commands))) return;
+  const created = await editor.runAll("entity.create", commands, place.expectedRevision);
+  if (!created) return;
   const now = editor.document;
   if (now.kind !== "ok") return;
   editor.select([...ids].map((id) => now.resolved.instances.get(id) ?? id));

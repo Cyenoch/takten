@@ -30,6 +30,10 @@
       "types": "./src/import/index.ts",
       "default": "./src/import/index.ts"
     },
+    "./motion": {
+      "types": "./src/motion/index.ts",
+      "default": "./src/motion/index.ts"
+    },
     "./physics": {
       "types": "./src/physics.ts",
       "default": "./src/physics.ts"
@@ -41,6 +45,7 @@
     "@takten/audio": "workspace:*",
     "@takten/commands": "workspace:*",
     "@takten/core": "workspace:*",
+    "@takten/graphics3d": "workspace:*",
     "@takten/log": "workspace:*",
     "@takten/math": "workspace:*",
     "@takten/particles": "workspace:*",
@@ -55,6 +60,9 @@
   },
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
-    "@takten/physics2d-box2d": "workspace:*"
+    "@takten/physics2d-box2d": "workspace:*",
+    "@takten/physics3d": "workspace:*",
+    "@takten/physics3d-rapier": "workspace:*",
+    "@takten/platform": "workspace:*"
   }
 }

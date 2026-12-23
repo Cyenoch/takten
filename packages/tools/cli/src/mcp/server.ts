@@ -45,6 +45,8 @@ export type McpListResult =
 
 export interface McpTool {
   readonly name: string;
+  readonly cancellable?: boolean;
+  readonly diagnostic?: (error: unknown) => string;
   readonly description: string;
   /** Checks what a call brings, before `run` gets it. */
   readonly input: Schema.Decoder<unknown>;
@@ -110,8 +112,9 @@ function toContentBlocks(blocks: readonly Content[]): McpSchema.ContentBlock[] {
   );
 }
 
-function failedToolResult(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
+function failedToolResult(error: unknown, tool: McpTool) {
+  const message =
+    tool.diagnostic?.(error) ?? (error instanceof Error ? error.message : String(error));
   const cause = error instanceof Error && error.cause instanceof RequestError ? error.cause : error;
   return new McpSchema.CallToolResult({
     content: [McpSchema.TextContent.make({ text: message })],
@@ -194,7 +197,7 @@ export function serveMcpEffect(
             errors: "all",
             onExcessProperty: "error",
           });
-          if (Result.isFailure(decoded)) return failedToolResult(decoded.failure.message);
+          if (Result.isFailure(decoded)) return failedToolResult(decoded.failure, tool);
           const work = Effect.suspend(() => toEffect(tool.run(decoded.success)));
           const isolated = [
             "explain",
@@ -208,8 +211,10 @@ export function serveMcpEffect(
             "replay_open",
             "replay_query",
           ].includes(name);
-          const executed = yield* Effect.result(isolated ? restore(work) : work);
-          if (Result.isFailure(executed)) return failedToolResult(executed.failure);
+          const executed = yield* Effect.result(
+            isolated || tool.cancellable ? restore(work) : work,
+          );
+          if (Result.isFailure(executed)) return failedToolResult(executed.failure, tool);
           const first = executed.success.find(
             (part) => part.type === "text" && part.structuredContent !== undefined,
           );

@@ -41,7 +41,7 @@ export const configure = Effect.fn("Foxfire.configure")(function* (
     .use(spritePlugin)
     .use(cameraPlugin)
     .use(hunt);
-  const graphics = renderer(builder, mode);
+  const graphics = renderer(builder, mode, platform);
   builder
     .use(headless ? headlessRender({ platform, layers }) : graphics)
     .use(textPlugin(headless ? {} : { platform }))

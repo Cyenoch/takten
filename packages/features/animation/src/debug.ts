@@ -1,11 +1,13 @@
 import { isNullEntity, Read, type EntityId, type World } from "@takten/ecs";
 import { Assets } from "@takten/assets";
 import type { App } from "@takten/core";
-import { mat2d, v2 } from "@takten/math";
-import type { DebugDraw, DebugLayer, DebugRow } from "@takten/render";
+import { Model3D, ModelAnimation3D, sampleModelAnimation3D } from "@takten/graphics3d";
+import { mat2d, v2, type Affine3D } from "@takten/math";
+import { Render, type DebugDraw, type DebugLayer, type DebugRow } from "@takten/render";
 import { ChildOf, GlobalTransform2D } from "@takten/transform";
 
 import { AnimatorContract } from "./api";
+import type { Clip } from "./clip";
 import {
   AnimationOneShot,
   AnimationPlayer,
@@ -14,9 +16,11 @@ import {
 } from "./components";
 import { IkChain2D } from "./ik";
 import { JiggleBone2D } from "./jiggle";
-import { layerWeights } from "./layers";
+import { captureShare, layerWeights } from "./layers";
 import { Animations } from "./library";
-import { Leaves, loopModeOf, MIXED_LENGTH, type State } from "./machine";
+import { Leaves, lengthOfMotion, loopModeOfState, type State } from "./machine";
+import { ModelHold, SocketAttachment3D } from "./modelPlayback";
+import { RootMotion3D, type ModelDisplacement } from "./modelRoot";
 import { oneShotCount } from "./oneShots";
 import { isPhysical } from "./physicalBone";
 import { Bone2D } from "./skeleton";
@@ -27,6 +31,32 @@ export interface ClipReport {
   /** Share of it in the pose, 0 to 1. Additive clips are not part of the sum. */
   readonly weight: number;
   readonly additive: boolean;
+  readonly model?: {
+    readonly source: string;
+    readonly scene: string;
+    readonly clip: string;
+    readonly time: number;
+    readonly duration: number;
+    readonly mask?: readonly string[];
+  };
+}
+
+function modelClip(clip: Clip, ticks: number): Pick<ClipReport, "model"> {
+  if (!clip.model) return {};
+  const { source, scene, take, mask } = clip.model;
+  const selected = mask && new Set(mask);
+  return {
+    model: {
+      source,
+      scene: scene.name,
+      clip: take.name,
+      time: (ticks / clip.length) * take.duration,
+      duration: take.duration,
+      ...(selected && {
+        mask: scene.nodes.filter((node) => selected.has(node.index)).map((node) => node.id),
+      }),
+    },
+  };
 }
 
 export interface LayerReport {
@@ -46,6 +76,19 @@ export interface OneShotReport extends ClipReport {
 }
 
 export interface AnimationReport {
+  /** Raw playback tick of the newest active layer, before ping-pong reflection. */
+  readonly tick?: number;
+  /** Dominant clip of the newest layer and any independently playing one-shots. */
+  readonly eventOwners: readonly string[];
+  /** Eligible source edges in priority order. Inspecting a machine never invokes game predicates. */
+  readonly nextTransitions: readonly string[];
+  readonly model?: {
+    readonly source: string;
+    readonly scene: string;
+    readonly sampledChannels: number;
+    readonly sockets: Readonly<Record<string, Readonly<Affine3D>>>;
+    readonly rootMotion?: ModelDisplacement;
+  };
   /** "" for an `AnimationPlayer`, and without a machine. */
   readonly machine: string;
   readonly playing: boolean;
@@ -66,7 +109,15 @@ export interface AnimationReport {
  * steps. Not for game logic: it allocates.
  */
 export function inspectAnimation(app: App, e: EntityId): AnimationReport | undefined {
-  const { world } = app;
+  return inspectPlayback(app, app.world, e, true);
+}
+
+function inspectPlayback(
+  app: App,
+  world: World,
+  e: EntityId,
+  includePose: boolean,
+): AnimationReport | undefined {
   const library = app.get(Animations);
   const clipOf = (handle: number) => library.clipOf(handle);
   const seconds = (ticks: number) => (ticks / TICKS_PER_STEP) * app.stepDt;
@@ -74,19 +125,43 @@ export function inspectAnimation(app: App, e: EntityId): AnimationReport | undef
   const layersOf = (l: LayerView, report: (i: number, weight: number) => LayerReport) =>
     layerWeights(l, []).map((weight, i) => report(i, weight));
 
+  const eventOwners: string[] = [];
+  const nextTransitions: string[] = [];
+  const animators = app.get(AnimatorContract);
+  const animator = world === app.world ? animators.simulation : animators.presentation;
+  if (!animator) return;
+  const pose = includePose && library.hasModelClips ? animator.models.sample(e) : undefined;
+  const details = {
+    eventOwners,
+    nextTransitions,
+    ...(pose && {
+      model: {
+        source: pose.source,
+        scene: pose.scene,
+        sampledChannels: pose.sampledChannels,
+        sockets: Object.fromEntries(
+          Array.from(pose.sockets, ([id, matrix]) => [id, { ...matrix }]),
+        ),
+        ...(world.has(e, RootMotion3D) && { rootMotion: world.get(e, RootMotion3D) }),
+      },
+    }),
+  };
+
   const oneShots = world.has(e, AnimationOneShot)
     ? world.read(e, AnimationOneShot, (o) =>
         Array.from({ length: oneShotCount(o) }, (_, i): OneShotReport => {
-          const { name, length, loop } = clipOf(o.clip.get(i));
+          const clip = clipOf(o.clip.get(i));
+          const { name, length, loop } = clip;
+          const ticks = clipTimeAt(o.time.get(i), length, loop);
+          if (o.left.get(i) < 0 && o.ended.get(i) === 0) eventOwners.push(name);
           return {
             clip: name,
-            weight: app
-              .get(AnimatorContract)
-              .simulation.oneShotWeight(e, o, i, clipOf(o.clip.get(i))),
+            weight: animator.oneShotWeight(e, o, i, clip),
             additive: o.additive.get(i) === 1,
             priority: o.priority.get(i),
-            time: seconds(clipTimeAt(o.time.get(i), length, loop)),
+            time: seconds(ticks),
             length: seconds(length),
+            ...modelClip(clip, ticks),
           };
         }),
       )
@@ -94,13 +169,18 @@ export function inspectAnimation(app: App, e: EntityId): AnimationReport | undef
 
   if (world.has(e, AnimationPlayer)) {
     return world.read(e, AnimationPlayer, (p) => ({
+      ...details,
+      ...(p.depth && { tick: p.time.get(p.depth - 1) }),
       machine: "",
       playing: p.playing,
       speed: p.speed,
       layers: layersOf(p, (i, weight) => {
-        const { name, length, loop } = clipOf(p.source.get(i));
-        const time = seconds(clipTimeAt(p.time.get(i), length, loop));
-        const clips = [{ clip: name, weight: 1, additive: false }];
+        const clip = clipOf(p.source.get(i));
+        const { name, length, loop } = clip;
+        const ticks = clipTimeAt(p.time.get(i), length, loop);
+        const time = seconds(ticks);
+        const clips = [{ clip: name, weight: 1, additive: false, ...modelClip(clip, ticks) }];
+        if (i === p.depth - 1) eventOwners.unshift(name);
         return { state: "", weight, time, length: seconds(length), clips };
       }),
       parameters: {},
@@ -114,7 +194,7 @@ export function inspectAnimation(app: App, e: EntityId): AnimationReport | undef
       const machine = m.machine === 0 ? undefined : library.peekMachine(m.machine);
       const name = m.machine === 0 ? "" : app.get(Assets).nameOf(m.machine);
       const { playing, speed } = m;
-      const about = { machine: name, playing, speed, oneShots };
+      const about = { ...details, machine: name, playing, speed, oneShots };
       // It has not started yet, so the rest of the component belongs to another machine or to none.
       if (!machine || m.running !== m.machine) {
         const parameters = Object.fromEntries(
@@ -132,12 +212,20 @@ export function inspectAnimation(app: App, e: EntityId): AnimationReport | undef
       const leaves = new Leaves(clipOf, app.stepDt);
       return {
         ...about,
+        ...(m.depth && { tick: m.time.get(m.depth - 1) }),
         layers: layersOf(m, (i, weight) => {
-          const { name, motion, loop } = machine.states[m.source.get(i)] as State;
+          const state = machine.states[m.source.get(i)] as State;
+          const { name, motion } = state;
           const { clips, weights, additive } = leaves.collect(motion, m.parameters, m.fading);
+          if (i === m.depth - 1) {
+            const owner = leaves.main();
+            if (leaves.fixed[owner]! < 0) eventOwners.unshift(clips[owner]!.name);
+            for (const edge of machine.states[m.source.get(i)]!.transitions)
+              nextTransitions.push(machine.transitionIds[edge.index]!);
+          }
           const length = leaves.length();
-          const round = motion.kind === "clip" ? length : MIXED_LENGTH;
-          const time = clipTimeAt(m.time.get(i), round, loop ?? loopModeOf(motion, clipOf));
+          const round = lengthOfMotion(motion, clipOf);
+          const time = clipTimeAt(m.time.get(i), round, loopModeOfState(machine, state, clipOf));
           return {
             state: name,
             weight,
@@ -147,6 +235,10 @@ export function inspectAnimation(app: App, e: EntityId): AnimationReport | undef
               clip: clip.name,
               weight: weights[k] as number,
               additive: additive[k] as boolean,
+              ...modelClip(
+                clip,
+                leaves.fixed[k]! >= 0 ? leaves.fixed[k]! : (time * clip.length) / round,
+              ),
             })),
           };
         }),
@@ -167,13 +259,132 @@ export function inspectAnimation(app: App, e: EntityId): AnimationReport | undef
   }
   if (oneShots.length === 0) return undefined;
   const nothing = { layers: [], parameters: {}, transition: undefined, destination: undefined };
-  return { machine: "", playing: true, speed: 1, ...nothing, oneShots };
+  return { ...details, machine: "", playing: true, speed: 1, ...nothing, oneShots };
+}
+
+/** Current contributions at the completed step, using the same playback clocks as the renderer. */
+export function inspectModelLayers(app: App, world: World, entity: EntityId, source: string) {
+  const components = world === app.world ? app.components : app.presentationComponents;
+  if (components.has(ModelAnimation3D.name) && world.has(entity, ModelAnimation3D)) {
+    if (!world.has(entity, Model3D)) return [];
+    const model = world.get(entity, Model3D);
+    if (!model.source || app.get(Assets).nameOf(model.source) !== source) return [];
+    const spatial = app.tryGet(Render)?.spatial;
+    const descriptor = spatial && spatial.kind !== "disabled" && spatial.model(model.source);
+    if (!descriptor) throw new Error(`[motion.inspect] ${source} has no loaded model descriptor`);
+    const pose = sampleModelAnimation3D(
+      app,
+      world,
+      entity,
+      1,
+      (name) => descriptor.clips.find((clip) => clip.name === name)?.duration,
+    );
+    if (!pose) return [];
+    const playback = world.get(entity, ModelAnimation3D);
+    return (["clip", "clip2"] as const).flatMap((field) => {
+      const second = field === "clip2";
+      const weight = second ? pose.weight : 1 - pose.weight;
+      if (!pose[field] || !weight) return [];
+      return [
+        {
+          component: ModelAnimation3D.name,
+          source,
+          scene: model.scene || descriptor.defaultScene,
+          clip: pose[field],
+          field,
+          weight,
+          time: second ? pose.seconds2 : pose.seconds,
+          playing: second ? playback.playing2 : playback.playing,
+          speed: second ? playback.speed2 : playback.speed,
+          mode: "mix",
+        },
+      ];
+    });
+  }
+  const library = app.tryGet(Animations);
+  if (!library?.hasModelClips) return [];
+  const held = world.has(entity, ModelHold);
+  const player = world.has(entity, AnimationPlayer);
+  const machine = world.has(entity, AnimationStateMachine);
+  if (!held && !player && !machine && !world.has(entity, AnimationOneShot)) return [];
+  const report = inspectPlayback(app, world, entity, false);
+  const rows = [];
+  let share = 1;
+  if (held) {
+    world.read(entity, ModelHold, (hold) => {
+      share = hold.share;
+      for (let i = 0; i < hold.depth; i++) {
+        const clip = library.clipOf(hold.clips.get(i));
+        const model = modelClip(clip, clipTimeAt(hold.ticks.get(i), clip.length, clip.loop)).model;
+        if (model?.source === source && hold.weights.get(i))
+          rows.push({
+            ...model,
+            component: ModelHold.name,
+            gameClip: clip.name,
+            mode: "mix",
+            weight: hold.weights.get(i),
+            playing: false,
+            share,
+          });
+      }
+    });
+  } else if (report) {
+    if (player) share = world.read(entity, AnimationPlayer, captureShare);
+    else if (machine) share = world.read(entity, AnimationStateMachine, captureShare);
+    const additive = [];
+    for (const layer of report.layers) {
+      for (const child of layer.clips) {
+        const weight = layer.weight * child.weight;
+        if (!weight || child.model?.source !== source) continue;
+        const contribution = {
+          ...child.model,
+          component: player ? AnimationPlayer.name : AnimationStateMachine.name,
+          gameClip: child.clip,
+          playing: report.playing,
+          controllerSpeed: report.speed,
+          ...(report.machine && {
+            machine: report.machine,
+            state: layer.state,
+            ...(report.transition && { transition: report.transition }),
+          }),
+          weight,
+          share,
+          mode: child.additive ? "add" : "mix",
+          layerWeight: layer.weight,
+          clipWeight: child.weight,
+          layerTime: layer.time,
+        };
+        if (child.additive) additive.push(contribution);
+        else rows.push(contribution);
+      }
+    }
+    rows.push(...additive);
+  }
+  for (const shot of report?.oneShots ?? []) {
+    if (!shot.weight || shot.model?.source !== source) continue;
+    rows.push({
+      ...shot.model,
+      component: AnimationOneShot.name,
+      gameClip: shot.clip,
+      weight: shot.weight,
+      share,
+      mode: shot.additive ? "add" : "cover",
+      priority: shot.priority,
+    });
+  }
+  return rows;
 }
 
 const percent = (weight: number) => `${Math.round(weight * 100)}%`;
 const progress = (r: { readonly time: number; readonly length: number }) =>
   `${r.time.toFixed(2)} / ${r.length.toFixed(2)} s`;
 const addition = ({ additive }: ClipReport) => (additive ? "  added" : "");
+
+function axes(m: Readonly<Affine3D>) {
+  const xyz = (x: number, y: number, z: number) =>
+    [x, y, z].map((value) => +value.toFixed(3)).join(", ");
+  return `${xyz(m.m03, m.m13, m.m23)}  X(${xyz(m.m00, m.m10, m.m20)}) Y(${xyz(m.m01, m.m11, m.m21)}) Z(${xyz(m.m02, m.m12, m.m22)})`;
+}
 
 function rowsOf(report: AnimationReport): DebugRow[] {
   const rows: DebugRow[] = [];
@@ -188,6 +399,22 @@ function rowsOf(report: AnimationReport): DebugRow[] {
     for (const clip of layer.clips) {
       rows.push({ name: clip.clip, value: percent(clip.weight) + addition(clip), depth: 2 });
     }
+  }
+  if (report.tick !== undefined) rows.push({ name: "tick", value: String(report.tick) });
+  if (report.eventOwners.length)
+    rows.push({ name: "events", value: report.eventOwners.join(", ") });
+  if (report.nextTransitions.length)
+    rows.push({ name: "outgoing transitions", value: report.nextTransitions.join(", ") });
+  if (report.model) {
+    rows.push({ name: report.model.source, value: report.model.scene });
+    for (const [id, matrix] of Object.entries(report.model.sockets))
+      rows.push({ name: id, value: axes(matrix), depth: 1 });
+    const delta = report.model.rootMotion;
+    if (delta)
+      rows.push({
+        name: "requested motion",
+        value: `${delta.x}, ${delta.y}, ${delta.z}  yaw ${delta.yaw}`,
+      });
   }
   if (report.transition !== undefined) {
     rows.push({ name: "last transition", value: report.transition });
@@ -263,7 +490,16 @@ export const animationDebug: DebugLayer = {
       describe(entity) {
         const animated = animatedFrom(app.world, entity);
         const report = animated === undefined ? undefined : inspectAnimation(app, animated);
-        return report ? rowsOf(report) : [];
+        const rows = report ? rowsOf(report) : [];
+        if (app.world.has(entity, SocketAttachment3D)) {
+          const { actor, socket } = app.world.get(entity, SocketAttachment3D);
+          const transform = app.get(AnimatorContract).simulation.models.attachment(entity);
+          rows.push({
+            name: `socket ${actor} / ${socket}`,
+            value: transform ? axes(transform) : "broken attachment",
+          });
+        }
+        return rows;
       },
     };
   },

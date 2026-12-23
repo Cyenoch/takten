@@ -42,6 +42,8 @@ export interface FileKind {
    * folder. It cannot be put there while the project has no preset of that name.
    */
   place?(path: string, data: DataRoot | undefined): readonly NewEntity[];
+  /** Check a derived asset in the same session snapshot used for placement. */
+  validatePlacement?(file: string, revision: string): Promise<void>;
 }
 
 export const isOfKind = (kind: FileKind, file: string, editor?: EditorService): boolean => {
@@ -99,9 +101,11 @@ export function assetsOfKind(editor: EditorService, asset: string): readonly str
       .filter((file) => documentKind(file) === "prefab")
       .sort();
   }
-  const kind = editor.extensions.state.fileKinds.find((known) => known.asset === asset);
+  const kinds = editor.extensions.state.fileKinds.filter((known) => known.asset === asset);
   const names = [...assetNames(editor)];
-  return kind ? names.filter((name) => isOfKind(kind, name, editor)) : names;
+  return kinds.length
+    ? names.filter((name) => kinds.some((kind) => isOfKind(kind, name, editor)))
+    : names;
 }
 
 const GRADIENT = { path: "M2.5 4h11v8h-11zM6 4v8M9 4v8M11.5 4v8" };

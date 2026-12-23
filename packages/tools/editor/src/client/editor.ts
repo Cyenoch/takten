@@ -480,7 +480,7 @@ export class EditorService {
   );
   private readonly actionRegistry = new ScopedRegistry<string, Action>("action");
   private readonly shortcutRegistry = new ScopedRegistry<string, Action>("shortcut");
-  private readonly fileKindRegistry = new ScopedRegistry<number, FileKind>("file kind");
+  private readonly fileKindRegistry = new ScopedRegistry<string | number, FileKind>("file kind");
   private readonly dataFilesRegistry = new ScopedRegistry<number, DataFiles>("data files");
   private readonly toolRegistry = new ScopedRegistry<number, ViewportTool>("viewport tool");
   private readonly handlesRegistry = new ScopedRegistry<number, ViewportHandles>(
@@ -776,6 +776,14 @@ export class EditorService {
       return registrationFail("fileKind", owner, "kind.title must be a non-empty string");
     }
     return Effect.gen({ self: this }, function* () {
+      const sync = () =>
+        this.extensions.set({
+          fileKinds: this.fileKindRegistry.entries().map(([, value]) => value),
+        });
+      yield* Effect.addFinalizer(() => Effect.sync(sync));
+      // Path-specific matchers can share a suffix. A format-wide registration owns it.
+      const key = kind.matches ? ++this.nextEntryId : String(kind.files);
+      yield* this.fileKindRegistry.add(key, kind, owner);
       const templates = kind.create?.templates ?? [];
       for (const template of templates) {
         const which = templates.length > 1 ? template.title : null;
@@ -790,7 +798,7 @@ export class EditorService {
           owner,
         );
       }
-      yield* this.addEntry("fileKinds", this.fileKindRegistry, kind, owner);
+      sync();
     });
   }
 
@@ -1663,8 +1671,12 @@ export class EditorService {
   }
 
   /** Several commands as one undo step. While a pose shows, they go where its values are from. */
-  async runAll(label: string, commands: readonly CommandCall[]): Promise<boolean> {
-    return this.sendAll(label, this.activePose?.rewrite(commands) ?? commands);
+  async runAll(
+    label: string,
+    commands: readonly CommandCall[],
+    expectedRevision?: string,
+  ): Promise<boolean> {
+    return this.sendAll(label, this.activePose?.rewrite(commands) ?? commands, expectedRevision);
   }
 
   /** For something that goes through many values before it is done, as one undo step. Finish it with `commit`. */
@@ -1800,7 +1812,6 @@ export class EditorService {
 
   private addEntry<
     K extends
-      | "fileKinds"
       | "dataFiles"
       | "tools"
       | "handles"

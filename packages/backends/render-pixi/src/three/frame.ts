@@ -127,6 +127,7 @@ export class SpatialFrame {
 
   record(view: View3D, target: number | undefined, counter: FrameCounter, draw?: () => void) {
     const before = counter.drawCount;
+    const beforeVertices = counter.vertexCount;
     const scene = this.generation!.scene;
     const instances = scene.instanceCount;
     draw?.();
@@ -137,6 +138,7 @@ export class SpatialFrame {
       refreshed: !!draw,
       instances: scene.instanceCount - instances,
       draws: counter.drawCount - before,
+      triangles: (counter.vertexCount - beforeVertices) / 3,
     });
   }
 

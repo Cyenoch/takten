@@ -97,6 +97,45 @@ All but the first three can be missing. The schema is `problemSchema` of `@takte
 `takten check` plays every file in the folder `recordings/` of the project, made with `takten run --record` or `recording()` in a test,
 and fails if one ends differently. Record them again when the game is meant to play differently.
 
+### Voxel models and motion
+
+Register `{"use":"@takten/media/models"}` in the project's `plugins`. The CLI reads the same JSON object as each MCP tool's arguments. Use a file or `-` for standard input.
+
+```sh
+echo '{"topic":"schema","action":"move"}' | takten voxel inspect - --json
+echo '{"topic":"schema","action":"setKey"}' | takten motion inspect - --json
+takten voxel preview request.json --json
+takten list --source session --json
+takten save reviewed.json --json
+takten motion export export.json --source disk --json
+```
+
+1. Use `voxel.inspect` or `motion.inspect` with `topic: "schema"` to discover available actions, units and examples. Supply an action name to get its schema. With a large result, keep the same filters and pass `nextCursor` as `cursor`. MCP includes the page in `structuredContent`.
+2. Preview the voxel catalog's `example.command` with `voxel.preview`. A project `file` includes the assets folder, e.g. `assets/models/head.voxel`. Request `images: "sheet"` or `"diff"` for PNGs. The CLI writes a project-relative artifact and MCP returns an image block. Reuse the frame, stage and pixel in `pick` to identify a color writer. A `palette` or `stamp` proposal includes the input digest needed to commit it.
+3. For motion, pass an asset-relative `model` such as `models/head.voxel` or `Fox.glb`, or a `file` such as `motions/head.motion3d.json`. Inspect `targets`, `clips`, `tracks` and `keys` by stable ID. Use `motion.preview` with `commands`, a clip ID and times in seconds. A strip covers up to four times. Use `from` and `to` for a narrower sampling interval. Cross-model `copy` returns a guarded command batch and the target mapping.
+4. Run `takten apply` or MCP `edit` with the reviewed commands, base `expectedRevision` and a fresh `idempotencyKey`. Retry the exact request if the reply is lost. For session edits, review `list` and send `files`, `expectedRevision` and the shared files' `contributors` to `save`.
+5. Export with the accepted revision, `expectedCandidateHash`, model or file, `name` and `format`. Both domains deliver GLB. Voxel export also supports `png`, `palette-json` and `palette-png`. Receipts include a SHA-256 digest and path under `.takten/exports/models/`. The GLB carries visual animation. Keep the motion document for sockets and the listed game assets for masks, markers, events, root motion and state machines.
+
+By default, requests use the open editor's session, including unsaved edits. Explicit `source: "disk"` reads the saved project configuration, plugin registrations and asset directory even with the editor open. On a revision or dependency conflict, inspect the new input and preview the change again. Export checks the revision before publishing the complete file atomically. Retrying an identical export returns the same artifact. A different file at that path triggers a conflict.
+
+Use `pass: "silhouette"` from the front to check a thin handle, `"part"` to distinguish adjacent fence boards, `"shaded"` in an isometric view to check relief and `"albedo"` to compare painted colors.
+
+For an empty or over-budget model, request `voxel.preview` with `stage: "source"` to inspect the drawing. A `source-only` response includes `deliveryFailure`. Its hash identifies the source for palette export. A failed budget check reports measured costs and edit differences where available. A repair preview can report `previousCostUnavailable` when the original model could not compile.
+
+Motion preview and export check linked game clips and both playback selectors against the final delivered model. If a repair fixes a broken binding, `previousStripUnavailable` explains why the strip only includes the repaired model. Compare `overlap` (source) with `deliveredOverlap` at the requested frame times. Review the coverage and `deliveryTolerance` before accepting a result. Set `allowedOverlaps: []` to reject penetration or incomplete coverage, or specify allowed part pairs and their `maxDepth` in meters. Intervals between samples remain unchecked.
+
+Use `motion.inspect` with `{"topic":"layers","model":"owl.voxel"}` to inspect authored playback, including resolved prefab overrides (`stage: "authored"`). Select a playback boundary for the actual contributions (`stage: "active"`).
+
+```sh
+echo '{"topic":"layers","model":"owl.voxel","step":3}' | takten motion inspect - examples/spatial --json
+takten run examples/spatial --steps 12 --record owl.replay
+echo '{"topic":"layers","model":"owl.voxel","recording":"owl.replay","step":3}' | takten motion inspect - examples/spatial --json
+```
+
+An isolated simulation accepts `scene`, `seed` and up to 3600 steps. In MCP pass `run` from `run_start` to sample the current step without advancing it. An optional `step` must match the run. A recording requires `step` and covers the game World only. MCP recording paths are project-relative. With an open replay, pass `{"op":"motion.layers","step":3,"query":{"model":"owl.voxel"}}` to `replay_query`.
+
+Check `playback`, `snapshot`, `hash` and `coverage.worlds` before comparing observations. Filter with `clip` (delivered selector), `ids` (entity or row IDs), `layer` (one row ID) or `fields`. Reuse a cursor only at the same boundary. Each row identifies the world, actor, component, selector, time in seconds and weight. For a controller, `gameClip` names its asset, `weight` combines the state and clip weights, and `share` is the fraction applied over a captured pose. Cover and additive contributions apply in order. A mask lists stable model node IDs.
+
 ### Spatial queries and render audits
 
 ```sh
@@ -154,6 +193,7 @@ For MCP, call `replay_open` with `{file, source?, expectedRevision?}` using a pr
 | `{"op":"compare","from":11,"to":12,"entity":"player","fields":["Transform2D.x"]}`                                 | Both states and the added, removed or changed fields                                                                         |
 | `{"op":"events","from":0,"to":40,"kinds":["transition","edit","fault"]}`                                          | Ordered events with requested steps and navigation targets. Omit `kinds` to include inputs, services and mismatches too.     |
 | `{"op":"history","from":0,"to":40,"entity":{"slot":1,"at":12},"fields":["Transform2D.x"]}`                        | Presence, creation, field changes and destruction of the lifetime occupying slot 1 at step 12                                |
+| `{"op":"motion.layers","step":3,"query":{"model":"owl.voxel"}}`                                                   | Game World contributions, selectors, times and weights at step 3, with 16 rows per page by default                           |
 | `{"op":"verify","mode":"exact"}`                                                                                  | Match build identity, replay every retained input and check the recorded outcome                                             |
 | `{"op":"verify","mode":"candidate","assertion":{"step":40,"entity":"player","field":"Transform2D.x","equals":0}}` | Check the selected build against an explicit scalar expectation                                                              |
 

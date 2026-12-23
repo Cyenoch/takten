@@ -6,6 +6,14 @@
   "type": "module",
   "description": "Build plugins for fonts, sounds, textures, GLB models, Aseprite drawings and maps of Tiled and LDtk. Uses Bun. Games only get the data.",
   "exports": {
+    "./model-bake": {
+      "types": "./src/models/bake.ts",
+      "default": "./src/models/bake.ts"
+    },
+    "./model-tools": {
+      "types": "./src/models/tools/index.ts",
+      "default": "./src/models/tools/index.ts"
+    },
     "./models": {
       "types": "./src/models/plugin.ts",
       "default": "./src/models/plugin.ts"
@@ -42,13 +50,19 @@
     "@gltf-transform/core": "4.5.1",
     "@gltf-transform/extensions": "4.5.1",
     "@gpu-tex-enc/astc": "4.7.1",
+    "@takten/animation": "workspace:*",
     "@takten/assets": "workspace:*",
+    "@takten/atlas": "workspace:*",
     "@takten/build": "workspace:*",
+    "@takten/commands": "workspace:*",
     "@takten/i18n": "workspace:*",
+    "@takten/math": "workspace:*",
     "@takten/scene": "workspace:*",
+    "@takten/session": "workspace:*",
     "@takten/text": "workspace:*",
     "@takten/tilemap": "workspace:*",
     "@takten/tools-host": "workspace:*",
+    "@takten/voxel": "workspace:*",
     "aseprite-io": "0.1.0",
     "effect": "4.2.0",
     "fontverter": "2.1.0",
@@ -58,7 +72,6 @@
     "subset-font": "2.10.0"
   },
   "devDependencies": {
-    "@takten/platform": "workspace:*",
-    "@takten/session": "workspace:*"
+    "@takten/platform": "workspace:*"
   }
 }

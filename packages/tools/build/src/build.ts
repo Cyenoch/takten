@@ -33,6 +33,7 @@ import {
   type AssetBuild,
   type AssetChange,
   type AssetsServiceShape,
+  type PreparedModels,
   type RemoteFile,
 } from "./assets";
 import { packageSizes, type OutputFile, type PackageSize } from "./budget";
@@ -76,6 +77,7 @@ import {
   type TypeGenInput,
   type TypeGenTarget,
 } from "./projectTypes";
+import { isAnimationAsset } from "./projectFiles";
 import { playedByCode } from "./references";
 import { renderChoice, rendererModules, type RenderChoice } from "./renderChoice";
 import { sceneDataPath } from "./runtime/sceneData";
@@ -429,6 +431,14 @@ export interface BuildServiceShape {
     onWritten?: RecordChange,
     onDocumentProblems?: OnRefused,
   ) => Effect.Effect<readonly FileChange[], unknown>;
+  /** Keep a dev page's resources private until its code and startup assets have built. */
+  readonly prepareDev: () => Effect.Effect<
+    {
+      readonly documents: GeneratedDocuments;
+      readonly publish: (models: PreparedModels) => boolean;
+    },
+    unknown
+  >;
   /** Compiles the scenes and writes `.takten` (for `"dev"`), returning immutable `modules` and `compiled` snapshots. */
   readonly generate: (
     onRefused?: OnRefused,
@@ -489,6 +499,10 @@ const createBuildService = (
     let importedAt = 0;
     const files = new GeneratedFiles(fs);
     let compiledScenesAndAnimations: ReadonlyMap<string, string> = new Map();
+    let compiledModels: GeneratedDocuments["models"] | undefined;
+    // A started generation supersedes all older publications, even if it later fails.
+    let documentsGeneration = 0;
+    let modulesGeneration = 0;
     let compiledDataPayloads: ReadonlyMap<string, string> = new Map();
     let lastManagedTables: ReadonlySet<string> = new Set();
     let lastProject: Project | undefined;
@@ -529,7 +543,10 @@ const createBuildService = (
     );
 
     const syncCompiledAssets = (): void => {
-      assetsService.setCompiled(new Map([...compiledScenesAndAnimations, ...compiledDataPayloads]));
+      assetsService.setCompiled(
+        new Map([...compiledScenesAndAnimations, ...compiledDataPayloads]),
+        compiledModels,
+      );
     };
 
     const drainLockWaiters = (): void => {
@@ -697,11 +714,6 @@ const createBuildService = (
         lastManagedTables = new Set();
       }
 
-      if (writeToDisk) {
-        compiledDataPayloads = new Map(compiledData);
-        syncCompiledAssets();
-      }
-
       // Run plugin imports before validating table `col.asset` references and generating Batch-2 modules.
       await runImports(project, onRefused, recordImport);
 
@@ -732,10 +744,6 @@ const createBuildService = (
           }
         }
         for (const [path, text] of tables.compiledSubpackages) compiledData.set(path, text);
-        if (writeToDisk) {
-          compiledDataPayloads = new Map(compiledData);
-          syncCompiledAssets();
-        }
       }
 
       // Batch 2: derived modules (e.g. `@project/characters`), reusing Batch-1 target-resolved i18n.
@@ -760,14 +768,14 @@ const createBuildService = (
     ): Effect.Effect<
       {
         readonly documents: GeneratedDocuments;
-        readonly compiled: ReadonlyMap<string, string>;
-        readonly modules: ReadonlyMap<string, string>;
-        readonly i18n: CompiledProjectI18n | undefined;
+        readonly publish: (models: PreparedModels) => boolean;
       },
       unknown
     > =>
       Effect.gen(function* () {
         const writeToDisk = target === "dev";
+        const generation = writeToDisk ? ++documentsGeneration : undefined;
+        const moduleGeneration = writeToDisk ? ++modulesGeneration : undefined;
         const {
           i18n,
           tables,
@@ -785,14 +793,20 @@ const createBuildService = (
         };
         const documents: GeneratedDocuments = yield* Effect.tryPromise({
           try: async () => ({
-            ...(await compileScenes(project, extraContent, generatedModules)),
+            ...(await compileScenes(
+              project,
+              assetsService,
+              target,
+              extraContent,
+              generatedModules,
+            )),
             playedByCode: playedByCode(project),
           }),
           catch: (cause) => cause,
         }).pipe(
           Effect.catch((error) =>
             Effect.gen(function* () {
-              if (writeToDisk) {
+              if (generation === documentsGeneration) {
                 yield* writeGenerated(
                   assetsService,
                   project,
@@ -829,10 +843,6 @@ const createBuildService = (
           (file) => [sceneDataPath(file), JSON.stringify(documents.data[file])] as const,
         );
         const scenesAndAnimations = new Map([...documents.animations, ...sceneData]);
-        if (writeToDisk) {
-          compiledScenesAndAnimations = scenesAndAnimations;
-          syncCompiledAssets();
-        }
         const compiled = new Map<string, string>([...scenesAndAnimations, ...compiledData]);
         const fullModules = new Map<string, string>(generatedModules);
         fullModules.set("prefabs", documents.prefabTypes);
@@ -840,7 +850,7 @@ const createBuildService = (
           "documents",
           documentsModule(documentsInCode(project, documents.data), documents),
         );
-        if (writeToDisk) {
+        if (generation === documentsGeneration) {
           yield* writeGenerated(
             assetsService,
             project,
@@ -856,8 +866,15 @@ const createBuildService = (
             catch: (cause) => cause,
           });
         }
-        const fullDocuments: GeneratedDocuments = { ...documents, modules: fullModules, compiled };
-        return { documents: fullDocuments, compiled, modules: fullModules, i18n };
+        const publish = (models: PreparedModels) => {
+          if (generation !== documentsGeneration) return false;
+          compiledScenesAndAnimations = scenesAndAnimations;
+          compiledModels = models;
+          if (moduleGeneration === modulesGeneration) compiledDataPayloads = compiledData;
+          syncCompiledAssets();
+          return true;
+        };
+        return { documents: { ...documents, modules: fullModules, compiled }, publish };
       });
 
     const computeTypeTargets = (
@@ -869,8 +886,6 @@ const createBuildService = (
       const seen = new Set<string>();
       const isEnginePath = (file: string) => file === ".takten" || file.startsWith(".takten/");
       const isInAssets = (file: string) => `${file}/`.startsWith(assetsFolder);
-      const isAnimationAsset = (file: string) => /\.(?:clip|machine|skin|skins)\.json$/.test(file);
-
       const localeDir = project.config.i18n?.dir.replace(/^\/+|\/+$/g, "");
       const tableDir = project.config.tables?.dir.replace(/^\/+|\/+$/g, "");
       const migrationsDir = project.config.server?.migrationsDir.replace(/^\/+|\/+$/g, "");
@@ -923,6 +938,7 @@ const createBuildService = (
           isLocale ||
           isTable ||
           document !== null ||
+          file.endsWith(".motion3d.json") ||
           (inAssets && isAnimationAsset(file));
         if (doc) {
           inputs.add("documents");
@@ -1029,13 +1045,20 @@ const createBuildService = (
               abortSignal.throwIfAborted();
               const batchModMap = new Map<string, string>(baseModules);
               const batchCompiled = new Map<string, string>(compiledData);
+              let batchModels: GeneratedDocuments["models"] | undefined;
               const extraContent = {
                 ...(tables !== undefined && { tables: tables.runtimeTables }),
                 ...(compiledI18n !== undefined && { messages: compiledI18n.runtimeMessages }),
               };
               const compileProjectDocuments = async () => {
                 const documents: GeneratedDocuments = {
-                  ...(await compileScenes(project, extraContent, batchModMap)),
+                  ...(await compileScenes(
+                    project,
+                    assetsService,
+                    target,
+                    extraContent,
+                    batchModMap,
+                  )),
                   playedByCode: playedByCode(project),
                 };
                 abortSignal.throwIfAborted();
@@ -1056,6 +1079,7 @@ const createBuildService = (
                   );
                 }
                 ({ data: scenesData, namedByData: named } = documents);
+                batchModels = documents.models;
                 compiledDocuments = documents;
                 for (const [k, v] of documents.animations) batchCompiled.set(k, v);
                 for (const file of inSubpackages) {
@@ -1174,6 +1198,8 @@ const createBuildService = (
                   scenes: scenesData,
                   wasm: wasmBlobs(wasm, read),
                   compiled: batchCompiled,
+                  ...(batchModels && { models: batchModels }),
+                  animation: configuredResult.animation === true,
                   signal: abortSignal,
                   ...(compiledI18n !== undefined && { i18n: compiledI18n }),
                 });
@@ -1256,6 +1282,8 @@ const createBuildService = (
                 scenes: scenesData,
                 wasm: wasmBlobs(wasm, read),
                 compiled: batchCompiled,
+                ...(batchModels && { models: batchModels }),
+                animation: configuredResult.animation === true,
                 signal: abortSignal,
                 ...(compiledI18n !== undefined && { i18n: compiledI18n }),
               });
@@ -1496,12 +1524,17 @@ const createBuildService = (
         Effect.gen(function* () {
           const project = yield* currentProject();
           const run = async () => {
-            const { i18n, tables } = await generateModulesUnlocked(
+            const generation = target === "dev" ? ++modulesGeneration : undefined;
+            const { i18n, tables, compiledData } = await generateModulesUnlocked(
               project,
               onRefused,
               record,
               target,
             );
+            if (generation === modulesGeneration) {
+              compiledDataPayloads = compiledData;
+              syncCompiledAssets();
+            }
             return { i18n, tables };
           };
           return yield* Effect.tryPromise({
@@ -1528,12 +1561,14 @@ const createBuildService = (
                 onWritten?.(change);
               };
 
-              if (targets.has("modules")) {
-                yield* Effect.tryPromise({
-                  try: () => generateModulesUnlocked(project, onRefused, record),
-                  catch: (cause) => cause,
-                });
-              }
+              const generation = targets.has("modules") ? ++modulesGeneration : undefined;
+              const modules =
+                generation === undefined
+                  ? undefined
+                  : yield* Effect.tryPromise({
+                      try: () => generateModulesUnlocked(project, onRefused, record),
+                      catch: (cause) => cause,
+                    });
 
               const paths =
                 targets.has("assets") || targets.has("wfc")
@@ -1563,7 +1598,7 @@ const createBuildService = (
                 const compiledExit = yield* Effect.exit(
                   Effect.tryPromise({
                     try: async () => ({
-                      ...(await compileScenes(project)),
+                      ...(await compileScenes(project, assetsService, "dev")),
                       playedByCode: playedByCode(project),
                     }),
                     catch: (cause) => cause,
@@ -1601,16 +1636,25 @@ const createBuildService = (
                 });
               }
 
+              if (modules && generation === modulesGeneration) {
+                compiledDataPayloads = modules.compiledData;
+                syncCompiledAssets();
+              }
               return mergeFileChanges(collected);
             }),
           );
         }),
+      prepareDev: () =>
+        Effect.flatMap(currentProject(), (project) => withSharedEffect(generateUnlocked(project))),
       generate: (onRefused, target = "dev") =>
         Effect.gen(function* () {
           const project = yield* currentProject();
           const run = Effect.map(
             generateUnlocked(project, onRefused, target),
-            (res) => res.documents,
+            ({ documents, publish }) => {
+              if (target === "dev") publish(documents.models);
+              return documents;
+            },
           );
           return yield* target === "dev" ? withSharedEffect(run) : withExclusiveEffect(run);
         }),

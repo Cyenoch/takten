@@ -1,11 +1,14 @@
 import { deserialize, serialize } from "node:v8";
+import { motionKind } from "@takten/animation/motion";
 import { validateModelSelection3D, type ModelDescriptor3D } from "@takten/assets";
 import { AssetsServiceKey, type AssetContext } from "@takten/build";
-import { definePlugin } from "@takten/tools-host";
+import { definePlugin, sha256Hex } from "@takten/tools-host";
+import { voxelKind } from "@takten/voxel/authoring";
 import { Effect, Layer } from "effect";
 
 import { cached } from "../cache";
 import { compileModel } from "./compile";
+import { deliverModel, voxelSource } from "./deliver";
 
 export const name = "models";
 
@@ -56,20 +59,42 @@ export const modelsPlugin = definePlugin({
           name,
           {
             kind: "model3d",
-            extensions: ["glb"],
-            async convert({ path, content }, { project, scenes }) {
+            extensions: ["glb", "voxel"],
+            async convert(
+              { path, content },
+              { project, scenes, target, motion, readModelAnimation, signal },
+            ) {
               const bytes = await content.bytes();
               try {
-                const packed = await cached(project, name, bytes, { path }, async () =>
-                  serialize(await compileModel(path, bytes)),
-                );
-                const { descriptor, siblings }: Awaited<ReturnType<typeof compileModel>> =
-                  deserialize(packed);
+                const voxel = path.endsWith(".voxel") ? voxelSource(path, bytes) : undefined;
+                const source = voxel ? new TextEncoder().encode(voxelKind.serialize(voxel)) : bytes;
+                const options = {
+                  path,
+                  target,
+                  readModelAnimation,
+                  ...(motion && { motion: sha256Hex(motionKind.serialize(motion)) }),
+                };
+                const packed = await cached(project, name, source, options, async () => {
+                  const result = await deliverModel(path, voxel ?? bytes, motion, signal);
+                  const inputs = readModelAnimation
+                    ? {
+                        ...("targets" in result && { targets: result.targets }),
+                        ...(motion && { sockets: motion.sockets }),
+                      }
+                    : undefined;
+                  return serialize(await compileModel(path, result.bytes, inputs));
+                });
+                const {
+                  descriptor,
+                  siblings,
+                  modelAnimation,
+                }: Awaited<ReturnType<typeof compileModel>> = deserialize(packed);
                 checkSelections(path, descriptor, scenes);
                 return {
-                  name: path,
+                  name: voxel ? path + ".json" : path,
                   content: new Blob([JSON.stringify(descriptor)], { type: "application/json" }),
                   siblings,
+                  ...(modelAnimation && { modelAnimation }),
                 };
               } catch (cause) {
                 throw new Error(

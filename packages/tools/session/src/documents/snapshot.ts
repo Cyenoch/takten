@@ -3,7 +3,7 @@ import { CommandError, EditSession, type DataRoot } from "@takten/commands";
 import { compareKeys, DocumentError, type SourceDocument } from "@takten/scene";
 import { FileChangedError, sha256Hex } from "@takten/tools-host";
 
-import { assertProjectPath, type StagedVersion } from "../files";
+import { assertProjectPath, type BinarySelection, type StagedVersion } from "../files";
 import type { Content } from "../merge";
 import type { ProjectIdentity, ProjectSnapshot } from "../protocol";
 import {
@@ -52,6 +52,7 @@ export function capture(
   options: {
     readonly allowConflicts?: boolean;
     readonly staged?: ReadonlyMap<string, StagedVersion>;
+    readonly binary?: BinarySelection;
   } = {},
 ): { snapshot: ProjectSnapshot; parsed: ReadonlyMap<string, Content> } {
   const { conflicts, unsaved } = ctx.getState();
@@ -119,7 +120,7 @@ export function capture(
   }
   let diskRevision: string;
   try {
-    diskRevision = ctx.project.revision(accepted, options.staged);
+    diskRevision = ctx.project.revision(accepted, options.staged, options.binary);
   } catch (cause) {
     if (cause instanceof FileChangedError) throw changedMeanwhile([cause.file]);
     throw cause;

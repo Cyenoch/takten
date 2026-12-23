@@ -21,6 +21,7 @@ const TOOL_PACKAGE_NAMES = new Set<string>([
   "@takten/release",
   "@takten/save-server",
   "@takten/session",
+  "@takten/voxel",
 ]);
 
 const IGNORED_PACKAGE_NAMES = new Set<string>([

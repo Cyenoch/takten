@@ -1,4 +1,4 @@
-import { BuildServiceKey, loadAuthoring, scanAssets } from "@takten/build";
+import { BuildServiceKey, loadAuthoring, scanAssets, type LoadedAuthoring } from "@takten/build";
 import type { ToolHost } from "@takten/tools-host";
 import { Effect, Exit, Option } from "effect";
 
@@ -11,6 +11,8 @@ import { loopbackOrigin } from "./loopback";
 
 export interface AgentSession {
   readonly client: SessionClient;
+  /** Available for an in-process disk session, including its exact project registry. */
+  readonly authoring?: LoadedAuthoring;
   /** Whether somebody else has the project open, e.g. in the editor. */
   readonly live: boolean;
   close(): void;
@@ -160,6 +162,7 @@ export function openSession(
         unlock = undefined;
         return {
           client: localClient,
+          authoring,
           live: false,
           close() {
             localClient.dispose();

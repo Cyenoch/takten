@@ -199,6 +199,9 @@
     },
     "packages/tools/session": {
       "component": "@takten/session"
+    },
+    "packages/tools/voxel": {
+      "component": "@takten/voxel"
     }
   }
 }

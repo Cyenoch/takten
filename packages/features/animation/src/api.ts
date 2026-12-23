@@ -1,4 +1,5 @@
 import type { EntityId, World } from "@takten/ecs";
+import type { Affine3D, Pose3D } from "@takten/math";
 import type { App } from "@takten/core";
 import { easeId, type EaseName } from "@takten/tween";
 
@@ -15,6 +16,9 @@ import { AnimatorContract } from "./layer";
 import { Animations, type MachineHandle } from "./library";
 import type { Machine } from "./machine";
 import type { EnumParamDef, MachineParamsSchema } from "./machineDef";
+import type { ModelControlResult } from "./modelIk";
+import { SocketAttachment3D } from "./modelPlayback";
+import type { ModelSceneData } from "./modelData";
 import { oneShotCount, startOneShot } from "./oneShots";
 import { PartFinder } from "./parts";
 import { TICKS_PER_STEP, clipTimeAt, toFadeSteps, toTicks } from "./time";
@@ -38,6 +42,74 @@ export const animatorOf = (target: AnimationTarget) =>
 /** @internal */
 export const libraryOf = (target: AnimationTarget) =>
   "library" in target ? target.library : target.get(Animations);
+
+export interface JointPose {
+  readonly id: string;
+  readonly index: number;
+  readonly rest: Readonly<Pose3D>;
+  readonly local: Readonly<Pose3D>;
+  readonly global: Readonly<Affine3D>;
+  readonly weights: readonly number[];
+}
+
+export interface SampledModelPose {
+  readonly source: string;
+  readonly scene: string;
+  readonly sceneData: ModelSceneData;
+  readonly nodes: readonly JointPose[];
+  readonly byId: ReadonlyMap<string, JointPose>;
+  readonly byIndex: ReadonlyMap<number, JointPose>;
+  readonly sockets: ReadonlyMap<string, Readonly<Affine3D>>;
+  readonly results: readonly ModelControlResult[];
+  readonly sampledChannels: number;
+}
+
+/** Borrow the current model-space pose until the next evaluation. Omit alpha for fixed-step gameplay. */
+export function modelPoseOf(
+  app: AnimationTarget,
+  entity: EntityId,
+  alpha?: number,
+): SampledModelPose | undefined {
+  return animatorOf(app).models.sample(entity, alpha);
+}
+
+/** World-space hand/tool transform, or model space for an actor without Transform3D. */
+export function modelSocketOf(
+  app: AnimationTarget,
+  entity: EntityId,
+  id: string,
+  alpha?: number,
+): Affine3D {
+  const result = animatorOf(app).models.socket(entity, id, alpha);
+  if (!result) throw new Error(`[animation] entity ${entity} has no active socket "${id}"`);
+  return result;
+}
+
+/** Bind an item to an actor from the same World. The scene loader resolves authored eid references locally. */
+export function bindModelSocket(
+  app: AnimationTarget,
+  item: EntityId,
+  target: { readonly world: World; readonly entity: EntityId },
+  socket: string,
+): void {
+  const { world } = app;
+  const { entity: actor } = target;
+  if (target.world !== world)
+    throw new Error(
+      `[animation] socket attachment ${item}: actor ${actor} belongs to another World`,
+    );
+  if (!world.isActive(item) || !world.isActive(actor))
+    throw new Error(`[animation] socket attachment ${item}: inactive item or actor ${actor}`);
+  const models = animatorOf(app).models;
+  models.validateAttachment(item, actor, socket);
+  if (world.has(item, SocketAttachment3D)) world.set(item, SocketAttachment3D, { actor, socket });
+  else world.add(item, SocketAttachment3D, { actor, socket });
+}
+
+/** Null means a broken link. Undefined means this entity has no attachment. */
+export function modelAttachmentOf(app: AnimationTarget, entity: EntityId, alpha?: number) {
+  return animatorOf(app).models.attachment(entity, alpha);
+}
 
 /** Selects the presentation World for the animation control functions. */
 export function presentationAnimation(app: App): PresentationAnimationTarget {
@@ -74,14 +146,14 @@ export function play(
   options: PlayOptions = {},
 ): void {
   const animator = animatorOf(app);
-  if (options.capture) animator.beginCapture(e);
   app.world.mutate(e, AnimationPlayer, (p) => {
     const current = p.depth > 0 && p.clip === clip && p.source.get(p.depth - 1) === clip;
+    if (!current || animator.isAtEnd(p) || options.restart || options.from !== undefined) {
+      const { fade, ease, speed, from, capture } = options;
+      animator.startClip(e, p, clip, { fade, ease: ease && easeId(ease), speed, from, capture });
+    }
     p.queue.fill(0);
     p.playing = true;
-    if (current && !animator.isAtEnd(p) && !options.restart && options.from === undefined) return;
-    const { fade, ease, speed, from, capture } = options;
-    animator.startClip(p, clip, { fade, ease: ease && easeId(ease), speed, from, capture });
   });
 }
 
@@ -90,7 +162,7 @@ export function queueClip(app: AnimationTarget, e: EntityId, clip: number): void
   const animator = animatorOf(app);
   app.world.mutate(e, AnimationPlayer, (p) => {
     if (p.clip === 0) {
-      animator.startClip(p, clip);
+      animator.startClip(e, p, clip);
       return;
     }
     const free = p.queue.indexOf(0);
@@ -99,20 +171,23 @@ export function queueClip(app: AnimationTarget, e: EntityId, clip: number): void
   });
 }
 
-/** Stops and forgets the queue. The pose stays as it is unless `reset` is set: then it goes to the reset clip. */
+/** Stop and keep the current pose, or show the reset clip's first frame. */
 export function stopAnimation(
   app: AnimationTarget,
   e: EntityId,
   { reset = false }: { readonly reset?: boolean } = {},
 ): void {
+  if (reset) resetPose(app, e);
+  const animator = animatorOf(app);
   app.world.mutate(e, AnimationPlayer, (p) => {
+    if (!reset) animator.holdPlayer(e, p);
+    p.captureLength = p.captureElapsed = 0;
     p.clip = 0;
     p.depth = 0;
     p.pending = 0;
     p.ended = false;
     p.queue.fill(0);
   });
-  if (reset) resetPose(app, e);
 }
 
 /** Writes the rest pose, the first frame of the entity's `reset` clip, at once. */
@@ -176,9 +251,9 @@ export function animationTime(app: AnimationTarget, e: EntityId): number {
 export interface OneShotOptions {
   readonly fadeIn?: number;
   readonly fadeOut?: number;
-  /** Adds the clip's changes since its first frame to the pose below, e.g. recoil while running. */
+  /** Add changes relative to the first scalar keys or the model rest pose, e.g. recoil while running. */
   readonly additive?: boolean;
-  /** Greater than 0. */
+  /** Negative speeds start at the end and traverse in reverse. */
   readonly speed?: number;
   /** A whole number. Default: 0. */
   readonly priority?: number;
@@ -197,16 +272,18 @@ export function playOneShot(
   clip: number,
   { fadeIn = 0, fadeOut = 0, additive = false, speed = 1, priority = 0 }: OneShotOptions = {},
 ): void {
-  if (!(speed >= 1 / TICKS_PER_STEP)) {
-    throw new Error(`[animation] the speed of a one-shot must be positive, got ${speed}`);
+  if (!(Number.isFinite(speed) && Math.abs(speed) >= 1 / TICKS_PER_STEP)) {
+    throw new Error(
+      `[animation] one-shot speed must advance at least one tick per step, got ${speed}`,
+    );
   }
-  libraryOf(app).clipOf(clip);
+  const source = libraryOf(app).clipOf(clip);
   const shot = {
     clip,
     additive: additive ? 1 : 0,
     priority,
     speed,
-    time: 0,
+    time: speed < 0 ? source.length : 0,
     elapsed: 0,
     left: -1,
     ended: 0,
@@ -405,11 +482,12 @@ export function enterState(
   state: string,
   { fade = 0, ease = "linear", capture = false }: EnterOptions = {},
 ): void {
-  if (capture) animatorOf(app).beginCapture(e);
   const start = { time: 0, fadeSteps: toFadeSteps(fade, app.stepDt), ease: easeId(ease), capture };
-  withState(app, e, state, (m, machine, index) =>
-    animatorOf(app).enterState(m, machine, index, start),
-  );
+  withState(app, e, state, (m, machine, index) => {
+    const animator = animatorOf(app);
+    if (capture && start.fadeSteps) animator.beginCapture(e);
+    animator.enterState(m, machine, index, start);
+  });
 }
 
 /**

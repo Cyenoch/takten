@@ -2,7 +2,7 @@ import { Effect, Semaphore } from "effect";
 
 import { downloadError, type DownloadError, type DownloadProblem } from "../downloadError";
 import type { PlatformFileStore } from "../types";
-import type { HostCallbacks, HostFileStat, MiniGameHost } from "./api";
+import type { HostCallbacks, HostDirectoryStat, MiniGameHost } from "./api";
 import { hostCall } from "./files";
 
 /** Douyin's cap. WeChat's is higher, and lets the rest wait by itself. */
@@ -41,16 +41,24 @@ export function createFileStore({ api, name: host, userFolder }: MiniGameHost): 
         );
         return new Map<string, number>();
       }
-      const { stats } = yield* call<{ readonly stats: readonly HostFileStat[] }>(
-        "storage",
-        `stat ${folder}`,
-        (callbacks) => files.stat({ path: folder, recursive: true, ...callbacks }),
+      const { stats } = yield* call<HostDirectoryStat>("storage", `stat ${folder}`, (callbacks) =>
+        files.stat({ path: folder, recursive: true, ...callbacks }),
       );
-      return new Map(
-        stats
-          .filter(({ stat }) => stat.isFile())
-          .map(({ path, stat }) => [fileName(path), stat.size]),
-      );
+      const sizes = new Map<string, number>();
+      if ("isFile" in stats) {
+        if (stats.isFile()) {
+          return yield* downloadError(
+            "storage",
+            `[platform/${host}] expected directory at ${folder}`,
+          );
+        }
+        return sizes;
+      }
+      for (const entry of stats) {
+        const stat = "stats" in entry ? entry.stats : entry.stat;
+        if (stat.isFile()) sizes.set(fileName(entry.path), stat.size);
+      }
+      return sizes;
     }),
     download: Effect.fn("Platform.fileStore.download")((url, onProgress) =>
       downloadSemaphore.withPermits(1)(

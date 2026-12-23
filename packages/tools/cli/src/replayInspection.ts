@@ -59,6 +59,8 @@ function hasQueryResult(
       return cursor === retained.from;
     case "physics3d.inspect":
       return cursor === query.step && inspection.physics !== undefined;
+    case "motion.layers":
+      return cursor === query.step && inspection.motion !== undefined;
     case "seek":
       return (
         cursor === query.step && (query.entity === undefined || inspection.state !== undefined)
@@ -147,13 +149,13 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
   };
   const query = Effect.fn("Replay.query")(function* (query: InspectionQuery) {
     const cursor = "cursor" in query ? query.cursor : undefined;
-    const atStep = query.op === "physics3d.inspect";
+    const atStep = query.op === "physics3d.inspect" || query.op === "motion.layers";
     const projection = atStep
       ? {
           op: query.op,
           step: query.step,
           query: query.query,
-          limit: query.limit ?? 50,
+          limit: query.limit ?? (query.op === "motion.layers" ? 16 : 50),
         }
       : { ...query, cursor: undefined };
     const identity = [artifact, snapshot.receipt, projection];

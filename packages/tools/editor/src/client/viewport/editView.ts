@@ -44,6 +44,7 @@ import { assetResolver, createEditorLiveTablesPlugin } from "./assetResolver";
 import type { Box } from "./align";
 import type { EditCamera } from "./camera";
 import { AppDataFiles } from "./dataFiles";
+import { EditModels } from "./editModels";
 import { dashes, drawEntities, inkOn } from "./draw";
 import { around, EntityShapes } from "./entityShapes";
 import { clearDragHud, type ViewportCursorState } from "./gestures";
@@ -246,6 +247,7 @@ export class EditView implements Viewport {
     readonly app: App,
     private readonly scope: Scope.Closeable,
     private readonly dataFiles: AppDataFiles,
+    private readonly models: EditModels | undefined,
   ) {
     this.editor = editor;
     this.container = container;
@@ -267,12 +269,21 @@ export class EditView implements Viewport {
     const { project, registry, connection } = editor;
     return openScopedEditor((scope) =>
       Effect.gen(function* () {
+        let view: EditView | undefined;
+        const models = project.dataKinds.some((kind) => kind.suffix === ".voxel")
+          ? new EditModels(editor, () => view?.markDirty(true))
+          : undefined;
+        if (models) {
+          yield* Effect.addFinalizer(() => Effect.sync(() => models.dispose()));
+          yield* models.prime();
+        }
         const platform = yield* createPlatform(
           container,
           connection.state.assets,
           editor.project.generatedFiles,
           {
             codeHash: project.codeHash,
+            ...(models && { models }),
             subpackages: () => editor.contentSnapshot.state.subpackages,
             knownSubpackages: () => [
               ...(editor.project.subpackages ?? []),
@@ -290,7 +301,6 @@ export class EditView implements Viewport {
         // initial asset downloads exhaust their normal retry budget while hidden.
         const openingHidden = document.hidden && document.getElementById("editor-loading") !== null;
         if (openingHidden) yield* SubscriptionRef.set(platform.hidden, false);
-        let view: EditView | undefined;
         let dataFiles!: AppDataFiles;
         const liveTablesPlugin = createEditorLiveTablesPlugin(editor);
         const builder = yield* project.game
@@ -312,6 +322,7 @@ export class EditView implements Viewport {
             }
             // Before the game asks for them.
             b.startup((started) => {
+              models?.start(started);
               dataFiles = new AppDataFiles(editor, started, true);
               dataFiles.sync();
             });
@@ -333,7 +344,7 @@ export class EditView implements Viewport {
           { resolveAsset: assetResolver(project, app), names: registry.nameLists },
         );
         log.configure();
-        view = new EditView(options, app, scope, dataFiles);
+        view = new EditView(options, app, scope, dataFiles, models);
         const render = app.get(Render);
         if (
           (typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) &&
@@ -831,6 +842,7 @@ export class EditView implements Viewport {
   private frame(initial = false): void {
     try {
       this.camera.advance();
+      this.models?.sync(this.app);
       this.dataFiles.sync();
       this.sync();
       if (!this.shouldDraw()) return;
@@ -875,7 +887,9 @@ export class EditView implements Viewport {
     if (file === null || !documents.has(file)) {
       if (sameFile && this.spatial?.settings.state.mode === "model") return;
       if (sameFile) this.clear();
-      if (file && this.spatial && this.editor.kindOf(file)?.asset === "model3d") {
+      const kind = file && this.editor.kindOf(file);
+      const previewModel = kind && kind.asset === "model3d" && !kind.view;
+      if (file && this.spatial && previewModel) {
         const path = this.editor.assetPathOf(file);
         if (path !== null) {
           this.spatial.openModel(path);
@@ -884,7 +898,7 @@ export class EditView implements Viewport {
         }
       } else {
         this.spatial?.setMode("2d");
-        if (file && this.editor.kindOf(file)?.asset === "model3d") {
+        if (file && previewModel) {
           this.problem.set({ document: `${file} requires graphics3D and a spatial renderer` });
           return;
         }

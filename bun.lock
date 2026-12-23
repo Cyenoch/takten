@@ -158,6 +158,7 @@
       "name": "@takten/example-spatial",
       "version": "0.1.0",
       "dependencies": {
+        "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
         "@takten/camera": "workspace:*",
         "@takten/core": "workspace:*",
@@ -502,6 +503,7 @@
         "@takten/commands": "workspace:*",
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
+        "@takten/graphics3d": "workspace:*",
         "@takten/log": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/particles": "workspace:*",
@@ -517,6 +519,9 @@
       "devDependencies": {
         "@takten/audio-silent": "workspace:*",
         "@takten/physics2d-box2d": "workspace:*",
+        "@takten/physics3d": "workspace:*",
+        "@takten/physics3d-rapier": "workspace:*",
+        "@takten/platform": "workspace:*",
       },
     },
     "packages/features/audio": {
@@ -590,6 +595,7 @@
         "@takten/camera": "workspace:*",
         "@takten/core": "workspace:*",
         "@takten/ecs": "workspace:*",
+        "@takten/math": "workspace:*",
         "@takten/render": "workspace:*",
         "@takten/scene": "workspace:*",
         "@takten/transform": "workspace:*",
@@ -1131,6 +1137,7 @@
         "@takten/tables": "workspace:*",
         "@takten/tools-host": "workspace:*",
         "@takten/transform": "workspace:*",
+        "@takten/voxel": "workspace:*",
         "@types/bun": "1.5.0",
         "effect": "4.2.0",
         "esbuild": "0.28.2",
@@ -1230,6 +1237,7 @@
         "@takten/light2d": "workspace:*",
         "@takten/log": "workspace:*",
         "@takten/math": "workspace:*",
+        "@takten/media": "workspace:*",
         "@takten/navigation": "workspace:*",
         "@takten/net": "workspace:*",
         "@takten/particles": "workspace:*",
@@ -1259,6 +1267,7 @@
         "@takten/tween": "workspace:*",
         "@takten/ui": "workspace:*",
         "@takten/ui-kit": "workspace:*",
+        "@takten/voxel": "workspace:*",
         "@tanstack/react-form": "1.33.6",
         "@tanstack/react-pacer": "0.24.1",
         "@tanstack/react-virtual": "3.14.31",
@@ -1311,13 +1320,19 @@
         "@gltf-transform/core": "4.5.1",
         "@gltf-transform/extensions": "4.5.1",
         "@gpu-tex-enc/astc": "4.7.1",
+        "@takten/animation": "workspace:*",
         "@takten/assets": "workspace:*",
+        "@takten/atlas": "workspace:*",
         "@takten/build": "workspace:*",
+        "@takten/commands": "workspace:*",
         "@takten/i18n": "workspace:*",
+        "@takten/math": "workspace:*",
         "@takten/scene": "workspace:*",
+        "@takten/session": "workspace:*",
         "@takten/text": "workspace:*",
         "@takten/tilemap": "workspace:*",
         "@takten/tools-host": "workspace:*",
+        "@takten/voxel": "workspace:*",
         "aseprite-io": "0.1.0",
         "effect": "4.2.0",
         "fontverter": "2.1.0",
@@ -1328,7 +1343,6 @@
       },
       "devDependencies": {
         "@takten/platform": "workspace:*",
-        "@takten/session": "workspace:*",
       },
     },
     "packages/tools/relay": {
@@ -1382,6 +1396,18 @@
       "devDependencies": {
         "@takten/ecs": "workspace:*",
         "@takten/transform": "workspace:*",
+      },
+    },
+    "packages/tools/voxel": {
+      "name": "@takten/voxel",
+      "version": "0.1.0-alpha.1",
+      "dependencies": {
+        "@takten/animation": "workspace:*",
+        "@takten/commands": "workspace:*",
+        "@takten/math": "workspace:*",
+        "@takten/scene": "workspace:*",
+        "@takten/tween": "workspace:*",
+        "effect": "4.2.0",
       },
     },
   },
@@ -1742,6 +1768,8 @@
     "@takten/ui": ["@takten/ui@workspace:packages/features/ui"],
 
     "@takten/ui-kit": ["@takten/ui-kit@workspace:packages/features/ui-kit"],
+
+    "@takten/voxel": ["@takten/voxel@workspace:packages/tools/voxel"],
 
     "@tanstack/devtools-event-client": ["@tanstack/devtools-event-client@0.5.1", "", {}, "sha512-MiBx6Ybr65MFatCnk8IJzhGxd4hvsvEap4aT0gXOC274rV4hm0UPNHxznB5KGYtu84aXrIAsJEBElqzdPe+eeg=="],
 

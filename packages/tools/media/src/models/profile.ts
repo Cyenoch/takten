@@ -1,4 +1,7 @@
-import type { GLTF, Root } from "@gltf-transform/core";
+// Consumers of the model tools do not include the validator's ambient types.
+// oxlint-disable-next-line typescript/triple-slash-reference
+/// <reference path="./validator.d.ts" />
+import type { GLTF, JSONDocument, Root } from "@gltf-transform/core";
 import {
   EXTMeshGPUInstancing,
   KHRMaterialsClearcoat,
@@ -7,6 +10,32 @@ import {
   KHRTextureTransform,
 } from "@gltf-transform/extensions";
 import { DataReader, MODEL_SELECTOR_BYTES } from "@takten/assets";
+
+import { validateBytes } from "gltf-validator";
+
+export async function validateModelBytes(bytes: Uint8Array, resources?: JSONDocument["resources"]) {
+  const { issues } = await validateBytes(bytes, {
+    format: resources ? "gltf" : "glb",
+    maxIssues: 128,
+    ignoredIssues: ["UNUSED_OBJECT"],
+    ...(resources && {
+      externalResourceFunction: async (uri: string) => {
+        if (!Object.hasOwn(resources, uri)) throw new Error(`unknown generated resource "${uri}"`);
+        return resources[uri]!;
+      },
+    }),
+  });
+  const errors = issues.messages.filter((message) => message.severity === 0);
+  if (errors.length) {
+    throw new Error(
+      errors
+        .slice(0, 8)
+        .map(({ pointer, offset, message }) => `${pointer ?? "byte " + (offset ?? 0)}: ${message}`)
+        .join("\n"),
+    );
+  }
+  if (issues.truncated) throw new Error("validation incomplete after 128 issues");
+}
 
 export const extensions = [
   EXTMeshGPUInstancing,

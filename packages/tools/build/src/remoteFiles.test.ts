@@ -163,10 +163,14 @@ function newPhone(root: string, scheme: "wxfile" | "http" = "wxfile") {
     stat(o: Callbacks & { path: string }) {
       const list = async () => {
         const dir = disk(o.path);
-        const own = { path: "/", stat: await stat(dir) };
         const names = await readdir(dir);
-        const each = names.map(async (n) => ({ path: `/${n}`, stat: await stat(join(dir, n)) }));
-        return { stats: [own, ...(await Promise.all(each))] };
+        if (scheme === "http" && names.length === 0) return { stats: await stat(dir) };
+        const entries = ["", ...names].map(async (name) => {
+          const path = `/${name}`;
+          const stats = await stat(join(dir, name));
+          return scheme === "http" ? { path, stats } : { path, stat: stats };
+        });
+        return { stats: await Promise.all(entries) };
       };
       answer(o, list());
     },
@@ -343,6 +347,11 @@ describe("a remote subpackage", () => {
       );
 
       const phone = newPhone(game.root, scheme);
+      game.stopServer();
+      const offline = await phone.start();
+      expect(await problemOf(offline.loadSubpackage("cave"))).toBe("network");
+      expect(await phone.files()).toEqual([]);
+      game.startServer();
       const first = await phone.start();
       expect(await first.fetchText("here.txt")).toBe("in the package");
       await expect(read(first)).rejects.toThrow(`loadSubpackage("cave")`);

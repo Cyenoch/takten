@@ -76,7 +76,7 @@ import {
   type Side,
 } from "./documents/types";
 import { UndoHistory } from "./documents/undoHistory";
-import { ProjectFiles } from "./files";
+import { ProjectFiles, type BinarySelection } from "./files";
 import type { ManagedEditOwner } from "./managedOwner";
 import type { Content } from "./merge";
 import type {
@@ -191,6 +191,7 @@ export class ProjectDocuments {
       unsaved: () => this.unsavedPaths(),
       saved: () => this.saved(),
       version: (file) => project.version(file),
+      digest: (file, draft) => project.digest(file, draft),
       isOther: (from, to) => project.isOther(from, to),
       spelling: (path) => project.spelling(path),
       sameName: project.sameName,
@@ -478,12 +479,15 @@ export class ProjectDocuments {
       identity: ProjectSnapshot,
       parsed: ReadonlyMap<string, Content>,
       session: EditSession,
+      binary: BinarySelection["result"],
     ) => T,
+    binaryPath?: string,
   ): Promise<T> {
     return this.inSession(() => {
-      const { snapshot, parsed } = this.capture();
+      const binary: BinarySelection | undefined = binaryPath ? { path: binaryPath } : undefined;
+      const { snapshot, parsed } = this.capture(binary ? { binary } : {});
       checkRevision(snapshot.revision, expectedRevision);
-      return inspect(snapshot, parsed, inspectionSession(this.ctx, parsed));
+      return inspect(snapshot, parsed, inspectionSession(this.ctx, parsed), binary?.result);
     });
   }
 

@@ -32,6 +32,11 @@ const styles = stylex.create({
     minWidth: 0,
     height: size.tab,
   },
+  dockHead: { containerType: "inline-size" },
+  dockTab: {
+    paddingInline: { default: space.l, "@container (max-width: 300px)": 3 },
+    gap: { default: space.s, "@container (max-width: 300px)": space.xs },
+  },
   list: {
     flex: "1 1 0",
     display: "flex",
@@ -214,7 +219,7 @@ export function Tabs({
     >
       <div
         data-tabs={onPanel ? undefined : ""}
-        {...stylex.props(styles.head, onPanel && styles.onPanel)}
+        {...stylex.props(styles.head, onPanel && styles.onPanel, !onPanel && styles.dockHead)}
       >
         {single ? (
           withMenu(
@@ -243,7 +248,12 @@ export function Tabs({
                   data-tab={onPanel ? undefined : id}
                   onPointerDown={(event) => onTabDown?.(id, event)}
 
-                  {...stylex.props(styles.tab, onPanel && styles.onPanelTab, shared.focus)}
+                  {...stylex.props(
+                    styles.tab,
+                    !onPanel && styles.dockTab,
+                    onPanel && styles.onPanelTab,
+                    shared.focus,
+                  )}
                 >
                   {icon && <Icon name={icon} size={14} />}
                   <span {...stylex.props(styles.tabLabel, shared.ellipsis)}>{title}</span>

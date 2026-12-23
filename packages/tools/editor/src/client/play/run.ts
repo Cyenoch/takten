@@ -653,7 +653,9 @@ export function createPlaySubpackageDataFiles(
   editor: EditorService,
   basePlatform: PlatformApi,
   assetSubpackages: Readonly<Record<string, string>>,
-  input?: Pick<ClientState, "data" | "status">,
+  input?: Pick<ClientState, "data" | "status"> & {
+    readonly animations?: Readonly<Record<string, string>>;
+  },
 ): { readonly platform: PlatformApi; readonly plugin: Plugin } {
   const loadedSubpackages = new Set<string>();
   let dataFilesSync: AppDataFiles | null = null;
@@ -673,6 +675,7 @@ export function createPlaySubpackageDataFiles(
     build: (b) => {
       b.startup((started) => {
         dataFilesSync = new AppDataFiles(editor, started, false, {
+          ...(input?.animations && { animations: input.animations }),
           subpackageOf: (assetPath) =>
             Object.hasOwn(assetSubpackages, assetPath) ? assetSubpackages[assetPath] : undefined,
           isSubpackageLoaded: (pkg) => loadedSubpackages.has(pkg),
@@ -986,17 +989,10 @@ export class PlayRun {
       const prepare = (scope: Scope.Closeable) =>
         Effect.gen(function* () {
           const hashes = withLaunch(
-            yield* Effect.promise(() =>
-              runHashes(
-                {
-                  registry,
-                  project,
-                  connection: { state: input },
-                  assetFileOf: (path) => editor.assetFileOf(path),
-                },
-                scene,
-                frozen,
-              ),
+            runHashes(
+              { registry, project, documents: set, animations: input.animations },
+              scene,
+              frozen,
             ),
             launch,
           );
@@ -1022,7 +1018,12 @@ export class PlayRun {
             prepared?.mount ?? container,
             assets,
             project.generatedFiles,
-            { ...wiring.platformOptions, codeHash: project.codeHash, assetUrls: input.assetUrls },
+            {
+              ...wiring.platformOptions,
+              codeHash: project.codeHash,
+              dataFiles: { ...wiring.platformOptions.dataFiles, ...input.animations },
+              assetUrls: input.assetUrls,
+            },
           );
           const sandboxStorage = createSandboxStorage();
           const sandboxFileStore = createSandboxFileStore();

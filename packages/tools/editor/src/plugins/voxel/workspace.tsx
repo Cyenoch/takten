@@ -1,0 +1,709 @@
+import * as stylex from "@stylexjs/stylex";
+import {
+  readVoxel,
+  selectVoxel,
+  voxelBounds,
+  voxelColors,
+  voxelStamp,
+  type VoxelChange,
+  type VoxelDocument,
+  type VoxelGrid,
+} from "@takten/voxel";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { assetNames, useEditor, useSession, type EditorService } from "../../client/api";
+import { Button, Dialog, Empty, IconButton, Select } from "../../ui";
+import { color, radius, size, space } from "../../ui/tokens.stylex";
+import { openModelInAnimationEditing } from "../animation/editing";
+import { Canvas, type Proposal } from "./canvas";
+import { axes, Options, point, styles, words, zero } from "./controls";
+import { Delivery, ImportColors, type Result } from "./delivery";
+import { ModelOptions, SelectionOptions, ToolOptions } from "./options";
+import { Palette } from "./palette";
+import { dimensions, uniqueId } from "./model";
+import { runJob } from "./jobs";
+import { useStrokes } from "./strokes";
+import type { Cleanup } from "./work";
+import { Parts } from "./parts";
+import {
+  projections,
+  visibleGrid,
+  type CameraView,
+  type Finish,
+  type Plane,
+  type Projection,
+  type VoxelScene,
+} from "./scene";
+import { actions, initialBrush, propose, selectionInfo, shapes, type Brush } from "./tools";
+
+const narrow = "@container (max-width: 560px)";
+const layout = stylex.create({
+  root: {
+    height: "100%",
+    minHeight: 260,
+    display: "grid",
+    gridTemplateRows: "auto minmax(0,1fr) auto",
+    padding: space.s,
+    gap: space.s,
+    containerType: "inline-size",
+    position: "relative",
+  },
+  draft: { height: "min(calc(68vh - 44px),510px)", width: "100%", minWidth: 0 },
+  main: {
+    display: "grid",
+    gridTemplateColumns: { default: "minmax(0,1fr) 224px", [narrow]: "minmax(0,1fr)" },
+    gridTemplateRows: { default: "minmax(0,1fr)", [narrow]: "minmax(0,1fr) minmax(0,40%)" },
+    gap: space.s,
+    minHeight: 0,
+  },
+  stage: {
+    position: "relative",
+    display: "grid",
+    gridTemplateRows: "minmax(0,1fr)",
+    gridTemplateColumns: "minmax(0,1fr)",
+    minHeight: 0,
+    minWidth: 0,
+  },
+  tools: { display: "flex", flexDirection: "column", minHeight: 0, minWidth: 0, gap: space.s },
+  scroll: { overflowY: "auto", minHeight: 0, padding: space.s },
+  bar: {
+    display: "flex",
+    alignItems: "center",
+    gap: space.s,
+    overflowX: "auto",
+    minWidth: 0,
+    padding: space.xs,
+    whiteSpace: "nowrap",
+    flexShrink: 0,
+  },
+  status: {
+    display: "flex",
+    alignItems: "center",
+    minWidth: 0,
+    minHeight: size.control,
+    gap: space.m,
+    fontVariantNumeric: "tabular-nums",
+    fontSize: size.small,
+    color: color.muted,
+    paddingInline: space.s,
+  },
+  colorButton: { width: 84 },
+  text: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 },
+  overlay: {
+    position: "absolute",
+    insetInline: space.m,
+    bottom: space.m,
+    padding: space.m,
+    display: "flex",
+    gap: space.s,
+    alignItems: "center",
+    flexWrap: "wrap",
+    backgroundColor: color.raised,
+    boxShadow: color.shadow,
+    borderRadius: radius.control,
+    overflowWrap: "anywhere",
+    zIndex: 1,
+    maxHeight: "60%",
+    overflowY: "auto",
+  },
+});
+type LocalView = {
+  camera?: CameraView | undefined;
+  plane: Plane;
+  finish: Finish;
+  bookmark?: CameraView | undefined;
+};
+const views = new WeakMap<EditorService, Map<string, LocalView>>();
+const panels = ["tools", "parts", "palette", "selection", "model", "delivery"] as const;
+type Review =
+  | {
+      kind: "preview";
+      proposal: Proposal;
+      cleanup?: Cleanup | "pending";
+      dependencies?: Readonly<Record<string, string>> | undefined;
+    }
+  | { kind: "message"; text: string }
+  | { kind: "error"; text: string }
+  | { kind: "idle" };
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+function CleanupReport({ result }: { result: Cleanup | "pending" }) {
+  if (result === "pending") return <> · {words.pending}</>;
+  return (
+    <>
+      {(["components", "cavities", "faces"] as const).map((key) => (
+        <span key={key}>
+          {" "}
+          · {words[key]} {result[key].join(" → ")}
+        </span>
+      ))}
+      {result.lost.length > 0 && (
+        <span>
+          {" "}
+          · {words.lost} · {result.lost.join(", ")}
+        </span>
+      )}
+      {result.contacts.length > 0 && (
+        <span>
+          {" "}
+          · {words.contacts} · {result.contacts.join(", ")}
+        </span>
+      )}
+    </>
+  );
+}
+
+export default function Workspace({ file }: { file: string }) {
+  const data = useSession((state) => state.data.get(file));
+  const doc = useMemo(() => (data ? readVoxel(data, file) : undefined), [data, file]);
+  if (!doc) return <Empty>{words.setup}</Empty>;
+  return <Model key={file} file={file} doc={doc} />;
+}
+export function Draft({ doc, close }: { doc: VoxelDocument; close(): void }) {
+  const [source, setSource] = useState(doc);
+  return (
+    <Dialog open titled size="command" label={words.draft} onClose={close}>
+      <div {...stylex.props(layout.draft)}>
+        <Model file="" doc={source} draft={setSource} />
+      </div>
+    </Dialog>
+  );
+}
+
+type ModelProps = {
+  file: string;
+  doc: VoxelDocument;
+  draft?: ((next: VoxelDocument) => void) | undefined;
+};
+
+function Model({ file, doc, draft }: ModelProps) {
+  const status = useSession((state) => state.status.revision);
+  const strokes = useStrokes(file, doc, status);
+  if (strokes.error) return <Empty>{strokes.error}</Empty>;
+  const { grid } = strokes;
+  if (!grid) return <Empty>{words.loading}</Empty>;
+  return <ModelView {...{ file, draft, grid, strokes }} doc={strokes.loading ? grid.doc : doc} />;
+}
+
+function ModelView({
+  file,
+  doc,
+  draft,
+  grid,
+  strokes,
+}: ModelProps & {
+  grid: VoxelGrid;
+  strokes: ReturnType<typeof useStrokes>;
+}) {
+  const editor = useEditor();
+  // Saving changes the project hash without advancing the undo cursor.
+  const session = useSession((state) => state.status);
+  const status = session.revision;
+  const connection = useSession((state) => state.connection);
+  const [authority, setAuthority] = useState<{
+    revision: string;
+    session: typeof session;
+    doc: VoxelDocument;
+  }>();
+  const [sending, setSending] = useState(false);
+  const [review, setReview] = useState<Review>({ kind: "idle" });
+  const [panel, setPanel] = useState<(typeof panels)[number]>("tools");
+  const [partId, setPart] = useState(doc.order[0] ?? "");
+  const [operation, setOp] = useState<string>();
+  const part = Object.hasOwn(doc.parts, partId) ? partId : (doc.order[0] ?? "");
+  const op = doc.parts[part]?.ops.find((item) => item.id === operation)?.id;
+  const [solo, setSolo] = useState(false);
+  const [brush, setBrush] = useState(initialBrush);
+  const previousBrush = useRef(initialBrush);
+  const update = (patch: Partial<Brush>) => setBrush((prior) => ({ ...prior, ...patch }));
+  const previous = useRef<Result>(undefined);
+  const sceneRef = useRef<VoxelScene | null>(null);
+  const [stage, setStage] = useState<HTMLElement | null>(null);
+  const [saved] = useState(() => views.get(editor)?.get(file));
+  const [projection, setProjection] = useState<Projection>(saved?.camera?.projection ?? "iso");
+  const [bookmark, setBookmark] = useState(saved?.bookmark);
+  const [finish, setFinish] = useState<Finish>(saved?.finish ?? "shaded");
+  const [planeState, setPlane] = useState<Plane>(
+    saved?.plane ?? { axis: "y", layer: 0, slice: false, lock: false, grid: true },
+  );
+  const maxLayer = doc.size[axes.indexOf(planeState.axis)]! - 1;
+  const plane = useMemo(
+    () => ({ ...planeState, layer: Math.min(planeState.layer, maxLayer) }),
+    [maxLayer, planeState],
+  );
+  const remember = (camera: CameraView) => {
+    if (!file) return;
+    let files = views.get(editor);
+    if (!files) {
+      files = new Map();
+      views.set(editor, files);
+    }
+    files.set(file, { camera, plane, finish, bookmark });
+  };
+  useEffect(() => {
+    if (review.kind !== "preview" || review.cleanup !== "pending") return;
+    return runJob({ kind: "cleanup", before: grid, after: review.proposal.next }, (answer) => {
+      setReview((current) => {
+        if (current !== review) return current;
+        if ("error" in answer) return { kind: "error", text: answer.error };
+        if ("cleanup" in answer) return { ...current, cleanup: answer.cleanup };
+        return current;
+      });
+    });
+  }, [review, grid]);
+  const [mask, setSelection] = useState<{ size: string; cells: Uint8Array }>();
+  function setMask(cells: Uint8Array) {
+    setReview({ kind: "idle" });
+    setSelection({ size: doc.size.join(), cells });
+  }
+  const { selected, scope, selectionError } = useMemo(() => {
+    if (mask?.size === grid.doc.size.join()) {
+      const selected = mask.cells.map((n, i) => (grid.cells[i] ? n : 0));
+      try {
+        return { selected, scope: selectionInfo(grid.doc.size, selected) };
+      } catch (error) {
+        return {
+          selected: new Uint8Array(grid.cells.length),
+          scope: { runs: [] },
+          selectionError: errorMessage(error),
+        };
+      }
+    }
+    return { selected: new Uint8Array(grid.cells.length), scope: { runs: [] } };
+  }, [mask, grid]);
+  const ids = useMemo(() => voxelColors(doc), [doc]);
+  const [pair, setPair] = useState(["gold", "ink"]);
+  const [recent, setRecent] = useState<readonly string[]>([]);
+  const paint = useMemo(() => {
+    const fg = ids.includes(pair[0]!) ? pair[0]! : (ids[0] ?? "");
+    const bg = ids.includes(pair[1]!) ? pair[1]! : (ids.find((id) => id !== fg) ?? fg);
+    return { fg, bg, revision: status };
+  }, [ids, pair, status]);
+  const { fg, bg } = paint;
+  function pick(id: string) {
+    if (brush.action === "sample") setBrush(previousBrush.current);
+    setPair([id, bg]);
+    setRecent((previous) => [id, ...previous.filter((item) => item !== id)].slice(0, 7));
+  }
+  const swap = () => setPair([bg, fg]);
+  const report = (error: unknown) => setReview({ kind: "error", text: errorMessage(error) });
+  const measure = (text: string) => setReview({ kind: "message", text });
+  const singleSource = !draft && brush.action !== "stamp" && !!globalThis.crypto?.subtle;
+  const needRevision =
+    !draft &&
+    !strokes.loading &&
+    !strokes.pending &&
+    (!singleSource ||
+      panel === "delivery" ||
+      panel === "selection" ||
+      panel === "palette" ||
+      review.kind === "preview");
+  const revision =
+    !strokes.loading &&
+    !strokes.pending &&
+    connection === "open" &&
+    authority?.doc === doc &&
+    authority.session === session
+      ? authority.revision
+      : undefined;
+  useLayoutEffect(() => {
+    setReview((prior) =>
+      prior.kind === "preview" ? { kind: "message", text: words.changed } : { kind: "idle" },
+    );
+  }, [connection, session, doc]);
+  useLayoutEffect(() => {
+    if (!needRevision || revision || connection !== "open") return;
+    let active = true;
+    void editor.connection.request({ type: "list" }).then(
+      (info) => {
+        if (active) setAuthority({ session, doc, revision: info.revision });
+      },
+      (error) => {
+        if (active) report(error);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [needRevision, revision, connection, session, doc, editor]);
+  useLayoutEffect(() => {
+    if (selectionError) {
+      setSelection(undefined);
+      setReview({ kind: "error", text: selectionError });
+    }
+  }, [selectionError]);
+  function previewChanges(
+    changes: readonly VoxelChange[],
+    dependencies?: Readonly<Record<string, string>>,
+  ) {
+    try {
+      const proposal = propose(grid, changes);
+      if (JSON.stringify(proposal.next.doc) === JSON.stringify(doc)) {
+        measure(words.noChange);
+        return;
+      }
+      const cleanup = changes.some((change) =>
+        ["clean", "shrink", "shell", "grow", "fill"].includes(change.kind),
+      );
+      setReview({
+        kind: "preview",
+        proposal,
+        dependencies,
+        ...(cleanup && { cleanup: "pending" }),
+      });
+    } catch (reason) {
+      report(reason);
+    }
+  }
+  const stampDependency = (changes: readonly VoxelChange[]) =>
+    brush.motif && changes.some((c) => c.kind === "stamp")
+      ? { [brush.motif.file]: brush.motif.digest }
+      : undefined;
+  const preview = (...changes: VoxelChange[]) => previewChanges(changes, stampDependency(changes));
+  async function apply(
+    proposal: Proposal,
+    expectedDependencies?: Readonly<Record<string, string>>,
+  ) {
+    setReview({ kind: "idle" });
+    if (draft) {
+      strokes.acceptDraft(proposal.next);
+      draft(proposal.next.doc);
+      return;
+    }
+    if (!revision || editor.connection.state.status !== session || editor.ui.state.file !== file) {
+      measure(words.changed);
+      return;
+    }
+    setSending(true);
+    try {
+      const input = {
+        file,
+        changes: proposal.changes,
+        ...(expectedDependencies && { expectedDependencies }),
+      };
+      await editor.sendAll(words.title, [{ name: "voxel.edit", input }], revision);
+    } finally {
+      setSending(false);
+    }
+  }
+  const current = review.kind === "preview" ? review.proposal.next : grid;
+  const focus = (id: string, operation?: string) => {
+    setPart(id);
+    setOp(operation);
+    setPanel("parts");
+  };
+  function partMask() {
+    if (op) return selectVoxel(grid, { operation: { part, id: op } });
+    return selectVoxel(visibleGrid(grid, { ...plane, slice: false }, part, undefined), {});
+  }
+  function frame(mask?: Uint8Array) {
+    showCanvas();
+    const bounds = mask && voxelBounds(doc.size, mask);
+    sceneRef.current?.frame(
+      projection,
+      bounds ?? voxelBounds(doc.size, grid.cells) ?? { min: zero, max: doc.size },
+    );
+  }
+  const saveStamp = async () => {
+    const bounds = voxelBounds(doc.size, selected);
+    if (!bounds) return;
+    if (!revision) throw new Error(words.changed);
+    const size = point((i) => bounds.max[i] - bounds.min[i]);
+    const stamp = voxelStamp(grid, selected, bounds.min);
+    const name = uniqueId(
+      [...assetNames(editor)].map((path) => path.replace(/^models\//, "").replace(/\.voxel$/, "")),
+      "motif",
+    );
+    const target = editor.assetFileOf("models/" + name + ".voxel");
+    const create = readVoxel({
+      version: 1,
+      size,
+      pivot: [size[0] / 2, 0, size[2] / 2],
+      cellSize: doc.cellSize,
+      order: ["motif"],
+      palette: Object.fromEntries(Object.keys(stamp.colors).map((id) => [id, doc.palette[id]])),
+      parts: {
+        motif: {
+          offset: point((i) => -bounds.min[i]),
+          ops: Object.entries(stamp.colors).map(([color, runs], i) => ({
+            id: "paint" + i,
+            action: "add",
+            color,
+            shape: { kind: "runs", runs },
+          })),
+        },
+      },
+    });
+    if (
+      await editor.sendAll(
+        words.saveStamp,
+        [{ name: "voxel.edit", input: { file: target, create } }],
+        revision,
+      )
+    )
+      measure(target);
+  };
+  function showCanvas() {
+    if (panel === "delivery") setPanel("tools");
+  }
+  const statusText = [
+    part,
+    words[brush.action],
+    words[brush.shape],
+    plane.axis.toUpperCase() + " " + plane.layer,
+    ...Object.entries(brush.mirror).map(
+      ([axis, n]) => words.mirror + " " + axis.toUpperCase() + " " + n,
+    ),
+    dimensions(doc.size, doc.cellSize),
+  ].join(" · ");
+  const activePart = solo ? part : undefined;
+  return (
+    <div
+      data-voxel-workspace
+      inert={strokes.loading}
+      aria-busy={strokes.loading}
+      {...stylex.props(layout.root)}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && review.kind !== "idle") {
+          setReview({ kind: "idle" });
+          event.stopPropagation();
+          return;
+        }
+        if (draft && event.key === "Escape") return;
+        if (event.target instanceof HTMLCanvasElement && !event.metaKey && !event.ctrlKey) {
+          if (event.key === "x") swap();
+          if (event.key === "f") frame(selected);
+          event.stopPropagation();
+        }
+      }}
+    >
+      <div {...stylex.props(layout.bar)}>
+        <Options
+          compact
+          label={words.action}
+          items={actions}
+          value={brush.action}
+          onChange={(action) => {
+            if (action === "sample") previousBrush.current = brush;
+            update({
+              action,
+              shape:
+                action === "flood"
+                  ? "connected"
+                  : action === "select" || shapes.some((shape) => shape === brush.shape)
+                    ? brush.shape
+                    : "brush",
+            });
+            setPanel("tools");
+          }}
+        />
+        <Button
+          style={layout.colorButton}
+          title={fg + " " + doc.palette[fg]}
+          aria-label={words.foreground}
+          pressed={panel === "palette"}
+          onClick={() => setPanel("palette")}
+        >
+          <span {...stylex.props(styles.swatch(doc.palette[fg] ?? "transparent"))} />
+          <span {...stylex.props(layout.text)}>{fg || words.palette}</span>
+        </Button>
+        <Button
+          style={layout.colorButton}
+          title={words.swap + " (X)"}
+          aria-label={words.swap}
+          onClick={swap}
+        >
+          <span {...stylex.props(styles.swatch(doc.palette[bg] ?? "transparent"))} />
+          <span {...stylex.props(layout.text)}>{bg}</span>
+        </Button>
+        <Options
+          compact
+          label={words.view}
+          value={projection}
+          items={projections}
+          onChange={(next) => {
+            showCanvas();
+            setProjection(next);
+            sceneRef.current?.frame(next, { min: zero, max: doc.size });
+          }}
+        />
+        <Options
+          compact
+          label={words.surface}
+          value={finish}
+          items={["shaded", "raw", "wire", "silhouette", "contacts", "components"] as const}
+          onChange={(next) => {
+            showCanvas();
+            setFinish(next);
+          }}
+        />
+        <IconButton icon="frame" label={words.frame} shortcut="F" onClick={() => frame(selected)} />
+        <IconButton
+          icon="save"
+          label={words.bookmark}
+          onClick={() => setBookmark(sceneRef.current?.capture())}
+        />
+        <IconButton
+          icon="reset"
+          label={words.restore}
+          disabled={!bookmark}
+          onClick={() => {
+            if (bookmark) {
+              showCanvas();
+              setProjection(bookmark.projection);
+              sceneRef.current?.frame(bookmark.projection, undefined, bookmark);
+            }
+          }}
+        />
+      </div>
+      <div {...stylex.props(layout.main)}>
+        <div
+          ref={setStage}
+          {...stylex.props(layout.stage)}
+          onPointerDownCapture={(event) => {
+            if (event.target instanceof HTMLCanvasElement) showCanvas();
+          }}
+        >
+          <Canvas
+            {...{ sceneRef, plane, brush, fg, part, finish, remember, pick, focus, measure }}
+            grid={current}
+            selection={selected}
+            solo={activePart}
+            soloOp={solo ? op : undefined}
+            initial={saved?.camera}
+            revision={strokes.position}
+            select={setMask}
+            commit={(proposal) => {
+              if (singleSource) {
+                setReview({ kind: "idle" });
+                strokes.draw(proposal);
+              } else void apply(proposal, stampDependency(proposal.changes));
+            }}
+            readOnly={
+              strokes.loading ||
+              (!draft && (connection !== "open" || (!singleSource && !revision))) ||
+              sending ||
+              review.kind === "preview"
+            }
+          />
+          {review.kind !== "idle" && (
+            <div role="status" {...stylex.props(layout.overlay)}>
+              <span {...stylex.props(styles.grow, review.kind === "error" && styles.error)}>
+                {review.kind === "preview" ? review.proposal.summary : review.text}
+                {review.kind === "preview" && review.cleanup && (
+                  <CleanupReport result={review.cleanup} />
+                )}
+              </span>
+              {review.kind === "preview" && (
+                <Button
+                  look="primary"
+                  disabled={sending || (!draft && !revision) || review.cleanup === "pending"}
+                  onClick={() => void apply(review.proposal, review.dependencies)}
+                >
+                  {words.apply}
+                </Button>
+              )}
+              <Button onClick={() => setReview({ kind: "idle" })}>{words.cancel}</Button>
+            </div>
+          )}
+        </div>
+        <aside {...stylex.props(layout.tools)}>
+          <div {...stylex.props(styles.pair)}>
+            <Options
+              label={words.panel}
+              value={panel}
+              items={draft ? panels.slice(0, -1) : panels}
+              onChange={setPanel}
+            />
+            <Select
+              label={words.part}
+              value={part}
+              items={doc.order.map((value) => ({ value, title: doc.parts[value]!.label ?? value }))}
+              onChange={(id) => {
+                setPart(id);
+                setOp(undefined);
+              }}
+            />
+          </div>
+          <div {...stylex.props(layout.scroll, styles.column)}>
+            {panel === "tools" && (
+              <ToolOptions
+                {...{
+                  file,
+                  revision,
+                  grid,
+                  plane,
+                  brush,
+                  part,
+                  fg,
+                  preview,
+                  update,
+                  setPlane,
+                  measure,
+                  report,
+                }}
+                selection={selected}
+                select={setMask}
+              />
+            )}
+            {panel === "selection" && (
+              <SelectionOptions
+                canSave={!draft}
+                {...{ grid, selected, scope, fg, bg, part, brush, update, preview, report }}
+                select={setMask}
+                save={revision ? () => void editor.attempt(saveStamp()) : undefined}
+              />
+            )}
+            {panel === "parts" && (
+              <Parts
+                key={part + "." + status}
+                {...{ doc, part, op, focus, solo, fg, preview }}
+                toggleSolo={() => setSolo(!solo)}
+                frame={() => frame(partMask())}
+                select={() => setMask(partMask())}
+              />
+            )}
+            {panel === "model" && <ModelOptions key={status} {...{ grid, preview }} />}
+            {panel === "palette" && (
+              <>
+                <Palette
+                  {...{ grid, selected, paint, pick, preview, swap }}
+                  select={scope}
+                  recent={recent.filter((id) => ids.includes(id))}
+                />
+                {revision && (
+                  <ImportColors {...{ file, doc, revision, bg }} accept={previewChanges} />
+                )}
+              </>
+            )}
+            {panel === "delivery" && revision && (
+              <Delivery {...{ file, doc, revision, stage, preview, previous }} />
+            )}
+          </div>
+        </aside>
+      </div>
+      <div {...stylex.props(layout.status)}>
+        <span title={statusText} {...stylex.props(layout.text, styles.grow)}>
+          {statusText}
+        </span>
+        {!draft && (
+          <>
+            <Button
+              look="quiet"
+              icon="animation"
+              onClick={() => openModelInAnimationEditing(editor, editor.assetPathOf(file)!, part)}
+            >
+              {words.animate}
+            </Button>
+            <Button
+              pressed={panel === "delivery"}
+              onClick={() => setPanel(panel === "delivery" ? "tools" : "delivery")}
+            >
+              {words.delivery}
+            </Button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

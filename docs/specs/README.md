@@ -4,6 +4,11 @@ The canonical specifications define expected engine behavior and scenarios for v
 
 List specifications with `openspec list --specs`. Propose changes under [`openspec/changes/`](../../openspec/changes/) and run `openspec validate --all --strict --no-interactive` before archiving. See the [contribution workflow](../../CONTRIBUTING.md#openspec-workflow).
 
+## Model authoring
+
+- [Voxel modeling](../../openspec/specs/module-content-assets/spec.md#requirement-editable-voxel-source) covers painted geometry, palettes and delivery budgets. See the [editor workflow](../../openspec/specs/module-editor-launcher/spec.md#requirement-voxel-model-workspace) and [verification results](../../openspec/changes/archive/2026-12-23-add-voxel-modeling/verification.md#measured-results).
+- [Model animation](../../openspec/specs/system-tween-motion/spec.md#requirement-model-clips-in-the-shared-animation-system) covers skeletal playback, controls and sockets. See the [editor workflow](../../openspec/specs/module-editor-launcher/spec.md#requirement-shared-3d-animation-workspace) and [verification results](../../openspec/changes/archive/2026-12-23-add-model-animation-authoring/verification.md#measured-results).
+
 ## Feature Modules
 
 | Specification                                                                              | OpenSpec ID                  |

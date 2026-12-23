@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 import { BuildServiceKey, bundleCode, loadAuthoring, withOneAuthoringEffect } from "@takten/build";
 import { builtinCommands, findDataKind, freeName } from "@takten/commands";
+import { modelTools } from "@takten/media/model-tools";
 import { entitiesOf, parseDocument } from "@takten/scene";
 import { dataSource } from "@takten/session/client";
 import type { SceneCatalogEntry } from "@takten/scene/runtime";
@@ -90,6 +91,20 @@ async function writeProjectDocs(
     `Run \`takten check\` and \`takten run --steps 60\` from the project root. Start target in \`takten.json\` is \`${JSON.stringify(project.config.startScene)}\`. Refresh generated types with \`takten types\` and this index with \`takten docs\`.`,
     `Gameplay starts in \`${relative(project.root, project.entry)}\`. Layouts hold placements, prefabs hold shared defaults, and instance overrides belong to their containing file. Preview edits with \`takten apply --dry-run edit.json\`.`,
     ...editExample,
+    ...modelTools.flatMap((tool) => {
+      const [domain, action] = tool.name.split(".");
+      if (!commands.some((command) => command.name === domain + ".edit")) return [];
+      return [
+        "- " +
+          tool.name +
+          " via `takten " +
+          domain +
+          " " +
+          action +
+          " request.json --json`. " +
+          tool.description,
+      ];
+    }),
     ...declarations,
     ...layouts.map((file) => `- Layout \`${file}\` via \`--scene ${JSON.stringify(file)}\``),
     ...modes.map(

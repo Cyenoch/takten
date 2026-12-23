@@ -259,6 +259,23 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
         expect(editor.extensions.state.fileKinds.find((k) => k.files === ".messages")?.title).toBe(
           "I18n Catalogs",
         );
+        expect(editor.kindOf("assets/head.voxel")?.create?.form).toBeDefined();
+        const conflict = yield* Effect.result(
+          Effect.scoped(
+            editor.fileKind(
+              { files: ".voxel", title: "Other model", icon: "mesh" },
+              "other-models",
+            ),
+          ),
+        );
+        expect(conflict).toMatchObject({
+          failure: {
+            what: "file kind",
+            key: ".voxel",
+            owner: "other-models",
+            existingOwner: "editor-voxel",
+          },
+        });
 
         // Unloading a single plugin removes only its scoped contributions.
         yield* host.unload("editor-transform");

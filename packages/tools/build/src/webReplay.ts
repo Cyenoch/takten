@@ -65,6 +65,7 @@ export function replayWeb(
               hashes,
               scene,
               replayAuthoring,
+              modelLayers: inspection?.query.op === "motion.layers" && renderer.modelLayers,
             }),
           {
             ...renderer,

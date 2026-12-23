@@ -1,6 +1,6 @@
 # @takten/media
 
-Build plugins for fonts, sounds, textures, GLB models, Aseprite drawings and maps of Tiled and LDtk. The imports run before every build, also in `takten dev`, and the rest in release builds. Games only get the files and `@project/sounds`. Results are cached by content in `.takten/cache/media`, and the same input gives the same bytes.
+Build plugins for fonts, sounds, textures, GLB and voxel models, Aseprite drawings and maps of Tiled and LDtk. The imports run before every build, also in `takten dev`, and the rest in release builds. Games only get the files and `@project/sounds`. Results are cached by content in `.takten/cache/media`, and the same input gives the same bytes.
 
 ```json
 "plugins": [
@@ -11,7 +11,11 @@ Build plugins for fonts, sounds, textures, GLB models, Aseprite drawings and map
 
 ## `@takten/media/models`
 
-Add `{ "use": "@takten/media/models" }` to `plugins` in `takten.json` and enable `graphics3D()` for the target. Save a self-contained glTF 2.0 binary file as `assets/models/actor.glb`. Set `Model3D.source` to `"models/actor.glb"` in a scene or use `assets.asset("model3d", "models/actor.glb")` in code.
+Add `{ "use": "@takten/media/models" }` to `plugins` in `takten.json` and enable `graphics3D()` for the target. Place a self-contained glTF 2.0 binary or a [voxel recipe](../voxel/README.md) in the assets directory. Use the asset-relative path, including the extension, in both scenes and code. For example, `assets/models/actor.glb` maps to `Model3D.source` set to `"models/actor.glb"`. A painted lamp can use `assets.asset("model3d", "models/lamp.voxel")`.
+
+The plugin registers `.voxel`, `.motion3d.json` and the corresponding edit commands. It supplies the clip and state machine kinds when the project does not already register them. Put motion documents outside the assets directory. For example, `motions/actor.motion3d.json` can name `"model": "models/actor.glb"`. Each model has at most one motion document. The importer adds the authored takes to the delivered GLB and keeps the original file available for reimport.
+
+### GLB profile
 
 - Export triangles with positions, optional normals, tangents, vertex colors, UV sets 0 and 1, skins and morph targets. Include the skeleton and all joints in every scene using that skin. Use Takten cameras.
 - Embed PNG or JPEG images. Use core metallic-roughness, `KHR_materials_unlit`, `KHR_materials_clearcoat`, `KHR_materials_emissive_strength` and `KHR_texture_transform`. Each textured primitive must supply the UV set each map uses. Color and data maps can share an image with independent sampling and UV transforms.
@@ -20,7 +24,36 @@ Add `{ "use": "@takten/media/models" }` to `plugins` in `takten.json` and enable
 
 `Model3D.scene` defaults to the file's default scene, or the first scene if none is declared. Select materials by `Surface3D.slot` and animations by `ModelAnimation3D.clip` and `clip2`. Each name must be unique within its kind and fit in 255 UTF-8 bytes. Unnamed entries use the zero-based index, e.g. `scene_0`, `material_1` or `clip_2`, appending underscores to avoid names already in use.
 
-The logical `.glb` path serves a version 1 JSON descriptor in development and releases. Read it with `readModelDescriptor3D(path, value)` from `@takten/assets` for names, clip durations in seconds and the ordered buffer and image paths. Bounds are unknown (`null`) for this profile. Each model owns its private files under `<path>.parts/<revision>/`. The media cache keys the complete generation by source bytes, logical path and tool version. Builds check effective scene and prefab selectors on cache hits too.
+Each logical model path serves a version 1 JSON descriptor in development and releases. Read it with `readModelDescriptor3D(path, value)` from `@takten/assets` for names, clip durations in seconds and the ordered buffer and image paths. Bounds are unknown (`null`) for this profile. Each model owns its private files under `<path>.parts/<revision>/`. The media cache keys the complete generation by model content, motion content, logical path, target, requested animation data and tool versions. Builds check effective scene and prefab selectors on cache hits too.
+
+### Voxel delivery and cost
+
+**Exact** merges compatible surface rectangles and carries cell colors in a nearest-sampled atlas. Parts that move independently keep their contact faces. Compare `staticTriangles`, `exactTriangles` and `triangles` to see the cost of movement and the final mesh. **Fit** tries bounded alternatives when the exact mesh exceeds an explicit ceiling. Inspect the silhouette, paint and contact changes in the [delivery preview](../cli/README.md#voxel-models-and-motion). Fitting operates on the delivered copy. If every candidate fails, `BUDGET_UNMET` reports the measured attempts and the source remains editable.
+
+- `maxTriangles` limits indexed triangles across primitives. `maxGeometryBytes` limits `geometryBytes`, the sum of distinct vertex and index buffer views including their padding. `bindingBytes` counts the joint and weight attributes already included in `vertexBytes`.
+- `maxTextureBytes` limits `textureBytes`, the decoded RGBA atlas at four bytes per pixel. `pngBytes` measures the encoded image.
+- `inverseBindBytes` and `animationBytes` measure separate accessor payloads. `keyTimeBytes` is part of `animationBytes`. `bufferBytes` includes the image and binary padding. Adding `containerBytes` gives `glbBytes` for the standalone file.
+
+The [Foxfire example](../../../examples/spatial/README.md#animate-the-owl-and-fox) uses a skinned owl, a separately painted head and an imported fox. The GLB export carries visual takes. Keep the motion document for sockets and the [game clips](../../features/animation/README.md#game-clips-for-3d-models) for gameplay cues, masks and state transitions. Release builds package compiled model data and private resources for the selected renderer.
+
+### Bake a sprite strip
+
+Use `@takten/media/model-bake` in an offline Bun script. Parse the motion document with `readMotion` from `@takten/animation/motion`. Pass its asset-relative model path and the original file bytes to the same compiler used by the importer. Pick one to four times in seconds. All frames share an orthographic camera and scale, so the pivot stays fixed as the model moves.
+
+```ts
+import { deliverModel, renderMotionStrip } from "@takten/media/model-bake";
+
+const { bytes } = await deliverModel(motion.model, sourceBytes, motion);
+const { png } = await renderMotionStrip(bytes, {
+  clip: "Bounce",
+  times: [0, 1 / 15, 2 / 15, 3 / 15],
+  camera: "front",
+  width: 128,
+  padding: 0.13,
+});
+```
+
+Use the exported take name for `clip`. The result here is a transparent 512 × 128 PNG with the frames in time order.
 
 ## `@takten/media/fonts`
 

@@ -40,6 +40,8 @@ export interface ProjectDisk {
   saved(): Pick<AssetUsers, "documents" | "data">;
   /** Another text for each content of a file, e.g. a hash; null if there is no such file. */
   version(file: string): string | null;
+  /** SHA-256 of the reviewed draft text, or of the current bytes for external inputs. */
+  digest?(file: string, draft?: string): string | null;
   /**
    * Whether there is something at `to` that is not `from` itself. Where upper and lower case are the same, `a.png` is
    * `A.png`. Compare the entries of the folder, not only device and inode: two hard links are two files.

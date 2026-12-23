@@ -4,6 +4,7 @@ import {
   compileMachine,
   compileSkin,
   compileSkinSet,
+  normalizeClip,
   type ClipDoc,
 } from "@takten/animation/documents";
 import { withoutUnknownSequences } from "@takten/animation/editing";
@@ -14,10 +15,11 @@ import { Effect, Layer } from "effect";
 import { createElement } from "react";
 
 import { definePlugin, EditorServiceKey, t, type DataFiles, type ItemName } from "../../client/api";
-import { ClipEditing } from "./editing";
+import { ClipEditing, openModelInAnimationEditing } from "./editing";
+import { Button } from "../../ui";
 import { fieldKey } from "./fieldKey";
 import { clipValueName, describeClip } from "./names";
-import { AnimationPanel } from "./panel";
+import { AnimationPanel, MotionFile } from "./panel";
 import { clipProblems } from "./model";
 
 type Content = Parameters<DataFiles["apply"]>[2];
@@ -44,12 +46,55 @@ export const animationPlugin = definePlugin({
             area: "bottom",
             order: 12,
             ownScroll: true,
-            when: () => editing.target !== null,
+            when: () => editing.model.state.source !== null || editing.target !== null,
             render: () => createElement(AnimationPanel, { editing }),
           },
           owner,
         );
         yield* editor.fieldControl(fieldKey(editing), owner);
+        const placement = () => {
+          if (editor.selected.length !== 1 || editor.running.state.resolved) return null;
+          const source = editor.selected[0]?.components["Model3D"]?.["source"];
+          return typeof source === "string" && source ? source : null;
+        };
+        yield* editor.action(
+          {
+            id: "animation.animateModel",
+            title: "Animate",
+            menu: "entity",
+            icon: "animation",
+            keywords: "model skeleton pose rig",
+            blocked: () => (placement() ? null : "Select a 3D model"),
+            run: () => {
+              const source = placement();
+              if (source) openModelInAnimationEditing(editor, source);
+            },
+          },
+          owner,
+        );
+        yield* editor.documentInspector(
+          {
+            id: "animation.model",
+            matches: (file, host, folder) =>
+              !folder && host.kindOf(file)?.asset === "model3d" && host.assetPathOf(file) !== null,
+            render: ({ file }) =>
+              createElement(Button, {
+                icon: "animation",
+                children: "Animate",
+                onClick: () => openModelInAnimationEditing(editor, editor.assetPathOf(file)!),
+              }),
+          },
+          owner,
+        );
+        yield* editor.fileKind(
+          {
+            files: ".motion3d.json",
+            title: "Model motion",
+            icon: "animation",
+            view: ({ file }) => createElement(MotionFile, { file, editing }),
+          },
+          owner,
+        );
         const schema = { registry: editor.registry, events: editor.project.animationEvents };
         const machineOf = (name: string) =>
           editor.connection.state.data.get(editor.assetFileOf(name)) as never;
@@ -108,7 +153,12 @@ export const animationPlugin = definePlugin({
         );
         yield* editor.dataFiles(
           {
-            ...files(".clip.json", (app, path, content, options) => {
+            ...files(".clip.json", (app, path, content: ClipDoc, options) => {
+              // AppDataFiles installs model bindings together with the resolved model generation.
+              if (content.model) {
+                normalizeClip(content, path, schema);
+                return;
+              }
               const compiled = compileClip(content, path, schema);
               const assets = app.get(Assets);
               const clip = options?.forEdit

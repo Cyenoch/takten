@@ -34,6 +34,7 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 export interface ConfiguredGame {
   readonly geometry3D?: Seen["geometry3D"];
   readonly transform3D?: true;
+  readonly animation?: true;
   readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
   readonly entry?: NonNullable<Seen["entry"]>;
@@ -162,6 +163,7 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
     type: Schema.Literal("result"),
     seen: Schema.Struct({
       transform3D: Schema.optionalKey(Schema.Literal(true)),
+      animation: Schema.optionalKey(Schema.Literal(true)),
       geometry3D: Schema.optionalKey(
         Schema.Struct({
           fingerprint: Schema.String,
@@ -376,6 +378,7 @@ export { game, seen };`;
     ...(seen.geometry3D && { geometry3D: seen.geometry3D }),
     ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),
+    ...(seen.animation && { animation: true }),
     ...(seen.entry && { entry: seen.entry }),
     pixiRender: calls(seen.pixiRender),
     defineShader: calls(seen.defineShader),

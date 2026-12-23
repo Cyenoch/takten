@@ -13,6 +13,7 @@ import { performance } from "./messages/performance";
 import { play, playCommands } from "./messages/play";
 import { services } from "./messages/services";
 import { tilemap, tilemapCommands } from "./messages/tilemap";
+import { voxel } from "./messages/voxel";
 import { wfc, wfcCommands } from "./messages/wfc";
 
 type EaseFamily = EaseName extends infer N ? (N extends `${infer F}InOut` ? F : never) : never;
@@ -456,6 +457,7 @@ export const t = {
     },
   },
   tilemap,
+  voxel,
   wfc,
   files: {
     create: (kind: string, template: string | null) =>

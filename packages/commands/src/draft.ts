@@ -67,10 +67,32 @@ export class Draft {
     /** Null for a session without files on disk. */
     readonly disk: Pick<
       ProjectDisk,
-      "list" | "unsaved" | "saved" | "spelling" | "sameName" | "diskPathOf"
+      "list" | "unsaved" | "saved" | "spelling" | "sameName" | "diskPathOf" | "digest"
     > | null,
     readonly trackRename?: (map: (file: string, id: string) => string) => void,
   ) {}
+
+  /** Bind a command to the inputs actually reviewed, including earlier edits in this batch. */
+  expectDependencies(expected?: Readonly<Record<string, string | null>>): void {
+    if (!expected) return;
+    for (const [file, digest] of Object.entries(expected)) {
+      if (!this.disk?.digest) {
+        throw new CommandError({
+          code: "CONFLICT",
+          message: `Cannot verify ${file} outside a project session`,
+        });
+      }
+      const kind = this.kindOf(file);
+      const data = this.data.get(file);
+      const actual = kind && !data ? null : this.disk.digest(file, data && kind?.serialize(data));
+      if (actual !== digest) {
+        throw new CommandError({
+          code: "CONFLICT",
+          message: `${file} changed since inspection. Review it again before applying this edit.`,
+        });
+      }
+    }
+  }
 
   /** Files that get another name with this command. */
   get moves(): readonly FileMove[] {

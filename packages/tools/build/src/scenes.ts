@@ -1,10 +1,13 @@
 import { realpathSync } from "node:fs";
 import { join, relative } from "node:path";
-import { loadDocuments } from "@takten/scene";
-import { configFile, problemFile, type Project } from "@takten/tools-host";
+import { sceneAssets } from "@takten/scene/runtime";
+import { indexMotions } from "./modelSources";
+import { DocumentError, loadDocuments } from "@takten/scene";
+import { configFile, platformOf, problemFile, type Project, type Target } from "@takten/tools-host";
 
-import { scanAssets } from "./assets";
+import { scanAssets, subpackageOf, type AssetsService, type ConvertedAsset } from "./assets";
 import { loadAuthoring } from "./authoring";
+import { resolveAssetsForTarget, overrideExcludedDirs, isInsideAnyDir } from "./overrides";
 import { listProjectFiles } from "./projectFiles";
 import {
   compileDocuments,
@@ -34,10 +37,15 @@ export async function compileServerDocuments(
 /** Compiles all scenes, prefabs, animations, and managed data files as they are on disk now. */
 export async function compileScenes(
   project: Project,
+  assets: AssetsService,
+  target: Target | "dev",
   extraContent: ExtraRunContent = {},
   modules?: ReadonlyMap<string, string>,
 ): Promise<CompiledDocuments & { readonly authoringSources: readonly string[] }> {
-  const paths = listProjectFiles(project.root);
+  const overrideDirs = overrideExcludedDirs(project);
+  const paths = listProjectFiles(project.root).filter(
+    (path) => !isInsideAnyDir(join(project.root, path), overrideDirs),
+  );
   const { startScene } = project.config;
   if (typeof startScene === "string" && !paths.includes(startScene)) {
     throw new Error(
@@ -45,15 +53,111 @@ export async function compileScenes(
     );
   }
   const authoring = await loadAuthoring(project, modules);
+  const platform = target === "dev" ? target : platformOf(target);
+  const base = scanAssets(project);
+  const effective = platform === "dev" ? base : resolveAssetsForTarget(project, platform, base);
+  const sources = new Map(effective.map(({ path, file }) => [path, file]));
+  const texts = new Map<string, Promise<string>>();
+  const readText = (file: string) => {
+    let text = texts.get(file);
+    if (!text) {
+      text = Bun.file(file).text();
+      texts.set(file, text);
+    }
+    return text;
+  };
+  const projectFiles = filesIn(project, project.root, paths);
+  const assetFiles = filesIn(project, project.assetsDir, [...sources.keys()]);
+  const logicalFile = (path: string) =>
+    path.startsWith(assetFiles.folder)
+      ? (sources.get(path.slice(assetFiles.folder.length)) ?? join(project.root, path))
+      : join(project.root, path);
   const documents = await compileDocuments(
     authoring,
-    filesIn(project, project.root, paths),
-    filesIn(
-      project,
-      project.assetsDir,
-      scanAssets(project).map((asset) => asset.path),
-    ),
+    { ...projectFiles, readText: (path) => readText(logicalFile(path)) },
+    { ...assetFiles, readText: (path) => readText(sources.get(path)!) },
     extraContent,
+    async (motions, references, scenes) => {
+      const linked = new Set(
+        references
+          .filter(({ file, path }) => file.endsWith(".clip.json") && path === "/model/source")
+          .map(({ asset }) => asset),
+      );
+      const animations = new Set<string>();
+      const users = new Map<string, (typeof references)[number][]>();
+      for (const ref of references) {
+        if (!ref.file.startsWith(assetFiles.folder) || !/\.(?:clip|machine)\.json$/.test(ref.file))
+          continue;
+        const list = users.get(ref.asset) ?? [];
+        list.push(ref);
+        users.set(ref.asset, list);
+      }
+      for (const dependency of linked) {
+        const pending = [dependency];
+        while (pending.length) {
+          const name = pending.pop()!;
+          for (const { file, path } of users.get(name) ?? []) {
+            const consumer = file.slice(assetFiles.folder.length);
+            const owner = subpackageOf(project, name);
+            if (owner && owner !== subpackageOf(project, consumer)) {
+              throw new DocumentError({
+                issues: [
+                  {
+                    file,
+                    path,
+                    message: `${name} belongs to subpackage "${owner}", unavailable to ${consumer}`,
+                  },
+                ],
+              });
+            }
+            if (!animations.has(consumer)) {
+              animations.add(consumer);
+              pending.push(consumer);
+            }
+          }
+        }
+      }
+      const edited = indexMotions(motions, assetFiles.folder, sources);
+      const models = new Map<string, ConvertedAsset>();
+      const placed = new Set(
+        sceneAssets(Object.values(scenes))
+          .filter(({ asset }) => asset === "model3d")
+          .map(({ path }) => path),
+      );
+      const voxel = authoring.dataKinds.some((kind) => kind.suffix === ".voxel");
+      for (const [path, file] of sources) {
+        const sidecar = edited.get(path);
+        const readModelAnimation = linked.has(path);
+        const recipe = voxel && path.endsWith(".voxel");
+        if (!sidecar && !readModelAnimation && !(voxel && placed.has(path))) continue;
+        const content = recipe ? new Blob([await readText(file)]) : Bun.file(file);
+        const result = await assets
+          .convert(path, content, {
+            project,
+            target: platform,
+            scenes,
+            readModelAnimation,
+            ...(sidecar && { motion: sidecar.motion }),
+          })
+          .catch((error: unknown) => {
+            if (!(error instanceof Error)) throw error;
+            throw new DocumentError({
+              issues: [
+                {
+                  file: sidecar?.file ?? assetFiles.folder + path,
+                  path: "",
+                  message: error.message,
+                },
+              ],
+            });
+          });
+        if (!result.changes.length) {
+          throw new Error(`[models] ${path}: enable @takten/media/models in takten.json`);
+        }
+        models.set(path, result);
+      }
+      return { assets: models, animations };
+    },
   );
   const root = realpathSync(project.root);
   const authoringSources = authoring.sources

@@ -60,6 +60,7 @@ export {
   getData,
   isDataObject,
   parseData,
+  serializeDataJson,
   setData,
   type ContentRef,
   type ContentTarget,
@@ -69,6 +70,8 @@ export {
   type DataSet,
   type DataValue,
   type ExpectedValue,
+  type ProjectView,
+  type RemovalCheck,
 } from "./data";
 export { expectedValueSchema } from "./builtin";
 export { contentCommands, orderedRowIds, rowWeightOf } from "./contentCommands";

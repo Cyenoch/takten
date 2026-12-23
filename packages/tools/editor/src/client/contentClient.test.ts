@@ -487,9 +487,10 @@ describe("EditView vs PlayRun per-App Tables/I18n isolation and runHashes alignm
       registry,
       assetFileOf: (path: string) => `assets/${path}`,
       project: { startScene: "scenes/main.scene", codeHash: "code-123", animationEvents: [] },
-      connection: { state: { documents, data: new Map<string, DataRoot>(), assets: [] } },
+      documents,
+      animations: {},
     };
-    const hashes = await runHashes(fakeEditor, undefined, frozen);
+    const hashes = runHashes(fakeEditor, undefined, frozen);
     expect(hashes.contentHash).toBe(
       runContentHash({
         documents,

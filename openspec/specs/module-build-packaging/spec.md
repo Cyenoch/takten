@@ -510,3 +510,88 @@ The runtime SHALL await an explicitly assigned module's local package before ins
 
 - **WHEN** the host successfully loads a package containing a corrupt solver module
 - **THEN** startup reports the target, logical key and package after one instantiation attempt and ends without retrying the download or advancing the game
+
+### Requirement: Voxel source delivery
+
+Spatial builds SHALL resolve an authored voxel path as one ordinary model with its generated resources under the same package and access rules. Development, check, preview and release SHALL evaluate the selected snapshot and the source's delivery profile. Output names SHALL satisfy target file rules. The package report SHALL attribute each resource and its bytes to the source.
+
+#### Scenario: Same deliverable through both routes
+
+- **WHEN** the same source and settings are exported as GLB and built directly twice with the same pinned tools
+- **THEN** geometry, selectors, pivot, paint and sampler behavior agree after model import, repeated builds yield identical resource hashes and each target resolves the original logical path
+
+#### Scenario: Subpackage and filename conflict
+
+- **WHEN** a voxel prop lives in a mini-game subpackage beside a GLB with the same base name
+- **THEN** each has a distinct descriptor and resource closure, access respects the subpackage boundary and a physical output collision names the conflicting sources before publication
+
+#### Scenario: Session and release differ
+
+- **WHEN** an accepted session edit changes the model budget while the saved revision still uses exact geometry
+- **THEN** the session preview and interactive build use the edited profile, the frozen build uses saved data, and saving the reviewed edit brings the outputs into agreement
+
+### Requirement: Voxel build isolation and recovery
+
+A game SHALL consume only prepared model data from a voxel asset. A target with spatial rendering disabled SHALL omit voxel payloads and diagnose selected spatial references. Missing conversion support, failed budgets, cancellation and invalid output SHALL prevent publication of the affected candidate and identify its origin.
+
+#### Scenario: Reference on a planar target
+
+- **WHEN** a project has an unused voxel source and builds its planar variant, then selects the prop in that variant
+- **THEN** the first package excludes the source, model data and compiler, and the second build identifies the target, consumer and required capability
+
+#### Scenario: Conversion unavailable
+
+- **WHEN** a project contains a voxel source for a spatial build and its model importer is missing
+- **THEN** checking and building identify the file and required registration before raw authoring data can ship
+
+#### Scenario: A replacement fails or finishes late
+
+- **WHEN** the selected revision fails its triangle limit while an older generation finishes in the background
+- **THEN** the build reports the failed limit, live consumers retain their last verified generation and a later valid replacement updates the descriptor and its private parts together
+
+### Requirement: Integrated voxel tooling with bounded startup
+
+The built-in model configuration SHALL activate a single voxel format and its commands across discovery, project scans, generated authoring metadata, sessions and builds. Tool packaging SHALL make the functionality available in an installed consumer. Opening an unrelated project SHALL avoid starting voxel workers or loading the full modeling view.
+
+#### Scenario: Use packaged tools
+
+- **WHEN** a clean consumer opens a project with model support, creates a voxel asset, changes it in an unsaved session and reloads the authoring configuration
+- **THEN** the selected revision and active commands agree across tools, one importer handles the asset and the game dependency graph excludes modeling and encoding tools
+
+### Requirement: Linked model generation
+
+The build SHALL prepare each model, motion document, affected game clips and selector checks from one resolved snapshot. It SHALL keep the model's logical path, include motion and compiler inputs in invalidation and publish a complete compatible generation. Supplied GLBs and static models without motion SHALL use their ordinary delivery route.
+
+#### Scenario: Edit, cache and reload
+
+- **WHEN** an artist edits an unsaved key, compares the saved version, saves and rebuilds with a warm cache
+- **THEN** both previews and the build resolve their selected revisions, the accepted change replaces the affected resources together and a repeated build reproduces the same content
+
+#### Scenario: Rename and reject stale selectors
+
+- **WHEN** a model is renamed through the asset operation and later a take used by a prefab's secondary playhead is removed
+- **THEN** the motion and game references follow the rename and the invalid removal identifies the prefab, placement and missing selector before publication
+
+#### Scenario: Host or generation failure
+
+- **WHEN** binding, validation, cancellation or replacement fails with a character visible
+- **THEN** the last complete pose and associated resources stay usable and older completions cannot overwrite newer work
+
+### Requirement: Portable and gameplay animation delivery
+
+Portable exports SHALL retain playable visual takes and report game-only metadata separately. Builds SHALL package model resources and deterministic gameplay data under their users' access rules, include gameplay-affecting curves and events in recording identity, and exclude editable motion documents, editor code and platform-specific authoring dependencies.
+
+#### Scenario: Headless and visual consumers
+
+- **WHEN** a headless game loads a model-backed state machine and a spatial game loads the same action
+- **THEN** their completed-step events and socket samples agree, the headless path requires no visual decoder or device and the spatial game additionally renders the expected deformation
+
+#### Scenario: Target and package boundaries
+
+- **WHEN** a character lives in a mini-game subpackage and a consumer in another package references a dependent track
+- **THEN** the build reports the dependency and charges its bytes to the correct owner or identifies an invalid cross-package edge before publishing
+
+#### Scenario: Replay compatibility
+
+- **WHEN** a gameplay curve, mask, marker or root policy changes while a recording targets an earlier generation
+- **THEN** the compatibility check identifies the changed content before mixing recorded steps with new behavior

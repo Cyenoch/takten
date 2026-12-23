@@ -108,7 +108,12 @@ export type StartOptions = Pick<
   | "playedByCode"
   | "tablesData"
   | "i18nSourceCatalog"
->;
+> & {
+  readonly modelLayers?: {
+    readonly sample: typeof import("@takten/animation/debug").inspectModelLayers;
+    readonly files: readonly string[];
+  };
+};
 
 export interface GameApp {
   readonly app: App;

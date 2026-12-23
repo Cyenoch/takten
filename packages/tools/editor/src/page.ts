@@ -343,7 +343,17 @@ function entrySource(
   const editorEntry = options.editorEntry ?? null;
   const editorError = options.editorPluginError ?? null;
   const editorSetup = editorEntry
-    ? `\n  let projectEditorPlugins;\n  let projectEditorPluginError;\n  try {\n    projectEditorPlugins = await import(${JSON.stringify(`@project/${PROJECT_EDITOR_MODULE}`)});\n  } catch (error) {\n    projectEditorPluginError = error instanceof Error ? (error.stack ?? error.message) : String(error);\n  }`
+    ? `
+  let projectEditorPlugins;
+  let projectEditorPluginError;
+  try {
+    projectEditorPlugins = await import(${JSON.stringify(`@project/${PROJECT_EDITOR_MODULE}`)});
+  } catch (error) {
+    // WebKit omits the error message from the stack.
+    const stack = error instanceof Error ? error.stack : undefined;
+    const message = String(error);
+    projectEditorPluginError = stack && !stack.includes(message) ? message + "\\n" + stack : stack || message;
+  }`
     : "";
   const editorFields = editorEntry
     ? `\n    editorPluginPath: ${JSON.stringify(editorEntry.relPath)},\n    editorPlugins: projectEditorPlugins,\n    editorPluginError: projectEditorPluginError,`
@@ -377,7 +387,7 @@ const BUN_SOURCEMAP_FOOTER_RE = /\n\/\/# debugId=[^\n]*(?:\n\/\/# sourceMappingU
 
 /**
  * Hashes the semantic JS content of a bundled entry artifact while ignoring Bun's non-deterministic
- * relative-vs-absolute module banner path comments (`// ../...` vs `// /...`) and inline sourcemap footers.
+ * relative-vs-absolute module banner path comments (`// ../...` vs `// /...`) and source map footers.
  */
 export async function bundleScriptDigest(entry: Pick<Bun.BuildArtifact, "text">): Promise<string> {
   const raw = await entry.text();
@@ -723,6 +733,15 @@ export async function buildEditorPageBundle(
     toolModules,
     strictModules: false,
     plugins: [
+      // Keep dynamic workspaces and their workers out of the initial editor download.
+      {
+        name: "editor-chunks",
+        setup(build: Bun.PluginBuilder) {
+          build.config.splitting = true;
+          // WebKit decodes a cached script again after suspension. Keep debug data out of that path.
+          build.config.sourcemap = "linked";
+        },
+      },
       wfcWorkerPlugin,
       editorProjectReactPlugin(project),
       editorPlayJsxDebugSourcePlugin(project, bundleFiles),
@@ -829,7 +848,7 @@ export const mountEditorPage = ({
     const initialProject = yield* projectService.current;
     let contentState: ProjectContentState = emptyProjectContentState(initialProject);
     let contentVersion = 0;
-    let lastCodeHash: string | null = null;
+    let loadedGame: { hash: string; graphics3D: boolean } | null = null;
     let lastBridgeContractHash: string | null = null;
     let shownBridgeContractHash: string | null = null;
     let lastRefScanCtxKey = "";
@@ -989,6 +1008,7 @@ export const mountEditorPage = ({
           generation.add(name);
         };
         for (const file of bundle.files) putCode(nameOf(file), file);
+        for (const map of bundle.sourceMaps.values()) putCode(nameOf(map), map);
         for (const [path, text] of texts) putCode(path, new Blob([text]));
         for (const [path, file] of bundle.wasm) {
           const bytes = new Uint8Array(bundle.read.get(file)!);
@@ -1009,7 +1029,7 @@ export const mountEditorPage = ({
         told = null;
         contentState = nextContent;
         contentVersion += 1;
-        lastCodeHash = game.hash;
+        loadedGame = { hash: game.hash, graphics3D: renderer.graphics3D === true };
         lastBridgeContractHash = nextContent.bridgeContractHash;
         shownBridgeContractHash = nextContent.bridgeContractHash;
         await syncRefScanContext(nextContent);
@@ -1186,7 +1206,7 @@ export const mountEditorPage = ({
             (lastBridgeContractHash !== null &&
               nextContent.bridgeContractHash !== lastBridgeContractHash);
           const codeChanged =
-            nextCode !== null && lastCodeHash !== null && nextCode.hash !== lastCodeHash;
+            nextCode !== null && loadedGame !== null && nextCode.hash !== loadedGame.hash;
 
           if (contractChanged || codeChanged) {
             needsFullReload = true;
@@ -1196,7 +1216,6 @@ export const mountEditorPage = ({
             const prevContent = contentState;
             contentState = nextContent;
             contentVersion += 1;
-            if (nextCode !== null) lastCodeHash = nextCode.hash;
             lastBridgeContractHash = nextContent.bridgeContractHash;
             await syncRefScanContext(nextContent);
             if (pendingForLsp.length > 0) {
@@ -1489,7 +1508,7 @@ export const mountEditorPage = ({
         const selection = await decodeStrictJsonBody(request, playSelection);
         if (Result.isFailure(selection)) return selection.failure;
         const result = await runPromise(
-          Effect.result(captureEditorPlay(session, selection.success, lastCodeHash)),
+          Effect.result(captureEditorPlay(session, selection.success, loadedGame)),
           { signal: request.signal },
         );
         if (Result.isFailure(result)) {

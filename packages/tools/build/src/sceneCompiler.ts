@@ -1,6 +1,11 @@
 import type { AnimationEventDef } from "@takten/animation";
 import { animationKinds } from "@takten/animation/authoring";
-import { compileAnimations, skinSetConflicts } from "@takten/animation/documents";
+import {
+  compileAnimations,
+  skinSetConflicts,
+  validateModelDrivers,
+} from "@takten/animation/documents";
+import type { MotionDocument } from "@takten/animation/motion";
 import { findDataKind, parseData, type DataKind } from "@takten/commands";
 import {
   buildScene,
@@ -21,6 +26,7 @@ import {
   type SceneTarget,
 } from "@takten/scene";
 
+import type { PreparedModels } from "./assets";
 import { runContentHash } from "./content";
 import { validatePhysicsTracks } from "./physicsTracks";
 
@@ -58,6 +64,8 @@ export interface CompiledDocuments {
   readonly names: Readonly<Record<string, NameList>>;
   /** What games load instead of the clips, machines, skins and skin sets in the assets folder: JSON by path. */
   readonly animations: ReadonlyMap<string, string>;
+  /** Model outputs staged with those clips, keyed by logical asset path. */
+  readonly models: PreparedModels;
   /** Text of a module that exports `prefabFiles`. */
   readonly prefabTypes: string;
   readonly schemas: { readonly scene: string; readonly prefab: string };
@@ -72,6 +80,7 @@ export interface CompiledDocuments {
 async function checkData(
   kinds: readonly DataKind[],
   { folder, paths, readText }: TextFiles,
+  motions?: Map<string, MotionDocument>,
 ): Promise<NamedByData[]> {
   const issues: DocumentIssue[] = [];
   const named: NamedByData[] = [];
@@ -80,6 +89,7 @@ async function checkData(
     if (!kind) continue;
     try {
       const data = parseData(kind, await readText(path), folder + path);
+      if (kind.suffix === ".motion3d.json") motions?.set(folder + path, data as MotionDocument);
       for (const { path: keys, asset, key, projectRelative } of kind.assets?.(data) ?? []) {
         // A key is for when that file is used too, e.g. how long to fade from that clip.
         if (asset !== "" && !key) {
@@ -144,29 +154,45 @@ export async function compileDocuments(
   /** Every JSON and CSV file of the project. */
   project: TextFiles,
   assets: TextFiles,
-  extraContent: ExtraRunContent = {},
+  extraContent: ExtraRunContent,
+  prepareModels: (
+    motions: ReadonlyMap<string, MotionDocument>,
+    references: readonly NamedByData[],
+    scenes: CompiledDocuments["data"],
+  ) => Promise<PreparedModels>,
 ): Promise<CompiledDocuments> {
   const scenes = project.paths.filter((path) => documentKind(path) !== null);
   const schema = { registry, events };
-  const [{ documents }, compiled, namedByData] = await allValid([
-    { folder: project.folder, run: () => loadDocuments(project, registry, scenes) },
-    {
-      folder: assets.folder,
-      run: () => compileAnimations(schema, assets.readText, assets.paths),
-    },
-    { folder: project.folder, run: () => checkData(dataKinds, project) },
-  ]);
   // Clips need no kind in the project to be compiled, only to be edited.
   const others = animationKinds(schema).filter(
     ({ suffix }) => !dataKinds.some((kind) => kind.suffix === suffix),
   );
+  const motions = new Map<string, MotionDocument>();
+  const [{ documents }, named, more] = await allValid([
+    { folder: project.folder, run: () => loadDocuments(project, registry, scenes) },
+    { folder: project.folder, run: () => checkData(dataKinds, project, motions) },
+    { folder: "", run: () => checkData(others, assets) },
+  ]);
+  const namedByData = [...named, ...more];
+  const sceneData = compileSceneData(documents, registry);
+  const models = await prepareModels(motions, namedByData, sceneData.data);
+  const curves = new Map(
+    [...models.assets].flatMap(([path, { file }]) =>
+      file.modelAnimation ? [[path, file.modelAnimation] as const] : [],
+    ),
+  );
+  const [compiled] = await allValid([
+    {
+      folder: assets.folder,
+      run: () => compileAnimations(schema, assets.readText, assets.paths, curves),
+    },
+  ]);
   const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
-  const references = [...namedByData, ...(await checkData(others, assets))];
-  if (registry.geometry3D) {
-    for (const file of files) {
-      const { entities } = resolveDocument(documents, registry, file);
-      validatePhysicsTracks(file, entities, compiled, references, assets.folder);
-    }
+  for (const file of files) {
+    const { entities } = resolveDocument(documents, registry, file);
+    validateModelDrivers(file, entities, compiled);
+    if (registry.geometry3D)
+      validatePhysicsTracks(file, entities, compiled, namedByData, assets.folder);
   }
   const animations = new Map(
     Object.entries(compiled)
@@ -175,7 +201,8 @@ export async function compileDocuments(
   );
   const catalog = registry.geometry3D;
   return {
-    ...compileSceneData(documents, registry),
+    ...sceneData,
+    models,
     ...(catalog && { geometry3D: { names: catalog.names, fingerprint: catalog.fingerprint } }),
     animations,
     schemas: {
@@ -189,7 +216,7 @@ export async function compileDocuments(
         file: assets.folder + issue.file,
       })),
     ],
-    namedByData: references,
+    namedByData,
     contentHashFrom: (startScene, scene) =>
       runContentHash({
         documents,

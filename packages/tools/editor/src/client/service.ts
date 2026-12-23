@@ -61,12 +61,48 @@ export class ServiceClient {
     return this.send(path, file, "application/octet-stream");
   }
 
+  async downloadModel(
+    receipt: { path: string; digest: string },
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    const response = await this.postBody(
+      "/api/models/download",
+      JSON.stringify({ path: receipt.path, digest: receipt.digest }),
+      "application/json",
+      signal,
+    );
+    return response.blob();
+  }
+
+  async modelSource(
+    input: { model: string; expectedRevision: string },
+    signal?: AbortSignal,
+  ): Promise<ArrayBuffer> {
+    const response = await this.postBody(
+      "/api/models/motion/source",
+      JSON.stringify(input),
+      "application/json",
+      signal,
+    );
+    return response.arrayBuffer();
+  }
+
   private async send(
     path: string,
     body: BodyInit,
     type: string,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    const response = await this.postBody(path, body, type, signal);
+    return response.status === 204 ? null : response.json();
+  }
+
+  private async postBody(
+    path: string,
+    body: BodyInit,
+    type: string,
+    signal?: AbortSignal,
+  ): Promise<Response> {
     const response = await fetch(path, {
       method: "POST",
       headers: { Authorization: `Bearer ${this.token}`, "Content-Type": type },
@@ -74,6 +110,6 @@ export class ServiceClient {
       ...(signal ? { signal } : {}),
     });
     if (!response.ok) throw new Error(`${path}: ${await response.text()}`);
-    return response.status === 204 ? null : response.json();
+    return response;
   }
 }

@@ -12,6 +12,8 @@ import {
   JiggleBone2D,
   PhysicalBone2D,
   RootMotion2D,
+  RootMotion3D,
+  SocketAttachment3D,
   SkinnedMesh2D,
   SkinSet,
 } from "./index";
@@ -48,6 +50,28 @@ const playback = {
 /** Asset fields need `resolveAsset: animations.resolveAsset` when a scene is compiled; it also knows part names. */
 export const authoring = defineBuiltinAuthoring({
   components: [
+    [
+      RootMotion3D,
+      {
+        title: { "zh-CN": "三维根运动" },
+        fields: {
+          x: { ...state, title: { "zh-CN": "本步请求位移 X", en: "Requested movement X" } },
+          y: { ...state, title: { "zh-CN": "本步请求位移 Y", en: "Requested movement Y" } },
+          z: { ...state, title: { "zh-CN": "本步请求位移 Z", en: "Requested movement Z" } },
+          yaw: { ...state, ...angle, title: { "zh-CN": "本步请求偏航角", en: "Requested yaw" } },
+        },
+      },
+    ],
+    [
+      SocketAttachment3D,
+      {
+        title: { "zh-CN": "挂点附件" },
+        fields: {
+          actor: { title: { "zh-CN": "目标实体" } },
+          socket: { title: { "zh-CN": "挂点" } },
+        },
+      },
+    ],
     [
       AnimationPlayer,
       {
@@ -213,7 +237,13 @@ export const authoring = defineBuiltinAuthoring({
     ],
   ],
   // What `play(..., { capture })` and `playOneShot` set up, and the speed the engine tracks for ragdolls.
-  internal: ["AnimationCapture", "AnimationOneShot", "PhysicalBoneMotion2D"],
+  internal: [
+    "ModelHold",
+    "ModelPoseCapture",
+    "AnimationCapture",
+    "AnimationOneShot",
+    "PhysicalBoneMotion2D",
+  ],
   presets: [
     definePreset({
       id: "animation/player",

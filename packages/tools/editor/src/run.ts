@@ -39,6 +39,7 @@ import {
   saveDataRepairFiles,
 } from "./contentRoutes";
 import type { LspController } from "./lspRoutes";
+import { mountModelTools } from "./modelTools";
 import {
   buildEditorCsp,
   editorPage,
@@ -154,6 +155,7 @@ function startWorkbenchEffect(
       // Register session teardown FIRST on `workbenchScope` so LIFO scope close unregisters
       // editor routes/LSP first, then stops the session and releases the listener cleanly.
       yield* Scope.addFinalizer(workbenchScope, live.stop().pipe(Effect.ignore));
+      yield* mountModelTools(host, live).pipe(Scope.provide(workbenchScope));
       yield* mountEditorPage({
         session: live,
         onLspReady: (controller) => {
