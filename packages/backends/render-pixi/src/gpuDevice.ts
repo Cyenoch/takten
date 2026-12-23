@@ -102,13 +102,27 @@ export async function openWebGPU(
     device.pushErrorScope("validation");
     try {
       testDraw(renderer);
+      if (options.particleCompute && !options.graphics3D)
+        throw new Error("particle compute requires graphics3D()");
       if ((typeof ENGINE_GRAPHICS3D === "undefined" || ENGINE_GRAPHICS3D) && options.graphics3D) {
         const { openSpatialGPU, probeMesh } = await import("./three/deviceGPU");
         signal?.throwIfAborted();
-        spatial = await openSpatialGPU(renderer, options.platform, device, options.antialias);
+        spatial = await openSpatialGPU(
+          renderer,
+          options.platform,
+          device,
+          options.antialias,
+          options.particleCompute,
+        );
         signal?.throwIfAborted();
         testDraw(renderer, probeMesh(spatial));
         spatial.release(spatial);
+        if (spatial.particleCompute) {
+          const { probeParticles } = await import("./compute/probe");
+          await probeParticles(spatial, (texture) => testDraw(renderer, texture));
+          const { probeVolume } = await import("./fields/probe");
+          probeVolume(spatial, (texture) => testDraw(renderer, texture));
+        }
       }
     } finally {
       validation = await device.popErrorScope();

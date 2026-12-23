@@ -38,11 +38,11 @@ Set `capacity` to have more of a component than it has room for by default, e.g.
 
 ## Layered visual effects
 
-A `.vfx.json` asset describes a short presentation event at a fixed origin. Add `animationKinds({ registry, events })` in project authoring, or register just `vfxKind` from `@takten/animation/authoring`. For named particles, export the same `particleEffects` collection from project authoring that the game supplies to `particlesPlugin`. The [landing fixture](src/vfx/player.test.ts) plays twelve puffs and a separate shard burst.
+A `.vfx.json` asset describes a finite or sustained presentation effect at a point or on a moving anchor. Add `animationKinds({ registry, events })` in project authoring, or register just `vfxKind` from `@takten/animation/authoring`. For named particles, export the same `particleEffects` collection from project authoring that the game supplies to `particlesPlugin`. The [landing fixture](src/vfx/player.test.ts) plays twelve puffs and a separate shard burst.
 
 ```json
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "space": "planar",
   "layers": [
     {
@@ -90,13 +90,60 @@ const cancel = app.get(VisualEffects).play(landing, {
 
 Requesting a registered recipe for the first time connects its dependencies. Waiting on the composition includes textures and death children. A play requires the complete generation. A failed reload keeps the previous generation available. Use a stable event key, step and occurrence to seed simulation-driven presentation. Each direct call plays independently. Call `cancel()` as often as needed. Scene exit, recording jumps and app disposal release all plays. Clearing all particles also cancels delayed planar starts.
 
+Use `start` for a controlled play. With `"lifetime": { "kind": "sustained", "tail": 0.3 }` the layer schedule repeats until stopped. A material-only effect can use an empty layer list. The [shield example](../../../examples/vfx/src/shield.ts) binds a presentation entity and sends two independent impacts through the game's correction-aware event listener.
+
+```ts
+const play = app.get(VisualEffects).start(shieldHandle, {
+  seed: 42,
+  anchor: { world: app.presentation, entity: shell },
+  clock: "scaled",
+  parameters: { radius: 2 },
+});
+const unbind = app.onceEvent(
+  Impact,
+  (e) => e.owner,
+  (e, step, occurrence) => {
+    if (e.owner !== owner) return;
+    play.send({
+      name: "impact",
+      key: owner,
+      step,
+      occurrence,
+      values: { strength: e.strength, direction: [e.localX, e.localY, e.localZ] },
+    });
+  },
+);
+```
+
+`play.setParameters({ radius: 3 })` validates the whole batch before publishing it. `hold()` freezes the sample and queues inputs until `resume()`. Call `unbind()` when the owner stops listening. `play.stop()` suppresses new emission and lets live output finish within the tail. `play.cancel()` retires it immediately. An anchor belongs to its World and entity generation. A spatial anchor can name a `bone` or `socket`. Losing an anchor cancels the play by default. Use `onAnchorLoss: "drain"` to finish at the last pose.
+
+Read `play.sample` for the current picture or `play.inspect(seconds)` for a silent historical sample in local play time. A delayed event can specify `time` in the same units and a world-space `point` for conversion to `localPoint` at contact. `send` returns `accepted`, `duplicate`, `expired`, `unavailable` or `full`. An inspection outside retained history throws. At start, low, medium and high quality select limits of 2, 4 and 8 seconds, 256, 512 and 1,024 checkpoints, and estimated storage of 256 KiB, 512 KiB and 1 MiB respectively. The first limit reached evicts older checkpoints. A game recording jump via `app.notifyTimelineSeek` retires transient plays. An explicit single step advances them by one simulation step.
+
 The first presentation frame samples time zero. The default real clock continues during a simulation pause. The scaled clock follows game time. Each layer spans `[start, start + duration)` in seconds, including its tail. Particle history uses completed 60 Hz ticks. A ring uses XY game units or XZ meters, with angles in radians. Slot i starts at `start + i * stagger` and uses `phase + 2πi/count` plus signed jitter below π/count. Radial placement turns the local launch direction with each slot. `placementScale` scales the radii. The planar options `zIndex` and per-ID `sizeScale`, `speedScale`, `countScale` and RGB `tint` control the bursts. The two count scales multiply. A file binding uses `{ "particle": "dust.particle.json" }`.
+
+Set `source.output` on a program layer to draw a square at each particle’s world position. Set `size` in planar game units or spatial meters, `color` as a packed RGB integer and optional `opacity` from 0 to 1. Planar quads rotate by the particle’s `angle`. Spatial billboards face each camera. Omit `output` to run a simulation-only emitter.
+
+Register read-only program sources in `configure` with `visualEffectsPlugin({ platform, sources: { hand } })`. Each source supplies a `kind` and `sample(tick, revision?)`. Return `{ revision, value }` for the requested version or `undefined` if it has expired. The editor, inspection and baking use the same registrations in an isolated preview. Keep the sampler independent of game startup. For a trace of up to ten seconds, pass `play.sourceRevisions` to `effects.trace(handle, options, { sourceRevisions })` to replay the recorded versions.
+
+A material definition with `shader` exports its `vec4` output under the graph ID in `@project/shaders.gen`. Choose `planar`, `spatial` or `shared` for both variants. Connect a named input to `{ "node": "id", "port": "value" }`. The [shield graph](../../../examples/vfx/assets/shield.vfx.json) uses two impact slots, local directions, view normals, a scrolling texture and scene color. The [game](../../../examples/vfx/src/shield.ts) binds the texture and passes `vfxMaterialValues(shader, play.sample)` to the renderer. A graph input supplies an authored default, a parameter reads the current play, and an event node reads its named occurrence slot. An empty slot supplies age −1 and zero field values.
+
+Declare the shader targets, parameter types and complete event payloads used by game code in [`animationKinds({ registry, vfx })`](../../../examples/vfx/src/authoring.ts), keyed by project-relative file. Edits and builds check these bindings even if the current graph has no wire reading them.
+
+A CPU program layer can bind a material graph with `"material": { "id": "fade" }` alongside `source`. The graph runs once per live particle after the render modules. The renderer multiplies the base opacity by the graph’s scalar result clamped to [0, 1]. For example, a graph returning 0.3 and an output opacity of 0.5 give 0.15 coverage. Graphs bound through `uniforms` supply separate composition values.
 
 For spatial games, register graphics3D, a spatial renderer and presentation capacity. Pass `spatialEffects` from `@takten/animation/vfx/spatial` as the plugin's `spatial` option. Use a world layer. The [spatial fixture](../../backends/render-pixi/pixels/fixtures/vfx/fx/elimination.vfx.json) combines a masked rigid model, floor plane and camera-facing sparks. Model sources accept a scene and require a material slot for overrides. Animate `keys` with local seconds mapped to numbers, RGB hex strings or timeline keys with easing. `allowedChannels(source)` reports the supported transforms and material fields. Blend enables opacity. A mask and texture enable cutoff. Billboards face each camera.
 
 A composition supports 32 unique layers, 128 placements, 10 seconds through the last copy, 256 keys per track and 2,048 keys total. Each app permits 128 concurrent plays. Planar work is bounded by 16,384 capacity, 65,536 births including children, 262,144 trail points, 1,024 burst occurrences and 10 seconds of prewarm per recipe. Across the composition, prewarm is limited to 16,384 particle steps, summing each recipe’s capacity × placement count × prewarm ticks (30 Hz, rounded up). Use finite recipes and static collision planes. Scene wall queries require historical geometry. Low, medium and high tiers allow 32, 64 and 128 spatial drawables and 16,384, 65,536 and 262,144 triangles respectively, subject to available presentation entities.
 
+A billboard can also use `{ billboard: { frames: ["sheet.png#xywh=0,0,64,64", "sheet.png#xywh=64,0,64,64"] } }`. These frames divide the layer duration into equal intervals. Sampling at half the duration selects frame two. A sustained layer wraps at its cycle boundary.
+
+A plain billboard starts one world unit wide and tall. For a [reviewed square bake](../../tools/cli/README.md#review-and-publish-an-effect), `billboard.review.height` sets both dimensions to the captured orthographic span. Layer keys (`scale`, `scaleX`, `scaleY`) and anchor scale multiply that size around the center pivot. With height 6 and `scale` 0.5, the frame spans 3 × 3 world units.
+
 In an isolated editor app, use `const handle = yield* effects.prepare(doc, file)` inside `Effect.gen`. Only the latest fully loaded and validated candidate replaces the scratch handle. Call `effects.preview(handle, options)` to sample it. Use `sample(seconds, mutedIds)` before `app.frame(0)`, read `costs` afterwards and call `cancel()` on close. Muting hides output while preserving admission.
+
+For a live play in the same app, `effects.preview(handle, play)` samples recorded anchor motion and the stop boundary. Scrubbing before the stop resumes emission on the preview copy. The play must still be live, with its original generation and the start of the sampled cycle in its anchor history. Each preview uses the app’s current admission budget. Read `play.inspect(seconds).costs` for the original admissions.
+
+In `costs`, recipes and spatial layers count placements. Programs count requested, admitted and dropped births since the active window opened. CPU programs report current live particles, allocated buffer bytes and the last tick’s pass visits. Compute programs report their reservation separately. Use the device inspection API for measured occupancy. `reason` identifies a limiting budget or a selected fallback.
 
 A play captures particle definitions, including death children, before its first frame. Later edits affect subsequent plays. Replacing the underlying model retires plays that use the old geometry. Changing quality reallocates spatial copies at their current age. When a ring exceeds capacity, the admitted slots still span the full turn.
 

@@ -1,4 +1,4 @@
-import { VFX_SUFFIX } from "@takten/animation/vfx";
+import { VFX_SUFFIX, VFX_LIBRARY_SUFFIX } from "@takten/animation/vfx";
 import type { App } from "@takten/core";
 import {
   ParticleEmitter,
@@ -10,6 +10,7 @@ import { Effect, Layer } from "effect";
 
 import { definePlugin, EditCamera, EditorServiceKey, Store, t } from "../../client/api";
 import { vfx } from "../../client/messages/vfx";
+import { LibraryView } from "./vfxProgram";
 import { VfxView } from "./vfxView";
 import { EffectView } from "./effectView";
 import {
@@ -47,8 +48,26 @@ export const particlesPlugin = definePlugin({
                 path: editor.assetFileOf("particles/composition"),
                 templates: (["planar", "spatial"] as const).map((space) => ({
                   title: vfx[space],
-                  document: { formatVersion: 1, space, layers: [] },
+                  document: { formatVersion: 2, space, layers: [] },
                 })),
+              },
+            },
+            owner,
+          );
+        }
+        if (editor.project.dataKinds.some((kind) => kind.suffix === VFX_LIBRARY_SUFFIX)) {
+          yield* editor.fileKind(
+            {
+              files: VFX_LIBRARY_SUFFIX,
+              asset: "vfxlib",
+              title: vfx.library,
+              icon: ICON,
+              view: ({ file }) => <LibraryView file={file} key={file} />,
+              create: {
+                path: editor.assetFileOf("particles/library"),
+                templates: [
+                  { title: vfx.library, document: { formatVersion: 1, definitions: {} } },
+                ],
               },
             },
             owner,

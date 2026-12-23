@@ -1,8 +1,10 @@
 import type { ReadonlyCursor } from "@takten/ecs";
 import type { Surface3D } from "@takten/graphics3d";
+import type { SpatialMaterialValues, SpatialShader } from "@takten/render";
 import type { Texture as PixiTexture } from "pixi.js";
 import {
   BackSide,
+  Color,
   DoubleSide,
   FrontSide,
   MeshBasicMaterial,
@@ -11,6 +13,7 @@ import {
   type Texture,
 } from "three";
 import type { SpatialDevice } from "./device";
+import type { ProgramBinding, SurfaceProgram } from "./programs";
 
 type Surface = ReadonlyCursor<typeof Surface3D.schema>;
 const sides = { front: FrontSide, back: BackSide, double: DoubleSide };
@@ -53,12 +56,47 @@ interface SurfaceGroup {
 /** Reuse each material across frames, sharing only equal samples within a frame. */
 export class Surfaces {
   private readonly entries = new Map<string, SurfaceGroup>();
+  private readonly programs = new Map<string, { items: SurfaceProgram[]; used: number }>();
+  private readonly tint = new Color();
   private view = 0;
 
   constructor(
-    private readonly device: Pick<SpatialDevice, "sample">,
+    private readonly device: Pick<SpatialDevice, "sample"> &
+      Partial<Pick<SpatialDevice, "createProgram">>,
     private readonly textureOf: (handle: number) => PixiTexture | undefined,
   ) {}
+
+  /** A distinct uniform set per draw, shared by every view of that draw. */
+  program(
+    { shader, values }: { shader: SpatialShader; values: SpatialMaterialValues },
+    kind: "mesh" | "plane" | "strip" = "mesh",
+    color = 0xffffff,
+    opacity = 1,
+  ): ProgramBinding {
+    const key = `${shader.sourceFile}/${shader.sourceHash}/${kind}`;
+    let group = this.programs.get(key);
+    if (!group) this.programs.set(key, (group = { items: [], used: 0 }));
+    let program = group.items[group.used];
+    if (!program) {
+      if (!this.device.createProgram)
+        throw new Error(`[render-pixi] missing spatial shader provider for ${shader.name}`);
+      program = this.device.createProgram(shader, kind === "strip");
+      if (kind !== "mesh") {
+        program.material.side = DoubleSide;
+        program.material.forceSinglePass = true;
+      }
+      group.items.push(program);
+    }
+    group.used++;
+    const { r, g, b } = this.tint.setHex(color);
+    program.tint.set(r, g, b, opacity);
+    return {
+      program,
+      material: program.material,
+      handles: shader.spatial.map ? [values.map!] : [],
+      values,
+    };
+  }
 
   surface(data?: Surface, plane = false): SurfaceBinding {
     if (!data) return this.acquire("default", () => new MeshStandardMaterial(), 0);
@@ -99,11 +137,45 @@ export class Surfaces {
     );
   }
 
+  particle({
+    texture = 0,
+    lit = false,
+    blend = false,
+    plane = false,
+    vertexColors = false,
+    color = 0xffffff,
+    opacity = 1,
+  }: {
+    texture?: number;
+    lit?: boolean;
+    blend?: boolean;
+    plane?: boolean;
+    vertexColors?: boolean;
+    color?: number;
+    opacity?: number;
+  }) {
+    return this.acquire(
+      `particle/${texture}/${lit}/${blend}/${plane}/${vertexColors}`,
+      () => {
+        const Material = lit ? MeshStandardMaterial : MeshBasicMaterial;
+        return new Material({
+          transparent: blend,
+          depthWrite: !blend,
+          vertexColors,
+          side: plane ? DoubleSide : FrontSide,
+          forceSinglePass: plane,
+        });
+      },
+      texture,
+      { color, opacity },
+    );
+  }
+
   private acquire(
     key: string,
     create: () => SurfaceBinding["material"],
     texture: number,
-    tint?: Surface,
+    tint?: Pick<Surface, "color" | "opacity">,
     cutoff = 0,
     normal = 0,
     emissive = 0,
@@ -166,6 +238,11 @@ export class Surfaces {
   }
 
   endFrame(): void {
+    for (const [key, group] of this.programs) {
+      while (group.items.length > group.used) group.items.pop()!.material.dispose();
+      if (!group.used) this.programs.delete(key);
+      group.used = 0;
+    }
     for (const [key, { bindings, samples }] of this.entries) {
       while (bindings.length > samples.size) bindings.pop()!.material.dispose();
       if (!bindings.length) this.entries.delete(key);
@@ -174,6 +251,10 @@ export class Surfaces {
   }
 
   dispose(): void {
+    for (const { items } of this.programs.values()) {
+      for (const program of items) program.material.dispose();
+    }
+    this.programs.clear();
     for (const { bindings } of this.entries.values()) {
       for (const { material } of bindings) material.dispose();
     }

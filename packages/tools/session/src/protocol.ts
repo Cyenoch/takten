@@ -91,7 +91,29 @@ export const saveScope = Schema.Struct({
   contributors: Schema.optionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
 });
 
+const digest = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export const bakeApproval = Schema.Struct({
+  candidateHash: digest,
+  expectedRevision: digest,
+  idempotencyKey: Schema.NonEmptyString.check(
+    Schema.isMaxLength(128),
+    Schema.makeFilter((key) => key.trim().length > 0 || "empty idempotencyKey"),
+  ),
+});
+export const bakePublication = Schema.Struct({
+  ...bakeApproval.fields,
+  requestHash: digest,
+  source: Schema.Literals(["session", "disk"]),
+});
+export type BakePublication = typeof bakePublication.Type;
+export interface BakeReceipt extends BakePublication {
+  readonly manifest: string;
+  readonly generation: string;
+  readonly revision: string;
+}
+
 const request = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("publishBake"), input: bakePublication }),
   Schema.Struct({ type: Schema.Literal("explain"), ...explainInput.fields }),
   Schema.Struct({ type: Schema.Literal("impact"), ...impactInput.fields }),
   Schema.Struct({ type: Schema.Literal("scriptPreview"), input: scriptInput, expectedRevision }),
@@ -262,6 +284,7 @@ export interface ExplanationPage extends ProjectIdentity, FieldExplanation {
 }
 
 export interface SessionResults {
+  publishBake: BakeReceipt;
   explain: ExplanationPage;
   impact: ImpactPage;
   scriptPreview: ScriptPlan;

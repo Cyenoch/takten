@@ -1,39 +1,32 @@
 import {
-  VisualEffects,
-  visualEffectsPlugin,
   vfxDuration,
+  VFX_LIBRARY_SUFFIX,
   type VfxDoc,
   type VfxCost,
-  type VfxPreview,
+  type VfxInspection,
+  type VfxTrace,
+  type VfxParticleId,
 } from "@takten/animation/vfx";
-import { spatialEffects } from "@takten/animation/vfx/spatial";
-import { assetsPlugin } from "@takten/assets";
-import { cameraPlugin } from "@takten/camera";
-import { buildApp, createApp, FRAME_ORDER } from "@takten/core";
-import { graphics3D, Light3D } from "@takten/graphics3d";
-import { affine3D } from "@takten/math";
-import { particlesPlugin } from "@takten/particles";
-import { Platform } from "@takten/platform";
-import { Render, view2D, view3D, type QualityTier } from "@takten/render";
-import { pixiParticles, pixiRender } from "@takten/render-pixi";
-import { spritePlugin } from "@takten/sprite";
-import { addTransform3D, transformPlugin } from "@takten/transform";
+import type { QualityTier } from "@takten/render";
 import { Effect } from "effect";
-import { PerspectiveCamera } from "three";
-import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-
+import { createVfxStage, type VfxCamera } from "./vfxRenderer";
 import {
   closeEditorScope,
   createPlatform,
   openScopedEditor,
-  runEditorPromise,
   Store,
   type EditorService,
 } from "../../client/api";
+import { navigation3D } from "../../client/projectDocuments";
 import { EditModels } from "../../client/viewport/editModels";
 import { CURVE_SUFFIX, EFFECT_SUFFIX, GRADIENT_SUFFIX } from "./model";
 
+type ParticlePoint = { time: number; position: { x: number; y: number; z: number } };
+export function previewDuration(doc: VfxDoc) {
+  return doc.lifetime ? 10 : vfxDuration(doc);
+}
 export interface Playback {
+  orthographic: { height: number; pitch: number } | undefined;
   time: number;
   playing: boolean;
   loop: boolean;
@@ -44,26 +37,54 @@ export interface Playback {
   status: { kind: "loading" } | { kind: "ready" } | { kind: "error"; message: string };
   displayed: number | null;
   costs: readonly VfxCost[];
+  target: "webgl2" | "webgpu";
+  trace: VfxTrace;
+  particle: VfxParticleId | undefined;
+  evidence: ReturnType<Stage["evidence"]> | undefined;
+  sample: VfxInspection["current"] | undefined;
+  contributions: ReturnType<Stage["draw"]>;
+  path: readonly ParticlePoint[];
+  selected: ReturnType<VfxInspection["particle"]>;
 }
 
 export class Transport extends Store<Playback> {
+  camera: VfxCamera | undefined;
+  inspection: Pick<VfxInspection, "sourceRevisions"> | undefined;
   constructor() {
     super({
+      orthographic: undefined,
       time: 0,
       playing: false,
       loop: true,
       seed: 1,
       quality: "high",
+      target: "webgl2",
       muted: new Set(),
       solo: null,
       status: { kind: "loading" },
       displayed: null,
       costs: [],
+      trace: {},
+      particle: undefined,
+      evidence: undefined,
+      sample: undefined,
+      contributions: undefined,
+      path: [],
+      selected: undefined,
     });
   }
   readonly get = () => this.state.time;
+  /** Copy tick history only when exporting the displayed frame. */
+  recordedTrace(): VfxTrace {
+    const sourceRevisions = this.inspection?.sourceRevisions;
+    return sourceRevisions?.length ? { ...this.state.trace, sourceRevisions } : this.state.trace;
+  }
   seek(time: number, duration: number) {
     this.set({ time: Math.max(0, Math.min(time, duration)), playing: false });
+  }
+  stepBy(count: number, step: number, duration: number) {
+    const frame = Math.round(this.state.time / step);
+    this.seek((frame + count) * step, duration);
   }
   toggle(duration: number) {
     this.set({
@@ -91,7 +112,9 @@ export function watchPreviewSources(editor: EditorService, refresh: () => void) 
     for (const file of new Set([...before.data.keys(), ...next.data.keys()])) {
       if (
         before.data.get(file) !== next.data.get(file) &&
-        [EFFECT_SUFFIX, CURVE_SUFFIX, GRADIENT_SUFFIX, ".voxel"].some((s) => file.endsWith(s))
+        [EFFECT_SUFFIX, CURVE_SUFFIX, GRADIENT_SUFFIX, VFX_LIBRARY_SUFFIX, ".voxel"].some((s) =>
+          file.endsWith(s),
+        )
       )
         return refresh();
     }
@@ -103,127 +126,52 @@ export function openStage(
   container: HTMLElement,
   surface: HTMLCanvasElement,
   space: VfxDoc["space"],
+  programs: boolean,
   signal: AbortSignal,
+  file: string,
+  clock: Transport,
 ) {
   return openScopedEditor(
     (scope) =>
       Effect.gen(function* () {
-        const context = surface.getContext("2d");
-        if (!context) throw new Error("Canvas 2D unavailable");
         const spatial = space === "spatial";
         const models = spatial ? new EditModels(editor, () => {}) : undefined;
         if (models) yield* Effect.addFinalizer(() => Effect.sync(() => models.dispose()));
         const { assets, data } = editor.connection.state;
         const files: Record<string, string> = Object.create(null);
-        if (!spatial)
-          for (const [file, content] of data) {
-            const path = editor.assetPathOf(file);
-            if (
-              path &&
-              [EFFECT_SUFFIX, CURVE_SUFFIX, GRADIENT_SUFFIX].some((s) => path.endsWith(s))
+        for (const [file, content] of data) {
+          const path = editor.assetPathOf(file);
+          if (
+            path &&
+            [EFFECT_SUFFIX, CURVE_SUFFIX, GRADIENT_SUFFIX, VFX_LIBRARY_SUFFIX].some((s) =>
+              path.endsWith(s),
             )
-              files[path] = JSON.stringify(content);
-          }
+          )
+            files[path] = JSON.stringify(content);
+        }
         const platform = yield* createPlatform(container, assets, editor.project.generatedFiles, {
           dataFiles: () => files,
           ...(models && { models }),
         });
-        const builder = createApp({ maxEntities: 16, presentationEntities: 129 })
-          .use(transformPlugin)
-          .use(assetsPlugin)
-          .use(spritePlugin);
-        if (spatial) builder.use(cameraPlugin).use(graphics3D({ storage: "presentation" }));
-        const camera = new PerspectiveCamera(43, 1, 0.01, 1000);
-        camera.position.set(0, 6, 8);
-        const orbit = spatial ? new OrbitControls(camera, surface) : undefined;
-        if (orbit) yield* Effect.addFinalizer(() => Effect.sync(() => orbit.dispose()));
-        const { particleEffects } = editor.project;
-        const previewBuilder = builder
-          .use(pixiRender())
-          .use(particlesPlugin({ platform, ...(particleEffects && { effects: particleEffects }) }))
-          .use(pixiParticles())
-          .use(visualEffectsPlugin({ platform, ...(spatial && { spatial: spatialEffects }) }));
-        previewBuilder.presentationFrame(
-          "editor.vfx.camera",
-          (app) => () => {
-            const render = app.get(Render);
-            const { width, height } = render.size;
-            if (width <= 0 || height <= 0) return;
-            const viewport = { x: 0, y: 0, width, height };
-            const clearColor = 0x171923;
-            if (!orbit) {
-              render.setViews([view2D({ x: 0, y: 0, zoom: 1, rotation: 0, viewport, clearColor })]);
-              return;
-            }
-            camera.aspect = width / height;
-            camera.updateProjectionMatrix();
-            const { position: p, quaternion: q } = camera;
-            const pose = affine3D.fromTRS(affine3D.identity(), {
-              x: p.x,
-              y: p.y,
-              z: p.z,
-              qx: q.x,
-              qy: q.y,
-              qz: q.z,
-              qw: q.w,
-              scaleX: 1,
-              scaleY: 1,
-              scaleZ: 1,
-            });
-            render.setViews([
-              view3D({
-                pose,
-                viewport,
-                clearColor,
-                projection: {
-                  kind: "perspective",
-                  near: camera.near,
-                  far: camera.far,
-                  fovY: (camera.fov * Math.PI) / 180,
-                },
-              }),
-            ]);
-          },
-          FRAME_ORDER.views + 0.5,
-        );
-        const app = yield* buildApp(previewBuilder).pipe(Effect.provideService(Platform, platform));
-        if (orbit) {
-          const world = app.presentation;
-          const light = world.spawn();
-          addTransform3D(world, light);
-          world.add(light, Light3D, { kind: "ambient", intensity: 2.5 });
-        }
-        const { width, height, devicePixelRatio } = platform.getViewport();
-        const render = app.get(Render);
-        render.resize(width, height, devicePixelRatio);
-        const canvas = platform.getCanvas();
-        const effects = app.get(VisualEffects);
-        let generation = 0;
-        return {
-          orbit,
-          app,
+        const path = editor.assetPathOf(file) ?? file;
+        const stage = yield* createVfxStage(
           platform,
-          canvas,
-          async prepare(doc: VfxDoc, seed: number, quality: QualityTier, signal: AbortSignal) {
-            const handle = await runEditorPromise(
-              effects.prepare(doc, "preview-" + ++generation + ".vfx.json"),
-              signal,
-            );
-            signal.throwIfAborted();
-            render.setQuality(quality);
-            return effects.preview(handle, { seed, layer: 0 });
+          surface,
+          space,
+          path,
+          editor.project.particleEffects,
+          editor.project.vfxSubjects?.[path],
+          {
+            ...(programs && {
+              game: editor.project.game,
+              tables: Object.keys(editor.contentSnapshot.state.mainTables).length > 0,
+              navigation3D,
+            }),
+            target: clock.state.target,
+            ...(clock.camera && { camera: clock.camera }),
           },
-          // Copy only completed samples, synchronously while the WebGL drawing buffer is valid.
-          present() {
-            if (!render.displayedViews.length || render.displayedViews[0] !== render.views[0])
-              return false;
-            if (surface.width !== canvas.width) surface.width = canvas.width;
-            if (surface.height !== canvas.height) surface.height = canvas.height;
-            context.drawImage(canvas, 0, 0);
-            return true;
-          },
-          dispose: () => closeEditorScope(scope),
-        };
+        );
+        return Object.assign(stage, { dispose: () => closeEditorScope(scope) });
       }),
     signal,
   );
@@ -233,27 +181,38 @@ export type Stage = Awaited<ReturnType<typeof openStage>>;
 
 /** Coalesce scrubs and camera changes. Only a sampled and drawn frame advances the displayed time. */
 export function display(
-  stage: Pick<Stage, "app" | "platform" | "orbit" | "present"> & { canvas: EventTarget },
-  preview: VfxPreview,
+  stage: Pick<Stage, "subject" | "draw" | "platform" | "orbit" | "present" | "evidence"> & {
+    canvas: EventTarget;
+  },
+  preview: VfxInspection,
   doc: VfxDoc,
   clock: Transport,
   signal: AbortSignal,
+  duration = previewDuration(doc),
 ) {
-  const duration = vfxDuration(doc);
   let frame: number | undefined;
+  let device: "available" | "lost" = "available";
   let last = 0;
   let sampled = -1;
+  let path: ParticlePoint[] = [];
   let previous: Playback | undefined;
   let mask: ReadonlySet<string>;
   const ready = { kind: "ready" } as const;
   const loading = { kind: "loading" } as const;
   function schedule() {
-    if (frame === undefined && !signal.aborted) frame = requestAnimationFrame(draw);
+    if (device === "available" && frame === undefined && !signal.aborted)
+      frame = requestAnimationFrame(draw);
   }
-  function sample(time: number) {
-    preview.sample(time, mask);
-    stage.app.frame(0);
+  function sample(time: number, measure = true) {
+    const contributions = stage.draw(preview, time, mask, measure);
+    const { particle } = clock.state;
+    if (particle) {
+      const point = preview.particle(particle);
+      if (time <= sampled) path = path.filter((p) => p.time < time);
+      if (point) path = [...path.slice(-127), { time, position: point.position }];
+    }
     sampled = time;
+    return contributions;
   }
   function draw(now: number) {
     frame = undefined;
@@ -264,20 +223,18 @@ export function display(
       if (next >= duration) next = loop ? next % duration : duration;
     }
     if (previous?.solo !== solo || previous.muted !== muted) {
-      mask =
-        solo && doc.layers.some((layer) => layer.id === solo)
-          ? new Set(doc.layers.filter((layer) => layer.id !== solo).map((layer) => layer.id))
-          : muted;
+      const ids = [...doc.layers.map((layer) => layer.id), ...(stage.subject?.contributions ?? [])];
+      mask = solo && ids.includes(solo) ? new Set(ids.filter((id) => id !== solo)) : muted;
     }
     try {
       // A controlled particle sample takes effect at app.frame. Leave the visible frame intact
       // between batches and read the newest seek target at the beginning of each one.
-      if (doc.space === "planar") {
+      if (doc.space === "planar" || clock.state.particle) {
         const deadline = performance.now() + 5;
         let tick = sampled < 0 || next < sampled ? 0 : Math.floor(sampled * 60 + 1e-9) + 1;
         const batchEnd = tick + 12;
         while (tick / 60 < next) {
-          sample(tick++ / 60);
+          sample(tick++ / 60, false);
           if (tick >= batchEnd || performance.now() >= deadline) {
             previous = undefined;
             clock.set({ time: next, status: loading });
@@ -286,7 +243,7 @@ export function display(
           }
         }
       }
-      sample(next);
+      const contributions = sample(next);
       previous = undefined;
       if (!stage.present()) {
         // A lost context or zero-sized viewport has no frame to publish. Wait for a redraw
@@ -296,11 +253,18 @@ export function display(
         return;
       }
       last = now;
+      const current = preview.current;
+      clock.inspection = preview;
       clock.set({
         time: next,
         playing: playing && next < duration,
         displayed: next,
-        costs: preview.costs,
+        costs: current.costs,
+        sample: current,
+        contributions,
+        evidence: stage.evidence(),
+        path,
+        selected: clock.state.particle && preview.particle(clock.state.particle),
         status: ready,
       });
       previous = clock.state;
@@ -315,6 +279,7 @@ export function display(
     if (
       previous &&
       (time !== previous.time ||
+        clock.state.orthographic !== previous.orthographic ||
         playing !== previous.playing ||
         solo !== previous.solo ||
         muted !== previous.muted)
@@ -322,14 +287,27 @@ export function display(
       schedule();
   });
   stage.orbit?.addEventListener("change", schedule);
-  stage.canvas.addEventListener("webglcontextrestored", schedule);
+  function lost() {
+    device = "lost";
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    clock.fail("WebGL2 context lost");
+  }
+  function restored() {
+    device = "available";
+    schedule();
+  }
+  stage.canvas.addEventListener("webglcontextlost", lost);
+  stage.canvas.addEventListener("webglcontextrestored", restored);
   const stopResize = stage.platform.onResize(schedule);
   function stop() {
     if (frame !== undefined) cancelAnimationFrame(frame);
     stage.orbit?.removeEventListener("change", schedule);
-    stage.canvas.removeEventListener("webglcontextrestored", schedule);
+    stage.canvas.removeEventListener("webglcontextlost", lost);
+    stage.canvas.removeEventListener("webglcontextrestored", restored);
     stopResize();
     unsubscribe();
+    if (clock.inspection === preview) clock.inspection = undefined;
     preview.cancel();
     signal.removeEventListener("abort", stop);
   }

@@ -5,10 +5,37 @@ import { readColors, type ParticleEffect } from "./effect";
 import { paramAt, Roll, roll, windAt, type ParticleColumns } from "./kernel";
 import { heightAt, liftVelocityAt } from "./lift";
 import type { ParticleLift } from "./playEffect";
+import type { ParticleMaterial } from "./material";
 import type { ParticleTrails } from "./trails";
+import type { ProgramView } from "./program/runtime";
+
+export interface ProgramQuad {
+  readonly rows: Pick<ProgramView, "count" | "worldPosition" | "value">;
+  readonly capacity: number;
+  readonly size: number;
+  readonly color: number;
+  readonly opacity?: number | string;
+  readonly layer: number;
+  readonly zIndex: number;
+}
+
+export interface ProgramQuadView {
+  readonly program: ProgramQuad;
+  readonly entity: EntityId;
+  readonly count: number;
+  readonly matrix: Readonly<Mat2d>;
+  readonly layer: number;
+  readonly zIndex: number;
+  readonly tint: number;
+  readonly alpha: number;
+  readonly visible: boolean;
+  readonly trails?: never;
+}
+
+export type ParticleView = EffectView | ProgramQuadView;
 
 /** One group of particles as a renderer needs it. The object stays the same from frame to frame. */
-export interface ParticleView {
+export interface EffectView {
   /** The emitter, for draw order and parallax. It may be gone already. */
   entity: EntityId;
   effect: ParticleEffect;
@@ -23,8 +50,9 @@ export interface ParticleView {
   sizeScale: number;
   /** Seconds the positions are ahead of what this frame shows. */
   ahead: number;
-  /** `EmitterState.clock`, and the emitter in the particles' units: only needed if `ahead` is not 0. */
+  /** Elapsed seconds on the particle clock, including prewarm. */
   clock: number;
+  /** Emitter position in particle units for interpolation. */
   originX: number;
   originY: number;
   tint: number;
@@ -36,11 +64,13 @@ export interface ParticleView {
   trails: ParticleTrails | undefined;
   /** Optional vertical projection for presentation bursts. */
   lift?: ParticleLift;
+  material?: ParticleMaterial;
+  trailMaterial?: ParticleMaterial;
 }
 
 export const IDENTITY: Readonly<Mat2d> = mat2d.identity();
 
-export function createView(effect: ParticleEffect, columns: ParticleColumns): ParticleView {
+export function createView(effect: ParticleEffect, columns: ParticleColumns): EffectView {
   return {
     entity: NULL_ENTITY,
     effect,
@@ -105,7 +135,7 @@ function frameOf(e: ParticleEffect, seed: number, age: number, t: number): numbe
 const wind = { x: 0, y: 0 };
 
 /** Takes back the part of the last step that this frame does not show yet. */
-function goBack(out: ParticleLook, view: ParticleView, row: number, seed: number, t: number): void {
+function goBack(out: ParticleLook, view: EffectView, row: number, seed: number, t: number): void {
   const { effect: e, columns: c, ahead } = view;
   const { x, y } = out;
   let vx = c.vx[row] as number;
@@ -123,7 +153,7 @@ function goBack(out: ParticleLook, view: ParticleView, row: number, seed: number
 
 const velocity = { x: 0, y: 0 };
 
-function projectedVelocity(view: ParticleView, row: number): void {
+function projectedVelocity(view: EffectView, row: number): void {
   const { columns, lift, matrix } = view;
   velocity.x = columns.vx[row]!;
   velocity.y = columns.vy[row]!;
@@ -137,7 +167,7 @@ function projectedVelocity(view: ParticleView, row: number): void {
 }
 
 /** Stopped particles retain the last moving pose, even across ticks that nobody renders. */
-export function rememberHeadings(view: ParticleView): void {
+export function rememberHeadings(view: EffectView): void {
   const { heading } = view.columns;
   if (!heading) return;
   for (let i = view.base; i < view.base + view.count; i++) {
@@ -148,6 +178,20 @@ export function rememberHeadings(view: ParticleView): void {
 
 /** Everything about particle `i` (0 to `count` - 1) that follows from its age and seed. */
 export function particleLook(out: ParticleLook, view: ParticleView, i: number): ParticleLook {
+  if ("program" in view) {
+    const { rows, size, opacity = 1 } = view.program;
+    const position = rows.worldPosition(i);
+    const alpha = typeof opacity === "number" ? opacity : rows.value(opacity, i);
+    if (typeof alpha !== "number" || !Number.isFinite(alpha))
+      throw new Error(`[particles] expected finite scalar opacity at row ${i}`);
+    out.x = position.x;
+    out.y = position.y;
+    out.rotation = rows.value("angle", i) as number;
+    out.scaleX = out.scaleY = size;
+    out.color = (0xffffff00 | Math.round(Math.max(0, Math.min(1, alpha)) * 255)) >>> 0;
+    out.frame = 0;
+    return out;
+  }
   const { effect: e, columns: c } = view;
   const row = view.base + i;
   const age = c.age[row] as number;

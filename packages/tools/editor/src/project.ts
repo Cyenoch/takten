@@ -56,6 +56,7 @@ export interface EditableProject extends Pick<
   readonly navigation3D?: readonly import("@takten/navigation/spatial").MapRecipe3D[];
   readonly animationEvents: readonly AnimationEventDef[];
   readonly particleEffects?: ParticleEffectsInput;
+  readonly vfxSubjects?: Readonly<Record<string, import("@takten/animation/vfx").VfxSubject>>;
   readonly game: GameModule;
   readonly services?: readonly string[];
   readonly subpackages?: readonly string[];
@@ -96,6 +97,7 @@ export function editableProject(
     animationEvents,
     navigation3D: modules.authoring.navigation3D,
     particleEffects: modules.authoring.particleEffects,
+    vfxSubjects: modules.authoring.vfxSubjects,
     game,
     services: modules.services ?? [],
     subpackages: modules.subpackages ?? [],

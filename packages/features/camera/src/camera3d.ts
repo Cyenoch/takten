@@ -18,7 +18,7 @@ import { LocalCamera, type CameraLocalState, type LocalChoice, type OrbitInput }
 import { SpatialCameras } from "./components";
 import { CameraRig3D, queueOrbit, resolveShot, type SpatialFrame } from "./rig3d";
 import { viewportOf } from "./view";
-import { cameraTarget, type Found } from "./views";
+import { cameraTarget, inOrder, type Found } from "./views";
 
 /** Looks down the local −Z axis of a rigid Transform3D, with +Y up. */
 export const Camera3D = defineComponent(
@@ -113,9 +113,11 @@ export function spatialViewsForPreparation(app: App, size: RenderSize) {
   if (app.hasPresentation && app.presentation.hasResource(SpatialCameras)) {
     app.presentation.getResource(SpatialCameras).collect(found, 1, size, local.presentation);
   }
-  return found.flatMap(({ view, target }) =>
-    view.kind === "3d" ? [{ view, destination: target?.texture }] : [],
-  );
+  return found
+    .sort(inOrder)
+    .flatMap(({ view, target }) =>
+      view.kind === "3d" ? [{ view, destination: target?.texture, target }] : [],
+    );
 }
 
 /** Adds spatial cameras to the existing camera frame, including its presentation-World priority. */

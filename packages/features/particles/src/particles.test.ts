@@ -24,6 +24,7 @@ import {
   emitEffect,
   ParticleEmitter,
   particleLook,
+  particleMaterial,
   Particles,
   particlesPlugin,
   SimParticles,
@@ -76,12 +77,14 @@ function setup(files?: Readonly<Record<string, unknown>>, plugins: readonly AnyP
   return { app, world, particles, emitter, run, all };
 }
 
-const looks = (view: ParticleView) =>
-  Array.from({ length: view.count }, (_, i) => ({
+const looks = (view: ParticleView) => {
+  if (!("columns" in view)) throw new Error("Expected an effect view");
+  return Array.from({ length: view.count }, (_, i) => ({
     ...particleLook({ x: 0, y: 0, rotation: 0, scaleX: 0, scaleY: 0, color: 0, frame: 0 }, view, i),
     vx: view.columns.vx[view.base + i]!,
     vy: view.columns.vy[view.base + i]!,
   }));
+};
 
 test("a presentation burst moves and expires during a simulation pause", () => {
   const { app, particles, all } = setup();
@@ -1664,6 +1667,37 @@ describe("particle budget", () => {
   const presentation = (views: readonly ParticleView[]) =>
     views.reduce((sum, view) => sum + view.count, 0);
 
+  test("ordinary trails and a controlled burst share points until the last tail expires", () => {
+    const { app, particles } = setup(undefined, [headlessRender()]);
+    app.get(Render).setQuality("low");
+    const handle = particles.effects.inline(
+      burst(150, {
+        lifetime: 0.2,
+        priority: "impact",
+        trail: { seconds: 0.2, width: 1, points: 64 },
+      }),
+    );
+    particles.burst(handle);
+    app.frame(0);
+    const ring = particles.control(handle, [{ seed: 7 }]);
+    ring.sample(0);
+    app.frame(0);
+    expect(ring).toMatchObject({
+      particles: 150,
+      trailPoints: 106 * 64,
+      omittedTrails: 44,
+      reason: "trailPoints",
+    });
+    expect(app.get(Render).effectUsage.trailPoints).toBe(16_384);
+    ring.sample(0.5);
+    app.frame(0.5);
+    expect(ring.trailPoints).toBe(0);
+    expect(app.get(Render).effectUsage.trailPoints).toBe(0);
+    ring.sample(0);
+    app.frame(0);
+    expect(ring).toMatchObject({ particles: 150, trailPoints: 150 * 64, omittedTrails: 0 });
+  });
+
   test("asking for 5000 particles stays within the budget of every quality tier", () => {
     for (const tier of ["low", "medium", "high"] as const) {
       const { app, emitter, particles } = withHits(
@@ -2129,7 +2163,7 @@ test("emitEffect and ParticleEmitter honor negative zIndex overrides, default zI
   const leaving = particles.views.find((view) => view.entity === emitterOffset);
   expect(leaving).toBeDefined();
   expect(leaving?.zIndex).toBe(-3);
-  expect(leaving?.lift?.bounce).toBe(0.5);
+  expect(leaving).toMatchObject({ lift: { bounce: 0.5 } });
 });
 
 test("createDiskDataFilesPlatform loads particle files and curve dependencies from disk in headless tests", async () => {
@@ -2172,4 +2206,34 @@ test("createDiskDataFilesPlatform loads particle files and curve dependencies fr
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("particle materials reject missing inputs before a burst or a group is submitted", () => {
+  const { app, particles, run, all } = setup();
+  const assets = app.get(Assets);
+  const shader = {
+    name: "energy",
+    uniforms: { progress: "float" },
+    requiresMap: true,
+    fragment: "vec4 effect(vec2 uv) { return map(uv) * (1.0 - progress); }",
+  } as const;
+  const map = assets.texture("flow.png");
+  expect(() => particleMaterial(assets, shader, { uniforms: { progress: 0 } })).toThrow(
+    /energy.*map/,
+  );
+  expect(() => particleMaterial(assets, shader, { map, uniforms: { progress: Infinity } })).toThrow(
+    /energy.*progress/,
+  );
+  const trailMaterial = particleMaterial(assets, shader, {
+    map,
+    uniforms: { progress: "progress" },
+  });
+  const plain = particles.effects.inline(burst(1));
+  const ribbon = particles.effects.inline(burst(1, { trail: { seconds: 1, width: 1 } }));
+  expect(() => particles.burst(plain, { trailMaterial })).toThrow(/energy.*requires a trail/);
+  expect(() => particles.control(ribbon, [{}, { trailMaterial }])).toThrow(
+    /copies\[1\].*energy.*progress/,
+  );
+  run(STEP);
+  expect(all()).toHaveLength(0);
 });

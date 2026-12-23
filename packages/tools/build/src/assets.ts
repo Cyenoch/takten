@@ -45,9 +45,10 @@ import { compressedPath } from "./runtime/compressedTextures";
 import { contentHash, remoteName } from "./runtime/remoteFiles";
 import { SCENE_DATA, sceneDataPath, type ScenesInSubpackages } from "./runtime/sceneData";
 import { assignedWasm, resolveCodeSubpackages } from "./subpackages";
-import { isManagedShaderFile } from "./shaders";
+import { isManagedShaderFile } from "./shaders/files";
 import { TABLE_DATA, tableDataPath, tablesInSubpackages } from "./tables";
 import { checkEffectModel, effectModels, type CompiledEffect } from "./visualEffects";
+import { reviewedPages } from "./reviewedEffects";
 
 export interface Asset {
   /** Relative to the assets folder, with forward slashes: the name game code uses. */
@@ -145,6 +146,16 @@ export interface AssetChange {
 }
 
 export interface AssetBuild {
+  readonly effectPages?: readonly {
+    readonly asset: string;
+    readonly path: string;
+    readonly subpackage: string | null;
+    readonly owners: readonly string[];
+    readonly bytes: number;
+    readonly rgbaBytes: number;
+    /** One linear sample per referenced frame after the full sequence has played. */
+    readonly samplePixels: number;
+  }[];
   readonly published: PublishedAssets;
   readonly changes: readonly AssetChange[];
   /** Output path to the asset it came from. */
@@ -727,6 +738,7 @@ function createAssetsService(): AssetsServiceShape {
         );
       }
       const all = resolveAssetsForTarget(project, target, baseAll);
+      const pages = effects && reviewedPages(project, target, all, effects.selected.values());
       const motions =
         !generation && hasModelTools(project)
           ? await diskMotions(project, new Map(all.map(({ path, file }) => [path, file])))
@@ -743,7 +755,9 @@ function createAssetsService(): AssetsServiceShape {
         }
         const combined = await combineAll(
           runtimeAssets(
-            effects ? assets.filter(({ path }) => !effects.omitted.has(path)) : assets,
+            effects
+              ? assets.filter(({ path }) => !effects.omitted.has(path) && !pages?.has(path))
+              : assets,
             {
               ...(graphics3D !== undefined && { graphics3D }),
               ...(animation !== undefined && { animation }),
@@ -817,6 +831,24 @@ function createAssetsService(): AssetsServiceShape {
         signal?.throwIfAborted();
         await Bun.write(join(outDir, output), bytes);
       };
+      const effectPages = [];
+      for (const [path, page] of pages ?? []) {
+        const subpackage = subpackageOf(project, path);
+        await write(
+          path,
+          { name: path, content: new Blob([new Uint8Array(page.bytes)]) },
+          { path, subpackage },
+        );
+        effectPages.push({
+          asset: path,
+          path: files[path]!,
+          subpackage,
+          owners: page.owners,
+          bytes: page.bytes.length,
+          rgbaBytes: page.rgbaBytes,
+          samplePixels: [...page.frames.values()].reduce((sum, n) => sum + n, 0),
+        });
+      }
       for (const asset of pending) {
         signal?.throwIfAborted();
         const { path, name, content } = asset;
@@ -903,6 +935,7 @@ function createAssetsService(): AssetsServiceShape {
         changes,
         origins,
         remote,
+        ...(effectPages.length && { effectPages }),
         ...(opaqueBounds !== undefined && { opaqueBounds }),
       };
     },

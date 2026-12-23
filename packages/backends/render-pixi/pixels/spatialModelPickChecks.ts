@@ -3,13 +3,15 @@ import type { PublishedAssets } from "@takten/build/runtime";
 import { Camera2D, Camera3D } from "@takten/camera";
 import { MAX_CAPACITY, entitySlot, type World } from "@takten/ecs";
 import { Light3D, Model3D, ModelAnimation3D, Primitive3D, Surface3D } from "@takten/graphics3d";
-import { RenderTarget2D, targetTexture } from "@takten/render";
+import { RenderTarget2D, targetTexture, type SpatialShader } from "@takten/render";
 import { Sprite } from "@takten/sprite";
 import { addTransform, addTransform3D } from "@takten/transform";
 import { Deferred, Effect } from "effect";
 
 import { check, close, shots } from "./report";
 import { makeApp, type Scene } from "./scene";
+
+declare const TEST_PATTERN: SpatialShader;
 
 function pick(s: Scene, x: number, y: number) {
   const { spatial, views } = s.render;
@@ -181,6 +183,37 @@ async function fox() {
       reset.every((v, i) => v === initial[i]),
       {},
     );
+    const map = assets.texture("halves.png");
+    await Effect.runPromise(assets.whenLoaded([map]));
+    world.add(actor, Surface3D, { slot: "fox_material" });
+    world.flush();
+    render.spatial.setMaterial(world, actor, TEST_PATTERN, { time: 0, map, uniforms: {} });
+    for (const [seconds, pose] of [
+      [0, initial],
+      [0.25, stride],
+    ] as const) {
+      world.set(actor, ModelAnimation3D, { seconds });
+      s.frame();
+      const image = (await s.pixels()).all();
+      let mismatches = 0;
+      let red = 0;
+      let green = 0;
+      for (let i = 0; i < image.length; i += 4) {
+        if (image[i]! > 240) red++;
+        if (image[i + 1]! > 240) green++;
+        const expected = pose[i]! + pose[i + 1]! + pose[i + 2]! > 0;
+        if (image[i]! + image[i + 1]! > 0 !== expected) mismatches++;
+      }
+      check(
+        `a programmed slot preserves the Walk silhouette at ${seconds}s`,
+        mismatches <= 4 && red > 100 && green > 100,
+        { mismatches, red, green },
+      );
+    }
+    render.spatial.clearMaterial(world, actor);
+    world.remove(actor, Surface3D);
+    s.frame();
+    await sameColor(s, "clearing the slot restores the original material", stride);
   } finally {
     s.dispose();
   }
@@ -339,6 +372,22 @@ async function modelParts() {
       await sameColor(s, "model picks preserve the main picture at x=" + morphed, before);
     }
     await verify("the morphed triangle and both imported slots select their model", 64, 32);
+    world.add(actor, Surface3D, { slot: "Green" });
+    world.flush();
+    spatial.setMaterial(world, actor, TEST_PATTERN, {
+      time: 0,
+      map: assets.texture("white"),
+      uniforms: {},
+    });
+    const invalid = await Effect.runPromise(Effect.flip(render.prepare()));
+    check(
+      "a missing model attribute identifies the material, slot and input",
+      /pattern\.shader\.wgsl.*Green.*missing uv/.test(invalid.detail),
+      invalid.detail,
+    );
+    spatial.clearMaterial(world, actor);
+    world.remove(actor, Surface3D);
+    world.flush();
     function reload(weight: number) {
       descriptor = model(weight);
       if (!(assets as AssetRegistry).reload("model3d", path))

@@ -13,7 +13,17 @@ import { dependentsOf } from "./rename";
 
 type ImpactKind = "changed" | "protected" | "ownership" | "added" | "removed";
 
-export interface ImpactItem {
+export interface DependencyImpact {
+  readonly kind: "changed";
+  readonly file: string;
+  readonly dependency: string;
+  readonly definitions: readonly string[];
+  readonly estimated: Readonly<Record<string, number>>;
+}
+
+export type ImpactItem = DependencyImpact | EntityImpact;
+
+interface EntityImpact {
   readonly kind: ImpactKind;
   readonly file: string;
   readonly entity: string;
@@ -47,6 +57,7 @@ export interface EditImpact {
 }
 
 interface Comparison extends ImpactOptions {
+  readonly dependencies: readonly DependencyImpact[];
   readonly before: DocumentSet;
   readonly after: DocumentSet;
   readonly registry: ComponentRegistry;
@@ -172,6 +183,13 @@ export function compareImpact(input: Comparison): EditImpact {
         }
       }
     }
+  }
+  const fileIndex = ordered.length;
+  const start = input.resume?.fileIndex === fileIndex ? input.resume.entityIndex : 0;
+  for (let entityIndex = start; entityIndex < input.dependencies.length; entityIndex++) {
+    signal?.throwIfAborted();
+    if (remaining-- <= 0) return { ...report(false), resume: { fileIndex, entityIndex, totals } };
+    add(input.dependencies[entityIndex]!);
   }
   return report(true);
 }

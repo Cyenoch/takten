@@ -18,13 +18,26 @@ import { createNamedCurves, Particles, provideParticles, runReplaceEffect } from
 import { whyMissing } from "./missing";
 import { checkedNames, noNames } from "./namedCurves";
 import { PlayEffect, type BurstOptions } from "./playEffect";
-import { createShots, type ControlledBurst } from "./shots";
+import { createShots, particleRenderer, type ControlledBurst } from "./shots";
 import { createSimViews, simParticlesSystem, validateSimParticleAttachments } from "./sim";
-import type { ParticleView } from "./view";
+import type { ParticleView, ProgramQuad } from "./view";
+import type { ParticleProgramScene } from "./program/runtime";
+import type { ParticleComputeOptions, ParticleExecution } from "./program/compute";
+import type { CompiledParticleProgram } from "./program/compile";
 
 export { Particles };
 
 export interface ParticlesApi {
+  /** True while the renderer has a qualified spatial compute device. */
+  readonly computeAvailable: boolean;
+  /** Check a composed layer without allocating device buffers or starting playback. */
+  computeLayerIssue(program: CompiledParticleProgram): string | undefined;
+  /** A presentation timeline with scene-local particle channels and shared admission. */
+  programScene(): ParticleProgramScene;
+  /** Draw live rows as planar quads until the returned release function is called. */
+  bindProgram(output: ProgramQuad): () => void;
+  /** Isolated channels, fixed visual ticks and the same admission budget as ordinary bursts. */
+  compute(program: CompiledParticleProgram, options?: ParticleComputeOptions): ParticleExecution;
   /** Effects from files or from code. */
   readonly effects: ParticleEffects;
   /** For renderers: everything to draw this frame. */
@@ -249,6 +262,16 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
               replacedBy,
             ),
           api: {
+            get computeAvailable() {
+              return !!particleRenderer(app)?.particleCompute;
+            },
+            computeLayerIssue(program) {
+              const check = particleRenderer(app)?.particleComputeLayerIssue;
+              return check ? check(program) : "particle compute device unavailable";
+            },
+            programScene: () => shots.programScene(),
+            bindProgram: (output) => shots.bindProgram(output),
+            compute: (program, options) => shots.compute(program, options),
             effects,
             views,
             burst: (effect, options = {}) => shots.burst(effect, options),
@@ -276,7 +299,10 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
       b.presentationFrame("particles", (app) => {
         const effects = effectsOf();
         const render = app.tryGet(Render);
-        const budget = new ParticleBudget({ ...DEFAULT_BUDGETS, ...options.budget });
+        const budget = new ParticleBudget(
+          { ...DEFAULT_BUDGETS, ...options.budget },
+          () => render?.quality ?? "high",
+        );
         const shared = { app, effects, budget, walls: options.walls?.(app) };
         const emitters = createEmitters(app, shared, (entity) => {
           for (const listener of listeners) listener(entity);
@@ -285,7 +311,11 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
         const simViews = createSimViews(app, effects);
         // Controls can change between rendered frames. Count live owners, including hidden children.
         const begin = () =>
-          budget.begin(render?.quality ?? "high", emitters.particles + shots.particles);
+          budget.begin(
+            render?.quality ?? "high",
+            emitters.particles + shots.particles,
+            emitters.trailPoints + shots.trailPoints,
+          );
         flushControls = () => {
           begin();
           shots.flushControls();
@@ -296,6 +326,7 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           emitters.clear(emitter);
           if (emitter !== undefined) return;
           shots.clear();
+          if (render) render.effectUsage.trailPoints = 0;
           views.length = 0;
           for (const listener of clearListeners) listener();
         };
@@ -319,6 +350,7 @@ export function particlesPlugin(options: ParticlesPluginOptions = {}): Plugin {
           shots.update(frame, views);
           emitters.update(frame, views);
           simViews(frame, views);
+          if (render) render.effectUsage.trailPoints = budget.trailPoints;
           shots.deliverContacts();
         };
       });

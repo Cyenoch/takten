@@ -1,6 +1,6 @@
 import type { EntityId, World } from "@takten/ecs";
 import type { Affine3D, Pose3D } from "@takten/math";
-import { sampleTransform3D } from "@takten/transform";
+import { currentTransform3D, sampleTransform3D } from "@takten/transform";
 
 export interface ModelPose3D {
   readonly source: string;
@@ -22,12 +22,17 @@ export interface ModelPose3D {
 }
 
 export interface ModelPoseSource3D {
+  socket(entity: EntityId, id: string, alpha?: number): Affine3D | undefined;
   sample(entity: EntityId, alpha: number): ModelPose3D | undefined;
   /** Undefined for ordinary entities, null for a broken link. */
-  attachment(entity: EntityId, alpha: number): Affine3D | null | undefined;
+  attachment(entity: EntityId, alpha?: number): Affine3D | null | undefined;
 }
 
 const sources = new WeakMap<World, ModelPoseSource3D>();
+
+export function sampleSocket3D(world: World, entity: EntityId, socket: string, alpha?: number) {
+  return sources.get(world)?.socket(entity, socket, alpha);
+}
 
 /** An animation plugin provides the same display pose to every spatial view of this World. */
 export function registerModelPoseSource3D(world: World, source: ModelPoseSource3D): void {
@@ -42,7 +47,10 @@ export function sampleModelPose3D(
   return sources.get(world)?.sample(entity, alpha);
 }
 
-export function sampleDrawable3D(world: World, entity: EntityId, alpha: number): Affine3D | null {
+export function sampleDrawable3D(world: World, entity: EntityId, alpha?: number): Affine3D | null {
   const attached = sources.get(world)?.attachment(entity, alpha);
-  return attached === undefined ? sampleTransform3D(world, entity, alpha) : attached;
+  if (attached !== undefined) return attached;
+  return alpha === undefined
+    ? currentTransform3D(world, entity)
+    : sampleTransform3D(world, entity, alpha);
 }

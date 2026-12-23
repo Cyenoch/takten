@@ -188,6 +188,13 @@ describe("RenderFrameDiagnostic contract & summarizeRenderDiagnostic", () => {
     expect(parsed.passes).toBe(4);
     expect(parsed.totalCpuMs).toBeCloseTo(2.3, 6);
     expect(parsed.totalGpuMs).toBeCloseTo(0.75, 6);
+    expect(parsed.timing).toEqual({ scope: "shared-passes", cpu: "measured", gpu: "partial" });
+    const missing = summarizeRenderDiagnostic({
+      ...diag,
+      passes: diag.passes.map((pass) => ({ ...pass, gpuMs: undefined })),
+    });
+    expect(missing.totalGpuMs).toBeUndefined();
+    expect(missing.timing.gpu).toBe("unavailable");
     expect(parsed.topBatchBreaks).toEqual([
       { reason: "shader_change", count: 3 },
       { reason: "blend_mode", count: 1 },

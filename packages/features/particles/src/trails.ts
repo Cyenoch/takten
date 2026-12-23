@@ -1,8 +1,9 @@
 import { multiplyColors, v2 } from "@takten/math";
 import type { MeshData } from "@takten/render";
 
+import type { ParticleBudget, ParticlePriority } from "./budget";
 import { readColors, readTable, type ParticleTrail } from "./effect";
-import { particleLook, type ParticleLook, type ParticleView } from "./view";
+import { particleLook, type ParticleLook, type EffectView } from "./view";
 
 /** Where one particle was, newest first from `head` on. It outlives its particle until it has run out. */
 interface Trail {
@@ -42,14 +43,23 @@ export class ParticleTrails {
   private room = 0;
   private written = 0;
 
-  constructor(private readonly options: ParticleTrail) {}
+  constructor(
+    private readonly options: ParticleTrail,
+    private readonly budget: ParticleBudget,
+    private readonly priority: ParticlePriority,
+  ) {}
+
+  get points() {
+    return this.trails.length * this.options.points;
+  }
+  omitted = 0;
 
   get empty(): boolean {
     return this.trails.length === 0;
   }
 
   /** Call it after the particles have moved by `dt`. */
-  record(dt: number, view: ParticleView): void {
+  record(dt: number, view: EffectView): void {
     this.now += dt;
     const { trails, look, now } = this;
     const { columns, base, count } = view;
@@ -61,7 +71,18 @@ export class ParticleTrails {
       trail.alive = row < end && columns.seed[row] === trail.seed;
       if (trail.alive) this.follow(trail, particleLook(look, view, row++ - base));
     }
+    let kept = 0;
+    for (const trail of trails) {
+      if (now - trail.time < this.options.seconds) trails[kept++] = trail;
+      else {
+        this.budget.trailPoints -= this.options.points;
+        this.spare.push(trail);
+      }
+    }
+    trails.length = kept;
+    // A contiguous prefix keeps the seed match above valid when the tier is full.
     for (; row < end; row++) {
+      if (!this.budget.takeTrail(this.priority, this.options.points)) break;
       const trail = this.spare.pop() ?? this.create();
       trail.seed = columns.seed[row] as number;
       trail.alive = true;
@@ -69,12 +90,7 @@ export class ParticleTrails {
       this.follow(trail, particleLook(look, view, row - base));
       trails.push(trail);
     }
-    let kept = 0;
-    for (const trail of trails) {
-      if (now - trail.time < this.options.seconds) trails[kept++] = trail;
-      else this.spare.push(trail);
-    }
-    trails.length = kept;
+    this.omitted = end - row;
   }
 
   /**
@@ -159,6 +175,7 @@ export class ParticleTrails {
     const oldest = this.now - seconds;
     let [x, y, time] = [t.x, t.y, t.time];
     let [nx, ny] = [0, 0];
+    let distance = 0;
     for (let row = 0; row < rows; row++) {
       // The next point back in time; the last one is cut off where the trail ends.
       let [nextX, nextY, nextTime] = [x, y, time];
@@ -196,6 +213,8 @@ export class ParticleTrails {
         const offset = (edge ? outer : inner) * (k < ACROSS / 2 ? -1 : 1);
         data.positions[2 * (first + k)] = x + nx * offset;
         data.positions[2 * (first + k) + 1] = y + ny * offset;
+        data.uvs[2 * (first + k)] = width > 0 ? distance / width : 0;
+        data.uvs[2 * (first + k) + 1] = outer > 0 ? 0.5 + offset / (2 * outer) : 0.5;
         (data.colors as Uint32Array)[first + k] = edge ? outside : inside;
       }
       if (length > 0) {
@@ -203,6 +222,7 @@ export class ParticleTrails {
         ny = (nextX - x) / length;
       }
       [x, y, time] = [nextX, nextY, nextTime];
+      distance += length;
     }
   }
 }

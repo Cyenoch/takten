@@ -1,0 +1,49 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "plume",
+      "source": {
+        "billboard": {
+          "portableOnly": true,
+          "frames": [
+            "plume/effect-0.png#xywh=1,1041,256,256",
+            "plume/effect-0.png#xywh=1,1561,256,256",
+            "plume/effect-0.png#xywh=1,1,256,256",
+            "plume/effect-0.png#xywh=261,261,256,256",
+            "plume/effect-0.png#xywh=521,521,256,256",
+            "plume/effect-0.png#xywh=521,781,256,256",
+            "plume/effect-0.png#xywh=1,1301,256,256",
+            "plume/effect-0.png#xywh=521,1,256,256",
+            "plume/effect-0.png#xywh=261,521,256,256",
+            "plume/effect-0.png#xywh=1,521,256,256",
+            "plume/effect-0.png#xywh=781,261,256,256",
+            "plume/effect-0.png#xywh=261,781,256,256",
+            "plume/effect-0.png#xywh=781,781,256,256",
+            "plume/effect-0.png#xywh=521,261,256,256",
+            "plume/effect-0.png#xywh=781,1041,256,256",
+            "plume/effect-0.png#xywh=261,1561,256,256",
+            "plume/effect-0.png#xywh=1,781,256,256",
+            "plume/effect-0.png#xywh=781,1,256,256",
+            "plume/effect-0.png#xywh=261,1301,256,256",
+            "plume/effect-0.png#xywh=261,1041,256,256",
+            "plume/effect-0.png#xywh=521,1041,256,256",
+            "plume/effect-0.png#xywh=1,261,256,256",
+            "plume/effect-0.png#xywh=781,521,256,256",
+            "plume/effect-0.png#xywh=261,1,256,256"
+          ],
+          "review": {
+            "file": "reviews/plume.vfx-bake.json",
+            "sha256": "be1d8dc823cc1684ccfe979fc6419fd24740c1e081a3f6f07fa231f582a36296",
+            "source": "assets/plume.vfx.json",
+            "pitch": -0.31,
+            "height": 6
+          }
+        }
+      },
+      "start": 0,
+      "duration": 1
+    }
+  ]
+}

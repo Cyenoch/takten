@@ -33,6 +33,7 @@ Link `@takten/cli` in a consuming project's `devDependencies` (`"@takten/cli": "
 | `takten release`, `symbolicate`, `preview`, `upload`                                                                                                                | See `@takten/release` in `tools/release`.                                                                                                                                               |
 | `takten docs [dir]`                                                                                                                                                 | Writes `.takten/docs`: a page for each component that scenes may use, the project's own too, and for each command. Start with `llms.txt`.                                               |
 | `takten types [dir] [--check]`                                                                                                                                      | Writes `.takten/`, which `tsc` needs in a fresh clone. With `--check`, verifies `.takten/` matches current inputs without modifying files.                                              |
+| `takten migrate-vfx [dir] [--json]`                                                                                                                                 | With the Editor closed, validate saved `.vfx.json` files and their target overrides together, then upgrade v1 compositions to v2. A failed upgrade restores earlier files.              |
 
 Results go to standard output, logs and errors to standard error.
 Exit codes: 0 success, 1 the project or the build failed, 2 wrong usage. A replay that differs is 1.
@@ -96,6 +97,38 @@ All but the first three can be missing. The schema is `problemSchema` of `@takte
 
 `takten check` plays every file in the folder `recordings/` of the project, made with `takten run --record` or `recording()` in a test,
 and fails if one ends differently. Record them again when the game is meant to play differently.
+
+### Review and publish an effect
+
+Use **Bake** in the effect preview, `takten vfx-bake <request> [dir] --json`, or MCP `vfx.bake`. The CLI reads the same JSON as MCP and accepts `-` for standard input. Keep request files outside the project so preparing approval leaves the reviewed revision intact.
+
+```json
+{
+  "file": "assets/plume.vfx.json",
+  "layers": ["plume"],
+  "target": "webgpu",
+  "camera": {
+    "position": [0, 3.050586364434435, 9.523335698857133],
+    "target": [0, 0, 0],
+    "orthographicHeight": 6
+  },
+  "width": 256,
+  "height": 256,
+  "start": 0,
+  "duration": 1,
+  "fps": 24,
+  "seed": 42,
+  "quality": "high"
+}
+```
+
+The example samples `examples/vfx` at 0 through 23/24 seconds. For a spatial bake, use one noninteractive layer in its own document or a subject contribution explicitly listed in `bakeable`. Capture square frames at a rate that gives a whole number of samples. Aim an orthographic camera at the origin from positive Z with X = 0. Omitting the camera selects height 6 and pitch 0. Perspective `fov` is available for inspection.
+
+Set `trace` to replay recorded inputs and `compareAt` to inspect another time. Review shows the live layer on the left and decoded atlas playback on the right over black and white. CLI JSON carries a base64 PNG in `result.comparison.png` and MCP returns a PNG image block. Capture allows up to 120 frames and 32 MiB of raw pixels. The default page limit is four 2048-pixel pages, adjustable with `maxPages` and `maxPageSize`.
+
+Repeat the request with `accept` containing the returned `candidateHash`, the review's `revision` as `expectedRevision` and a unique `idempotencyKey`. The active project owner checks the reviewed inputs and preceding selection, then switches `.takten/exports/vfx/manifest.json` to the complete generation. The last 256 publication keys return their original receipts on identical retries. Changing the request under a retained key conflicts. A superseded generation expires with its last receipt. For a portable build, copy the accepted `generation` byte for byte to a project file such as `reviews/plume.vfx-bake.json` and use its `candidateHash` as the review SHA-256.
+
+Bind the accepted atlas regions in sample order as [`billboard.frames`](../../../examples/vfx/assets/defeat.vfx.json). Set `review.height` to the camera's `orthographicHeight`. For this capture the full 256 × 256 frame covers 6 × 6 world units in preview and in the game. Leave `scale` at its default of 1 to match the live effect. Remove any scale key that previously compensated for the camera height.
 
 ### Voxel models and motion
 
@@ -202,6 +235,58 @@ bun packages/tools/cli/src/main.ts query navigation3d.inspect examples/physics3d
 For `agents` or `senses`, select a simulation with `--step`, a recording with `--recording` and `--step`, or a live MCP `run`. Filter either query by `lifetime`. In the harbor, call `run_start`, then `run_frames` with `{"run":"run-1","frames":6,"keys":{"KeyP":true}}`, substituting the returned handle. Read `navigation3d.inspect` with `{"run":"run-1","query":{"kind":"agents"}}` to see the 32 workers. Runtime results include the current `step`, `hash`, link `mapRevision`, navigation `limits` and `stats`. The agent and observer pages also report `perception` usage and limits when installed.
 
 Use `--expected-revision` to pin the project. Pass `nextCursor` as `--cursor` or MCP `cursor` with the same source, revision, state, query and limit. Restoring a live run invalidates its cursors. The default page has up to 50 rows, with a maximum of 100. Each request allows 3,600 simulated steps, 60 seconds and 128 KiB of output.
+
+### Inspect a visual effect
+
+Save this request as `shield.json` and run `takten vfx-inspect shield.json examples/vfx --source disk --json`. Use `-` to read standard input. MCP `vfx.inspect` accepts the same object and optional `source` and `expectedRevision` fields. Choose `session` to sample accepted unsaved changes in an open editor.
+
+```json
+{
+  "file": "assets/shield.vfx.json",
+  "times": [0, 0.45, 0.7],
+  "width": 384,
+  "height": 256,
+  "seed": 42,
+  "quality": "high",
+  "target": "webgl2",
+  "rendered": true,
+  "camera": { "position": [0, 6, 8], "target": [0, 0, 0], "fov": 43 },
+  "trace": {
+    "anchors": [
+      { "time": 0, "position": [0, 0, 0] },
+      { "time": 1, "position": [1, 0, 0] }
+    ],
+    "events": [
+      {
+        "name": "impact",
+        "key": "shield",
+        "time": 0,
+        "step": 0,
+        "occurrence": 0,
+        "values": { "direction": [-1, 0, 0], "strength": 1 }
+      },
+      {
+        "name": "impact",
+        "key": "shield",
+        "time": 0.45,
+        "step": 27,
+        "occurrence": 0,
+        "values": { "direction": [1, 0, 0], "strength": 1 }
+      }
+    ]
+  }
+}
+```
+
+Use `layers: ["curtain"]` to isolate a contribution. A spatial camera uses vertical `fov` in degrees or `orthographicHeight` in world units. Anchor rotations use quaternions in x, y, z, w order. For a CPU particle program, pass `"particle": {"layer":"sparks","copy":0,"cycle":0,"id":1}` to follow its second birth through compaction. The result includes a trajectory sampled at 60 Hz and at requested times.
+
+Each frame lists `layers` submitted for drawing and gives an `omitted` reason for each skipped layer, including missing output bindings and expired particles. Subjects report their own contributions. `coverage.layers` combines the submitted layers across samples. `coverage.rendered` counts PNG frames with at least one submission. A requested PNG is still available for an empty frame.
+
+Every frame names its revision, request digest, time and backend. CLI returns base64 PNGs when requested. MCP attaches images in sample order. Cost records include measured submission time, shared pass timings and their availability, projected particle coverage estimates and layer budget decisions. A missing device or incomplete frame fails the request.
+
+For a CPU program with read-only sources, copy `result.sourceRevisions` into `trace.sourceRevisions` to repeat an inspection or bake with the same sampled versions. Each track identifies a layer, copy and cycle start in seconds. Its tick rows list revisions in `names` order. A missing tick or unavailable revision fails the request. Bake reviews keep the sampled tracks in `trace`.
+
+Choose `low`, `medium` or `high` and `webgl2` or `webgpu`. Supply 1–120 ordered times within 0–10 seconds, at most 128 anchor keys and 128 events, and dimensions of 1–2048 pixels. Requests are bounded to 256 KiB, rendered RGBA readback to 32 MiB and output to 48 MiB. Set `maxOutputBytes` for a smaller limit.
 
 ### Read-only replay inspection
 

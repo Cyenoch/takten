@@ -1,12 +1,14 @@
 import type { AssetsApi } from "@takten/assets";
 import { spatialViewsForPreparation } from "@takten/camera";
 import type { App } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
+import type { EntityId, World } from "@takten/ecs";
 import { logger } from "@takten/log";
 import { trackRenderTimeline } from "@takten/render";
 import type {
+  ModelSurfaceOptions,
   QualityTier,
   SpatialPick,
+  SpatialShader,
   TargetView,
   View,
   View3D,
@@ -19,11 +21,12 @@ import type { OrthographicCamera, PerspectiveCamera, Scene } from "three";
 import type { PixiPlatform } from "../backend";
 import type { ViewOutput } from "../compositor";
 import type { FrameCounter } from "../stats";
+import { checkTargetOrder } from "../targetOrder";
 import type { SpatialDevice } from "./device";
 import { modelDescriptor, registerModels } from "./models";
 import { prepareIds, SpatialPicker } from "./pick";
+import { SpatialMaterials } from "./programs";
 import { SpatialScene } from "./scene";
-import { checkTargetOrder } from "./targets";
 
 export type SpatialOverlay = (
   scene: Scene,
@@ -64,8 +67,22 @@ async function validatePass(gpu: GPUDevice | undefined, submit: () => void | Pro
   if (failure) throw new Error(failure.message);
 }
 
+/** Three wraps the function in a larger shader. Check the original module while its line numbers are intact. */
+async function checkSurfaceModule(gpu: GPUDevice, shader: SpatialShader) {
+  const code = shader.wgsl!;
+  const module = gpu.createShaderModule({ code, label: shader.sourceFile });
+  const info = await module.getCompilationInfo();
+  const error = info.messages.find((message) => message.type === "error");
+  if (!error) return;
+  const line = code.split("\n")[error.lineNum - 1];
+  const sourceLine = line && /\/\/ takten:(\d+.*)/.exec(line)?.[1];
+  const location = sourceLine ? `:${sourceLine}` : ` (generated line ${error.lineNum})`;
+  throw new Error(`WebGPU ${shader.sourceFile}${location}: ${error.message}`);
+}
+
 /** One application owns the model bindings. A replacement device owns fresh pictures and reads. */
 export class SpatialFrame {
+  readonly materials: SpatialMaterials;
   private completedStep: number | undefined;
   private timeline: () => boolean;
   private readonly work: NonNullable<RenderFrameDiagnostic["spatial"]>["views"][number][] = [];
@@ -82,6 +99,7 @@ export class SpatialFrame {
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly visible: (entity: EntityId, of?: "presentation") => boolean,
   ) {
+    this.materials = new SpatialMaterials(app);
     this.models = registerModels(assets, platform, app);
     this.timeline = trackRenderTimeline(app);
   }
@@ -96,13 +114,25 @@ export class SpatialFrame {
       device,
       layer,
       picture,
-      scene: new SpatialScene(this.app, this.assets, device, this.textureOf, this.visible),
+      scene: new SpatialScene(
+        this.app,
+        this.assets,
+        device,
+        this.textureOf,
+        this.visible,
+        this.materials,
+      ),
       picker: new SpatialPicker(this.app, device, () => this.timeline()),
     };
   }
 
   model(handle: number) {
     return modelDescriptor(this.assets, handle);
+  }
+
+  modelSurface(world: World, entity: EntityId, options: ModelSurfaceOptions) {
+    if (!this.generation) throw new Error("[render-pixi] no active spatial scene");
+    return this.generation.scene.modelSurface(world, entity, options);
   }
 
   measure() {
@@ -118,17 +148,31 @@ export class SpatialFrame {
   record(view: View3D, target: number | undefined, counter: FrameCounter, draw?: () => void) {
     const before = counter.drawCount;
     const beforeVertices = counter.vertexCount;
+    const beforeIndirect = counter.indirectDrawCount;
     const scene = this.generation!.scene;
     const instances = scene.instanceCount;
+    const { device } = this.generation!;
+    const captures = device.captures;
     draw?.();
+    const indirectDraws = counter.indirectDrawCount - beforeIndirect;
     this.work.push({
       camera: view.camera,
       world: view.cameraWorld ? "presentation" : "game",
       ...(target !== undefined && { target }),
       refreshed: !!draw,
       instances: scene.instanceCount - instances,
+      ...(indirectDraws
+        ? { indirectDraws }
+        : {
+            estimatedParticleCoveragePx: draw ? scene.particleCoverage(view) : 0,
+            triangles: (counter.vertexCount - beforeVertices) / 3,
+          }),
+      captures: device.captures - captures,
+      ...(draw &&
+        device.skippedSceneInputs.length && {
+          skippedSceneInputs: device.skippedSceneInputs.slice(),
+        }),
       draws: counter.drawCount - before,
-      triangles: (counter.vertexCount - beforeVertices) / 3,
     });
   }
 
@@ -182,6 +226,10 @@ export class SpatialFrame {
     return this.generation?.scene.reads(view) ?? [];
   }
 
+  materialReader(view: View3D, handle: number) {
+    return this.generation?.scene.materialReader(view, handle);
+  }
+
   refresh(texture: Texture) {
     this.generation?.device.refresh(texture);
     this.generation?.picker.commit();
@@ -193,7 +241,6 @@ export class SpatialFrame {
     quality: QualityTier,
     views: readonly View[],
     targets: readonly TargetView[],
-    reads: (view: View) => Iterable<number>,
   ) {
     const generation = this.generation;
     if (!generation) return;
@@ -202,7 +249,6 @@ export class SpatialFrame {
     this.work.length = 0;
     device.beginFrame(seconds, quality);
     scene.beginFrame(alpha);
-    checkTargetOrder(targets, reads);
     const active = views.filter((view) => view.kind === "3d");
     for (const { view } of targets) if (view.kind === "3d") active.push(view);
     picker.retain(active);
@@ -247,16 +293,41 @@ export class SpatialFrame {
     const scene =
       this.completedStep === undefined
         ? generation.scene
-        : new SpatialScene(this.app, this.assets, device, this.textureOf, this.visible);
+        : new SpatialScene(
+            this.app,
+            this.assets,
+            device,
+            this.textureOf,
+            this.visible,
+            this.materials,
+          );
     try {
       device.beginFrame(0, quality);
       scene.beginFrame(1);
+      checkTargetOrder(
+        views.flatMap(({ target }) => target ?? []),
+        (view) => (view.kind === "3d" ? scene.reads(view) : []),
+        (view, handle) => (view.kind === "3d" ? scene.materialReader(view, handle) : undefined),
+      );
+      const checked = new Set<string>();
       let completed = 0;
       for (const { view, destination } of views) {
         if (!current()) return;
         const key = { view, destination };
         let pass = "world3D";
         try {
+          if (gpu) {
+            await validatePass(gpu, () => {
+              const checks = [];
+              for (const { shader } of scene.prepareView(view, destination).programs) {
+                if (checked.has(shader.sourceHash)) continue;
+                checked.add(shader.sourceHash);
+                checks.push(checkSurfaceModule(gpu, shader));
+              }
+              return Promise.all(checks);
+            });
+            if (!current()) return;
+          }
           await validatePass(gpu, () => {
             const prepared = scene.prepareView(view, destination);
             device.enter();
@@ -284,6 +355,7 @@ export class SpatialFrame {
               clearAlpha: 0,
               exposure: draw.exposure,
               filmic: draw.filmic,
+              programs: draw.programs,
             });
           });
           if (!current()) return;
@@ -338,10 +410,12 @@ export class SpatialFrame {
         }
       }
       picture.texture = device.draw(prepared.scene, prepared.camera, key, width, height, {
+        view,
         clearColor: view.clearColor,
         clearAlpha: out.clear?.[3] ?? 1,
         exposure: prepared.exposure,
         filmic: prepared.filmic,
+        programs: prepared.programs,
       });
     } finally {
       try {

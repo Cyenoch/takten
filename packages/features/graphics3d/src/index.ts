@@ -16,6 +16,8 @@ import { ModelClock3D, presentationClocks, simulationClocks } from "./playback";
 
 export * from "./components";
 export * from "./pose";
+export * from "./surface";
+export * from "./particles";
 export { sampleModelAnimation3D, type ModelSample3D } from "./playback";
 
 /** Register spatial data before the renderer. Presentation storage keeps it out of game snapshots. */

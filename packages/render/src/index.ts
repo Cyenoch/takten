@@ -12,6 +12,12 @@ export {
   type CanvasTextureScaleMode,
 } from "./canvasTexture";
 export { registerRenderComponents } from "./components";
+export type {
+  ModelSurface,
+  ModelSurfaceLocation,
+  ModelSurfaceOptions,
+  ModelSurfacePoint,
+} from "./modelSurface";
 export {
   FRAME_ORDER,
   Render,
@@ -39,6 +45,8 @@ export {
   type BatchBreakRecord,
   type BatchBreakSummaryEntry,
   type RenderDiagnosticSummary,
+  type ParticleOutputDiagnostic,
+  FrameSubmissions,
   type RenderFrameDiagnostic,
   type RenderPassRecord,
   type UiFrameDiagnostic,
@@ -143,6 +151,7 @@ export {
   type ResolvedPortraitPadding,
 } from "./prefabPortrait";
 export {
+  effectLimits,
   pickQuality,
   Quality,
   qualityLevel,
@@ -161,6 +170,7 @@ export {
   MAX_GLOBAL_SHADER_PARAMS_VECTORS,
   MAX_SHADER_PARAMS,
   MAX_SHADER_UNIFORM_VECTORS,
+  packShaderParams,
   readGlobalShaderParamValue,
   readShaderParams,
   readShaderParamsInto,
@@ -180,6 +190,9 @@ export {
   type GlobalShaderParamsLayout,
   type ScalarUniformType,
   type ShaderDef,
+  type SpatialShader,
+  type SpatialMaterialValues,
+  sampleSpatialMaterial,
   type ShaderUniformLayoutMeta,
   type Uniforms,
   type UniformSlot,

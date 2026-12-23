@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
 import { Worker } from "node:worker_threads";
-import { VisualEffects } from "@takten/animation/vfx";
+import { VisualEffects, type configuredVfxSources } from "@takten/animation/vfx";
 import type { AnyAppBuilder, AnyPlugin, Capabilities } from "@takten/core";
 import type { configuredParticles } from "@takten/particles";
 import { particleRecipeEntries } from "@takten/particles/authoring";
@@ -36,7 +36,14 @@ export interface Seen {
   readonly transform3D?: true;
   readonly animation?: true;
   readonly includedEffects?: readonly string[];
-  readonly visualEffects?: { readonly files: boolean; readonly spatial: boolean };
+  readonly visualEffects?: {
+    readonly files: boolean;
+    readonly spatial: boolean;
+    readonly programs?: true;
+    readonly sources?: Readonly<Record<string, { kind: string; space?: string; access?: string }>>;
+    readonly particleCompute?: true;
+    readonly webgl2Fallback?: true;
+  };
   readonly particles?: {
     readonly files: boolean;
     readonly recipes: readonly (readonly [string, string])[];
@@ -191,6 +198,7 @@ async function configure(): Promise<void> {
     const code = (await import(bundle)) as {
       readonly game: GameModule;
       readonly configuredParticles: typeof configuredParticles;
+      readonly configuredVfxSources: typeof configuredVfxSources;
       readonly start: GameStart;
       readonly seen: Seen;
       readonly defaultPlugins: readonly AnyPlugin[];
@@ -242,7 +250,7 @@ async function configure(): Promise<void> {
     if (builder.has("visualEffects")) {
       const extra = builder.serviceCapabilities(VisualEffects)?.extra;
       const spatial = !!(extra?.["spatial"] && builder.options.presentationEntities);
-      seen = { ...seen, visualEffects: { spatial, files: !!extra?.["files"] } };
+      const render = builder.serviceCapabilities(Render)?.extra;
       const backend = builder.serviceBackend(Render);
       const drawsParticles =
         backend === "pixi" || backend === "native"
@@ -250,6 +258,18 @@ async function configure(): Promise<void> {
           : backend && backend !== "headless";
       // The options live in the configured bundle's own plugin registry.
       const particles = code.configuredParticles(builder);
+      const sources = code.configuredVfxSources(builder);
+      seen = {
+        ...seen,
+        visualEffects: {
+          spatial,
+          files: !!extra?.["files"],
+          ...(particles && spatial && { programs: true }),
+          ...(sources && { sources }),
+          ...(render?.["particleCompute"] && { particleCompute: true }),
+          ...(render?.["webgl2Fallback"] && { webgl2Fallback: true }),
+        },
+      };
       if (particles && drawsParticles) {
         const recipes = new Map<string, string>();
         for (const [name, def] of particleRecipeEntries(particles.effects ?? [])) {

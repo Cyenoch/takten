@@ -320,7 +320,11 @@ describe("synchronous TS-as-Data registration and playback", () => {
 
     // After parent particles expire, onDeath triggers the named TS child effect.
     app.frame(0.1);
-    expect(particles.views.some((view) => view.effect === effects.require(smokeHandle))).toBe(true);
+    expect(
+      particles.views.some(
+        (view) => "effect" in view && view.effect === effects.require(smokeHandle),
+      ),
+    ).toBe(true);
   });
 
   test("deferred registration keeps the validated child definition and honors a replacement before first use", async () => {
@@ -341,7 +345,8 @@ describe("synchronous TS-as-Data registration and playback", () => {
     const group = particles.control(effects.handle("parent"), [{}]);
     group.sample(0.1);
     app.frame(0);
-    expect(particles.views.find((view) => view.count)?.columns.vx[0]).toBe(20);
+    const view = particles.views.find((view) => view.count);
+    expect(view && "columns" in view && view.columns.vx[0]).toBe(20);
   });
 
   test("only requested recipes load textures, and a parent waits for its named child", async () => {

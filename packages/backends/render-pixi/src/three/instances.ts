@@ -8,14 +8,19 @@ import {
   type Matrix4,
   type Object3D,
   type Scene,
+  type Sphere,
 } from "three";
+import type { ProgramBinding } from "./programs";
 import type { SurfaceBinding } from "./materials";
 
 export interface Drawable {
   readonly root: Object3D;
   readonly layer: number;
-  readonly surface: SurfaceBinding | undefined;
-  readonly billboard?: { width: number; height: number };
+  readonly surface: SurfaceBinding | ProgramBinding | undefined;
+  readonly billboard?: { width: number; height: number; angle?: number };
+  readonly beamAxis?: Vector3;
+  readonly targets?: readonly Mesh[];
+  displacedBounds?: Sphere;
 }
 
 interface Member {

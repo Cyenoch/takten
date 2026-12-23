@@ -40,7 +40,7 @@ import {
 const NAME = "shadedSprites";
 
 /** 32-bit words of a sprite before its parameters, see `shadedLayout`. */
-const WORDS = 28;
+const WORDS = 29;
 /** Sprites that a new buffer has room for at least, half of it for growing. */
 const FIRST_ROOM = 64;
 
@@ -50,7 +50,7 @@ export class ShadedSprite extends Sprite {
   /** 0xAABBGGRR. Its alpha is how much of the picture's colour it replaces. */
   flash = 0;
   params = new Float32Array(MAX_SHADER_PARAMS);
-  /** Simulated seconds. */
+  /** Simulated seconds for sprites or local playback time for particle instances. */
   time = 0;
   def: ShaderDef | undefined;
   map = Texture.EMPTY;
@@ -211,12 +211,11 @@ export class RunQuads {
     sprites.forEach((sprite, i) => this.writeSprite(sprite, first + i));
   }
 
-  send(time: number, isWebGPU = false): void {
+  send(isWebGPU: boolean): void {
     if (this.count === 0) return;
     this.quads.buffer.update(this.count * this.quads.words * 4);
     const { uniforms } = this.group;
     const { mapCoord, uClampFrame } = this.map.textureMatrix;
-    uniforms.uTime = time;
     uniforms.uMapMatrix = mapCoord;
     uniforms.uMapClamp.set(uClampFrame);
     this.group.update();
@@ -365,6 +364,7 @@ export class RunQuads {
     floats[at + 22] = origW > 0 ? quadW / origW : 1;
     floats[at + 23] = origH > 0 ? quadH / origH : 1;
     writeTrimBounds(texture, floats, at + 24);
+    floats[at + 28] = sprite.time;
     if (this.attributeMode) {
       for (let i = WORDS; i < this.quads.words; i++)
         floats[at + i] = sprite.params[i - WORDS] as number;
@@ -421,7 +421,7 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
     if (!list) this.lists.set(run.list, (list = { tick: -1, quads: [] }));
     if (list.tick !== renderer.tick) {
       list.tick = renderer.tick;
-      this.prepare(run.list, list.quads, (run.sprites[0] as ShadedSprite).time);
+      this.prepare(run.list, list.quads);
     }
     activeDiagnostic(renderer)?.onShadedExecute(run.def, run.groupBlendMode, run.sprites.length);
     (run.quads as RunQuads).draw(renderer, run);
@@ -438,11 +438,7 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
   }
 
   /** Sends the sprites of all runs in the list. */
-  private prepare(
-    { instructions, instructionSize }: InstructionSet,
-    all: RunQuads[],
-    time: number,
-  ) {
+  private prepare({ instructions, instructionSize }: InstructionSet, all: RunQuads[]) {
     for (let i = 0; i < instructionSize; i++) {
       const run = instructions[i];
       if (!(run instanceof Run)) continue;
@@ -460,7 +456,7 @@ export class ShadedSpritePipe implements RenderPipe<ShadedSprite> {
       if (quads.def.globals && globalUbo) {
         quads.bindGlobals(globalUbo.groupFor(quads.def.globals));
       }
-      quads.send(time, isWebGPU);
+      quads.send(isWebGPU);
     }
   }
 }

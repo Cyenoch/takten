@@ -8,7 +8,7 @@ import {
   type VfxSpace,
 } from "@takten/animation/vfx";
 import { particleRecipeEntries } from "@takten/particles/authoring";
-import { type ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 
 import {
   assetsOfKind,
@@ -39,7 +39,7 @@ import { frameAt, setFrame, type Frame } from "./vfxEditing";
 import type { Transport } from "./vfxPreview";
 
 type Source = VfxLayer["source"];
-type SourceKind = "particle" | "recipe" | "model" | "plane" | "billboard";
+type SourceKind = "particle" | "program" | "recipe" | "model" | "plane" | "billboard";
 type Option = PickerItem & { source: Source };
 const styles = stylex.create({
   cost: {
@@ -55,11 +55,15 @@ const styles = stylex.create({
 });
 
 function nameOf(source: Source): [SourceKind, string] {
+  if ("program" in source) return ["program", source.program.library ?? source.program.id];
   if ("recipe" in source) return ["recipe", source.recipe];
   if ("particle" in source) return ["particle", source.particle];
   if ("model" in source) return ["model", source.model];
   if ("plane" in source) return ["plane", source.plane];
-  return ["billboard", source.billboard];
+  return [
+    "billboard",
+    typeof source.billboard === "string" ? source.billboard : source.billboard.frames[0]!,
+  ];
 }
 
 export function sourceOptions(editor: EditorService, space: VfxSpace) {
@@ -117,7 +121,7 @@ export function SourcePicker({
   );
 }
 
-function Text({
+export function Text({
   label,
   value,
   onChange,
@@ -131,6 +135,57 @@ function Text({
     <FieldRow>
       <FieldLabel>{label}</FieldLabel>
       <TextInput label={label} {...input} />
+    </FieldRow>
+  );
+}
+
+export function NumberEdit({
+  label,
+  value,
+  onChange,
+  min = -Infinity,
+  max = Infinity,
+  integer = false,
+  unit = "",
+}: {
+  label: string;
+  value: number;
+  onChange(value: number): void;
+  min?: number;
+  max?: number;
+  integer?: boolean;
+  unit?: string;
+}) {
+  const [draft, setDraft] = useState<number>();
+  return (
+    <FieldRow>
+      <NumberField
+        label={label}
+        value={draft ?? value}
+        min={min}
+        max={max}
+        integer={integer}
+        unit={unit}
+        step={integer ? 1 : 0.05}
+        cancelOnCaptureLoss
+        onChange={onChange}
+        onDrag={() => {
+          let current = value;
+          return {
+            update(next) {
+              current = next;
+              setDraft(next);
+            },
+            bail() {
+              setDraft(undefined);
+            },
+            commit() {
+              setDraft(undefined);
+              if (current !== value) onChange(current);
+            },
+          };
+        }}
+      />
     </FieldRow>
   );
 }
@@ -301,11 +356,13 @@ export function LayerFields(props: LayerEditor) {
         <FieldRow
           stacked
           tools={
-            <IconButton
-              label={kind === "recipe" ? words.registration : words.open}
-              icon="open"
-              onClick={open}
-            />
+            "program" in source && !source.program.library ? undefined : (
+              <IconButton
+                label={kind === "recipe" ? words.registration : words.open}
+                icon="open"
+                onClick={open}
+              />
+            )
           }
         >
           <FieldLabel>{words.source}</FieldLabel>
@@ -473,7 +530,7 @@ export function Costs({
       </span>
       <span>
         {space === "spatial"
-          ? words.triangles + " " + cost.triangles
+          ? words.triangles + " " + (cost.triangles ?? words.unavailable)
           : words.particles + " " + cost.particles}
       </span>
       <span title={cost.reason} {...stylex.props(cost.dropped > 0 && styles.drops)}>

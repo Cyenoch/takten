@@ -3,6 +3,7 @@ import {
   showsLayer,
   type BatchBreakReason,
   type BatchBreakRecord,
+  type FrameSubmissions,
   type GpuBackend,
   type QualityTier,
   type RenderFrameDiagnostic,
@@ -19,6 +20,7 @@ import {
   type Mesh,
   type Renderer,
   type Shader,
+  type Sprite,
   type TextureSource,
 } from "pixi.js";
 
@@ -89,8 +91,10 @@ export class DiagnosticSession {
   readonly batchBreaks: BatchBreakRecord[] = [];
   readonly passTimestampRanges: PassTimestampRange[] = [];
   particles = 0;
+  trailPoints = 0;
   culledParticles = 0;
   private readonly particleMeshes: { mesh: ColorMesh; layer: number; count: number }[] = [];
+  private readonly particleSprites: { sprite: Sprite; layer: number }[] = [];
   private readonly planarViews: NonNullable<RenderFrameDiagnostic["planar"]>["views"][number][] =
     [];
   private materialSwitches = 0;
@@ -118,6 +122,7 @@ export class DiagnosticSession {
   constructor(
     private readonly renderer: Renderer,
     private readonly counter: FrameCounter | undefined,
+    readonly submissions?: FrameSubmissions,
   ) {
     sessions.set(renderer, this);
     this.hookRenderPipes();
@@ -131,6 +136,10 @@ export class DiagnosticSession {
     this.particleMeshes.push({ mesh, layer, count });
   }
 
+  recordParticleSprite(sprite: Sprite, layer: number): void {
+    this.particleSprites.push({ sprite, layer });
+  }
+
   recordPlanar(view: View2D, target: number | undefined, draw?: () => void): void {
     const { counter } = this;
     if (!counter) return draw?.();
@@ -139,7 +148,7 @@ export class DiagnosticSession {
     const switches = this.materialSwitches;
     const visibility = draw
       ? this.particleVisibility(view)
-      : { particlesInView: 0, particlesOutsideView: 0 };
+      : { particlesInView: 0, particlesOutsideView: 0, estimatedParticleCoveragePx: 0 };
     draw?.();
     this.planarViews.push({
       camera: view.camera,
@@ -161,6 +170,17 @@ export class DiagnosticSession {
     const viewport = new Rectangle(x, y, width, height);
     const bounds = new Bounds();
     const projected = new Matrix();
+    let estimatedParticleCoveragePx = 0;
+    function sampleBounds() {
+      if (!viewport.intersects(bounds.rectangle)) {
+        particlesOutsideView++;
+        return;
+      }
+      particlesInView++;
+      const w = Math.min(x + width, bounds.maxX) - Math.max(x, bounds.minX);
+      const h = Math.min(y + height, bounds.maxY) - Math.max(y, bounds.minY);
+      estimatedParticleCoveragePx += w * h;
+    }
     const { a, b, c, d, tx, ty } = view.matrix;
     for (const { mesh, layer, count } of this.particleMeshes) {
       if (!mesh.visible || !showsLayer(view, layer)) continue;
@@ -168,11 +188,18 @@ export class DiagnosticSession {
       for (let offset = 0; offset < 8 * count; offset += 8) {
         bounds.clear();
         bounds.addVertexData(mesh.geometry.positions, offset, offset + 8, projected);
-        if (viewport.intersects(bounds.rectangle)) particlesInView++;
-        else particlesOutsideView++;
+        sampleBounds();
       }
     }
-    return { particlesInView, particlesOutsideView };
+    for (const { sprite, layer } of this.particleSprites) {
+      if (!sprite.visible || !showsLayer(view, layer)) continue;
+      projected.set(a, b, c, d, tx, ty).append(sprite.localTransform);
+      const box = sprite.visualBounds;
+      bounds.clear();
+      bounds.addFrame(box.minX, box.minY, box.maxX, box.maxY, projected);
+      sampleBounds();
+    }
+    return { particlesInView, particlesOutsideView, estimatedParticleCoveragePx };
   }
 
   beginPass(
@@ -335,7 +362,7 @@ export class DiagnosticSession {
       detail = `shader ${shaderLabel(this.lastShader)} -> ${def?.name ?? "shaded"}`;
     }
 
-    this.recordDraw(reason, detail, "shaded", def, blendMode, undefined, instances * 6);
+    this.recordDraw(reason, detail, "shaded", def, blendMode, undefined, instances * 4);
   }
 
   onShadedChunkSplit(def: { readonly name: string } | undefined): void {
@@ -522,6 +549,7 @@ export class DiagnosticSession {
       stats,
       planar: {
         particles: this.particles,
+        trailPoints: this.trailPoints,
         culledParticles: this.culledParticles,
         materialSwitches: this.materialSwitches,
         views: this.planarViews,

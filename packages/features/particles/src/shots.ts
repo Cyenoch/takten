@@ -4,14 +4,37 @@ import type { App, FrameInfo } from "@takten/core";
 import { mat2d, type Mat2d } from "@takten/math";
 
 import type { ParticleBudget, ParticlePriority } from "./budget";
+import { ParticleClock } from "./clock";
 import { controlledChildren, Playback, type PlaybackBatch, type Presentation } from "./emitters";
 import { checkLift, type ParticleEffect } from "./effect";
 import { whyMissing } from "./missing";
 import { mostAlive } from "./mostAlive";
 import { PlayEffect, type BurstOptions, type ParticleLift } from "./playEffect";
-import type { ParticleView } from "./view";
+import {
+  IDENTITY,
+  type EffectView,
+  type ParticleView,
+  type ProgramQuad,
+  type ProgramQuadView,
+} from "./view";
+import { ProgramScene } from "./program/runtime";
+import { HZ } from "./program/emission";
+import { Render, type RenderApi } from "@takten/render";
+import type { CompiledParticleProgram } from "./program/compile";
+import {
+  computeParticles,
+  type ParticleSchedule,
+  type ParticleComputeOptions,
+  type ParticleComputeBackend,
+} from "./program/compute";
 
 export interface ControlledBurst {
+  /** Views collected for this group, including children and surviving trails. */
+  readonly views: readonly EffectView[];
+  /** Keep live particles and trails, suppress future births including death children. */
+  stop(): void;
+  readonly empty: boolean;
+  setAnchor(sample: (seconds: number) => Readonly<Mat2d>): void;
   /** Request an absolute local time for the next particle pass. Hidden copies keep their history and budget. */
   sample(
     seconds: number,
@@ -24,7 +47,9 @@ export interface ControlledBurst {
   /** Copy counts from the most recent admission, including copies whose particles have since expired. */
   readonly admitted: number;
   readonly dropped: number;
-  readonly reason: "capacity" | "priority" | undefined;
+  readonly reason: "capacity" | "priority" | "trailPoints" | undefined;
+  readonly trailPoints: number;
+  readonly omittedTrails: number;
   /** Live particles across all copies and their children. */
   readonly particles: number;
 }
@@ -37,7 +62,7 @@ interface Burst {
   readonly seed: number;
 }
 
-type Copy = ReturnType<Playback["stationary"]>;
+type Copy = ReturnType<Playback["batchCopy"]>;
 
 class Batch implements PlaybackBatch {
   readonly kind = "controlled";
@@ -94,11 +119,7 @@ class Batch implements PlaybackBatch {
   /** Tick distance to the common sample, including the initial zero-time pass. */
   get pending(): number {
     if (this.tick >= 0 && this.copies.length === 0) return 0;
-    if (this.tick >= this.group.target) return 0;
-    // Compare the next birth in real time, preserving fractional layer starts.
-    // One denotes a tick exactly at the sample. Zero means no work remains.
-    const localTicks = Math.max(0, this.group.sampleTicks - (this.tick + 1));
-    return 1 + localTicks / this.group.clockRate;
+    return this.group.clock.pending(this.tick);
   }
 
   reset(): void {
@@ -118,7 +139,19 @@ class Batch implements PlaybackBatch {
       for (const copy of this.requests) start(copy, 0, this);
     }
     const first = this.copies[0]!;
-    first.playback.advance(this.tick === -1 ? 0 : 1 / HZ, first.at, this.amount, this);
+    const anchor = this.group.anchor?.((this.tick + 1) / HZ);
+    if (anchor) {
+      for (const [index, copy] of this.copies.entries()) {
+        const options = this.requests[index]!.options;
+        const scale = options.scale ?? 1;
+        mat2d.fromTRS(copy.at, options.x ?? 0, options.y ?? 0, options.rotation ?? 0, scale, scale);
+        mat2d.multiply(copy.at, anchor, copy.at);
+        if (this.tick === -1) Object.assign(copy.previous, copy.at);
+      }
+    }
+    if (this.group.draining) {
+      for (const copy of this.copies) copy.playback.advance(1 / HZ, undefined, 0);
+    } else first.playback.advance(this.tick === -1 ? 0 : 1 / HZ, first.at, this.amount, this);
     this.tick++;
     if (first.playback.ended && this.copies.every((copy) => copy.playback.empty)) {
       this.copies.length = 0;
@@ -134,8 +167,7 @@ interface Shot {
   readonly countScale: number;
 }
 
-const HZ = 60;
-const RANK = { impact: 0, secondary: 1, ambient: 2 } as const;
+const PRIORITIES = ["impact", "secondary", "ambient"] as const;
 const NONNEGATIVE_OPTIONS = [
   "countScale",
   "speedScale",
@@ -178,6 +210,13 @@ function burstLift(
 }
 
 function checkOptions(definition: ParticleEffect, options: BurstOptions, action: string): void {
+  const trail = options.trailMaterial;
+  if (trail && !definition.trail)
+    throw new Error(`[particles] ${action}: ${trail.name} requires a trail`);
+  if (trail?.attributes.length)
+    throw new Error(
+      `[particles] ${action}: ${trail.name} needs ${trail.attributes[0]!.field} on a detached trail`,
+    );
   for (const key of NONNEGATIVE_OPTIONS) {
     const value = options[key];
     if (value !== undefined && !(Number.isFinite(value) && value >= 0)) {
@@ -191,11 +230,23 @@ function checkOptions(definition: ParticleEffect, options: BurstOptions, action:
 
 /** One local clock for all copies. The caller can retain the handle after cancellation. */
 class Group implements ControlledBurst {
+  anchor: ((seconds: number) => Readonly<Mat2d>) | undefined;
+  draining = false;
+  setAnchor(sample: (seconds: number) => Readonly<Mat2d>): void {
+    this.anchor = sample;
+  }
+  get empty(): boolean {
+    return this.batches.every((batch) => batch.copies.every((copy) => copy.playback.empty));
+  }
+  stop(): void {
+    this.draining = true;
+    for (const batch of this.batches) {
+      for (const copy of batch.copies) copy.playback.stop();
+    }
+  }
   readonly batches: Batch[] = [];
-  readonly views: ParticleView[] = [];
-  target = 0;
-  sampleTicks = 0;
-  clockRate = 1;
+  readonly views: EffectView[] = [];
+  readonly clock = new ParticleClock();
   private state: { kind: "idle" | "queued"; queue: Due[] } | { kind: "cancelled" };
   private visible = true;
   particles = 0;
@@ -215,8 +266,22 @@ class Group implements ControlledBurst {
     return this.batches.reduce((count, b) => count + b.dropped, 0);
   }
 
+  get trailPoints() {
+    let points = 0;
+    for (const batch of this.batches)
+      for (const { playback } of batch.copies) points += playback.trailPoints;
+    return points;
+  }
+  get omittedTrails() {
+    let omitted = 0;
+    for (const batch of this.batches)
+      for (const { playback } of batch.copies) omitted += playback.omittedTrails;
+    return omitted;
+  }
   get reason(): ControlledBurst["reason"] {
-    return this.batches.find((b) => b.reason)?.reason;
+    return (
+      this.batches.find((b) => b.reason)?.reason ?? (this.omittedTrails ? "trailPoints" : undefined)
+    );
   }
 
   get cancelled(): boolean {
@@ -230,23 +295,11 @@ class Group implements ControlledBurst {
     clockRate = 1,
   ): void {
     if (this.cancelled) return;
-    // Allow accumulated frame-clock roundoff at an exact tick boundary.
-    const exact = seconds * HZ;
-    const tick = boundary === "exclusive" ? Math.ceil(exact - 1e-9) - 1 : Math.floor(exact + 1e-9);
-    if (seconds < 0 || !Number.isSafeInteger(tick)) {
-      throw new RangeError(
-        "[particles] control: expected finite nonnegative seconds within the tick range",
-      );
-    }
-    if (!Number.isFinite(clockRate) || clockRate <= 0)
-      throw new RangeError("[particles] control: expected positive finite clock rate");
+    this.clock.sample(seconds, boundary, clockRate);
     if (this.state.kind === "idle") {
       this.state.queue.push(...this.batches);
       this.state.kind = "queued";
     }
-    this.sampleTicks = exact;
-    this.clockRate = clockRate;
-    this.target = tick;
     this.visible = visible;
   }
 
@@ -269,8 +322,9 @@ class Group implements ControlledBurst {
   }
 
   rewind(budget: ParticleBudget): void {
-    if (!this.batches.some((batch) => batch.tick > this.target)) return;
+    if (!this.batches.some((batch) => batch.tick > this.clock.target)) return;
     budget.release(this.particles);
+    budget.trailPoints -= this.trailPoints;
     for (const batch of this.batches) batch.reset();
   }
 
@@ -297,12 +351,28 @@ class Group implements ControlledBurst {
   }
 }
 
+export function particleRenderer(app: App) {
+  return app.tryGet(Render) as
+    | (RenderApi & {
+        readonly particleCompute?: ParticleComputeBackend;
+        readonly particleComputeLayerIssue?: ParticleComputeBackend["computeLayerIssue"];
+      })
+    | undefined;
+}
+
 /** Plays one-off effects in priority order, sharing the budget with emitters. */
 export function createShots(app: App, shared: Presentation) {
   const { effects, budget } = shared;
   const due: Due[] = [];
   const shots: (Shot & { readonly clock: "real" | "scaled" })[] = [];
   const groups = new Set<Group>();
+  const programs = new Set<ParticleSchedule>();
+  const quads = new Set<ProgramQuadView>();
+  function programScene() {
+    const scene = new ProgramScene(budget, () => programs.delete(scene));
+    programs.add(scene);
+    return scene;
+  }
   type Contact = NonNullable<NonNullable<BurstOptions["lift"]>["onGroundContact"]>;
   let contacts: (Contact | number)[] = [];
   let contactScratch: (Contact | number)[] = [];
@@ -357,7 +427,7 @@ export function createShots(app: App, shared: Presentation) {
     );
     const countScale = options.countScale ?? 1;
     if (batch) {
-      batch.copies.push(playback.stationary(at));
+      batch.copies.push(playback.batchCopy(at, !!batch.group.anchor));
     } else {
       playback.advance(late, at, countScale);
       shots.push({ playback, at, countScale, clock: options.clock ?? "real" });
@@ -384,11 +454,15 @@ export function createShots(app: App, shared: Presentation) {
   };
 
   const rank = (d: Due) =>
-    RANK[d.kind === "controlled" ? d.priority : (d.options.priority ?? d.definition.priority)];
+    PRIORITIES.indexOf(
+      d.kind === "controlled" ? d.priority : (d.options.priority ?? d.definition.priority),
+    );
   const byRank = (a: Due, b: Due) => rank(a) - rank(b);
 
-  const advancing: Due[] = [];
   function advancePending(includeBursts: boolean): void {
+    if (!due.length && !programs.size && !groups.size) return;
+    const advancing: Due[] = [];
+    const active: ParticleSchedule[] = [];
     for (const group of groups) {
       if (group.cancelled) {
         groups.delete(group);
@@ -409,13 +483,34 @@ export function createShots(app: App, shared: Presentation) {
       remaining = Math.max(remaining, d.kind === "controlled" ? d.pending : 1);
     }
     due.length = pending;
+    for (const scene of programs) {
+      scene.rewind();
+      remaining = Math.max(remaining, scene.pending);
+    }
     // Align local clocks at the requested sample. Earlier ticks precede later, higher priority births.
     while (remaining > 0) {
       let next = 0;
       let kept = 0;
+      active.length = 0;
+      for (const scene of programs) {
+        if (scene.pending >= remaining - 1e-9) {
+          scene.prepare();
+          active.push(scene);
+        }
+        next = Math.max(next, scene.pending);
+      }
+      let priority = 0;
       for (const entry of advancing) {
+        while (priority < rank(entry)) {
+          for (const scene of active) scene.admit(PRIORITIES[priority]!);
+          priority++;
+        }
         if (entry.kind === "burst") {
-          admitBurst(entry);
+          if (remaining <= 1 + 1e-9) admitBurst(entry);
+          else {
+            advancing[kept++] = entry;
+            next = Math.max(next, 1);
+          }
           continue;
         }
         if (remaining <= entry.pending + 1e-9) entry.advance(start);
@@ -424,13 +519,65 @@ export function createShots(app: App, shared: Presentation) {
           next = Math.max(next, entry.pending);
         }
       }
+      for (; priority < PRIORITIES.length; priority++) {
+        for (const scene of active) scene.admit(PRIORITIES[priority]!);
+      }
+      for (const scene of active) scene.finish();
       advancing.length = kept;
       remaining = next;
     }
     for (const group of groups) group.finishSample();
   }
 
+  function advanceShots(first: number, frame: FrameInfo, out: ParticleView[]) {
+    let kept = first;
+    for (let i = first; i < shots.length; i++) {
+      const shot = shots[i]!;
+      const { playback, at, clock, countScale } = shot;
+      playback.advance(clock === "scaled" ? frame.dt : frame.realDt, at, countScale);
+      if (playback.takeFinished()) continue;
+      shots[kept++] = shot;
+      playback.appendViews(out);
+    }
+    shots.length = kept;
+  }
+
   return {
+    programScene,
+    bindProgram(program: ProgramQuad) {
+      const view: ProgramQuadView = {
+        program,
+        entity: NULL_ENTITY,
+        matrix: IDENTITY,
+        layer: program.layer,
+        zIndex: program.zIndex,
+        tint: program.color,
+        alpha: 1,
+        get count() {
+          return program.rows.count;
+        },
+        get visible() {
+          return quads.has(view) && program.rows.count > 0;
+        },
+      };
+      quads.add(view);
+      return () => quads.delete(view);
+    },
+    compute(program: CompiledParticleProgram, options: ParticleComputeOptions = {}) {
+      const render = particleRenderer(app);
+      for (const [id, output] of Object.entries(options.outputs ?? {})) {
+        if (render && render.layers.defs[output.layer]?.space !== "world")
+          throw new Error(id + ": compute billboards require a world layer");
+      }
+      return computeParticles(
+        render?.particleCompute,
+        program,
+        options,
+        budget,
+        programs,
+        programScene,
+      );
+    },
     burst(effect: number, options: BurstOptions): void {
       const definition = requireEffect(effect, "burst");
       checkOptions(definition, options, "burst");
@@ -486,25 +633,28 @@ export function createShots(app: App, shared: Presentation) {
         return group;
       };
     },
+    get trailPoints() {
+      let points = 0;
+      for (const shot of shots) points += shot.playback.trailPoints;
+      for (const group of groups) points += group.trailPoints;
+      return points;
+    },
     get particles(): number {
       let alive = 0;
       for (const shot of shots) alive += shot.playback.particles;
       for (const group of groups) alive += group.particles;
+      for (const scene of programs) alive += scene.particles;
       return alive;
     },
     flushControls: () => advancePending(false),
     update(frame: FrameInfo, out: ParticleView[]): void {
+      // Release expired rows before the frame's simultaneous burst and program requests.
+      advanceShots(0, frame, out);
+      const existing = shots.length;
       advancePending(true);
-      let kept = 0;
-      for (const shot of shots) {
-        const { playback, at, clock, countScale } = shot;
-        playback.advance(clock === "scaled" ? frame.dt : frame.realDt, at, countScale);
-        if (playback.takeFinished()) continue;
-        shots[kept++] = shot;
-        playback.appendViews(out);
-      }
-      shots.length = kept;
+      advanceShots(existing, frame, out);
       for (const group of groups) group.appendViews(out);
+      for (const view of quads) if (view.visible) out.push(view);
     },
     deliverContacts(): void {
       if (contacts.length === 0) return;
@@ -524,6 +674,8 @@ export function createShots(app: App, shared: Presentation) {
       shots.length = 0;
       for (const group of groups) group.cancel();
       groups.clear();
+      for (const scene of programs) scene.cancel();
+      quads.clear();
       contacts.length = 0;
       contactScratch.length = 0;
     },

@@ -290,7 +290,7 @@ export class EffectPreview {
     const assets = app.get(Assets);
     const render = app.get(Render);
     return app.get(Particles).views.flatMap((view) => {
-      const { textures, textureHandle } = view.effect;
+      const { textures, textureHandle } = "effect" in view ? view.effect : { textures: [] };
       const sizes =
         textureHandle === undefined
           ? textures.map((path) => render.textureSize(assets.byPath("texture", path)))
@@ -393,7 +393,12 @@ export class EffectPreview {
   private measure(): void {
     if (this.failed) return;
     const quads = this.quads();
-    const room = this.app.get(Particles).views.reduce((sum, { effect }) => sum + effect.max, 0);
+    const room = this.app
+      .get(Particles)
+      .views.reduce(
+        (sum, view) => sum + ("effect" in view ? view.effect.max : view.program.capacity),
+        0,
+      );
     this.numbers.set({ alive: quads.length, room, ...overdrawOf(quads) });
   }
 

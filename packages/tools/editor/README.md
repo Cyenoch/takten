@@ -232,11 +232,27 @@ editor.fileKind({
 
 In projects that include `vfxKind` from `@takten/animation/authoring` (also in `animationKinds`), open a `.vfx.json` file or use **Layered Effect** in the command palette. Choose **Planar** for particle files and registered recipes or **Spatial** for models, textured planes and billboards. **Add layer** picks the source. The arrow beside **Source** opens the asset or the recipe registration entry in `src/authoring.ts`. A registration may import the recipe from another module.
 
+Choose **Program** to edit a local emitter, behavior or material graph. **Stage** selects the ordered modules. **Extract stack** replaces the current stage with a reference. Choose **Add module** on another emitter and search for **Reuse stack** to share it. Edits to the source affect every use, while each use can bind its own values or exposed inputs. Projects that include `vfxLibraryKind` can also open and create shared `.vfxlib.json` files. **Simulation passes** shows each read and write generation, target and maximum visits per tick.
+
+Search **Add node** for an operation or a subgraph. Drag from a value handle to an input, or choose the source in the inspector. Select a node with the picker or the pointer, use arrow keys to move it and choose **Output** to publish its value. Drag the background to pan and scroll to zoom. Escape cancels a drag. Changes go through the same revision-checked [vfx.edit](../../../docs/commands/vfx.edit.md) command as CLI and MCP. The editor uses controlled React Flow for the canvas. The project stores node IDs, expressions and positions, and owns validation and history.
+
 Drag an interval to move its start. Alt-drag copies it, Shift-click toggles selection and dragging empty space selects a range. The inspector edits the duration, copy count, ring radii and angle in radians. Each copy starts one delay after the preceding copy. Expand a spatial layer to see its channels. Choose a channel and press **+** at the playhead, then edit the key's local time, value and easing. The layer keeps its keys when its start moves. Each completed gesture is one undo step. Escape cancels a drag, and a concurrent revision discards the draft.
 
 With keyboard focus on the timeline, Space toggles playback, Left and Right step one frame, Shift steps ten, and Home and End seek to the boundaries. Alt with an arrow nudges a selection. Cmd/Ctrl+D duplicates the active layer, K adds a spatial key and Delete removes the selection. Use the project save and undo shortcuts as usual.
 
 The silent preview uses the game's effect player with a locked seed. M hides a layer and S isolates it. Change the quality tier to compare admitted copies, particle or triangle counts and drops for the active layer. Drag the spatial preview to orbit and scroll to zoom. These controls are local to the preview. During a seek or dependency replacement the playhead marks the requested time and the counter reports the last completed frame. If loading fails, correct the reported asset to resume from the requested time.
+
+#### Inspect a sample
+
+Open `assets/shield.vfx.json` in the VFX example and choose **Inspect**. In **Anchor**, set X and yaw at two times to record motion. Click opposite sides of the shell at different times or use **Add hit** to aim through the center. **Replay** starts at zero. Step backward and forward to recover each impact's age and local direction. Select **curtain** to see its contribution alone, then **All outputs**. A held frame keeps its seed, trace and time when you edit the gain graph or switch quality or renderer. **Clear trace** removes recorded motion and contacts.
+
+Projects can export `vfxSubjects` from `src/authoring.ts`, indexed by asset-relative path. Each [VfxSubject](../../features/animation/src/vfx/types.ts) mounts in the preview App and draws from its public sample. Its optional hit test converts a world ray into an event. Its contribution names join the layer visibility controls. The draw callback returns `true` for each submitted contribution and an omission reason for each skipped contribution. Declare isolated subject contributions in `bakeable`. A single noninteractive document layer can be baked directly.
+
+For spatial effects, choose **Orthographic** in **Inspect** and set the height and pitch in radians. **Bake** uses these settings and lets you adjust them before comparing frames. For a reviewed layer, switch between **Baked layer** and **Live source** to compare the same playhead, camera and trace. The inspector lists any layers skipped by the renderer or subject.
+
+On a program layer, choose **Follow particle**. Copy index, cycle and birth ID start at zero. The inspector keeps up to 128 recent trajectory points. A dead particle stays expired when another birth reuses its row. Choose a CPU execution profile for per-birth attributes. Frame CPU measures sampling and submission. The draw and timing counters describe shared work. Particle coverage is a projected estimate in pixels. Unavailable GPU time and overdraw are labeled.
+
+**Capture PNG** saves the displayed frame. **Save request** exports the same camera, trace, time and selection for [CLI and MCP inspection](../cli/README.md#inspect-a-visual-effect). The two actions support canvases up to 2048 pixels on each axis.
 
 ## The canvas
 

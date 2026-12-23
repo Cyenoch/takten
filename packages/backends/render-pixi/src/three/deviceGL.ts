@@ -1,5 +1,8 @@
 import { ExternalSource, Texture, type WebGLRenderer as PixiRenderer } from "pixi.js";
 import {
+  Vector2,
+  Vector4,
+  type IUniform,
   NoBlending,
   PMREMGenerator,
   ShaderMaterial,
@@ -11,6 +14,7 @@ import {
 import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 import { WebGLContextLost, type RendererOptions } from "../device";
 import { gpuCaps } from "../gpuCaps";
+import { surfaceSettings, type SurfaceProgram } from "./programs";
 import { spatialDevice, type SpatialDevice } from "./device";
 
 function attachment(gl: WebGL2RenderingContext): WebGLTexture {
@@ -86,7 +90,13 @@ export function openSpatialGL(
         gl.getShaderInfoLog(fragment),
       ].filter(Boolean);
       // Stop before Three tries to bind an unlinked program on the shared context.
-      throw new Error("WebGL2 shader link failed: " + messages.join("\n"));
+      const source = gl.getShaderSource(fragment) ?? "";
+      const name = /^#define SHADER_NAME (.+)$/m.exec(source)?.[1];
+      const line = /ERROR: \d+:(\d+)/.exec(gl.getShaderInfoLog(fragment) ?? "");
+      const original =
+        line && /\/\/ takten:(\d+.*)/.exec(source.split("\n")[Number(line[1]) - 1] ?? "");
+      const location = name ? ` ${name}${original ? ":" + original[1] : ""}` : "";
+      throw new Error("WebGL2 shader link failed" + location + ": " + messages.join("\n"));
     };
     renderer.resetState();
     return renderer;
@@ -138,10 +148,12 @@ void main() {
 }`,
   });
   const quad = new FullScreenQuad(material);
+  const lossListeners = new Set<() => void>();
   // r188's in-place restore leaves old GL disposal listeners on live geometries.
   // Retire that generation before the context becomes usable again.
   function lost(event: Event) {
     event.preventDefault();
+    for (const release of lossListeners) release();
     device.restore();
     current?.dispose();
     current = undefined;
@@ -158,7 +170,12 @@ void main() {
       return renderer();
     },
     pixi,
+    onContextLoss(release) {
+      lossListeners.add(release);
+      return () => lossListeners.delete(release);
+    },
     Target: WebGLRenderTarget,
+    createProgram: createSurfaceGL,
     createFilter: () => new PMREMGenerator(renderer()),
     caps: () => gpuCaps(pixi, platform.name),
     samples: antialias ? 4 : 0,
@@ -221,4 +238,69 @@ void main() {
   canvas.addEventListener("webglcontextlost", lost);
   canvas.addEventListener("webglcontextrestored", restored);
   return device;
+}
+
+function createSurfaceGL(shader: SurfaceProgram["shader"], vertexColors = false): SurfaceProgram {
+  const size = new Vector2();
+  const tint = new Vector4(1, 1, 1, 1);
+  const uniforms: Record<string, IUniform> = {
+    tkBaseTint: { value: tint },
+    uSize: { value: size },
+    uTime: { value: 0 },
+    tkColor: { value: null },
+    tkDepth: { value: null },
+    tkMap: { value: null },
+    tkInverseProjection: { value: null },
+  };
+  const names = Object.keys(shader.uniforms);
+  for (const name of names) uniforms[name] = { value: null };
+  const material = new ShaderMaterial({
+    ...surfaceSettings,
+    name: shader.sourceFile,
+    vertexColors,
+    uniforms,
+    vertexShader: `#include <common>
+#include <morphtarget_pars_vertex>
+#include <skinning_pars_vertex>
+uniform vec4 tkBaseTint;
+varying vec2 tkUv;
+varying vec4 tkTint;
+varying vec3 localPosition, tkNormal, tkView;
+void main() {
+  #include <beginnormal_vertex>
+  #include <morphnormal_vertex>
+  #include <skinbase_vertex>
+  #include <skinnormal_vertex>
+  #include <begin_vertex>
+  #include <morphtarget_vertex>
+  #include <skinning_vertex>
+  tkTint = tkBaseTint;
+  #ifdef USE_COLOR_ALPHA
+    tkTint *= color;
+  #endif
+  tkUv = uv;
+  localPosition = transformed;
+  tkNormal = normalMatrix * objectNormal;
+  vec4 p = modelViewMatrix * vec4(transformed, 1.0);
+  tkView = p.xyz;
+  gl_Position = projectionMatrix * p;
+}`,
+    fragmentShader: shader.fragment,
+  });
+  return {
+    shader,
+    material,
+    tint,
+    update(values, map) {
+      uniforms.uTime!.value = values.time;
+      uniforms.tkMap!.value = map;
+      for (const name of names) uniforms[name]!.value = values.uniforms[name];
+    },
+    bind(camera, width, height, capture) {
+      size.set(width, height);
+      uniforms.tkInverseProjection!.value = camera.projectionMatrixInverse;
+      uniforms.tkColor!.value = capture?.texture;
+      uniforms.tkDepth!.value = capture?.depthTexture;
+    },
+  };
 }

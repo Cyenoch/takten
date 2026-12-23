@@ -20,7 +20,7 @@ const ring = {
 test("an interval clone keeps its local reveal keys through retiming, undo and reopen", async () => {
   const saved = parseData(
     vfxKind,
-    JSON.stringify({ formatVersion: 1, space: "spatial", layers: [ring] }),
+    JSON.stringify({ formatVersion: 2, space: "spatial", layers: [ring] }),
     file,
   );
   const session = new EditSession({
@@ -74,7 +74,8 @@ test("an interval clone keeps its local reveal keys through retiming, undo and r
   session.undo(source);
   const reopened = parseData(vfxKind, vfxKind.serialize(session.data.get(file)!), file);
   expect(reopened).toEqual({
-    ...original,
+    formatVersion: 2,
+    space: "spatial",
     layers: [ring, { ...ring, id: copy.id, start: copy.start }],
   });
   session.undo(source);

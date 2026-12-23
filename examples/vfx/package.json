@@ -1,0 +1,32 @@
+{
+  "name": "@takten/example-vfx",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "A replayable duel against a moving glass guardian.",
+  "dependencies": {
+    "@takten/animation": "workspace:*",
+    "@takten/assets": "workspace:*",
+    "@takten/camera": "workspace:*",
+    "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/graphics3d": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/particles": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/render": "workspace:*",
+    "@takten/render-pixi": "workspace:*",
+    "@takten/replay": "workspace:*",
+    "@takten/scene": "workspace:*",
+    "@takten/sprite": "workspace:*",
+    "@takten/text": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "@takten/ui": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/build": "workspace:*",
+    "@takten/media": "workspace:*"
+  }
+}

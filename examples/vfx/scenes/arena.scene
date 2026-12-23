@@ -1,0 +1,256 @@
+{
+  "entities": {
+    "camera": {
+      "Transform3D": {
+        "y": 1.7,
+        "z": 10
+      },
+      "Camera3D": {
+        "projection": "orthographic",
+        "height": 6,
+        "clearColor": "#0c1429",
+        "layerMask": "arena"
+      }
+    },
+    "sun": {
+      "Transform3D": {
+        "y": 6,
+        "z": 5,
+        "qx": -0.45,
+        "qw": 0.893028555
+      },
+      "Light3D": {
+        "kind": "directional",
+        "color": "#ffdfbd",
+        "intensity": 2.4
+      }
+    },
+    "sky": {
+      "Transform3D": {},
+      "Light3D": {
+        "kind": "ambient",
+        "color": "#afceff",
+        "intensity": 1.5
+      }
+    },
+    "floor": {
+      "Transform3D": {
+        "x": 0,
+        "y": -0.15,
+        "z": 0,
+        "scaleX": 16,
+        "scaleY": 0.3,
+        "scaleZ": 16
+      },
+      "Primitive3D": {
+        "kind": "cylinder"
+      },
+      "Surface3D": {
+        "color": "#213050"
+      }
+    },
+    "dais": {
+      "Transform3D": {
+        "x": 0,
+        "y": 0.025,
+        "z": 0,
+        "scaleX": 4.2,
+        "scaleY": 0.08,
+        "scaleZ": 4.2
+      },
+      "Primitive3D": {
+        "kind": "cylinder"
+      },
+      "Surface3D": {
+        "color": "#cf9258",
+        "metalness": 0.55
+      }
+    },
+    "slate": {
+      "Transform3D": {
+        "x": 0,
+        "y": 0.07,
+        "z": 0,
+        "scaleX": 4,
+        "scaleY": 0.08,
+        "scaleZ": 4
+      },
+      "Primitive3D": {
+        "kind": "cylinder"
+      },
+      "Surface3D": {
+        "color": "#203856"
+      }
+    },
+    "shield": {
+      "Transform3D": {
+        "x": 0,
+        "y": 1.7,
+        "z": 0,
+        "scaleX": 2.5,
+        "scaleY": 2.5,
+        "scaleZ": 2.5
+      },
+      "Primitive3D": {
+        "kind": "sphere"
+      },
+      "Surface3D": {
+        "color": "#83dcff",
+        "alphaMode": "blend",
+        "opacity": 0.22,
+        "roughness": 0.14
+      }
+    },
+    "core": {
+      "Transform3D": {
+        "x": 0,
+        "y": 1.7,
+        "z": 0
+      },
+      "Model3D": {
+        "source": "sentinel.glb"
+      }
+    },
+    "spire-1": {
+      "Transform3D": {
+        "x": -2.7,
+        "y": 1.24,
+        "z": -2,
+        "scaleX": 0.46,
+        "scaleY": 2.48,
+        "scaleZ": 0.46
+      },
+      "Primitive3D": {
+        "kind": "box"
+      },
+      "Surface3D": {
+        "color": "#405e87"
+      }
+    },
+    "beacon-1": {
+      "Transform3D": {
+        "x": -2.7,
+        "y": 2.83,
+        "z": -2,
+        "scaleX": 0.44,
+        "scaleY": 0.44,
+        "scaleZ": 0.44
+      },
+      "Primitive3D": {
+        "kind": "sphere"
+      },
+      "Surface3D": {
+        "color": "#ffcd71",
+        "emissive": "#ff6028"
+      }
+    },
+    "spire1": {
+      "Transform3D": {
+        "x": 2.7,
+        "y": 1.24,
+        "z": -2,
+        "scaleX": 0.46,
+        "scaleY": 2.48,
+        "scaleZ": 0.46
+      },
+      "Primitive3D": {
+        "kind": "box"
+      },
+      "Surface3D": {
+        "color": "#405e87"
+      }
+    },
+    "beacon1": {
+      "Transform3D": {
+        "x": 2.7,
+        "y": 2.83,
+        "z": -2,
+        "scaleX": 0.44,
+        "scaleY": 0.44,
+        "scaleZ": 0.44
+      },
+      "Primitive3D": {
+        "kind": "sphere"
+      },
+      "Surface3D": {
+        "color": "#ffcd71",
+        "emissive": "#ff6028"
+      }
+    },
+    "bridge": {
+      "Transform3D": {
+        "x": 0,
+        "y": 2.52,
+        "z": -2,
+        "scaleX": 5.82,
+        "scaleY": 0.14,
+        "scaleZ": 0.4
+      },
+      "Primitive3D": {
+        "kind": "box"
+      },
+      "Surface3D": {
+        "color": "#9a775b"
+      }
+    },
+    "player": {
+      "Transform3D": {
+        "x": -1.8,
+        "y": 0,
+        "z": 2
+      },
+      "Model3D": {
+        "source": "knight.glb"
+      }
+    },
+    "bladeBase": {
+      "Transform3D": {}
+    },
+    "bladeTip": {
+      "Transform3D": {}
+    },
+    "warning": {
+      "Transform3D": {
+        "y": 0.06,
+        "z": 2,
+        "scaleY": 0.018
+      },
+      "Primitive3D": {
+        "kind": "cylinder",
+        "visible": false
+      },
+      "Surface3D": {
+        "color": "#ff5224",
+        "kind": "basic",
+        "alphaMode": "blend",
+        "opacity": 0.45
+      }
+    },
+    "blade": {
+      "Transform3D": {
+        "scaleX": 1.81,
+        "scaleY": 0.065,
+        "scaleZ": 0.038
+      },
+      "Primitive3D": {
+        "kind": "box",
+        "visible": false
+      },
+      "Surface3D": {
+        "color": "#fff6c2",
+        "emissive": "#ff962b"
+      }
+    },
+    "lens": {
+      "Transform3D": {},
+      "Primitive3D": {
+        "kind": "sphere",
+        "visible": false
+      },
+      "Surface3D": {
+        "kind": "basic",
+        "alphaMode": "blend"
+      }
+    }
+  }
+}

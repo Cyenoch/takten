@@ -32,6 +32,7 @@ export const shadedLayout = (def: ShaderDef): InstanceLayout => ({
   aUvLimits: 4,
   aTrimUv: 4,
   aTrimBounds: 4,
+  aTime: 1,
   ...(usesParamAttributes(def)
     ? Object.fromEntries(
         Array.from({ length: paramVectors(def) }, (_, i) => [`aParams${i}`, 4 as const]),
@@ -40,7 +41,6 @@ export const shadedLayout = (def: ShaderDef): InstanceLayout => ({
 });
 
 export const shadedUniforms = () => ({
-  uTime: { value: 0, type: "f32" as const },
   uMapMatrix: { value: new Matrix(), type: "mat3x3<f32>" as const },
   uMapClamp: { value: new Float32Array(4), type: "vec4<f32>" as const },
 });
@@ -72,6 +72,7 @@ in vec2 aUvMove;
 in vec4 aUvLimits;
 in vec4 aTrimUv;
 in vec4 aTrimBounds;
+in float aTime;
 ${attrMode ? each(params, (i) => `in vec4 aParams${i};`) : "uniform int uBaseInstance;"}
 uniform mat3 uProjectionMatrix;
 uniform mat3 uWorldTransformMatrix;
@@ -79,6 +80,7 @@ uniform vec4 uWorldColorAlpha;
 out vec2 vUv;
 out vec2 screenUv;
 flat out vec2 uSize;
+flat out float uTime;
 flat out vec4 vColor;
 flat out vec4 vFlash;
 flat out vec4 vUvMatrix;
@@ -89,6 +91,7 @@ ${attrMode ? (params > 0 ? `flat out vec4 uParams[${params}];` : "") : "flat out
 void main() {
   vUv = aPosition * aTrimUv.zw + aTrimUv.xy;
   uSize = aSize;
+  uTime = aTime;
   vColor = vec4(aColor.rgb * aColor.a, aColor.a) * uWorldColorAlpha;
   vFlash = aFlash;
   vUvMatrix = aUvMatrix;
@@ -123,7 +126,6 @@ flat in vec4 vUvLimits;
 flat in vec4 vTrimBounds;
 uniform sampler2D uTexture;
 layout(std140) uniform shadedValues {
-  float uTime;
   mat3 uMapMatrix;
   vec4 uMapClamp;
 };
@@ -137,6 +139,7 @@ vec4 source(vec2 p) {
 }
 const vec4 custom = vec4(0.0);
 flat in vec2 uSize;
+flat in float uTime;
 ${paramDecl}
 ${customCode(def, attrMode, attrMode ? undefined : params)}
 void main() {

@@ -16,6 +16,7 @@ import { Command, Flag } from "effect/cli";
 import type { OpenEditor } from "./run";
 
 export type { OpenEditor } from "./run";
+export { inspectVfxFrames, vfxInspectionSchema } from "./vfxInspection";
 
 const DEFAULT_PORT = 4310;
 

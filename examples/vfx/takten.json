@@ -1,0 +1,9 @@
+{
+  "name": "vfx",
+  "startScene": "scenes/duel.scene",
+  "plugins": [
+    {
+      "use": "@takten/media/models"
+    }
+  ]
+}

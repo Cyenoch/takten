@@ -70,6 +70,42 @@ Use one drawable per entity with a `Transform3D`. Scale a unit `Primitive3D`, se
 
 On a billboard, `Surface3D.color` and `Surface3D.opacity` tint and fade the image selected by `Billboard3D.texture`. The billboard faces each camera and uses unlit alpha blending.
 
+## Spatial particles
+
+Bind a live particle program view once per play. String inputs select particle attributes. Coordinates and distances are in world units, angles in radians. A mesh without opacity or a custom material uses opaque instancing. Transparent draws are sorted separately for each view.
+
+```ts
+import { bindParticles3D, createRibbon3D } from "@takten/graphics3d";
+
+const release = bindParticles3D(app, play.view("sparks"), [
+  { kind: "mesh", shape: "box", lit: true, size: "size", color: "tint" },
+  { kind: "light", intensity: "heat", range: 2, limit: 4 },
+  { kind: "beam", to: { world, entity: pylon }, width: 0.04 },
+  {
+    kind: "billboard",
+    size: 0.2,
+    texture: atlasFrame,
+    material: { shader: energy, uniforms: { power: "heat", dissolve: "age" } },
+  },
+]);
+
+const trail = createRibbon3D(app, {
+  from: { world, entity: blade, socket: "base" },
+  to: { world, entity: blade, socket: "tip" },
+  seconds: 0.3,
+  maxPoints: 32,
+  texture: atlasFrame,
+});
+trail.sample(seconds, alpha, teleported); // Once per presentation sample after posing the blade.
+// At cancellation or scene cleanup:
+trail.release();
+release();
+```
+
+Use `quad` for fixed XYZ orientation and `billboard` for camera-facing particles. Each beam can use a live entity, socket or world-space vector attribute at either endpoint. A missing endpoint removes that branch. A socket ribbon drains after losing its source unless `onLoss` is `"cancel"`. To connect live rows instead, use `{ kind: "ribbon", edge: "tip", segment: "swing" }`. The position and tip define each cross-section. A segment change resets texture distance.
+
+Every surface output accepts a [spatial shader](../../render/README.md#spatial-surface-shaders). `texture` supplies `map`. Color and opacity modulate the result. The clock defaults to particle age and can be replaced with `material.time`. A strip uses its newest row for uniforms and each cross-section for color and opacity. Socket ribbons use the time passed to `sample`.
+
 ## Sample a pose
 
 `clip` and `clip2` have independent `seconds`, `speed`, `playing` and `mode` controls. The second set has the suffix `2`. Both playheads can name the same clip. Set `weight` from 0 to 1 to give the first clip a share of `1 - weight` and the second a share of `weight`. Clear `clip2` for the first clip alone. Clear `clip` to restore the authored pose.

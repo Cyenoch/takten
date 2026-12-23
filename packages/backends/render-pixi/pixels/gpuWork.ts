@@ -62,7 +62,10 @@ const webGPUCalls = (): [object, Record<string, keyof GpuWork>][] => [
     },
   ],
   [GPUCommandEncoder.prototype, { beginRenderPass: "passes" }],
-  [GPURenderPassEncoder.prototype, { draw: "draws", drawIndexed: "draws" }],
+  [
+    GPURenderPassEncoder.prototype,
+    { draw: "draws", drawIndexed: "draws", drawIndirect: "draws", drawIndexedIndirect: "draws" },
+  ],
 ];
 
 const webGLCalls = (): [object, Record<string, keyof GpuWork>][] => [
@@ -236,7 +239,7 @@ export class GpuTimer {
 }
 
 /** Waits until the GPU has drawn everything, so that frames do not pile up. */
-export async function gpuIdle(s: Scene): Promise<void> {
+export async function gpuIdle(s: Pick<Scene, "canvas" | "devices">): Promise<void> {
   if (BACKEND === "webgpu") {
     await s.devices.at(-1)?.queue.onSubmittedWorkDone();
     return;

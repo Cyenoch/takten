@@ -35,7 +35,7 @@ export function serializeDataJson(data: DataRoot): string {
 }
 
 export type ProjectView = Readonly<
-  Pick<Draft, "data" | "documents" | "registry" | "resolve" | "get" | "document">
+  Pick<Draft, "assetsDir" | "data" | "documents" | "registry" | "resolve" | "get" | "document">
 >;
 export type RemovalCheck = (final: ProjectView, historyGoal?: ProjectView) => void;
 
@@ -93,6 +93,13 @@ export interface DataKind {
   assets?(data: DataRoot): readonly DataAsset[];
   /** Capture removed identifiers per step. Check their users only after the entire edit is normalized. */
   removalCheck?(before: DataRoot, after: DataRoot | undefined): RemovalCheck | undefined;
+  /** Validate a changed file and its consumers against the normalized transaction, including undo. */
+  checkEdit?(
+    final: ProjectView,
+    file: string,
+    original: DataRoot | undefined,
+    report?: (impact: import("./impact").DependencyImpact) => void,
+  ): void;
   /** Globally addressable keys defined by this file (table row IDs, source-locale message keys). */
   definedTargets?(data: DataRoot, file: string): readonly ContentTarget[];
   /** Static references from this data file to table rows or message keys. */

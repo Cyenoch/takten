@@ -10,7 +10,7 @@ import { authoredPlacement, type ParticleEffect } from "./effect";
 import type { ParticleEffects } from "./emitters";
 import { ParticleKernel, type ParticleWalls } from "./kernel";
 import { whyMissing } from "./missing";
-import { createView, IDENTITY, sizeOf, type ParticleView } from "./view";
+import { createView, IDENTITY, sizeOf, type EffectView, type ParticleView } from "./view";
 
 /** The colliders of the physics, through its casts. */
 function physicsWalls(physics: Physics2DApi): ParticleWalls {
@@ -103,9 +103,9 @@ export function createSimViews(app: App, effects: ParticleEffects) {
   const [p, global, prev] = q.cursors;
   const columns = world.columns(SimParticles);
   const drawn = new DrawnTransforms(world);
-  let views = new Map<EntityId, ParticleView>();
+  let views = new Map<EntityId, EffectView>();
   return ({ alpha }: FrameInfo, out: ParticleView[]): void => {
-    const still = new Map<EntityId, ParticleView>();
+    const still = new Map<EntityId, EffectView>();
     for (let i = 0, n = q.count(); i < n; i++) {
       const e = q.seek(i);
       const effect = effects.get(p.effect);

@@ -23,6 +23,18 @@ export function createBlendOf(world: World): (e: EntityId) => BLEND_MODES {
     materials.count() > 0 && blend.has(e) ? (BLENDS[blend.get(e)] ?? "normal") : "normal";
 }
 
+/** Await a declared texture and report missing inputs before the first draw. */
+export function materialMap(
+  textureOf: PixiSyncContext["textureOf"],
+  entity: EntityId,
+  def: ShaderDef,
+  handle: number,
+): Texture | undefined {
+  if (def.requiresMap && !handle)
+    throw new Error(`[render-pixi] entity ${entity} Material ${def.name}: missing map texture`);
+  return textureOf(handle) ?? (def.requiresMap ? undefined : Texture.EMPTY);
+}
+
 /** How an entity's `Material` wants it to be drawn. */
 export interface Look {
   readonly blend: BLEND_MODES;
@@ -71,7 +83,8 @@ export function createLookOf(
     }
     const def = shaderOf(material.shader);
     if (!def) return undefined;
-    const map = textureOf(material.map) ?? Texture.EMPTY;
+    const map = materialMap(textureOf, e, def, material.map);
+    if (!map) return undefined;
     const time = world.resource(Time).elapsed + alpha * app.stepDt;
     const needed = shaderParamSize(def);
     if (needed > paramScratch.length) {

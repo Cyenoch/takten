@@ -23,7 +23,7 @@ import { BLENDS } from "./blend";
 import { measureWith } from "./bounds";
 import { isBatchedSpriteShader } from "./customUniforms";
 import { flip, Part, spriteReach } from "./drawList";
-import { NodeMap } from "./drawn";
+import { materialMap, NodeMap } from "./drawn";
 import { globalUboOf } from "./globalUbo";
 import { MeshNode } from "./meshNode";
 import { Outlines } from "./outlines";
@@ -32,7 +32,7 @@ import { ShadedSprite } from "./shadedSprites";
 const QUAD_UVS = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
 const QUAD_INDICES = new Uint32Array([0, 1, 2, 0, 2, 3]);
 
-function spriteQuad(texture: Texture, anchorX: number, anchorY: number): MeshData {
+export function spriteQuad(texture: Texture, anchorX: number, anchorY: number): MeshData {
   const { orig, trim } = texture;
   const origW = orig.width;
   const origH = orig.height;
@@ -154,7 +154,8 @@ export function createMaterialSync(context: PixiSyncContext): PixiSync {
         drawn.between(m, e, prev, global, alpha);
         flip(m, s.flipX, s.flipY);
         const reach = spriteReach(anchorX, anchorY, texture, boundsSize);
-        const map = textureOf(material.map) ?? Texture.EMPTY;
+        const map = materialMap(textureOf, e, def, material.map);
+        if (!map) continue;
         const blend = BLENDS[material.blend] ?? "normal";
         if (isBatchedSpriteShader(def)) {
           const node = nodes.get(entitySlot(e));

@@ -21,6 +21,7 @@ export {
   type PixiSyncContext,
 } from "./backend";
 export { pixiParticles } from "./particles";
+export { fluidTextures, openComputeField, type ComputeFluidField } from "./fields";
 export { pixiShapes } from "./shapes";
 export { pixiSkinnedMeshes } from "./skinnedMeshes";
 export { summarizeRenderDiagnostic } from "./stats";
@@ -97,7 +98,16 @@ export function pixiRender(
           deterministic: false,
           rollback: false,
           presentationOnly: true,
-          ...(graphics3D && { extra: { graphics3D } }),
+          ...(graphics3D && {
+            extra: {
+              graphics3D,
+              ...(options.backend === "webgpu" &&
+                options.particleCompute && {
+                  particleCompute: true,
+                  ...(options.fallback === "webgl2" && { webgl2Fallback: true }),
+                }),
+            },
+          }),
         },
         layer: Layer.effect(
           Render,

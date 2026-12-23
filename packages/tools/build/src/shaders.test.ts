@@ -10,9 +10,11 @@ import { Effect, Exit, Scope } from "effect";
 import { buildTools, BuildServiceKey, scanAssets } from "./index";
 import * as shadersApi from "./shaders";
 import {
+  compilePlanarShaderSource,
   compileProjectShaders,
   compileShaderFile,
   compileShaderSource,
+  compileSpatialShaderSource,
   computeStd140Layout,
   discoverProjectShaders,
   MAX_UNIFORM_BLOCK_SIZE,
@@ -347,6 +349,84 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
       line: 6,
     });
   });
+});
+
+test("a shared VFX material resolves its library and curve and tracks executable edits across both targets", async () => {
+  const port = (node: string) => ({ node, port: "value" });
+  const file = "assets/flare.vfx.json";
+  const nodes = {
+    uv: { op: "attribute", attribute: "uv" },
+    polar: { op: "polar", uv: port("uv") },
+    sample: { op: "texture", uv: port("polar") },
+    distance: { op: "swizzle", vector: port("polar"), channels: "y" },
+    curve: { op: "curve", at: port("distance"), curve: "fade.curve.json" },
+    width: { op: "constant", value: 0.2 },
+    threshold: { op: "parameter", name: "cutoff" },
+    fade: {
+      op: "dissolve",
+      threshold: port("threshold"),
+      value: port("curve"),
+      width: port("width"),
+    },
+    base: { op: "call", graph: { library: "inks.vfxlib.json", id: "ink" } },
+    tint: { op: "constant", value: [1, 0, 0] },
+    color: { op: "gradient", start: port("base"), end: port("tint"), factor: port("fade") },
+    glow: { op: "emissive", color: port("color"), alpha: port("curve") },
+    result: { op: "alpha", color: port("sample"), alpha: port("fade") },
+    sum: { op: "add", left: port("glow"), right: port("result") },
+  };
+  const composition = () =>
+    JSON.stringify({
+      formatVersion: 2,
+      space: "planar",
+      layers: [],
+      parameters: { cutoff: { type: "number", default: 0.5 } },
+      definitions: { flare: { kind: "material", shader: "shared", nodes, output: port("sum") } },
+    });
+  const root = await createShaderProject("shared-material", {
+    [file]: composition(),
+    "assets/inks.vfxlib.json": JSON.stringify({
+      formatVersion: 1,
+      definitions: {
+        ink: {
+          kind: "material",
+          nodes: { blue: { op: "constant", value: [0, 0, 1] } },
+          output: port("blue"),
+        },
+      },
+    }),
+    "assets/fade.curve.json": JSON.stringify([
+      { t: 0, v: 1, ease: "quadOut" },
+      { t: 1, v: 0 },
+    ]),
+  });
+  const project = await loadProject(root);
+  const build = () => compileProjectShaders(project)!.shaders;
+  const initial = build();
+  expect(initial.map((s) => s.name)).toEqual(["flare", "flare-spatial"]);
+  for (const unit of initial) {
+    expect(Object.values(unit.bindings!)).toEqual([{ op: "parameter", name: "cutoff" }]);
+    expect(unit.builtins.map).toBeTrue();
+    expect(
+      unit.fragmentChunks.some((c) =>
+        c.sourceFile.endsWith("inks.vfxlib.json.definitions.ink.nodes.blue"),
+      ),
+    ).toBeTrue();
+    expect(unit.wgslChunks.some((c) => c.sourceFile.endsWith("flare.nodes.fade"))).toBeTrue();
+  }
+  Object.assign(nodes.threshold, { layout: { x: 24, y: 32 } });
+  await Bun.write(join(root, file), composition());
+  expect(build()).toEqual(initial);
+  nodes.sample.uv = port("uv");
+  await Bun.write(join(root, file), composition());
+  for (const [i, unit] of build().entries()) {
+    expect(unit.sourceHash).not.toBe(initial[i]!.sourceHash);
+    expect(unit.fragment).not.toBe(initial[i]!.fragment);
+    expect(unit.wgsl).not.toBe(initial[i]!.wgsl);
+  }
+  nodes.sample.uv = port("fade");
+  await Bun.write(join(root, file), composition());
+  expect(build).toThrow(/flare.vfx.json.*flare.nodes.sample.uv.*expected vec2/);
 });
 
 describe("incremental cache, Bun.build tree-shaking, zero-pollution, and BuildService integration", () => {
@@ -764,7 +844,8 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
 }`,
       "src/shaders/exact192.shader.wgsl",
     );
-    expect(() => defineShader(atLimit)).not.toThrow();
+    const { name, uniforms, fragment, wgsl } = atLimit;
+    expect(() => defineShader({ name, uniforms, fragment, wgsl })).not.toThrow();
 
     const root = await createShaderProject("shaders-mf6-parity", {
       "src/shaders/packed.shader.wgsl": `// @name packed
@@ -1224,4 +1305,107 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
       ),
     ).toThrow(/r2_sf2_bad_f32\.shader\.wgsl:2.*i32.*f32/i);
   });
+});
+
+test("the built and scratch spatial shader use the same opaque inputs and source locations", async () => {
+  const file = "assets/shaders/lens.shader.wgsl";
+  const source = `// @spatial opaque
+// @uniform shift: vec2<f32>
+fn lens(p: vec2<f32>) -> vec4<f32> { return source(p + shift); }
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return lens(screenUv) * saturate(depthGap) + map(uv) * abs(viewNormal.z);
+}`;
+  const root = await createShaderProject("lens", { [file]: source });
+  const compiled = compileProjectShaders(await loadProject(root))!;
+  await Bun.write(join(root, "bindings.ts"), compiled.code);
+  const { LENS_SHADER } = await import(join(root, "bindings.ts"));
+  const scratch = compileSpatialShaderSource(source, file);
+  expect(LENS_SHADER).toEqual(scratch);
+  for (const name of ["cameraPosition", "viewMatrix", "isOrthographic", "modelViewMatrix"]) {
+    expect(() => compileSpatialShaderSource(source.replaceAll("shift", name), file)).toThrow(
+      new RegExp('lens.shader.wgsl:2.*reserved spatial input "' + name + '"'),
+    );
+  }
+  expect(() =>
+    compileSpatialShaderSource("fn effect(uv: vec2<f32>) -> vec4<f32> {return source(uv);}", file),
+  ).toThrow(/lens.shader.wgsl:1.*spatial/);
+  expect(() =>
+    compileSpatialShaderSource(source.replace("source(p + shift)", "source(viewNormal)"), file),
+  ).toThrow(/lens.shader.wgsl:3.*source/);
+  expect(() =>
+    compileSpatialShaderSource(source.replace("source(p + shift)", "lens(p)"), file),
+  ).toThrow(/lens.shader.wgsl:3.*effect -> lens -> lens/);
+  expect(LENS_SHADER.spatial).toEqual({
+    stage: "opaque",
+    color: true,
+    depth: true,
+    map: true,
+    uv: true,
+    normal: true,
+  });
+  const screen = compileSpatialShaderSource(
+    source.replace("map(uv) * abs(viewNormal.z)", "map(screenUv)"),
+    file,
+  );
+  expect(screen.spatial).toMatchObject({ uv: false, normal: false, map: true });
+  expect(LENS_SHADER.sourceFile).toBe(file);
+  expect(scratch.fragment.startsWith("precision highp float;")).toBe(true);
+  expect(scratch.wgsl).not.toContain("f16");
+  expect(() => compileShaderSource(source.replace("opaque", "transparent"), file)).toThrow(
+    /lens.shader.wgsl:1.*transparent.*opaque/,
+  );
+  expect(() =>
+    compileShaderSource(source.replace("viewNormal.z", "viewNormal.zzzzz"), file),
+  ).toThrow(/lens.shader.wgsl:5/);
+});
+
+test("a shared material builds and previews the same pair of typed variants, also on a cache hit", async () => {
+  const file = "assets/shaders/pulse.shader.wgsl";
+  const source = `// @material
+// @uniform gain: f32
+fn effect(uv: vec2<f32>) -> vec4<f32> { return map(fract(uv)) * gain; }`;
+  const root = await createShaderProject("paired-material", { [file]: source });
+  const project = await loadProject(root);
+  const built = compileProjectShaders(project)!;
+  const cached = compileProjectShaders(project)!;
+  expect(cached.cacheHits).toBe(1);
+  expect(cached.code).toEqual(built.code);
+  await Bun.write(join(root, "bindings.ts"), cached.code);
+  const { PULSE_SHADER, PULSE_SPATIAL_SHADER } = await import(join(root, "bindings.ts"));
+  expect(PULSE_SHADER).toEqual(compilePlanarShaderSource(source, file));
+  expect(PULSE_SPATIAL_SHADER).toEqual(compileSpatialShaderSource(source, file));
+  expect(PULSE_SPATIAL_SHADER.spatial).toMatchObject({
+    uv: true,
+    map: true,
+    color: false,
+    depth: false,
+  });
+  expect(() => defineShader(PULSE_SPATIAL_SHADER)).toThrow(/spatial.setMaterial/);
+  expect(() => compileShaderSource(source.replace("* gain", "* depthGap"), file)).toThrow(
+    /pulse.shader.wgsl:3.*depthGap/,
+  );
+  await Bun.write(
+    join(root, "assets/shaders/pulse-spatial.shader.wgsl"),
+    source.replace("// @material", ""),
+  );
+  expect(() => compileProjectShaders(project)).toThrow(/duplicate shader name "pulse-spatial"/);
+});
+
+test("spatial scalar declarations consume separate uniform vectors", () => {
+  const fields = Array.from(
+    { length: MAX_SHADER_UNIFORM_VECTORS + 1 },
+    (_, i) => `// @uniform field${i}: f32`,
+  );
+  const compile = () =>
+    compileSpatialShaderSource(
+      [
+        "// @spatial opaque",
+        ...fields,
+        "fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(field0); }",
+      ].join("\n"),
+      "budget.shader.wgsl",
+    );
+  expect(compile).toThrow(/budget.shader.wgsl:194.*field192.*192 uniform vectors/);
+  fields.pop();
+  expect(compile().uniforms.field191).toBe("float");
 });

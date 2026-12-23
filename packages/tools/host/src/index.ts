@@ -316,6 +316,7 @@ export {
   type ValidatedWriteSubtree,
   type WriteProjectRegularFileOptions,
 } from "./pathPolicy";
+export { vfxBakeStore } from "./vfxBake";
 export { compareCodeUnit, hasControlChar, isPlainRecord } from "./pure";
 export {
   documentProblem,

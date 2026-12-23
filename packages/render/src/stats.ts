@@ -2,7 +2,9 @@
 export interface RenderStats {
   /** Draw calls. */
   draws: number;
-  /** Vertices, or indices where there are any, times their instances. */
+  /** Subset of draws whose vertex and instance counts reside on the device. */
+  indirectDraws?: number;
+  /** Direct draws only. Vertices or indices multiplied by instances. */
   vertices: number;
   /** Stretches of drawing into one target. Phones load and store the whole target for each. */
   passes: number;

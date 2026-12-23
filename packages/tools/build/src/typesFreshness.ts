@@ -12,6 +12,7 @@ import { collisionInputs, hasCollisionTools } from "./modelSources";
 import { listDocumentInputs } from "./overrides";
 import { isAnimationAsset, isProjectInput, listProjectFiles } from "./projectFiles";
 import type { GeneratedDocuments, TypeGenTarget } from "./projectTypes";
+import { discoverMaterialGraphs } from "./shaders/project";
 import { discoverProjectShaders } from "./shaders";
 
 const MANIFEST_REL_PATH = ".takten/.types-manifest.json";
@@ -170,6 +171,10 @@ function collectGroupInputs(
     }
     case "shaders": {
       try {
+        for (const asset of scanAssets(project)) {
+          if (/\.(?:vfx|vfxlib|curve)\.json$/.test(asset.path))
+            addFile(projectRel(project, asset.file));
+        }
         for (const rel of discoverProjectShaders(project)) {
           addFile(rel);
         }
@@ -220,7 +225,9 @@ function expectedGroupOutputs(project: Project, group: FreshnessGroup): string[]
       return project.config.server !== undefined ? [".takten/migrations.gen.ts"] : [];
     case "shaders": {
       try {
-        return discoverProjectShaders(project).length > 0 ? [".takten/shaders.gen.ts"] : [];
+        return discoverProjectShaders(project).length > 0 || discoverMaterialGraphs(project).size
+          ? [".takten/shaders.gen.ts"]
+          : [];
       } catch {
         return [];
       }
@@ -276,11 +283,11 @@ export function bakeInputsCurrent(
   if (documents) {
     const files = hashes
       ? Object.keys(hashes)
-      : listDocumentInputs(project, /\.(?:scene|prefab|vfx\.json)$/);
+      : listDocumentInputs(project, /\.(?:scene|prefab|vfx(?:lib)?\.json)$/);
     const folder = projectRel(project, project.assetsDir) + "/";
     if (
       files.some(
-        (file) => file.startsWith(folder) && file.endsWith(".vfx.json") && !inputs.has(file),
+        (file) => file.startsWith(folder) && /\.vfx(?:lib)?\.json$/.test(file) && !inputs.has(file),
       )
     )
       return false;

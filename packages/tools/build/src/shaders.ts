@@ -2,10 +2,11 @@ export {
   compileProjectShaders,
   compileShaderFile,
   compileShaderSource,
+  compilePlanarShaderSource,
+  compileSpatialShaderSource,
   discoverProjectShaders,
-  isManagedShaderFile,
-  shaderSourceRoots,
 } from "./shaders/project";
+export { isManagedShaderFile, shaderSourceRoots } from "./shaders/files";
 export {
   computePackedParamLayout,
   computeStd140Layout,

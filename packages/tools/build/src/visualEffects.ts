@@ -1,4 +1,17 @@
-import { VFX_SUFFIX, validateVfxBudget, type VfxDoc } from "@takten/animation/vfx";
+import {
+  VFX_SUFFIX,
+  VFX_LIBRARY_SUFFIX,
+  VFX_TIERS,
+  portableFlipbook,
+  selectVfxProfile,
+  compileVfxGraphs,
+  compileVfxVariants,
+  validateVfxBudget,
+  type VfxDoc,
+  type VfxExecutable,
+  type VfxProfileData,
+  type VfxLibrary,
+} from "@takten/animation/vfx";
 import { rigidGeometry } from "@takten/animation/vfx/spatial";
 import {
   DataError,
@@ -8,7 +21,13 @@ import {
   splitReference,
 } from "@takten/assets";
 import type { DataRoot } from "@takten/commands";
-import type { ParticleEffect, ParticleEffectDef, ParticleEffectsInput } from "@takten/particles";
+import type {
+  ParticleProgramData,
+  ParticleEffect,
+  ParticleEffectDef,
+  ParticleEffectsInput,
+} from "@takten/particles";
+import { computeLayerIssue } from "@takten/particles/compute";
 import {
   checkedNames,
   noNames,
@@ -17,7 +36,7 @@ import {
   readEffect,
 } from "@takten/particles/authoring";
 import { DocumentError, jsonPointer } from "@takten/scene";
-import type { Target } from "@takten/tools-host";
+import { platformOf, type Target } from "@takten/tools-host";
 
 import type { ConvertedAsset } from "./assets";
 import type { ConfiguredGame } from "./configuredGame";
@@ -32,14 +51,29 @@ export interface CompiledEffect {
   readonly bindings: ReadonlyMap<string, { index: number; recipe?: string }>;
   /** The subset needed when code requests a particle directly. */
   readonly particleFiles: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly baseDependencies: ReadonlySet<string>;
+  readonly libraries: ReadonlyMap<string, VfxLibrary>;
+  readonly particles: ReadonlyMap<string | ParticleEffectDef, ParticleEffect>;
+}
+
+// Qualities commonly differ only in scheduling. Share identical instruction streams.
+export function intern<T>(data: T[], indices: Map<string, number>, item: T) {
+  const key = JSON.stringify(item);
+  const existing = indices.get(key);
+  if (existing !== undefined) return existing;
+  const index = data.push(item) - 1;
+  indices.set(key, index);
+  return index;
 }
 
 export function checkEffectTarget(
-  { file, doc, bindings }: CompiledEffect,
+  effect: CompiledEffect,
   target: Target,
   configured: ConfiguredGame,
   models: boolean,
+  share: (path: string, program: ParticleProgramData) => number,
 ) {
+  const { file, doc, bindings } = effect;
   const fail = (missing: string, index = 0) =>
     problem(
       file,
@@ -73,6 +107,9 @@ export function checkEffectTarget(
   if (doc.space === "spatial" && (!configured.graphics3D || !configured.visualEffects?.spatial)) {
     fail("graphics3D(), presentationEntities and visualEffectsPlugin({ spatial: spatialEffects })");
   }
+  const program = doc.layers.findIndex(({ source }) => "program" in source);
+  if (doc.space === "spatial" && program >= 0 && !configured.visualEffects?.programs)
+    fail("particlesPlugin()", program);
   const index = doc.layers.findIndex(({ source }) => "model" in source);
   if (index >= 0 && !models) {
     problem(
@@ -81,6 +118,103 @@ export function checkEffectTarget(
       `${target} layer "${doc.layers[index]!.id}" requires @takten/media/models`,
     );
   }
+  const compute =
+    platformOf(target) === "web" &&
+    !!configured.visualEffects?.particleCompute &&
+    doc.space === "spatial";
+  const devices = compute && configured.visualEffects?.webgl2Fallback ? [true, false] : [compute];
+  const dependencies = new Set(effect.baseDependencies);
+  const executable: VfxExecutable = {
+    programs: [],
+    variants: [],
+    ...(compute && { compute: {} }),
+    ...(devices.includes(false) && { portable: {} }),
+  };
+  const local = new Map<string, number>();
+  const variants = new Map<string, number>();
+  let selected = doc;
+  try {
+    for (const device of devices)
+      for (const tier of program >= 0 ? VFX_TIERS : (["high"] as const)) {
+        const profile = selectVfxProfile(doc, file, tier, device);
+        if (!compute) selected = profile.doc;
+        const graphs = compileVfxGraphs(profile.doc, file, effect.libraries, {}, tier);
+        validateVfxBudget(
+          profile.doc,
+          file,
+          (source) => effect.particles.get(source)!,
+          undefined,
+          graphs.programs,
+          tier,
+        );
+        const curves = [...graphs.dependencies].filter((path) => !effect.libraries.has(path));
+        for (const path of curves) dependencies.add(path);
+        const programs: VfxProfileData["programs"][number][] = [];
+        for (const { id, source } of profile.doc.layers) {
+          if (!("program" in source)) continue;
+          const data = graphs.programData.get(id)!;
+          const library = source.program.library;
+          if (library) {
+            dependencies.add(library);
+            programs.push([id, share(library, data), library]);
+          } else {
+            programs.push([id, intern(executable.programs, local, data)]);
+          }
+        }
+        const variant = { ...graphs.inputs, curves, programs, locations: [...graphs.locations] };
+        const tiers = device ? executable.compute! : executable.portable!;
+        tiers[tier] = intern(executable.variants, variants, variant);
+        const sources = { ...configured.visualEffects?.sources };
+        for (const path of graphs.dependencies)
+          if (path.endsWith(".curve.json")) sources[path] = { kind: "curve" };
+        for (const { id, source } of profile.doc.layers) {
+          if ("billboard" in source && typeof source.billboard === "object")
+            for (const frame of source.billboard.frames)
+              dependencies.add(splitReference(frame).file);
+          if (!("program" in source)) continue;
+          const failProgram = (reason: string) =>
+            fail(
+              tier + " " + reason,
+              doc.layers.findIndex((layer) => layer.id === id),
+            );
+          const plan = graphs.programs.get(id)!;
+          if (source.execution !== "compute") {
+            try {
+              plan.bindings.resolveHost(sources);
+            } catch (error) {
+              if (!(error instanceof Error)) throw error;
+              failProgram("visualEffectsPlugin({ sources }): " + error.message);
+            }
+            continue;
+          }
+          const issue = computeLayerIssue(plan);
+          if (issue) failProgram(issue);
+        }
+      }
+  } catch (error) {
+    if (!(error instanceof DataError)) throw error;
+    problem(file, jsonPointer(error.path.map(String)), target + " " + error.reason);
+  }
+  if (compute && devices.length === 1) {
+    selected = {
+      ...doc,
+      layers: doc.layers
+        .filter((layer) => !portableFlipbook(layer))
+        .map((layer) => {
+          const { source } = layer;
+          if (
+            !("program" in source) ||
+            !source.fallback ||
+            (source.computeTiers && source.computeTiers.length < VFX_TIERS.length)
+          )
+            return layer;
+          const strict = { ...source };
+          delete strict.fallback;
+          return { ...layer, source: strict };
+        }),
+    };
+  }
+  return { ...effect, doc: selected, dependencies, executable };
 }
 
 function problem(file: string, path: string, message: string): never {
@@ -114,6 +248,13 @@ export function compileVisualEffects(
   const paths = assets.paths.filter((path) => path.endsWith(VFX_SUFFIX));
   if (!paths.length) return { effects, namedByData: named };
   const files = new Set(assets.paths);
+  const libraries = new Map<string, VfxLibrary>();
+  for (const path of assets.paths) {
+    if (!path.endsWith(VFX_LIBRARY_SUFFIX)) continue;
+    const library = parsed.get(assets.folder + path);
+    if (!library) problem(assets.folder + path, "", "expected a VFX library");
+    libraries.set(path, library as unknown as VfxLibrary);
+  }
   const recipes = registeredEffects(input, files);
   const particles = new Map<string | ParticleEffectDef, ParticleEffect>();
   const references = new Map<string, NamedByData[]>();
@@ -138,7 +279,14 @@ export function compileVisualEffects(
       dependencies.add(asset);
       for (const files of ancestors) files.add(asset);
     };
-    for (const ref of references.get(file) ?? []) include(ref.asset, ref.path);
+    for (const ref of references.get(file) ?? []) {
+      if (
+        ref.path.startsWith("/layers/") &&
+        !ref.path.endsWith("/library") &&
+        !ref.path.includes("/billboard/frames/")
+      )
+        include(ref.asset, ref.path);
+    }
     for (const [i, { id, source }] of doc.layers.entries()) {
       if ("recipe" in source && !recipes.has(source.recipe)) {
         problem(
@@ -197,12 +345,29 @@ export function compileVisualEffects(
       return effect;
     };
     try {
-      validateVfxBudget(doc, file, resolve);
+      const variants = compileVfxVariants(doc, file, libraries);
+      validateVfxBudget(doc, file, resolve, undefined, variants[0]!.programs);
+      // Frame sequences and graph inputs belong to the composition, outside the last particle chain.
+      ancestors.length = 0;
+      const baseDependencies = new Set(dependencies);
+      for (const ref of references.get(file) ?? [])
+        if (ref.path.includes("/billboard/frames/")) include(ref.asset, ref.path);
+      for (const graphs of variants)
+        for (const path of graphs.dependencies) include(path, "/definitions");
+      effects.set(path, {
+        file,
+        doc,
+        dependencies,
+        bindings,
+        particleFiles,
+        baseDependencies,
+        libraries,
+        particles,
+      });
     } catch (error) {
       if (!(error instanceof DataError)) throw error;
       problem(file, jsonPointer(error.path.map(String)), error.reason);
     }
-    effects.set(path, { file, doc, dependencies, bindings, particleFiles });
   }
   return { effects, namedByData: named };
 }

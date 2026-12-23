@@ -5,14 +5,19 @@ import { perf, SUITES } from "./checks";
 import { DEBUG_SUITES } from "./debugChecks";
 import { DEVICE_SUITES } from "./deviceChecks";
 import { EFFECT_SUITES } from "./effectChecks";
+import { fields } from "./fields";
+import { volumes } from "./volumes";
 import { GROUP_SUITES } from "./groupChecks";
 import { NORMAL_SUITES, normalCost } from "./normalChecks";
 import { askingForParts, crowd, ORDER_SUITES } from "./orderChecks";
 import { PARTICLE_SUITES } from "./particleChecks";
+import { particleCompute } from "./particleCompute";
 import { PIXEL_CAMERA_SUITES, pixelCameraCost } from "./pixelCameraChecks";
 import { PROCGEN_SUITES } from "./procgenChecks";
 import { RELEASE_SUITES } from "./releaseChecks";
 import { check, results, shots } from "./report";
+import { spatialLenses, spatialMaterialError } from "./spatialLenses";
+import { programMaterials, spatialParticles } from "./spatialParticles";
 import { SPATIAL_SCENE_SUITES } from "./spatialSceneChecks";
 import { SPATIAL_PICK_SUITES } from "./spatialPickChecks";
 import { SPATIAL_MODEL_PICK_SUITES } from "./spatialModelPickChecks";
@@ -29,6 +34,8 @@ export interface Report {
   readonly perf?: Record<string, unknown>;
 }
 
+declare const TEST_ENCOUNTER: boolean;
+
 /** What `--perf` measures, also filtered by the name of the group. */
 const PERF: Record<string, () => Promise<unknown>> = {
   "perf-lights": perf,
@@ -40,6 +47,9 @@ const PERF: Record<string, () => Promise<unknown>> = {
   "perf-batching": batching,
   "perf-first-use": firstUses,
   "spatial-perf-vfx": async () => (await import("./vfxPerf")).measureEffects(),
+  ...(TEST_ENCOUNTER && {
+    "spatial-perf-encounter": async () => (await import("./encounterPerf")).measureEncounter(),
+  }),
 };
 
 const errors: string[] = [];
@@ -64,6 +74,10 @@ const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...STATS_SUITES,
   ...DEVICE_SUITES,
   ...SPATIAL_SCENE_SUITES,
+  "spatial-lenses": spatialLenses,
+  "spatial-material-error": spatialMaterialError,
+  "spatial-particles": spatialParticles,
+  "program-materials": programMaterials,
   ...SPATIAL_PICK_SUITES,
   ...SPATIAL_MODEL_PICK_SUITES,
   ...SPATIAL_COMPOSITION_SUITES,
@@ -71,8 +85,11 @@ const ALL_SUITES: Record<string, () => Promise<unknown>> = {
   ...NORMAL_SUITES,
   ...GROUP_SUITES,
   ...EFFECT_SUITES,
+  fields,
+  volumes,
   ...PROCGEN_SUITES,
   ...PARTICLE_SUITES,
+  "spatial-particle-compute": particleCompute,
   ...ANIMATION_SUITES,
   ...DEBUG_SUITES,
   ...RELEASE_SUITES,

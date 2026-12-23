@@ -36,7 +36,8 @@ struct ShadedOut {
   @location(4) @interpolate(flat) vUvMoveSize: vec4<f32>,
   @location(5) @interpolate(flat) vUvLimits: vec4<f32>,
   @location(6) @interpolate(flat) vTrimBounds: vec4<f32>,
-${attrMode ? each((i) => `  @location(${7 + i}) @interpolate(flat) vParams${i}: vec4<f32>,`) : "  @location(7) @interpolate(flat) vInstanceIndex: u32,"}
+  @location(7) @interpolate(flat) vTime: f32,
+${attrMode ? each((i) => `  @location(${8 + i}) @interpolate(flat) vParams${i}: vec4<f32>,`) : "  @location(8) @interpolate(flat) vInstanceIndex: u32,"}
 };
 @vertex fn mainVertex(
   @location(0) aPosition: vec2<f32>,
@@ -50,7 +51,8 @@ ${attrMode ? each((i) => `  @location(${7 + i}) @interpolate(flat) vParams${i}: 
   @location(8) aUvLimits: vec4<f32>,
   @location(9) aTrimUv: vec4<f32>,
   @location(10) aTrimBounds: vec4<f32>,
-${attrMode ? each((i) => `  @location(${11 + i}) aParams${i}: vec4<f32>,`) : "  @builtin(instance_index) instanceIndex: u32,"}
+  @location(11) aTime: f32,
+${attrMode ? each((i) => `  @location(${12 + i}) aParams${i}: vec4<f32>,`) : "  @builtin(instance_index) instanceIndex: u32,"}
 ) -> ShadedOut {
   var out: ShadedOut;
   out.vColor = vec4<f32>(aColor.rgb * aColor.a, aColor.a) * globalUniforms.uWorldColorAlpha;
@@ -59,6 +61,7 @@ ${attrMode ? each((i) => `  @location(${11 + i}) aParams${i}: vec4<f32>,`) : "  
   out.vUvMoveSize = vec4<f32>(aUvMove, aSize);
   out.vUvLimits = aUvLimits;
   out.vTrimBounds = aTrimBounds;
+  out.vTime = aTime;
 ${attrMode ? each((i) => `  out.vParams${i} = aParams${i};`) : "  out.vInstanceIndex = instanceIndex;"}
   let projection = globalUniforms.uProjectionMatrix;
   var p = mat2x2<f32>(aMatrix.xy, aMatrix.zw) * aPosition + aMove;
@@ -89,7 +92,7 @@ ${def.wgsl}
 @fragment fn mainFragment(in: ShadedOut) -> @location(0) vec4<f32> {
   screenUv = in.vUv.zw;
   uSize = in.vUvMoveSize.zw;
-  uTime = shadedValues.uTime;
+  uTime = in.vTime;
   uvMatrix = in.vUvMatrix;
   uvMove = in.vUvMoveSize.xy;
   uvLimits = in.vUvLimits;

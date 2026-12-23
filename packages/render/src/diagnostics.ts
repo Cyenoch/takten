@@ -1,3 +1,4 @@
+import type { EntityId, World } from "@takten/ecs";
 import type { GpuBackend } from "./contract";
 import type { QualityTier } from "./quality";
 import type { RenderStats } from "./stats";
@@ -46,6 +47,24 @@ export interface UiFrameDiagnostic {
   readonly syncMs: number;
 }
 
+export interface ParticleOutputDiagnostic {
+  readonly emitter?: string;
+  readonly layer: number;
+  readonly kind: string;
+  readonly requested: number;
+  readonly admitted: number;
+  readonly reason?: "limit" | "lights" | "triangles" | "trailPoints" | "drawables" | "endpoints";
+}
+
+/** Optional, frame-local attribution. Keep live identities out of serialized diagnostics. */
+export class FrameSubmissions {
+  readonly entities = new Set<EntityId>();
+  /** Controlled effect views, CPU program rows and resident compute plays. */
+  readonly particles = new Set<object>();
+
+  constructor(readonly world: World) {}
+}
+
 export interface RenderFrameDiagnostic {
   /** Named camera textures remain resident between refreshes, even without a pass. */
   readonly outputs?: readonly { readonly targetName: string; readonly targetBytes: number }[];
@@ -54,6 +73,7 @@ export interface RenderFrameDiagnostic {
     readonly particles: number;
     /** Live quads in meshes rejected by the renderer's whole-mesh visibility test. */
     readonly culledParticles: number;
+    readonly trailPoints?: number;
     /** Shader or blend changes within recorded Pixi passes, including screen layers. */
     readonly materialSwitches: number;
     readonly views: readonly {
@@ -69,12 +89,19 @@ export interface RenderFrameDiagnostic {
       /** Projected bounds of live quads in eligible world meshes, independent of batch size. */
       readonly particlesInView: number;
       readonly particlesOutsideView: number;
+      readonly estimatedParticleCoveragePx?: number;
     }[];
   };
   /** Spatial draws for this frame and resident scene resources counted once across cameras. */
   readonly spatial?: {
     readonly instances: number;
     readonly geometryBytes: number;
+    readonly particleOutputs?: {
+      readonly particles: number;
+      readonly lights: number;
+      readonly trailPoints: number;
+      readonly layers: readonly ParticleOutputDiagnostic[];
+    };
     readonly skeletons?: number;
     readonly skeletonBytes?: number;
     readonly skinnedVertices?: number;
@@ -91,7 +118,14 @@ export interface RenderFrameDiagnostic {
       readonly target?: number;
       readonly instances: number;
       readonly draws: number;
+      readonly indirectDraws?: number;
+      /** Unavailable when a draw's arguments are resident on the GPU. */
       readonly triangles?: number;
+      /** Completed opaque spatial inputs shared by all consumers of this view. */
+      readonly captures?: number;
+      /** Shader sources omitted because the tier exhausted its shared scene captures. */
+      readonly skippedSceneInputs?: readonly string[];
+      readonly estimatedParticleCoveragePx?: number;
       readonly refreshed: boolean;
     }[];
   };
@@ -116,6 +150,11 @@ export interface RenderDiagnosticSummary {
   readonly passes: number;
   readonly totalCpuMs: number;
   readonly totalGpuMs: number | undefined;
+  readonly timing: {
+    readonly scope: "shared-passes";
+    readonly cpu: "measured" | "partial" | "unavailable";
+    readonly gpu: "measured" | "partial" | "unavailable";
+  };
   readonly topBatchBreaks: readonly BatchBreakSummaryEntry[];
   readonly over16FloatFallbacks: readonly string[];
   readonly totalTargetBytes: number;
@@ -166,7 +205,14 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
 
   let totalCpuMs = 0;
   let gpuSum = 0;
-  let hasGpu = false;
+  let gpuSamples = 0;
+  let cpuSamples = 0;
+  const provenance = (count: number) =>
+    diag.backend === "none" || count === 0
+      ? "unavailable"
+      : count === diag.passes.length
+        ? "measured"
+        : "partial";
   const targetStats = new Map<string, { bytes: number; aliased: boolean }>();
   for (const output of diag.outputs ?? []) {
     targetStats.set(output.targetName, {
@@ -178,9 +224,10 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
   for (let i = 0; i < diag.passes.length; i++) {
     const pass = diag.passes[i]!;
     totalCpuMs += finiteNonNegative(pass.cpuMs);
-    if (pass.gpuMs !== undefined) {
+    if (Number.isFinite(pass.cpuMs) && pass.cpuMs >= 0) cpuSamples++;
+    if (pass.gpuMs !== undefined && Number.isFinite(pass.gpuMs) && pass.gpuMs >= 0) {
       gpuSum += finiteNonNegative(pass.gpuMs);
-      hasGpu = true;
+      gpuSamples++;
     }
     const bytes = passTargetBytes(pass);
     const existing = targetStats.get(pass.targetName);
@@ -206,7 +253,8 @@ export function summarizeRenderDiagnostic(diag: RenderFrameDiagnostic): RenderDi
     vertices: finiteNonNegative(diag.stats.vertices),
     passes: diag.passes.length,
     totalCpuMs,
-    totalGpuMs: hasGpu ? gpuSum : undefined,
+    totalGpuMs: provenance(gpuSamples) === "unavailable" ? undefined : gpuSum,
+    timing: { scope: "shared-passes", cpu: provenance(cpuSamples), gpu: provenance(gpuSamples) },
     topBatchBreaks,
     over16FloatFallbacks: [...over16FloatFallbacks],
     totalTargetBytes,

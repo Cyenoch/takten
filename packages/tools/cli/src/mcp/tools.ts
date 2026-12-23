@@ -6,6 +6,7 @@ import {
   captureScreenshot,
   type LoadedAuthoring,
 } from "@takten/build";
+import { vfxBakeRequest } from "@takten/editor/vfx-bake";
 import { logger } from "@takten/log";
 import {
   modelCapabilities,
@@ -22,6 +23,7 @@ import { watchFolder, type Project, type ToolHost } from "@takten/tools-host";
 import { Effect, Fiber, Predicate, Queue, Schema, Semaphore, Stream } from "effect";
 
 import { answerText, hashText } from "../answer";
+import { bakeVfx, vfxBakeDescription } from "../commands/vfxBake";
 import { checkProject } from "../checkProject";
 import { activeLayers } from "../modelLayers";
 import { inspect3d, navigationInspectionInput, physicsInspectionInput } from "../inspection3d";
@@ -55,6 +57,7 @@ import {
 import { playTools } from "./playTools";
 import { replayTools } from "./replayTools";
 import { scriptTools } from "./scriptTools";
+import { inspectEffect, inspectionInput, inspectDescription } from "../commands/vfxInspect";
 import { inspectionTools } from "./inspection";
 import {
   defineTool,
@@ -63,6 +66,7 @@ import {
   png,
   structured,
   text,
+  type Content,
   type ListedTool,
   type McpTool,
 } from "./server";
@@ -663,9 +667,50 @@ export function projectTools(
         ),
     }));
     const tools: readonly McpTool[] = [
+      {
+        ...defineTool(
+          "vfx.inspect",
+          inspectDescription,
+          inspectionInput,
+          (input) =>
+            inspectEffect(host, input).pipe(
+              Effect.map(({ frames, ...report }) => {
+                const images: Content[] = [];
+                const samples = frames.map(({ png: image, ...frame }) => {
+                  if (image) images.push(...png(Buffer.from(image, "base64")));
+                  return frame;
+                });
+                return [...structured({ ...report, frames: samples }), ...images];
+              }),
+            ),
+          Schema.Struct(projectIdentity),
+        ),
+        cancellable: true,
+      },
       ...scripts,
       ...inspections,
       ...models,
+      {
+        ...defineTool(
+          "vfx.bake",
+          vfxBakeDescription,
+          vfxBakeRequest,
+          (input) =>
+            bakeVfx(host, input).pipe(
+              Effect.map((result) => {
+                if (result.status === "published") return structured(result);
+                const { comparison, ...review } = result;
+                const { png: image, ...metrics } = comparison;
+                return [
+                  ...structured({ ...review, comparison: metrics }),
+                  ...png(Buffer.from(image, "base64")),
+                ];
+              }),
+            ),
+          Schema.Struct(projectIdentity),
+        ),
+        cancellable: true,
+      },
       ...play.tools,
       ...replay.tools,
       explain,

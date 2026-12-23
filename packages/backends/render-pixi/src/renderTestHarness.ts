@@ -350,6 +350,8 @@ export function createMockWebGPUDevice(options: MockWebGPUDeviceOptions = {}) {
           return {
             draw() {},
             drawIndexed() {},
+            drawIndirect() {},
+            drawIndexedIndirect() {},
             setStencilReference() {},
             setScissorRect() {},
             end() {},

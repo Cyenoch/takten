@@ -13,6 +13,12 @@ import { SourceMap } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { recordingFromBytes } from "@takten/replay";
+import { VisualEffects, visualEffectsPlugin, readVfx } from "@takten/animation/vfx";
+import { Assets, assetsPlugin } from "@takten/assets";
+import { headlessRender } from "@takten/render";
+import { buildApp, createApp } from "@takten/core";
+import { Particles, particlesPlugin } from "@takten/particles";
+import { transformPlugin } from "@takten/transform";
 import type { PlatformApi } from "@takten/platform";
 import { headlessForTests } from "@takten/platform/testing";
 import {
@@ -22,6 +28,8 @@ import {
   importCode,
   platformOf,
   ProblemError,
+  sha256Hex,
+  vfxBakeStore,
   toolPackageFolders,
   type ChangedPaths,
   type Problem,
@@ -3703,7 +3711,7 @@ export function Hud() {
 
 describe("layered visual effects", () => {
   const layer = (id: string, source: object) => ({ id, source, start: 0, duration: 1 });
-  const planar = (layers: object[]) => ({ formatVersion: 1, space: "planar", layers });
+  const planar = (layers: object[]) => ({ formatVersion: 2, space: "planar", layers });
   const encode = (data: unknown) => Buffer.from(JSON.stringify(data));
   const puff = { max: 1, lifetime: 0.2, loop: false, bursts: [{ at: 0, count: 1 }] };
   const authoring =
@@ -3751,6 +3759,250 @@ export const configure = options => Effect.gen(function*() {
     const local = import.meta.env.PLATFORM === "douyin" ? "bloom.vfx.json" : "land.vfx.json";
     throw new Error("vfx states " + [status(local), status("late.vfx.json"), status("bonus.vfx.json")]);
   `);
+
+  const spatialGame = (renderer: string) =>
+    inspecting('throw new Error(status("cast.vfx.json"));')
+      .replace("createApp(options)", "createApp({...options, presentationEntities:128})")
+      .replace(
+        ".use(headless ?",
+        '.use(cameraPlugin).use(graphics3D({storage:"presentation"})).use(headless ?',
+      )
+      .replace("pixiRender()", "pixiRender(" + renderer + ")")
+      .replace(
+        "visualEffectsPlugin({platform})",
+        "visualEffectsPlugin({platform, spatial:spatialEffects})",
+      )
+      .replace("if (!headless) builder.use(pixiParticles());", "") +
+    `
+import { cameraPlugin } from "@takten/camera";
+import { graphics3D } from "@takten/graphics3d";
+import { spatialEffects } from "@takten/animation/vfx/spatial";`;
+
+  test("a reviewed portable layer ships exact shared pages and rejects stale or interactive replacements", async () => {
+    const page = await image(4, 4, BLUE).png().toBuffer();
+    const pagePath = "optional/glow.png";
+    const source = "assets/live.vfx.json";
+    const file = "reviews/glow.vfx-bake.json";
+    const live = encode({ formatVersion: 2, space: "spatial", layers: [] });
+    const camera = { position: [0, 0, 10], target: [0, 0, 0], orthographicHeight: 3.5 };
+    const layers = ["glow"];
+    const generation = {
+      slot: vfxBakeStore.slot(source, layers),
+      inputs: { [source]: sha256Hex(live) },
+      sequence: {
+        tool: "takten-vfx-bake/1",
+        color: "srgb",
+        alpha: "straight",
+        viewing: "fixed",
+        camera,
+        pivot: [2, 2],
+        recipe: {
+          file: source,
+          layers,
+          start: 0,
+          duration: 1,
+          fps: 1,
+          width: 4,
+          height: 4,
+          camera,
+        },
+        samples: [{ frame: "effect#0", time: 0 }],
+        trace: {},
+        liveInputs: [],
+        liveLayers: [],
+        bakeable: layers,
+        contributors: layers,
+        atlas: {
+          pages: { page: { id: "page", url: "glow.png", width: 4, height: 4 } },
+          entries: {
+            effect: {
+              kind: "sequence",
+              frames: { "0": { page: "page", x: 0, y: 0, width: 4, height: 4, trimmed: false } },
+            },
+          },
+        },
+        pages: { "glow.png": page.toString("base64") },
+      },
+    };
+    const frame = pagePath + "#xywh=0,0,4,4";
+    function cast(pitch = 0) {
+      const review = {
+        file,
+        source,
+        pitch,
+        height: camera.orthographicHeight,
+        sha256: sha256Hex(encode(generation)),
+      };
+      return encode({
+        formatVersion: 2,
+        space: "spatial",
+        layers: [layer("glow", { billboard: { frames: [frame], portableOnly: true, review } })],
+      });
+    }
+    const main = spatialGame("{}") + '\nexport const includedEffects=["shared.vfx.json"];';
+    const ctx = await newProject(
+      "vfx-baked",
+      [],
+      {
+        "cast.vfx.json": cast(),
+        "shared.vfx.json": cast(),
+        "live.vfx.json": live,
+        [pagePath]: page,
+        "unused.vfx.json": encode({
+          formatVersion: 2,
+          space: "spatial",
+          layers: [layer("spare", { billboard: "unused.png" })],
+        }),
+        "unused.png": page,
+      },
+      { subpackages: { optional: ["optional/**"] } },
+      {
+        "src/main.ts": main,
+        "src/authoring.ts": authoring,
+        "src/recipes.ts": recipes,
+        [file]: JSON.stringify(generation),
+      },
+    );
+    const project = ctx.project.current;
+    const docs = await ctx.build.generate();
+    const code = await hashCode(project, new Map(), docs.modules);
+    expect(await code.playedByCode(docs, "web")).toEqual([]);
+    const out = join(temp, "vfx-baked-out");
+    const portable = await ctx.build.run("wechat", out);
+    expect(portable.effectPages).toEqual([
+      {
+        asset: pagePath,
+        path: expect.stringMatching(/^subpackages\/optional\//),
+        subpackage: "optional",
+        owners: ["assets/cast.vfx.json#glow", "assets/shared.vfx.json#glow"],
+        bytes: page.length,
+        rgbaBytes: 64,
+        samplePixels: 16,
+      },
+    ]);
+    const packed = portable.files.filter((item) => item.asset);
+    expect(packed.map((item) => item.asset).sort()).toEqual([
+      "cast.vfx.json",
+      pagePath,
+      "shared.vfx.json",
+    ]);
+    const png = Bun.file(join(out, portable.effectPages![0]!.path));
+    expect(await png.bytes()).toEqual(new Uint8Array(page));
+    const runtime = await Bun.file(
+      join(out, packed.find((item) => item.asset === "cast.vfx.json")!.path),
+    ).json();
+    expect(runtime.layers[0].source.billboard).toEqual({
+      frames: [frame],
+      portableOnly: true,
+      worldSize: 3.5,
+    });
+    const path = join(project.assetsDir, "cast.vfx.json");
+    await Bun.write(path, cast(-0.4));
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /wechat.*cast.vfx.json#glow.*viewing angle/,
+    );
+    await Bun.write(path, cast());
+    await Bun.write(join(project.root, source), Buffer.concat([live, Buffer.from(" ")]));
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /wechat.*glow.*live.vfx.json.*stale bake/,
+    );
+    await Bun.write(join(project.root, source), live);
+    generation.sequence.bakeable = [];
+    await Bun.write(join(project.root, file), encode(generation));
+    await Bun.write(path, cast());
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(/wechat.*glow.*scene refraction/);
+    expect(await png.bytes()).toEqual(new Uint8Array(page));
+    await Bun.write(
+      join(project.root, "src/main.ts"),
+      spatialGame('{backend:"webgpu",particleCompute:true}'),
+    );
+    const strict = await ctx.build.run("web", join(temp, "vfx-baked-strict"));
+    expect(strict.files.flatMap((f) => (f.asset ? [f.asset] : []))).toEqual(["cast.vfx.json"]);
+    expect(strict.effectPages).toBeUndefined();
+  });
+
+  test("spatial profiles package only executable tiers and reject a missing portable alternative before publication", async () => {
+    const emitter = (count: number) =>
+      encode({
+        formatVersion: 1,
+        definitions: {
+          plume: { kind: "emitter", capacity: 8, lifetime: 1, bursts: [{ at: 0, count }] },
+        },
+      });
+    const program = { id: "plume", library: "heavy.vfxlib.json" };
+    const fallback = { id: "plume", library: "portable.vfxlib.json" };
+    const output = { size: 0.25, color: 0xffffff };
+    const cast = (options: object) =>
+      encode({
+        formatVersion: 2,
+        space: "spatial",
+        layers: [layer("plume", { execution: "compute", program, output, ...options })],
+      });
+    const ctx = await newProject(
+      "vfx-profiles",
+      [],
+      {
+        "cast.vfx.json": cast({ fallback, computeTiers: ["high"] }),
+        "heavy.vfxlib.json": emitter(6),
+        "portable.vfxlib.json": emitter(2),
+      },
+      {},
+      {
+        "src/authoring.ts": authoring,
+        "src/recipes.ts": recipes,
+        "src/main.ts": spatialGame("{}"),
+      },
+    );
+    const out = join(temp, "profiles");
+    const portable = await ctx.build.run("wechat", out);
+    expect(portable.files.flatMap((f) => (f.asset ? [f.asset] : [])).sort()).toEqual([
+      "cast.vfx.json",
+      "portable.vfxlib.json",
+    ]);
+    const packaged = await Bun.file(
+      join(out, portable.files.find((f) => f.asset === "cast.vfx.json")!.path),
+    ).json();
+    expect(packaged.layers[0].source).toMatchObject({ program: { id: fallback.id }, output });
+    expect(packaged.executable.variants[packaged.executable.portable.high].programs).toEqual([
+      ["plume", 0, fallback.library],
+    ]);
+    expect(JSON.stringify(packaged)).not.toContain("heavy.vfxlib.json");
+    expect(
+      portable.modules.filter((path) =>
+        /\/render-pixi\/src\/compute\/|\/program\/lower\.|\/tools\/(editor|media)\/|\/volume\//.test(
+          path,
+        ),
+      ),
+    ).toEqual([]);
+    const original = await Bun.file(join(out, "game.js")).bytes();
+    const path = join(ctx.project.current.assetsDir, "cast.vfx.json");
+    await Bun.write(path, cast({}));
+    await expect(ctx.build.run("wechat", out)).rejects.toThrow(
+      /cast.vfx.json.*layers\/0.*wechat.*plume.*WebGPU.*fallback/,
+    );
+    expect(await Bun.file(join(out, "game.js")).bytes()).toEqual(original);
+    await Bun.write(
+      join(ctx.project.current.root, "src/main.ts"),
+      spatialGame('{backend:"webgpu",particleCompute:true}'),
+    );
+    await Bun.write(path, cast({ fallback, computeTiers: ["high"] }));
+    const mixed = await ctx.build.run("web", join(temp, "profiles-web"));
+    expect(mixed.files.flatMap((f) => (f.asset ? [f.asset] : [])).sort()).toEqual([
+      "cast.vfx.json",
+      "heavy.vfxlib.json",
+      "portable.vfxlib.json",
+    ]);
+    const { executable } = await Bun.file(
+      join(mixed.outDir, mixed.files.find((f) => f.asset === "cast.vfx.json")!.path),
+    ).json();
+    expect(executable.variants[executable.compute.high].programs).toEqual([
+      ["plume", 0, program.library],
+    ]);
+    expect(executable.variants[executable.compute.low].programs).toEqual([
+      ["plume", 0, fallback.library],
+    ]);
+    expect(mixed.modules.some((path) => path.includes("/render-pixi/src/compute/"))).toBeTrue();
+  });
 
   test("a project validates named and file recipes, including children, before expanding a ring", async () => {
     const dust = layer("dust", { recipe: "dust" });
@@ -3807,6 +4059,22 @@ export const configure = options => Effect.gen(function*() {
 
   test("the startup package follows a named texture and file children, and a planar release omits the unused 3D effect", async () => {
     const texture = await image(4, 4, BLUE).png().toBuffer();
+    const material = (curve: string) => ({
+      kind: "material",
+      nodes: {
+        age: { op: "attribute", attribute: "age", layout: { x: 1, y: 0 } },
+        scratch: { op: "curve", curve: "unused.curve.json", at: { node: "age", port: "value" } },
+        ramp: { op: "curve", curve, at: { node: "age", port: "value" } },
+      },
+      output: { node: "ramp", port: "value" },
+    });
+    const sparks = {
+      ...layer("fire", {
+        program: { library: "fire.vfxlib.json", id: "sparks" },
+        output: { size: 8, color: 0xffcc00, opacity: 0.5 },
+      }),
+      material: { library: "heat.vfxlib.json", id: "glow" },
+    };
     const ctx = await newProject(
       "vfx-closure",
       [],
@@ -3815,6 +4083,36 @@ export const configure = options => Effect.gen(function*() {
         "optional/star.png": texture,
         "optional/tail.gradient.json": encode([{ t: 0, color: "#ffffff" }]),
         "fade.curve.json": encode([{ t: 0, v: 1 }]),
+        "heat.curve.json": encode([{ t: 0, v: 0.75 }]),
+        "unused.curve.json": encode([{ t: 0, v: 0.25 }]),
+        "heat.vfxlib.json": encode({
+          formatVersion: 1,
+          definitions: { glow: material("heat.curve.json"), idle: material("unused.curve.json") },
+        }),
+        "fire.vfxlib.json": encode({
+          formatVersion: 1,
+          definitions: {
+            sparks: {
+              kind: "emitter",
+              capacity: 4,
+              lifetime: 1,
+              bursts: [{ at: 0, count: 1 }],
+              render: [
+                {
+                  id: "disabled",
+                  enabled: false,
+                  write: "unused",
+                  graph: { library: "heat.vfxlib.json", id: "idle" },
+                },
+                {
+                  id: "glow",
+                  write: "intensity",
+                  graph: { library: "heat.vfxlib.json", id: "glow" },
+                },
+              ],
+            },
+          },
+        }),
         "chips.particle.json": encode({
           ...puff,
           textures: ["dust.png"],
@@ -3826,14 +4124,27 @@ export const configure = options => Effect.gen(function*() {
           ...puff,
           onDeath: { count: 1, effect: "tail.particle.json" },
         }),
-        "land.vfx.json": encode(
-          planar([
+        "land.vfx.json": encode({
+          ...planar([
             layer("dust", { recipe: "dust" }),
             layer("chips", { particle: "chips.particle.json" }),
+            sparks,
           ]),
-        ),
+          parameters: { power: { type: "number", default: 1, max: 4 } },
+          uniforms: { gain: { id: "gain", overrides: { strength: { input: "power" } } } },
+          definitions: {
+            gain: {
+              kind: "material",
+              inputs: { strength: { type: "number", default: 1, max: 2 } },
+              nodes: { value: { op: "input", input: "strength" } },
+              output: { node: "value", port: "value" },
+            },
+          },
+        }),
         "late.vfx.json": encode(planar([layer("late", { particle: "late.particle.json" })])),
-        "bonus.vfx.json": encode(planar([layer("bonus", { recipe: "rare" })])),
+        "bonus.vfx.json": encode(
+          planar([layer("bonus", { recipe: "rare" }), { ...sparks, id: "bonusFire" }]),
+        ),
         "unused.vfx.json": encode(planar([layer("unused", { particle: "unused.particle.json" })])),
         "unused.particle.json": encode({
           ...puff,
@@ -3842,7 +4153,7 @@ export const configure = options => Effect.gen(function*() {
         }),
         "unused.gradient.json": encode([{ t: 0, color: "#ffaa00" }]),
         "bloom.vfx.json": encode({
-          formatVersion: 1,
+          formatVersion: 2,
           space: "spatial",
           layers: [layer("petal", { model: "petal.glb", slot: "shell", texture: "petal.png" })],
         }),
@@ -3854,7 +4165,14 @@ export const configure = options => Effect.gen(function*() {
     );
     const docs = await ctx.build.generate();
     expect(docs.effects.get("land.vfx.json")?.dependencies).toEqual(
-      new Set(["dust.png", "chips.particle.json", "fade.curve.json"]),
+      new Set([
+        "dust.png",
+        "chips.particle.json",
+        "fade.curve.json",
+        "fire.vfxlib.json",
+        "heat.vfxlib.json",
+        "heat.curve.json",
+      ]),
     );
     const code = await hashCode(ctx.project.current, new Map(), docs.modules);
     expect(await code.playedByCode(docs, "web")).toEqual([{ kind: "vfx", path: "land.vfx.json" }]);
@@ -3873,12 +4191,88 @@ export const configure = options => Effect.gen(function*() {
     expect(JSON.parse(candidate.documents.compiled!.get(curve)!)).toEqual([{ t: 0, v: 1 }]);
     const out = join(temp, "vfx-release");
     const built = await ctx.build.run("wechat", out);
+    const script = await Bun.file(join(out, "game.js")).text();
+    expect(
+      script.match(
+        /expanded graph exceeds|recursive or excessive stack reference|expected an emitter stack|expanded shader exceeds|recursive or excessive shader reference|read before initialization of|expression limit exceeded/g,
+      ),
+    ).toBeNull();
     const assets = built.files.filter(({ asset }) => asset);
+    const shipped = new Map<string, string>();
+    for (const { asset, path } of assets) {
+      if (asset?.endsWith(".json")) shipped.set(asset, await Bun.file(join(out, path)).text());
+    }
+    expect(shipped.has("heat.vfxlib.json")).toBeFalse();
+    expect(shipped.get("fire.vfxlib.json")).not.toMatch(
+      /"definitions"|"nodes"|unused.curve.json|disabled/,
+    );
+    expect(JSON.parse(shipped.get("fire.vfxlib.json")!).programs).toHaveLength(1);
+    const spark = (files?: ReadonlyMap<string, string>) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const platform = {
+              fetchText: (file: string) =>
+                Effect.succeed((files ?? candidate.documents.effectFiles).get(file)!),
+              fetchBytes: () => Effect.succeed(new Uint8Array(texture)),
+              texturePath: (path: string) => path,
+            };
+            const app = yield* buildApp(
+              createApp()
+                .use(assetsPlugin)
+                .use(transformPlugin)
+                .use(headlessRender({ platform }))
+                .use(
+                  particlesPlugin({
+                    platform,
+                    effects: { dust: { ...puff, textures: ["dust.png"] } },
+                  }),
+                )
+                .use(visualEffectsPlugin({ platform })),
+            );
+            const file = "land.vfx.json";
+            const fx = app.get(VisualEffects);
+            const assets = app.get(Assets);
+            let handle: number;
+            if (files) {
+              handle = assets.asset("vfx", file);
+              yield* assets.whenLoaded([handle]);
+            } else {
+              const doc = readVfx(JSON.parse(candidate.documents.effectFiles.get(file)!), file);
+              handle = yield* fx.prepare(
+                { ...doc, layers: doc.layers.filter((layer) => layer.id === "fire") },
+                file,
+              );
+            }
+            const instance = fx.start(handle, { seed: 1, parameters: { power: 1.5 } });
+            expect(instance.sample.uniforms.gain).toBe(1.5);
+            expect(() => instance.setParameters({ power: 3 })).toThrow(/power.*gain.*strength/);
+            instance.cancel();
+            const play = fx.preview(handle, { seed: 1 });
+            play.sample(0);
+            app.frame(0);
+            const view = app.get(Particles).views.find((view) => "program" in view);
+            if (!view || !("program" in view)) throw new Error("missing spark output");
+            const { color, size, rows, opacity } = view.program;
+            return {
+              color,
+              size,
+              intensity: rows.value("intensity", 0),
+              opacity: typeof opacity === "string" ? rows.value(opacity, 0) : opacity,
+            };
+          }),
+        ),
+      );
+    const preview = await spark();
+    expect(preview).toEqual({ color: 0xffcc00, size: 8, intensity: 0.75, opacity: 0.375 });
+    expect(await spark(shipped)).toEqual(preview);
     expect(assets.map(({ asset }) => asset).sort()).toEqual([
       "bonus.vfx.json",
       "chips.particle.json",
       "dust.png",
       "fade.curve.json",
+      "fire.vfxlib.json",
+      "heat.curve.json",
       "land.vfx.json",
       "late.particle.json",
       "late.vfx.json",
@@ -3890,7 +4284,7 @@ export const configure = options => Effect.gen(function*() {
       "subpackages/optional/",
     );
     expect(built.modules.join("\n")).not.toMatch(
-      /\/three\/|\/vfx\/spatial\.|\/tools\/editor\/|gltf-validator|@gltf-transform/,
+      /\/three\/|\/vfx\/(spatial|graphs)\.|\/render-pixi\/src\/compute\/|\/program\/(lower|compile)\.|\/volume\/|\/tools\/(editor|media)\/|gltf-validator|@gltf-transform/,
     );
     const original = await Bun.file(join(out, "game.js")).bytes();
     const entry = join(ctx.project.current.root, "src/main.ts");
@@ -3957,7 +4351,7 @@ export const configure = options => Effect.gen(function*() {
         "body.vfx.json": encode(planar([layer("body", { particle: "body.particle.json" })])),
         "body.particle.json": encode({ ...puff, onDeath: { count: 1, effect: "rare" } }),
         "fallback.vfx.json": encode({
-          formatVersion: 1,
+          formatVersion: 2,
           space: "spatial",
           layers: [layer("halo", { billboard: "dust.png" })],
         }),
@@ -4013,7 +4407,7 @@ export const configure = options => Effect.gen(function*() {
     );
     const composition = (slot: string) =>
       encode({
-        formatVersion: 1,
+        formatVersion: 2,
         space: "spatial",
         layers: [layer("armor", { model: "plate.glb", slot })],
       });

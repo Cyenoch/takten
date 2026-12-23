@@ -169,7 +169,23 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
       animation: Schema.optionalKey(Schema.Literal(true)),
       includedEffects: Schema.optionalKey(Schema.Array(Schema.String)),
       visualEffects: Schema.optionalKey(
-        Schema.Struct({ files: Schema.Boolean, spatial: Schema.Boolean }),
+        Schema.Struct({
+          files: Schema.Boolean,
+          spatial: Schema.Boolean,
+          programs: Schema.optionalKey(Schema.Literal(true)),
+          sources: Schema.optionalKey(
+            Schema.Record(
+              Schema.String,
+              Schema.Struct({
+                kind: Schema.String,
+                space: Schema.optionalKey(Schema.String),
+                access: Schema.optionalKey(Schema.String),
+              }),
+            ),
+          ),
+          particleCompute: Schema.optionalKey(Schema.Literal(true)),
+          webgl2Fallback: Schema.optionalKey(Schema.Literal(true)),
+        }),
       ),
       particles: Schema.optionalKey(
         Schema.Struct({
@@ -324,6 +340,7 @@ import { seen } from "@project/${SEEN_MODULE}";
 import { runtimeDefaults } from ${JSON.stringify(defaults)};
 import * as game from ${JSON.stringify(project.entry)};
 export { configuredParticles } from "@takten/particles";
+export { configuredVfxSources } from "@takten/animation/vfx";
 import { resolveSceneLaunch, sceneCatalog, sceneSource, sceneAssets } from "@takten/scene/runtime";
 const definitions = game.scenes ?? [];
 const files = ${JSON.stringify(layouts)};

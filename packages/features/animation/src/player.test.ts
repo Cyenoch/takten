@@ -601,7 +601,9 @@ describe("events", () => {
     await runTest(assets.whenLoaded());
     /** Each burst: how many particles, and where one is and moves to. */
     const shown = () =>
-      app.get(Particles).views.map(({ count, base, columns }) => {
+      app.get(Particles).views.map((view) => {
+        if (!("columns" in view)) throw new Error("Expected a dust burst");
+        const { count, base, columns } = view;
         const at = [columns.x, columns.y, columns.vx, columns.vy];
         return [count, ...at.map((column) => Math.round(column[base] as number))];
       });

@@ -1,6 +1,7 @@
 import { defineEvent, type World } from "@takten/ecs";
 
 import type { ParticlePriority } from "./budget";
+import type { ParticleMaterial } from "./material";
 
 /** Emit with `emitEffect`. Shown by the particles plugin through `app.onceEvent`. */
 export const PlayEffect = defineEvent(
@@ -67,6 +68,8 @@ export interface ParticleLift {
 }
 
 export interface BurstOptions extends EffectPlacement {
+  readonly material?: ParticleMaterial;
+  readonly trailMaterial?: ParticleMaterial;
   /** Overrides authored lift fields. Speed and gravity are required if the effect supplies no lift. */
   readonly lift?: Partial<ParticleLift>;
   /** Default real time. Scaled bursts follow the app's simulation clock. */

@@ -92,10 +92,11 @@ export function provideParticles(
         const built = make(app, assets);
         yield* Effect.addFinalizer(() => Effect.sync(() => built.release()));
         const runPromise = yield* FiberSet.makeRuntimePromise();
-        return {
-          ...built.api,
-          replaceEffect: (path, def) => runPromise(built.replaceEffect(path, def)),
-        };
+        // Preserve live service getters until the scoped renderer is available.
+        return Object.assign(built.api, {
+          replaceEffect: (path: string, def: ParticleEffectDef) =>
+            runPromise(built.replaceEffect(path, def)),
+        });
       }),
     ),
   });

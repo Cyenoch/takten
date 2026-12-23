@@ -1,5 +1,5 @@
 import type { AnimationEventDef } from "@takten/animation";
-import { animationKinds, vfxKind } from "@takten/animation/authoring";
+import { animationKinds, vfxKind, vfxLibraryKind } from "@takten/animation/authoring";
 import {
   compileAnimations,
   skinSetConflicts,
@@ -110,6 +110,7 @@ async function checkData(
       if (
         kind.suffix === ".motion3d.json" ||
         kind.suffix === vfxKind.suffix ||
+        kind.suffix === vfxLibraryKind.suffix ||
         kind.suffix === particleKind.suffix
       ) {
         parsed.set(folder + path, data);
@@ -196,7 +197,11 @@ export async function compileDocuments(
   const schema = { registry, events };
   // Clips need no kind in the project to be compiled, only to be edited.
   const builtins = [...animationKinds(schema)];
-  if (assets.paths.some((path) => path.endsWith(vfxKind.suffix))) {
+  if (
+    assets.paths.some(
+      (path) => path.endsWith(vfxKind.suffix) || path.endsWith(vfxLibraryKind.suffix),
+    )
+  ) {
     builtins.push(particleKindFor(particleEffects), curveKind, gradientKind);
   }
   const others = builtins.filter(({ suffix }) => !dataKinds.some((kind) => kind.suffix === suffix));

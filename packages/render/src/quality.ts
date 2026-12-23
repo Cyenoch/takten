@@ -1,6 +1,40 @@
 /** Decides light buffer size, shadow filtering, bloom size and which post effects run. */
 export type QualityTier = "low" | "medium" | "high";
 
+/** Per renderer, except for rolling history which is allocated once per controlled play. */
+export const effectLimits = {
+  low: {
+    drawables: 32,
+    triangles: 16_384,
+    lights: 2,
+    trailPoints: 16_384,
+    scenePasses: 2,
+    programBytes: 8 * 1024 * 1024,
+    workPerTick: 262_144,
+    history: { seconds: 2, bytes: 256 * 1024, samples: 256 },
+  },
+  medium: {
+    drawables: 64,
+    triangles: 65_536,
+    lights: 4,
+    trailPoints: 65_536,
+    scenePasses: 4,
+    programBytes: 24 * 1024 * 1024,
+    workPerTick: 1_048_576,
+    history: { seconds: 4, bytes: 512 * 1024, samples: 512 },
+  },
+  high: {
+    drawables: 128,
+    triangles: 262_144,
+    lights: 8,
+    trailPoints: 262_144,
+    scenePasses: 8,
+    programBytes: 64 * 1024 * 1024,
+    workPerTick: 4_194_304,
+    history: { seconds: 8, bytes: 1024 * 1024, samples: 1024 },
+  },
+} as const;
+
 /** Same order as the `minQuality` fields of the post effects. */
 export const Quality = { Low: 0, Medium: 1, High: 2 } as const;
 

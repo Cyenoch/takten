@@ -7,6 +7,7 @@ import {
   AssetsServiceKey,
   BuildServiceKey,
   bundleCode,
+  captureBuildInputs,
   compileProjectMigrations,
   devRenderer,
   editorAuthoringSource,
@@ -84,6 +85,7 @@ import { mountSourceRoutes } from "./sources";
 import { workerCode as buildWfcWorkerCode } from "./plugins/wfc/bundle";
 import { SaveReceiptRegistry } from "./saveReceipts";
 import { captureEditorPlay, playSelection } from "./playSnapshot";
+import { runVfxBake, vfxBakeRequest } from "./vfxBake";
 import { editorStyles } from "./styles";
 import { transformTsxWithJsxDebugSource } from "./uiRoutes";
 
@@ -1541,6 +1543,48 @@ export const mountEditorPage = ({
     );
 
     const authOnly = (request: Request): Response | null => refuseBearerRequest(request, auth);
+
+    yield* server.route(
+      "/api/content/vfx-bake",
+      async (request) => {
+        const refused = refusePostRequest(request, auth);
+        if (refused) return refused;
+        const parsed = await decodeStrictJsonBody(request, vfxBakeRequest);
+        if (Result.isFailure(parsed)) return parsed.failure;
+        const { root } = session.project;
+        const { documents } = session;
+        const input = parsed.success;
+        const result = await runPromise(
+          Effect.result(
+            runVfxBake(root, input, {
+              source: "session",
+              snapshot: captureBuildInputs(
+                root,
+                Effect.tryPromise({
+                  try: () => documents.snapshot(input.expectedRevision),
+                  catch: (cause) => cause,
+                }),
+              ),
+              verify: (revision) =>
+                Effect.tryPromise({
+                  try: () => documents.list(revision),
+                  catch: (cause) => cause,
+                }),
+              publish: (publication) =>
+                Effect.tryPromise({
+                  try: (signal) => documents.publishBake(publication, signal),
+                  catch: (cause) => cause,
+                }),
+            }),
+          ),
+          { signal: request.signal },
+        );
+        if (Result.isFailure(result))
+          return new Response(String(result.failure), { status: 409, headers: NO_STORE });
+        return Response.json(result.success, { headers: NO_STORE });
+      },
+      owner,
+    );
 
     yield* server.route(
       "/api/content/play",

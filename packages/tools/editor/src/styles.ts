@@ -98,6 +98,9 @@ export function editorStyles(host?: { src: string; reset: string }): {
       const rules = files.flatMap((file) => file.rules);
       return (
         (await Bun.file(host?.reset ?? RESET).text()) +
+        (used.has(join(SRC, "plugins/particles/vfxGraph.tsx"))
+          ? await Bun.file(import.meta.resolveSync("@xyflow/react/style.css")).text()
+          : "") +
         stylex.processStylexRules(rules, { useLayers: false })
       );
     },

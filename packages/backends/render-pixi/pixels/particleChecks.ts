@@ -1,12 +1,20 @@
 import { Camera2D } from "@takten/camera";
+import type { PublishedAssets } from "@takten/build/runtime";
 import {
   ParticleEmitter,
   Particles,
+  particleMaterial,
   particlesPlugin,
   type ParticleEffectDef,
 } from "@takten/particles";
 import { AmbientLight2D } from "@takten/light2d";
-import { RenderTarget2D, targetTexture } from "@takten/render";
+import {
+  Material,
+  RenderTarget2D,
+  setUniforms,
+  targetTexture,
+  type ShaderDef,
+} from "@takten/render";
 import { addTransform } from "@takten/transform";
 import { Effect } from "effect";
 
@@ -15,6 +23,12 @@ import { check, close, median, shots } from "./report";
 import { makeApp, type Scene } from "./scene";
 
 const PLUGINS = { plugins: [particlesPlugin(), pixiParticles()] };
+
+declare const TEST_SHARED_PLANAR: ShaderDef<{
+  intensity: "float";
+  progress: "float";
+  flow: "float";
+}>;
 
 function emitter(s: Scene, def: ParticleEffectDef, x: number, y: number, more: object = {}) {
   const e = s.world.spawn();
@@ -190,9 +204,11 @@ async function particleViews() {
           planar.views.length === 2 &&
           main?.camera === s.camera &&
           main.particlesInView === 3 &&
+          (main.estimatedParticleCoveragePx ?? 0) > 0 &&
           main.particlesOutsideView === 0 &&
           detail?.camera === inset &&
           detail.particlesInView === 2 &&
+          (detail.estimatedParticleCoveragePx ?? 0) > 0 &&
           detail.particlesOutsideView === 1 &&
           // The inset background is a separate full-frame submission.
           stats.draws === main.draws + detail.draws + 1 &&
@@ -340,7 +356,238 @@ async function additive(ownLight: boolean) {
   s.dispose();
 }
 
+async function particleMaterials() {
+  const published: PublishedAssets = await (await fetch("/published.json")).json();
+  const s = await makeApp(320, 160, { ...PLUGINS, published });
+  const { app, assets, render, world } = s;
+  try {
+    render.setQuality("high");
+    const particles = app.get(Particles);
+    const halves = assets.texture("halves.png");
+    const white = assets.texture("white.png");
+    const binding = (map: number, intensity: number, progress: number | "progress") =>
+      particleMaterial(assets, TEST_SHARED_PLANAR, {
+        map,
+        uniforms: { intensity, progress, flow: 0 },
+      });
+    const bright = binding(halves, 1, "progress");
+    const dim = binding(halves, 0.5, "progress");
+    const other = binding(white, 1, 0);
+    const square = {
+      max: 1,
+      lifetime: 1,
+      loop: false,
+      bursts: [{ at: 0, count: 1 }],
+      speed: 0,
+      scale: 32,
+    };
+    const effect = particles.effects.inline(square);
+    const left = particles.control(effect, [
+      { x: 36, y: 40, material: bright },
+      { x: 86, y: 40, material: dim },
+    ]);
+    const middle = particles.control(effect, [{ x: 132, y: 40, material: other, tint: 0x0000ff }]);
+    const right = particles.control(effect, [{ x: 150, y: 40, material: bright }]);
+    left.sample(0.5);
+    middle.sample(0);
+    right.sample(0);
+    await Effect.runPromise(assets.whenLoaded());
+    const inspect = () => {
+      render.requestFrameDiagnostic();
+      s.frame();
+      return render.consumeFrameDiagnostic()!.planar!.views[0]!;
+    };
+    const first = inspect();
+    const image = await s.pixels();
+    const colors = [28, 44, 78, 94, 125, 142, 158].map((x) => image.at(x, 40));
+    check(
+      "adjacent instances share one draw and split at each atlas map change",
+      first.draws === 3 &&
+        first.particlesInView === 4 &&
+        close(colors, [
+          [128, 0, 0],
+          [0, 128, 0],
+          [64, 0, 0],
+          [0, 64, 0],
+          [0, 0, 255],
+          [255, 0, 0],
+          [0, 255, 0],
+        ]),
+      { first, colors },
+    );
+    middle.sample(0, false);
+    const joined = inspect();
+    middle.sample(0);
+    const split = inspect();
+    check(
+      "restoring the middle sampler retains this frame's overlap order",
+      joined.draws === 1 &&
+        split.draws === 3 &&
+        close([(await s.pixels()).at(142, 40)], [[255, 0, 0]]),
+      { joined, split },
+    );
+    const sprite = s.sprite("white.png", 200, 40, 32, 32, 0, { zIndex: 1 });
+    world.add(sprite, Material, { shader: bright.shader, map: halves });
+    setUniforms(world, sprite, Material, TEST_SHARED_PLANAR, {
+      intensity: 1,
+      progress: 0,
+      flow: 0,
+    });
+    const source = emitter(s, square, 272, 40);
+    world.add(source, Material, { shader: bright.shader, map: halves });
+    setUniforms(world, source, Material, TEST_SHARED_PLANAR, {
+      intensity: 0.75,
+      progress: 0,
+      flow: 0,
+    });
+    const behind = particles.control(effect, [{ x: 182, y: 40, zIndex: 0, material: other }]);
+    const above = particles.control(effect, [
+      { x: 218, y: 40, zIndex: 2, material: other, tint: 0x0000ff },
+    ]);
+    const tail = particles.control(
+      particles.effects.inline({
+        ...square,
+        lifetime: 0.6,
+        speed: 120,
+        scale: 6,
+        trail: { seconds: 1, width: 16 },
+      }),
+      [{ x: 20, y: 110, trailMaterial: binding(halves, 1, 0) }],
+    );
+    behind.sample(0);
+    above.sample(0);
+    tail.sample(0.75);
+    await Effect.runPromise(assets.whenLoaded());
+    inspect();
+    const picture = await s.pixels();
+    shots["particles-material"] = picture.png;
+    const emitted = [264, 280].map((x) => picture.at(x, 40));
+    check(
+      "an entity emitter uses its Material and independent uniforms",
+      close(emitted, [
+        [191, 0, 0],
+        [0, 191, 0],
+      ]),
+      emitted,
+    );
+    const overlap = [175, 191, 208].map((x) => picture.at(x, 40));
+    const strip = [48, 56, 64, 72].map((x) => picture.at(x, 110));
+    check(
+      "one material drives a sprite, particle quads and a detached distance-mapped ribbon",
+      close(overlap, [
+        [255, 255, 255],
+        [255, 0, 0],
+        [0, 0, 255],
+      ]) &&
+        strip.every(([r, g]) => Math.max(r!, g!) > 15) &&
+        strip.some(([r, g]) => r! > g!) &&
+        strip.some(([r, g]) => g! > r!),
+      { overlap, strip },
+    );
+    for (const play of [left, middle, right, behind, above, tail]) play.cancel();
+    world.destroyImmediate(sprite);
+    particles.clear(source);
+    world.destroyImmediate(source);
+    const clock = particleMaterial(
+      assets,
+      {
+        name: "playback-clock",
+        uniforms: {},
+        fragment: "vec4 effect(vec2 uv) { return vec4(uTime, 0.0, 0.0, 1.0); }",
+        wgsl: "fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(uTime, 0.0, 0.0, 1.0); }",
+      },
+      { uniforms: {} },
+    );
+    const early = particles.control(effect, [{ x: 40, y: 40, material: clock }]);
+    const late = particles.control(effect, [{ x: 80, y: 40, material: clock }]);
+    early.sample(0.25);
+    late.sample(0.75);
+    await Effect.runPromise(assets.whenLoaded());
+    const together = inspect();
+    const times = async () => {
+      const { at } = await s.pixels();
+      return [at(40, 40), at(80, 40)];
+    };
+    const advanced = await times();
+    late.sample(0.5);
+    inspect();
+    const rewound = await times();
+    check(
+      "held and rewound material clocks share a single draw",
+      together.draws === 1 &&
+        close(advanced, [
+          [64, 0, 0],
+          [191, 0, 0],
+        ]) &&
+        close(rewound, [
+          [64, 0, 0],
+          [128, 0, 0],
+        ]),
+      { together, advanced, rewound },
+    );
+    early.cancel();
+    late.cancel();
+    const scene = targetTexture(assets, "earlier-particle-layer");
+    const camera = world.spawn();
+    addTransform(world, camera, { x: 300, y: 300 });
+    world.add(camera, Camera2D, { order: -1, layerMask: 1 << 2, clearColor: 0x0080ff });
+    world.add(camera, RenderTarget2D, { texture: scene, width: 32, height: 32 });
+    const layered = particles.control(effect, [
+      { x: 80, y: 80, tint: 0x00ff00 },
+      { x: 96, y: 80, material: binding(scene, 1, 0) },
+      { x: 112, y: 80, tint: 0xff0000 },
+    ]);
+    layered.sample(0);
+    await Effect.runPromise(assets.whenLoaded());
+    inspect();
+    const mixed = await s.pixels();
+    const sampled = [72, 88, 104, 120].map((x) => mixed.at(x, 80));
+    check(
+      "a completed scene sampler separates two plain runs at their authored positions",
+      close(sampled, [
+        [0, 255, 0],
+        [0, 128, 255],
+        [255, 0, 0],
+        [255, 0, 0],
+      ]),
+      sampled,
+    );
+    world.set(camera, Camera2D, { layerMask: 1 });
+    let feedback = "";
+    try {
+      s.frame();
+    } catch (error) {
+      feedback = String(error);
+    }
+    check(
+      "a planar material cannot read the target being drawn",
+      /target cycle.*energy.*planar material.*map.*itself/.test(feedback),
+      feedback,
+    );
+    layered.cancel();
+    world.destroyImmediate(camera);
+    const cloud = particles.effects.inline({
+      ...square,
+      scale: 3,
+      max: 100,
+      bursts: [{ at: 0, count: 100 }],
+    });
+    for (let i = 0; i < 20; i++) {
+      particles.burst(cloud, { x: 15 + i * 15, y: 80, material: i % 2 ? bright : dim });
+    }
+    const many = inspect();
+    check(
+      "2,000 compatible shaded particles submit one instanced draw on high",
+      many.particlesInView === 2000 && many.draws === 1 && many.vertices === 4 * 2000,
+      many,
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 export const PARTICLE_SUITES: Record<string, () => Promise<unknown>> = {
+  "particles-material": particleMaterials,
   "particles-batch": manyEmitters,
   "particles-controlled": controlledCopies,
   "particles-views": particleViews,

@@ -231,6 +231,7 @@ export function editorAuthoringSource(
     `export const animationEvents = ${hasAuthoringFile ? "__authoring.animationEvents ?? " : ""}[];`,
     'import { bindParticleRecipes } from "@takten/particles/authoring";',
     `export const particleEffects = ${hasAuthoringFile ? "__authoring.particleEffects" : "undefined"};`,
+    `export const vfxSubjects = ${hasAuthoringFile ? "__authoring.vfxSubjects" : "undefined"};`,
     `const authored = bindParticleRecipes(${hasAuthoringFile ? "__authoring.dataKinds ?? " : ""}[], particleEffects);`,
     `export const dataKinds = ${models ? "modelDataKinds(authored, { registry, events: animationEvents })" : "authored"};`,
     ...(hasCollisionTools(project) ? ["dataKinds.push(collisionKind);"] : []),

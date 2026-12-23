@@ -358,9 +358,35 @@ test.each([
       "src/main.ts": main(mode, solver, effects),
       ...(effects && {
         "assets/impact.vfx.json": JSON.stringify({
-          formatVersion: 1,
+          formatVersion: 2,
           space: spatial ? "spatial" : "planar",
+          ...(!spatial && {
+            definitions: {
+              spark: {
+                kind: "emitter",
+                capacity: 1,
+                lifetime: 1,
+                bursts: [{ at: 0, count: 1 }],
+                spawn: [{ id: "tint", write: "intensity", graph: { id: "gain" } }],
+              },
+              gain: {
+                kind: "behavior",
+                nodes: { bright: { op: "constant", value: 0.75 } },
+                output: { node: "bright", port: "value" },
+              },
+            },
+          }),
           layers: [
+            ...(spatial
+              ? []
+              : [
+                  {
+                    id: "spark",
+                    start: 0,
+                    duration: 1,
+                    source: { program: { id: "spark" }, output: { size: 2, color: 0xffffff } },
+                  },
+                ]),
             {
               id: "glow",
               start: 0,

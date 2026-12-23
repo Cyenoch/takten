@@ -3,7 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { formatProblem, ProblemError, type Problem } from "@takten/tools-host";
 
 export const isEffectAsset = (file: string) =>
-  /\.(?:vfx|particle|curve|gradient)\.json$/.test(file);
+  /\.(?:vfx|vfxlib|particle|curve|gradient)\.json$/.test(file);
 
 export const isAnimationAsset = (file: string) =>
   isEffectAsset(file) || /\.(?:(?:clip|machine|skin|skinset)\.json|voxel|glb)$/i.test(file);

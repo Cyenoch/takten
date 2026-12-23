@@ -24,7 +24,14 @@ import { flightSeconds, heightAt } from "./lift";
 import { whyMissing } from "./missing";
 import type { BurstOptions, ParticleLift } from "./playEffect";
 import { ParticleTrails } from "./trails";
-import { createView, IDENTITY, rememberHeadings, sizeOf, type ParticleView } from "./view";
+import {
+  createView,
+  IDENTITY,
+  rememberHeadings,
+  sizeOf,
+  type EffectView,
+  type ParticleView,
+} from "./view";
 
 export interface ParticleEffects extends DataAssets<ParticleEffectDef, ParticleEffect> {
   /**
@@ -100,7 +107,7 @@ interface PlaybackOptions {
 }
 
 export interface PlaybackBatch extends EmissionBatch {
-  readonly copies: readonly ReturnType<Playback["stationary"]>[];
+  readonly copies: readonly ReturnType<Playback["batchCopy"]>[];
 }
 
 function deathChild(shared: Presentation, source: string | ParticleEffectDef, depth: number) {
@@ -136,7 +143,7 @@ export function controlledChildren(shared: Presentation, root: ParticleEffect): 
 
 /** One effect being played, with the effects that start where its particles end. */
 export class Playback {
-  readonly view: ParticleView;
+  readonly view: EffectView;
   restart = 0;
   private readonly state: EmitterState = { count: 0, time: 0, carry: 0, clock: 0 };
   private readonly kernel: ParticleKernel;
@@ -166,8 +173,10 @@ export class Playback {
     const columns = createColumns(effect.max, effect.faceVelocity || effect.velocityStretch > 0);
     this.view = createView(effect, columns);
     this.view.sizeScale = tuning?.sizeScale ?? 1;
+    this.view.material = tuning?.material;
+    this.view.trailMaterial = tuning?.trailMaterial;
     if (lift) this.view.lift = lift;
-    if (effect.trail) this.view.trails = new ParticleTrails(effect.trail);
+    if (effect.trail) this.view.trails = new ParticleTrails(effect.trail, shared.budget, priority);
     const next = createRng(seed);
     const random = { nextU32: () => Math.floor(next() * 4294967296) };
     const { budget, walls } = shared;
@@ -207,6 +216,13 @@ export class Playback {
   appendViews(out: ParticleView[]): void {
     out.push(this.view);
     this.second?.playback.appendViews(out);
+  }
+
+  get trailPoints(): number {
+    return (this.view.trails?.points ?? 0) + (this.second?.playback.trailPoints ?? 0);
+  }
+  get omittedTrails(): number {
+    return (this.view.trails?.omitted ?? 0) + (this.second?.playback.omittedTrails ?? 0);
   }
 
   get particles(): number {
@@ -281,13 +297,26 @@ export class Playback {
     // The frame began with the previous generation's particles in the budget.
     for (let old: Playback | undefined = other; old; old = old.second?.playback) {
       this.shared.budget.release(old.view.count);
+      this.shared.budget.trailPoints -= old.view.trails?.points ?? 0;
     }
     this.seekToSeconds(other.played, matrix, amount);
   }
 
-  stationary(at: Readonly<Mat2d>) {
+  batchCopy(at: Readonly<Mat2d>, moving: boolean) {
     Object.assign(this.at, at);
-    return { playback: this, at: this.at, kernel: this.kernel, onDeath: this.second?.onDeath };
+    return {
+      playback: this,
+      at: this.at,
+      previous: moving ? { ...at } : this.at,
+      kernel: this.kernel,
+      onDeath: this.second?.onDeath,
+    };
+  }
+
+  private draining = false;
+  stop(): void {
+    this.draining = true;
+    this.second?.playback.stop();
   }
 
   /** `matrix` is where the emitter is now, or undefined when it is gone. */
@@ -298,7 +327,7 @@ export class Playback {
     batch?: PlaybackBatch,
   ): void {
     const { effect, kernel, at } = this;
-    const onDeath = this.deathSink();
+    const onDeath = this.draining ? undefined : this.deathSink();
     this.played += dt;
     if (matrix && !this.started) {
       this.started = true;
@@ -330,6 +359,7 @@ export class Playback {
   private finishTick(dt: number, to: Readonly<Mat2d>): void {
     const { view, effect } = this;
     view.count = this.state.count;
+    view.clock = this.state.clock;
     // Local particles follow the emitter every frame, also when they move in steps themselves.
     if (effect.local) Object.assign(this.drawnMatrix, to);
     view.matrix = effect.local ? this.drawnMatrix : IDENTITY;
@@ -340,7 +370,7 @@ export class Playback {
   }
 
   /** Copies how it is drawn to the effects after it. */
-  draw(source: Omit<Partial<ParticleView>, "matrix" | "scale" | "count" | "trails">): void {
+  draw(source: Omit<Partial<EffectView>, "matrix" | "scale" | "count" | "trails">): void {
     Object.assign(this.view, source);
     this.second?.playback.draw(source);
   }
@@ -421,6 +451,12 @@ export function createEmitters(
   };
 
   return {
+    get trailPoints(): number {
+      let points = 0;
+      for (const playback of playing.values()) points += playback.trailPoints;
+      for (const playback of leaving) points += playback.trailPoints;
+      return points;
+    },
     get particles(): number {
       let alive = 0;
       for (const playback of playing.values()) alive += playback.particles;

@@ -53,7 +53,8 @@ function shoot(tile: string, y: number, speed: number) {
   app.world.add(e, ParticleEmitter, { effect });
   for (let i = 0; i < 60; i++) app.frame(1 / 60);
   const [view] = app.get(Particles).views;
-  return { y: view!.columns.y[view!.base]!, vy: view!.columns.vy[view!.base]! };
+  if (!view || !("columns" in view)) throw new Error("Expected a colliding particle emitter");
+  return { y: view.columns.y[view.base]!, vy: view.columns.vy[view.base]! };
 }
 
 test("presentation particles bounce off solid tiles, also fast ones", () => {

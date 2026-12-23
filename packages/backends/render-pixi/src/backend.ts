@@ -43,6 +43,7 @@ import {
   type WebGPURenderer,
 } from "pixi.js";
 
+import { ColorMesh } from "./batchNodes";
 import { PixiCanvasTextureStore } from "./canvasTextures";
 import { clearColor, Compositor, type ViewOutput } from "./compositor";
 import { DebugPicture } from "./debug";
@@ -78,6 +79,7 @@ import type { CompiledPrefab, PrefabShape } from "@takten/scene/runtime";
 import { forgetDrawCalls, SplitDividerOverlay } from "./splitDivider";
 import { createSpriteSync } from "./sprites";
 import { GlFrameCounter, type FrameCounter } from "./stats";
+import { checkTargetOrder } from "./targetOrder";
 import { createTextureLoader, type TextureFilter } from "./textures";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
 import { alignLogicalViewport } from "./viewport";
@@ -104,6 +106,8 @@ export type PixiPlatform = Pick<
 >;
 
 interface CommonOptions {
+  /** Preserve premultiplied alpha when capturing a full-canvas view. */
+  readonly transparent?: boolean;
   /** Default: `DEFAULT_LAYERS`. */
   readonly layers?: Layers;
   /** `nearest` for pixel art. Default `linear`. */
@@ -124,6 +128,8 @@ interface WebGL2Options {
 }
 
 interface WebGPUOptions {
+  /** Qualify resident particles, indirect drawing and lit fluid volumes before startup. */
+  readonly particleCompute?: boolean;
   /** Every custom shader needs `wgsl` then. Where WebGPU does not work, building the renderer fails with `WebGPUError`. */
   readonly backend: "webgpu";
   /** Draws with WebGL2 instead where WebGPU does not work; `PixiRender.fallbackReason` says why. */
@@ -209,6 +215,18 @@ function reads(c: Container, texture: Texture): boolean {
   return c.children.some((child) => reads(child, texture));
 }
 
+function mapReader(node: Container, source: TextureSource): string | undefined {
+  if (node instanceof ShadedSprite && node.map.source === source) return node.def?.name;
+  if (node instanceof ColorMesh && node.shader?.resources.uMap === source)
+    return node.customShaderDef?.name;
+  for (const child of node.children) {
+    if (!child.visible) continue;
+    const name = mapReader(child, source);
+    if (name) return name;
+  }
+  return undefined;
+}
+
 /** Renderers on this page that are not destroyed: the editor has several. */
 let alive = 0;
 
@@ -229,7 +247,7 @@ export class PixiRender extends RenderBase {
   private readonly layerContainers: readonly Container[];
   private readonly app: App;
   private readonly platform: PixiPlatform;
-  private readonly wanted: WebGL2Options | WebGPUOptions;
+  private readonly wanted: PixiRenderOptions;
   private readonly antialias: boolean;
   private shaders: LoaderBinding<ShaderDef> | undefined;
   private readonly loadedShaders = new Set<ShaderDef>();
@@ -251,6 +269,11 @@ export class PixiRender extends RenderBase {
   private readsAstc = false;
   private renderer: Renderer | undefined;
   private device: GPUDevice | undefined;
+  particleCompute: import("./compute/runtime").ParticleCompute | undefined;
+  /** Pure validation also serves generations whose dependencies finish loading after device loss. */
+  particleComputeLayerIssue?: import("@takten/particles").ParticleComputeBackend["computeLayerIssue"];
+  private restoreParticles?: ReturnType<import("./compute/runtime").ParticleCompute["suspend"]>;
+  fluidVolumes?: Set<import("@takten/particles").FluidVolumeBinding>;
   private frameScope: FrameScope | undefined;
   private compile: OpenRenderer["compile"] | undefined;
   /** The canvas has given its WebGPU context and cannot give WebGL2 any more. */
@@ -340,6 +363,15 @@ export class PixiRender extends RenderBase {
       ? {
           kind: "rendered",
           model: (handle) => this.spatialFrame?.model(handle),
+          modelSurface: (world, entity, options) => {
+            if (!this.spatialFrame) throw new Error("[render-pixi] spatial renderer unavailable");
+            return this.spatialFrame.modelSurface(world, entity, options);
+          },
+          setMaterial: (world, entity, shader, values) => {
+            if (!this.spatialFrame) throw new Error("[render-pixi] spatial renderer unavailable");
+            this.spatialFrame.materials.set(world, entity, shader, values);
+          },
+          clearMaterial: (world, entity) => this.spatialFrame?.materials.clear(world, entity),
           pick: (view, x, y) =>
             this.spatialFrame?.pick(view, x, y) ??
             Promise.resolve({ kind: "unavailable", reason: "renderer closed" }),
@@ -650,8 +682,10 @@ export class PixiRender extends RenderBase {
       const capture = this.consumeDiagnosticRequest();
       // Nobody has seen the debug shapes of frames before this.
       this.debug.age(seconds);
-      this.startCounting(this.renderer, capture);
-      const session = capture ? new DiagnosticSession(this.renderer, this.counter) : undefined;
+      this.startCounting(this.renderer, !!capture);
+      const session = capture
+        ? new DiagnosticSession(this.renderer, this.counter, capture.submissions)
+        : undefined;
       if (capture) this.counter?.beginTimestamps?.();
       const { frameScope } = this;
       frameScope?.begin();
@@ -732,9 +766,24 @@ export class PixiRender extends RenderBase {
     this.debugPicture?.update(shapes);
     this.compositor?.update(alpha, this.quality);
     if (this.spatialFrame?.resetTimelineIfChanged()) this.targetSamples.clear();
-    this.spatialFrame?.begin(alpha, seconds, this.quality, this.views, this.targetViews, (view) =>
-      this.targetReads(view),
-    );
+    this.spatialFrame?.begin(alpha, seconds, this.quality, this.views, this.targetViews);
+    if (this.targetViews.length) {
+      checkTargetOrder(
+        this.targetViews,
+        (view) => this.targetReads(view),
+        (view, handle) => {
+          if (view.kind === "3d") return this.spatialFrame?.materialReader(view, handle);
+          const texture = this.textures?.get(handle);
+          if (!texture) return;
+          for (const [index, layer] of this.layerContainers.entries()) {
+            if (layer.parent !== this.world || !showsLayer(view, index)) continue;
+            const reader = mapReader(layer, texture.source);
+            if (reader) return `${reader} (planar material, map)`;
+          }
+          return undefined;
+        },
+      );
+    }
     if (this.canvasTextures.count > 0) {
       this.pixiCanvases.beginSync();
       this.markVisibleCanvasTextures();
@@ -923,7 +972,14 @@ export class PixiRender extends RenderBase {
 
   private open(): Effect.Effect<OpenRenderer, WebGL2Error | WebGPUError> {
     const { platform, antialias, wanted } = this;
-    const options = { platform, antialias, ...this.size, graphics3D: !!this.spatialFrame };
+    const options = {
+      platform,
+      antialias,
+      ...this.size,
+      graphics3D: !!this.spatialFrame,
+      transparent: !!wanted.transparent,
+      particleCompute: wanted.backend === "webgpu" && wanted.particleCompute,
+    };
     const countAlive = (opened: OpenRenderer): Effect.Effect<OpenRenderer> =>
       Effect.sync(() => {
         alive++;
@@ -1017,6 +1073,15 @@ export class PixiRender extends RenderBase {
     spatial,
   }: OpenRenderer): void {
     if (spatial) this.spatialFrame?.connect(renderer, spatial);
+    this.particleCompute = spatial?.particleCompute;
+    this.particleComputeLayerIssue ??= this.particleCompute?.computeLayerIssue;
+    this.restoreParticles?.(this.particleCompute);
+    this.restoreParticles = undefined;
+    if (spatial?.volumes) {
+      // Keep the authored inputs when device loss replaces all resident grids.
+      this.fluidVolumes ??= spatial.volumes.bindings;
+      spatial.volumes.bindings = this.fluidVolumes;
+    } else this.releaseVolumes();
     this.backend = backend;
     this.frameScope = frameScope;
     this.compile = compile;
@@ -1077,6 +1142,8 @@ export class PixiRender extends RenderBase {
       const { renderer } = this;
       this.renderer = undefined;
       this.device = undefined;
+      this.restoreParticles = this.particleCompute?.suspend();
+      this.particleCompute = undefined;
       this.counter?.stop();
       this.counter = undefined;
       this.compositor?.dispose();
@@ -1114,6 +1181,9 @@ export class PixiRender extends RenderBase {
           Effect.sync(() => {
             if (this.disposed) return;
             this.backend = "none";
+            this.restoreParticles?.();
+            this.restoreParticles = undefined;
+            this.releaseVolumes();
             reportError(error);
           }),
         ),
@@ -1313,7 +1383,7 @@ export class PixiRender extends RenderBase {
           this.drawView(view, {
             capture,
             target: activeSlot.target,
-            clear: clearColor(view.clearColor),
+            clear: clearColor(view.clearColor, this.wanted.transparent ? 0 : 1),
             pixelRatio,
             viewport: activeSlot.viewport,
           });
@@ -1490,9 +1560,18 @@ export class PixiRender extends RenderBase {
     return slot;
   }
 
+  private releaseVolumes() {
+    this.fluidVolumes?.clear();
+    this.fluidVolumes = undefined;
+  }
+
   private dispose(): void | Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.restoreParticles?.();
+    this.restoreParticles = undefined;
+    this.particleCompute = undefined;
+    this.releaseVolumes();
     this.clearSamples();
     this.stopSeekListener?.();
     this.stopSeekListener = undefined;

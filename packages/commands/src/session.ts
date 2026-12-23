@@ -52,7 +52,12 @@ import {
 } from "./data";
 import { Draft, ResolveCache } from "./draft";
 import { CommandError } from "./errors";
-import { compareImpact, type EditImpact, type ImpactOptions } from "./impact";
+import {
+  compareImpact,
+  type DependencyImpact,
+  type EditImpact,
+  type ImpactOptions,
+} from "./impact";
 import {
   applyMoves,
   invertMoves,
@@ -585,7 +590,17 @@ export class EditSession {
       });
     }
     const renames: Array<(file: string, id: string) => string> = [];
-    const evaluated = this.evaluateBatch(commands, source, (map) => renames.push(map));
+    const dependencies = new Map<string, DependencyImpact>();
+    const evaluated = this.evaluateBatch(
+      commands,
+      source,
+      (map) => renames.push(map),
+      options?.impact === false
+        ? undefined
+        : (item) => {
+            dependencies.set(JSON.stringify([item.file, item.dependency]), item);
+          },
+    );
     if (!isFromDisk(source) && this.disk && evaluated.diskMoves.length > 0) {
       assertNotSaved(this.disk, this, evaluated.diskMoves);
       readVersions(this.disk, evaluated.diskMoves);
@@ -593,6 +608,9 @@ export class EditSession {
     const report = this.buildDryRunReport(evaluated.ops, evaluated.moves, evaluated.diskMoves);
     if (options?.impact === false) return report;
     const impact = compareImpact({
+      dependencies: [...dependencies.values()].sort(
+        (a, b) => compareKeys(a.file, b.file) || compareKeys(a.dependency, b.dependency),
+      ),
       before: this.documents,
       after: evaluated.files.documents,
       registry: this.registry,
@@ -1246,14 +1264,19 @@ export class EditSession {
   private removalChecks(
     before: Files,
     next: Files,
-    files: Iterable<string> = before.data.keys(),
+    files: Iterable<string> = new Set([...before.data.keys(), ...next.data.keys()]),
+    report?: (impact: DependencyImpact) => void,
   ): RemovalCheck[] {
     const checks: RemovalCheck[] = [];
     for (const file of files) {
       const previous = before.data.get(file);
       const current = next.data.get(file);
-      if (!previous || previous === current) continue;
-      const check = this.kindOf(file)?.removalCheck?.(previous, current);
+      if (previous === current) continue;
+      const kind = this.kindOf(file);
+      const checkEdit = kind?.checkEdit;
+      if (checkEdit)
+        checks.push((final) => checkEdit(final, file, this.current.data.get(file), report));
+      const check = previous && kind?.removalCheck?.(previous, current);
       if (check) checks.push(check);
     }
     return checks;
@@ -1809,6 +1832,7 @@ export class EditSession {
     source: Source,
     checkTargetsRemovable: boolean,
     trackRename?: Draft["trackRename"],
+    report?: (impact: DependencyImpact) => void,
   ): {
     call: CommandCall;
     moves: readonly FileMove[];
@@ -1874,7 +1898,12 @@ export class EditSession {
       const files = { documents, data: changedData.length ? data : current.data };
       if (files.data !== base.data) editingRegistry(this.baseRegistry, files.data, this.kinds);
       this.assertNoNewErrors(base, files, touched, moves);
-      const removalChecks = this.removalChecks(base, files, moves.length ? undefined : changedData);
+      const removalChecks = this.removalChecks(
+        base,
+        files,
+        moves.length ? undefined : changedData,
+        report,
+      );
       const allowedIncompleteTargets = draft.incompleteCoverageAllowed
         ? this.removedTargetKeysBetween(base, files)
         : undefined;
@@ -1943,6 +1972,7 @@ export class EditSession {
     commands: readonly CommandCall[],
     source: Source,
     trackRename?: Draft["trackRename"],
+    report?: (impact: DependencyImpact) => void,
   ) {
     if (commands.length === 1) {
       const [only] = commands;
@@ -1953,6 +1983,7 @@ export class EditSession {
         source,
         true,
         trackRename,
+        report,
       );
       return { ...single, calls: [single.call] };
     }
@@ -1969,7 +2000,7 @@ export class EditSession {
     const batchAllowedTargets = new Set<string>();
     const checks: RemovalCheck[] = [];
     for (const { name, input } of commands) {
-      const step = this.evaluateOn(working, name, input, source, false, trackRename);
+      const step = this.evaluateOn(working, name, input, source, false, trackRename, report);
       if (step.moves.length > 0 || step.diskMoves.length > 0) {
         throw new CommandError({
           code: "NOT_ALLOWED",

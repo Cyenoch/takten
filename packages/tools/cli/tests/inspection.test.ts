@@ -109,6 +109,7 @@ test("Editor, CLI and MCP follow the same eight Lampwright occurrences through p
         all.push(...next.items);
         cursor = next.nextCursor;
       }
+      if (!all.every((item) => "entity" in item)) throw new Error("expected scene impacts");
       expect(new Set(all.map((i) => i.file + "#" + i.entity)).size).toBe(8);
       expect(all.map((i) => i.file + "#" + i.entity)).toEqual(
         all.map((i) => i.file + "#" + i.entity).sort(),

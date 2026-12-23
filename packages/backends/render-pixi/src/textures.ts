@@ -15,6 +15,7 @@ import {
 import { astcFile } from "./astc";
 
 export type TextureFilter = "linear" | "nearest";
+type ImageAlphaMode = "premultiply-alpha-on-upload" | "no-premultiply-alpha";
 
 interface LoadedImage {
   readonly source: TextureSource;
@@ -35,12 +36,19 @@ interface SharedImage {
 
 /**
  * WebKit copies an image element into a WebGPU texture with its colours mixed up. Pixi 8.23.0 means to copy a canvas
- * instead, but still passes the element. WebGL2 draws the same from the bitmap, so a fallback can use it.
+ * instead, but still passes the element. WebGL2 ignores UNPACK_PREMULTIPLY_ALPHA_WEBGL for bitmaps,
+ * so a fallback needs the bitmap decoded with the texture's alpha mode.
  */
-const forWebGPU = (image: unknown): Effect.Effect<unknown, PlatformError> =>
+const forWebGPU = (
+  image: unknown,
+  alphaMode: ImageAlphaMode,
+): Effect.Effect<unknown, PlatformError> =>
   typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement
     ? Effect.tryPromise({
-        try: () => createImageBitmap(image, { premultiplyAlpha: "none" }),
+        try: () =>
+          createImageBitmap(image, {
+            premultiplyAlpha: alphaMode === "premultiply-alpha-on-upload" ? "premultiply" : "none",
+          }),
         catch: (cause) =>
           new PlatformError({
             detail: `[render-pixi] failed to decode image bitmap: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -52,7 +60,7 @@ const forWebGPU = (image: unknown): Effect.Effect<unknown, PlatformError> =>
 function splitTextureAlphaQuery(url: string): {
   readonly fetchUrl: string;
   readonly cacheKey: string;
-  readonly alphaMode: "premultiply-alpha-on-upload" | "no-premultiply-alpha";
+  readonly alphaMode: ImageAlphaMode;
 } {
   const qIndex = url.indexOf("?");
   if (qIndex < 0) {
@@ -94,7 +102,7 @@ export const createTextureLoader = (
 
     const loadSource = (
       fetchUrl: string,
-      alphaMode: "premultiply-alpha-on-upload" | "no-premultiply-alpha",
+      alphaMode: ImageAlphaMode,
     ): Effect.Effect<LoadedImage, TextureLoadError> =>
       Effect.gen(function* () {
         const compressed = readsAstc() ? platform.compressedTexture?.(fetchUrl) : undefined;
@@ -111,7 +119,7 @@ export const createTextureLoader = (
           };
         }
         const { source: loaded } = yield* platform.loadImage(fetchUrl);
-        const resource = webGPU ? yield* forWebGPU(loaded) : loaded;
+        const resource = webGPU ? yield* forWebGPU(loaded, alphaMode) : loaded;
         // Pixi's type leaves out ImageData, which no platform returns; mini-game images have the same shape.
         const source = new ImageSource({
           resource: resource as ImageResource,
@@ -121,11 +129,7 @@ export const createTextureLoader = (
         return { source, width: source.width, height: source.height };
       });
 
-    const join = (
-      cacheKey: string,
-      fetchUrl: string,
-      alphaMode: "premultiply-alpha-on-upload" | "no-premultiply-alpha",
-    ): SharedImage => {
+    const join = (cacheKey: string, fetchUrl: string, alphaMode: ImageAlphaMode): SharedImage => {
       let image = images.get(cacheKey);
       if (!image) {
         const shared: SharedImage = {

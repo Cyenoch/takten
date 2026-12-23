@@ -345,7 +345,7 @@ export const registry = new ComponentRegistry();
 export const dataKinds = animationKinds({ registry });
 export const particleEffects = { ${name}: { max: 1, loop: false, lifetime: 1, textures: ["${name}.png"] } };`,
     "assets/impact.vfx.json": JSON.stringify({
-      formatVersion: 1,
+      formatVersion: 2,
       space: "planar",
       layers: [{ id: "impact", start: 0, duration: 1, source: { recipe: name } }],
     }),

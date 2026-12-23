@@ -794,7 +794,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function cloneSourceValue<T>(value: T): T {
+export function cloneSourceValue<T>(value: T): T {
   if (Array.isArray(value)) {
     return Object.freeze(value.map((item) => cloneSourceValue(item))) as unknown as T;
   }

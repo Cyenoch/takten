@@ -30,6 +30,7 @@ List specifications with `openspec list --specs`. Propose changes under [`opensp
 | [ECS Core & Determinism](../../openspec/specs/system-ecs-determinism/spec.md)                       | `system-ecs-determinism`       |
 | [Rendering & Cross-Backend Shaders](../../openspec/specs/system-rendering-shaders/spec.md)          | `system-rendering-shaders`     |
 | [3D Rendering](../../openspec/specs/system-3d-rendering/spec.md)                                    | `system-3d-rendering`          |
+| [Particle Programs](../../openspec/specs/system-particle-programs/spec.md)                          | `system-particle-programs`     |
 | [Camera & Multi-Viewport](../../openspec/specs/system-camera-viewport/spec.md)                      | `system-camera-viewport`       |
 | [Tilemap & Dual-Grid](../../openspec/specs/system-tilemap-dual-grid/spec.md)                        | `system-tilemap-dual-grid`     |
 | [Physics2D](../../openspec/specs/system-physics2d/spec.md)                                          | `system-physics2d`             |

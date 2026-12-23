@@ -43,6 +43,7 @@ import {
 } from "./documents/diskSync";
 import { ManagedOwnership } from "./documents/ownership";
 import { withEditLedger } from "./documents/editLedger";
+import { publishBake } from "./documents/bake";
 import { stepOnDiskEffect, validateStepOnDisk } from "./documents/renameStep";
 import {
   deleteManagedFilesCore,
@@ -85,6 +86,7 @@ import { ProjectFiles, type BinarySelection } from "./files";
 import type { ManagedEditOwner } from "./managedOwner";
 import type { Content } from "./merge";
 import type {
+  BakePublication,
   EditPreview,
   EditReceipt,
   ProjectListing,
@@ -506,6 +508,12 @@ export class ProjectDocuments {
 
   snapshot(expectedRevision?: string): Promise<ProjectSnapshot> {
     return this.inspect(expectedRevision, (snapshot) => snapshot);
+  }
+
+  publishBake(input: BakePublication, signal: AbortSignal) {
+    return this.exclusive(() =>
+      publishBake(this.project, input, () => this.capture().snapshot, signal),
+    );
   }
 
   private contributors(): ProjectListing["contributors"] {

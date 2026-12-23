@@ -42,6 +42,12 @@ const handle = assets.asset("vfx", `fx/${name}.vfx.json`);
 yield * assets.whenLoaded([handle]);
 ```
 
+Particle program layers reference local definitions or a shared `.vfxlib.json` by stable ID. The build checks each quality tier and device selected by the renderer, including explicit WebGL2 fallback. A compute layer can declare a CPU `fallback` and `computeTiers`. Missing bindings and unavailable operations fail before publication. Releases store register instructions, source locations and binding requirements for the selected profiles. Shared emitter libraries store each distinct program once. Referenced expressions are compiled into their consumers. Playback binds the selected programs and curves. Development and preview accept source graphs through the same compiler.
+
+For a single noninteractive spatial layer or an isolated subject contribution declared in `bakeable`, [the defeat example](../../../examples/vfx/assets/defeat.vfx.json) binds the reviewed generation's project-relative file, SHA-256, source, pitch and orthographic height to the atlas frame regions. Set `portableOnly` when the compute profile supplies the live contribution. The build checks the selected target's input digests, camera, timing, pivot, live interactions, frame table and PNG bytes. Re-export and review after changing an input.
+
+The game receives the original PNG pages and frame regions. The build keeps the verified orthographic height as the square frame's `worldSize` and strips the review metadata. `takten build --json` reports `effectPages` with owners, output placement, encoded bytes, decoded RGBA8 bytes and the number of pixels sampled into the spatial renderer's linear cache.
+
 ## Spatial builds and model files
 
 Register `graphics3D()` before the renderer on each client that draws 3D. The build reads the selected Render provider's capabilities during configuration. A WebGL2 game includes Three's WebGL renderer. Choosing `backend: "webgpu"` on the web additionally includes the WebGPU modules. Use a 2D configuration on native targets.

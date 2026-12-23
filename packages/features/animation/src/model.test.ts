@@ -56,6 +56,9 @@ import { headlessPlatform } from "@takten/platform/headless";
 import { Effect } from "effect";
 import { assetsPlugin } from "@takten/assets";
 import { ModelAnimation3D, Model3D, sampleDrawable3D, sampleModelPose3D } from "@takten/graphics3d";
+import { headlessRender } from "@takten/render";
+import { VisualEffects, visualEffectsPlugin } from "./vfx";
+import { spatialEffects } from "./vfx/spatial";
 
 const source = "models/hero.glb";
 const rest = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
@@ -92,6 +95,53 @@ const model: ModelAnimationData = {
 };
 const models = new Map([[source, model]]);
 const binding = { source, clip: "Run" };
+
+test("attached plays sample the active bone and socket and retire before a reused slot can bind", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 4 })
+      .use(transformPlugin)
+      .use(transform3D())
+      .use(assetsPlugin)
+      .use(animationPlugin())
+      .use(headlessRender())
+      .use(visualEffectsPlugin({ spatial: spatialEffects })),
+  );
+  const { world } = app;
+  const clip = app
+    .get(Animations)
+    .defineClip("run", compileClip({ model: binding }, "run", schema, models));
+  const spawn = (x: number) => {
+    const id = world.spawn();
+    addTransform3D(world, id, { x });
+    world.add(id, AnimationPlayer, { clip });
+    app.step();
+    return id;
+  };
+  const entity = spawn(5);
+  const fx = app.get(VisualEffects);
+  const handle = Effect.runSync(
+    fx.prepare(
+      {
+        formatVersion: 2,
+        space: "spatial",
+        layers: [],
+        lifetime: { kind: "sustained", tail: 1 },
+      },
+      "sword.vfx.json",
+    ),
+  );
+  const hand = fx.start(handle, { seed: 1, anchor: { world, entity, bone: "hand" } });
+  const tip = fx.start(handle, { seed: 2, anchor: { world, entity, socket: "tip" } });
+  app.frame(0);
+  expect(tip.sample.anchor).toEqual(modelSocketOf(app, entity, "tip", 0));
+  expect(hand.sample.anchor.m03).toBeCloseTo(tip.sample.anchor.m03);
+  expect(hand.sample.anchor.m23).toBe(0);
+  expect(tip.sample.anchor.m23).toBe(1);
+  world.destroyImmediate(entity);
+  spawn(45);
+  app.frame(0);
+  expect([hand.state, tip.state]).toEqual(["retired", "retired"]);
+});
 
 function constantClip(x: number, loop: "none" | "loop" = "loop") {
   const take = model.clips[0]!;

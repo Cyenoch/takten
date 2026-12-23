@@ -434,6 +434,10 @@ export class SpatialPicker {
       let bytes;
       try {
         bytes = await readId(this.device, selection.scene, camera, target);
+      } catch (cause) {
+        // WebGPU can abort the pending buffer map before device.lost resolves.
+        if (cause instanceof Error && cause.name === "AbortError") return { kind: "stale" };
+        throw cause;
       } finally {
         target.dispose();
         camera.dispose();

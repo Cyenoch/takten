@@ -6,6 +6,10 @@
   "type": "module",
   "description": "Builds, serves, runs and audits engine projects. Uses Bun; only ./src/runtime ends up in games.",
   "exports": {
+    "./materials": {
+      "types": "./src/shaders/materials.ts",
+      "default": "./src/shaders/materials.ts"
+    },
     "./collision": {
       "types": "./src/collision.ts",
       "default": "./src/collision.ts"

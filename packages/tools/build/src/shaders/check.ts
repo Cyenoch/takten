@@ -34,6 +34,14 @@ const BUILTIN_VAR_TYPES: Readonly<Record<string, ShaderType>> = {
   custom: TYPE_VEC4_F32,
 };
 
+export const SURFACE_INPUTS: Readonly<Record<string, ShaderType>> = {
+  localPosition: TYPE_VEC3_F32,
+  normalMatrix: TYPE_MAT3,
+  viewNormal: TYPE_VEC3_F32,
+  viewDirection: TYPE_VEC3_F32,
+  depthGap: TYPE_F32,
+};
+
 const BUILTIN_TEXTURE_SAMPLERS = new Set(["uTexture", "uTextureSampler", "uMap", "uMapSampler"]);
 
 const DERIVATIVE_BUILTINS = new Set(["dpdx", "dpdy", "dFdx", "dFdy", "fwidth"]);
@@ -73,6 +81,7 @@ const SAME_TYPE_MATH_BUILTINS = new Set([
 const HIGHP_DISTANCE_BUILTINS = new Set(["length", "distance", "dot"]);
 
 interface BindingInfo {
+  readonly surfaceUv?: boolean;
   readonly type: ShaderType;
   readonly mutable: boolean;
   readonly kind: "const" | "let" | "var" | "param";
@@ -94,6 +103,9 @@ export class ShaderChecker {
     source: false,
     custom: false,
   };
+  private usesDepth = false;
+  private usesUv = false;
+  private usesNormal = false;
   private currentReturnType: ShaderType = TYPE_VOID;
   private loopDepth = 0;
   private nonUniformDepth = 0;
@@ -105,9 +117,11 @@ export class ShaderChecker {
     private readonly uniforms: Readonly<Record<string, UniformType>>,
     consts: readonly ConstDecl[],
     functions: readonly FnDecl[],
+    private readonly spatial = false,
   ) {
     this.pushScope();
     for (const c of consts) {
+      this.checkSpatialName(c.name, c.line, c.column);
       if (this.consts.has(c.name) || Object.hasOwn(this.uniforms, c.name)) {
         throw new ShaderCompileError(
           this.file,
@@ -128,6 +142,7 @@ export class ShaderChecker {
     }
 
     for (const fn of functions) {
+      this.checkSpatialName(fn.name, fn.line, fn.column);
       if (fn.name === "main" || fn.name === "source" || fn.name === "map") {
         throw new ShaderCompileError(
           this.file,
@@ -193,12 +208,42 @@ export class ShaderChecker {
     }
   }
 
+  get spatialInputs() {
+    if (!this.spatial) return undefined;
+    return {
+      stage: "opaque" as const,
+      color: this.builtins.source,
+      depth: this.usesDepth,
+      map: this.builtins.map,
+      uv: this.usesUv,
+      normal: this.usesNormal,
+    };
+  }
+
   get usedBuiltins(): ShaderBuiltinUsage {
     return { ...this.builtins };
   }
 
   get reachableFunctions(): ReadonlySet<string> {
     return this.reachableFns;
+  }
+
+  private checkSpatialName(name: string, line: number, column: number) {
+    if (
+      this.spatial &&
+      (name.startsWith("tk") ||
+        name === "taktenSurface" ||
+        Object.hasOwn(SURFACE_INPUTS, name) ||
+        Object.hasOwn(BUILTIN_VAR_TYPES, name) ||
+        Object.hasOwn(this.uniforms, name))
+    ) {
+      throw new ShaderCompileError(
+        this.file,
+        line,
+        `"${name}" conflicts with a spatial material input`,
+        column,
+      );
+    }
   }
 
   private pushScope(): void {
@@ -250,7 +295,11 @@ export class ShaderChecker {
         root.column,
       );
     }
-    if (Object.hasOwn(BUILTIN_VAR_TYPES, root.name) || BUILTIN_TEXTURE_SAMPLERS.has(root.name)) {
+    if (
+      (this.spatial && Object.hasOwn(SURFACE_INPUTS, root.name)) ||
+      Object.hasOwn(BUILTIN_VAR_TYPES, root.name) ||
+      BUILTIN_TEXTURE_SAMPLERS.has(root.name)
+    ) {
       throw new ShaderCompileError(
         this.file,
         line,
@@ -262,7 +311,14 @@ export class ShaderChecker {
 
   private checkFunction(fn: FnDecl, trackBuiltins: boolean): void {
     if (trackBuiltins) this.reachableFns.add(fn.name);
-    if (this.checkingFns.has(fn.name)) return;
+    if (this.checkingFns.has(fn.name)) {
+      throw new ShaderCompileError(
+        this.file,
+        fn.line,
+        `recursive shader dependency: ${[...this.checkingFns, fn.name].join(" -> ")}`,
+        fn.column,
+      );
+    }
     this.checkingFns.add(fn.name);
     this.pushScope();
     const prevReturn = this.currentReturnType;
@@ -278,10 +334,12 @@ export class ShaderChecker {
     this.currentFnUsesDerivative = false;
 
     for (const p of fn.params) {
+      this.checkSpatialName(p.name, p.line, p.column);
       this.scopes[this.scopes.length - 1]!.set(p.name, {
         type: p.type,
         mutable: false,
         kind: "param",
+        surfaceUv: fn.name === "effect",
       });
     }
     this.checkStmts(fn.body, trackBuiltins);
@@ -312,6 +370,7 @@ export class ShaderChecker {
         this.popScope();
         break;
       case "var": {
+        this.checkSpatialName(stmt.name, stmt.line, stmt.column);
         const scope = this.scopes[this.scopes.length - 1]!;
         if (scope.has(stmt.name)) {
           throw new ShaderCompileError(
@@ -555,12 +614,26 @@ export class ShaderChecker {
         return TYPE_BOOL;
       case "ident": {
         const local = this.lookupLocalBinding(expr.name);
+        if (trackBuiltins && local?.surfaceUv) this.usesUv = true;
         if (local !== undefined) return local.type;
 
         if (Object.hasOwn(this.uniforms, expr.name)) {
           return uniformTypeToShaderType(this.uniforms[expr.name]!);
         }
 
+        if (this.spatial && Object.hasOwn(SURFACE_INPUTS, expr.name)) {
+          if (trackBuiltins && expr.name === "depthGap") this.usesDepth = true;
+          if (trackBuiltins && expr.name === "viewNormal") this.usesNormal = true;
+          return SURFACE_INPUTS[expr.name]!;
+        }
+        if (this.spatial && expr.name === "custom") {
+          throw new ShaderCompileError(
+            this.file,
+            expr.line,
+            "custom is a planar input, declare a spatial uniform",
+            expr.column,
+          );
+        }
         if (Object.hasOwn(BUILTIN_VAR_TYPES, expr.name)) {
           if (trackBuiltins) {
             if (expr.name === "uTime") this.builtins.uTime = true;
@@ -872,7 +945,13 @@ export class ShaderChecker {
       const sampArg = expr.args[1]!;
       this.checkTextureBindingArg(texArg, "texture");
       this.checkTextureBindingArg(sampArg, "sampler");
-      this.checkExpr(expr.args[2]!, trackBuiltins);
+      this.assertAssignable(
+        TYPE_VEC2_F32,
+        this.checkExpr(expr.args[2]!, trackBuiltins),
+        expr.line,
+        expr.column,
+        expr.callee,
+      );
       if (expr.args[3] !== undefined) this.checkExpr(expr.args[3], trackBuiltins);
       if (trackBuiltins && texArg.kind === "ident") {
         if (texArg.name === "uMap") this.builtins.map = true;
@@ -906,6 +985,7 @@ export class ShaderChecker {
             expr.column,
           );
         }
+        this.assertAssignable(TYPE_VEC2_F32, argTypes[0]!, expr.line, expr.column, expr.callee);
         if (trackBuiltins) {
           if (expr.callee === "source") this.builtins.source = true;
           else this.builtins.map = true;

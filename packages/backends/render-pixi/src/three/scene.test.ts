@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Animations, AnimationPlayer, animationPlugin } from "@takten/animation";
 import { Assets, assetsPlugin } from "@takten/assets";
 import { cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
@@ -10,14 +11,29 @@ import {
   Light3D,
   Primitive3D,
   Surface3D,
+  bindParticles3D,
+  createRibbon3D,
   graphics3D,
 } from "@takten/graphics3d";
 import { affine3D } from "@takten/math";
-import { headlessRender, Render, targetTexture, view3D } from "@takten/render";
+import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
+import { effectLimits, headlessRender, Render, targetTexture, view3D } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
-import { addTransform3D, ChildOf, transformPlugin } from "@takten/transform";
+import { addTransform3D, ChildOf, Transform3D, transformPlugin } from "@takten/transform";
 import { Texture as PixiTexture } from "pixi.js";
-import { DataTexture, DirectionalLight, InstancedMesh, Mesh, Vector3 } from "three";
+import {
+  Color,
+  DataTexture,
+  DirectionalLight,
+  Frustum,
+  InstancedMesh,
+  Matrix4,
+  Mesh,
+  MeshBasicMaterial,
+  MeshStandardMaterial,
+  PointLight,
+  Vector3,
+} from "three";
 
 import { SpatialScene } from "./scene";
 
@@ -29,6 +45,8 @@ function setup(storage: "simulation" | "presentation" = "simulation") {
       .use(spritePlugin)
       .use(cameraPlugin)
       .use(graphics3D({ storage }))
+      .use(animationPlugin())
+      .use(particlesPlugin())
       .use(headlessRender()),
   );
   const hidden = new Set<EntityId>();
@@ -53,6 +71,303 @@ const view = view3D({
   clearColor: 0,
   pose: { ...affine3D.identity(), m23: 5 },
   projection: { kind: "orthographic", height: 2, near: 0.1, far: 10 },
+});
+
+test("two moving blade endpoints leave separate, textured world strips across a teleport", () => {
+  const { app, world, spatial, assets, map } = setup();
+  const base = world.spawn();
+  const tip = world.spawn();
+  addTransform3D(world, base);
+  addTransform3D(world, tip, { y: 1 });
+  const texture = targetTexture(assets, "blade");
+  const trail = createRibbon3D(app, {
+    from: { world, entity: base },
+    to: { world, entity: tip },
+    maxPoints: 8,
+    seconds: 1,
+    texture,
+  });
+  const move = (time: number, x: number, teleport = false) => {
+    for (const id of [base, tip]) world.setField(id, Transform3D, "x", x);
+    trail.sample(time, 1, teleport);
+  };
+  move(0, -4);
+  move(0.1, -2);
+  move(0.2, -2);
+  move(0.2, 50);
+  move(0.3, 4);
+  move(0.4, 10, true);
+  move(0.5, 11);
+  spatial.beginFrame(1);
+  expect([...spatial.reads(view)]).toEqual([texture]);
+  const { scene, camera } = spatial.prepareView(view);
+  const blade = scene.children.find((child) => child instanceof Mesh)!;
+  expect(blade.material).toMatchObject({ map });
+  const { geometry } = blade;
+  expect(geometry.drawRange.count).toBe(18);
+  expect(geometry.getAttribute("uv").getX(2)).toBeCloseTo(0.25);
+  expect(geometry.getAttribute("uv").getX(6)).toBe(0);
+  expect(
+    new Frustum()
+      .setFromProjectionMatrix(
+        new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+      )
+      .intersectsObject(blade),
+  ).toBe(true);
+  expect(geometry.boundingSphere!.containsPoint(new Vector3(11, 1, 0))).toBe(true);
+  const render = app.get(Render);
+  render.effectUsage.trailPoints = effectLimits[render.quality].trailPoints - 2;
+  spatial.beginFrame(1);
+  expect(geometry.drawRange.count).toBe(6);
+  expect(geometry.getAttribute("position").getX(0)).toBe(10);
+  expect(geometry.getAttribute("position").getX(2)).toBe(11);
+  render.effectUsage.trailPoints = 0;
+  world.destroyImmediate(base);
+  const replacement = world.spawn();
+  expect(entitySlot(replacement)).toBe(entitySlot(base));
+  addTransform3D(world, replacement, { x: 100 });
+  trail.sample(0.6);
+  spatial.beginFrame(1);
+  expect(geometry.drawRange.count).toBe(18);
+  trail.sample(1.6);
+  spatial.beginFrame(1);
+  expect(scene.children).toHaveLength(0);
+  trail.release();
+  spatial.dispose();
+});
+
+test("a blade samples both animated sockets on the same actor and cancels at owner loss", () => {
+  const { app, world, spatial } = setup();
+  const rest = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
+  const clip = app.get(Animations).defineClip("swing", {
+    version: 1,
+    kind: "clip",
+    model: {
+      source: "blade.glb",
+      scene: {
+        name: "Blade",
+        nodes: [{ ...rest, index: 0, id: "blade", parent: -1 }],
+        sockets: [
+          { ...rest, id: "base", node: 0 },
+          { ...rest, id: "tip", node: 0, translation: [0, 1, 0] },
+        ],
+      },
+      take: {
+        name: "Swing",
+        duration: 1,
+        channels: [
+          {
+            node: 0,
+            path: "translation",
+            interpolation: "LINEAR",
+            times: [0, 1],
+            values: [0, 0, 0, 6, 0, 0],
+          },
+        ],
+      },
+    },
+  });
+  const entity = world.spawn();
+  addTransform3D(world, entity, { x: 1 });
+  world.add(entity, AnimationPlayer, { clip });
+  const blade = createRibbon3D(app, {
+    from: { world, entity, socket: "base" },
+    to: { world, entity, socket: "tip" },
+    maxPoints: 4,
+    seconds: 1,
+    onLoss: "cancel",
+  });
+  app.step();
+  blade.sample(0);
+  app.stepN(5);
+  blade.sample(5 * app.stepDt);
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  const mesh = scene.children.find((o) => o instanceof Mesh)!;
+  const positions = mesh.geometry.getAttribute("position");
+  expect(positions.getX(2) - positions.getX(0)).toBeCloseTo(30 * app.stepDt);
+  expect(positions.getY(3) - positions.getY(2)).toBe(1);
+  world.destroyImmediate(entity);
+  blade.sample(6 * app.stepDt);
+  spatial.beginFrame(1);
+  expect(scene.children).toHaveLength(0);
+  spatial.dispose();
+});
+
+test("a lost beam endpoint retires just its branch, even on immediate slot reuse", () => {
+  const { app, world, spatial } = setup();
+  const program = app.get(Particles).programScene();
+  const cast = program.play(
+    "cast",
+    compileParticleProgram({
+      emitters: [{ id: "arc", capacity: 1, lifetime: 1, bursts: [{ at: 0, count: 1 }] }],
+    }),
+  );
+  const points = [-4, 4, 5].map((x) => {
+    const entity = world.spawn();
+    addTransform3D(world, entity, { x });
+    return { world, entity };
+  });
+  const release = bindParticles3D(
+    app,
+    cast.view("arc"),
+    points.slice(1).map((to) => ({
+      kind: "beam",
+      from: points[0]!,
+      to,
+      width: 0.2,
+    })),
+  );
+  program.sample(0);
+  app.frame(0);
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  expect(scene.children).toHaveLength(2);
+  const surviving = scene.children[1]!;
+  expect(surviving.position.x).toBeCloseTo(0.5);
+  world.destroyImmediate(points[1]!.entity);
+  addTransform3D(world, world.spawn(), { x: 50 });
+  world.setField(points[2]!.entity, Transform3D, "x", 6);
+  spatial.beginFrame(1);
+  spatial.prepareView(view);
+  expect(scene.children).toHaveLength(1);
+  expect(scene.children[0]).toBe(surviving);
+  expect(surviving.position.x).toBeCloseTo(1);
+  expect(surviving.scale.x).toBeCloseTo(10);
+  release();
+  spatial.beginFrame(1);
+  expect(scene.children).toHaveLength(0);
+  spatial.dispose();
+});
+
+test("one live program supplies independently tinted opaque instances, quads, lights and a ribbon", () => {
+  const { app, spatial } = setup();
+  const program = app.get(Particles).programScene();
+  const play = program.play(
+    "cast",
+    compileParticleProgram({
+      emitters: [
+        {
+          id: "shards",
+          capacity: 2,
+          lifetime: 1,
+          bursts: [{ at: 0, count: 2 }],
+          spawn: [
+            {
+              id: "move",
+              write: "position",
+              value: { op: "multiply", left: { x: 1, y: 0, z: 0 }, right: "id" },
+            },
+            { id: "color", write: "tint", value: { op: "multiply", left: 0xff0000, right: "id" } },
+            {
+              id: "edge",
+              write: "tip",
+              value: { op: "add", left: "position", right: { x: 0, y: 1, z: 0 } },
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const rows = play.view("shards");
+  bindParticles3D(app, rows, [
+    { kind: "mesh", lit: true, color: "tint", size: 0.1, displacement: 2 },
+    { kind: "mesh", shape: "cylinder", size: 0.3 },
+    { kind: "quad", rotation: { x: 0, y: Math.PI / 2, z: 0 }, opacity: 0.7 },
+    { kind: "billboard", color: "tint", opacity: 0.4 },
+    { kind: "light", limit: 1, intensity: 2, range: 3 },
+    { kind: "ribbon", edge: "tip" },
+  ]);
+  program.sample(0);
+  app.frame(0);
+  spatial.beginFrame(1);
+  const { scene } = spatial.prepareView(view);
+  expect(rows.count).toBe(2);
+  const batches = scene.children.filter((o) => o instanceof InstancedMesh);
+  expect(batches).toHaveLength(2);
+  expect(batches[0]!.count).toBe(2);
+  expect(batches[0]!.material).toBeInstanceOf(MeshStandardMaterial);
+  expect(batches[1]!.material).toBeInstanceOf(MeshBasicMaterial);
+  const color = new Color();
+  batches[0]!.getColorAt(0, color);
+  expect(color.getHex()).toBe(0);
+  batches[0]!.getColorAt(1, color);
+  expect(color.getHex()).toBe(0xff0000);
+  expect(batches[0]!.boundingSphere!.containsPoint(new Vector3(3, 0, 0))).toBe(true);
+  expect(scene.children.filter((o) => o instanceof PointLight)).toHaveLength(1);
+  const planes = scene.children.filter(
+    (o): o is Mesh => o instanceof Mesh && o.geometry.type === "PlaneGeometry",
+  );
+  expect(planes).toHaveLength(4);
+  expect(planes[2]!.matrixWorld.elements[10]).toBeCloseTo(1);
+  spatial.prepareView({ ...view, pose: { ...view.pose, m00: -1, m22: -1, m23: -5 } });
+  expect(planes[2]!.matrixWorld.elements[10]).toBeCloseTo(-1);
+  expect(spatial.measure().particleOutputs).toMatchObject({
+    particles: 2,
+    lights: 1,
+    trailPoints: 2,
+  });
+  expect(spatial.particleCoverage(view)).toBeGreaterThan(0);
+  expect(planes[0]!.matrixWorld.elements[10]).toBeCloseTo(0);
+  expect(planes[0]!.material).toMatchObject({ opacity: 0.7, depthTest: true, depthWrite: false });
+  expect(planes[2]!.material).toMatchObject({ opacity: 0.4 });
+  expect(
+    scene.children.filter((o) => o instanceof Mesh && o.geometry.drawRange.count === 6),
+  ).toHaveLength(1);
+  const release = bindParticles3D(app, rows, [{ kind: "light", limit: 2, intensity: 1, range: 2 }]);
+  app.get(Render).setQuality("high");
+  spatial.beginFrame(1);
+  expect(scene.children.filter((o) => o instanceof PointLight)).toHaveLength(3);
+  app.get(Render).setQuality("low");
+  spatial.beginFrame(1);
+  expect(scene.children.filter((o) => o instanceof PointLight)).toHaveLength(2);
+  expect(rows.count).toBe(2);
+  const outputs = spatial.measure().particleOutputs;
+  expect(outputs.lights).toBe(2);
+  expect(outputs.layers.filter((layer) => layer.kind === "light")).toEqual([
+    { emitter: "shards", layer: 0, kind: "light", requested: 2, admitted: 1, reason: "limit" },
+    { emitter: "shards", layer: 0, kind: "light", requested: 2, admitted: 1, reason: "lights" },
+  ]);
+  release();
+  play.cancel();
+  spatial.beginFrame(1);
+  expect(scene.children).toHaveLength(0);
+  spatial.dispose();
+});
+
+test("impact lights and quads take the available tier budget before ambient output", () => {
+  const { app, spatial } = setup();
+  app.get(Render).setQuality("low");
+  const scene = app.get(Particles).programScene();
+  const play = scene.play(
+    "mixed",
+    compileParticleProgram({
+      emitters: (["ambient", "impact"] as const).map((priority) => ({
+        id: priority,
+        priority,
+        capacity: 24,
+        lifetime: 1,
+        bursts: [{ at: 0, count: 24 }],
+      })),
+    }),
+  );
+  for (const id of ["ambient", "impact"])
+    bindParticles3D(app, play.view(id), [
+      { kind: "light", limit: 2, intensity: 1, range: 2 },
+      { kind: "quad" },
+    ]);
+  scene.sample(0);
+  app.frame(0);
+  spatial.beginFrame(1);
+  const report = spatial.measure().particleOutputs;
+  expect(report.particles).toBe(48);
+  expect(report.layers).toEqual([
+    { kind: "light", emitter: "impact", layer: 0, requested: 24, admitted: 2, reason: "limit" },
+    { kind: "quad", emitter: "impact", layer: 0, requested: 24, admitted: 24 },
+    { kind: "light", emitter: "ambient", layer: 0, requested: 24, admitted: 0, reason: "lights" },
+    { kind: "quad", emitter: "ambient", layer: 0, requested: 24, admitted: 8, reason: "drawables" },
+  ]);
+  spatial.dispose();
 });
 
 test("a filtered parent still positions a visible child, independently of the other World", () => {

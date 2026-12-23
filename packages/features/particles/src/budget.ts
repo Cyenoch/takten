@@ -1,4 +1,4 @@
-import type { QualityTier } from "@takten/render";
+import { effectLimits, type QualityTier } from "@takten/render";
 
 /** What gives way first when there are too many particles: `ambient`, then `secondary`. */
 export type ParticlePriority = "impact" | "secondary" | "ambient";
@@ -23,25 +23,63 @@ export class ParticleBudget {
   private alive = 0;
   private limit: number;
 
-  constructor(private readonly budgets: ParticleBudgets) {
+  private trailLimit = effectLimits.high.trailPoints as number;
+  trailPoints = 0;
+  private programBytes = 0;
+  private workPerTick = 0;
+
+  constructor(
+    private readonly budgets: ParticleBudgets,
+    private readonly quality: () => QualityTier = () => "high",
+  ) {
     this.limit = budgets.high;
   }
 
+  /** Shared by every scene, including plays that start before the first frame. */
+  reserveProgram(id: string, bytes: number, work: number) {
+    const tier = this.quality();
+    const limits = effectLimits[tier];
+    if (bytes && this.programBytes + bytes > limits.programBytes)
+      throw new RangeError(id + ": " + tier + " program bytes exceed " + limits.programBytes);
+    if (work && this.workPerTick + work > limits.workPerTick)
+      throw new RangeError(
+        id + ": " + tier + " pass work exceeds " + limits.workPerTick + " visits per tick",
+      );
+    this.programBytes += bytes;
+    this.workPerTick += work;
+    return () => {
+      this.programBytes -= bytes;
+      this.workPerTick -= work;
+    };
+  }
+
   /** At the start of a frame, with the particles alive now. */
-  begin(tier: QualityTier, alive: number): void {
+  begin(tier: QualityTier, alive: number, trailPoints: number): void {
+    this.trailLimit = effectLimits[tier].trailPoints;
+    this.trailPoints = trailPoints;
     this.limit = this.budgets[tier];
     this.alive = alive;
+  }
+
+  takeTrail(priority: ParticlePriority, points: number) {
+    if (this.trailPoints + points > this.trailLimit * CEILING[priority]) return false;
+    this.trailPoints += points;
+    return true;
   }
 
   remaining(priority: ParticlePriority): number {
     return Math.max(0, Math.floor(this.limit * CEILING[priority]) - this.alive);
   }
 
+  reserve(priority: ParticlePriority, requested: number): number {
+    const admitted = Math.min(requested, this.remaining(priority));
+    this.alive += admitted;
+    return admitted;
+  }
+
   /** Counts one particle, or says there is no room for it. */
   take(priority: ParticlePriority): boolean {
-    if (this.remaining(priority) < 1) return false;
-    this.alive++;
-    return true;
+    return this.reserve(priority, 1) === 1;
   }
 
   /** A death can fund its child or a later birth in the same frame. */

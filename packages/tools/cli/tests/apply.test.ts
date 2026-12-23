@@ -115,6 +115,164 @@ export const commands = [createWfcRules];
     expect(bad.stderr).toContain("INVALID_DOCUMENT");
   });
 
+  test("VFX discovery, bad units and one conditional undo agree between CLI and MCP", async () => {
+    const project = await newProject("apply-vfx");
+    const authoring = join(project, "src/authoring.ts");
+    await Bun.write(
+      authoring,
+      `import { vfxKind, vfxLibraryKind } from "@takten/animation/authoring";
+import { curveKind } from "@takten/tween/authoring";
+${await Bun.file(authoring).text()}
+export const dataKinds = [vfxKind, vfxLibraryKind, curveKind];`,
+    );
+    const file = "assets/jet.vfx.json";
+    const curve = "assets/heat.curve.json";
+    await Bun.write(join(project, curve), JSON.stringify([{ t: 0, v: 1 }]));
+    const commands = (unit: string) => [
+      {
+        name: "vfx.edit",
+        input: {
+          file,
+          create: "spatial",
+          changes: [
+            { kind: "emitter", id: "jet", settings: { rate: 30, capacity: 64, lifetime: 2 } },
+            {
+              kind: "graph",
+              id: "speed",
+              graph: "behavior",
+              nodes: { launch: { op: "constant", value: [0, 2, 0] } },
+              output: { node: "launch", port: "value" },
+            },
+            {
+              kind: "stack",
+              id: "jet",
+              stage: "spawn",
+              modules: [{ id: "rise", write: "velocity", unit, graph: { id: "speed" } }],
+            },
+            {
+              kind: "graph",
+              id: "display",
+              graph: "material",
+              nodes: { speed: { op: "attribute", attribute: "velocity" } },
+              output: { node: "speed", port: "value" },
+            },
+            {
+              kind: "stack",
+              id: "jet",
+              stage: "render",
+              modules: [{ id: "trail", write: "direction", graph: { id: "display" } }],
+            },
+            {
+              kind: "graph",
+              id: "heat",
+              graph: "behavior",
+              nodes: {
+                age: { op: "attribute", attribute: "age" },
+                sample: {
+                  op: "curve",
+                  curve: "heat.curve.json",
+                  at: { node: "age", port: "value" },
+                },
+              },
+              output: { node: "sample", port: "value" },
+            },
+            {
+              kind: "stack",
+              id: "jet",
+              stage: "update",
+              modules: [{ id: "glow", write: "heat", graph: { id: "heat" } }],
+            },
+            { kind: "layer", id: "flame", program: { id: "jet" } },
+            { kind: "renderer", id: "flame", output: { size: 0.15, color: 0xff6633 } },
+          ],
+        },
+      },
+    ];
+    const index = (await succeed("docs", project)).trim();
+    expect(await Bun.file(index).text()).toContain("[vfx.edit]");
+    const tools = await openTestTools(project);
+    const live = await tools.serveLive({ port: 0, authoring: await loadAuthoring(tools.project) });
+    const { client, json } = await connectAgent(project);
+    try {
+      const catalog = (await client.listTools()).tools.find((t) => t.name === "edit");
+      expect(JSON.stringify(catalog?.inputSchema)).toContain("vfx.edit");
+      const editFile = join(project, "jet.json");
+      const cli = async (unit: string) => {
+        await Bun.write(editFile, JSON.stringify({ commands: commands(unit) }));
+        return engine("apply", editFile, project, "--source", "session", "--dry-run", "--json");
+      };
+      const refused = await cli("px");
+      const error = await client.callTool({
+        name: "edit",
+        arguments: { commands: commands("px"), dryRun: true },
+      });
+      expect(refused.code).toBe(1);
+      expect(error.isError).toBeTrue();
+      const [problem] = JSON.parse(refused.stdout).problems;
+      expect(problem.message).toMatch(/flame.*spawn\.rise\.value.*expected m\/s, got px/);
+      expect(error.content).toMatchObject([
+        { type: "text", text: expect.stringContaining(problem.message) },
+      ]);
+      const session = live.documents.session;
+      expect(session.history).toHaveLength(0);
+      expect(session.data.has(file)).toBeFalse();
+      const valid = await cli("m/s");
+      expect(valid.code).toBe(0);
+      const plan = await json("edit", { commands: commands("m/s"), dryRun: true });
+      expect(JSON.parse(valid.stdout).result).toMatchObject({
+        revision: plan.revision,
+        operation: plan.operation,
+      });
+      const receipt = await client.callTool({
+        name: "edit",
+        arguments: { commands: commands("m/s"), expectedRevision: plan.revision },
+      });
+      expect(receipt.isError).not.toBeTrue();
+      expect(receipt.structuredContent).toMatchObject({
+        operation: plan.operation,
+        source: "session",
+      });
+      expect(session.history).toHaveLength(1);
+      expect(session.data.get(file)).toMatchObject({
+        layers: [{ id: "flame", source: { program: { id: "jet" } } }],
+      });
+      const change = [
+        {
+          name: "vfx.edit",
+          input: {
+            file,
+            changes: [
+              { kind: "node", id: "heat", node: "age", value: { op: "constant", value: 0.5 } },
+            ],
+          },
+        },
+      ];
+      const reviewed = await json("edit", { commands: change, dryRun: true });
+      await live.documents.run(
+        "data.set",
+        { file: curve, path: ["0", "v"], value: 2 },
+        "user:editor",
+      );
+      const conflict = await client.callTool({
+        name: "edit",
+        arguments: { commands: change, expectedRevision: reviewed.revision },
+      });
+      expect(conflict.isError).toBeTrue();
+      expect(JSON.stringify(conflict.content)).toContain("CONFLICT");
+      expect(session.history).toHaveLength(2);
+      expect(session.data.get(file)).toMatchObject({
+        definitions: { heat: { nodes: { age: { op: "attribute" } } } },
+      });
+      await live.documents.undo(session.history[0]!.source);
+      expect(session.data.has(file)).toBeFalse();
+      expect(session.data.get(curve)).toEqual([{ t: 0, v: 2 }]);
+    } finally {
+      await client.close();
+      await live.stop();
+      await tools.dispose();
+    }
+  });
+
   test("duplicates and extracts prefabs exactly like an edit session", async () => {
     const project = await newProject("apply-branch");
     const files = new Map<string, string>([[SCENE, await Bun.file(join(project, SCENE)).text()]]);

@@ -19,8 +19,9 @@ import {
   SkinSet,
 } from "./index";
 
+export { editVfx, type VfxChange } from "./vfx/commands";
 export { animationCommands } from "./commands";
-export { animationKinds, vfxKind } from "./kinds";
+export { animationKinds, vfxKind, vfxLibraryKind } from "./kinds";
 
 const clip = { asset: "animation", inSteps: true };
 const machine = { asset: "stateMachine", inSteps: true };

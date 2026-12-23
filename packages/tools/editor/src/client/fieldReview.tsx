@@ -290,8 +290,15 @@ function ReviewForm({ request }: { request: Review }) {
             <details>
               <summary {...stylex.props(styles.expand)}>Occurrences</summary>
               <div {...stylex.props(styles.rows)}>
-                {page.items.map(
-                  ({ file, entity, component, field, kind, before, after }, index) => (
+                {page.items.map((item, index) => {
+                  if ("dependency" in item)
+                    return (
+                      <div key={index} {...stylex.props(styles.path)}>
+                        {item.file} · {item.dependency} · {item.definitions.join(", ")}
+                      </div>
+                    );
+                  const { file, entity, component, field, kind, before, after } = item;
+                  return (
                     <RowButton
                       key={index}
                       title={`${file} · ${entity} · ${component ?? ""}.${field ?? ""}`}
@@ -314,8 +321,8 @@ function ReviewForm({ request }: { request: Review }) {
                         {after !== undefined && shown(after)}
                       </span>
                     </RowButton>
-                  ),
-                )}
+                  );
+                })}
               </div>
             </details>
           </>

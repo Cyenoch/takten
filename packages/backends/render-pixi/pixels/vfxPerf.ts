@@ -15,7 +15,7 @@ import { BACKEND, LAYERS, makeApp, type Scene } from "./scene";
 const puff = { max: 1, lifetime: 1, loop: false, bursts: [{ at: 0, count: 1 }], speed: 0 } as const;
 const effects = { "landing-dust": puff, "landing-shards": { ...puff, max: 12, speed: 30 } };
 const landing: VfxDoc = {
-  formatVersion: 1,
+  formatVersion: 2,
   space: "planar",
   layers: [
     {

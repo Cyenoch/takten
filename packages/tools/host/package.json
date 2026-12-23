@@ -6,6 +6,10 @@
   "type": "module",
   "description": "Effect-based tools host, plugin system, CLI registry, project watcher, and local HTTP/WebSocket server.",
   "exports": {
+    "./problemError": {
+      "types": "./src/problemError.ts",
+      "default": "./src/problemError.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"

@@ -13,16 +13,19 @@ import {
   type CanvasTextureOptions,
 } from "./canvasTexture";
 import { DebugDraw } from "./debug";
-import type { RenderFrameDiagnostic } from "./diagnostics";
+import type { FrameSubmissions, RenderFrameDiagnostic } from "./diagnostics";
 import type { DrawnPart } from "./drawnPart";
 import type { RenderFeature } from "./graph";
 import type { Layers } from "./layers";
+import type { ModelSurface, ModelSurfaceOptions } from "./modelSurface";
 import type { QualityTier } from "./quality";
 import {
   readGlobalShaderParamValue,
   sameGlobalShaderParamsSchema,
   writeGlobalShaderParamsInto,
   type GlobalShaderParamsDef,
+  type SpatialShader,
+  type SpatialMaterialValues,
   type Uniforms,
   type UniformValue,
 } from "./shader";
@@ -96,6 +99,16 @@ export type SpatialRender =
   | (ModelInspection & { readonly kind: "inspection" })
   | (ModelInspection & {
       readonly kind: "rendered";
+      /** Capture the requested pose before emission, independently of camera preparation. */
+      modelSurface(world: World, entity: EntityId, options: ModelSurfaceOptions): ModelSurface;
+      /** Override a primitive, billboard or a model's Surface3D.slot. Time is in seconds. */
+      setMaterial<U extends Uniforms>(
+        world: World,
+        entity: EntityId,
+        shader: SpatialShader<U>,
+        values: SpatialMaterialValues<NoInfer<U>>,
+      ): void;
+      clearMaterial(world: World, entity: EntityId): void;
       /** Logical viewport coordinates, before camera post processing. */
       pick(view: View3D, x: number, y: number): Promise<SpatialPick>;
     });
@@ -124,6 +137,8 @@ export interface RenderApi {
   readonly debug: DebugDraw;
   /** The tier in use: picked for the device until `setQuality` overrides it. */
   readonly quality: QualityTier;
+  /** Persistent allocations deducted before the backend admits per-frame particle outputs. */
+  readonly effectUsage: { drawables: number; triangles: number; trailPoints: number };
   setQuality(tier: QualityTier | "auto"): void;
   /** Called by the camera feature every frame. */
   setViews(views: readonly View[], targetViews?: readonly TargetView[]): void;
@@ -163,7 +178,7 @@ export interface RenderApi {
   /** Counts `stats` from the next frame on, until every caller has called what this returns. */
   collectStats(): () => void;
   /** Arms on-demand diagnostic capture for the next frame (zero steady-state overhead when disarmed). */
-  requestFrameDiagnostic(): void;
+  requestFrameDiagnostic(submissions?: FrameSubmissions): void;
   /** Returns and clears the most recently captured frame diagnostic, or `undefined` if none is ready. */
   consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined;
   /**
@@ -245,11 +260,12 @@ export abstract class RenderBase implements RenderApi {
   readonly debug = new DebugDraw();
   readonly stats: RenderStats = emptyStats();
   private collectors = 0;
-  private diagnosticRequested = false;
+  private diagnosticRequest: { submissions?: FrameSubmissions } | undefined;
   private frameDiagnostic: RenderFrameDiagnostic | undefined;
   protected clearColor = 0x000000;
   /** What the device can handle; backends set it once they know. */
   protected deviceQuality: QualityTier = "low";
+  readonly effectUsage = { drawables: 0, triangles: 0, trailPoints: 0 };
   private chosenQuality: QualityTier | undefined;
   private maxPixelRatio: number;
   private _requestedPixelRatio: number;
@@ -461,8 +477,9 @@ export abstract class RenderBase implements RenderApi {
     };
   }
 
-  requestFrameDiagnostic(): void {
-    this.diagnosticRequested = true;
+  requestFrameDiagnostic(submissions?: FrameSubmissions): void {
+    const request = (this.diagnosticRequest ??= {});
+    if (submissions) request.submissions = submissions;
   }
 
   consumeFrameDiagnostic(): RenderFrameDiagnostic | undefined {
@@ -472,13 +489,13 @@ export abstract class RenderBase implements RenderApi {
   }
 
   protected get diagnosticArmed(): boolean {
-    return this.diagnosticRequested;
+    return !!this.diagnosticRequest;
   }
 
-  protected consumeDiagnosticRequest(): boolean {
-    if (!this.diagnosticRequested) return false;
-    this.diagnosticRequested = false;
-    return true;
+  protected consumeDiagnosticRequest() {
+    const request = this.diagnosticRequest;
+    this.diagnosticRequest = undefined;
+    return request;
   }
 
   protected setFrameDiagnostic(diagnostic: RenderFrameDiagnostic | undefined): void {

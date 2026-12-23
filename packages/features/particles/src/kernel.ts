@@ -83,16 +83,17 @@ const SKIN = 1e-3;
 /** Called with the place and velocity of every particle that ends. */
 export type DeathSink = (x: number, y: number, vx: number, vy: number, row: number) => void;
 
-interface StationaryCopy {
+interface EmissionCopy {
   readonly kernel: ParticleKernel;
   readonly at: Readonly<Mat2d>;
+  readonly previous: Mat2d;
   readonly onDeath: DeathSink | undefined;
 }
 
-/** Stationary copies share one emission clock. Each still has its own motion, seed and deaths. */
+/** Copies share one emission clock. Each still has its own motion, seed and deaths. */
 export interface EmissionBatch {
-  readonly copies: readonly StationaryCopy[];
-  admit(count: number): readonly StationaryCopy[];
+  readonly copies: readonly EmissionCopy[];
+  admit(count: number): readonly EmissionCopy[];
 }
 
 /** Which random number of a particle is meant. The order is part of how effects look; append only. */
@@ -255,6 +256,9 @@ export class ParticleKernel {
     for (let i = 0; i < ticks; i++) {
       this.tick(dt / ticks, from, to, i / ticks, (i + 1) / ticks, amount, onDeath, batch);
     }
+    if (batch)
+      for (const copy of batch.copies)
+        if (copy.previous !== copy.at) Object.assign(copy.previous, copy.at);
   }
 
   /** Emits the bursts due at the start, where `at` is and with age 0, so they show before any time passes. */
@@ -402,7 +406,8 @@ export class ParticleKernel {
           const late = Math.max(0, left - (i - state.carry) / rate);
           if (batch) {
             if (waves) waves.set(late, (waves.get(late) ?? 0) + 1);
-            else this.emitBatch(batch, 1, late);
+            else
+              this.emitBatch(batch, 1, late, v2.lerpScalar(f1, f0, late / dt), inherit * (f1 - f0));
             continue;
           }
           if (
@@ -418,17 +423,25 @@ export class ParticleKernel {
     }
     if (batch && waves) {
       for (const [late, count] of [...waves].sort(([a], [b]) => b - a)) {
-        this.emitBatch(batch, count, late);
+        this.emitBatch(batch, count, late, v2.lerpScalar(f1, f0, late / dt), inherit * (f1 - f0));
       }
     }
   }
 
-  private emitBatch(batch: EmissionBatch, count: number, late: number): void {
+  private emitBatch(
+    batch: EmissionBatch,
+    count: number,
+    late: number,
+    fraction = 1,
+    inherit = 0,
+  ): void {
     const { local } = this.effect;
-    for (const { kernel, at } of batch.admit(count)) {
+    for (const { kernel, at, previous } of batch.admit(count)) {
       const births = Math.min(kernel.remaining, count);
+      const vx = (at.tx - previous.tx) * inherit;
+      const vy = (at.ty - previous.ty) * inherit;
       for (let j = 0; j < births; j++) {
-        kernel.emitOne(late, at, at, 1, 0, 0, local ? 0 : at.tx, local ? 0 : at.ty);
+        kernel.emitOne(late, previous, at, fraction, vx, vy, local ? 0 : at.tx, local ? 0 : at.ty);
       }
     }
   }

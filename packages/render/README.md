@@ -87,6 +87,12 @@ For a single frame, call `render.requestFrameDiagnostic()` before drawing and `r
 
 Each entry in `planar.views` identifies the camera, its world and any output texture. `particlesInView` and `particlesOutsideView` compare projected quad bounds with that viewport for world meshes accepted by the renderer and camera mask. A quad outside the viewport can still share a submission with a visible neighbor. Ribbons can keep drawing after their last particle dies. Screen layers draw once after the cameras.
 
+Spatial diagnostics count a bound CPU particle source once in `spatial.particleOutputs.particles`, even when that source feeds several outputs or cameras. Its `layers` entries give the emitter or composition layer ID, render layer, requested count, admission and limiting reason. Lights count point lights, ribbons count paired points, and other outputs count instances or quads. Spatial geometry shares the remaining drawable and triangle allowance with composed geometry. Low, medium and high allow 2, 4 and 8 particle lights and the same number of shared scene captures per frame. Later views still draw ordinary surfaces. Their `skippedSceneInputs` lists the shader sources or volume omitted for lack of a capture.
+
+`spatial.views` reports the change in backend draws, submitted triangles and shared opaque captures per view. The frame includes additional work outside views. `stats.indirectDraws` is included in `stats.draws`. Direct vertices count submitted indices or vertices multiplied by instances. Views with indirect GPU arguments omit triangles and coverage. Geometry bytes count resident geometry buffers once across views. Texture and target bytes are estimates.
+
+`estimatedParticleCoveragePx` sums viewport-clipped projected bounding rectangles in logical square pixels, including overlap. Planar coverage uses each quad and spatial coverage uses each mesh or instance batch. The diagnostic summary labels timing as measured, partial or unavailable for shared passes. CPU milliseconds come from `performance.now()` around pass recording. GPU milliseconds come from completed WebGPU timestamp queries. Partial totals include only measured passes. Missing GPU time stays undefined. A shared draw or pass has no measured per-layer timing.
+
 `render.drawnParts()` lists what the last frame drew, back to front, with matrix, bounds and a hit test; `drawnPartsOf(entity)` also finds what is out of view. They are worked out when asked.
 
 ## Debug drawing
@@ -150,6 +156,48 @@ setUniforms(world, e, Material, dissolve, { amount: 0.4, edge: [1, 0.6, 0.2] });
 ```
 
 The same definition as JSON in a file loads with `assets.asset("shader", "dissolve.shader.json")`. The backend adds the version and `precision highp float`, so a custom shader cannot get the precision wrong. `fragment` runs on WebGL2. `wgsl` runs on WebGPU and has to draw the same; a game that does not turn on WebGPU leaves it out.
+
+### Sharing a shader between planar and spatial draws
+
+Mark a managed shader with `// @material` to compile both variants. The [energy shader](../../examples/vfx/assets/shaders/energy.shader.wgsl) exports `ENERGY_SHADER` for `Material` and [planar particles](../features/particles/README.md#planar-materials), and `ENERGY_SPATIAL_SHADER` for spatial bindings. The compiler checks the same source against both input sets and reports collisions with other shader names. A shared shader can use scalar and vector uniforms, `uv`, `uTime`, `uSize`, `screenUv`, `map` and `source`. Reserve view normals and depth for spatial files.
+
+Use `map(fract(uv))` for a repeating texture. Bind `map` when the shader reads it. A planar `source` samples the primary image, while a spatial `source` samples completed opaque color. For a planar scene input, draw a layer group to a named `RenderTarget2D` with an earlier camera and pass its texture as `map`. Keep the consuming material on a layer excluded by that camera’s mask. The renderer rejects a material reading its own target, a later target or a cycle before drawing the targets.
+
+Use `compilePlanarShaderSource(text, file)` and `compileSpatialShaderSource(text, file)` from `@takten/build` to prepare the same pair for a preview.
+
+## Spatial surface shaders
+
+Declare `// @spatial opaque` in a managed `.shader.wgsl` file. The [shield graph](../../examples/vfx/assets/shield.vfx.json) declares a spatial material that compiles to the same typed `effect(uv: vec2<f32>) -> vec4<f32>` entry and scalar or vector uniforms as a planar shader. The build emits a `SpatialShader` for a transparent surface. Bind it to a `Primitive3D`, a `Billboard3D`, the `Surface3D.slot` of a `Model3D` or [spatial particles](../features/graphics3d/README.md#spatial-particles). Update the binding during presentation with the play’s clock in seconds.
+
+```ts
+import { SHIELD_SHADER } from "@project/shaders.gen";
+import { vfxMaterialValues } from "@takten/animation/vfx";
+
+const { spatial } = app.get(Render);
+if (spatial.kind === "rendered") {
+  spatial.setMaterial(world, shell, SHIELD_SHADER, {
+    ...vfxMaterialValues(SHIELD_SHADER, play.sample),
+    map: glowTexture,
+  });
+}
+```
+
+Each impact contains a unit direction in the shell’s local frame and its own elapsed seconds. A negative age disables it. The layer weights control the rim, distortion, caustics and trailing light in that order. The renderer snapshots the complete sample and retains it until replacement, `spatial.clearMaterial(world, shell)`, removal of the drawable or a timeline change. Two Worlds can reuse the same entity ID.
+
+| Input                                          | Meaning                                                                                                            |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `localPosition`, `viewNormal`, `viewDirection` | Mesh position before the model transform, normalized view-space surface normal and direction toward the camera     |
+| `normalMatrix`                                 | Inverse transpose of the model-view linear transform, for converting local normals to view space                   |
+| `uTime`, `uSize`, `screenUv`                   | Supplied seconds, physical dimensions of this view and top-left normalized coordinates within the view             |
+| `source(p)`                                    | Completed opaque color in premultiplied linear light, clamped to this view                                         |
+| `depthGap`                                     | Nonnegative view-axis separation from the opaque surface behind this fragment in world units                       |
+| `map(p)`                                       | Repeated local coordinates on the texture handle supplied as `map` beside `time`, sampled as straight linear color |
+
+Return premultiplied linear RGBA. The renderer depth-tests the surface against solids, blends without writing depth and applies the camera output transform once. Visible surfaces reading color or depth share one single-sample opaque pass per refreshed view. The final scene keeps its configured antialiasing. The HUD follows the camera post pass. Inspect `diagnostic.spatial.views[i].captures` for the count. A named target read by `map` must be written by an earlier view.
+
+For an in-memory edit, compile with `compileSpatialShaderSource(text, file)` from `@takten/build` in tooling and pass its result to the same `setMaterial` call. Keep the previous binding until compilation succeeds. The build owns the shader parser, line maps and both emitters. The backend uses Three’s ShaderMaterial on WebGL2 and its native WGSL function bindings on WebGPU.
+
+Run `bun packages/backends/render-pixi/pixels/run.ts spatial-lenses` and repeat with `--webgpu` to check the project shader, scratch materials, shared capture, depth fade and HUD. The `spatial-material-error` group checks a driver rejection against the authored file and line. WebGPU preparation validates each distinct visible WGSL surface once before Three composes its pipeline.
 
 ## Render targets
 

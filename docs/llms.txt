@@ -35,6 +35,7 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [table.row.insert](commands/table.row.insert.md): Inserts a new table row before/after an anchor row (or at the end) with initial column values.
 - [table.row.move](commands/table.row.move.md): Moves a table row before or after another row by updating row order weights.
 - [table.row.rename](commands/table.row.rename.md): Renames a table row primary key and atomically updates all cross-table col.ref references in the session.
+- [vfx.edit](commands/vfx.edit.md): Edits one composition or library atomically.
 
 ## Components of @takten/ai
 

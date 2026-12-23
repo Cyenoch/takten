@@ -6,6 +6,10 @@
   "type": "module",
   "description": "The visual editor: a browser frontend and the service that owns the edit session.",
   "exports": {
+    "./vfx-bake": {
+      "types": "./src/vfxBake.ts",
+      "default": "./src/vfxBake.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
@@ -91,6 +95,7 @@
     "@tanstack/react-form": "1.33.6",
     "@tanstack/react-pacer": "0.24.1",
     "@tanstack/react-virtual": "3.14.31",
+    "@xyflow/react": "13.1.0",
     "effect": "4.2.0",
     "launch-editor": "2.14.2",
     "monaco-editor": "0.58.0",

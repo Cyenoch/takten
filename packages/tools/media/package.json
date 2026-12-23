@@ -6,6 +6,10 @@
   "type": "module",
   "description": "Build plugins for fonts, sounds, textures, GLB models, Aseprite drawings and maps of Tiled and LDtk. Uses Bun. Games only get the data.",
   "exports": {
+    "./vfx-bake": {
+      "types": "./src/vfxBake.ts",
+      "default": "./src/vfxBake.ts"
+    },
     "./collision": {
       "types": "./src/collision/plugin.ts",
       "default": "./src/collision/plugin.ts"

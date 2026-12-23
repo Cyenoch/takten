@@ -3,8 +3,15 @@ import type { Plugin } from "@takten/core";
 import { logger } from "@takten/log";
 import { NULL_ENTITY } from "@takten/ecs";
 import { mat2d, multiplyColors, WHITE } from "@takten/math";
-import { particleLook, Particles, type ParticleLook, type ParticleView } from "@takten/particles";
-import { Render, TextureWrap, type Layers } from "@takten/render";
+import {
+  particleLook,
+  Particles,
+  type EffectView,
+  type ParticleLook,
+  type ParticleView,
+  type ParticleMaterial,
+} from "@takten/particles";
+import { Render, TextureWrap, shaderParamSize, type Layers } from "@takten/render";
 import {
   MeshGeometry,
   Texture,
@@ -18,9 +25,13 @@ import { BLENDS } from "./blend";
 import { ColorMesh } from "./batchNodes";
 import { aroundVertices, measureWith } from "./bounds";
 import { activeDiagnostic, type DiagnosticSession } from "./diagnostics";
-import { Part } from "./drawList";
-import { NodeMap, pixelsPerUnit } from "./drawn";
-import { MeshNode } from "./meshNode";
+import { Part, spriteReach } from "./drawList";
+import { createLookOf, NodeMap, pixelsPerUnit } from "./drawn";
+import { MeshNode, type CustomShader } from "./meshNode";
+import { isBatchedSpriteShader } from "./customUniforms";
+import { globalUboOf } from "./globalUbo";
+import { spriteQuad } from "./materials";
+import { ShadedSprite } from "./shadedSprites";
 import { OutlineNode } from "./outlines";
 
 const fullSourceTextures = new WeakMap<TextureSource, Texture>();
@@ -51,7 +62,7 @@ class ParticleNode {
   seenAt = 0;
   /** A circle around the particles, in their units. */
   readonly circle = { x: 0, y: 0, radius: 0 };
-  /** What the bursts that share this node have in common; see `sharedNodeFor`. */
+  /** What the bursts that share this node have in common; used for adjacent runs. */
   layer = 0;
   zIndex = 0;
   blend: BLEND_MODES = "normal";
@@ -215,13 +226,13 @@ class ParticleNode {
   }
 }
 
-export function createParticleSync({
-  app,
-  drawList,
-  renderer,
-  textureOf,
-  textureSize,
-}: PixiSyncContext): PixiSync {
+export function createParticleSync(context: PixiSyncContext): PixiSync {
+  const { app, drawList, renderer, textureOf, textureSize, shaderOf } = context;
+  const lookOf = createLookOf(context);
+  const shaded = new NodeMap(() => new ShadedSprite());
+  const large = new NodeMap(() => new MeshNode());
+  const transform = mat2d.identity();
+  let quad = 0;
   const { world } = app;
   const assets = app.get(Assets);
   const particles = app.get(Particles);
@@ -231,7 +242,7 @@ export function createParticleSync({
   const trails = new NodeMap<MeshNode, ParticleView>(() => new MeshNode());
   const lines = new WeakMap<ParticleView, number>();
   const handles = new WeakMap<
-    ParticleView["effect"],
+    EffectView["effect"],
     { readonly ids: readonly number[]; readonly textures: Texture[] }
   >();
   const white = [Texture.WHITE];
@@ -241,7 +252,7 @@ export function createParticleSync({
   const centre = { x: 0, y: 0 };
   let frame = 0;
 
-  const texturesOf = ({ effect }: ParticleView): readonly Texture[] | undefined => {
+  const texturesOf = ({ effect }: EffectView): readonly Texture[] | undefined => {
     if (effect.textureHandle === undefined && effect.textures.length === 0) return white;
     let list = handles.get(effect);
     if (!list) {
@@ -277,51 +288,186 @@ export function createParticleSync({
     return node;
   };
 
-  /**
-   * Bursts without an emitter all sort alike in their layer and zIndex, so those that also share blend and texture are
-   * drawn as one mesh: a fight makes many bursts of a particle or two each, and a mesh apiece costs Pixi far more than
-   * its quads.
-   */
-  const groups: ParticleNode[] = [];
-  const sharedNodeFor = (view: ParticleView, blend: BLEND_MODES, source: TextureSource) => {
-    let node: ParticleNode | undefined;
-    for (const n of groups) {
-      if (
-        n.layer === view.layer &&
-        n.zIndex === view.zIndex &&
-        n.blend === blend &&
-        n.source === source
-      ) {
-        node = n;
-        break;
-      }
+  // Runs are submitted in order. A later burst cannot jump back over a different sampler.
+  let pending: ParticleNode | undefined;
+  let tracking: { submitted: Set<object>; batch: object[] } | undefined;
+  const flush = (diagnostic: DiagnosticSession | undefined) => {
+    if (!pending) return;
+    const node = pending;
+    pending = undefined;
+    node.end(node.source!);
+    const { circle, mesh } = node;
+    const culled = drawList.leaveOut(
+      mesh,
+      NULL_ENTITY,
+      node.layer,
+      IDENTITY,
+      circle.x,
+      circle.y,
+      circle.radius,
+    );
+    if (diagnostic) node.record(diagnostic, render.layers, node.layer, culled);
+    if (!culled) {
+      mesh.tint = 0xffffff;
+      mesh.alpha = 1;
+      mesh.blendMode = node.blend;
+      const submitted = drawList.show(
+        mesh,
+        NULL_ENTITY,
+        node.layer,
+        node.zIndex,
+        IDENTITY,
+        Part.Particles,
+      );
+      if (submitted && tracking)
+        for (const source of tracking.batch) tracking.submitted.add(source);
     }
-    if (!node) {
-      node = pool.pop() ?? new ParticleNode();
-      node.layer = view.layer;
-      node.zIndex = view.zIndex;
-      node.blend = blend;
-      node.source = source;
-      groups.push(node);
-    }
-    if (node.seenAt !== frame) {
-      node.seenAt = frame;
-      node.begin();
-    }
-    return node;
+    if (tracking) tracking.batch.length = 0;
   };
 
-  const show = (node: Container, view: ParticleView, part: number) => {
+  const batch = (
+    view: ParticleView,
+    textures: readonly Texture[],
+    blend: BLEND_MODES,
+    diagnostic: DiagnosticSession | undefined,
+  ) => {
+    const source = textures[0]!.source;
+    if (
+      !pending ||
+      pending.layer !== view.layer ||
+      pending.zIndex !== view.zIndex ||
+      pending.blend !== blend ||
+      pending.source !== source
+    ) {
+      flush(diagnostic);
+      // The first view in a run owns its mesh across frames.
+      pending = nodeFor(view);
+      pending.layer = view.layer;
+      pending.zIndex = view.zIndex;
+      pending.blend = blend;
+      pending.source = source;
+      pending.begin();
+    }
+    pending.add(view, textures, look, true);
+    tracking?.batch.push("program" in view ? view.program.rows : view);
+  };
+
+  const materialOf = (binding: ParticleMaterial, time: number): CustomShader | undefined => {
+    const def = shaderOf(binding.shader);
+    const map = binding.map === undefined ? Texture.EMPTY : textureOf(binding.map);
+    if (!def || !map) return;
+    return {
+      def,
+      map,
+      time,
+      params: binding.params,
+      globalGroup: def.globals && globalUboOf(renderer())?.groupFor(def.globals),
+    };
+  };
+
+  // The sprite pipe packs different per-row uniforms into one instanced draw, including
+  // trimmed or rotated frames of the same atlas. Large uniforms take the sprite mesh path.
+  const drawShaded = (
+    view: EffectView,
+    textures: readonly Texture[],
+    custom: CustomShader,
+    blend: BLEND_MODES,
+    diagnostic: DiagnosticSession | undefined,
+  ) => {
+    const { entity, layer, zIndex, columns } = view;
+    if (world.isAlive(entity)) lines.set(view, drawList.lineOf(entity));
+    const line = lines.get(view);
+    const batched = isBatchedSpriteShader(custom.def);
+    const count = shaderParamSize(custom.def);
+    const attributes = view.material?.attributes;
+    const scratch = !batched && attributes?.length ? custom.params.slice() : custom.params;
+    const report =
+      diagnostic && render.layers.defs[layer]?.space !== "screen" ? diagnostic : undefined;
+    const tint = ((view.tint << 8) | Math.round(255 * view.alpha)) >>> 0;
+    for (let i = 0; i < view.count; i++, quad++) {
+      particleLook(look, view, i);
+      const texture = textures[look.frame]!;
+      mat2d.fromTRS(transform, look.x, look.y, look.rotation, look.scaleX, look.scaleY);
+      mat2d.multiply(transform, view.matrix, transform);
+      const sprite = batched ? shaded.get(quad) : undefined;
+      const mesh = batched ? undefined : large.get(quad);
+      const node = sprite ?? mesh!.mesh;
+      if (sprite) {
+        sprite.texture = texture;
+        sprite.anchor.set(0.5);
+        sprite.shade(custom.def, custom.map);
+        sprite.time = custom.time;
+      }
+      if (
+        !drawList.show(
+          node,
+          entity,
+          layer,
+          zIndex,
+          transform,
+          Part.Particles,
+          spriteReach(0.5, 0.5, texture),
+          line,
+        )
+      ) {
+        if (diagnostic) diagnostic.culledParticles++;
+        continue;
+      }
+      const params = sprite?.params ?? scratch;
+      if (sprite) {
+        for (let j = 0; j < count; j++) params[j] = custom.params[j]!;
+        params.fill(0, count);
+      }
+      if (attributes?.length) {
+        const row = view.base + i;
+        const age = columns.age[row]!;
+        const life = columns.life[row]!;
+        for (const { offset, field } of attributes)
+          params[offset] = field === "age" ? age : field === "lifetime" ? life : age / life;
+      }
+      const color = multiplyColors(look.color, tint);
+      if (sprite) {
+        sprite.tint = color >>> 8;
+        sprite.alpha = (color & 255) / 255;
+        report?.recordParticleSprite(sprite, layer);
+      } else if (mesh) {
+        const { orig, trim } = texture;
+        mesh.update(
+          [
+            orig.width,
+            orig.height,
+            trim?.x ?? 0,
+            trim?.y ?? 0,
+            trim?.width ?? orig.width,
+            trim?.height ?? orig.height,
+          ],
+          () => spriteQuad(texture, 0.5, 0.5),
+        );
+        mesh.draw(texture, TextureWrap.Clamp, TextureWrap.Clamp, color >>> 8, (color & 255) / 255, {
+          ...custom,
+          params,
+        });
+        report?.recordParticleMesh(mesh.mesh, layer, 1);
+      }
+      node.blendMode = blend;
+      tracking?.submitted.add(view);
+    }
+  };
+
+  const show = (node: Container, view: EffectView, part: number) => {
     const { entity } = view;
     node.blendMode = part === Part.ParticleInk ? "normal" : (BLENDS[view.effect.blend] ?? "normal");
     // Particles that outlive their emitter stay where it stood.
     if (world.isAlive(entity)) lines.set(view, drawList.lineOf(entity));
     const line = lines.get(view);
-    drawList.show(node, entity, view.layer, view.zIndex, view.matrix, part, Infinity, line);
+    if (drawList.show(node, entity, view.layer, view.zIndex, view.matrix, part, Infinity, line))
+      tracking?.submitted.add(view);
   };
 
-  const drawTrails = (view: ParticleView) => {
+  const drawTrails = (view: EffectView, time: number) => {
     if (!view.visible || !view.trails || view.trails.empty) return;
+    const custom = view.trailMaterial && materialOf(view.trailMaterial, time);
+    if (view.trailMaterial && !custom) return;
     const { a, b, c, d } = view.matrix;
     const size = pixelsPerUnit(render, view.layer) * Math.sqrt(Math.abs(a * d - b * c));
     const mesh = size > 0 ? view.trails.mesh(view.scale, 1 / size) : undefined;
@@ -330,57 +476,50 @@ export function createParticleSync({
     node.update([mesh.positions.length], () => mesh);
     node.moved();
     node.recolored();
-    node.draw(undefined, TextureWrap.Clamp, TextureWrap.Clamp, view.tint, view.alpha);
+    if (custom) node.mesh.geometry.getBuffer("aUV").update();
+    node.draw(undefined, TextureWrap.Clamp, TextureWrap.Clamp, view.tint, view.alpha, custom);
     show(node.mesh, view, Part.Trails);
   };
 
-  const drawGroups = (diagnostic: DiagnosticSession | undefined) => {
-    let kept = 0;
-    for (const node of groups) {
-      if (node.seenAt !== frame) {
-        node.detach();
-        pool.push(node);
-        continue;
-      }
-      groups[kept++] = node;
-      node.end(node.source as TextureSource);
-      const { circle, mesh } = node;
-      const culled = drawList.leaveOut(
-        mesh,
-        NULL_ENTITY,
-        node.layer,
-        IDENTITY,
-        circle.x,
-        circle.y,
-        circle.radius,
-      );
-      if (diagnostic) node.record(diagnostic, render.layers, node.layer, culled);
-      if (culled) continue;
-      mesh.tint = 0xffffff;
-      mesh.alpha = 1;
-      mesh.blendMode = node.blend;
-      drawList.show(mesh, NULL_ENTITY, node.layer, node.zIndex, IDENTITY, Part.Particles);
-    }
-    groups.length = kept;
-  };
-
   return {
-    update() {
+    update(alpha) {
       frame++;
+      quad = 0;
       const device = renderer();
       const diagnostic = device && activeDiagnostic(device);
-      if (diagnostic) diagnostic.particles = particles.views.reduce((n, view) => n + view.count, 0);
+      const submitted = diagnostic?.submissions?.particles;
+      tracking = submitted && { submitted, batch: [] };
+      if (diagnostic) {
+        diagnostic.particles = particles.views.reduce((n, view) => n + view.count, 0);
+        diagnostic.trailPoints = render.effectUsage.trailPoints;
+      }
       for (const view of particles.views) {
-        drawTrails(view);
+        if ("program" in view) {
+          if (view.visible) batch(view, white, "normal", diagnostic);
+          continue;
+        }
+        drawTrails(view, view.clock);
         const textures = view.visible ? texturesOf(view) : undefined;
         if (!textures || view.count === 0) continue;
         const { matrix, entity } = view;
         const outline = view.effect.outline;
         const source = (textures[0] as Texture).source;
-        if (entity === NULL_ENTITY && !outline) {
-          const blend = BLENDS[view.effect.blend] ?? "normal";
-          sharedNodeFor(view, blend, source).add(view, textures, look, true);
+        const emitter = entity !== NULL_ENTITY && world.isAlive(entity);
+        const appearance = emitter ? lookOf(entity, alpha) : undefined;
+        if (emitter && !appearance) continue;
+        const custom = view.material ? materialOf(view.material, view.clock) : appearance?.custom;
+        if (view.material && !custom) continue;
+        const blend = appearance?.custom
+          ? appearance.blend
+          : (BLENDS[view.effect.blend] ?? "normal");
+        if (entity === NULL_ENTITY && !outline && !custom) {
+          batch(view, textures, blend, diagnostic);
           continue;
+        }
+        flush(diagnostic);
+        if (custom) {
+          drawShaded(view, textures, custom, blend, diagnostic);
+          if (!outline) continue;
         }
         const node = nodeFor(view);
         node.begin();
@@ -394,7 +533,7 @@ export function createParticleSync({
           Math.sqrt(Math.max(matrix.a ** 2 + matrix.b ** 2, matrix.c ** 2 + matrix.d ** 2));
         const { x, y } = centre;
         const culled = drawList.leaveOut(mesh, entity, view.layer, matrix, x, y, radius);
-        if (diagnostic) node.record(diagnostic, render.layers, view.layer, culled);
+        if (diagnostic && !custom) node.record(diagnostic, render.layers, view.layer, culled);
         if (culled) {
           node.detachInk();
           continue;
@@ -409,9 +548,13 @@ export function createParticleSync({
             Part.ParticleInk,
           );
         } else node.detachInk();
-        show(mesh, view, Part.Particles);
+        if (custom) mesh.removeFromParent();
+        else show(mesh, view, Part.Particles);
       }
-      drawGroups(diagnostic);
+      flush(diagnostic);
+      tracking = undefined;
+      shaded.endFrame();
+      large.endFrame();
       trails.endFrame();
       for (const [view, node] of nodes) {
         if (node.seenAt === frame) continue;
@@ -421,10 +564,11 @@ export function createParticleSync({
       }
     },
     dispose() {
+      shaded.dispose();
+      large.dispose();
       trails.dispose();
-      for (const node of [...nodes.values(), ...groups, ...pool]) node.destroy();
+      for (const node of [...nodes.values(), ...pool]) node.destroy();
       nodes.clear();
-      groups.length = 0;
       pool.length = 0;
     },
   };

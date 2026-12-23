@@ -351,22 +351,45 @@ test("a VFX folder rename follows file sources and undo preserves recipe identit
   const planar = "assets/landing.vfx.json";
   const spatial = "assets/bloom.vfx.json";
   const documentsAt = (folder: string): Record<string, DataObject> => ({
+    [`assets/${folder}/heat.vfxlib.json`]: {
+      formatVersion: 1,
+      definitions: {
+        glow: {
+          kind: "material",
+          nodes: {
+            age: { op: "constant", value: 0.5 },
+            tint: {
+              op: "curve",
+              curve: folder + "/heat.curve.json",
+              at: { node: "age", port: "value" },
+            },
+          },
+          output: { node: "tint", port: "value" },
+        },
+      },
+    },
     [`assets/${folder}/chips.particle.json`]: {
       max: 1,
       lifetime: 1,
       onDeath: { effect: "fx/dust", count: 1 },
     },
     [planar]: {
-      formatVersion: 1,
+      formatVersion: 2,
       space: "planar",
+      definitions: { spark: { kind: "emitter", capacity: 1, lifetime: 1 } },
       layers: [
         layer("dust", { recipe: "fx/dust" }),
+        {
+          ...layer("sparks", { program: { id: "spark" }, output: { size: 8, color: 0xffffff } }),
+          material: { library: folder + "/heat.vfxlib.json", id: "glow" },
+        },
         layer("chips", { particle: folder + "/chips.particle.json" }),
       ],
     },
     [spatial]: {
-      formatVersion: 1,
+      formatVersion: 2,
       space: "spatial",
+      definitions: { spark: { kind: "emitter", capacity: 1, lifetime: 1 } },
       layers: [
         layer("petal", {
           model: folder + "/petal.glb",
@@ -374,6 +397,10 @@ test("a VFX folder rename follows file sources and undo preserves recipe identit
           texture: folder + "/leaf.png",
         }),
         layer("halo", { plane: folder + "/leaf.png" }),
+        {
+          ...layer("sparks", { program: { id: "spark" }, output: { size: 0.1, color: 0xffffff } }),
+          material: { library: folder + "/heat.vfxlib.json", id: "glow" },
+        },
         layer("light", { billboard: folder + "/leaf.png" }),
       ],
     },
@@ -381,6 +408,7 @@ test("a VFX folder rename follows file sources and undo preserves recipe identit
   await openWith(
     {
       "assets/fx/petal.glb": "",
+      "assets/fx/heat.curve.json": '[{"t":0,"v":1}]',
       "assets/fx/leaf.png": "",
       ...Object.fromEntries(
         Object.entries(documentsAt("fx")).map(([file, data]) => [file, JSON.stringify(data)]),

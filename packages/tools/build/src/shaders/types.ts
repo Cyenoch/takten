@@ -1,4 +1,3 @@
-import { posix } from "node:path";
 import {
   MAX_SHADER_UNIFORM_VECTORS,
   shaderParamSize,
@@ -6,11 +5,12 @@ import {
   uniformSlots,
   type ArrayUniformKind,
   type ScalarUniformType,
+  type SpatialShader,
   type UniformSlot,
   type UniformType,
   type Uniforms,
 } from "@takten/render";
-import { ProblemError } from "@takten/tools-host";
+import { ProblemError } from "@takten/tools-host/problemError";
 
 /** Portable WebGL2 minimum `GL_MAX_UNIFORM_BLOCK_SIZE` in bytes (1024 `vec4` slots). */
 export const MAX_UNIFORM_BLOCK_SIZE = 16_384;
@@ -18,7 +18,7 @@ export const MAX_UNIFORM_BLOCK_SIZE = 16_384;
 export { MAX_SHADER_UNIFORM_VECTORS };
 
 export const SHADER_EXTENSION = ".shader.wgsl";
-export const SHADER_CACHE_VERSION = "v2";
+export const SHADER_CACHE_VERSION = "v6";
 
 export const SCALAR_BYTES: Readonly<Record<ScalarUniformType, number>> = {
   float: 4,
@@ -131,6 +131,9 @@ export interface MappedShaderLocation {
 }
 
 export interface CompiledShader {
+  readonly bindings?: import("@takten/animation/vfx").VfxShader["bindings"];
+  readonly surface?: CompiledShader;
+  readonly spatial?: SpatialShader["spatial"];
   readonly name: string;
   readonly exportName: string;
   readonly sourceFile: string;
@@ -369,7 +372,7 @@ export function computePackedParamLayout(
 }
 
 export function deriveShaderNameFromFile(file: string): string {
-  const base = posix.basename(file);
+  const base = file.slice(file.lastIndexOf("/") + 1);
   const stem = base.endsWith(SHADER_EXTENSION) ? base.slice(0, -SHADER_EXTENSION.length) : base;
   return stem.replace(/[^A-Za-z0-9_-]+/g, "_");
 }

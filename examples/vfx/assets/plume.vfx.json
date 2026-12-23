@@ -1,0 +1,6 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "lifetime": { "kind": "sustained", "tail": 0 },
+  "layers": []
+}

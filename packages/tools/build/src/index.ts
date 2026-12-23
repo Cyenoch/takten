@@ -1,5 +1,6 @@
 import type { AnyToolPlugin } from "@takten/tools-host";
-export { listProjectFiles } from "./projectFiles";
+export { isProjectInput, listProjectFiles } from "./projectFiles";
+export { validateSpatialBake } from "./reviewedEffects";
 export { fixedOccurrences3D, type FixedOccurrence3D } from "@takten/physics3d/authoring";
 
 import { assetsServicePlugin } from "./assets";
@@ -136,6 +137,8 @@ export {
   compileProjectShaders,
   compileShaderFile,
   compileShaderSource,
+  compilePlanarShaderSource,
+  compileSpatialShaderSource,
   computePackedParamLayout,
   computeStd140Layout,
   discoverProjectShaders,
@@ -157,7 +160,12 @@ export {
   type Std140Layout,
 } from "./shaders";
 export { builtinImporters } from "./importers";
-export type { GeneratorInput, TypeGenInput, TypeGenTarget } from "./projectTypes";
+export type {
+  GeneratedDocuments,
+  GeneratorInput,
+  TypeGenInput,
+  TypeGenTarget,
+} from "./projectTypes";
 export { detectStaleTypes, type TypesFreshnessResult } from "./typesFreshness";
 export { formatRemote, remoteFolder } from "./remoteFolder";
 export { isRemoteFile, remoteName } from "./runtime/remoteFiles";

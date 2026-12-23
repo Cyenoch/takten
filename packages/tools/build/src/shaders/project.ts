@@ -9,53 +9,27 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, posix, relative, resolve } from "node:path";
-import type { UniformType } from "@takten/render";
+import { dirname, join, relative, resolve } from "node:path";
+import { readVfx, VFX_SUFFIX, type VfxDoc } from "@takten/animation/vfx";
+import type { ShaderDef, SpatialShader } from "@takten/render";
 import { isPlainRecord, type Project } from "@takten/tools-host";
 
+import { scanAssets } from "../assets";
+import { compileMaterial, materialSources } from "./materials";
+import { shaderSourceRoots } from "./files";
 import { resolveInsideProject } from "../i18n";
-import { ShaderChecker } from "./check";
-import { emitTargetCode, renderShadersModule } from "./emit";
-import { tokenizeWgsl } from "./lex";
-import { parseCommentDirectives, ShaderParser } from "./parse";
+import { renderShadersModule } from "./emit";
+import { compileShaderProgram } from "./compile";
 import {
   compareKeys,
-  computePackedParamLayout,
-  computeStd140Layout,
-  deriveShaderNameFromFile,
   SHADER_CACHE_VERSION,
   SHADER_EXTENSION,
   ShaderCompileError,
   ShaderDiscoveryError,
-  toShaderExportName,
-  validateShaderName,
   type CompiledProjectShaders,
   type CompiledShader,
   type CompileProjectShadersOptions,
 } from "./types";
-
-/** Relative directory paths checked for project unified shaders (`src/shaders`, `<entryDir>/shaders`, `<assets>/shaders`). */
-export function shaderSourceRoots(project: Project): readonly string[] {
-  const roots = new Set<string>(["src/shaders"]);
-  const assetsRel = relative(project.root, project.assetsDir).replaceAll("\\", "/");
-  if (assetsRel && !assetsRel.startsWith("..") && assetsRel !== ".") {
-    roots.add(posix.normalize(`${assetsRel}/shaders`));
-  } else if (project.config.assets) {
-    roots.add(posix.normalize(`${project.config.assets}/shaders`));
-  }
-  const entryDir = relative(project.root, dirname(project.entry)).replaceAll("\\", "/");
-  if (entryDir && !entryDir.startsWith("..") && entryDir !== ".") {
-    roots.add(posix.normalize(`${entryDir}/shaders`));
-  }
-  return [...roots].sort(compareKeys);
-}
-
-/** True when `relFile` is a project-relative `.shader.wgsl` path under one of the managed shader roots. */
-export function isManagedShaderFile(project: Project, relFile: string): boolean {
-  const normalized = posix.normalize(relFile.replaceAll("\\", "/"));
-  if (!normalized.endsWith(SHADER_EXTENSION)) return false;
-  return shaderSourceRoots(project).some((root) => normalized.startsWith(`${root}/`));
-}
 
 /**
  * Discovers all `.shader.wgsl` files in managed shader directories, enforcing strict project-root
@@ -113,56 +87,7 @@ export function discoverProjectShaders(project: Project): readonly string[] {
   return found.sort(compareKeys);
 }
 
-/** Compiles a single unified `.shader.wgsl` source string into GLSL ES 3.00, WGSL, layout metadata, and line maps. */
 export function compileShaderSource(source: string, file: string): CompiledShader {
-  const { tokens, lineComments } = tokenizeWgsl(source, file);
-  const commentDirs = parseCommentDirectives(lineComments, file);
-  const parser = new ShaderParser(tokens, file);
-  const program = parser.parseProgram();
-
-  const name =
-    program.explicitName?.value ??
-    commentDirs.explicitName?.value ??
-    deriveShaderNameFromFile(file);
-  const nameLine = program.explicitName?.line ?? commentDirs.explicitName?.line ?? 1;
-  validateShaderName(name, file, nameLine);
-
-  const uniformsMap: Record<string, UniformType> = {};
-  const uniformLines: Record<string, number> = {};
-  for (const decl of [...commentDirs.uniforms, ...program.uniforms]) {
-    if (Object.hasOwn(uniformsMap, decl.name)) {
-      throw new ShaderCompileError(
-        file,
-        decl.line,
-        `duplicate uniform "${decl.name}"`,
-        decl.column,
-      );
-    }
-    uniformsMap[decl.name] = decl.type;
-    uniformLines[decl.name] = decl.line;
-  }
-
-  const std140 = computeStd140Layout(uniformsMap, file, uniformLines);
-  const uParams = computePackedParamLayout(uniformsMap, file, uniformLines, name);
-  const checker = new ShaderChecker(file, uniformsMap, program.consts, program.functions);
-
-  const glsl = emitTargetCode(
-    "glsl",
-    file,
-    program.consts,
-    program.functions,
-    checker.fns,
-    checker.reachableFunctions,
-  );
-  const wgsl = emitTargetCode(
-    "wgsl",
-    file,
-    program.consts,
-    program.functions,
-    checker.fns,
-    checker.reachableFunctions,
-  );
-
   const sourceHash = new Bun.CryptoHasher("sha256")
     .update(SHADER_CACHE_VERSION)
     .update("\0")
@@ -171,21 +96,24 @@ export function compileShaderSource(source: string, file: string): CompiledShade
     .update(source)
     .digest("hex");
 
-  return {
-    name,
-    exportName: toShaderExportName(name),
-    sourceFile: file,
-    sourceHash,
-    uniforms: uniformsMap,
-    uniformLines,
-    std140,
-    uParams,
-    builtins: checker.usedBuiltins,
-    fragment: glsl.code,
-    wgsl: wgsl.code,
-    fragmentChunks: glsl.chunks,
-    wgslChunks: wgsl.chunks,
-  };
+  return compileShaderProgram(source, file, sourceHash);
+}
+
+/** Prepare an in-memory material edit with the same checker and emitters as a project build. */
+export function compileSpatialShaderSource(source: string, file: string): SpatialShader {
+  const unit = compileShaderSource(source, file);
+  const compiled = unit.surface ?? unit;
+  if (!compiled.spatial)
+    throw new ShaderCompileError(file, 1, "expected // @spatial opaque or // @material");
+  const { name, sourceFile, sourceHash, uniforms, spatial, fragment, wgsl } = compiled;
+  return { name, sourceFile, sourceHash, uniforms, spatial, fragment, wgsl };
+}
+
+/** Prepare the planar variant of an authored shader or shared surface for live preview. */
+export function compilePlanarShaderSource(source: string, file: string): ShaderDef {
+  const { name, uniforms, fragment, wgsl, spatial, builtins } = compileShaderSource(source, file);
+  if (spatial) throw new ShaderCompileError(file, 1, "expected a planar shader or // @material");
+  return { name, uniforms, fragment, wgsl, ...(builtins.map && { requiresMap: true }) };
 }
 
 function isValidCachedShader(
@@ -287,17 +215,39 @@ export function compileShaderFile(
   return { shader, cacheHit: false };
 }
 
-/**
- * Discovers, validates, and AOT-compiles all project `.shader.wgsl` files into `.takten/shaders.gen.ts`
- * with content-hash incremental caching in `.takten/cache/shaders/`.
- * Returns `undefined` when the project has zero `.shader.wgsl` files (zero `.takten/` pollution).
- */
+function readMaterialData(path: string, file: string): unknown {
+  const text = readFileSync(path, "utf8");
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new ShaderDiscoveryError(file, error.message);
+  }
+}
+
+/** Graphs are ordinary composition assets and remain available to the game loader. */
+export function discoverMaterialGraphs(project: Project, assets = scanAssets(project)) {
+  const documents = new Map<string, VfxDoc>();
+  for (const asset of assets) {
+    if (!asset.path.endsWith(VFX_SUFFIX)) continue;
+    const file = relative(project.root, asset.file).replaceAll("\\", "/");
+    const raw = readMaterialData(asset.file, file);
+    if (!isPlainRecord(raw) || !isPlainRecord(raw.definitions)) continue;
+    if (Object.values(raw.definitions).some((g) => isPlainRecord(g) && Object.hasOwn(g, "shader")))
+      documents.set(file, readVfx(raw, file));
+  }
+  return documents;
+}
+
+/** Compile project shaders and material graphs to one checked set of exports. */
 export function compileProjectShaders(
   project: Project,
   options: CompileProjectShadersOptions = {},
 ): CompiledProjectShaders | undefined {
   const files = discoverProjectShaders(project);
-  if (files.length === 0) return undefined;
+  const assets = scanAssets(project);
+  const graphs = discoverMaterialGraphs(project, assets);
+  if (files.length === 0 && !graphs.size) return undefined;
 
   const compiled: CompiledShader[] = [];
   const byName = new Map<string, string>();
@@ -305,32 +255,55 @@ export function compileProjectShaders(
   let cacheHits = 0;
   let compiledCount = 0;
 
+  function add(shader: CompiledShader, relFile: string) {
+    for (const unit of shader.surface ? [shader, shader.surface] : [shader]) {
+      const prevNameFile = byName.get(unit.name);
+      if (prevNameFile !== undefined) {
+        throw new ShaderCompileError(
+          relFile,
+          1,
+          `duplicate shader name "${unit.name}" (already defined in "${prevNameFile}")`,
+        );
+      }
+      byName.set(unit.name, relFile);
+
+      const prevExportFile = byExport.get(unit.exportName);
+      if (prevExportFile !== undefined) {
+        throw new ShaderCompileError(
+          relFile,
+          1,
+          `shader "${unit.name}" collides on export identifier "${unit.exportName}" with "${prevExportFile}"`,
+        );
+      }
+      byExport.set(unit.exportName, relFile);
+
+      compiled.push(unit);
+    }
+  }
+
   for (const relFile of files) {
-    const { shader: unit, cacheHit } = compileShaderFile(project, relFile, options);
+    const { shader, cacheHit } = compileShaderFile(project, relFile, options);
     if (cacheHit) cacheHits += 1;
     else compiledCount += 1;
 
-    const prevNameFile = byName.get(unit.name);
-    if (prevNameFile !== undefined) {
-      throw new ShaderCompileError(
-        relFile,
-        1,
-        `duplicate shader name "${unit.name}" (already defined in "${prevNameFile}")`,
-      );
+    add(shader, relFile);
+  }
+  if (graphs.size) {
+    const resources = new Map(assets.map((asset) => [asset.path, asset.file]));
+    for (const [file, doc] of graphs) {
+      const sources = materialSources(doc, file);
+      let request = sources.next();
+      while (!request.done) {
+        const path = resources.get(request.value);
+        if (!path) throw new ShaderCompileError(file, 1, "missing dependency " + request.value);
+        request = sources.next(readMaterialData(path, request.value));
+      }
+      for (const material of request.value) {
+        const hash = new Bun.CryptoHasher("sha256").update(material.identity).digest("hex");
+        add(compileMaterial(material, file, hash), file);
+        compiledCount++;
+      }
     }
-    byName.set(unit.name, relFile);
-
-    const prevExportFile = byExport.get(unit.exportName);
-    if (prevExportFile !== undefined) {
-      throw new ShaderCompileError(
-        relFile,
-        1,
-        `shader "${unit.name}" collides on export identifier "${unit.exportName}" with "${prevExportFile}"`,
-      );
-    }
-    byExport.set(unit.exportName, relFile);
-
-    compiled.push(unit);
   }
 
   const { code, chunks } = renderShadersModule(compiled);

@@ -14,6 +14,10 @@
       "types": "./src/authoring.ts",
       "default": "./src/authoring.ts"
     },
+    "./compute": {
+      "types": "./src/program/lower.ts",
+      "default": "./src/program/lower.ts"
+    },
     "./emit": {
       "types": "./src/playEffect.ts",
       "default": "./src/playEffect.ts"

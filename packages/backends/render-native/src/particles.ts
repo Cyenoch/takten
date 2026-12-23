@@ -23,6 +23,7 @@ const DEFAULT_WHITE_TEX: NativeTextureEntry = {
   pageWidth: 1,
   pageHeight: 1,
 };
+const UNIT_QUAD = { ...DEFAULT_WHITE_TEX, width: 1, height: 1, frameWidth: 1, frameHeight: 1 };
 
 /** Draws `@takten/particles` emitters and bursts on `@takten/render-native`. */
 export function nativeParticles(): Plugin<never, Assets | Particles | Render> {
@@ -61,8 +62,8 @@ export function nativeParticles(): Plugin<never, Assets | Particles | Render> {
                 for (let vi = 0; vi < views.length; vi++) {
                   const view = views[vi]!;
                   if (!view.visible || view.count <= 0 || view.alpha <= 0) continue;
-                  const texPaths = view.effect.textures;
-                  const additive = view.effect.blend === BlendMode.Add;
+                  const effect = "effect" in view ? view.effect : undefined;
+                  const additive = effect?.blend === BlendMode.Add;
                   const shaderId = additive ? BUILTIN_SHADER_ADDITIVE : BUILTIN_SHADER_BATCH;
                   const addTag = additive ? 1 : 0;
                   const tie =
@@ -91,11 +92,13 @@ export function nativeParticles(): Plugin<never, Assets | Particles | Render> {
 
                       for (let i = 0; i < capturedView.count; i++) {
                         particleLook(look, capturedView, i);
-                        const path = texPaths[look.frame];
+                        const path = effect?.textures[look.frame];
                         const tex =
                           path !== undefined
                             ? (render.resolveTexture(handleOf(path)) ?? DEFAULT_WHITE_TEX)
-                            : DEFAULT_WHITE_TEX;
+                            : effect
+                              ? DEFAULT_WHITE_TEX
+                              : UNIT_QUAD;
 
                         const ox = tex.trimX - tex.width * 0.5;
                         const oy = tex.trimY - tex.height * 0.5;

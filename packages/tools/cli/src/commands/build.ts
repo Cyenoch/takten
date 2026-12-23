@@ -113,6 +113,7 @@ export const buildCommand = definePlugin({
                   buildId,
                   files: files.length,
                   bytes: totalBytes(files),
+                  ...(clientReport?.effectPages && { effectPages: clientReport.effectPages }),
                   ...(serverReport !== undefined && {
                     migrations: serverReport.migrations.length,
                     ...(serverReport.aot && { aot: true }),

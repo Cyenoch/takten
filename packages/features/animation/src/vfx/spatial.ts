@@ -4,17 +4,17 @@ import {
   validateModelSelection3D,
   type ModelDescriptor3D,
 } from "@takten/assets";
-import { Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
-import { detCos, detSin } from "@takten/math";
-import { Render } from "@takten/render";
-import { addTransform3D, Transform3D } from "@takten/transform";
+import { bindParticles3D, Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import { affine3D, detCos, detSin } from "@takten/math";
+import { effectLimits as limits, Render } from "@takten/render";
+import {
+  addTransform3D,
+  currentTransform3D,
+  sampleTransform3D,
+  Transform3D,
+} from "@takten/transform";
+import { AnimatorContract } from "../layer";
 import type { SpatialFactory, SpatialPose, VfxSpatialSource } from "./types";
-
-const limits = {
-  low: { drawables: 32, triangles: 16_384 },
-  medium: { drawables: 64, triangles: 65_536 },
-  high: { drawables: 128, triangles: 262_144 },
-};
 
 type ModelSource = Extract<VfxSpatialSource, { model: string }>;
 
@@ -101,10 +101,16 @@ export const spatialEffects: SpatialFactory = (app) => {
   const render = app.get(Render);
   const prepared = new WeakMap<
     VfxSpatialSource,
-    { model: number; texture: number; drawables: number; triangles: number }
+    {
+      model: number;
+      texture: number;
+      frames?: number[];
+      worldSize?: number;
+      drawables: number;
+      triangles: number;
+    }
   >();
-  let drawables = 0;
-  let triangles = 0;
+  const usage = render.effectUsage;
   let rejection: string | undefined;
 
   function validate(source: VfxSpatialSource, file: string) {
@@ -115,9 +121,26 @@ export const spatialEffects: SpatialFactory = (app) => {
       throw new Error(`${file}: spatial effects require presentationEntities`);
     const path =
       "model" in source ? source.texture : "plane" in source ? source.plane : source.billboard;
-    const texture = path ? assets.byPath("texture", path) : 0;
-    if (texture && assets.status(texture).state !== "loaded")
-      throw new Error(`${file} texture "${path}" is not loaded`);
+    const loaded = (name: string) => {
+      const handle = assets.byPath("texture", name);
+      if (assets.status(handle).state !== "loaded")
+        throw new Error(`${file} texture "${name}" is not loaded`);
+      return handle;
+    };
+    if (typeof path === "object") {
+      const frames = path.frames.map(loaded);
+      const worldSize = path.review?.height ?? path.worldSize;
+      prepared.set(source, {
+        model: 0,
+        texture: frames[0]!,
+        frames,
+        worldSize,
+        drawables: 1,
+        triangles: 2,
+      });
+      return;
+    }
+    const texture = path ? loaded(path) : 0;
     if ("model" in source) {
       const model = assets.byPath("model3d", source.model);
       const descriptor = spatial.model(model);
@@ -131,6 +154,27 @@ export const spatialEffects: SpatialFactory = (app) => {
 
   return {
     validate,
+    sampleAnchor({ world, entity, socket, bone }, alpha) {
+      if (!world.isActive(entity) || !world.has(entity, Transform3D)) return undefined;
+      const animators = app.tryGet(AnimatorContract);
+      const models = (world === app.world ? animators?.simulation : animators?.presentation)
+        ?.models;
+      if (socket) return models?.socket(entity, socket, alpha);
+      const attached = models?.attachment(entity, alpha);
+      if (attached === null) return undefined;
+      const matrix =
+        attached ??
+        (alpha === undefined || world !== app.world
+          ? currentTransform3D(world, entity)
+          : sampleTransform3D(world, entity, alpha));
+      if (!bone) return { ...matrix };
+      const joint = models?.sample(entity, alpha)?.byId.get(bone);
+      if (joint) return affine3D.multiply(affine3D.identity(), matrix, joint.global);
+      return undefined;
+    },
+    bindProgram(view, output, layer) {
+      return bindParticles3D(app, view, [{ kind: "billboard", layer, ...output }]);
+    },
     get quality() {
       return render.quality;
     },
@@ -159,9 +203,9 @@ export const spatialEffects: SpatialFactory = (app) => {
       rejection = undefined;
       if (world.aliveCount >= world.maxEntities)
         rejection = `presentationEntities (${world.maxEntities})`;
-      else if (drawables + cost.drawables > limit.drawables)
+      else if (usage.drawables + cost.drawables > limit.drawables)
         rejection = `${render.quality} drawables (${limit.drawables})`;
-      else if (triangles + cost.triangles > limit.triangles)
+      else if (usage.triangles + cost.triangles > limit.triangles)
         rejection = `${render.quality} triangles (${limit.triangles})`;
       if (rejection) return undefined;
       const entity = world.spawn();
@@ -191,27 +235,42 @@ export const spatialEffects: SpatialFactory = (app) => {
         world.destroyImmediate(entity);
         throw cause;
       }
-      drawables += cost.drawables;
-      triangles += cost.triangles;
+      usage.drawables += cost.drawables;
+      usage.triangles += cost.triangles;
+      const worldSize = cost.worldSize ?? 1;
       return {
+        entity,
         triangles: cost.triangles,
-        update(pose) {
+        update(pose, anchor, phase = 0) {
           const { x, y, z, scale, visible } = pose;
           const scaleX = scale * pose.scaleX;
           const scaleY = scale * pose.scaleY;
           if ("billboard" in source) {
-            world.set(entity, Transform3D, { x, y, z });
-            world.set(entity, Billboard3D, { width: scaleX, height: scaleY, visible });
-          } else {
-            world.set(entity, Transform3D, {
-              x,
-              y,
-              z,
-              ...rotation(pose),
-              scaleX,
-              scaleY,
-              scaleZ: scale * pose.scaleZ,
+            const point = { x, y, z };
+            if (anchor) affine3D.transformPoint(point, anchor, point);
+            const size = anchor && affine3D.decompose(anchor);
+            world.set(entity, Transform3D, point);
+            world.set(entity, Billboard3D, {
+              texture: cost.frames
+                ? cost.frames[
+                    Math.min(cost.frames.length - 1, Math.floor(phase * cost.frames.length + 1e-9))
+                  ]!
+                : cost.texture,
+              width: worldSize * scaleX * (size?.scaleX ?? 1),
+              height: worldSize * scaleY * (size?.scaleY ?? 1),
+              visible,
             });
+          } else {
+            // A layer can animate through zero scale. Compose the rigid pose first.
+            let transform = { x, y, z, ...rotation(pose), scaleX: 1, scaleY: 1, scaleZ: 1 };
+            if (anchor) {
+              const local = affine3D.fromTRS(affine3D.identity(), transform);
+              transform = affine3D.decompose(affine3D.multiply(local, anchor, local));
+            }
+            transform.scaleX *= scaleX;
+            transform.scaleY *= scaleY;
+            transform.scaleZ *= scale * pose.scaleZ;
+            world.set(entity, Transform3D, transform);
             if ("model" in source) world.set(entity, Model3D, { visible });
             else world.set(entity, Primitive3D, { visible });
           }
@@ -224,8 +283,8 @@ export const spatialEffects: SpatialFactory = (app) => {
         },
         release() {
           if (!world.destroyImmediate(entity)) return;
-          drawables -= cost.drawables;
-          triangles -= cost.triangles;
+          usage.drawables -= cost.drawables;
+          usage.triangles -= cost.triangles;
         },
       };
     },

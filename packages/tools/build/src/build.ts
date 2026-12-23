@@ -2,6 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
+import { VFX_LIBRARY_SUFFIX } from "@takten/animation/vfx";
 import { DocumentError, documentKind, type SceneData } from "@takten/scene";
 import {
   acquireLeaseScoped,
@@ -102,6 +103,7 @@ import { hashWasm, wasmBlobs } from "./wasmImports";
 import { mergeBundleImports, packageWeb, type PackagedCode } from "./web";
 
 export interface BuildOutput {
+  readonly effectPages?: NonNullable<AssetBuild["effectPages"]>;
   readonly project: Project;
   readonly target: Target;
   /** A finished build that has not replaced the previous one yet. */
@@ -1068,7 +1070,8 @@ const createBuildService = (
         if (isLocale) inputs.add("locales");
         if (isTable) inputs.add("tables");
         if (isMigration) inputs.add("migrations");
-        if (isShader) inputs.add("shaders");
+        if (isShader || (inAssets && /\.(?:vfx|vfxlib|curve)\.json$/.test(file)))
+          inputs.add("shaders");
         const document = documentKind(file);
         if (document === "prefab" && kind !== "changed") {
           inputs.add("assetPaths");
@@ -1237,7 +1240,11 @@ const createBuildService = (
               ) => {
                 if (
                   !compiledDocuments ||
-                  (!compiledDocuments.effects.size && !configured.includedEffects?.length)
+                  (!compiledDocuments.effects.size &&
+                    !configured.includedEffects?.length &&
+                    ![...compiledDocuments.effectFiles.keys()].some((path) =>
+                      path.endsWith(VFX_LIBRARY_SUFFIX),
+                    ))
                 )
                   return;
                 const effects = await selectEffectAssets(
@@ -1247,6 +1254,7 @@ const createBuildService = (
                   configured,
                   chunks,
                 );
+                for (const [path, text] of effects.compiled) batchCompiled.set(path, text);
                 batchModMap.set(
                   "documents",
                   documentsModule(documentsInCode(project, scenesData), {
@@ -1569,6 +1577,7 @@ const createBuildService = (
           target,
           dir,
           files: outputFiles,
+          ...("effectPages" in assets && assets.effectPages && { effectPages: assets.effectPages }),
           generatedFiles,
           modules: bundledModules,
           inputs,

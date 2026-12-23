@@ -48,6 +48,8 @@ export {
 export { OutsideProjectError, ProjectFiles } from "./files";
 export { serveSession, UnsavedError, type LiveSession, type SessionOptions } from "./live";
 export { lockProject, lockProjectEffect } from "./lock";
+export { stageBake, bakeDestination } from "./documents/bake";
+export { bakeApproval, type BakePublication, type BakeReceipt } from "./protocol";
 export { mergeTableOrder, type MergeMode, type TableOrderMergeResult } from "./merge";
 export {
   commandCall,

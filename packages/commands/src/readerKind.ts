@@ -12,7 +12,7 @@ import {
 
 export interface ReaderKindOptions extends Pick<
   DataKind,
-  "suffix" | "renameName" | "assets" | "commands"
+  "suffix" | "renameName" | "assets" | "commands" | "checkEdit"
 > {
   /** The function the game reads the file with. Only its checks are used, not what it returns. */
   readonly read: (r: DataReader) => unknown;
@@ -66,6 +66,7 @@ export function readerKind({
   renameName,
   assets,
   commands,
+  checkEdit,
 }: ReaderKindOptions): DataKind {
   return {
     suffix,
@@ -85,5 +86,6 @@ export function readerKind({
     ...(renameName && { renameName }),
     ...(assets && { assets }),
     ...(commands && { commands }),
+    ...(checkEdit && { checkEdit }),
   };
 }

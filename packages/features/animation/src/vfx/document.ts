@@ -1,6 +1,17 @@
 import { DataReader } from "@takten/assets";
 import { KEY_EASES } from "../clipDoc";
-import { VFX_CHANNELS, type VfxChannel, type VfxDoc, type VfxLayer, type VfxSpace } from "./types";
+import { readDefinitions, readUse } from "./library";
+import { readProgramSource } from "./profile";
+import {
+  VFX_CHANNELS,
+  type VfxChannel,
+  type VfxDoc,
+  type VfxLayer,
+  type VfxSpace,
+  type VfxField,
+  type VfxValue,
+  type VfxValues,
+} from "./types";
 
 function name(r: DataReader) {
   const value = r.string();
@@ -21,13 +32,30 @@ function sourceFields(r: DataReader, space: VfxSpace) {
     for (const key of ["texture", "scene", "slot"]) r.optional(key, name, undefined);
   } else if (kind === "plane") r.only(kind, "alphaMode");
   else r.only(kind);
+  if (kind === "billboard" && typeof r.at(kind).value !== "string") {
+    const book = r.at(kind).only("frames", "portableOnly", "review");
+    const frames = book.at("frames").list();
+    if (!frames.length || frames.length > 600) book.at("frames").fail("expected 1–600 frames");
+    for (const frame of frames) name(frame);
+    if (book.has("portableOnly")) book.at("portableOnly").boolean();
+    if (book.has("review")) {
+      const review = book.at("review").only("file", "sha256", "source", "pitch", "height");
+      name(review.at("file"));
+      name(review.at("source"));
+      if (!/^[0-9a-f]{64}$/.test(review.at("sha256").string()))
+        review.at("sha256").fail("expected SHA-256");
+      review.at("pitch").number(-Math.PI / 2, Math.PI / 2);
+      review.at("height").number(Number.MIN_VALUE);
+    }
+    return;
+  }
   name(r.at(kind));
   if (kind !== "billboard")
     r.optional("alphaMode", (v) => v.oneOf(["opaque", "mask", "blend"]), undefined);
 }
 
 export function allowedChannels(source: VfxLayer["source"]): readonly VfxChannel[] {
-  if ("particle" in source || "recipe" in source) return [];
+  if ("program" in source || "particle" in source || "recipe" in source) return [];
   const model = "model" in source;
   const billboard = "billboard" in source;
   const mode = billboard ? "blend" : (source.alphaMode ?? (model ? "opaque" : "blend"));
@@ -99,10 +127,98 @@ export function vfxDuration(doc: VfxDoc): number {
   return doc.layers.reduce((max, layer) => Math.max(max, end(layer)), 0);
 }
 
+function names(r: DataReader) {
+  const keys = Object.keys(r.value ?? {});
+  if (keys.length > 32) r.fail("at most 32 inputs");
+  r.only(...keys);
+  for (const key of keys)
+    if (!key.trim() || key.length > 64) r.at(key).fail("expected a name of 1–64 characters");
+  return keys;
+}
+
+export function readValue(r: DataReader, field: VfxField): VfxValue {
+  switch (field.type) {
+    case "boolean":
+      return r.boolean();
+    case "number":
+      return r.number(field.min, field.max);
+    case "color": {
+      const value = r.string();
+      return /^#[0-9a-f]{6}$/i.test(value) ? value : r.fail("expected #rrggbb");
+    }
+    default: {
+      const size = Number(field.type[3]);
+      if (!Array.isArray(r.value) || r.value.length !== size) r.fail("expected " + field.type);
+      return Object.freeze(
+        Array.from({ length: size }, (_, i) => r.item(i).number(field.min, field.max)),
+      );
+    }
+  }
+}
+
+export function readValues(
+  r: DataReader,
+  fields: Readonly<Record<string, VfxField>>,
+  partial: boolean,
+): VfxValues {
+  const keys = Object.keys(fields);
+  r.only(...keys);
+  const values = (partial ? Object.keys(r.value as object) : keys).map((key) => [
+    key,
+    readValue(r.at(key), fields[key]!),
+  ]);
+  return Object.freeze(Object.fromEntries(values));
+}
+
+export function fields(r: DataReader, parameters: boolean) {
+  for (const key of names(r)) {
+    const field = r.at(key);
+    const type = field.at("type").oneOf(["number", "color", "boolean", "vec2", "vec3", "vec4"]);
+    const numeric = type !== "boolean" && type !== "color";
+    field.only("type", ...(numeric ? ["min", "max"] : []), ...(parameters ? ["default"] : []));
+    const min = field.optional("min", (v) => v.number(), undefined);
+    field.optional("max", (v) => v.number(min), undefined);
+    if (parameters) readValue(field.at("default"), field.value as VfxField);
+  }
+}
+
 export function readComposition(root: DataReader): VfxDoc {
-  root.only("formatVersion", "space", "layers");
-  root.at("formatVersion").integer(1, 1);
+  root.only(
+    "formatVersion",
+    "space",
+    "layers",
+    "parameters",
+    "events",
+    "lifetime",
+    "onAnchorLoss",
+    "definitions",
+    "uniforms",
+  );
+  if (root.has("definitions")) readDefinitions(root.at("definitions"));
+  root.at("formatVersion").integer(2, 2);
   const space = root.at("space").oneOf(["planar", "spatial"]);
+  if (root.has("parameters")) fields(root.at("parameters"), true);
+  if (root.has("uniforms")) {
+    const uniforms = root.at("uniforms");
+    for (const key of names(uniforms)) readUse(uniforms.at(key), (root.value as VfxDoc).parameters);
+  }
+  if (root.has("events")) {
+    const events = root.at("events");
+    let capacity = 0;
+    for (const key of names(events)) {
+      const event = events.at(key).only("fields", "duration", "capacity");
+      event.at("duration").number(Number.MIN_VALUE, 10);
+      capacity += event.at("capacity").integer(1, 128);
+      if (capacity > 128) event.at("capacity").fail("at most 128 live events per composition");
+      fields(event.at("fields"), false);
+    }
+  }
+  if (root.has("lifetime")) {
+    const life = root.at("lifetime").only("kind", "tail");
+    life.at("kind").oneOf(["sustained"]);
+    life.at("tail").number(0, 10);
+  }
+  root.optional("onAnchorLoss", (r) => r.oneOf(["cancel", "drain"]), "cancel");
   const layers = root.at("layers");
   if (Array.isArray(layers.value) && layers.value.length > 32) layers.fail("at most 32 layers");
   const ids = new Set<string>();
@@ -112,6 +228,7 @@ export function readComposition(root: DataReader): VfxDoc {
     r.only(
       "id",
       "source",
+      "material",
       "start",
       "duration",
       "placement",
@@ -121,7 +238,15 @@ export function readComposition(root: DataReader): VfxDoc {
     if (ids.has(id)) r.at("id").fail("duplicate layer ID " + id);
     ids.add(id);
     const source = r.at("source");
-    sourceFields(source, space);
+    const parameters = (root.value as VfxDoc).parameters;
+    if (source.has("program")) readProgramSource(source, parameters);
+    else sourceFields(source, space);
+    if (r.has("material")) {
+      const material = r.at("material");
+      readUse(material, parameters);
+      if (!source.has("program") || !source.has("output"))
+        material.fail(`layer "${id}" material requires a particle program with source.output`);
+    }
     r.at("start").number(0, 10);
     const duration = r.at("duration").number(Number.MIN_VALUE, 10);
     r.optional("countScale", (v) => v.number(0), 1);
@@ -140,7 +265,10 @@ export function readComposition(root: DataReader): VfxDoc {
         if (keys > 2048) track.fail("at most 2048 keys per composition");
       }
   }
-  return root.value as VfxDoc;
+  const doc = root.value as VfxDoc;
+  if (doc.lifetime && doc.layers.length && vfxDuration(doc) < 1 / 60)
+    layers.fail("a sustained cycle must last at least one visual tick (1/60 s)");
+  return doc;
 }
 
 export function readVfx(raw: unknown, file: string): VfxDoc {

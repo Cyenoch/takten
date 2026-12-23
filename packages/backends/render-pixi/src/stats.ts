@@ -44,6 +44,7 @@ function pixelBytes(
  */
 export abstract class FrameCounter {
   protected draws = 0;
+  protected indirect = 0;
   protected vertices = 0;
   protected passes = 0;
   protected targetSwitches = 0;
@@ -58,6 +59,10 @@ export abstract class FrameCounter {
     return this.draws;
   }
 
+  get indirectDrawCount(): number {
+    return this.indirect;
+  }
+
   get vertexCount(): number {
     return this.vertices;
   }
@@ -70,6 +75,7 @@ export abstract class FrameCounter {
 
   reset(): void {
     this.draws = 0;
+    this.indirect = 0;
     this.vertices = 0;
     this.passes = 0;
     this.targetSwitches = 0;
@@ -82,6 +88,7 @@ export abstract class FrameCounter {
     stats.drawn = drawn;
     stats.culled = culled;
     stats.draws = this.draws;
+    stats.indirectDraws = this.indirect;
     stats.vertices = this.vertices;
     stats.passes = this.passes;
     stats.targetSwitches = this.targetSwitches;

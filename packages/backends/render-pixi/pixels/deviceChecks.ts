@@ -1,3 +1,4 @@
+import type { PublishedAssets } from "@takten/build/runtime";
 import { Camera2D, Camera3D } from "@takten/camera";
 import { Primitive3D, Surface3D } from "@takten/graphics3d";
 import { defineShader, Material, shaderHandle, type ShaderDef } from "@takten/render";
@@ -5,6 +6,7 @@ import { addTransform3D } from "@takten/transform";
 import { Effect } from "effect";
 
 import type { PixiRender } from "../src/index";
+import { IMAGES } from "./images";
 import { check } from "./report";
 import { makeApp, type Scene, type SceneOptions } from "./scene";
 
@@ -64,6 +66,31 @@ async function refused() {
     );
     s.dispose();
   }
+
+  // A published image goes through the browser's element-to-bitmap decode before GL uploads it.
+  const published: PublishedAssets = await (await fetch("/published.json")).json();
+  const { width, height, data } = IMAGES.ballWhite();
+  const s = await makeApp(width, height, {
+    backend: "webgpu",
+    gpu: NO_ADAPTER,
+    fallback: true,
+    published,
+  });
+  s.sprite("ballWhite.png", width / 2, height / 2, width, height);
+  await Effect.runPromise(s.assets.whenLoaded());
+  s.frame();
+  const rgba = (await s.pixels()).all();
+  s.dispose();
+  // On black, a white disc's red channel equals its original alpha, even along the soft edge.
+  let difference = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    difference = Math.max(difference, Math.abs(rgba[i]! - data[i + 3]!));
+  }
+  check(
+    "WebGL2 fallback preserves the alpha of a published soft edge",
+    difference <= 2,
+    difference,
+  );
 }
 
 async function notAsked() {

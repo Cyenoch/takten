@@ -208,8 +208,8 @@ test("WebGL2 16 KB UBO chunks cleanly via uBaseInstance when exceeding 1024 vec4
       [28, 36],
       [22, 0],
     ]);
-    // Verify vertex attribute byte offset advances in lockstep with UBO baseInstance (stride = 28 words * 4 = 112 bytes).
-    expect(glMock.draws.map((d) => d.firstAttrOffset)).toEqual([0, 64 * 112, 100 * 112, 128 * 112]);
+    // Verify vertex attribute byte offset advances in lockstep with UBO baseInstance (stride = 29 words * 4 = 116 bytes).
+    expect(glMock.draws.map((d) => d.firstAttrOffset)).toEqual([0, 64 * 116, 100 * 116, 128 * 116]);
     // Chunk 0 slot 63 holds sprite 63; Chunk 1 slot 0 holds sprite 64 and slot 36+27=63 holds sprite 127; Chunk 2 slot 21 holds sprite 149.
     expect(glMock.draws[0]!.uboDataSnapshot![63 * 64 + 63]).toBe(640);
     expect(glMock.draws[1]!.uboDataSnapshot![0]).toBe(65);

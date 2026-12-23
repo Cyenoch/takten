@@ -733,6 +733,7 @@ export async function bundleCodeEntries(
         platform !== "headless" && platform !== "native" && options.graphics3D === true,
       ),
       ENGINE_WEBGPU: JSON.stringify(platform === "web" && options.webGPU === true),
+      ENGINE_VFX_AUTHORING: JSON.stringify(dev),
       ...options.define,
     },
     metafile: true,
@@ -1090,6 +1091,7 @@ export async function compileNativeAot(
     define: {
       "process.env.NODE_ENV": JSON.stringify("production"),
       "import.meta.env.PLATFORM": JSON.stringify("native"),
+      ENGINE_VFX_AUTHORING: "false",
       "import.meta.env.BUILD_ID": JSON.stringify(buildId),
       ...(options.transform3D !== undefined && {
         ENGINE_SPATIAL_SCENE: JSON.stringify(options.transform3D),

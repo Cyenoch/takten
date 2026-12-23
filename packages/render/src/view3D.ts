@@ -1,5 +1,5 @@
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
-import { affine3D, rectContains, type Vec3 } from "@takten/math";
+import { affine3D, detCos, detSin, rectContains, type Vec3 } from "@takten/math";
 import type { Projection3D, View3D } from "./view";
 
 export interface View3DInit extends Pick<
@@ -53,9 +53,10 @@ export type Projected3D =
 
 /** World units across the viewport vertically at a given forward depth. */
 export function projectionSpan3D(projection: Projection3D, depth: number): number {
-  return projection.kind === "perspective"
-    ? 2 * depth * Math.tan(projection.fovY / 2)
-    : projection.height;
+  if (projection.kind === "orthographic") return projection.height;
+  // Projected points and picking rays can become recorded gameplay inputs.
+  const half = projection.fovY / 2;
+  return 2 * depth * (detSin(half) / detCos(half));
 }
 
 /** Logical canvas pixels and forward depth in world units. */
@@ -103,7 +104,9 @@ export function screenRay3D(
     direction.y += m.m10 * dx + m.m11 * dy;
     direction.z += m.m20 * dx + m.m21 * dy;
   }
-  const length = Math.hypot(direction.x, direction.y, direction.z);
+  const length = Math.sqrt(
+    direction.x * direction.x + direction.y * direction.y + direction.z * direction.z,
+  );
   direction.x /= length;
   direction.y /= length;
   direction.z /= length;

@@ -23,6 +23,7 @@ export { withCompressedTextures } from "./compressedTextures";
 export { withRemoteFiles } from "./remoteFiles";
 export { askedTarget, withLaunch, reproScene } from "./runHashes";
 export { startGame } from "./startGame";
+export { runtimeDefaults } from "./runtimeDefaults";
 export {
   createGameApp,
   resolveGameLaunch,

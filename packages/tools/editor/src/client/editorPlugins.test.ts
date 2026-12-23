@@ -1,3 +1,4 @@
+import { emptyStats } from "@takten/render";
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { dirname, join } from "node:path";
 import { VisualEffects, visualEffectsPlugin } from "@takten/animation/vfx";
@@ -247,12 +248,33 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
                   },
                 }),
               )
-              .use(visualEffectsPlugin()),
+              .use(
+                visualEffectsPlugin({
+                  sources: {
+                    line: {
+                      kind: "path",
+                      sample: () => ({ revision: "A", value: () => ({ x: 1, y: 0, z: 0 }) }),
+                    },
+                  },
+                }),
+              ),
           );
           const doc = {
-            formatVersion: 1,
+            formatVersion: 2,
             space: "planar",
-            layers: [{ id: "star", source: { recipe: "sparkle" }, start: 0, duration: 10 }],
+            definitions: {
+              jet: {
+                kind: "emitter",
+                capacity: 1,
+                lifetime: 1,
+                bursts: [{ at: 0, count: 1 }],
+                shape: { kind: "spline", source: "line" },
+              },
+            },
+            layers: [
+              { id: "star", source: { recipe: "sparkle" }, start: 0, duration: 10 },
+              { id: "jet", source: { program: { id: "jet" } }, start: 0, duration: 10 },
+            ],
           } as const;
           const effects = app.get(VisualEffects);
           const handle = yield* effects.prepare(doc, "star.vfx.json");
@@ -277,15 +299,26 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
           const clock = new mods.Transport();
           const controller = new AbortController();
           const frames: (typeof game)[] = [];
-          const preview = effects.preview(handle, { seed: 7 });
+          const preview = effects.trace(handle, { seed: 7 }, {});
           const canvas = new EventTarget();
           let drawable = false;
           mods.display(
             {
-              app,
+              draw(play, time, mask) {
+                play.sample(time, mask);
+                app.frame(0);
+              },
+              evidence: () => ({
+                cpuMs: 0,
+                stats: emptyStats(),
+                backend: "none",
+                gpuMs: null,
+                overdraw: null,
+              }),
               platform,
               canvas,
               orbit: undefined,
+              subject: undefined,
               present: () => {
                 if (!drawable) return false;
                 frames.push(positions());
@@ -307,6 +340,9 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
           canvas.dispatchEvent(new Event("webglcontextrestored"));
           tick();
           expect(clock.state.displayed).toBe(1 / 120);
+          expect(clock.recordedTrace().sourceRevisions).toEqual([
+            { layer: "jet", copy: 0, origin: 0, names: ["line"], ticks: [["A"]] },
+          ]);
           clock.seek(9, 10);
           tick();
           expect(clock.state.displayed).toBe(1 / 120);
@@ -316,9 +352,19 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
           expect(clock.state.displayed).toBe(1 / 60);
           expect(frames).toHaveLength(2);
           expect(frames[1]).toEqual(game);
+          clock.toggle(10);
+          canvas.dispatchEvent(new Event("webglcontextlost"));
+          expect(clock.state.status.kind).toBe("error");
+          expect(pending).toBeUndefined();
+          clock.seek(0.05, 10);
+          expect(pending).toBeUndefined();
+          canvas.dispatchEvent(new Event("webglcontextrestored"));
+          tick();
+          expect(clock.state.displayed).toBe(0.05);
           clock.seek(8, 10);
           tick();
           controller.abort();
+          expect(clock.recordedTrace().sourceRevisions).toBeUndefined();
           canvas.dispatchEvent(new Event("webglcontextrestored"));
           expect(pending).toBeUndefined();
           app.frame(0);
@@ -372,7 +418,7 @@ describe("browser editor Effect PluginHost & ScopedRegistry", () => {
             subpackages,
             dataFiles: {
               "late.vfx.json": JSON.stringify({
-                formatVersion: 1,
+                formatVersion: 2,
                 space: "planar",
                 layers: [
                   { id: "star", source: { particle: "late.particle.json" }, start: 0, duration: 1 },

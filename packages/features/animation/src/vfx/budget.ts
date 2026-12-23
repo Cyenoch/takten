@@ -5,8 +5,10 @@ import {
   prewarmTicks,
   type ParticleEffect,
   type ParticleEffectDef,
+  type CompiledParticleProgram,
 } from "@takten/particles";
 
+import { effectLimits, type QualityTier } from "@takten/render";
 import type { VfxDoc, VfxOptions } from "./types";
 
 // Per play, before tier admission. Repeated bursts also cost work in ticks with no births.
@@ -22,7 +24,17 @@ export function validateVfxBudget(
   file: string,
   resolve: (source: string | ParticleEffectDef, layerIndex: number) => ParticleEffect,
   overrides?: VfxOptions["overrides"],
+  programs?: ReadonlyMap<string, CompiledParticleProgram>,
+  quality: QualityTier = "high",
 ): void {
+  const limits = effectLimits[quality];
+  const changes: {
+    time: number;
+    sign: 1 | -1;
+    plan: CompiledParticleProgram;
+    fail: (reason: string) => never;
+  }[] = [];
+  let programCapacity = 0;
   let capacity = 0;
   let births = 0;
   let points = 0;
@@ -30,6 +42,39 @@ export function validateVfxBudget(
   let warmSteps = 0;
   for (const [index, layer] of doc.layers.entries()) {
     const { source } = layer;
+    if ("program" in source) {
+      const copies = layer.placement?.count ?? 1;
+      const fail = (reason: string): never => {
+        throw new DataError(
+          file,
+          ["layers", index, "source", "program"],
+          `layer "${layer.id}" (${source.program.id}): ${reason}`,
+        );
+      };
+      const plan = programs?.get(layer.id) ?? fail("missing compiled emitter");
+      // Compute storage depends on the device layout and is reserved by that backend.
+      if (source.execution !== "compute") {
+        for (let slot = 0; slot < copies; slot++) {
+          const time = layer.start + slot * (layer.placement?.stagger ?? 0);
+          changes.push(
+            { time, sign: 1, plan, fail },
+            { time: time + layer.duration, sign: -1, plan, fail },
+          );
+        }
+      }
+      for (const { def } of plan.emitters) {
+        programCapacity += copies * def.capacity;
+        if (programCapacity > 65_536) fail("expanded program capacity exceeds 65536");
+        births += copies * Math.ceil((def.rate ?? 0) * layer.duration);
+        if (births > MAX_BIRTHS) fail(`expanded emission exceeds ${MAX_BIRTHS} particles`);
+        for (const burst of def.bursts ?? []) {
+          bursts += copies;
+          births += copies * burst.count;
+          if (bursts > MAX_BURSTS || births > MAX_BIRTHS) fail("expanded burst budget exceeded");
+        }
+      }
+      continue;
+    }
     if (!("recipe" in source || "particle" in source)) continue;
     const field = "recipe" in source ? "recipe" : "particle";
     const root = "recipe" in source ? source.recipe : source.particle;
@@ -87,5 +132,16 @@ export function validateVfxBudget(
       count *= effect.onDeath.count;
       next = effect.onDeath.effect;
     }
+  }
+  // An ending window relinquishes its buffers before another starts at the same time.
+  changes.sort((a, b) => a.time - b.time || a.sign - b.sign);
+  let bytes = 0,
+    work = 0;
+  for (const { sign, plan, fail } of changes) {
+    bytes += sign * plan.allocatedBytes;
+    work += sign * plan.maxWork;
+    if (bytes > limits.programBytes) fail(quality + " program bytes exceed " + limits.programBytes);
+    if (work > limits.workPerTick)
+      fail(quality + " pass work exceeds " + limits.workPerTick + " visits per tick");
   }
 }

@@ -27,7 +27,16 @@ test("a handle picked while a surface read is pending wins, even with the same s
   const response = new Promise<SpatialPick>((resolve) => {
     publish = resolve;
   });
-  const spatial: SpatialRender = { kind: "rendered", model: () => undefined, pick: () => response };
+  const spatial: SpatialRender = {
+    kind: "rendered",
+    setMaterial() {},
+    clearMaterial() {},
+    model: () => undefined,
+    modelSurface() {
+      throw new Error("unexpected surface request");
+    },
+    pick: () => response,
+  };
   const reading = selection.pick(spatial, view, world, 100, 100, false, () => "box");
   selection.select("eye", false);
   publish!({ kind: "hit", world, entity: box });

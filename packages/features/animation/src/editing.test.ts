@@ -5,7 +5,14 @@ import { authoring as spriteAuthoring } from "@takten/sprite/authoring";
 import { GlobalTransform2D, PrevGlobalTransform2D, Transform2D } from "@takten/transform";
 import { authoring as transformAuthoring } from "@takten/transform/authoring";
 
-import { animationKinds, authoring, animationCommands } from "./authoring";
+import {
+  animationKinds,
+  authoring,
+  animationCommands,
+  editVfx,
+  vfxKind,
+  vfxLibraryKind,
+} from "./authoring";
 import {
   compileClip,
   compileMachine,
@@ -96,7 +103,7 @@ function open() {
 }
 
 // Otherwise the project gets commands that fail whenever they are called.
-test("the commands of clips and state machines are refused in a project without those formats", () => {
+test("animation commands require their formats and compositions register vfx.edit", () => {
   expect(() => projectCommands({ registry, commands: animationCommands })).toThrow(
     'clip.insertKey needs the formats ".clip.json" in `dataKinds`; missing: ".clip.json"',
   );
@@ -105,9 +112,48 @@ test("the commands of clips and state machines are refused in a project without 
   ).toThrow(
     'machine.renameState needs the formats ".machine.json" in `dataKinds`; missing: ".machine.json"',
   );
-  expect(projectCommands({ registry, dataKinds, commands: animationCommands })).toEqual(
-    animationCommands,
+  expect(projectCommands({ registry, dataKinds: [vfxLibraryKind] })).toEqual([]);
+  expect(() =>
+    projectCommands({ registry, dataKinds: [vfxLibraryKind], commands: [editVfx] }),
+  ).toThrow('vfx.edit needs the formats ".vfx.json" in `dataKinds`; missing: ".vfx.json"');
+  expect(projectCommands({ registry, dataKinds: [vfxKind] })).toEqual([editVfx]);
+  expect(projectCommands({ registry, dataKinds, commands: animationCommands })).toEqual([
+    editVfx,
+    ...animationCommands,
+  ]);
+});
+
+test("the same game input is required on disk and before an edit enters history", () => {
+  const file = "assets/shell.vfx.json";
+  const kinds = animationKinds({
+    registry,
+    vfx: {
+      [file]: { parameters: { radius: "number" }, events: { impact: { strength: "number" } } },
+    },
+  });
+  const kind = kinds.find((kind) => kind.suffix === vfxKind.suffix)!;
+  const impact = { capacity: 1, duration: 1, fields: { strength: { type: "number" } } };
+  const shell = { formatVersion: 2, space: "spatial", layers: [], events: { impact } };
+  const issue = /parameters\/radius\/type.*game requires number/;
+  expect(() => parseData(kind, JSON.stringify(shell), file)).toThrow(issue);
+  const parameters = { radius: { type: "number", default: 1 } };
+  const extra = { ...impact, fields: { ...impact.fields, point: { type: "vec3" } } };
+  const changed = { ...shell, parameters, events: { impact: extra } };
+  expect(() => parseData(kind, JSON.stringify(changed), file)).toThrow(
+    /impact\/fields\/point.*game does not send/,
   );
+  const original = parseData(kind, JSON.stringify({ ...shell, parameters }), file);
+  const session = new EditSession({
+    registry,
+    documents: new Map(),
+    data: new Map([[file, original]]),
+    kinds,
+    commands: projectCommands({ registry, dataKinds: kinds }),
+  });
+  const changes = [{ kind: "input", name: "radius", field: null }];
+  expect(() => session.run("vfx.edit", { file, changes }, me)).toThrow(issue);
+  expect(session.history).toHaveLength(0);
+  expect(session.data.get(file)).toEqual(original);
 });
 
 test("a dragged key is one change, and leaves the other tracks as they were", () => {

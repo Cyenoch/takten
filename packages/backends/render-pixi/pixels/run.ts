@@ -6,9 +6,17 @@
  * `group` runs only the groups whose name contains it. `--out` keeps the pictures.
  */
 import { basename, join } from "node:path";
+import { cpus, release as osRelease } from "node:os";
 import { parseArgs } from "node:util";
-import { AssetsServiceKey, buildTools } from "@takten/build";
-import { createHostEffect, openWebView, temporaryFolder } from "@takten/tools-host";
+import {
+  AssetsServiceKey,
+  BuildServiceKey,
+  buildTools,
+  compileSpatialShaderSource,
+  compileProjectShaders,
+  totalBytes,
+} from "@takten/build";
+import { createHostEffect, loadProject, openWebView, temporaryFolder } from "@takten/tools-host";
 import { Effect } from "effect";
 import sharp from "sharp";
 
@@ -30,6 +38,7 @@ const { values: options, positionals } = parseArgs({
 });
 const print = (line: string) => process.stdout.write(`${line}\n`);
 const measureEffects = options.perf && "spatial-perf-vfx".includes(positionals[0] ?? "");
+const encounter = options.perf && "spatial-perf-encounter".includes(positionals[0] ?? "");
 
 /** Publishes the `PACKED` images the way a game's are, onto an atlas page, which can have an ASTC form. */
 async function publishAtlas(root: string, out: string, astc: boolean) {
@@ -106,14 +115,158 @@ const watch = (running: string) => {
   );
 };
 const { promise: report, resolve } = Promise.withResolvers<Report>();
-const release = options.compare || positionals[0]?.startsWith("spatial") === true;
+const release = encounter || options.compare || positionals[0]?.startsWith("spatial") === true;
+async function spatialFixtures(): Promise<Record<string, string>> {
+  const selected = (name: string) => !options.compare && name.includes(positionals[0] ?? "");
+  const fixtures: Record<string, string> = {};
+  if (selected("spatial-particles")) {
+    const energy = `// @spatial opaque
+// @uniform power: f32
+// @uniform dissolve: f32
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let p = uv - vec2<f32>(0.5);
+  let phase = atan2(p.y, p.x) * 0.02 + uTime;
+  let gradient = smoothstep(dissolve, dissolve + 0.1, uv.y);
+  let emission = mix(0.25, 1.0, power) * abs(viewNormal.z);
+  let texel = map(uv + vec2<f32>(phase, 0.0));
+  return vec4<f32>(texel.rgb * emission, 1.0) * gradient;
+}`;
+    fixtures.TEST_ENERGY = JSON.stringify(
+      compileSpatialShaderSource(energy, "scratch/energy.shader.wgsl"),
+    );
+  }
+  if (
+    selected("spatial-pick-model-fox") ||
+    selected("spatial-pick-model-parts") ||
+    selected("spatial-material-error") ||
+    selected("spatial-lenses")
+  ) {
+    const pattern = `// @spatial opaque
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  return map(uv * 2.0);
+}`;
+    fixtures.TEST_PATTERN = JSON.stringify(
+      compileSpatialShaderSource(pattern, "scratch/pattern.shader.wgsl"),
+    );
+  }
+  if (
+    !selected("spatial-lenses") &&
+    !selected("spatial-material-error") &&
+    !selected("particles-material") &&
+    !selected("spatial-particles")
+  )
+    return fixtures;
+  const project = await loadProject(join(import.meta.dir, "../../../../examples/vfx"));
+  const compiled = compileProjectShaders(project, { cache: false })!;
+  const module = join(temp, "shaders.gen.ts");
+  await Bun.write(module, compiled.code);
+  const { SHIELD_SHADER, ENERGY_SHADER, ENERGY_SPATIAL_SHADER } = await import(module);
+  const lens = `// @spatial opaque
+// @uniform shift: vec2<f32>
+fn effect(uv: vec2<f32>) -> vec4<f32> {
+  let c = source(screenUv + shift);
+  return c * smoothstep(0.0, 1.0, depthGap);
+}`;
+  return {
+    ...fixtures,
+    TEST_SHIELD: JSON.stringify(SHIELD_SHADER),
+    TEST_SHARED_PLANAR: JSON.stringify(ENERGY_SHADER),
+    TEST_SHARED_SPATIAL: JSON.stringify(ENERGY_SPATIAL_SHADER),
+    TEST_LENS: JSON.stringify(compileSpatialShaderSource(lens, "scratch/lens.shader.wgsl")),
+  };
+}
+const fixture = encounter
+  ? await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* createHostEffect();
+          yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+          const project = yield* host.project.open(
+            join(import.meta.dir, "../../../../examples/vfx"),
+          );
+          const build = yield* host.service(BuildServiceKey);
+          const assets = yield* host.service(AssetsServiceKey);
+          const web = yield* build.stage("web", join(temp, "web"), { release: true });
+          if (web.problems.length) throw new Error(JSON.stringify(web.problems));
+          const shaders = web.generatedModules?.get("shaders.gen");
+          if (!shaders) throw new Error("Missing encounter shaders");
+          yield* Effect.promise(() => Bun.write(join(temp, "encounter.ts"), shaders));
+          const source = (name: string) => JSON.stringify(join(project.root, "src", name + ".ts"));
+          yield* Effect.promise(() =>
+            Bun.write(
+              join(temp, "game.ts"),
+              `
+            export * as game from ${source("main")};
+            export * as rules from ${source("rules")};
+            export * as layers from ${source("layers")};
+          `,
+            ),
+          );
+          // Use the release compositions and the publisher's logical paths, including model siblings.
+          const compiled = new Map<string, string>();
+          for (const { asset, path } of web.files) {
+            if (asset?.endsWith(".vfx.json"))
+              compiled.set(
+                asset,
+                yield* Effect.promise(() => Bun.file(join(web.dir, path)).text()),
+              );
+          }
+          const { published } = yield* Effect.promise(() =>
+            assets.publish(project, "web", join(temp, "files/encounter"), {
+              hashNames: true,
+              graphics3D: true,
+              scenes: web.scenes,
+              compiled,
+            }),
+          );
+          return {
+            documents: web.scenes,
+            published: {
+              ...published,
+              files: Object.fromEntries(
+                Object.entries(published.files).map(([key, path]) => [
+                  key,
+                  "/files/encounter/" + path,
+                ]),
+              ),
+            },
+            release: {
+              buildId: web.buildId,
+              bytes: totalBytes(web.files),
+              scripts: totalBytes(web.files.filter((file) => file.path.endsWith(".js"))),
+              cpu: cpus()[0]?.model,
+              os: [process.platform, osRelease(), process.arch].join(" "),
+              bun: Bun.version,
+            },
+          };
+        }),
+      ),
+    )
+  : undefined;
 const built = await Bun.build({
   entrypoints: [join(import.meta.dir, "page.ts")],
   target: "browser",
   define: {
+    ...(await spatialFixtures()),
+    TEST_ENCOUNTER: JSON.stringify(encounter),
+    "import.meta.env.PLATFORM": JSON.stringify("web"),
     "process.env.NODE_ENV": JSON.stringify(release ? "production" : "development"),
   },
-  ...(release ? { minify: true, plugins: [pixiStaticCode()] } : { sourcemap: "inline" as const }),
+  plugins: [
+    ...(release ? [pixiStaticCode()] : []),
+    {
+      name: "encounter",
+      setup(builder) {
+        builder.onResolve({ filter: /^fixture:encounter$/ }, () => ({
+          path: join(temp, "game.ts"),
+        }));
+        builder.onResolve({ filter: /^@project\/shaders\.gen$/ }, () => ({
+          path: join(temp, "encounter.ts"),
+        }));
+      },
+    },
+  ],
+  ...(release ? { minify: true } : { sourcemap: "inline" as const }),
   // As in a release: the code of WebGPU runs after everything else.
   splitting: true,
   naming: { entry: "page.js", chunk: "[name]-[hash].js" },
@@ -130,7 +283,7 @@ using server = Bun.serve({
     "/": new Response(`<!doctype html><body><script type="module" src="/page.js"></script>`, {
       headers: {
         "content-type": "text/html",
-        ...(measureEffects && {
+        ...((measureEffects || encounter) && {
           "Cross-Origin-Opener-Policy": "same-origin",
           "Cross-Origin-Embedder-Policy": "require-corp",
         }),
@@ -144,6 +297,7 @@ using server = Bun.serve({
         : new Response("", { status: 404 });
     },
     "/published.json": Response.json(published),
+    "/encounter.json": Response.json(fixture ?? null),
     "/astc.json": Response.json({
       ...astc,
       files: Object.fromEntries(
@@ -167,7 +321,11 @@ using server = Bun.serve({
   },
 });
 
-await using view = await openWebView({ width: 1000, height: 800, chrome: options.chrome });
+await using view = await openWebView({
+  width: encounter ? 1280 : 1000,
+  height: 800,
+  chrome: options.chrome,
+});
 const url = new URL(server.url);
 url.searchParams.set("only", positionals[0] ?? "");
 if (options.perf) url.searchParams.set("perf", "");
@@ -181,8 +339,15 @@ for (const { ok, name, detail } of result.checks) {
   print(ok ? `ok    ${name}` : `FAIL  ${name}\n      ${detail}`);
 }
 for (const error of result.errors) print(`FAIL  ${error}`);
-if (result.perf) print(JSON.stringify(result.perf, undefined, 1));
+if (result.perf && (!encounter || options.out === undefined))
+  print(JSON.stringify(result.perf, undefined, 1));
 if (options.out !== undefined) {
+  if (encounter) {
+    const { checks, errors, perf } = result;
+    const path = join(options.out, "encounter.json");
+    await Bun.write(path, JSON.stringify({ checks, errors, perf }, null, 2));
+    print(`Performance report written to ${path}`);
+  }
   for (const [name, png] of Object.entries(result.shots)) {
     await Bun.write(join(options.out, `${name}.png`), await (await fetch(png)).bytes());
   }

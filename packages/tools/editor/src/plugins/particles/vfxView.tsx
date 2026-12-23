@@ -2,7 +2,6 @@ import * as stylex from "@stylexjs/stylex";
 import {
   allowedChannels,
   readVfx,
-  vfxDuration,
   type VfxChannel,
   type VfxDoc,
   type VfxLayer,
@@ -28,7 +27,8 @@ import {
   type EffectRow,
 } from "./vfxEditing";
 import { LayerFields, SourcePicker, sourceOptions } from "./vfxInspector";
-import { Transport } from "./vfxPreview";
+import { ProgramWorkspace } from "./vfxProgram";
+import { Transport, previewDuration } from "./vfxPreview";
 import { PlaybackControls, VfxStage } from "./vfxStage";
 
 const styles = stylex.create({
@@ -59,6 +59,7 @@ const styles = stylex.create({
   inspector: { minHeight: 0, minWidth: 0, overflowY: "auto", paddingBottom: space.l },
   actions: {
     display: "flex",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: space.s,
     padding: space.s,
@@ -145,7 +146,7 @@ function Header({
 export function VfxView({ file }: { file: string }) {
   const data = useSession((s) => s.data.get(file));
   const base = useMemo(() => data && readVfx(data, file), [data, file]);
-  return base ? <Workspace file={file} base={base} /> : null;
+  return base ? <Workspace key={file} file={file} base={base} /> : null;
 }
 
 function Workspace({ file, base }: { file: string; base: VfxDoc }) {
@@ -155,6 +156,8 @@ function Workspace({ file, base }: { file: string; base: VfxDoc }) {
   const items = useMemo(() => sourceOptions(editor, base.space), [editor, base.space, files]);
   const step = useStore(editor.view, (s) => s.current?.app.stepDt ?? 1 / 60);
   const [clock] = useState(() => new Transport());
+  const [inspectionHost, setInspectionHost] = useState<HTMLDivElement | null>(null);
+  const [program, setProgram] = useState(false);
   const [expanded, setExpanded] = useState(() => new Set<string>());
   const [active, setActive] = useState(base.layers[0]?.id);
   const [channel, setChannel] = useState<VfxChannel>("x");
@@ -165,7 +168,7 @@ function Workspace({ file, base }: { file: string; base: VfxDoc }) {
     provisional?.base === base && provisional.revision === revision ? provisional.edit : undefined;
   const doc = useMemo(() => (draft ? { ...base, layers: draft.layers } : base), [base, draft]);
   const { layers, space } = doc;
-  const duration = vfxDuration(doc);
+  const duration = previewDuration(doc);
   const rows = useMemo(() => rowsOf(doc, expanded), [doc, expanded]);
   const layer = layers.find((item) => item.id === active) ?? layers[0];
   const index = layer ? layers.indexOf(layer) : -1;
@@ -283,10 +286,7 @@ function Workspace({ file, base }: { file: string; base: VfxDoc }) {
     } else if (key === " ") clock.toggle(duration);
     else if (key === "Home" || key === "End") clock.seek(key === "Home" ? 0 : duration, duration);
     else if (key === "ArrowLeft" || key === "ArrowRight")
-      clock.seek(
-        clock.get() + (key === "ArrowLeft" ? -step : step) * (event.shiftKey ? 10 : 1),
-        duration,
-      );
+      clock.stepBy((key === "ArrowLeft" ? -1 : 1) * (event.shiftKey ? 10 : 1), step, duration);
     else if (key === "Backspace" || key === "Delete") {
       if (keys.length) void apply(retime(layers, keys, "delete"));
     } else if (key === "k" && layer && space === "spatial") addKey(layer, channel, clock.get());
@@ -294,10 +294,47 @@ function Workspace({ file, base }: { file: string; base: VfxDoc }) {
     event.preventDefault();
     event.stopPropagation();
   }
+  if (program)
+    return (
+      <ProgramWorkspace
+        file={file}
+        clock={clock}
+        doc={base}
+        layer={layer}
+        back={() => setProgram(false)}
+        preview={
+          <VfxStage
+            file={file}
+            revision={revision}
+            doc={base}
+            clock={clock}
+            layer={layer?.id}
+            inspectionHost={inspectionHost}
+          />
+        }
+        controls={
+          <>
+            <div {...stylex.props(styles.actions)}>
+              <PlaybackControls clock={clock} duration={duration} step={step} />
+            </div>
+            <div ref={setInspectionHost} />
+          </>
+        }
+      />
+    );
   return (
     <div ref={root} {...stylex.props(styles.view, width < 660 && styles.narrow)}>
       <div {...stylex.props(styles.main)}>
-        {width > 0 && <VfxStage doc={doc} clock={clock} layer={layer?.id} />}
+        {width > 0 && (
+          <VfxStage
+            file={file}
+            revision={revision}
+            doc={doc}
+            clock={clock}
+            layer={layer?.id}
+            inspectionHost={inspectionHost}
+          />
+        )}
         <Timeline
           label={words.timeline}
           rows={rows}
@@ -390,6 +427,9 @@ function Workspace({ file, base }: { file: string; base: VfxDoc }) {
               void apply({ layers: [...layers, added], selected: [] }, added.id);
             }}
           />
+          <Button look="quiet" onClick={() => setProgram(true)}>
+            {words.stack}
+          </Button>
           <span {...stylex.props(styles.spacer)} />
           <IconButton
             icon={{ path: "M4 10l4-4 4 4" }}
@@ -411,6 +451,7 @@ function Workspace({ file, base }: { file: string; base: VfxDoc }) {
           />
           <IconButton icon="trash" label={words.remove} disabled={!layer} onClick={remove} />
         </div>
+        <div ref={setInspectionHost} />
         {layer ? (
           <DraftRevision value={revision}>
             <LayerFields

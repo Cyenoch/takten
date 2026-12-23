@@ -503,6 +503,8 @@ export function createWebGL2Warmup(
 }
 
 export interface RendererOptions {
+  readonly transparent?: boolean;
+  readonly particleCompute?: boolean;
   readonly graphics3D?: boolean;
   readonly platform: Pick<
     Platform,
@@ -543,6 +545,7 @@ export interface OpenRenderer {
 }
 
 export const commonOptions = ({
+  transparent,
   platform,
   width,
   height,
@@ -550,6 +553,7 @@ export const commonOptions = ({
   antialias,
 }: RendererOptions) => ({
   canvas: platform.getCanvas(),
+  backgroundAlpha: transparent ? 0 : 1,
   width: Math.max(1, width),
   height: Math.max(1, height),
   resolution: pixelRatio,
@@ -572,7 +576,7 @@ export const openWebGL2 = (options: RendererOptions): Effect.Effect<OpenRenderer
     const context = yield* Effect.try({
       try: () =>
         platform.createWebGL2({
-          alpha: false,
+          alpha: options.transparent ?? false,
           antialias: options.antialias,
           depth: true,
           premultipliedAlpha: true,

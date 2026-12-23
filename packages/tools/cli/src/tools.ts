@@ -18,6 +18,8 @@ import { devCommand } from "./commands/dev";
 import { docsCommand } from "./commands/docs";
 import { inspectionCommand } from "./commands/inspection";
 import { mcpCommand } from "./commands/mcp";
+import { migrateVfxCommand } from "./commands/migrateVfx";
+import { vfxBakeCommand } from "./commands/vfxBake";
 import { modelsCommand } from "./commands/models";
 import { newCommand } from "./commands/new";
 import { queryCommand } from "./commands/query";
@@ -28,6 +30,7 @@ import { screenshotCommand } from "./commands/screenshot";
 import { scriptCommand } from "./commands/script";
 import { servicesCommand } from "./commands/services";
 import { typesCommand } from "./commands/types";
+import { vfxInspectCommand } from "./commands/vfxInspect";
 
 /** Everything `takten` can do before a project is open. */
 export const builtinTools: readonly AnyToolPlugin[] = [
@@ -49,6 +52,9 @@ export const builtinTools: readonly AnyToolPlugin[] = [
   checkCommand,
   auditCommand,
   typesCommand,
+  vfxInspectCommand,
+  migrateVfxCommand,
+  vfxBakeCommand,
   docsCommand,
   applyCommand,
   inspectionCommand,

@@ -316,6 +316,11 @@ export class SessionHub {
         });
       }
       switch (request.type) {
+        case "publishBake":
+          return documents.publishBake(
+            request.input,
+            AbortSignal.any([this.lifetime.signal, lifetime.signal]),
+          );
         case "explain":
         case "impact": {
           if (request.type === "explain") assertProjectPath(request.file);

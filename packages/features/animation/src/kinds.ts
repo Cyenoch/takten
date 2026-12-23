@@ -6,7 +6,13 @@ import {
   type DataKind,
   type DataRoot,
 } from "@takten/commands";
-import { isObject, type JsonValue, type ScalarFieldType } from "@takten/scene";
+import {
+  DocumentError,
+  jsonPointer,
+  isObject,
+  type JsonValue,
+  type ScalarFieldType,
+} from "@takten/scene";
 
 import {
   normalizeClip,
@@ -20,20 +26,24 @@ import { normalizeMachine, serializeMachine, type MachineDoc } from "./machineDo
 import { normalizeSkin, serializeSkin, type SkinDoc } from "./skinDoc";
 import { normalizeSkinSet, serializeSkinSet, type SkinSetDoc } from "./skinSetDoc";
 
+import { editVfx, validateVfxEdit } from "./vfx/commands";
 import { readComposition } from "./vfx/document";
-import { VFX_SUFFIX } from "./vfx/types";
+import { readVfxLibrary, VFX_LIBRARY_SUFFIX, vfxAssets, type VfxLibrary } from "./vfx/library";
+import { VFX_SUFFIX, type VfxDoc, type VfxField } from "./vfx/types";
 
 export const vfxKind = readerKind({
   suffix: VFX_SUFFIX,
+  checkEdit: validateVfxEdit,
+  commands: [editVfx],
   read: readComposition,
-  assets: (data) =>
-    findAssets(
-      data,
-      ([root, , section, field]) =>
-        root === "layers" &&
-        section === "source" &&
-        ["particle", "plane", "billboard", "model", "texture"].includes(String(field)),
-    ),
+  assets: (data) => vfxAssets(data as unknown as VfxDoc),
+});
+
+export const vfxLibraryKind = readerKind({
+  suffix: VFX_LIBRARY_SUFFIX,
+  checkEdit: validateVfxEdit,
+  read: readVfxLibrary,
+  assets: (data) => vfxAssets(data as unknown as VfxLibrary),
 });
 
 type Entries<T> = { readonly [id: string]: T };
@@ -103,8 +113,47 @@ function assetsOfClip(data: DataRoot, { registry }: AnimationSchema): DataAsset[
   return [...named, ...fades];
 }
 
+interface VfxContract {
+  readonly shaders?: Readonly<Record<string, "planar" | "spatial" | "shared">>;
+  readonly parameters?: Readonly<Record<string, VfxField["type"]>>;
+  readonly events?: Readonly<Record<string, Readonly<Record<string, VfxField["type"]>>>>;
+}
+
+/** Project code names these inputs independently of the expressions that currently use them. */
+function validateContract(doc: VfxDoc, file: string, contract: VfxContract) {
+  function fail(keys: string[], message: string): never {
+    throw new DocumentError({ issues: [{ file, path: jsonPointer(keys), message }] });
+  }
+  function expected(keys: string[], type: string, actual?: string) {
+    if (actual !== type)
+      fail(keys, "game requires " + type + ", received " + (actual ?? "missing"));
+  }
+  for (const [name, target] of Object.entries(contract.shaders ?? {})) {
+    const graph = doc.definitions?.[name];
+    expected(
+      ["definitions", name, "shader"],
+      target,
+      graph?.kind === "material" ? graph.shader : undefined,
+    );
+  }
+  for (const [name, type] of Object.entries(contract.parameters ?? {}))
+    expected(["parameters", name, "type"], type, doc.parameters?.[name]?.type);
+  for (const [name, fields] of Object.entries(contract.events ?? {})) {
+    const event = doc.events?.[name];
+    if (!event) fail(["events", name], "game requires event " + name);
+    for (const [field, type] of Object.entries(fields))
+      expected(["events", name, "fields", field, "type"], type, event.fields[field]?.type);
+    // An occurrence supplies every field. Adding a required field also invalidates the sender.
+    for (const field of Object.keys(event.fields))
+      if (!Object.hasOwn(fields, field))
+        fail(["events", name, "fields", field], "game does not send this field");
+  }
+}
+
 /** Makes clips, state machines, skins and skin sets editable: spread it into the `dataKinds` of the project. */
-export function animationKinds(schema: AnimationSchema): readonly DataKind[] {
+export function animationKinds(
+  schema: AnimationSchema & { readonly vfx?: Readonly<Record<string, VfxContract>> },
+): readonly DataKind[] {
   return [
     {
       suffix: CLIP_SUFFIX,
@@ -136,6 +185,17 @@ export function animationKinds(schema: AnimationSchema): readonly DataKind[] {
       serialize: (data) => serializeSkinSet(data as unknown as SkinSetDoc, "the skin set"),
       assets: (data) => findAssets(data, ([, , field]) => field === "texture" || field === "skin"),
     },
-    vfxKind,
+    schema.vfx
+      ? {
+          ...vfxKind,
+          normalize(raw, file, previous) {
+            const data = vfxKind.normalize(raw, file, previous);
+            const contract = schema.vfx?.[file];
+            if (contract) validateContract(data as unknown as VfxDoc, file, contract);
+            return data;
+          },
+        }
+      : vfxKind,
+    vfxLibraryKind,
   ];
 }

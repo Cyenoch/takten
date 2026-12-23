@@ -687,6 +687,11 @@ async function modelSlots() {
       return entity;
     });
     await Effect.runPromise(assets.whenLoaded());
+    world.flush();
+    const { spatial } = s.render;
+    if (spatial.kind !== "rendered") throw new Error("expected the spatial renderer");
+    const surface = () => spatial.modelSurface(world, right!, { slot: "Shell", alpha: 1 });
+    const spark = surface().detach(0, 0.25, 0.25);
     s.render.requestFrameDiagnostic();
     s.frame();
     const batch = s.render.consumeFrameDiagnostic()?.spatial;
@@ -713,6 +718,12 @@ async function modelSlots() {
     world.set(right!, Model3D, { scene: "Morph" });
     addTransform3D(world, right!, { x: 6.75 });
     s.frame();
+    const morphed = surface().detach(0, 0.25, 0.25);
+    check(
+      "the public surface sampler launches from a rigid batch and a morphed replacement",
+      spark.position.x === 1 && spark.normal.z === 1 && morphed.position.x === 1.75,
+      { spark, morphed },
+    );
     const edge = await s.pixels();
     const points = [edge.at(32, 32), edge.at(96, 32), edge.at(120, 32)];
     check(
@@ -737,7 +748,7 @@ async function spatialEffectsScene() {
     alphaMode: "mask",
   } as const;
   const doc: VfxDoc = {
-    formatVersion: 1,
+    formatVersion: 2,
     space: "spatial",
     layers: [
       {

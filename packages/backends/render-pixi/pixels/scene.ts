@@ -35,6 +35,7 @@ export const BACKEND: GpuBackend = new URLSearchParams(location.search).has("web
   : "webgl2";
 
 export interface SceneOptions {
+  readonly particleCompute?: boolean;
   readonly graphics3D?: boolean;
   readonly maxEntities?: number;
   readonly presentationEntities?: number;
@@ -67,16 +68,11 @@ async function fetched(response: Promise<Response>, path: string): Promise<Respo
   return r;
 }
 
-export async function makeApp(width: number, height: number, options: SceneOptions = {}) {
-  const { layers = LAYERS, dpr = 1, antialias = false, textureFilter = "linear" } = options;
-  const { published, images = imageAt, plugins = [], backend = BACKEND } = options;
-  let canvas = document.createElement("canvas");
-  document.body.appendChild(canvas);
-  options.early?.(canvas);
+export function trackDevices(source = navigator.gpu) {
   const devices: GPUDevice[] = [];
   const gpu = {
     async requestAdapter(wanted?: GPURequestAdapterOptions) {
-      const adapter = await (options.gpu ?? navigator.gpu).requestAdapter(wanted);
+      const adapter = await source.requestAdapter(wanted);
       if (!adapter) return null;
       const request = adapter.requestDevice.bind(adapter);
       adapter.requestDevice = async (descriptor) => {
@@ -90,6 +86,16 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       return adapter;
     },
   } as GPU;
+  return { devices, gpu };
+}
+
+export async function makeApp(width: number, height: number, options: SceneOptions = {}) {
+  const { layers = LAYERS, dpr = 1, antialias = false, textureFilter = "linear" } = options;
+  const { published, images = imageAt, plugins = [], backend = BACKEND } = options;
+  let canvas = document.createElement("canvas");
+  document.body.appendChild(canvas);
+  options.early?.(canvas);
+  const { devices, gpu } = trackDevices(options.gpu);
   let askedForWebGPU = 0;
   const viewport = {
     width,
@@ -191,7 +197,11 @@ export async function makeApp(width: number, height: number, options: SceneOptio
     : (base as unknown as PlatformApi);
   const gpuOptions =
     backend === "webgpu"
-      ? { backend, ...(options.fallback && { fallback: "webgl2" as const }) }
+      ? {
+          backend,
+          particleCompute: options.particleCompute,
+          ...(options.fallback && { fallback: "webgl2" as const }),
+        }
       : { backend };
   const builder: AnyAppBuilder = createApp({
     maxEntities: options.maxEntities ?? 4096,
@@ -220,12 +230,6 @@ export async function makeApp(width: number, height: number, options: SceneOptio
     await Effect.runPromise(Scope.close(scope, Exit.fail(error)));
     throw error;
   }
-  const drawsWith = app.get(Render) as PixiRender;
-  let renderer: () => unknown = () => undefined;
-  drawsWith.addSync((context) => {
-    renderer = context.renderer;
-    return { update() {}, dispose() {} };
-  });
   const { world } = app;
   const assets = app.get(Assets);
   const sprite = (
@@ -246,24 +250,48 @@ export async function makeApp(width: number, height: number, options: SceneOptio
   const camera = world.spawn();
   addTransform(world, camera, { x: width / 2, y: height / 2 });
   world.add(camera, Camera2D, { clearColor: 0x000000 });
-  const read = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
-  if (!read) throw new Error("[pixels] no 2D context to read pixels with");
   return {
     app,
     world,
     assets,
     sprite,
     camera,
+    ...deviceChecks(app, () => canvas, devices, width, height),
+    render: app.get(Render),
+    devices,
     get canvas() {
       return canvas;
     },
-    render: app.get(Render),
     /** How often the platform was asked for WebGPU. */
     get askedForWebGPU() {
       return askedForWebGPU;
     },
-    /** Every WebGPU device there was, the last one in use. */
-    devices,
+    frame: () => {
+      app.stepN(1);
+      app.frame(0);
+    },
+    dispose: () => void Effect.runFork(Scope.close(scope, Exit.void)),
+  };
+}
+
+export type Scene = Awaited<ReturnType<typeof makeApp>>;
+
+export function deviceChecks(
+  app: App,
+  getCanvas: () => HTMLCanvasElement,
+  devices: GPUDevice[],
+  width: number,
+  height: number,
+) {
+  const drawsWith = app.get(Render) as PixiRender;
+  let renderer: () => unknown = () => undefined;
+  drawsWith.addSync((context) => {
+    renderer = context.renderer;
+    return { update() {}, dispose() {} };
+  });
+  const read = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+  if (!read) throw new Error("[pixels] no 2D context to read pixels with");
+  return {
     /** Loses the WebGL context and gives it back, or destroys the WebGPU device; resolves when it draws again. */
     async loseGpu() {
       if (drawsWith.backend === "webgpu") {
@@ -276,6 +304,7 @@ export async function makeApp(width: number, height: number, options: SceneOptio
         }
         return;
       }
+      const canvas = getCanvas();
       const gl = canvas.getContext("webgl2") as WebGL2RenderingContext;
       const extension = gl.getExtension("WEBGL_lose_context") as WEBGL_lose_context;
       const event = (type: string) =>
@@ -288,10 +317,6 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       const restored = event("webglcontextrestored");
       extension.restoreContext();
       await restored;
-    },
-    frame: () => {
-      app.stepN(1);
-      app.frame(0);
     },
     /** Average colour of the 3x3 pixels around a point of the last frame, 0 to 255. */
     async pixels() {
@@ -311,8 +336,5 @@ export async function makeApp(width: number, height: number, options: SceneOptio
       };
       return { at, png, all: () => read.getImageData(0, 0, width, height).data };
     },
-    dispose: () => void Effect.runFork(Scope.close(scope, Exit.void)),
   };
 }
-
-export type Scene = Awaited<ReturnType<typeof makeApp>>;

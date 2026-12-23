@@ -254,6 +254,15 @@ export class GpuFrameCounter extends FrameCounter {
     };
     const draw = pass.draw.bind(pass);
     const drawIndexed = pass.drawIndexed.bind(pass);
+    // Indirect arguments stay on the GPU. Count the call without reading back the command.
+    for (const method of ["drawIndirect", "drawIndexedIndirect"] as const) {
+      const indirect = pass[method].bind(pass);
+      pass[method] = (buffer, offset) => {
+        this.indirect++;
+        drew(0);
+        return indirect(buffer, offset);
+      };
+    }
     const setStencilReference = pass.setStencilReference.bind(pass);
     const setScissorRect = pass.setScissorRect.bind(pass);
     pass.draw = (vertices, instances, ...rest) => {

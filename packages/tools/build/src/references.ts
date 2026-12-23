@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { CLIP_SUFFIX, MACHINE_SUFFIX } from "@takten/animation/documents";
-import { VFX_SUFFIX } from "@takten/animation/vfx";
+import { VFX_SUFFIX, VFX_LIBRARY_SUFFIX, type VfxUse } from "@takten/animation/vfx";
 import { splitReference } from "@takten/assets";
+import type { ParticleProgramData } from "@takten/particles";
 import { sceneAssets } from "@takten/scene/runtime";
 import type { Project, Target } from "@takten/tools-host";
 
@@ -12,7 +13,7 @@ import type { ConfiguredGame } from "./configuredGame";
 import { hasModelTools } from "./modelSources";
 import { extractJsStringLiterals } from "./overlayGate";
 import type { GeneratedDocuments } from "./projectTypes";
-import { checkEffectTarget, type CompiledEffect } from "./visualEffects";
+import { checkEffectTarget, intern, type CompiledEffect } from "./visualEffects";
 
 /** Files that can name an asset: code, and text formats such as scenes, atlases and bitmap fonts. */
 const REFERRING_FILE =
@@ -103,6 +104,7 @@ function startupEffects(
   project: Project,
   documents: GeneratedDocuments,
   paths: ReadonlySet<string>,
+  selected = documents.effects,
 ): NamedAsset[] {
   const startup = [...documents.playedByCode];
   const particles = new Map<string, ReadonlySet<string>>();
@@ -114,7 +116,7 @@ function startupEffects(
     startup.push({ kind, path });
   };
   for (const [path, effect] of documents.effects) {
-    consider("vfx", path, effect.dependencies);
+    consider("vfx", path, selected.get(path)?.dependencies ?? effect.dependencies);
     for (const [file, dependencies] of effect.particleFiles) particles.set(file, dependencies);
   }
   for (const [file, dependencies] of particles) consider("particle", file, dependencies);
@@ -141,6 +143,9 @@ export async function selectEffectAssets(
 ) {
   const selected = new Map<string, CompiledEffect>();
   const omitted = new Set<string>();
+  for (const path of documents.effectFiles.keys()) {
+    if (path.endsWith(VFX_LIBRARY_SUFFIX)) omitted.add(path);
+  }
   const retained = await bundledPaths(chunks);
   for (const path of configured.includedEffects ?? []) {
     if (!documents.effects.has(path)) {
@@ -148,13 +153,26 @@ export async function selectEffectAssets(
     }
     retained.add(path);
   }
-  const playedByCode = startupEffects(project, documents, retained);
+  const startup = new Set(retained);
+  const compiled = new Map<string, string>();
+  const libraries = new Map<
+    string,
+    { programs: ParticleProgramData[]; indices: Map<string, number> }
+  >();
+  function share(path: string, program: ParticleProgramData) {
+    const library = libraries.get(path) ?? { programs: [], indices: new Map<string, number>() };
+    libraries.set(path, library);
+    return intern(library.programs, library.indices, program);
+  }
   for (const { path } of sceneAssets(Object.values(documents.data)))
     retained.add(splitReference(path).file);
   const folder = relative(project.root, project.assetsDir).replaceAll("\\", "/") + "/";
   const particleFiles = new Map<string, readonly string[]>();
   for (const ref of documents.namedByData) {
-    if (ref.file.endsWith(VFX_SUFFIX)) continue;
+    if (ref.file.endsWith(VFX_SUFFIX) || ref.file.endsWith(VFX_LIBRARY_SUFFIX)) {
+      if (ref.path.startsWith("/definitions/")) omitted.add(splitReference(ref.asset).file);
+      continue;
+    }
     const path = splitReference(ref.asset).file;
     if (ref.file.startsWith(folder) && ref.file.endsWith(".particle.json")) {
       const particle = ref.file.slice(folder.length);
@@ -166,13 +184,41 @@ export async function selectEffectAssets(
   for (const [path, effect] of documents.effects) {
     for (const [file, dependencies] of effect.particleFiles)
       particleFiles.set(file, [...dependencies]);
+    for (const dependency of effect.dependencies) omitted.add(dependency);
     if (retained.has(path)) {
-      checkEffectTarget(effect, target, configured, hasModelTools(project));
-      selected.set(path, effect);
-      for (const dependency of effect.dependencies) retained.add(dependency);
+      const profile = checkEffectTarget(effect, target, configured, hasModelTools(project), share);
+      selected.set(path, profile);
+      for (const dependency of profile.dependencies) retained.add(dependency);
+      const { definitions: _definitions, uniforms: _uniforms, ...doc } = profile.doc;
+      const layers = doc.layers.map((layer) => {
+        const { source } = layer;
+        if ("program" in source) {
+          const reference = ({ id }: VfxUse) => ({ id });
+          return {
+            ...layer,
+            ...(layer.material && { material: reference(layer.material) }),
+            source: {
+              ...source,
+              program: reference(source.program),
+              ...(source.fallback && { fallback: reference(source.fallback) }),
+            },
+          };
+        }
+        if (
+          !("billboard" in source) ||
+          typeof source.billboard === "string" ||
+          !source.billboard.review
+        )
+          return layer;
+        const { frames, portableOnly, review } = source.billboard;
+        return {
+          ...layer,
+          source: { billboard: { frames, portableOnly, worldSize: review.height } },
+        };
+      });
+      compiled.set(path, JSON.stringify({ ...doc, layers, executable: profile.executable }));
     } else {
       omitted.add(path);
-      for (const dependency of effect.dependencies) omitted.add(dependency);
     }
   }
   // Leave standalone emitters intact, including shared descendants of an omitted composition.
@@ -181,7 +227,13 @@ export async function selectEffectAssets(
   }
   for (const path of retained) {
     for (const dependency of particleFiles.get(path) ?? []) retained.add(dependency);
-    omitted.delete(path);
+    if (!path.endsWith(VFX_LIBRARY_SUFFIX) || libraries.has(path)) omitted.delete(path);
   }
-  return { selected, omitted, playedByCode };
+  for (const [path, { programs }] of libraries) compiled.set(path, JSON.stringify({ programs }));
+  return {
+    selected,
+    omitted,
+    compiled,
+    playedByCode: startupEffects(project, documents, startup, selected),
+  };
 }

@@ -206,6 +206,7 @@ interface Schema {
   readonly const?: unknown;
   readonly enum?: readonly unknown[];
   readonly default?: unknown;
+  readonly examples?: readonly unknown[];
   readonly anyOf?: readonly Schema[];
   readonly oneOf?: readonly Schema[];
   readonly items?: Schema;
@@ -261,17 +262,28 @@ function schemaText(
 }
 
 function commandPage({ name, description, input }: Command): string {
-  const example = commandExamples[name];
   const doc = EffectSchema.toJsonSchemaDocument(input, { onExcessProperty: "error" });
   const defs = doc.definitions as Readonly<Record<string, Schema>>;
   const root = doc.schema as Schema;
   const schema = root.$ref?.startsWith("#/$defs/")
     ? (defs[root.$ref.slice("#/$defs/".length)] ?? root)
     : root;
+  const example = commandExamples[name] ?? schema.examples?.[0];
   const fields = Object.entries(schema.properties ?? {}).map(([field, value]) => {
     const optional = schema.required?.includes(field) ? "" : " (optional)";
     const preset = value.default === undefined ? "" : ` Default: ${code(value.default)}.`;
     const text = value.description ? ` ${oneLine(value.description)}.` : "";
+    const alternatives = value.items?.anyOf;
+    if (
+      alternatives?.length &&
+      alternatives.every((item) => item.properties?.kind?.enum?.length === 1)
+    ) {
+      const list = schemaText({ ...value, items: { type: "operations" } }, defs);
+      return [
+        `- \`${field}\`${optional}: ${list}.${preset}${text}`,
+        ...alternatives.map((item) => "  - " + schemaText(item, defs)),
+      ].join("\n");
+    }
     return `- \`${field}\`${optional}: ${schemaText(value, defs)}.${preset}${text}`;
   });
   return page(
@@ -283,7 +295,7 @@ function commandPage({ name, description, input }: Command): string {
       ? []
       : [
           "## Example",
-          "On the [sample project](sample-project.md):",
+          ...(commandExamples[name] ? ["On the [sample project](sample-project.md):"] : []),
           json({ name, input: example }),
         ]),
   );

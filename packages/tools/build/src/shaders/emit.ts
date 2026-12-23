@@ -1,4 +1,4 @@
-import type { UniformType } from "@takten/render";
+import type { Uniforms, UniformType, SpatialShader } from "@takten/render";
 
 import {
   emitContextOfType,
@@ -11,6 +11,7 @@ import {
   TYPE_F32,
   TYPE_I32,
   wgslTypeDecl,
+  uniformTypeToShaderType,
   type CompiledShader,
   type EmitNumberContext,
   type ExprNode,
@@ -21,6 +22,18 @@ import {
   type StmtNode,
 } from "./types";
 
+interface EmitFunctions {
+  readonly spatial: boolean;
+  readonly definitions: ReadonlyMap<string, FnDecl>;
+  readonly inputs: readonly string[];
+}
+
+function sampleCall(fns: EmitFunctions, name: string, uv: string) {
+  if (!fns.inputs.length) return `${name}(${uv})`;
+  const input = name === "source" ? "tkColor" : "tkMap";
+  return `${name}(${input}, ${input}Sampler, ${uv})`;
+}
+
 class LineBuilder {
   private readonly lines: string[] = [];
   private readonly lineSourceNumbers: number[] = [];
@@ -30,7 +43,11 @@ class LineBuilder {
     this.lineSourceNumbers.push(sourceLine);
   }
 
-  finish(sourceFile: string): {
+  finish(
+    sourceFile: string,
+    spatial: boolean,
+    nodeLocations?: ReadonlyMap<number, string>,
+  ): {
     readonly code: string;
     readonly chunks: readonly GeneratedChunk[];
   } {
@@ -38,6 +55,16 @@ class LineBuilder {
     for (let i = 0; i < this.lineSourceNumbers.length; i += 1) {
       const genLine = i + 1;
       const srcLine = this.lineSourceNumbers[i]!;
+      const node = nodeLocations?.get(srcLine);
+      if (node) {
+        chunks.push({
+          generatedStartLine: genLine,
+          generatedEndLine: genLine,
+          sourceFile: node.startsWith(".") ? sourceFile + node : node,
+          sourceStartLine: 1,
+        });
+        continue;
+      }
       const last = chunks[chunks.length - 1];
       if (
         last &&
@@ -60,7 +87,21 @@ class LineBuilder {
         });
       }
     }
-    return { code: this.lines.join("\n"), chunks };
+    // Drivers report lines after Three injects its own preamble. Keep the authored
+    // location on each generated line shown in a shader diagnostic.
+    const lines = spatial
+      ? this.lines.map((line, i) => {
+          if (i === 0) return line;
+          const number = this.lineSourceNumbers[i]!;
+          const node = nodeLocations?.get(number);
+          // Keep arbitrary node names inside a single line comment.
+          const label = node
+            ? " (" + JSON.stringify(node.replace(/^\./, "")).slice(1, -1) + ")"
+            : "";
+          return `${line} // takten:${number}${label}`;
+        })
+      : this.lines;
+    return { code: lines.join("\n"), chunks };
   }
 }
 
@@ -118,7 +159,7 @@ function mergeEmitContext(a: EmitNumberContext, b: EmitNumberContext): EmitNumbe
 function emitExpr(
   expr: ExprNode,
   target: "glsl" | "wgsl",
-  fns: ReadonlyMap<string, FnDecl>,
+  fns: EmitFunctions,
   expectContext: EmitNumberContext = "none",
 ): string {
   switch (expr.kind) {
@@ -307,7 +348,7 @@ function polymorphicContext(
 function emitCall(
   expr: Extract<ExprNode, { readonly kind: "call" }>,
   target: "glsl" | "wgsl",
-  fns: ReadonlyMap<string, FnDecl>,
+  fns: EmitFunctions,
   parentContext: EmitNumberContext,
 ): string {
   const args = expr.args;
@@ -366,15 +407,15 @@ function emitCall(
   }
 
   if (expr.callee === "source" || expr.callee === "map") {
-    return `${expr.callee}(${emitExpr(args[0]!, target, fns, "float")})`;
+    return sampleCall(fns, expr.callee, emitExpr(args[0]!, target, fns, "float"));
   }
 
   if (expr.callee === "textureSample") {
     const tex = args[0]!;
     const samp = args[1]!;
     const uv = emitExpr(args[2]!, target, fns, "float");
-    if (tex.kind === "ident" && tex.name === "uTexture") return `source(${uv})`;
-    if (tex.kind === "ident" && tex.name === "uMap") return `map(${uv})`;
+    if (tex.kind === "ident" && tex.name === "uTexture") return sampleCall(fns, "source", uv);
+    if (tex.kind === "ident" && tex.name === "uMap") return sampleCall(fns, "map", uv);
     if (target === "wgsl") {
       return `textureSampleLevel(${emitExpr(tex, "wgsl", fns)}, ${emitExpr(samp, "wgsl", fns)}, ${uv}, 0.0)`;
     }
@@ -386,8 +427,8 @@ function emitCall(
     const samp = args[1]!;
     const uv = emitExpr(args[2]!, target, fns, "float");
     const lod = emitExpr(args[3]!, target, fns, "float");
-    if (tex.kind === "ident" && tex.name === "uTexture") return `source(${uv})`;
-    if (tex.kind === "ident" && tex.name === "uMap") return `map(${uv})`;
+    if (tex.kind === "ident" && tex.name === "uTexture") return sampleCall(fns, "source", uv);
+    if (tex.kind === "ident" && tex.name === "uMap") return sampleCall(fns, "map", uv);
     if (target === "wgsl") {
       return `textureSampleLevel(${emitExpr(tex, "wgsl", fns)}, ${emitExpr(samp, "wgsl", fns)}, ${uv}, ${lod})`;
     }
@@ -428,7 +469,7 @@ function emitCall(
       ? (GLSL_RENAMES[expr.callee] ?? expr.callee)
       : (WGSL_RENAMES[expr.callee] ?? expr.callee);
 
-  const userFn = fns.get(expr.callee);
+  const userFn = fns.definitions.get(expr.callee);
   const isIntCtor = INT_CONSTRUCTORS.has(expr.callee);
   const isPolymorphicBuiltin =
     expr.callee === "min" || expr.callee === "max" || expr.callee === "clamp";
@@ -453,7 +494,13 @@ function emitCall(
     })
     .join(", ");
 
-  return `${mappedName}(${renderedArgs})`;
+  const callArgs =
+    userFn && fns.inputs.length
+      ? [renderedArgs, ...fns.inputs].filter(Boolean).join(", ")
+      : renderedArgs;
+  const call = `${mappedName}(${callArgs})`;
+  // Spatial screen UVs and gradients use top-left coordinates on both backends.
+  return fns.spatial && mappedName === "dFdy" ? `(-${call})` : call;
 }
 
 function emitStmtList(
@@ -461,7 +508,7 @@ function emitStmtList(
   target: "glsl" | "wgsl",
   out: LineBuilder,
   indent: string,
-  fns: ReadonlyMap<string, FnDecl>,
+  fns: EmitFunctions,
   expectedReturn?: ShaderType,
 ): void {
   for (const stmt of stmts) {
@@ -472,7 +519,7 @@ function emitStmtList(
 function emitInlineInitOrUpdate(
   stmt: StmtNode,
   target: "glsl" | "wgsl",
-  fns: ReadonlyMap<string, FnDecl>,
+  fns: EmitFunctions,
 ): string {
   if (stmt.kind === "var") {
     const effectiveType = stmt.declaredType ?? stmt.init?.inferredType ?? TYPE_I32;
@@ -502,7 +549,7 @@ function emitStmt(
   target: "glsl" | "wgsl",
   out: LineBuilder,
   indent: string,
-  fns: ReadonlyMap<string, FnDecl>,
+  fns: EmitFunctions,
   expectedReturn?: ShaderType,
 ): void {
   switch (stmt.kind) {
@@ -606,7 +653,7 @@ function emitElseIf(
   target: "glsl" | "wgsl",
   out: LineBuilder,
   indent: string,
-  fns: ReadonlyMap<string, FnDecl>,
+  fns: EmitFunctions,
   expectedReturn?: ShaderType,
 ): void {
   out.push(`${indent}} else if (${emitExpr(stmt.cond, target, fns, "none")}) {`, stmt.line);
@@ -638,10 +685,84 @@ export function emitTargetCode(
   sourceFile: string,
   consts: readonly ConstDecl[],
   functions: readonly FnDecl[],
-  fns: ReadonlyMap<string, FnDecl>,
+  definitions: ReadonlyMap<string, FnDecl>,
   reachableFns: ReadonlySet<string>,
+  spatial: SpatialShader["spatial"] | undefined,
+  uniforms: Uniforms,
+  nodeLocations?: ReadonlyMap<number, string>,
 ): { readonly code: string; readonly chunks: readonly GeneratedChunk[] } {
   const out = new LineBuilder();
+  const parameters: Record<string, string> = {};
+  const entry = definitions.get("effect")!;
+  if (spatial && target === "wgsl") {
+    Object.assign(parameters, {
+      localPosition: "vec3f",
+      normalMatrix: "mat3x3f",
+      viewNormal: "vec3f",
+      viewDirection: "vec3f",
+      screenUv: "vec2f",
+      uSize: "vec2f",
+      uTime: "f32",
+    });
+    if (spatial.depth) parameters.depthGap = "f32";
+    if (spatial.color)
+      Object.assign(parameters, { tkColor: "texture_2d<f32>", tkColorSampler: "sampler" });
+    if (spatial.map)
+      Object.assign(parameters, { tkMap: "texture_2d<f32>", tkMapSampler: "sampler" });
+    for (const [name, type] of Object.entries(uniforms))
+      parameters[name] = wgslTypeDecl(uniformTypeToShaderType(type));
+  }
+  const fns = { spatial: !!spatial, definitions, inputs: Object.keys(parameters) };
+  if (spatial && target === "glsl") {
+    const prefix = [
+      "precision highp float;",
+      "precision highp sampler2D;",
+      "varying vec2 tkUv;",
+      "varying vec4 tkTint;",
+      "varying vec3 localPosition, tkNormal, tkView;",
+      "uniform vec2 uSize;",
+      "uniform mat3 normalMatrix;",
+      "uniform float uTime;",
+      "vec2 screenUv;",
+      "vec3 viewNormal, viewDirection;",
+    ];
+    if (spatial.color)
+      prefix.push(
+        "uniform sampler2D tkColor;",
+        "vec4 source(vec2 p) { return texture2D(tkColor, vec2(p.x, 1.0-p.y)); }",
+      );
+    if (spatial.map)
+      prefix.push(
+        "uniform sampler2D tkMap;",
+        "vec4 map(vec2 p) { return texture2D(tkMap, fract(p)); }",
+      );
+    if (spatial.depth)
+      prefix.push(
+        "uniform sampler2D tkDepth;",
+        "uniform mat4 tkInverseProjection;",
+        "float depthGap;",
+      );
+    for (const [name, type] of Object.entries(uniforms))
+      prefix.push(`uniform ${glslVarDecl(uniformTypeToShaderType(type), name)};`);
+    for (const line of prefix) out.push(line, entry.line);
+  }
+  if (spatial && target === "wgsl") {
+    // Three's wgslFn reads the first signature. Helpers receive the same immutable inputs.
+    const inputs = Object.entries(parameters).map(([name, type]) => `${name}: ${type}`);
+    out.push(`fn taktenSurface(tkUv: vec2f, ${inputs.join(", ")}) -> vec4f {`, entry.line);
+    out.push(`  return effect(tkUv, ${fns.inputs.join(", ")});`, entry.line);
+    out.push("}", entry.line);
+    if (spatial.color)
+      out.push(
+        "fn source(t: texture_2d<f32>, s: sampler, p: vec2f) -> vec4f { return textureSampleLevel(t, s, p, 0.0); }",
+        entry.line,
+      );
+    if (spatial.map)
+      out.push(
+        "fn map(t: texture_2d<f32>, s: sampler, p: vec2f) -> vec4f { return textureSampleLevel(t, s, fract(p), 0.0); }",
+        entry.line,
+      );
+  }
 
   for (const c of consts) {
     const resolvedType =
@@ -679,14 +800,37 @@ export function emitTargetCode(
       out.push(`${glslReturnType(fn.returnType)} ${fn.name}(${params}) {`, fn.line);
     } else {
       const ret = fn.returnType.kind === "void" ? "" : ` -> ${wgslTypeDecl(fn.returnType)}`;
-      out.push(`fn ${fn.name}(${params})${ret} {`, fn.line);
+      const args = [
+        params,
+        ...Object.entries(parameters).map(([name, type]) => `${name}: ${type}`),
+      ].filter(Boolean);
+      out.push(`fn ${fn.name}(${args.join(", ")})${ret} {`, fn.line);
     }
     emitStmtList(fn.body, target, out, "  ", fns, fn.returnType);
     const closeLine = fn.body.at(-1)?.line ?? fn.line;
     out.push("}", closeLine);
   }
 
-  return out.finish(sourceFile);
+  if (spatial && target === "glsl") {
+    out.push("void main() {", entry.line);
+    out.push("  vec2 coord = gl_FragCoord.xy / uSize;", entry.line);
+    out.push("  screenUv = vec2(coord.x, 1.0-coord.y);", entry.line);
+    out.push("  viewNormal = normalize(tkNormal);", entry.line);
+    out.push(
+      "  viewDirection = isOrthographic ? vec3(0.0,0.0,1.0) : normalize(-tkView);",
+      entry.line,
+    );
+    if (spatial.depth) {
+      out.push(
+        "  vec4 point = tkInverseProjection * vec4(vec3(coord, texture2D(tkDepth, coord).r) * 2.0 - 1.0, 1.0);",
+        entry.line,
+      );
+      out.push("  depthGap = max(0.0, tkView.z - point.z / point.w);", entry.line);
+    }
+    out.push("  gl_FragColor = effect(tkUv) * vec4(tkTint.rgb, 1.0) * tkTint.a;", entry.line);
+    out.push("}", entry.line);
+  }
+  return out.finish(sourceFile, !!spatial, nodeLocations);
 }
 
 const templateText = (text: string): string => text.replace(/[`\\]|\$\{/g, "\\$&");
@@ -704,8 +848,8 @@ export function renderShadersModule(shaders: readonly CompiledShader[]): {
   const chunks: GeneratedChunk[] = [];
 
   lines.push(
-    "// Generated from *.shader.wgsl; do not edit.",
-    'import type { ShaderDef, UniformSlot } from "@takten/render";',
+    "// Generated from project shaders and material graphs. Do not edit.",
+    `import type { ${[...new Set(shaders.map((shader) => (shader.spatial ? "SpatialShader" : "ShaderDef"))), "UniformSlot"].join(", ")} } from "@takten/render";`,
     "",
     "declare const ENGINE_WEBGPU: boolean | undefined;",
     "",
@@ -756,16 +900,30 @@ export function renderShadersModule(shaders: readonly CompiledShader[]): {
 
   for (const shader of shaders) {
     const uniformEntries = Object.entries(shader.uniforms);
-    if (uniformEntries.length === 0) {
-      lines.push(`export const ${shader.exportName}: ShaderDef<{}> = {`);
+    const definition = shader.spatial ? "SpatialShader" : "ShaderDef";
+    if (shader.bindings) {
+      lines.push(
+        `export const ${shader.exportName}: ${definition} & import("@takten/animation/vfx").VfxShader = {`,
+      );
+      lines.push(`  bindings: ${JSON.stringify(shader.bindings)},`);
+    } else if (uniformEntries.length === 0) {
+      lines.push(`export const ${shader.exportName}: ${definition}<{}> = {`);
     } else {
-      lines.push(`export const ${shader.exportName}: ShaderDef<{`);
+      lines.push(`export const ${shader.exportName}: ${definition}<{`);
       for (const [k, v] of uniformEntries) {
         lines.push(`  readonly ${k}: ${uniformTypeToTs(v)};`);
       }
       lines.push("}> = {");
     }
     lines.push(`  name: ${JSON.stringify(shader.name)},`);
+    if (!shader.spatial && shader.builtins.map) lines.push("  requiresMap: true,");
+    if (shader.spatial) {
+      lines.push(
+        `  spatial: ${JSON.stringify(shader.spatial)},`,
+        `  sourceFile: ${JSON.stringify(shader.sourceFile)},`,
+        `  sourceHash: ${JSON.stringify(shader.sourceHash)},`,
+      );
+    }
     if (uniformEntries.length === 0) {
       lines.push("  uniforms: {},");
     } else {

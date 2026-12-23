@@ -236,7 +236,7 @@ export interface Found {
   readonly target?: TargetView;
 }
 
-const inOrder = (a: Found, b: Found): number => a.order - b.order || a.slot - b.slot;
+export const inOrder = (a: Found, b: Found): number => a.order - b.order || a.slot - b.slot;
 
 export function cameraTarget(world: World, e: EntityId) {
   if (!world.has(e, RenderTarget2D)) return undefined;

@@ -4,11 +4,12 @@ import { EditSession, parseData } from "@takten/commands";
 import { createApp } from "@takten/core";
 import { buildTestApp, runTest } from "@takten/core/testing";
 import { Particles, particleLook, particlesPlugin } from "@takten/particles";
-import { headlessRender, registerRenderComponents } from "@takten/render";
+import { headlessRender, registerRenderComponents, Render } from "@takten/render";
 import { defineEvent } from "@takten/ecs";
 import { enterScene, provideScenes, scenesPlugin } from "@takten/scene/runtime";
 import { ComponentRegistry, buildScene, parseDocument } from "@takten/scene";
-import { transformPlugin } from "@takten/transform";
+import { addTransform, Transform2D, transformPlugin } from "@takten/transform";
+import { Camera2D, cameraPlugin } from "../../../camera/src/index";
 import { Deferred, Effect, Fiber } from "effect";
 import { vfxKind } from "../authoring";
 import { readVfx, visualEffectsPlugin, VisualEffects, vfxDuration, type VfxDoc } from "./index";
@@ -27,7 +28,7 @@ const shards = {
   duration: 0.95,
   countScale: 12,
 } as const;
-const landing = { formatVersion: 1, space: "planar", layers: [dust, shards] } as const;
+const landing = { formatVersion: 2, space: "planar", layers: [dust, shards] } as const;
 const file = "assets/landing.vfx.json";
 const puff = {
   priority: "impact",
@@ -64,6 +65,366 @@ function setup(doc: VfxDoc = landing, budget = 2500) {
       );
   return { app, fx, handle, positions, particles };
 }
+
+const sustained = {
+  ...landing,
+  lifetime: { kind: "sustained", tail: 0.25 },
+  parameters: {
+    radius: { type: "number", min: 0, default: 1 },
+    tint: { type: "color", default: "#ffffff" },
+    layers: { type: "vec4", default: [1, 1, 1, 1] },
+  },
+  events: {
+    impact: {
+      duration: 1.5,
+      capacity: 2,
+      fields: { strength: { type: "number" }, direction: { type: "vec3" } },
+    },
+  },
+} as const;
+const impact = {
+  name: "impact",
+  key: "sword",
+  step: 1,
+  occurrence: 1,
+  values: { strength: 1, direction: [1, 0, 0] },
+} as const;
+
+test("per-play inputs commit as one batch and two contacts keep their local positions and ages", () => {
+  const { app, fx, handle } = setup(sustained);
+  const a = fx.start(handle, { seed: 1 });
+  const b = fx.start(handle, { seed: 2 });
+  app.frame(0);
+  a.send(impact);
+  app.frame(0.45);
+  a.send({ ...impact, step: 28, values: { strength: 2, direction: [0, 1, 0] } });
+  expect(() => a.setParameters({ radius: 3, tint: "#0088ff", layers: [1, 2] })).toThrow(/layers/);
+  expect(a.sample.parameters).toEqual(b.sample.parameters);
+  a.setParameters({ radius: 3, tint: "#0088ff", layers: [1, 1, 0, 0] });
+  expect(a.sample.parameters.radius).toBe(3);
+  expect(a.sample.events).toMatchObject([
+    { age: 0.45, values: { direction: [1, 0, 0] } },
+    { age: 0, values: { direction: [0, 1, 0] } },
+  ]);
+  expect(b.sample.events).toEqual([]);
+  expect(b.sample.parameters.radius).toBe(1);
+});
+
+test("a foreign World, malformed inputs and a full hold queue cannot alter the displayed sample", () => {
+  const { app, fx, handle } = setup(sustained);
+  const { world } = setup().app;
+  expect(() => fx.start(handle, { seed: 1, anchor: { world, entity: world.spawn() } })).toThrow(
+    /anchor.*world/,
+  );
+  expect(() => fx.start(handle, { seed: 1, parameters: JSON.parse("[]") })).toThrow(/parameters/);
+  const play = fx.start(handle, { seed: 1 });
+  app.frame(0);
+  play.hold();
+  const held = play.sample;
+  expect(() => play.send({ ...impact, values: { strength: 1, direction: [0, 1] } })).toThrow(
+    /direction/,
+  );
+  let accepted = 0;
+  while (accepted < 1000 && play.send({ ...impact, occurrence: accepted }) === "accepted")
+    accepted++;
+  expect(accepted).toBeGreaterThan(2);
+  expect(play.send({ ...impact, occurrence: accepted })).toBe("full");
+  expect(play.sample).toEqual(held);
+  play.resume();
+  expect(play.sample.events.map((hit) => hit.occurrence)).toEqual([accepted - 2, accepted - 1]);
+});
+
+test("a scaled clock preserves both edges of a freeze when inspecting an earlier contact", () => {
+  const { app, fx, handle } = setup(sustained);
+  const play = fx.start(handle, { seed: 1, clock: "scaled" });
+  app.frame(0);
+  app.frame(0.1);
+  app.time.freeze({ seconds: 0.03 });
+  app.frame(0.02);
+  app.frame(0.03);
+  expect(play.inspect(0.05).real).toBeCloseTo(0.05);
+  expect(play.inspect(0.1).real).toBeCloseTo(0.13);
+  expect(play.inspect(0.11).real).toBeCloseTo(0.14);
+});
+
+test("real and scaled controls consume the clock parts once, including single steps and held hits", () => {
+  const { app, fx, handle } = setup(sustained);
+  const real = fx.start(handle, { seed: 1 });
+  const scaled = fx.start(handle, { seed: 1, clock: "scaled" });
+  app.frame(0);
+  app.time.freeze({ seconds: 0.03 });
+  app.time.slow({ seconds: 0.06, scale: 0.5 });
+  app.frame(0.1);
+  expect(real.age).toBeCloseTo(0.1);
+  expect(scaled.age).toBeCloseTo(0.055);
+  expect(real.inspect(0.03).scaled).toBe(0);
+  expect(real.inspect(0.06).scaled).toBeCloseTo(0.015);
+  expect(scaled.inspect(0.01).real).toBeCloseTo(0.05);
+  app.setExecutionPhase("paused_idle");
+  app.withExecutionPhase("stepping_once", () => app.notifyTimelineSeek(1));
+  app.frame(1);
+  app.frame(1);
+  expect(real.age).toBeCloseTo(0.1 + app.stepDt);
+  expect(scaled.age).toBeCloseTo(0.055 + app.stepDt);
+  real.hold();
+  const held = real.sample;
+  const second = { ...impact, occurrence: 2 };
+  expect(real.send(second)).toBe("accepted");
+  expect(real.send(impact)).toBe("accepted");
+  expect(real.send(second)).toBe("duplicate");
+  real.setParameters({ radius: 4 });
+  app.withExecutionPhase("stepping_once", () => app.notifyTimelineSeek(1));
+  app.frame(0);
+  expect(real.sample).toEqual(held);
+  real.resume();
+  expect(real.sample.parameters.radius).toBe(4);
+  expect(real.sample.events.map((e) => [e.occurrence, e.age])).toEqual([
+    [1, 0],
+    [2, 0],
+  ]);
+  expect(real.send(impact)).toBe("duplicate");
+  app.notifyTimelineSeek(-3);
+  expect(real.state).toBe("retired");
+  expect(scaled.state).toBe("retired");
+});
+
+test("a stopped channel drains its particles, suppresses pending starts and releases its slots", async () => {
+  const { app, fx, particles, positions } = setup(landing, 2);
+  await particles.replaceEffect("landing-dust", {
+    ...puff,
+    max: 2,
+    bursts: [
+      { at: 0, count: 1 },
+      { at: 0.15, count: 1 },
+    ],
+  });
+  const handle = Effect.runSync(
+    fx.prepare(
+      {
+        ...sustained,
+        layers: [
+          { id: "early", start: 0, source: dust.source, duration: 1 },
+          { id: "late", start: 0.2, source: shards.source, duration: 0.5 },
+        ],
+      },
+      file,
+    ),
+  );
+  const channel = fx.start(handle, { seed: 1 });
+  app.frame(0);
+  for (let i = 0; i < 30 * 60; i++) app.frame(1 / 60);
+  expect(channel.age).toBeCloseTo(30);
+  expect(positions()).toEqual([[0, 0]]);
+  expect(() => channel.inspect(0)).toThrow(/history unavailable/);
+  channel.hold();
+  app.frame(0.3);
+  expect(positions()).toEqual([[0, 0]]);
+  channel.resume();
+  app.frame(0.05);
+  channel.hold();
+  channel.send(impact);
+  channel.stop();
+  app.frame(0.2);
+  expect(channel.state).toBe("draining");
+  expect(channel.sample.events).toEqual([]);
+  expect(positions()).toEqual([[0, 0]]);
+  app.frame(0.05);
+  expect(channel.state).toBe("retired");
+  expect(positions()).toEqual([]);
+  channel.cancel();
+  const next = fx.start(handle, { seed: 7, x: 9 });
+  app.frame(0);
+  channel.cancel();
+  expect(() => channel.send(impact)).toThrow(/retired/);
+  app.frame(0.18);
+  expect(next.age).toBeCloseTo(0.18);
+  expect(positions()).toEqual([
+    [9, 0],
+    [9, 0],
+  ]);
+});
+
+test("preparation checks concurrent field work on the low tier and allows sequential reuse", () => {
+  const field = {
+    kind: "emitter",
+    capacity: 1,
+    lifetime: 1,
+    grids: [{ id: "smoke", width: 512, height: 256 }],
+    passes: [{ id: "blur", op: "blur", input: "smoke@0", output: "smoke@1", iterations: 2 }],
+  } as const;
+  const doc = (start: number): VfxDoc => ({
+    ...landing,
+    definitions: { field },
+    layers: [
+      { id: "a", start: 0, duration: 0.5, source: { program: { id: "field" } } },
+      { id: "b", start, duration: 0.5, source: { program: { id: "field" } } },
+    ],
+  });
+  expect(() => setup(doc(0.4))).toThrow(/layer "b".*low.*work/);
+  const { fx, handle } = setup(doc(0.5));
+  expect(fx.start(handle, { seed: 4 }).state).toBe("running");
+});
+
+test("program particles survive a stopped cycle without admitting a delayed burst", () => {
+  const { app, fx, handle } = setup({
+    ...sustained,
+    definitions: {
+      spark: {
+        kind: "emitter",
+        capacity: 3,
+        lifetime: 0.15,
+        bursts: [
+          { at: 0, count: 1 },
+          { at: 0.05, count: 2 },
+        ],
+      },
+    },
+    layers: [{ id: "spark", source: { program: { id: "spark" } }, start: 0, duration: 0.1 }],
+  });
+  const channel = fx.start(handle, { seed: 9 });
+  app.frame(0);
+  expect(channel.sample.costs[0]?.particles).toBe(1);
+  app.frame(0.02);
+  channel.stop();
+  app.frame(0.1);
+  expect(channel.sample.costs[0]).toMatchObject({ particles: 1, admitted: 1 });
+  const preview = fx.preview(handle, channel);
+  for (const time of [0.08, 0.01, 0.12]) {
+    preview.sample(time);
+    app.frame(0);
+    expect(preview.costs[0]).toMatchObject({ particles: 1, admitted: 1 });
+  }
+  preview.cancel();
+  app.frame(0.04);
+  expect(channel.state).toBe("retired");
+});
+
+test("stop preserves a live trail past the cycle but suppresses its death child", async () => {
+  const { app, fx, particles, positions } = setup();
+  await particles.replaceEffect("landing-dust", {
+    ...puff,
+    speed: 20,
+    lifetime: 0.12,
+    trail: { seconds: 0.2, width: 2 },
+    onDeath: { count: 1, effect: { max: 1, lifetime: 1, speed: 20, loop: false } },
+  });
+  const handle = Effect.runSync(
+    fx.prepare(
+      {
+        ...sustained,
+        lifetime: { kind: "sustained", tail: 0.6 },
+        layers: [{ id: "trail", source: dust.source, start: 0, duration: 0.1 }],
+      },
+      file,
+    ),
+  );
+  const channel = fx.start(handle, { seed: 9 });
+  app.frame(0);
+  app.frame(0.08);
+  channel.stop();
+  app.frame(0.08);
+  expect(positions()).toEqual([]);
+  expect(particles.views.some((view) => view.trails && !view.trails.empty)).toBe(true);
+  app.frame(0.25);
+  expect(channel.state).toBe("retired");
+});
+
+test("moving emitters use the contact pose of each visual tick at 30, 60 and 120 Hz", async () => {
+  for (const fps of [30, 60, 120]) {
+    const { app, fx, particles, positions } = setup();
+    await particles.replaceEffect("landing-dust", {
+      ...puff,
+      max: 8,
+      bursts: Array.from({ length: 6 }, (_, i) => ({ at: i / 60, count: 1 })),
+    });
+    const handle = Effect.runSync(
+      fx.prepare(
+        { ...sustained, layers: [{ id: "track", source: dust.source, start: 0, duration: 1 }] },
+        file,
+      ),
+    );
+    const world = app.world;
+    const entity = world.spawn();
+    addTransform(world, entity);
+    const play = fx.start(handle, { seed: 9, anchor: { world, entity } });
+    app.frame(0);
+    for (let i = 1; i <= fps / 10; i++) {
+      world.set(entity, Transform2D, { x: (60 * i) / fps });
+      app.frame(1 / fps);
+    }
+    expect(play.send({ ...impact, time: 1 / 60, point: [4, 0, 0] })).toBe("accepted");
+    expect(play.sample.events[0]?.localPoint?.[0]).toBeCloseTo(3);
+    expect(positions().map(([x]) => x)).toEqual([0, 1, 2, 3, 4, 5]);
+    play.hold();
+    world.set(entity, Transform2D, { x: 100 });
+    const preview = fx.preview(handle, play);
+    for (const age of [0.1, 0, 0.1]) {
+      preview.sample(age);
+      app.frame(0);
+      expect(
+        positions()
+          .slice(6)
+          .map(([x]) => x),
+      ).toEqual(age ? [0, 1, 2, 3, 4, 5] : [0]);
+    }
+    expect(play.sample.events).toHaveLength(1);
+    preview.cancel();
+  }
+});
+
+test("silent layer isolation reproduces admitted trails and death children at each display rate", async () => {
+  const { app, fx, particles, positions } = setup();
+  await particles.replaceEffect("landing-dust", {
+    ...puff,
+    speed: 20,
+    lifetime: 0.12,
+    trail: { seconds: 0.5, width: 2 },
+    onDeath: { count: 2, effect: { max: 2, lifetime: 1, speed: 20, loop: false } },
+  });
+  const handle = Effect.runSync(
+    fx.prepare(
+      {
+        ...sustained,
+        layers: [
+          { id: "trail", source: dust.source, start: 0.1, duration: 0.9 },
+          { ...shards, start: 0.1, duration: 0.9, countScale: 1 },
+        ],
+      },
+      file,
+    ),
+  );
+  const hash = app.world.stateHash();
+  const picture = () => ({
+    points: positions(),
+    trail: particles.views
+      .find((v) => v.trails)
+      ?.trails?.mesh(1, 0)
+      ?.positions.slice(),
+  });
+  const preview = fx.preview(handle, { seed: 9 });
+  const muted = new Set(["shards"]);
+  preview.sample(0.5, muted);
+  app.frame(0);
+  const expected = picture();
+  expect(expected.points).toHaveLength(2);
+  expect(expected.trail?.some((v) => v !== 0)).toBe(true);
+  for (const fps of [30, 60, 120]) {
+    preview.sample(0);
+    app.frame(0);
+    expect(positions()).toEqual([]);
+    for (let frame = 1; frame <= fps / 2; frame++) {
+      preview.sample(frame / fps, muted);
+      app.frame(0);
+    }
+    expect(picture()).toEqual(expected);
+    expect(preview.costs[1]?.admitted).toBe(1);
+    preview.sample(0.5);
+    app.frame(0);
+    expect(positions()).toHaveLength(3);
+  }
+  expect(app.world.stateHash()).toBe(hash);
+  preview.cancel();
+});
 
 test("the landing survives authoring, layer reorder and project rename/undo without renaming code recipes", () => {
   const saved = parseData(vfxKind, JSON.stringify(landing), file);
@@ -251,6 +612,35 @@ test("concurrent plays release capacity at the same instant regardless of clock 
   }
 });
 
+test("program bursts compete by real tick time across fractional scaled frames", () => {
+  const burst = (tick: number): VfxDoc => ({
+    ...landing,
+    definitions: {
+      spark: {
+        kind: "emitter",
+        capacity: 1,
+        lifetime: 1,
+        priority: "impact",
+        bursts: [{ at: tick / 60, count: 1 }],
+      },
+    },
+    layers: [{ id: "spark", source: { program: { id: "spark" } }, start: 0, duration: 1 }],
+  });
+  for (const fps of [15, 30, 60, 120]) {
+    const { app, fx, handle } = setup(burst(6), 1);
+    const hold = app.time.hold(0.6);
+    const real = fx.start(handle, { seed: 1, clock: "real" });
+    const scaled = fx.start(Effect.runSync(fx.prepare(burst(3), file)), {
+      seed: 2,
+      clock: "scaled",
+    });
+    app.frame(0);
+    for (let i = 0; i < fps / 5; i++) app.frame(1 / fps);
+    expect([real, scaled].map((p) => p.sample.costs[0]?.particles)).toEqual([0, 1]);
+    hold.release();
+  }
+});
+
 test("real and half-speed clocks compete by elapsed real time", () => {
   for (const fps of [30, 60, 120]) {
     for (const reverse of [true, false]) {
@@ -373,7 +763,7 @@ test("a muted layer keeps its admission and a reverse sample reproduces game out
   preview.sample(0.5, new Set(["dust"]));
   app.frame(0);
   expect(positions()).toHaveLength(12);
-  expect(preview.costs[0]).toMatchObject({ admitted: 12, particles: 12 });
+  expect(preview.costs[0]).toMatchObject({ admitted: 12, particles: 12, triangles: null });
   preview.sample(0.25);
   app.frame(0);
   expect(positions()).toEqual(game);
@@ -494,13 +884,14 @@ test("a scene exit releases a live layer and cancels staggered future starts", (
   );
   enterScene(app, "a.scene");
   const fx = app.get(VisualEffects);
-  fx.play(
-    Effect.runSync(fx.prepare({ ...landing, layers: [dust, { ...shards, start: 0.1 }] }, file)),
+  const channel = fx.start(
+    Effect.runSync(fx.prepare({ ...sustained, layers: [dust, { ...shards, start: 0.1 }] }, file)),
     { seed: 1 },
   );
   app.frame(0);
   expect(app.get(Particles).views).toHaveLength(12);
   enterScene(app, "b.scene");
+  expect(channel.state).toBe("retired");
   app.frame(0.2);
   expect(app.get(Particles).views).toHaveLength(0);
 });
@@ -515,20 +906,31 @@ test("corrected gameplay keeps same-key occurrences and hashes identical with or
         world.events.alloc(hit);
         world.events.alloc(hit);
       });
-    builder.use(assetsPlugin).use(transformPlugin).use(particlesPlugin({ effects }));
+    builder
+      .use(assetsPlugin)
+      .use(transformPlugin)
+      .use(cameraPlugin)
+      .use(particlesPlugin({ effects }));
     // The Arena hash includes the component schema even when there is no drawing backend.
     if (mode === "headless") registerRenderComponents(builder);
     else builder.use(headlessRender()).use(visualEffectsPlugin());
     const app = buildTestApp(builder);
+    for (let i = 0; i < 2; i++) {
+      const camera = app.world.spawn();
+      addTransform(app.world, camera, { x: i * 500 });
+      app.world.add(camera, Camera2D);
+    }
     const fx = app.tryGet(VisualEffects);
-    const handle = fx && Effect.runSync(fx.prepare(landing, file));
+    const handle = fx && Effect.runSync(fx.prepare(sustained, file));
+    const channel = mode === "enabled" ? fx!.start(handle!, { seed: 42 }) : undefined;
     const events: number[][] = [];
     app.onceEvent(
       hit,
       (e) => e.key,
       ({ key }, step, nth) => {
         events.push([key, step, nth]);
-        if (mode === "enabled") fx!.play(handle!, { seed: key + step * 10 + nth });
+        if (channel) fx!.start(handle!, { seed: key + step * 10 + nth });
+        channel?.send({ ...impact, key, step, occurrence: nth });
       },
     );
     app.step();
@@ -536,11 +938,16 @@ test("corrected gameplay keeps same-key occurrences and hashes identical with or
     const hashes = [];
     for (let pass = 0; pass < 2; pass++) {
       if (pass) app.world.restore(snapshot);
+      app.tryGet(Render)?.setQuality(pass ? "low" : "high");
       app.stepN(2);
       app.frame(0);
+      if (channel) {
+        expect(app.get(Render).views).toHaveLength(2);
+        expect(channel.inspect(0).events.map((e) => e.occurrence)).toEqual([1, 2]);
+      }
       hashes.push(app.world.stateHash());
       expect(app.tryGet(Particles)?.views.reduce((n, v) => n + v.count, 0) ?? 0).toBe(
-        mode === "enabled" ? 48 : 0,
+        mode === "enabled" ? 72 : 0,
       );
     }
     expect(events).toHaveLength(2);

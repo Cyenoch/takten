@@ -1,3 +1,4 @@
+import { ProblemError } from "./problemError";
 import { realpathSync } from "node:fs";
 import { relative, sep } from "node:path";
 import { Schema } from "effect";
@@ -49,16 +50,7 @@ export type Problem = (typeof problemSchema)["Type"];
 /** Where a problem is. */
 export type ProblemPlace = Pick<Problem, "file" | "line" | "column" | "path" | "entity">;
 
-/** The message has all of it for people; `problems` is the same for programs. */
-export class ProblemError extends Error {
-  constructor(
-    message: string,
-    readonly problems: readonly Problem[],
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
-  }
-}
+export { ProblemError };
 
 /** The form that `file` has in a problem. */
 export function problemFile({ root }: Pick<Project, "root">, file: string): string {

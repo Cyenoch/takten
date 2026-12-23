@@ -21,6 +21,7 @@ import {
   type ModelSample3D,
 } from "@takten/graphics3d";
 import { configureLogging, ringSink } from "@takten/log";
+import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
 import { PlatformError } from "@takten/platform";
 import { headlessRender, registerRenderComponents, Render, type View3D } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
@@ -225,6 +226,181 @@ test("a private image supplies two samplers and survives until the last actor de
   ));
 
 const drain = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+
+const surfaceScene = Effect.fnUntraced(function* (files: Parameters<typeof registerModels>[1]) {
+  const app = yield* buildApp(
+    createApp({ maxEntities: 8, stepRate: 4, rollback: true })
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(spritePlugin)
+      .use(cameraPlugin)
+      .use(graphics3D())
+      .use(particlesPlugin())
+      .use(headlessRender()),
+  );
+  const assets = yield* createAssets;
+  const loader = registerModels(assets, files, app);
+  const scene = new SpatialScene(
+    app,
+    assets,
+    {
+      renderer: { shadowMap: { enabled: false } },
+      sample: () => {
+        throw new Error("unexpected texture");
+      },
+    },
+    () => undefined,
+    () => true,
+  );
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      scene.dispose();
+      loader.release();
+    }),
+  );
+  return { app, world: app.world, scene, assets, source: assets.asset("model3d", path) };
+});
+
+test("weighted rigid triangles launch a particle along the posed face normal", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      Object.assign(descriptor.gltf, {
+        nodes: [
+          { name: "guard", mesh: 0 },
+          { name: "edge", mesh: 0, translation: [4, 0, 0], scale: [3, 1, 1] },
+        ],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        animations: [],
+        skins: [],
+      });
+      descriptor.clips = [];
+      const { app, world, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const entity = world.spawn();
+      addTransform3D(world, entity, { qy: Math.SQRT1_2, qw: Math.SQRT1_2 });
+      world.add(entity, Model3D, { source });
+      world.flush();
+      app.step();
+      const sample = (weights?: Float32Array) =>
+        scene.modelSurface(world, entity, { alpha: 1, slot: "Shell", weights });
+      const area = sample();
+      expect(area.attach(0.24, 0, 0).primitive).toBe(0);
+      expect(area.attach(0.26, 0, 0).primitive).toBe(1);
+      const weights = new Float32Array([0, 1]);
+      const edge = sample(weights);
+      expect(edge.attach(0, 0, 0).primitive).toBe(1);
+      weights[1] = 0;
+      expect(() => sample(weights)).toThrow(/Shell.*weighted area/);
+      const particles = app.get(Particles).programScene();
+      const program = compileParticleProgram({
+        emitters: [
+          {
+            id: "sparks",
+            capacity: 1,
+            lifetime: 1,
+            speed: 6,
+            shape: { kind: "model", source: "blade" },
+            bursts: [{ at: 0, count: 1 }],
+          },
+        ],
+      });
+      const play = particles.play("strike", program, {
+        sources: {
+          blade: { kind: "surface", sample: () => ({ revision: "impact", value: edge.detach }) },
+        },
+      });
+      particles.sample(0);
+      app.frame(0);
+      const rows = play.view("sparks");
+      const birth = { ...rows.worldPosition(0) };
+      expect(birth.z).toBeLessThanOrEqual(-4);
+      world.destroyImmediate(entity);
+      scene.beginFrame(1);
+      particles.sample(1 / 60);
+      app.frame(0);
+      expect(rows.worldPosition(0).x - birth.x).toBeCloseTo(0.1);
+      expect(rows.worldPosition(0).z).toBeCloseTo(birth.z);
+    }),
+  ));
+
+test("surface births sample each actor's requested take before drawing and follow only their own pose", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor, closed } = fixture();
+      const { app, world, scene, assets, source } = yield* surfaceScene(files);
+      const spawn = (clip: string) => {
+        const entity = world.spawn();
+        addTransform3D(world, entity, { x: 10, scaleX: 2 });
+        world.add(entity, Model3D, { source });
+        world.add(entity, ModelAnimation3D, { clip });
+        return entity;
+      };
+      const moving = spawn("Move");
+      const held = spawn("Step");
+      for (const z of [4, 8]) {
+        const camera = world.spawn();
+        addTransform3D(world, camera, { x: 12, z });
+        world.add(camera, Camera3D);
+      }
+      world.flush();
+      app.stepN(2);
+      app.frame(0);
+      const sample = (entity = moving, alpha = 0.5) =>
+        scene.modelSurface(world, entity, { slot: "Shell", alpha });
+      expect(() => sample()).toThrow("not loaded");
+      yield* assets.whenLoaded([source]);
+      const first = sample();
+      const location = first.attach(0, 0, 0.5);
+      const spark = first.detach(0, 0, 0.5);
+      // At 0.375 s the joint moved 1.5 and the morphed edge is 1.375 units long.
+      expect(spark.position.x).toBeCloseTo(14.375);
+      expect(spark.normal).toEqual({ x: 0, y: 0, z: 1 });
+      expect(first.at(location)).toEqual(spark);
+      expect(sample(held).detach(0, 0, 0.5).position.x).toBeCloseTo(11.25);
+      expect(() => sample(held).at(location)).toThrow("stale");
+      scene.beginFrame(0.5);
+      const views = app.get(Render).views.filter((view) => view.kind === "3d");
+      expect(views).toHaveLength(2);
+      const displayedPoint = (view: View3D) => {
+        const { scene: picture } = scene.prepareView(view);
+        const root = picture.children.find((child) => child.userData.entity === moving)!;
+        const body = root.getObjectByName("body") as SkinnedMesh;
+        return body.getVertexPosition(0, new Vector3()).applyMatrix4(body.matrixWorld).x;
+      };
+      expect(displayedPoint(views[0]!)).toBeCloseTo(13);
+      const local = scene.modelSurface(world, moving, { alpha: 1, space: "local" });
+      expect(local.at(location).position.x).toBeCloseTo(2.75);
+      expect(displayedPoint(views[1]!)).toBeCloseTo(13);
+      scene.beginFrame(0);
+      scene.beginFrame(0.5);
+      expect(sample(moving, 1).at(location).position.x).toBeCloseTo(15.5);
+      expect(first.at(location)).toEqual(spark);
+      expect(spark.position.x).toBeCloseTo(14.375);
+      const saved = world.snapshot();
+      world.restore(saved);
+      expect(() => sample().at(location)).toThrow("stale");
+      const beforeReload = sample().attach(0, 0, 0);
+      assets.reload("model3d", path);
+      yield* drain;
+      assets.advance(0);
+      expect(() => sample().at(beforeReload)).toThrow("stale");
+      scene.beginFrame(1);
+      expect(closed()).toBe(1);
+      expect(first.at(location)).toEqual(spark);
+      const beforeRemoval = sample().attach(0, 0, 0);
+      world.destroyImmediate(moving);
+      const replacement = spawn("Move");
+      world.flush();
+      expect(() => sample()).toThrow("live model");
+      expect(() => sample(replacement).at(beforeRemoval)).toThrow("stale");
+      descriptor.materials[0] = descriptor.gltf.materials[0]!.name = "New";
+      assets.reload("model3d", path);
+      yield* drain;
+      assets.advance(0);
+      expect(() => sample(replacement)).toThrow(/entity .*slot "Shell".*missing/);
+    }),
+  ));
 
 const captureErrors = Effect.fnUntraced(function* () {
   const ring = ringSink(10);
@@ -876,6 +1052,8 @@ test("late clones, shadows and held ID pictures use the controller pose and retu
       expect(errors()).toContain("missing posed node 1");
       expect(closed()).toBe(1);
       seek(app, actor, 0.75, { sampleNow: true });
+      const posed = spatial.modelSurface(world, actor, { alpha: 0, slot: "Shell" });
+      expect(posed.detach(0, 0, 0.5).position.x).toBeCloseTo(3.875);
       spatial.beginFrame(0);
       expect(publish(live!)).toBe(body);
       for (const view of [live!, portrait!]) {

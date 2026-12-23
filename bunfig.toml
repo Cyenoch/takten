@@ -5,6 +5,8 @@ ignorePatterns = [
   ".claude/**",
   ".takten/**",
   "**/.takten/**",
+  # Published VFX generation bytes are pinned by their SHA-256 in the consuming asset.
+  "**/reviews/*.vfx-bake.json",
   "packages/**/CHANGELOG.md",
   "skills-lock.json",
 ]

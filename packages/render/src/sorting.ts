@@ -143,7 +143,9 @@ export class DrawOrder {
     if (root[a] !== root[b]) return (root[a] as number) < (root[b] as number);
     if (inner[a] !== inner[b]) return (inner[a] as number) < (inner[b] as number);
     if (slot[a] !== slot[b]) return (slot[a] as number) < (slot[b] as number);
-    return (part[a] as number) < (part[b] as number);
+    if (part[a] !== part[b]) return (part[a] as number) < (part[b] as number);
+    // Equal keys (e.g. successive particle runs) retain this frame's submission order.
+    return a < b;
   }
 
   private grow(size: number): void {

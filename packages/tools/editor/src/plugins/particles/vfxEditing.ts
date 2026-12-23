@@ -7,6 +7,7 @@ import {
   type VfxLayer,
   type VfxChannel,
 } from "@takten/animation/vfx";
+import type { VfxChange } from "@takten/animation/authoring";
 import { freeName } from "@takten/commands";
 import type { EditorService } from "../../client/api";
 import { vfx } from "../../client/messages/vfx";
@@ -190,32 +191,53 @@ export async function commitLayers(
   layers: Layers,
 ) {
   if (JSON.stringify(layers) === JSON.stringify(base.layers)) return false;
+  const command = {
+    name: "data.set",
+    input: {
+      file,
+      path: ["layers"],
+      value: layers,
+      expected: { kind: "value", value: base.layers },
+    },
+  };
+  return commitRevision(editor, file, base, revision, command, () =>
+    readVfx({ ...base, layers }, file),
+  );
+}
+
+export function commitProgram(
+  editor: EditorService,
+  file: string,
+  base: object,
+  revision: number,
+  changes: readonly VfxChange[],
+) {
+  return commitRevision(editor, file, base, revision, {
+    name: "vfx.edit",
+    input: { file, changes },
+  });
+}
+
+async function commitRevision(
+  editor: EditorService,
+  file: string,
+  base: object,
+  revision: number,
+  command: Parameters<EditorService["sendAll"]>[1][number],
+  validate?: () => void,
+) {
   const current = () =>
     editor.connection.state.status.revision === revision &&
     Object.is(editor.connection.state.data.get(file), base);
   try {
     if (!current()) throw new Error(vfx.conflict);
-    readVfx({ ...base, layers }, file);
+    validate?.();
     // Reserve the edit before a save or undo can overtake the revision lookup.
     const expected = editor.connection.request({ type: "list" }).then((listing) => {
       if (!current()) throw new Error(vfx.conflict);
       return listing.revision;
     });
-    return await editor.sendAll(
-      "vfx.edit",
-      [
-        {
-          name: "data.set",
-          input: {
-            file,
-            path: ["layers"],
-            value: layers,
-            expected: { kind: "value", value: base.layers },
-          },
-        },
-      ],
-      expected,
-    );
+    return await editor.sendAll("vfx.edit", [command], expected);
   } catch (error) {
     editor.report(error);
     return false;

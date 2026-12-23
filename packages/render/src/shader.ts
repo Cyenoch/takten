@@ -86,6 +86,9 @@ export interface ShaderUniformLayoutMeta {
 }
 
 export interface ShaderDef<U extends Uniforms = Uniforms> {
+  readonly spatial?: never;
+  /** A reachable expression of the authored shader samples the auxiliary texture. */
+  readonly requiresMap?: boolean;
   readonly name: string;
   readonly uniforms: U;
   readonly fragment: string;
@@ -94,6 +97,30 @@ export interface ShaderDef<U extends Uniforms = Uniforms> {
   readonly globals?: GlobalShaderParamsDef;
   /** Optional AOT-computed uniform layout metadata (e.g. from `.takten/shaders.gen.ts`). */
   readonly aotLayout?: ShaderUniformLayoutMeta;
+}
+
+/** Prepared transparent 3D surface. The compiler derives reads from reachable expressions. */
+export interface SpatialShader<U extends Uniforms = Uniforms> {
+  readonly name: string;
+  readonly sourceFile: string;
+  readonly sourceHash: string;
+  readonly spatial: {
+    readonly stage: "opaque";
+    readonly uv: boolean;
+    readonly normal: boolean;
+    readonly color: boolean;
+    readonly depth: boolean;
+    readonly map: boolean;
+  };
+  readonly uniforms: U;
+  readonly fragment: string;
+  readonly wgsl?: string;
+}
+
+export interface SpatialMaterialValues<U extends Uniforms = Uniforms> {
+  readonly time: number;
+  readonly map?: number;
+  readonly uniforms: { readonly [K in keyof U]: UniformValue<U[K]> };
 }
 
 export interface GlobalShaderParamSlot<
@@ -245,6 +272,9 @@ function validateShaderDef<U extends Uniforms>(def: ShaderDef<U>): void {
   if (typeof def !== "object" || def === null || typeof def.name !== "string" || !def.name) {
     throw fail("shader definition requires a non-empty name");
   }
+  if (def.spatial !== undefined) throw fail("use spatial.setMaterial for a spatial shader");
+  if (def.requiresMap !== undefined && typeof def.requiresMap !== "boolean")
+    throw fail("requiresMap must be a boolean when provided");
   if (typeof def.fragment !== "string") {
     throw fail("shader definition requires a fragment string");
   }
@@ -926,6 +956,56 @@ function validateSlotWrite(
   return Array.from({ length: size }, (_, i) => value[i] as number);
 }
 
+function readMaterialInputs(
+  name: string,
+  schema: Uniforms,
+  inputs: Readonly<Record<string, unknown>>,
+  write: (slot: UniformSlot, values: readonly number[]) => void,
+): void {
+  for (const key of Object.keys(inputs)) {
+    if (!Object.hasOwn(schema, key)) throw new Error(`[render] ${name}: unknown uniform "${key}"`);
+  }
+  for (const slot of cachedSlots(schema, name)) {
+    const values = validateSlotWrite(name, slot, inputs[slot.name]);
+    if (!values.every((value) => Number.isFinite(value) && Number.isFinite(Math.fround(value))))
+      throw new Error(`[render] ${name}: non-finite input "${slot.name}"`);
+    write(slot, values);
+  }
+}
+
+/** Prepare a complete set of per-instance inputs outside ECS storage. */
+export function packShaderParams<U extends Uniforms>(
+  shader: ShaderDef<U>,
+  uniforms: { readonly [K in keyof U]: UniformValue<U[K]> },
+): Float32Array {
+  const params = new Float32Array(shaderParamSize(shader));
+  readMaterialInputs(shader.name, shader.uniforms, uniforms, (slot, values) =>
+    params.set(values, slot.offset),
+  );
+  return params;
+}
+
+/** Validate the complete sample before replacing any previous presentation binding. */
+export function sampleSpatialMaterial(
+  shader: SpatialShader,
+  values: SpatialMaterialValues,
+): SpatialMaterialValues {
+  const name = shader.sourceFile;
+  if (shader.spatial.stage !== "opaque") {
+    throw new Error(
+      `[render] ${name}: transparent -> ${shader.spatial.stage} requires completed opaque input`,
+    );
+  }
+  if (shader.spatial.map && !values.map) throw new Error(`[render] ${name}: missing map texture`);
+  if (!Number.isFinite(values.time) || !Number.isFinite(Math.fround(values.time)))
+    throw new Error(`[render] ${name}: invalid time`);
+  const uniforms: Record<string, number | readonly number[]> = {};
+  readMaterialInputs(name, shader.uniforms, values.uniforms, (slot, data) => {
+    uniforms[slot.name] = slot.size === 1 ? data[0]! : data;
+  });
+  return { time: values.time, map: values.map, uniforms };
+}
+
 /**
  * Writes uniforms of a shader for an entity's `Material` or `PostShader`.
  * Shaders up to `MAX_SHADER_PARAMS` floats write directly into `component.params`;
@@ -1187,7 +1267,7 @@ function serializeGlobalDefaults(
 /** Handle of a shader written in code. A shader in a file is `assets.asset("shader", "glow.shader.json")`. */
 export function shaderHandle(assets: Pick<AssetsApi, "byPath">, def: ShaderDef): number {
   validateShaderDef(def);
-  const { name, uniforms, fragment, wgsl, globals } = def;
+  const { name, uniforms, fragment, wgsl, globals, requiresMap } = def;
   const serializedGlobals =
     globals === undefined
       ? undefined
@@ -1207,6 +1287,7 @@ export function shaderHandle(assets: Pick<AssetsApi, "byPath">, def: ShaderDef):
         uniforms,
         fragment,
         wgsl,
+        requiresMap,
         ...(serializedGlobals !== undefined && { globals: serializedGlobals }),
       }),
   );
@@ -1258,9 +1339,10 @@ export function loadShader<E>(
                 ...(rawGlobals.defaults !== undefined && { defaults: rawGlobals.defaults }),
               });
             }
-            const { name = path, uniforms, fragment, wgsl } = def;
+            const { name = path, uniforms, fragment, wgsl, requiresMap } = def;
             return defineShader({
               name,
+              requiresMap,
               uniforms,
               fragment,
               ...(wgsl !== undefined && { wgsl }),

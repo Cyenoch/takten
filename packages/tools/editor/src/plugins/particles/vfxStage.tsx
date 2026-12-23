@@ -1,13 +1,24 @@
 import * as stylex from "@stylexjs/stylex";
-import type { VfxDoc } from "@takten/animation/vfx";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { readVfx, type VfxDoc } from "@takten/animation/vfx";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
-import { useEditor, useStore } from "../../client/api";
+import { useEditor, useSession, useStore } from "../../client/api";
 import { vfx as words } from "../../client/messages/vfx";
 import { Button, FieldRow, IconButton, NumberField, Select, shared } from "../../ui";
 import { color, radius, size, space } from "../../ui/tokens.stylex";
+import { orthographicCamera } from "../../vfxFraming";
+import { VfxBake } from "./vfxBake";
+import { TracePanel, recordHit, framing } from "./vfxTrace";
 import { Costs } from "./vfxInspector";
-import { display, openStage, watchPreviewSources, type Stage, type Transport } from "./vfxPreview";
+import {
+  display,
+  openStage,
+  previewDuration,
+  watchPreviewSources,
+  type Stage,
+  type Transport,
+} from "./vfxPreview";
 
 const styles = stylex.create({
   preview: {
@@ -75,7 +86,7 @@ export function PlaybackControls({
       <IconButton
         label={words.previous}
         icon={{ path: "M12 3.5 6 8l6 4.5zM3.5 3.5v9" }}
-        onClick={() => clock.seek(clock.get() - step, duration)}
+        onClick={() => clock.stepBy(-1, step, duration)}
       />
       <IconButton
         label={playing ? words.pause : words.play}
@@ -83,14 +94,13 @@ export function PlaybackControls({
         disabled={!duration}
         onClick={() => clock.toggle(duration)}
       />
+      <IconButton label={words.next} icon="step" onClick={() => clock.stepBy(1, step, duration)} />
       <IconButton
-        label={words.next}
-        icon="step"
-        onClick={() => clock.seek(clock.get() + step, duration)}
+        label={words.loop}
+        icon={{ path: "M2 8V6a2 2 0 0 1 2-2h9m-2-2 2 2-2 2m3 2v2a2 2 0 0 1-2 2H3m2 2-2-2 2-2" }}
+        pressed={loop}
+        onClick={() => clock.set({ loop: !loop })}
       />
-      <Button look="quiet" pressed={loop} onClick={() => clock.set({ loop: !loop })}>
-        {words.loop}
-      </Button>
       <span {...stylex.props(styles.time, shared.number)}>
         {displayed?.toFixed(3) ?? "—"} / {duration.toFixed(3)} s
       </span>
@@ -100,18 +110,78 @@ export function PlaybackControls({
 
 interface PreviewProps {
   clock: Transport;
+  file: string;
+  revision: number;
   doc: VfxDoc;
   layer?: string | undefined;
+  inspectionHost: HTMLElement | null;
 }
 
-export function VfxStage({ clock, doc, layer }: PreviewProps) {
+export function VfxStage({
+  clock,
+  file: path,
+  revision,
+  doc: base,
+  layer,
+  inspectionHost,
+}: PreviewProps) {
   const editor = useEditor();
+  const source = base.layers.find((item) => item.id === layer)?.source;
+  const book =
+    source && "billboard" in source && typeof source.billboard === "object"
+      ? source.billboard
+      : undefined;
+  const review = book?.review;
+  const [liveReview, setLiveReview] = useState<string>();
+  const data = useSession((s) => review && s.data.get(review.source));
+  const live = !!review && liveReview === review.sha256 && !!data;
+  const file = live ? review.source : path;
+  const doc = useMemo(() => (live ? readVfx(data, file) : base), [base, live, data, file]);
+  const orthographic = useStore(clock, (s) => s.orthographic);
+  const height = review?.height;
+  const pitch = review?.pitch;
+  useLayoutEffect(() => {
+    if (height !== undefined && pitch !== undefined) clock.set({ orthographic: { height, pitch } });
+  }, [clock, height, pitch]);
+  const comparison =
+    review && data
+      ? {
+          live,
+          select(showLive: boolean) {
+            setLiveReview(showLive ? review.sha256 : undefined);
+            clock.set({
+              playing: false,
+              ...(book?.portableOnly && { target: showLive ? "webgpu" : "webgl2" }),
+            });
+          },
+        }
+      : undefined;
   const container = useRef<HTMLDivElement>(null);
   const surface = useRef<HTMLCanvasElement>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const trace = useStore(clock, (s) => s.trace);
+  const particle = useStore(clock, (s) => s.particle);
+  const target = useStore(clock, (s) => s.target);
+  const down = useRef<{ x: number; y: number } | undefined>(undefined);
   const [version, bump] = useState(0);
-  const [opened, setOpened] = useState<{ stage: Stage; version: number; space: VfxDoc["space"] }>();
+  const [opened, setOpened] = useState<{
+    stage: Stage;
+    file: string;
+    version: number;
+    space: VfxDoc["space"];
+    programs: boolean;
+    target: typeof target;
+  }>();
   const { space } = doc;
-  const stage = opened?.version === version && opened.space === space ? opened.stage : undefined;
+  const programs = doc.layers.some(({ source }) => "program" in source);
+  const stage =
+    opened?.version === version &&
+    opened.file === file &&
+    opened.space === space &&
+    opened.programs === programs &&
+    opened.target === target
+      ? opened.stage
+      : undefined;
   useEffect(() => watchPreviewSources(editor, () => bump((v) => v + 1)), [editor]);
 
   const seed = useStore(clock, (s) => s.seed);
@@ -121,13 +191,23 @@ export function VfxStage({ clock, doc, layer }: PreviewProps) {
     const lifetime = new AbortController();
     const { signal } = lifetime;
     let current: Stage | undefined;
+    setOpened(undefined);
     clock.set({ status: { kind: "loading" } });
-    void openStage(editor, container.current!, surface.current!, space, signal).then(
+    void openStage(
+      editor,
+      container.current!,
+      surface.current!,
+      space,
+      programs,
+      signal,
+      file,
+      clock,
+    ).then(
       (opened) => {
         if (signal.aborted) opened.dispose();
         else {
           current = opened;
-          setOpened({ stage: opened, version, space });
+          setOpened({ stage: opened, version, file, space, programs, target });
         }
       },
       (error) => {
@@ -136,37 +216,79 @@ export function VfxStage({ clock, doc, layer }: PreviewProps) {
     );
     return () => {
       lifetime.abort();
+      if (current?.orbit?.enabled) clock.camera = framing(current);
       current?.dispose();
     };
-  }, [editor, space, clock, version]);
+  }, [editor, file, space, programs, clock, version, target]);
+
+  useLayoutEffect(() => {
+    stage?.setFraming(orthographic && orthographicCamera(orthographic));
+  }, [stage, orthographic]);
 
   useLayoutEffect(() => {
     if (!stage) return;
     const controller = new AbortController();
     const { signal } = controller;
     clock.set({ status: { kind: "loading" } });
-    void stage.prepare(doc, seed, quality, signal).then(
+    void stage.prepare(doc, seed, quality, signal, trace).then(
       (preview) => {
-        if (signal.aborted) preview.cancel();
-        else display(stage, preview, doc, clock, signal);
+        if (signal.aborted || editor.connection.state.status.revision !== revision)
+          preview.cancel();
+        else display(stage, preview, doc, clock, signal, previewDuration(base));
       },
       (error) => {
-        if (!signal.aborted) clock.fail(error);
+        if (!signal.aborted && editor.connection.state.status.revision === revision)
+          clock.fail(error);
       },
     );
     return () => controller.abort();
-  }, [stage, clock, doc, quality, seed]);
+  }, [stage, editor, clock, file, revision, base, doc, quality, seed, trace, particle]);
 
+  const panel = inspecting && (
+    <TracePanel
+      stage={stage}
+      clock={clock}
+      file={file}
+      doc={doc}
+      layer={layer}
+      surface={surface}
+      comparison={comparison}
+    />
+  );
   return (
     <div {...stylex.props(styles.preview)}>
       <div ref={container} aria-hidden {...stylex.props(styles.canvas, styles.hidden)} />
       <canvas
         aria-label={words.preview}
         ref={surface}
-        title={space === "spatial" ? words.orbit : undefined}
+        title={stage?.subject?.hit ? words.aim : space === "spatial" ? words.orbit : undefined}
+        onPointerDown={(event) => {
+          down.current = event.button === 0 ? { x: event.clientX, y: event.clientY } : undefined;
+        }}
+        onPointerUp={(event) => {
+          const start = down.current;
+          down.current = undefined;
+          if (
+            !start ||
+            !stage?.subject?.hit ||
+            status.kind !== "ready" ||
+            Math.hypot(event.clientX - start.x, event.clientY - start.y) > 3
+          )
+            return;
+          const rect = event.currentTarget.getBoundingClientRect();
+          recordHit(
+            stage,
+            clock,
+            (event.clientX - rect.left) / rect.width,
+            (event.clientY - rect.top) / rect.height,
+          );
+        }}
         {...stylex.props(styles.canvas, styles.surface)}
       />
       <div {...stylex.props(styles.overlay, styles.bar)}>
+        <Button look="quiet" pressed={inspecting} onClick={() => setInspecting(!inspecting)}>
+          {words.inspect}
+        </Button>
         <FieldRow alone="one">
           <NumberField
             label={words.seed}
@@ -192,13 +314,21 @@ export function VfxStage({ clock, doc, layer }: PreviewProps) {
               value,
               title: words[value],
             }))}
-            onChange={(quality) => clock.set({ quality })}
+            onChange={(quality) => clock.set({ quality, playing: false })}
           />
         </div>
         {space === "spatial" && (
-          <IconButton label={words.reset} icon="reset" onClick={() => stage?.orbit?.reset()} />
+          <IconButton
+            label={words.reset}
+            icon="reset"
+            onClick={() =>
+              orthographic ? clock.set({ orthographic: undefined }) : stage?.orbit?.reset()
+            }
+          />
         )}
+        <VfxBake editor={editor} file={file} doc={doc} clock={clock} {...(layer && { layer })} />
       </div>
+      {inspectionHost && createPortal(panel, inspectionHost)}
       {status.kind !== "ready" && (
         <div
           role="status"
@@ -207,7 +337,7 @@ export function VfxStage({ clock, doc, layer }: PreviewProps) {
           {status.kind === "error" ? words.failed + " · " + status.message : words.loading}
         </div>
       )}
-      {layer && (
+      {layer && !inspecting && (
         <div {...stylex.props(styles.overlay, styles.cost)}>
           <Costs clock={clock} layer={layer} space={space} />
         </div>

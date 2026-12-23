@@ -1,0 +1,1011 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "lifetime": {
+    "kind": "sustained",
+    "tail": 1.5
+  },
+  "layers": [],
+  "definitions": {
+    "shield": {
+      "kind": "material",
+      "shader": "spatial",
+      "inputs": {
+        "intensity": {
+          "type": "number",
+          "default": 1,
+          "min": 0,
+          "max": 4
+        }
+      },
+      "nodes": {
+        "one": {
+          "op": "constant",
+          "value": 1
+        },
+        "localPosition": {
+          "op": "attribute",
+          "attribute": "localPosition"
+        },
+        "direction": {
+          "op": "normalize",
+          "vector": {
+            "node": "localPosition",
+            "port": "value"
+          }
+        },
+        "time": {
+          "op": "attribute",
+          "attribute": "time"
+        },
+        "speed": {
+          "op": "constant",
+          "value": 4.25
+        },
+        "gain": {
+          "op": "input",
+          "input": "intensity"
+        },
+        "firstDirection": {
+          "op": "event",
+          "event": "impact",
+          "slot": 0,
+          "field": "direction"
+        },
+        "firstAge": {
+          "op": "event",
+          "event": "impact",
+          "slot": 0,
+          "field": "age"
+        },
+        "firstStrength": {
+          "op": "event",
+          "event": "impact",
+          "slot": 0,
+          "field": "strength"
+        },
+        "firstPower": {
+          "op": "multiply",
+          "left": {
+            "node": "firstStrength",
+            "port": "value"
+          },
+          "right": {
+            "node": "gain",
+            "port": "value"
+          }
+        },
+        "first": {
+          "op": "wave",
+          "direction": {
+            "node": "direction",
+            "port": "value"
+          },
+          "contact": {
+            "node": "firstDirection",
+            "port": "value"
+          },
+          "age": {
+            "node": "firstAge",
+            "port": "value"
+          },
+          "strength": {
+            "node": "firstPower",
+            "port": "value"
+          },
+          "speed": {
+            "node": "speed",
+            "port": "value"
+          }
+        },
+        "secondDirection": {
+          "op": "event",
+          "event": "impact",
+          "slot": 1,
+          "field": "direction"
+        },
+        "secondAge": {
+          "op": "event",
+          "event": "impact",
+          "slot": 1,
+          "field": "age"
+        },
+        "secondStrength": {
+          "op": "event",
+          "event": "impact",
+          "slot": 1,
+          "field": "strength"
+        },
+        "secondPower": {
+          "op": "multiply",
+          "left": {
+            "node": "secondStrength",
+            "port": "value"
+          },
+          "right": {
+            "node": "gain",
+            "port": "value"
+          }
+        },
+        "second": {
+          "op": "wave",
+          "direction": {
+            "node": "direction",
+            "port": "value"
+          },
+          "contact": {
+            "node": "secondDirection",
+            "port": "value"
+          },
+          "age": {
+            "node": "secondAge",
+            "port": "value"
+          },
+          "strength": {
+            "node": "secondPower",
+            "port": "value"
+          },
+          "speed": {
+            "node": "speed",
+            "port": "value"
+          }
+        },
+        "pulse": {
+          "op": "add",
+          "left": {
+            "node": "first",
+            "port": "value"
+          },
+          "right": {
+            "node": "second",
+            "port": "value"
+          }
+        },
+        "front": {
+          "op": "swizzle",
+          "vector": {
+            "node": "pulse",
+            "port": "value"
+          },
+          "channels": "z"
+        },
+        "tail": {
+          "op": "swizzle",
+          "vector": {
+            "node": "pulse",
+            "port": "value"
+          },
+          "channels": "w"
+        },
+        "layers": {
+          "op": "parameter",
+          "name": "layers"
+        },
+        "viewNormal": {
+          "op": "attribute",
+          "attribute": "viewNormal"
+        },
+        "viewDirection": {
+          "op": "attribute",
+          "attribute": "viewDirection"
+        },
+        "facing": {
+          "op": "viewAngle",
+          "normal": {
+            "node": "viewNormal",
+            "port": "value"
+          },
+          "direction": {
+            "node": "viewDirection",
+            "port": "value"
+          }
+        },
+        "ambient": {
+          "op": "constant",
+          "value": 0.035
+        },
+        "rimGain": {
+          "op": "constant",
+          "value": 0.68
+        },
+        "falloffStart": {
+          "op": "constant",
+          "value": 0
+        },
+        "falloffEnd": {
+          "op": "constant",
+          "value": 0.67
+        },
+        "falloff": {
+          "op": "mask",
+          "value": {
+            "node": "facing",
+            "port": "value"
+          },
+          "low": {
+            "node": "falloffStart",
+            "port": "value"
+          },
+          "high": {
+            "node": "falloffEnd",
+            "port": "value"
+          }
+        },
+        "grazing": {
+          "op": "subtract",
+          "left": {
+            "node": "one",
+            "port": "value"
+          },
+          "right": {
+            "node": "falloff",
+            "port": "value"
+          }
+        },
+        "edgeBoost": {
+          "op": "multiply",
+          "left": {
+            "node": "rimGain",
+            "port": "value"
+          },
+          "right": {
+            "node": "grazing",
+            "port": "value"
+          }
+        },
+        "edgeLight": {
+          "op": "add",
+          "left": {
+            "node": "ambient",
+            "port": "value"
+          },
+          "right": {
+            "node": "edgeBoost",
+            "port": "value"
+          }
+        },
+        "rimWeight": {
+          "op": "swizzle",
+          "vector": {
+            "node": "layers",
+            "port": "value"
+          },
+          "channels": "x"
+        },
+        "rim": {
+          "op": "multiply",
+          "left": {
+            "node": "edgeLight",
+            "port": "value"
+          },
+          "right": {
+            "node": "rimWeight",
+            "port": "value"
+          }
+        },
+        "softness": {
+          "op": "constant",
+          "value": 0.12
+        },
+        "fade": {
+          "op": "depthFade",
+          "distance": {
+            "node": "softness",
+            "port": "value"
+          }
+        },
+        "velocity": {
+          "op": "constant",
+          "value": [0.7, -1.4, 0.4]
+        },
+        "flow": {
+          "op": "multiply",
+          "left": {
+            "node": "velocity",
+            "port": "value"
+          },
+          "right": {
+            "node": "time",
+            "port": "value"
+          }
+        },
+        "coarseScale": {
+          "op": "constant",
+          "value": 12
+        },
+        "coarseFrequency": {
+          "op": "multiply",
+          "left": {
+            "node": "direction",
+            "port": "value"
+          },
+          "right": {
+            "node": "coarseScale",
+            "port": "value"
+          }
+        },
+        "coarseFlow": {
+          "op": "add",
+          "left": {
+            "node": "coarseFrequency",
+            "port": "value"
+          },
+          "right": {
+            "node": "flow",
+            "port": "value"
+          }
+        },
+        "coarse": {
+          "op": "noise",
+          "position": {
+            "node": "coarseFlow",
+            "port": "value"
+          }
+        },
+        "detail": {
+          "op": "constant",
+          "value": 0.45
+        },
+        "fineScale": {
+          "op": "constant",
+          "value": 21
+        },
+        "fineFrequency": {
+          "op": "multiply",
+          "left": {
+            "node": "direction",
+            "port": "value"
+          },
+          "right": {
+            "node": "fineScale",
+            "port": "value"
+          }
+        },
+        "fineFlow": {
+          "op": "subtract",
+          "left": {
+            "node": "fineFrequency",
+            "port": "value"
+          },
+          "right": {
+            "node": "flow",
+            "port": "value"
+          }
+        },
+        "fine": {
+          "op": "noise",
+          "position": {
+            "node": "fineFlow",
+            "port": "value"
+          }
+        },
+        "fineStrength": {
+          "op": "multiply",
+          "left": {
+            "node": "detail",
+            "port": "value"
+          },
+          "right": {
+            "node": "fine",
+            "port": "value"
+          }
+        },
+        "cells": {
+          "op": "add",
+          "left": {
+            "node": "coarse",
+            "port": "value"
+          },
+          "right": {
+            "node": "fineStrength",
+            "port": "value"
+          }
+        },
+        "distance": {
+          "op": "abs",
+          "value": {
+            "node": "cells",
+            "port": "value"
+          }
+        },
+        "ridgeStart": {
+          "op": "constant",
+          "value": 0.02
+        },
+        "ridgeEnd": {
+          "op": "constant",
+          "value": 0.48
+        },
+        "ridge": {
+          "op": "mask",
+          "value": {
+            "node": "distance",
+            "port": "value"
+          },
+          "low": {
+            "node": "ridgeStart",
+            "port": "value"
+          },
+          "high": {
+            "node": "ridgeEnd",
+            "port": "value"
+          }
+        },
+        "veins": {
+          "op": "subtract",
+          "left": {
+            "node": "one",
+            "port": "value"
+          },
+          "right": {
+            "node": "ridge",
+            "port": "value"
+          }
+        },
+        "frontGain": {
+          "op": "constant",
+          "value": 0.7
+        },
+        "peak": {
+          "op": "multiply",
+          "left": {
+            "node": "front",
+            "port": "value"
+          },
+          "right": {
+            "node": "frontGain",
+            "port": "value"
+          }
+        },
+        "wakeGain": {
+          "op": "constant",
+          "value": 0.28
+        },
+        "wake": {
+          "op": "multiply",
+          "left": {
+            "node": "tail",
+            "port": "value"
+          },
+          "right": {
+            "node": "wakeGain",
+            "port": "value"
+          }
+        },
+        "waveLight": {
+          "op": "add",
+          "left": {
+            "node": "peak",
+            "port": "value"
+          },
+          "right": {
+            "node": "wake",
+            "port": "value"
+          }
+        },
+        "base": {
+          "op": "constant",
+          "value": 0.32
+        },
+        "intensity": {
+          "op": "add",
+          "left": {
+            "node": "base",
+            "port": "value"
+          },
+          "right": {
+            "node": "veins",
+            "port": "value"
+          }
+        },
+        "highlights": {
+          "op": "multiply",
+          "left": {
+            "node": "waveLight",
+            "port": "value"
+          },
+          "right": {
+            "node": "intensity",
+            "port": "value"
+          }
+        },
+        "lightWeight": {
+          "op": "swizzle",
+          "vector": {
+            "node": "layers",
+            "port": "value"
+          },
+          "channels": "z"
+        },
+        "caustics": {
+          "op": "multiply",
+          "left": {
+            "node": "highlights",
+            "port": "value"
+          },
+          "right": {
+            "node": "lightWeight",
+            "port": "value"
+          }
+        },
+        "axis": {
+          "op": "constant",
+          "value": [56, 0, 29]
+        },
+        "projection": {
+          "op": "dot",
+          "left": {
+            "node": "direction",
+            "port": "value"
+          },
+          "right": {
+            "node": "axis",
+            "port": "value"
+          }
+        },
+        "bands": {
+          "op": "add",
+          "left": {
+            "node": "projection",
+            "port": "value"
+          },
+          "right": {
+            "node": "cells",
+            "port": "value"
+          }
+        },
+        "rate": {
+          "op": "constant",
+          "value": 3
+        },
+        "motion": {
+          "op": "multiply",
+          "left": {
+            "node": "time",
+            "port": "value"
+          },
+          "right": {
+            "node": "rate",
+            "port": "value"
+          }
+        },
+        "phase": {
+          "op": "add",
+          "left": {
+            "node": "bands",
+            "port": "value"
+          },
+          "right": {
+            "node": "motion",
+            "port": "value"
+          }
+        },
+        "streaks": {
+          "op": "sin",
+          "value": {
+            "node": "phase",
+            "port": "value"
+          }
+        },
+        "floor": {
+          "op": "constant",
+          "value": 0.24
+        },
+        "contrastGain": {
+          "op": "constant",
+          "value": 0.36
+        },
+        "streakGain": {
+          "op": "multiply",
+          "left": {
+            "node": "contrastGain",
+            "port": "value"
+          },
+          "right": {
+            "node": "streaks",
+            "port": "value"
+          }
+        },
+        "contrast": {
+          "op": "multiply",
+          "left": {
+            "node": "streakGain",
+            "port": "value"
+          },
+          "right": {
+            "node": "streaks",
+            "port": "value"
+          }
+        },
+        "shaft": {
+          "op": "add",
+          "left": {
+            "node": "floor",
+            "port": "value"
+          },
+          "right": {
+            "node": "contrast",
+            "port": "value"
+          }
+        },
+        "trail": {
+          "op": "multiply",
+          "left": {
+            "node": "tail",
+            "port": "value"
+          },
+          "right": {
+            "node": "shaft",
+            "port": "value"
+          }
+        },
+        "curtainWeight": {
+          "op": "swizzle",
+          "vector": {
+            "node": "layers",
+            "port": "value"
+          },
+          "channels": "w"
+        },
+        "curtain": {
+          "op": "multiply",
+          "left": {
+            "node": "trail",
+            "port": "value"
+          },
+          "right": {
+            "node": "curtainWeight",
+            "port": "value"
+          }
+        },
+        "glassWeight": {
+          "op": "swizzle",
+          "vector": {
+            "node": "layers",
+            "port": "value"
+          },
+          "channels": "y"
+        },
+        "lensStrength": {
+          "op": "multiply",
+          "left": {
+            "node": "front",
+            "port": "value"
+          },
+          "right": {
+            "node": "glassWeight",
+            "port": "value"
+          }
+        },
+        "lens": {
+          "op": "saturate",
+          "value": {
+            "node": "lensStrength",
+            "port": "value"
+          }
+        },
+        "lensMask": {
+          "op": "multiply",
+          "left": {
+            "node": "lens",
+            "port": "value"
+          },
+          "right": {
+            "node": "fade",
+            "port": "value"
+          }
+        },
+        "gradient": {
+          "op": "swizzle",
+          "vector": {
+            "node": "pulse",
+            "port": "value"
+          },
+          "channels": "xy"
+        },
+        "displacement": {
+          "op": "constant",
+          "value": 0.023
+        },
+        "shift": {
+          "op": "multiply",
+          "left": {
+            "node": "gradient",
+            "port": "value"
+          },
+          "right": {
+            "node": "displacement",
+            "port": "value"
+          }
+        },
+        "screenUv": {
+          "op": "attribute",
+          "attribute": "screenUv"
+        },
+        "glass": {
+          "op": "refraction",
+          "uv": {
+            "node": "screenUv",
+            "port": "value"
+          },
+          "offset": {
+            "node": "distortion",
+            "port": "value"
+          },
+          "mask": {
+            "node": "lensMask",
+            "port": "value"
+          }
+        },
+        "auraTint": {
+          "op": "constant",
+          "value": [0.1, 0.64, 0.96]
+        },
+        "aura": {
+          "op": "multiply",
+          "left": {
+            "node": "auraTint",
+            "port": "value"
+          },
+          "right": {
+            "node": "rim",
+            "port": "value"
+          }
+        },
+        "frostTint": {
+          "op": "constant",
+          "value": [0.56, 1, 1]
+        },
+        "frost": {
+          "op": "multiply",
+          "left": {
+            "node": "frostTint",
+            "port": "value"
+          },
+          "right": {
+            "node": "caustics",
+            "port": "value"
+          }
+        },
+        "ice": {
+          "op": "add",
+          "left": {
+            "node": "aura",
+            "port": "value"
+          },
+          "right": {
+            "node": "frost",
+            "port": "value"
+          }
+        },
+        "jadeTint": {
+          "op": "constant",
+          "value": [0.06, 0.9, 0.61]
+        },
+        "jade": {
+          "op": "multiply",
+          "left": {
+            "node": "jadeTint",
+            "port": "value"
+          },
+          "right": {
+            "node": "curtain",
+            "port": "value"
+          }
+        },
+        "glow": {
+          "op": "add",
+          "left": {
+            "node": "ice",
+            "port": "value"
+          },
+          "right": {
+            "node": "jade",
+            "port": "value"
+          }
+        },
+        "radiance": {
+          "op": "add",
+          "left": {
+            "node": "rim",
+            "port": "value"
+          },
+          "right": {
+            "node": "caustics",
+            "port": "value"
+          }
+        },
+        "emission": {
+          "op": "add",
+          "left": {
+            "node": "radiance",
+            "port": "value"
+          },
+          "right": {
+            "node": "curtain",
+            "port": "value"
+          }
+        },
+        "opacity": {
+          "op": "saturate",
+          "value": {
+            "node": "emission",
+            "port": "value"
+          }
+        },
+        "coverage": {
+          "op": "multiply",
+          "left": {
+            "node": "opacity",
+            "port": "value"
+          },
+          "right": {
+            "node": "fade",
+            "port": "value"
+          }
+        },
+        "radianceRgb": {
+          "op": "multiply",
+          "left": {
+            "node": "glow",
+            "port": "value"
+          },
+          "right": {
+            "node": "fade",
+            "port": "value"
+          }
+        },
+        "shell": {
+          "op": "emissive",
+          "color": {
+            "node": "radianceRgb",
+            "port": "value"
+          },
+          "alpha": {
+            "node": "coverage",
+            "port": "value"
+          }
+        },
+        "transmittance": {
+          "op": "subtract",
+          "left": {
+            "node": "one",
+            "port": "value"
+          },
+          "right": {
+            "node": "coverage",
+            "port": "value"
+          }
+        },
+        "transmission": {
+          "op": "alpha",
+          "color": {
+            "node": "glass",
+            "port": "value"
+          },
+          "alpha": {
+            "node": "transmittance",
+            "port": "value"
+          }
+        },
+        "composite": {
+          "op": "add",
+          "left": {
+            "node": "shell",
+            "port": "value"
+          },
+          "right": {
+            "node": "transmission",
+            "port": "value"
+          }
+        },
+        "patternUv": {
+          "op": "attribute",
+          "attribute": "uv"
+        },
+        "patternVelocity": {
+          "op": "constant",
+          "value": [0.04, -0.08]
+        },
+        "patternFlow": {
+          "op": "uvFlow",
+          "uv": {
+            "node": "patternUv",
+            "port": "value"
+          },
+          "velocity": {
+            "node": "patternVelocity",
+            "port": "value"
+          },
+          "time": {
+            "node": "time",
+            "port": "value"
+          }
+        },
+        "pattern": {
+          "op": "texture",
+          "uv": {
+            "node": "patternFlow",
+            "port": "value"
+          }
+        },
+        "patternAlpha": {
+          "op": "swizzle",
+          "vector": {
+            "node": "pattern",
+            "port": "value"
+          },
+          "channels": "w"
+        },
+        "patternAmount": {
+          "op": "constant",
+          "value": 0.04
+        },
+        "patternGlow": {
+          "op": "multiply",
+          "left": {
+            "node": "patternAlpha",
+            "port": "value"
+          },
+          "right": {
+            "node": "patternAmount",
+            "port": "value"
+          }
+        },
+        "patternGain": {
+          "op": "add",
+          "left": {
+            "node": "one",
+            "port": "value"
+          },
+          "right": {
+            "node": "patternGlow",
+            "port": "value"
+          }
+        },
+        "distortion": {
+          "op": "multiply",
+          "left": {
+            "node": "shift",
+            "port": "value"
+          },
+          "right": {
+            "node": "patternGain",
+            "port": "value"
+          }
+        }
+      },
+      "output": {
+        "node": "composite",
+        "port": "value"
+      }
+    }
+  },
+  "parameters": {
+    "radius": {
+      "type": "number",
+      "default": 1.25,
+      "min": 0.1,
+      "max": 2
+    },
+    "layers": {
+      "type": "vec4",
+      "default": [1, 1, 1, 1]
+    }
+  },
+  "events": {
+    "impact": {
+      "duration": 1.5,
+      "capacity": 2,
+      "fields": {
+        "strength": {
+          "type": "number",
+          "min": 0
+        },
+        "direction": {
+          "type": "vec3"
+        }
+      }
+    }
+  }
+}

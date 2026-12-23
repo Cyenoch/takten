@@ -1,4 +1,4 @@
-import type { AssetsApi } from "@takten/assets";
+import type { AssetsApi, ModelDescriptor3D } from "@takten/assets";
 import type { App } from "@takten/core";
 import { Read, type EntityId, type ReadonlyCursor, type World } from "@takten/ecs";
 import {
@@ -20,6 +20,7 @@ import {
   isTargetPath,
   showsLayer,
   worldOfCamera,
+  type ModelSurfaceOptions,
   type View3D,
 } from "@takten/render";
 import { sampleTransform3D } from "@takten/transform";
@@ -27,6 +28,8 @@ import type { Texture } from "pixi.js";
 import {
   BoxGeometry,
   CylinderGeometry,
+  Frustum,
+  Matrix4,
   Group,
   InstancedMesh,
   Mesh,
@@ -45,8 +48,11 @@ import type { SpatialDevice } from "./device";
 import { hasShear, Instances, type Drawable } from "./instances";
 import { createLight, setShadow, updateLight, type SpatialLight } from "./lights";
 import { Surfaces, type SurfaceBinding } from "./materials";
+import { SpatialMaterials, type SurfaceProgram, type ProgramBinding } from "./programs";
 import { measureScene } from "./measure";
-import { modelInstance, type ModelInstance } from "./models";
+import { alignBeam, ParticleDraws } from "./particleOutputs";
+import { modelDescriptor, modelInstance, type ModelInstance } from "./models";
+import { captureSurface, type SurfaceCapture } from "./modelSurface";
 
 type Primitive = ReadonlyCursor<typeof Primitive3D.schema>;
 type Shape = Primitive["kind"];
@@ -63,6 +69,18 @@ interface Actor {
   readonly model: ModelInstance;
   readonly root: Group;
   readonly parts: { mesh: Mesh; original: Material | Material[] }[];
+}
+
+interface EmissionSource {
+  readonly descriptor: ModelDescriptor3D;
+  readonly source: number;
+  readonly scene: string;
+  readonly generation: symbol;
+  readonly restore: number;
+  readonly epoch: number;
+  actor?: Actor;
+  capture?: SurfaceCapture;
+  requested: boolean;
 }
 
 function place(root: Object3D, m: Readonly<Affine3D>): void {
@@ -150,14 +168,25 @@ function updateActor(
   entity: EntityId,
   data: ReadonlyCursor<typeof Model3D.schema>,
   slot: string,
-  surface: SurfaceBinding | undefined,
-): void {
+  surface: SurfaceBinding | ProgramBinding | undefined,
+) {
   let found = false;
+  const targets: Mesh[] | undefined = surface && "program" in surface ? [] : undefined;
   for (const { mesh, original } of actor.parts) {
     mesh.castShadow = data.castShadow;
     mesh.receiveShadow = data.receiveShadow;
     const replace = (material: Material) => {
       if (!surface || actor.model.slot(material) !== slot) return material;
+      if ("program" in surface) {
+        const shader = surface.program.shader;
+        for (const name of ["uv", "normal"] as const) {
+          if (shader.spatial[name] && !mesh.geometry.hasAttribute(name))
+            throw new Error(
+              `[render-pixi] ${shader.sourceFile}: entity ${entity} slot "${slot}" missing ${name}`,
+            );
+        }
+        targets!.push(mesh);
+      }
       if (mesh instanceof InstancedMesh && surface.material.transparent) {
         throw new Error(
           `[render-pixi] entity ${entity} Surface3D.slot "${slot}" on an imported batch cannot blend`,
@@ -177,6 +206,7 @@ function updateActor(
       `[render-pixi] entity ${entity} Surface3D.slot "${slot}" missing in model ${data.source} scene "${data.scene}"`,
     );
   }
+  return targets;
 }
 
 function bindWorld(world: World, scene: Scene) {
@@ -188,6 +218,7 @@ function bindWorld(world: World, scene: Scene) {
     lights: world.query(Read(Light3D)),
     meshes: new Map<EntityId, Mesh>(),
     actors: new Map<EntityId, Actor>(),
+    emissionSources: new Map<EntityId, EmissionSource>(),
     lamps: new Map<EntityId, Lamp>(),
     instances: new Instances(scene, world),
   };
@@ -203,9 +234,13 @@ function remove(root: Object3D): void {
 /** One flat ECS root per World and live entity. Imported hierarchies remain local to their root. */
 export class SpatialScene {
   private readonly scene = new Scene();
+  private readonly detachLoss?: () => void;
+  private readonly frustum = new Frustum();
+  private readonly projectionView = new Matrix4();
   private readonly worlds: WorldScene[] = [];
   private readonly draws: Drawable[] = [];
   private readonly surfaces: Surfaces;
+  private readonly particles: ParticleDraws;
   private readonly geometry = new Map<Shape, BufferGeometry>();
   private readonly cameras = new Map<string, ViewCamera>();
   private readonly usedCameras = new Set<string>();
@@ -229,8 +264,13 @@ export class SpatialScene {
     return true;
   }
 
+  particleCoverage(view: View3D) {
+    return this.particles.coverage(view, this.projectionView);
+  }
+
   measure() {
     return {
+      particleOutputs: this.particles.report(),
       instances: this.instances,
       posedModels: this.posedModels,
       paletteUploads: this.paletteUploads,
@@ -249,16 +289,33 @@ export class SpatialScene {
   constructor(
     private readonly app: App,
     private readonly assets: AssetsApi,
-    private readonly device: Pick<SpatialDevice, "sample"> & {
-      readonly renderer: { shadowMap: { enabled: boolean } };
-    },
+    private readonly device: Pick<SpatialDevice, "sample"> &
+      Partial<Pick<SpatialDevice, "createProgram" | "onContextLoss">> & {
+        readonly renderer: { shadowMap: { enabled: boolean } };
+      },
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly visible: (entity: EntityId, of?: "presentation") => boolean,
+    private readonly materials = new SpatialMaterials(app),
   ) {
     this.surfaces = new Surfaces(device, textureOf);
+    this.particles = new ParticleDraws(
+      this.scene,
+      this.surfaces,
+      (kind) => this.geometryFor(kind),
+      (mesh) => this.countBatch(mesh),
+    );
     if (app.components.has(Primitive3D.name)) this.worlds.push(bindWorld(app.world, this.scene));
     if (app.hasPresentation && app.presentationComponents.has(Primitive3D.name))
       this.worlds.push(bindWorld(app.presentation, this.scene));
+    this.detachLoss = device.onContextLoss?.(() => {
+      // Three attaches per-renderer attribute disposal listeners to each instanced mesh.
+      // Release them while the old context is lost, before any buffer can be reused.
+      for (const { instances } of this.worlds) instances.dispose();
+      this.particles.dispose();
+      this.scene.traverse((object) => {
+        if (object instanceof InstancedMesh) object.dispose();
+      });
+    });
   }
 
   beginFrame(alpha: number): void {
@@ -274,11 +331,137 @@ export class SpatialScene {
     this.usedCameras.clear();
     this.draws.length = 0;
     for (const state of this.worlds) this.sync(state, alpha);
+    this.particles.sync(this.app, alpha, this.draws);
     this.surfaces.endFrame();
+  }
+
+  private geometryFor(kind: Shape) {
+    let geometry = this.geometry.get(kind);
+    if (!geometry) {
+      geometry = createGeometry(kind);
+      this.geometry.set(kind, geometry);
+    }
+    return geometry;
+  }
+
+  private acquireActor(previous: Actor | undefined, source: number, scene: string) {
+    if (
+      previous &&
+      previous.source === source &&
+      previous.scene === scene &&
+      previous.model.current()
+    )
+      return previous;
+    const model = modelInstance(this.assets, source, scene);
+    if (!model) return;
+    if (previous) releaseActor(previous);
+    return createActor(model, source, scene);
+  }
+
+  private addToScene(actor: Actor, world: World, entity: EntityId) {
+    for (const { mesh } of actor.parts) {
+      if (mesh instanceof InstancedMesh) this.countBatch(mesh);
+      if (mesh instanceof SkinnedMesh) {
+        const skeleton = mesh.skeleton;
+        if (!skeleton.boneTexture) skeleton.computeBoneTexture();
+        skeleton.boneTexture!.onUpdate = () => {
+          this.paletteUploads++;
+          this.paletteUploadBytes += skeleton.boneMatrices!.byteLength;
+        };
+      }
+    }
+    actor.root.userData = { world, entity, modelInstance: actor.model };
+    this.scene.add(actor.root);
+  }
+
+  private poseActor(
+    actor: Actor,
+    world: World,
+    entity: EntityId,
+    alpha: number,
+    transform: Affine3D,
+  ) {
+    const pose =
+      sampleModelPose3D(world, entity, alpha) ??
+      sampleModelAnimation3D(this.app, world, entity, alpha, actor.model.durationOf);
+    actor.model.sample(pose);
+    place(actor.root, transform);
+    return pose;
+  }
+
+  private currentEmissionSource(state: WorldScene, entity: EntityId) {
+    const sampling = state.emissionSources.get(entity);
+    if (!sampling) return;
+    const { world } = state;
+    if (
+      world.isAlive(entity) &&
+      world.has(entity, Model3D) &&
+      world.getField(entity, Model3D, "source") === sampling.source &&
+      world.getField(entity, Model3D, "scene") === sampling.scene &&
+      modelDescriptor(this.assets, sampling.source) === sampling.descriptor &&
+      sampling.epoch === this.app.timelineEpoch &&
+      sampling.restore === world.restoreCount
+    )
+      return sampling;
+    if (sampling.actor) releaseActor(sampling.actor);
+    state.emissionSources.delete(entity);
+    return undefined;
+  }
+
+  modelSurface(world: World, entity: EntityId, options: ModelSurfaceOptions) {
+    const { alpha, slot } = options;
+    const state = this.worlds.find((item) => item.world === world);
+    const label = `[render-pixi] entity ${entity} Model3D`;
+    if (!state || !world.isActive(entity) || !world.has(entity, Model3D))
+      throw new Error(`${label}: expected a live model in this app`);
+    if (!(alpha >= 0 && alpha <= 1)) throw new Error(`${label}: expected alpha in [0, 1]`);
+    const { source, scene } = world.get(entity, Model3D);
+    const binding =
+      `${label} source ${source} scene "${scene}"` + (slot === undefined ? "" : ` slot "${slot}"`);
+    const transform =
+      options.space === "local" ? affine3D.identity() : sampleDrawable3D(world, entity, alpha);
+    if (!transform) throw new Error(`${binding}: missing attachment`);
+    // A request between two camera draws must never re-pose their published actor.
+    let sampling = this.currentEmissionSource(state, entity);
+    if (!sampling) {
+      const descriptor = modelDescriptor(this.assets, source);
+      if (!descriptor) throw new Error(`${binding}: model not loaded`);
+      sampling = {
+        descriptor,
+        source,
+        scene,
+        generation: Symbol(),
+        restore: world.restoreCount,
+        epoch: this.app.timelineEpoch,
+        requested: false,
+      };
+      state.emissionSources.set(entity, sampling);
+    }
+    const actor = (sampling.actor ??= this.acquireActor(undefined, source, scene)!);
+    this.poseActor(actor, world, entity, alpha, transform);
+    const meshes = actor.parts.flatMap(({ mesh, original }, primitive) => {
+      if (slot !== undefined && (Array.isArray(original) || actor.model.slot(original) !== slot))
+        return [];
+      return [{ mesh, primitive }];
+    });
+    sampling.capture = captureSurface(
+      binding,
+      sampling.generation,
+      meshes,
+      options,
+      sampling.capture,
+    );
+    sampling.requested = true;
+    return sampling.capture.surface;
   }
 
   private sync(state: WorldScene, alpha: number): void {
     const { world, lamps, actors, meshes, instances } = state;
+    const overrides = this.materials.current(world);
+    const programOf = (entity: EntityId): ProgramBinding | undefined => {
+      const sample = overrides?.get(entity);
+      return sample ? this.surfaces.program(sample) : undefined;
+    };
     instances.beginFrame();
     const of = world === this.app.world ? undefined : "presentation";
     const shown = (entity: EntityId) => this.visible(entity, of);
@@ -286,16 +469,12 @@ export class SpatialScene {
     const meshFor = (
       entity: EntityId,
       kind: Shape,
-      surface: SurfaceBinding,
+      surface: SurfaceBinding | ProgramBinding,
       cast: boolean,
       receive: boolean,
       transform: Affine3D,
     ) => {
-      let geometry = this.geometry.get(kind);
-      if (!geometry) {
-        geometry = createGeometry(kind);
-        this.geometry.set(kind, geometry);
-      }
+      const geometry = this.geometryFor(kind);
       let mesh = meshes.get(entity);
       if (!mesh) {
         mesh = new Mesh(geometry, surface.material);
@@ -324,7 +503,8 @@ export class SpatialScene {
       }
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform) return;
-      const surface = surfaceOf(entity, data.kind === "plane") ?? this.surfaces.surface();
+      const surface =
+        programOf(entity) ?? surfaceOf(entity, data.kind === "plane") ?? this.surfaces.surface();
       const root = meshFor(
         entity,
         data.kind,
@@ -343,9 +523,11 @@ export class SpatialScene {
       }
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform) return;
-      const surface = world.has(entity, Surface3D)
-        ? world.read(entity, Surface3D, (tint) => this.surfaces.billboard(data.texture, tint))
-        : this.surfaces.billboard(data.texture);
+      const surface =
+        programOf(entity) ??
+        (world.has(entity, Surface3D)
+          ? world.read(entity, Surface3D, (tint) => this.surfaces.billboard(data.texture, tint))
+          : this.surfaces.billboard(data.texture));
       const root = meshFor(
         entity,
         "plane",
@@ -373,54 +555,31 @@ export class SpatialScene {
       if (!data.visible || !data.source || !shown(entity)) return;
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform) return;
-      let actor = actors.get(entity);
-      if (
-        !actor ||
-        actor.source !== data.source ||
-        actor.scene !== data.scene ||
-        !actor.model.current()
-      ) {
-        const model = modelInstance(this.assets, data.source, data.scene);
-        if (!model) {
-          this.missingModel = true;
-          return;
-        }
-        if (actor) releaseActor(actor);
-        actor = createActor(model, data.source, data.scene);
-        for (const { mesh } of actor.parts) {
-          if (mesh instanceof InstancedMesh) this.countBatch(mesh);
-          if (mesh instanceof SkinnedMesh) {
-            const skeleton = mesh.skeleton;
-            if (!skeleton.boneTexture) skeleton.computeBoneTexture();
-            skeleton.boneTexture!.onUpdate = () => {
-              this.paletteUploads++;
-              this.paletteUploadBytes += skeleton.boneMatrices!.byteLength;
-            };
-          }
-        }
-        actor.root.userData = { world, entity, modelInstance: model };
-        this.scene.add(actor.root);
+      const previous = actors.get(entity);
+      const actor = this.acquireActor(previous, data.source, data.scene);
+      if (!actor) {
+        this.missingModel = true;
+        return;
+      }
+      if (actor !== previous) {
+        this.addToScene(actor, world, entity);
         actors.set(entity, actor);
       }
       seen.add(entity);
-      const { root, model, parts } = actor;
-      const controlled = sampleModelPose3D(world, entity, alpha);
-      const pose =
-        controlled ?? sampleModelAnimation3D(this.app, world, entity, alpha, model.durationOf);
-      if (controlled) {
+      const { root, parts } = actor;
+      const pose = this.poseActor(actor, world, entity, alpha, transform);
+      if (pose && "nodes" in pose) {
         this.posedModels++;
-        this.sampledChannels += controlled.sampledChannels;
+        this.sampledChannels += pose.sampledChannels;
       }
-      model.sample(pose);
-      const surface = surfaceOf(entity);
-      updateActor(
+      const surface = programOf(entity) ?? surfaceOf(entity);
+      const targets = updateActor(
         actor,
         entity,
         data,
         surface ? world.getField(entity, Surface3D, "slot") : "",
         surface,
       );
-      place(root, transform);
       for (const { mesh } of parts) {
         mesh.frustumCulled = !(
           mesh instanceof SkinnedMesh ||
@@ -429,8 +588,19 @@ export class SpatialScene {
         );
       }
       const single = !pose && parts.length === 1 ? parts[0]!.mesh : undefined;
-      instances.add(entity, { root, layer: data.layer, surface }, single, this.draws);
+      instances.add(entity, { root, layer: data.layer, surface, targets }, single, this.draws);
     });
+    for (const entity of state.emissionSources.keys()) {
+      const sampling = this.currentEmissionSource(state, entity);
+      if (!sampling) continue;
+      // A paused emitter can resume at its old location without retaining a second rig.
+      if (sampling.actor && !sampling.requested) {
+        releaseActor(sampling.actor);
+        sampling.actor = undefined;
+        sampling.capture = undefined;
+      }
+      sampling.requested = false;
+    }
     for (const [entity, actor] of actors) {
       if (seen.has(entity)) continue;
       releaseActor(actor);
@@ -489,6 +659,20 @@ export class SpatialScene {
     }
   }
 
+  materialReader(view: View3D, handle: number) {
+    for (const { surface, layer } of this.draws) {
+      if (
+        surface &&
+        "program" in surface &&
+        showsLayer(view, layer) &&
+        surface.handles.includes(handle)
+      ) {
+        return `${surface.program.shader.sourceFile} (transparent -> opaque, map)`;
+      }
+    }
+    return undefined;
+  }
+
   prepareView(view: View3D, destination?: number) {
     const world = worldOfCamera(view, this.app.world);
     const environment = this.environment(view);
@@ -518,35 +702,65 @@ export class SpatialScene {
     }
     this.device.renderer.shadowMap.enabled = shadows;
     this.surfaces.beginView();
-    for (const { root, layer, surface, billboard } of this.draws) {
+    const programs: SurfaceProgram[] = [];
+    this.frustum.setFromProjectionMatrix(
+      this.projectionView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+      camera.coordinateSystem,
+    );
+    const inView = (mesh: Object3D) => !mesh.frustumCulled || this.frustum.intersectsObject(mesh);
+    for (const { root, layer, surface, billboard, beamAxis, displacedBounds, targets } of this
+      .draws) {
       root.visible =
         showsLayer(view, layer) &&
-        (!surface ||
-          (!(destination && surface.handles.includes(destination)) && this.surfaces.bind(surface)));
-      if (!root.visible || !billboard) continue;
-      root.scale.set(billboard.width, billboard.height, 1);
-      root.matrix.compose(root.position, camera.quaternion, root.scale);
-      root.updateMatrixWorld(true);
+        (!displacedBounds || this.frustum.intersectsSphere(displacedBounds));
+      if (!root.visible) continue;
+      if (beamAxis) alignBeam(root, beamAxis, camera);
+      if (billboard) {
+        root.scale.set(billboard.width, billboard.height, 1);
+        root.quaternion.copy(camera.quaternion);
+        if (billboard.angle) root.rotateZ(billboard.angle);
+        root.updateMatrix();
+        root.updateMatrixWorld(true);
+      }
+      if (!surface) continue;
+      const feedback = destination && surface.handles.includes(destination);
+      if ("program" in surface) {
+        // A slot can be culled independently of the rest of the model.
+        const visible = targets
+          ? targets.some((mesh) => mesh.visible && inView(mesh))
+          : inView(root);
+        const handle = surface.handles[0];
+        const image = handle && visible && !feedback ? this.textureOf(handle) : undefined;
+        surface.material.visible = visible && !feedback && (!handle || !!image);
+        if (!targets) root.visible = surface.material.visible;
+        if (!surface.material.visible) continue;
+        surface.program.update(surface.values, image && this.device.sample(image));
+        programs.push(surface.program);
+      } else root.visible = !feedback && this.surfaces.bind(surface);
     }
     return {
       scene,
       camera,
+      programs,
       exposure: environment?.exposure ?? 1,
       filmic: environment?.toneMapping === "aces",
     };
   }
 
   dispose(): void {
-    for (const { meshes, actors, lamps, instances } of this.worlds) {
+    this.detachLoss?.();
+    for (const { meshes, actors, emissionSources, lamps, instances } of this.worlds) {
       instances.dispose();
       for (const mesh of meshes.values()) remove(mesh);
       for (const actor of actors.values()) releaseActor(actor);
+      for (const { actor } of emissionSources.values()) if (actor) releaseActor(actor);
       for (const { light } of lamps.values()) remove(light);
     }
     this.worlds.length = 0;
     for (const camera of this.cameras.values()) camera.dispose();
     this.cameras.clear();
     this.draws.length = 0;
+    this.particles.dispose();
     this.surfaces.dispose();
     for (const geometry of this.geometry.values()) geometry.dispose();
     this.geometry.clear();
