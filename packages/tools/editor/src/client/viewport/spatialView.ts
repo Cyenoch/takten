@@ -2,6 +2,8 @@ import { Assets, validateModelSelection3D, type ModelDescriptor3D } from "@takte
 import type { EntityId } from "@takten/ecs";
 import { Light3D, Model3D, ModelAnimation3D, type ModelSample3D } from "@takten/graphics3d";
 import { affine3D, type Vec3 } from "@takten/math";
+import { Collider3D } from "@takten/physics3d";
+import type {} from "@takten/physics3d/authoring";
 import {
   intersectPlane3D,
   project3D,
@@ -34,6 +36,8 @@ import { TransformControls } from "three/addons/controls/TransformControls.js";
 
 import { Store } from "../store";
 import type { EditView } from "./editView";
+import { colliderPose, jointAnchor, type Anchor } from "./physicsGesture";
+import { PhysicsShapes, ink } from "./physicsShapes";
 import { CLICK_RANGE } from "./select";
 import { SpatialGesture } from "./spatialGesture";
 import { SpatialSelection } from "./spatialPick";
@@ -45,6 +49,8 @@ type Inspection = {
   mode: Mode;
   projection: Projection;
   space: Space;
+  anchor: Anchor;
+  editShape: boolean;
   camera: string | null;
 };
 
@@ -217,6 +223,8 @@ export class SpatialView {
     mode: "2d",
     projection: "perspective",
     space: "world",
+    anchor: "a",
+    editShape: false,
     camera: null,
   });
   readonly model = new Store<{
@@ -225,6 +233,8 @@ export class SpatialView {
     error: string | undefined;
   }>({ id: undefined, descriptor: undefined, error: undefined });
   private readonly grid = groundGrid();
+  private readonly physics = new PhysicsShapes();
+  private readonly physicsBounds = new Map<EntityId, Box3>();
   private readonly markerGeometry = new OctahedronGeometry(1);
   private readonly markerMaterial = new MeshBasicMaterial({
     depthTest: false,
@@ -300,6 +310,8 @@ export class SpatialView {
     this.active = undefined;
     this.render.setSpatialOverlay(undefined);
     this.roots.clear();
+    this.physicsBounds.clear();
+    this.physics.dispose();
     this.cameraView = undefined;
   }
 
@@ -353,6 +365,12 @@ export class SpatialView {
     if (this.active?.orbit.enabled) this.active.orbit.dollyIn(1 / factor);
   }
 
+  setPhysicsTool(settings: { anchor: Anchor } | { editShape: boolean }) {
+    this.cancel();
+    this.settings.set(settings);
+    this.redraw();
+  }
+
   switchSpace() {
     this.cancel();
     this.settings.set({ space: this.settings.state.space === "local" ? "world" : "local" });
@@ -401,8 +419,10 @@ export class SpatialView {
     const { world } = this.view.app;
     const include = (entity: EntityId) => {
       const root = this.roots.get(entity);
+      const physical = this.physicsBounds.get(entity);
+      if (physical) bounds.union(physical);
       if (root) bounds.expandByObject(root);
-      else {
+      else if (!physical && world.has(entity, GlobalTransform3D)) {
         const m = world.get(entity, GlobalTransform3D);
         bounds.expandByPoint(new Vector3(m.m03, m.m13, m.m23));
       }
@@ -411,7 +431,9 @@ export class SpatialView {
     const doc = this.view.editor.document;
     if (doc.kind === "ok") {
       for (const item of doc.resolved.entities.values()) {
-        if (!item.components.Transform3D || !this.view.shapes.isVisible(item.id)) continue;
+        if (!this.view.shapes.isVisible(item.id)) continue;
+        if (!item.components.Transform3D && !item.components.Collider3D && !item.components.Joint3D)
+          continue;
         let ancestor: string | null | undefined = item.id;
         if (ids.length) {
           while (ancestor && !ids.includes(ancestor))
@@ -440,7 +462,7 @@ export class SpatialView {
   syncGesture() {
     const active = this.active;
     if (!active) return;
-    active.transform.setSpace(this.settings.state.space);
+    if (!active.gesture.dragging) active.transform.setSpace(this.settings.state.space);
     active.gesture.attach(this.preview ? undefined : this.view.editor.ui.state.selection[0]);
   }
 
@@ -542,20 +564,46 @@ export class SpatialView {
     const { editor, app } = this.view;
     const doc = editor.document;
     let count = 0;
+    this.physicsBounds.clear();
     if (doc.kind === "ok") {
       for (const { id, components } of doc.resolved.entities.values()) {
+        if (!this.view.shapes.isVisible(id)) continue;
+        const entity = this.view.entity(id);
+        if (entity === undefined) continue;
+        const selected = editor.ui.state.selection.includes(id);
+        const at = new Vector3();
+        if (components.Joint3D) {
+          const a = jointAnchor(app.world, entity, "a").point;
+          const b = jointAnchor(app.world, entity, "b").point;
+          this.physics.joint(a, b, selected ? ink.selected : ink.joint);
+          this.physicsBounds.set(
+            entity,
+            new Box3().setFromPoints([new Vector3().copy(a), new Vector3().copy(b)]),
+          );
+          at.copy(this.settings.state.anchor === "a" ? a : b);
+        } else if (components.Collider3D) {
+          const shape = app.world.get(entity, Collider3D);
+          const pose = colliderPose(app.world, entity, shape);
+          const outline = this.physics.shape(
+            entity,
+            pose,
+            shape,
+            selected ? ink.selected : shape.sensor ? ink.sensor : ink.solid,
+            editor.registry.geometry3D?.shapes?.[shape.geometry],
+          );
+          if (outline) this.physicsBounds.set(entity, new Box3().setFromObject(outline));
+          at.copy(pose);
+        } else if (components.Transform3D) {
+          const m = app.world.get(entity, GlobalTransform3D);
+          at.set(m.m03, m.m13, m.m23);
+        } else continue;
         if (
-          !components.Transform3D ||
           components.Model3D ||
           components.Primitive3D ||
           components.Billboard3D ||
           !this.view.shapes.isEligible(id)
         )
           continue;
-        const entity = this.view.entity(id);
-        if (entity === undefined) continue;
-        const m = app.world.get(entity, GlobalTransform3D);
-        const at = new Vector3(m.m03, m.m13, m.m23);
         const pixel = project3D(camera, at);
         if (pixel.kind === "clipped") continue;
         const marker = (this.markers[count] ??= {
@@ -583,6 +631,8 @@ export class SpatialView {
         count++;
       }
     }
+    this.physics.finish();
+    group.add(this.physics.group);
     while (this.markers.length > count) {
       const marker = this.markers.pop()!;
       marker.mesh.removeFromParent();

@@ -28,6 +28,7 @@ List specifications with `openspec list --specs`. Propose changes under [`opensp
 | [Camera & Multi-Viewport](../../openspec/specs/system-camera-viewport/spec.md)                      | `system-camera-viewport`       |
 | [Tilemap & Dual-Grid](../../openspec/specs/system-tilemap-dual-grid/spec.md)                        | `system-tilemap-dual-grid`     |
 | [Physics2D](../../openspec/specs/system-physics2d/spec.md)                                          | `system-physics2d`             |
+| [Physics3D](../../openspec/specs/system-physics3d/spec.md)                                          | `system-physics3d`             |
 | [Audio & Spatial Mixing](../../openspec/specs/system-audio-mixing/spec.md)                          | `system-audio-mixing`          |
 | [Input & Seat/Gamepad Management](../../openspec/specs/system-input-seats/spec.md)                  | `system-input-seats`           |
 | [UI Primitives & Multi-Focus](../../openspec/specs/system-ui-focus/spec.md)                         | `system-ui-focus`              |

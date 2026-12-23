@@ -990,7 +990,10 @@ export const mountEditorPage = ({
         };
         for (const file of bundle.files) putCode(nameOf(file), file);
         for (const [path, text] of texts) putCode(path, new Blob([text]));
-        for (const [path, file] of bundle.wasm) putCode(path, Bun.file(file));
+        for (const [path, file] of bundle.wasm) {
+          const bytes = new Uint8Array(bundle.read.get(file)!);
+          putCode(`${game.hash}/${path}`, new Blob([bytes], { type: "application/wasm" }));
+        }
         putCode(now.styles, new Blob([css], { type: "text/css" }));
         codeGenerations.push(generation);
         while (codeGenerations.length > MAX_CODE_GENERATIONS) {

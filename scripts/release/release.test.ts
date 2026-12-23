@@ -25,7 +25,7 @@ test("release-please config, manifest, and publishable package.json versions are
   const result = validateReleaseMetadataSync();
   expect(result.errors).toEqual([]);
   expect(result.ok).toBe(true);
-  expect(result.packageCount).toBe(60);
+  expect(result.packageCount).toBe(62);
 });
 
 test("topological ordering places dependencies before dependents and takten last", () => {

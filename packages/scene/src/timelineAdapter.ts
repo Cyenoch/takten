@@ -6,6 +6,7 @@ import {
   type AnyDataComponentDef,
   type AnyScalarFieldDef,
   type EntityId,
+  type FieldAuthoringMetadata,
   type ScalarLogicalValue,
   type World,
 } from "@takten/ecs";
@@ -23,6 +24,16 @@ import {
 } from "./spawn";
 
 declare const ENGINE_SPATIAL_SCENE: boolean;
+
+/** The same ownership rule applies to source tracks and live playback, including scrubbing. */
+export function animationWriteError(
+  field?: Pick<FieldAuthoringMetadata, "role" | "initialOnly">,
+): string | undefined {
+  if (field?.initialOnly) return "initial values cannot be animated";
+  if (field?.role === "state" || field?.role === "derived")
+    return "system-owned fields cannot be animated";
+  return undefined;
+}
 
 export type SceneTimelineTargetResolver =
   | SceneInstance
@@ -188,6 +199,10 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
   const flagFields =
     options.flagFields instanceof Set ? options.flagFields : new Set(options.flagFields ?? []);
   const canRefreshTransforms = registeredComponents(world).has(GlobalTransform2D.name);
+  const body = components.get("RigidBody3D");
+  const hasBodies = registeredComponents(world).has("RigidBody3D");
+  // A later pose conflict must also discard earlier scalar tracks from this sample.
+  let staged: [EntityId, AnyDataComponentDef, string, ScalarLogicalValue][] | undefined;
   const touchedTransforms: EntityId[] = [];
   const seenTransforms = new Set<EntityId>();
   const spatial =
@@ -196,13 +211,17 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
       : undefined;
 
   function reset(): void {
+    staged = undefined;
     touchedTransforms.length = 0;
     seenTransforms.clear();
     spatial?.clear();
   }
 
   return {
-    beginApply: reset,
+    beginApply(): void {
+      reset();
+      if (hasBodies) staged = [];
+    },
 
     apply(
       target: EntityTimelineTargetRef,
@@ -257,6 +276,8 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
       if (fieldDef.isFixedArray || fieldDef.kind === "eid") {
         return fail(`field type cannot be animated by timeline tracks`);
       }
+      const denied = animationWriteError(fieldDef.authoring);
+      if (denied) return fail(denied);
 
       let writeVal: ScalarLogicalValue;
       if (Array.isArray(value)) {
@@ -336,6 +357,17 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
             spatial!.set(eid, edit);
           }
           if (dataDef === Transform3D) {
+            if (hasBodies) {
+              const kind =
+                body && body.storage !== "tag"
+                  ? world.has(eid, body) && world.get(eid, body).type
+                  : world.inspect(eid)?.components.RigidBody3D?.type;
+              if (kind === "dynamic") {
+                return fail(
+                  "RigidBody3D owns the dynamic pose. Use a kinematic target or teleport",
+                );
+              }
+            }
             if (typeof writeVal !== "number" || !Number.isFinite(writeVal))
               return fail("expected a finite number");
             edit.pose ??= world.get(eid, Transform3D);
@@ -348,7 +380,8 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
           return;
         }
       }
-      world.setField(eid, dataDef, fieldName as never, writeVal as never);
+      if (staged) staged.push([eid, dataDef, fieldName, writeVal]);
+      else world.setField(eid, dataDef, fieldName as never, writeVal as never);
       if (dataDef.id === Transform2D.id && !seenTransforms.has(eid)) {
         seenTransforms.add(eid);
         touchedTransforms.push(eid);
@@ -358,6 +391,10 @@ export function createEntityTimelineAdapter(options: EntityTimelineAdapterOption
     endApply(context: EntityTimelineApplyContext): void {
       if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
         if (spatial?.size) applySpatialEdits(world, components, spatial, options.model);
+      }
+      if (staged) {
+        for (const [id, def, field, value] of staged)
+          world.setField(id, def, field as never, value as never);
       }
       if (canRefreshTransforms && touchedTransforms.length > 0) {
         refreshTransformTrees(world, touchedTransforms, context.scrub);

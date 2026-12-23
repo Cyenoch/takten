@@ -5,6 +5,7 @@ import type { AssetsServiceShape } from "./assets";
 import type { RendererModules } from "./bundle";
 import { configureGame, formatPlace, type CodePlace, type ConfiguredGame } from "./configuredGame";
 import { looseFiles } from "./headless";
+import type { CompiledDocuments } from "./sceneCompiler";
 
 /** Scene transforms can run independently of the renderer and its assets. */
 export function rendererModules(configured: ConfiguredGame): Required<RendererModules> {
@@ -22,6 +23,7 @@ export async function devRenderer(
   files: ReadonlyMap<string, Uint8Array>,
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
+  documents?: CompiledDocuments,
 ): Promise<RendererModules> {
   const configured = await configureGame(
     project,
@@ -29,7 +31,7 @@ export async function devRenderer(
     (bundle) => looseFiles({ assets }, project, bundle),
     modules,
     signal,
-    null,
+    documents,
     files,
   );
   return rendererModules(configured);

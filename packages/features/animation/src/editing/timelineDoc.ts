@@ -1,5 +1,6 @@
 import {
   DocumentError,
+  animationWriteError,
   encodeScalarValue,
   isObject,
   jsonPointer,
@@ -576,11 +577,12 @@ function encodeEntityTracks(
       });
       continue;
     }
-    if (fieldType.kind === "entity" || fieldType.kind === "list") {
+    const denied = animationWriteError(compType.labels.get(fieldName));
+    if (denied || fieldType.kind === "entity" || fieldType.kind === "list") {
       issues.push({
         file,
         path: jsonPointer([...basePath, "target", "property"]),
-        message: `${componentName}.${fieldName} (${fieldType.kind}) cannot be animated`,
+        message: `${componentName}.${fieldName} (${fieldType.kind}) ${denied ?? "cannot be animated"}`,
       });
       continue;
     }

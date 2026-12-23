@@ -1,7 +1,6 @@
 /**
- * Opaque host-surface type declarations for `.takten/tsconfig.server.json` so `@takten/platform`
- * signatures imported transitively by `@takten/server` typecheck without adding `DOM` to `lib`
- * (preventing browser globals such as `window`, `document`, or `HTMLElement` from leaking into server code).
+ * Shared game modules need these host types in `.takten/tsconfig.server.json`.
+ * Loading all of `DOM` would also expose `window` and `document` to server code.
  */
 interface AudioBuffer {}
 interface AudioBufferSourceNode {}
@@ -31,8 +30,19 @@ interface GamepadHapticActuator {
 interface GPU {}
 interface GPUCanvasContext {}
 interface HTMLCanvasElement {
+  getContext(contextId: "2d"): CanvasRenderingContext2D | null;
   getContext(contextId: "webgl2", options?: WebGLContextAttributes): WebGL2RenderingContext | null;
 }
+interface CanvasRenderingContext2D {
+  font: string;
+  measureText(text: string): TextMetrics;
+}
+interface TextMetrics {
+  readonly width: number;
+  readonly fontBoundingBoxAscent: number;
+  readonly fontBoundingBoxDescent: number;
+}
+type LockManager = Navigator["locks"];
 interface StereoPannerNode {}
 type TexImageSource = unknown;
 interface WebGL2RenderingContext {
@@ -40,5 +50,7 @@ interface WebGL2RenderingContext {
 }
 interface WebGLContextAttributes {}
 declare namespace WebAssembly {
+  type Exports = Bun.WebAssembly.Exports;
   type Imports = Bun.WebAssembly.Imports;
+  type ModuleImports = Bun.WebAssembly.ModuleImports;
 }

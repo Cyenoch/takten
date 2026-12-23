@@ -29,13 +29,18 @@ const isPairable = (type: FieldType | undefined) =>
   type?.kind === "number" || type?.kind === "integer" || type?.kind === "boolean";
 
 /** The field that stands on the same line. */
-function partnerOf({ fields, labels, name: component }: ComponentType, name: string) {
+function partnerOf(
+  { fields, labels, name: component }: ComponentType,
+  name: string,
+  taken: ReadonlySet<string>,
+) {
   // Keep each axis of a 3D pose independent of the two-axis aspect lock.
   if (component === "Transform3D") return null;
   for (const [first, second, axes] of PAIRS) {
     const stem = first.exec(name)?.[1];
     if (stem === undefined) continue;
     const other = second(stem);
+    if (taken.has(other)) continue;
     const [a, b] = [labels.get(name), labels.get(other)];
     const fits =
       isPairable(fields.get(name)) &&
@@ -43,6 +48,7 @@ function partnerOf({ fields, labels, name: component }: ComponentType, name: str
       a?.group === b?.group &&
       a?.advanced === b?.advanced &&
       a?.role === b?.role &&
+      a?.initialOnly === b?.initialOnly &&
       a?.hidden === b?.hidden &&
       a?.debug === b?.debug;
     if (fits) return { other, axes };
@@ -98,7 +104,7 @@ function linesOf(type: ComponentType): readonly FieldLine[] {
   for (const name of type.fields.keys()) {
     const label = type.labels.get(name);
     if (!label || taken.has(name)) continue;
-    const pair = partnerOf(type, name);
+    const pair = partnerOf(type, name, taken);
     const fields = pair ? ([name, pair.other] as const) : ([name] as const);
     for (const field of fields) taken.add(field);
     lines.push(lineOf(type, fields, pair?.axes ?? null));

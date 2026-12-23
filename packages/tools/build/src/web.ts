@@ -8,7 +8,7 @@ import {
   gameEntry,
   type Bundle,
   type BundleOptions,
-  type RendererModules,
+  type ReleaseInputs,
 } from "./bundle";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
@@ -111,8 +111,9 @@ export async function packageWeb(
   project: Project,
   dir: string,
   assets: PublishedAssets,
-  renderer: RendererModules,
+  renderer: ReleaseInputs,
   batchModules?: ReadonlyMap<string, string>,
+  workerId?: string,
 ): Promise<PackagedCode> {
   const source = gameEntry(project, "web", withUrls(assets));
   const buildId = await buildIdOf(
@@ -121,6 +122,7 @@ export async function packageWeb(
     [source, webStart(project)],
     renderer,
     batchModules,
+    workerId,
   );
   const options = {
     buildId,

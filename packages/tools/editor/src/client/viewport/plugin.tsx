@@ -696,7 +696,20 @@ function SpatialTools({
   right: number;
 }) {
   const editor = useEditor();
-  const { mode, camera, projection, space } = useStore(spatial.settings, (s) => s);
+  const { mode, camera, projection, space, anchor, editShape } = useStore(
+    spatial.settings,
+    (s) => s,
+  );
+  const open = useDocument();
+  const id = useUi((state) => state.selection[0]);
+  const selected = open.kind === "ok" && id ? open.resolved.entities.get(id) : undefined;
+  let owner = selected?.components.Collider3D ? selected : undefined;
+  while (owner && !owner.components.RigidBody3D)
+    owner =
+      owner.parent && open.kind === "ok" ? open.resolved.entities.get(owner.parent) : undefined;
+  const collider = selected?.components.Collider3D;
+  const joint = selected?.components.Joint3D;
+  const endpoint = selected?.components[anchor === "a" ? "JointBodyA3D" : "JointBodyB3D"]?.target;
   const { descriptor, error } = useStore(spatial.model, (s) => s);
   const { grid, snap, tool } = useStore(editor.viewport, (s) => s);
   const file = useUi((s) => s.file);
@@ -727,8 +740,41 @@ function SpatialTools({
                   onClick={() => editor.viewport.set({ tool: id })}
                 />
               ))}
-            <Button look="quiet" onClick={() => spatial.switchSpace()}>
-              {space === "world" ? "World" : "Local"}
+            {collider && owner && (
+              <Button
+                look="quiet"
+                title="Select rigid body"
+                onClick={() => editor.select([owner.id])}
+              >
+                Body · {owner.id}
+              </Button>
+            )}
+            {joint && typeof endpoint === "string" && (
+              <Button
+                look="quiet"
+                title="Switch joint anchor"
+                onClick={() => spatial.setPhysicsTool({ anchor: anchor === "a" ? "b" : "a" })}
+              >
+                Anchor {anchor.toUpperCase()} · {endpoint}
+              </Button>
+            )}
+            {collider &&
+              selected?.components.Transform3D &&
+              (tool === "move" || tool === "rotate") && (
+                <Button
+                  look="quiet"
+                  title="Switch edit target"
+                  onClick={() => spatial.setPhysicsTool({ editShape: !editShape })}
+                >
+                  {editShape ? "Collider" : "Transform"}
+                </Button>
+              )}
+            <Button
+              look="quiet"
+              disabled={!!collider && tool === "scale"}
+              onClick={() => spatial.switchSpace()}
+            >
+              {collider && tool === "scale" ? "Local" : space === "world" ? "World" : "Local"}
             </Button>
             <Separator />
             <IconButton

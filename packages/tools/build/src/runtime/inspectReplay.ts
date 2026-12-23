@@ -18,11 +18,13 @@ import type { GameModule } from "./createGameApp";
 import { resolveEntityByKey, trackerForWorld } from "./entityRef";
 import {
   inspectionLimits,
+  inspectionPage,
   type InspectionEntity,
   type InspectionQuery,
   type InspectionRequest,
   type PlaybackResult,
 } from "./inspectionQuery";
+import { inspectPhysics3d } from "./inspectPhysics3d";
 import { reproductionSteps, type ReproductionOptions } from "./reproduction";
 import type { RunHashes } from "./runHashes";
 
@@ -136,21 +138,6 @@ function referenceDifference(query: Compare, states: readonly State[], hashes: r
   return null;
 }
 
-function page(rows: readonly object[], offset: number, limit: number) {
-  if (offset > rows.length) throw new Error("cursor is outside the available results");
-  const selected = [];
-  let bytes = 0;
-  for (const row of rows.slice(offset, offset + limit)) {
-    bytes += utf8ByteLength(JSON.stringify(row)) + 1;
-    if (bytes > inspectionLimits.responseBytes / 2) break;
-    selected.push(row);
-  }
-  const next = offset + selected.length;
-  if (next === offset && next < rows.length)
-    throw new Error("row exceeds the response limit; select fewer fields");
-  return { rows: selected, ...(next < rows.length && { nextOffset: next }) };
-}
-
 const unavailable = (summary: string, checked: ReplayResult["checked"] = null): ReplayResult => ({
   verdict: "incomplete",
   diverged: true,
@@ -189,7 +176,7 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
   const requested =
     "to" in query
       ? query.to
-      : query.op === "seek"
+      : "step" in query
         ? query.step
         : query.op === "open"
           ? first
@@ -306,7 +293,12 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
       requested,
       query.kinds,
     );
-    details = page(rows, offset, query.limit ?? 50);
+    details = inspectionPage(rows, offset, query.limit ?? 50);
+  } else if (cursor === through && query.op === "physics3d.inspect") {
+    details = yield* Effect.try({
+      try: () => inspectPhysics3d(app, query.query, offset, query.limit ?? 50),
+      catch: (cause) => cause,
+    });
   } else if (cursor === through && query.op === "compare") {
     const before = states[0] ?? null;
     const after = states.at(-1) ?? null;
@@ -329,10 +321,10 @@ export const inspectReplay = Effect.fn("Replay.inspect")(function* (
     details = {
       before,
       after,
-      ...page(changes(before, after, query.fields), offset, query.limit ?? 50),
+      ...inspectionPage(changes(before, after, query.fields), offset, query.limit ?? 50),
     };
   } else if (cursor === through && query.op === "history") {
-    details = page(historyRows(states, from, query.fields), offset, query.limit ?? 50);
+    details = inspectionPage(historyRows(states, from, query.fields), offset, query.limit ?? 50);
   } else if (cursor === through && query.op === "seek" && entity)
     details = { state: states[0] ?? null };
   const gap = options.serviceGap?.();

@@ -235,7 +235,7 @@ END OF TERMS AND CONDITIONS
 
 Copyright 2020 Dimforge EURL. Source: https://github.com/dimforge/rapier
 
-Used unchanged as the npm package `@dimforge/rapier2d-deterministic`, by `packages/backends/physics2d-rapier`. Its WebAssembly file is in the builds of games that choose this backend. The license is the same text as for RVO2 above.
+The Rapier backends use the unmodified npm packages `@dimforge/rapier2d-deterministic` and `@dimforge/rapier3d-deterministic`. Games that select a backend ship its WebAssembly file. The license is the same text as for RVO2 above.
 
 ## Box2D 3.2.0 (MIT)
 

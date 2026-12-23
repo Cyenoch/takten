@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, sep } from "node:path";
 import { ENGINE_ROOT, type Project } from "@takten/tools-host";
 
-import { bundleCode, gameEntry } from "./bundle";
+import { bundleCode, gameEntry, type Bundle } from "./bundle";
 import { generatedEntry, generatedModule } from "./engineResolver";
 import {
   generateSubpackagesModule,
@@ -81,7 +81,10 @@ const isBelow = (path: string) => !path.startsWith("..");
 
 /** The same on every machine: from the package, from the project, or from the engine. */
 function portableName(project: Project, file: string): string {
-  const inProject = relative(realpathSync(project.root), file);
+  // Virtual @project modules use the path passed to the build. Bun resolves source
+  // modules through the filesystem, so a symlinked project can have both spellings.
+  const root = file.startsWith(project.root + sep) ? project.root : realpathSync(project.root);
+  const inProject = relative(root, file);
   const inEngine = relative(PACKAGES, file);
   const [, inPackage] = /.*[\\/]node_modules[\\/](.*)$/.exec(file) ?? [];
   const name = inPackage ?? (isBelow(inProject) || !isBelow(inEngine) ? inProject : inEngine);
@@ -100,9 +103,11 @@ export function hasWebPlatformOverrides(project: Project): boolean {
 export interface HashedCode {
   /**
    * Identifies the code a game runs, so that a replay can say whether it changed: the sources of a
-   * headless run and any additional sources selected by web overrides.
+   * headless run, additional sources selected by web overrides and the WASM used by either target.
    */
   readonly hash: string;
+  /** Web imports retained by the same discovery build used to identify recordings. */
+  readonly webWasm: Bundle["wasm"];
   /**
    * The files that the hash is of, as `Bundle.read` has them, with `files`. A bundle that gets them runs the code that
    * the hash names, whatever is saved meanwhile.
@@ -141,38 +146,54 @@ export async function hashCode(
   };
   const headless = await bundleCode(project, "headless", source, options);
   const hashed = new Map([...files, ...headless.read]);
-  const inputs = new Set(headless.inputs);
-  // Bind the browser's actual import graph as well. An override can change behavior without changing the Arena layout.
-  if (hasWebPlatformOverrides(project)) {
-    const web = await bundleCode(
-      project,
-      "web-dev",
-      gameEntry(project, "web-dev", { files: {}, regions: {}, subpackages: {} }),
-      { ...options, files: hashed },
-    );
-    for (const file of web.inputs) inputs.add(file);
-    for (const [path, bytes] of web.read) hashed.set(path, bytes);
-  }
-  const generated = [
+  const generated = new Set([
     generatedEntry(project),
     ...[...noContent.keys()].map((name) => generatedModule(project, name)),
-  ];
-  const hashes = await Promise.all(
-    [...inputs]
-      .filter((file) => !generated.includes(file))
-      .map(async (file) => {
-        // Prefer in-memory effective modules (batch modules and cold-start generated modules) over disk so concurrent and cold-start runs never read missing or stale `.takten/*` files.
-        let inMemoryContent: Uint8Array | undefined;
-        for (const [name, text] of effectiveModules) {
-          if (!noContent.has(name) && generatedModule(project, name) === file) {
-            inMemoryContent = new TextEncoder().encode(text);
-            break;
-          }
-        }
-        // What another plugin loads is no part of the code: a WASM file is read when the game asks for it.
-        const content = inMemoryContent ?? hashed.get(file) ?? (await Bun.file(file).bytes());
-        return `${portableName(project, file)} ${Bun.SHA256.hash(content, "hex")}`;
-      }),
+  ]);
+  const modules = new Map<string, string>();
+  for (const [name, text] of effectiveModules) modules.set(generatedModule(project, name), text);
+  const sourceHashes = (inputs: readonly string[], read: Bundle["read"]) =>
+    Promise.all(
+      inputs
+        .filter((file) => !generated.has(file) && !file.endsWith(".wasm"))
+        .map(async (file) => {
+          const content = modules.get(file) ?? read.get(file) ?? (await Bun.file(file).bytes());
+          return `${portableName(project, file)} ${Bun.SHA256.hash(content, "hex")}`;
+        }),
+    );
+  const hashes = await sourceHashes(headless.inputs, hashed);
+  for (const [key, file] of headless.wasm) {
+    hashes.push(`${key} ${Bun.SHA256.hash(headless.read.get(file)!, "hex")}`);
+  }
+  const digest = (entries: string[]) => Bun.SHA256.hash(entries.sort().join(), "hex").slice(0, 16);
+  // Use one renderer-independent Web graph for the dev page, editor, CLI and replay.
+  // A configured render backend can add Three or WebGPU modules to the final page.
+  const web = await bundleCode(
+    project,
+    "web-dev",
+    gameEntry(project, "web-dev", { files: {}, regions: {}, subpackages: {} }),
+    { ...options, files: hashed },
   );
-  return { hash: Bun.SHA256.hash(hashes.sort().join(), "hex").slice(0, 16), files: hashed };
+  const frozen = new Map([...hashed, ...web.read]);
+  // Keep the historical source set for games without platform overrides. Browser runtime
+  // dependencies alone must not invalidate their recordings.
+  const extra: string[] = [];
+  if (hasWebPlatformOverrides(project)) {
+    const known = new Set(headless.inputs);
+    extra.push(
+      ...(await sourceHashes(
+        web.inputs.filter((file) => !known.has(file)),
+        frozen,
+      )),
+    );
+  }
+  // A platform define can remove the entire dynamic import from the headless graph.
+  for (const [key, file] of web.wasm) {
+    const shared = headless.wasm.get(key);
+    if (shared === file) continue;
+    // Distinguish two target-specific binaries with the same published name even if they swap.
+    const name = shared === undefined ? key : `web:${key}`;
+    extra.push(`${name} ${Bun.SHA256.hash(web.read.get(file)!, "hex")}`);
+  }
+  return { hash: digest([...hashes, ...extra]), files: frozen, webWasm: web.wasm };
 }

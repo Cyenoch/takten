@@ -572,6 +572,8 @@ export interface PlatformApi {
    * aborting the in-flight request when the Effect fiber is interrupted. Available on all four targets.
    */
   readonly httpSend: PlatformHttpSend;
+  /** Dedicated local package acquired by loadWasm for this exact logical import, if assigned. */
+  wasmSubpackage?(path: string): string | undefined;
   /**
    * Instantiates a WASM module shipped with the game. Pass a path inside the game package, not a
    * remote URL or bytes: mini games can only instantiate from package files.

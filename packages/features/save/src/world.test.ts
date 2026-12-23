@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { createWorld, type AnyDataComponentDef, type EntityId } from "@takten/ecs";
+import {
+  createWorld,
+  defineRawResource,
+  type AnyDataComponentDef,
+  type EntityId,
+} from "@takten/ecs";
 import { Ai, AiAgent, aiPlugin, defineBrain, perceptionPlugin, Senses } from "@takten/ai";
 import {
   AnimationPlayer,
@@ -427,6 +432,27 @@ test.each(["a new App", "an App in the middle of another game"])(
     expect(trace(second.app, 120)).toEqual(expected);
   },
 );
+
+test("restoreWorld distinguishes rejected raw data from an incompatible layout", () => {
+  const image = defineRawResource("Solver", 8, { resizable: true });
+  const world = createWorld({ maxEntities: 2, resources: [image] });
+  world.resizeRawResource(image, 1)[0] = 13;
+  const damaged = captureWorld(world);
+  world.rawResource(image)[0] = 1;
+  const before = world.snapshot();
+  world.prepareRawRestore(image, (bytes) => {
+    if (bytes[0] === 13) throw new Error("invalid mapping");
+    return { publish() {}, discard() {} };
+  });
+  expect(() => restoreWorld(world, damaged)).toThrow(/save:CORRUPT.*Solver.*invalid mapping/);
+  expect(world.snapshot()).toEqual(before);
+  expect(world.restoreCount).toBe(0);
+  const incompatible = createWorld({
+    maxEntities: 2,
+    resources: [defineRawResource("Solver", 9, { resizable: true })],
+  });
+  expect(() => restoreWorld(incompatible, damaged)).toThrow(/WORLD_LAYOUT/);
+});
 
 test("restoreWorld rejects malformed or truncated varint zero-runs with CORRUPT", () => {
   const first = createGame();

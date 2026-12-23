@@ -33,7 +33,7 @@ export const replayInspectCommand = definePlugin({
             ...snapshotFlags,
             query: Flag.String("query").pipe(
               Flag.withDescription(
-                'JSON operation (open, seek, compare, events, history or verify), e.g. {"op":"seek","step":12}',
+                'JSON operation (open, seek, compare, events, history, physics3d.inspect or verify), e.g. {"op":"seek","step":12}',
               ),
               Flag.withDefault('{"op":"open"}'),
             ),

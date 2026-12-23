@@ -4,7 +4,7 @@ import { Effect } from "effect";
 
 import { looseAssets, toUrl } from "./assets";
 import { assertEngineCurrent } from "./authoring";
-import { bundleCodeEntries, bundleLoose, gameEntry } from "./bundle";
+import { bundleCode, bundleCodeEntries, gameEntry } from "./bundle";
 import { hashCode } from "./codeHash";
 import { withFiles } from "./generatedFiles";
 import { buildDevUiHmrPlan, prepareHotDevEntries, type DevUiHmrPlan } from "./hmrUi";
@@ -12,6 +12,7 @@ import { devRenderer } from "./renderChoice";
 import { resolveBuildServices, type BuildServices } from "./services";
 import { startScreenAssetInputs } from "./startScreen";
 import { buildDevSystemHmrPlan, mergeDevHmrSharedDeps, type DevSystemHmrPlan } from "./systemHmr";
+import { wasmBlobs } from "./wasmImports";
 import { bundleStart, webPage, withUrls } from "./web";
 
 export interface DevBuild {
@@ -52,35 +53,34 @@ export function buildDevPage(
       assets: assetsService,
     } = yield* resolveBuildServices(host);
     const project = yield* projectService.current;
-    const { contentHashFrom, modules: batchModules } = yield* build.generate();
-    const assets = build.files.publish(
-      looseAssets(project, (path) => `assets/${path}`),
-      (path) => `code/${path}`,
-    );
+    const documents = yield* build.generate();
+    const { contentHashFrom, modules: batchModules } = documents;
     const code = yield* Effect.tryPromise({
       try: () => hashCode(project, new Map(), batchModules),
       catch: (cause) => cause,
     });
     const renderer = yield* Effect.tryPromise({
-      try: (signal) => devRenderer(project, assetsService, code.files, batchModules, signal),
+      try: (signal) =>
+        devRenderer(project, assetsService, code.files, batchModules, signal, documents),
       catch: (cause) => cause,
     });
-    const hashes = {
-      contentHash: contentHashFrom(project.config.startScene, scene),
-      codeHash: code.hash,
-    };
+    const assets = build.files.publish(
+      looseAssets(project, (path) => `assets/${path}`),
+      (path) => `code/${path}`,
+    );
+    const contentHash = contentHashFrom(project.config.startScene, scene);
+    const published = withFiles(
+      withUrls(assets),
+      code.webWasm.keys(),
+      (path) => `code/${code.hash}/${toUrl(path)}`,
+    );
+    const entry = gameEntry(project, "web-dev", published, {
+      hashes: { contentHash, codeHash: code.hash },
+      scene,
+    });
+    const bundleOptions = { ...renderer, files: code.files, modules: batchModules };
     const baseBundle = yield* Effect.tryPromise({
-      try: () =>
-        bundleLoose(
-          project,
-          "web-dev",
-          withUrls(assets),
-          { hashes, scene },
-          code.files,
-          (path) => `code/${toUrl(path)}`,
-          batchModules,
-          renderer,
-        ),
+      try: () => bundleCode(project, "web-dev", entry, bundleOptions),
       catch: (cause) => cause,
     });
     const hmr = options.hotUi ? buildDevUiHmrPlan(project, baseBundle, batchModules) : undefined;
@@ -89,42 +89,32 @@ export function buildDevPage(
         ? buildDevSystemHmrPlan(project, baseBundle, hmr, batchModules)
         : undefined;
     const mergedSharedDeps = mergeDevHmrSharedDeps(hmr, systemHmr);
-    let entryFile = baseBundle.entry;
-    let bundleFiles = baseBundle.files;
-    let bundleWasm = baseBundle.wasm;
-    let bundleModules = baseBundle.modules;
-    let bundleWarnings = baseBundle.warnings;
-    let hotInputs: readonly string[] = [];
+    let bundle = baseBundle;
     if (mergedSharedDeps !== undefined) {
-      const locate = (path: string) => `code/${toUrl(path)}`;
-      const published =
-        baseBundle.wasm.size === 0
-          ? withUrls(assets)
-          : withFiles(withUrls(assets), baseBundle.wasm.keys(), locate);
-      const prepared = prepareHotDevEntries(
-        project,
-        gameEntry(project, "web-dev", published, { hashes, scene }),
-        mergedSharedDeps,
-      );
+      const prepared = prepareHotDevEntries(project, entry, mergedSharedDeps);
       const hot = yield* Effect.tryPromise({
         try: () =>
           bundleCodeEntries(project, "web-dev", prepared.entries, {
-            ...renderer,
+            ...bundleOptions,
+            imports: baseBundle.imports,
             ...prepared.options,
-            files: code.files,
-            ...(batchModules !== undefined && { modules: batchModules }),
           }),
         catch: (cause) => cause,
       });
       const mainEntry = hot.entries.get("main");
       if (!mainEntry) throw new Error("[build] hot UI bundle produced no main entry");
-      entryFile = mainEntry;
-      bundleFiles = hot.files;
-      bundleWasm = hot.wasm;
-      bundleModules = hot.modules;
-      bundleWarnings = hot.warnings;
-      hotInputs = hot.inputs;
+      bundle = { ...hot, entry: mainEntry };
     }
+    for (const [key, file] of bundle.wasm) {
+      if (code.webWasm.get(key) !== file) {
+        return yield* Effect.fail(
+          new Error(
+            `[build] Web WASM import changed during publication: ${key} resolved to ${file}`,
+          ),
+        );
+      }
+    }
+    const bundleWasm = wasmBlobs(bundle.wasm, code.files);
     const nameOf = (file: Bun.BuildArtifact) => file.path.replace(/^\.\//, "");
     const start = yield* Effect.tryPromise({
       try: () =>
@@ -134,32 +124,32 @@ export function buildDevPage(
         }),
       catch: (cause) => cause,
     });
-    const modules = [...new Set([...bundleModules, ...start.modules])];
+    const modules = [...new Set([...bundle.modules, ...start.modules])];
     const inputs = [
       ...new Set([
         ...code.files.keys(),
         ...baseBundle.inputs,
-        ...hotInputs,
+        ...bundle.inputs,
         ...start.inputs,
         ...startScreenAssetInputs(project),
       ]),
     ];
     const texts = yield* build.files.contents({ project, target: "dev", modules });
     const html = yield* Effect.tryPromise({
-      try: () => webPage(project, `./code/${nameOf(entryFile)}`, start, head),
+      try: () => webPage(project, `./code/${nameOf(bundle.entry)}`, start, head),
       catch: (cause) => cause,
     });
     yield* Effect.try({ try: () => assertEngineCurrent(project, inputs), catch: (error) => error });
     return {
       html,
       code: new Map([
-        ...bundleFiles.map((file): [string, Blob] => [nameOf(file), file]),
-        ...[...bundleWasm].map(([path, file]): [string, Blob] => [path, Bun.file(file)]),
+        ...bundle.files.map((file): [string, Blob] => [nameOf(file), file]),
+        ...[...bundleWasm].map(([path, blob]): [string, Blob] => [`${code.hash}/${path}`, blob]),
         ...[...texts].map(([path, text]): [string, Blob] => [path, new Blob([text])]),
       ]),
       modules,
       inputs,
-      warnings: bundleWarnings,
+      warnings: bundle.warnings,
       ...(hmr !== undefined && { hmr }),
       ...(systemHmr !== undefined && { systemHmr }),
     };

@@ -204,6 +204,7 @@ export function serveMcpEffect(
             "screenshot",
             "check",
             "audit_render",
+            "physics3d.inspect",
             "replay_open",
             "replay_query",
           ].includes(name);

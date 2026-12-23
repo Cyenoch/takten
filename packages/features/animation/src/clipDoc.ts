@@ -1,6 +1,7 @@
 import type { AnyDataComponentDef, AnyEventDef, EntityId, EventDef } from "@takten/ecs";
 import {
   DocumentError,
+  animationWriteError,
   isObject,
   normalizeField,
   own,
@@ -246,8 +247,10 @@ function trackFieldType(
   }
   const component = components.get(track.component);
   const type = component?.fields.get(track.field);
+  const denied = animationWriteError(component?.labels.get(track.field));
   if (!component) reader.fail(path, `unknown component "${track.component}"`);
   else if (!type) reader.fail(path, `${track.component} has no field "${track.field}"`);
+  else if (denied) reader.fail(path, `${track.component}.${track.field}: ${denied}`);
   else if (type.kind === "entity" || type.kind === "list") {
     reader.fail(path, `${track.component}.${track.field} cannot be animated`);
   } else return type;

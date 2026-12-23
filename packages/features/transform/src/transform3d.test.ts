@@ -7,6 +7,7 @@ import {
   addTransform,
   addTransform3D,
   ChildOf,
+  currentTransform3D,
   GlobalTransform3D,
   PrevTransform3D,
   refreshTransform3D,
@@ -19,6 +20,155 @@ import {
 } from "./index";
 
 const quarter = { qz: Math.SQRT1_2, qw: Math.SQRT1_2 };
+
+test("a deferred transform satisfies spatial requirements and a same-tick reload preserves interpolation", () => {
+  const config = createApp({ maxEntities: 8, defaultPlugins: [transform3D()] });
+  expect(config.has("transform3D")).toBe(true);
+  const app = buildTestApp(
+    config.use({
+      name: "mover",
+      requires: ["transform3D"],
+      build(b) {
+        b.system(
+          "update",
+          "move",
+          ({ world }) =>
+            () =>
+              world.set(root, Transform3D, { x: 10 }),
+        );
+      },
+    }),
+  );
+  const w = app.world;
+  const root = w.spawn(),
+    child = w.spawn();
+  addTransform3D(w, root);
+  w.relate(child, ChildOf, root);
+  addTransform3D(w, child, { x: 1 });
+  app.step();
+  expect(sampleTransform3D(w, child, 0.5).m03).toBe(6);
+  const snapshot = w.snapshot();
+  expect(app.hotSwapPlugin(transform3D()).swapped).toBe(true);
+  const reload = app.hotSwapSystems([
+    {
+      phase: "update",
+      name: "move",
+      factory:
+        ({ world }) =>
+        () =>
+          world.set(root, Transform3D, { x: 30 }),
+    },
+  ]);
+  expect(reload.swapped).toBe(true);
+  expect(w.snapshot()).toEqual(snapshot);
+  expect(sampleTransform3D(w, child, 0.5).m03).toBe(11);
+  app.step();
+  expect(sampleTransform3D(w, child, 0.5).m03).toBe(21);
+});
+
+test("physics reads updated ancestors across a group before the final propagation", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 4 })
+      .use(transform3D())
+      .system("update", "move", ({ world }) => () => {
+        world.set(parent, Transform3D, { x: 8, ...quarter });
+      })
+      .system("physics", "read", ({ world }) => () => {
+        expect(world.get(child, GlobalTransform3D).m03).toBe(2);
+        const before = world.stateHash();
+        const current = currentTransform3D(world, child);
+        expect(current.m03).toBeCloseTo(8, 10);
+        expect(current.m13).toBeCloseTo(2, 10);
+        expect(world.stateHash()).toBe(before);
+      }),
+  );
+  const w = app.world;
+  const parent = w.spawn(),
+    group = w.spawn(),
+    child = w.spawn();
+  w.relate(group, ChildOf, parent);
+  w.relate(child, ChildOf, group);
+  addTransform3D(w, parent);
+  addTransform3D(w, child, { x: 2 });
+  app.step();
+  expect(w.get(child, GlobalTransform3D)).toEqual(currentTransform3D(w, child));
+});
+
+test("a presentation root follows one simulation sample through pause, teleport and same-ID replacement", () => {
+  const app = buildTestApp(
+    createApp({ maxEntities: 8, presentationEntities: 4, stepRate: 4 })
+      .use(transform3D({ storage: "presentation" }))
+      .use(transform3D())
+      .system(
+        "update",
+        "move",
+        ({ world }) =>
+          () =>
+            world.set(body, Transform3D, { x: 10 }),
+      )
+      .presentationFrame(
+        "follow",
+        ({ world, presentation }) =>
+          ({ alpha }) => {
+            if (!world.isAlive(body)) {
+              presentation.destroyImmediate(root);
+              return;
+            }
+            const pose = sampleTransform3D(world, body, alpha);
+            presentation.set(root, Transform3D, { x: pose.m03 });
+          },
+        FRAME_ORDER.views - 2,
+      ),
+  );
+  const w = app.world,
+    v = app.presentation;
+  const empty = w.snapshot();
+  let body = w.spawn(),
+    child = w.spawn();
+  const unrelated = v.spawn();
+  let root = v.spawn(),
+    model = v.spawn();
+  expect(unrelated).toBe(body);
+  w.relate(child, ChildOf, body);
+  v.relate(model, ChildOf, root);
+  addTransform3D(w, body);
+  addTransform3D(w, child, { x: 2 });
+  addTransform3D(v, unrelated, { x: -1 });
+  addTransform3D(v, root);
+  addTransform3D(v, model, { x: 2 });
+  const display = (x: number, dt = 0) => {
+    const { alpha } = app.frame(dt);
+    expect(sampleTransform3D(v, model, alpha).m03).toBe(x);
+    expect(sampleTransform3D(w, child, alpha).m03).toBe(x);
+    expect(sampleTransform3D(v, unrelated, alpha).m03).toBe(-1);
+  };
+  display(7, 0.375);
+  const checkpoint = w.snapshot();
+  app.setExecutionPhase("paused_idle");
+  display(12);
+  w.set(body, Transform3D, { x: 24 });
+  refreshTransform3D(w, body);
+  display(26);
+  w.restore(checkpoint);
+  display(12);
+  w.destroyImmediate(body);
+  app.frame(0);
+  expect(v.isAlive(model)).toBe(false);
+  expect(() => sampleTransform3D(w, child, 0.5)).toThrow(/missing Transform3D/);
+  w.restore(empty);
+  body = w.spawn();
+  child = w.spawn();
+  expect(body).toBe(unrelated);
+  root = v.spawn();
+  model = v.spawn();
+  v.relate(model, ChildOf, root);
+  addTransform3D(v, root);
+  addTransform3D(v, model, { x: 2 });
+  w.relate(child, ChildOf, body);
+  addTransform3D(w, body, { x: 50 });
+  addTransform3D(w, child, { x: 2 });
+  display(52);
+});
 
 test("a scaled parent propagates through a group to an earlier slot and preserves shear", () => {
   const app = buildTestApp(createApp({ maxEntities: 8 }).use(transform3D()));

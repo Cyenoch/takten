@@ -25,6 +25,7 @@
   },
   "devDependencies": {
     "@takten/ecs": "workspace:*",
+    "@takten/physics3d": "workspace:*",
     "@takten/tween": "workspace:*"
   }
 }

@@ -23,6 +23,7 @@ const Mood = defineComponent("Mood", {
 const Badge = defineComponent("Badge", {
   text: shortString(6, "hi"),
   layer: u8(0),
+  speed: f64(0, { authoring: { initialOnly: true } }),
 });
 
 const Paint = defineComponent("Paint", {
@@ -152,6 +153,15 @@ describe("@takten/scene createEntityTimelineAdapter", () => {
       targets: { hero: entity },
     });
 
+    expect(() =>
+      adapter.apply({ kind: "entity", id: "hero", property: "Badge.speed" }, 6, {
+        timeline: "t.json",
+        time: 0,
+        scrub: true,
+        valueType: "number",
+      }),
+    ).toThrow(/initial values cannot be animated/);
+    expect(app.world.get(entity, Badge).speed).toBe(0);
     expect(() =>
       adapter.apply({ kind: "entity", id: "missing", property: "Mood.state" }, "idle", {
         timeline: "t.json",

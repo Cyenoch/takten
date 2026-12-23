@@ -43,6 +43,8 @@ You can also use [the ECS on its own](packages/ecs/README.md#quick-start) with `
 
 ## 3D in Takten
 
+For rigid bodies, characters and collisions, run `bun run takten dev examples/physics3d --no-server`. The [physics plugin](packages/features/physics3d/README.md) runs the same fixed steps with a renderer or in a headless game. The [Rapier backend](packages/backends/physics3d-rapier/README.md) covers rollback costs and mini-game packaging.
+
 [Foxfire](examples/spatial/README.md) follows a fox through a clearing. Tap the glowing stone to move the fox, or press its number. Both inputs record the same command for replay. A second camera draws a live portrait of the [animated fox](examples/spatial/README.md#art).
 
 ![Foxfire after the first catch, with the fox on stone 2 and a gold firefly above stone 3.](docs/images/foxfire.png)
@@ -128,6 +130,7 @@ Open the editor URL and press **Play**. Pause the game and scrub the timeline to
 | [Tether](examples/tether/README.md)             | Swing a weight at another player. Play on one keyboard or over the network with rollback.    |
 | [Mapmaker](examples/mapmaker/README.md)         | Press Space to generate another tilemap from a painted sample.                               |
 | [Foxfire](examples/spatial/README.md)           | Chase fireflies with a 3D fox. Replay the hunt or watch the portrait camera.                 |
+| [Sunshift](examples/physics3d/README.md)        | Push a crate onto a plate, cross the moving lift and fire a flare on the rooftop.            |
 | [Device Check](examples/device-check/README.md) | Test input, audio, and rendering on phones and mini-game hosts.                              |
 
 ## Source ownership
@@ -205,6 +208,8 @@ Each capability belongs to one package. Extend its owner when adding behavior. S
 | Animation clips, state machines, skeletons, IK                                                                                                                                                                 | `@takten/animation`                                               |
 | Lights, shadows, occluders                                                                                                                                                                                     | `@takten/light2d`                                                 |
 | 3D drawables, surfaces, lights, environments and model playback                                                                                                                                                | `@takten/graphics3d`                                              |
+| 3D rigid bodies, joints, controllers, collision events and physical queries                                                                                                                                    | `@takten/physics3d`                                               |
+| Deterministic 3D solver, snapshots and WASM binding                                                                                                                                                            | `@takten/physics3d-rapier`                                        |
 | Materials, render targets, post-processing settings                                                                                                                                                            | `@takten/render`                                                  |
 | Curves as assets, path following                                                                                                                                                                               | `@takten/path`                                                    |
 | Save slots, settings, save migrations                                                                                                                                                                          | `@takten/save`                                                    |

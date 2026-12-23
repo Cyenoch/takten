@@ -63,21 +63,20 @@ export function encodeScalarValue(
   value: JsonValue,
   resolveAsset: ResolveAsset,
 ): ScalarLogicalValue {
-  if (type.kind === "enum" && type.symbols) {
+  if (type.kind === "enum") {
     const name = value as string;
-    if (type.values[name] === undefined) {
+    if (!Object.hasOwn(type.values, name))
       throw new Error(`there is no ${type.names ?? "value"} "${name}"`);
-    }
-    return name;
+    return type.symbols ? name : type.values[name]!;
   }
-  if (type.kind === "enum" || type.kind === "flags") {
-    const names = type.kind === "flags" ? (value as string).split(" ") : [value as string];
+  if (type.kind === "flags") {
+    const names = (value as string).split(" ");
     let stored = 0;
     for (const name of names) {
       if (name === "") continue;
       const index = type.values[name];
       if (index === undefined) throw new Error(`there is no ${type.names ?? "value"} "${name}"`);
-      stored = type.kind === "flags" ? stored | (1 << index) : index;
+      stored |= 1 << index;
     }
     return stored >>> 0;
   }
@@ -236,7 +235,12 @@ function compile<T>(
   const { documents, registry, resolveAsset } = options;
   const resolved = resolveDocument(documents, registry, file);
   const compiled = load(build(resolved, registry), loadOptions(registry, resolveAsset));
-  return { ...compiled, diagnostics: resolved.diagnostics };
+  const { validateSpatialSpawn } = registry;
+  return {
+    ...compiled,
+    diagnostics: resolved.diagnostics,
+    ...(validateSpatialSpawn && { validateSpatialSpawn }),
+  };
 }
 
 /** Throws `DocumentError` if the document has errors; warnings end up in `diagnostics`. */

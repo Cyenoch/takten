@@ -34,11 +34,12 @@ import { scenesInSubpackages } from "./assets";
 import { withFiles } from "./generatedFiles";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import type { RunHashes } from "./runtime/runHashes";
+import type { CompiledDocuments } from "./sceneCompiler";
 import { MINI_GAME_START, miniGameStart } from "./startScreen";
 import { resolveBuildSibling } from "./sibling";
 import { resolveCodeSubpackages } from "./subpackages";
 import { tsxAutoReactivePlugin } from "./tsxAutoReactiveTransform";
-import { wasmImports } from "./wasmImports";
+import { hashWasm, usedWasm, verifyWasm, wasmImports } from "./wasmImports";
 
 export type BundleTarget = Target | "web-dev" | "headless";
 
@@ -71,6 +72,7 @@ registerSubpackageModule(${JSON.stringify(name)}, subpkg);
 /** How the tools start a game, which are the only ones to record and to start elsewhere. */
 export interface LooseRun {
   readonly hashes: RunHashes;
+  readonly geometry3D?: CompiledDocuments["geometry3D"];
   readonly inputScript?: string | undefined;
   readonly replayAuthoring?: string | undefined;
   /** To begin in, see `GameStart`. Undefined: like a player, in that of `takten.json`. */
@@ -164,6 +166,7 @@ export function gameEntry(
     scene,
     inputScript,
     replayAuthoring,
+    geometry3D,
   }: Partial<LooseRun> = {},
 ): string {
   const { imports, wrapScope } = entryPrelude(project, target, assetPaths, scene);
@@ -217,13 +220,14 @@ await runNative(
       return `
 import { headlessPlatform } from "@takten/platform/headless";${imports}
 import { openHeadless } from ${JSON.stringify(HEADLESS)};
+import { headlessGeometryCheck } from ${JSON.stringify(resolveBuildSibling(import.meta.dir, "runtime/physicsGeometry.ts"))};
 ${inputScript === undefined ? "" : `import * as inputModule from ${JSON.stringify(inputScript)};`}
 ${replayAuthoring ?? ""}
 export const { run, syncTest, replay, bakeNavigation } = openHeadless(
   game,
   (readFile) => headlessPlatform({ readFile }),
   (platform${wrapScope}) => withAssetPaths(platform, published${wrapScope}),
-  start,
+  { ...start, validateBuilder: headlessGeometryCheck(${JSON.stringify(problemFile(project, project.entry))}, ${JSON.stringify(geometry3D)}) },
   ${JSON.stringify(hashes)},
   ${inputScript === undefined ? "undefined" : "inputModule"},
   ${JSON.stringify(entrySubpackages(assetPaths))},
@@ -520,6 +524,8 @@ export interface RendererModules {
   readonly webGPU?: boolean;
 }
 
+export type ReleaseInputs = RendererModules & Pick<BundleOptions, "files" | "imports">;
+
 export interface BundleOptions extends RendererModules {
   /** `import.meta.env.BUILD_ID`. */
   readonly buildId?: string;
@@ -560,21 +566,33 @@ export interface BundleOptions extends RendererModules {
   readonly keepRead?: boolean;
 }
 
-/**
- * Reads the files of a bundle that no other plugin loads, and keeps what it read in `read`. Bun asks plugins also for
- * the files that it was given as text, so those are answered from `given`.
- */
-function keepRead(
-  read: Map<string, Uint8Array>,
+// Virtualizing dependencies through Bun.build({ files }) loses package metadata such as
+// sideEffects. Resolve those files normally and serve their frozen bytes in onLoad.
+function virtualFiles(given: Record<string, string | Uint8Array>) {
+  return Object.fromEntries(
+    Object.entries(given).filter(([file]) => !file.includes(`${sep}node_modules${sep}`)),
+  );
+}
+
+/** Keep inputs that no other plugin loads, serving previously captured bytes before reading disk. */
+export function keepRead(
+  read: Map<string, Uint8Array> | undefined,
   given: Readonly<Record<string, string | Uint8Array>>,
 ): Bun.BunPlugin {
   return {
     name: "keep-read",
     setup(build) {
-      build.onLoad({ filter: /./ }, async ({ path, loader }) => {
+      build.onLoad({ filter: /./ }, async ({ path, loader: inferred, with: attributes }) => {
+        // Bun reports the extension's loader separately from an explicit import type.
+        const loader = (attributes?.type ?? inferred) as Bun.Loader;
         const known = given[path];
-        if (known !== undefined) return { contents: known, loader };
+        if (known !== undefined) {
+          if (path.endsWith(".wasm") && typeof known !== "string") verifyWasm(path, known);
+          return { contents: known, loader };
+        }
+        if (!read) return undefined;
         const contents = await Bun.file(path).bytes();
+        if (path.endsWith(".wasm")) verifyWasm(path, contents);
         read.set(path, contents);
         return { contents, loader };
       });
@@ -593,8 +611,8 @@ export interface Bundle {
   /** With `externalEngine`: absolute paths of the engine's source files that the bundle imports from this process. */
   readonly engine: readonly string[];
   /**
-   * With `keepRead`: every file that was read from disk for it, by the path that the bundler has for it, with the
-   * content that it had then. Another bundle that gets them as `files` is of the same code, whatever is saved meanwhile.
+   * Frozen bytes by absolute path for every used WASM binary. With `keepRead`, also includes source files read
+   * from disk. Supply them as `files` to reuse the same inputs in subsequent passes.
    */
   readonly read: ReadonlyMap<string, Uint8Array>;
   /** By the path of a module: the file that the bundler took for each of its imports, by the import as it is written. */
@@ -647,7 +665,6 @@ export async function bundleCodeEntries(
     target === "web-dev" ? "web" : target === "headless" ? "headless" : platformOf(target);
   const release = target !== "web-dev" && target !== "headless";
   const transformMode = target === "web-dev" ? "dev" : release ? "production" : undefined;
-  const wasm = wasmImports();
   const given: Record<string, string | Uint8Array> = {
     ...Object.fromEntries(options.files ?? []),
     ...Object.fromEntries(
@@ -660,7 +677,7 @@ export async function bundleCodeEntries(
   const forbiddenNative: Problem[] = [];
   const result = await Bun.build({
     entrypoints: entrySpecs.map((spec) => spec.path),
-    files: given,
+    files: virtualFiles(given),
     format: "esm",
     jsx: { runtime: "automatic", importSource: "@takten/ui", development: dev },
     naming: { entry: options.entryNaming ?? "[name]-[hash].[ext]", chunk: "chunk-[hash].[ext]" },
@@ -700,7 +717,7 @@ export async function bundleCodeEntries(
         allowServer: target === "headless",
       }),
       platformFiles(dirname(project.entry), platform, options.imports),
-      wasm.plugin,
+      wasmImports(),
       // The same spatial web entry also runs under the desktop WebView's strict CSP.
       ...(platform === "web" && options.graphics3D ? [pixiStaticCode()] : []),
       ...plugins,
@@ -712,7 +729,9 @@ export async function bundleCodeEntries(
         ...(options.keepRead ? { keepRead: read } : {}),
         warnings,
       }),
-      ...(options.keepRead ? [keepRead(read, given)] : []),
+      ...(options.keepRead || options.files?.size
+        ? [keepRead(options.keepRead ? read : undefined, given)]
+        : []),
     ],
     throw: false,
   });
@@ -759,13 +778,21 @@ export async function bundleCodeEntries(
   );
   const files = result.outputs.filter((output) => output.kind !== "sourcemap");
   const { sources: engine, wasm: externalWasm } = engineInputs(resolvedEngine);
-  const wasmFiles = new Map(await wasm.usedBy(files));
+  const retained = new Set(modules.map(normalizeModulePath));
+  const wasmFiles = usedWasm(retained);
   if (externalEngine) {
     // External `@takten/*` packages bypass `wasmImports`, so Bun resolves their `.wasm` imports to real paths.
     for (const file of externalWasm) {
       wasmFiles.set(file, file);
     }
   }
+  await Promise.all(
+    [...wasmFiles.values()].map(async (file) => {
+      const bytes = options.files?.get(file) ?? (await Bun.file(file).bytes());
+      verifyWasm(file, bytes);
+      read.set(file, bytes);
+    }),
+  );
   const metafileInputs = Object.keys(result.metafile.inputs).map((path) =>
     normalizeModulePath(path),
   );
@@ -774,8 +801,8 @@ export async function bundleCodeEntries(
     metafileOutputs: result.metafile.outputs,
     files,
     wasm: wasmFiles,
-    modules: [...new Set(modules.map((path) => normalizeModulePath(path)))],
-    inputs: [...new Set([...metafileInputs, ...engine])],
+    modules: [...retained],
+    inputs: [...new Set([...metafileInputs, ...engine, ...externalWasm])],
     engine,
     read,
     imports: new Map(
@@ -820,12 +847,14 @@ function collectSourceMaps(
 }
 
 export interface ServerBundle {
+  readonly read: Bundle["read"];
   readonly entry: Bun.BuildArtifact;
   readonly files: readonly Bun.BuildArtifact[];
   readonly sourceMaps: ReadonlyMap<string, Bun.BuildArtifact>;
 }
 
 export interface ServerAotCompileOptions {
+  readonly files?: Bundle["read"];
   /** Absolute path of the standalone executable to write. */
   readonly outfile: string;
   readonly buildId?: string;
@@ -952,6 +981,7 @@ export async function compileServerAot(
         allowServer: true,
       }),
       toolsEffect(),
+      ...(options.files ? [keepRead(undefined, Object.fromEntries(options.files))] : []),
     ],
     compile: {
       aot: true,
@@ -1003,7 +1033,6 @@ export async function compileNativeAot(
   const generated = new Map(options.modules);
   const toolModules = new Set(options.toolModules);
   const toolEntries = new Set([resolve(entryPath)]);
-  const wasm = wasmImports();
   const given: Record<string, string | Uint8Array> = {
     ...Object.fromEntries(options.files ?? []),
     ...Object.fromEntries(
@@ -1016,7 +1045,7 @@ export async function compileNativeAot(
   const tsconfig = projectTsconfig(project);
   const result = await Bun.build({
     entrypoints: [entryPath],
-    ...(Object.keys(given).length > 0 ? { files: given } : {}),
+    ...(Object.keys(given).length > 0 ? { files: virtualFiles(given) } : {}),
     ...(tsconfig !== undefined && { tsconfig }),
     target: "bun",
     format: "esm",
@@ -1040,7 +1069,7 @@ export async function compileNativeAot(
         allowServer: false,
       }),
       platformFiles(dirname(project.entry), "native", options.imports),
-      wasm.plugin,
+      wasmImports(),
       toolsEffect(false, { allowPixi: false }),
       tsxAutoReactivePlugin({
         project,
@@ -1050,6 +1079,7 @@ export async function compileNativeAot(
         warnings,
         transpileJsxForAot: true,
       }),
+      ...(options.files?.size ? [keepRead(undefined, given)] : []),
     ],
     compile: {
       aot: true,
@@ -1112,7 +1142,7 @@ export async function bundleServer(
   project: Project,
   target: ServerTarget,
   entryPath: string,
-  options: Pick<BundleOptions, "buildId" | "modules" | "sourceMaps"> & {
+  options: Pick<BundleOptions, "buildId" | "modules" | "sourceMaps" | "files"> & {
     readonly provideDocuments?: () => Promise<void>;
   } = {},
 ): Promise<ServerBundle> {
@@ -1126,6 +1156,7 @@ export async function bundleServer(
   const files: Record<string, string | Uint8Array> = Object.fromEntries(
     [...generated].map(([name, text]) => [generatedModule(project, name), text]),
   );
+  const read = new Map(options.files);
   const result = await Bun.build({
     entrypoints: [entryPath],
     ...(Object.keys(files).length > 0 ? { files } : {}),
@@ -1145,6 +1176,7 @@ export async function bundleServer(
         allowServer: true,
       }),
       toolsEffect(),
+      keepRead(read, { ...Object.fromEntries(read), ...files }),
     ],
     throw: false,
   });
@@ -1162,6 +1194,7 @@ export async function bundleServer(
       return bundleServer(project, target, entryPath, {
         buildId,
         sourceMaps,
+        files: read,
         ...(options.modules && { modules: options.modules }),
       });
     }
@@ -1171,6 +1204,7 @@ export async function bundleServer(
     throw new Error(`[build] Bun.build produced no entry output for ${target} (${entryPath})`);
   return {
     entry,
+    read,
     files: result.outputs.filter((output) => output.kind !== "sourcemap"),
     sourceMaps: collectSourceMaps(result.outputs),
   };
@@ -1202,28 +1236,27 @@ export async function bundleCode(
 }
 
 /**
- * Bundles the game for the tools, with its WASM files at `locate(path)`. The entry has to know those, so code that
- * uses any is bundled a second time.
- * `files`: those that `run.hashes.codeHash` is of, see `hashCode`.
+ * The entry needs the paths of the modules it actually uses. Freeze inputs beyond the game hash
+ * (including replay authoring and input scripts) before publishing those paths in the second pass.
  */
 export async function bundleLoose(
   project: Project,
   target: "web-dev" | "headless",
   assets: PublishedAssets,
-  run: LooseRun,
-  files: ReadonlyMap<string, Uint8Array>,
   locate: (path: string) => string,
-  modules?: ReadonlyMap<string, string>,
-  renderer?: RendererModules,
+  entry: (published: PublishedAssets) => string,
+  options: BundleOptions,
 ): Promise<Bundle> {
-  const bundle = (published: PublishedAssets) =>
-    bundleCode(project, target, gameEntry(project, target, published, run), {
-      ...renderer,
-      files,
-      ...(modules !== undefined && { modules }),
-    });
-  const first = await bundle(assets);
-  return first.wasm.size === 0 ? first : bundle(withFiles(assets, first.wasm.keys(), locate));
+  const first = await bundleCode(project, target, entry(assets), { ...options, keepRead: true });
+  if (first.wasm.size === 0) return first;
+  const published = withFiles(assets, first.wasm.keys(), locate);
+  const files = new Map([...(options.files ?? []), ...first.read]);
+  const bundle = await bundleCode(project, target, entry(published), {
+    ...options,
+    files,
+    imports: first.imports,
+  });
+  return { ...bundle, read: first.read };
 }
 
 /** Looks like an id, so that code which compares `BUILD_ID` with "" or "dev" is in the hash as well. */
@@ -1238,10 +1271,12 @@ export async function buildIdOf(
   project: Project,
   target: Target,
   sources: readonly string[],
-  renderer: RendererModules,
+  renderer: ReleaseInputs,
   modules?: ReadonlyMap<string, string>,
+  workerId?: string,
 ): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256").update(target);
+  if (workerId) hasher.update(workerId);
   for (const source of sources) {
     const options = {
       buildId: NO_BUILD_ID,
@@ -1249,8 +1284,8 @@ export async function buildIdOf(
       ...renderer,
       ...(modules !== undefined && { modules }),
     };
-    const { entry } = await bundleCode(project, target, source, options);
-    hasher.update(await entry.arrayBuffer());
+    const { entry, wasm, read } = await bundleCode(project, target, source, options);
+    hashWasm(hasher.update(await entry.arrayBuffer()), wasm, read);
   }
   return hasher.digest("hex").slice(0, 16);
 }

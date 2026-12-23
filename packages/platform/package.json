@@ -6,6 +6,10 @@
   "type": "module",
   "description": "What the engine needs from its host: canvas, display clock, viewport, storage, lifecycle, raw input events and file loading. Targets: web, headless, wechat, douyin.",
   "exports": {
+    "./wasmTextDecoder": {
+      "types": "./src/wasmTextDecoder.ts",
+      "default": "./src/wasmTextDecoder.ts"
+    },
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"

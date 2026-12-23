@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { miniGameConfig, problemFile, type MiniGameTarget, type Project } from "@takten/tools-host";
 
 import { scanAssets } from "./assets";
-import { resolveCodeSubpackages } from "./subpackages";
+import { localSubpackages, resolveCodeSubpackages } from "./subpackages";
 
 export interface OutputFile {
   readonly path: string;
@@ -73,14 +73,11 @@ const LIMITS: Readonly<Record<MiniGameTarget, Sizes & { readonly source: string 
   },
 };
 
-function limitsOf(project: Project, target: MiniGameTarget, hasCodeSubpackages: boolean): Sizes {
+function limitsOf(project: Project, target: MiniGameTarget, hasLocalPackages: boolean): Sizes {
   const { limits } = miniGameConfig(project, target);
   const total = limits.total ?? LIMITS[target].total;
   // Douyin limits the main package only for games that have others.
-  const alone =
-    target === "douyin" &&
-    !hasCodeSubpackages &&
-    Object.values(project.config.subpackages).every((subpackage) => subpackage.remote);
+  const alone = target === "douyin" && !hasLocalPackages;
   return { main: limits.main ?? (alone ? total : LIMITS[target].main), total };
 }
 
@@ -102,20 +99,8 @@ export function packageSizes(
 ): PackageSize[] {
   const { budgets } = miniGameConfig(project, target);
   const subCfg = resolveCodeSubpackages(project);
-  const limits = limitsOf(project, target, Object.keys(subCfg.entries).length > 0);
-  const localNames = [
-    ...new Set([
-      ...Object.entries(project.config.subpackages)
-        .filter(([, cfg]) => !cfg.remote)
-        .map(([name]) => name),
-      ...Object.keys(subCfg.entries),
-      ...files.flatMap((file) => {
-        const name = subpackageOf(file);
-        return name === null ? [] : [name];
-      }),
-    ]),
-  ].sort();
-
+  const localNames = localSubpackages(project, target, subCfg).sort();
+  const limits = limitsOf(project, target, localNames.length > 0);
   const mainFiles = mainPackage(files);
   const subSizes: PackageSize[] = localNames.map((name) => {
     const ownFiles = files.filter((file) => subpackageOf(file) === name);

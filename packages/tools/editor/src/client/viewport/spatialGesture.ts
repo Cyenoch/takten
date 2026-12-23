@@ -1,11 +1,13 @@
 import type { EntityId } from "@takten/ecs";
-import { affine3D, type Pose3D } from "@takten/math";
+import { affine3D } from "@takten/math";
 import type { View3D } from "@takten/render";
+import { Collider3D, Joint3D } from "@takten/physics3d";
 import { addTransform3D, GlobalTransform3D, Transform3D } from "@takten/transform";
 import { Object3D, Quaternion } from "three";
 import type { TransformControls } from "three/addons/controls/TransformControls.js";
 
 import type { EditView } from "./editView";
+import { bindPhysics, physicsHandle } from "./physicsGesture";
 import { placeProxy, poseFromProxy, rotationOf, snapProxy } from "./spatialTransform";
 
 function parentSpace(view: EditView, id: string) {
@@ -34,17 +36,21 @@ function bind(
   control: TransformControls,
   proxy: Object3D,
 ) {
-  const local = view.app.world.get(entity, Transform3D);
-  const { matrix, rotation } = parentSpace(view, id);
-  return placeProxy(proxy, local, matrix, control.space, rotation);
-}
-
-function changedFields(before: Pose3D, after: Pose3D) {
-  const fields: Partial<Pose3D> = {};
-  for (const field of Object.keys(before) as (keyof Pose3D)[]) {
-    if (Math.abs(before[field] - after[field]) > 1e-10) fields[field] = after[field];
+  const { world } = view.app;
+  const settings = view.spatial!.settings.state;
+  const handle =
+    view.editor.registry.get(Collider3D.name) &&
+    physicsHandle(world, entity, control.mode, settings.anchor, settings.editShape);
+  if (handle === null) return;
+  if (handle) {
+    if (control.mode === "scale") control.setSpace("local");
+    return bindPhysics(proxy, handle, control.mode, control.space);
   }
-  return fields;
+  if (!world.has(entity, Transform3D)) return;
+  const local = world.get(entity, Transform3D);
+  const { matrix, rotation } = parentSpace(view, id);
+  const start = placeProxy(proxy, local, matrix, control.space, rotation);
+  return { start, def: Transform3D, update: () => poseFromProxy(start, proxy, control.mode) };
 }
 
 /** Temporary pose in the edit World. Only release can write to the session. */
@@ -61,7 +67,23 @@ function begin(
   const { tool } = editor.viewport.state;
   const { documents, status } = editor.connection.state;
   const pose = editor.activePose;
-  const start = bind(view, id, entity, control, proxy);
+  const bound = bind(view, id, entity, control, proxy);
+  if (!bound) return;
+  const { def, start } = bound;
+  const before = new Map(
+    Object.entries(
+      def === Collider3D
+        ? world.get(entity, Collider3D)
+        : def === Joint3D
+          ? world.get(entity, Joint3D)
+          : start.local,
+    ),
+  );
+  const apply = (fields: Record<string, number>) => {
+    if (def === Collider3D) world.set(entity, Collider3D, fields);
+    else if (def === Joint3D) world.set(entity, Joint3D, fields);
+    else addTransform3D(world, entity, fields);
+  };
   const valid = () =>
     editor.view.state.current === view &&
     editor.ui.state.file === file &&
@@ -80,33 +102,41 @@ function begin(
       return undefined;
     },
   );
-  let preview: Pose3D | undefined;
+  let preview: Record<string, number> | undefined;
+  const original: Record<string, number> = {};
   function restore() {
-    if (preview && view.entity(id) === entity && world.isAlive(entity))
-      addTransform3D(world, entity, start.local);
+    if (preview && view.entity(id) === entity && world.isAlive(entity)) apply(original);
   }
   return {
     valid,
     restore,
     update(camera: View3D, snap: boolean, radius: number) {
       if (snap) snapProxy(camera, start, proxy, control.mode, control.axis ?? "", radius);
-      const next = poseFromProxy(start, proxy, control.mode);
-      for (const field of Object.keys(changedFields(start.local, next))) {
-        const lock = editor.lockOf(id, Transform3D.name, field);
+      const next: Record<string, number> = {};
+      for (const [field, value] of Object.entries(bound.update(control.axis ?? ""))) {
+        if (typeof value !== "number") continue;
+        next[field] = value;
+        const previous = before.get(field);
+        if (typeof previous !== "number") throw new Error(`Invalid ${def.name}.${field}`);
+        original[field] = previous;
+        if (Math.abs(previous - value) <= 1e-10) continue;
+        const lock = editor.lockOf(id, def.name, field);
         if (lock) throw new Error(lock);
       }
-      addTransform3D(world, entity, next);
+      apply(next);
       preview = next;
     },
     async commit() {
       restore();
       if (!preview || file === null) return;
-      const fields = changedFields(start.local, preview);
+      const fields = Object.fromEntries(
+        Object.entries(preview).filter(([k, v]) => Math.abs(original[k]! - v) > 1e-10),
+      );
       if (!Object.keys(fields).length) return;
       const expected = await revision;
       if (!expected || !valid()) return;
       const commands = [
-        { name: "component.set", input: { file, entity: id, component: "Transform3D", fields } },
+        { name: "component.set", input: { file, entity: id, component: def.name, fields } },
       ];
       await editor.sendAll("component.set", pose?.rewrite(commands) ?? commands, expected);
     },
@@ -139,14 +169,16 @@ export class SpatialGesture {
       !id ||
       entity === undefined ||
       !view.shapes.isEligible(id) ||
-      !view.app.world.has(entity, Transform3D) ||
       (mode !== "translate" && mode !== "rotate" && mode !== "scale")
     ) {
       if (control.object) control.detach();
       return;
     }
     control.setMode(mode);
-    bind(view, id, entity, control, this.proxy);
+    if (!bind(view, id, entity, control, this.proxy)) {
+      if (control.object) control.detach();
+      return;
+    }
     if (control.object !== this.proxy) control.attach(this.proxy);
   }
 
@@ -168,7 +200,7 @@ export class SpatialGesture {
       this.cancel();
       this.view.editor.report(
         new Error(
-          `${this.id} Transform3D: ${error instanceof Error ? error.message : String(error)}`,
+          `${this.id} spatial edit: ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         ),
       );

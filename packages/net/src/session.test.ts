@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { defineEvent, defineRawResource, Read } from "@takten/ecs";
+import { defineEvent, defineRawResource, defineRuntimeResource, Read } from "@takten/ecs";
 import { assetsPlugin, Assets } from "@takten/assets";
 import { audioPlugin, emitSound } from "@takten/audio";
 import { silentAudio } from "@takten/audio-silent";
@@ -76,6 +76,57 @@ test("an invalid host configuration leaves the app playable and allows another h
 });
 
 describe("rollback", () => {
+  test("joining rejects an invalid candidate before replacement and closes on failed recovery", () => {
+    const image = defineRawResource("Image", 16, { resizable: true });
+    for (const failure of ["prepare", "observer", "recovery"]) {
+      const party = new Party();
+      const hooks = defineRuntimeResource("Cache", {
+        create: () => ({}),
+        onRestore: (_, world) => {
+          if (failure === "recovery" || (failure === "observer" && world.tick > 0)) {
+            throw new Error(`cache failed at ${world.tick}`);
+          }
+        },
+      });
+      const plugins: Plugin[] = [
+        {
+          name: "state",
+          build(b) {
+            b.resource(image, hooks);
+          },
+        },
+      ];
+      const host = party.host({ plugins });
+      party.run(0.5);
+      const { app, session } = party.join({ plugins });
+      const { world } = app;
+      world.prepareRawRestore(image, () => {
+        if (failure === "prepare") throw new Error("invalid image");
+        return { publish() {}, discard() {} };
+      });
+      const before = world.snapshot();
+      const events: SessionEvent[] = [];
+      session.onEvent((event) => events.push(event));
+      for (let i = 0; i < 120 && session.status === "joining"; i++) {
+        host.app.frame(1 / 60);
+        party.network.advance(17);
+      }
+      if (failure === "recovery") {
+        expect(session.status).toBe("closed");
+        expect(events.at(-1)).toMatchObject({
+          type: "close",
+          reason: expect.stringContaining("recovery"),
+        });
+        expect(() => app.step()).toThrow(/terminated/);
+      } else {
+        expect(session.status).toBe("lost");
+        expect(world.restoreCount).toBe(failure === "prepare" ? 0 : 2);
+        expect(world.snapshot()).toEqual(before);
+        expect(world.restoreStatus).toBe("ready");
+      }
+    }
+  });
+
   test("four players on a bad network compute the same game", () => {
     const party = new Party(BAD);
     const host = party.host();

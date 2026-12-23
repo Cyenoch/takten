@@ -37,7 +37,7 @@ import { siblingSource, type PublishedAssets } from "./runtime/assetPaths";
 import { compressedPath } from "./runtime/compressedTextures";
 import { contentHash, remoteName } from "./runtime/remoteFiles";
 import { SCENE_DATA, sceneDataPath, type ScenesInSubpackages } from "./runtime/sceneData";
-import { resolveCodeSubpackages } from "./subpackages";
+import { assignedWasm, resolveCodeSubpackages } from "./subpackages";
 import { isManagedShaderFile } from "./shaders";
 import { TABLE_DATA, tableDataPath, tablesInSubpackages } from "./tables";
 
@@ -144,8 +144,8 @@ export interface PublishOptions extends Pick<AssetContext, "scenes" | "i18n"> {
   readonly graphics3D?: boolean;
   /** Immutable compiled payload snapshot for this build batch (overrides shared `this.compiled`). */
   readonly compiled?: ReadonlyMap<string, string>;
-  /** Files of packages, by the path the code uses. They go into the main package like assets. */
-  readonly wasm?: ReadonlyMap<string, string>;
+  /** Frozen imported binaries by logical key. */
+  readonly wasm?: ReadonlyMap<string, Blob>;
   /** Cancels in-flight asset writes when the owning build is interrupted. */
   readonly signal?: AbortSignal | undefined;
 }
@@ -643,8 +643,10 @@ function createAssetsService(): AssetsServiceShape {
         }
       }
 
+      const subConfig = resolveCodeSubpackages(project);
+      const owners = isMiniGameTarget(target) ? assignedWasm(subConfig, target, wasm) : undefined;
       for (const [path, file] of wasm) {
-        pending.push({ path, name: path, content: Bun.file(file), subpackage: null });
+        pending.push({ path, name: path, content: file, subpackage: owners?.get(path) ?? null });
       }
 
       /** `origin` is the asset it was made from. */
@@ -754,7 +756,7 @@ function createAssetsService(): AssetsServiceShape {
           true,
         );
       }
-      const codeSubpackages = Object.keys(resolveCodeSubpackages(project).entries);
+      const codeSubpackages = Object.keys(subConfig.entries);
       const opaqueBounds =
         Object.keys(opaqueBoundsEntries).length > 0
           ? createOpaqueBoundsManifest(opaqueBoundsEntries)
@@ -764,6 +766,7 @@ function createAssetsService(): AssetsServiceShape {
           files,
           regions,
           subpackages,
+          ...(owners && owners.size > 0 && { packagedWasm: [...owners.keys()].sort() }),
           ...(codeSubpackages.length > 0 && { codeSubpackages }),
           ...(compressed.length > 0 && { compressed }),
           ...(remote.length > 0 && { remote: remoteFiles(project, remote) }),

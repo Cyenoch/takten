@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
+import { brotliDecompressSync } from "node:zlib";
 import { createHostEffect } from "@takten/tools-host";
 import { Effect } from "effect";
 
@@ -16,14 +17,20 @@ beforeAll(async () => {
 });
 afterAll(() => rm(temp, { recursive: true, force: true }));
 
-const main = (mode: string) => `import { Assets, assetsPlugin } from "@takten/assets";
+const solverKey = "wasm/rapier_wasm3d_bg.wasm";
+const main = (
+  mode: string,
+  solver: boolean,
+) => `import { Assets, assetsPlugin } from "@takten/assets";
 import { Camera2D, cameraPlugin } from "@takten/camera";
 import { createApp } from "@takten/core";
 import { Platform } from "@takten/platform";
 import { headlessRender } from "@takten/render";
 import { pixiRender } from "@takten/render-pixi";
 import { Sprite, spritePlugin } from "@takten/sprite";
-import { addTransform, transformPlugin } from "@takten/transform";
+import { addTransform, addTransform3D, transformPlugin } from "@takten/transform";
+import { physics3dPlugin, Physics3D, RigidBody3D, Collider3D } from "@takten/physics3d";
+import { rapierPhysics3d } from "@takten/physics3d-rapier";
 import { Effect } from "effect";
 ${
   mode === "transform-only"
@@ -43,8 +50,7 @@ export const scenes = [defineScene({
 ${
   mode === "spatial"
     ? `import { graphics3D, Primitive3D } from "@takten/graphics3d";
-import { Camera3D } from "@takten/camera";
-import { addTransform3D } from "@takten/transform";`
+import { Camera3D } from "@takten/camera";`
     : ""
 }
 
@@ -58,6 +64,21 @@ const spawn = (app) => {
   const box = world.spawn();
   addTransform3D(world, box);
   world.add(box, Primitive3D, {});`
+      : ""
+  }
+  ${
+    solver
+      ? `
+  const ground = world.spawn();
+  addTransform3D(world, ground, {y: -0.5});
+  world.add(ground, RigidBody3D, {type: "fixed"});
+  world.add(ground, Collider3D, {});
+  const falling = ${mode === "spatial" ? "box" : "world.spawn()"};
+  ${mode === "spatial" ? "" : "addTransform3D(world, falling);"}
+  world.add(falling, RigidBody3D, {type: "dynamic"});
+  world.add(falling, Collider3D, {});
+  app.step();
+  if (!app.get(Physics3D).pairs().length) throw new Error("missing first contact");`
       : ""
   }
   const camera = world.spawn();
@@ -78,6 +99,7 @@ export const configure = (options) =>
       .use(cameraPlugin)
       ${mode === "transform-only" ? ".use(transform3D())" : ""}
       ${mode === "spatial" ? ".use(graphics3D())" : ""}
+      ${solver ? ".use(physics3dPlugin({ backend: rapierPhysics3d() }))" : ""}
       .use(platform.name === "headless" ? headlessRender({ platform }) : pixiRender())
       .startup((app) => {
         const handle = platform.clock.requestFrame(() => { throw new Error("cancelled frame ran"); });
@@ -152,7 +174,19 @@ function fakeGl(gpu: Gpu, onScreen: () => void) {
  * Runs `game.js` with the globals that the hosts document and nothing else of a browser.
  * Drive display frames independently of the game's timers and image loads.
  */
-async function play(code: string, name: "wx" | "tt") {
+async function play(code: string, name: "wx" | "tt", dir: string) {
+  const loaded: string[] = [];
+  const wasm = {
+    async instantiate(path: string, imports: WebAssembly.Imports) {
+      loaded.push(path);
+      const file = await Bun.file(join(dir, path)).bytes();
+      const bytes = path.endsWith(".br") ? new Uint8Array(brotliDecompressSync(file)) : file;
+      expect(Bun.SHA256.hash(bytes, "hex")).toBe(
+        "4e9890fd2df60072f9db06a33e4030221249c1b3687b722b2388c21f09e97551",
+      );
+      return WebAssembly.instantiate(bytes, imports);
+    },
+  };
   let handle = 0;
   let draws = 0;
   let failure: Error | undefined;
@@ -202,6 +236,10 @@ async function play(code: string, name: "wx" | "tt") {
     getAppBaseInfo: () => ({ language: "zh_CN" }),
     createCanvas,
     createImage: () => new HostImage(),
+    loadSubpackage({ name, success }: { name: string; success(): void }) {
+      loaded.push(name);
+      success();
+    },
     showModal: ({ content }: { content: string }) => {
       failure = new Error(content);
     },
@@ -211,6 +249,7 @@ async function play(code: string, name: "wx" | "tt") {
   const globals = createContext(
     {
       [name]: host,
+      [name === "wx" ? "WXWebAssembly" : "TTWebAssembly"]: wasm,
       console: quiet,
       setTimeout,
       clearTimeout,
@@ -229,34 +268,48 @@ async function play(code: string, name: "wx" | "tt") {
     await Bun.sleep(1);
     advance();
   }
-  return { gpu, advance, draws: () => draws };
+  return { gpu, advance, draws: () => draws, loaded };
 }
 
 test.each([
-  ["2D", false],
-  ["transform-only", false],
-  ["spatial", false],
-  ["spatial", true],
+  ["2D", false, false],
+  ["transform-only", false, false],
+  ["spatial", false, false],
+  ["spatial", true, false],
+  ["2D", false, true],
+  ["spatial", true, true],
 ] as const)(
-  "a %s mini game draws without browser globals (code splitting: %s)",
-  async (mode, split) => {
+  "a %s mini game draws without browser globals (code splitting: %s, physics3D: %s)",
+  async (mode, split, solver) => {
     const spatial = mode === "spatial";
     const transformOnly = mode === "transform-only";
-    const projectName = split ? mode + "-split" : mode;
+    const projectName = mode + (split ? "-split" : "") + (solver ? "-solver" : "");
     const root = join(temp, projectName);
     const files = {
       "takten.json": JSON.stringify({
         name: "game",
-        plugins: split
-          ? [{ use: "@takten/build/subpackages", config: { entries: { extra: "src/extra.ts" } } }]
-          : [],
+        plugins:
+          split || solver
+            ? [
+                {
+                  use: "@takten/build/subpackages",
+                  config: {
+                    ...(split && { entries: { extra: "src/extra.ts" } }),
+                    ...(solver && {
+                      wasm: { wechat: { physics: [solverKey] }, douyin: { physics: [solverKey] } },
+                    }),
+                  },
+                },
+              ]
+            : [],
         ...(transformOnly && { startScene: { id: "main" } }),
       }),
-      "src/main.ts": main(mode),
+      "src/main.ts": main(mode, solver),
       ...(split && { "src/extra.ts": "export const score = 5;" }),
       "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
 import { authoring } from "@takten/transform/authoring";
-export const registry = new ComponentRegistry().use(authoring);
+${solver ? 'import { authoring as physics } from "@takten/physics3d/authoring";' : ""}
+export const registry = new ComponentRegistry({ names: { physics3d: ["world"] } }).use(authoring${solver ? ", physics" : ""});
 `,
       "scenes/main.scene": JSON.stringify({
         entities: transformOnly ? { box: { Transform3D: { x: 8 } } } : {},
@@ -280,6 +333,8 @@ export const registry = new ComponentRegistry().use(authoring);
               join(temp, projectName + "-" + target),
             );
             expect(problems).toEqual([]);
+            expect(modules.some((path) => path.endsWith("/rapier_wasm3d_bg.js"))).toBe(solver);
+            expect(modules.some((path) => path.endsWith("/rapier_wasm3d_bg.wasm"))).toBe(solver);
             expect(
               modules.filter((path) => path.endsWith("/three/build/three.core.js")),
             ).toHaveLength(spatial ? 1 : 0);
@@ -298,7 +353,9 @@ export const registry = new ComponentRegistry().use(authoring);
                     ).toThrow(`${target} graphics3D requires ${missing}`);
                   }
                 }
-                const { gpu, advance, draws } = await play(script, name);
+                const { gpu, advance, draws, loaded } = await play(script, name, dir);
+                const file = "subpackages/physics/" + solverKey + (name === "tt" ? ".br" : "");
+                expect(loaded).toEqual(solver ? ["physics", file] : []);
                 const hasEgg = () =>
                   gpu.images.some((image) => image?.constructor.name === "HostImage");
                 expect(hasEgg()).toBe(true);

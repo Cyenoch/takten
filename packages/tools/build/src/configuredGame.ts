@@ -1,6 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { checkPhysicsGeometry } from "./runtime/physicsGeometry";
 import {
   atExit,
   enginePackages,
@@ -13,9 +14,11 @@ import {
 } from "@takten/tools-host";
 import { Option, Schema } from "effect";
 
+import { loadAuthoring } from "./authoring";
 import { bundleCode, MINI_GAME_GLOBALS, NO_BUILD_ID, type Bundle } from "./bundle";
 import type { Failure, FromRunner, Seen, ToRunner } from "./configureRunner";
 import type { ReadFile } from "./runtime/headless";
+import type { CompiledDocuments } from "./sceneCompiler";
 import { resolveBuildSibling } from "./sibling";
 
 /** In the project's code. `file` as in a problem. Without a line it is the entry, because nothing tells more. */
@@ -29,6 +32,7 @@ export const formatPlace = ({ file, line }: CodePlace): string =>
 
 /** What the game did while it was loaded for a target and its `configure` was called, which builds nothing. */
 export interface ConfiguredGame {
+  readonly geometry3D?: Seen["geometry3D"];
   readonly transform3D?: true;
   readonly graphics3D?: true;
   /** Read from the same target-specific module that provided configure. */
@@ -158,6 +162,12 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
     type: Schema.Literal("result"),
     seen: Schema.Struct({
       transform3D: Schema.optionalKey(Schema.Literal(true)),
+      geometry3D: Schema.optionalKey(
+        Schema.Struct({
+          fingerprint: Schema.String,
+          names: Schema.Array(Schema.String),
+        }),
+      ),
       graphics3D: Schema.optionalKey(Schema.Boolean),
       entry: Schema.optionalKey(
         Schema.Struct({
@@ -283,13 +293,17 @@ export async function configureGame(
   readerOf: (bundle: Bundle) => ReadFile,
   modules?: ReadonlyMap<string, string>,
   signal?: AbortSignal,
-  layouts: readonly string[] | null = null,
+  documents: Pick<CompiledDocuments, "data" | "geometry3D"> | null = null,
   devFiles?: ReadonlyMap<string, Uint8Array>,
 ): Promise<ConfiguredGame> {
   signal?.throwIfAborted();
   const platform = platformOf(target);
   const defaults = resolveBuildSibling(import.meta.dir, "runtime/runtimeDefaults.ts");
   const tableData = project.config.tables === undefined ? "undefined" : "{}";
+  const layouts =
+    documents && !devFiles
+      ? Object.keys(documents.data).filter((file) => file.endsWith(".scene"))
+      : null;
   const source = `${isMiniGameTarget(platform) ? MINI_GAME_GLOBALS : ""}
 import { seen } from "@project/${SEEN_MODULE}";
 import { runtimeDefaults } from ${JSON.stringify(defaults)};
@@ -330,6 +344,15 @@ export { game, seen };`;
   // The static client of a Cloudflare deployment sees the same Platform as a web release.
   const { seen, failure } = await run(file, platform, readerOf(bundle), signal);
   signal?.throwIfAborted();
+  if (seen.geometry3D && !failure && (documents || devFiles)) {
+    const authored = documents ?? (await loadAuthoring(project, modules)).registry;
+    checkPhysicsGeometry(
+      target,
+      problemFile(project, project.entry),
+      authored.geometry3D,
+      seen.geometry3D,
+    );
+  }
   if (seen.graphics3D === false) {
     throw new Error(
       `[build] ${problemFile(project, project.entry)} selects graphics3D() for ${target}, but the selected Render provider cannot draw 3D`,
@@ -350,6 +373,7 @@ export { game, seen };`;
       ({ file: at }) => !isAbsolute(at) && !/(?:^|\/)(?:node_modules|\.takten)\//.test(at),
     );
   return {
+    ...(seen.geometry3D && { geometry3D: seen.geometry3D }),
     ...(seen.transform3D && { transform3D: true }),
     ...(seen.graphics3D && { graphics3D: true }),
     ...(seen.entry && { entry: seen.entry }),

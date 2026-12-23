@@ -115,6 +115,32 @@ To measure a surface in a displayed 3D view, pass `--step 30 --pick-x 110 --pick
 
 `screenshot --json` includes the displayed step, hash and cameras for each script checkpoint and final image. Each camera identifies its World, viewport, layer mask and optional texture target. A lost device or incomplete model can make the requested frame unavailable.
 
+### Inspecting 3D physics
+
+Use `takten query physics3d.inspect [dir]` or MCP `physics3d.inspect`. The default `shapes` query reads the selected document. Each collider includes its resolved prefab ID, nearest body, world pose, shape, geometry name and layer bits. A joint includes both resolved body IDs, local settings and world anchors. Check `diagnostics` for invalid overrides. Use `--scene` to select a file and `--expected-revision` to pin the project. Planar overlaps use `physics.overlaps`.
+
+```sh
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/physics3d --limit 5 --json
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/physics3d --step 30 --query '{"kind":"ray","origin":{"x":-6.6,"y":5,"z":0.3},"direction":{"x":0,"y":-1,"z":0},"distance":10,"filter":{"layers":1,"sensors":false}}' --json
+bun packages/tools/cli/src/main.ts run examples/physics3d --steps 60 --record harbor.replay
+bun packages/tools/cli/src/main.ts query physics3d.inspect examples/physics3d --recording harbor.replay --step 60 --query '{"kind":"stats"}' --json
+```
+
+Pass the same JSON object as MCP `query`. For example, call `physics3d.inspect` with `{"step":30,"query":{"kind":"pairs"}}` to start an isolated simulation. Supply `{"run":"run-1","query":{"kind":"pairs"}}` with the handle from `run_start` to read the current commit. An optional `step` on that handle must match its current boundary. For a recording, pass `recording` and `step`. MCP paths are project-relative. For an existing `replay_open` handle, send `{"op":"physics3d.inspect","step":30,"query":{"kind":"stats"}}` as the `replay_query` operation.
+
+| Query kind | Result                                                                                                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shapes`   | Committed collider poses, sleeping flags and joint anchors in a running or recorded game                                                                                  |
+| `ray`      | Hits from `origin` along `direction` for `distance` metres                                                                                                                |
+| `sweep`    | Hits along the same direction and distance, starting with a `shape` at `pose`                                                                                             |
+| `overlap`  | Colliders touching a `shape` at `pose`                                                                                                                                    |
+| `pairs`    | Active contacts and sensor pairs                                                                                                                                          |
+| `stats`    | Body, collider, joint, awake and active pair counts, physics `imageBytes`, reserved `capacity`, `wasmBytes`, complete `worldBytes` and `solverMs` (null when unavailable) |
+
+For example, use `{"kind":"overlap","shape":{"shape":"sphere","radius":0.5},"pose":{"x":0,"y":1,"z":0}}`. Boxes use half-extents `hx`, `hy`, `hz`. Capsules and cylinders take `radius` and `halfHeight`. Pose rotation defaults to the identity quaternion. Ray, sweep and overlap accept `filter` with 16-bit `layers` and `mask`, `sensors` (default false) and `exclude` (one lifetime or an array).
+
+Read `source`, `snapshot` and `revision` with each page. Runtime results include the selected `step`, World `hash`, committed physics `stepIndex` and full numeric entity lifetimes. A successful miss has zero rows. Missing physics, a request before the first commit and a budget overrun each report a distinct error. Requests allow 3,600 simulation steps from the starting boundary, 60 seconds and 128 KiB per response. Pass `nextCursor` as `--cursor` or MCP `cursor` with the same query and `limit` (default 50, maximum 100). Restoring or replacing a live run invalidates its cursors. Recorded cursors also bind the artifact, checkpoint, state and executing build. Compare `baseline` (the recorder) with `build` (the running game). The `observed` range includes the visited steps. A different code or content hash makes `verified` null even if the observed state hash matches.
+
 ### Read-only replay inspection
 
 `takten replay-inspect <file> [dir] [--source disk|session] [--expected-revision revision] [--query JSON] [--json]` opens a private project snapshot, answers one query and releases it. The default operation is `open`. The file can be an Editor export, a binary recording or a problem report. Step K means the boundary after K completed inputs, including overrides at K.

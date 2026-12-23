@@ -101,6 +101,37 @@ function createNow(api: MiniGameApi): () => number {
   return perMillisecond > 100 ? () => performance.now() / 1000 : () => performance.now();
 }
 
+// wasm-bindgen reads global performance.now() for profiling. A host may only provide
+// getPerformance(), in microseconds. The global belongs to all overlapping platform scopes.
+let wasmClock: { performance: Pick<FrameClock, "now">; users: number } | undefined;
+
+function provideWasmClock(now: FrameClock["now"]) {
+  return Effect.acquireRelease(
+    Effect.sync(() => {
+      const current = Reflect.get(globalThis, "performance");
+      if (current !== undefined) {
+        if (!wasmClock || current !== wasmClock.performance) return;
+        wasmClock.users++;
+      } else {
+        const performance = { now };
+        Object.assign(globalThis, { performance });
+        wasmClock = { performance, users: 1 };
+      }
+      return wasmClock;
+    }),
+    (clock) =>
+      Effect.sync(() => {
+        if (!clock) return;
+        clock.users--;
+        if (clock.users > 0) return;
+        if (Reflect.get(globalThis, "performance") === clock.performance) {
+          Reflect.deleteProperty(globalThis, "performance");
+        }
+        if (wasmClock === clock) wasmClock = undefined;
+      }),
+  );
+}
+
 function classifyStorageError(message: string): StorageErrorReason {
   if (/item max length|max key length|single.*limit|data size exceed|exceed.*item/i.test(message)) {
     return "item-too-large";
@@ -354,6 +385,7 @@ export function miniGamePlatform(host: MiniGameHost): Layer.Layer<Platform | Min
         requestFrame: (cb) => requestAnimationFrame(cb),
         cancelFrame: (handle) => cancelAnimationFrame(handle),
       };
+      yield* provideWasmClock(clock.now);
       const contexts = createContextWatcher(clock);
       const events = new Emitter<RawInputEvent>();
       const resized = new Emitter<Viewport>();

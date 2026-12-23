@@ -3,6 +3,7 @@ import { ComponentRegistry, type Authoring } from "@takten/scene";
 
 import { outdatedDocs, describeComponents, renderDocs, writeDocs } from "../src/docs";
 import { builtinCommands } from "../src/index";
+import { sampleNames } from "./sampleNames";
 
 const REPO = new URL("../../../", import.meta.url).pathname;
 const PACKAGES = `${REPO}packages/`;
@@ -23,12 +24,7 @@ const packages = await Promise.all(
   }),
 );
 
-// The lists are the project's. Long enough for any default or mask; the pages do not show these names.
-const lists = packages.flatMap(({ authoring }) =>
-  authoring.components.flatMap(([, a]) => Object.values(a?.fields ?? {}).map((h) => h?.names)),
-);
-const anyNames = Array.from({ length: 32 }, (_, i) => `name${i}`);
-const names = Object.fromEntries(lists.flatMap((n) => (n === undefined ? [] : [[n, anyNames]])));
+const names = sampleNames(packages);
 
 const pages = renderDocs({
   title: "Takten components and commands",

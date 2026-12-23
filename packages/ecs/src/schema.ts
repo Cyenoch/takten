@@ -36,6 +36,8 @@ export interface FieldAuthoringMetadata {
   readonly role?: FieldRole;
   /** Allow a step override of system state during debugging. */
   readonly debug?: boolean;
+  /** Systems take ownership of this authored value after initialization. */
+  readonly initialOnly?: boolean;
   readonly label?: string;
   readonly description?: string;
   readonly min?: number;
@@ -220,6 +222,7 @@ function validateAndFreezeFieldAuthoring(
   const color = checkOptionalBoolean(raw.color, where, "color");
   const hidden = checkOptionalBoolean(raw.hidden, where, "hidden");
   const debug = checkOptionalBoolean(raw.debug, where, "debug");
+  const initialOnly = checkOptionalBoolean(raw.initialOnly, where, "initialOnly");
   const role = raw.role;
   if (role !== undefined && role !== "authored" && role !== "state" && role !== "derived") {
     throw new EcsError("INVALID_CONFIG", `${where}: invalid authoring.role "${role}"`);
@@ -260,6 +263,7 @@ function validateAndFreezeFieldAuthoring(
   const clean: {
     role?: FieldRole;
     debug?: boolean;
+    initialOnly?: boolean;
     label?: string;
     description?: string;
     min?: number;
@@ -272,6 +276,7 @@ function validateAndFreezeFieldAuthoring(
   } = {};
   if (role !== undefined) clean.role = role;
   if (debug !== undefined) clean.debug = debug;
+  if (initialOnly !== undefined) clean.initialOnly = initialOnly;
   if (label !== undefined) clean.label = label;
   if (description !== undefined) clean.description = description;
   if (min !== undefined) clean.min = min;

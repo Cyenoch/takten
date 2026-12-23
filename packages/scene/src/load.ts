@@ -16,6 +16,7 @@ import {
   type ExclusiveRelationDef,
   type FieldDef,
   type ScalarLogicalValue,
+  type World,
 } from "@takten/ecs";
 import { App } from "@takten/core";
 
@@ -134,11 +135,23 @@ export interface CompiledEntity {
 /** Ready to spawn as often as needed, in any World that has the components. */
 export interface CompiledScene {
   readonly file: string;
+  /** Also validate previews compiled for a standalone World without the game plugins. */
+  readonly validateSpatialSpawn?: SpatialSpawnValidator;
   /** Sorted by stable id. */
   readonly entities: readonly CompiledEntity[];
   /** Declared UI overlays for this scene, sorted deterministically by `(order, key)`. */
   readonly ui?: readonly SceneUiRef[];
 }
+
+/** Check the complete instance before reserving IDs. The optional continuation records
+ * the IDs of a deferred spawn for other instances attached before the same flush. */
+export type SpatialSpawnValidator = (
+  world: World,
+  scene: CompiledScene,
+  overrides: Readonly<Record<string, Readonly<Record<string, ComponentInit<ComponentSchema>>>>>,
+  parent?: EntityId,
+  replace?: ReadonlyMap<EntityId, string>,
+) => void | ((ids: readonly EntityId[]) => void);
 
 /**
  * Entity id, then component, then field, with the types the component stores: handles and numbers, not

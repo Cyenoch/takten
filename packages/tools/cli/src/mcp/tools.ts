@@ -17,6 +17,7 @@ import { Effect, Fiber, Queue, Schema, Semaphore, Stream } from "effect";
 
 import { answerText, hashText } from "../answer";
 import { checkProject } from "../checkProject";
+import { inspectPhysics, physicsInspectionInput } from "../physicsInspection";
 import { sceneInput } from "../sceneSelection";
 import { auditRender } from "../renderAudit";
 import {
@@ -745,6 +746,23 @@ export function projectTools(
             return structured(result, format === "csv" ? formatRowsCsv(result.nodes) : undefined);
           }),
         spatialOutput,
+      ),
+      defineTool(
+        "physics3d.inspect",
+        "Read resolved shapes and joints, or select a step, run or recording and step for committed shapes, ray, sweep, overlap, pairs or stats. Use query.kind and reuse nextCursor as cursor. Up to 100 rows and 3600 simulated steps.",
+        Schema.Struct({ ...physicsInspectionInput.fields, run: queryRun }),
+        ({ run, ...input }) =>
+          Effect.gen(function* () {
+            const active = run === undefined ? undefined : yield* play.getRun(run);
+            return structured(yield* inspectPhysics(host, input, "project", active));
+          }),
+        Schema.Struct({
+          source: Schema.String,
+          revision: Schema.String,
+          rows: Schema.Array(Schema.Unknown),
+          total: Schema.Natural,
+          nextCursor: Schema.NullOr(Schema.String),
+        }),
       ),
       defineTool(
         "physics.overlaps",

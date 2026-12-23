@@ -317,7 +317,10 @@ describe("subpackages", () => {
     expect(result.published.files[png]).toMatch(/\/1\.[a-f0-9]+\.png$/);
     expect(scanAssets(project).map(({ path }) => path)).toEqual([source]);
     const loose = withAssetPaths(
-      headlessForTests({ readFile: looseFiles(ctx, project, { wasm: new Map() }) }, scope),
+      headlessForTests(
+        { readFile: looseFiles(ctx, project, { wasm: new Map(), read: new Map() }) },
+        scope,
+      ),
       looseAssets(project, (path) => path),
     );
     const release = withAssetPaths(

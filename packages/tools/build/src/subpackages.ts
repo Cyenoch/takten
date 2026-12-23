@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { join, posix, relative } from "node:path";
-import { ProblemError, type Project } from "@takten/tools-host";
+import { ProblemError, type MiniGameTarget, type Project } from "@takten/tools-host";
 import { Effect, Schema } from "effect";
 
 import { resolveInsideProject } from "./i18n";
@@ -21,10 +21,33 @@ const subpackageName = Schema.String.check(
   ),
 );
 
+const wasmAssignments = Schema.Record(
+  subpackageName,
+  Schema.NonEmptyArray(
+    Schema.String.check(
+      Schema.isPattern(/^wasm\/[^/\\*?[\]{}]+\.wasm$/, {
+        message: "expected an exact imported key such as wasm/physics.wasm",
+      }),
+    ),
+  ),
+).check(Schema.isMinProperties(1));
+
 export const SubpackagesConfigSchema = Schema.Struct({
   /** Code entry modules (relative to project root) split out of the main mini-game bundle into `subpackages/<name>/game.js`. */
   entries: Schema.Record(subpackageName, nonEmpty).pipe(
     Schema.withDecodingDefaultKey(Effect.succeed({})),
+  ),
+  /** Exact imported keys by target and dedicated local package. */
+  wasm: Schema.optionalKey(
+    Schema.Struct({
+      wechat: Schema.optionalKey(wasmAssignments),
+      douyin: Schema.optionalKey(wasmAssignments),
+    })
+      .check(Schema.isMinProperties(1))
+      .annotate({
+        description:
+          'Map wechat or douyin to local packages of imported modules, e.g. {"wechat":{"physics":["wasm/physics.wasm"]}}. Use exact keys. The first load downloads the package.',
+      }),
   ),
   /** Per-subpackage size target in bytes (exceeding emits a warning). */
   budgets: Schema.Record(subpackageName, bytes).pipe(
@@ -43,13 +66,17 @@ export interface ResolvedCodeSubpackages {
   readonly entries: Readonly<Record<string, string>>;
   /** Validated subpackage name -> normalized project-relative path, sorted by subpackage name. */
   readonly relativeEntries: Readonly<Record<string, string>>;
+  /** Logical module key to its dedicated local package, per host. */
+  readonly wasm: Readonly<Record<MiniGameTarget, ReadonlyMap<string, string>>>;
   /** Validated subpackage name -> byte budget. */
   readonly budgets: Readonly<Record<string, number>>;
   /** Validated subpackage name -> hard byte limit. */
   readonly limits: Readonly<Record<string, number>>;
 }
 
-const decodeConfig = Schema.decodeUnknownSync(SubpackagesConfigSchema);
+const decodeConfig = Schema.decodeUnknownSync(SubpackagesConfigSchema, {
+  onExcessProperty: "error",
+});
 
 function subpackageProblem(message: string, path = "/plugins"): ProblemError {
   return new ProblemError(`[subpackages] takten.json: ${message}`, [
@@ -70,12 +97,10 @@ export function resolveCodeSubpackages(project: Project): ResolvedCodeSubpackage
   const budgets: Record<string, number> = {};
   const limits: Record<string, number> = {};
 
+  const wasm = { wechat: new Map<string, string>(), douyin: new Map<string, string>() };
   const pluginBlocks = project.config.plugins.filter(
     (entry) => entry.use === SUBPACKAGES_PLUGIN_USE,
   );
-  if (pluginBlocks.length === 0) {
-    return { entries, relativeEntries, budgets, limits };
-  }
 
   for (const block of pluginBlocks) {
     let parsed: SubpackagesConfig;
@@ -104,6 +129,19 @@ export function resolveCodeSubpackages(project: Project): ResolvedCodeSubpackage
       relativeEntries[name] = posix.normalize(rawRel.replaceAll("\\", "/"));
     }
 
+    for (const target of ["wechat", "douyin"] as const) {
+      const owners = wasm[target];
+      for (const [name, keys] of Object.entries(parsed.wasm?.[target] ?? {})) {
+        for (const key of keys) {
+          const other = owners.get(key);
+          if (other !== undefined)
+            throw subpackageProblem(
+              `${target}: duplicate WASM assignment "${key}" in "${other}" and "${name}"`,
+            );
+          owners.set(key, name);
+        }
+      }
+    }
     for (const [name, value] of Object.entries(parsed.budgets)) {
       if (Object.hasOwn(budgets, name)) {
         throw subpackageProblem(`duplicate budget for subpackage "${name}"`);
@@ -126,6 +164,17 @@ export function resolveCodeSubpackages(project: Project): ResolvedCodeSubpackage
       .map(([name]) => name),
   ]);
 
+  for (const [target, owners] of Object.entries(wasm)) {
+    for (const [key, name] of owners) {
+      if (Object.hasOwn(entries, name) || Object.hasOwn(project.config.subpackages, name)) {
+        throw subpackageProblem(
+          `${target}: WASM "${key}" needs a dedicated local package. "${name}" is already a code, asset or remote subpackage`,
+        );
+      }
+      knownLocal.add(name);
+    }
+  }
+
   for (const [field, map] of [
     ["budgets", budgets],
     ["limits", limits],
@@ -142,7 +191,39 @@ export function resolveCodeSubpackages(project: Project): ResolvedCodeSubpackage
     }
   }
 
-  return { entries, relativeEntries, budgets, limits };
+  return { entries, relativeEntries, wasm, budgets, limits };
+}
+
+/** Local roots shared by the host manifest and size accounting. */
+export function localSubpackages(
+  project: Project,
+  target: MiniGameTarget,
+  config: ResolvedCodeSubpackages,
+): string[] {
+  return [
+    ...new Set([
+      ...Object.entries(project.config.subpackages)
+        .filter(([, cfg]) => !cfg.remote)
+        .map(([name]) => name),
+      ...Object.keys(config.entries),
+      ...config.wasm[target].values(),
+    ]),
+  ];
+}
+
+export function assignedWasm(
+  config: ResolvedCodeSubpackages,
+  target: MiniGameTarget,
+  used: ReadonlyMap<string, unknown>,
+) {
+  const assignments = config.wasm[target];
+  for (const [key, name] of assignments) {
+    if (!used.has(key))
+      throw subpackageProblem(
+        `${target}: subpackage "${name}" assigns "${key}" but the game does not use this WASM import`,
+      );
+  }
+  return assignments;
 }
 
 /** Generates the `.takten/subpackages.ts` (`@project/subpackages`) source module. */
@@ -150,10 +231,13 @@ export function generateSubpackagesModule(
   project: Project,
   entries: Readonly<Record<string, string>>,
 ): string {
+  const header = `// Generated by @takten/build/subpackages; do not edit.
+// For imported WASM, set config.wasm.wechat or config.wasm.douyin to { "physics": ["wasm/physics.wasm"] }.
+// Platform.loadWasm downloads the dedicated local package on first use. The API below is for code entries.`;
   const engineDir = join(project.root, ".takten");
   const sorted = Object.entries(entries).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (sorted.length === 0) {
-    return `// Generated by @takten/build/subpackages; do not edit.
+    return `${header}
 import { getSubpackage } from "@takten/build/runtime";
 
 export type CodeSubpackageMap = Record<never, never>;
@@ -182,7 +266,7 @@ export const subpackages: CodeSubpackageMap = {};
       `  ${JSON.stringify(name)}: createSubpackageProxy<typeof Subpkg_${index}>(${JSON.stringify(name)}),`,
   );
 
-  return `// Generated by @takten/build/subpackages; do not edit.
+  return `${header}
 import { createSubpackageProxy, getSubpackage } from "@takten/build/runtime";
 ${typeImports.join("\n")}
 

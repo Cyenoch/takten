@@ -570,12 +570,17 @@ class Resolver implements Memo {
     for (const [name, fields] of Object.entries(components)) {
       const type = this.registry.get(name);
       if (type?.relation?.optional === false && typeof own(fields, "target") !== "string") {
-        this.report(file, source, "missing-relation", `${name} of "${id}" needs a target`);
+        this.report(
+          file,
+          [...source, name, "target"],
+          "missing-relation",
+          `${name} of "${id}" needs a target`,
+        );
       }
       for (const need of type?.needs ?? []) {
         if (Object.hasOwn(components, need)) continue;
         const message = `${name} of "${id}" needs ${need}, which names the other entity in "target"`;
-        this.report(file, source, "missing-relation", message);
+        this.report(file, [...source, need], "missing-relation", message);
       }
       for (const [field, value] of Object.entries(fields)) {
         const list = type?.fields.get(field);
@@ -677,16 +682,51 @@ function resolvedEntity(node: Node, before: ResolvedEntity | undefined): Resolve
   return same ? before : { id, parent, components, inherited };
 }
 
-function finish(memo: Memo, resolved: Omit<ResolvedDocument, "diagnostics">): ResolvedDocument {
-  const of = (file: string) =>
-    [...(memo.problems.get(file) ?? [])].sort(
-      (a, b) =>
-        compareKeys(a.path, b.path) ||
-        compareKeys(a.code, b.code) ||
-        compareKeys(a.message, b.message),
+function finish(
+  memo: Memo,
+  documents: DocumentSet,
+  resolved: Omit<ResolvedDocument, "diagnostics">,
+): ResolvedDocument {
+  // A change to another entity can invalidate an unchanged occurrence. Keep assembly errors
+  // out of the per-source cache and expand source layers only when a check needs a location.
+  const { file, entities } = resolved;
+  const diagnostics = [...memo.problems.values()].flat();
+  let traced: Scope | undefined;
+  memo.registry.validateResolved(entities, (id, component, field, message) => {
+    traced ??= new Resolver(documents, memo.registry, undefined, true).document(
+      file,
+      documents.get(file)!,
     );
-  const prefabs = [...memo.problems.keys()].filter((file) => file !== resolved.file);
-  const diagnostics = [...prefabs.sort(compareKeys), resolved.file].flatMap(of);
+    const node = traced.nodes.get(id)!;
+    const layers = node.layers ?? [];
+    let source = node.source;
+    let origin = file;
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const layer = layers[i]!;
+      const fields = own(layer.components, component);
+      if (fields && (!field || Object.hasOwn(fields, field) || layer.kind === "local")) {
+        source = layer.path;
+        origin = layer.file;
+        break;
+      }
+    }
+    const path = jsonPointer([...source, component, ...(field ? [field] : [])]);
+    diagnostics.push({
+      file: origin,
+      path,
+      severity: "error",
+      code: "invalid-field",
+      message: `"${id}": ${message}`,
+    });
+  });
+  diagnostics.sort(
+    (a, b) =>
+      Number(a.file === file) - Number(b.file === file) ||
+      compareKeys(a.file, b.file) ||
+      compareKeys(a.path, b.path) ||
+      compareKeys(a.code, b.code) ||
+      compareKeys(a.message, b.message),
+  );
   const result = { ...resolved, diagnostics };
   memos.set(result, memo);
   return result;
@@ -787,7 +827,7 @@ function updated(
     problems: nextProblems,
   };
   const { instances, root, ui } = previous;
-  return finish(next, { file, entities, instances, root, ...(ui && { ui }) });
+  return finish(next, documents, { file, entities, instances, root, ...(ui && { ui }) });
 }
 
 function resolveUi(doc: SourceDocument): readonly SceneUiRef[] | undefined {
@@ -851,10 +891,13 @@ function resolve(
   }
   const { sources, uses, prefabs, problems } = resolver;
   const ui = root === null ? resolveUi(doc) : undefined;
-  return finish(
-    { registry, sources, uses, prefabs, problems },
-    { file, entities, instances, root, ...(ui && { ui }) },
-  );
+  return finish({ registry, sources, uses, prefabs, problems }, documents, {
+    file,
+    entities,
+    instances,
+    root,
+    ...(ui && { ui }),
+  });
 }
 
 interface SourceLayer {

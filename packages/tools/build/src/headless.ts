@@ -7,7 +7,7 @@ import { importCode, validateProjectPath, type Project, type ToolHost } from "@t
 import { Effect } from "effect";
 
 import { looseAssets, type AssetsServiceShape } from "./assets";
-import { bundleLoose, type Bundle } from "./bundle";
+import { bundleLoose, gameEntry, type Bundle } from "./bundle";
 import { hasWebPlatformOverrides, hashCode } from "./codeHash";
 import type { HeadlessGame, ReadFile, RunResult } from "./runtime/headless";
 import { askedTarget, reproScene } from "./runtime/runHashes";
@@ -29,12 +29,14 @@ export function looseFiles(
     readonly generated?: ReadonlyMap<string, string>;
   },
   project: Project,
-  { wasm }: Pick<Bundle, "wasm">,
+  { wasm, read }: Pick<Bundle, "wasm" | "read">,
   compiled?: ReadonlyMap<string, string>,
 ): ReadFile {
+  // A replay can outlive the bundle. Retain only the binaries it can load.
+  const modules = new Map([...wasm].map(([key, file]) => [key, read.get(file)!]));
   return async (path) => {
-    const wasmFile = wasm.get(path);
-    if (wasmFile !== undefined) return Bun.file(wasmFile).bytes();
+    const bytes = modules.get(path);
+    if (bytes !== undefined) return new Uint8Array(bytes);
     const batchText = compiled?.get(path);
     if (batchText !== undefined) return new TextEncoder().encode(batchText);
     const content = await assets.read(project, path);
@@ -74,10 +76,23 @@ function load(
       inputScript === undefined
         ? undefined
         : yield* validateProjectPath(project.root, inputScript, "read");
-    const run = { hashes, scene, replayAuthoring, inputScript: script?.absPath };
+    const run = {
+      hashes,
+      scene,
+      replayAuthoring,
+      inputScript: script?.absPath,
+      geometry3D: documents.geometry3D,
+    };
     const bundle = yield* Effect.tryPromise({
       try: () =>
-        bundleLoose(project, "headless", assets, run, code.files, samePath, documents.modules),
+        bundleLoose(
+          project,
+          "headless",
+          assets,
+          samePath,
+          (published) => gameEntry(project, "headless", published, run),
+          { files: code.files, modules: documents.modules },
+        ),
       catch: (cause) => cause,
     });
     const generated = yield* build.files.contents({

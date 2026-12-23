@@ -20,6 +20,7 @@ export {
   type ResolveAsset,
   type SceneData,
   type SceneUiRef,
+  type SpatialSpawnValidator,
 } from "./load";
 export {
   clearSceneOwnership,
@@ -30,10 +31,12 @@ export {
   markSceneOwned,
   prefabPart,
   preparePrefabSpawn,
+  registeredComponents,
   refreshTransformTrees,
   spawnPrefab,
   spawnPrefabPart,
   spawnScene,
+  SpatialSpawnValidation,
   type PrefabInstance,
   type PrefabOverrides,
   type SceneInstance,
@@ -43,6 +46,7 @@ export {
   type SpawnSceneOptions,
 } from "./spawn";
 export {
+  animationWriteError,
   createEntityTimelineAdapter,
   type EntityTimelineAdapterOptions,
   type EntityTimelineApplyContext,

@@ -60,6 +60,7 @@
     "@takten/particles": "workspace:*",
     "@takten/path": "workspace:*",
     "@takten/physics2d": "workspace:*",
+    "@takten/physics3d": "workspace:*",
     "@takten/platform": "workspace:*",
     "@takten/platform-services": "workspace:*",
     "@takten/procgen": "workspace:*",
@@ -98,6 +99,7 @@
   "devDependencies": {
     "@takten/audio-silent": "workspace:*",
     "@takten/desktop": "workspace:*",
+    "@takten/physics3d-rapier": "workspace:*",
     "@types/babel__core": "7.20.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",

@@ -31,8 +31,19 @@ function DisplayList({ run, onChange }: { readonly run: PlayRun; onChange(): voi
   const layers = debug ? debug.layers.filter((layer) => layer.parts.draw !== undefined) : [];
   const channels = render ? [...render.debug.channels] : [];
   const uiDebug = run.uiDebug;
+  const inspector = run.physicsInspector;
   return (
     <div {...stylex.props(styles.list)}>
+      {inspector && (
+        <CheckboxRow
+          label="3D Physics"
+          checked={inspector.enabled}
+          onChange={(on) => {
+            inspector.enabled = on;
+            onChange();
+          }}
+        />
+      )}
       {layers.map((layer) => (
         <Fragment key={layer.name}>
           <CheckboxRow
@@ -91,9 +102,11 @@ export function DisplayMenu({
   const [, bump] = useState(0);
   const fit = useStore(play.viewportFit, (state) => state.mode);
   const active =
-    run.app
+    run.physicsInspector?.enabled ||
+    (run.app
       .tryGet(Debug)
-      ?.layers.some((layer) => layer.parts.draw !== undefined && layer.enabled) ?? false;
+      ?.layers.some((layer) => layer.parts.draw !== undefined && layer.enabled) ??
+      false);
   return (
     <Popover
       label={t.play.display}

@@ -489,6 +489,14 @@ export class PixiRender extends RenderBase {
     if (this.spatialFrame) this.spatialFrame.overlay = overlay;
   }
 
+  /** Attach an independent inspector without replacing the viewport's own helpers. */
+  addSpatialOverlay(overlay: SpatialOverlay): () => void {
+    const frame = this.spatialFrame;
+    if (!frame) throw new Error("[render-pixi] spatial rendering is disabled");
+    frame.inspectors.add(overlay);
+    return () => frame.inspectors.delete(overlay);
+  }
+
   get multiViewBudget(): MultiViewBudget {
     return this.currentBudget();
   }

@@ -63,6 +63,8 @@ export interface Plugin<out E = never, out R = never, out Out = never> {
     readonly _Out: () => Out;
   };
   readonly name: string;
+  /** Shared plugins installed before build, also visible while a host default is pending. */
+  readonly includes?: readonly Plugin[];
   /** Plugins that must be added before this one. */
   readonly requires?: readonly string[];
   build(b: AnyAppBuilder): void;
@@ -289,17 +291,21 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
 
   private assertRequires(plugin: AnyPlugin): void {
     for (const dep of plugin.requires ?? []) {
-      if (!this.plugins.has(dep) && !this.pendingDefaults.has(dep)) {
+      if (!this.has(dep)) {
         throw new Error(`[app] plugin "${plugin.name}" requires "${dep}"; add "${dep}" first`);
       }
     }
   }
 
   private runPluginBuild(plugin: AnyPlugin): void {
+    if (plugin.includes) {
+      for (const dependency of plugin.includes) this.use(dependency);
+    }
     const outer = this.currentPlugin;
     this.currentPlugin = plugin.name;
     if (process.env.NODE_ENV !== "production") {
       const base = this.baselineOf()!;
+      base.includes = plugin.includes;
       for (const def of this.components) base.priorComponents.add(def.name);
       for (const def of this.presentationOnly) base.priorComponents.add(def.name);
       for (const def of this.relations) base.priorRelations.add(def.name);
@@ -341,8 +347,8 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     let userProvideCount: number;
     try {
       for (const plugin of defaults) {
-        this.plugins.set(plugin.name, plugin);
-        this.runPluginBuild(plugin);
+        // An earlier default may already have installed this dependency.
+        this.use(plugin);
       }
       userProvideCount = this.materializeUserProvideCount;
     } finally {
@@ -484,7 +490,17 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
   }
 
   has(pluginName: string): boolean {
-    return this.plugins.has(pluginName) || this.pendingDefaults.has(pluginName);
+    if (this.plugins.has(pluginName) || this.pendingDefaults.has(pluginName)) return true;
+    if (!this.pendingDefaults.size) return false;
+    const pending = new Set(this.pendingDefaults.values());
+    for (const plugin of pending) {
+      if (!plugin.includes) continue;
+      for (const dependency of plugin.includes) {
+        if (dependency.name === pluginName) return true;
+        pending.add(dependency);
+      }
+    }
+    return false;
   }
 
   hasService(service: Context.Key<any, any>): boolean {
@@ -1586,6 +1602,7 @@ export class App {
 
   /** Runs exactly one fixed simulation step. */
   step(): void {
+    this.world.assertCanStep();
     const now = this.profilerNow;
     // Systems that are disabled or skipped this step must not keep an old time.
     if (now) for (const info of this.systems) info.lastMs = 0;
@@ -1662,6 +1679,7 @@ export class App {
    * Call once per display frame.
    */
   frame(realSeconds: number): FrameInfo {
+    this.world.assertCanStep();
     const now = this.profilerNow;
     const start = now?.();
     for (const fn of this.frameStarts) fn();

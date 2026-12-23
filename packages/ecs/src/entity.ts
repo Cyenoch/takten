@@ -19,7 +19,8 @@ const HDR_LAYOUT_HASH = 8;
 const HDR_RETIRED = 9;
 const HDR_WORD_COUNT = 10;
 
-/** Byte offsets (from the header start) of the layout fingerprint and of `usedSlotCount`. */
+/** Byte offsets from the header start. */
+export const HDR_TICK_BYTE_OFFSET = HDR_TICK * 4;
 export const HDR_LAYOUT_HASH_BYTE_OFFSET = HDR_LAYOUT_HASH * 4;
 export const HDR_USED_SLOTS_BYTE_OFFSET = HDR_NEXT_FRESH * 4;
 

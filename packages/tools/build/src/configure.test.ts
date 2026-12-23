@@ -101,7 +101,8 @@ export const registry = new ComponentRegistry();
     return { dir, found: found.map(formatProblem), durationMs: Date.now() - startMs };
   };
   const found = async (main: string, target?: Target) => (await build(main, target)).found;
-  return { root, build, found, [Symbol.asyncDispose]: close };
+  const generate = () => Effect.runPromise(buildService.generate());
+  return { root, build, found, generate, [Symbol.asyncDispose]: close };
 }
 
 test("the build accepts a game plugin that requires the default saves plugin", async () => {
@@ -111,6 +112,112 @@ test("the build accepts a game plugin that requires the default saves plugin", a
       game(`${DRAWN} app.use({ name: "progress", requires: ["saves"], build() {} });`),
     ),
   ).toEqual([]);
+});
+
+test("physics geometry agrees by content for each target before device startup", async () => {
+  await using project = await newProject(
+    "collision-catalog",
+    {},
+    {
+      "src/geometry.ts": `export const dock = {name:"dock", kind:"hull", vertices:[0,0,0, 1,0,0, 0,1,0, 0,0,1]};
+export const shore = {name:"shore", kind:"heightfield", rows:1, columns:1, width:4, depth:2, heights:[0,0,1,2]};`,
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transforms } from "@takten/transform/authoring";
+import { geometryCatalog3D } from "@takten/physics3d";
+import { physics3dAuthoring } from "@takten/physics3d/authoring";
+import { dock, shore } from "./geometry";
+export const registry = new ComponentRegistry({ names: { physics3d: ["world"] } })
+  .use(transforms, physics3dAuthoring(geometryCatalog3D([dock, shore])));`,
+      "scenes/main.scene": JSON.stringify({
+        entities: {
+          ground: {
+            Transform3D: {},
+            RigidBody3D: { type: "fixed" },
+            Collider3D: { shape: "heightfield", geometry: "shore" },
+          },
+        },
+      }),
+    },
+  );
+  const main = game(
+    `${DRAWN}
+    const geometry = geometryCatalog3D([
+      platform.name === "douyin" ? { ...shore, width: 6 } : shore,
+      platform.name === "wechat" ? { ...dock, vertices: [...dock.vertices.slice(0, -1), 2] } : dock,
+    ]);
+    app.use(physics3dPlugin({ backend: rapierPhysics3d(), geometry }));`,
+    `import { geometryCatalog3D, physics3dPlugin } from "@takten/physics3d";
+import { rapierPhysics3d } from "@takten/physics3d-rapier";
+import { dock, shore } from "./geometry";`,
+  );
+  expect(await project.found(main, "web")).toEqual([]);
+  for (const [target, shape, index] of [
+    ["wechat", "dock", 0],
+    ["douyin", "shore", 1],
+  ] as const) {
+    await expect(project.found(main, target)).rejects.toThrow(
+      `${target}: collision geometry mismatch at index ${index} between src/authoring.ts "${shape}" and src/main.ts "${shape}"`,
+    );
+  }
+});
+
+test("a motion track conflicts only with the dynamic occurrence of a named prefab part", async () => {
+  const scene = (type: string) =>
+    JSON.stringify({
+      entities: {
+        left: { prefab: "scenes/door" },
+        right: { prefab: "scenes/door", overrides: { panel: { RigidBody3D: { type } } } },
+      },
+    });
+  await using project = await newProject(
+    "door-motion",
+    {},
+    {
+      "src/authoring.ts": `import { ComponentRegistry } from "@takten/scene";
+import { authoring as transforms } from "@takten/transform/authoring";
+import { authoring as animation } from "@takten/animation/authoring";
+import { authoring as sprite } from "@takten/sprite/authoring";
+import { authoring as physics } from "@takten/physics3d/authoring";
+export const registry = new ComponentRegistry({ names: { physics3d: ["world"], layer: ["stage"] } })
+  .use(transforms, sprite, animation, physics);`,
+      "scenes/main.scene": scene("dynamic"),
+      "scenes/door.prefab": JSON.stringify({
+        root: "group",
+        entities: {
+          group: { AnimationStateMachine: { machine: "door.machine.json" } },
+          panel: {
+            parent: "group",
+            AnimationPart: { id: "panel" },
+            Transform3D: {},
+            RigidBody3D: { type: "kinematic" },
+            Collider3D: {},
+          },
+        },
+      }),
+      "assets/door.machine.json": JSON.stringify({
+        start: "open",
+        states: { open: { clip: "open.clip.json" } },
+      }),
+      "assets/open.clip.json": JSON.stringify({
+        tracks: { "panel:Transform3D.x": { keys: { 0: 0, 1: 1 } } },
+      }),
+    },
+  );
+  await expect(project.generate()).rejects.toThrow(
+    /open.clip.json.*right\/panel.*Transform3D.x.*teleport/,
+  );
+  await Bun.write(join(project.root, "scenes/main.scene"), scene("kinematic"));
+  const documents = await project.generate();
+  expect(documents.animations.has("open.clip.json")).toBe(true);
+  for (const field of ["x", "wy", "sleeping"]) {
+    await Bun.write(
+      join(project.root, "assets/open.clip.json"),
+      JSON.stringify({
+        tracks: { ["panel:Velocity3D." + field]: { keys: { 0: 0, 1: 1 } } },
+      }),
+    );
+    await expect(project.generate()).rejects.toThrow(/Velocity3D.*cannot be animated/);
+  }
 });
 
 describe("a plugin that only the real renderer needs", () => {

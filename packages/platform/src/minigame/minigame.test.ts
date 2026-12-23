@@ -16,6 +16,7 @@ import { TestClock } from "effect/testing";
 import { douyinPlatform, MiniGame, type DouyinApi } from "../douyin";
 import { downloadErrorIn } from "../downloadError";
 import { WebGL2Error } from "../graphics";
+import { DOWNLOAD_PAUSES } from "../retries";
 import type {
   AudioStreamEvent,
   InputCapabilities,
@@ -854,6 +855,24 @@ describe.each(["wechat", "douyin"] as const)("%s platform", (name) => {
     expect(clock.now()).toBe(5000);
   });
 
+  test("the WASM clock remains available until the last platform closes", () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "performance")!;
+    const host = fakeHost(name);
+    host.state.now = () => Date.now() * 1000;
+    try {
+      delete globals.performance;
+      const first = host.start();
+      const second = host.start();
+      first.closeScope();
+      host.state.now = () => 1234000;
+      expect(performance.now()).toBe(1234);
+      second.closeScope();
+      expect(globals.performance).toBeUndefined();
+    } finally {
+      Object.defineProperty(globalThis, "performance", original);
+    }
+  });
+
   test("a lost and restored WebGL context is reported once each", () => {
     const platform = fakeHost(name).start();
     let lost = false;
@@ -965,6 +984,34 @@ describe.each(["wechat", "douyin"] as const)("%s platform", (name) => {
         subpackages[1]?.success(undefined);
         yield* Fiber.join(first);
         yield* Fiber.join(second);
+      }),
+      host.layer,
+    );
+  });
+
+  test("a later start reacquires a package after the host exhausts its retry window", () => {
+    const host = fakeHost(name);
+    return runTest(
+      Effect.gen(function* () {
+        const platform = yield* MiniGame;
+        const calls = host.state.subpackages;
+        const load = platform.loadSubpackage("physics");
+        const first = yield* Effect.forkChild(Effect.flip(load));
+        yield* Effect.yieldNow;
+        for (const [attempt, seconds] of DOWNLOAD_PAUSES.entries()) {
+          expect(calls).toHaveLength(attempt + 1);
+          calls[attempt]!.fail({ errMsg: "timeout" });
+          yield* TestClock.adjust(Duration.seconds(seconds));
+        }
+        calls.at(-1)!.fail({ errMsg: "timeout" });
+        expect((yield* Fiber.join(first)).problem).toBe("network");
+        const later = yield* Effect.forkChild(load);
+        yield* Effect.yieldNow;
+        expect(calls).toHaveLength(DOWNLOAD_PAUSES.length + 2);
+        calls.at(-1)!.success(undefined);
+        yield* Fiber.join(later);
+        yield* load;
+        expect(calls).toHaveLength(DOWNLOAD_PAUSES.length + 2);
       }),
       host.layer,
     );

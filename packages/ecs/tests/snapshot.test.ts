@@ -3,10 +3,13 @@ import {
   EcsError,
   SnapshotBuffer,
   SnapshotRing,
+  createSchedule,
   createWorld,
   defineComponent,
+  defineEvent,
   defineRawResource,
   defineRelation,
+  defineRuntimeResource,
   f32,
   f64,
   fixedArray,
@@ -54,6 +57,221 @@ function codeOf(action: () => unknown): string {
 }
 
 describe("Resizable raw resources", () => {
+  test("a broken ownership swap faults the installed history and releases outstanding candidates", () => {
+    const w = makeWorld();
+    const snapshot = w.snapshot();
+    const log: string[] = [];
+    const stop = w.prepareRawRestore(Image, () => ({
+      publish() {
+        throw new Error("swap failed");
+      },
+      discard() {
+        log.push("discard image");
+      },
+    }));
+    w.prepareRawRestore(Notes, () => ({
+      publish() {
+        log.push("publish notes");
+      },
+      discard() {
+        log.push("discard notes");
+      },
+    }));
+    expect(() => w.restore(snapshot)).toThrow("swap failed");
+    expect(w.restoreCount).toBe(1);
+    expect(w.restoreStatus).toBe("faulted");
+    expect(log).toEqual(["discard notes"]);
+    stop();
+    w.restore(snapshot);
+    expect(log).toEqual(["discard notes", "publish notes"]);
+  });
+
+  test("an adopted image drives the same 120 steps and ordered events after either restore", () => {
+    const Signal = defineEvent("Signal", () => ({ value: 0 }));
+    const Seed = defineRawResource("Seed", 1);
+    const world = createWorld({ maxEntities: 4, resources: [Seed, Image], events: [Signal] });
+    let seed = 7;
+    let state = 9;
+    world.rawResource(Seed)[0] = seed;
+    world.prepareRawRestore(Seed, (bytes) => ({
+      publish() {
+        seed = bytes[0]!;
+      },
+      discard() {},
+    }));
+    world.prepareRawRestore(Image, (bytes, tick) => {
+      if (bytes[0] !== tick) throw new Error("wrong boundary");
+      const next = bytes[1]!;
+      return {
+        publish() {
+          state = next;
+        },
+        discard() {},
+      };
+    });
+    const ring = new SnapshotRing(world, 2);
+    const advance = () => {
+      const events: number[] = [];
+      for (let i = 0; i < 2; i++) {
+        state = (state * 17 + seed) & 255;
+        world.events.emit(Signal, (event) => {
+          event.value = state;
+        });
+      }
+      world.events.drain(Signal, (event) => events.push(event.value));
+      writeImage(world, [world.advanceTick(), state]);
+      return { hash: world.stateHash(), events };
+    };
+    advance();
+    ring.capture(world);
+    const checkpoint = world.snapshot();
+    const expected = Array.from({ length: 120 }, advance);
+    for (const restore of [() => world.restore(checkpoint), () => ring.restore(world, 1)]) {
+      seed = 0;
+      restore();
+      expect(Array.from({ length: 120 }, advance)).toEqual(expected);
+    }
+  });
+
+  test("direct and ring preflight rejection preserve pending work, history and live owners", () => {
+    const Ping = defineEvent("Ping", () => ({ n: 0 }));
+    const log: string[] = [];
+    const Hooks = defineRuntimeResource("Hooks", {
+      create: () => ({}),
+      onRestore: () => log.push("notified"),
+    });
+    const world = createWorld({
+      maxEntities: 4,
+      components: [Body],
+      resources: [Image, Notes, Hooks],
+      events: [Ping],
+    });
+    const ring = new SnapshotRing(world, 2);
+    writeImage(world, [1, 2, 3]);
+    world.resizeRawResource(Notes, 4).fill(17);
+    ring.capture(world);
+    world.advanceTick();
+    writeImage(world, [9]);
+    ring.capture(world);
+    const damaged = ring.getBuffer(0)!;
+    damaged[damaged.length - 1] = 255;
+    const pending = world.commands.spawn();
+    world.commands.add(pending, Body, { x: 7 });
+    world.events.emit(Ping, (event) => {
+      event.n = 42;
+    });
+    const before = world.arenaBytes.slice();
+    world.prepareRawRestore(Image, (bytes) => {
+      expect(Array.from(bytes)).toEqual([1, 2, 3]);
+      expect(() => world.restore(damaged)).toThrow(/reenter/);
+      return { publish: () => log.push("published"), discard: () => log.push("discarded") };
+    });
+    world.prepareRawRestore(Notes, (bytes, tick) => {
+      if (tick === 0 && bytes[3] === 255) throw new Error("bad marker");
+      throw new Error("unexpected candidate");
+    });
+    for (const restore of [() => world.restore(damaged), () => ring.restore(world, 0)]) {
+      expect(restore).toThrow(/SNAPSHOT_CORRUPT.*Notes.*tick 0.*bad marker/);
+      expect(world.arenaBytes).toEqual(before);
+      expect(world.restoreCount).toBe(0);
+      expect(world.restoreStatus).toBe("ready");
+      expect([ring.count, ring.latestTick]).toEqual([2, 1]);
+    }
+    expect(log).toEqual(["discarded", "discarded"]);
+    world.flush();
+    expect(world.get(pending, Body).x).toBe(7);
+    const received: number[] = [];
+    world.events.drain(Ping, (event) => received.push(event.n));
+    expect(received).toEqual([42]);
+  });
+
+  test("same-tick publication precedes the first observer, and recovery must succeed before stepping", () => {
+    for (const recover of [true, false]) {
+      const seen: number[] = [];
+      let live = 8;
+      const Cache = defineRuntimeResource("Cache", {
+        create: () => ({}),
+        onRestore: () => seen.push(live),
+      });
+      const world = createWorld({ maxEntities: 4, components: [Body], resources: [Image, Cache] });
+      const ring = new SnapshotRing(world, 2);
+      writeImage(world, [3]);
+      ring.capture(world);
+      writeImage(world, [8]);
+      world.prepareRawRestore(Image, (bytes) => {
+        const decoded = bytes[0]!;
+        if (!decoded) throw new Error("invalid image");
+        return {
+          publish: () => {
+            live = decoded;
+          },
+          discard: () => {},
+        };
+      });
+      world.observe(Body, {
+        onAdd: () => () => {
+          seen.push(live, world.rawResource(Image)[0]!, world.restoreCount);
+          throw new Error("observer failed");
+        },
+      });
+      world.add(world.spawn(), Body);
+      const good = world.snapshot();
+      const schedule = createSchedule(world)
+        .addPhase("step")
+        .addSystem("step", "advance", (w) => w.advanceTick());
+      expect(() => ring.restoreLatest(world)).toThrow("observer failed");
+      expect(seen).toEqual([3, 3, 1, 3]);
+      expect(world.restoreStatus).toBe("faulted");
+      expect(() => world.snapshot()).toThrow(/faulted/);
+      expect(() => new SnapshotBuffer().capture(world)).toThrow(/faulted/);
+      expect(() => ring.capture(world)).toThrow(/faulted/);
+      expect(() => schedule.run(1 / 60)).toThrow(/faulted/);
+      expect(world.tick).toBe(0);
+      if (recover) {
+        world.restore(good);
+        expect(world.restoreStatus).toBe("ready");
+        expect(live).toBe(8);
+        schedule.run(1 / 60);
+        expect(world.tick).toBe(1);
+      } else {
+        const bad = good.slice();
+        bad[bad.length - 4] = 0;
+        expect(() => world.restore(bad)).toThrow(/invalid image/);
+        expect(world.restoreStatus).toBe("terminated");
+        expect(() => world.snapshot()).toThrow(/terminated/);
+        expect(() => ring.capture(world)).toThrow(/terminated/);
+        expect(() => world.restore(good)).toThrow(/terminated/);
+        expect(() => schedule.run(1 / 60)).toThrow(/terminated/);
+      }
+    }
+  });
+
+  test("restore prepares only used bytes after variable tables and publishes at the new generation", () => {
+    const world = makeWorld();
+    const source = makeWorld();
+    const seen: [number, number[]][] = [];
+    const stop = world.prepareRawRestore(Notes, (bytes) => {
+      const decoded = Array.from(bytes);
+      return {
+        publish: () => seen.push([world.restoreCount, decoded]),
+        discard: () => {
+          throw new Error("unexpected rejection");
+        },
+      };
+    });
+    for (const count of [0, 3, 32]) {
+      for (let i = source.aliveCount; i < count; i++) source.add(source.spawn(), Wide);
+      writeImage(source, long.slice(0, count + 1));
+      source.resizeRawResource(Notes, count * 2).fill(count);
+      world.restore(source.snapshot());
+      expect(seen.at(-1)).toEqual([seen.length, Array.from(source.rawResource(Notes))]);
+      expect(world.snapshot()).toEqual(source.snapshot());
+    }
+    stop();
+    world.restore(source.snapshot());
+    expect(seen).toHaveLength(3);
+  });
+
   test("shrinking keeps the first bytes, and growing again adds zeros", () => {
     const world = makeWorld();
     expect(imageOf(world)).toEqual([]);

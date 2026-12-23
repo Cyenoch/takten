@@ -119,6 +119,16 @@ For project-specific sources, commands and launch targets, run `takten docs` in 
 - [SurfaceVelocity2D](components/SurfaceVelocity2D.md): Makes the surface of the collider on the same entity drag along what touches it, like a conveyor belt, without moving itself.
 - [Velocity2D](components/Velocity2D.md): World units per second, radians per second.
 
+## Components of @takten/physics3d
+
+- [CharacterController3D](components/CharacterController3D.md): Move a kinematic body with one solid capsule.
+- [Collider3D](components/Collider3D.md): One shape in the local frame, attached to the nearest RigidBody3D on this entity or an ancestor.
+- [Joint3D](components/Joint3D.md): Connect two distinct bodies through JointBodyA3D and JointBodyB3D.
+- [JointBodyA3D](components/JointBodyA3D.md): First body of a joint.
+- [JointBodyB3D](components/JointBodyB3D.md): Second body of a joint.
+- [RigidBody3D](components/RigidBody3D.md): A body at a unit-scale Transform3D.
+- [Velocity3D](components/Velocity3D.md): Initial linear (m/s) and angular (rad/s) velocities.
+
 ## Components of @takten/shapes
 
 - [Line2D](components/Line2D.md): A line of any width through points.

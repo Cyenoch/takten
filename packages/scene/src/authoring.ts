@@ -1,8 +1,15 @@
 import type { AnyComponentDef, ExclusiveRelationDef } from "@takten/ecs";
 
 import type { JsonValue } from "./json";
+import type { SpatialSpawnValidator } from "./load";
 import { KeepOnSceneSwitch } from "./members";
-import type { ComponentAuthoring, FieldHints, RelationAuthoring } from "./registry";
+import type {
+  ComponentAuthoring,
+  ComponentRegistry,
+  FieldHints,
+  RelationAuthoring,
+} from "./registry";
+import type { ResolvedEntity } from "./resolve";
 import type { TitleHint } from "./titles";
 
 type FieldOf<TDef> = TDef extends { readonly schema: infer TSchema } ? keyof TSchema : never;
@@ -81,8 +88,30 @@ type AuthoringEntries<TDefs extends readonly AnyComponentDef[]> = {
 /** Whether a component was registered by an engine built-in package or by the user project. */
 export type ComponentSource = "builtin" | "project";
 
+export type ReportResolvedIssue = (
+  entity: string,
+  component: string,
+  field: string,
+  message: string,
+) => void;
+
+/** The physics authoring package also supplies the shapes for viewport inspection. */
+export interface GeometryAuthoring3D {
+  readonly fingerprint: string;
+  readonly names: readonly string[];
+}
+
 /** What a package tells the editor: exported as `authoring` from its `./authoring` entry. */
 export interface Authoring {
+  readonly validateSpatialSpawn?: SpatialSpawnValidator;
+  /** Check constraints across components and occurrences after hierarchy and relation resolution. */
+  readonly validateResolved?: (
+    entities: ReadonlyMap<string, ResolvedEntity>,
+    registry: ComponentRegistry,
+    report: ReportResolvedIssue,
+  ) => void;
+  /** Collision catalog used to encode authored shape names. */
+  readonly geometry3D?: GeometryAuthoring3D;
   readonly relations: readonly (readonly [
     def: ExclusiveRelationDef,
     authoring?: RelationAuthoring,
@@ -108,6 +137,9 @@ type AuthoringInput<
   readonly presets?: readonly Preset[];
   readonly groups?: Authoring["groups"];
   readonly internal?: readonly string[];
+  readonly validateResolved?: Authoring["validateResolved"];
+  readonly validateSpatialSpawn?: SpatialSpawnValidator;
+  readonly geometry3D?: Authoring["geometry3D"];
 };
 
 function createAuthoring<
@@ -116,6 +148,9 @@ function createAuthoring<
 >(authoring: AuthoringInput<TDefs, TEntries>, source: ComponentSource): Authoring {
   const { relations = [], components, presets = [], groups = {}, internal = [] } = authoring;
   return {
+    ...(authoring.validateResolved && { validateResolved: authoring.validateResolved }),
+    ...(authoring.validateSpatialSpawn && { validateSpatialSpawn: authoring.validateSpatialSpawn }),
+    ...(authoring.geometry3D && { geometry3D: authoring.geometry3D }),
     relations,
     components: components as unknown as Authoring["components"],
     presets,

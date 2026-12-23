@@ -11,7 +11,14 @@ import {
 } from "@takten/ecs";
 import { colorText } from "@takten/math";
 
-import type { Authoring, ComponentSource, Preset, PresetComponents } from "./authoring";
+import type {
+  Authoring,
+  ComponentSource,
+  Preset,
+  PresetComponents,
+  ReportResolvedIssue,
+} from "./authoring";
+import type { ResolvedEntity } from "./resolve";
 import { derivedCount, fixedArrayEntries } from "./fixedArray";
 import { isEntityPath, isLocalId, isReservedKey } from "./ids";
 import {
@@ -110,6 +117,8 @@ interface CommonHints {
   readonly role?: FieldRole;
   /** Opt system state into step overrides. */
   readonly debug?: boolean;
+  /** An authored initial value that a system subsequently writes. */
+  readonly initialOnly?: boolean;
   /** Keys that mean the same everywhere, like `alpha`, have a name already. */
   readonly title?: TitleHint;
   /** Fields with the same group stand together in the editor and the docs; `Authoring.groups` names it. */
@@ -188,6 +197,7 @@ export interface FieldLabel {
   readonly role: FieldRole;
   readonly hidden: boolean;
   readonly debug: boolean;
+  readonly initialOnly?: boolean;
   readonly description: string | null;
   readonly countOf: { readonly field: string; readonly size: number } | null;
   /** For every value of an enum or mask, by the name that documents store; empty for other fields. */
@@ -225,6 +235,7 @@ const labelOf = (where: string, field: string, type: FieldType, hints: FieldHint
   role: hints.role ?? "authored",
   hidden: hints.hidden === true,
   debug: hints.debug === true,
+  ...(hints.initialOnly && { initialOnly: true }),
   description: hints.description ?? null,
   countOf: hints.countOf ?? null,
   enumTitles: enumTitlesOf(where, type, hints),
@@ -349,6 +360,7 @@ export function fieldWriteError(
   if (label.role === "state" && !(operation === "step" && label.debug)) {
     return `${denied}, system-owned state`;
   }
+  if (operation === "step" && label.initialOnly) return `${denied}, initial value only`;
   if (operation === "source" || operation === "promotion") return null;
   if (
     type.relation ||
@@ -567,6 +579,26 @@ export interface RegistryOptions {
 
 /** Which components and relations may appear in documents, how their fields are written there, and the presets. */
 export class ComponentRegistry {
+  private readonly resolvedChecks: NonNullable<Authoring["validateResolved"]>[] = [];
+  private geometry: Authoring["geometry3D"];
+  private spatialSpawn: Authoring["validateSpatialSpawn"];
+
+  get validateSpatialSpawn(): Authoring["validateSpatialSpawn"] {
+    return this.spatialSpawn;
+  }
+
+  get geometry3D(): Authoring["geometry3D"] {
+    return this.geometry;
+  }
+
+  /** @internal Run cross-entity checks against the final prefab occurrences. */
+  validateResolved(
+    entities: ReadonlyMap<string, ResolvedEntity>,
+    report: ReportResolvedIssue,
+  ): void {
+    for (const check of this.resolvedChecks) check(entities, this, report);
+  }
+
   private readonly types = new Map<string, ComponentType>();
   private readonly entries = new Map<string, ComponentAuthoring>();
   private readonly internal = new Set<string>();
@@ -590,6 +622,17 @@ export class ComponentRegistry {
 
   /** Registers packages, in any order: presets are checked after all components are there. */
   use(...packages: readonly Authoring[]): this {
+    for (const { validateResolved, validateSpatialSpawn, geometry3D } of packages) {
+      if (validateResolved) this.resolvedChecks.push(validateResolved);
+      if (validateSpatialSpawn) {
+        if (this.spatialSpawn) throw new Error("[scene] duplicate spatial spawn validator");
+        this.spatialSpawn = validateSpatialSpawn;
+      }
+      if (geometry3D) {
+        if (this.geometry) throw new Error("[scene] duplicate collision geometry catalog");
+        this.geometry = geometry3D;
+      }
+    }
     for (const { internal } of packages) {
       for (const name of internal) {
         if (this.entries.has(name) || this.types.get(name)?.relation) {
@@ -844,7 +887,9 @@ function checkScalar(type: ScalarFieldType, value: unknown): string | null {
       }
       return typeof value === "string" && Object.hasOwn(type.values, value)
         ? null
-        : `expected one of ${sortedKeys(type.values).join(", ")}`;
+        : `expected one of ${sortedKeys(type.values)
+            .map((name) => name || '""')
+            .join(", ")}`;
     case "flags":
       return typeof value === "string" ? null : `expected ${type.names} names separated by spaces`;
     case "color":

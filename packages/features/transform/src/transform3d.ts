@@ -22,7 +22,7 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
   const existing = worlds.get(world);
   if (existing) return existing;
   const definitions = world === app.world ? app.components : app.presentationComponents;
-  const state = {
+  const state: SpatialWorld = {
     app,
     presentation,
     planar: definitions.has(Transform2D.name),
@@ -32,6 +32,11 @@ function register(app: App, world: World, presentation: boolean): SpatialWorld {
     alpha: 1,
   };
   worlds.set(world, state);
+  if (!presentation) {
+    app.onExecutionPhaseChange((phase) => {
+      if (phase !== "playing") state.epoch = undefined;
+    });
+  }
   if (state.planar) checkPlanar.set(world, (entity) => assertPlanar(world, entity));
   world.onRemove(Transform3D, (w, entity) => {
     state.samples.clear();
@@ -127,6 +132,12 @@ function compose(
   return parent ?? affine3D.identity();
 }
 
+/** Compose this step's local poses, including edits made before the last-phase propagation. */
+export function currentTransform3D(world: World, entity: EntityId): Affine3D {
+  if (!world.has(entity, Transform3D)) invalid(entity, "missing Transform3D");
+  return compose(world, entity);
+}
+
 /** Sample local poses, then compose. A seek displays the restored step until the next fixed step. */
 export function sampleTransform3D(world: World, entity: EntityId, alpha: number): Affine3D {
   if (!world.has(entity, Transform3D)) invalid(entity, "missing Transform3D");
@@ -210,14 +221,19 @@ function identityPose(): Pose3D {
 /** Attach a local pose and seed the complete branch at its current world position. */
 export function addTransform3D(world: World, entity: EntityId, init: Partial<Pose3D> = {}): void {
   const pose = world.has(entity, Transform3D) ? world.get(entity, Transform3D) : identityPose();
-  const parent = compose(world, world.getTarget(entity, ChildOf));
-  publish(world, planSubtree(world, entity, parent, { ...pose, ...init }));
+  prepareTransform3D(world, entity, { ...pose, ...init })();
 }
 
 /** After a teleport or authored edit, snap this entity and all descendants. */
 export function refreshTransform3D(world: World, entity: EntityId): void {
+  prepareTransform3D(world, entity)();
+}
+
+/** Validate a subtree before publishing a group of pose changes in the same synchronous pass. */
+export function prepareTransform3D(world: World, entity: EntityId, local?: Pose3D): () => void {
   const parent = compose(world, world.getTarget(entity, ChildOf));
-  publish(world, planSubtree(world, entity, parent));
+  const updates = planSubtree(world, entity, parent, local);
+  return () => publish(world, updates);
 }
 
 /** Pass NULL_ENTITY for a root. Keep the owning World with IDs that cross a World boundary. */
@@ -321,60 +337,68 @@ function propagation(world: World, presentation: boolean) {
   };
 }
 
+const spatialComponents = [Transform3D, GlobalTransform3D, PrevTransform3D] as const;
+
+function visuals(app: App) {
+  if (!app.hasPresentation) {
+    if (app.plugins.includes(simulation.name)) return () => {};
+    if (!app.isEditorPreview) {
+      throw new Error(
+        "[transform3D] presentation storage requires presentationEntities or an editor preview",
+      );
+    }
+  }
+  const world = app.hasPresentation ? app.presentation : app.world;
+  register(app, world, true);
+  const propagate = propagation(world, true);
+  return () => {
+    world.flush();
+    propagate();
+  };
+}
+
+const views: Plugin = {
+  name: "transform3D",
+  build(b) {
+    b.relation(ChildOf);
+    b.presentationComponent(...spatialComponents);
+    b.presentationFrame("transform3D.presentation.views", visuals, FRAME_ORDER.views - 1);
+    b.presentationFrame("transform3D.presentation.draw", visuals, FRAME_ORDER.draw - 1);
+  },
+};
+
+const simulation: Plugin = {
+  name: "transform3D.simulation",
+  includes: [views],
+  build(b) {
+    b.component(...spatialComponents);
+    b.system("first", "transform3D.savePrevious", (app) => {
+      const world = app.world;
+      const state = register(app, world, false);
+      const query = world.query(Transform3D, PrevTransform3D);
+      const from = world.columns(Transform3D);
+      const to = world.columns(PrevTransform3D);
+      const fields = Object.keys(from) as (keyof Pose3D)[];
+      return () => {
+        state.samples.clear();
+        state.epoch = app.executionPhase === "playing" ? app.timelineEpoch : undefined;
+        state.restored = world.restoreCount;
+        const slots = query.slots();
+        for (const key of fields) {
+          const source = from[key],
+            dest = to[key];
+          for (const slot of slots) dest[slot] = source[slot]!;
+        }
+        for (const slot of slots) to.snap[slot] = 0;
+      };
+    });
+    b.system("last", "transform3D.propagate", (app) => propagation(app.world, false));
+  },
+};
+
+/** Shared by simulation and graphics. Presentation adds no components to the simulation World. */
 export function transform3D({
   storage = "simulation",
 }: { storage?: "simulation" | "presentation" } = {}): Plugin {
-  return {
-    name: "transform3D",
-    build(b) {
-      const components = [Transform3D, GlobalTransform3D, PrevTransform3D] as const;
-      b.relation(ChildOf);
-      if (storage === "simulation") {
-        b.component(...components);
-        b.system("first", "transform3D.savePrevious", (app) => {
-          const world = app.world;
-          const state = register(app, world, false);
-          app.onExecutionPhaseChange((phase) => {
-            if (phase !== "playing") state.epoch = undefined;
-          });
-          const query = world.query(Transform3D, PrevTransform3D);
-          const from = world.columns(Transform3D);
-          const to = world.columns(PrevTransform3D);
-          const fields = Object.keys(from) as (keyof Pose3D)[];
-          return () => {
-            state.samples.clear();
-            state.epoch = app.executionPhase === "playing" ? app.timelineEpoch : undefined;
-            state.restored = world.restoreCount;
-            const slots = query.slots();
-            for (const key of fields) {
-              const source = from[key],
-                dest = to[key];
-              for (const slot of slots) dest[slot] = source[slot]!;
-            }
-            for (const slot of slots) to.snap[slot] = 0;
-          };
-        });
-        b.system("last", "transform3D.propagate", (app) => propagation(app.world, false));
-      } else {
-        b.presentationComponent(...components);
-      }
-      const visuals = (app: App) => {
-        if (!app.hasPresentation && storage === "simulation") return () => {};
-        if (!app.hasPresentation && !app.isEditorPreview) {
-          throw new Error(
-            "[transform3D] presentation storage requires presentationEntities or an editor preview",
-          );
-        }
-        const world = app.hasPresentation ? app.presentation : app.world;
-        register(app, world, true);
-        const propagate = propagation(world, true);
-        return () => {
-          world.flush();
-          propagate();
-        };
-      };
-      b.presentationFrame("transform3D.presentation.views", visuals, FRAME_ORDER.views - 1);
-      b.presentationFrame("transform3D.presentation.draw", visuals, FRAME_ORDER.draw - 1);
-    },
-  };
+  return storage === "simulation" ? simulation : views;
 }

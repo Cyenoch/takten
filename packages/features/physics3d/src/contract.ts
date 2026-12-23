@@ -1,0 +1,83 @@
+import { defineEvent, NULL_ENTITY, type EntityId, type ComponentSnapshot } from "@takten/ecs";
+import type { Pose3D, Vec3 } from "@takten/math";
+import type { Collider3D, Joint3D } from "./components";
+import type { PhysicsQueries3D, QueryPose3D, CharacterMotion3D } from "./queries";
+import type { GeometryShape3D } from "./geometry";
+
+export interface PhysicsPair3D {
+  readonly a: EntityId;
+  readonly b: EntityId;
+  readonly bodyA: EntityId;
+  readonly bodyB: EntityId;
+  readonly sensor: boolean;
+  readonly point?: Vec3;
+  readonly normal?: Vec3;
+  readonly impulse?: number;
+}
+export interface PhysicsEvent3D extends PhysicsPair3D {
+  readonly kind: "contactBegin" | "contactEnd" | "sensorEnter" | "sensorExit";
+  readonly subdivision: number;
+}
+function emptyPair(): PhysicsEvent3D {
+  return {
+    a: NULL_ENTITY,
+    b: NULL_ENTITY,
+    bodyA: NULL_ENTITY,
+    bodyB: NULL_ENTITY,
+    sensor: false,
+    kind: "contactBegin",
+    subdivision: 0,
+  };
+}
+/** A single channel preserves subdivision order across event kinds and network confirmation. */
+export const PhysicsTransition3D = defineEvent("PhysicsTransition3D", emptyPair);
+
+export interface PhysicsStats3D {
+  readonly stepIndex: number | undefined;
+  readonly bodies: number;
+  readonly colliders: number;
+  readonly joints: number;
+  readonly awake: number;
+  readonly imageBytes: number;
+  readonly capacity: number;
+  readonly wasmBytes: number;
+}
+
+export interface PhysicsDebug3D {
+  readonly stepIndex: number;
+  readonly colliders: readonly {
+    readonly entity: EntityId;
+    readonly body: EntityId;
+    readonly pose: Pose3D;
+    readonly sleeping: boolean;
+    readonly collider: ComponentSnapshot<typeof Collider3D.schema>;
+    readonly geometry?: GeometryShape3D;
+  }[];
+  readonly joints: readonly {
+    readonly entity: EntityId;
+    readonly bodyA: EntityId;
+    readonly bodyB: EntityId;
+    readonly anchorA: Vec3;
+    readonly anchorB: Vec3;
+    readonly joint: ComponentSnapshot<typeof Joint3D.schema>;
+  }[];
+  readonly pairs: readonly PhysicsPair3D[];
+}
+export interface Physics3DApi extends PhysicsQueries3D {
+  readonly stepIndex: number | undefined;
+  force(entity: EntityId, force: Vec3): void;
+  torque(entity: EntityId, torque: Vec3): void;
+  impulse(entity: EntityId, impulse: Vec3, point?: Vec3): void;
+  wake(entity: EntityId): void;
+  teleport(entity: EntityId, pose: QueryPose3D, velocity: "keep" | "clear"): void;
+  target(entity: EntityId, pose: QueryPose3D): void;
+  move(entity: EntityId, velocity: Vec3, jump?: boolean): void;
+  displace(entity: EntityId, displacement: Vec3): void;
+  character(entity: EntityId): CharacterMotion3D | undefined;
+  pairs(): readonly PhysicsPair3D[];
+  stats(): PhysicsStats3D;
+  debug(): PhysicsDebug3D;
+}
+export interface Physics3DDevice extends Physics3DApi {
+  step(dt: number): void;
+}

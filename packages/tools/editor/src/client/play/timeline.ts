@@ -1,4 +1,10 @@
-import { applyInitialEntities, applyResolvedFields } from "@takten/build/reproduction";
+import {
+  applyInitialEntities,
+  applyReproBoundary,
+  applyReproInitial,
+  applyResolvedFields,
+} from "@takten/build/reproduction";
+import type { SandboxStorage } from "@takten/platform";
 import {
   type AnyDataComponentDef,
   type EntityId,
@@ -9,8 +15,8 @@ import {
 } from "@takten/ecs";
 import type { App, Plugin, SandboxChanges, SandboxSnapshot } from "@takten/core";
 import { actionsForResource, POINTER_BUTTONS, readInputBlock, type ActionDef } from "@takten/input";
-import type { TaktenRepro } from "@takten/report";
-import { ChildOf } from "@takten/transform";
+import { reproExpectedHash, type TaktenRepro } from "@takten/report";
+import { ChildOf, Transform3D } from "@takten/transform";
 import { logger, logStepsFrom } from "@takten/log";
 import {
   createRecorder,
@@ -116,7 +122,8 @@ export interface SeekSliceResult {
 
 interface StoredStepWrite {
   readonly write: Write;
-  readonly baseline: ScalarLogicalValue;
+  /** A new historical override first sees its unmodified field when replay reaches it. */
+  readonly baseline: ScalarLogicalValue | undefined;
 }
 
 interface PausedFrame {
@@ -213,8 +220,7 @@ function inputLabels(app: App, options: TimelineOptions) {
 interface ImportedHistory {
   readonly transitions?: readonly SceneSwitch[];
   readonly bundle: TaktenRepro;
-  readonly onBoundary: (step: number, bundle: TaktenRepro) => void;
-  readonly expectedHash: (step: number) => number | undefined;
+  readonly storage?: SandboxStorage;
 }
 
 interface OriginalHistory {
@@ -586,10 +592,17 @@ export class Timeline {
   }
 
   /** Capture unseen edited boundaries without moving the active player or its checkpoint cache. */
-  private completeEvidence(master: Recording): StepFault | undefined {
+  private completeEvidence(master: Recording): {
+    fault?: StepFault;
+    checkpoint?: { initialHash: number; state: RecordedState };
+  } {
     const end = master.firstStep + master.steps.length;
-    if (!this.replay || this._fault || this.firstEditedStep > end || this.effectiveHashes.has(end))
-      return;
+    const fill =
+      this.replay && !this._fault && this.firstEditedStep <= end && !this.effectiveHashes.has(end);
+    // A retained recording begins after the checkpoint's writes. The file format
+    // can only carry later overrides, so include edits at this step in its state.
+    const rebase = master.firstStep > 0 && this.stepWrites.has(master.firstStep);
+    if (!fill && !rebase) return {};
     const { app, start, startSandbox } = this.begun;
     const world = app.world.snapshot();
     const sandbox = app.sandbox.captureAll();
@@ -606,15 +619,23 @@ export class Timeline {
           notifySeek: false,
           ...this.replayBoundaries(master),
         });
-        while (!player.atEnd) {
+        const evidence = rebase
+          ? {
+              checkpoint: {
+                initialHash: app.world.stateHash(),
+                state: packState(app.world.snapshot()),
+              },
+            }
+          : {};
+        while (fill && !player.atEnd) {
           const restoredStep = player.position;
           try {
             player.step();
           } catch (error) {
-            return { step: restoredStep + 1, restoredStep, error };
+            return { ...evidence, fault: { step: restoredStep + 1, restoredStep, error } };
           }
         }
-        return undefined;
+        return evidence;
       } finally {
         player?.dispose();
         this.preStep = null;
@@ -626,6 +647,7 @@ export class Timeline {
 
   exportReproHistory(): {
     readonly fault?: StepFault;
+    readonly checkpoint?: { initialHash: number; state: RecordedState };
     readonly selection: "original" | "attempt";
     readonly hashes: readonly number[];
     readonly changes: ReadonlyMap<number, readonly SandboxChanges[]>;
@@ -633,19 +655,11 @@ export class Timeline {
   } {
     if (!this.replay) this.keepWritesBetweenSteps(this.app.sandbox.captureChanging());
     const master = this.masterRecording();
-    const { firstStep, initialHash, steps } = master;
-    const fault = this.completeEvidence(master);
+    const { firstStep, steps } = master;
+    const { fault, checkpoint } = this.completeEvidence(master);
     const hashes: number[] = [];
     for (let index = 0; index <= steps.length; index++) {
-      const at = firstStep + index;
-      const hash =
-        at >= this.firstEditedStep
-          ? this.effectiveHashes.get(at)
-          : this.imported && at <= this.importedThrough
-            ? this.imported.expectedHash(at)
-            : index === 0
-              ? initialHash
-              : steps[index - 1]!.hash;
+      const hash = this.expectedHash(master, firstStep + index);
       if (hash === undefined) break;
       hashes.push(hash);
     }
@@ -653,19 +667,29 @@ export class Timeline {
       selection: this.inAttempt || this.hasEdits ? "attempt" : "original",
       hashes,
       changes: this.betweenSteps,
+      ...(checkpoint && { checkpoint }),
       ...(fault && { fault, failingInput: steps[fault.restoredStep - firstStep]!.input }),
       ...(this._fault && this.failedInput && { failingInput: this.failedInput.slice() }),
     };
   }
 
+  private expectedHash(master: Recording, step: number): number | undefined {
+    if (step >= this.firstEditedStep) return this.effectiveHashes.get(step);
+    if (this.imported && step <= this.importedThrough)
+      return reproExpectedHash(this.imported.bundle, master, step);
+    return step === master.firstStep
+      ? master.initialHash
+      : master.steps[step - master.firstStep - 1]?.hash;
+  }
+
   private invalidateEvidence(at: number): void {
     if (this.incident && at < this.incident.step) this.incident = null;
+    if (this.firstMismatch !== null && this.firstMismatch >= at) this.firstMismatch = null;
     this.truncateTransitions(at);
     this.firstEditedStep = Math.min(this.firstEditedStep, at);
     for (const step of this.effectiveHashes.keys()) {
       if (step >= at) this.effectiveHashes.delete(step);
     }
-    if (this.step === at) this.effectiveHashes.set(at, this.app.world.stateHash());
   }
 
   /**
@@ -984,17 +1008,17 @@ export class Timeline {
     }
 
     if (retroactive.length > 0) {
-      this.maybeCaptureGhostBaseline("retroactive-initial", this.first, paused);
+      this.maybeCaptureGhostBaseline("retroactive-initial", this.first);
     } else if (perStep.size > 0) {
-      this.maybeCaptureGhostBaseline("step-override", Math.min(...perStep.keys()), paused);
+      this.maybeCaptureGhostBaseline("step-override", Math.min(...perStep.keys()));
     }
 
     let fault: StepFault | null = null;
     if (perStep.size > 0) {
-      this.applyStepWrites(perStep, paused);
+      fault = this.applyStepWrites(perStep, paused);
     }
 
-    if (retroactive.length > 0) {
+    if (!fault && retroactive.length > 0) {
       fault = this.applyRetroactiveInitialWrites(retroactive, paused);
     }
 
@@ -1015,7 +1039,7 @@ export class Timeline {
     try {
       app.world.restore(start);
       app.sandbox.restoreAll(startSandbox);
-      this.applyHierarchy(app, 0, ops, imported);
+      this.applyHierarchy(app, ops, imported);
       return inspect(app);
     } finally {
       app.world.restore(world);
@@ -1067,7 +1091,7 @@ export class Timeline {
     const imported = this.editedImport(() => true);
     this.atInitialBoundary(() => {}, next, imported);
     options?.beforeEdit?.();
-    this.maybeCaptureGhostBaseline("retroactive-initial", this.first, options?.paused ?? true);
+    this.maybeCaptureGhostBaseline("retroactive-initial", this.first);
     this.imported = imported;
     return this.setInitialEntityOps(next, options);
   }
@@ -1106,7 +1130,7 @@ export class Timeline {
     const imported = this.editedImport(keep);
     this.atInitialBoundary(() => {}, next, imported);
     options?.beforeEdit?.();
-    this.maybeCaptureGhostBaseline("retroactive-initial", this.first, options?.paused ?? true);
+    this.maybeCaptureGhostBaseline("retroactive-initial", this.first);
     this.imported = imported;
     const prefixes = [...removed].map((id) => `${id} `);
     const deleted = (key: string) => prefixes.some((prefix) => key.startsWith(prefix));
@@ -1133,7 +1157,6 @@ export class Timeline {
   private maybeCaptureGhostBaseline(
     scopeKind: "retroactive-initial" | "step-override",
     forkStep: number,
-    paused: boolean,
   ): void {
     if (this.watchedEntityKeys.length === 0) return;
     if (
@@ -1159,10 +1182,7 @@ export class Timeline {
     const savedWorld = app.world.snapshot();
     const savedSandbox = app.sandbox.captureAll();
     const savedStep = this.step;
-    if (paused && this.replay === null) {
-      // Enter replay mode cleanly so stepping during baseline sampling never mutates live recorder state.
-      this.ensureReplay();
-    }
+    // Sampling has its own player. Preserve the live track without moving a paused game into history.
     if (!this.replay) {
       this.master = cloneRecordingForReplay(master);
       this.liveBaseStep = savedStep;
@@ -1323,17 +1343,15 @@ export class Timeline {
   private replayBoundaries(master: Recording): Pick<ReplayOptions, "onBoundary" | "expectedHash"> {
     const imported = this.imported;
     return {
-      ...(imported && {
-        expectedHash: (step: number) =>
-          step <= this.importedThrough
-            ? imported.expectedHash(step)
-            : master.steps[step - master.firstStep - 1]?.hash,
-      }),
+      expectedHash: (step) => this.expectedHash(master, step),
       onBoundary: (step) => {
-        if (step === master.firstStep) this.applyInitialEdits(this.app, step);
-        else if (step <= this.importedThrough) imported?.onBoundary(step, imported.bundle);
-        this.applyStepOverridesAt(step);
-        if (!this.samplingGhost && step >= this.firstEditedStep) {
+        if (step === master.firstStep) this.applyInitialEdits(this.app);
+        this.applyStepOverridesAt(step, step <= this.importedThrough ? imported : undefined);
+        if (
+          !this.samplingGhost &&
+          step >= this.firstEditedStep &&
+          !this.effectiveHashes.has(step)
+        ) {
           this.effectiveHashes.set(step, this.app.world.stateHash());
         }
       },
@@ -1343,65 +1361,60 @@ export class Timeline {
   private restoreInitialState(app: App, start: Uint8Array, startSandbox: SandboxSnapshot): void {
     app.world.restore(start);
     app.sandbox.restoreAll(startSandbox);
-    this.applyInitialEdits(app, 0);
+    this.applyInitialEdits(app);
   }
 
   private applyHierarchy(
     app: App,
-    step: number,
     ops: readonly InitialEntityOp[],
     imported: ImportedHistory | undefined,
   ): void {
+    if (!imported && !ops.length) return;
+    const { registry, resolveAsset } = this.begun.authoring;
+    if (!registry) throw new Error("[editor] entity operations require a component registry");
+    const resolve =
+      resolveAsset ??
+      ((kind, path) => {
+        throw new Error(`[editor] missing asset resolver for ${kind} "${path}"`);
+      });
     if (imported) {
       const { bundle } = imported;
       const patch = bundle.initialScenePatch;
       // Replay and export must both delete before allocating any new entity.
-      imported.onBoundary(
-        step,
-        ops.length
-          ? {
-              ...bundle,
-              initialScenePatch: { ...patch, entityOps: [...patch.entityOps, ...ops] },
-            }
-          : bundle,
-      );
+      const active = ops.length
+        ? {
+            ...bundle,
+            initialScenePatch: { ...patch, entityOps: [...patch.entityOps, ...ops] },
+          }
+        : bundle;
+      applyReproInitial(app, active, registry, resolve, imported.storage);
       return;
     }
-    if (ops.length > 0) {
-      const { registry, resolveAsset } = this.begun.authoring;
-      if (!registry) throw new Error("[editor] entity operations require a component registry");
-      applyInitialEntities(
-        app,
-        ops,
-        registry,
-        resolveAsset ??
-          ((kind, path) => {
-            throw new Error(`[editor] missing asset resolver for ${kind} "${path}"`);
-          }),
-      );
-    }
+    applyInitialEntities(app, ops, registry, resolve);
   }
 
-  private applyInitialEdits(app: App, step: number): void {
-    this.applyHierarchy(app, step, this.initialOps, this.imported);
+  private applyInitialEdits(app: App): void {
+    this.applyHierarchy(app, this.initialOps, this.imported);
     if (this.initialWrites.size === 0) return;
-    this.applyResolvedWrites(app);
+    applyResolvedFields(app, this.resolvedWrites(app));
   }
 
   /** Structural edits can move a stable target to another slot. Keep its lifetime at the written boundary. */
-  private applyResolvedWrites(app: App, overrides?: Map<string, StoredStepWrite>): void {
-    const resolved: Write[] = [];
+  private *resolvedWrites(app: App, overrides?: Map<string, StoredStepWrite>): Iterable<Write> {
     for (const [key, entry] of overrides ?? this.initialWrites) {
       const write = "write" in entry ? entry.write : entry;
       const entity = resolveWriteTarget(app.world, write);
       if (entity === null) continue;
       const current = entity === write.entity ? write : { ...write, entity };
-      resolved.push(current);
-      if (current === write || this.samplingGhost) continue;
-      if (overrides && "write" in entry) overrides.set(key, { ...entry, write: current });
-      else this.initialWrites.set(key, current);
+      if (!this.samplingGhost && overrides && "write" in entry) {
+        if (current !== write || entry.baseline === undefined) {
+          const baseline =
+            entry.baseline ?? readField(app.world, entity, write.component, write.field);
+          overrides.set(key, { write: current, baseline });
+        }
+      } else if (!this.samplingGhost && current !== write) this.initialWrites.set(key, current);
+      yield current;
     }
-    applyResolvedFields(app, resolved);
   }
 
   private applyRetroactiveInitialWrites(
@@ -1443,14 +1456,25 @@ export class Timeline {
 
     if (editingLiveTail && master.steps.length === 0 && targetStep === this.first) {
       this.restoreInitialState(app, start, startSandbox);
+      this.applyStepOverridesAt(this.step, this.imported);
       this.writeBetweenStepsAgain(this.step);
       this.invalidateEvidence(this.step);
+      this.effectiveHashes.set(this.step, app.world.stateHash());
       this.afterLiveStep = app.sandbox.captureChanging();
       return null;
     }
 
+    return this.replayEdits(master, targetStep, editingLiveTail || !paused, this.first);
+  }
+
+  private replayEdits(
+    master: Recording,
+    targetStep: number,
+    resumeLive: boolean,
+    changedAt: number,
+  ) {
+    this.invalidateEvidence(changedAt);
     const replay = this.createReplayFromStart(master);
-    this.invalidateEvidence(this.step);
     const clampedTarget = Math.min(targetStep, replay.end);
     const fault = this.runGuardedStep(() => {
       replay.seek(clampedTarget);
@@ -1458,8 +1482,8 @@ export class Timeline {
     if (!fault) {
       this.arrive();
       this.app.notifyTimelineSeek(this.step - targetStep);
-      if (editingLiveTail || !paused) {
-        // A paused live game stays live after rebuilding its initial conditions.
+      if (resumeLive) {
+        // A paused live game stays live after rebuilding an edited boundary.
         this.master = cloneRecordingForReplay(replay.recording);
         this.enterLive();
       }
@@ -1467,13 +1491,24 @@ export class Timeline {
     return fault;
   }
 
-  private applyStepWrites(perStep: ReadonlyMap<number, readonly Write[]>, paused: boolean): void {
+  private applyStepWrites(
+    perStep: ReadonlyMap<number, readonly Write[]>,
+    paused: boolean,
+  ): StepFault | null {
     const master = this.replay ? cloneRecordingForReplay(this.replay.recording) : this.recording();
     this.master = master;
     // A restore after the edit can start a fresh recorder track at this boundary.
     if (!this.replay) this.liveBaseStep = this.step;
 
     const { world } = this.app;
+    const firstEdited = Math.min(...perStep.keys());
+    // A second pose edit (including Undo) replaces the first teleport. Rebuild that
+    // boundary from its recorded fields so no superseded requests survive in the Arena.
+    const rebuild =
+      firstEdited < this.step ||
+      (this.begun.authoring.registry?.geometry3D &&
+        (this.stepWrites.has(this.step) || (this.imported && this.step <= this.importedThrough)) &&
+        perStep.get(this.step)?.some((next) => next.component.name === Transform3D.name));
 
     for (const [at, writes] of perStep) {
       const map = this.stepWrites.get(at) ?? new Map<string, StoredStepWrite>();
@@ -1483,37 +1518,34 @@ export class Timeline {
         if (!ref) continue;
         const stored: Write = { ...write, entityRef: ref };
         const key = writeKey(ref, stored);
-        const target = resolveWriteTarget(world, stored);
-        if (at === this.step && target !== null) {
-          const existing = map.get(key);
-          const baseline = existing
-            ? existing.baseline
-            : readField(world, target, stored.component, stored.field);
-          resolved.push({ ...stored, entity: target });
-          if (stored.value === baseline) {
-            map.delete(key);
-          } else {
-            map.set(key, { write: stored, baseline });
-          }
-        } else {
-          const existing = map.get(key);
-          const baseline = existing ? existing.baseline : stored.value;
-          map.set(key, { write: stored, baseline });
-        }
+        const target = at === this.step ? resolveWriteTarget(world, stored) : null;
+        const existing = map.get(key);
+        const baseline =
+          existing?.baseline ??
+          (target === null ? undefined : readField(world, target, stored.component, stored.field));
+        if (stored.value === baseline) {
+          map.delete(key);
+          if (!existing && stored.component.name === Transform3D.name) continue;
+        } else map.set(key, { write: stored, baseline });
+        if (target !== null && !rebuild) resolved.push({ ...stored, entity: target });
       }
 
       if (map.size > 0) this.stepWrites.set(at, map);
       else this.stepWrites.delete(at);
 
-      applyResolvedFields(this.app, resolved);
+      if (resolved.length) applyResolvedFields(this.app, resolved);
     }
 
     this._fault = null;
     // What was kept up to the first of these steps is the game as it was: only what came after is another one now.
-    const firstEdited = Math.min(...perStep.keys());
-    this.invalidateEvidence(firstEdited);
     this.derivedCheckpoints.dropAfter(firstEdited - 1);
     if (this.liveTail && firstEdited <= this.liveTail.step) this.liveTail = null;
+    if (rebuild) {
+      if (!this.replay) this.leaveLive(this.app.sandbox.captureAll());
+      return this.replayEdits(master, this.step, !this.replay || !paused, firstEdited);
+    }
+    this.invalidateEvidence(firstEdited);
+    if (this.step === firstEdited) this.effectiveHashes.set(firstEdited, world.stateHash());
     if (this.replay !== null) {
       if (!paused && this.step >= master.firstStep + master.steps.length) {
         this.enterLive();
@@ -1525,6 +1557,7 @@ export class Timeline {
         this.app.sandbox.restoreAll(sandboxNow);
       }
     }
+    return null;
   }
 
   /** A replay has come to the frame that is shown. */
@@ -1555,10 +1588,22 @@ export class Timeline {
     for (const changes of kept) this.app.sandbox.applyChanges(changes);
   }
 
-  private applyStepOverridesAt(stepIndex: number): void {
+  private applyStepOverridesAt(stepIndex: number, imported?: ImportedHistory): void {
     const entries = this.stepWrites.get(stepIndex);
-    if (!entries || entries.size === 0) return;
-    this.applyResolvedWrites(this.app, entries);
+    const writes = entries && this.resolvedWrites(this.app, entries);
+    if (imported) {
+      const { registry, resolveAsset } = this.begun.authoring;
+      if (!registry) throw new Error("[editor] replay edits require a component registry");
+      applyReproBoundary(
+        this.app,
+        imported.bundle,
+        stepIndex,
+        registry,
+        imported.storage,
+        resolveAsset,
+        writes,
+      );
+    } else if (writes) applyResolvedFields(this.app, writes);
   }
 
   /** Recovers `World` + `SandboxRegistry` back to `restoredStep = K - 1` when an uncaught step/seek throws (`R-11`). */

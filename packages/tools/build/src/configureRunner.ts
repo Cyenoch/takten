@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import process from "node:process";
 import { Worker } from "node:worker_threads";
-import type { AnyAppBuilder, AnyPlugin } from "@takten/core";
+import type { AnyAppBuilder, AnyPlugin, Capabilities } from "@takten/core";
+import { Physics3D } from "@takten/physics3d";
 import { Render } from "@takten/render";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { headlessPlatform } from "@takten/platform/headless";
@@ -28,6 +29,7 @@ export interface Failure {
 
 /** What the module in `configuredGame.ts` notes, where `stack` is that of the call. */
 export interface Seen {
+  readonly geometry3D?: Capabilities["geometry3D"];
   readonly transform3D?: true;
   /** Absent when the game omitted the plugin, false when the chosen client cannot draw it. */
   readonly graphics3D?: boolean;
@@ -207,11 +209,15 @@ async function configure(): Promise<void> {
       return;
     }
     const builder = exit.value;
-    if (builder.has("transform3D")) seen = { ...seen, transform3D: true };
-    if (builder.has("graphics3D")) {
-      // Materialize host defaults before inspecting the provider. Its Layer remains unopened.
+    if (builder.has("physics3d") || builder.has("graphics3D")) {
+      // Resolve pending providers before inspecting either service. Their Layers remain unopened.
       const error = builder.checkCapabilities();
       if (error) throw error;
+    }
+    const geometry3D = builder.serviceCapabilities(Physics3D)?.geometry3D;
+    if (geometry3D) seen = { ...seen, geometry3D };
+    if (builder.has("transform3D")) seen = { ...seen, transform3D: true };
+    if (builder.has("graphics3D")) {
       // This runner only configures client targets. Headless inspection and servers skip packaging.
       const capabilities = builder.serviceCapabilities(Render)?.extra;
       seen = { ...seen, graphics3D: target !== "native" && capabilities?.["graphics3D"] === true };

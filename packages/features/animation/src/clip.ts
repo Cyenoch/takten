@@ -2,7 +2,7 @@ import type { AnyComponentDef, AnyDataComponentDef } from "@takten/ecs";
 import type { AssetsApi } from "@takten/assets";
 import type { Buses, EmitSoundOptions } from "@takten/audio";
 import type { EmitEffectOptions } from "@takten/particles/emit";
-import { nameIndices, type NameList } from "@takten/scene/runtime";
+import { animationWriteError, nameIndices, type NameList } from "@takten/scene/runtime";
 import { Sprite, advanceAnimation, frameAt } from "@takten/sprite";
 import type { TweenOutput } from "@takten/tween";
 
@@ -239,6 +239,8 @@ export function loadClip(name: string, doc: ClipData, context: ClipContext): Cli
     if (!at || !def || !("schema" in def) || !Object.hasOwn(def.schema, at.field)) {
       throw new Error(`[animation] ${name}: ${path} is not a field of a component of this App`);
     }
+    const denied = animationWriteError(def.schema[at.field]?.authoring);
+    if (denied) throw new Error(`[animation] ${name}: ${path}: ${denied}`);
     const channel = context.channel(at, def as AnyDataComponentDef, track.blend);
     return compileTrack(`${name}: ${path}`, channel, track, keys, length, loop, context);
   });

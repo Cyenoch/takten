@@ -75,7 +75,7 @@ The file has 2.4 MB without compression, which is what a WeChat build contains. 
 - **Sensors meet static ground in our own code** (`groundOverlaps.ts`, with what `@takten/physics2d` finds for both backends), because Rapier only has its outlines. The pairs of the last step are in the state.
 - **Three things are ours and not Rapier's.** Restitution (`bounces.ts`), because Rapier's makes a box spin when it lands flat. Sleep (`resting.ts`), because Rapier sleeps and wakes only whole islands. Who is swept in a step (`sweeps.ts`), because Rapier skips pairs in which both are.
 - **Rapier's own JavaScript classes are not used**, only the generated glue. `World.restoreSnapshot` loses memory ([#990](https://github.com/dimforge/rapier/issues/990)). The glue belongs to one instance, so a page has one.
-- `textDecoder.ts` exists because WeChat has no `TextDecoder` and the glue needs one while it loads.
+- Import `@takten/platform/wasmTextDecoder` before the generated bindings for hosts such as WeChat that lack `TextDecoder`.
 - The version is pinned. `jointRecords.ts` reads the loads of joints from serialized bytes; another version of Rapier throws there instead of reading something wrong.
 
 ## Tests

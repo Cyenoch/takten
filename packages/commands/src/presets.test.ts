@@ -9,6 +9,7 @@ import {
 } from "@takten/scene";
 
 import { EditSession } from "./index";
+import { sampleNames } from "../scripts/sampleNames";
 
 const ENGINE = new URL("../../", import.meta.url).pathname;
 
@@ -32,15 +33,7 @@ async function packages(): Promise<{ name: string; authoring: Authoring }[]> {
 async function engineRegistry() {
   const all = await packages();
   expect(all.map((p) => p.name)).toContain("sprite");
-  // Every list a package names, with more names than any default or mask needs.
-  const lists = all.flatMap((p) =>
-    p.authoring.components.flatMap(([, a]) => Object.values(a?.fields ?? {}).map((h) => h?.names)),
-  );
-  const names = Object.fromEntries(
-    lists
-      .filter((n) => n !== undefined)
-      .map((n) => [n, Array.from({ length: 32 }, (_, i) => `n${i}`)]),
-  );
+  const names = sampleNames(all);
   return { all, registry: new ComponentRegistry({ names }).use(...all.map((p) => p.authoring)) };
 }
 

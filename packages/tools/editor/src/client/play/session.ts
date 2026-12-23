@@ -3,18 +3,8 @@ import type { App } from "@takten/core";
 import { Physics2D } from "@takten/physics2d";
 import { Debug } from "@takten/debug";
 import type { SandboxClipboard, SandboxFileStore, SandboxStorage } from "@takten/platform";
-import {
-  applyReproInitial,
-  applyReproBoundary,
-  reproductionSteps,
-} from "@takten/build/reproduction";
-import {
-  reproExpectedHash,
-  reproGaps,
-  type ReplayResult,
-  type ReproGap,
-  type ReproV2,
-} from "@takten/report";
+import { reproductionSteps } from "@takten/build/reproduction";
+import { reproGaps, type ReplayResult, type ReproGap, type ReproV2 } from "@takten/report";
 import type { Recording } from "@takten/replay";
 import type { ComponentRegistry, ResolveAsset, ResolvedDocument } from "@takten/scene";
 import type { SceneLaunch } from "@takten/scene/runtime";
@@ -658,17 +648,11 @@ export class PlaySession {
     this.edits.reset();
 
     this.gaps = reproGaps(repro, recording);
-    const { registry, resolveAsset } = this.host;
     this.timeline.loadReplayRecording(recording, {
       bundle: repro,
       ...(repro.formatVersion === 2 &&
         repro.evidence.transitions && { transitions: repro.evidence.transitions }),
-      expectedHash: (step) => reproExpectedHash(repro, recording, step),
-      onBoundary: (step, active) => {
-        if (step === recording.firstStep)
-          applyReproInitial(this.app, active, registry, resolveAsset, this.sandboxStorage);
-        applyReproBoundary(this.app, active, step, registry, this.sandboxStorage, resolveAsset);
-      },
+      storage: this.sandboxStorage,
     });
     // The candidate has no frame loop until activated. Drive the normal scrub slices here.
     this.requestSeek(repro.currentStep);

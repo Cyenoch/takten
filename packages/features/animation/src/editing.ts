@@ -1,7 +1,7 @@
 // `@takten/animation/editing`: what an editor needs to show and record clips. Never part of a game.
 import { entitySlot, type EntityId, type World } from "@takten/ecs";
 import { mat2d, type Mat2d } from "@takten/math";
-import type { ComponentRegistry } from "@takten/scene";
+import { animationWriteError, type ComponentRegistry } from "@takten/scene";
 import {
   ChildOf,
   GlobalTransform2D,
@@ -46,8 +46,14 @@ export function partEntities(world: World, root: EntityId): ReadonlyMap<number, 
 
 /** Whether a clip can have a track for the field. */
 export function canAnimate(registry: ComponentRegistry, component: string, field: string): boolean {
-  const type = registry.get(component)?.fields.get(field);
-  return type !== undefined && type.kind !== "entity" && type.kind !== "list";
+  const entry = registry.get(component);
+  const type = entry?.fields.get(field);
+  return (
+    type !== undefined &&
+    type.kind !== "entity" &&
+    type.kind !== "list" &&
+    !animationWriteError(entry?.labels.get(field))
+  );
 }
 
 /** Seconds a clip takes: its `length`, else the time of its last key. */

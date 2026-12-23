@@ -83,6 +83,7 @@ export class SpatialFrame {
   private readonly outputs: Output[] = [];
   private generation: Generation | undefined;
   overlay: SpatialOverlay | undefined;
+  readonly inspectors = new Set<SpatialOverlay>();
 
   constructor(
     private readonly app: App,
@@ -328,11 +329,16 @@ export class SpatialFrame {
     const width = Math.max(1, Math.round(vp.width * out.pixelRatio));
     const height = Math.max(1, Math.round(vp.height * out.pixelRatio));
     const prepared = scene.prepareView(view, destination);
-    const detach =
-      destination === undefined && !out.capture
-        ? this.overlay?.(prepared.scene, prepared.camera)
-        : undefined;
+    const screen = destination === undefined && !out.capture;
+    const detach = screen ? this.overlay?.(prepared.scene, prepared.camera) : undefined;
+    const cleanup = screen && this.inspectors.size ? new Array<() => void>() : undefined;
     try {
+      if (cleanup) {
+        for (const inspect of this.inspectors) {
+          const remove = inspect(prepared.scene, prepared.camera);
+          if (remove) cleanup.push(remove);
+        }
+      }
       picture.texture = device.draw(prepared.scene, prepared.camera, key, width, height, {
         clearColor: view.clearColor,
         clearAlpha: out.clear?.[3] ?? 1,
@@ -340,7 +346,11 @@ export class SpatialFrame {
         filmic: prepared.filmic,
       });
     } finally {
-      detach?.();
+      try {
+        if (cleanup) for (const remove of cleanup.reverse()) remove();
+      } finally {
+        detach?.();
+      }
     }
     picture.setSize(vp.width, vp.height);
     try {
@@ -372,6 +382,7 @@ export class SpatialFrame {
   }
 
   dispose() {
+    this.inspectors.clear();
     const closing = this.disconnect();
     this.models.release();
     return closing;

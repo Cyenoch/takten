@@ -77,6 +77,7 @@ export type HotSwapPluginResult =
     };
 
 export interface PluginBuildBaseline {
+  includes?: readonly AnyPlugin[];
   readonly components: string[];
   readonly presentationComponents: string[];
   readonly relations: string[];
@@ -186,7 +187,7 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
-function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
+function arraysEqual<T>(a: readonly T[], b: readonly T[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false;
@@ -530,6 +531,7 @@ export function attachAppSystemHmr(
     }
     if (
       nonSystemChange ||
+      !arraysEqual(plugin.includes ?? [], baseline.includes ?? []) ||
       !setsEqual(collected.events, baseline.events) ||
       !setsEqual(phaseNamesOf(collected.phases), phaseNamesOf(baseline.phases)) ||
       !setsEqual(collected.frames, baseline.frames) ||

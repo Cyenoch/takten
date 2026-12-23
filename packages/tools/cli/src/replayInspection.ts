@@ -57,6 +57,8 @@ function hasQueryResult(
   switch (query.op) {
     case "open":
       return cursor === retained.from;
+    case "physics3d.inspect":
+      return cursor === query.step && inspection.physics !== undefined;
     case "seek":
       return (
         cursor === query.step && (query.entity === undefined || inspection.state !== undefined)
@@ -80,6 +82,13 @@ function hasQueryResult(
         ? cursor === query.assertion.step && inspection.assertion?.passed === true
         : cursor === (fault?.restoredStep ?? retained.through);
   }
+}
+
+export function inspectionCursor(cursor: string | undefined, identity: unknown) {
+  const binding = sha256Hex(JSON.stringify(identity));
+  const offset = cursor ? Number(cursor.split(".")[0]) : 0;
+  const token = (index: number) => index + "." + sha256Hex(binding + ":" + index);
+  return { offset, token, valid: cursor === undefined || cursor === token(offset) };
 }
 
 /** MCP paths stay under the authenticated project. CLI file arguments are relative to the shell. */
@@ -138,16 +147,22 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
   };
   const query = Effect.fn("Replay.query")(function* (query: InspectionQuery) {
     const cursor = "cursor" in query ? query.cursor : undefined;
-    const binding = sha256Hex(
-      JSON.stringify([artifact, snapshot.receipt, { ...query, cursor: undefined }]),
-    );
-    const offset = cursor ? Number(cursor.split(".")[0]) : 0;
-    const token = (index: number) => index + "." + sha256Hex(binding + ":" + index);
-    if (cursor !== undefined && cursor !== token(offset))
+    const atStep = query.op === "physics3d.inspect";
+    const projection = atStep
+      ? {
+          op: query.op,
+          step: query.step,
+          query: query.query,
+          limit: query.limit ?? 50,
+        }
+      : { ...query, cursor: undefined };
+    const identity = [artifact, snapshot.receipt, projection];
+    const page = inspectionCursor(cursor, identity);
+    if (!atStep && !page.valid)
       return yield* Effect.fail(
         new Error("[replay] cursor belongs to a different recording, revision or query"),
       );
-    const playback = yield* play({ query, offset }).pipe(
+    const playback = yield* play({ query, offset: page.offset }).pipe(
       Effect.timeoutOrElse({
         duration: inspectionLimits.timeoutMs,
         orElse: () =>
@@ -161,6 +176,19 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
       }),
     );
     const { inspection, gaps: failures, ...status } = playback;
+    const boundary = atStep
+      ? inspectionCursor(cursor, [
+          ...identity,
+          retained.from,
+          inspection?.build,
+          inspection?.hash,
+          inspection?.physics?.stepIndex,
+        ])
+      : page;
+    if (!boundary.valid)
+      return yield* Effect.fail(
+        new Error("[replay] cursor belongs to a different recording, revision, state or query"),
+      );
     const { nextOffset, ...details } = inspection ?? {};
     const build = inspection?.build;
     const matching =
@@ -204,7 +232,7 @@ export const openInspection = Effect.fn("Replay.openInspection")(function* (
       verified,
       missing: missing.slice(0, 8),
       missingCount: missing.length,
-      nextCursor: nextOffset !== undefined ? token(nextOffset) : null,
+      nextCursor: nextOffset !== undefined ? boundary.token(nextOffset) : null,
     };
     if (Buffer.byteLength(JSON.stringify(result)) > inspectionLimits.responseBytes)
       return yield* Effect.fail(

@@ -55,6 +55,7 @@ export type EcsErrorCode =
   | "WORLD_DISPOSED"
   | "INVALID_CONFIG"
   | "SNAPSHOT_MISMATCH"
+  | "SNAPSHOT_CORRUPT"
   | "READONLY_CURSOR"
   /** The entity is alive but does not carry the requested component. */
   | "MISSING_COMPONENT"
@@ -64,8 +65,8 @@ export type EcsErrorCode =
 export class EcsError extends Error {
   readonly code: EcsErrorCode;
 
-  constructor(code: EcsErrorCode, message: string) {
-    super(`[ecs:${code}] ${message}`);
+  constructor(code: EcsErrorCode, message: string, options?: ErrorOptions) {
+    super(`[ecs:${code}] ${message}`, options);
     this.name = "EcsError";
     this.code = code;
   }

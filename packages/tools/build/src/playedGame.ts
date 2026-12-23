@@ -256,6 +256,12 @@ export class PlayedGame {
     return this.call("pick", args);
   }
 
+  physics3d(
+    ...args: Parameters<PlayCalls["physics3d"]>
+  ): Promise<ReturnType<PlayCalls["physics3d"]>> {
+    return this.call("physics3d", args);
+  }
+
   entities(query: EntityQuery): Promise<ReturnType<PlayCalls["entities"]>> {
     return this.call("entities", [query]);
   }

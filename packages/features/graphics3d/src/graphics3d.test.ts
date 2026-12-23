@@ -8,7 +8,14 @@ import { createWorld, type World } from "@takten/ecs";
 import { headlessRender, Render } from "@takten/render";
 import { compileScene, ComponentRegistry, parseDocument, spawnScene } from "@takten/scene";
 import { spritePlugin } from "@takten/sprite";
-import { transform3D, transformPlugin } from "@takten/transform";
+import {
+  addTransform3D,
+  ChildOf,
+  sampleTransform3D,
+  Transform3D,
+  transform3D,
+  transformPlugin,
+} from "@takten/transform";
 import { authoring as transform } from "@takten/transform/authoring";
 
 import { authoring } from "./authoring";
@@ -16,6 +23,62 @@ import { graphics3D, Model3D, ModelAnimation3D, sampleModelAnimation3D } from ".
 
 const base = [transformPlugin, assetsPlugin, spritePlugin, cameraPlugin];
 const options = { maxEntities: 8, seed: 1, stepRate: 4, rollback: true, deterministic: true };
+
+test("graphics and simulation share transform history across registration orders and deferred defaults", () => {
+  const simulation = transform3D();
+  const views = transform3D({ storage: "presentation" });
+  for (const storage of ["simulation", "presentation"] as const) {
+    const graphics = graphics3D({ storage });
+    const make = (defaults = [transformPlugin, assetsPlugin, spritePlugin, cameraPlugin]) =>
+      createApp({ ...options, presentationEntities: 4, defaultPlugins: defaults });
+    const configurations = [
+      make().use(simulation).use(graphics),
+      make().use(graphics).use(transform3D()).use(simulation),
+      make([...base, simulation]).use(graphics),
+      make([...base, graphics, simulation, views]),
+    ];
+    for (const config of configurations) {
+      const app = buildTestApp(config);
+      expect(config.has("transform3D")).toBe(true);
+      expect(app.components.has(Model3D.name)).toBe(storage === "simulation");
+      expect(app.presentationComponents.has(Model3D.name)).toBe(true);
+      const body = app.world.spawn();
+      const visual = app.presentation.spawn();
+      expect(body).toBe(visual);
+      addTransform3D(app.world, body, { x: 3 });
+      addTransform3D(app.presentation, visual, { x: 7 });
+      app.step();
+      app.frame(0);
+      expect(sampleTransform3D(app.world, body, 0).m03).toBe(3);
+      expect(sampleTransform3D(app.presentation, visual, 0).m03).toBe(7);
+    }
+  }
+});
+
+test("merged preview propagates the local visual branch without overwriting simulation history", () => {
+  const app = buildTestApp(
+    builder()
+      .use(graphics3D({ storage: "presentation" }))
+      .use(transform3D())
+      .includePresentationComponentsInPreview()
+      .system(
+        "update",
+        "move",
+        ({ world }) =>
+          () =>
+            world.set(body, Transform3D, { x: 8 }),
+      ),
+  );
+  const world = app.world;
+  const body = world.spawn(),
+    child = world.spawn();
+  addTransform3D(world, body);
+  world.relate(child, ChildOf, body);
+  addTransform3D(world, child, { x: 2 });
+  app.step();
+  app.frame(0);
+  expect(sampleTransform3D(world, child, 0.5).m03).toBe(6);
+});
 
 function builder() {
   return createApp(options)

@@ -120,9 +120,11 @@ export function restoreWorld(world: World, snapshot: WorldSnapshot): void {
       world.restore(bytes);
       return;
     } catch (error) {
-      const refused = error instanceof EcsError && error.code === "SNAPSHOT_MISMATCH";
-      // Once the World was replaced the error comes from a resource's onRestore.
-      if (!refused || world.restoreCount !== restoresBefore) throw error;
+      if (world.restoreCount !== restoresBefore || !(error instanceof EcsError)) throw error;
+      if (error.code === "SNAPSHOT_CORRUPT") {
+        throw saveError("CORRUPT", "world snapshot", error.message, error);
+      }
+      if (error.code !== "SNAPSHOT_MISMATCH") throw error;
     }
   }
   throw saveError(

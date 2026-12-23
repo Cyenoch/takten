@@ -365,12 +365,22 @@ class ClientSession extends Session {
       throw new MalformedMessage("the state is damaged");
     }
     const first = !this.hasState;
-    const current = this.app.world.snapshot();
-    const before = this.divergence && copyOfState(this.app.world, this.divergence.bytes);
+    const { world } = this.app;
+    const current = world.snapshot();
+    const generation = world.restoreCount;
+    const before = this.divergence && copyOfState(world, this.divergence.bytes);
     try {
       this.timeline.load(step, bytes);
     } catch (error) {
-      this.app.world.restore(current);
+      if (world.restoreCount !== generation) {
+        try {
+          world.restore(current);
+        } catch (recovery) {
+          this.reason = `state load failed: ${String(error)}. Checkpoint recovery failed: ${String(recovery)}`;
+          this.close(this.reason);
+          return;
+        }
+      }
       throw new MalformedMessage(`the state does not load: ${String(error)}`, { cause: error });
     }
     streams.forEach((stream, seat) => {

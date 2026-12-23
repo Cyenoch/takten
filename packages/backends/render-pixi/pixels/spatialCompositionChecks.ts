@@ -174,12 +174,43 @@ async function preparation() {
         helper.removeFromParent();
       };
     });
+    const probe = helper.clone();
+    probe.position.z = 1.5;
+    const unsubscribe = (render as PixiRender).addSpatialOverlay((scene) => {
+      scene.add(probe);
+      return () => probe.removeFromParent();
+    });
     s.frame();
     const pixel = (await s.pixels()).at(48, 32);
     check(
       "capture omits editor helpers and removes them after the viewport draw",
-      attached === 1 && detached === 1 && !helper.parent && close([pixel], [[51, 153, 204]]),
+      attached === 1 &&
+        detached === 1 &&
+        !helper.parent &&
+        !probe.parent &&
+        close([pixel], [[51, 153, 204]]),
       { attached, detached, pixel },
+    );
+    async function checkPick() {
+      const view = render.views[0];
+      if (view?.kind !== "3d" || render.spatial.kind !== "rendered")
+        throw new Error("missing spatial camera");
+      const hit = await render.spatial.pick(view, 48, 32);
+      check(
+        "inspection preserves the gameplay camera and surface pick",
+        view.camera === camera && hit.kind === "hit" && hit.world === world && hit.entity === actor,
+        hit.kind,
+      );
+    }
+    await checkPick();
+    const hash = world.stateHash();
+    unsubscribe();
+    s.app.frame(0);
+    await checkPick();
+    check(
+      "removing an inspector preserves other overlays and simulation state",
+      attached === 2 && detached === 2 && hash === world.stateHash(),
+      { attached, detached },
     );
     s.app.stepN(1);
     const advanced = await Effect.runPromiseExit(render.screenshot());

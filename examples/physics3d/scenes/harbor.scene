@@ -1,0 +1,77 @@
+{
+  "entities": {
+    "floor": {
+      "Transform3D": { "x": -5, "y": -0.3 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "hx": 4, "hy": 0.3, "hz": 2.6 }
+    },
+    "courier": {
+      "Transform3D": { "x": -6.6, "y": 0.72, "z": 1.95 },
+      "RigidBody3D": { "type": "kinematic" },
+      "Collider3D": { "shape": "capsule", "radius": 0.34, "halfHeight": 0.36 },
+      "CharacterController3D": { "skin": 0.015, "mass": 32, "snap": 0.14, "stepHeight": 0.12 },
+      "Delivery": {}
+    },
+    "crate": {
+      "Transform3D": { "x": -6.6, "y": 1.85, "z": 0.3 },
+      "RigidBody3D": { "type": "dynamic", "lockTranslations": 1, "lockRotations": 7, "linearDamping": 1.6 },
+      "Velocity3D": {},
+      "Collider3D": { "hx": 0.57, "hy": 0.57, "hz": 0.57, "friction": 0.45, "density": 3 }
+    },
+    "stop": {
+      "Transform3D": { "x": -6.6, "y": 0.25, "z": -2.42 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "hx": 0.93, "hy": 0.25, "hz": 0.16 }
+    },
+    "plate": {
+      "Transform3D": { "x": -6.6, "y": 0.04, "z": -1.76 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "hx": 0.7, "hy": 0.05, "hz": 0.18, "sensor": true, "density": 0 }
+    },
+    "post": {
+      "Transform3D": { "x": -3, "y": 1.85, "z": -2.55 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "shape": "cylinder", "radius": 0.22, "halfHeight": 1.85 }
+    },
+    "gate": {
+      "Transform3D": { "x": -3, "y": 1.85 },
+      "RigidBody3D": { "type": "dynamic", "gravityScale": 0, "canSleep": false },
+      "Velocity3D": {},
+      "Collider3D": { "hx": 0.11, "hy": 0.96, "hz": 2.55, "density": 2 }
+    },
+    "hinge": {
+      "Joint3D": {
+        "type": "revolute", "bz": -2.55, "axisY": 1,
+        "limited": true, "min": 0, "max": 0,
+        "motor": true, "stiffness": 140, "damping": 24, "maxForce": 2500
+      },
+      "JointBodyA3D": { "target": "post" },
+      "JointBodyB3D": { "target": "gate" }
+    },
+    "ramp": {
+      "Transform3D": { "x": 0.5 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "shape": "heightfield", "geometry": "gangway" }
+    },
+    "lift": {
+      "Transform3D": { "x": 3.5, "y": 0.6 },
+      "RigidBody3D": { "type": "kinematic" },
+      "Collider3D": { "hx": 1.48, "hy": 0.2, "hz": 1.9 }
+    },
+    "lip": {
+      "parent": "lift",
+      "Transform3D": { "x": 1.34, "y": 0.34 },
+      "Collider3D": { "hx": 0.09, "hy": 0.14, "hz": 1.88 }
+    },
+    "roof": {
+      "Transform3D": { "x": 7.25, "y": 2 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "hx": 2.25, "hy": 2, "hz": 2.2 }
+    },
+    "beacon": {
+      "Transform3D": { "x": 11.4, "y": 5.7 },
+      "RigidBody3D": { "type": "fixed" },
+      "Collider3D": { "hx": 0.04, "hy": 0.77, "hz": 0.77 }
+    }
+  }
+}

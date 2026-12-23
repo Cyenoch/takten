@@ -255,6 +255,7 @@
         "packages/features/*/src/**",
         "packages/backends/physics2d-box2d/src/**",
         "packages/backends/physics2d-rapier/src/**",
+        "packages/backends/physics3d-rapier/src/**",
         "packages/backends/render-pixi/src/**",
         "packages/backends/audio-webaudio/src/**",
         "packages/backends/audio-minigame/src/**",
@@ -334,7 +335,8 @@
         "packages/ecs/src/**",
         "packages/math/**",
         "packages/features/**",
-        "packages/backends/physics2d-*/**"
+        "packages/backends/physics2d-*/**",
+        "packages/backends/physics3d-*/**"
       ],
       "excludeFiles": [
         "packages/features/i18n/**",
@@ -349,6 +351,7 @@
         "packages/features/particles/src/layer.ts",
         "packages/features/path/src/layer.ts",
         "packages/features/physics2d/src/layer.ts",
+        "packages/features/physics3d/src/layer.ts",
         "packages/features/procgen/src/layer.ts",
         "packages/features/shapes/src/layer.ts",
         "packages/features/tables/src/layer.ts",
@@ -361,6 +364,7 @@
         "packages/backends/physics2d-box2d/src/layer.ts",
         "packages/backends/physics2d-builtin/src/layer.ts",
         "packages/backends/physics2d-rapier/src/index.ts",
+        "packages/backends/physics3d-rapier/src/index.ts",
         "packages/backends/physics2d-rapier/src/layer.ts",
         "packages/backends/physics2d-*/native/**",
         "packages/**/command.ts",
@@ -596,6 +600,7 @@
         "packages/features/navigation/**",
         "packages/features/path/**",
         "packages/features/physics2d/**",
+        "packages/features/physics3d/**",
         "packages/features/procgen/**",
         "packages/features/tilemap/**",
         "packages/features/timer/**",
@@ -603,7 +608,8 @@
         "packages/features/tween/**",
         "packages/backends/physics2d-builtin/**",
         "packages/backends/physics2d-box2d/**",
-        "packages/backends/physics2d-rapier/**"
+        "packages/backends/physics2d-rapier/**",
+        "packages/backends/physics3d-rapier/**"
       ],
       "excludeFiles": ["packages/backends/physics2d-*/native/**"],
       "rules": {
@@ -2346,6 +2352,7 @@
         "packages/features/ui-kit/src/**",
         "packages/backends/physics2d-box2d/src/**",
         "packages/backends/physics2d-rapier/src/**",
+        "packages/backends/physics3d-rapier/src/**",
         "packages/backends/render-pixi/src/**",
         "packages/backends/audio-webaudio/src/**",
         "packages/backends/audio-minigame/src/**",

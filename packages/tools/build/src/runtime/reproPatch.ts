@@ -8,6 +8,7 @@ import {
 } from "@takten/ecs";
 import { colorText, mat2d } from "@takten/math";
 import { Physics2D } from "@takten/physics2d";
+import { CharacterController3D, Physics3D, RigidBody3D } from "@takten/physics3d";
 import { createSandboxStorage, type SandboxStorage } from "@takten/platform";
 import { ReplayError } from "@takten/replay";
 import type { ReproV2, TaktenRepro } from "@takten/report";
@@ -33,6 +34,8 @@ import {
   GlobalTransform2D,
   PrevGlobalTransform2D,
   Transform2D,
+  Transform3D,
+  refreshTransform3D,
   worldMatrixNow,
 } from "@takten/transform";
 import { parseEntityRef, resolveEntityByRef, trackerForWorld, type EntityRef } from "./entityRef";
@@ -147,6 +150,7 @@ export function applyResolvedFields(app: App, writes: Iterable<Field>): void {
   const { world } = app;
   const physics = app.tryGet(Physics2D);
   const moved = new Set<EntityId>();
+  let spatial: Set<EntityId> | undefined;
   const before = new Map<EntityId, Aabb2D | null>();
   for (const { entity, component, field, value } of writes) {
     const transform = component.name === Transform2D.name;
@@ -158,6 +162,21 @@ export function applyResolvedFields(app: App, writes: Iterable<Field>): void {
       before.set(entity, captureEntityAabb(world, entity));
     world.setField(entity, component, field as never, value as never);
     if (transform) moved.add(entity);
+    if (component.name === Transform3D.name) (spatial ??= new Set()).add(entity);
+  }
+  if (spatial) {
+    const solver = app.tryGet(Physics3D);
+    for (const entity of spatial) {
+      refreshTransform3D(world, entity);
+      if (
+        solver?.stepIndex !== undefined &&
+        world.has(entity, RigidBody3D) &&
+        (world.getField(entity, RigidBody3D, "type") === "dynamic" ||
+          world.has(entity, CharacterController3D))
+      ) {
+        solver.teleport(entity, world.get(entity, Transform3D), "keep");
+      }
+    }
   }
   for (const entity of moved) syncGlobalTransforms(world, entity);
   for (const [entity, box] of before) wakeDynamicInBounds(world, physics, entity, box);
@@ -396,8 +415,12 @@ export function applyReproBoundary(
   registry: ComponentRegistry,
   storage?: SandboxStorage,
   resolveAsset: ResolveAsset = missingAsset,
+  overrides?: Iterable<Field>,
 ): void {
-  if (step < bundle.firstStep || (bundle.firstStep > 0 && step === bundle.firstStep)) return;
+  if (step < bundle.firstStep || (bundle.firstStep > 0 && step === bundle.firstStep)) {
+    if (overrides) applyResolvedFields(app, overrides);
+    return;
+  }
   const fields =
     bundle.formatVersion === 1
       ? bundle.stepOverrides.filter((w) => w.step === step)
@@ -416,5 +439,11 @@ export function applyReproBoundary(
       else throw invalid(`boundary ${step}: missing sandbox storage`);
     }
   }
-  if (writes.length) applyResolvedFields(app, writes);
+  // Local edits read their baselines after the imported values are written. Commit
+  // transform side effects once, just as when playing the combined exported file.
+  function* fieldsInOrder() {
+    yield* writes;
+    if (overrides) yield* overrides;
+  }
+  if (writes.length || overrides) applyResolvedFields(app, fieldsInOrder());
 }

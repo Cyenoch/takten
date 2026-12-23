@@ -177,6 +177,27 @@ test("undo and redo go through what was set, in the game and in what is kept", a
   expect([of.kept(), of.run.canUndo, of.run.canRedo]).toEqual([[], false, true]);
 });
 
+test("undo and redo keep earlier overrides and continue live after replaying a watched field", async () => {
+  const of = await game();
+  const { timeline, run, set, hp, world } = of;
+  timeline.setGhostWatchedEntities([spawnedName(of.entity, world)]);
+  steps(of, 2);
+  run.set(set({ hp: 50 }));
+  run.set(set({ hp: 80, armor: 2 }));
+  steps(of, 3);
+  const edited = world.stateHash();
+  run.undo();
+  expect([timeline.step, hp(), timeline.overrideSteps()]).toEqual([5, 47, [2]]);
+  expect(world.get(of.entity, Health).armor).toBe(0);
+  run.undo();
+  expect([hp(), timeline.overrideSteps(), of.kept()]).toEqual([5, [], []]);
+  run.redo();
+  run.redo();
+  expect(world.stateHash()).toBe(edited);
+  expect(timeline.next()).toBeNull();
+  expect([timeline.step, hp()]).toEqual([6, 76]);
+});
+
 test("a drag that is given up leaves nothing behind", async () => {
   const of = await game();
   of.run.set(of.set({ hp: 50 }));

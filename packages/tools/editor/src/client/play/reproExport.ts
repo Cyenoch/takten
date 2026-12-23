@@ -121,8 +121,8 @@ function launchOf(options: BuildTaktenReproOptions, contentHash: string): ReproV
 
 export function buildTaktenRepro(options: BuildTaktenReproOptions): ReproV2 {
   const { app, timeline, imported } = options;
-  const recording = timeline.masterRecording();
   const history = timeline.exportReproHistory();
+  const recording = { ...timeline.masterRecording(), ...history.checkpoint };
   const original = imported?.formatVersion === 2 ? imported : undefined;
   const through = timeline.retainedImportEnd;
   const retained = ({ step }: { readonly step: number }) => step <= through;

@@ -13,6 +13,8 @@ import { Context, Effect, FiberSet, Layer, type Scope } from "effect";
 import { capturedCameras, type DisplayedFrame } from "./capturedCameras";
 import type { GameModule, StartOptions } from "./createGameApp";
 import { openRun } from "./gameRun";
+import { inspectPhysics3d } from "./inspectPhysics3d";
+import type { PhysicsInspectionQuery } from "./inspectionQuery";
 import { loadFiles } from "./loadFiles";
 import { seeEntities, spatialId, type EntityQuery, type SeenEntity } from "./seeEntities";
 import type { RunHashes } from "./runHashes";
@@ -97,6 +99,16 @@ const UiApiService = Context.Service<UiApiShape>("@takten/ui/UiApi");
 
 /** What the tools call in the page, by name. */
 export interface PlayCalls {
+  physics3d(
+    query: PhysicsInspectionQuery,
+    offset: number,
+    limit: number,
+  ): ReturnType<typeof inspectPhysics3d> & {
+    step: number;
+    hash: number;
+    restoreCount: number;
+    world: string;
+  };
   frames(input: PlayInput, frames: number): Promise<PlayState>;
   goTo(step: number): PlayState;
   entities(query: EntityQuery): {
@@ -208,6 +220,8 @@ export const play = Effect.fn("Dev.play")(function* (
   const opened = yield* openRun(game, platform, start, hashes, seed === undefined ? {} : { seed });
   run = opened;
   const { app } = opened;
+  // Each page run owns one App and World, even when another run reuses the same handle.
+  let worldId: string | undefined;
 
   const displayed = (render: RenderApi | undefined): DisplayedFrame => ({
     step: app.stepIndex,
@@ -355,6 +369,15 @@ export const play = Effect.fn("Dev.play")(function* (
     goTo(step) {
       opened.goTo(step);
       return state();
+    },
+    physics3d(query, offset, limit) {
+      return {
+        ...inspectPhysics3d(app, query, offset, limit),
+        step: app.stepIndex,
+        hash: app.world.stateHash(),
+        restoreCount: app.world.restoreCount,
+        world: (worldId ??= crypto.randomUUID()),
+      };
     },
     entities(query) {
       const render = query.spatial ? app.tryGet(Render) : undefined;

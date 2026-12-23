@@ -4,6 +4,7 @@ import { CommandInbox, Commands } from "./commands";
 import {
   EntityIndex,
   HDR_LAYOUT_HASH_BYTE_OFFSET,
+  HDR_TICK_BYTE_OFFSET,
   HDR_USED_SLOTS_BYTE_OFFSET,
   planEntityIndex,
 } from "./entity";
@@ -147,6 +148,7 @@ const LOCK_NONE = 0;
 const LOCK_DISPOSED = 1;
 /** The World is reading an init / patch object, whose getters must not call back into it. */
 const LOCK_READING_VALUES = 2;
+const LOCK_RESTORING_RAW = 3;
 const ADD_HOOKS = 0;
 const ADD_OBSERVERS = 1;
 const REMOVE_OBSERVERS = 2;
@@ -206,10 +208,91 @@ interface WorldSnapshotInternals {
   readonly resources: ResourceRegistry;
   cacheEpoch: number;
   _restoreCount: number;
+  rawRestore: RawRestoreSession | undefined;
+  lock: number;
   assertUsable(): void;
   assertStepBoundary(op: string): void;
   assertSnapshotReady(): void;
   reconcileObservers(): void;
+}
+
+interface PreparedRaw {
+  publish(): void;
+  discard(): void;
+}
+
+interface RawOwner {
+  readonly def: RawResourceDef | ResizableRawResourceDef;
+  readonly offset: number;
+  readonly prepare: (bytes: Uint8Array, tick: number) => PreparedRaw;
+}
+
+interface RawRestoreSession {
+  readonly owners: Map<number, RawOwner>;
+  phase: "ready" | "restoring" | "faulted" | "terminated";
+}
+
+function replaceArena(w: WorldSnapshotInternals, view: Uint8Array, prepare?: () => void): void {
+  if (!w.arena.tryReplace(view, prepare)) {
+    throw new EcsError(
+      "SNAPSHOT_MISMATCH",
+      `Snapshot of ${view.byteLength} bytes is damaged: its counts of entities, rows and bytes ask for another length or exceed a capacity`,
+    );
+  }
+  w.commands.clear();
+  w.events.clearAll();
+  w.cacheEpoch++;
+  w._restoreCount++;
+}
+
+function replaceWithOwners(
+  w: WorldSnapshotInternals,
+  view: Uint8Array,
+  session: RawRestoreSession,
+): void {
+  const prepared: PreparedRaw[] = [];
+  let transferred = 0;
+  w.lock = LOCK_RESTORING_RAW;
+  try {
+    replaceArena(w, view, () => {
+      const tick = new DataView(view.buffer, view.byteOffset).getUint32(HDR_TICK_BYTE_OFFSET, true);
+      for (const { def, offset, prepare } of session.owners.values()) {
+        const bytes = w.arena.candidateRaw(
+          view,
+          offset,
+          def.kind === "raw" ? def.byteLength : undefined,
+        );
+        try {
+          prepared.push(prepare(bytes, tick));
+        } catch (cause) {
+          throw new EcsError(
+            "SNAPSHOT_CORRUPT",
+            `RawResource "${def.name}" at tick ${tick}: ${String(cause)}`,
+            { cause },
+          );
+        }
+      }
+    });
+    // Ownership transfers on entry, even if a faulty publisher throws while releasing its old state.
+    for (const owner of prepared) {
+      transferred++;
+      owner.publish();
+    }
+  } catch (error) {
+    const errors = [error];
+    for (let i = prepared.length - 1; i >= transferred; i--) {
+      try {
+        prepared[i]!.discard();
+      } catch (cleanup) {
+        errors.push(cleanup);
+      }
+    }
+    if (errors.length > 1)
+      throw new AggregateError(errors, "Raw restore cleanup failed", { cause: error });
+    throw error;
+  } finally {
+    w.lock = LOCK_NONE;
+  }
 }
 
 /** Package-internal capture for `SnapshotBuffer` and `SnapshotRing` into an owned slot. */
@@ -245,7 +328,33 @@ export function restoreWorld(world: World, view: Uint8Array): void {
   const w = world as unknown as WorldSnapshotInternals;
   w.assertUsable();
   w.assertStepBoundary("restore");
-  const arena = w.arena;
+  const session = w.rawRestore;
+  if (!session) return replaceWorld(world, w, view);
+  if (session.phase === "restoring" || session.phase === "terminated") {
+    throw new EcsError("INVALID_OPERATION", `Cannot restore while the session is ${session.phase}`);
+  }
+  const recovering = session.phase === "faulted";
+  const before = w._restoreCount;
+  session.phase = "restoring";
+  try {
+    replaceWorld(world, w, view, session);
+    if (world.restoreStatus === "faulted")
+      throw new EcsError("INVALID_OPERATION", "A raw resource owner faulted during restore");
+    session.phase = "ready";
+  } catch (error) {
+    if (recovering) session.phase = "terminated";
+    else if (world.restoreStatus !== "faulted")
+      session.phase = w._restoreCount === before ? "ready" : "faulted";
+    throw error;
+  }
+}
+
+function replaceWorld(
+  world: World,
+  w: WorldSnapshotInternals,
+  view: Uint8Array,
+  session?: RawRestoreSession,
+): void {
   const arenaBytes = world.arenaBytes;
   const at = HDR_LAYOUT_HASH_BYTE_OFFSET;
   if (
@@ -260,16 +369,8 @@ export function restoreWorld(world: World, view: Uint8Array): void {
       "Snapshot was captured from a World with a different layout or snapshot format version (maxEntities, components, relations or resources differ)",
     );
   }
-  if (!arena.tryReplace(view)) {
-    throw new EcsError(
-      "SNAPSHOT_MISMATCH",
-      `Snapshot of ${view.byteLength} bytes is damaged: its counts of entities, rows and bytes ask for another length or exceed a capacity`,
-    );
-  }
-  w.commands.clear();
-  w.events.clearAll();
-  w.cacheEpoch++;
-  w._restoreCount++;
+  if (session) replaceWithOwners(w, view, session);
+  else replaceArena(w, view);
   let firstError: unknown;
   let failed = false;
   try {
@@ -348,6 +449,7 @@ export class World {
 
   private cacheEpoch = 0;
   private _restoreCount = 0;
+  private rawRestore?: RawRestoreSession;
   /** `LOCK_NONE`, or why every World call is refused right now. */
   private lock = LOCK_NONE;
 
@@ -527,6 +629,12 @@ export class World {
   }
 
   private lockedError(): EcsError {
+    if (this.lock === LOCK_RESTORING_RAW) {
+      return new EcsError(
+        "INVALID_OPERATION",
+        "Cannot reenter the World during raw restore preparation or publication",
+      );
+    }
     return this.lock === LOCK_DISPOSED
       ? new EcsError("WORLD_DISPOSED", "Cannot operate on a disposed World")
       : new EcsError(
@@ -667,7 +775,7 @@ export class World {
   }
 
   advanceTick(): number {
-    this.assertUsable();
+    this.assertCanStep();
     return this.entityIndex.advanceTick();
   }
 
@@ -1582,6 +1690,58 @@ export class World {
     return this.resources.raw(def);
   }
 
+  /**
+   * Bind the sole runtime owner of this raw resource. Decode an isolated copy of the used
+   * bytes and the candidate tick synchronously. Throw to reject before replacement.
+   * On acceptance publish by a non-throwing swap at the new restoreCount, before observers.
+   * Ownership transfers on entry to publish. Rejection discards outstanding candidates in
+   * reverse order. Callbacks must not reenter the World. Returns an unsubscribe.
+   */
+  prepareRawRestore(
+    def: RawResourceDef | ResizableRawResourceDef,
+    prepare: RawOwner["prepare"],
+  ): Unsubscribe {
+    this.assertUsable();
+    const offset = this.resources.raw(def).byteOffset;
+    const session = (this.rawRestore ??= { owners: new Map<number, RawOwner>(), phase: "ready" });
+    if (session.owners.has(def.id)) {
+      throw new EcsError(
+        "INVALID_OPERATION",
+        `RawResource "${def.name}" already has a restore owner`,
+      );
+    }
+    const owner = { def, offset, prepare };
+    session.owners.set(def.id, owner);
+    return () => {
+      if (session.owners.get(def.id) !== owner) return;
+      this.assertUsable();
+      session.owners.delete(def.id);
+      if (!session.owners.size && session.phase === "ready") this.rawRestore = undefined;
+    };
+  }
+
+  /** A failed solve or restore notification requires a known-good recovery before stepping. */
+  get restoreStatus(): RawRestoreSession["phase"] {
+    return this.rawRestore?.phase ?? "ready";
+  }
+
+  /** An owner lost its live state. It may report this even while preparing a replacement. */
+  faultStep(): void {
+    if (this.lock !== LOCK_RESTORING_RAW) this.assertUsable();
+    if (this.rawRestore && this.rawRestore.phase !== "terminated")
+      this.rawRestore.phase = "faulted";
+  }
+
+  assertCanStep(): void {
+    this.assertUsable();
+    if (this.rawRestore && this.rawRestore.phase !== "ready") {
+      throw new EcsError(
+        "INVALID_OPERATION",
+        `Cannot step while the restore session is ${this.rawRestore.phase}`,
+      );
+    }
+  }
+
   /** Changes how many bytes are in use and returns them. The first ones stay as they are, new ones are 0. */
   resizeRawResource(def: ResizableRawResourceDef, byteLength: number): Uint8Array {
     this.assertUsable();
@@ -1635,6 +1795,12 @@ export class World {
 
   private assertSnapshotReady(): void {
     this.assertUsable();
+    const status = this.restoreStatus;
+    if (status === "faulted" || status === "terminated")
+      throw new EcsError(
+        "INVALID_OPERATION",
+        `Cannot capture a snapshot while the restore session is ${status}`,
+      );
     this.assertStepBoundary("snapshot");
     if (this.commands.pendingCount !== 0) {
       throw new EcsError(
@@ -1697,7 +1863,7 @@ export class World {
 
   /**
    * How many times `restore()` has replaced the Arena. A `restore()` that throws has replaced it
-   * exactly when this count went up (the error then comes from a resource's `onRestore`).
+   * exactly when this count went up (publication, an observer or a resource's `onRestore` failed).
    */
   get restoreCount(): number {
     return this._restoreCount;
@@ -1743,6 +1909,7 @@ export class World {
     this.inbox.clear();
     this.events.clearAll();
     this.observerReconcilers.length = 0;
+    this.rawRestore?.owners.clear();
     for (let i = 0; i < this.listeners.length; i++) {
       this.listeners[i] = [];
     }

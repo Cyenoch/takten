@@ -819,6 +819,7 @@ export class TsxUiPreviewSession {
                   editor.connection?.state.assets ?? [],
                   editor.project?.generatedFiles ?? [],
                   {
+                    codeHash: editor.project?.codeHash,
                     subpackages: () => editor.contentSnapshot?.state.subpackages ?? {},
                     knownSubpackages: () => [
                       ...(editor.project?.subpackages ?? []),

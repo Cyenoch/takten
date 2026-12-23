@@ -92,6 +92,7 @@ import {
   freshnessGroupsForTargets,
   writeTypesManifest,
 } from "./typesFreshness";
+import { hashWasm, wasmBlobs } from "./wasmImports";
 import { mergeBundleImports, packageWeb, type PackagedCode } from "./web";
 
 export interface BuildOutput {
@@ -1009,7 +1010,7 @@ const createBuildService = (
             withExclusive(async () => {
               abortSignal.throwIfAborted();
               let scenesData: BuildOutput["scenes"] = {};
-              let compiledLayouts: readonly string[] | null = null;
+              let compiledDocuments: GeneratedDocuments | null = null;
               let named: BuildOutput["namedByData"] = [];
               const cfMode = target === "cloudflare" ? resolveCloudflareMode(project) : undefined;
               const isWorkerOnly = cfMode === "worker";
@@ -1055,7 +1056,7 @@ const createBuildService = (
                   );
                 }
                 ({ data: scenesData, namedByData: named } = documents);
-                compiledLayouts = Object.keys(scenesData).filter((file) => file.endsWith(".scene"));
+                compiledDocuments = documents;
                 for (const [k, v] of documents.animations) batchCompiled.set(k, v);
                 for (const file of inSubpackages) {
                   batchCompiled.set(sceneDataPath(file), JSON.stringify(documents.data[file]));
@@ -1130,7 +1131,6 @@ const createBuildService = (
                     imports: cfCode.imports,
                   };
                 }
-                const codeEntries = resolveCodeSubpackages(project).entries;
                 const noAssets = { files: {}, regions: {} };
                 const prePassSpecs: EntryModuleSpec[] = [
                   {
@@ -1139,22 +1139,26 @@ const createBuildService = (
                     source: gameEntry(project, target, noAssets),
                   },
                 ];
-                const {
-                  wasm,
-                  inputs: entryInputs,
-                  imports: entryImports,
-                } = await bundleCodeEntries(project, target, prePassSpecs, {
-                  modules: batchModMap,
-                });
-                abortSignal.throwIfAborted();
                 const configuredResult = await configureGame(
                   project,
                   target,
                   (bundle) => looseFiles({ assets: assetsService }, project, bundle, batchCompiled),
                   batchModMap,
                   abortSignal,
-                  compiledLayouts,
+                  compiledDocuments,
                 );
+                abortSignal.throwIfAborted();
+                const renderer = rendererModules(configuredResult);
+                const {
+                  wasm,
+                  read,
+                  inputs: entryInputs,
+                  imports: entryImports,
+                } = await bundleCodeEntries(project, target, prePassSpecs, {
+                  modules: batchModMap,
+                  keepRead: true,
+                  ...renderer,
+                });
                 abortSignal.throwIfAborted();
                 const renderResult = await renderChoice(
                   project,
@@ -1164,12 +1168,11 @@ const createBuildService = (
                 );
                 abortSignal.throwIfAborted();
                 const publicDir = join(dir, "public");
-                const renderer = rendererModules(configuredResult);
                 const assetsResult = await assetsService.publish(project, "web", publicDir, {
                   graphics3D: renderer.graphics3D,
                   hashNames: true,
                   scenes: scenesData,
-                  wasm,
+                  wasm: wasmBlobs(wasm, read),
                   compiled: batchCompiled,
                   signal: abortSignal,
                   ...(compiledI18n !== undefined && { i18n: compiledI18n }),
@@ -1179,11 +1182,10 @@ const createBuildService = (
                 const cfCode = await packageCloudflare(project, dir, {
                   mode: cfMode!,
                   webAssets: published,
-                  renderer,
+                  renderer: { ...renderer, files: read, imports: entryImports },
                   batchModules: batchModMap,
                   workerModules: workerModMap,
                 });
-                void codeEntries;
                 return {
                   data: scenesData,
                   namedByData: named,
@@ -1224,18 +1226,20 @@ const createBuildService = (
                 (bundle) => looseFiles({ assets: assetsService }, project, bundle, batchCompiled),
                 batchModMap,
                 abortSignal,
-                compiledLayouts,
+                compiledDocuments,
               );
               abortSignal.throwIfAborted();
               const renderer = rendererModules(configuredResult);
               const {
                 entries: prePassEntries,
                 wasm,
+                read,
                 inputs: entryInputs,
                 imports: entryImports,
               } = await bundleCodeEntries(project, target, prePassSpecs, {
                 modules: batchModMap,
-                transform3D: renderer.transform3D,
+                keepRead: true,
+                ...renderer,
               });
               abortSignal.throwIfAborted();
               const renderResult = await renderChoice(
@@ -1250,18 +1254,23 @@ const createBuildService = (
                 graphics3D: renderer.graphics3D,
                 hashNames: platform === "web",
                 scenes: scenesData,
-                wasm,
+                wasm: wasmBlobs(wasm, read),
                 compiled: batchCompiled,
                 signal: abortSignal,
                 ...(compiledI18n !== undefined && { i18n: compiledI18n }),
               });
               abortSignal.throwIfAborted();
               const published = files.publish(assetsResult.published, (path) => path);
+              const releaseInputs = { ...renderer, files: read, imports: entryImports };
               const nativeBuildId =
                 platform === "native"
-                  ? new Bun.CryptoHasher("sha256")
-                      .update(target)
-                      .update(new Uint8Array(await prePassEntries.get("main")!.arrayBuffer()))
+                  ? hashWasm(
+                      new Bun.CryptoHasher("sha256")
+                        .update(target)
+                        .update(await prePassEntries.get("main")!.arrayBuffer()),
+                      wasm,
+                      read,
+                    )
                       .digest("hex")
                       .slice(0, 16)
                   : undefined;
@@ -1269,13 +1278,13 @@ const createBuildService = (
                 platform === "native"
                   ? await stageNativePackage(project, dir, published, {
                       batchModules: batchModMap,
-                      transform3D: renderer.transform3D,
+                      ...releaseInputs,
                       ...(nativeBuildId !== undefined && { buildId: nativeBuildId }),
                     })
                   : undefined;
               const codeResult =
                 platform === "web"
-                  ? await packageWeb(project, dir, published, renderer, batchModMap)
+                  ? await packageWeb(project, dir, published, releaseInputs, batchModMap)
                   : platform === "native"
                     ? {
                         modules: nativeStaged!.modules,
@@ -1286,7 +1295,7 @@ const createBuildService = (
                         sourceMaps: nativeStaged!.sourceMaps,
                       }
                     : await packageMiniGame(project, platform, dir, published, {
-                        ...renderer,
+                        ...releaseInputs,
                         previousAppid,
                         modules: batchModMap,
                       });
@@ -1743,6 +1752,10 @@ const createBuildService = (
                   });
                   const firstBytes = new Uint8Array(await first.entry.arrayBuffer());
                   const hasher = new Bun.CryptoHasher("sha256").update(target).update(firstBytes);
+                  for (const file of first.files) {
+                    if (file.kind === "asset" && file.path.endsWith(".wasm"))
+                      hasher.update(await file.arrayBuffer());
+                  }
                   const buildId = hasher.digest("hex").slice(0, 16);
 
                   abortSignal.throwIfAborted();
@@ -1752,6 +1765,7 @@ const createBuildService = (
                     const executableName = process.platform === "win32" ? "server.exe" : "server";
                     const compiled = await compileServerAot(project, target, absEntry, {
                       outfile: join(staging, executableName),
+                      files: first.read,
                       buildId,
                       modules: modMap,
                     });
@@ -1759,6 +1773,7 @@ const createBuildService = (
                     warnings = compiled.warnings;
                   } else {
                     const bundled = await bundleServer(project, target, absEntry, {
+                      files: first.read,
                       modules: modMap,
                       buildId,
                     });

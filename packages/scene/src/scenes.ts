@@ -64,7 +64,12 @@ import {
   SceneScoped,
   SceneState,
 } from "./members";
-import { sceneInstance, spawnScene, type SceneInstance } from "./spawn";
+import {
+  sceneInstance,
+  spawnValidatedScene,
+  validateSceneSpawn,
+  type SceneInstance,
+} from "./spawn";
 
 export interface ProvideOptions extends Omit<LoadOptions, "components" | "relations"> {
   /** Scenes that are added later: file to what is missing, e.g. `load the subpackage "cave" first`. For errors only. */
@@ -776,9 +781,10 @@ function enter(
   const layoutToSpawn = data ? loadScene(data, library.options) : compiled;
   // Resolve the layout and params before disposing the previous scope.
   const params = decodeSceneParams(resolvedFile, paramsBytes);
+  if (layoutToSpawn) validateSceneSpawn(world, layoutToSpawn);
   if (state.current !== 0 || library.active !== null) leave(world);
   const instance = layoutToSpawn
-    ? spawnScene(world, layoutToSpawn, { ownership: "scene" })
+    ? spawnValidatedScene(world, layoutToSpawn, { ownership: "scene" })
     : undefined;
   state.current = hash;
   state.next = 0;

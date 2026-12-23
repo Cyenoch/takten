@@ -15,6 +15,8 @@ import { dirname, join, relative, resolve } from "node:path";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { Effect } from "effect";
 
+import { rapier3dIdentity } from "../../packages/backends/physics3d-rapier/src/identity";
+import { verifyWasm } from "../../packages/tools/build/src/wasmImports";
 import { validateReleaseMetadataSync } from "./check-sync";
 import {
   ReleaseValidationError,
@@ -323,7 +325,8 @@ export function rewriteDeps(
     } else if (spec.startsWith("workspace:")) {
       throw new Error(`Unresolved workspace dependency "${name}": "${spec}"`);
     } else {
-      out[name] = rewriteExternalVersion(spec);
+      // The solver binary is part of the rollback image's layout identity.
+      out[name] = name === "@dimforge/rapier3d-deterministic" ? spec : rewriteExternalVersion(spec);
     }
   }
   return out;
@@ -354,6 +357,14 @@ function buildStagedManifest(
   const rootTypes = typeof rootExport === "object" ? rootExport.types : undefined;
 
   const dependencies = rewriteDeps(manifest.dependencies, versionByName);
+  if (pkg.name === "@takten/physics3d-rapier") {
+    const { module, version } = rapier3dIdentity;
+    const dependency = "@dimforge/rapier3d-deterministic";
+    if (dependencies?.[dependency] !== version)
+      throw new Error(`${pkg.name} must pin ${dependency}@${version} for its snapshot format`);
+    const wasm = Bun.resolveSync(module, pkg.dir);
+    verifyWasm(wasm, readFileSync(wasm));
+  }
   const peerDependencies = rewriteDeps(manifest.peerDependencies, versionByName);
   const optionalDependencies = rewriteDeps(manifest.optionalDependencies, versionByName);
 

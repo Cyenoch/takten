@@ -18,13 +18,13 @@ import {
   miniGameSubpackageEntry,
   type Bundle,
   type EntryModuleSpec,
-  type RendererModules,
+  type ReleaseInputs,
 } from "./bundle";
 import { generatedEntry } from "./engineResolver";
 import { buildMark } from "./output";
 import type { PublishedAssets } from "./runtime/assetPaths";
 import { resolveBuildSibling } from "./sibling";
-import { resolveCodeSubpackages } from "./subpackages";
+import { localSubpackages, resolveCodeSubpackages } from "./subpackages";
 import { mergeBundleImports, type PackagedCode } from "./web";
 import { preloadFields } from "./wechatPreload";
 import {
@@ -96,7 +96,7 @@ async function miniGameScript(
   file: string,
   source: string,
   buildId: string,
-  renderer: RendererModules,
+  renderer: ReleaseInputs,
   batchModules?: ReadonlyMap<string, string>,
 ) {
   const bundle = await bundleCode(project, target, source, {
@@ -146,7 +146,7 @@ async function miniGameSplitScripts(
   mainSource: string,
   codeEntries: Readonly<Record<string, string>>,
   buildId: string,
-  renderer: RendererModules,
+  renderer: ReleaseInputs,
   batchModules?: ReadonlyMap<string, string>,
 ): Promise<{
   readonly scripts: ReadonlyMap<string, string>;
@@ -378,7 +378,7 @@ function writeJson(dir: string, name: string, value: unknown): Promise<number> {
   return Bun.write(join(dir, name), `${JSON.stringify(value, null, 2)}\n`);
 }
 
-export interface MiniGameOptions extends RendererModules {
+export interface MiniGameOptions extends ReleaseInputs {
   /** From the build being replaced, for projects that set it in the host's developer tools. */
   readonly previousAppid: string | undefined;
   /** Immutable in-memory `@project/*` modules for this release batch (never touches disk `.takten/`). */
@@ -394,7 +394,8 @@ export async function packageMiniGame(
   { previousAppid, modules: batchModules, ...renderer }: MiniGameOptions,
 ): Promise<PackagedCode> {
   const { config } = project;
-  const codeEntries = resolveCodeSubpackages(project).entries;
+  const subConfig = resolveCodeSubpackages(project);
+  const codeEntries = subConfig.entries;
   const subpkgNames = Object.keys(codeEntries);
   const sources = scripts(project, target, assets);
   const subpkgSources = subpkgNames.map((subName) =>
@@ -489,16 +490,9 @@ export async function packageMiniGame(
     }
   }
 
-  const localSubpkgNames = [
-    ...new Set([
-      ...Object.entries(config.subpackages)
-        .filter(([, { remote }]) => !remote)
-        .map(([name]) => name),
-      ...subpkgNames,
-    ]),
-  ];
+  const localSubpkgNames = localSubpackages(project, target, subConfig);
   const subpackages = localSubpkgNames.map((name) => ({ name, root: `subpackages/${name}/` }));
-  // Asset-only subpackages still receive a minimal valid entry script for the host.
+  // Every local package needs an entry, including packages with only assets or WASM.
   for (const { name, root } of subpackages) {
     if (Object.hasOwn(codeEntries, name)) continue;
     await Bun.write(join(dir, root, "game.js"), '"use strict";\n');

@@ -7,6 +7,7 @@ import {
   Platform,
   PlatformError,
   statusError,
+  WasmError,
   WebGL2Error,
   type PlatformApi,
   type StartState,
@@ -20,6 +21,7 @@ import { Transform2D, transformPlugin } from "@takten/transform";
 import { Context, Duration, Effect, Exit, Fiber, Layer, Scope } from "effect";
 import { TestClock } from "effect/testing";
 
+import { withAssetPaths } from "./runtime/assetPaths";
 import { runDev } from "./runtime/dev";
 import { runNative } from "./runtime/start/native";
 import type { Start } from "./runtime/start/start";
@@ -452,6 +454,157 @@ test.each([
   await expect(result).rejects.toThrow(refusal.message);
   expect(states.at(-1)).toEqual({ status: "failed", problem: { reason: "graphics", text } });
 });
+
+const solverKey = "wasm/physics.wasm";
+const solverAssets = {
+  files: { [solverKey]: "subpackages/physics/" + solverKey, "room.wasm": "room.wasm" },
+  regions: {},
+  subpackages: { [solverKey]: "physics", "room.wasm": "room" },
+  packagedWasm: [solverKey],
+};
+
+function bootSolver(platform: PlatformApi, load: Effect.Effect<unknown, unknown, Platform>) {
+  const states: StartState[] = [];
+  const game = {
+    inputs: [],
+    configure: () => Effect.succeed(createApp().layer(Layer.effectDiscard(load))),
+  };
+  const result = Effect.runPromise(
+    startGame(
+      game,
+      { documents: { [FILE]: { ...scene, entities: [] } }, startScene: FILE, names: {} },
+      {
+        texts,
+        takeOver() {},
+        restart() {},
+        show(state) {
+          states.push(state);
+        },
+      },
+    ).pipe(Effect.provideService(Platform, platform), Effect.scoped),
+  );
+  return { result, states };
+}
+
+test("packaged WASM shares progress, detaches one waiter and resumes on user retry", async () => {
+  const scope = Scope.makeUnsafe();
+  openScopes.push(scope);
+  const base = Context.get(
+    Effect.runSync(Layer.buildWithScope(headlessPlatform(), scope)),
+    Headless,
+  );
+  let calls = 0;
+  let instances = 0;
+  const fail = Promise.withResolvers<void>();
+  const platform = withAssetPaths<PlatformApi>(
+    {
+      ...base,
+      name: "wechat",
+      loadSubpackage(name, progress) {
+        expect(name).toBe("physics");
+        calls++;
+        if (calls > 1) return Effect.void;
+        progress?.({ loaded: 1, total: 2 });
+        return Effect.promise(() => fail.promise).pipe(
+          Effect.andThen(Effect.fail(downloadError("network", "exhausted"))),
+        );
+      },
+      loadWasm(path) {
+        expect(path).toBe(solverAssets.files[solverKey]);
+        instances++;
+        return Effect.succeed(
+          new WebAssembly.Instance(
+            new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
+          ),
+        );
+      },
+    },
+    solverAssets,
+  );
+  const { result, states } = bootSolver(
+    platform,
+    Effect.gen(function* () {
+      const api = yield* Platform;
+      const first = yield* Effect.forkChild(api.loadWasm(solverKey), { startImmediately: true });
+      const second = yield* Effect.forkChild(api.loadWasm(solverKey), { startImmediately: true });
+      yield* Fiber.interrupt(first);
+      fail.resolve();
+      yield* Fiber.join(second);
+    }),
+  );
+  await settle();
+  const failed = states.at(-1);
+  expect(failed).toMatchObject({ status: "failed", problem: { reason: "network" } });
+  expect(states.filter((state) => state.status === "loading")).toEqual([
+    { status: "loading", progress: 0 },
+    { status: "loading", progress: 0.125 },
+  ]);
+  expect(calls).toBe(1);
+  expect(instances).toBe(0);
+  if (failed?.status === "failed") failed.retry?.();
+  await settle();
+  base.clock.advance(16);
+  await result;
+  expect(states.at(-1)).toEqual({ status: "started" });
+  expect(calls).toBe(2);
+  expect(instances).toBe(1);
+  await expect(Effect.runPromise(platform.loadWasm("room.wasm"))).rejects.toThrow(
+    /subpackage "room"/,
+  );
+});
+
+test.each(["instantiate", "bind"])(
+  "a permanent %s failure ends startup with the module location",
+  async (phase) => {
+    const scope = Scope.makeUnsafe();
+    openScopes.push(scope);
+    let downloads = 0;
+    let attempts = 0;
+    const base = Context.get(
+      Effect.runSync(
+        Layer.buildWithScope(
+          headlessPlatform({
+            async readFile(path) {
+              expect(path).toBe(solverAssets.files[solverKey]);
+              attempts++;
+              return phase === "instantiate"
+                ? Uint8Array.of(0)
+                : Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+            },
+          }),
+          scope,
+        ),
+      ),
+      Headless,
+    );
+    const platform = withAssetPaths<PlatformApi>(
+      {
+        ...base,
+        name: "douyin",
+        loadSubpackage() {
+          downloads++;
+          return Effect.void;
+        },
+      },
+      solverAssets,
+    );
+    const { states, result } = bootSolver(
+      platform,
+      Effect.gen(function* () {
+        const api = yield* Platform;
+        yield* api.loadWasm(solverKey);
+        return yield* new WasmError({ path: solverKey, detail: "failed to bind" });
+      }),
+    );
+    await expect(result).rejects.toThrow(/douyin.*wasm\/physics.wasm.*subpackage "physics"/);
+    expect(states.at(-1)).toMatchObject({
+      status: "failed",
+      problem: { detail: expect.stringContaining(phase) },
+    });
+    expect(states.at(-1)).not.toHaveProperty("retry");
+    expect([downloads, attempts]).toEqual([1, 1]);
+  },
+);
 
 test("a hidden game ignores host frames and resumes without simulating background time", async () => {
   const release = play();

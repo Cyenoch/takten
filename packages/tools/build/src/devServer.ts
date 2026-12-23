@@ -359,6 +359,7 @@ function registerGameRoutes(
     Deferred.doneUnsafe(refreshGate, Exit.void);
     /** Kept while a broken build is on screen, so requests of the page being replaced still work. */
     let served: DevBuild["code"] = new Map();
+    let previousWasm = new Map<string, Blob>();
     let engineInputs: DevBuild["inputs"] = [];
     const clients = new Set<ReadableStreamDefaultController<string>>();
     /** Of the last build that worked. */
@@ -457,6 +458,8 @@ function registerGameRoutes(
         const project = yield* services.project.current;
         yield* watchOutside(project, build.modules);
         if (restartRequired) return yield* Effect.fail(restartRequired);
+        // Requests from the page being replaced still need their original WASM.
+        previousWasm = new Map([...served].filter(([name]) => name.endsWith(".wasm")));
         served = build.code;
         engineInputs = build.inputs;
         currentHmr = build.hmr;
@@ -732,7 +735,7 @@ function registerGameRoutes(
     yield* services.server.route(
       "/code/*",
       (_request, name) => {
-        const file = served.get(name) ?? hmrBlobs.get(name);
+        const file = served.get(name) ?? previousWasm.get(name) ?? hmrBlobs.get(name);
         if (!file) return new Response(`Not found: ${name}`, { status: 404 });
         return new Response(file, { headers: NO_STORE });
       },

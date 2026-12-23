@@ -14,6 +14,7 @@ import {
 import { GlobalTransform2D, Transform2D, transformPlugin } from "@takten/transform";
 
 import { Camera2D, cameraPlugin } from "../../camera/src/index";
+import { canAnimate } from "./editing";
 import {
   Box,
   Text,
@@ -53,6 +54,7 @@ const Tag = defineComponent("Tag", {
 });
 
 const TintBox = defineComponent("TintBox", {
+  speed: f64(0, { authoring: { initialOnly: true } }),
   color: u32(0xffffff),
   alphaColor: u32(0xffffffff),
   hp: i32(10),
@@ -211,6 +213,7 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
 
     // Registry validation rejects bad enumField / shortString / shortest on non-angle
     const reg = makeRegistry();
+    expect(canAnimate(reg, "TintBox", "speed")).toBeFalse();
     const regErr = captureDocError(() =>
       compileTimelineDoc(
         {
@@ -228,6 +231,10 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
               shortest: true,
               keys: { "0": 0, "1": 10 },
             },
+            {
+              target: { kind: "entity", id: "hero", property: "TintBox.speed" },
+              keys: { "0": 1 },
+            },
           ],
         },
         "reg.timeline.json",
@@ -238,6 +245,7 @@ describe("@takten/animation UnifiedTimelineKernel", () => {
       "/tracks/0/keys/0",
       "/tracks/1/keys/0",
       "/tracks/2/shortest",
+      "/tracks/3/target/property",
     ]);
     expect(TimelineDocSchema).toBeDefined();
   });

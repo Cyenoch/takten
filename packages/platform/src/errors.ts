@@ -28,9 +28,11 @@ export class FontError extends Schema.TaggedError<FontError>()("FontError", {
 export class WasmError extends Schema.TaggedError<WasmError>()("WasmError", {
   path: Schema.String,
   detail: Schema.String,
+  location: Schema.optionalKey(Schema.Struct({ target: Schema.String, subpackage: Schema.String })),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
-    return this.detail;
+    if (!this.location) return this.detail;
+    return `[${this.location.target}] ${this.path} in subpackage "${this.location.subpackage}": ${this.detail}`;
   }
 }

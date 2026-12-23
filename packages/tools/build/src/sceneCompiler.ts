@@ -14,6 +14,7 @@ import {
   type ComponentRegistry,
   type DocumentSet,
   type DocumentIssue,
+  type GeometryAuthoring3D,
   type NameList,
   type SceneData,
   type SceneSelection,
@@ -21,6 +22,7 @@ import {
 } from "@takten/scene";
 
 import { runContentHash } from "./content";
+import { validatePhysicsTracks } from "./physicsTracks";
 
 /** What the build uses of `src/authoring.ts`. */
 export interface Authoring {
@@ -49,6 +51,7 @@ export interface NamedByData {
 }
 
 export interface CompiledDocuments {
+  readonly geometry3D?: Pick<GeometryAuthoring3D, "names" | "fingerprint">;
   /** By file, relative to the project. */
   readonly data: Readonly<Record<string, SceneData>>;
   /** The lists of the registry, e.g. the layers, which the game needs to load the data. */
@@ -158,13 +161,22 @@ export async function compileDocuments(
     ({ suffix }) => !dataKinds.some((kind) => kind.suffix === suffix),
   );
   const files = [...documents.keys()].filter((file) => documentKind(file) !== null).sort();
+  const references = [...namedByData, ...(await checkData(others, assets))];
+  if (registry.geometry3D) {
+    for (const file of files) {
+      const { entities } = resolveDocument(documents, registry, file);
+      validatePhysicsTracks(file, entities, compiled, references, assets.folder);
+    }
+  }
   const animations = new Map(
     Object.entries(compiled)
       .sort(([a], [b]) => (a < b ? -1 : 1))
       .map(([path, data]) => [path, JSON.stringify(data)]),
   );
+  const catalog = registry.geometry3D;
   return {
     ...compileSceneData(documents, registry),
+    ...(catalog && { geometry3D: { names: catalog.names, fingerprint: catalog.fingerprint } }),
     animations,
     schemas: {
       scene: generateJsonSchema("scene", registry),
@@ -177,7 +189,7 @@ export async function compileDocuments(
         file: assets.folder + issue.file,
       })),
     ],
-    namedByData: [...namedByData, ...(await checkData(others, assets))],
+    namedByData: references,
     contentHashFrom: (startScene, scene) =>
       runContentHash({
         documents,

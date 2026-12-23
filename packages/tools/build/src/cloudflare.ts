@@ -8,7 +8,14 @@ import {
   type Project,
 } from "@takten/tools-host";
 
-import { checkBundleOwnership, failBundle, NO_BUILD_ID, type RendererModules } from "./bundle";
+import { hashWasm, verifyWasm } from "./wasmImports";
+import {
+  keepRead,
+  checkBundleOwnership,
+  failBundle,
+  NO_BUILD_ID,
+  type ReleaseInputs,
+} from "./bundle";
 import { engineResolver, generatedModule, toolsEffect } from "./engineResolver";
 import { buildMark } from "./output";
 import { NO_DOCUMENTS, NO_PREFABS } from "./projectTypes";
@@ -330,7 +337,10 @@ export function workerWasmImports() {
     plugin,
     usedBy(scriptCode: string): ReadonlyMap<string, string> {
       if (imported.size === 0) return imported;
-      return new Map([...imported].filter(([relPath]) => scriptCode.includes(`./${relPath}`)));
+      const paths = new Set(
+        new Bun.Transpiler({ loader: "js" }).scanImports(scriptCode).map((imp) => imp.path),
+      );
+      return new Map([...imported].filter(([relPath]) => paths.has(`./${relPath}`)));
     },
   };
 }
@@ -350,6 +360,7 @@ function isForbiddenWorkerSpecifier(specifier: string): string | undefined {
 }
 
 export interface BundledCloudflareWorker {
+  readonly read: ReadonlyMap<string, Uint8Array>;
   readonly scriptText: string;
   readonly scriptBytes: Uint8Array<ArrayBuffer>;
   readonly sourceMap?: string;
@@ -377,6 +388,7 @@ export async function bundleCloudflareWorker(
   entryPath: string,
   options: {
     readonly buildId?: string;
+    readonly files?: ReadonlyMap<string, Uint8Array>;
     readonly modules?: ReadonlyMap<string, string>;
     readonly sourceMaps?: boolean;
     readonly provideDocuments?: () => Promise<void>;
@@ -392,6 +404,7 @@ export async function bundleCloudflareWorker(
     [...generated].map(([name, text]) => [generatedModule(project, name), text]),
   );
 
+  const read = new Map(options.files);
   const forbiddenProblems: Problem[] = [];
   const warnings: Problem[] = [];
   const warnedRapier = new Set<string>();
@@ -469,6 +482,7 @@ export async function bundleCloudflareWorker(
         allowServer: true,
       }),
       toolsEffect(),
+      keepRead(read, { ...Object.fromEntries(read), ...files }),
     ],
     throw: false,
   });
@@ -519,6 +533,7 @@ export async function bundleCloudflareWorker(
       return bundleCloudflareWorker(project, entryPath, {
         buildId,
         sourceMaps,
+        files: read,
         ...(options.modules && { modules: options.modules }),
       });
     }
@@ -545,12 +560,18 @@ export async function bundleCloudflareWorker(
     ),
   ];
   const inputs = Object.keys(result.metafile.inputs).map(normalizeInputPath);
+  for (const file of usedWasm.values()) {
+    inputs.push(file);
+    if (!read.has(file)) read.set(file, await Bun.file(file).bytes());
+    verifyWasm(file, read.get(file)!);
+  }
 
   return {
     scriptText,
     scriptBytes,
     ...(sourceMap !== undefined && { sourceMap }),
     wasmFiles: usedWasm,
+    read,
     warnings,
     modules,
     inputs,
@@ -620,7 +641,7 @@ export function checkCloudflareLimits(input: CloudflareLimitCheckInput): {
 export interface PackageCloudflareOptions {
   readonly mode: CloudflareMode;
   readonly webAssets?: PublishedAssets;
-  readonly renderer: RendererModules;
+  readonly renderer: ReleaseInputs;
   readonly batchModules?: ReadonlyMap<string, string>;
   readonly workerModules?: ReadonlyMap<string, string>;
   readonly provideDocuments?: () => Promise<void>;
@@ -658,32 +679,7 @@ export async function packageCloudflare(
   const inputs: string[] = [];
   let imports: PackagedCode["imports"] = new Map();
 
-  if (mode === "static" || mode === "fullstack") {
-    const publicDir = join(dir, "public");
-    await mkdir(publicDir, { recursive: true });
-    webCode = await packageWeb(
-      project,
-      publicDir,
-      options.webAssets ?? { files: {}, regions: {} },
-      options.renderer,
-      options.batchModules,
-    );
-    for (const [k, v] of Object.entries(webCode.sourceMaps)) {
-      sourceMaps[`public/${k}`] = v;
-    }
-    warnings.push(...webCode.warnings);
-    modules.push(...webCode.modules);
-    inputs.push(...webCode.inputs);
-    imports = webCode.imports;
-    await Bun.write(join(publicDir, "_headers"), cloudflareHeaders(coopCoep));
-  }
-
-  const emittedWasm: string[] = [];
-  const workerArtifacts: { readonly path: string; readonly bytes: Uint8Array<ArrayBuffer> }[] = [];
-  const workerModules: string[] = [];
-  const workerInputs: string[] = [];
-  let workerBuildId: string | undefined;
-
+  let worker: { entry: string; first: BundledCloudflareWorker; id: string } | undefined;
   if (mode === "fullstack" || mode === "worker") {
     const relEntry = project.config.server?.workerEntry;
     if (!relEntry) {
@@ -702,13 +698,51 @@ export async function packageCloudflare(
       );
     }
     const absEntry = resolveContainedServerEntry(project, "workerEntry", relEntry, "cloudflare");
-    const bundled = await bundleCloudflareWorker(project, absEntry, {
-      ...(webCode !== undefined && { buildId: webCode.buildId }),
-      ...(options.workerModules !== undefined && { modules: options.workerModules }),
-      ...(options.provideDocuments !== undefined && {
-        provideDocuments: options.provideDocuments,
-      }),
+    const first = await bundleCloudflareWorker(project, absEntry, {
+      ...(options.workerModules && { modules: options.workerModules }),
+      ...(options.provideDocuments && { provideDocuments: options.provideDocuments }),
+      ...(options.renderer.files && { files: options.renderer.files }),
+    });
+    const hash = hashWasm(
+      new Bun.CryptoHasher("sha256").update("cloudflare").update(first.scriptBytes),
+      first.wasmFiles,
+      first.read,
+    );
+    worker = { entry: absEntry, first, id: hash.digest("hex").slice(0, 16) };
+  }
+
+  if (mode === "static" || mode === "fullstack") {
+    const publicDir = join(dir, "public");
+    await mkdir(publicDir, { recursive: true });
+    webCode = await packageWeb(
+      project,
+      publicDir,
+      options.webAssets ?? { files: {}, regions: {} },
+      options.renderer,
+      options.batchModules,
+      worker?.id,
+    );
+    for (const [k, v] of Object.entries(webCode.sourceMaps)) {
+      sourceMaps[`public/${k}`] = v;
+    }
+    warnings.push(...webCode.warnings);
+    modules.push(...webCode.modules);
+    inputs.push(...webCode.inputs);
+    imports = webCode.imports;
+    await Bun.write(join(publicDir, "_headers"), cloudflareHeaders(coopCoep));
+  }
+
+  const emittedWasm: string[] = [];
+  const workerArtifacts: { readonly path: string; readonly bytes: Uint8Array<ArrayBuffer> }[] = [];
+  const workerModules: string[] = [];
+  const workerInputs: string[] = [];
+  const buildId = webCode?.buildId ?? worker?.id ?? NO_BUILD_ID;
+  if (worker) {
+    const bundled = await bundleCloudflareWorker(project, worker.entry, {
+      buildId,
       sourceMaps: true,
+      files: worker.first.read,
+      ...(options.workerModules && { modules: options.workerModules }),
     });
     await Bun.write(join(dir, "worker.js"), bundled.scriptBytes);
     workerArtifacts.push({ path: "worker.js", bytes: bundled.scriptBytes });
@@ -718,7 +752,7 @@ export async function packageCloudflare(
       sourceMaps["worker.js"] = bundled.sourceMap;
     }
     for (const [relWasm, absWasm] of bundled.wasmFiles) {
-      const wasmBytes = new Uint8Array(await Bun.file(absWasm).arrayBuffer());
+      const wasmBytes = new Uint8Array(bundled.read.get(absWasm)!);
       const dest = join(dir, relWasm);
       await mkdir(dirname(dest), { recursive: true });
       await Bun.write(dest, wasmBytes);
@@ -726,14 +760,8 @@ export async function packageCloudflare(
       workerArtifacts.push({ path: relWasm, bytes: wasmBytes });
     }
     warnings.push(...bundled.warnings);
-    workerBuildId = new Bun.CryptoHasher("sha256")
-      .update("cloudflare")
-      .update(bundled.scriptBytes)
-      .digest("hex")
-      .slice(0, 16);
   }
 
-  const buildId = webCode?.buildId ?? workerBuildId ?? NO_BUILD_ID;
   const compressedWorkerBytes = workerArtifacts.reduce(
     (sum, item) => sum + Bun.gzipSync(item.bytes).byteLength,
     0,

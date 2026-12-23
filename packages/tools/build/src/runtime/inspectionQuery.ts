@@ -1,3 +1,4 @@
+import { utf8ByteLength } from "@takten/ecs";
 import { replayEventKinds, type ReplayResult } from "@takten/report";
 import { Schema } from "effect";
 
@@ -32,10 +33,72 @@ const scalar = Schema.Union([
   Schema.String.check(Schema.isMaxLength(1024)),
 ]);
 const interval = { from: step, to: step };
-const page = {
+export const inspectionPageFields = {
   limit: Schema.optionalKey(positive.check(Schema.isLessThanOrEqualTo(inspectionLimits.rows))),
   cursor: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9]{1,8}\.[a-f0-9]{64}$/))),
 };
+export function inspectionPage(
+  rows: readonly object[],
+  offset: number,
+  limit: number,
+  byteLimit = inspectionLimits.responseBytes / 2,
+) {
+  if (offset > rows.length) throw new Error("cursor is outside the available results");
+  const selected = [];
+  let bytes = 0;
+  for (const row of rows.slice(offset, offset + limit)) {
+    bytes += utf8ByteLength(JSON.stringify(row)) + 1;
+    if (bytes > byteLimit) break;
+    selected.push(row);
+  }
+  const next = offset + selected.length;
+  if (next === offset && next < rows.length)
+    throw new Error("row exceeds the response limit; select fewer fields");
+  return { rows: selected, ...(next < rows.length && { nextOffset: next }) };
+}
+
+const vector = Schema.Struct({ x: Schema.Finite, y: Schema.Finite, z: Schema.Finite });
+const dimension = Schema.Finite.check(Schema.isGreaterThan(0));
+const bits = Schema.Natural.check(Schema.isLessThanOrEqualTo(0xffff));
+const filter = Schema.optionalKey(
+  Schema.Struct({
+    layers: Schema.optionalKey(bits),
+    mask: Schema.optionalKey(bits),
+    sensors: Schema.optionalKey(Schema.Boolean),
+    exclude: Schema.optionalKey(
+      Schema.Union([
+        positive,
+        Schema.Array(positive).check(Schema.isMaxLength(inspectionLimits.rows)),
+      ]),
+    ),
+  }),
+);
+const cast = { direction: vector, distance: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)) };
+const volume = {
+  shape: Schema.Union([
+    Schema.Struct({ shape: Schema.Literal("sphere"), radius: dimension }),
+    Schema.Struct({ shape: Schema.Literal("box"), hx: dimension, hy: dimension, hz: dimension }),
+    Schema.Struct({
+      shape: Schema.Literals(["capsule", "cylinder"]),
+      radius: dimension,
+      halfHeight: dimension,
+    }),
+  ]),
+  pose: Schema.Struct({
+    ...vector.fields,
+    qx: Schema.optionalKey(Schema.Finite),
+    qy: Schema.optionalKey(Schema.Finite),
+    qz: Schema.optionalKey(Schema.Finite),
+    qw: Schema.optionalKey(Schema.Finite),
+  }),
+};
+export const physicsInspectionQuery = Schema.Union([
+  Schema.Struct({ kind: Schema.Literals(["shapes", "pairs", "stats"]) }),
+  Schema.Struct({ kind: Schema.Literal("ray"), origin: vector, ...cast, filter }),
+  Schema.Struct({ kind: Schema.Literal("sweep"), ...volume, ...cast, filter }),
+  Schema.Struct({ kind: Schema.Literal("overlap"), ...volume, filter }),
+]);
+export type PhysicsInspectionQuery = typeof physicsInspectionQuery.Type;
 const reference = Schema.Struct({
   step,
   hash: step,
@@ -46,6 +109,12 @@ const reference = Schema.Struct({
 });
 
 export const inspectionQuery = Schema.Union([
+  Schema.Struct({
+    op: Schema.Literal("physics3d.inspect"),
+    step,
+    query: physicsInspectionQuery,
+    ...inspectionPageFields,
+  }),
   Schema.Struct({ op: Schema.Literal("open") }),
   Schema.Struct({
     op: Schema.Literal("seek"),
@@ -58,7 +127,7 @@ export const inspectionQuery = Schema.Union([
     ...interval,
     entity,
     fields,
-    ...page,
+    ...inspectionPageFields,
     reference: Schema.optionalKey(
       Schema.Array(reference)
         .check(Schema.isMinLength(1), Schema.isMaxLength(inspectionLimits.rows))
@@ -67,11 +136,17 @@ export const inspectionQuery = Schema.Union([
         }),
     ),
   }),
-  Schema.Struct({ op: Schema.Literal("history"), ...interval, entity, fields, ...page }),
+  Schema.Struct({
+    op: Schema.Literal("history"),
+    ...interval,
+    entity,
+    fields,
+    ...inspectionPageFields,
+  }),
   Schema.Struct({
     op: Schema.Literal("events"),
     ...interval,
-    ...page,
+    ...inspectionPageFields,
     kinds: Schema.optionalKey(
       Schema.Array(Schema.Literals(replayEventKinds)).check(
         Schema.isMinLength(1),
@@ -100,6 +175,7 @@ export interface PlaybackResult extends ReplayResult {
     readonly firstDifference: object | null;
     readonly rows?: readonly object[];
     readonly nextOffset?: number;
+    readonly physics?: { readonly stepIndex: number; readonly total: number };
     readonly state?: object | null;
     readonly before?: object | null;
     readonly after?: object | null;

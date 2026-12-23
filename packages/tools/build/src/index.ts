@@ -334,6 +334,10 @@ export type { BuildServices, DevServerServices } from "./services";
 export {
   inspectionQuery,
   inspectionLimits,
+  inspectionPage,
+  inspectionPageFields,
+  physicsInspectionQuery,
+  type PhysicsInspectionQuery,
   type InspectionQuery,
   type PlaybackResult,
 } from "./runtime/inspectionQuery";

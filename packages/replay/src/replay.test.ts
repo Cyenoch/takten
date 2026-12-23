@@ -290,6 +290,23 @@ test("a damaged state, or one for another World, is refused before it changes th
   }
 });
 
+test("a rejected initial image reports a damaged recording and restores live input hooks", () => {
+  const app = game();
+  const uninterrupted = game();
+  const recording = join().recorder.recording();
+  app.world.prepareRawRestore(Input, (_bytes, tick) => {
+    throw new Error(`invalid checkpoint at ${tick}`);
+  });
+  expect(() => new ReplayPlayer(app, recording, same)).toThrow(
+    /replay:BAD_FORMAT.*TestInput.*invalid checkpoint at 430/,
+  );
+  expect(app.world.restoreCount).toBe(0);
+  expect(app.stepHookEnabled("input.sample")).toBe(true);
+  app.step();
+  uninterrupted.step();
+  expect(app.world.snapshot()).toEqual(uninterrupted.world.snapshot());
+});
+
 test("a replay reports the first step that differs, and which component", () => {
   const { recording } = record();
   const player = new ReplayPlayer(game({ bugAt: 120 }), recording, {

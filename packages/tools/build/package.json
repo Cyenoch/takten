@@ -85,6 +85,8 @@
     "@takten/navigation": "workspace:*",
     "@takten/net": "workspace:*",
     "@takten/physics2d": "workspace:*",
+    "@takten/physics3d": "workspace:*",
+    "@takten/physics3d-rapier": "workspace:*",
     "@takten/platform": "workspace:*",
     "@takten/procgen": "workspace:*",
     "@takten/render": "workspace:*",

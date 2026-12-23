@@ -102,6 +102,7 @@ export class Schedule {
 
   run(dt: number): void {
     const world = this.world;
+    world.assertCanStep();
     const phases = this.phases;
     for (let p = 0; p < phases.length; p++) {
       const phase = phases[p] as PhaseRecord;

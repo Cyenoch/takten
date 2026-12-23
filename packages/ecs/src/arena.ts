@@ -576,7 +576,7 @@ export class ArenaBuffer {
    * Returns `false` without mutating the Arena if any row count exceeds its capacity or disagrees
    * with `copy.byteLength`. Caller must pass a plain `Uint8Array` that does not alias `this.buffer`.
    */
-  tryReplace(copy: Uint8Array): boolean {
+  tryReplace(copy: Uint8Array, prepare?: () => void): boolean {
     const { bytes, fixedLength, fixedTables, tables, words, scratchRows } = this;
     const copyLen = copy.byteLength;
     if (copyLen < fixedLength) return false;
@@ -620,6 +620,7 @@ export class ArenaBuffer {
       }
     }
     if (copyLen !== expected) return false;
+    prepare?.();
     if (leadingEnd === expected) {
       if (dirtyTail) this.unpackTables(copy, leading, leadingEnd);
       bytes.set(copy);
@@ -628,6 +629,19 @@ export class ArenaBuffer {
     this.unpackTables(copy, leading, leadingEnd);
     bytes.set(copy.subarray(0, leadingEnd));
     return true;
+  }
+
+  /** Resizable raw resources are the final, exact single-column tables. Called only after validation. */
+  candidateRaw(copy: Uint8Array, offset: number, fixedSize: number | undefined): Uint8Array {
+    if (fixedSize !== undefined) return copy.slice(offset, offset + fixedSize);
+    let end = copy.byteLength;
+    for (let i = this.tables.length - 1; i >= 0; i--) {
+      const table = this.tables[i]!;
+      const rows = this.scratchRows[i]!;
+      end -= table.packedLength(rows);
+      if (table.offset === offset) return copy.slice(end, end + rows);
+    }
+    throw new EcsError("INVALID_CONFIG", `Missing raw resource table at offset ${offset}`);
   }
 
   /** Unpacks tables after the leading contiguous span while `fixed` still holds the previous row counts. */

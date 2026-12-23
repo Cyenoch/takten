@@ -272,6 +272,7 @@ export class EditView implements Viewport {
           connection.state.assets,
           editor.project.generatedFiles,
           {
+            codeHash: project.codeHash,
             subpackages: () => editor.contentSnapshot.state.subpackages,
             knownSubpackages: () => [
               ...(editor.project.subpackages ?? []),

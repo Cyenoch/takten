@@ -8,12 +8,14 @@ import {
   type PlatformApi,
   type StartProblem,
   type StartText,
+  type WasmError,
   type WebGL2Error,
 } from "@takten/platform";
 import { Render, type WebGPUError } from "@takten/render";
 import { Library, missingInSteps } from "@takten/scene/runtime";
-import { Effect, Exit, Scope } from "effect";
+import { Cache, Duration, Effect, Exit, Scope } from "effect";
 
+import { locateWasmError } from "./assetPaths";
 import {
   createGameApp,
   type GameApp,
@@ -37,24 +39,38 @@ const NO_WEBGL2 = {
 } as const satisfies Record<WebGL2Error["problem"], StartText>;
 
 /** Lets `files` follow everything that is loaded. */
-function followed(platform: PlatformApi, files: StartFiles): PlatformApi {
+const followed = Effect.fnUntraced(function* (platform: PlatformApi, files: StartFiles) {
   const { compressedTexture } = platform;
+  const loadSubpackage: PlatformApi["loadSubpackage"] = (name, onProgress) =>
+    files.follow((change) =>
+      Effect.suspend(() =>
+        platform.loadSubpackage(name, (progress) => {
+          const { loaded, total, problem } = progress;
+          change({ part: total > 0 ? Math.min(1, loaded / total) : 0, problem });
+          onProgress?.(progress);
+        }),
+      ),
+    );
+  // One progress item for all waiters. The platform owns retries and keeps successful downloads.
+  const pending =
+    platform.wasmSubpackage &&
+    (yield* Cache.makeWith<string, void, DownloadError>((name) => loadSubpackage(name), {
+      capacity: Infinity,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+    }));
   const own: Partial<PlatformApi> = {
     loadImage: (...args) => files.load(Effect.suspend(() => platform.loadImage(...args))),
     loadFont: (...args) => files.load(Effect.suspend(() => platform.loadFont(...args))),
     fetchBytes: (...args) => files.load(Effect.suspend(() => platform.fetchBytes(...args))),
     fetchText: (...args) => files.load(Effect.suspend(() => platform.fetchText(...args))),
-    loadWasm: (...args) => files.load(Effect.suspend(() => platform.loadWasm(...args))),
-    loadSubpackage: (name, onProgress) =>
-      files.follow((change) =>
-        Effect.suspend(() =>
-          platform.loadSubpackage(name, (progress) => {
-            const { loaded, total, problem } = progress;
-            change({ part: total > 0 ? Math.min(1, loaded / total) : 0, problem });
-            onProgress?.(progress);
-          }),
-        ),
-      ),
+    loadWasm: (path, imports) => {
+      const owner = platform.wasmSubpackage?.(path);
+      const instantiate = Effect.suspend(() => platform.loadWasm(path, imports));
+      return pending && owner !== undefined
+        ? Cache.get(pending, owner).pipe(Effect.andThen(instantiate))
+        : files.load(instantiate);
+    },
+    loadSubpackage,
     ...(compressedTexture && {
       compressedTexture(path) {
         const ask = () => compressedTexture.call(platform, path);
@@ -75,7 +91,7 @@ function followed(platform: PlatformApi, files: StartFiles): PlatformApi {
     }),
   };
   return Object.assign(Object.create(platform) as PlatformApi, own);
-}
+});
 
 /** Until every file is there or the player wants to play without. */
 const settleFiles = (app: App, { show, texts }: Start): Effect.Effect<void, Error> =>
@@ -145,7 +161,7 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
   const parentScope = yield* Scope.Scope;
   const appScope = yield* Scope.fork(parentScope, "sequential");
 
-  const reportStartError = (error: unknown, problem: StartProblem, isGraphics = false) =>
+  const reportStartError = (error: unknown, problem: StartProblem, permanent = false) =>
     Effect.gen(function* () {
       files.end();
       logger("game").fatal("The game failed to start", { error });
@@ -153,19 +169,20 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
       start.show({
         status: "failed",
         problem,
-        ...(!isGraphics && restart && { retry: restart }),
+        ...(!permanent && restart && { retry: restart }),
       });
       yield* Scope.close(appScope, Exit.fail(error));
     });
 
   const inner = Effect.gen(function* () {
+    const tracked = yield* followed(platform, files);
     const { app } = yield* create({
       onSceneRequested: () => files.sceneRequested(),
       onPrepareProgress: (fraction) => {
         renderProgress = FILES_READY + (RENDER_READY - FILES_READY) * fraction;
         showProgress();
       },
-    }).pipe(Effect.provideService(Platform, followed(platform, files)), Scope.provide(appScope));
+    }).pipe(Effect.provideService(Platform, tracked), Scope.provide(appScope));
     yield* settleFiles(app, start);
     renderProgress = RENDER_READY;
     showProgress();
@@ -176,11 +193,12 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
     return app;
   }) as Effect.Effect<
     App,
-    WebGL2Error | WebGPUError | DownloadError | AssetLoadError | Error,
+    WebGL2Error | WebGPUError | WasmError | DownloadError | AssetLoadError | Error,
     Exclude<R, Scope.Scope | Platform>
   >;
 
   return yield* inner.pipe(
+    Effect.onInterrupt(() => Effect.sync(() => files.end())),
     Effect.catchTags(
       {
         WebGL2Error: (error) =>
@@ -193,6 +211,16 @@ export const startBehindScreen = Effect.fn("Game.startBehindScreen")(function* <
           reportStartError(error, { reason: "graphics", text: start.texts.noWebGPU }, true).pipe(
             Effect.andThen(Effect.fail(error)),
           ),
+        WasmError: (error) => {
+          const failure = locateWasmError(
+            error,
+            platform.name,
+            platform.wasmSubpackage?.(error.path),
+          );
+          return reportStartError(failure, problemOf(failure, start.texts), true).pipe(
+            Effect.andThen(Effect.fail(failure)),
+          );
+        },
         DownloadError: (error) =>
           reportStartError(error, downloadProblem(error, start.texts)).pipe(
             Effect.andThen(Effect.fail(error)),

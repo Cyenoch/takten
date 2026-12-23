@@ -70,6 +70,33 @@ interface Change {
 
 type Gesture = readonly Change[];
 
+const spatialFields = new Set([
+  "Transform3D",
+  "Collider3D",
+  "Joint3D",
+  "RigidBody3D",
+  "Velocity3D",
+  "CharacterController3D",
+]);
+
+function validateSpatialEdit(registry: ComponentRegistry, doc: ResolvedDocument, changes: Gesture) {
+  const entities = new Map(doc.entities);
+  for (const {
+    edit: { entity, component, field, value },
+  } of changes) {
+    const item = entities.get(entity);
+    if (!item) continue;
+    const components = {
+      ...item.components,
+      [component]: { ...item.components[component], [field]: value },
+    };
+    entities.set(entity, { ...item, components });
+  }
+  registry.validateResolved(entities, (id, component, field, message) => {
+    throw new Error(`${doc.file}: ${id} ${component}.${field}: ${message}`);
+  });
+}
+
 export interface RunEditsOptions {
   readonly world: World;
   readonly registry: ComponentRegistry;
@@ -96,6 +123,12 @@ export class RunEdits {
   private done: readonly Gesture[] = [];
   private undone: readonly Gesture[] = [];
   private _scope: EditScopeMode = "retroactive-initial";
+  private preview: { gesture: Gesture; valid: () => boolean } | undefined;
+
+  get physicsPreview(): Gesture {
+    if (!this.preview?.valid()) this.preview = undefined;
+    return this.preview?.gesture ?? [];
+  }
 
   constructor(private options: RunEditsOptions) {
     const { edits, timeline } = options;
@@ -171,11 +204,13 @@ export class RunEdits {
   }
 
   setScope(mode: EditScopeMode): void {
+    this.preview = undefined;
     this._scope = mode;
   }
 
   /** Clears active session edits, entity ops, and undo/redo history (e.g. when importing a `.takten-repro`). */
   reset(): void {
+    this.preview = undefined;
     this.done = [];
     this.undone = [];
     this.options.edits.set({ list: [], ops: [] });
@@ -242,22 +277,65 @@ export class RunEdits {
     if (lock) throw new Error(lock);
     const id = crypto.randomUUID();
     const start = this.options.live();
+    const { world, timeline, registry, isPaused } = this.options;
+    const step = timeline.step;
+    const restored = world.restoreCount;
+    const scope = this.scope;
+    const paused = isPaused();
     let gesture: Gesture = [];
+    const valid = () =>
+      isPaused() &&
+      step === timeline.step &&
+      restored === world.restoreCount &&
+      scope === this.scope &&
+      !this.options.readOnlyReason?.() &&
+      gesture.every(({ target }) => world.isAlive(target));
+    const apply = () => {
+      this.write(gesture.map(({ edit, target }) => ({ edit, target, value: edit.value })));
+      this.list([...this.without(gesture), ...gesture.map(({ edit }) => edit)]);
+    };
+    let staged = false;
     return {
       update: (values: readonly FieldValues[]) => {
         const updateLock = this.options.readOnlyReason?.();
         if (updateLock) throw new Error(updateLock);
-        gesture = this.changes(id, start, values, gesture, scopeOverride);
-        this.write(gesture.map(({ edit, target }) => ({ edit, target, value: edit.value })));
-        this.list([...this.without(gesture), ...gesture.map(({ edit }) => edit)]);
+        if (staged && this.preview?.gesture !== gesture) return;
+        if (staged) this.preview = undefined;
+        const next = this.changes(id, start, values, gesture, scopeOverride);
+        if (registry.geometry3D && next.some(({ edit }) => spatialFields.has(edit.component))) {
+          const initial =
+            next[0]?.edit.scope?.kind === "retroactive-initial"
+              ? this.options.initialDocument?.()
+              : undefined;
+          validateSpatialEdit(registry, initial ?? start, next);
+          if (paused) {
+            if (!valid()) return;
+            staged = true;
+            gesture = next;
+            this.preview = { gesture, valid };
+            return;
+          }
+        }
+        gesture = next;
+        apply();
       },
       commit: () => {
+        if (staged) {
+          if (this.preview?.gesture !== gesture) return;
+          this.preview = undefined;
+          if (!valid()) return;
+          apply();
+        }
         if (gesture.length === 0) return;
         this.done = [...this.done, gesture];
         this.undone = [];
         this.options.changed();
       },
       bail: () => {
+        if (staged) {
+          if (this.preview?.gesture === gesture) this.preview = undefined;
+          return;
+        }
         if (this.options.readOnlyReason?.() != null) return;
         this.takeBack(gesture);
       },
@@ -278,22 +356,9 @@ export class RunEdits {
     if (this.options.readOnlyReason?.() != null) return;
     const gesture = this.undone.at(-1);
     if (!gesture || !this.canRedo) return;
-    const { step } = this.options.timeline;
-    const again = gesture.map((change) => {
-      const nextScope: PlayEditScope =
-        change.edit.scope?.kind === "retroactive-initial"
-          ? { kind: "retroactive-initial" }
-          : { kind: "step-override", step };
-      const nextStep =
-        nextScope.kind === "retroactive-initial" ? this.options.timeline.first : step;
-      return {
-        ...change,
-        edit: { ...change.edit, step: nextStep, scope: nextScope },
-      };
-    });
-    this.write(again.map(({ edit, target }) => ({ edit, target, value: edit.value })));
-    this.list([...this.options.edits.state.list, ...again.map(({ edit }) => edit)]);
-    this.done = [...this.done, again];
+    this.write(gesture.map(({ edit, target }) => ({ edit, target, value: edit.value })));
+    this.list([...this.options.edits.state.list, ...gesture.map(({ edit }) => edit)]);
+    this.done = [...this.done, gesture];
     this.undone = this.undone.slice(0, -1);
     this.options.changed();
   }
@@ -369,9 +434,14 @@ export class RunEdits {
         const rawBefore =
           latestRetro ??
           (componentValues !== undefined ? fieldValue(type, componentValues, field) : undefined);
-        const before = rawBefore ?? undefined;
         // The game goes on while somebody types: it can be gone by now.
-        return before === undefined ? [] : [{ edit, target, before }];
+        if (rawBefore == null) return [];
+        // The live document shortens numbers for display. Undo needs the exact stored value.
+        const before =
+          scope.kind === "step-override" && typeof rawBefore === "number"
+            ? this.options.world.getField(target, type.def as Write["component"], field as never)
+            : rawBefore;
+        return [{ edit, target, before }];
       }),
     );
   }
@@ -393,6 +463,7 @@ export class RunEdits {
 
   /** Marks active play edits as rewound and clears undo/redo history without firing edit callbacks. */
   clearActiveEdits(): void {
+    this.preview = undefined;
     const { edits } = this.options;
     edits.set({
       list: edits.state.list.map((edit) => (edit.step >= 0 ? { ...edit, rewound: true } : edit)),
@@ -404,6 +475,7 @@ export class RunEdits {
 
   /** What was set after `step` is not in the game any more, but the person may still want it. */
   private rewind(step: number): void {
+    this.preview = undefined;
     const { edits } = this.options;
     edits.set({
       list: edits.state.list.map((edit) =>
@@ -434,7 +506,9 @@ export class RunEdits {
       }
       // The type is that of a component with fields, because the field is one of them.
       const component = type.def as Write["component"];
-      if (!world.has(target, component)) return [];
+      // A historical target may no longer exist at the cursor. Resolve it during replay.
+      const historical = edit.scope?.kind === "step-override" && edit.step !== timeline.step;
+      if (!historical && !world.has(target, component)) return [];
       const ref = parseEntityRef(edit.entity) ?? resolveEntityRefOf(world, target);
       return [
         {

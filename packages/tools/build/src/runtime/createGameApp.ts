@@ -61,6 +61,7 @@ export interface NamedAsset {
 
 export interface GameAppOptions {
   readonly app: AppOptions;
+  readonly validateBuilder?: (builder: AnyAppBuilder) => void;
   /** Added after the game's own, e.g. a recorder. */
   readonly plugins?: readonly Plugin[];
   /** All compiled scenes and prefabs, by file. The game can switch to any of the scenes. */
@@ -98,6 +99,7 @@ export interface GameAppOptions {
 /** What every way to start a game gets from the build. */
 export type StartOptions = Pick<
   GameAppOptions,
+  | "validateBuilder"
   | "documents"
   | "startScene"
   | "asked"
@@ -157,6 +159,7 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
   game: GameModule,
   {
     app: options,
+    validateBuilder,
     plugins = [],
     documents,
     startScene,
@@ -224,6 +227,8 @@ export const createGameApp = Effect.fn("Game.createApp")(function* (
       if (!builder.has("assets-connection")) builder.use(connectionPlugin(platform));
     }
     for (const plugin of plugins) builder.use(plugin);
+    if (validateBuilder)
+      yield* Effect.try({ try: () => validateBuilder(builder), catch: (error) => error });
     const app = yield* buildApp(builder);
     if (i18nSourceCatalog !== undefined) {
       const i18n = app.tryGet(Context.Service<I18n>("@takten/i18n/I18n"));

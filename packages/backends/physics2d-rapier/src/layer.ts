@@ -7,7 +7,7 @@ import { Platform, type DownloadError, type WasmError } from "@takten/platform";
 import { Effect, Semaphore } from "effect";
 
 // First: the glue needs it while it loads.
-import "./textDecoder";
+import "@takten/platform/wasmTextDecoder";
 import * as glue from "@dimforge/rapier2d-deterministic/rapier_wasm2d_bg.js";
 import rapierWasm from "@dimforge/rapier2d-deterministic/rapier_wasm2d_bg.wasm";
 import { RapierPhysics2D } from "./device";

@@ -1,4 +1,4 @@
-import { xxHash32Words, type RawResourceDef } from "@takten/ecs";
+import { EcsError, xxHash32Words, type RawResourceDef } from "@takten/ecs";
 import type { App, SandboxSnapshot } from "@takten/core";
 import { logStepsFrom } from "@takten/log";
 
@@ -557,7 +557,18 @@ function prepare(
   mismatch("input", describe(recording.inputs), describe(activeInputs));
   if (recording.state) {
     checkCanRestore(app);
-    app.world.restore(checkedState(app.world, recording, recording.state));
+    const { world } = app;
+    const bytes = checkedState(world, recording, recording.state);
+    const before = world.restoreCount;
+    try {
+      world.restore(bytes);
+    } catch (error) {
+      if (world.restoreCount !== before || !(error instanceof EcsError)) throw error;
+      if (error.code === "SNAPSHOT_CORRUPT") {
+        throw new ReplayError("BAD_FORMAT", `damaged initial state: ${error.message}`);
+      }
+      throw error;
+    }
   }
   mismatch("the App's step", recording.firstStep, app.stepIndex);
   mismatch("the World's tick", recording.firstStep, app.world.tick);

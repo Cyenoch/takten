@@ -555,7 +555,13 @@ describe("takten new templates and external single-instance consumption", () => 
     );
     await Bun.write(
       join(project, "src/server/boundaryCheck.ts"),
-      `import process from "node:process";\nexport const pid: number = process.pid;\nexport const makeSrv = () => Bun.serve({ port: 0, fetch: () => new Response("ok") });\n`,
+      `import process from "node:process";
+export const pid: number = process.pid;
+export const makeSrv = () => Bun.serve({ port: 0, fetch: () => new Response("ok") });
+export { createGameApp } from "@takten/build/runtime";
+export { rapierPhysics3d } from "@takten/physics3d-rapier";
+export { textPlugin } from "@takten/text";
+`,
     );
     for (const tsconfigPath of [
       join(project, "tsconfig.json"),

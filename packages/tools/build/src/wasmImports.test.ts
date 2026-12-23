@@ -1,14 +1,30 @@
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
-import { realpathSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { realpathSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createContext, runInContext } from "node:vm";
 import { brotliDecompressSync } from "node:zlib";
+import { Platform } from "@takten/platform";
+import { Workers, workersPlatform } from "@takten/platform/workers";
 import { headlessPlatform } from "@takten/platform/headless";
 import { createHostEffect } from "@takten/tools-host";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 
-import { bundleCode, BuildServiceKey, buildTools, runHeadless, startDevServer } from "./index";
+import {
+  bundleCode,
+  hashCode,
+  BuildServiceKey,
+  buildTools,
+  replayHeadless,
+  runHeadless,
+  startDevServer,
+} from "./index";
+import { openReplay } from "./headless";
+import { buildDevPage } from "./devPage";
+import { bundleLoose, bundleServer, gameEntry } from "./bundle";
+import { bundleCloudflareWorker } from "./cloudflare";
+import { createTestGame } from "./testing";
 import { withAssetPaths } from "./runtime/assetPaths";
 
 setDefaultTimeout(60_000);
@@ -17,9 +33,11 @@ let temp: string;
 const scopes: Scope.Closeable[] = [];
 beforeAll(async () => {
   temp = await mkdtemp(join(tmpdir(), "engine-wasm-test-"));
+  await symlink(resolve(import.meta.dir, "../node_modules"), join(temp, "node_modules"));
 });
 // The tools of a project watch it: they end with its test.
 afterEach(async () => {
+  Reflect.deleteProperty(globalThis, "__eggs");
   for (const scope of scopes.splice(0).reverse()) {
     await Effect.runPromise(Scope.close(scope, Exit.void));
   }
@@ -38,10 +56,15 @@ const WASM = Uint8Array.from(
 );
 
 /** The game's own code and packages it has installed, each with a file `physics.wasm`. */
-async function newProject(name: string, game: string, packages: readonly string[] = ["physics"]) {
+async function newProject(
+  name: string,
+  game: string,
+  packages: readonly string[] = ["physics"],
+  config: object = {},
+) {
   const root = join(temp, name);
   const files: Record<string, string | Uint8Array> = {
-    "takten.json": JSON.stringify({ name }),
+    "takten.json": JSON.stringify({ name, ...config }),
     "src/main.ts": `import { createApp } from "@takten/core";
 import { Platform } from "@takten/platform";
 import { Effect, Layer } from "effect";
@@ -91,6 +114,179 @@ export const configure = (options) =>
     }),
   );`;
 
+const placement = (config: object) => ({ plugins: [{ use: "@takten/build/subpackages", config }] });
+const key = "wasm/physics.wasm";
+
+async function boot(target: "wechat" | "douyin", dir: string) {
+  const calls: string[] = [];
+  const result = Promise.withResolvers<number>();
+  const view = { windowWidth: 800, windowHeight: 400, pixelRatio: 2 };
+  const api = {
+    getWindowInfo: () => view,
+    getSystemInfoSync: () => view,
+    getPerformance: () => performance,
+    loadSubpackage({
+      name,
+      success,
+      fail,
+    }: {
+      name: string;
+      success(): void;
+      fail(error: { errMsg: string }): void;
+    }) {
+      calls.push(name);
+      if (calls.length === 1) fail({ errMsg: "timeout" });
+      else success();
+    },
+    showModal({ content }: { content: string }) {
+      result.reject(new Error(content));
+    },
+  };
+  const host = new Proxy(api, { get: (o, property) => Reflect.get(o, property) ?? (() => ({})) });
+  const globals = createContext(
+    {
+      [target === "wechat" ? "wx" : "tt"]: host,
+      [target === "wechat" ? "WXWebAssembly" : "TTWebAssembly"]: {
+        async instantiate(path: string, imports: WebAssembly.Imports) {
+          calls.push(path);
+          const bytes = await Bun.file(join(dir, path)).bytes();
+          return WebAssembly.instantiate(
+            path.endsWith(".br") ? new Uint8Array(brotliDecompressSync(bytes)) : bytes,
+            imports,
+          );
+        },
+      },
+      set __eggs(value: number) {
+        result.resolve(value);
+      },
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame: () => 0,
+    },
+    { codeGeneration: { strings: false, wasm: false } },
+  );
+  runInContext(await Bun.file(join(dir, "game.js")).text(), globals);
+  expect(await result.promise).toBe(12);
+  return calls;
+}
+
+test("only the selected host publishes the imported module in its dedicated package", async () => {
+  const { build } = await newProject(
+    "placed",
+    USES,
+    undefined,
+    placement({
+      wasm: { wechat: { physics: [key] }, douyin: { solver: [key] } },
+      budgets: { physics: 1 },
+    }),
+  );
+  for (const [target, name, field, suffix] of [
+    ["wechat", "physics", "subpackages", ""],
+    ["douyin", "solver", "subPackages", ".br"],
+  ] as const) {
+    const report = await Effect.runPromise(build.run(target));
+    const root = "subpackages/" + name + "/";
+    const { outDir, files } = report;
+    expect((await Bun.file(join(outDir, "game.json")).json())[field]).toEqual([{ name, root }]);
+    expect(files.filter((f) => f.path.includes(".wasm"))).toEqual([
+      expect.objectContaining({ path: root + key + suffix, asset: key }),
+    ]);
+    expect(await boot(target, outDir)).toEqual([name, name, root + key + suffix]);
+    expect(report.warnings.some((w) => w.message.includes('subpackage "physics"'))).toBe(
+      target === "wechat",
+    );
+    const bytes = await Bun.file(join(outDir, root + key + suffix)).bytes();
+    expect(suffix ? new Uint8Array(brotliDecompressSync(bytes)) : bytes).toEqual(WASM);
+    expect(await Bun.file(join(outDir, root, "game.js")).text()).toContain("use strict");
+    expect(report.packageSizes.map((size) => size.package)).toEqual(["main", name, "total"]);
+    expect(report.packageSizes[0]?.limit).toBe(4 * 1024 * 1024);
+    expect(report.packageSizes[1]?.used).toBe(
+      bytes.length + Bun.file(join(outDir, root, "game.js")).size,
+    );
+    expect(report.packageSizes[2]?.used).toBe(files.reduce((sum, file) => sum + file.bytes, 0));
+  }
+  const web = await Effect.runPromise(build.run("web"));
+  await Effect.runPromise(build.generate());
+  const schema = await Bun.file(join(web.project.root, ".takten/takten.schema.json")).text();
+  expect(schema).toContain("wasm/physics.wasm");
+  expect(web.files.find((f) => f.asset === key)?.path).toMatch(/^assets\/wasm\/physics\./);
+});
+
+test("absent and tree-shaken keys fail on the selected target even when the script mentions the key", async () => {
+  const { build } = await newProject(
+    "unassigned",
+    `import { load } from "physics";
+  export const configure = (options) => {
+    globalThis.note = "wasm/physics.wasm";
+    return Effect.succeed(createApp(options));
+  };`,
+    undefined,
+    placement({ wasm: { wechat: { physics: [key] } } }),
+  );
+  await expect(Effect.runPromise(build.run("wechat"))).rejects.toThrow(
+    /wechat.*physics.*wasm\/physics.wasm.*does not use/,
+  );
+  const report = await Effect.runPromise(build.run("douyin"));
+  expect(report.packageSizes.map((item) => item.package)).toEqual(["main", "total"]);
+  expect(report.packageSizes[0]?.limit).toBe(20 * 1024 * 1024);
+  expect(report.files.some((file) => file.path.includes(".wasm"))).toBe(false);
+});
+
+test("rejects invalid or conflicting imported module assignments", async () => {
+  const invalid = [
+    { wechat: {} },
+    { wechat: { physics: [] } },
+    { wechat: { physics: ["physics.wasm"] } },
+    { wechat: { physics: ["wasm/*.wasm"] } },
+    { wechat: { physics: ["wasm/../physics.wasm"] } },
+    { wechat: { main: [key] } },
+    { wechat: { total: [key] } },
+    { web: { physics: [key] } },
+  ];
+  for (const [i, wasm] of invalid.entries()) {
+    await expect(newProject("bad-" + i, USES, undefined, placement({ wasm }))).rejects.toThrow(
+      /config.wasm/,
+    );
+  }
+  for (const [i, config] of [
+    placement({ wasm: { wechat: { physics: [key, key] } } }),
+    placement({ wasm: { wechat: { physics: [key], other: [key] } } }),
+    placement({ wasm: { wechat: { physics: [key] } }, entries: { physics: "src/main.ts" } }),
+    {
+      ...placement({ wasm: { wechat: { physics: [key] } } }),
+      subpackages: { physics: ["unused/**"] },
+    },
+    {
+      ...placement({ wasm: { wechat: { physics: [key] } } }),
+      subpackages: { physics: { remote: true, assets: ["a/*"] } },
+      remoteUrl: "https://cdn.example.com/",
+    },
+  ].entries()) {
+    const { build } = await newProject("conflict-" + i, USES, undefined, config);
+    await expect(Effect.runPromise(build.run("wechat"))).rejects.toThrow(
+      /wechat.*(duplicate WASM|dedicated local)/,
+    );
+  }
+});
+
+test("a failed subpackage limit leaves the last successful release intact", async () => {
+  const { build, host } = await newProject(
+    "limited",
+    USES,
+    undefined,
+    placement({ wasm: { wechat: { physics: [key] } }, limits: { physics: 100 } }),
+  );
+  const { outDir } = await Effect.runPromise(build.run("wechat"));
+  const script = await Bun.file(join(outDir, "game.js")).bytes();
+  const project = await Effect.runPromise(host.project.current);
+  await Bun.write(join(project.root, "node_modules/physics/physics.wasm"), new Uint8Array(120));
+  await expect(Effect.runPromise(build.run("wechat"))).rejects.toThrow(
+    /subpackage "physics".*wechat limit 100 B/,
+  );
+  expect(await Bun.file(join(outDir, "game.js")).bytes()).toEqual(script);
+  expect(await Bun.file(join(outDir, "subpackages/physics", key)).bytes()).toEqual(WASM);
+});
+
 test("a package's WASM ships in the main package if the game uses it", async () => {
   const { build } = await newProject("used", USES);
   for (const [target, path] of [
@@ -134,6 +330,8 @@ test("a game that only imports the package does not ship it", async () => {
 
 test("takten run and takten dev load it too", async () => {
   const { host } = await newProject("loose", USES);
+  const project = await Effect.runPromise(host.project.current);
+  const { hash } = await hashCode(project);
   await Effect.runPromise(runHeadless(host, { steps: 1 }));
   expect((globalThis as { __eggs?: number }).__eggs).toBe(12);
 
@@ -150,7 +348,7 @@ test("takten run and takten dev load it too", async () => {
         yield* Effect.tryPromise({
           try: async () => {
             expect((await fetch(server.url)).status).toBe(200);
-            const response = await fetch(new URL("code/wasm/physics.wasm", server.url));
+            const response = await fetch(new URL(`code/${hash}/wasm/physics.wasm`, server.url));
             expect(await response.bytes()).toEqual(WASM);
           },
           catch: (cause) => cause,
@@ -158,6 +356,138 @@ test("takten run and takten dev load it too", async () => {
       }),
     ),
   );
+});
+
+test("publishing loose paths keeps the code and WASM discovered together", async () => {
+  const { host, build } = await newProject("during-publication", USES);
+  const documents = await Effect.runPromise(build.generate());
+  const project = await Effect.runPromise(host.project.current);
+  const file = realpathSync(join(project.root, "node_modules/physics/physics.wasm"));
+  const replace = (path: string) => {
+    writeFileSync(file, new Uint8Array(0));
+    writeFileSync(project.entry, "throw new Error('new generation')");
+    return path;
+  };
+  const bundled = await bundleLoose(
+    project,
+    "headless",
+    { files: {}, regions: {} },
+    replace,
+    (published) => gameEntry(project, "headless", published),
+    { modules: documents.modules },
+  );
+  expect(bundled.read.get(file)).toEqual(WASM);
+  expect(await bundled.entry.text()).not.toContain("new generation");
+});
+
+test("a frozen build and replay use the identified module after a same-name replacement", async () => {
+  const { host, build } = await newProject(
+    "replacement",
+    USES,
+    undefined,
+    placement({ wasm: { wechat: { physics: [key] } } }),
+  );
+  const project = await Effect.runPromise(host.project.current);
+  const file = realpathSync(join(project.root, "node_modules/physics/physics.wasm"));
+  await Bun.write(
+    join(project.root, "tsconfig.json"),
+    JSON.stringify({ extends: "./.takten/tsconfig.json" }),
+  );
+  const recording = await Effect.runPromise(runHeadless(host, { steps: 1, record: true }));
+  const player = await Effect.runPromise(openReplay(host, recording.recording!));
+  expect((await Effect.runPromise(player.play())).verdict).toBe("verified");
+  const firstGame = await createTestGame(project.root);
+  await firstGame.close();
+  expect(Reflect.get(globalThis, "__eggs")).toBe(12);
+  const before = await hashCode(project);
+  const first = await Effect.runPromise(build.run("wechat"));
+  const changed = WASM.slice();
+  changed[changed.length - 2] = 13;
+  await Bun.write(file, changed);
+  const replay = await Effect.runPromise(replayHeadless(host, recording.recording!));
+  expect(replay).toMatchObject({ verdict: "incompatible", field: "codeHash" });
+  expect(Reflect.get(globalThis, "__eggs")).toBe(13);
+  expect((await Effect.runPromise(player.play())).verdict).toBe("verified");
+  expect(Reflect.get(globalThis, "__eggs")).toBe(12);
+  Reflect.deleteProperty(globalThis, "__eggs");
+  const cached = await createTestGame(project.root);
+  await cached.close();
+  expect(Reflect.get(globalThis, "__eggs")).toBe(12);
+  const frozen = await hashCode(project, before.files);
+  const current = await hashCode(project);
+  expect(frozen.hash).toBe(before.hash);
+  expect(current.hash).not.toBe(before.hash);
+  const reloaded = await bundleCode(
+    project,
+    "headless",
+    "export {configure} from " + JSON.stringify(project.entry),
+    { files: frozen.files },
+  );
+  expect(reloaded.read.get(file)).toEqual(WASM);
+  expect(current.files.get(file)).toEqual(changed);
+  const next = await Effect.runPromise(build.run("wechat"));
+  expect(next.buildId).not.toBe(first.buildId);
+  expect(await Bun.file(join(next.outDir, "subpackages/physics", key)).bytes()).toEqual(changed);
+});
+
+test("server AOT and precompiled Workers bind the published binary to the release ID", async () => {
+  const entry = "src/server/main.ts";
+  const workerEntry = "src/server/worker.ts";
+  const { host, build } = await newProject("solver-server", USES, undefined, {
+    server: { entry, workerEntry },
+    targets: { cloudflare: { mode: "worker" } },
+  });
+  const project = await Effect.runPromise(host.project.current);
+  const modulePath = join(project.root, "src/server/physics.wasm");
+  await Bun.write(
+    join(project.root, entry),
+    `import file from "./physics.wasm";
+import { headlessPlatform, Headless } from "@takten/platform/headless";
+import { Effect } from "effect";
+const result = await Effect.runPromise(Effect.gen(function* () {
+  const platform = yield* Headless;
+  const instance = yield* platform.loadWasm(file);
+  return (instance.exports.eggs as () => number)();
+}).pipe(Effect.provide(headlessPlatform({ readFile: path => Bun.file(path).bytes() }))));
+console.log(JSON.stringify([import.meta.env.BUILD_ID, result]));`,
+  );
+  await Bun.write(
+    join(project.root, workerEntry),
+    `import module from "./physics.wasm";
+export default { fetch() { return new Response(import.meta.env.BUILD_ID + new WebAssembly.Instance(module).exports.eggs()); } };`,
+  );
+  const serverIds = new Set<string>();
+  const workerIds = new Set<string>();
+  for (const value of [12, 13]) {
+    const bytes = WASM.slice();
+    bytes[bytes.length - 2] = value;
+    await Bun.write(modulePath, bytes);
+    const server = await Effect.runPromise(build.runServer("server", undefined, { aot: true }));
+    const worker = await Effect.runPromise(build.run("cloudflare"));
+    serverIds.add(server.buildId);
+    workerIds.add(worker.buildId);
+    const script = await Bun.file(join(worker.outDir, "worker.js")).text();
+    expect(script).toContain("./" + key);
+    expect(script).toContain(worker.buildId);
+    const published = await Bun.file(join(worker.outDir, key)).bytes();
+    expect(published).toEqual(bytes);
+    const module = new WebAssembly.Module(published);
+    const loaded = await Effect.runPromise(
+      Effect.gen(function* () {
+        const platform = yield* Workers;
+        return yield* platform.loadWasm(module);
+      }).pipe(Effect.provide(workersPlatform())),
+    );
+    expect((loaded.exports.eggs as () => number)()).toBe(value);
+    await rm(modulePath);
+    const manifest = await Bun.file(join(server.outDir, "server.json")).json();
+    const run = Bun.spawnSync([join(server.outDir, manifest.script)], { cwd: server.outDir });
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout.toString())).toEqual([server.buildId, value]);
+  }
+  expect(serverIds.size).toBe(2);
+  expect(workerIds.size).toBe(2);
 });
 
 test("two files with one name are an error that names both", async () => {
@@ -225,6 +555,77 @@ export const configure = (options) => {
     { externalEngine: true, splitting: false },
   );
   expect([...rapierBundle.wasm.entries()]).toEqual([[rapierWasm, rapierWasm]]);
+  expect(rapierBundle.inputs).toContain(rapierWasm);
+  expect(rapierBundle.read.get(rapierWasm)).toEqual(await Bun.file(rapierWasm).bytes());
+  const frozen = await bundleCode(
+    project,
+    "headless",
+    "export {configure} from " + JSON.stringify(project.entry),
+    {
+      externalEngine: true,
+      files: new Map([[rapierWasm, WASM]]),
+    },
+  );
+  expect(frozen.read.get(rapierWasm)).toEqual(WASM);
+});
+
+test("headless games reject a different collision catalog before starting Rapier", async () => {
+  const { host } = await newProject(
+    "headless-geometry",
+    `
+import { transformPlugin } from "@takten/transform";
+import { physics3dPlugin, geometryCatalog3D } from "@takten/physics3d";
+import { rapierPhysics3d } from "@takten/physics3d-rapier";
+const geometry = geometryCatalog3D([{name:"pier", kind:"hull", vertices:[0,0,0, 1,0,0, 0,1,0, 0,0,1]}]);
+export const configure = (options) => Effect.succeed(createApp(options).use(transformPlugin)
+  .use(physics3dPlugin({geometry, backend:rapierPhysics3d()}))); `,
+  );
+  const project = await Effect.runPromise(host.project.current);
+  await Bun.write(
+    join(project.root, "src/authoring.ts"),
+    `
+import { ComponentRegistry } from "@takten/scene";
+import { geometryCatalog3D } from "@takten/physics3d";
+import { physics3dAuthoring } from "@takten/physics3d/authoring";
+import { authoring as transforms } from "@takten/transform/authoring";
+const geometry = geometryCatalog3D([{name:"pier", kind:"hull", vertices:[0,0,0, 1,0,0, 0,1,0, 0,0,2]}]);
+export const registry = new ComponentRegistry({ names: { physics3d: ["world"] } }).use(transforms, physics3dAuthoring(geometry));`,
+  );
+  const mismatch =
+    'headless: collision geometry mismatch at index 0 between src/authoring.ts "pier" and src/main.ts "pier"';
+  await expect(Effect.runPromise(runHeadless(host, { steps: 1 }))).rejects.toThrow(mismatch);
+  await expect(createTestGame(project.root)).rejects.toThrow(mismatch);
+});
+
+test("the pinned Rapier identity rejects a valid replacement module at every bundle boundary", async () => {
+  const { host } = await newProject(
+    "rapier3d-identity",
+    'export {rapierPhysics3d} from "@takten/physics3d-rapier";',
+  );
+  const project = await Effect.runPromise(host.project.current);
+  const file = realpathSync(
+    Bun.resolveSync(
+      "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm",
+      resolve(import.meta.dir, "../../../backends/physics3d-rapier/src"),
+    ),
+  );
+  const original = await Bun.file(file).bytes();
+  const changed = new Uint8Array(original.length + 4);
+  changed.set(original);
+  changed.set([0, 2, 1, 65], original.length);
+  expect(WebAssembly.validate(changed)).toBeTrue();
+  const files = new Map([[file, changed]]);
+  const source = "export * from " + JSON.stringify(project.entry);
+  const error = /Rapier .* WASM SHA-256 mismatch/;
+  for (const externalEngine of [true, false])
+    await expect(
+      bundleCode(project, "headless", source, { files, externalEngine }),
+    ).rejects.toThrow(error);
+  await expect(bundleCode(project, "wechat", source, { files })).rejects.toThrow(error);
+  await expect(bundleServer(project, "server", project.entry, { files })).rejects.toThrow(error);
+  await expect(bundleCloudflareWorker(project, project.entry, { files })).rejects.toThrow(error);
+  const unused = await bundleCode(project, "web", "export const value = 1", { files });
+  expect(unused.wasm.size).toBe(0);
 });
 
 test("withAssetPaths still rejects path traversal and outside absolute paths (including .wasm)", async () => {
@@ -233,7 +634,7 @@ test("withAssetPaths still rejects path traversal and outside absolute paths (in
     const context = await Effect.runPromise(
       Layer.buildWithScope(headlessPlatform({ readFile: async () => WASM }), scope),
     );
-    const { Platform } = await import("@takten/platform");
+
     const base = Context.get(context, Platform);
     const allowedWasm = realpathSync(
       resolve(import.meta.dir, "../../../backends/physics2d-box2d/box2d.wasm"),
@@ -255,4 +656,130 @@ test("withAssetPaths still rejects path traversal and outside absolute paths (in
   } finally {
     await Effect.runPromise(Scope.close(scope, Exit.void));
   }
+});
+
+test("a Web override with an independent spatial view and physics replays the dev code identity", async () => {
+  const { host } = await newProject(
+    "spatial-override",
+    `
+import { assetsPlugin } from "@takten/assets";
+import { transformPlugin } from "@takten/transform";
+import { cameraPlugin } from "@takten/camera";
+import { spritePlugin } from "@takten/sprite";
+import { graphics3D } from "@takten/graphics3d";
+import { headlessRender } from "@takten/render";
+import { pixiRender } from "@takten/render-pixi";
+import { physics3dPlugin } from "@takten/physics3d";
+import { rapierPhysics3d } from "@takten/physics3d-rapier";
+import { max } from "./launch";
+export const configure = (options) => Effect.map(Platform, platform =>
+  createApp({...options, maxEntities:max, presentationEntities:16})
+    .use(transformPlugin).use(assetsPlugin).use(spritePlugin).use(cameraPlugin)
+    .use(graphics3D({storage:"presentation"}))
+    .use(physics3dPlugin({backend:rapierPhysics3d()}))
+    .use(platform.name === "headless" ? headlessRender({platform}) : pixiRender()));
+`,
+    [],
+  );
+  const project = await Effect.runPromise(host.project.current);
+  await Bun.write(join(project.root, "src/launch.ts"), "export const max = 16");
+  await Bun.write(join(project.root, "src/launch.web.ts"), "export const max = 8 * 2");
+  const page = await Effect.runPromise(buildDevPage(host, ""));
+  const run = await Effect.runPromise(runHeadless(host, { steps: 4, record: true }));
+  const opened = await Effect.runPromise(openReplay(host, run.recording!));
+  const key = [...page.code.keys()].find((key) => key.endsWith(".wasm"));
+  expect(key?.split("/")[0]).toBe(opened.parsed.recording.codeHash);
+  expect(await Effect.runPromise(replayHeadless(host, run.recording!))).toMatchObject({
+    verdict: "verified",
+  });
+});
+
+test("a Web-only dynamic WASM import keeps dev URLs and replay versions isolated", async () => {
+  const { host } = await newProject(
+    "web-conditional",
+    `if (import.meta.env.PLATFORM === "web") {
+       globalThis.testLoad = () => import("./browser.wasm");
+     }
+     export const configure = (options) => Effect.succeed(createApp(options));`,
+    [],
+  );
+  const project = await Effect.runPromise(host.project.current);
+  const file = join(project.root, "src/browser.wasm");
+  await Bun.write(file, WASM);
+  const run = await Effect.runPromise(runHeadless(host, { steps: 1, record: true }));
+  const before = await hashCode(project);
+  const replay = await Effect.runPromise(openReplay(host, run.recording!));
+  expect(replay.parsed.recording.codeHash).toBe(before.hash);
+  const scope = Scope.makeUnsafe();
+  scopes.push(scope);
+  const server = await Effect.runPromise(
+    startDevServer(host, {
+      port: 0,
+      hostname: "localhost",
+      watchEngine: false,
+      onError(error) {
+        throw error;
+      },
+    }).pipe(Scope.provide(scope)),
+  );
+  const get = (path: string) => fetch(new URL(path, server.url));
+  const modulePath = async () => {
+    const page = await (await get("/")).text();
+    const script = /src="(\.\/code\/[^"]+)"/.exec(page)?.[1];
+    if (!script) throw new Error("missing dev script");
+    const source = await (await get(script)).text();
+    const path = /code\/([0-9a-f]+)\/wasm\/browser\.wasm/.exec(source);
+    if (!path) throw new Error("missing Web-only WASM URL");
+    expect(/\bcodeHash"?:\s*"([0-9a-f]{16})"/.exec(source)?.[1]).toBe(path[1]);
+    return path[0];
+  };
+  const first = await modulePath();
+  expect(first).toBe(`code/${before.hash}/wasm/browser.wasm`);
+  expect(await (await get(first)).bytes()).toEqual(WASM);
+  const events = (await get("/_engine/events"))
+    .body!.pipeThrough(new TextDecoderStream())
+    .getReader();
+  try {
+    expect((await events.read()).value).toContain("connected");
+    const changed = WASM.slice();
+    changed[changed.length - 2] = 13;
+    await Bun.write(file, changed);
+    expect((await events.read()).value).toContain("data: {}");
+    const second = await modulePath();
+    expect(await (await get(first)).bytes()).toEqual(WASM);
+    expect(await (await get(second)).bytes()).toEqual(changed);
+    expect(second).not.toBe(first);
+    expect(second).toBe(`code/${(await hashCode(project)).hash}/wasm/browser.wasm`);
+    expect((await hashCode(project, before.files)).hash).toBe(before.hash);
+    expect(await Effect.runPromise(replayHeadless(host, run.recording!))).toMatchObject({
+      verdict: "incompatible",
+      field: "codeHash",
+    });
+  } finally {
+    await events.cancel();
+  }
+});
+
+test("same-name platform binaries cannot exchange bytes under the same replay version", async () => {
+  const { host } = await newProject(
+    "platform-wasm",
+    `if (import.meta.env.PLATFORM === "web") {
+       globalThis.testLoad = () => import("./web/engine.wasm");
+     } else {
+       globalThis.testLoad = () => import("./headless/engine.wasm");
+     }
+     export const configure = (options) => Effect.succeed(createApp(options));`,
+    [],
+  );
+  const project = await Effect.runPromise(host.project.current);
+  const web = join(project.root, "src/web/engine.wasm");
+  const headless = join(project.root, "src/headless/engine.wasm");
+  const changed = WASM.slice();
+  changed[changed.length - 2] = 13;
+  await Bun.write(web, WASM);
+  await Bun.write(headless, changed);
+  const before = await hashCode(project);
+  await Bun.write(web, changed);
+  await Bun.write(headless, WASM);
+  expect((await hashCode(project)).hash).not.toBe(before.hash);
 });

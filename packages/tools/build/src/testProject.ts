@@ -7,6 +7,7 @@ import { prefabName } from "@takten/scene";
 import {
   configFile,
   createHostEffect,
+  problemFile,
   TARGETS,
   type Project,
   type ToolHost,
@@ -23,6 +24,7 @@ import { documentsInCode, type GeneratedDocuments } from "./projectTypes";
 import { withAssetPaths } from "./runtime/assetPaths";
 import type { GameModule } from "./runtime/createGameApp";
 import { openRun, type GameRun } from "./runtime/gameRun";
+import { headlessGeometryCheck } from "./runtime/physicsGeometry";
 import { resolveCodeSubpackages } from "./subpackages";
 import type { TestGameOptions } from "./testing";
 
@@ -33,6 +35,7 @@ interface TestProject {
   readonly build: BuildServiceShape;
   readonly documents: GeneratedDocuments;
   readonly codeHash: string;
+  readonly wasm: ReadonlyMap<string, Uint8Array>;
   projectOpen: boolean;
   activeRuns: number;
   lifecycle: Promise<void>;
@@ -176,8 +179,8 @@ async function open(root: string, frozen: boolean): Promise<TestProject> {
           try: () => assertFresh(project, documents, previousDiskText, frozen),
           catch: (cause) => cause,
         });
-        const codeHash = yield* Effect.tryPromise({
-          try: async () => (await hashCode(project)).hash,
+        const code = yield* Effect.tryPromise({
+          try: () => hashCode(project, new Map(), documents.modules),
           catch: (cause) => cause,
         });
         return {
@@ -186,7 +189,8 @@ async function open(root: string, frozen: boolean): Promise<TestProject> {
           assets,
           build,
           documents,
-          codeHash,
+          codeHash: code.hash,
+          wasm: new Map([...code.files].filter(([file]) => file.endsWith(".wasm"))),
           projectOpen: true,
           activeRuns: 0,
           lifecycle: Promise.resolve(),
@@ -346,6 +350,8 @@ export async function openTestGame(dir: string, options: TestGameOptions): Promi
     const baseLayer = headlessPlatform({
       ...(options.viewport ? { viewport: options.viewport } : {}),
       async readFile(path) {
+        const module = entry.wasm.get(path);
+        if (module) return new Uint8Array(module);
         const overlaidLocale = compiledI18n?.compiledLocales.get(path);
         if (overlaidLocale !== undefined) return new TextEncoder().encode(overlaidLocale);
         const content = isAbsolute(path) ? Bun.file(path) : await assetsService.read(project, path);
@@ -376,6 +382,10 @@ export async function openTestGame(dir: string, options: TestGameOptions): Promi
         tested,
         {
           documents: documents.data,
+          validateBuilder: headlessGeometryCheck(
+            problemFile(project, project.entry),
+            documents.geometry3D,
+          ),
           names: documents.names,
           startScene: scene ?? startScene,
           asked: scene !== undefined,

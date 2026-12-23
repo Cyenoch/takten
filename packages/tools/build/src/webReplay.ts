@@ -5,12 +5,12 @@ import { openWebView, type ToolHost } from "@takten/tools-host";
 import { Effect } from "effect";
 
 import { looseAssets, toUrl } from "./assets";
-import { bundleCode, webReplayEntry } from "./bundle";
+import { bundleLoose, webReplayEntry } from "./bundle";
 import { hashCode } from "./codeHash";
-import { withFiles } from "./generatedFiles";
 import { looseFiles } from "./headless";
 import { devRenderer } from "./renderChoice";
 import { resolveBuildServices, type BuildServices } from "./services";
+import { wasmBlobs } from "./wasmImports";
 import { withUrls } from "./web";
 
 type WebReplayPayload =
@@ -45,37 +45,36 @@ export function replayWeb(
       catch: (cause) => cause,
     });
     const renderer = yield* Effect.tryPromise({
-      try: (signal) => devRenderer(project, assetsService, code.files, documents.modules, signal),
+      try: (signal) =>
+        devRenderer(project, assetsService, code.files, documents.modules, signal, documents),
       catch: (cause) => cause,
     });
     const hashes = {
       contentHash: documents.contentHashFrom(project.config.startScene, scene),
       codeHash: code.hash,
     };
-    const locate = (path: string) => `code/${toUrl(path)}`;
-    const bundleWithAssets = (published: typeof assets) =>
-      bundleCode(
-        project,
-        "web-dev",
-        webReplayEntry(project, withUrls(published), { hashes, scene, replayAuthoring }),
-        {
-          ...renderer,
-          files: code.files,
-          modules: documents.modules,
-          splitting: false,
-        },
-      );
-    const first = yield* Effect.tryPromise({
-      try: () => bundleWithAssets(assets),
+    const bundle = yield* Effect.tryPromise({
+      try: () =>
+        bundleLoose(
+          project,
+          "web-dev",
+          withUrls(assets),
+          (path) => `code/${toUrl(path)}`,
+          (published) =>
+            webReplayEntry(project, published, {
+              hashes,
+              scene,
+              replayAuthoring,
+            }),
+          {
+            ...renderer,
+            files: code.files,
+            modules: documents.modules,
+            splitting: false,
+          },
+        ),
       catch: (cause) => cause,
     });
-    const bundle =
-      first.wasm.size === 0
-        ? first
-        : yield* Effect.tryPromise({
-            try: () => bundleWithAssets(withFiles(assets, first.wasm.keys(), locate)),
-            catch: (cause) => cause,
-          });
     const generated = yield* build.files.contents({
       project,
       target: "dev",
@@ -90,7 +89,7 @@ export function replayWeb(
     const entryName = bundle.entry.path.replace(/^\.\//, "");
     const codeBlobs = new Map<string, Blob>([
       ...bundle.files.map((file): [string, Blob] => [file.path.replace(/^\.\//, ""), file]),
-      ...[...bundle.wasm].map(([path, file]): [string, Blob] => [path, Bun.file(file)]),
+      ...wasmBlobs(bundle.wasm, bundle.read),
       ...[...generated].map(([path, text]): [string, Blob] => [path, new Blob([text])]),
     ]);
     const html = `<!doctype html>

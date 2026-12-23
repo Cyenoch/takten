@@ -48,6 +48,7 @@ function mergeHints(
     "names",
     "angle",
     "debug",
+    "initialOnly",
   ] as const) {
     const left = base[key];
     const right = extra[key];
@@ -126,6 +127,9 @@ export function fieldHints(
   );
   if (hints.debug && hints.role !== "state") {
     throw new FieldContractError(component, field, "debug overrides require a system state field");
+  }
+  if (hints.initialOnly && hints.role && hints.role !== "authored") {
+    throw new FieldContractError(component, field, "initial values require an authored field");
   }
   return hints;
 }

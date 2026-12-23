@@ -1,0 +1,33 @@
+{
+  "name": "@takten/physics3d-rapier",
+  "version": "0.1.0-alpha.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Deterministic Rapier backend for Takten 3D physics with rollback and headless support.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./identity": {
+      "types": "./src/identity.ts",
+      "default": "./src/identity.ts"
+    }
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-deterministic": "0.21.0",
+    "@takten/core": "workspace:*",
+    "@takten/ecs": "workspace:*",
+    "@takten/math": "workspace:*",
+    "@takten/physics3d": "workspace:*",
+    "@takten/platform": "workspace:*",
+    "@takten/transform": "workspace:*",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@takten/net": "workspace:*",
+    "@takten/replay": "workspace:*",
+    "@takten/save": "workspace:*"
+  }
+}

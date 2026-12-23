@@ -8,6 +8,8 @@ const toUrl = (path: string) => path.split("/").map(encodeURIComponent).join("/"
 export const assetUrl = (path: string) => `/assets/${toUrl(path)}`;
 
 export interface EditorPlatformOptions {
+  /** Select the imported WASM from the same generation as the game script. */
+  readonly codeHash?: string;
   /** Versioned asset URLs of a captured Play run. */
   readonly assetUrls?: Readonly<Record<string, string>>;
   /**
@@ -39,6 +41,13 @@ export function withEditorDataFiles<P extends PlatformApi>(
   generatedFiles: readonly string[] = [],
   options: EditorPlatformOptions = {},
 ): P {
+  const generated = generatedFiles.map((path): [string, string] => {
+    const version =
+      options.codeHash && path.startsWith("wasm/") && path.endsWith(".wasm")
+        ? `${options.codeHash}/`
+        : "";
+    return [path, `/code/${version}${toUrl(path)}`];
+  });
   const resolveDataFiles =
     typeof options.dataFiles === "function"
       ? options.dataFiles
@@ -79,7 +88,7 @@ export function withEditorDataFiles<P extends PlatformApi>(
         path,
         options.assetUrls?.[path] ?? assetUrl(path),
       ]),
-      ...generatedFiles.map((path): [string, string] => [path, `/code/${toUrl(path)}`]),
+      ...generated,
       ...Object.keys(dataFiles ?? {}).map((path): [string, string] => [path, path]),
     ];
     return withAssetPaths(
@@ -101,7 +110,7 @@ export function withEditorDataFiles<P extends PlatformApi>(
   const loadedSubpackages = new Set<string>();
   const fileEntries: [string, string][] = [
     ...assets.map((path): [string, string] => [path, assetUrl(path)]),
-    ...generatedFiles.map((path): [string, string] => [path, `/code/${toUrl(path)}`]),
+    ...generated,
   ];
   const assetPlatform = withAssetPaths(base, {
     loose: true,

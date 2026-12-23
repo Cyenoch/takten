@@ -127,7 +127,10 @@ export const configure = () => {};
   try {
     const { origin } = new URL(url);
     expect(await (await fetch(origin)).text()).toContain("wasm/physics.wasm");
-    expect(await (await fetch(`${origin}/code/wasm/physics.wasm`)).bytes()).toEqual(bytes);
+    const { hash } = await hashCode(await env.currentProject());
+    const moduleUrl = `${origin}/code/${hash}/wasm/physics.wasm`;
+    await Bun.write(join(project, "src/physics.wasm"), new Uint8Array([0]));
+    expect(await (await fetch(moduleUrl)).bytes()).toEqual(bytes);
   } finally {
     await stop?.();
     await env.dispose();

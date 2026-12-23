@@ -1,0 +1,16 @@
+{
+  "name": "physics3d",
+  "server": { "entry": "src/server/main.ts" },
+  "startScene": "scenes/harbor.scene",
+  "plugins": [
+    {
+      "use": "@takten/build/subpackages",
+      "config": {
+        "wasm": {
+          "wechat": { "physics": ["wasm/rapier_wasm3d_bg.wasm"] },
+          "douyin": { "physics": ["wasm/rapier_wasm3d_bg.wasm"] }
+        }
+      }
+    }
+  ]
+}

@@ -271,6 +271,16 @@ Register `graphics3D()` before the renderer and include the authoring definition
 - Click a surface or a marker for an empty transform, camera or light. Use **Q** to select, **W** to move, **E** to rotate and **R** to scale. Choose **Local** or **World**. Snap compares the handle with the nearest candidate within five logical pixels. Hold Command or Control to bypass it. A drag commits one undo step. Escape, lost capture, a competing revision or a transform that requires shear discards the preview.
 - Drag a GLB from Assets onto the XZ plane at Y = 0. Drops outside the camera's clip range or beyond the horizon create nothing. Open the GLB to choose a scene, scrub two clips and blend their poses without starting the game. The Inspector offers clips and material slots for the selected model scene. Set the environment image on the camera's Environment 3D component.
 
+#### 3D physics
+
+Register `physics3dAuthoring(geometry)` from `@takten/physics3d/authoring` with the same catalog as the game. Choose a physics preset or select a collider in the hierarchy. Its marker works even without a mesh. **Body** selects the owning rigid body.
+
+- **R** edits physical dimensions along the shape's local axes. Box handles change half-extents in metres. Spheres use one radius. For capsules and cylinders, X or Z changes the radius and Y changes the half-height. Capsule half-height excludes the rounded ends. Catalog shapes take their dimensions from the geometry asset.
+- With **W** or **E**, switch between **Transform** and **Collider** to move or rotate the entity or the shape's local offset. Select a joint and press **W**. Click **Anchor A** or **Anchor B** to switch ends. Each anchor uses its own body's frame. Release to commit one undoable change. Escape or loss of pointer capture cancels the drag.
+- During Play, enable **Display → 3D Physics**. Green outlines show solids, blue-grey outlines show sleeping solids, purple shows sensors and their overlaps, blue crosses mark joint anchors, and red marks contacts and normals. The overlay reads the last committed step and follows the game's screen cameras. It starts after the first physics step.
+- Pause and choose **This step** in the Inspector to change a field at the selected boundary. Drag a position or dimension label to see the candidate in yellow alongside the committed shape. Escape discards the preview. Release to record the edit, then step forward to resolve contacts. Moving a dynamic body or a character teleports it and preserves its velocity.
+- Choose **Initial value** to set linear or angular velocity in `Velocity3D`. This changes the starting configuration and replays up to the selected step. **This step** shows the velocities published by physics as read-only values.
+
 ## Poses
 
 A pose is what a scene or prefab shows instead of its document for a while, e.g. a moment of an animation:

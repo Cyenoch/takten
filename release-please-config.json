@@ -41,6 +41,9 @@
     "packages/backends/physics2d-rapier": {
       "component": "@takten/physics2d-rapier"
     },
+    "packages/backends/physics3d-rapier": {
+      "component": "@takten/physics3d-rapier"
+    },
     "packages/backends/render-native": {
       "component": "@takten/render-native"
     },
@@ -91,6 +94,9 @@
     },
     "packages/features/physics2d": {
       "component": "@takten/physics2d"
+    },
+    "packages/features/physics3d": {
+      "component": "@takten/physics3d"
     },
     "packages/features/platform-services": {
       "component": "@takten/platform-services"

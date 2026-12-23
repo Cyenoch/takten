@@ -23,6 +23,22 @@ import {
 
 export type CodeSubpackageLoaders = Readonly<Record<string, () => Promise<unknown>>>;
 
+/** Both the host instantiation and the backend binding can fail during startup. */
+export function locateWasmError(
+  error: WasmError,
+  target: string,
+  subpackage: string | undefined,
+  path = error.path,
+) {
+  if (subpackage === undefined || error.location) return error;
+  return new WasmError({
+    path,
+    detail: error.detail,
+    location: { target, subpackage },
+    cause: error,
+  });
+}
+
 /** Only development servers can resolve new generations without rebuilding the file map. */
 export function siblingSource(path: string): string | undefined {
   return /^(.+)\.parts\/[a-f0-9]+\/[\w-]+\.[\w-]+$/.exec(path)?.[1];
@@ -37,6 +53,8 @@ export interface PublishedAssets {
   readonly regions: Readonly<Record<string, TextureRegion & { readonly page: string }>>;
   /** Keys of `files` to the subpackage they are in. The rest is in the main package. */
   readonly subpackages?: Readonly<Record<string, string>>;
+  /** Imported module keys whose local package is acquired on first use. */
+  readonly packagedWasm?: readonly string[];
   /** Names of local code subpackages (including pure code subpackages with no loose assets). */
   readonly codeSubpackages?: readonly string[];
   /** Keys of `files` that also have an ASTC form, at `compressedPath(key)`. */
@@ -53,7 +71,7 @@ export interface PublishedAssets {
  */
 export function withAssetPaths<P extends PlatformApi>(
   platform: P,
-  { files, regions, subpackages = {}, codeSubpackages = [], loose }: PublishedAssets,
+  { files, regions, subpackages = {}, packagedWasm, codeSubpackages = [], loose }: PublishedAssets,
   codeLoaders?: CodeSubpackageLoaders,
 ): P {
   const published = new Map(Object.entries(files));
@@ -64,6 +82,8 @@ export function withAssetPaths<P extends PlatformApi>(
     }),
   );
   const packages = new Map(Object.entries(subpackages));
+  const modules = new Set(packagedWasm);
+  const wasmSubpackage = (path: string) => (modules.has(path) ? packages.get(path) : undefined);
   const codeNames = new Set([...codeSubpackages, ...Object.keys(codeLoaders ?? {})]);
   if (codeNames.size > 0) configureCodeSubpackages([...codeNames]);
   const names = new Set([...packages.values(), ...codeNames]);
@@ -113,6 +133,7 @@ export function withAssetPaths<P extends PlatformApi>(
     | "fetchBytes"
     | "fetchText"
     | "loadWasm"
+    | "wasmSubpackage"
     | "createAudioStream"
     | "loadSubpackage"
   > & { texturePath(path: string): string } = {
@@ -129,8 +150,11 @@ export function withAssetPaths<P extends PlatformApi>(
       }).pipe(Effect.flatMap((file) => platform.loadFont(file, ...options))),
     fetchBytes: (path) => Effect.flatMap(locateFile(path), (file) => platform.fetchBytes(file)),
     fetchText: (path) => Effect.flatMap(locateFile(path), (file) => platform.fetchText(file)),
-    loadWasm: (path, imports) =>
-      Effect.try({
+    ...(modules.size > 0 && { wasmSubpackage }),
+    loadWasm: Effect.fn("Assets.loadWasm")(function* (path, imports) {
+      const owner = wasmSubpackage(path);
+      if (owner !== undefined && !loaded.has(owner)) yield* located.loadSubpackage(owner);
+      const file = yield* Effect.try({
         try: () => locate(path),
         catch: (cause) =>
           new WasmError({
@@ -138,7 +162,15 @@ export function withAssetPaths<P extends PlatformApi>(
             detail: cause instanceof Error ? cause.message : String(cause),
             cause,
           }),
-      }).pipe(Effect.flatMap((file) => platform.loadWasm(file, imports))),
+      });
+      const instance = platform.loadWasm(file, imports);
+      if (owner === undefined) return yield* instance;
+      return yield* instance.pipe(
+        Effect.mapError((error) =>
+          error._tag === "WasmError" ? locateWasmError(error, platform.name, owner, path) : error,
+        ),
+      );
+    }),
     loadSubpackage: (name, onProgress) => {
       if (!names.has(name)) {
         return Effect.die(new Error(`[assets] takten.json has no subpackage "${name}"`));

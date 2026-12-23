@@ -1,5 +1,6 @@
 import {
   NULL_ENTITY,
+  defineRuntimeResource,
   entry,
   extendBlueprint,
   isNullEntity,
@@ -37,18 +38,31 @@ import {
   type CompiledRelation,
   type CompiledScene,
   type PrefabShape,
+  type SpatialSpawnValidator,
 } from "./load";
 import { KeepOnSceneSwitch, Persistent, SceneScoped, SceneState } from "./members";
 import { parentSeenBy } from "@takten/transform";
 
 declare const ENGINE_SPATIAL_SCENE: boolean;
 
+/** Supplied by the simulation plugin with the same geometry as its backend. */
+export const SpatialSpawnValidation = /* @__PURE__ */ defineRuntimeResource<
+  "SpatialSpawnValidation",
+  SpatialSpawnValidator
+>("SpatialSpawnValidation");
+
+function spatialValidator(world: World, scene: CompiledScene): SpatialSpawnValidator | undefined {
+  return world.hasResource(SpatialSpawnValidation)
+    ? world.getResource(SpatialSpawnValidation)
+    : scene.validateSpatialSpawn;
+}
+
 /** Without `scenesPlugin` nothing ever leaves a scene. */
 const marksMembers = (world: World): boolean => world.hasResource(SceneState);
 
 const registered = new WeakMap<World, ReadonlySet<string>>();
 
-/** @internal The component layout is fixed for the lifetime of a World. */
+/** Registered component names, fixed for the lifetime of the World. */
 export function registeredComponents(world: World): ReadonlySet<string> {
   let names = registered.get(world);
   if (!names) {
@@ -436,6 +450,22 @@ export function spawnScene(
   scene: CompiledScene,
   options?: SpawnSceneOptions,
 ): SceneInstance {
+  validateSceneSpawn(world, scene);
+  return spawnValidatedScene(world, scene, options);
+}
+
+/** @internal Scene switches must check the incoming layout before leaving the current one. */
+export function validateSceneSpawn(world: World, scene: CompiledScene): void {
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE)
+    spatialValidator(world, scene)?.(world, scene, {});
+}
+
+/** @internal */
+export function spawnValidatedScene(
+  world: World,
+  scene: CompiledScene,
+  options?: SpawnSceneOptions,
+): SceneInstance {
   const ownership = options?.ownership ?? "scene";
   const ids = scene.entities.map(() => world.spawn());
   const matrices = globalMatrices(scene.entities, initOf, null);
@@ -482,27 +512,43 @@ function resolveOwnership(options?: SpawnPrefabOptions): SceneOwnership {
   return options?.ownership ?? "scene";
 }
 
-/** Throws on any name the prefab does not have, before anything is spawned. */
-function checkOverrides(prefab: CompiledScene, overrides: PrefabOverrides, action: string): void {
+/** Capture mutable inputs once so validation and deferred commands see the same values. */
+function checkOverrides<TShape>(
+  prefab: CompiledScene,
+  overrides: PrefabOverrides<TShape> | undefined,
+  action: string,
+): Readonly<Record<string, FieldInits>> {
+  if (!overrides) return {};
+  const captured: Record<string, FieldInits> = {};
   const fail = (message: string) => {
     throw new Error(`[scene] ${action}(${prefab.file}): ${message}`);
   };
-  for (const [id, components] of Object.entries(overrides)) {
+  for (const [id, components] of Object.entries(
+    overrides as Readonly<Record<string, FieldInits>>,
+  )) {
     const entity = prefab.entities.find((e) => e.id === id);
     if (!entity) return fail(`the prefab has no entity "${id}"`);
-    for (const [name, fields] of Object.entries(components ?? {})) {
+    const edits: Record<string, ComponentInit<ComponentSchema>> = {};
+    captured[id] = edits;
+    for (const [name, source] of Object.entries(components ?? {})) {
+      const fields = { ...source };
+      edits[name] = fields;
       if (entity.relations.some(({ def }) => def.name === name)) {
-        const unknown = Object.keys(fields ?? {}).find((field) => field !== "target");
+        const unknown = Object.keys(fields).find((field) => field !== "target");
         if (unknown !== undefined) fail(`${name} has no field "${unknown}"`);
         continue;
       }
       const item = entity.blueprint.entries.find((e) => e.def.name === name);
       if (item?.kind !== "data") return fail(`"${id}" has no component "${name}" with fields`);
-      for (const field of Object.keys(fields ?? {})) {
+      for (const field of Object.keys(fields)) {
         if (!Object.hasOwn(item.def.schema, field)) fail(`${name} has no field "${field}"`);
+        const role = item.def.schema[field]?.authoring?.role;
+        if (role === "state" || role === "derived")
+          fail(`"${id}" ${name}.${field} is system-owned`);
       }
     }
   }
+  return captured;
 }
 
 function checkAssets(world: World, prefab: Pick<CompiledPrefab, "file" | "assetHandles">): void {
@@ -576,6 +622,9 @@ export function preparePrefabSpawn<TShape>(
   }
   const given = (overrides ?? {}) as Readonly<Record<string, FieldInits>>;
   if (overrides !== undefined) checkOverrides(prefab, given, "preparePrefabSpawn");
+  // No valid physical assembly can fit a transformless, relation-free single entity.
+  if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE)
+    spatialValidator(world, prefab)?.(world, prefab, given);
   const fields = given[entity.id];
   const edits: DataBlueprintEntry[] = [];
   if (fields) {
@@ -642,7 +691,9 @@ function spawnCompiledPrefab<TShape>(
     throw new Error(`[scene] ${prefab.file}: parent entity ${parent} is not active`);
   }
   let pending: QueuedTransforms | null = null;
+  let queued: ReturnType<SpatialSpawnValidator> = undefined;
   if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
+    queued = spatialValidator(world, prefab)?.(world, prefab, given, parent, replace?.stableIds);
     pending = pendingTransforms(world);
     if (pending) checkPrefabTransforms(world, pending, prefab, given, parent);
   }
@@ -691,6 +742,7 @@ function spawnCompiledPrefab<TShape>(
   }
   if (typeof ENGINE_SPATIAL_SCENE === "undefined" || ENGINE_SPATIAL_SCENE) {
     if (pending) queueTransforms(world, pending, entities, ids);
+    queued?.(ids);
   }
   return new SpawnedPrefab(world, prefab.file, prefab.partIds, ids, rootId);
 }
@@ -813,6 +865,7 @@ export function prefabPart<TShape>(
   return {
     file,
     entities: branchEntities,
+    ...(prefab.validateSpatialSpawn && { validateSpatialSpawn: prefab.validateSpatialSpawn }),
     root: remap[rootIndex]!,
     partIds: branchEntities.map((entity) => entity.id) as unknown as readonly Extract<
       keyof TShape,
@@ -833,8 +886,7 @@ export function spawnPrefab<TShape>(
   parent?: EntityId,
   options?: SpawnPrefabOptions,
 ): PrefabInstance<Extract<keyof TShape, string>> {
-  const given = (overrides ?? {}) as Readonly<Record<string, FieldInits>>;
-  if (overrides !== undefined) checkOverrides(prefab, given, "spawnPrefab");
+  const given = checkOverrides(prefab, overrides, "spawnPrefab");
   if (process.env.NODE_ENV !== "production") checkAssets(app.world, prefab);
   return spawnCompiledPrefab(app, prefab, given, parent, resolveOwnership(options));
 }
@@ -864,8 +916,7 @@ export function spawnPrefabPart<TShape>(
     );
   }
   const branch = prefabPart(prefab, partId);
-  const given = (overrides ?? {}) as Readonly<Record<string, FieldInits>>;
-  if (overrides !== undefined) checkOverrides(branch, given, "spawnPrefabPart");
+  const given = checkOverrides(branch, overrides, "spawnPrefabPart");
   if (process.env.NODE_ENV !== "production") checkAssets(world, branch);
 
   const ownership =

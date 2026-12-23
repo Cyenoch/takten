@@ -66,6 +66,8 @@ function valueText(type: ScalarFieldType, titles: FieldLabel["enumTitles"]): str
       return "true or false";
     case "enum":
       if (type.names !== undefined) return `name from the project's \`${type.names}\` list`;
+      // An empty project catalog has only the clear selection in the engine reference.
+      if (type.default === "" && Object.keys(type.values).length === 1) return "string";
       return `one of ${sortedKeys(type.values)
         .map((value) => code(value) + titleText(value, titles.get(value)))
         .join(", ")}`;
@@ -148,7 +150,10 @@ function componentExample(registry: ComponentRegistry, name: string): string {
   }
   const type = registry.get(name);
   if (type?.relation) return json({ [name]: { target: "door" } });
-  const needed = (type?.needs ?? []).map((need) => [need, { target: "door" }]);
+  const needed = (type?.needs ?? []).map((need, index) => [
+    need,
+    { target: index === 0 ? "door" : `body${index + 1}` },
+  ]);
   return `With the defaults:\n\n${json({ [name]: {}, ...Object.fromEntries(needed) })}`;
 }
 

@@ -28,6 +28,22 @@ Spatial web builds use Pixi's static shader and buffer bindings so the same entr
 
 With `@takten/media/models` enabled, the logical path `models/actor.glb` loads a descriptor. Its resource paths have the form `models/actor.glb.parts/<revision>/0.bin` or `models/actor.glb.parts/<revision>/1.png`. Read the paths from the descriptor through Platform. Only the source appears in asset discovery. Generated images bypass atlas packing and image conversion. A 2D client build omits the model importer's assets.
 
+To ship an imported WASM in a dedicated local package, add this plugin to `takten.json` under `plugins`.
+
+```json
+{
+  "use": "@takten/build/subpackages",
+  "config": {
+    "wasm": {
+      "wechat": { "physics": ["wasm/rapier_wasm3d_bg.wasm"] },
+      "douyin": { "physics": ["wasm/rapier_wasm3d_bg.wasm"] }
+    }
+  }
+}
+```
+
+Each key is `wasm/` followed by the exact imported filename. Use a separate package name from code, assets and remote packages. Each target must use every module assigned to it. Unassigned imports ship in the main package. The first `platform.loadWasm` waits for its package, and concurrent calls share the download. Douyin adds the Brotli suffix during publication. Set `config.budgets.physics` for a warning or `config.limits.physics` for a hard limit in bytes.
+
 The WeChat package reader treats a directory containing a dot as a file. For local WeChat assets with such a directory, the published file table maps the logical key to `packed/<directory hash>/<file>` inside the original package. The descriptor and subpackage lookup use the logical keys on every target.
 
 The media cache in `.takten/cache/media` keys conversions by source bytes, importer options and tool version. A changed source selects a new generation. Development routes resolve each request against its source and reject stale keys. Editor Play captures the descriptor and resource versions together. A successful release replaces the output folder, removing superseded generations.

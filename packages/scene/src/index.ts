@@ -32,6 +32,8 @@ export {
   defineBuiltinAuthoring,
   definePreset,
   type Authoring,
+  type GeometryAuthoring3D,
+  type ReportResolvedIssue,
   type ComponentSource,
   type Preset,
   type PresetComponents,

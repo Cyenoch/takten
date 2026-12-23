@@ -18,6 +18,8 @@ export { ChildOf, CopyTransform, GlobalTransform2D, Inherit2D, PrevGlobalTransfo
 export * from "./components3d";
 export {
   addTransform3D,
+  currentTransform3D,
+  prepareTransform3D,
   refreshTransform3D,
   reparent3D,
   sampleTransform3D,

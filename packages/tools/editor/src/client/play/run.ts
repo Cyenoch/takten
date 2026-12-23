@@ -17,6 +17,9 @@ import {
   wrapPlatformWithSandbox,
 } from "@takten/platform";
 import { Render, viewAt } from "@takten/render";
+import { PixiRender } from "@takten/render-pixi";
+import { Physics3D } from "@takten/physics3d";
+import type { PhysicsInspector } from "./physicsInspector";
 import {
   currentScene,
   documentKind,
@@ -692,6 +695,7 @@ export function createPlaySubpackageDataFiles(
 
 /** Browser Editor Play wrapper: binds `PlaySession` to the Viewport rAF loop and selection gizmos. */
 export class PlayRun {
+  physicsInspector?: PhysicsInspector;
   readonly speedState = new Store<{ readonly speed: PlaySpeed }>({ speed: 1 });
   readonly uiDebug: UiDebugController;
   readonly uiPick: Store<UiPickState>;
@@ -1018,7 +1022,7 @@ export class PlayRun {
             prepared?.mount ?? container,
             assets,
             project.generatedFiles,
-            { ...wiring.platformOptions, assetUrls: input.assetUrls },
+            { ...wiring.platformOptions, codeHash: project.codeHash, assetUrls: input.assetUrls },
           );
           const sandboxStorage = createSandboxStorage();
           const sandboxFileStore = createSandboxFileStore();
@@ -1405,6 +1409,12 @@ export class PlayRun {
             prepared,
           );
           runRef = run;
+          const render = game.app.tryGet(Render);
+          const physics = game.app.tryGet(Physics3D);
+          if (physics && render instanceof PixiRender && render.spatial.kind === "rendered") {
+            const { PhysicsInspector } = yield* Effect.promise(() => import("./physicsInspector"));
+            run.physicsInspector = new PhysicsInspector(render, game.app.world, physics, run.edits);
+          }
           if (repro) {
             const recording = decodeTaktenReproRecording(repro);
             yield* Effect.promise((signal) => run.session.verifyImport(repro, recording, signal));
@@ -1665,6 +1675,7 @@ export class PlayRun {
       this.editor.running.set({ resolved: null, from: null, before: null, edits: null });
     }
     this.spatialSelection.cancel();
+    this.physicsInspector?.dispose();
     this.session.dispose();
     this.disposedPromise ??= closeEditorScopeAsync(this.scope);
     return this.disposedPromise;

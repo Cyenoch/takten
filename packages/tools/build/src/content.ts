@@ -72,6 +72,7 @@ export function runContentHash({
       .map((path) => [path, animations[path]]),
     registry.nameLists,
   ];
+  if (registry.geometry3D?.fingerprint) parts.push(registry.geometry3D.fingerprint);
   if (sortedTables !== undefined || sortedMessages !== undefined) {
     parts.push(sortedTables ?? [], sortedMessages ?? []);
   }
