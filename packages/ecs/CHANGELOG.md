@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.5](https://github.com/Cyenoch/takten/compare/@takten/ecs@0.1.0-alpha.4...@takten/ecs@0.1.0-alpha.5) (2026-12-23)
+
+
+### Features
+
+* **physics:** add deterministic 3D simulation and Rapier subpackages ([6496a15](https://github.com/Cyenoch/takten/commit/6496a15c43010a0b8b514ad4029d2105ffa28b64))
+
 ## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/ecs@0.1.0-alpha.3...@takten/ecs@0.1.0-alpha.4) (2026-12-22)
 
 

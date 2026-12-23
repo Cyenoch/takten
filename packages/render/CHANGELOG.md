@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.0-alpha.4](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.3...@takten/render@0.1.0-alpha.4) (2026-12-23)
+
+
+### Features
+
+* add voxel modeling and 3D animation authoring ([e0bce65](https://github.com/Cyenoch/takten/commit/e0bce65ac58c6886d8fd72a960f43fd36f6fb42b))
+
 ## [0.1.0-alpha.3](https://github.com/Cyenoch/takten/compare/@takten/render@0.1.0-alpha.2...@takten/render@0.1.0-alpha.3) (2026-12-22)
 
 

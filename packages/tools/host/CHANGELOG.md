@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-alpha.8](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.7...@takten/tools-host@0.1.0-alpha.8) (2026-12-23)
+
+
+### Features
+
+* add voxel modeling and 3D animation authoring ([e0bce65](https://github.com/Cyenoch/takten/commit/e0bce65ac58c6886d8fd72a960f43fd36f6fb42b))
+* launch the native Takten editor from npm with verified desktop bundles ([d16f174](https://github.com/Cyenoch/takten/commit/d16f17491576ae01b94da320b8af1fbc49fae566))
+
 ## [0.1.0-alpha.7](https://github.com/Cyenoch/takten/compare/@takten/tools-host@0.1.0-alpha.6...@takten/tools-host@0.1.0-alpha.7) (2026-12-22)
 
 

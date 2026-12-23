@@ -1,6 +1,6 @@
 {
   "name": "@takten/physics2d",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "private": true,
   "description": "2D physics contract: bodies, colliders, contact and sensor events, spatial queries, a character controller and the tests every backend must pass.",
   "license": "Apache-2.0",
