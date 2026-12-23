@@ -1,5 +1,5 @@
 import type { ComponentInit, EntityId, World } from "@takten/ecs";
-import { triangulate } from "@takten/math";
+import { polygonArea, segmentsCross, triangulate } from "@takten/math";
 import { ChildOf, addTransform } from "@takten/transform";
 
 import { Collider2D, MAX_POLYGON_VERTICES, ShapeKind } from "./components";
@@ -149,16 +149,13 @@ export function chain(
   return pieces;
 }
 
-/** Sine below which a corner counts as straight. */
-const STRAIGHT = 1e-4;
-
-/** Sine of the turn at `b` on the way a, b, c; positive when it turns clockwise on screen. */
+/** Twice the signed area. Even a very shallow turn can enclose a large part of a long collider. */
 function turn(v: readonly number[], a: number, b: number, c: number): number {
   const ex = v[2 * b]! - v[2 * a]!;
   const ey = v[2 * b + 1]! - v[2 * a + 1]!;
-  const fx = v[2 * c]! - v[2 * b]!;
-  const fy = v[2 * c + 1]! - v[2 * b + 1]!;
-  return (ex * fy - ey * fx) / Math.sqrt((ex * ex + ey * ey) * (fx * fx + fy * fy));
+  const fx = v[2 * c]! - v[2 * a]!;
+  const fy = v[2 * c + 1]! - v[2 * a + 1]!;
+  return ex * fy - ey * fx;
 }
 
 /** Joins two clockwise rings along a common edge; null if they have none or the result is not a valid polygon. */
@@ -182,12 +179,36 @@ function merge(v: readonly number[], p: readonly number[], q: readonly number[])
     }
     const n = ring.length;
     const turns = ring.map((_, k) => turn(v, ring[(k + n - 1) % n]!, ring[k]!, ring[(k + 1) % n]!));
-    if (turns.some((s) => s < -STRAIGHT)) return null;
+    if (turns.some((s) => s < 0)) return null;
     // Points on a straight side stay until the end: a neighbour may still share one half of it.
-    const corners = turns.filter((s) => s > STRAIGHT).length;
+    const corners = turns.filter((s) => s > 0).length;
     return corners <= MAX_POLYGON_VERTICES ? ring : null;
   }
   return null;
+}
+
+/** Ear clipping can find valid ears in an outline that crosses itself and leave part of it unfilled. */
+function colliderOutline(points: readonly number[]): number[] {
+  const n = pointCount("convexPieces", points, 3);
+  const v = points.map(Math.fround);
+  for (let i = 0; i < n; i++) {
+    const a = 2 * i;
+    const b = 2 * ((i + 1) % n);
+    if (points[a] === points[b] && points[a + 1] === points[b + 1]) continue;
+    if (v[a] === v[b] && v[a + 1] === v[b + 1]) {
+      throw new Error(`convexPieces: outline edge ${i} collapses at collider precision`);
+    }
+    for (let j = i + 2; j < n; j++) {
+      const c = 2 * j;
+      const d = 2 * ((j + 1) % n);
+      if (segmentsCross(v[a]!, v[a + 1]!, v[b]!, v[b + 1]!, v[c]!, v[c + 1]!, v[d]!, v[d + 1]!)) {
+        throw new Error(`convexPieces: outline edges ${i} and ${j} cross`);
+      }
+    }
+  }
+  if (polygonArea(v) === 0)
+    throw new Error("convexPieces: outline has zero area at collider precision");
+  return v;
 }
 
 /**
@@ -199,14 +220,13 @@ export function convexPieces(
   holes: readonly (readonly number[])[] = [],
 ): Shape2D[] {
   // What the component stores, so a piece that is convex here is convex there.
-  const v = [outline, ...holes].flat().map(Math.fround);
-  const indices = triangulate(outline, holes);
+  const outer = colliderOutline(outline);
+  const inner = holes.map(colliderOutline);
+  const indices = triangulate(outer, inner);
+  const v = [outer, ...inner].flat();
   const rings: number[][] = [];
   for (let k = 0; k < indices.length; k += 3) {
-    const ring = indices.slice(k, k + 3);
-    const [a, b, c] = ring as [number, number, number];
-    const thinnest = Math.min(turn(v, a, b, c), turn(v, b, c, a), turn(v, c, a, b));
-    if (thinnest > STRAIGHT) rings.push(ring);
+    rings.push(indices.slice(k, k + 3));
   }
   for (let i = 0; i < rings.length; i++) {
     for (let j = i + 1; j < rings.length; j++) {
@@ -221,7 +241,7 @@ export function convexPieces(
   return rings.map((ring) => {
     const n = ring.length;
     const corners = ring.filter(
-      (b, k) => turn(v, ring[(k + n - 1) % n]!, b, ring[(k + 1) % n]!) > STRAIGHT,
+      (b, k) => turn(v, ring[(k + n - 1) % n]!, b, ring[(k + 1) % n]!) > 0,
     );
     return polygon(corners.flatMap((k) => [v[2 * k]!, v[2 * k + 1]!]));
   });

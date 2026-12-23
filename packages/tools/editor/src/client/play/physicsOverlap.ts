@@ -1,12 +1,13 @@
 import { isNullEntity, type EntityId, type World } from "@takten/ecs";
-import { DET_TRIG_MAX, detAtan2, detCos, detSin, mat2d } from "@takten/math";
+import { DET_TRIG_MAX, detCos, detSin } from "@takten/math";
 import {
   BodyType,
   box,
   capsule,
   circle,
   Collider2D,
-  MAX_POLYGON_VERTICES,
+  frame,
+  Frames,
   Physics2DSettings,
   polygon,
   RigidBody2D,
@@ -16,8 +17,9 @@ import {
   type Physics2DApi,
   type QueryShape2D,
 } from "@takten/physics2d";
+import { Hulls, InvalidGeometry2D, partCount } from "@takten/physics2d/queries";
 import type { DebugDraw } from "@takten/render";
-import { ChildOf, Transform2D, worldMatrixNow } from "@takten/transform";
+import { ChildOf, Transform2D } from "@takten/transform";
 
 import { canvasColor } from "../viewport/colors";
 import { captureEntityAabb, wakeDynamicInBounds, type Aabb2D } from "./physicsWake";
@@ -70,96 +72,28 @@ function isValidTransformChain(world: World, entity: EntityId): boolean {
   return true;
 }
 
-function isConvexPolygonVerticesValid(vertices: ArrayLike<number>, vertexCount: number): boolean {
-  if (vertexCount < 3 || vertexCount > MAX_POLYGON_VERTICES) return false;
-  for (let i = 0; i < vertexCount * 2; i++) {
-    if (!Number.isFinite(vertices[i]!)) return false;
-  }
-  let area2 = 0;
-  for (let k = 0; k < vertexCount; k++) {
-    const a = 2 * k;
-    const b = 2 * (k + 1 === vertexCount ? 0 : k + 1);
-    area2 += vertices[a]! * vertices[b + 1]! - vertices[b]! * vertices[a + 1]!;
-  }
-  if (!Number.isFinite(area2) || area2 === 0) return false;
-  const reversed = area2 < 0;
-  const vx = (k: number) => vertices[2 * (reversed ? vertexCount - 1 - k : k)]!;
-  const vy = (k: number) => vertices[2 * (reversed ? vertexCount - 1 - k : k) + 1]!;
-  for (let k = 0; k < vertexCount; k++) {
-    const k1 = k + 1 === vertexCount ? 0 : k + 1;
-    const k2 = k1 + 1 === vertexCount ? 0 : k1 + 1;
-    const ex = vx(k1) - vx(k);
-    const ey = vy(k1) - vy(k);
-    const fx = vx(k2) - vx(k1);
-    const fy = vy(k2) - vy(k1);
-    if (!(ex * fy - ey * fx > 0)) return false;
-  }
-  return true;
-}
+// Paused edits can temporarily produce an invalid shape. Check it with the same
+// hull builder as the query before refreshing the whole world's collision index.
+const previewHull = new Hulls(1);
 
 function isValidColliderGeometry(
   world: World,
   colliderEntity: EntityId,
   allowChain: boolean,
 ): boolean {
-  if (!world.has(colliderEntity, Collider2D)) return false;
   const c = world.get(colliderEntity, Collider2D);
-  if (!Number.isFinite(c.offsetX) || !Number.isFinite(c.offsetY)) return false;
-
-  switch (c.shape) {
-    case ShapeKind.Circle:
-      return Number.isFinite(c.radius) && c.radius > 0;
-    case ShapeKind.Capsule:
-      return (
-        Number.isFinite(c.radius) &&
-        c.radius > 0 &&
-        Number.isFinite(c.halfHeight) &&
-        c.halfHeight >= 0
-      );
-    case ShapeKind.Box:
-      return (
-        Number.isFinite(c.halfWidth) &&
-        c.halfWidth > 0 &&
-        Number.isFinite(c.halfHeight) &&
-        c.halfHeight > 0
-      );
-    case ShapeKind.Polygon:
-      return isConvexPolygonVerticesValid(c.vertices, c.vertexCount);
-    case ShapeKind.Segment: {
-      if (!Number.isFinite(c.radius) || c.radius < 0 || c.vertexCount !== 2) return false;
-      const x0 = c.vertices[0]!;
-      const y0 = c.vertices[1]!;
-      const x1 = c.vertices[2]!;
-      const y1 = c.vertices[3]!;
-      if (!Number.isFinite(x0 + y0 + x1 + y1)) return false;
-      const ex = x1 - x0;
-      const ey = y1 - y0;
-      return ex * ex + ey * ey > 0;
-    }
-    case ShapeKind.Chain:
-    case ShapeKind.Loop: {
-      if (!allowChain) return false;
-      const isLoop = c.shape === ShapeKind.Loop;
-      const minVerts = isLoop ? 3 : 4;
-      const n = c.vertexCount;
-      if (n < minVerts || n > MAX_POLYGON_VERTICES) return false;
-      for (let i = 0; i < n * 2; i++) {
-        if (!Number.isFinite(c.vertices[i]!)) return false;
-      }
-      const edges = isLoop ? n : n - 3;
-      const start = isLoop ? 0 : 1;
-      for (let e = 0; e < edges; e++) {
-        const a = start + e;
-        const b = (a + 1) % n;
-        const ex = c.vertices[2 * b]! - c.vertices[2 * a]!;
-        const ey = c.vertices[2 * b + 1]! - c.vertices[2 * a + 1]!;
-        if (!(ex * ex + ey * ey > 0)) return false;
-      }
-      return true;
-    }
-    default:
+  if (!allowChain && (c.shape === ShapeKind.Chain || c.shape === ShapeKind.Loop)) return false;
+  const source = { ...c, base: 0 };
+  const parts = partCount(c.shape, c.vertexCount);
+  for (let part = 0; part < parts; part++) {
+    try {
+      previewHull.set(0, source, 0, 0, 0, colliderEntity, part);
+    } catch (cause) {
+      if (!(cause instanceof InvalidGeometry2D)) throw cause;
       return false;
+    }
   }
+  return true;
 }
 
 function isValidSolidCollider(world: World, colliderEntity: EntityId): boolean {
@@ -303,33 +237,10 @@ function intersectAabb(a: Aabb2D, b: Aabb2D): Aabb2D | null {
   return { minX, minY, maxX, maxY };
 }
 
-function worldPose(
-  world: World,
-  entity: EntityId,
-): {
-  readonly x: number;
-  readonly y: number;
-  readonly rotation: number;
-} {
-  const m = worldMatrixNow(world, entity, mat2d.identity());
-  return { x: m.tx, y: m.ty, rotation: detAtan2(m.b, m.a) };
-}
-
-function worldToLocalPosition(
-  world: World,
-  entity: EntityId,
-  targetWorldX: number,
-  targetWorldY: number,
-): { readonly x: number; readonly y: number } {
-  const parent = world.getTarget(entity, ChildOf);
-  if (isNullEntity(parent) || !world.isAlive(parent) || !world.has(parent, Transform2D)) {
-    return { x: targetWorldX, y: targetWorldY };
-  }
-  const parentMatrix = worldMatrixNow(world, parent, mat2d.identity());
-  const inv = mat2d.invert(mat2d.identity(), parentMatrix);
-  if (!inv) return { x: targetWorldX, y: targetWorldY };
-  const local = mat2d.transformPoint({ x: 0, y: 0 }, inv, targetWorldX, targetWorldY);
-  return { x: local.x, y: local.y };
+function worldPose(world: World, entity: EntityId) {
+  const pose = frame();
+  new Frames(world).of(entity, pose);
+  return pose;
 }
 
 function defaultOverlapSlop(world: World): number {
@@ -597,14 +508,16 @@ export function pushOutEntityByMtv(
     return { moved: false, dx: 0, dy: 0 };
   }
 
-  const beforeBounds = captureEntityAabb(world, entity);
-  const localTarget = worldToLocalPosition(
-    world,
+  const localTarget = frame();
+  const movable = new Frames(world).localPose(
     entity,
     preview.originX + preview.mtvX,
     preview.originY + preview.mtvY,
+    0,
+    localTarget,
   );
-
+  if (!movable) return { moved: false, dx: 0, dy: 0 };
+  const beforeBounds = captureEntityAabb(world, entity);
   if (applyWrites) {
     applyWrites([
       {

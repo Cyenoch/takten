@@ -1,6 +1,6 @@
 import type { EntityId } from "@takten/ecs";
 import type { GeometryCatalog3D } from "@takten/physics3d";
-import { bodyType, configureJoint, groups, shapeOf } from "./create";
+import { bodyType, configureJoint, groups, shapeOf, constrainedVelocity } from "./create";
 import type { Body, Collider, Definition, Joint } from "./definitions";
 import type { Native } from "./native";
 
@@ -23,6 +23,57 @@ export function updateBody(n: Native, handle: number, old: Body, body: Body) {
     bodies.rbSetEnabledTranslations(handle, !(t & 1), !(t & 2), !(t & 4), true);
   if (old.lockRotations !== r)
     bodies.rbSetEnabledRotations(handle, !(r & 1), !(r & 2), !(r & 4), true);
+  if (body.type !== "dynamic") return;
+  const v = n.scratch;
+  if (t && (old.type !== body.type || old.lockTranslations !== t)) {
+    bodies.rbLinvel(handle, v);
+    const linear = constrainedVelocity(n, t, v[0]!, v[1]!, v[2]!);
+    try {
+      bodies.rbSetLinvel(handle, linear, true);
+    } finally {
+      linear.free();
+    }
+  }
+  if (r && (old.type !== body.type || old.lockRotations !== r)) {
+    bodies.rbAngvel(handle, v);
+    const angular = constrainedVelocity(n, r, v[0]!, v[1]!, v[2]!);
+    try {
+      bodies.rbSetAngvel(handle, angular, true);
+    } finally {
+      angular.free();
+    }
+  }
+}
+
+// Rapier caches manifold filtering across joint edits. Refresh only colliders
+// with an existing narrow-phase pair on the opposite endpoint.
+export function refreshJointContacts(
+  n: Native,
+  joint: Definition<Joint>,
+  otherJoint: Definition<Joint> | undefined,
+  retired: Set<EntityId>,
+) {
+  if (
+    joint.data.contactsEnabled ||
+    (otherJoint &&
+      !otherJoint.data.contactsEnabled &&
+      joint.a === otherJoint.a &&
+      joint.b === otherJoint.b)
+  )
+    return;
+  const a = n.bodyHandles.get(joint.a);
+  const b = n.bodyHandles.get(joint.b);
+  if (a === undefined || b === undefined) return;
+  const dynamic = n.bodies.rbIsDynamic(a);
+  const body = dynamic ? a : b;
+  const other = dynamic ? joint.b : joint.a;
+  const count = n.bodies.rbNumColliders(body);
+  for (let i = 0; i < count; i++) {
+    const handle = n.bodies.rbCollider(body, i);
+    n.narrowPhase.contact_pairs_with(handle, (peer: number) => {
+      if (n.owners.get(n.colliderIds.get(peer)!) === other) retired.add(n.colliderIds.get(handle)!);
+    });
+  }
 }
 
 export function shapeChanged(old: Collider, c: Collider) {

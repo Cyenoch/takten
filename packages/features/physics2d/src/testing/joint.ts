@@ -6,7 +6,7 @@ import { ChildOf, Transform2D } from "@takten/transform";
 import { BodyType, RigidBody2D, Velocity2D } from "../components";
 import { JointBreak2D, type JointBreakEvent2D } from "../events";
 import { Frames, frame } from "../hierarchy";
-import { Joint2D, JointKind, addJoint } from "../joints";
+import { Joint2D, JointA, JointB, JointKind, addJoint } from "../joints";
 import { box, circle } from "../shapes";
 import type { Contract, Scene } from "./scene";
 
@@ -269,6 +269,32 @@ export function jointTests({ scene }: Contract): void {
       }
     });
 
+    for (const [name, type] of [
+      ["static", BodyType.Static],
+      ["kinematic", BodyType.Kinematic],
+    ] as const) {
+      test(`a weld stops reporting load when its last dynamic body becomes ${name}`, () => {
+        const s = scene();
+        const world = s.app.world;
+        const load = s.body({ x: 5, y: 0 }, circle(5));
+        const weld = addJoint(world, load, null, { kind: JointKind.Weld, x: 0, y: 0, hertz: 2 });
+        const breaks: EntityId[] = [];
+        s.app.onStepEvent(JointBreak2D, (ev) => void breaks.push(ev.joint));
+        s.app.stepN(5);
+        expect(joint(s, weld).force).toBeGreaterThan(0);
+        expect(joint(s, weld).torque).toBeGreaterThan(0);
+        world.set(load, RigidBody2D, { type });
+        set(s, weld, { breakForce: 1, breakTorque: 1 });
+        s.app.step();
+        expect(breaks).toEqual([]);
+        expect(joint(s, weld)).toMatchObject({ force: 0, torque: 0 });
+        set(s, weld, { breakForce: 0, breakTorque: 0 });
+        world.set(load, RigidBody2D, { type: BodyType.Dynamic });
+        s.app.step();
+        expect(joint(s, weld).force).toBeGreaterThan(0);
+      });
+    }
+
     test("a joint breaks above its force, tells so and lets go", () => {
       const s = scene();
       const breaks: JointBreakEvent2D[] = [];
@@ -321,6 +347,35 @@ export function jointTests({ scene }: Contract): void {
         s.app.stepN(3);
         expect(s.at(door).rotation).toBeGreaterThan(at.rotation);
       }
+    });
+
+    test("a joint needs JointA and a transform on each connected entity", () => {
+      const s = scene();
+      const world = s.app.world;
+      const load = s.body({ x: 0, y: 0 }, circle(5));
+      const pin = world.spawn();
+      world.add(pin, Joint2D);
+      world.relate(pin, JointB, load);
+      expect(() => s.app.step()).toThrow(`joint ${pin} has no JointA`);
+      const post = world.spawn();
+      world.relate(pin, JointA, post);
+      expect(() => s.app.step()).toThrow(`joint ${pin}: entity ${post} has no Transform2D`);
+      world.add(post, Transform2D);
+      s.app.step();
+      expect(joint(s, pin).force).toBeGreaterThan(0);
+    });
+
+    test("joint endpoints must resolve to distinct bodies, even through children", () => {
+      const s = scene();
+      const world = s.app.world;
+      const body = s.body({ x: 0, y: 0 }, circle(5));
+      const pin = addJoint(world, body, body, { kind: JointKind.Weld, x: 0, y: 0 });
+      const message = `joint ${pin} connects a body with itself`;
+      expect(() => s.app.step()).toThrow(message);
+      const child = s.fixed({ x: 10, y: 0 }, circle(2));
+      world.relate(child, ChildOf, body);
+      world.relate(pin, JointB, child);
+      expect(() => s.app.step()).toThrow(message);
     });
 
     test("a joint goes with its body and may hold a child of one", () => {

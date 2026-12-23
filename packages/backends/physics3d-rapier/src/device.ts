@@ -18,7 +18,7 @@ import { capture, prepare } from "./image";
 import { Native, type Bindings, zero, assertBinding, attachWorld, withBinding } from "./native";
 import { Queries, matrix } from "./queries";
 import { requests, inputs, submit, Action, validateRequests } from "./requests";
-import { applyInputs, targets, clearLoads, stage, publish, motion } from "./step";
+import { applyInputs, targets, clearLoads, stage, publish, motion, solveSubdivision } from "./step";
 
 export class Device implements Physics3DDevice {
   private native: Native;
@@ -239,13 +239,20 @@ export class Device implements Physics3DDevice {
     const commands = inputs(world);
     assembly.reconcile(n, this.queries, commands, this.characters, dt);
     applyInputs(n, assembly, commands);
-    n.gravity.x = settings.gravityX;
-    n.gravity.y = settings.gravityY;
-    n.gravity.z = settings.gravityZ;
+    const { gravityX, gravityY, gravityZ } = settings;
+    if (n.gravity.x !== gravityX || n.gravity.y !== gravityY || n.gravity.z !== gravityZ) {
+      n.gravity.x = gravityX;
+      n.gravity.y = gravityY;
+      n.gravity.z = gravityZ;
+      for (const { id, data } of assembly.tables.bodies.rows.values()) {
+        if (data.type === "dynamic" && data.gravityScale !== 0)
+          n.bodies.rbWakeUp(n.bodyHandles.get(id)!);
+      }
+    }
     n.parameters.dt = dt / settings.substeps;
     for (let i = 0; i < settings.substeps; i++) {
       targets(n, assembly, (i + 1) / settings.substeps);
-      n.solve();
+      solveSubdivision(n, assembly.rotationLocks);
       contacts.drain(n, i, assembly.retired);
     }
     clearLoads(n, commands);

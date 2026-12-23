@@ -86,6 +86,40 @@ function createOverlapPhysicsGame() {
 }
 
 describe("Deliverable 2: Paused physics overlap preview and one-click MTV push-out", () => {
+  test("preview and push-out follow the physics frame under a rotated, non-uniform hierarchy", () => {
+    const { app, physics, player } = createOverlapPhysicsGame();
+    const { world } = app;
+    const stretch = world.spawn();
+    addTransform(world, stretch, { scaleX: 3 });
+    const turn = world.spawn();
+    addTransform(world, turn, { rotation: Math.PI / 4 });
+    world.relate(turn, ChildOf, stretch);
+    world.relate(player, ChildOf, turn);
+    world.setField(player, Transform2D, "x", 2 * Math.SQRT2);
+    world.setField(player, Transform2D, "rotation", -Math.PI / 4);
+    world.setField(player, Transform2D, "scaleX", -1);
+    world.setField(player, Collider2D, "offsetY", 1);
+    const preview = detectPausedOverlaps(world, physics, [player]).items[0]!;
+    expect(preview.originY).toBeCloseTo(6);
+    expect(preview.mtvY).toBeCloseTo(-7);
+    expect(pushOutEntityByMtv(world, physics, player).moved).toBe(true);
+    expect(detectPausedOverlaps(world, physics, [player]).items).toHaveLength(0);
+  });
+
+  test("an unfinished self-crossing polygon disables paused queries until repaired", () => {
+    const { app, physics, player } = createOverlapPhysicsGame();
+    const { world } = app;
+    world.setField(player, Transform2D, "y", 6);
+    const star = world.spawn();
+    addTransform(world, star, { x: 400 });
+    world.add(star, Collider2D, polygon([0, -10, 6, 8, -10, -3, 10, -3, -6, 8]));
+    expect(detectPausedOverlaps(world, physics, [player]).items).toEqual([]);
+    expect(pushOutEntityByMtv(world, physics, player).moved).toBe(false);
+    world.remove(star, Collider2D);
+    world.add(star, Collider2D, polygon([0, -10, -10, 0, 0, 10, 10, 0]));
+    expect(detectPausedOverlaps(world, physics, [player]).items).toHaveLength(1);
+  });
+
   test("detects pure-ECS overlap without WASM stepping, renders red overlap box & penetration vector, and pushes out via MTV with neighbor wake", () => {
     const game = createOverlapPhysicsGame();
     const { app, timeline, floor, player, neighbor, physics } = game;

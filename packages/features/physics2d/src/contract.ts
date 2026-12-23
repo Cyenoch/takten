@@ -25,6 +25,13 @@ export interface CastFilter2D extends QueryFilter2D {
   readonly margin?: number;
 }
 
+/** An entity query with its own circle squashed along world y. Child colliders keep their original shapes. */
+export interface CharacterFootprint2D {
+  readonly entity: EntityId;
+  /** Positive vertical radius multiplier, keeping the bottom of the circle in place. */
+  readonly yRatio: number;
+}
+
 export interface CastHit2D {
   /** The entity with the `Collider2D`, or the owner of the static ground. */
   readonly entity: EntityId;
@@ -104,7 +111,7 @@ export interface Physics2DApi {
    * A motion that only grazes a collider, or ends just as it touches, is not a hit.
    */
   castShape(
-    shape: QueryShape2D | EntityId,
+    shape: QueryShape2D | EntityId | CharacterFootprint2D,
     x: number,
     y: number,
     rotation: number,
@@ -149,7 +156,7 @@ export interface Physics2DApi {
   ): boolean;
   /** Like `overlapShape`, with the way out of each overlap; a chain can appear once per edge. */
   penetrations(
-    shape: QueryShape2D | EntityId,
+    shape: QueryShape2D | EntityId | CharacterFootprint2D,
     x: number,
     y: number,
     rotation: number,

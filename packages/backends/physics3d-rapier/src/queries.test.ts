@@ -6,6 +6,9 @@ import type { Vec3 } from "@takten/math";
 import {
   CharacterController3D,
   Collider3D,
+  Joint3D,
+  JointBodyA3D,
+  JointBodyB3D,
   Physics3D,
   RigidBody3D,
   Velocity3D,
@@ -219,6 +222,23 @@ test("teleport checkpoint preserves pending movement and the last target applies
     const hash = walk();
     app.world.restore(checkpoint);
     expect(walk()).toBe(hash);
+  }));
+
+test("adding a slider to a touching crate preserves the character's push", () =>
+  scenario((app, physics) => {
+    const { world } = app;
+    const player = character(app, origin, { mass: 1 });
+    const crate = body(app, { ...origin, x: 1 }, box, "dynamic");
+    const rail = body(app, right, box);
+    app.step();
+    const joint = world.spawn();
+    world.add(joint, Joint3D, { type: "prismatic", axisX: 1, axisY: 0, ax: -1 });
+    world.relate(joint, JointBodyA3D, rail);
+    world.relate(joint, JointBodyB3D, crate);
+    physics.displace(player, { ...origin, x: 0.26 });
+    app.step();
+    expect(physics.pairs()).toHaveLength(0);
+    expect(world.get(crate, Velocity3D).x).toBeCloseTo(2.1, 2);
   }));
 
 test("one point impulse pushes a unit-mass compound crate across four subdivisions and rewind", () =>

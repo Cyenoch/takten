@@ -8,10 +8,22 @@ import {
   type SnapshotReceipt,
 } from "@takten/build";
 import type { Affine3D } from "@takten/math";
+import {
+  Collider2D,
+  composeFrame,
+  frame,
+  inheritedFrames,
+  ShapeKind,
+  type Frame2D,
+} from "@takten/physics2d";
+import { colliderShapes } from "@takten/physics2d/authoring";
+import { Hulls, InvalidGeometry2D, partCount } from "@takten/physics2d/queries";
 import type { DataRoot } from "@takten/commands";
 import { project3D, showsLayer, view2D, view3D, worldToScreen } from "@takten/render";
 import {
   compareKeys,
+  componentFieldValue,
+  fixedArrayEntries,
   isObject,
   own,
   resolveDocument,
@@ -99,7 +111,7 @@ interface NormalizedEntity {
   readonly id: string;
   readonly parent: string | null;
   readonly components: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
-  readonly matrix: SpatialMatrix;
+  readonly colliderFrame: Frame2D | undefined;
   readonly worldX: number;
   readonly worldY: number;
   readonly layer: string | null;
@@ -382,6 +394,22 @@ function readImageDimensions(bytes: Uint8Array): { width: number; height: number
   return undefined;
 }
 
+function worldRect(minX: number, minY: number, maxX: number, maxY: number): WorldRect {
+  return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+}
+
+/** Keep the bounds used for filtering and intersection at full precision. */
+function displayRect(rect: WorldRect): WorldRect {
+  return {
+    minX: roundMetric(rect.minX),
+    minY: roundMetric(rect.minY),
+    maxX: roundMetric(rect.maxX),
+    maxY: roundMetric(rect.maxY),
+    width: roundMetric(rect.width),
+    height: roundMetric(rect.height),
+  };
+}
+
 function rectFromLocalBox(
   m: SpatialMatrix,
   minX: number,
@@ -395,211 +423,164 @@ function rectFromLocalBox(
   const c3 = transformPoint(m, minX, maxY);
   const xs = [c0.x, c1.x, c2.x, c3.x];
   const ys = [c0.y, c1.y, c2.y, c3.y];
-  const wMinX = roundMetric(Math.min(...xs));
-  const wMinY = roundMetric(Math.min(...ys));
-  const wMaxX = roundMetric(Math.max(...xs));
-  const wMaxY = roundMetric(Math.max(...ys));
-  return {
-    minX: wMinX,
-    minY: wMinY,
-    maxX: wMaxX,
-    maxY: wMaxY,
-    width: roundMetric(wMaxX - wMinX),
-    height: roundMetric(wMaxY - wMinY),
-  };
+  return worldRect(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys));
 }
 
 function pointRect(x: number, y: number): WorldRect {
-  const rx = roundMetric(x);
-  const ry = roundMetric(y);
-  return { minX: rx, minY: ry, maxX: rx, maxY: ry, width: 0, height: 0 };
+  return worldRect(x, y, x, y);
+}
+
+/** Live components carry the entire storage array. Documents carry only authored slots. */
+function pointCoordinates(
+  comp: Readonly<Record<string, unknown>>,
+  name: "Collider2D" | "Polygon2D" | "Line2D",
+  registry: ComponentRegistry | null,
+): number[] {
+  const field = name === "Collider2D" ? "vertices" : "points";
+  const count = name === "Collider2D" ? "vertexCount" : "pointCount";
+  const raw = comp[field];
+  if (Array.isArray(raw)) return raw.slice(0, 2 * Number(comp[count]));
+  if (!isObject(raw)) return [];
+  const type = registry?.get(name);
+  const list = type?.fields.get(field);
+  if (!type || list?.kind !== "list")
+    throw new Error(`[query] missing ${name}.${field} definition`);
+  const length = 2 * Number(componentFieldValue(type, { [field]: raw }, count));
+  const entries = fixedArrayEntries(list, raw, length);
+  if (typeof entries === "string") throw new Error(`[query] ${name}.${field}: ${entries}`);
+  // All three components store point coordinates in Float32 arrays in the ECS.
+  return entries.map(([, value]) => Math.fround(Number(value)));
 }
 
 function readPointsBounds(
   comp: Readonly<Record<string, unknown>>,
-  countKey: string,
-  pointsKey: string,
+  name: "Polygon2D" | "Line2D",
+  registry: ComponentRegistry | null,
   pad = 0,
-): { minX: number; minY: number; maxX: number; maxY: number } | null {
-  const rawPoints = comp[pointsKey];
-  if (!isObject(rawPoints)) return null;
-  const safePad = Number.isFinite(pad) && pad > 0 ? pad : 0;
-  const rawCount = comp[countKey];
-  const count =
-    typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount > 0 ? rawCount : 0;
-  const pairs: Array<{ x: number; y: number }> = [];
-  if (count > 0) {
-    for (let i = 0; i < count; i++) {
-      const px = rawPoints[`p${i}x`];
-      const py = rawPoints[`p${i}y`];
-      if (
-        typeof px === "number" &&
-        typeof py === "number" &&
-        Number.isFinite(px) &&
-        Number.isFinite(py)
-      ) {
-        pairs.push({ x: px, y: py });
-      }
-    }
-  } else {
-    const keys = Object.keys(rawPoints);
-    for (const k of keys) {
-      const m = /^p(\d+)x$/.exec(k);
-      if (!m) continue;
-      const px = rawPoints[k];
-      const py = rawPoints[`p${m[1]}y`];
-      if (
-        typeof px === "number" &&
-        typeof py === "number" &&
-        Number.isFinite(px) &&
-        Number.isFinite(py)
-      ) {
-        pairs.push({ x: px, y: py });
-      }
-    }
-  }
-  if (pairs.length === 0) return null;
-  const xs = pairs.map((p) => p.x);
-  const ys = pairs.map((p) => p.y);
+) {
+  const points = pointCoordinates(comp, name, registry);
+  if (points.length === 0) return null;
+  const xs = points.filter((_, i) => i % 2 === 0);
+  const ys = points.filter((_, i) => i % 2 === 1);
   return {
-    minX: Math.min(...xs) - safePad,
-    minY: Math.min(...ys) - safePad,
-    maxX: Math.max(...xs) + safePad,
-    maxY: Math.max(...ys) + safePad,
+    minX: Math.min(...xs) - pad,
+    minY: Math.min(...ys) - pad,
+    maxX: Math.max(...xs) + pad,
+    maxY: Math.max(...ys) + pad,
   };
 }
 
-function resolveColliderShape(rawShape: unknown): string {
-  return typeof rawShape === "string"
-    ? rawShape
-    : rawShape === 0
-      ? "circle"
-      : rawShape === 2
-        ? "capsule"
-        : rawShape === 3
-          ? "polygon"
-          : rawShape === 4
-            ? "segment"
-            : rawShape === 5
-              ? "chain"
-              : rawShape === 6
-                ? "loop"
-                : "box";
+/** Render matrices lose rotations at zero scale and can skew under non-uniform parents.
+ * Physics composes the authored transforms and only scales the position of each child. */
+function colliderFrames<
+  Id extends string | number,
+  T extends { readonly components: Readonly<Record<string, unknown>> },
+>(entities: ReadonlyMap<Id, T>, parentOf: (entity: T) => Id | null | undefined) {
+  const cache = new Map<Id, Frame2D>();
+  const visiting = new Set<Id>();
+  const identity = frame();
+  const resolve = (id: Id): Frame2D => {
+    const cached = cache.get(id);
+    if (cached) return cached;
+    const entity = entities.get(id);
+    const local = entity?.components.Transform2D;
+    if (!entity || !isObject(local)) return identity;
+    if (visiting.has(id))
+      throw new Error(`[query] entity "${id}" has a cycle in its physics hierarchy`);
+    visiting.add(id);
+    const above = parentOf(entity);
+    const parent = above == null ? identity : resolve(above);
+    const inherit = entity.components.Inherit2D;
+    let place: Readonly<Frame2D> = parent;
+    let turn: Readonly<Frame2D> = parent;
+    if (isObject(inherit)) {
+      let base = identity;
+      if (inherit.within) {
+        let ancestor = above;
+        while (ancestor != null && ancestor !== inherit.within) {
+          const node = entities.get(ancestor);
+          ancestor = node?.components.Transform2D ? parentOf(node) : null;
+        }
+        if (ancestor == null)
+          throw new Error(`[query] entity "${id}" has invalid Inherit2D.within ${inherit.within}`);
+        base = resolve(ancestor);
+      }
+      ({ place, turn } = inheritedFrames(parent, base, {
+        position: inherit.position !== false,
+        rotation: inherit.rotation !== false,
+        scale: inherit.scale !== false,
+      }));
+    }
+    const result = frame();
+    composeFrame(
+      result,
+      place,
+      finiteNum(local.x, 0),
+      finiteNum(local.y, 0),
+      finiteNum(local.rotation, 0),
+      finiteNum(local.scaleX, 1),
+      finiteNum(local.scaleY, 1),
+      turn,
+    );
+    visiting.delete(id);
+    cache.set(id, result);
+    return result;
+  };
+  return resolve;
 }
+
+const colliderKinds = Object.entries(colliderShapes);
+// The same tight bounds as Physics2D, including rounded ends and only the solid parts of a chain.
+const hull = new Hulls(1);
 
 function colliderWorldGeometry(
   collider: Readonly<Record<string, unknown>>,
-  matrix: SpatialMatrix,
+  world: Readonly<Frame2D>,
   registry: ComponentRegistry | null,
-  entityId?: string,
-): {
-  readonly shape: string;
-  readonly bounds: WorldRect;
-  readonly centerX: number;
-  readonly centerY: number;
-  readonly radius?: number;
-} {
-  const shape = resolveColliderShape(collider.shape);
-  const ox = numField(collider, registry, "Collider2D", "offsetX", 0);
-  const oy = numField(collider, registry, "Collider2D", "offsetY", 0);
-  const center = transformPoint(matrix, ox, oy);
-  const scaleX = Math.hypot(matrix.a, matrix.b);
-  const scaleY = Math.hypot(matrix.c, matrix.d);
-  const who = entityId ? ` entity "${entityId}"` : "";
-
-  if (shape === "circle") {
-    const rawR = collider.radius;
-    if (typeof rawR === "number" && (!Number.isFinite(rawR) || rawR < 0)) {
-      throw new Error(`[query]${who} has invalid Collider2D radius (${String(rawR)})`);
+  entityId: string,
+) {
+  const defaults = Collider2D.schema;
+  const raw = collider.shape ?? defaults.shape.defaultValue;
+  const kind = colliderKinds.find(([name, value]) => name === raw || value === raw);
+  if (!kind) throw new Error(`[query] entity "${entityId}" has unknown Collider2D.shape ${raw}`);
+  const vertices = pointCoordinates(collider, "Collider2D", registry);
+  const source = {
+    shape: kind[1],
+    radius: Number(collider.radius ?? defaults.radius.defaultValue),
+    halfHeight: Number(collider.halfHeight ?? defaults.halfHeight.defaultValue),
+    halfWidth: Number(collider.halfWidth ?? defaults.halfWidth.defaultValue),
+    offsetX: Number(collider.offsetX ?? defaults.offsetX.defaultValue),
+    offsetY: Number(collider.offsetY ?? defaults.offsetY.defaultValue),
+    vertexCount: vertices.length / 2,
+    vertices,
+    base: 0,
+  };
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  const parts = partCount(source.shape, source.vertexCount);
+  try {
+    for (let part = 0; part < parts; part++) {
+      hull.set(0, source, world.x, world.y, world.rotation, null, part);
+      minX = Math.min(minX, hull.minX[0]!);
+      minY = Math.min(minY, hull.minY[0]!);
+      maxX = Math.max(maxX, hull.maxX[0]!);
+      maxY = Math.max(maxY, hull.maxY[0]!);
     }
-    const r = numField(collider, registry, "Collider2D", "radius", 8);
-    const worldR = r * Math.max(scaleX, scaleY);
-    const minX = roundMetric(center.x - worldR);
-    const minY = roundMetric(center.y - worldR);
-    const maxX = roundMetric(center.x + worldR);
-    const maxY = roundMetric(center.y + worldR);
-    return {
-      shape,
-      bounds: {
-        minX,
-        minY,
-        maxX,
-        maxY,
-        width: roundMetric(maxX - minX),
-        height: roundMetric(maxY - minY),
-      },
-      centerX: roundMetric(center.x),
-      centerY: roundMetric(center.y),
-      radius: roundMetric(worldR),
-    };
+  } catch (cause) {
+    if (!(cause instanceof InvalidGeometry2D)) throw cause;
+    throw new Error(`[query] entity "${entityId}" has invalid Collider2D: ${cause.message}`, {
+      cause,
+    });
   }
-
-  if (shape === "capsule") {
-    const rawR = collider.radius;
-    const rawHh = collider.halfHeight;
-    if (typeof rawR === "number" && (!Number.isFinite(rawR) || rawR < 0)) {
-      throw new Error(`[query]${who} has invalid Collider2D radius (${String(rawR)})`);
-    }
-    if (typeof rawHh === "number" && (!Number.isFinite(rawHh) || rawHh < 0)) {
-      throw new Error(`[query]${who} has invalid Collider2D halfHeight (${String(rawHh)})`);
-    }
-    const r = numField(collider, registry, "Collider2D", "radius", 8);
-    const hh = numField(collider, registry, "Collider2D", "halfHeight", 8);
-    const worldR = r * Math.max(scaleX, scaleY);
-    const cA = transformPoint(matrix, ox, oy - hh);
-    const cB = transformPoint(matrix, ox, oy + hh);
-    const minX = roundMetric(Math.min(cA.x, cB.x) - worldR);
-    const minY = roundMetric(Math.min(cA.y, cB.y) - worldR);
-    const maxX = roundMetric(Math.max(cA.x, cB.x) + worldR);
-    const maxY = roundMetric(Math.max(cA.y, cB.y) + worldR);
-    return {
-      shape,
-      bounds: {
-        minX,
-        minY,
-        maxX,
-        maxY,
-        width: roundMetric(maxX - minX),
-        height: roundMetric(maxY - minY),
-      },
-      centerX: roundMetric(center.x),
-      centerY: roundMetric(center.y),
-    };
-  }
-
-  if (shape === "polygon" || shape === "segment" || shape === "chain" || shape === "loop") {
-    const pts = readPointsBounds(collider, "vertexCount", "vertices", 0);
-    if (pts) {
-      return {
-        shape,
-        bounds: rectFromLocalBox(
-          matrix,
-          pts.minX + ox,
-          pts.minY + oy,
-          pts.maxX + ox,
-          pts.maxY + oy,
-        ),
-        centerX: roundMetric(center.x),
-        centerY: roundMetric(center.y),
-      };
-    }
-  }
-
-  const rawHw = collider.halfWidth;
-  const rawHh = collider.halfHeight;
-  if (typeof rawHw === "number" && (!Number.isFinite(rawHw) || rawHw < 0)) {
-    throw new Error(`[query]${who} has invalid Collider2D halfWidth (${String(rawHw)})`);
-  }
-  if (typeof rawHh === "number" && (!Number.isFinite(rawHh) || rawHh < 0)) {
-    throw new Error(`[query]${who} has invalid Collider2D halfHeight (${String(rawHh)})`);
-  }
-  const hw = numField(collider, registry, "Collider2D", "halfWidth", 8);
-  const hh = numField(collider, registry, "Collider2D", "halfHeight", 8);
+  const circle = source.shape === ShapeKind.Circle;
   return {
-    shape,
-    bounds: rectFromLocalBox(matrix, ox - hw, oy - hh, ox + hw, oy + hh),
-    centerX: roundMetric(center.x),
-    centerY: roundMetric(center.y),
+    shape: kind[0],
+    bounds: worldRect(minX, minY, maxX, maxY),
+    centerX: circle ? hull.x[0]! : (minX + maxX) / 2,
+    centerY: circle ? hull.y[0]! : (minY + maxY) / 2,
+    radius: circle ? source.radius : undefined,
   };
 }
 
@@ -649,10 +630,11 @@ function tilemapBoundsFor(
 function computeEntityBounds(
   components: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
   matrix: SpatialMatrix,
+  colliderFrame: Frame2D | undefined,
   registry: ComponentRegistry | null,
   textureSize: { width: number; height: number } | undefined,
   tilemapSize: { width: number; height: number } | undefined,
-  entityId?: string,
+  entityId: string,
 ): { readonly bounds: WorldRect; readonly source: string } {
   const sprite = own(components, "Sprite");
   const anchorX = numField(sprite, registry, "Sprite", "anchorX", 0.5);
@@ -719,7 +701,7 @@ function computeEntityBounds(
 
   const polygon = own(components, "Polygon2D");
   if (polygon) {
-    const box = readPointsBounds(polygon, "pointCount", "points", 0);
+    const box = readPointsBounds(polygon, "Polygon2D", registry);
     if (box) {
       return {
         bounds: rectFromLocalBox(matrix, box.minX, box.minY, box.maxX, box.maxY),
@@ -731,7 +713,7 @@ function computeEntityBounds(
   const line = own(components, "Line2D");
   if (line) {
     const halfWidth = numField(line, registry, "Line2D", "width", 10) / 2;
-    const box = readPointsBounds(line, "pointCount", "points", halfWidth);
+    const box = readPointsBounds(line, "Line2D", registry, halfWidth);
     if (box) {
       return {
         bounds: rectFromLocalBox(matrix, box.minX, box.minY, box.maxX, box.maxY),
@@ -757,8 +739,8 @@ function computeEntityBounds(
   }
 
   const collider = own(components, "Collider2D");
-  if (collider) {
-    const geom = colliderWorldGeometry(collider, matrix, registry, entityId);
+  if (collider && colliderFrame) {
+    const geom = colliderWorldGeometry(collider, colliderFrame, registry, entityId);
     return {
       bounds: geom.bounds,
       source: "Collider2D",
@@ -819,6 +801,7 @@ function buildContextFromDocuments(
   const resolved = resolveDocument(documents, registry, sceneFile);
   const layerNames = resolveLayerNames(registry);
   const textureCache = new Map<string, { width: number; height: number } | null>();
+  const physicsFrame = colliderFrames(resolved.entities, (entity) => entity.parent);
   const worldMatrices = new Map<string, SpatialMatrix>();
   const visiting = new Set<string>();
 
@@ -865,9 +848,11 @@ function buildContextFromDocuments(
     const mapAssetKey =
       mapPath !== "" ? (assetsFolder ? `${assetsFolder}/${mapPath}` : mapPath) : "";
     const tilemapSize = tileLayer ? tilemapBoundsFor(tileLayer, data.get(mapAssetKey)) : undefined;
+    const colliderFrame = own(components, "Collider2D") ? physicsFrame(id) : undefined;
     const { bounds, source } = computeEntityBounds(
       components,
       matrix,
+      colliderFrame,
       registry,
       textureSize,
       tilemapSize,
@@ -882,9 +867,9 @@ function buildContextFromDocuments(
       id,
       parent: ent.parent,
       components,
-      matrix,
-      worldX: roundMetric(matrix.tx),
-      worldY: roundMetric(matrix.ty),
+      colliderFrame,
+      worldX: roundMetric(source === "Collider2D" ? colliderFrame!.x : matrix.tx),
+      worldY: roundMetric(source === "Collider2D" ? colliderFrame!.y : matrix.ty),
       layer,
       layerIndex,
       visible,
@@ -939,7 +924,7 @@ export async function buildContextFromRun(
     total,
     entities: raw,
     defaultCamera,
-  } = await run.entities({ limit, spatial: options.spatial });
+  } = await run.entities({ limit, spatial: options.spatial, precision: "stored" });
   if (total > raw.length) {
     throw new Error(
       `[query] live run has ${total} entities, exceeding the runtime inspection limit of ${raw.length}; cannot inspect without truncation`,
@@ -950,6 +935,10 @@ export async function buildContextFromRun(
     presentation: new Map<number, (typeof raw)[number]>(),
   };
   for (const item of raw) byWorld[item.world ?? "game"].set(item.entity, item);
+  const frames = {
+    game: colliderFrames(byWorld.game, (entity) => entity.relations?.ChildOf?.[0]),
+    presentation: colliderFrames(byWorld.presentation, (entity) => entity.relations?.ChildOf?.[0]),
+  };
 
   const entities: NormalizedEntity[] = [];
   const byId = new Map<string, NormalizedEntity>();
@@ -979,10 +968,14 @@ export async function buildContextFromRun(
     const parentSlot = item.relations?.ChildOf?.[0];
     const parentEnt =
       parentSlot !== undefined ? byWorld[item.world ?? "game"].get(parentSlot) : undefined;
+    const colliderFrame = own(components, "Collider2D")
+      ? frames[item.world ?? "game"](item.entity)
+      : undefined;
     const parent = parentEnt ? (parentEnt.id ?? `entity:${parentEnt.entity}`) : null;
     const { bounds, source } = computeEntityBounds(
       components,
       matrix,
+      colliderFrame,
       registry,
       undefined,
       undefined,
@@ -999,9 +992,9 @@ export async function buildContextFromRun(
       pose: item.pose,
       parent,
       components,
-      matrix,
-      worldX: roundMetric(matrix.tx),
-      worldY: roundMetric(matrix.ty),
+      colliderFrame,
+      worldX: roundMetric(source === "Collider2D" ? colliderFrame!.x : matrix.tx),
+      worldY: roundMetric(source === "Collider2D" ? colliderFrame!.y : matrix.ty),
       layer,
       layerIndex,
       visible,
@@ -1306,14 +1299,7 @@ function unionRects(rects: readonly WorldRect[]): WorldRect | null {
     if (r.maxX > maxX) maxX = r.maxX;
     if (r.maxY > maxY) maxY = r.maxY;
   }
-  return {
-    minX: roundMetric(minX),
-    minY: roundMetric(minY),
-    maxX: roundMetric(maxX),
-    maxY: roundMetric(maxY),
-    width: roundMetric(maxX - minX),
-    height: roundMetric(maxY - minY),
-  };
+  return displayRect(worldRect(minX, minY, maxX, maxY));
 }
 
 function assertValidRect(
@@ -1376,7 +1362,13 @@ export function querySceneBounds(ctx: SpatialContext, query: SceneBoundsQuery) {
         source: pose.source,
       };
     }
-    return { ...common, x: e.worldX, y: e.worldY, bounds: e.bounds, source: e.boundsSource };
+    return {
+      ...common,
+      x: e.worldX,
+      y: e.worldY,
+      bounds: displayRect(e.bounds),
+      source: e.boundsSource,
+    };
   });
   const page = paginate(rows, query.limit, query.cursor);
   const projected = projectFields(page.items, query.fields);
@@ -1607,7 +1599,7 @@ export function queryCameraVisibleEntities(ctx: SpatialContext, query: CameraVis
       layer: ent.layer,
       worldX: ent.worldX,
       worldY: ent.worldY,
-      bounds: ent.bounds,
+      bounds: displayRect(ent.bounds),
       viewportPos: {
         x: roundMetric((centerScreen.x - vpX) / vpW),
         y: roundMetric((centerScreen.y - vpY) / vpH),
@@ -1836,10 +1828,10 @@ export function queryUiLayoutTree(ctx: SpatialContext, query: UiLayoutTreeQuery)
       children: childIds,
       layer: ent.layer,
       rect: {
-        x: ent.bounds.minX,
-        y: ent.bounds.minY,
-        width: ent.bounds.width,
-        height: ent.bounds.height,
+        x: roundMetric(ent.bounds.minX),
+        y: roundMetric(ent.bounds.minY),
+        width: roundMetric(ent.bounds.width),
+        height: roundMetric(ent.bounds.height),
       },
       components: Object.keys(ent.components).sort(compareKeys),
       ...(text2d && typeof text2d.text === "string" ? { text: text2d.text } : {}),
@@ -1886,8 +1878,8 @@ function buildColliderBody(
   registry: ComponentRegistry | null,
 ): ColliderBody | null {
   const collider = own(ent.components, "Collider2D");
-  if (!collider) return null;
-  const geom = colliderWorldGeometry(collider, ent.matrix, registry, ent.id);
+  if (!collider || !ent.colliderFrame) return null;
+  const geom = colliderWorldGeometry(collider, ent.colliderFrame, registry, ent.id);
   return {
     id: ent.id,
     shape: geom.shape,
@@ -1910,14 +1902,7 @@ function intersectRects(
   const maxX = Math.min(a.maxX, b.maxX);
   const maxY = Math.min(a.maxY, b.maxY);
   if (minX > maxX || minY > maxY) return null;
-  return {
-    minX: roundMetric(minX),
-    minY: roundMetric(minY),
-    maxX: roundMetric(maxX),
-    maxY: roundMetric(maxY),
-    width: roundMetric(maxX - minX),
-    height: roundMetric(maxY - minY),
-  };
+  return displayRect(worldRect(minX, minY, maxX, maxY));
 }
 
 function circleOverlapsRect(
@@ -1979,8 +1964,8 @@ export function queryPhysicsOverlaps(ctx: SpatialContext, query: PhysicsOverlaps
         id: ent.id,
         shape: ent.boundsSource,
         bounds: ent.bounds,
-        centerX: roundMetric((ent.bounds.minX + ent.bounds.maxX) / 2),
-        centerY: roundMetric((ent.bounds.minY + ent.bounds.maxY) / 2),
+        centerX: (ent.bounds.minX + ent.bounds.maxX) / 2,
+        centerY: (ent.bounds.minY + ent.bounds.maxY) / 2,
         layer: 1 << ent.layerIndex,
         mask: 0xffffffff,
         isSensor: false,
@@ -2001,7 +1986,7 @@ export function queryPhysicsOverlaps(ctx: SpatialContext, query: PhysicsOverlaps
       .map(({ body, overlap }) => ({
         id: body.id,
         shape: body.shape,
-        bounds: body.bounds,
+        bounds: displayRect(body.bounds),
         overlapBounds: overlap,
         sensor: body.isSensor,
       }));

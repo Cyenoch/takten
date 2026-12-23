@@ -12,6 +12,7 @@ import {
 import type {
   CastFilter2D,
   CastHit2D,
+  CharacterFootprint2D,
   DebugShape2D,
   MassData2D,
   Penetration2D,
@@ -20,7 +21,7 @@ import type {
   SlideResult2D,
 } from "../contract";
 import { bodyOf, frame } from "../hierarchy";
-import { box, circle, type QueryShape2D, type Shape2D } from "../shapes";
+import { box, circle, footOffset, type QueryShape2D, type Shape2D } from "../shapes";
 import { StaticGround2D, type GroundPart2D } from "../staticGround";
 
 import { BodyShapes, Colliders } from "./colliders";
@@ -156,7 +157,7 @@ export class Physics2DQueries implements Physics2DApi {
   }
 
   castShape(
-    shape: QueryShape2D | EntityId,
+    shape: QueryShape2D | EntityId | CharacterFootprint2D,
     x: number,
     y: number,
     rotation: number,
@@ -167,7 +168,7 @@ export class Physics2DQueries implements Physics2DApi {
     const f = filter ?? NO_FILTER;
     const margin = f.margin ?? 0;
     const oneWay = f.oneWay !== false;
-    if (typeof shape !== "number") {
+    if (typeof shape !== "number" && "shape" in shape) {
       this.refresh();
       this.placeSingleShape(shape, x, y, rotation);
       return this.castBest(dx, dy, margin, f, oneWay, NULL_ENTITY, false);
@@ -256,7 +257,7 @@ export class Physics2DQueries implements Physics2DApi {
   }
 
   penetrations(
-    shape: QueryShape2D | EntityId,
+    shape: QueryShape2D | EntityId | CharacterFootprint2D,
     x: number,
     y: number,
     rotation: number,
@@ -517,7 +518,7 @@ export class Physics2DQueries implements Physics2DApi {
 
   /** Puts the shape, or one after another each shape of the entity, into the spare hull. */
   private eachShape(
-    shape: QueryShape2D | EntityId,
+    shape: QueryShape2D | EntityId | CharacterFootprint2D,
     x: number,
     y: number,
     rotation: number,
@@ -526,26 +527,47 @@ export class Physics2DQueries implements Physics2DApi {
     this.refresh();
     const { colliders, world } = this;
     const { hulls, spare } = colliders;
-    if (typeof shape !== "number") {
+    if (typeof shape !== "number" && "shape" in shape) {
       this.placeSingleShape(shape, x, y, rotation);
       run();
       return;
     }
+    const entity = typeof shape === "number" ? shape : shape.entity;
+    const yRatio = typeof shape === "number" ? 1 : shape.yRatio;
+    const root = entitySlot(entity);
+    if (
+      yRatio !== 1 &&
+      (!world.has(entity, Collider2D) || this.c.shape[root] !== ShapeKind.Circle)
+    ) {
+      throw new Error(`[physics2d] entity ${entity}: yRatio requires a Circle Collider2D`);
+    }
+    this.selfBody = bodyOf(world, entity);
+    const c = rotation === 0 ? 1 : detCos(rotation);
+    const s = rotation === 0 ? 0 : detSin(rotation);
     let shapes = 0;
     const visit = (slot: number, ox: number, oy: number, turn: number): void => {
       shapes++;
       this.selfSlot = slot;
-      this.selfBody = bodyOf(world, shape);
-      const c = rotation === 0 ? 1 : detCos(rotation);
-      const s = rotation === 0 ? 0 : detSin(rotation);
       const source = requireConvex(colliders.shapeAt(slot));
-      hulls.set(spare, source, x + c * ox - s * oy, y + s * ox + c * oy, rotation + turn, shape);
+      hulls.set(spare, source, x + c * ox - s * oy, y + s * ox + c * oy, rotation + turn, entity);
+      if (slot === root && yRatio !== 1) {
+        // The circle centre already includes its rotated local offset. Squash along world y.
+        const at = spare * STRIDE;
+        const radius = source.radius;
+        hulls.setEllipse(
+          spare,
+          hulls.x[at]!,
+          hulls.y[at]! + footOffset(radius, yRatio),
+          radius,
+          radius * yRatio,
+        );
+      }
       run();
     };
-    if (world.has(shape, RigidBody2D)) this.shapes.each(shape, true, visit);
-    else if (world.has(shape, Collider2D)) visit(entitySlot(shape), 0, 0, 0);
+    if (world.has(entity, RigidBody2D)) this.shapes.each(entity, true, visit);
+    else if (world.has(entity, Collider2D)) visit(root, 0, 0, 0);
     if (shapes === 0) {
-      throw new Error(`[physics2d] query shape: entity ${shape} has no Collider2D`);
+      throw new Error(`[physics2d] query shape: entity ${entity} has no Collider2D`);
     }
   }
 

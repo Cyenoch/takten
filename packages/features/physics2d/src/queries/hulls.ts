@@ -4,6 +4,11 @@ import { MAX_POLYGON_VERTICES, ShapeKind } from "../components";
 
 export const STRIDE = MAX_POLYGON_VERTICES;
 
+/** Invalid collider or query geometry, including incomplete edits before a simulation step. */
+export class InvalidGeometry2D extends Error {
+  override readonly name = "InvalidGeometry2D";
+}
+
 /** How an edge of a chain continues at one of its ends. */
 export const Corner = { Free: 0, Flat: 1, Convex: 2 } as const;
 /** Sine of the turn up to which two edges count as one straight line; also every corner that turns inwards. */
@@ -100,7 +105,9 @@ export class Hulls {
   ): void {
     this.isEdge[i] = 0;
     if (!(Math.abs(rotation) <= DET_TRIG_MAX)) {
-      throw new Error(`[physics2d] ${describe(owner)}: rotation ${rotation} is out of range`);
+      throw new InvalidGeometry2D(
+        `[physics2d] ${describe(owner)}: rotation ${rotation} is out of range`,
+      );
     }
     const c = rotation === 0 ? 1 : detCos(rotation);
     const sn = rotation === 0 ? 0 : detSin(rotation);
@@ -160,8 +167,8 @@ export class Hulls {
         this.setPolygon(i, s, cx, cy, c, sn, owner);
         break;
       case ShapeKind.Segment:
-        if (!(s.radius >= 0) || s.vertexCount !== 2) {
-          throw new Error(
+        if (!Number.isFinite(s.radius) || s.radius < 0 || s.vertexCount !== 2) {
+          throw new InvalidGeometry2D(
             `[physics2d] ${describe(owner)}: a segment needs 2 vertices and a radius >= 0, got ${s.vertexCount} and ${s.radius}`,
           );
         }
@@ -173,7 +180,9 @@ export class Hulls {
         this.setChainEdge(i, s, part, cx, cy, c, sn, owner);
         break;
       default:
-        throw new Error(`[physics2d] ${describe(owner)}: unknown Collider2D.shape ${s.shape}`);
+        throw new InvalidGeometry2D(
+          `[physics2d] ${describe(owner)}: unknown Collider2D.shape ${s.shape}`,
+        );
     }
 
     let minX = Infinity;
@@ -196,7 +205,7 @@ export class Hulls {
     this.maxY[i] = maxY + r;
     // One NaN or Infinity makes this sum non-finite; min / max alone would skip a NaN vertex.
     if (!Number.isFinite(cx + cy + c + minX + maxX + minY + maxY)) {
-      throw new Error(
+      throw new InvalidGeometry2D(
         `[physics2d] ${describe(owner)}: position is not finite (x ${px}, y ${py}, rotation ${rotation})`,
       );
     }
@@ -205,7 +214,7 @@ export class Hulls {
   /** Writes hull `i` as a single point, the shape of rays and point queries. */
   setPoint(i: number, x: number, y: number): void {
     if (!Number.isFinite(x + y)) {
-      throw new Error(`[physics2d] query point is not finite (x ${x}, y ${y})`);
+      throw new InvalidGeometry2D(`[physics2d] query point is not finite (x ${x}, y ${y})`);
     }
     this.isEdge[i] = 0;
     this.count[i] = 1;
@@ -223,7 +232,9 @@ export class Hulls {
   /** Writes hull `i` as an axis-aligned ellipse centered at `(x, y)` with semi-axes `(rx, ry)`. */
   setEllipse(i: number, x: number, y: number, rx: number, ry: number): void {
     if (!Number.isFinite(x + y + rx + ry) || !(rx > 0) || !(ry > 0)) {
-      throw new Error(`[physics2d] query ellipse is invalid (x ${x}, y ${y}, rx ${rx}, ry ${ry})`);
+      throw new InvalidGeometry2D(
+        `[physics2d] query ellipse is invalid (x ${x}, y ${y}, rx ${rx}, ry ${ry})`,
+      );
     }
     this.isEdge[i] = 0;
     this.count[i] = 1;
@@ -320,7 +331,7 @@ export class Hulls {
     const ey = y1 - y0;
     const length = Math.sqrt(ex * ex + ey * ey);
     if (!(length > 0)) {
-      throw new Error(
+      throw new InvalidGeometry2D(
         `[physics2d] ${describe(owner)}: vertices ${from} and ${to} must be two different points, both are (${x0}, ${y0})`,
       );
     }
@@ -348,9 +359,23 @@ export class Hulls {
     const n = s.vertexCount;
     const loop = s.shape === ShapeKind.Loop;
     if (n < (loop ? 3 : 4) || n > MAX_POLYGON_VERTICES) {
-      throw new Error(
+      throw new InvalidGeometry2D(
         `[physics2d] ${describe(owner)}: a ${loop ? "loop needs 3" : "chain needs 4"} to ${MAX_POLYGON_VERTICES} vertices, got ${n}; build it with chain()`,
       );
+    }
+    if (!loop && part === 0) {
+      // These two neighbours determine the end normals but never enter the solid edge bounds.
+      const last = s.base + 2 * (n - 1);
+      if (
+        !Number.isFinite(s.vertices[s.base]) ||
+        !Number.isFinite(s.vertices[s.base + 1]) ||
+        !Number.isFinite(s.vertices[last]) ||
+        !Number.isFinite(s.vertices[last + 1])
+      ) {
+        throw new InvalidGeometry2D(
+          `[physics2d] ${describe(owner)}: chain neighbours must be finite`,
+        );
+      }
     }
     const from = loop ? part : part + 1;
     const to = (from + 1) % n;
@@ -399,7 +424,7 @@ export class Hulls {
   ): void {
     const n = s.vertexCount;
     if (n < 3 || n > MAX_POLYGON_VERTICES) {
-      throw new Error(
+      throw new InvalidGeometry2D(
         `[physics2d] ${describe(owner)}: a polygon needs 3 to ${MAX_POLYGON_VERTICES} vertices, got ${n}`,
       );
     }
@@ -417,18 +442,22 @@ export class Hulls {
     }
     for (let k = 0; k < n; k++) {
       const k1 = k + 1 === n ? 0 : k + 1;
-      const k2 = k1 + 1 === n ? 0 : k1 + 1;
-      const ex = this.x[b + k1]! - this.x[b + k]!;
-      const ey = this.y[b + k1]! - this.y[b + k]!;
-      const fx = this.x[b + k2]! - this.x[b + k1]!;
-      const fy = this.y[b + k2]! - this.y[b + k1]!;
-      const length = Math.sqrt(ex * ex + ey * ey);
-      // Negated so that NaN fails too.
-      if (!(ex * fy - ey * fx > 0)) {
-        throw new Error(
-          `[physics2d] ${describe(owner)}: polygon vertices must form a convex outline without repeated or collinear points`,
-        );
+      const x = this.x[b + k]!;
+      const y = this.y[b + k]!;
+      const ex = this.x[b + k1]! - x;
+      const ey = this.y[b + k1]! - y;
+      // A star can turn the same way at every corner. Every other vertex must be inside this edge.
+      for (let j = 0; j < n; j++) {
+        if (j === k || j === k1) continue;
+        const fx = this.x[b + j]! - x;
+        const fy = this.y[b + j]! - y;
+        if (!(ex * fy - ey * fx > 0)) {
+          throw new InvalidGeometry2D(
+            `[physics2d] ${describe(owner)}: polygon vertices must form a convex outline without crossings, repeated or collinear points`,
+          );
+        }
       }
+      const length = Math.sqrt(ex * ex + ey * ey);
       this.nx[b + k] = ey / length;
       this.ny[b + k] = -ex / length;
     }
@@ -439,8 +468,8 @@ const describe = (owner: EntityId | null): string =>
   owner === null ? "query shape" : `entity ${owner}`;
 
 function requirePositive(value: number, field: string, owner: EntityId | null): void {
-  if (!(value > 0))
-    throw new Error(
+  if (!(value > 0) || !Number.isFinite(value))
+    throw new InvalidGeometry2D(
       `[physics2d] ${describe(owner)}: Collider2D.${field} must be > 0, got ${value}`,
     );
 }

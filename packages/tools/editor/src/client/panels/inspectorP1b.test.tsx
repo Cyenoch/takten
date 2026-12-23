@@ -45,6 +45,7 @@ import { defineComponent, f32 } from "@takten/ecs";
 import { EditSession } from "@takten/commands";
 import { ComponentRegistry, defineAuthoring, parseDocument } from "@takten/scene";
 import { authoring as spriteAuthoring } from "@takten/sprite/authoring";
+import { authoring as physicsAuthoring } from "@takten/physics2d/authoring";
 import { authoring as textAuthoring } from "@takten/text/authoring";
 import { authoring as transformAuthoring } from "@takten/transform/authoring";
 import { EditorService } from ${JSON.stringify(join(clientDir, "editor.ts"))};
@@ -59,8 +60,9 @@ const PREFAB_FILE = "prefabs/slime.prefab";
 const HeroTag = defineComponent("HeroTag", { hp: f32(100) });
 const BoundedScale = defineComponent("BoundedScale", { scaleX: f32(1), scaleY: f32(1) });
 
-const registry = new ComponentRegistry({ names: { layer: ["world"] } }).use(
+const registry = new ComponentRegistry({ names: { layer: ["world"], physics: ["world"] } }).use(
   transformAuthoring,
+  physicsAuthoring,
   spriteAuthoring,
   textAuthoring,
   defineAuthoring({
@@ -109,6 +111,8 @@ function makeDocs() {
             negFlip: { Transform2D: { x: 0, y: 0, scaleX: -2, scaleY: 4 } },
             hugeY: { Transform2D: { x: 0, y: 0, scaleX: 2, scaleY: 1e308 } },
             bounded: { BoundedScale: { scaleX: 1, scaleY: 5 } },
+            floor: { Transform2D: {}, Collider2D: {} },
+            ramp: { Transform2D: {}, Collider2D: { shape: "chain", vertices: { "slot-2": 9, "slot-4": 7, "slot-5": 3, "slot-7": 4 } } },
             box: { Transform2D: { x: 20, y: 0, scaleX: 1, scaleY: 1 } },
             group: { Transform2D: { x: 0, y: 0 } },
             caption: { parent: "group", Transform2D: { x: 30, y: 0 }, Text2D: { text: "Hello" } },
@@ -393,6 +397,70 @@ describe("Inspector multi-select notice, scale link, label reset, and Entities f
         sharedServer = undefined;
       }
     }
+  });
+
+  test("Browser: an open collider chain starts with four points and can only lose extra points", async () => {
+    const { view, waitFor } = await openFreshBrowserHarness();
+    await view.evaluate(`window.__p1b.select(["floor"])`);
+    const shape = `document.querySelector('[data-field-row="Collider2D.shape"] [aria-label^="Shape:"]')`;
+    await waitFor(shape, "collider shape");
+    await view.evaluate(`${shape}.click()`);
+    const option = `[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.trim() === "Chain")`;
+    await waitFor(option, "open chain option");
+    await view.evaluate(`${option}.click()`);
+    const row = `document.querySelector('[data-field-row="Collider2D.vertices"]')`;
+    const remove = `${row}.querySelector('[aria-label^="Remove Item"]')`;
+    await waitFor(`${row}?.querySelectorAll("input").length === 8`, "four chain vertices");
+    expect(await view.evaluate(remove)).toBeNull();
+    await view.evaluate(`${row}.querySelector('[aria-label="Add Item"]').click()`);
+    await waitFor(remove, "removing an extra vertex");
+    await view.evaluate(`${remove}.click()`);
+    await waitFor(`!${remove}`, "minimum restored");
+    expect(await view.evaluate(`window.__p1b.historyCount()`)).toBe(3);
+  });
+
+  test("Browser: switching chains to polygons replaces only invalid outlines in one edit", async () => {
+    const { view, waitFor } = await openFreshBrowserHarness();
+    const choose = async (label: string) => {
+      const shape = `document.querySelector('[data-field-row="Collider2D.shape"] [aria-label^="Shape:"]')`;
+      await waitFor(shape, "collider shape");
+      await view.evaluate(`${shape}.click()`);
+      const option = `[...document.querySelectorAll('[role="option"]')].find(o => o.textContent.trim() === "${label}")`;
+      await waitFor(option, label);
+      await view.evaluate(`${option}.click()`);
+    };
+    const floor = `window.__p1b.getEntity("floor").Collider2D`;
+    const ramp = `window.__p1b.getEntity("ramp").Collider2D`;
+    await view.evaluate(`window.__p1b.select(["floor"])`);
+    await choose("Chain");
+    await waitFor(`${floor}.shape === "chain"`, "chain");
+    const original = await view.evaluate(floor);
+    const valid = await view.evaluate(`${ramp}.vertices`);
+    await view.evaluate(`window.__p1b.select(["floor", "ramp"])`);
+    await choose("Polygon");
+    await waitFor(`${ramp}.shape === "polygon"`, "polygon selection");
+    expect(await view.evaluate(floor)).toMatchObject({
+      shape: "polygon",
+      vertices: { p0y: -32, p1x: 32, p1y: 32, p2x: -32, p2y: 32 },
+    });
+    expect(await view.evaluate(`${ramp}.vertices`)).toEqual(valid);
+    await view.evaluate(`window.__p1b.undo()`);
+    expect(await view.evaluate(floor)).toEqual(original);
+    expect(await view.evaluate(`${ramp}.shape`)).toBe("chain");
+
+    await view.evaluate('window.__p1b.select(["floor"])');
+    await choose("Polygon");
+    await waitFor(`${floor}.shape === "polygon"`, "default triangle");
+    const triangle = await view.evaluate(floor);
+    const row = `document.querySelector('[data-field-row="Collider2D.vertices"]')`;
+    const add = `${row}.querySelector('[aria-label="Add Item"]')`;
+    for (let count = 4; count <= 8; count++) {
+      await view.evaluate(`${add}.click()`);
+      await waitFor(`${row}.querySelectorAll("input").length === ${count * 2}`, "added vertex");
+    }
+    expect(await view.evaluate(add)).toBeNull();
+    for (let i = 0; i < 5; i++) await view.evaluate("window.__p1b.undo()");
+    expect(await view.evaluate(floor)).toEqual(triangle);
   });
 
   test("Browser: multi-select unshared notice, per-target proportional scale link, and real double-click label reset", async () => {

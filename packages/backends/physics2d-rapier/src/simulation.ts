@@ -398,6 +398,8 @@ export class Simulation {
         const name = now.slice(0, 3).every(Number.isFinite) ? "Velocity2D" : "Transform2D";
         throw new Error(`[physics2d] entity ${entity}: ${name} is not finite`);
       }
+      // Rapier's rotation lock prevents torque but retains any prescribed spin.
+      if (type === BodyType.Dynamic && this.body.fixedRotation[slot] === 1) now[5] = 0;
       const at = POSE * slot;
       const isNew = (slots.has[slot]! & Has.Body) === 0;
       if (isNew) {

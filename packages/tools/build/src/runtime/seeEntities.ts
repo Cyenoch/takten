@@ -10,6 +10,8 @@ export interface EntityQuery {
   /** Only these, by their id in the scene. */
   readonly ids?: readonly string[] | undefined;
   readonly limit: number;
+  /** Spatial calculations need the stored numbers. Ordinary inspection rounds for readability. */
+  readonly precision?: "display" | "stored";
   /** Include the presentation World's spatial entities and unrounded world transforms. */
   readonly spatial?: boolean;
 }
@@ -47,7 +49,7 @@ export function spatialId(app: App, world: World, entity: EntityId): string {
 /** What is in the World, as JSON. `total` also counts those beyond the limit. */
 export function seeEntities(
   app: App,
-  { components, ids, limit, spatial }: EntityQuery,
+  { components, ids, limit, spatial, precision }: EntityQuery,
 ): { readonly total: number; readonly entities: readonly SeenEntity[] } {
   const known = app.components;
   const unknown = components?.filter((name) => !known.has(name)) ?? [];
@@ -82,7 +84,9 @@ export function seeEntities(
           pose: sampleTransform3D(world, entity, 1),
         }),
         ...(id === undefined ? {} : { id }),
-        components: Object.fromEntries(shown.map((name) => [name, plain(all[name])])),
+        components: Object.fromEntries(
+          shown.map((name) => [name, precision === "stored" ? all[name] : plain(all[name])]),
+        ),
         ...(components || Object.keys(seen.relations).length === 0
           ? {}
           : { relations: seen.relations }),

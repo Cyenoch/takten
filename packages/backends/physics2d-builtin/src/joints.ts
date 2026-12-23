@@ -18,7 +18,6 @@ import {
   bodyOf,
   frame,
 } from "@takten/physics2d";
-import { Transform2D } from "@takten/transform";
 import type { Colliders } from "@takten/physics2d/queries";
 
 import type { Bodies } from "./bodies";
@@ -59,6 +58,7 @@ export class Joints {
   private readonly constraints: JointConstraint[] = [];
   /** Indices of the joints that the solver works on. */
   private readonly active: number[] = [];
+  private readonly unloaded: number[] = [];
   /** Pairs of owners that ignore each other, and the slots that occur in them. */
   private readonly apart = new Set<number>();
   private readonly hasApart: Uint8Array;
@@ -86,16 +86,8 @@ export class Joints {
       entities[k] = joint;
       const sideA = (a[k] ??= { entity: NULL_ENTITY, owner: 0 });
       const sideB = (b[k] ??= { entity: NULL_ENTITY, owner: 0 });
-      this.findSide(joint, world.getTarget(joint, JointA), sideA);
-      this.findSide(joint, world.getTarget(joint, JointB), sideB);
-      if (sideA.owner === 0) {
-        throw new Error(
-          `[physics2d] joint ${joint} has no JointA relation; build it with addJoint`,
-        );
-      }
-      if (sideA.owner === sideB.owner) {
-        throw new Error(`[physics2d] joint ${joint} connects a body with itself`);
-      }
+      this.findSide(world.getTarget(joint, JointA), sideA);
+      this.findSide(world.getTarget(joint, JointB), sideB);
       if (sideB.owner === 0 || j.collide[world.indexOf(joint, Joint2D)] === 1) continue;
       apart.add(pairKey(sideA.owner, sideB.owner));
       hasApart[sideA.owner] = 1;
@@ -103,14 +95,9 @@ export class Joints {
     }
   }
 
-  private findSide(joint: EntityId, entity: EntityId, out: Side): void {
+  private findSide(entity: EntityId, out: Side): void {
     out.entity = entity;
-    out.owner = 0;
-    if (isNullEntity(entity)) return;
-    if (!this.world.has(entity, Transform2D)) {
-      throw new Error(`[physics2d] joint ${joint}: entity ${entity} has no Transform2D`);
-    }
-    out.owner = entitySlot(bodyOf(this.world, entity));
+    out.owner = isNullEntity(entity) ? 0 : entitySlot(bodyOf(this.world, entity));
   }
 
   /** Whether a joint keeps these two owners from colliding. */
@@ -195,10 +182,17 @@ export class Joints {
     const { active, constraints, j, other, place } = this;
     const stiff = softness(CONTACT_STIFFNESS / h, JOINT_DAMPING, h);
     active.length = 0;
+    this.unloaded.length = 0;
     for (let k = 0; k < this.count; k++) {
       const a = bodies.ofSlot[this.a[k]!.owner]!;
       const b = bodies.ofSlot[this.b[k]!.owner]!;
-      if (bodies.dynamic[a]! + bodies.dynamic[b]! === 0) continue;
+      if (bodies.dynamic[a]! + bodies.dynamic[b]! === 0) {
+        // A sleeping dynamic body still carries its load and needs its warm-start impulses.
+        if (!this.isDynamic(this.a[k]!.owner) && !this.isDynamic(this.b[k]!.owner)) {
+          this.unloaded.push(this.world.indexOf(this.entities[k]!, Joint2D));
+        }
+        continue;
+      }
       active.push(k);
       const at = this.world.indexOf(this.entities[k]!, Joint2D);
       const kind = j.kind[at]!;
@@ -258,6 +252,10 @@ export class Joints {
   /** Remembers the impulses and breaks what had to hold too much. The bodies are in their new places. */
   finish(): void {
     const { active, constraints, j, world } = this;
+    for (const at of this.unloaded) {
+      j.force[at] = j.torque[at] = 0;
+      j.state.fill(0, at * STATE, (at + 1) * STATE);
+    }
     const broken: number[] = [];
     for (const k of active) {
       const constraint = constraints[k]!;

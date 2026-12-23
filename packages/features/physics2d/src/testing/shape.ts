@@ -214,18 +214,51 @@ export function shapeTests({ scene }: Contract): void {
 
   describe("concave polygons", () => {
     const CUP = [0, 0, 10, 0, 10, 40, 50, 40, 50, 0, 60, 0, 60, 50, 0, 50];
+    const STAR = [0, -10, 6, 8, -10, -3, 10, -3, -6, 8];
+
+    test("a self-crossing star is rejected even though all its turns have the same sign", () => {
+      const s = scene();
+      const star = polygon(STAR);
+      expect(() => s.physics.overlapShape(star, 0, 0, 0)).toThrow("query shape: polygon vertices");
+      const entity = s.fixed({ x: 0, y: 0 }, star);
+      expect(() => s.app.step()).toThrow(`entity ${entity}: polygon vertices`);
+    });
+
+    test("convexPieces rejects crossings and outlines that collapse at collider precision", () => {
+      expect(() => convexPieces(STAR)).toThrow("cross");
+      expect(() => convexPieces([0, 0, 10, 10, 0, 10, 10, 0])).toThrow("cross");
+      expect(() => convexPieces([0, 0, 1, 1, 2, 2])).toThrow("area");
+      const thinArm = [0, 1, 12000, 1, 12000, 1 + 1e-9, 10, 1 + 1e-9, 10, 10, 0, 10];
+      expect(() => convexPieces(thinArm)).toThrow("collider precision");
+    });
 
     test("convexPieces covers exactly the polygon, in few pieces", () => {
       const hole = [20, 20, 40, 20, 40, 40, 20, 40];
       const ring = convexPieces([0, 0, 60, 0, 60, 60, 0, 60], [hole]);
       const cup = convexPieces(CUP);
+      const notch = convexPieces([0, 0, 20000, 0.5, 40000, 0, 40000, 10, 0, 10]);
       const area = (pieces: readonly Shape2D[]) =>
         pieces.reduce((sum, p) => sum + Math.abs(polygonArea(p.vertices!)), 0);
       expect(area(ring)).toBeCloseTo(3600 - 400);
       expect(ring.length).toBeLessThanOrEqual(6);
       expect(area(cup)).toBeCloseTo(1400);
+      expect(area(notch)).toBe(390000);
       expect(cup.length).toBeLessThanOrEqual(4);
       expect(convexPieces([0, 0, 5, 0, 10, 0, 10, 10, 0, 10])).toHaveLength(1);
+    });
+
+    test("long thin colliders keep both arms and leave the concave corner empty", () => {
+      const s = scene();
+      const strip = convexPieces([0, 0, 12000, 0, 12000, 1, 0, 1]);
+      const elbow = convexPieces([0, 0, 0, 20, 10, 20, 10, 1, 12000, 1, 12000, 0]);
+      for (const shape of strip) s.fixed({ x: 0, y: -10 }, shape);
+      for (const shape of elbow) s.fixed({ x: 0, y: 0 }, shape);
+      s.app.step();
+      expect(s.physics.overlapPoint(6000, -9.5)).toHaveLength(1);
+      expect(s.physics.overlapPoint(6000, 0.5)).toHaveLength(1);
+      expect(s.physics.overlapPoint(5, 15)).toHaveLength(1);
+      expect(s.physics.overlapPoint(6000, 1.5)).toEqual([]);
+      expect(elbow.reduce((sum, p) => sum + polygonArea(p.vertices!), 0)).toBe(12190);
     });
 
     test("a ball dropped into a cup stays inside of it", () => {

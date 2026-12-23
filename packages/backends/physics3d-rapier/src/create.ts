@@ -18,6 +18,10 @@ export function bodyType(n: Native, body: Body) {
       : types.KinematicPositionBased;
 }
 
+export function constrainedVelocity(n: Native, mask: number, x: number, y: number, z: number) {
+  return new n.raw.RawVector(mask & 1 ? 0 : x, mask & 2 ? 0 : y, mask & 4 ? 0 : z);
+}
+
 export function createBody(n: Native, world: World, id: EntityId, body: Body, pose: Pose3D) {
   const v = world.has(id, Velocity3D) ? world.get(id, Velocity3D) : undefined;
   if (v) validateVelocity3D(v, id);
@@ -26,8 +30,13 @@ export function createBody(n: Native, world: World, id: EntityId, body: Body, po
   const position = n.vector(pose),
     orientation = rotation(n, pose),
     origin = n.vector(zero);
-  const linear = n.vector(v ?? zero),
-    angular = n.vector(v ? { x: v.wx, y: v.wy, z: v.wz } : zero);
+  const moving = v && body.type !== "fixed";
+  const linear = moving
+    ? constrainedVelocity(n, body.type === "dynamic" ? t : 0, v.x, v.y, v.z)
+    : n.vector(zero);
+  const angular = moving
+    ? constrainedVelocity(n, body.type === "dynamic" ? r : 0, v.wx, v.wy, v.wz)
+    : n.vector(zero);
   try {
     const handle = n.bodies.createRigidBody(
       true,

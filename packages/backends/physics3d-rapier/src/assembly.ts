@@ -31,6 +31,7 @@ import type { Queries } from "./queries";
 import type { Input } from "./requests";
 import {
   needsFreshContact,
+  refreshJointContacts,
   replaceJoint,
   shapeChanged,
   updateBody,
@@ -84,6 +85,7 @@ function owner(world: World, id: EntityId) {
 export class Assembly {
   readonly tables;
   readonly controllers: Controller[] = [];
+  readonly rotationLocks: { id: EntityId; mask: number; before: Float32Array }[] = [];
   readonly motions = new Map<EntityId, Motion>();
   readonly placements = new Map<EntityId, Pose3D>();
   readonly retired = new Set<EntityId>();
@@ -157,6 +159,7 @@ export class Assembly {
     motions.clear();
     retired.clear();
     this.controllers.length = 0;
+    this.rotationLocks.length = 0;
     removedBodies.clear();
     massChanged.clear();
     for (const id of bodies.collect()) {
@@ -165,7 +168,9 @@ export class Assembly {
       const pose = this.readPose(id, row.data);
       const command = commands.get(id);
       const handle = n.bodyHandles.get(id);
-      const { type } = row.data;
+      const { type, lockRotations } = row.data;
+      if (type === "dynamic" && lockRotations && lockRotations !== 7)
+        this.rotationLocks.push({ id, mask: lockRotations, before: new Float32Array(4) });
       if (
         handle !== undefined &&
         type === "dynamic" &&
@@ -225,7 +230,14 @@ export class Assembly {
     )
       return;
 
-    const syncColliders = nextColliders !== colliders.rows || removedBodies.size > 0;
+    if (nextJoints !== joints.rows) {
+      for (const [id, old] of joints.rows)
+        refreshJointContacts(n, old, nextJoints.get(id), retired);
+      for (const [id, next] of nextJoints)
+        refreshJointContacts(n, next, joints.rows.get(id), retired);
+    }
+    const syncColliders =
+      nextColliders !== colliders.rows || removedBodies.size > 0 || retired.size > 0;
     const syncJoints = nextJoints !== joints.rows || removedBodies.size > 0;
     if (syncColliders) {
       for (const row of colliders.rows.values()) {
@@ -359,7 +371,7 @@ export class Assembly {
         support &&
         support.a === last?.supportBody &&
         !this.placements.has(support.a) &&
-        this.keepsSupport(support, solid.data)
+        this.keepsContact(support, solid.data)
           ? this.motions.get(support.a)?.to
           : undefined;
       const input: CharacterInput = {
@@ -373,14 +385,22 @@ export class Assembly {
         ...(!placed ? { previous: last } : {}),
         ...(platformTarget ? { platformTarget } : {}),
       };
-      const plan = planCharacter(n, queries, input);
+      let plan = planCharacter(n, queries, input);
       if (plan.target)
         this.motions.set(entity, { from: motion.from, to: { ...motion.to, ...plan.target } });
+      // A refreshed native handle may still describe the same game collider.
+      if (plan.pushes.length && colliders !== this.tables.colliders.rows) {
+        const pushes = plan.pushes.filter((push) => {
+          const next = colliders.get(push.collider);
+          return next?.a === push.body && this.keepsContact(next, solid.data);
+        });
+        plan = { ...plan, pushes };
+      }
       this.controllers.push({ input, plan });
     }
   }
 
-  private keepsSupport(next: Definition<Collider>, capsule: Collider) {
+  private keepsContact(next: Definition<Collider>, capsule: Collider) {
     const old = this.tables.colliders.rows.get(next.id)!;
     const surface = next.data;
     if (

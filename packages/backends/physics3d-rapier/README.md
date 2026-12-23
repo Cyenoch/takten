@@ -40,7 +40,7 @@ Apple M5 Pro, Bun 1.5.0, 60 Hz. The fixture has awake unit cubes in 5 × 5 layer
 |   100 | 0.282 / 0.335 | 0.025 / 0.031 | 0.143 / 0.151 | 0.028 / 0.043 |           2.68 / 3.56 |                13,583,520 |  2,424,832 |
 |   200 | 0.563 / 0.799 | 0.053 / 0.074 | 0.278 / 0.324 | 0.060 / 0.071 |           4.92 / 5.80 |                36,408,480 |  3,473,408 |
 
-Keep the 100-cube correction below 4 ms p50 and 8 ms p95 with a history of at most 64,000,000 bytes on this fixture. Two interleaved Apps held 28 persistent native allocations and 20 WASM pages after 4,000, 8,000 and 12,000 restores. Disposal returned the count to zero.
+CI checks the 100-cube history budget and runs the restore and disposal fixture. The benchmark reports active pairs, awake bodies, memory use and timings. Compare timings on an idle host. Keep the 100-cube correction below 4 ms p50 and 8 ms p95 with a history of at most 64,000,000 bytes on this fixture. Two interleaved Apps held 28 persistent native allocations and 20 WASM pages after 4,000, 8,000 and 12,000 restores. Disposal returned the count to zero.
 
 A 128 × 128 grid of triangles needed 3,249,900 image bytes. The default 1 MiB rejected it before publication. `rapierPhysics3d({ imageBytes: 4 * 1024 * 1024 })` produced a 3,273,652-byte World. The same samples as a heightfield needed 85,828 image bytes and a 109,580-byte World.
 

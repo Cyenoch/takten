@@ -6,6 +6,7 @@ import {
   fixedArrayIndex,
   isObject,
   type FieldType,
+  type JsonObject,
   type JsonValue,
   type ScalarFieldType,
 } from "@takten/scene";
@@ -625,12 +626,15 @@ export function Field({
   type,
   field,
   perItem = 1,
+  itemLimits,
   minimumLength = 0,
   itemNames = null,
 }: {
   readonly type: FieldType;
   readonly field: FieldBinding;
   readonly perItem?: number;
+  readonly itemLimits?:
+    { readonly min: number; readonly max: number; readonly next: JsonObject | null } | undefined;
   readonly minimumLength?: number;
   /** For numbers that only a system writes. The list can have room for more. */
   readonly itemNames?: readonly ItemName[] | null;
@@ -687,12 +691,16 @@ export function Field({
   const rows = Array.from({ length: Math.ceil(entries.length / perItem) }, (_, row) =>
     entries.slice(row * perItem, (row + 1) * perItem),
   );
-  const capacity = Math.floor(type.capacity / perItem);
+  const capacity = itemLimits?.max ?? Math.floor(type.capacity / perItem);
   const withItem = (id: string, value: JsonValue) => ({
     ...Object.fromEntries(entries),
     [id]: value,
   });
   const add = () => {
+    if (itemLimits) {
+      if (itemLimits.next) field.set(itemLimits.next);
+      return;
+    }
     let next: Readonly<Record<string, JsonValue>> = items ?? {};
     const positional = fixedArrayIndex(entries[0]?.[0] ?? "") !== undefined;
     for (let n = 0; n < perItem; n++) {
@@ -720,7 +728,7 @@ export function Field({
         <span {...stylex.props(shared.grow, shared.number)}>
           {items ? `${rows.length} / ${capacity}` : t.components.mixed}
         </span>
-        {items && !field.readOnly && rows.length < capacity && (
+        {items && !field.readOnly && rows.length < capacity && itemLimits?.next !== null && (
           <IconButton small icon="plus" label={t.components.addItem} onClick={add} />
         )}
       </span>
@@ -738,7 +746,8 @@ export function Field({
                   indent
                   stacked={stackedItem}
                   actions={
-                    !field.readOnly && (
+                    !field.readOnly &&
+                    rows.length > (itemLimits?.min ?? 0) && (
                       <IconButton
                         small
                         icon="close"

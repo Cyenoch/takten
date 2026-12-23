@@ -7,7 +7,7 @@ import {
   type World,
 } from "@takten/ecs";
 import { DET_TRIG_MAX, detCos, detSin } from "@takten/math";
-import { ChildOf, Inherit2D, Transform2D } from "@takten/transform";
+import { ChildOf, Inherit2D, Transform2D, type Inheritance } from "@takten/transform";
 
 import { RigidBody2D } from "./components";
 
@@ -35,13 +35,16 @@ export interface Frame2D {
 
 export const frame = (): Frame2D => ({ x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1 });
 
-/** Puts the local transform (x, y, rotation) into `parent`. Writes everything but the scale of `out`. */
-function place(
+/** Compose a local transform without skew. `out` may alias the parent. */
+export function composeFrame(
   out: Frame2D,
   parent: Readonly<Frame2D>,
   x: number,
   y: number,
   rotation: number,
+  scaleX: number,
+  scaleY: number,
+  turn: Readonly<Frame2D> = parent,
 ): void {
   const c = parent.rotation === 0 ? 1 : detCos(parent.rotation);
   const s = parent.rotation === 0 ? 0 : detSin(parent.rotation);
@@ -49,7 +52,9 @@ function place(
   const sy = y * parent.scaleY;
   out.x = parent.x + c * sx - s * sy;
   out.y = parent.y + s * sx + c * sy;
-  out.rotation = parent.rotation + sideOf(parent) * rotation;
+  out.rotation = turn.rotation + sideOf(turn) * rotation;
+  out.scaleX = turn.scaleX * scaleX;
+  out.scaleY = turn.scaleY * scaleY;
 }
 
 /** -1 for a mirrored frame: it turns its children the other way round. */
@@ -61,6 +66,31 @@ interface Parents {
   readonly turn: Readonly<Frame2D>;
 }
 
+/** Apply Inherit2D relative to its chosen ancestor, or the identity frame for the world. */
+export function inheritedFrames(
+  parent: Readonly<Frame2D>,
+  base: Readonly<Frame2D>,
+  { position, rotation, scale }: Inheritance,
+): Parents {
+  if (base.scaleX === 0 || base.scaleY === 0) return { place: parent, turn: parent };
+  const turn = { ...parent };
+  // Relative to `base`.
+  let scaleX = parent.scaleX / base.scaleX;
+  let scaleY = parent.scaleY / base.scaleY;
+  if (!rotation) {
+    turn.rotation = base.rotation;
+    scaleY = scaleX * scaleY < 0 ? -Math.abs(scaleY) : Math.abs(scaleY);
+    scaleX = Math.abs(scaleX);
+  }
+  if (!scale) {
+    scaleX = rotation && scaleX < 0 ? -1 : 1;
+    scaleY = rotation && scaleY < 0 ? -1 : 1;
+  }
+  turn.scaleX = base.scaleX * scaleX;
+  turn.scaleY = base.scaleY * scaleY;
+  return { place: position ? parent : base, turn };
+}
+
 /**
  * World frames from the transforms as they are now. Physics has shapes that only move and turn, so unlike
  * `worldMatrixNow` a scale moves the children but never skews them.
@@ -69,6 +99,7 @@ export class Frames {
   private readonly world: World;
   private readonly t;
   private readonly chain: number[] = [];
+  private readonly local = frame();
 
   constructor(world: World) {
     this.world = world;
@@ -106,10 +137,16 @@ export class Frames {
     const slot = entitySlot(entity);
     const { place: at, turn } = this.parentsOf(entity);
     const out = frame();
-    place(out, at, t.x[slot]!, t.y[slot]!, 0);
-    out.rotation = turn.rotation + sideOf(turn) * t.rotation[slot]!;
-    out.scaleX = turn.scaleX * t.scaleX[slot]!;
-    out.scaleY = turn.scaleY * t.scaleY[slot]!;
+    composeFrame(
+      out,
+      at,
+      t.x[slot]!,
+      t.y[slot]!,
+      t.rotation[slot]!,
+      t.scaleX[slot]!,
+      t.scaleY[slot]!,
+      turn,
+    );
     return out;
   }
 
@@ -121,7 +158,8 @@ export class Frames {
     if (!isNullEntity(above)) this.of(above, parent);
     if (!world.has(entity, Inherit2D)) return { place: parent, turn: parent };
 
-    const { position, rotation, scale, within } = world.get(entity, Inherit2D);
+    const inherit = world.get(entity, Inherit2D);
+    const { within } = inherit;
     const base = frame();
     if (!isNullEntity(within)) {
       let e = above;
@@ -133,23 +171,7 @@ export class Frames {
       }
       this.of(within, base);
     }
-    if (base.scaleX === 0 || base.scaleY === 0) return { place: parent, turn: parent };
-    const turn = { ...parent };
-    // Relative to `base`.
-    let scaleX = parent.scaleX / base.scaleX;
-    let scaleY = parent.scaleY / base.scaleY;
-    if (!rotation) {
-      turn.rotation = base.rotation;
-      scaleY = scaleX * scaleY < 0 ? -Math.abs(scaleY) : Math.abs(scaleY);
-      scaleX = Math.abs(scaleX);
-    }
-    if (!scale) {
-      scaleX = rotation && scaleX < 0 ? -1 : 1;
-      scaleY = rotation && scaleY < 0 ? -1 : 1;
-    }
-    turn.scaleX = base.scaleX * scaleX;
-    turn.scaleY = base.scaleY * scaleY;
-    return { place: position ? parent : base, turn };
+    return inheritedFrames(parent, base, inherit);
   }
 
   /** `out` becomes the frame of `entity` relative to `ancestor`, or to itself, with the scale of both. */
@@ -172,12 +194,18 @@ export class Frames {
         `[physics2d] entity ${entity}: Inherit2D works on a body and above it, not between a body and its colliders or joints`,
       );
     }
-    place(out, out, t.x[slot]!, t.y[slot]!, t.rotation[slot]!);
+    composeFrame(
+      out,
+      out,
+      t.x[slot]!,
+      t.y[slot]!,
+      t.rotation[slot]!,
+      t.scaleX[slot]!,
+      t.scaleY[slot]!,
+    );
     if (!(Math.abs(out.rotation) <= DET_TRIG_MAX)) {
       throw new Error(`[physics2d] entity ${entity}: rotation ${out.rotation} is out of range`);
     }
-    out.scaleX *= t.scaleX[slot]!;
-    out.scaleY *= t.scaleY[slot]!;
   }
 
   /** False inside of a parent of scale 0: every place is the same there. */
@@ -187,26 +215,41 @@ export class Frames {
     return scaleX !== 0 && scaleY !== 0;
   }
 
-  /** Writes the `Transform2D` of `entity` so that its world position and rotation are these. */
-  moveTo(entity: EntityId, x: number, y: number, rotation: number): void {
-    const { t } = this;
-    const slot = entitySlot(entity);
+  /** Inverse of `of` for a proposed world pose, without writing the entity. */
+  localPose(
+    entity: EntityId,
+    x: number,
+    y: number,
+    rotation: number,
+    out: Pick<Frame2D, "x" | "y" | "rotation">,
+  ): boolean {
     if (isNullEntity(this.parentOf(entity))) {
-      t.x[slot] = x;
-      t.y[slot] = y;
-      t.rotation[slot] = rotation;
-      return;
+      out.x = x;
+      out.y = y;
+      out.rotation = rotation;
+      return true;
     }
     const { place: p, turn } = this.parentsOf(entity);
-    if (p.scaleX === 0 || p.scaleY === 0) {
-      throw new Error(`[physics2d] entity ${entity}: cannot move it inside a parent of scale 0`);
-    }
+    if (p.scaleX === 0 || p.scaleY === 0) return false;
     const c = detCos(p.rotation);
     const s = detSin(p.rotation);
     const dx = x - p.x;
     const dy = y - p.y;
-    t.x[slot] = (c * dx + s * dy) / p.scaleX;
-    t.y[slot] = (c * dy - s * dx) / p.scaleY;
-    t.rotation[slot] = sideOf(turn) * (rotation - turn.rotation);
+    out.x = (c * dx + s * dy) / p.scaleX;
+    out.y = (c * dy - s * dx) / p.scaleY;
+    out.rotation = sideOf(turn) * (rotation - turn.rotation);
+    return true;
+  }
+
+  /** Writes the `Transform2D` of `entity` so that its world position and rotation are these. */
+  moveTo(entity: EntityId, x: number, y: number, rotation: number): void {
+    const { t, local } = this;
+    if (!this.localPose(entity, x, y, rotation, local)) {
+      throw new Error(`[physics2d] entity ${entity}: cannot move it inside a parent of scale 0`);
+    }
+    const slot = entitySlot(entity);
+    t.x[slot] = local.x;
+    t.y[slot] = local.y;
+    t.rotation[slot] = local.rotation;
   }
 }

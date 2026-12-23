@@ -1,4 +1,15 @@
-import { defineBuiltinAuthoring, definePreset, migrateListCounts } from "@takten/scene";
+import {
+  componentFieldValue,
+  defineBuiltinAuthoring,
+  definePreset,
+  fixedArrayEntries,
+  fixedArrayIndex,
+  isObject,
+  migrateListCounts,
+  type ComponentType,
+  type JsonObject,
+  type JsonValue,
+} from "@takten/scene";
 import { Transform2D } from "@takten/transform";
 
 import { Area2D, AreaMode } from "./areas";
@@ -15,6 +26,7 @@ import {
   Velocity2D,
 } from "./components";
 import { Joint2D, JointA, JointB, JointKind } from "./joints";
+import { Hulls, InvalidGeometry2D, partCount } from "./queries/hulls";
 
 const damping = { min: 0, step: 0.1 };
 const length = { min: 0, unit: "px" };
@@ -32,6 +44,7 @@ const convex = {
   polygon: ShapeKind.Polygon,
   segment: ShapeKind.Segment,
 };
+export const colliderShapes = { ...convex, chain: ShapeKind.Chain, loop: ShapeKind.Loop };
 const convexTitles = {
   circle: { "zh-CN": "圆形" },
   box: { "zh-CN": "矩形" },
@@ -89,11 +102,180 @@ const onlyIf = (field: string, value: boolean) => ({ onlyFor: { field, values: [
 const dynamic = { onlyFor: { field: "type", values: ["dynamic"] } };
 const forJoints = (...values: readonly string[]) => ({ onlyFor: { field: "kind", values } });
 
+/** Stored points. The first and last of an open chain describe adjacent edges. */
+const segmentVertices = { min: 2, max: 2, initial: { p0x: -32, p1x: 32 } };
+const chainVertices = {
+  min: 4,
+  max: MAX_POLYGON_VERTICES,
+  initial: { p0x: -96, p1x: -32, p2x: 32, p3x: 96 },
+};
+const closedVertices = {
+  min: 3,
+  max: MAX_POLYGON_VERTICES,
+  initial: { p0y: -32, p1x: 32, p1y: 32, p2x: -32, p2y: 32 },
+};
+
+export function colliderVertices(
+  shape: JsonValue,
+): { readonly min: number; readonly max: number; readonly initial: JsonObject } | undefined {
+  switch (shape) {
+    case "segment":
+      return segmentVertices;
+    case "chain":
+      return chainVertices;
+    case "polygon":
+    case "loop":
+      return closedVertices;
+    default:
+      return undefined;
+  }
+}
+
+const outline = new Hulls(1);
+
+/** Check the stored outline in ECS order and precision, including the closing edge of a loop. */
+function vertexError(
+  type: ComponentType,
+  collider: JsonObject,
+  shape: JsonValue,
+): string | undefined {
+  const limits = colliderVertices(shape);
+  if (!limits) return undefined;
+  const count = Number(componentFieldValue(type, collider, "vertexCount"));
+  if (count < limits.min || count > limits.max) {
+    const expected = limits.min === limits.max ? limits.min : `${limits.min} to ${limits.max}`;
+    return `a ${shape} needs ${expected} vertices, got ${count}`;
+  }
+  const list = type.fields.get("vertices");
+  if (list?.kind !== "list" || !isObject(collider.vertices)) return "missing collider vertices";
+  const entries = fixedArrayEntries(list, collider.vertices, 2 * count);
+  if (typeof entries === "string") return entries;
+  const source = {
+    shape: colliderShapes[shape as keyof typeof colliderShapes],
+    vertices: Float32Array.from(entries, ([, value]) => Number(value)),
+    vertexCount: count,
+    base: 0,
+    radius: 0,
+    halfWidth: 0,
+    halfHeight: 0,
+    offsetX: 0,
+    offsetY: 0,
+  };
+  try {
+    const parts = partCount(source.shape, count);
+    for (let part = 0; part < parts; part++) outline.set(0, source, 0, 0, 0, null, part);
+  } catch (cause) {
+    if (!(cause instanceof InvalidGeometry2D)) throw cause;
+    return cause.message;
+  }
+  return undefined;
+}
+
+/** Extend an open chain or split the closing edge without changing existing point IDs. */
+export function appendColliderVertex(
+  type: ComponentType,
+  colliders: readonly JsonObject[],
+): JsonObject | null {
+  // The inspector only offers an addition for a shared point list. A convex
+  // split also works for loops and chains, and a loop split works for chains.
+  const byShape = new Map(
+    colliders.map((item) => [componentFieldValue(type, item, "shape"), item]),
+  );
+  const collider = byShape.get("polygon") ?? byShape.get("loop") ?? byShape.get("chain");
+  if (!collider || byShape.has("segment")) return null;
+  const shape = componentFieldValue(type, collider, "shape");
+  const limits = colliderVertices(shape);
+  const count = Number(componentFieldValue(type, collider, "vertexCount"));
+  const list = type.fields.get("vertices");
+  const items = collider.vertices;
+  if (
+    !limits ||
+    count < limits.min ||
+    count >= limits.max ||
+    list?.kind !== "list" ||
+    !isObject(items)
+  )
+    return null;
+  const entries = fixedArrayEntries(list, items, count * 2);
+  if (typeof entries === "string") return null;
+  const tail = entries.at(-1)![0];
+  const positional = fixedArrayIndex(tail) !== undefined;
+  const xKey = positional ? `slot-${2 * count}` : tail + "_x";
+  const yKey = positional ? `slot-${2 * count + 1}` : tail + "_y";
+  const coordinate = (index: number) => Math.fround(Number(entries.at(index)![1]));
+  const x = coordinate(-2),
+    y = coordinate(-1);
+  const candidate = (px: number, py: number, base = items) => {
+    if (!Number.isFinite(Math.fround(px)) || !Number.isFinite(Math.fround(py))) return null;
+    const vertices = { ...base, [xKey]: Math.fround(px), [yKey]: Math.fround(py) };
+    return vertexError(type, { vertices }, shape) ? null : vertices;
+  };
+  if (shape === "chain") {
+    if (x !== coordinate(-4) || y !== coordinate(-3)) {
+      return candidate(2 * x - coordinate(-4), 2 * y - coordinate(-3));
+    }
+    // A free end repeats its last point. Extend the last real edge and
+    // keep the new endpoint repeated as its own neighbour.
+    const nx = Math.fround(2 * x - coordinate(-6));
+    const ny = Math.fround(2 * y - coordinate(-5));
+    return candidate(nx, ny, { ...items, [entries.at(-2)![0]]: nx, [tail]: ny });
+  }
+  const dx = coordinate(0) - x,
+    dy = coordinate(1) - y;
+  const mx = x + dx / 2,
+    my = y + dy / 2;
+  if (shape === "loop") return candidate(mx, my);
+  // Move outwards from the closing edge. Shallow corners limit the offset
+  // to a fraction of the edge length. Stop at the stored midpoint precision.
+  const side = dx * (coordinate(3) - y) - dy * (coordinate(2) - x);
+  for (let scale = side > 0 ? 0.25 : -0.25; scale !== 0; scale /= 2) {
+    const px = Math.fround(mx + dy * scale),
+      py = Math.fround(my - dx * scale);
+    const vertices = candidate(px, py);
+    if (vertices) return vertices;
+    if (px === Math.fround(mx) && py === Math.fround(my)) break;
+  }
+  return null;
+}
+
+/** Fields to change together when selecting a new collider shape. Keep every usable dimension. */
+export function colliderShapeFields(
+  type: ComponentType,
+  collider: JsonObject,
+  shape: JsonValue,
+): JsonObject {
+  const fields: Record<string, JsonValue> = { shape };
+  const limits = colliderVertices(shape);
+  if (limits && vertexError(type, collider, shape)) fields.vertices = limits.initial;
+  // A segment may have zero radius and a capsule may have zero half-height.
+  const positive =
+    shape === "box"
+      ? ["halfWidth", "halfHeight"]
+      : shape === "circle" || shape === "capsule"
+        ? ["radius"]
+        : [];
+  for (const field of positive) {
+    if (componentFieldValue(type, collider, field) === 0)
+      fields[field] = type.fields.get(field)!.default;
+  }
+  return fields;
+}
+
 /**
  * A joint in a document is written as the component stores it: anchors, axis and rest angle relative to the bodies, and
  * the length of a distance joint. `addJoint` computes these from world positions.
  */
 export const authoring = defineBuiltinAuthoring({
+  validateResolved(entities, registry, report) {
+    const type = registry.get("Collider2D")!;
+    for (const [id, { components }] of entities) {
+      const collider = components.Collider2D;
+      if (!collider) continue;
+      const shape = componentFieldValue(type, collider, "shape");
+      const problem = vertexError(type, collider, shape);
+      if (problem) report(id, "Collider2D", "vertices", problem);
+    }
+  },
   relations: [
     [JointA, { title: { "zh-CN": "关节实体 A" } }],
     [JointB, { optional: true, title: { "zh-CN": "关节实体 B" } }],
@@ -151,7 +333,7 @@ export const authoring = defineBuiltinAuthoring({
         title: { "zh-CN": "碰撞体" },
         fields: {
           shape: {
-            enum: { ...convex, chain: ShapeKind.Chain, loop: ShapeKind.Loop },
+            enum: colliderShapes,
             enumTitles: {
               ...convexTitles,
               chain: { "zh-CN": "折线" },

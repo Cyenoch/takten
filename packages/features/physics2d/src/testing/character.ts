@@ -282,6 +282,45 @@ export function characterTests({ scene }: Contract): void {
       expect(state()).toMatchObject({ grounded: true, ground: floor });
     });
 
+    test("top-down: a squashed foot keeps solid children and their own collision filters", () => {
+      const s = scene({ gravityY: 0 }, (app) => moveAndSlide(app, hero, { yRatio: 0.5 }));
+      const hero = s.body(
+        { x: 0, y: 0 },
+        { ...circle(2), layer: 1, mask: 2 },
+        { type: BodyType.Kinematic },
+      );
+      const { world } = s.app;
+      world.add(hero, CharacterController2D, { upY: 0, vx: 1200 });
+      attachColliders(world, hero, [circle(2)], { offsetX: 5, layer: 4, mask: 8 });
+      attachColliders(world, hero, [circle(2)], { offsetX: 9, layer: 4, mask: 8, isSensor: true });
+      s.fixed({ x: 15, y: 0 }, { ...box(1, 5), layer: 8, mask: 4 });
+
+      s.app.step();
+      // Wall at x=14, child reaches 7 units ahead, skin is 0.5.
+      expect(s.at(hero).x).toBeCloseTo(6.5, 4);
+      expect(world.get(hero, CharacterController2D).onWall).toBe(true);
+
+      // Only the upper half of the full-size child overlaps this new obstacle.
+      s.fixed({ x: 11.5, y: -2.5 }, { ...box(2, 1), layer: 8, mask: 4 });
+      s.app.step();
+      expect(s.at(hero).y).toBeCloseTo(1, 4);
+    });
+
+    test("top-down: a squashed foot rotates its offset but stays aligned with world y", () => {
+      const s = scene({ gravityY: 0 }, (app) => moveAndSlide(app, hero, { yRatio: 0.5 }));
+      const hero = s.body(
+        { x: 0, y: 0, rotation: Math.PI / 2 },
+        { ...circle(2), offsetX: 10 },
+        { type: BodyType.Kinematic },
+      );
+      s.app.world.add(hero, CharacterController2D, { upY: 0, vy: -1200 });
+      s.fixed({ x: 0, y: 1 }, box(4, 1));
+
+      s.app.step();
+      // The offset puts the circle at (0, 10). Its foot spans y=10..12.
+      expect(s.at(hero).y).toBeCloseTo(-7.5, 4);
+    });
+
     test("top-down: slides along walls and stops in corners without entering them", () => {
       const s = scene({ gravityY: 0 }, (app) => {
         app.world.set(hero, CharacterController2D, { vx: 100, vy: 100 });

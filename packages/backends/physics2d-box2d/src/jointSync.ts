@@ -19,7 +19,6 @@ import {
   frame,
 } from "@takten/physics2d";
 import type { Colliders } from "@takten/physics2d/queries";
-import { Transform2D } from "@takten/transform";
 
 import type { BodySync } from "./bodySync";
 import { Field, SLOT_WORDS, type Native } from "./native";
@@ -54,6 +53,7 @@ interface Joint {
 export class JointSync {
   private count = 0;
   private readonly joints: Joint[] = [];
+  private readonly unloaded: number[] = [];
   /** By slot, 0 for a joint that holds nothing dynamic. */
   private readonly kindPrints: Uint32Array;
   private readonly active: ActiveSlots;
@@ -84,6 +84,7 @@ export class JointSync {
     kindPrints.fill(0);
     apart.clear();
     this.count = 0;
+    this.unloaded.length = 0;
     for (const slot of this.query.slots()) {
       const entity = world.entityAtSlot(slot as SlotIndex);
       const joint = (joints[this.count] ??= {
@@ -97,24 +98,19 @@ export class JointSync {
       });
       joint.slot = slot;
       joint.entity = entity;
-      this.findSide(entity, world.getTarget(entity, JointA), joint.a);
-      this.findSide(entity, world.getTarget(entity, JointB), joint.b);
+      this.findSide(world.getTarget(entity, JointA), joint.a);
+      this.findSide(world.getTarget(entity, JointB), joint.b);
       const { a, b } = joint;
-      if (a.owner === 0) {
-        throw new Error(
-          `[physics2d] joint ${entity} has no JointA relation; build it with addJoint`,
-        );
-      }
-      if (a.owner === b.owner) {
-        throw new Error(`[physics2d] joint ${entity} connects a body with itself`);
-      }
       const at = world.indexOf(entity, Joint2D);
       const isApart = b.owner !== 0 && j.collide[at] === 0;
       if (isApart) apart.add(pairKey(a.owner, b.owner));
 
       const { kinds } = this.bodySync;
       const dynamic = BodyType.Dynamic + 1;
-      if (kinds[a.owner] !== dynamic && kinds[b.owner] !== dynamic) continue;
+      if (kinds[a.owner] !== dynamic && kinds[b.owner] !== dynamic) {
+        this.unloaded.push(at);
+        continue;
+      }
       joint.bodyA = kinds[a.owner] === 0 ? 0 : a.owner;
       joint.bodyB = kinds[b.owner] === 0 ? 0 : b.owner;
       // The body of the world also carries all tiles.
@@ -130,7 +126,7 @@ export class JointSync {
     }
   }
 
-  private findSide(joint: EntityId, entity: EntityId, out: Side): void {
+  private findSide(entity: EntityId, out: Side): void {
     const { place, world } = this;
     const { frames } = this.colliders;
     out.entity = entity;
@@ -139,9 +135,6 @@ export class JointSync {
     out.y = 0;
     out.rotation = 0;
     if (isNullEntity(entity)) return;
-    if (!world.has(entity, Transform2D)) {
-      throw new Error(`[physics2d] joint ${joint}: entity ${entity} has no Transform2D`);
-    }
     const body = bodyOf(world, entity);
     out.owner = entitySlot(body);
     if (this.bodySync.kinds[out.owner] === 0) frames.of(entity, place);
@@ -292,8 +285,10 @@ export class JointSync {
 
   /** `from`: where `output_ptr` has the forces of `count` joints. Breaks what had to hold too much. */
   finish(from: number, count: number): void {
-    if (count === 0) return;
     const { j, native, world } = this;
+    // Publish only after the step succeeds, before breaking joints can move sparse rows.
+    for (const at of this.unloaded) j.force[at] = j.torque[at] = 0;
+    if (count === 0) return;
     const { floats, words } = native;
     let broken: number[] | null = null;
     for (let k = 0; k < count; k++) {

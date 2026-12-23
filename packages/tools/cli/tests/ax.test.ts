@@ -136,7 +136,190 @@ export const registry = new ComponentRegistry({ names }).use(
   return project;
 }
 
+async function setupPhysicsProject(name: string) {
+  const project = await setupSpatialProject(name);
+  const main = join(project, "src/main.ts");
+  const original = await Bun.file(main).text();
+  await Bun.write(
+    main,
+    `import { physics2dPlugin } from "@takten/physics2d";
+import { box2dPhysics2d } from "@takten/physics2d-box2d";
+${original.replace(".use(playerPlugin)", ".use(physics2dPlugin({ backend: box2dPhysics2d() })).use(playerPlugin)")}`,
+  );
+  return project;
+}
+
 describe("AX spatial queries (CLI + MCP): scene.bounds, camera.visible_entities, ui.layout_tree, physics.overlaps", () => {
+  test("physics.overlaps scales child positions but keeps collider sizes and offsets in world units", async () => {
+    const project = await setupSpatialProject("collider-poses");
+    const circle = { shape: "circle", radius: 1 };
+    await Bun.write(
+      join(project, SCENE),
+      JSON.stringify({
+        entities: {
+          parent: { Transform2D: { scaleX: 3, scaleY: 3 } },
+          orb: {
+            parent: "parent",
+            Transform2D: { x: 10, scaleX: 2 },
+            Collider2D: { ...circle, offsetX: 2 },
+          },
+          far: { Transform2D: { x: 35 }, Collider2D: circle },
+          near: { Transform2D: { x: 33.5 }, Collider2D: circle },
+          tiny: { Transform2D: { scaleX: 0.25, scaleY: 0.25 }, Collider2D: circle },
+          touch: { Transform2D: { x: 1.5 }, Collider2D: circle },
+          flipped: { Transform2D: { x: 100, scaleX: -1 }, Collider2D: { ...circle, offsetX: 5 } },
+          flat: {
+            Transform2D: { x: 200, scaleX: 0, rotation: Math.PI / 2 },
+            Collider2D: { ...circle, offsetX: 5 },
+          },
+          stretch: { Transform2D: { x: 300, scaleX: 3 } },
+          turned: {
+            parent: "stretch",
+            Transform2D: { rotation: Math.PI / 4 },
+            Collider2D: { ...circle, offsetX: Math.SQRT2 * 5 },
+          },
+          tip: { parent: "turned", Transform2D: { x: Math.SQRT2 * 10 }, Collider2D: circle },
+          locked: {
+            parent: "turned",
+            Transform2D: { x: 20 },
+            Inherit2D: { within: "stretch", rotation: false, position: false },
+            Collider2D: { ...circle, offsetX: 5 },
+          },
+        },
+      }),
+    );
+    const { client, json } = await connectAgent(project);
+    try {
+      const { overlaps } = await json("physics.overlaps", {});
+      expect(overlaps.map(({ a, b }: { a: string; b: string }) => [a, b])).toEqual([
+        ["far", "near"],
+        ["near", "orb"],
+        ["tiny", "touch"],
+      ]);
+      const { entities } = await json("scene.bounds", {
+        ids: ["flat", "flipped", "locked", "orb", "tip", "turned"],
+      });
+      expect(entities).toMatchObject([
+        { id: "flat", bounds: { minX: 199, minY: 4 } },
+        { id: "flipped", bounds: { minX: 104, maxX: 106 } },
+        { id: "locked", bounds: { minX: 364, minY: -1 } },
+        { id: "orb", bounds: { minX: 31, maxX: 33 } },
+        { id: "tip", bounds: { minX: 329, minY: 29 } },
+        { id: "turned", bounds: { minX: 304, minY: 4 } },
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("physics.overlaps reads stored vertices, rounded segment ends and solid chain edges", async () => {
+    const project = await setupPhysicsProject("collider-points");
+    const segment = { shape: "segment", radius: 4 };
+    await Bun.write(
+      join(project, SCENE),
+      JSON.stringify({
+        entities: {
+          named: {
+            Transform2D: {},
+            Collider2D: { ...segment, vertices: { a: 0, b: 0, c: 100, d: 0 } },
+          },
+          slots: { Transform2D: {}, Collider2D: { ...segment, vertices: { "slot-2": 100 } } },
+          points: {
+            Transform2D: {},
+            Collider2D: { ...segment, vertices: { p0x: 0, p0y: 0, p1x: 100, p1y: 0 } },
+          },
+          line: { Transform2D: {}, Collider2D: { ...segment, radius: 0, vertices: { p1x: 100 } } },
+          chain: {
+            Transform2D: {},
+            Collider2D: { shape: "chain", vertices: { p0x: -100, p1x: -50, p2x: -10, p3x: 100 } },
+          },
+          probe: { Transform2D: { x: 50, y: 3 }, Collider2D: { shape: "circle", radius: 1 } },
+          mirrored: { Transform2D: { x: 500, scaleX: -2 } },
+          child: {
+            parent: "mirrored",
+            Transform2D: { x: 10, rotation: Math.PI / 2 },
+            Collider2D: { ...segment, vertices: { p1x: 10 } },
+          },
+        },
+      }),
+    );
+    const { client, json, call } = await connectAgent(project);
+    try {
+      const { overlaps } = await json("physics.overlaps", { entity: "probe" });
+      expect(overlaps.map(({ a, b }: { a: string; b: string }) => [a, b])).toEqual([
+        ["named", "probe"],
+        ["points", "probe"],
+        ["probe", "slots"],
+      ]);
+      const { entities } = await json("scene.bounds", { ids: ["chain", "line", "slots"] });
+      expect(entities.map(({ bounds }: { bounds: unknown }) => bounds)).toMatchObject([
+        { minX: -50, maxX: -10 },
+        { minX: 0, maxX: 100, height: 0 },
+        { minX: -4, maxX: 104, height: 8 },
+      ]);
+      const { run } = await json("run_start", { seed: 7, width: 320, height: 180 });
+      const live = await json("scene.bounds", { run, ids: ["chain", "line", "slots", "child"] });
+      expect(live.entities.filter(({ id }: { id: string }) => id !== "child")).toEqual(entities);
+      const child = live.entities.find(({ id }: { id: string }) => id === "child");
+      expect(child.bounds.minX).toBeCloseTo(476);
+      expect(child.bounds.minY).toBeCloseTo(-14);
+      await call("run_close", { run });
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("physics.overlaps uses stored precision in scenes and runs while run_entities rounds for display", async () => {
+    const project = await setupPhysicsProject("collider-precision");
+    const circle = { shape: "circle", radius: 1 };
+    await Bun.write(
+      join(project, SCENE),
+      JSON.stringify({
+        entities: {
+          edge: {
+            Transform2D: {},
+            Collider2D: { shape: "segment", radius: 0, vertices: { p1x: 12000.123 } },
+          },
+          probe: { Transform2D: { x: 12001 }, Collider2D: { ...circle, radius: 0.878 } },
+          shallow: {
+            Transform2D: { y: 100 },
+            Collider2D: {
+              shape: "polygon",
+              vertices: { p1x: 12000, p2x: 12000.002, p2y: 5, p3x: 12000, p3y: 10, p4y: 10 },
+            },
+          },
+          left: { Transform2D: { y: 200 }, Collider2D: circle },
+          right: { Transform2D: { x: 2.0000001, y: 200 }, Collider2D: circle },
+        },
+      }),
+    );
+    const { client, json, call } = await connectAgent(project);
+    try {
+      const { run } = await json("run_start", { seed: 7, width: 320, height: 180 });
+      const { entities } = await json("run_entities", { run, ids: ["shallow"] });
+      expect(entities[0].components.Collider2D.vertices[4]).toBe(12000);
+      for (const source of [{ run }, {}]) {
+        const { overlaps } = await json("physics.overlaps", source);
+        expect(overlaps).toMatchObject([{ a: "edge", b: "probe" }]);
+        // Inside the stored Float32 endpoint, just outside its authored decimal value.
+        const endpoint = await json("physics.overlaps", {
+          ...source,
+          entity: "edge",
+          region: { minX: 12000.12304, maxX: 12000.12304, minY: 0, maxY: 0 },
+        });
+        expect(endpoint.total).toBe(1);
+        const result = await json("scene.bounds", { ...source, ids: ["edge", "shallow"] });
+        expect(result.entities).toMatchObject([
+          { id: "edge", bounds: { maxX: 12000.123047 } },
+          { id: "shallow", bounds: { maxX: 12000.001953 } },
+        ]);
+      }
+      await call("run_close", { run });
+    } finally {
+      await client.close();
+    }
+  });
+
   test("CLI query subcommands return pure JSON in non-TTY, support pagination, --fields projection, and CSV output", async () => {
     const project = await setupSpatialProject("spatial-cli");
 

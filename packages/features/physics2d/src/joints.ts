@@ -5,6 +5,7 @@ import {
   f32,
   f64,
   fixedArray,
+  isNullEntity,
   u8,
   With,
   type ComponentInit,
@@ -13,8 +14,9 @@ import {
   type World,
 } from "@takten/ecs";
 import { DET_TRIG_MAX, detCos, detSin } from "@takten/math";
+import { Transform2D } from "@takten/transform";
 
-import { Frames, frame } from "./hierarchy";
+import { Frames, bodyOf, frame } from "./hierarchy";
 
 export const JointKind = {
   /** Keeps the two anchors `length` apart, or between `lower` and `upper` (a rope). */
@@ -152,6 +154,13 @@ export function addJoint(
 /** Radians, of `axis` and `restAngle`: backends add them to each other and to rotations. */
 const MAX_ANGLE = DET_TRIG_MAX / 4;
 
+function jointBody(world: World, joint: EntityId, entity: EntityId): EntityId {
+  if (!world.has(entity, Transform2D)) {
+    throw new Error(`[physics2d] joint ${joint}: entity ${entity} has no Transform2D`);
+  }
+  return bodyOf(world, entity);
+}
+
 /** Returns what refuses values that no backend can use, before one takes a step with them. @internal */
 export function jointChecker(world: World): () => void {
   const query = world.query(With(Joint2D));
@@ -159,6 +168,17 @@ export function jointChecker(world: World): () => void {
   return () => {
     for (const slot of query.slots()) {
       const joint = world.entityAtSlot(slot as SlotIndex);
+      const a = world.getTarget(joint, JointA);
+      const b = world.getTarget(joint, JointB);
+      if (isNullEntity(a)) {
+        throw new Error(
+          `[physics2d] joint ${joint} has no JointA relation; build it with addJoint`,
+        );
+      }
+      const owner = jointBody(world, joint, a);
+      if (!isNullEntity(b) && owner === jointBody(world, joint, b)) {
+        throw new Error(`[physics2d] joint ${joint} connects a body with itself`);
+      }
       const at = world.indexOf(joint, Joint2D);
       const fail = (what: string) => {
         throw new Error(`[physics2d] joint ${joint}: ${what}`);

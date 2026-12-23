@@ -1171,6 +1171,7 @@
         "@takten/log": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/media": "workspace:*",
+        "@takten/physics2d": "workspace:*",
         "@takten/physics2d-box2d": "workspace:*",
         "@takten/physics2d-rapier": "workspace:*",
         "@takten/platform": "workspace:*",

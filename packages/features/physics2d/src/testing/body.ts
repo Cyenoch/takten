@@ -176,12 +176,33 @@ export function bodyTests({ scene, tolerances }: Contract): void {
       expect(s.velocity(bodies[1]!).vx).toBeGreaterThan(1);
     });
 
+    test("fixing rotation discards spin but preserves linear motion, even after unlocking", () => {
+      const s = scene({ gravityY: 0 });
+      const e = s.body({ x: 0, y: 0 }, box(10, 10), {}, { vx: 60, angular: 3 });
+      s.app.stepN(5);
+      const angle = s.at(e).rotation;
+      expect(angle).toBeCloseTo(0.25);
+      s.app.world.set(e, RigidBody2D, { fixedRotation: true });
+      s.app.stepN(40);
+      expect(s.at(e).rotation).toBeCloseTo(angle, 5);
+      expect(s.velocity(e).angular).toBe(0);
+      s.app.world.set(e, RigidBody2D, { fixedRotation: false });
+      s.app.stepN(15);
+      expect(s.at(e).rotation).toBeCloseTo(angle, 5);
+      expect(s.at(e).x).toBeCloseTo(60);
+    });
+
     test("a body spins as its velocity says once its rotation is free, and without a solid collider too", () => {
       const s = scene({ gravityY: 0 });
-      const freed = s.body({ x: 0, y: 0 }, box(10, 10), { fixedRotation: true });
+      const freed = s.body({ x: 0, y: 0 }, box(10, 10), { fixedRotation: true }, { angular: 3 });
       const bare = s.body({ x: 100, y: 0 }, null, {}, { angular: 3 });
       const sensor = s.body({ x: 200, y: 0 }, { ...box(5, 5), isSensor: true }, {}, { angular: 3 });
-      s.app.stepN(2);
+      s.app.step();
+      expect(s.velocity(freed).angular).toBe(0);
+      s.app.world.set(freed, Velocity2D, { angular: 5 });
+      s.app.step();
+      expect(s.at(freed).rotation).toBe(0);
+      expect(s.velocity(freed).angular).toBe(0);
       s.app.world.set(freed, RigidBody2D, { fixedRotation: false });
       s.app.world.set(freed, Velocity2D, { angular: 3 });
       s.app.stepN(58);

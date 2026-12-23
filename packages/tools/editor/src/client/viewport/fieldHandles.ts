@@ -104,6 +104,7 @@ export const fieldHandles = (
           tag: { component, ...shows },
           commandsAt: (pointer) => commandsFor(fieldsAt(pointer)),
           ...(fieldType?.kind === "list" &&
+            !look.adds &&
             items &&
             removable && {
               remove: () =>

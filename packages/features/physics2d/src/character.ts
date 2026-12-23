@@ -8,13 +8,11 @@ import {
   Collider2D,
   PlatformLeave,
   RigidBody2D,
-  ShapeKind,
 } from "./components";
 import { Physics2D, type CastFilter2D, type CastHit2D, type Penetration2D } from "./contract";
 import { Ground } from "./ground";
 import { Frames, bodyOf, frame } from "./hierarchy";
 import { pushBody } from "./push";
-import { ellipse, footOffset, type QueryShape2D } from "./shapes";
 
 const MAX_SLIDES = 5;
 const MAX_PUSH_OUTS = 4;
@@ -33,8 +31,9 @@ function helpersOf(world: World): { readonly frames: Frames; readonly ground: Gr
 
 export interface MoveAndSlideOptions {
   /**
-   * 2.5D top-down vertical squash factor (> 0, default 1) for a character with a circle `Collider2D`: sweeps an
-   * axis-aligned foot ellipse `(radius, radius * yRatio)` whose bottom edge stays at `y + radius`.
+   * 2.5D top-down vertical squash factor (> 0, default 1) for a character with a circle `Collider2D`. Sweeps a
+   * world-aligned foot ellipse `(radius, radius * yRatio)` at the rotated collider offset, keeping the circle's
+   * bottom edge in place. Solid child colliders keep their shapes and filters.
    */
   readonly yRatio?: number;
 }
@@ -78,30 +77,7 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
   if (!Number.isFinite(yRatio) || !(yRatio > 0)) {
     throw new Error(`[physics2d] moveAndSlide: yRatio must be finite and > 0, got ${yRatio}`);
   }
-  let queryShape: QueryShape2D | EntityId = entity;
-  let queryRotation = start.rotation;
-  let ownBody: EntityId | undefined;
-  let ownLayer: number | undefined;
-  let ownMask: number | undefined;
-  if (yRatio !== 1) {
-    if (
-      !world.has(entity, Collider2D) ||
-      world.getField(entity, Collider2D, "shape") !== ShapeKind.Circle
-    ) {
-      throw new Error(
-        `[physics2d] entity ${entity}: moveAndSlide yRatio requires a Circle Collider2D`,
-      );
-    }
-    const col = world.get(entity, Collider2D);
-    queryShape = ellipse(col.radius, col.radius * yRatio, {
-      offsetX: col.offsetX,
-      offsetY: col.offsetY + footOffset(col.radius, yRatio),
-    });
-    queryRotation = 0;
-    ownBody = bodyOf(world, entity);
-    ownLayer = col.layer;
-    ownMask = col.mask;
-  }
+  const queryShape = yRatio === 1 ? entity : { entity, yRatio };
 
   const up: Vec2 = { x: c.upX, y: c.upY };
   const platformer = up.x !== 0 || up.y !== 0;
@@ -114,22 +90,21 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
   const filter: CastFilter2D = {
     margin: c.skin,
     oneWay: !c.dropThrough,
-    ...(ownMask !== undefined && { layers: ownMask }),
-    ...(ownLayer !== undefined && { mask: ownLayer }),
-    ...(ownBody !== undefined && { exclude: ownBody }),
   };
   const cast = (dx: number, dy: number, from: Readonly<Vec2> = pos) =>
-    physics.castShape(queryShape, from.x, from.y, queryRotation, dx, dy, filter);
+    physics.castShape(queryShape, from.x, from.y, start.rotation, dx, dy, filter);
   /** Moves as far as nothing is in the way, except for the body of `on`. Returns the way left along what is. */
   const carry = (way: Readonly<Vec2>, on: EntityId | null): Vec2 => {
     if (way.x === 0 && way.y === 0) return { x: 0, y: 0 };
-    const other = on !== null ? bodyOf(world, on) : undefined;
-    const exclude =
-      other === undefined ? ownBody : ownBody === undefined ? other : [ownBody, other];
-    const hit = physics.castShape(queryShape, pos.x, pos.y, queryRotation, way.x, way.y, {
-      ...filter,
-      ...(exclude !== undefined && { exclude }),
-    });
+    const hit = physics.castShape(
+      queryShape,
+      pos.x,
+      pos.y,
+      start.rotation,
+      way.x,
+      way.y,
+      on === null ? filter : { ...filter, exclude: bodyOf(world, on) },
+    );
     const travelled = hit?.fraction ?? 1;
     pos.x += way.x * travelled;
     pos.y += way.y * travelled;
@@ -188,7 +163,7 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
     for (let i = 0; i < MAX_PUSH_OUTS; i++) {
       let deepest: Penetration2D | undefined;
       let ofBody = true;
-      for (const p of physics.penetrations(queryShape, pos.x, pos.y, queryRotation, {
+      for (const p of physics.penetrations(queryShape, pos.x, pos.y, start.rotation, {
         ...filter,
         oneWay: false,
       })) {
@@ -217,7 +192,7 @@ export function moveAndSlide(app: App, entity: EntityId, options?: MoveAndSlideO
   const liftOnto = ({ entity: ground, part }: CastHit2D) => {
     const { oneWay, oneWayMargin } = part?.shape ?? world.get(ground, Collider2D);
     if (!oneWay || !oneWayMargin) return;
-    for (const p of physics.penetrations(queryShape, pos.x, pos.y, queryRotation, filter)) {
+    for (const p of physics.penetrations(queryShape, pos.x, pos.y, start.rotation, filter)) {
       if (p.entity !== ground || p.part?.shape !== part?.shape) continue;
       if (!isFloor({ x: p.nx, y: p.ny })) continue;
       pos.x += p.nx * (p.depth + c.skin);

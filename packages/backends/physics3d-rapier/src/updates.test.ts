@@ -297,3 +297,124 @@ test("a compound uses its edited solid mass for impulses before the solve and af
     world.set(box, Collider3D, { density: 0 });
     expect(() => app.step()).toThrow(/positive finite solid mass/);
   }));
+
+test("locks discard existing dynamic motion and preserve the other axes", () =>
+  scenario((app) => {
+    const { world } = app;
+    const box = body(app, "dynamic", 0);
+    world.set(box, RigidBody3D, { gravityScale: 0, lockTranslations: 1, lockRotations: 2 });
+    world.add(box, Velocity3D, { x: 6, z: 3, wy: 3, wz: 2 });
+    app.step();
+    expect(world.get(box, Velocity3D)).toMatchObject({ x: 0, z: 3, wy: 0 });
+    expect(world.get(box, Velocity3D).wz).toBeCloseTo(2, 5);
+    expect(world.get(box, Transform3D).x).toBe(0);
+    world.set(box, RigidBody3D, { lockTranslations: 4, lockRotations: 4 });
+    const pose = world.get(box, Transform3D);
+    app.step();
+    world.set(box, RigidBody3D, { lockTranslations: 0, lockRotations: 0 });
+    app.stepN(40);
+    expect(world.get(box, Transform3D)).toEqual(pose);
+  }));
+
+test("inertia cannot restore locked spin between subdivisions or after unlocking", () =>
+  scenario((app) => {
+    const { world } = app;
+    const box = body(app, "dynamic", 0, { hx: 1, hy: 2, hz: 3, x: 1 });
+    world.set(box, RigidBody3D, { gravityScale: 0, lockRotations: 2 });
+    world.add(box, Velocity3D, { wx: 4, wy: 3, wz: 2 });
+    app.step();
+    expect(world.get(box, Velocity3D).wy).toBe(0);
+    const pose = world.get(box, Transform3D);
+    expect(pose.qy).toBeCloseTo(0, 7);
+    expect(pose.qx).toBeGreaterThan(0);
+    expect(pose.qz).toBeGreaterThan(0);
+    // The offset box spins about its centre of mass at (1, 0, 0).
+    expect(pose.x + 1 - 2 * (pose.qy ** 2 + pose.qz ** 2)).toBeCloseTo(1, 5);
+    expect(pose.z + 2 * (pose.qx * pose.qz - pose.qw * pose.qy)).toBeCloseTo(0, 5);
+    const checkpoint = world.snapshot();
+    function run() {
+      world.resource(Physics3DSettings).substeps = 4;
+      world.set(box, RigidBody3D, { lockRotations: 5 });
+      app.stepN(30);
+      expect(world.get(box, Velocity3D)).toMatchObject({ wx: 0, wy: 0, wz: 0 });
+      expect(world.get(box, Transform3D).qy).toBeCloseTo(pose.qy, 6);
+      return world.stateHash();
+    }
+    const expected = run();
+    world.restore(checkpoint);
+    expect(run()).toBe(expected);
+  }));
+
+test("fixed bodies discard momentum across restore and sleep policy changes", () =>
+  scenario((app) => {
+    const { world } = app;
+    const box = body(app, "dynamic", 0);
+    world.add(box, Velocity3D, { x: 6, wy: 3 });
+    app.step();
+    world.set(box, RigidBody3D, { type: "fixed" });
+    app.step();
+    expect(world.get(box, Velocity3D)).toMatchObject({ x: 0, y: 0, wy: 0, sleeping: false });
+    const saved = world.snapshot();
+    for (const canSleep of [true, false]) {
+      world.restore(saved);
+      world.set(box, RigidBody3D, { type: "dynamic", canSleep });
+      app.step();
+      expect(world.get(box, Velocity3D)).toMatchObject({ x: 0, wy: 0 });
+    }
+  }));
+
+test("changing world gravity wakes sleeping bodies with gravity after restore", () =>
+  scenario((app) => {
+    const { world } = app;
+    world.resource(Physics3DSettings).gravityY = 0;
+    const box = body(app, "dynamic", 0);
+    const free = body(app, "dynamic", 5);
+    world.set(free, RigidBody3D, { gravityScale: 0 });
+    app.stepN(240);
+    expect(world.get(box, Velocity3D).sleeping).toBe(true);
+    const saved = world.snapshot();
+    function drop() {
+      world.resource(Physics3DSettings).gravityY = -10;
+      app.step();
+      expect(world.get(box, Velocity3D).y).toBeLessThan(0);
+      expect(world.get(free, Velocity3D).sleeping).toBe(true);
+      return world.stateHash();
+    }
+    const expected = drop();
+    world.restore(saved);
+    expect(drop()).toBe(expected);
+  }));
+
+test("a slider changes an existing contact before solving and replays its events", () =>
+  scenario((app, physics) => {
+    const { world } = app;
+    world.resource(Physics3DSettings).gravityY = 0;
+    const a = body(app, "fixed", 0);
+    const b = body(app, "dynamic", 1);
+    body(app, "dynamic", -1);
+    const joint = world.spawn();
+    world.add(joint, Joint3D, { type: "prismatic", contactsEnabled: true });
+    world.relate(joint, JointBodyA3D, a);
+    world.relate(joint, JointBodyB3D, b);
+    app.step();
+    expect(physics.pairs()).toHaveLength(2);
+    const events: string[] = [];
+    app.onStepEvent(PhysicsTransition3D, (event) => events.push(event.kind));
+    const saved = world.snapshot();
+    function run() {
+      events.length = 0;
+      world.set(joint, Joint3D, { contactsEnabled: false });
+      physics.impulse(b, { x: 0, y: -6, z: 0 });
+      app.step();
+      expect(world.get(b, Velocity3D).y).toBeCloseTo(-6, 4);
+      expect(physics.pairs()).toHaveLength(1);
+      world.set(joint, Joint3D, { contactsEnabled: true });
+      app.step();
+      expect(physics.pairs()).toHaveLength(2);
+      expect(events).toEqual(["contactEnd", "contactBegin"]);
+      return world.stateHash();
+    }
+    const expected = run();
+    world.restore(saved);
+    expect(run()).toBe(expected);
+  }));

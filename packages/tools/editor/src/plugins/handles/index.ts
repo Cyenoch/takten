@@ -1,4 +1,5 @@
 import { mat2d, type Mat2d, type Vec2 } from "@takten/math";
+import { colliderVertices } from "@takten/physics2d/authoring";
 import type { ComponentType } from "@takten/scene";
 import { Effect, Layer } from "effect";
 
@@ -199,13 +200,14 @@ function colliderHandles(place: HandlePlace): readonly FieldHandle[] {
   const closed = shape === "polygon" || shape === "loop";
   const offset = toWorld(matrix, x, y);
   const component = place.viewport.editor.registry.get("Collider2D");
-  if (!component) return [];
+  const limits = colliderVertices(shape);
+  if (!component || !limits) return [];
   return pointHandles(place, {
     component,
     field: "vertices",
     closed,
-    least: closed ? 3 : 2,
-    capacity: shape === "segment" ? 2 : capacityOf(component, "vertices"),
+    least: limits.min,
+    capacity: limits.max,
     matrix: { ...matrix, tx: offset.x, ty: offset.y },
   });
 }

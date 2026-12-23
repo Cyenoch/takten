@@ -1,5 +1,10 @@
 import { utf8ByteLength } from "@takten/ecs";
 import {
+  appendColliderVertex,
+  colliderShapeFields,
+  colliderVertices,
+} from "@takten/physics2d/authoring";
+import {
   fieldApplies,
   fieldWriteError,
   jsonEqual,
@@ -590,13 +595,18 @@ const Card = memo(function Card({
   const typeOf = (field: string) => type.fields.get(field) as FieldType;
   const valueOf = (target: Target, field: string) =>
     fieldValue(type, own(target.components, type.name), field);
-  /** Why the field can't be changed now, for one of the entities. */
-  const lockOf = (field: string) =>
+  const fieldLock = (target: Target, field: string) =>
     live
       ? fieldWriteError(type, field, edits?.scope === "step-override" ? "step" : "initial")
-      : (fieldWriteError(type, field, "source") ??
-        targets.map(({ id }) => editor.lockOf(id, type.name, field)).find((why) => why !== null) ??
-        null);
+      : (fieldWriteError(type, field, "source") ?? editor.lockOf(target.id, type.name, field));
+  /** Why the field can't be changed now, for one of the entities. */
+  const lockOf = (field: string) => {
+    for (const target of targets) {
+      const reason = fieldLock(target, field);
+      if (reason !== null) return reason;
+    }
+    return null;
+  };
 
   const defaultValueOf = (target: Target, field: string): JsonValue => {
     const inherited = own(target.inherited ?? undefined, type.name);
@@ -608,6 +618,13 @@ const Card = memo(function Card({
     targets.some(
       (target) => !jsonEqual(valueOf(target, fieldName), defaultValueOf(target, fieldName)),
     );
+  const fieldChange = (target: Target, field: string, next: JsonValue) => {
+    if (type.name !== "Collider2D" || field !== "shape") return { [field]: next };
+    const changes = colliderShapeFields(type, target.components.Collider2D!, next);
+    return Object.keys(changes).some((name) => name !== field && fieldLock(target, name) !== null)
+      ? null
+      : changes;
+  };
   const resetFields = (fieldNames: readonly string[]) => {
     if (live) return;
     const commands: CommandCall[] = [];
@@ -617,7 +634,11 @@ const Card = memo(function Card({
         if (lockOf(fieldName) !== null) continue;
         const def = defaultValueOf(target, fieldName);
         if (!jsonEqual(valueOf(target, fieldName), def)) {
-          next[fieldName] = def;
+          if (fieldNames.length === 1) {
+            const changes = fieldChange(target, fieldName, def);
+            if (!changes) return;
+            Object.assign(next, changes);
+          } else next[fieldName] = def;
         }
       }
       if (Object.keys(next).length > 0) {
@@ -635,9 +656,9 @@ const Card = memo(function Card({
     label: string,
     /** Every field that changes with it, computed per target entity. */
     valuesFor: (target: Target, next: JsonValue) => Readonly<Record<string, JsonValue>> | null = (
-      _target,
+      target,
       next,
-    ) => ({ [field]: next }),
+    ) => fieldChange(target, field, next),
     onBegin?: () => void,
   ): FieldBinding => {
     const value = valueOf(targets[0] as Target, field);
@@ -1059,7 +1080,8 @@ const Card = memo(function Card({
             }
             out[name] = coerced;
           }
-          set(out);
+          if (fields.length === 1) binding(field, shownLabel).set(out[field]!);
+          else set(out);
         })(),
       );
     };
@@ -1178,7 +1200,20 @@ const Card = memo(function Card({
         )),
       !live && targets.length > 1 && over.length > 0 && lineOverride(line, over),
     ].filter(Boolean);
-    const fieldType = typeOf(field);
+    let fieldType = typeOf(field);
+    // Live edits can change a scalar shape but cannot replace a vertex list.
+    if (type.name === "Collider2D" && field === "shape" && fieldType.kind === "enum") {
+      const choices = Object.entries(fieldType.values).filter(([shape]) =>
+        targets.every((target) => fieldChange(target, field, shape) !== null),
+      );
+      fieldType = { ...fieldType, values: Object.fromEntries(choices) };
+    }
+    const limits =
+      type.name === "Collider2D" && field === "vertices"
+        ? targets
+            .map((target) => colliderVertices(valueOf(target, "shape")))
+            .filter((limit) => limit !== undefined)
+        : [];
     const selector =
       targets.length === 1 &&
       !live &&
@@ -1301,9 +1336,21 @@ const Card = memo(function Card({
                 />
               ) : (
                 <Field
-                  type={typeOf(field)}
+                  type={fieldType}
                   field={{ ...binding(field, shownLabel), ...shown }}
                   {...(perItem !== undefined && { perItem })}
+                  itemLimits={
+                    limits.length
+                      ? {
+                          next: appendColliderVertex(
+                            type,
+                            targets.map((target) => target.components.Collider2D!),
+                          ),
+                          min: Math.max(...limits.map((limit) => limit.min)),
+                          max: Math.min(...limits.map((limit) => limit.max)),
+                        }
+                      : undefined
+                  }
                   minimumLength={countedLength(type, field, (name) =>
                     valueOf(targets[0] as Target, name),
                   )}
