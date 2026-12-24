@@ -117,7 +117,7 @@ test("legs follow diagonal travel independently of mouse aim and camera rotation
       attached.push(item.socket);
       expect(modelAttachmentOf(target, id)).toEqual(modelSocketOf(target, body, item.socket));
     });
-    expect(attached.sort()).toEqual(["grip", "magazine"]);
+    expect(attached.sort()).toEqual(["grip", "magazine", "pack"]);
     const generation = out.generation;
     key("Digit2");
     game.frame(8);

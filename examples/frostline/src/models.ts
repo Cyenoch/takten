@@ -1,3 +1,4 @@
+import type { ModelControl3D, ModelControls } from "@takten/animation";
 import { Assets, type AssetPath } from "@takten/assets";
 import type { App } from "@takten/core";
 import { defineComponent, enumField, f64, type EntityId } from "@takten/ecs";
@@ -6,8 +7,61 @@ import { detCos, detSin, type Pose3D } from "@takten/math";
 import type { SceneContext } from "@takten/scene/runtime";
 import { addTransform3D, ChildOf } from "@takten/transform";
 
-export const OperatorAim = defineComponent("OperatorAim", { yaw: f64(), pitch: f64() });
+export const OperatorAim = defineComponent("OperatorAim", {
+  yaw: f64(),
+  pitch: f64(),
+  weight: f64(1),
+  plant: f64(),
+  left: f64(),
+  right: f64(),
+});
 
+export const operatorControls: ModelControls = (world, actor) => {
+  if (!world.has(actor, OperatorAim) || !world.getField(actor, Model3D, "visible")) return [];
+  const { yaw, pitch, weight, plant, left, right } = world.get(actor, OperatorAim);
+  const controls: ModelControl3D[] = [];
+  // Rotation crossfades shorten the hip-to-ankle chord. Solve the actual
+  // two-bone chains against the floor before levelling each sole.
+  if (plant)
+    for (const side of ["L", "R"]) {
+      const x = side === "L" ? -0.12 : 0.12;
+      const z = side === "L" ? left : right;
+      controls.push(
+        {
+          kind: "reach",
+          start: "thigh." + side,
+          middle: "calf." + side,
+          end: "boot." + side,
+          target: { x, y: 0.105, z },
+          pole: { x: 0, y: 0, z: -1 },
+          weight: plant,
+        },
+        {
+          kind: "aim",
+          node: "boot." + side,
+          forward: { x: 0, y: 0, z: -1 },
+          up: { x: 0, y: 1, z: 0 },
+          target: { x, y: 0.105, z: z - 100 },
+          weight: plant,
+        },
+      );
+    }
+  const distance = 100;
+  if (weight)
+    controls.push({
+      kind: "aim",
+      node: "waist",
+      weight,
+      forward: { x: 0, y: 0, z: -1 },
+      up: { x: 0, y: 1, z: 0 },
+      target: {
+        x: -detSin(yaw) * detCos(pitch) * distance,
+        y: 0.89 + detSin(pitch) * distance,
+        z: -detCos(yaw) * detCos(pitch) * distance,
+      },
+    });
+  return controls;
+};
 /** The shadow and cutaway policy travels with the authored display part. */
 export const Cover3D = defineComponent("Cover3D", {
   kind: enumField(

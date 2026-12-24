@@ -1,0 +1,35 @@
+{
+  "parameters": {
+    "contact": 0,
+    "release": 0,
+    "blend": 0
+  },
+  "start": "land",
+  "states": {
+    "land": {
+      "blend": {
+        "x": "blend",
+        "points": {
+          "contact": {
+            "x": 0,
+            "clip": {
+              "library": "ranger.voxel",
+              "take": "Touchdown",
+              "loop": "hold"
+            },
+            "at": "contact"
+          },
+          "recover": {
+            "x": 1,
+            "clip": {
+              "library": "ranger.voxel",
+              "take": "Recovery",
+              "loop": "hold"
+            },
+            "at": "release"
+          }
+        }
+      }
+    }
+  }
+}

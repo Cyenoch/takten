@@ -1,0 +1,33 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "headshot",
+      "source": {
+        "billboard": "flare.png"
+      },
+      "start": 0,
+      "duration": 0.24,
+      "keys": {
+        "y": {
+          "0": 0.06,
+          "0.24": 0.45
+        },
+        "tint": {
+          "0": "#ffcf30"
+        },
+        "scale": {
+          "0": 1.054,
+          "0.077": 1.7,
+          "0.24": 0.51
+        },
+        "opacity": {
+          "0": 1,
+          "0.077": 1,
+          "0.24": 0
+        }
+      }
+    }
+  ]
+}

@@ -23,7 +23,8 @@ import { addTransform3D, transformPlugin } from "@takten/transform";
 import { Effect } from "effect";
 import { Action, Aim, Intent, Motion, buttons } from "./control";
 import { coverPose, type VaultLink } from "./vault";
-import { Life } from "./match";
+import { Life, Member } from "./match";
+import { onTouchdown } from "./contact";
 import { flightCourse, type FlightProfile } from "./skydive";
 import {
   driveOperator,
@@ -35,6 +36,9 @@ import {
 } from "./locomotion";
 
 let Weapon: typeof import("./items").Weapon;
+let snow: import("@project/tables").SurfacesRow;
+let ice: typeof snow;
+let hard: typeof snow;
 let profile: MotionProfile;
 let flight: FlightProfile;
 beforeAll(async () => {
@@ -43,6 +47,9 @@ beforeAll(async () => {
     const tables = game.app.get(Tables);
     const refs = await import("@project/tables");
     Weapon = (await import("./items")).Weapon;
+    snow = tables.get(refs.surfaces, "snow");
+    ice = tables.get(refs.surfaces, "ice");
+    hard = tables.get(refs.surfaces, "hard");
     profile = tables.get(refs.motion, "operator");
     flight = tables.get(refs.flight, "skydive");
   } finally {
@@ -75,7 +82,7 @@ function course(run: (app: App, id: EntityId) => void, pose: QueryPose3D = origi
           .use({
             name: "operators",
             build(b) {
-              b.component(Motion, Action, Intent, Aim, Life, Weapon);
+              b.component(Member, Motion, Action, Intent, Aim, Life, Weapon);
             },
           }),
       );
@@ -96,6 +103,7 @@ function course(run: (app: App, id: EntityId) => void, pose: QueryPose3D = origi
       world.add(id, Action);
       world.add(id, Aim);
       world.add(id, Life);
+      world.add(id, Member, { actor: 1 });
       world.add(id, Weapon, { loaded: 30 });
       run(app, id);
     }),
@@ -143,6 +151,8 @@ test("a dive builds speed, leveling extends glide, and a restored flare lands on
         expect(height).toBeGreaterThanOrEqual(23.99);
         expect(height).toBeLessThan(24.65);
         const checkpoint = world.snapshot();
+        const landings: number[] = [];
+        const detach = onTouchdown(app, (e) => landings.push(e.y));
         function land() {
           const replay = runner(app, id);
           let current = replay.fly(pitch);
@@ -154,8 +164,14 @@ test("a dive builds speed, leveling extends glide, and a restored flare lands on
           return { current, hash: world.stateHash(), tick: world.tick };
         }
         const landing = land();
+        app.frame(0);
+        expect(landings).toHaveLength(1);
+        expect(landings[0]).toBeCloseTo(0.016, 2);
         world.restore(checkpoint);
         expect(land()).toEqual(landing);
+        app.frame(0);
+        expect(landings).toHaveLength(1);
+        detach();
         return landing.current.center.x;
       }
       const dive = descend(false);
@@ -189,7 +205,7 @@ function walk(app: App, id: EntityId, armed = true) {
     controlled: true,
     canFire: true,
     gun: armed ? gun : undefined,
-    friction: 4,
+    surface: snow,
   };
   function advance(levels: number, link?: VaultLink) {
     input.levels = levels;
@@ -626,6 +642,21 @@ test("a ski slope sustains a bounded slide, and crouch edges cannot buy a second
     },
     { x: 0, y: 42, z: 0 },
   ));
+
+test("the slide surface follows the same table row as achieved friction", () =>
+  course((app, id) => {
+    app.step();
+    const { advance, frame, operator } = walk(app, id);
+    for (let i = 0; i < 6; i++) advance(sprint);
+    advance(sprint | crouch);
+    for (const surface of [ice, hard, snow]) {
+      const speed = operator.motion.tangentSpeed;
+      frame.surface = surface;
+      advance(sprint | crouch);
+      expect(operator.motion.surface).toBe(surface.id);
+      expect(operator.motion.tangentSpeed).toBeCloseTo(speed - surface.friction / 60, 2);
+    }
+  }));
 
 test("boost requires achieved speed, a fresh press and sixty steps even across repeated sprint starts", () =>
   course((app, id) => {

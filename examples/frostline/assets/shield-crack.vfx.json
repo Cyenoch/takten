@@ -1,0 +1,33 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "shield-crack",
+      "source": {
+        "billboard": "fx/fracture.png"
+      },
+      "start": 0,
+      "duration": 0.3,
+      "keys": {
+        "y": {
+          "0": 0,
+          "0.3": 0.16
+        },
+        "tint": {
+          "0": "#51eaff"
+        },
+        "scale": {
+          "0": 1.333,
+          "0.096": 2.15,
+          "0.3": 0.6449999999999999
+        },
+        "opacity": {
+          "0": 1,
+          "0.096": 1,
+          "0.3": 0
+        }
+      }
+    }
+  ]
+}

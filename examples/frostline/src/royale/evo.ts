@@ -13,6 +13,7 @@ import {
 } from "./inventory";
 import { Inventory, Shield } from "./items";
 import { Life, Member } from "./match";
+import { Damage } from "./events";
 
 export function spawnProtection({ world, tables }: KitContext, actor: EntityId) {
   const kit = world.get(actor, Inventory);
@@ -41,6 +42,11 @@ export function hitDamage(
 
 export interface DamageSource {
   owner: EntityId;
+  match: number;
+  generation: number;
+  sequence: number;
+  zone?: (typeof hitZones)[number];
+  pellet?: number;
   actor: number;
   squad: EntityId;
   life: number;
@@ -54,7 +60,41 @@ export function damage(
   source: DamageSource,
   amount: number,
 ) {
-  const result = { health: 0, shield: 0, knockdown: 0, levels: [] as (typeof evo.ids)[number][] };
+  const result = applyLoss({ world, tables }, victim, source, amount);
+  if (result.health || result.shield || result.knockdown) {
+    const { match, actor, life, generation, sequence, cause, zone = "none", pellet = 0 } = source;
+    world.events.emit(Damage, (event) =>
+      Object.assign(event, result, {
+        match,
+        actor,
+        life,
+        generation,
+        sequence,
+        cause,
+        zone,
+        pellet,
+        step: world.tick + 1,
+        victim: world.getField(victim, Member, "actor"),
+        victimLife: world.getField(victim, Life, "life"),
+      }),
+    );
+  }
+  return result;
+}
+
+function applyLoss(
+  { world, tables }: KitContext,
+  victim: EntityId,
+  source: DamageSource,
+  amount: number,
+) {
+  const result = {
+    health: 0,
+    shield: 0,
+    shieldBroken: false,
+    knockdown: 0,
+    levels: [] as (typeof evo.ids)[number][],
+  };
   const life = world.get(victim, Life);
   if ((life.phase !== "alive" && life.phase !== "downed") || amount <= 0) return result;
   const member = world.get(victim, Member);
@@ -74,6 +114,7 @@ export function damage(
     const blocked = Math.min(amount, charge);
     world.setField(shield, Shield, "charge", charge - blocked);
     result[downed ? "knockdown" : "shield"] = blocked;
+    result.shieldBroken = !downed && blocked > 0 && blocked === charge;
     amount -= blocked;
   }
   result.health = Math.min(amount, life[pool]);

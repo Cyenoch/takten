@@ -20544,8 +20544,472 @@
         }
       ]
     },
-    "Slide": {
-      "name": "Slide",
+    "Glide": {
+      "name": "Glide",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.84, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.84, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.89, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.89, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.544639, 0.0, 0.0, 0.8386706]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.544639, 0.0, 0.0, 0.8386706]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.544639, 0.0, 0.0, 0.8386706]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.544639, 0.0, 0.0, 0.8386706]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0697565, 0.0, 0.0, 0.9975641]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0697565, 0.0, 0.0, 0.9975641]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.2164396, 0.0, 0.0, 0.976296]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.2164396, 0.0, 0.0, 0.976296]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.190809, 0.0, 0.0, 0.9816272]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.190809, 0.0, 0.0, 0.9816272]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0261769, 0.0, 0.0, 0.9996573]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0261769, 0.0, 0.0, 0.9996573]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.1305262, 0.0, 0.0, 0.9914449]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.1305262, 0.0, 0.0, 0.9914449]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.2334454, 0.0, 0.0, 0.9723699]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.2334454, 0.0, 0.0, 0.9723699]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0034223, -0.0434849, 0.0783844, 0.9959685]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0034223, -0.0434849, 0.0783844, 0.9959685]
+            }
+          ]
+        },
+        {
+          "target": "elbow.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0034223, 0.0434849, -0.0783844, 0.9959685]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0034223, 0.0434849, -0.0783844, 0.9959685]
+            }
+          ]
+        },
+        {
+          "target": "elbow.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "head",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.3420201, 0.0, 0.0, 0.9396926]
+            },
+            {
+              "time": 0.4,
+              "value": [0.3420201, 0.0, 0.0, 0.9396926]
+            }
+          ]
+        }
+      ]
+    },
+    "Dive": {
+      "name": "Dive",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.84, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.84, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.89, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.89, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.8746197, 0.0, 0.0, 0.4848096]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.8746197, 0.0, 0.0, 0.4848096]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.8746197, 0.0, 0.0, 0.4848096]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.8746197, 0.0, 0.0, 0.4848096]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0697565, 0.0, 0.0, 0.9975641]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0697565, 0.0, 0.0, 0.9975641]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.2164396, 0.0, 0.0, 0.976296]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.2164396, 0.0, 0.0, 0.976296]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.190809, 0.0, 0.0, 0.9816272]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.190809, 0.0, 0.0, 0.9816272]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0261769, 0.0, 0.0, 0.9996573]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0261769, 0.0, 0.0, 0.9996573]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.1305262, 0.0, 0.0, 0.9914449]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.1305262, 0.0, 0.0, 0.9914449]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.2334454, 0.0, 0.0, 0.9723699]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.2334454, 0.0, 0.0, 0.9723699]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0851386, 0.1707615, 0.4379999, 0.8784919]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0851386, 0.1707615, 0.4379999, 0.8784919]
+            }
+          ]
+        },
+        {
+          "target": "elbow.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0851386, -0.1707615, -0.4379999, 0.8784919]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0851386, -0.1707615, -0.4379999, 0.8784919]
+            }
+          ]
+        },
+        {
+          "target": "elbow.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "head",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.2079117, 0.0, 0.0, 0.9781476]
+            },
+            {
+              "time": 0.4,
+              "value": [0.2079117, 0.0, 0.0, 0.9781476]
+            }
+          ]
+        }
+      ]
+    },
+    "BankLeft": {
+      "name": "BankLeft",
       "scene": "Model",
       "duration": 0.4,
       "tracks": [
@@ -20554,109 +21018,88 @@
           "path": "rotation",
           "interpolation": "LINEAR",
           "keys": [
-            { "time": 0, "value": [0, -0.05996390277322682, 0, 0.9982005461650494] },
-            { "time": 0.4, "value": [0, -0.05996390277322682, 0, 0.9982005461650494] }
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.25038, 0.9681476]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.25038, 0.9681476]
+            }
           ]
         },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.2840153, 0.9588197]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.2840153, 0.9588197]
+            }
+          ]
+        }
+      ]
+    },
+    "BankRight": {
+      "name": "BankRight",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, -0.25038, 0.9681476]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, -0.25038, 0.9681476]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, -0.2840153, 0.9588197]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, -0.2840153, 0.9588197]
+            }
+          ]
+        }
+      ]
+    },
+    "Brake": {
+      "name": "Brake",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
         {
           "target": "hips",
           "path": "translation",
           "interpolation": "LINEAR",
           "keys": [
-            { "time": 0, "value": [0, 0.58, 0] },
-            { "time": 0.4, "value": [0, 0.58, 0] }
-          ]
-        },
-        {
-          "target": "thigh.L",
-          "path": "rotation",
-          "interpolation": "LINEAR",
-          "keys": [
             {
               "time": 0,
-              "value": [
-                0.571035255946342, 0.04578059646816422, -0.06550199494671746, 0.8170265369688521
-              ]
+              "value": [0, 0.84, 0]
             },
             {
               "time": 0.4,
-              "value": [
-                0.571035255946342, 0.04578059646816422, -0.06550199494671746, 0.8170265369688521
-              ]
+              "value": [0, 0.84, 0]
             }
-          ]
-        },
-        {
-          "target": "thigh.L",
-          "path": "translation",
-          "interpolation": "LINEAR",
-          "keys": [
-            { "time": 0, "value": [-0.12, -0.0313, 0] },
-            { "time": 0.4, "value": [-0.12, -0.0313, 0] }
-          ]
-        },
-        {
-          "target": "calf.L",
-          "path": "rotation",
-          "interpolation": "LINEAR",
-          "keys": [
-            { "time": 0, "value": [-0.3428978050148581, 0, 0, 0.9393727137382649] },
-            { "time": 0.4, "value": [-0.3428978050148581, 0, 0, 0.9393727137382649] }
-          ]
-        },
-        {
-          "target": "boot.L",
-          "path": "rotation",
-          "interpolation": "LINEAR",
-          "keys": [
-            { "time": 0, "value": [-0.2570805913882682, 0, 0, 0.9663899676276955] },
-            { "time": 0.4, "value": [-0.2570805913882682, 0, 0, 0.9663899676276955] }
-          ]
-        },
-        {
-          "target": "thigh.R",
-          "path": "rotation",
-          "interpolation": "LINEAR",
-          "keys": [
-            {
-              "time": 0,
-              "value": [
-                0.585583993714192, -0.06467529930575885, 0.08870389904782973, 0.8031438913788487
-              ]
-            },
-            {
-              "time": 0.4,
-              "value": [
-                0.585583993714192, -0.06467529930575885, 0.08870389904782973, 0.8031438913788487
-              ]
-            }
-          ]
-        },
-        {
-          "target": "thigh.R",
-          "path": "translation",
-          "interpolation": "LINEAR",
-          "keys": [
-            { "time": 0, "value": [0.12, 0.0118, 0] },
-            { "time": 0.4, "value": [0.12, 0.0118, 0] }
-          ]
-        },
-        {
-          "target": "calf.R",
-          "path": "rotation",
-          "interpolation": "LINEAR",
-          "keys": [
-            { "time": 0, "value": [-0.5891447893590761, 0, 0, 0.8080274854056946] },
-            { "time": 0.4, "value": [-0.5891447893590761, 0, 0, 0.8080274854056946] }
-          ]
-        },
-        {
-          "target": "boot.R",
-          "path": "rotation",
-          "interpolation": "LINEAR",
-          "keys": [
-            { "time": 0, "value": [0, 0, -0.10977829978713438, 0.9939560980726694] },
-            { "time": 0.4, "value": [0, 0, -0.10977829978713438, 0.9939560980726694] }
           ]
         },
         {
@@ -20664,8 +21107,1976 @@
           "path": "translation",
           "interpolation": "LINEAR",
           "keys": [
-            { "time": 0, "value": [0, 0.63, 0] },
-            { "time": 0.4, "value": [0, 0.63, 0] }
+            {
+              "time": 0,
+              "value": [0, 0.89, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.89, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0697565, 0.0, 0.0, 0.9975641]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0697565, 0.0, 0.0, 0.9975641]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.2249511, 0.0, 0.0, 0.9743701]
+            },
+            {
+              "time": 0.4,
+              "value": [0.2249511, 0.0, 0.0, 0.9743701]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.4067366, 0.0, 0.0, 0.9135455]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.4067366, 0.0, 0.0, 0.9135455]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.190809, 0.0, 0.0, 0.9816272]
+            },
+            {
+              "time": 0.4,
+              "value": [0.190809, 0.0, 0.0, 0.9816272]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1650476, 0.0, 0.0, 0.9862856]
+            },
+            {
+              "time": 0.4,
+              "value": [0.1650476, 0.0, 0.0, 0.9862856]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.3255682, 0.0, 0.0, 0.9455186]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.3255682, 0.0, 0.0, 0.9455186]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1650476, 0.0, 0.0, 0.9862856]
+            },
+            {
+              "time": 0.4,
+              "value": [0.1650476, 0.0, 0.0, 0.9862856]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.057965, -0.163688, 0.3287356, 0.9283206]
+            },
+            {
+              "time": 0.4,
+              "value": [0.057965, -0.163688, 0.3287356, 0.9283206]
+            }
+          ]
+        },
+        {
+          "target": "elbow.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.057965, 0.163688, -0.3287356, 0.9283206]
+            },
+            {
+              "time": 0.4,
+              "value": [0.057965, 0.163688, -0.3287356, 0.9283206]
+            }
+          ]
+        },
+        {
+          "target": "elbow.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "head",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.1045285, 0.0, 0.0, 0.9945219]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.1045285, 0.0, 0.0, 0.9945219]
+            }
+          ]
+        }
+      ]
+    },
+    "Crouch": {
+      "name": "Crouch",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.3515231, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.3515231, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.4015231, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.4015231, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.6427876, 0.0, 0.0, 0.7660444]
+            },
+            {
+              "time": 0.4,
+              "value": [0.6427876, 0.0, 0.0, 0.7660444]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.5150381, 0.0, 0.0, 0.8571673]
+            },
+            {
+              "time": 0.4,
+              "value": [0.5150381, 0.0, 0.0, 0.8571673]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.5150381, 0.0, 0.0, 0.8571673]
+            },
+            {
+              "time": 0.4,
+              "value": [0.5150381, 0.0, 0.0, 0.8571673]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.6427876, 0.0, 0.0, 0.7660444]
+            },
+            {
+              "time": 0.4,
+              "value": [0.6427876, 0.0, 0.0, 0.7660444]
+            }
+          ]
+        }
+      ]
+    },
+    "CrouchWalk": {
+      "name": "CrouchWalk",
+      "scene": "Model",
+      "duration": 0.6666667,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0, 0.3416381, 0]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0, 0.3479942, 0]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0, 0.3544091, 0]
+            },
+            {
+              "time": 0.25,
+              "value": [0, 0.3479942, 0]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0, 0.3416381, 0]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0, 0.3479942, 0]
+            },
+            {
+              "time": 0.5,
+              "value": [0, 0.3544091, 0]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0, 0.3479942, 0]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0, 0.3416381, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0, 0.3916381, 0]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0, 0.3979942, 0]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0, 0.4044091, 0]
+            },
+            {
+              "time": 0.25,
+              "value": [0, 0.3979942, 0]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0, 0.3916381, 0]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0, 0.3979942, 0]
+            },
+            {
+              "time": 0.5,
+              "value": [0, 0.4044091, 0]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0, 0.3979942, 0]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0, 0.3916381, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.25,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.5,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.25,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.5,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.7071068, 0.0, 0.0, 0.7071068]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.25,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.5,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.7071068, 0.0, 0.0, 0.7071068]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.0833333,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.1666667,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.25,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.3333333,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.4166667,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.5,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.5833333,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.6666667,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.25,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.7071068, 0.0, 0.0, 0.7071068]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.5,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.25,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.7071068, 0.0, 0.0, 0.7071068]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.5,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.0833333,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.1666667,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.25,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.3333333,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.4166667,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.5,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.5833333,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            },
+            {
+              "time": 0.6666667,
+              "value": [-0.9455186, 0.0, 0.0, 0.3255682]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.7071068, 0.0, 0.0, 0.7071068]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.25,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.4814858, 0.0, 0.0, 0.8764539]
+            },
+            {
+              "time": 0.5,
+              "value": [0.580703, 0.0, 0.0, 0.8141155]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.671947, 0.0, 0.0, 0.7405992]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.7071068, 0.0, 0.0, 0.7071068]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [-0.12, -0.015, 0]
+            },
+            {
+              "time": 0.0833333,
+              "value": [-0.12, -0.015, 0]
+            },
+            {
+              "time": 0.1666667,
+              "value": [-0.12, -0.015, 0]
+            },
+            {
+              "time": 0.25,
+              "value": [-0.12, -0.015, 0]
+            },
+            {
+              "time": 0.3333333,
+              "value": [-0.12, -0.015, 0]
+            },
+            {
+              "time": 0.4166667,
+              "value": [-0.12, 0.0168198, 0]
+            },
+            {
+              "time": 0.5,
+              "value": [-0.12, 0.03, 0]
+            },
+            {
+              "time": 0.5833333,
+              "value": [-0.12, 0.0168198, 0]
+            },
+            {
+              "time": 0.6666667,
+              "value": [-0.12, -0.015, 0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0.0,
+              "value": [0.12, -0.015, 0]
+            },
+            {
+              "time": 0.0833333,
+              "value": [0.12, 0.0168198, 0]
+            },
+            {
+              "time": 0.1666667,
+              "value": [0.12, 0.03, 0]
+            },
+            {
+              "time": 0.25,
+              "value": [0.12, 0.0168198, 0]
+            },
+            {
+              "time": 0.3333333,
+              "value": [0.12, -0.015, 0]
+            },
+            {
+              "time": 0.4166667,
+              "value": [0.12, -0.015, 0]
+            },
+            {
+              "time": 0.5,
+              "value": [0.12, -0.015, 0]
+            },
+            {
+              "time": 0.5833333,
+              "value": [0.12, -0.015, 0]
+            },
+            {
+              "time": 0.6666667,
+              "value": [0.12, -0.015, 0]
+            }
+          ]
+        }
+      ]
+    },
+    "Slide": {
+      "name": "Slide",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.326, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.326, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.376, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.376, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.66262, 0.0, 0.0, 0.7489557]
+            },
+            {
+              "time": 0.4,
+              "value": [0.66262, 0.0, 0.0, 0.7489557]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.2840153, 0.0, 0.0, 0.9588197]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.2840153, 0.0, 0.0, 0.9588197]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.4226183, 0.0, 0.0, 0.9063078]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.4226183, 0.0, 0.0, 0.9063078]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.7372773, 0.0, 0.0, 0.6755902]
+            },
+            {
+              "time": 0.4,
+              "value": [0.7372773, 0.0, 0.0, 0.6755902]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.9170601, 0.0, 0.0, 0.3987491]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.9170601, 0.0, 0.0, 0.3987491]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.3255682, 0.0, 0.0, 0.9455186]
+            },
+            {
+              "time": 0.4,
+              "value": [0.3255682, 0.0, 0.0, 0.9455186]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.12, 0.0542765, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.12, 0.0542765, 0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.12, 0.0313078, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.12, 0.0313078, 0]
+            }
+          ]
+        }
+      ]
+    },
+    "Jump": {
+      "name": "Jump",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.84, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.84, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.89, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.89, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            },
+            {
+              "time": 0.4,
+              "value": [0.4383711, 0.0, 0.0, 0.898794]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.6225146, 0.0, 0.0, 0.7826082]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.6225146, 0.0, 0.0, 0.7826082]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0261769, 0.0, 0.0, 0.9996573]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0261769, 0.0, 0.0, 0.9996573]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0087265, 0.0, 0.0, 0.9999619]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0087265, 0.0, 0.0, 0.9999619]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.3665012, 0.0, 0.0, 0.9304176]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.3665012, 0.0, 0.0, 0.9304176]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.2079117, 0.0, 0.0, 0.9781476]
+            },
+            {
+              "time": 0.4,
+              "value": [0.2079117, 0.0, 0.0, 0.9781476]
+            }
+          ]
+        }
+      ]
+    },
+    "TuckedVault": {
+      "name": "TuckedVault",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.84, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.84, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.89, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.89, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.1182493, 0.2401186, 0.0294829, 0.9630633]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.1182493, 0.2401186, 0.0294829, 0.9630633]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.7716246, 0.0, 0.0, 0.6360782]
+            },
+            {
+              "time": 0.4,
+              "value": [0.7716246, 0.0, 0.0, 0.6360782]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.9135455, 0.0, 0.0, 0.4067366]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.9135455, 0.0, 0.0, 0.4067366]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1564345, 0.0, 0.0, 0.9876883]
+            },
+            {
+              "time": 0.4,
+              "value": [0.1564345, 0.0, 0.0, 0.9876883]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.6156615, 0.0, 0.0, 0.7880108]
+            },
+            {
+              "time": 0.4,
+              "value": [0.6156615, 0.0, 0.0, 0.7880108]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.8616292, 0.0, 0.0, 0.5075384]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.8616292, 0.0, 0.0, 0.5075384]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1305262, 0.0, 0.0, 0.9914449]
+            },
+            {
+              "time": 0.4,
+              "value": [0.1305262, 0.0, 0.0, 0.9914449]
+            }
+          ]
+        }
+      ]
+    },
+    "Knock": {
+      "name": "Knock",
+      "scene": "Model",
+      "duration": 0.4,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.41, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.41, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.46, 0]
+            },
+            {
+              "time": 0.4,
+              "value": [0, 0.46, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.4,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.5299193, 0.0, 0.0, 0.8480481]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.5299193, 0.0, 0.0, 0.8480481]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.4539905, 0.0, 0.0, 0.8910065]
+            },
+            {
+              "time": 0.4,
+              "value": [0.4539905, 0.0, 0.0, 0.8910065]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.9135455, 0.0, 0.0, 0.4067366]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.9135455, 0.0, 0.0, 0.4067366]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.6293204, 0.0, 0.0, 0.777146]
+            },
+            {
+              "time": 0.4,
+              "value": [0.6293204, 0.0, 0.0, 0.777146]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.4539905, 0.0, 0.0, 0.8910065]
+            },
+            {
+              "time": 0.4,
+              "value": [0.4539905, 0.0, 0.0, 0.8910065]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.9135455, 0.0, 0.0, 0.4067366]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.9135455, 0.0, 0.0, 0.4067366]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.6293204, 0.0, 0.0, 0.777146]
+            },
+            {
+              "time": 0.4,
+              "value": [0.6293204, 0.0, 0.0, 0.777146]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1333371, -0.2507707, 0.4501386, 0.8465876]
+            },
+            {
+              "time": 0.4,
+              "value": [0.1333371, -0.2507707, 0.4501386, 0.8465876]
+            }
+          ]
+        },
+        {
+          "target": "elbow.left",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, -0.2063619, -0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "shoulder.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1333371, 0.2507707, -0.4501386, 0.8465876]
+            },
+            {
+              "time": 0.4,
+              "value": [0.1333371, 0.2507707, -0.4501386, 0.8465876]
+            }
+          ]
+        },
+        {
+          "target": "elbow.right",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            },
+            {
+              "time": 0.4,
+              "value": [-0.0253381, 0.2063619, 0.1192062, 0.9708566]
+            }
+          ]
+        },
+        {
+          "target": "head",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.4067366, 0.0, 0.0, 0.9135455]
+            },
+            {
+              "time": 0.4,
+              "value": [0.4067366, 0.0, 0.0, 0.9135455]
+            }
+          ]
+        }
+      ]
+    },
+    "Touchdown": {
+      "name": "Touchdown",
+      "scene": "Model",
+      "duration": 0.05,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.84, 0]
+            },
+            {
+              "time": 0.05,
+              "value": [0, 0.7965787, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.89, 0]
+            },
+            {
+              "time": 0.05,
+              "value": [0, 0.8465787, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [-0.0558215, 0.0, 0.0, 0.9984408]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [-0.3420201, 0.0, 0.0, 0.9396926]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [-0.3420201, 0.0, 0.0, 0.9396926]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.05,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            }
+          ]
+        }
+      ]
+    },
+    "Recovery": {
+      "name": "Recovery",
+      "scene": "Model",
+      "duration": 0.15,
+      "tracks": [
+        {
+          "target": "hips",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.7965787, 0]
+            },
+            {
+              "time": 0.075,
+              "value": [0, 0.8290616, 0]
+            },
+            {
+              "time": 0.15,
+              "value": [0, 0.84, 0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "translation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0, 0.8465787, 0]
+            },
+            {
+              "time": 0.075,
+              "value": [0, 0.8790616, 0]
+            },
+            {
+              "time": 0.15,
+              "value": [0, 0.89, 0]
+            }
+          ]
+        },
+        {
+          "target": "hips",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.075,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "waist",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.0558215, 0.0, 0.0, 0.9984408]
+            },
+            {
+              "time": 0.075,
+              "value": [-0.0279216, 0.0, 0.0, 0.9996101]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            },
+            {
+              "time": 0.075,
+              "value": [0.0871557, 0.0, 0.0, 0.9961947]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "calf.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.3420201, 0.0, 0.0, 0.9396926]
+            },
+            {
+              "time": 0.075,
+              "value": [-0.1736482, 0.0, 0.0, 0.9848078]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "boot.L",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            },
+            {
+              "time": 0.075,
+              "value": [0.0871557, 0.0, 0.0, 0.9961947]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "thigh.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            },
+            {
+              "time": 0.075,
+              "value": [0.0871557, 0.0, 0.0, 0.9961947]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "calf.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [-0.3420201, 0.0, 0.0, 0.9396926]
+            },
+            {
+              "time": 0.075,
+              "value": [-0.1736482, 0.0, 0.0, 0.9848078]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
+          ]
+        },
+        {
+          "target": "boot.R",
+          "path": "rotation",
+          "interpolation": "LINEAR",
+          "keys": [
+            {
+              "time": 0,
+              "value": [0.1736482, 0.0, 0.0, 0.9848078]
+            },
+            {
+              "time": 0.075,
+              "value": [0.0871557, 0.0, 0.0, 0.9961947]
+            },
+            {
+              "time": 0.15,
+              "value": [0.0, 0.0, 0.0, 1.0]
+            }
           ]
         }
       ]
@@ -21657,6 +24068,16 @@
     }
   },
   "sockets": {
+    "pack": { "target": "chest", "translation": [0, 0.12, 0.235] },
+    "jet.L": { "target": "chest", "translation": [-0.16, 0.12, 0.375] },
+    "jet.R": { "target": "chest", "translation": [0.16, 0.12, 0.375] },
+    "drift": { "target": "rightHand", "translation": [0.675, -0.063, -0.159] },
+    "flurry": { "target": "rightHand", "translation": [0.605, -0.063, -0.159] },
+    "kite": { "target": "rightHand", "translation": [1.175, -0.063, -0.159] },
+    "rime": { "target": "rightHand", "translation": [0.765, -0.063, -0.159] },
+    "summit-bolt": { "target": "rightHand", "translation": [1.485, -0.063, -0.159] },
+    "traverse": { "target": "rightHand", "translation": [1.295, -0.063, -0.159] },
+
     "breacher": { "target": "rightHand", "translation": [0.895, -0.063, -0.159] },
     "carbine": { "target": "rightHand", "translation": [1.075, -0.063, -0.159] },
     "eject": { "target": "rightHand", "translation": [0.25, -0.003, -0.174] },

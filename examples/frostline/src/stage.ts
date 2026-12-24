@@ -16,7 +16,7 @@ import { fieldMask, foregroundLayer } from "./layers";
 import { hud } from "./hud";
 import { operators } from "./operators";
 import { outpost } from "./outpost";
-import { spotted } from "./sight";
+import { spotted, type CanSee } from "./sight";
 import {
   Collected,
   Detonated,
@@ -29,6 +29,9 @@ import {
   viewHeight,
   visualPrefs,
 } from "./state";
+import { combatEffects } from "./royale/feedback";
+import { movementEffects } from "./royale/trails";
+import { Member } from "./royale/match";
 import { createEffects } from "./vfx";
 import { weather } from "./weather";
 import { snowTracks } from "./tracks";
@@ -121,6 +124,11 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
   const reveal = cutaway(app, view, landscape.foreground);
   const tracks = snowTracks(app, view);
   const team = operators(app, view, portrait);
+  const movement = app.components.has(Member.name)
+    ? movementEffects(app, context, team, view)
+    : undefined;
+  const combat = movement ? combatEffects(app, context, team, movement.batches) : undefined;
+  let visible: CanSee = () => false;
   const flying = flight(app, view);
   const live = app.get(LiveInput);
   const fire = effects(app, view, player, team);
@@ -281,10 +289,13 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
           z: sunRightZ * u + sunUpZ * v + sunFwdZ * w,
         });
         world.setField(camera, CameraRig3D, "yaw", -round.heading);
+        const { aimX, aimZ, dash } = hero;
+        const facing = { aimX, aimZ, dash };
         const canSee = (tx: number, tz: number, targetHeight?: number) =>
           Math.abs(c * (tx - x) + s * (tz - z)) < width / 2 + 2 &&
           Math.abs(c * (tz - z) - s * (tx - x)) < height * 0.62 + 2 &&
-          spotted(physics, x, z, hero, tx, tz, targetHeight);
+          spotted(physics, x, z, facing, tx, tz, targetHeight);
+        visible = canSee;
         landscape.draw(x, z, width, height, round.elapsed / 60, c, s, canSee);
         reveal(
           eyeX,
@@ -301,6 +312,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
         );
         tracks(round.elapsed, x, z, canSee);
         team.draw(round, canSee, frame, panel() === "bag");
+        combat?.(canSee);
         flying(frame.alpha, reduced(), frame.dt);
         for (const shot of shots) {
           if (shot.pellet === 0) team.recoil(shot.owner);
@@ -325,6 +337,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
       return;
     }
     team.trail(frame.dt);
+    movement?.draw(frame, visible, reduced());
     fire.draw(frame.dt, shots, reduced());
     shots.length = 0;
   }

@@ -1,4 +1,4 @@
-import type { motion, WeaponsRow } from "@project/tables";
+import type { motion, SurfacesRow, WeaponsRow } from "@project/tables";
 import { NULL_ENTITY, type Cursor, type EntityId, type World } from "@takten/ecs";
 import { button, defineActions, vector, virtualButton, type InputReader } from "@takten/input";
 import { angleDelta, approachVelocity, detAtan2, detCos, detHypot, detSin, v2 } from "@takten/math";
@@ -14,7 +14,8 @@ import { moveStick } from "../input";
 import { Action, Aim, Intent, Motion, bindings, buttons } from "./control";
 import type { Weapon } from "./items";
 import { predictVault, type VaultLink } from "./vault";
-import { Life } from "./match";
+import { Life, Member } from "./match";
+import { Touchdown } from "./contact";
 import { skydiveStep, type FlightProfile, type Steering } from "./skydive";
 
 export type MotionProfile = typeof motion extends MainTableRef<string, infer Row> ? Row : never;
@@ -80,7 +81,7 @@ export interface MovementFrame {
   canFire: boolean;
   input: Pick<Cursor<typeof Intent.schema>, "levels" | "moveX" | "moveZ" | "request">;
   gun?: HeldGun;
-  friction: number;
+  surface: SurfacesRow;
 }
 
 function trigger(
@@ -134,7 +135,7 @@ function slideVelocity(
   boost: boolean,
 ) {
   const { x, z } = state.achievedVelocity;
-  const { input, friction } = frame;
+  const { input, surface } = frame;
   let heading = detAtan2(z, x);
   if (input.moveX || input.moveZ) {
     const limit = ((profile.turn * Math.PI) / 180) * dt;
@@ -145,7 +146,7 @@ function slideVelocity(
   const normal = state.supportNormal;
   const grade = -(normal.x * dx + normal.z * dz) / normal.y;
   const planar = 1 / Math.sqrt(1 + grade * grade);
-  const acceleration = profile.gravity * grade * planar - friction;
+  const acceleration = profile.gravity * grade * planar - surface.friction;
   // Reserve the controller's 1 mm grounding tolerance for vertical snap on slopes.
   const limit = normal.y < 1 ? profile.cap - 0.001 / dt : profile.cap;
   const speed = Math.min(
@@ -175,6 +176,7 @@ export function groundStep(
     (previous === "touchdown" && step <= motion.landedAt)
   )
     throw new Error("Ground movement before handoff at step " + step);
+  motion.surface = frame.surface.id;
   const alive = life.phase === "alive";
   const active = frame.controlled && (alive || life.phase === "downed");
   action.suppressedLevels &= input.levels;
@@ -295,6 +297,8 @@ export function groundStep(
   else if (sliding && motion.tangentSpeed >= profile.slideExit) motion.phase = "sliding";
   else if (next.halfHeight < Math.fround(profile.standingHalfHeight)) motion.phase = "crouching";
   else motion.phase = sprinting ? "sprinting" : "walking";
+  if (motion.phase === "walking" || motion.phase === "sprinting" || motion.phase === "crouching")
+    motion.stride = (motion.stride + Math.min(motion.tangentSpeed, 6) / 162) % 1;
   if (motion.phase !== previous) motion.since = step;
   if (previous === "sprinting" && motion.phase !== "sprinting" && gun)
     action.weaponReadyAt = step + profile.raise;
@@ -334,6 +338,22 @@ export function driveOperator(
       control.flight,
     );
     if (!driveMotor3D(world, actor, generation, result.intent)) return;
+    if (motion.phase === "touchdown") {
+      const { center, halfHeight, supportNormal } = result.next;
+      world.events.emit(Touchdown, (event) =>
+        Object.assign(event, {
+          actor: world.getField(actor, Member, "actor"),
+          life: world.getField(actor, Life, "life"),
+          launch: motion.launchedAt,
+          x: center.x,
+          y: center.y - halfHeight - profile.radius,
+          z: center.z,
+          nx: supportNormal.x,
+          ny: supportNormal.y,
+          nz: supportNormal.z,
+        }),
+      );
+    }
     world.set(actor, Motion, motion);
     return { ...result, shot: undefined, weaponPhase: "holstered" as const, vault: undefined };
   }

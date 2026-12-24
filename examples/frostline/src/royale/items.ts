@@ -86,6 +86,8 @@ export const Ordnance = defineComponent(
   {
     item: enumField(["none", ...[...ordnance.ids].sort()]),
     actor: u32(),
+    match: u32(),
+    generation: u32(),
     squad: eid(),
     life: u32(),
     sequence: u32(),

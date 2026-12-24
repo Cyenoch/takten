@@ -4,6 +4,7 @@ import { affine3D, type Vec3 } from "@takten/math";
 import { createHitBuffer3D } from "@takten/physics3d";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { Action, Motion } from "./control";
+import { Detonation } from "./events";
 import { damage } from "./evo";
 import {
   beginAction,
@@ -17,7 +18,7 @@ import { Inventory, Ordnance } from "./items";
 import { Life, Member } from "./match";
 
 type Projectile = ComponentSnapshot<typeof Ordnance.schema>;
-type Scene = Pick<LootContext, "world" | "physics" | "tables" | "floorAt">;
+type Scene = Pick<LootContext, "world" | "physics" | "tables" | "floorAt"> & { match: number };
 const shell = { shape: "sphere", radius: 0.12 } as const;
 const flightLimit = 300;
 const cover = { layers: 1 };
@@ -71,6 +72,8 @@ export function ordnanceSystem(ctx: Scene) {
     const row = tables.get(ordnance, item);
     const state: Projectile = {
       actor: world.getField(actor, Member, "actor"),
+      generation: action.generation,
+      match: ctx.match,
       squad: world.getField(actor, Member, "squad"),
       life: action.targetLife,
       sequence: action.sequence,
@@ -176,6 +179,7 @@ export function ordnanceSystem(ctx: Scene) {
         state.host = hit.collider;
         state.expiresAt = step + row.duration;
         state.nextPulse = step + row.pulse;
+        return true;
       }
     } else if (hit.initialOverlap || (normal.y >= 0.7 && Math.abs(y) < 1.15)) {
       state.phase = "stuck";
@@ -186,6 +190,7 @@ export function ordnanceSystem(ctx: Scene) {
       state.vy = (y - 1.72 * dot * normal.y) * 0.45;
       state.vz = (z - 1.72 * dot * normal.z) * 0.45;
     }
+    return false;
   }
 
   function preview(actor: EntityId, velocity: Vec3) {
@@ -239,8 +244,13 @@ export function ordnanceSystem(ctx: Scene) {
         row.contact === "bounce"
           ? Math.round(row.damage * (1 - distance / row.radius))
           : row.damage;
-      const { actor, life, sequence, squad } = state;
-      const loss = damage(ctx, victim, { owner, actor, life, squad, cause: row.id }, amount);
+      const { actor, life, sequence, squad, match, generation } = state;
+      const loss = damage(
+        ctx,
+        victim,
+        { owner, actor, life, squad, match, generation, sequence, cause: row.id },
+        amount,
+      );
       if (!loss.health && !loss.shield && !loss.knockdown) continue;
       if (row.slow < 1)
         world.setField(
@@ -286,7 +296,23 @@ export function ordnanceSystem(ctx: Scene) {
         state.nextPulse += tables.get(ordnance, "thermite").pulse;
       } else {
         state.nextPulse = step + 1;
-        fly(state, at, owner, step);
+        const ignited = fly(state, at, owner, step);
+        if (state.item === "thermite" ? ignited : step >= state.expiresAt) {
+          const { actor, life, sequence, item, match, generation } = state;
+          world.events.emit(Detonation, (event) =>
+            Object.assign(event, {
+              actor,
+              life,
+              sequence,
+              item,
+              match,
+              generation,
+              x: at.x,
+              y: at.y,
+              z: at.z,
+            }),
+          );
+        }
         if (step >= state.expiresAt && state.item !== "thermite")
           pulse(state, at, owner, step, impacts);
       }

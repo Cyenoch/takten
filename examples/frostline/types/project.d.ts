@@ -33,6 +33,9 @@ declare module "@project/tables" {
     Row<K>
   >;
   export type AttachmentsRow = Row<"attachments">;
+  export type SurfacesRow = Omit<Row<"surfaces">, "id"> & {
+    readonly id: (typeof import("../src/royale/control").surfaceIds)[number];
+  };
   export type WeaponsRow = Row<"weapons">;
   export const ammo: Ref<"ammo">;
   export const attachments: Ref<"attachments">;
@@ -51,7 +54,7 @@ declare module "@project/tables" {
   export const audio: Ref<"audio">;
   export const loot: Ref<"loot">;
   export const pool: Ref<"pool">;
-  export const surfaces: Ref<"surfaces">;
+  export const surfaces: import("@takten/tables").MainTableRef<SurfacesRow["id"], SurfacesRow>;
   export const effects: Ref<"effects">;
   export const routes: Ref<"routes">;
   export const props: Ref<"props">;

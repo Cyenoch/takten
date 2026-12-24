@@ -77,8 +77,10 @@ export function skydiveStep(
     motion.pitch = v2.clamp(course.pitch, 0, 32767);
     const dive = motion.pitch / 32767;
     const turn = ((profile.turn * Math.PI) / 180) * dt;
+    motion.bank = 0;
     if (course.moveX || course.moveZ) {
       const change = angleDelta(motion.yaw, detAtan2(course.moveZ, course.moveX));
+      motion.bank = v2.clamp(change / turn, -1, 1);
       motion.yaw = wrapAngle(motion.yaw + v2.clamp(change, -turn, turn));
     }
     const limit = profile.verticalAcceleration * dt;

@@ -16,7 +16,7 @@ Run `bun packages/tools/cli/src/main.ts dev examples/frostline --no-server` from
 | Take or drop                             | F / X                               |
 | Pause                                    | Escape or P                         |
 
-The operator uses one full-body rig. The stride machine blends locomotion while the equipment layer controls the chest, arms and tool sockets. Recoil plays as a one-shot. The Warden skin uses the Ranger motion library with its own geometry and loadout. Each of the 32 operators reserves two machine slots and one extra layer slot in the presentation World.
+The operator uses one full-body rig. The stride machine blends locomotion while the equipment layer controls the chest, arms and tool sockets. Recoil plays as a one-shot. The Warden skin uses the Ranger motion library with its own geometry and loadout. A second layer adds touchdown compression and recovery for 12 steps. Each of the 32 operators reserves three machine slots and two extra layer slots in the presentation World.
 
 The terrain bake uses [USGS 3DEP elevation](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer) near 39.484° N, 106.175° W in Colorado. The snow surface, contour lines and placement of outer vegetation use the sampled relief. Roads, cover and compounds are authored for a 320 m arena. Movement and collision use a level playing surface.
 
@@ -28,12 +28,12 @@ The [shared layout](src/royale/layout.ts) registers a separate match entity, ros
 
 Use the [CSV primary keys](tables/) as stable source IDs. The [schema](src/tables.ts) checks model paths relative to `assets/`.
 
-| Source                                                                                        | Path                                                                                |
-| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| Weapons, attachments, backpacks, Evo, helmets, knockdown shields, healing, ordnance and props | `<id>.voxel` for each row except the empty backpack `none`                          |
-| Ammunition                                                                                    | `ammo-<id>.voxel`                                                                   |
-| [Audio](tables/audio.csv)                                                                     | `<id>.wav` for one take, `<id>-a.wav` through the requested take count for variants |
-| [Effects](tables/effects.csv)                                                                 | `<id>.vfx.json`                                                                     |
+| Source                                                                                        | Path                                                                                                                                     |
+| --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Weapons, attachments, backpacks, Evo, helmets, knockdown shields, healing, ordnance and props | `<id>.voxel` for each row except the empty backpack `none`                                                                               |
+| Ammunition                                                                                    | `ammo-<id>.voxel`                                                                                                                        |
+| [Audio](tables/audio.csv)                                                                     | `<id>.wav` for one take, `<id>-a.wav` through the requested take count for variants                                                      |
+| [Effects](tables/effects.csv)                                                                 | Combat and rescue bursts use `<id>.vfx.json`. The [movement batches](src/royale/trails.ts) use each cue ID as the renderer emitter name. |
 
 Each gun faces −Z with its origin at the operator's grip. Its `cycle` clip links the [motion rig](motions/) to the editable model. Fit an attachment at the socket named by its table row, with no extra rotation or translation. Optics share the same rail. The [supply bin](assets/supply-bin.voxel) uses the `open` clip. The [death box prefab](prefabs/death-box.prefab) gives its tier trim a separate emissive surface.
 

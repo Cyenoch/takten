@@ -67,6 +67,8 @@ export const Intent = defineComponent(
   actorStorage,
 );
 
+export const surfaceIds = ["snow", "ice", "hard"] as const;
+
 /** The static motor owns achieved velocity, support, capsule height and jump windows. */
 export const Motion = defineComponent(
   "RoyaleMotion",
@@ -88,6 +90,8 @@ export const Motion = defineComponent(
     ]),
     since: u32(),
     yaw: f64(),
+    bank: f64(),
+    surface: enumField(surfaceIds),
     pitch: i16(),
     follow: eid(),
     launchedAt: u32(),
@@ -96,6 +100,7 @@ export const Motion = defineComponent(
     flareZ: f64(),
     landedAt: u32(),
     tangentSpeed: f64(),
+    stride: f64(),
     travelX: f64(),
     travelZ: f64(),
     boostReadyAt: u32(),

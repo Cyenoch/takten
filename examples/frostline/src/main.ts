@@ -34,8 +34,7 @@ import { mix } from "./mix";
 import { soundBank } from "./royale/soundscape";
 import { battle } from "./rules";
 import { speakers } from "./speakers";
-import { Cover3D, OperatorAim } from "./models";
-import { operatorControls } from "./operators";
+import { Cover3D, OperatorAim, operatorControls } from "./models";
 import { subpackages } from "@project/subpackages";
 import { roomClient, type RelayClient } from "./roomClient";
 import { world as predicted } from "./online";
@@ -101,10 +100,10 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         presentationClock: "scaled",
         modelControls: operatorControls,
         capacity: {
-          AnimationLayerState3D: entrants,
-          AnimationStateMachine: entrants * 2,
+          AnimationLayerState3D: entrants * 2,
+          AnimationStateMachine: entrants * 3,
           AnimationOneShot: entrants,
-          SocketAttachment3D: entrants * 2,
+          SocketAttachment3D: entrants * 3,
         },
       }),
     )

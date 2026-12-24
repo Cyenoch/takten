@@ -1,9 +1,21 @@
-import { ordnance, weapons } from "@project/tables";
+import { ordnance, weapons, type evo } from "@project/tables";
 import { defineComponent, defineEvent, enumField, u16, u32 } from "@takten/ecs";
 import { hitZones } from "./control";
 
 const causes = ["storm", "bleed_out", ...[...weapons.ids, ...ordnance.ids].sort()] as const;
 const zones = ["none", ...hitZones] as const;
+
+export const Detonation = defineEvent("RoyaleDetonation", () => ({
+  match: 0,
+  generation: 0,
+  actor: 0,
+  life: 0,
+  sequence: 0,
+  item: "frag" as (typeof ordnance.ids)[number],
+  x: 0,
+  y: 0,
+  z: 0,
+}));
 
 /** One aggregate per life, counterpart, direction, cause and zone. Stored outside prediction. */
 export const DamageRecap = defineComponent("DamageRecap", {
@@ -54,5 +66,7 @@ export const Damage = defineEvent("RoyaleDamage", () => ({
   zone: "none" as (typeof zones)[number],
   health: 0,
   shield: 0,
+  shieldBroken: false,
+  levels: [] as (typeof evo.ids)[number][],
   knockdown: 0,
 }));

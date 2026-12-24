@@ -1,0 +1,63 @@
+{
+  "formatVersion": 2,
+  "space": "spatial",
+  "layers": [
+    {
+      "id": "frag-blast",
+      "source": {
+        "billboard": "flare.png"
+      },
+      "start": 0,
+      "duration": 0.42,
+      "keys": {
+        "y": {
+          "0": 0,
+          "0.42": 0.8
+        },
+        "tint": {
+          "0": "#ffb445"
+        },
+        "scale": {
+          "0": 3.7199999999999998,
+          "0.134": 6,
+          "0.42": 1.7999999999999998
+        },
+        "opacity": {
+          "0": 1,
+          "0.134": 1,
+          "0.42": 0
+        }
+      }
+    },
+    {
+      "id": "perimeter",
+      "source": {
+        "plane": "pulse.png",
+        "alphaMode": "blend"
+      },
+      "start": 0,
+      "duration": 0.42,
+      "keys": {
+        "pitch": {
+          "0": -1.5707963
+        },
+        "tint": {
+          "0": "#ffb445"
+        },
+        "y": {
+          "0": 0.03
+        },
+        "scale": {
+          "0": 0.35,
+          "0.134": 9.6,
+          "0.42": 9.6
+        },
+        "opacity": {
+          "0": 1,
+          "0.399": 0.84,
+          "0.42": 0
+        }
+      }
+    }
+  ]
+}

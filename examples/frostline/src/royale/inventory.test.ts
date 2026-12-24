@@ -463,6 +463,9 @@ test("enemy shield and HP losses advance the physical Evo through exact threshol
   expect(world.get(armor, items.Shield)).toMatchObject({ item: "evo-1", charge: 50, progress: 0 });
   const source = {
     actor: 2,
+    match: 1,
+    generation: 1,
+    sequence: 1,
     life: 1,
     squad: world.getField(actor, Member, "squad"),
     owner: actor,

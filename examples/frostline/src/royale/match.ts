@@ -5,7 +5,7 @@ export const actorStorage = { storage: "sparse", capacity: entrants } as const;
 export const modes = ["solo", "duos", "duos_no_fill"] as const;
 export const ringRounds = 6;
 // Bump for semantic changes even when field widths and enum symbols stay identical.
-export const layoutRevision = "frostline/royale/1";
+export const layoutRevision = "frostline/royale/2";
 
 /** A single scene entity, independent of the lifetime of any roster member. */
 export const Match = defineComponent(

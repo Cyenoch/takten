@@ -1,6 +1,5 @@
 import {
   animationLayers,
-  type ModelControls,
   AnimationStateMachine,
   machineParameters,
   SocketAttachment3D,
@@ -10,11 +9,16 @@ import {
   presentationAnimation,
   stopOneShot,
 } from "@takten/animation";
+import { flight, motion as movement, weapons, type WeaponsRow } from "@project/tables";
+import { Tables } from "@takten/tables";
+import { Action, Aim, Motion } from "./royale/control";
+import { Life, Member } from "./royale/match";
+import { Inventory, Weapon } from "./royale/items";
 import { Camera3D, CameraRig3D } from "@takten/camera";
 import type { App, FrameInfo } from "@takten/core";
-import { Read, type EntityId } from "@takten/ecs";
+import { Read, type EntityId, type ComponentSnapshot, type ReadonlyCursor } from "@takten/ecs";
 import { Environment3D, Light3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
-import { angleDelta, detAtan2, detCos, detSin, wrapAngle } from "@takten/math";
+import { angleDelta, detAtan2, detCos, detSin, v2, wrapAngle } from "@takten/math";
 import { CharacterMotor3D, createHitBuffer3D, Physics3D } from "@takten/physics3d";
 import { RenderTarget2D } from "@takten/render";
 import { sampleTransform3D, Transform3D } from "@takten/transform";
@@ -25,24 +29,21 @@ import { scarf } from "./scarf";
 import type { CanSee } from "./sight";
 import { entrants, Soldier, duration, packs, type Match } from "./state";
 
-export const operatorControls: ModelControls = (world, actor) => {
-  if (!world.has(actor, OperatorAim) || !world.getField(actor, Model3D, "visible")) return [];
-  const { yaw, pitch } = world.get(actor, OperatorAim);
-  const distance = 100;
-  return [
-    {
-      kind: "aim",
-      node: "waist",
-      forward: { x: 0, y: 0, z: -1 },
-      up: { x: 0, y: 1, z: 0 },
-      target: {
-        x: -detSin(yaw) * detCos(pitch) * distance,
-        y: 0.89 + detSin(pitch) * distance,
-        z: -detCos(yaw) * detCos(pitch) * distance,
-      },
-    },
-  ];
-};
+const stance = {
+  walking: 0,
+  sprinting: 0,
+  touchdown: 0,
+  crouching: 1,
+  sliding: 2,
+  jumping: 3,
+  falling: 3,
+  slide_jump: 3,
+  vaulting: 4,
+  crawling: 5,
+  descending: 6,
+  braking: 7,
+  aboard: 0,
+} satisfies Record<ComponentSnapshot<typeof Motion.schema>["phase"], number>;
 const cycle = 2 / 3;
 
 // The equipment view shares the live skeleton, grip, magazine and scarf. Its
@@ -151,13 +152,41 @@ export function operators(app: App, view: Models, portrait: number) {
     reach: 1.31,
   };
   type Actions = (typeof loadout)[keyof typeof loadout];
-  const actors = app.world.query(Read(Soldier), Read(CharacterMotor3D));
+  const tables = app.get(Tables);
+  const profile = tables.get(movement, "operator");
+  const recoverySteps = tables.get(flight, "skydive").recovery;
+  const royale = app.components.has(Member.name);
+  const guns = new Map<WeaponsRow["id"], Actions>();
+  if (royale)
+    for (const gun of tables.all(weapons)) {
+      const base =
+        gun.role === "shotgun"
+          ? loadout.scatter
+          : gun.role === "sniper" || gun.role === "marksman"
+            ? loadout.marksman
+            : carbine;
+      guns.set(gun.id, { ...base, model: assets.byPath("model3d", gun.model), muzzle: gun.id });
+    }
+  const relayActors = royale ? undefined : app.world.query(Read(CharacterMotor3D), Read(Soldier));
+  const members = royale
+    ? app.world.query(
+        Read(CharacterMotor3D),
+        Read(Member),
+        Read(Motion),
+        Read(Life),
+        Read(Action),
+        Read(Inventory),
+        Read(Aim),
+      )
+    : undefined;
   function outfit(hero: boolean) {
     const root = node({});
     const body = model("ranger.voxel", {}, root);
     if (!hero) world.setField(body, Model3D, "skin", assets.asset("model3d", "warden.voxel"));
     world.add(body, OperatorAim);
     const held = model(hero ? "carbine.voxel" : "sentry.voxel", {});
+    const pack = model("thrusters.voxel", {});
+    world.add(pack, SocketAttachment3D, { actor: body, socket: "pack" });
     const mag = model("magazine.voxel", {});
     world.add(held, SocketAttachment3D, { actor: body, socket: "grip" });
     world.add(mag, SocketAttachment3D, { actor: body, socket: "magazine" });
@@ -175,7 +204,7 @@ export function operators(app: App, view: Models, portrait: number) {
       hero ? 0.64 : 0.62,
       root,
     );
-    for (const id of [body, held, mag]) {
+    for (const id of [body, held, mag, pack]) {
       world.setField(id, Model3D, "visible", false);
       if (hero) world.setField(id, Model3D, "layer", rangerLayer);
     }
@@ -186,6 +215,7 @@ export function operators(app: App, view: Models, portrait: number) {
       body,
       held,
       mag,
+      pack,
       actions: (hero ? carbine : sentry) as Actions,
       lift: 0,
       wallRaise: 0,
@@ -196,7 +226,12 @@ export function operators(app: App, view: Models, portrait: number) {
       shadow,
       halo,
       run: 0,
-      slide: 0,
+      equipment: 1,
+      plant: 0,
+      left: -0.21,
+      right: 0.21,
+      bank: 0,
+      dive: 0,
       legYaw: 0,
     };
   }
@@ -215,7 +250,7 @@ export function operators(app: App, view: Models, portrait: number) {
     stopOneShot(animation, skin.body);
 
     if (skin.gaitReady) world.setField(skin.body, AnimationStateMachine, "playing", false);
-    for (const part of [skin.body, skin.held, skin.mag])
+    for (const part of [skin.body, skin.held, skin.mag, skin.pack])
       world.setField(part, Model3D, "visible", false);
     world.setField(skin.halo, Primitive3D, "visible", false);
     world.setField(skin.shadow, Primitive3D, "visible", false);
@@ -224,16 +259,74 @@ export function operators(app: App, view: Models, portrait: number) {
   }
   function draw(round: Match, canSee: CanSee, { alpha, dt }: FrameInfo, inspecting: boolean) {
     world.setField(closeup, Camera3D, "active", inspecting);
-    for (const id of visible.keys()) if (!app.world.isActive(id)) hide(id);
-    actors.each((id, actor, motor) => {
-      const hero = actor.slot === 0;
-      const pose = sampleTransform3D(app.world, id, alpha);
-      if (!actor.health || (!hero && !canSee(pose.m03, pose.m23))) return hide(id);
-      const skin = skins[actor.slot]!;
-      const actions = !hero && actor.weapon === "rifle" ? sentry : loadout[actor.weapon];
-      const { root, body, held, mag, shadow, halo } = skin;
-      const throwing = actor.weapon === "grenade" && actor.busy > 0;
-      const released = throwing && actor.busy <= packs.grenade.duration - releaseTick;
+    const sim = app.world;
+    for (const id of visible.keys()) {
+      if (
+        !sim.isActive(id) ||
+        !sim.has(id, CharacterMotor3D) ||
+        (royale ? !sim.has(id, Member) || !sim.has(id, Inventory) : !sim.has(id, Soldier))
+      )
+        hide(id);
+    }
+    relayActors?.each((id, motor, actor) => present(id, motor, actor.slot, { actor }));
+    members?.each((id, motor, member, travel, life, action, kit, aim) =>
+      present(id, motor, member.slot, { travel, life: life.phase, action, kit, aim }),
+    );
+    function present(
+      id: EntityId,
+      motor: ReadonlyCursor<typeof CharacterMotor3D.schema>,
+      slot: number,
+      state:
+        | { actor: ReadonlyCursor<typeof Soldier.schema> }
+        | {
+            travel: ReadonlyCursor<typeof Motion.schema>;
+            life: ComponentSnapshot<typeof Life.schema>["phase"];
+            action: ReadonlyCursor<typeof Action.schema>;
+            kit: ReadonlyCursor<typeof Inventory.schema>;
+            aim: ReadonlyCursor<typeof Aim.schema>;
+          },
+    ) {
+      const actor = "actor" in state ? state.actor : undefined;
+      const member = "travel" in state ? state : undefined;
+      const travel = member?.travel;
+      const life = member?.life;
+      const action = member?.action;
+      const aim = member?.aim;
+      const kit = member?.kit;
+      const hero = slot === 0;
+      const pose = sampleTransform3D(sim, id, alpha);
+      const phase =
+        life === "downed" ? "crawling" : (travel?.phase ?? (actor?.dash ? "sliding" : "walking"));
+      const air = phase === "descending" || phase === "braking";
+      const down = phase === "crawling";
+      if (
+        actor?.health === 0 ||
+        phase === "aboard" ||
+        life === "eliminated" ||
+        life === "respawning" ||
+        (!air && !hero && !canSee(pose.m03, pose.m23, travel ? pose.m13 : undefined))
+      )
+        return hide(id);
+      const skin = skins[slot]!;
+      const { root, body, held, mag, shadow, halo, pack } = skin;
+      const gun =
+        kit && kit.active !== "holstered"
+          ? kit.guns.get(kit.active === "primary" ? 0 : 1)
+          : undefined;
+      const weapon = gun ? sim.getField(gun, Weapon, "gun") : "none";
+      let item = actor?.weapon;
+      if (action?.kind === "using")
+        item = kit?.lastHeal === "battery" || kit?.lastHeal === "cell" ? "plate" : "medic";
+      if (action?.kind === "throwing") item = "grenade";
+      let actions: Actions = carbine;
+      if (item) actions = !hero && item === "rifle" ? sentry : loadout[item];
+      else if (weapon !== "none") actions = guns.get(weapon)!;
+      const busy = actor
+        ? actor.busy > 0
+        : action?.kind === "using" || action?.kind === "throwing" || action?.kind === "reloading";
+      const throwing = item === "grenade" && busy;
+      const released = actor && throwing && actor.busy <= packs.grenade.duration - releaseTick;
+      const equipped = !air && !down && !released && (!!item || !!gun);
       const entering = !visible.has(id);
       if (entering) {
         visible.set(id, skin);
@@ -246,42 +339,56 @@ export function operators(app: App, view: Models, portrait: number) {
         skin.rayCooldown = 0;
         if (hero) flutter.show(true);
         world.setField(body, Model3D, "visible", true);
-
-        world.setField(shadow, Primitive3D, "visible", true);
-        world.setField(halo, Primitive3D, "visible", true);
       }
       if (entering || skin.actions !== actions) {
         stopOneShot(animation, body);
 
         skin.actions = actions;
         world.setField(held, Model3D, "source", actions.model);
-        if (actions.kind === "gun")
-          world.set(mag, Model3D, { source: actions.magazine, visible: true });
-        else world.setField(mag, Model3D, "visible", false);
+        if (actions.kind === "gun") world.setField(mag, Model3D, "source", actions.magazine);
       }
-      world.setField(held, Model3D, "visible", !released);
-      const angle = detAtan2(-actor.aimX, -actor.aimZ);
-      const vx = motor.relativeVx;
-      const vz = motor.relativeVz;
-      const forward = vx * actor.aimX + vz * actor.aimZ;
+      world.setField(held, Model3D, "visible", equipped);
+      world.setField(mag, Model3D, "visible", equipped && actions.kind === "gun");
+      world.setField(pack, Model3D, "visible", air);
+      world.setField(shadow, Primitive3D, "visible", !air);
+      world.setField(halo, Primitive3D, "visible", !air);
+      const angle =
+        "actor" in state
+          ? detAtan2(-state.actor.aimX, -state.actor.aimZ)
+          : air
+            ? detAtan2(-detCos(state.travel.yaw), -detSin(state.travel.yaw))
+            : detAtan2(pose.m03 - state.aim.endX, pose.m23 - state.aim.endZ);
+      const vx = travel?.travelX ?? motor.relativeVx;
+      const vz = travel?.travelZ ?? motor.relativeVz;
+      const forward = -vx * detSin(angle) - vz * detCos(angle);
       if (hero) {
         motion.time = (round.elapsed + alpha) / 60;
         motion.angle = angle;
         motion.forward = forward;
-        motion.lateral = vz * actor.aimX - vx * actor.aimZ;
+        motion.lateral = -vz * detSin(angle) + vx * detCos(angle);
       }
-      const speed = motor.gait;
-      const stride = (actor.stride + (alpha * Math.min(speed, 6)) / 162) % 1;
-      const dash = actor.dash > 0;
-      const firing = actor.recoil > 0;
+      const speed = travel?.tangentSpeed ?? motor.gait;
+      const stride =
+        (("actor" in state ? state.actor.stride : state.travel.stride) +
+          (alpha * Math.min(speed, 6)) / 162) %
+        1;
+      const recoil = actor?.recoil ?? 0;
+      const firing = recoil > 0;
       const blend = Math.min(1, dt * 18);
       skin.run += (saturate(speed / 2.4) - skin.run) * blend;
-      skin.slide += ((dash ? 1 : 0) - skin.slide) * Math.min(1, dt * 26);
+      const follow = entering ? 1 : Math.min(1, dt * 12);
+      if (phase === "descending" && travel) {
+        skin.bank += (travel.bank - skin.bank) * follow;
+        skin.dive += (travel.pitch / 32767 - skin.dive) * follow;
+      }
+      const armed = air || down ? 0 : 1;
+      const rate = entering ? 1 : dt * 10;
+      skin.equipment += v2.clamp(armed - skin.equipment, -rate, rate);
 
       // Follow travel through a perpendicular sprint. Across the rear quadrants
       // turn through a side step into a backpedal instead of twisting the waist.
       let heading = angle;
-      if (speed > 0.25 && !(hero && inspecting)) {
+      if (!air && speed > 0.25 && !(hero && inspecting)) {
         const travel = angleDelta(angle, detAtan2(-vx, -vz));
         const back = saturate((-forward / speed - 0.18) / 0.64);
         heading += travel - Math.sign(travel) * Math.PI * back * back * (3 - 2 * back);
@@ -298,26 +405,50 @@ export function operators(app: App, view: Models, portrait: number) {
       const lateral = Math.abs(across) / Math.max(0.001, Math.abs(across) + Math.abs(along));
       const run = (along < 0 ? 1 - stride : stride) * cycle;
       const strafe = (across < 0 ? 1 - stride : stride) * cycle;
-      const slide = skin.slide;
-      world.set(root, Transform3D, { x: pose.m03, y: Math.max(0, pose.m13 - 0.834), z: pose.m23 });
+      const low = down || phase === "sliding" || phase === "crouching";
+      const halfHeight = low ? profile.crouchedHalfHeight : profile.standingHalfHeight;
+      const y = travel
+        ? pose.m13 - profile.radius - (physics.character(id)?.halfHeight ?? halfHeight)
+        : Math.max(0, pose.m13 - 0.834);
+      world.set(root, Transform3D, { x: pose.m03, y, z: pose.m23 });
       world.set(body, Transform3D, yaw(skin.legYaw));
       parameters.set(body, "runTime", run);
       parameters.set(body, "strafeTime", strafe);
       parameters.set(body, "lateral", lateral);
       parameters.set(body, "movement", skin.run);
-      parameters.set(body, "slide", slide);
+      parameters.set(body, "pose", stance[phase]);
+      parameters.set(body, "equipment", skin.equipment);
+      parameters.set(body, "dive", skin.dive);
+      parameters.set(body, "bank", Math.sign(skin.bank));
+      parameters.set(body, "bankWeight", Math.abs(skin.bank));
+      const landed = travel?.landedAt;
+      const recovery = landed ? (sim.tick - landed + alpha) / recoverySteps : 1;
+      const grounded =
+        phase === "touchdown" ||
+        phase === "walking" ||
+        phase === "sprinting" ||
+        phase === "crouching" ||
+        phase === "sliding";
+      const landing = grounded && recovery >= 0 && recovery < 1;
+      parameters.set(body, "recovery", landing ? 1 : 0);
+      if (landing) {
+        layers.setLayerParameter(body, "landing", "blend", recovery < 0.25 ? 0 : 1);
+        layers.setLayerParameter(body, "landing", "contact", recovery * 0.2);
+        layers.setLayerParameter(body, "landing", "release", Math.max(0, recovery * 0.2 - 0.05));
+      }
       // Shoulder recoil and impact only affect the upper skeleton.
-      const hurt = actor.hurt ? saturate(1 - (round.elapsed - actor.hurt) / 9) : 0;
-      const kick = actor.recoil * actor.recoil * 0.043;
-      const reach = actions.kind === "gun" ? actions.reach : 0;
+      const hurt = actor?.hurt ? saturate(1 - (round.elapsed - actor.hurt) / 9) : 0;
+      const kick = recoil * recoil * 0.043;
+      const reach = equipped && actions.kind === "gun" ? actions.reach : 0;
       if (hero || skin.rayCooldown <= 0) {
         skin.rayCooldown = hero ? 0 : 2;
         let wall = false;
         if (reach && physics.stepIndex !== undefined) {
           wallOrigin.x = pose.m03;
           wallOrigin.z = pose.m23;
-          wallDir.x = actor.aimX;
-          wallDir.z = actor.aimZ;
+          wallOrigin.y = y + (low ? 0.76 : 1.31);
+          wallDir.x = -detSin(angle);
+          wallDir.z = -detCos(angle);
           wall = physics.rayFirst(wallOrigin, wallDir, reach, wallHit, wallFilter);
         }
         skin.wallRaise =
@@ -327,40 +458,64 @@ export function operators(app: App, view: Models, portrait: number) {
       }
       skin.lift += (skin.wallRaise - skin.lift) * Math.min(1, dt * 24);
 
-      const pitch = throwing ? 0 : kick + slide * 0.23 + hurt * 0.12 + skin.lift * 0.53;
-      world.set(body, OperatorAim, { yaw: angleDelta(skin.legYaw, angle), pitch });
+      const pitch = throwing ? 0 : kick + (actor?.dash ? 0.23 : 0) + hurt * 0.12 + skin.lift * 0.53;
+      const contact = phase === "touchdown" || (landing && speed < 0.1);
+      const plant = down || phase === "sliding" || (grounded && speed < 0.1) ? 1 : 0;
+      skin.plant = contact ? 1 : skin.plant + v2.clamp(plant - skin.plant, -rate, rate);
+      const spread = contact ? Math.min(0.21, recovery * 0.44) : low ? 0.04 : 0.21;
+      const left = down ? 0.025 : phase === "sliding" ? -0.63 : -spread;
+      const right = down ? 0.025 : phase === "sliding" ? -0.14 : spread;
+      if (phase === "touchdown") skin.left = skin.right = 0;
+      const step = dt * 5;
+      skin.left += v2.clamp(left - skin.left, -step, step);
+      skin.right += v2.clamp(right - skin.right, -step, step);
+      world.set(body, OperatorAim, {
+        yaw: angleDelta(skin.legYaw, angle),
+        pitch,
+        weight: phase === "vaulting" ? 0 : skin.equipment,
+        plant: skin.plant,
+        left: skin.left,
+        right: skin.right,
+      });
       layers.setLayerParameter(body, "equipment", "item", actions.item);
-      layers.setLayerParameter(body, "equipment", "busy", actor.busy > 0);
-      layers.setLayerParameter(body, "equipment", "carry", !firing && speed > 0.65);
+      layers.setLayerParameter(body, "equipment", "busy", busy);
+      layers.setLayerParameter(body, "equipment", "carry", !aim?.ads && !firing && speed > 0.65);
       layers.setLayerParameter(body, "equipment", "strideTime", stride * cycle);
       const length = throwing ? packs.grenade.duration / 60 : 4 / 3;
       layers.setLayerParameter(
         body,
         "equipment",
         "actionTime",
-        (1 - actor.busy / duration(actor.weapon)) * length,
+        actor
+          ? (1 - actor.busy / duration(actor.weapon)) * length
+          : action && busy
+            ? saturate((sim.tick - action.start) / Math.max(1, action.completeAt - action.start)) *
+              length
+            : 0,
       );
       const haloAlpha = hero ? 0.64 : Math.round((0.62 + 0.38 * hurt) * 16) / 16;
       if (haloAlpha !== skin.haloAlpha) {
         skin.haloAlpha = haloAlpha;
         world.setField(halo, Surface3D, "opacity", haloAlpha);
       }
-    });
+    }
   }
   function recoil(id: EntityId) {
     const skin = visible.get(id);
-    if (skin?.actions.kind === "gun")
+    if (skin?.actions.kind === "gun" && world.getField(skin.held, Model3D, "visible"))
       playOneShot(animation, skin.body, skin.actions.fire, { additive: true });
   }
-  function socket(id: EntityId, point: "muzzle" | "eject") {
+  function socket(id: EntityId, point: "muzzle" | "eject" | "jet.L" | "jet.R") {
     const skin = visible.get(id);
-    if (skin?.actions.kind !== "gun") return;
+    if (!skin) return;
+    if (point === "jet.L" || point === "jet.R") return modelSocketOf(animation, skin.body, point);
+    if (skin.actions.kind !== "gun" || !world.getField(skin.held, Model3D, "visible")) return;
     return modelSocketOf(animation, skin.body, point === "muzzle" ? skin.actions.muzzle : point);
   }
   function trail(dt: number) {
     const knot = modelPoseOf(animation, skins[0]!.body)?.sockets.get("knot");
     if (knot) flutter.animate(knot, motion.time, dt, motion.angle, motion.forward, motion.lateral);
   }
-  return { draw, recoil, socket, trail };
+  return { draw, recoil, socket, trail, visible: (id: EntityId) => visible.has(id) };
 }
 export type Team = ReturnType<typeof operators>;

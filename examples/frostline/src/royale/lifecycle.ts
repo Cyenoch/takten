@@ -141,6 +141,7 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
     if (guns.has(hit.cause) && life.segment !== hit.victimSegment) return;
     if (hit.amount <= 0 || (source && world.tick < life.protectedUntil)) return;
     let absorbed = 0;
+    let shieldBroken = false;
     if (source) {
       const armor = world.getField(entity, Inventory, down ? "knockdown" : "evo");
       if (armor && (!down || (life.shieldRaised === "raised" && blocks(entity, hit)))) {
@@ -148,6 +149,7 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
         absorbed = Math.min(charge, hit.amount);
         world.setField(armor, Shield, "charge", charge - absorbed);
         if (down && charge === absorbed) world.setField(entity, Life, "shieldRaised", "lowered");
+        else if (!down && charge > 0 && charge === absorbed) shieldBroken = true;
       }
     }
     const pool = down ? "downedHealth" : "health";
@@ -170,6 +172,8 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
         victimLife: life.life,
         health,
         shield: down ? 0 : absorbed,
+        shieldBroken,
+        levels: [],
         knockdown: down ? absorbed : 0,
       },
       source,

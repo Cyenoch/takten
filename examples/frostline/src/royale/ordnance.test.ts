@@ -15,12 +15,14 @@ import { Life, Member } from "./match";
 
 let game: Awaited<ReturnType<typeof createTestGame>>;
 let items: typeof import("./items");
+let events: typeof import("./events");
 let layout: typeof import("./layout");
 let ordnance: typeof import("./ordnance");
 let inventory: typeof import("./inventory");
 beforeAll(async () => {
   game = await createTestGame(import.meta.dir, { seed: 42, record: false });
   items = await import("./items");
+  events = await import("./events");
   layout = await import("./layout");
   ordnance = await import("./ordnance");
   inventory = await import("./inventory");
@@ -32,6 +34,7 @@ function scene(app: App) {
   const { Inventory } = items;
   const physics = app.get(Physics3D);
   const ctx = {
+    match: 1,
     world,
     physics,
     tables: game.app.get(Tables),
@@ -100,6 +103,7 @@ test("a committed doorway blocks flight and radial damage, replay preserves the 
     const before = world.stateHash();
     const path = simulation.preview(owner, velocity);
     expect(world.stateHash()).toBe(before);
+    expect(world.events.count(events.Detonation)).toBe(0);
     expect(path).toHaveLength(79);
     expect(Math.max(...path.map((point) => point.x))).toBeLessThan(1.9);
     const grenade = simulation.release(owner, 0, velocity)!;
@@ -113,6 +117,19 @@ test("a committed doorway blocks flight and radial damage, replay preserves the 
       expect(world.get(grenade, Transform3D)).toMatchObject(path[77]!);
       expect(hp(exposed)).toBe(100);
       const impacts = simulation.advance(78);
+      expect(
+        world.events.drain(events.Detonation, (e) =>
+          expect(e).toMatchObject({
+            item: "frag",
+            match: 1,
+            actor: 10,
+            life: 1,
+            sequence: 2,
+            x: path[78]!.x,
+            z: path[78]!.z,
+          }),
+        ),
+      ).toBe(1);
       expect(impacts).toContainEqual(
         expect.objectContaining({
           victim: exposed,
@@ -168,6 +185,7 @@ test("Cryo-Arc follows the struck local offset, falls on life loss and refreshes
     advance(13, 89);
     expect(hp(host)).toBe(100);
     const hits = simulation.advance(90);
+    expect(world.events.drain(events.Detonation, (e) => expect(e.item).toBe("cryo-arc"))).toBe(1);
     expect(hits.map((hit) => hit.victim)).toEqual([host]);
     expect(hp(host)).toBe(55);
     expect(hp(teammate)).toBe(100);
@@ -192,6 +210,7 @@ test("two patches burn once per source every 30 steps on one floor and retire at
     world.destroyImmediate(owner);
     world.destroyImmediate(other);
     advance(1, contact);
+    expect(world.events.drain(events.Detonation, (e) => expect(e.item).toBe("thermite"))).toBe(2);
     expect(world.get(first, items.Ordnance)).toMatchObject({
       phase: "burning",
       expiresAt: contact + 240,
@@ -209,4 +228,5 @@ test("two patches burn once per source every 30 steps on one floor and retire at
     }
     expect(world.isAlive(first)).toBe(false);
     expect(world.isAlive(second)).toBe(false);
+    expect(world.events.count(events.Detonation)).toBe(0);
   }));
