@@ -129,11 +129,18 @@ After 2.4–2.5 and the first physical terrain slice, qualify simulation indepen
 
 After 2.3, 3.2 and the first gun and control profiles, pair the simulation and presentation owners on one reference shot.
 
-- [ ] 7.1 [6.3 Astra high/xhigh] Resolve recorded rays, directional aim, physical eye and muzzle checks and separate raw and faded reticles. Verify zero-spread registration within one logical pixel through an elevated window, blocked sill, camera turn, letterbox, capture and restore.
-- [ ] 7.2 [6.3 Astra high/xhigh] Retain a directly contacted part offset for 13 steps. Exercise slight target motion, deliberate departure, new contact, lost sight or range, changed stance and identity replacement. Verify the cursor remains raw and retention cannot renew itself.
+- [x] 7.1 [6.3 Astra high/xhigh] Resolve recorded rays, directional aim, physical eye and muzzle checks and separate raw and faded reticles. Verify zero-spread registration within one logical pixel through an elevated window, blocked sill, camera turn, letterbox, capture and restore.
+- [x] 7.2 [6.3 Astra high/xhigh] Retain a directly contacted part offset for 13 steps. Exercise slight target motion, deliberate departure, new contact, lost sight or range, changed stance and identity replacement. Verify the cursor remains raw and retention cannot renew itself.
 - [ ] 7.3 [4 Neon] Bind hold and toggle RMB, optic zoom, ADS exit and touch equivalents. Measure cone, visible reach, spread, recoil, stock-dependent transitions and strafe speed. Verify panel closure cannot fire or re-enter ADS.
-- [ ] 7.4 [6.3 Astra high/xhigh] Resolve the six hit volumes using bounded view time and stable projectile order. Test 20/16/40/36/32/28 damage, equal-distance cover, the 12-step limit, a dead target in a volley and a changed blocker. Verify one gold headshot response and no concealed location leak.
+- [x] 7.4 [6.3 Astra high/xhigh] Resolve the six hit volumes using bounded view time and stable projectile order. Test 20/16/40/36/32/28 damage, equal-distance cover, the 12-step limit, a dead target in a volley and a changed blocker. Verify one gold headshot response and no concealed location leak.
 - [ ] 7.5 [6.3 Astra medium] Complete the first public paired slice through readiness, carrier, pickup, sprint, shot, correction and result. Replay its authoritative record offline and compare every committed decision and hash.
+
+### Simulation verification for 7.1–7.4
+
+- `firefight.test.ts` sampled recorded v5 input in a letterboxed headless view. The central impact matched the logical pointer within one pixel through an elevated window before and after a quarter turn and zoom. A raised sill stopped the muzzle while the eye retained sight of the head. Capture, outside input, directional aim and Arena restore were exercised with Rapier.
+- Head and off-centre torso offsets followed the quadratic decay and cleared at elapsed step 13. Tests covered cumulative pointer travel, fresh part and actor contact, loss of sight or range, elimination, identity replacement and a motor-driven crouch with a new segment.
+- The 32 × 6 × 16 history held 3,072 shapes. A six-pellet volley used H − 12 and the current muzzle. A moved blocker forced H. Cover won exact equality and a 1 mm gap exposed the torso. Tests measured 20/16/40/36/32/28 damage, shield depletion, ordered pass-through, a single gold 48-damage headshot cue across rollback and no shooter feedback for concealed hits.
+- `ads.test.ts` exercised secondary mouse, gamepad and virtual button input, hold and toggle, a simulated capture/close/release, 12/11/10/9-step transitions and iron/4×/8× reach of 32/90/135 m on Summit. Live HUD, panel routing, audible cues and the public match entry remain integration work under 7.3, 7.5 and 9.8.
 
 ## 8. Squad lifecycle, storm and results
 
