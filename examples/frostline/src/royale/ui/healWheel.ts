@@ -75,6 +75,10 @@ export interface RoyaleHealWheelOptions {
   readonly prompts: Prompts;
   readonly panels: PanelController;
   readonly commands: RoyaleUiCommands;
+  /** Optional safe-area horizontal offset for the bottom-left quick-heal slot (defaults to 14). */
+  readonly anchorLeft?: number;
+  /** Optional safe-area vertical offset for the bottom-left quick-heal slot (defaults to 14). */
+  readonly anchorBottom?: number;
 }
 
 /**
@@ -233,7 +237,17 @@ function navigateHealSector(current: number | undefined, dir: Direction): number
  * input capture so wheel interactions never leak fire/ADS commands.
  */
 export function royaleHealWheel(options: RoyaleHealWheelOptions): UiChild {
-  const { world, tables, actor, step, prompts, panels, commands } = options;
+  const {
+    world,
+    tables,
+    actor,
+    step,
+    prompts,
+    panels,
+    commands,
+    anchorLeft = 14,
+    anchorBottom = 14,
+  } = options;
   const { label, touch, pad } = prompts;
   const ui = useUi();
 
@@ -529,14 +543,15 @@ export function royaleHealWheel(options: RoyaleHealWheelOptions): UiChild {
 
   // Persistent quick-heal HUD pill + active channel progress ring (shown only while alive & competing)
   const quickHealBar = Show(
-    () => summary.canShowBar,
+    () => summary.canShowBar && panels.panel() === "play",
     () =>
       Row(
         {
           position: "absolute",
-          left: () => ui.viewport().safeArea.left + 14,
-          bottom: () => ui.viewport().safeArea.bottom + 14,
-          gap: 8,
+          left: () => ui.viewport().safeArea.left + anchorLeft,
+          bottom: () =>
+            ui.viewport().safeArea.bottom + (touch() ? Math.max(78, anchorBottom) : anchorBottom),
+          gap: 6,
           align: "center",
         },
         [

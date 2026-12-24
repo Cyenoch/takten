@@ -1,5 +1,5 @@
 import type { App } from "@takten/core";
-import { NULL_ENTITY, type EntityId } from "@takten/ecs";
+import type { EntityId } from "@takten/ecs";
 import { readInput, LiveInput } from "@takten/input";
 import type { PlatformApi } from "@takten/platform";
 import { Render } from "@takten/render";
@@ -10,7 +10,7 @@ import { Button } from "@takten/ui-kit";
 import type { RoyaleCameraRig } from "./cameraBlends";
 import { controls } from "../input";
 import { Aim, Intent, OperatorView, Motion, buttons } from "./control";
-import { Inventory, Shield, Weapon } from "./items";
+import { Inventory } from "./items";
 import { Deployment, Source } from "./layout";
 import { lootContext } from "./loot";
 import { Life, Match, Member, RecoveryRight, Squad, modes } from "./match";
@@ -146,6 +146,7 @@ export function playerHud(
               panels,
               prompts,
               cues,
+              adsToggle: toggle,
               view: () => render.displayedViews.find((v) => v.kind === "3d"),
               aimSample: () => {
                 const aim = world.get(actor, Aim);
@@ -177,34 +178,30 @@ export function playerHud(
                 returnToLobby: () => (leave ? leave(false) : submit({ menu: "lobby" })),
               },
             });
-            const status = poll(() => {
+            const flightOrLootPrompt = poll(() => {
               const phase = world.getField(actor, Motion, "phase");
               if (phase === "aboard") {
                 const wait = world.getField(match, Deployment, "departure") - clock();
                 return wait > 0
-                  ? label("Launch in ", "准备跳伞 ") + Math.ceil(wait / 60)
-                  : label("Space · Launch   G · Break away", "空格 · 跳伞   G · 脱离");
+                  ? label("Launch in ", "准备跳伞 ") + Math.ceil(wait / 60) + "s"
+                  : label("Space · Launch    G · Break away", "空格 · 跳伞    G · 脱离");
               }
               if (phase === "descending" || phase === "braking")
                 return label("WASD · Steer    X · Dive", "WASD · 调整方向    X · 俯冲");
-              if (!world.has(actor, Inventory)) return "";
-              const kit = world.get(actor, Inventory),
-                life = world.get(actor, Life);
-              const id =
-                kit.active === "holstered"
-                  ? NULL_ENTITY
-                  : kit.guns[kit.active === "primary" ? 0 : 1];
-              const gun = id ? world.get(id, Weapon) : undefined;
-              return (
-                (life.phase === "downed"
-                  ? label("Downed ", "倒地 ") + life.downedHealth
-                  : "HP " +
-                    life.health +
-                    "   EVO " +
-                    (kit.evo ? world.getField(kit.evo, Shield, "charge") : 0)) +
-                "    " +
-                (gun ? gun.gun + "  " + gun.loaded : label("F · Pick up", "F · 拾取"))
-              );
+              if (world.getField(actor, Life, "phase") === "alive" && world.has(actor, Inventory)) {
+                const anchor = nearby(ctx, actor);
+                if (anchor) {
+                  if (world.has(anchor, RecoveryRight))
+                    return label("F · Open Death Box", "F · 打开战利品箱");
+                  if (
+                    world.has(anchor, Source) &&
+                    world.getField(anchor, Source, "state") === "sealed"
+                  )
+                    return label("F · Open Supply Bin", "F · 开启补给箱");
+                  return label("F · Pick up", "F · 拾取");
+                }
+              }
+              return "";
             });
             return [
               hud.children,
@@ -280,35 +277,35 @@ export function playerHud(
                 ),
               ),
               Show(
-                () => panels.panel() === "play" && !!status(),
+                () => panels.panel() === "play" && !!flightOrLootPrompt(),
                 () =>
-                  Column(
+                  Row(
                     {
                       position: "absolute",
-                      bottom: 18,
-                      left: "35%",
-                      width: "30%",
-                      gap: 4,
+                      left: 0,
+                      right: 0,
+                      bottom: 102,
+                      justify: "center",
                       align: "center",
-                      paddingY: 6,
-                      radius: 10,
-                      background: "#05172cc9",
+                      hit: "ignoreAll",
                     },
-                    [
-                      Text(status, { fontSize: 18, fontWeight: "bold" }),
-                      Show(
-                        () => !prompts.touch(),
-                        () =>
-                          Text(
-                            () =>
-                              label(
-                                "C · Slide    Tab · Pack    T · ADS ",
-                                "C · 滑铲    Tab · 背包    T · 开镜 ",
-                              ) + (toggle() ? label("Toggle", "切换") : label("Hold", "按住")),
-                            { fontSize: 13 },
-                          ),
-                      ),
-                    ],
+                    Box(
+                      {
+                        paddingX: 16,
+                        paddingY: 7,
+                        radius: 6,
+                        background: "#071628e0",
+                        borderWidth: 1,
+                        borderColor: "#89c2eb66",
+                        hit: "ignoreAll",
+                      },
+                      Text(flightOrLootPrompt, {
+                        fontSize: 14,
+                        fontWeight: "bold",
+                        color: "#f4faff",
+                        textWrap: "none",
+                      }),
+                    ),
                   ),
               ),
             ];

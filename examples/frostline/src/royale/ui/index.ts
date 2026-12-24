@@ -3,6 +3,7 @@ import type { EntityId, World } from "@takten/ecs";
 import type { View3D } from "@takten/render";
 import type { TablesApi } from "@takten/tables";
 import type { UiChild } from "@takten/ui";
+import { royaleCombatHud } from "./combatHud";
 import { royaleHealWheel } from "./healWheel";
 import { royaleInventoryPanel } from "./inventoryPanel";
 import {
@@ -22,6 +23,7 @@ import { royaleSummaryOverlay, type RoyaleSummaryView } from "./summary";
 import { royaleTacticalMap } from "./tacticalMap";
 
 export * from "./shared";
+export * from "./combatHud";
 export * from "./inventoryCompare";
 export * from "./inventoryPanel";
 export * from "./healWheel";
@@ -48,6 +50,7 @@ export interface RoyaleHudOptions {
   readonly disclose?: (otherActor: number) => boolean;
   readonly summary?: () => RoyaleSummaryView | undefined;
   readonly revivesOf?: (actorId: number) => number;
+  readonly adsToggle?: () => boolean;
 }
 
 export interface RoyaleHudHandle {
@@ -90,6 +93,17 @@ export function createRoyaleHud(options: RoyaleHudOptions): RoyaleHudHandle {
       panels,
       cues: options.cues,
     }),
+    royaleCombatHud({
+      world: options.world,
+      tables: options.tables,
+      match: options.match,
+      actor: options.actor,
+      step: options.step,
+      prompts: options.prompts,
+      panels,
+      commands: options.commands,
+      adsToggle: options.adsToggle,
+    }),
     royaleHealWheel({
       world: options.world,
       tables: options.tables,
@@ -98,6 +112,8 @@ export function createRoyaleHud(options: RoyaleHudOptions): RoyaleHudHandle {
       prompts: options.prompts,
       panels,
       commands: options.commands,
+      anchorLeft: 270,
+      anchorBottom: 14,
     }),
     royaleSpectateRecap({
       app: options.app,

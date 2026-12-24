@@ -63,11 +63,11 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
   world.add(camera, Camera3D, {
     projection: "orthographic",
     layerMask: fieldMask,
-    clearColor: 0xaad6ee,
+    clearColor: 0xb6d6eb,
   });
   world.add(camera, CameraRig3D, { mode: "orbit", subject: pivot });
-  world.add(camera, Environment3D, { toneMapping: "neutral", exposure: 1, shadows: true });
-  world.add(camera, Fog3D, { color: 0xb8dbed });
+  world.add(camera, Environment3D, { toneMapping: "neutral", exposure: 1.03, shadows: true });
+  world.add(camera, Fog3D, { color: 0xc4def0 });
   context.onCleanup(() => local.setRange3D(camera, null));
   const render = app.get(Render);
   const map = valleyMap(app.get(Tables));
@@ -83,8 +83,8 @@ export function valleyCamera(app: App, context: SceneContext, rig: RoyaleCameraR
     });
     rig.applyToCamera(world, pivot, camera, local);
     world.set(camera, Fog3D, {
-      start: sample.range.horizonStart,
-      density: 0.002 + sample.range.shadowStrength * 0.01,
+      start: sample.range.horizonStart * 0.72,
+      density: 0.0014 + sample.range.shadowStrength * 0.0052,
     });
     return sample;
   }
@@ -239,11 +239,11 @@ export function display(
     const { focusX: x, focusY: y, focusZ: z, height: span } = sample;
     const sun = presentationPart(app, context.instance!, "sun");
     if (sun) {
-      world.set(sun, Transform3D, { x, y: y + 35, z: z + 10 });
+      world.set(sun, Transform3D, { x: x + 14.5, y: y + 40.6, z: z + 25.3 });
       world.set(sun, Light3D, {
         castShadow: sample.range.shadowStrength > 0,
         shadowSize: 45,
-        shadowFar: 90,
+        shadowFar: 110,
         shadowNear: 0.1,
       });
     }

@@ -9,7 +9,11 @@ import {
   VisibilityRange3D,
 } from "@takten/graphics3d";
 import { Camera3D, CameraRig3D } from "@takten/camera";
-import { AudioZone3D } from "@takten/audio/spatial3d";
+import { AudioMixer } from "@takten/audio";
+import { AudioSource3D, AudioZone3D } from "@takten/audio/spatial3d";
+import { LiveInput, readInput } from "@takten/input";
+import { Render } from "@takten/render";
+import { defineScene, enterScene, registerScene } from "@takten/scene/runtime";
 import { Tables } from "@takten/tables";
 import { UiApi, type InspectedNode } from "@takten/ui";
 import { Effect, Latch, Fiber, Deferred } from "effect";
@@ -439,3 +443,193 @@ test("Valley preparation retires invalid generations before reacquisition and ca
     "release 4",
   ]);
 });
+
+test("50 consecutive rematches and final scene disposal retain zero stale actors, zero leaked audio voices, and bounded entities", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { app } = game;
+    const { world, presentation } = app;
+    const audio = app.get(AudioMixer);
+    const { replayMatch, Selection } = await import("./play");
+
+    world.resource(Selection).mode = "duos";
+    replayMatch(world, false);
+    game.frame(6);
+
+    const baselineWorldEntities = world.aliveCount;
+    const baselinePresentationEntities = presentation.aliveCount;
+    const baselineParticleBindings = [...particleBindings3D(app)].length;
+    let peakWorldEntities = baselineWorldEntities;
+    let peakPresentationEntities = baselinePresentationEntities;
+    let peakAudioSources = audio.inspectSources().length;
+
+    for (let rematch = 1; rematch <= 50; rematch++) {
+      world.resource(Selection).mode = rematch % 2 === 0 ? "duos" : "solo";
+      replayMatch(world, false);
+      game.frame(4);
+
+      expect(world.query(Member).count()).toBe(32);
+      expect(world.query(Squad).count()).toBe(rematch % 2 === 0 ? 16 : 32);
+      expect(presentation.query(AudioZone3D).count()).toBe(10);
+      expect(presentation.query(Camera3D, CameraRig3D).count()).toBe(1);
+      expect([...particleBindings3D(app)].length).toBe(baselineParticleBindings);
+
+      peakWorldEntities = Math.max(peakWorldEntities, world.aliveCount);
+      peakPresentationEntities = Math.max(peakPresentationEntities, presentation.aliveCount);
+      peakAudioSources = Math.max(peakAudioSources, audio.inspectSources().length);
+    }
+
+    // Entity counts and audio sources remain strictly bounded with exact 0 delta on Duos parity
+    expect(world.aliveCount).toBe(baselineWorldEntities);
+    expect(presentation.aliveCount).toBe(baselinePresentationEntities);
+    expect(peakWorldEntities - baselineWorldEntities).toBeLessThanOrEqual(16);
+    expect(peakPresentationEntities).toBe(baselinePresentationEntities);
+    expect(peakAudioSources).toBeLessThanOrEqual(32);
+
+    // Exit valley scene cleanly -> zero retained actors, audio sources/voices, or particle drawables
+    const empty = defineScene({ id: "audit-exit" });
+    registerScene(app, empty);
+    enterScene(app, empty);
+    game.frame(2);
+
+    expect(world.query(Member).count()).toBe(0);
+    expect(world.query(Squad).count()).toBe(0);
+    expect(presentation.query(AudioZone3D).count()).toBe(0);
+    expect(presentation.query(AudioSource3D).count()).toBe(0);
+    expect(audio.inspectSources().length).toBe(0);
+    expect([...particleBindings3D(app)]).toHaveLength(0);
+    expect(app.get(Render).effectUsage.drawables).toBe(0);
+  } finally {
+    await game.close();
+  }
+}, 60000);
+
+test("touch virtual fire/ADS/detach buttons stay clear of combat HUD and desktop HUD clicks never leak fire or ADS", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { app } = game;
+    const { world } = app;
+    const ui = app.get(UiApi);
+    const live = app.get(LiveInput);
+    const { controls } = await import("../input");
+    const { Inventory, Weapon } = await import("./items");
+    const { localLaunch } = await import("./play");
+
+    const match = world.query(Match).first();
+    world.setField(match, Match, "phase", "loading");
+    localLaunch(app, match, "duos");
+    app.setSystemEnabled("update", "royale.advance", false);
+    const self = world.get(match, Match).roster[0]!;
+    world.setField(match, Match, "phase", "active");
+    world.set(self, Motion, { phase: "walking", yaw: 0 });
+    world.set(self, Transform3D, { x: 0, y: 2.836, z: -12 });
+    world.setField(self, Life, "health", 60);
+
+    const gun1 = world.spawn();
+    world.add(gun1, Weapon, { gun: "carbine", loaded: 24, optic: "optic-2x" });
+    const gun2 = world.spawn();
+    world.add(gun2, Weapon, { gun: "breacher", loaded: 5, optic: "optic-1x" });
+    world.mutate(self, Inventory, (kit) => {
+      kit.guns.set(0, gun1);
+      kit.guns.set(1, gun2);
+      kit.active = "primary";
+      kit.items.set(0, "medkit");
+      kit.quantities.set(0, 1);
+    });
+    game.frame(6);
+
+    function find(
+      node: InspectedNode,
+      predicate: (n: InspectedNode) => boolean,
+    ): InspectedNode | undefined {
+      if (predicate(node)) return node;
+      for (const child of node.children) {
+        const found = find(child, predicate);
+        if (found) return found;
+      }
+      return undefined;
+    }
+
+    // 1. Desktop mouse clicks on secondary weapon card and Quick Heal must NOT leak fire or ADS
+    const input = readInput(app, controls);
+    for (const labelPrefix of ["secondary: Breacher", "Quick Heal"]) {
+      const target = find(ui.inspect(), (n) => n.label?.startsWith(labelPrefix) === true);
+      expect(target, `Expected HUD button starting with "${labelPrefix}"`).toBeDefined();
+      const { rect } = target!;
+      const { scale } = ui.viewport();
+      const cx = (rect.x + rect.width / 2) * scale;
+      const cy = (rect.y + rect.height / 2) * scale;
+      game.platform.input.emit({
+        type: "pointerdown",
+        id: 1,
+        pointerType: "mouse",
+        x: cx,
+        y: cy,
+        buttons: 1,
+      });
+      game.frame(2);
+      expect(input.pressed("fire")).toBe(false);
+      expect(input.pressed("ads")).toBe(false);
+      expect(world.getField(self, Intent, "levels") & (buttons.fire | buttons.ads)).toBe(0);
+      game.platform.input.emit({
+        type: "pointerup",
+        id: 1,
+        pointerType: "mouse",
+        x: cx,
+        y: cy,
+        buttons: 0,
+      });
+      game.frame(2);
+    }
+
+    // 2. Switch to touch device and verify fire, ads, and detach virtual buttons receive touch input unblocked
+    game.platform.input.emit({
+      type: "pointerdown",
+      id: 90,
+      pointerType: "touch",
+      x: 10,
+      y: 10,
+      buttons: 1,
+    });
+    game.platform.input.emit({
+      type: "pointerup",
+      id: 90,
+      pointerType: "touch",
+      x: 10,
+      y: 10,
+      buttons: 0,
+    });
+    game.frame(6);
+
+    for (const [idx, action] of (["fire", "ads", "detach"] as const).entries()) {
+      const vc = live.virtualControls.find((c) => c.kind === "button" && c.action === action);
+      if (vc?.kind !== "button") throw Error(`Missing virtual button for ${action}`);
+      const btn = live.virtualButton(vc.def);
+      const pointerId = 100 + idx;
+      game.platform.input.emit({
+        type: "pointerdown",
+        id: pointerId,
+        pointerType: "touch",
+        x: btn.x,
+        y: btn.y,
+        buttons: 1,
+      });
+      game.frame(2);
+      expect(
+        input.pressed(action),
+        `Touch virtual button "${action}" must not be swallowed by HUD`,
+      ).toBe(true);
+      game.platform.input.emit({
+        type: "pointerup",
+        id: pointerId,
+        pointerType: "touch",
+        x: btn.x,
+        y: btn.y,
+        buttons: 0,
+      });
+      game.frame(2);
+    }
+  } finally {
+    await game.close();
+  }
+}, 30000);

@@ -39,16 +39,19 @@ const {
   createPanelController,
   createReticleOverlay,
   createRoyaleHud,
+  evoShieldColor,
   formatZoomBadge,
   healInventoryCounts,
   inspectContainer,
   readLocalRecap,
+  royaleCombatHud,
   royaleHealWheel,
   royaleInventoryPanel,
   royaleRecoveryRing,
   royaleSpectateRecap,
   royaleSummaryOverlay,
   royaleTacticalMap,
+  sampleCombatHud,
   sampleFromAimSolution,
   sampleSpectateState,
   sampleSummaryFromWorld,
@@ -1474,6 +1477,110 @@ test("royaleRecoveryRing supports repeated channels without crash and does not f
     world.set(p1, Action, { kind: "recovering", start: 600, completeAt: 600 + rescue.recover - 1 });
     ui.update(1 / 60);
     expect(collectText(ui.root).join(" | ")).toContain("RECOVERING PARTNER (6s)");
+  } finally {
+    unmount();
+  }
+});
+
+test("Apex combat HUD renders segmented Evo colors, gear tiers, Duos partner, weapons, ordnance & telemetry with zero steady-frame churn", () => {
+  const { world, matchEntity, p1, p2 } = makeRoyaleWorld();
+  expect(evoShieldColor(1)).toBe("#d9e4ec");
+  expect(evoShieldColor(2)).toBe("#4da6ff");
+  expect(evoShieldColor(3)).toBe("#b66bff");
+  expect(evoShieldColor(4)).toBe("#ff4d4d");
+
+  const gun1 = world.spawn();
+  world.add(gun1, Weapon, { gun: "carbine", loaded: 20, optic: "optic-2x" });
+  const gun2 = world.spawn();
+  world.add(gun2, Weapon, { gun: "breacher", loaded: 5, optic: "optic-1x" });
+  updateKit(world, p1, (kit) => {
+    kit.guns[0] = gun1;
+    kit.guns[1] = gun2;
+    kit.active = "primary";
+    kit.helmet = "helmet-3";
+    kit.backpack = "pack-2";
+    kit.items[0] = "light";
+    kit.quantities[0] = 90;
+    kit.items[1] = "shells";
+    kit.quantities[1] = 16;
+    kit.items[2] = "frag";
+    kit.quantities[2] = 2;
+  });
+  world.set(world.getField(p1, Inventory, "evo"), Shield, { item: "evo-3", charge: 85 });
+  world.setField(p1, Member, "kills", 4);
+  world.setField(p2, Life, "phase", "downed");
+  world.setField(p2, Life, "bleedOutAt", 2500);
+  world.set(matchEntity, Ring, { phase: "waiting", round: 2, until: 1600, radius: 140 });
+
+  const snap = sampleCombatHud(world, tables, matchEntity, p1, 100);
+  expect(snap.visible).toBe(true);
+  expect(snap.evoLevel).toBe(3);
+  expect(snap.evoCharge).toBe(85);
+  expect(snap.helmetLevel).toBe(3);
+  expect(snap.backpackLevel).toBe(2);
+  expect(snap.kills).toBe(4);
+  expect(snap.weapons[0]).toMatchObject({
+    name: "Relay",
+    loaded: 20,
+    reserve: 90,
+    opticBadge: "2×",
+  });
+  expect(snap.weapons[1]).toMatchObject({
+    name: "Breacher",
+    loaded: 5,
+    reserve: 16,
+    opticBadge: "1×",
+  });
+  expect(snap.ordnanceId).toBe("frag");
+  expect(snap.ordnanceCount).toBe(2);
+  expect(snap.teammate?.phase).toBe("downed");
+
+  const { ui } = createTestUi();
+  const panels = createPanelController();
+  const drawn: string[] = [];
+  const unmount = ui.mount(
+    () =>
+      royaleCombatHud({
+        world,
+        tables,
+        match: () => matchEntity,
+        actor: () => p1,
+        step: () => 100,
+        prompts: createPrompts(),
+        panels,
+        commands: { drawWeapon: (slot) => drawn.push(slot) },
+      }),
+    { safeArea: false },
+  );
+  try {
+    ui.update(1 / 60);
+    const texts = collectText(ui.root).join(" | ");
+    expect(texts).toContain("ALIVE");
+    expect(texts).toContain("SQUADS");
+    expect(texts).toContain("KILLS");
+    expect(texts).toContain("H3");
+    expect(texts).toContain("B2");
+    expect(texts).toContain("Relay");
+    expect(texts).toContain("Breacher");
+    expect(texts).toContain("[4]");
+    expect(texts).toContain("FRAG");
+    expect(texts).toContain("DOWNED");
+    expect(texts).toContain("C Slide · Tab Pack · M Map · RMB ADS");
+
+    // Click secondary weapon card -> invokes drawWeapon("secondary")
+    collectNodes(ui.root, (n) => n.label === "secondary: Breacher")[0]!.on.onPress?.();
+    expect(drawn).toEqual(["secondary"]);
+
+    // Holster indicator appears when holstered
+    world.setField(p1, Inventory, "active", "holstered");
+    ui.update(1 / 60);
+    expect(collectText(ui.root).join(" | ")).toContain("HOLSTERED");
+
+    // Steady-state frames incur 0 layouts & 0 vector rebuilds
+    ui.resetDiagnostics();
+    for (let i = 0; i < 30; i++) ui.update(1 / 60);
+    expect(ui.diagnostics.layouts).toBe(0);
+    expect(ui.diagnostics.vectorRebuilds).toBe(0);
   } finally {
     unmount();
   }

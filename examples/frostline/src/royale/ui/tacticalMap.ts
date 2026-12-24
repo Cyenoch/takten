@@ -27,6 +27,7 @@ import { Motion } from "../control";
 import { Deployment } from "../layout";
 import { Life, Match, Member, Ring } from "../match";
 import { exposed } from "../storm";
+import { relief, valleyMap } from "../valley";
 import {
   FULL_TURN,
   VALLEY_HALF,
@@ -376,6 +377,108 @@ const MINIMAP_GROUND_SPAN = 128;
 const MINIMAP_AIR_SPAN = 288;
 const GRID_DIVISIONS = 8;
 
+interface ValleyMapGeometry {
+  readonly highTerracePath: string;
+  readonly midTerracePath: string;
+  readonly slopePath: string;
+  readonly contourLinesPath: string;
+  readonly iceLakePath: string;
+  readonly roadCasingPath: string;
+  readonly roadSurfacePath: string;
+  readonly stationPadsPath: string;
+  readonly stationFootprintsPath: string;
+}
+
+function rectPath(x0: number, y0: number, x1: number, y1: number): string {
+  return `M ${x0.toFixed(1)} ${y0.toFixed(1)} L ${x1.toFixed(1)} ${y0.toFixed(1)} L ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x0.toFixed(1)} ${y1.toFixed(1)} Z`;
+}
+
+function ribbonPath(ax: number, az: number, bx: number, bz: number, halfWidth: number): string {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const len = detHypot(dx, dz);
+  if (len < 1e-3) return "";
+  const nx = (-dz / len) * halfWidth;
+  const nz = (dx / len) * halfWidth;
+  return `M ${(ax + nx).toFixed(1)} ${(az + nz).toFixed(1)} L ${(bx + nx).toFixed(1)} ${(bz + nz).toFixed(1)} L ${(bx - nx).toFixed(1)} ${(bz - nz).toFixed(1)} L ${(ax - nx).toFixed(1)} ${(az - nz).toFixed(1)} Z`;
+}
+
+/**
+ * Builds static world-space SVG paths (in canonical [-256, 256] metres) once at mount.
+ * Moved & scaled solely via GPU `placeTransform` in `ui.onPlace` (zero vector rebuilds).
+ */
+function buildValleyMapGeometry(tables: TablesApi): ValleyMapGeometry {
+  const valley = valleyMap(tables);
+  const highSegs: string[] = [];
+  const midSegs: string[] = [];
+  const slopeSegs: string[] = [];
+  const lineSegs: string[] = [];
+
+  for (let i = 1; i < relief.length; i++) {
+    const [a, lowY] = relief[i - 1]!;
+    const [b, highY] = relief[i]!;
+    if (lowY !== highY) {
+      slopeSegs.push(rectPath(-VALLEY_HALF, a, VALLEY_HALF, b));
+    } else if (lowY >= 15) {
+      highSegs.push(rectPath(-VALLEY_HALF, a, VALLEY_HALF, b));
+    } else if (lowY >= 8) {
+      midSegs.push(rectPath(-VALLEY_HALF, a, VALLEY_HALF, b));
+    }
+    if (i < relief.length - 1) {
+      lineSegs.push(rectPath(-VALLEY_HALF, b - 0.85, VALLEY_HALF, b + 0.85));
+    }
+  }
+
+  const lake = valley.districts.find((d) => d.id === "ice-lake");
+  const iceLakePath = lake
+    ? [
+        `M ${(lake.x - 16).toFixed(1)} ${(lake.z - 22).toFixed(1)}`,
+        `L ${(lake.x + 16).toFixed(1)} ${(lake.z - 22).toFixed(1)}`,
+        `L ${(lake.x + 23).toFixed(1)} ${(lake.z - 12).toFixed(1)}`,
+        `L ${(lake.x + 22).toFixed(1)} ${(lake.z + 15).toFixed(1)}`,
+        `L ${(lake.x + 12).toFixed(1)} ${(lake.z + 23).toFixed(1)}`,
+        `L ${(lake.x - 15).toFixed(1)} ${(lake.z + 22).toFixed(1)}`,
+        `L ${(lake.x - 23).toFixed(1)} ${(lake.z + 11).toFixed(1)}`,
+        `L ${(lake.x - 22).toFixed(1)} ${(lake.z - 14).toFixed(1)} Z`,
+      ].join(" ")
+    : "M 0 0 Z";
+
+  const roadCasing: string[] = [];
+  const roadSurface: string[] = [];
+  for (const { from, to } of valley.roads) {
+    roadCasing.push(ribbonPath(from.x, from.z, to.x, to.z, 4.2));
+    roadSurface.push(ribbonPath(from.x, from.z, to.x, to.z, 2.5));
+  }
+
+  const pads: string[] = [];
+  const buildings: string[] = [];
+  for (const site of valley.districts) {
+    pads.push(rectPath(site.x - 28, site.z - 18, site.x + 28, site.z + 18));
+    buildings.push(rectPath(site.x - 18, site.z - 12, site.x + 18, site.z + 12));
+  }
+  for (const outpost of valley.outposts) {
+    buildings.push(rectPath(outpost.x - 5.5, outpost.z - 4.5, outpost.x + 5.5, outpost.z + 4.5));
+  }
+
+  return {
+    highTerracePath: highSegs.join(" ") || "M 0 0 Z",
+    midTerracePath: midSegs.join(" ") || "M 0 0 Z",
+    slopePath: slopeSegs.join(" ") || "M 0 0 Z",
+    contourLinesPath: lineSegs.join(" ") || "M 0 0 Z",
+    iceLakePath,
+    roadCasingPath: roadCasing.join(" ") || "M 0 0 Z",
+    roadSurfacePath: roadSurface.join(" ") || "M 0 0 Z",
+    stationPadsPath: pads.join(" ") || "M 0 0 Z",
+    stationFootprintsPath: buildings.join(" ") || "M 0 0 Z",
+  };
+}
+
+const HOT_ZONE_FRAME_PATH =
+  "M -24 -17 L -14 -17 L -14 -14.5 L -21.5 -14.5 L -21.5 -8 L -24 -8 Z " +
+  "M 14 -17 L 24 -17 L 24 -8 L 21.5 -8 L 21.5 -14.5 L 14 -14.5 Z " +
+  "M -24 8 L -21.5 8 L -21.5 14.5 L -14 14.5 L -14 17 L -24 17 Z " +
+  "M 21.5 8 L 24 8 L 24 17 L 14 17 L 14 14.5 L 21.5 14.5 Z";
+
 function buildMapCanvas(
   options: RoyaleTacticalMapOptions,
   getSample: () => TacticalMapSample,
@@ -385,6 +488,66 @@ function buildMapCanvas(
   const { world, tables, match, prompts } = options;
   const ui = useUi();
   const districts = tables.all(sites);
+  const geom = buildValleyMapGeometry(tables);
+
+  // Retained static world-space terrain layers (contours, ice lake, roads, 10 station footprints)
+  const prefix = fullMap ? "tactical" : "minimap";
+  const terrainLayers = [
+    overlayVector(0xff234463, { kind: "path", d: geom.highTerracePath }, `${prefix}-contour-high`),
+    overlayVector(0xff193652, { kind: "path", d: geom.midTerracePath }, `${prefix}-contour-mid`),
+    overlayVector(0xff142d46, { kind: "path", d: geom.slopePath }, `${prefix}-contour-slope`),
+    overlayVector(
+      0x4a8bc4e6,
+      { kind: "path", d: geom.contourLinesPath },
+      `${prefix}-contour-lines`,
+    ),
+    overlayVector(0xff3b8bb8, { kind: "path", d: geom.iceLakePath }, `${prefix}-ice-lake`),
+    overlayVector(0x981f384e, { kind: "path", d: geom.roadCasingPath }, `${prefix}-roads-casing`),
+    overlayVector(0xdf8eb4cd, { kind: "path", d: geom.roadSurfacePath }, `${prefix}-roads`),
+    overlayVector(0x963a5c78, { kind: "path", d: geom.stationPadsPath }, `${prefix}-station-pads`),
+    overlayVector(
+      0xffc0dcf0,
+      { kind: "path", d: geom.stationFootprintsPath },
+      `${prefix}-stations`,
+    ),
+  ];
+  const hotZoneHighlight = overlayVector(
+    0xffffd24c,
+    { kind: "path", d: HOT_ZONE_FRAME_PATH },
+    `${prefix}-hot-zone`,
+  );
+  const terrainTfs = terrainLayers.map(() => createPlacedTransform());
+  const hotZoneTf = createPlacedTransform();
+
+  const hotZoneId = poll(() => {
+    const m = match();
+    if (!m || !world.isAlive(m) || !world.has(m, Deployment)) return "pending";
+    return world.getField(m, Deployment, "hotZone");
+  });
+
+  // Minimap POI labels placed via paint-only `placeTransform` (0 layouts, 0 vector rebuilds)
+  const minimapPoiNodes = fullMap
+    ? []
+    : districts.map((site) => {
+        const isHot = () => hotZoneId() === site.id;
+        return {
+          site,
+          tf: createPlacedTransform(),
+          node: Text(() => prompts.label(site.en, site.cn), {
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: 82,
+            fontSize: 9,
+            fontWeight: "bold",
+            textAlign: "center",
+            textWrap: "none",
+            color: () => (isHot() ? gold : "#e4f4ff"),
+            textOutline: { color: "#04101ee8", width: 1.3 },
+            hit: "ignoreAll",
+          }),
+        };
+      });
 
   // Retained analytic Vector rings (zero topology rebuilds on radius changes!)
   const currentRadiusPx = signal(200);
@@ -548,6 +711,42 @@ function buildMapCanvas(
       const toX = (wx: number) => w / 2 + (wx - centerX) * u;
       const toY = (wz: number) => w / 2 + (wz - centerZ) * u;
 
+      // Static world-space valley terrain layers (pan & zoom purely via GPU transform)
+      const worldOriginX = w / 2 - centerX * u;
+      const worldOriginY = w / 2 - centerZ * u;
+      for (let i = 0; i < terrainLayers.length; i++) {
+        placeTransform(terrainLayers[i]!, terrainTfs[i]!, worldOriginX, worldOriginY, 0, u);
+      }
+
+      // Highlight active hot-zone compound
+      const hotSite = districts.find((d) => d.id === sample.carrier.hotZone);
+      if (hotSite) {
+        setConcealed(hotZoneHighlight, false);
+        placeTransform(
+          hotZoneHighlight,
+          hotZoneTf,
+          toX(hotSite.valleyX),
+          toY(hotSite.valleyZ),
+          0,
+          u,
+        );
+      } else {
+        setConcealed(hotZoneHighlight, true);
+      }
+
+      // Crisp minimap POI labels updated with zero layout invalidation
+      for (let i = 0; i < minimapPoiNodes.length; i++) {
+        const entry = minimapPoiNodes[i]!;
+        const px = toX(entry.site.valleyX);
+        const py = toY(entry.site.valleyZ);
+        const inView = px >= 24 && px <= w - 24 && py >= 10 && py <= w - 18;
+        setConcealed(entry.node, !inView);
+        if (inView) {
+          const lx = Math.max(2, Math.min(w - 84, px - 41));
+          placeTransform(entry.node, entry.tf, lx, py + Math.max(5, 12 * u));
+        }
+      }
+
       // Current storm ring
       const curR = Math.max(0, sample.currentRing.radius * u);
       if (Math.abs(curR - lastCurR) > 0.1) {
@@ -674,24 +873,20 @@ function buildMapCanvas(
     }),
   );
 
-  const hotZoneId = poll(() => {
-    const m = match();
-    if (!m || !world.isAlive(m) || !world.has(m, Deployment)) return "pending";
-    return world.getField(m, Deployment, "hotZone");
-  });
-
   return Box(
     {
       width: size,
       height: size,
       overflow: "hidden",
-      radius: fullMap ? 6 : 6,
-      background: "#0a1c31",
+      radius: 6,
+      background: "#0d2238",
       outlineWidth: 1.5,
-      outlineColor: "#89c2eb66",
+      outlineColor: "#89c2eb78",
       hit: "ignoreAll",
     },
     [
+      ...terrainLayers,
+      hotZoneHighlight,
       gridNode,
       stormFill,
       stormRim,
@@ -700,6 +895,7 @@ function buildMapCanvas(
       carrierShipNode,
       bearingLineNode,
       bearingArrowNode,
+      ...minimapPoiNodes.map((entry) => entry.node),
       partnerMarker,
       selfMarker,
       ...(fullMap
@@ -710,14 +906,14 @@ function buildMapCanvas(
             return Text(() => prompts.label(site.en, site.cn), {
               position: "absolute",
               left: () => anchor(site.valleyX) - labelW() / 2,
-              top: () => anchor(site.valleyZ) - 8,
+              top: () => anchor(site.valleyZ) + Math.max(8, size() * 0.026),
               width: labelW,
-              fontSize: () => Math.min(14, Math.max(10, size() / 46)),
+              fontSize: () => Math.min(13, Math.max(10, size() / 46)),
               fontWeight: "bold",
               textAlign: "center",
               textWrap: "none",
-              color: () => (isHot() ? gold : "#e8f5ff"),
-              textOutline: { color: "#051120e0", width: 1.4 },
+              color: () => (isHot() ? gold : "#eef7ff"),
+              textOutline: { color: "#04101ee8", width: 1.5 },
             });
           })
         : []),

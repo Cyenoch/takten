@@ -642,8 +642,10 @@ export function createReticleOverlay(
       Row(
         {
           position: "absolute",
-          right: () => ui.viewport().safeArea.right + 16,
-          bottom: () => ui.viewport().safeArea.bottom + (touch() ? 148 : 66),
+          right: () => ui.viewport().safeArea.right + 14,
+          bottom: () =>
+            ui.viewport().safeArea.bottom +
+            (touch() ? Math.ceil(164 / Math.max(0.5, ui.viewport().scale)) + 76 : 108),
           gap: 6,
           align: "center",
         },

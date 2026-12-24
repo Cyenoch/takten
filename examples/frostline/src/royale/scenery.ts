@@ -56,6 +56,7 @@ export function scenery(app: App, context: SceneContext, models: Models, map: Va
   const paths = catalog(app.get(Tables));
   const handles = new Map([...paths].map(([id, path]) => [id, assets.byPath("model3d", path)]));
   const spruce = assets.asset("model3d", "spruce.voxel"),
+    fir = assets.asset("model3d", "fir.voxel"),
     base = assets.asset("model3d", "spruce-far.voxel");
   function chunk(x: number, z: number) {
     const key = Math.floor(x / 32) + ":" + Math.floor(z / 32);
@@ -145,7 +146,8 @@ export function scenery(app: App, context: SceneContext, models: Models, map: Va
           });
       } else if (world.has(id, Model3D)) {
         const { x, z } = world.get(id, Transform3D);
-        const tree = world.getField(id, Model3D, "source") === spruce;
+        const src = world.getField(id, Model3D, "source");
+        const tree = src === spruce || src === fir;
         world.add(id, VisibilityRange3D, {
           chunk: chunk(x, z),
           shadowFar: 45,
