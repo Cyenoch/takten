@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { headlessPlatform } from "@takten/platform/headless";
-import { Effect, Exit, Fiber, Layer, Schema } from "effect";
+import { createSocket, headlessPlatform } from "@takten/platform/headless";
+import { Deferred, Effect, Exit, Fiber, Layer, Schema } from "effect";
 import { TestClock } from "effect/testing";
 
 import { createApp } from "../../../core/src/index";
@@ -322,7 +322,7 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
     );
   });
 
-  test("createPlatformSocketNetTransport buffers pre-open frames, copies inbound bytes, and closes cleanly", () => {
+  test("createPlatformSocketNetTransport rejects pre-open frames, borrows inbound bytes, and closes cleanly", () => {
     const sent: Array<Uint8Array | string> = [];
     const socketListeners = new Set<(ev: any) => void>();
     let state: "connecting" | "open" | "closed" = "connecting";
@@ -330,6 +330,7 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
       get state() {
         return state;
       },
+      protocol: "takten.v1",
       bufferedAmount: 0,
       send(data: Uint8Array | string) {
         sent.push(data);
@@ -348,22 +349,26 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
     const seen: Array<TransportEvent> = [];
     transport.onEvent((e) => seen.push(e));
 
-    // Send before open -> buffered until open
-    transport.send(0, Uint8Array.of(9, 8), true);
+    expect(transport.send(0, Uint8Array.of(9, 8), true)).toBe("dropped");
     expect(sent).toHaveLength(0);
 
     state = "open";
-    for (const l of socketListeners) l({ type: "open", protocol: "" });
+    for (let i = 0; i < 2; i++)
+      for (const l of socketListeners) l({ type: "open", protocol: "takten.v1" });
+    expect(seen).toEqual([{ type: "connect", peer: 0 }]);
+    expect(sent).toHaveLength(0);
+    expect(transport.send(0, Uint8Array.of(9, 8), true)).toBe("accepted");
     expect(sent).toHaveLength(1);
     expect(Array.from(sent[0] as Uint8Array)).toEqual([9, 8]);
 
     const rawIn = Uint8Array.of(1, 2, 3);
     for (const l of socketListeners) l({ type: "message", data: rawIn });
-    // Mutating caller view must NOT mutate delivered copy
-    rawIn[0] = 99;
+
     const msgEv = seen.find((e) => e.type === "message");
     expect(msgEv?.type === "message" && Array.from(msgEv.bytes)).toEqual([1, 2, 3]);
 
+    for (const l of socketListeners) l({ type: "message", data: "ticket.private" });
+    expect(seen.at(-1)).toEqual({ type: "close", reason: "binary frames required" });
     transport.close("bye");
     expect(seen.at(-1)?.type).toBe("close");
   });
@@ -469,7 +474,7 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
           let hangingClosed = false;
           const hangingTransport: Transport = {
             lossy: false,
-            send: () => {},
+            send: () => "accepted",
             waitingBytes: () => 0,
             disconnect: () => {},
             onEvent: () => () => {},
@@ -480,6 +485,7 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
           const timeoutController = createSplitRoomFailoverController({
             roomId: "room-roll",
             world: client,
+            maxFetchAttempts: 1,
             promoteTimeoutMs: 50,
             fetchTicket: () =>
               Effect.succeed({
@@ -504,7 +510,7 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
           let abortedClosed = false;
           const abortTransport: Transport = {
             lossy: false,
-            send: () => {},
+            send: () => "accepted",
             waitingBytes: () => 0,
             disconnect: () => {},
             onEvent: () => () => {},
@@ -539,7 +545,7 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
           let sessionAbortClosed = false;
           const sessionTransport: Transport = {
             lossy: false,
-            send: () => {},
+            send: () => "accepted",
             waitingBytes: () => 0,
             disconnect: () => {},
             onEvent: () => () => {},
@@ -574,3 +580,102 @@ describe("@takten/api-client/split failover controller, u64 schema & ClientWorld
     );
   });
 });
+
+test("only verified immediate, deferred and already-open sockets send one Hello", async () => {
+  for (const protocol of ["takten.v1", "other", ""]) {
+    for (const timing of ["immediate", "deferred", "already-open"]) {
+      const messages: number[] = [];
+      let open!: () => void;
+      let fail!: () => void;
+      let closes = 0;
+      const socket = createSocket("wss://rooms.example.org/room", (sink) => {
+        open = () => sink.opened(protocol);
+        fail = () => sink.failed("Authorization: private ticket.hidden");
+        if (timing !== "deferred") open();
+        return {
+          bufferedAmount: undefined,
+          send(data) {
+            if (typeof data !== "string") messages.push(new Uint8Array(data)[0]!);
+          },
+          close() {
+            closes++;
+          },
+        };
+      });
+      if (timing === "already-open") await Promise.resolve();
+      const transport = createPlatformSocketNetTransport(socket);
+      const session = joinWorld(buildWorld(), { transport, clock: { now: () => 0 } });
+      if (timing === "deferred") open();
+      await Promise.resolve();
+      expect(messages).toEqual(protocol === "takten.v1" ? [1] : []);
+      expect(transport.waitingBytes(0)).toBeUndefined();
+      if (protocol === "takten.v1") {
+        expect(session.status).toBe("joining");
+        fail();
+        fail();
+      } else expect(closes).toBe(1);
+      expect(session.status).toBe("lost");
+      expect(session.reason).not.toContain("private");
+      session.close();
+    }
+  }
+  const failed = createSocket("wss://rooms.example.org/room", () => {
+    throw new Error("ticket.hidden");
+  });
+  const session = joinWorld(buildWorld(), {
+    transport: createPlatformSocketNetTransport(failed),
+    clock: { now: () => 0 },
+  });
+  expect(session.reason).toBe("upgrade failed");
+});
+
+test("a region change interrupts a suspended replacement dial and retires the attempt before a late reply", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const network = new MemoryNetwork({ lossy: false });
+      hostWorld(buildWorld(), {
+        transport: network.host(),
+        clock: { now: () => network.now },
+        roomIncarnation: "a",
+      });
+      const world = joinWorld(buildWorld(), {
+        roomId: "room",
+        transport: network.join(),
+        clock: { now: () => network.now },
+      });
+      network.advance(0);
+      const started = yield* Deferred.make<void>();
+      let closed = 0;
+      const controller = createSplitRoomFailoverController({
+        roomId: "room",
+        world,
+        fetchTicket: () =>
+          Effect.succeed({
+            roomId: "room",
+            roomIncarnation: "b",
+            ticket: "one",
+            fenceEpoch: "2",
+            ownerGen: "1",
+            ownerServerId: "next",
+            wsUrl: "wss://play.example.org/room",
+          }),
+        createTransport: () =>
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                closed++;
+              }),
+            );
+            yield* Deferred.succeed(started, undefined);
+            return yield* Effect.never;
+          }),
+      });
+      const task = yield* Effect.forkChild(Effect.exit(controller.failover()));
+      yield* Deferred.await(started);
+      controller.startNewJoinSession();
+      expect(Exit.isFailure(yield* Fiber.join(task))).toBe(true);
+      expect(closed).toBe(1);
+      expect(world.activeRoomFence).toBeUndefined();
+      controller.leaveRoom();
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(headlessPlatform(), TestClock.layer()))),
+  ));

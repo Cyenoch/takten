@@ -39,7 +39,9 @@ export function badConnection(
   let isCut = false;
   let heldIn: (() => void)[] = [];
   let heldOut: { readonly bytes: number; readonly deliver: () => void }[] = [];
-  let heldBytes = 0;
+  const heldBytes = new Map<number, number>();
+  let inboundBytes = 0;
+  let closed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const schedule = () => {
@@ -64,11 +66,25 @@ export function badConnection(
   };
 
   transport.onEvent((event) => {
+    if (event.type === "close") {
+      clearTimeout(timer);
+      closed = true;
+      isCut = false;
+      heldIn = [];
+      heldOut = [];
+      heldBytes.clear();
+    }
     if (!isCut) {
       for (const listener of listeners) listener(event);
       return;
     }
-    const copy = event.type === "message" ? { ...event, bytes: event.bytes.slice() } : event;
+    if (event.type === "message") inboundBytes += event.bytes.length;
+    if (heldIn.length >= 64 || inboundBytes > 65536) {
+      transport.close("simulated receive capacity exceeded");
+      return;
+    }
+    const copy =
+      event.type === "message" ? { ...event, bytes: new Uint8Array(event.bytes) } : event;
     heldIn.push(() => {
       for (const listener of listeners) listener(copy);
     });
@@ -77,6 +93,8 @@ export function badConnection(
   const connection: BadConnection = {
     conditions: { ...PERFECT, ...conditions },
     lossy,
+    ...(transport.onClientPhase && { onClientPhase: transport.onClientPhase }),
+    isBackpressured: (peer) => !!transport.isBackpressured?.(peer),
     get isCut() {
       return isCut;
     },
@@ -86,23 +104,36 @@ export function badConnection(
     restore() {
       isCut = false;
       const [incoming, outgoing] = [heldIn, heldOut];
-      [heldIn, heldOut, heldBytes] = [[], [], 0];
+      [heldIn, heldOut, inboundBytes] = [[], [], 0];
+      heldBytes.clear();
       for (const { bytes, deliver } of outgoing) pass(true, bytes, deliver);
       for (const deliver of incoming) deliver();
     },
     send(peer, bytes, reliable) {
-      const copy = bytes.slice();
-      const deliver = () => transport.send(peer, copy, reliable);
-      if (!reliable && lossy) {
-        if (!isCut) pass(false, copy.length, deliver);
-        return;
+      if (closed) return "closed";
+      const queued = heldBytes.get(peer) ?? 0;
+      if (isCut && queued + bytes.length > 65536) {
+        transport.disconnect(peer, "simulated send capacity exceeded");
+        return "closed";
       }
-      if (isCut) heldBytes += copy.length;
+      const copy = new Uint8Array(bytes);
+      const deliver = () => {
+        const result = transport.send(peer, copy, reliable);
+        if (result === "closed" || (result === "dropped" && (reliable || !lossy)))
+          transport.disconnect(peer, "simulated delivery failed");
+      };
+      if (!reliable && lossy) {
+        if (isCut) return "dropped";
+        pass(false, copy.length, deliver);
+        return "accepted";
+      }
+      if (isCut) heldBytes.set(peer, queued + copy.length);
       passInOrder(deliver, copy.length);
+      return "accepted";
     },
     waitingBytes(peer) {
       const sent = transport.waitingBytes(peer);
-      return sent === undefined ? undefined : sent + heldBytes;
+      return sent === undefined ? undefined : sent + (heldBytes.get(peer) ?? 0);
     },
     disconnect: (peer, reason) => passInOrder(() => transport.disconnect(peer, reason)),
     onEvent(listener) {
@@ -110,6 +141,8 @@ export function badConnection(
       return () => listeners.delete(listener);
     },
     close(reason) {
+      if (closed) return;
+      closed = true;
       // Nothing that is held would ever leave.
       if (isCut) transport.close(reason);
       else passInOrder(() => transport.close(reason));

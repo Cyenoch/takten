@@ -100,7 +100,7 @@ export function createInMemoryRoomTransport(
       return authByPeer.get(peer);
     },
     send(peer, bytes, reliable) {
-      hostTransport.send(peer, bytes, reliable);
+      return hostTransport.send(peer, bytes, reliable);
     },
     waitingBytes(peer) {
       return hostTransport.waitingBytes(peer);
@@ -140,7 +140,14 @@ export function testSocketTransport(socket: WebSocket): Transport {
   return {
     lossy: false,
     send: (_, bytes) => {
-      socket.send(bytes.slice());
+      if (socket.readyState !== WebSocket.OPEN) return "closed";
+      try {
+        socket.send(bytes.slice());
+        return "accepted";
+      } catch {
+        socket.close();
+        return "closed";
+      }
     },
     waitingBytes: () => socket.bufferedAmount,
     disconnect: () => socket.close(),

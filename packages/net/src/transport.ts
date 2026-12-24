@@ -25,14 +25,16 @@ export interface Transport {
   /** Whether unreliable messages can be lost or overtake each other. Reliable ones never are. */
   readonly lossy: boolean;
   /**
-   * Done with `bytes` when it returns. A synchronous void sender owns the bytes on return. Report dropped or closed when a write is declined.
+   * Done with `bytes` when it returns. Accepted and queued writes transfer ownership exactly once. Report dropped or closed when a write is declined.
    */
-  send(peer: PeerId, bytes: Uint8Array, reliable: boolean): void | SendResult;
+  send(peer: PeerId, bytes: Uint8Array, reliable: boolean): SendResult;
   /**
    * Bytes for this peer that have not left this machine yet, undefined if unknown. Sessions skip unreliable messages and hold
    * back large states while it is high.
    */
   waitingBytes(peer: PeerId): number | undefined;
+  /** A queued write owns its bytes until the socket signals drain. */
+  isBackpressured?(peer: PeerId): boolean;
   /** The peer is told the reason. The disconnect event follows, unless the peer was gone already. */
   disconnect(peer: PeerId, reason: string): void;
   onEvent(listener: (event: TransportEvent) => void): () => void;
@@ -47,5 +49,6 @@ const CONGESTED_BYTES = 64 * 1024;
 
 /** Whether to skip a message that the next one replaces anyway. */
 export function isCongested(transport: Transport, peer: PeerId): boolean {
-  return (transport.waitingBytes(peer) ?? 0) > CONGESTED_BYTES;
+  const bytes = transport.waitingBytes(peer);
+  return !!transport.isBackpressured?.(peer) || (bytes !== undefined && bytes > CONGESTED_BYTES);
 }

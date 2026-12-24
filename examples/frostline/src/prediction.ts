@@ -152,7 +152,7 @@ export const PublicRound = defineComponent("PublicRound", {
   radius: f64(),
   nextRadius: f64(),
 });
-const FragMotion = defineComponent("FragMotion", { ...motion, explosionTick: u32() });
+export const FragMotion = defineComponent("FragMotion", { ...motion, explosionTick: u32() });
 const Supply = defineComponent("PublicSupply", { ...position, kind: u8(1), dropped: u8() });
 const pose = replicate(Pose, {
   fields: [...kinematic, ["yaw", u16(), { scale: turn }]],

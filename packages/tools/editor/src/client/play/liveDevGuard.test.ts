@@ -318,6 +318,7 @@ describe("R-13: EditorRunEnvState & Live Dev diverged-dry-run circuit breaker", 
     const guardedConnect = guard.guardConnectSocket((_url) =>
       Effect.succeed({
         state: "open" as const,
+        protocol: undefined,
         bufferedAmount: 0,
         send: (data) => sentFrames.push(String(data)),
         close: () => {},

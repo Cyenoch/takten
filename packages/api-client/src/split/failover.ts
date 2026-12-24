@@ -1,6 +1,7 @@
 import { Platform, type PlatformSocket, type SocketEvent } from "@takten/platform";
 import { Deferred, Duration, Effect, Exit, Schema, type Scope } from "effect";
 
+import { roomAttempts, recoverySchedule } from "../recovery";
 import { truncateUtf8ByCodePoint } from "../rpc/utf8";
 import { type SplitJoinTicketInfo, SplitJoinTicketResponseSchema } from "./u64";
 
@@ -24,7 +25,7 @@ export interface SplitNetTransport {
     peer: number,
     bytes: Uint8Array,
     reliable: boolean,
-  ): void | "accepted" | "queued" | "dropped" | "closed";
+  ): "accepted" | "queued" | "dropped" | "closed";
   waitingBytes(peer: number): number | undefined;
   disconnect(peer: number, reason: string): void;
   onEvent(listener: (event: SplitNetTransportEvent) => void): () => void;
@@ -35,10 +36,19 @@ export interface SplitNetTransport {
 export interface SplitWorldSessionLike {
   readonly status: "joining" | "playing" | "spectating" | "lost";
   readonly activeRoomFence: SplitRoomFence | undefined;
-  switchTransport(transport: SplitNetTransport, options?: { readonly roomId?: string }): void;
+  readonly predicted: boolean;
+  isActiveTransport(transport: SplitNetTransport): boolean;
+  switchTransport(
+    transport: SplitNetTransport,
+    options?: { readonly roomId?: string; readonly expectedRoom?: SplitRoomFence },
+  ): void;
   reconnect(
     transport: SplitNetTransport,
-    options?: { readonly roomId?: string; readonly resetFence?: boolean },
+    options?: {
+      readonly roomId?: string;
+      readonly resetFence?: boolean;
+      readonly expectedRoom?: SplitRoomFence;
+    },
   ): void;
   leaveRoom(reason?: string): void;
   resetFence(): void;
@@ -84,6 +94,7 @@ export class SplitFailoverAbortedError extends Schema.TaggedError<SplitFailoverA
   {
     roomId: Schema.String,
     reason: Schema.String,
+    retryable: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -96,107 +107,70 @@ export type SplitFailoverError =
 
 const HOST_PEER_ID = 0;
 
-function copyUint8Array(data: string | Uint8Array): Uint8Array | undefined {
-  if (typeof data === "string") {
-    return undefined;
-  }
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  return copy;
-}
-
-/**
- * Adapts a `@takten/platform` `PlatformSocket` to `@takten/net`'s `Transport` contract.
- * Buffers outbound frames while connecting and flushes on `"open"`.
- */
+/** Only a verified open may start a room handshake. Byte views are borrowed by listeners. */
 export function createPlatformSocketNetTransport(
   socket: PlatformSocket,
   options?: { readonly lossy?: boolean },
 ): SplitNetTransport {
   const listeners = new Set<(event: SplitNetTransportEvent) => void>();
-  const pendingOutbound: Array<Uint8Array> = [];
-  let closed = false;
-  let opened = socket.state === "open";
-
+  let state: "connecting" | "open" | "closed" = "connecting";
+  let terminal = "upgrade failed";
   const emit = (event: SplitNetTransportEvent) => {
-    for (const listener of Array.from(listeners)) {
-      listener(event);
+    for (const listener of Array.from(listeners)) listener(event);
+  };
+  const close = (reason = "closed") => {
+    if (state === "closed") return;
+    state = "closed";
+    terminal = reason;
+    unsub();
+    try {
+      if (socket.state !== "closed") socket.close(1000, truncateUtf8ByCodePoint(reason, 123));
+    } finally {
+      emit({ type: "close", reason });
+      listeners.clear();
     }
   };
-
+  const open = (protocol: string | undefined) => {
+    if (state !== "connecting") return;
+    if (protocol !== "takten.v1") return close("room protocol mismatch");
+    state = "open";
+    emit({ type: "connect", peer: HOST_PEER_ID });
+  };
   const unsub = socket.onEvent((ev: SocketEvent) => {
-    if (closed) return;
-    if (ev.type === "open") {
-      // An admission callback can bind this transport during delivery of the same open event.
-      if (opened) return;
-      opened = true;
-      emit({ type: "connect", peer: HOST_PEER_ID });
-      while (pendingOutbound.length > 0 && !closed) {
-        const next = pendingOutbound.shift()!;
-        socket.send(next);
-      }
-      return;
-    }
-    if (ev.type === "message") {
-      const bytes = copyUint8Array(ev.data);
-      if (bytes !== undefined) {
-        emit({ type: "message", peer: HOST_PEER_ID, bytes });
-      }
-      return;
-    }
-    if (ev.type === "close") {
-      closed = true;
-      pendingOutbound.length = 0;
-      unsub();
-      emit({
-        type: "close",
-        reason: ev.error?.message ?? (ev.reason || `closed (${ev.code})`),
-      });
-    }
+    if (state === "closed") return;
+    if (ev.type === "open") return open(ev.protocol);
+    if (ev.type === "close")
+      return close(state === "open" ? "room connection lost" : "upgrade failed");
+    if (state !== "open" || typeof ev.data === "string") return close("binary frames required");
+    emit({ type: "message", peer: HOST_PEER_ID, bytes: ev.data });
   });
-
+  if (socket.state === "open") open(socket.protocol);
+  if (socket.state === "closed") close("upgrade failed");
   return {
     ...(socket.onClientPhase && { onClientPhase: socket.onClientPhase }),
     lossy: options?.lossy ?? false,
-    send(_peer, bytes, _reliable) {
-      if (closed) return "closed";
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      if (!opened) {
-        pendingOutbound.push(copy);
-        return "queued";
-      }
-      socket.send(copy);
-      return "accepted";
-    },
-    waitingBytes() {
-      return socket.bufferedAmount;
-    },
-    disconnect(_peer, reason) {
-      this.close(reason);
-    },
-    onEvent(listener) {
-      listeners.add(listener);
-      if (opened && !closed) {
-        listener({ type: "connect", peer: HOST_PEER_ID });
-      }
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    close(reason = "closed") {
-      if (closed) return;
-      closed = true;
-      pendingOutbound.length = 0;
-      unsub();
+    send(peer, bytes) {
+      if (state === "closed" || peer !== HOST_PEER_ID) return "closed";
+      if (state !== "open" || !bytes.length) return "dropped";
       try {
-        socket.close(1000, truncateUtf8ByCodePoint(reason, 123));
+        socket.send(bytes);
+        return socket.state === "open" ? "accepted" : "closed";
       } catch {
-        // Ignore already-closed platform socket.
+        close("room send failed");
+        return "closed";
       }
-      emit({ type: "close", reason });
-      listeners.clear();
     },
+    waitingBytes: () => socket.bufferedAmount,
+    disconnect: (_, reason) => close(reason),
+    onEvent(listener) {
+      if (state === "closed") listener({ type: "close", reason: terminal });
+      else {
+        listeners.add(listener);
+        if (state === "open") listener({ type: "connect", peer: HOST_PEER_ID });
+      }
+      return () => listeners.delete(listener);
+    },
+    close,
   };
 }
 
@@ -206,20 +180,31 @@ export function createPlatformSocketNetTransport(
  */
 export function connectSplitRoomTransport(
   ticket: SplitJoinTicketInfo,
-  options?: { readonly lossy?: boolean },
+  options: { readonly allowedRoomOrigins: readonly string[]; readonly lossy?: boolean },
 ): Effect.Effect<SplitNetTransport, SplitFailoverAbortedError, Platform | Scope.Scope> {
   return Effect.gen(function* () {
     const platform = yield* Platform;
-    const protocols =
-      ticket.acceptedProtocol !== undefined
-        ? [`ticket.${ticket.ticket}`, ticket.acceptedProtocol]
-        : [`ticket.${ticket.ticket}`];
+    const trusted = options.allowedRoomOrigins.some(
+      (origin) => /^wss:\/\/[^/@?#\\]+$/.test(origin) && ticket.wsUrl.startsWith(origin + "/"),
+    );
+    if (
+      !trusted ||
+      /[?#\\]/.test(ticket.wsUrl) ||
+      !/^[A-Za-z0-9._-]+$/.test(ticket.ticket) ||
+      (ticket.acceptedProtocol !== undefined && ticket.acceptedProtocol !== "takten.v1")
+    )
+      return yield* new SplitFailoverAbortedError({
+        roomId: ticket.roomId,
+        reason: "replacement rejected",
+      });
+    const protocols = [`ticket.${ticket.ticket}`, "takten.v1"];
     const socket = yield* platform.connectSocket(ticket.wsUrl, { protocols }).pipe(
       Effect.mapError(
-        (err) =>
+        () =>
           new SplitFailoverAbortedError({
             roomId: ticket.roomId,
-            reason: `connectSocket failed: ${String(err)}`,
+            reason: "upgrade failed",
+            retryable: true,
           }),
       ),
     );
@@ -277,11 +262,11 @@ export function decodeSplitJoinTicket(
 ): Effect.Effect<SplitJoinTicketInfo, SplitFenceRejectedError> {
   return Schema.decodeUnknownEffect(SplitJoinTicketResponseSchema)(raw).pipe(
     Effect.mapError(
-      (err) =>
+      () =>
         new SplitFenceRejectedError({
           roomId: roomIdForError,
           reason: "malformed_ticket",
-          detail: String(err),
+          detail: "invalid room ticket",
         }),
     ),
   );
@@ -290,6 +275,8 @@ export function decodeSplitJoinTicket(
 export interface SplitRoomFailoverOptions<R = never> {
   readonly roomId: string;
   readonly world: SplitWorldSessionLike;
+  /** Required for the platform dialer. Custom transports own endpoint validation. */
+  readonly allowedRoomOrigins?: readonly string[];
   /** Fetches the latest raw or decoded join ticket (may fail with `SplitFailoverUnavailableError` on `503 electing`). */
   readonly fetchTicket: (
     roomId: string,
@@ -298,10 +285,9 @@ export interface SplitRoomFailoverOptions<R = never> {
   readonly createTransport?: (
     ticket: SplitJoinTicketInfo,
   ) => Effect.Effect<SplitNetTransport, SplitFailoverAbortedError, R>;
-  /** Maximum ticket-fetch attempts while `503` / `electing` is returned (default `6`). */
+  /** Optional cap on attempts within the remaining grace period. */
   readonly maxFetchAttempts?: number;
-  /** Fallback retry delay when `retryAfterMs <= 0` (default `500 ms`). */
-  readonly defaultRetryDelayMs?: number;
+  readonly remainingGraceMs?: () => number;
   /** Maximum time to wait for `ClientWorld` to promote the switched transport (`welcome`, default `5_000 ms`). */
   readonly promoteTimeoutMs?: number;
 }
@@ -323,8 +309,10 @@ export interface SplitRoomFailoverController<R = never> {
 export function createSplitRoomFailoverController<R = never>(
   options: SplitRoomFailoverOptions<R>,
 ): SplitRoomFailoverController<R | Platform | Scope.Scope> {
-  const maxAttempts = Math.max(1, options.maxFetchAttempts ?? 6);
-  const defaultRetryDelayMs = Math.max(1, options.defaultRetryDelayMs ?? 500);
+  const attempts = roomAttempts();
+  const schedule = recoverySchedule<SplitFailoverError>((error) =>
+    error instanceof SplitFailoverUnavailableError ? error.retryAfterMs : 0,
+  );
   const promoteTimeoutMs = Math.max(1, options.promoteTimeoutMs ?? 5_000);
 
   interface InFlightFailover {
@@ -332,6 +320,7 @@ export function createSplitRoomFailoverController<R = never>(
     readonly aborted: Deferred.Deferred<never, SplitFailoverAbortedError>;
   }
   let inFlight: InFlightFailover | undefined;
+  let accepted: SplitJoinTicketInfo | undefined;
 
   const invalidateSession = (reason: string) => {
     const flight = inFlight;
@@ -342,52 +331,6 @@ export function createSplitRoomFailoverController<R = never>(
       Deferred.doneUnsafe(flight.done, Exit.fail(err));
     }
   };
-
-  const fetchValidatedTicket = (flight: InFlightFailover) =>
-    Effect.gen(function* () {
-      let attempt = 0;
-      while (true) {
-        if (inFlight !== flight) {
-          return yield* new SplitFailoverAbortedError({
-            roomId: options.roomId,
-            reason: "join session invalidated before ticket fetch",
-          });
-        }
-        attempt += 1;
-        const exit = yield* Effect.exit(
-          Effect.raceFirst(options.fetchTicket(options.roomId), Deferred.await(flight.aborted)),
-        );
-        if (inFlight !== flight) {
-          return yield* new SplitFailoverAbortedError({
-            roomId: options.roomId,
-            reason: "join session invalidated during ticket fetch",
-          });
-        }
-        if (Exit.isSuccess(exit)) {
-          const decoded = yield* decodeSplitJoinTicket(exit.value, options.roomId);
-          return yield* validateTicketAgainstActiveFence(
-            decoded,
-            options.world.activeRoomFence,
-            options.roomId,
-          );
-        }
-        const errOpt = Exit.findErrorOption(exit);
-        if (
-          errOpt._tag === "Some" &&
-          errOpt.value instanceof SplitFailoverUnavailableError &&
-          attempt < maxAttempts
-        ) {
-          const waitMs =
-            errOpt.value.retryAfterMs > 0 ? errOpt.value.retryAfterMs : defaultRetryDelayMs;
-          yield* Effect.raceFirst(
-            Effect.sleep(Duration.millis(waitMs)),
-            Deferred.await(flight.aborted),
-          );
-          continue;
-        }
-        return yield* Exit.failCause(exit.cause);
-      }
-    });
 
   const awaitPromotion = (
     flight: InFlightFailover,
@@ -407,7 +350,7 @@ export function createSplitRoomFailoverController<R = never>(
           fence.roomIncarnation === ticket.roomIncarnation;
 
         const closeOnAbort = () => {
-          if (!promoted && !matchesTargetFence(options.world.activeRoomFence)) {
+          if (!promoted) {
             try {
               transport.close("failover aborted");
             } catch {
@@ -425,9 +368,13 @@ export function createSplitRoomFailoverController<R = never>(
         }
 
         const unsubWorld = options.world.onEvent((ev) => {
-          if (ev.type === "start" || ev.type === "spectating") {
+          if (
+            (ev.type === "start" && !options.world.predicted) ||
+            ev.type === "activated" ||
+            ev.type === "spectating"
+          ) {
             const cur = options.world.activeRoomFence;
-            if (matchesTargetFence(cur)) {
+            if (options.world.isActiveTransport(transport) && matchesTargetFence(cur)) {
               promoted = true;
               Deferred.doneUnsafe(done, Exit.succeed(cur));
             }
@@ -437,7 +384,8 @@ export function createSplitRoomFailoverController<R = never>(
               Exit.fail(
                 new SplitFailoverAbortedError({
                   roomId: ticket.roomId,
-                  reason: ev.reason ?? "lost host during failover",
+                  reason: "lost host during failover",
+                  retryable: true,
                 }),
               ),
             );
@@ -445,13 +393,14 @@ export function createSplitRoomFailoverController<R = never>(
         });
 
         const unsubTransport = transport.onEvent((ev) => {
-          if (ev.type === "close" && !matchesTargetFence(options.world.activeRoomFence)) {
+          if (ev.type === "close" && !promoted) {
             Deferred.doneUnsafe(
               done,
               Exit.fail(
                 new SplitFailoverAbortedError({
                   roomId: ticket.roomId,
-                  reason: ev.reason || "replacement transport closed before promotion",
+                  reason: "replacement transport closed before promotion",
+                  retryable: ev.reason !== "room protocol mismatch",
                 }),
               ),
             );
@@ -465,21 +414,24 @@ export function createSplitRoomFailoverController<R = never>(
 
         try {
           if (wasLost) {
-            options.world.reconnect(transport, { roomId: ticket.roomId });
+            options.world.reconnect(transport, { roomId: ticket.roomId, expectedRoom: ticket });
           } else {
-            options.world.switchTransport(transport, { roomId: ticket.roomId });
+            options.world.switchTransport(transport, {
+              roomId: ticket.roomId,
+              expectedRoom: ticket,
+            });
           }
-        } catch (err) {
+        } catch {
           cleanupListeners();
           closeOnAbort();
           return yield* new SplitFailoverAbortedError({
             roomId: ticket.roomId,
-            reason: err instanceof Error ? err.message : String(err),
+            reason: "replacement rejected",
           });
         }
 
         // In case promotion completed synchronously during switchTransport/reconnect:
-        if (inFlight === flight && matchesTargetFence(options.world.activeRoomFence)) {
+        if (inFlight === flight && promoted && matchesTargetFence(options.world.activeRoomFence)) {
           promoted = true;
           cleanupListeners();
           return options.world.activeRoomFence;
@@ -502,7 +454,8 @@ export function createSplitRoomFailoverController<R = never>(
           closeOnAbort();
           return yield* new SplitFailoverAbortedError({
             roomId: ticket.roomId,
-            reason: `timed out after ${promoteTimeoutMs}ms waiting for welcome promotion`,
+            reason: "room activation timeout",
+            retryable: true,
           });
         }
         promoted = true;
@@ -522,39 +475,69 @@ export function createSplitRoomFailoverController<R = never>(
         };
         inFlight = flight;
 
-        return Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* () {
-            const ticket = yield* restore(fetchValidatedTicket(flight));
-            if (inFlight !== flight) {
-              return yield* new SplitFailoverAbortedError({
-                roomId: ticket.roomId,
-                reason: "join session invalidated before connecting transport",
+        const aborted = () =>
+          new SplitFailoverAbortedError({ roomId: options.roomId, reason: "recovery expired" });
+        let count = 0;
+        const connect = Effect.gen(function* () {
+          count++;
+          const raw = yield* options.fetchTicket(options.roomId);
+          const decoded = yield* decodeSplitJoinTicket(raw, options.roomId);
+          const ticket = yield* validateTicketAgainstActiveFence(
+            decoded,
+            options.world.activeRoomFence,
+            options.roomId,
+          );
+          if (inFlight !== flight) return yield* aborted();
+          if (
+            accepted &&
+            accepted.fenceEpoch === ticket.fenceEpoch &&
+            (accepted.ownerGen !== ticket.ownerGen ||
+              accepted.ownerServerId !== ticket.ownerServerId ||
+              (accepted.connectionGen !== undefined &&
+                (ticket.connectionGen === undefined ||
+                  ticket.connectionGen <= accepted.connectionGen)))
+          )
+            return yield* new SplitFenceRejectedError({
+              roomId: options.roomId,
+              reason: "stale_epoch",
+              detail: "stale room owner or connection",
+            });
+          const transport = yield* options.createTransport
+            ? options.createTransport(ticket)
+            : connectSplitRoomTransport(ticket, {
+                allowedRoomOrigins: options.allowedRoomOrigins ?? [],
               });
-            }
-            const wasLost = options.world.status === "lost";
-            const connectTransport: Effect.Effect<
-              SplitNetTransport,
-              SplitFailoverAbortedError,
-              R | Platform | Scope.Scope
-            > =
-              options.createTransport !== undefined
-                ? options.createTransport(ticket)
-                : connectSplitRoomTransport(ticket);
-            const transport = yield* restore(connectTransport);
-            if (inFlight !== flight) {
-              try {
-                transport.close("failover aborted");
-              } catch {
-                // Ignore already-closed transport.
-              }
-              return yield* new SplitFailoverAbortedError({
-                roomId: ticket.roomId,
-                reason: "join session invalidated after connecting transport",
-              });
-            }
-            return yield* restore(awaitPromotion(flight, ticket, transport, wasLost));
-          }),
-        ).pipe(
+          const fence = yield* awaitPromotion(
+            flight,
+            ticket,
+            transport,
+            options.world.status === "lost",
+          );
+          if (inFlight !== flight) return yield* aborted();
+          accepted = ticket;
+          return fence;
+        });
+        const remaining = options.remainingGraceMs?.() ?? 30000;
+        const run = Effect.flatMap(Effect.scope, (parent) =>
+          remaining <= 0
+            ? Effect.fail(aborted())
+            : attempts(parent, () => connect).pipe(
+                Effect.retry({
+                  schedule,
+                  while: (e) =>
+                    inFlight === flight &&
+                    count < (options.maxFetchAttempts ?? Infinity) &&
+                    ((e instanceof SplitFailoverUnavailableError &&
+                      [429, 503].includes(e.status)) ||
+                      (e instanceof SplitFailoverAbortedError && e.retryable === true)),
+                }),
+                Effect.timeoutOrElse({
+                  duration: remaining,
+                  orElse: () => Effect.fail(aborted()),
+                }),
+              ),
+        );
+        return Effect.raceFirst(run, Deferred.await(flight.aborted)).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
               if (inFlight === flight) {
@@ -583,10 +566,12 @@ export function createSplitRoomFailoverController<R = never>(
         );
       }),
     leaveRoom: (reason = "left the room") => {
+      accepted = undefined;
       invalidateSession(reason);
       options.world.leaveRoom(reason);
     },
     startNewJoinSession: () => {
+      accepted = undefined;
       invalidateSession("new join session started");
       options.world.resetFence();
     },

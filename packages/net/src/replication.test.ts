@@ -59,7 +59,7 @@ function setup(
     lossy: inner.lossy,
     send(peer, bytes, reliable) {
       traffic.toClients += bytes.length;
-      inner.send(peer, bytes, reliable);
+      return inner.send(peer, bytes, reliable);
     },
     waitingBytes: (peer) => inner.waitingBytes(peer),
     disconnect: (peer, reason) => inner.disconnect(peer, reason),
@@ -93,7 +93,7 @@ function setup(
     hostApp.world.add(eid, Health);
     return { eid, id: host.share(eid, options) };
   };
-  return { network, hostApp, host, others, run, spawn, spawned, traffic };
+  return { network, hostApp, host, others, run, spawn, spawned, traffic, transport };
 }
 
 /** All shared entities of a World, by the id that is the same everywhere. */
@@ -545,7 +545,11 @@ test("damaged messages crash neither side", () => {
     send(peer, bytes, reliable) {
       const out = bytes.slice();
       if (random() < 0.05) out[Math.floor(random() * out.length)] = Math.floor(random() * 256);
-      inner.send(peer, random() < 0.02 ? out.slice(0, random() * out.length) : out, reliable);
+      return inner.send(
+        peer,
+        random() < 0.02 ? out.slice(0, random() * out.length) : out,
+        reliable,
+      );
     },
     waitingBytes: (peer) => inner.waitingBytes(peer),
     disconnect: (peer, reason) => inner.disconnect(peer, reason),
@@ -2032,4 +2036,150 @@ test("HostWorld.releaseSeat evicts seatless pendingHandshakes, blocks stale gen 
   });
   run(2);
   expect(malloryCloseReason).toBe("seat is taken by another player");
+});
+
+test("declined introductions and removals stay due and reliable failure retires the peer", () => {
+  const r = setup({ lossy: false }, 1);
+  r.run(0.2);
+  const client = r.others[0]!.session;
+  const send = r.transport.send;
+  let decline = true;
+  const packets: number[] = [];
+  r.transport.send = (peer, bytes, reliable) => {
+    if (bytes[0] === 3)
+      packets.push(new DataView(bytes.buffer, bytes.byteOffset).getUint32(16, true));
+    if (decline) return "dropped";
+    return send(peer, bytes, reliable);
+  };
+  const actor = r.spawn(8);
+  r.run(0.2);
+  expect(client.entity(actor.id)).toBeUndefined();
+  expect(packets.length).toBeGreaterThan(1);
+  expect(new Set(packets).size).toBe(1);
+  decline = false;
+  r.run(0.1);
+  expect(client.entity(actor.id)).toBeDefined();
+  decline = true;
+  r.hostApp.world.destroyImmediate(actor.eid);
+  r.run(0.2);
+  expect(client.entity(actor.id)).toBeDefined();
+  decline = false;
+  r.run(0.1);
+  expect(client.entity(actor.id)).toBeUndefined();
+  decline = true;
+  r.host.send(Hit, { target: 1, damage: 2 });
+  r.run(0.1);
+  expect(client.status).toBe("lost");
+  expect(client.reason).toContain("reliable");
+});
+
+test("a replacement must match the authorized seat, role and exact ticket before promotion", () => {
+  const r = setup(
+    { lossy: false },
+    1,
+    { fenceEpoch: 1n, roomIncarnation: "one" },
+    { roomId: "room" },
+  );
+  r.run(0.2);
+  const client = r.others[0]!.session;
+  const active = client.activeRoomFence!;
+  const attempts = [
+    { seat: 2 },
+    { role: "spectator" as const },
+    { fenceEpoch: 3n },
+    { roomIncarnation: "stale" },
+    {},
+    {},
+  ];
+  for (const [i, override] of attempts.entries()) {
+    const network = new MemoryNetwork({ lossy: false });
+    const app = buildWorld();
+    const expected = {
+      roomId: "room",
+      fenceEpoch: 2n,
+      roomIncarnation: "two",
+      seat: 1,
+      role: "player" as const,
+    };
+    const host = hostWorld(app, {
+      transport: network.host(),
+      clock: { now: () => network.now },
+      fenceEpoch: 2n,
+      roomIncarnation: "two",
+    });
+    client.switchTransport(network.join(), {
+      roomId: "room",
+      expectedRoom: { ...expected, ...override },
+    });
+    network.advance(0);
+    expect(client.status).toBe("playing");
+    expect(client.player).toBe(1);
+    expect(client.activeRoomFence).toEqual(
+      i < 4 ? active : { roomId: "room", fenceEpoch: 2n, roomIncarnation: "two" },
+    );
+    expect(host.players.length).toBe(i < 4 ? 1 : 2);
+  }
+  client.leaveRoom();
+  expect(client.activeRoomFence).toBeUndefined();
+});
+
+test("a synchronous candidate close during Hello cannot disconnect the active host", () => {
+  const r = setup({ lossy: false }, 1);
+  r.run(0.2);
+  const client = r.others[0]!.session;
+  const active = client.activeRoomFence;
+  let listener: Parameters<Transport["onEvent"]>[0] | undefined;
+  const candidate: Transport = {
+    lossy: false,
+    waitingBytes: () => undefined,
+    send() {
+      listener?.({ type: "close", reason: "candidate failed" });
+      return "closed";
+    },
+    onEvent(fn) {
+      listener = fn;
+      fn({ type: "connect", peer: 0 });
+      return () => {
+        listener = undefined;
+      };
+    },
+    disconnect() {},
+    close() {},
+  };
+  client.switchTransport(candidate);
+  expect(listener).toBeUndefined();
+  expect(client.status).toBe("playing");
+  expect(client.activeRoomFence).toBe(active);
+  const actor = r.spawn(12);
+  r.run(0.2);
+  expect(client.entity(actor.id)).toBeDefined();
+});
+
+test("a peer may acknowledge the current state synchronously inside send", () => {
+  const r = setup({ lossy: false }, 1);
+  const client = r.others[0]!;
+  const send = r.transport.send;
+  let echoed = false;
+  let acknowledged = 0;
+  r.transport.onEvent((event) => {
+    if (event.type === "message" && event.bytes[0] === 3)
+      acknowledged = new DataView(event.bytes.buffer, event.bytes.byteOffset).getUint32(20, true);
+  });
+  r.transport.send = (peer, bytes, reliable) => {
+    const result = send(peer, bytes, reliable);
+    if (!echoed && bytes[0] === 3) {
+      echoed = true;
+      r.network.advance(0);
+      client.app.frame(1 / 60);
+      r.network.advance(0);
+      const packet = new DataView(bytes.buffer, bytes.byteOffset).getUint32(16, true);
+      expect(acknowledged).toBe(packet);
+    }
+    return result;
+  };
+  const actor = r.spawn(7);
+  r.run(0.2);
+  expect(echoed).toBe(true);
+  expect(client.session.status).toBe("playing");
+  expect(client.session.entity(actor.id)).toBeDefined();
 });

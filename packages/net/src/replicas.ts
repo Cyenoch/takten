@@ -217,6 +217,8 @@ export class Replicas {
     w: ByteWriter,
     delivery: Delivery,
     told: Told[],
+    removed: number[],
+    introduced: number[],
     options: {
       /** The host (0) describes every entity, a client only its own and without header. */
       readonly self: number;
@@ -254,18 +256,16 @@ export class Replicas {
           !replica.dead &&
           (replica.owner === peerPlayer || !isVisible || isVisible(replica.eid, had));
         if (!gets) {
-          if (had) {
-            forgetSlots(delivery, replica.id);
-            delivery.announce(goneKey);
-          }
-          if (!this.isLeaving(replica.id, delivery) || !isDue(GONE_SLOT, GONE_VERSION)) continue;
+          if (!had && (!this.isLeaving(replica.id, delivery) || !isDue(GONE_SLOT, GONE_VERSION)))
+            continue;
+          if (had) removed.push(replica.id);
           w.u32(replica.id).u8(FLAG_GONE);
           told.push({ key: goneKey, version: GONE_VERSION });
           count++;
           continue;
         }
         // It came back. Whether the peer still has it or not, it gets everything again.
-        delivery.forget(goneKey);
+        if (delivery.knows(goneKey)) introduced.push(goneKey);
       }
       const lacksHeader = isHost && !delivery.has(headerKey, replica.headerVersion);
       // Its owner knows better, except while it does not know that it is the owner.
@@ -300,6 +300,18 @@ export class Replicas {
     }
     w.patchU8(countAt, count);
     return next;
+  }
+
+  acceptState(
+    delivery: Delivery,
+    told: Told[],
+    removed: number[],
+    introduced: number[],
+    now: number,
+  ) {
+    for (const id of removed) forgetSlots(delivery, id);
+    for (const key of introduced) delivery.forget(key);
+    delivery.accepted(told, now);
   }
 
   /** Plan without consuming delivery credit. Even a removal can be declined by the transport. */

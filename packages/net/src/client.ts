@@ -239,8 +239,17 @@ class ClientSession extends Session {
     return this.timeline.inputLimit(this.neededFrom);
   }
 
+  private sendReliable(bytes: Uint8Array) {
+    const result = this.transport.send(HOST, bytes, true);
+    if (result === "dropped" || result === "closed") {
+      this.lose("reliable send declined");
+      return false;
+    }
+    return true;
+  }
+
   private sendSignal(type: number): void {
-    this.transport.send(HOST, this.writer.reset().u8(type).bytes(), true);
+    this.sendReliable(this.writer.reset().u8(type).bytes());
   }
 
   private receive(event: TransportEvent): void {
@@ -248,7 +257,7 @@ class ClientSession extends Session {
       const { fingerprint } = this.config;
       const spectator = this.options.spectator ?? false;
       writeHello(this.writer.reset(), { fingerprint, client: this.clientId, spectator });
-      this.transport.send(HOST, this.writer.bytes(), true);
+      this.sendReliable(this.writer.bytes());
     } else if (event.type === "message") {
       try {
         this.link.accept(event.bytes, this.clock.now());
@@ -353,7 +362,7 @@ class ClientSession extends Session {
     incoming.packed.set(part, incoming.length);
     incoming.length += part.length;
     const w = this.writer.reset().u8(Message.arrived).u32(incoming.length);
-    this.transport.send(HOST, w.bytes(), true);
+    if (!this.sendReliable(w.bytes())) return;
     if (incoming.length < incoming.packed.length) return;
     this.incoming = undefined;
     this.loadState(incoming.header, incoming.packed);
@@ -425,7 +434,7 @@ class ClientSession extends Session {
         return;
       }
       this.isRepairing = true;
-      this.transport.send(HOST, this.writer.reset().u8(Message.diverged).u32(step).bytes(), true);
+      this.sendReliable(this.writer.reset().u8(Message.diverged).u32(step).bytes());
       return;
     }
   }

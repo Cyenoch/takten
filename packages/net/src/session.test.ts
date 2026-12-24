@@ -316,7 +316,7 @@ describe("a final event", () => {
     let isCut = false;
     const wire: Transport = {
       lossy: inner.lossy,
-      send: (peer, bytes, reliable) => void (isCut || inner.send(peer, bytes, reliable)),
+      send: (peer, bytes, reliable) => (isCut ? "accepted" : inner.send(peer, bytes, reliable)),
       waitingBytes: (peer) => inner.waitingBytes(peer),
       disconnect: (peer, reason) => inner.disconnect(peer, reason),
       onEvent: (listener) => inner.onEvent(listener),
@@ -616,6 +616,7 @@ describe("over a slow line", () => {
         line.busyUntil =
           Math.max(line.busyUntil, party.network.now) + (copy.length / line.bandwidth) * 1000;
         waiting.push({ at: line.busyUntil, send: () => inner.send(peer, copy, reliable) });
+        return "accepted";
       },
       waitingBytes: () => 0,
       disconnect: (peer, reason) => inner.disconnect(peer, reason),

@@ -1,12 +1,11 @@
+import { recoverySchedule, roomAttempts } from "./recovery";
 import { Platform, PlatformError } from "@takten/platform";
 import {
   Clock,
-  Duration,
+  Deferred,
   Effect,
-  Exit,
   Fiber,
   Result,
-  Schedule,
   Schema,
   SchemaIssue,
   Scope,
@@ -328,7 +327,12 @@ export const makeRoomDirectory = Effect.fn("Rooms.directory")(function* (
           ticket.fenceEpoch !== active.fenceEpoch ||
           ("ownerGen" in active && ticket.ownerGen !== active.ownerGen) ||
           ("ownerServerId" in active && ticket.ownerServerId !== active.ownerServerId) ||
-          ("matchId" in active && ticket.matchId !== active.matchId)))
+          ("matchId" in active && ticket.matchId !== active.matchId) ||
+          ("role" in active && ticket.role !== active.role) ||
+          ("seat" in active && ticket.seat !== active.seat) ||
+          ("connectionGen" in active &&
+            typeof active.connectionGen === "number" &&
+            (ticket.connectionGen === undefined || ticket.connectionGen <= active.connectionGen))))
     )
       return yield* new Denied({ reason: "version" });
     if (!/^[A-Za-z0-9._-]+$/.test(ticket.ticket)) return yield* new Denied({ reason: "version" });
@@ -337,23 +341,26 @@ export const makeRoomDirectory = Effect.fn("Rooms.directory")(function* (
         protocols: ["ticket." + ticket.ticket, ticket.acceptedProtocol],
       })
       .pipe(Effect.mapError(() => new Connection({ stage: "upgrade" })));
-    yield* Effect.callback<void, Connection | Denied>((resume) => {
-      const off = socket.onEvent((event) => {
-        if (event.type === "message") return;
-        off();
-        if (event.type === "open")
-          resume(
-            event.protocol === ticket.acceptedProtocol
-              ? Effect.void
-              : Effect.fail(new Denied({ reason: "version" })),
-          );
-        if (event.type === "close") resume(Effect.fail(new Connection({ stage: "upgrade" })));
-      });
-      return Effect.sync(off);
-    }).pipe(Effect.onError(() => Effect.sync(() => socket.close())));
     const transport = yield* Effect.acquireRelease(
       Effect.sync(() => createPlatformSocketNetTransport(socket)),
       (t) => Effect.sync(() => t.close()),
+    );
+    const opened = yield* Deferred.make<void, Connection | Denied>();
+    const off = transport.onEvent((event) => {
+      if (event.type === "connect") Deferred.doneUnsafe(opened, Effect.void);
+      if (event.type === "close")
+        Deferred.doneUnsafe(
+          opened,
+          Effect.fail(
+            event.reason === "room protocol mismatch"
+              ? new Denied({ reason: "version" })
+              : new Connection({ stage: "upgrade" }),
+          ),
+        );
+    });
+    yield* Deferred.await(opened).pipe(
+      Effect.ensuring(Effect.sync(off)),
+      Effect.onError(() => Effect.sync(() => transport.close())),
     );
     return { ticket, transport };
   });
@@ -380,42 +387,15 @@ export const roomRecovery = Effect.fn("Rooms.recovery")(function* (
   deadlineMs: number | (() => Effect.Effect<number>),
 ) {
   const parent = yield* Effect.scope;
-  let active: Scope.Closeable | undefined;
+  const attempts = roomAttempts();
   const run = Effect.gen(function* () {
     const deadline = typeof deadlineMs === "number" ? deadlineMs : yield* deadlineMs();
     const remaining = deadline - (yield* Clock.currentTimeMillis);
     const expired = () => new Denied({ reason: "expired" });
     if (remaining <= 0) return yield* expired();
-    const candidate = Effect.gen(function* () {
-      const scope = yield* Scope.fork(parent);
-      return yield* Effect.suspend(attempt).pipe(
-        Scope.provide(scope),
-        Effect.onExit((exit) => {
-          if (Exit.isFailure(exit)) return Scope.close(scope, exit);
-          const prior = active;
-          active = scope;
-          return prior ? Scope.close(prior, Exit.void) : Effect.void;
-        }),
-      );
-    });
-    const schedule = Schedule.exponential(250).pipe(
-      Schedule.setInputType<RoomFailure>(),
-      Schedule.modifyDelay(({ duration }) =>
-        Effect.succeed(Duration.min(duration, Duration.millis(2000))),
-      ),
-      Schedule.jittered,
-      Schedule.modifyDelay(({ input, duration, output }) =>
-        Effect.succeed(
-          Duration.millis(
-            Math.max(
-              input._tag === "Unavailable" ? input.retryAfterMs : 0,
-              Duration.toMillis(output) <= 2000
-                ? Duration.toMillis(output)
-                : Duration.toMillis(duration),
-            ),
-          ),
-        ),
-      ),
+    const candidate = attempts(parent, attempt);
+    const schedule = recoverySchedule<RoomFailure>((error) =>
+      error._tag === "Unavailable" ? error.retryAfterMs : 0,
     );
     return yield* candidate.pipe(
       Effect.retry({

@@ -24,15 +24,11 @@ export interface OwnedSocket extends PlatformSocket {
   shutdown(): void;
 }
 
-const URL_PATTERN = /([a-z][\w+.-]*:\/\/)(?:[^@/?#\s]*@)?([^/?#\s]*)\S*/gi;
-
 /** `wss://example.com:8443`: all an error may tell of a URL. Its path, query and user can hold a token. */
 export function originOf(url: string): string {
   const match = /^([a-z][\w+.-]*:\/\/)(?:[^@/?#]*@)?([^/?#]*)/i.exec(url);
   return match ? `${match[1]}${match[2]}` : "a URL without a scheme";
 }
-
-const withoutUrls = (text: string) => text.replace(URL_PATTERN, "$1$2");
 
 /** The rules every target shares: event order, exactly one close, copies of sent bytes, errors without URLs. */
 export function createSocket(
@@ -44,6 +40,7 @@ export function createSocket(
     throw new Error(`[platform] a socket needs a ws:// or wss:// URL, not ${origin}`);
   }
   const events = new Emitter<SocketEvent>();
+  let selected: string | undefined;
   let state: SocketState = "connecting";
   // Held until `connectSocket` has returned, so that a listener added at once misses nothing.
   let held: SocketEvent[] | undefined = [];
@@ -63,37 +60,57 @@ export function createSocket(
     if (later) void Promise.resolve().then(() => deliver(event));
     else deliver(event);
   };
-  const transport = connect({
-    opened(protocol) {
-      if (state !== "connecting") return;
-      state = "open";
-      deliver({ type: "open", protocol });
-    },
-    message(data) {
-      if (state !== "open") return;
-      deliver({ type: "message", data: typeof data === "string" ? data : new Uint8Array(data) });
-    },
-    closed: (code, reason) => finish({ type: "close", code, reason }),
-    failed(hostMessage) {
-      const detail = withoutUrls(hostMessage) || "no details from the host";
-      const error = new Error(`[platform] the connection to ${origin} failed: ${detail}`);
-      finish({ type: "close", code: 1006, reason: "", error });
-    },
-  });
+  let transport: SocketTransport | undefined;
+  try {
+    transport = connect({
+      opened(protocol) {
+        if (state !== "connecting") return;
+        selected = protocol || undefined;
+        state = "open";
+        deliver({ type: "open", protocol });
+      },
+      message(data) {
+        if (state !== "open") return;
+        deliver({ type: "message", data: typeof data === "string" ? data : new Uint8Array(data) });
+      },
+      closed: (code, reason) => finish({ type: "close", code, reason }),
+      failed() {
+        const error = new Error(`[platform] the connection to ${origin} failed`);
+        finish({ type: "close", code: 1006, reason: "", error });
+      },
+    });
+  } catch {
+    const error = new Error(`[platform] the connection to ${origin} failed`);
+    finish({ type: "close", code: 1006, reason: "", error });
+  }
 
   return {
+    get protocol() {
+      return selected;
+    },
     get state() {
       return state;
     },
     get bufferedAmount() {
-      return transport.bufferedAmount;
+      return transport?.bufferedAmount;
     },
     send(data) {
-      if (state !== "open") {
+      if (!transport || state !== "open") {
         throw new Error(`[platform] cannot send to ${origin}: the socket is ${state}`);
       }
       // A copy of just the viewed bytes: mini games take whole ArrayBuffers, and the caller reuses its buffer.
-      transport.send(typeof data === "string" ? data : data.slice().buffer);
+      try {
+        transport.send(typeof data === "string" ? data : new Uint8Array(data).buffer);
+      } catch {
+        const error = new Error(`[platform] send to ${origin} failed`);
+        finish({ type: "close", code: 1006, reason: "", error }, true);
+        try {
+          transport.close(1000, "");
+        } catch {
+          // A second host failure can contain credentials. Keep the sanitized send error.
+        }
+        throw error;
+      }
     },
     close(code = 1000, reason = "") {
       if (code !== 1000 && !(code >= 3000 && code <= 4999)) {
@@ -103,13 +120,13 @@ export function createSocket(
         throw new Error(`[platform] close reason for ${origin} is longer than 123 bytes`);
       }
       if (state === "closed") return;
-      transport.close(code, reason);
+      transport?.close(code, reason);
       finish({ type: "close", code, reason }, true);
     },
     onEvent: (listener) => events.on(listener),
     shutdown() {
       if (state === "closed") return;
-      transport.close(1000, "");
+      transport?.close(1000, "");
       finish({ type: "close", code: 1001, reason: "the platform was disposed" }, true);
     },
   };

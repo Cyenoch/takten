@@ -338,6 +338,9 @@ export function createLiveDevGuard(options: LiveDevGuardOptions): LiveDevGuard {
     (baseConnectSocket) => (url, connectOptions) =>
       baseConnectSocket(url, connectOptions).pipe(
         Effect.map((socket) => ({
+          get protocol() {
+            return socket.protocol;
+          },
           get state() {
             return socket.state;
           },

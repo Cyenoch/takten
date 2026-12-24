@@ -573,7 +573,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
               e.inputSeq = world.getField(id, Control, "sequence");
               e.action = 1;
               e.accepted = true;
-              e.projectile = false;
+              e.projectile = NULL_ENTITY;
             });
           }
           if (launch) {
@@ -584,7 +584,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
               e.inputSeq = launch;
               e.action = 2;
               e.accepted = projectile !== undefined;
-              e.projectile = projectile !== undefined;
+              e.projectile = projectile ?? NULL_ENTITY;
             });
           }
           return;

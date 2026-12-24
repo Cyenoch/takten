@@ -179,6 +179,7 @@ function room(extra = 0, world = profile, placed = () => true) {
   const others = Array.from({ length: extra }, () => spawn(1));
   const trace: { seat: number; tick: number; input: SeatInput<Command> }[] = [];
   const invalidated: number[][] = [];
+  let far: EntityId | undefined;
   let hidden: EntityId | undefined;
   let ended = false;
   const unbind = world.bindHost(host, {
@@ -203,6 +204,7 @@ function room(extra = 0, world = profile, placed = () => true) {
       }
     },
     priority(eid, seat) {
+      if (eid === far) return "far";
       return eid === hidden || (seat === 2 && eid === a.eid) ? "hidden" : "near";
     },
     invalidated(...args) {
@@ -221,7 +223,7 @@ function room(extra = 0, world = profile, placed = () => true) {
       waitingBytes: () => 0,
       send(p, bytes, reliable) {
         sent.push(bytes.slice());
-        end.send(p, bytes, reliable);
+        return end.send(p, bytes, reliable);
       },
     };
     const session = joinWorld(app, { clock, transport });
@@ -253,6 +255,7 @@ function room(extra = 0, world = profile, placed = () => true) {
     two,
     join,
     outgoing,
+    transport,
     pump,
     load,
     spawn,
@@ -262,6 +265,9 @@ function room(extra = 0, world = profile, placed = () => true) {
     trace,
     invalidated,
     unbind,
+    distant: (id: EntityId) => {
+      far = id;
+    },
     hide: (id?: EntityId) => {
       hidden = id;
     },
@@ -753,6 +759,7 @@ test("binding isolates rooms, handles synchronous connect and frees a client on 
     lossy: false,
     send: () => {
       sent++;
+      return "accepted";
     },
     waitingBytes: () => 0,
     disconnect: () => {},
@@ -799,7 +806,7 @@ test("stale generation ignores even a forged ACK, exact 8th record fits and a ho
     if (bytes[0] !== 5) return original(peer, bytes, reliable);
     const h = readPrefix(new ByteReader(bytes.subarray(1)));
     const seq = h.packet === 3 ? 8 : 1;
-    original(peer, inputBytes(h, [commandRecord(layout, intent, 1, seq, 0)], false), true);
+    return original(peer, inputBytes(h, [commandRecord(layout, intent, 1, seq, 0)], false), true);
   };
   r.one.view.submit(intent, 0);
   r.one.view.submit(intent, 0);
@@ -1574,3 +1581,167 @@ test("two input rates maintain ordered playback across jitter and reliable packe
     }
   }
 });
+
+test("pressure coalesces one seat, prioritizes outcomes, and requires a fresh baseline after drain", () => {
+  const r = room();
+  r.load();
+  let backlog = 16385;
+  r.transport.waitingBytes = (peer) => (peer === 1 ? backlog : 0);
+  const before = r.one.view.checkpoint()!;
+  r.outgoing.length = 0;
+  r.host.send(Change, { amount: 7 }, 1, empty);
+  r.a.state.private = 25;
+  r.pump(2);
+  expect(r.one.events).toHaveLength(1);
+  expect(r.one.view.checkpoint()).toBe(before);
+  expect(r.two.view.checkpoint()!.tick).toBeGreaterThan(before.tick);
+  backlog = 2049;
+  r.a.state.private = 27;
+  r.pump(2);
+  expect(r.one.view.checkpoint()).toBe(before);
+  backlog = 2048;
+  r.pump();
+  r.load();
+  expect(r.one.view.checkpoint()?.state.private).toBe(27);
+  expect(r.one.view.checkpoint()!.controlGen).toBeGreaterThan(before.controlGen);
+  const snapshots = r.outgoing.filter((frame) => frame[0] === 6);
+  expect(snapshots.map((frame) => frame[41]! & 3)).toEqual([3, 0]);
+  backlog = 4096;
+  r.pump();
+  r.net.advance(999);
+  r.pump();
+  expect(r.one.session.status).toBe("playing");
+  r.net.advance(1);
+  r.pump();
+  expect(r.one.session.status).toBe("lost");
+  expect(r.two.session.status).toBe("playing");
+});
+
+test("the play watchdog signals at 250 ms, expires at 1500 ms and ignores a waiting room", () => {
+  const r = room();
+  r.load();
+  r.net.advance(249);
+  expect(r.one.view.stats().blocked).toBe(false);
+  r.net.advance(1);
+  expect(r.one.view.stats().blocked).toBe(true);
+  r.net.advance(1249);
+  r.one.app.frame(0);
+  expect(r.one.session.status).toBe("playing");
+  r.net.advance(1);
+  r.one.app.frame(0);
+  expect(r.one.session.status).toBe("lost");
+  expect(r.one.view.firstTick).toBeUndefined();
+  const waiting = room(0, profile, () => false);
+  waiting.load();
+  waiting.net.advance(1500);
+  waiting.one.app.frame(0);
+  expect(waiting.one.session.status).toBe("playing");
+  expect(waiting.one.view.stats().blocked).toBe(false);
+});
+
+test("the oldest declined write limits far work after 50 ms and pauses deltas after 150 ms", () => {
+  const r = room(1);
+  r.load();
+  const extra = r.others[0]!;
+  r.distant(extra.eid);
+  r.hostApp.world.setField(extra.eid, Marker, "x", 12);
+  r.decline(true);
+  r.pump(2);
+  r.net.advance(50);
+  r.pump();
+  const full = r.outgoing.at(-1)!;
+  r.net.advance(1);
+  r.pump();
+  expect(r.outgoing.at(-1)!.length).toBeLessThan(full.length);
+  r.net.advance(99);
+  r.pump();
+  const count = r.outgoing.length;
+  r.net.advance(1);
+  r.pump();
+  expect(r.outgoing.length).toBe(count);
+  r.decline(false);
+  r.pump();
+  r.load();
+  expect(r.one.view.checkpoint()!.controlGen).toBeGreaterThan(1);
+});
+
+test("one-way and two-way ordered stalls block feedback and admit no stale control after recovery", () => {
+  for (const symmetric of [false, true]) {
+    const r = room();
+    r.load();
+    const prior = r.one.view.checkpoint()!;
+    const original = r.transport.send;
+    r.transport.send = (peer, bytes, reliable) => {
+      const previous = r.net.conditions;
+      if (peer === 1) r.net.conditions = { ...previous, latency: 1600 };
+      const result = original(peer, bytes, reliable);
+      r.net.conditions = previous;
+      return result;
+    };
+    if (symmetric) r.net.conditions = { ...r.net.conditions, latency: 1600 };
+    r.one.view.submit(intent);
+    r.pump(2);
+    r.net.advance(250);
+    r.one.app.frame(0);
+    expect(r.one.view.stats().blocked).toBe(true);
+    r.net.advance(1250);
+    r.one.app.frame(0);
+    expect(r.one.session.status).toBe("lost");
+    r.net.conditions = { ...r.net.conditions, latency: 0 };
+    r.transport.send = original;
+    r.one.session.reconnect(r.net.join());
+    r.load();
+    const fresh = r.one.view.checkpoint()!;
+    expect(fresh.controlGen).toBeGreaterThan(prior.controlGen);
+    r.net.advance(200);
+    r.one.app.frame(0);
+    expect(r.one.view.checkpoint()).toEqual(fresh);
+    expect(r.one.view.submit(intent).inputSeq).toBe(1);
+  }
+});
+
+test("a cut during baseline assembly discards the incomplete generation and all queued outcomes", () => {
+  const r = room(170);
+  r.load();
+  const old = r.one.view.checkpoint();
+  r.a.state.private = 56;
+  r.one.view.resync(5);
+  r.pump();
+  r.host.send(Change, { amount: 17 }, 1, empty);
+  r.one.end.close();
+  r.pump();
+  expect(r.one.session.status).toBe("lost");
+  expect(r.one.view.checkpoint()).toBe(old);
+  expect(r.one.events).toHaveLength(0);
+  r.one.session.reconnect(r.net.join());
+  r.load();
+  expect(r.one.view.checkpoint()?.state.private).toBe(56);
+  expect(r.one.events).toHaveLength(0);
+});
+
+test("reliable outcome capacity is exact at 16 KiB independent of item count", () => {
+  const chunk = defineNetMessage("ExactChunk", { bytes: fixedArray(u8(), 1003) });
+  const r = room(0, definePredictedWorld({ ...options, events: [Result, Change, chunk] }));
+  r.load();
+  for (let i = 0; i < 16; i++) r.host.send(chunk, { bytes: Array<number>(1003).fill(1) }, 1, empty);
+  expect(r.host.players).toHaveLength(3);
+  r.host.send(Change, { amount: 1 }, 1, empty);
+  r.net.advance(0);
+  expect(r.one.session.status).toBe("lost");
+  expect(r.two.session.status).toBe("playing");
+});
+
+for (const delay of [250, 1500])
+  test("delayed start resets the play watchdog after " + delay + " ms", () => {
+    const r = room();
+    r.pump();
+    expect(r.one.view.checkpoint()).toBeDefined();
+    expect(r.one.view.firstTick).toBeUndefined();
+    // Keep the same-frame delta from refreshing the state clock after start.
+    r.decline(true);
+    r.net.advance(delay);
+    r.pump();
+    expect(r.one.session.status).toBe("playing");
+    expect(r.one.view.firstTick).toBeDefined();
+    expect(r.one.view.stats()).toMatchObject({ blocked: false, stateAgeMs: 0 });
+  });

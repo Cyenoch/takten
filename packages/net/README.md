@@ -303,6 +303,10 @@ Use the codecs and replica helpers from `@takten/net/testing` to verify a game's
 
 `Transport` carries bytes between the host and its clients, reliably or not. The package contains no address, key or secret.
 
+`send(peer, bytes, reliable)` returns `accepted` or `queued` when the adapter owns the exact byte range. A queued write waits for drain before the next submission. Report it through `isBackpressured(peer)`. Return `dropped` for a declined write and `closed` for a retired connection. A failed reliable write ends that generation. Replaceable changes stay dirty until accepted. Return `undefined` from `waitingBytes` when the host has no byte counter.
+
+Pass the verified ticket as `expectedRoom` on join, reconnect or live replacement. Welcome establishes identity. Predicted clients receive `activated` after complete baseline installation and control start, or with `control: false` for a result-only view. Check `firstTick` before submitting input. A state gap of 250 ms sets `stats().blocked`. A playing connection with 1.5 seconds of silence emits `lost`.
+
 - `relayTransport(platform, { url, join })`: one WebSocket per machine, on the web and in mini games (there `wss://` on a domain listed in the console). Everything is reliable and ordered, so one lost packet delays those behind it.
 - `MemoryNetwork`: all machines in one process, with latency, jitter, loss, reordering and duplicates from a seed. For tests.
 - WebRTC and others: implement the members of `Transport`. WebRTC is left out on purpose, because it needs a signalling service of its own and mini games do not have it.

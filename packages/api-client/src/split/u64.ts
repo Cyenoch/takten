@@ -31,7 +31,9 @@ export const SplitJoinTicketResponseSchema = Schema.Struct({
   ownerServerId: Schema.String.check(Schema.isMinLength(1)),
   ownerGen: PositiveUint64StringFromBigInt,
   matchId: Schema.optionalKey(Schema.String),
-  connectionGen: Schema.optionalKey(Schema.Int),
+  connectionGen: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+  role: Schema.optionalKey(Schema.Literals(["player", "spectator"])),
+  seat: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 63 }))),
   acceptedProtocol: Schema.optionalKey(Schema.String),
 });
 

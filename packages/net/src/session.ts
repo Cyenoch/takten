@@ -261,11 +261,16 @@ export abstract class Session {
       return from < end ? [{ stream, seat, from, end }] : [];
     });
     w.u8(parts.length);
-    parts.forEach(({ stream, seat, from, end }, i) => {
+    const sent = parts.map(({ stream, seat, from, end }, i) => {
       const budget = inputBudget(w, parts.length - i);
-      link.sent[seat] = writeEntries(w, seat, stream, from, end, budget);
+      return writeEntries(w, seat, stream, from, end, budget);
     });
-    transport.send(peer, w.bytes(), false);
+    const result = transport.send(peer, w.bytes(), false);
+    if (result === "closed") transport.disconnect(peer, "input connection closed");
+    if (result === "accepted" || result === "queued")
+      parts.forEach(({ seat }, i) => {
+        link.sent[seat] = sent[i]!;
+      });
   }
 
   /** Reads what `sendInputTo` wrote. Returns the step it tells, unless a newer message came first. */

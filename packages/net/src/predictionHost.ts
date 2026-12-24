@@ -49,6 +49,8 @@ class Seat<C, S> {
   stagedBytes = 0;
   overflow = false;
   eventBytes = 0;
+  pressure: { since: number; level: "reduced" | "paused" } | undefined;
+  deferredAt: number | undefined;
   readonly link: PredictionLink;
   constructor(
     context: PredictionContext,
@@ -158,6 +160,7 @@ export class PredictionHost<C, S> implements PredictionSession {
   }
   private reset(s: Seat<C, S>, reason: number, retire = false) {
     if (!retire && s.gen) s.link.control(this.tick, s.gen, { op: "resync", reason });
+    if (s.peer.isGone) return;
     this.invalidate(s);
     const gen =
       this.ctx.admission?.controlGeneration(s.seat, s.gen !== 0) ??
@@ -222,6 +225,7 @@ export class PredictionHost<C, S> implements PredictionSession {
       }
       return;
     }
+    requireWire(r.remaining + 28 <= this.ctx.profile.maxInputBytes, "input batch exceeds profile");
     const batch = readInput(r, this.command);
     if (batch.controlGen < s.gen) return;
     requireWire(
@@ -450,7 +454,7 @@ export class PredictionHost<C, S> implements PredictionSession {
       part,
       records.map((r) => r.bytes),
     );
-    if (!s.link.write(bytes)) return false;
+    if (!s.link.write(bytes, part !== "delta")) return false;
     this.ctx.replicas.acceptProjection(
       s.peer.delivery,
       records,
@@ -459,6 +463,39 @@ export class PredictionHost<C, S> implements PredictionSession {
     );
     return true;
   }
+  private pressure(s: Seat<C, S>, now: number) {
+    const transport = this.ctx.transport();
+    const queued = transport.isBackpressured?.(s.peer.id);
+    const bytes = transport.waitingBytes(s.peer.id);
+    const pending = bytes === undefined ? s.link.unansweredSince : s.deferredAt;
+    const age = pending === undefined ? 0 : now - pending;
+    const paused = queued || (bytes !== undefined && bytes > 16384) || age > 150;
+    if (!s.pressure && (paused || age > 50 || (bytes !== undefined && bytes >= 4096)))
+      s.pressure = { since: pending ?? now, level: "reduced" };
+    const pressure = s.pressure;
+    if (!pressure) return "normal";
+    const drained =
+      !queued &&
+      (bytes === undefined
+        ? s.link.lastProgress !== undefined && s.link.lastProgress > pressure.since && age <= 50
+        : bytes <= 2048 && (s.deferredAt === undefined || pressure.level === "paused"));
+    if (drained) {
+      s.pressure = undefined;
+      if (pressure.level === "paused" && s.phase.kind === "playing") {
+        s.deferredAt = undefined;
+        this.reset(s, 6);
+      }
+      return "normal";
+    }
+    const elapsed = now - pressure.since;
+    if (elapsed >= 1000) {
+      this.ctx.drop(s.peer, "room write stalled");
+      return "paused";
+    }
+    if (paused || elapsed > 150) pressure.level = "paused";
+    return pressure.level;
+  }
+
   frame() {
     const now = this.ctx.now();
     let scanned = false;
@@ -467,13 +504,19 @@ export class PredictionHost<C, S> implements PredictionSession {
     for (const s of this.seats.values()) {
       s.link.liveness(this.tick, s.peerGen);
       if (s.peer.isGone) continue;
+      const pressure = this.pressure(s, now);
+      if (s.peer.isGone) continue;
       this.flushEvents(s);
+      if (s.peer.isGone) continue;
       if (s.phase.kind === "sending" && now - s.phase.since >= 1000) {
         this.ctx.drop(s.peer, "baseline send timeout");
         continue;
       }
-      if (s.events.length || isCongested(this.ctx.transport(), s.peer.id)) {
-        this.due ||= due;
+      if (
+        s.events.length ||
+        pressure === "paused" ||
+        isCongested(this.ctx.transport(), s.peer.id)
+      ) {
         continue;
       }
       if (s.phase.kind === "loading" || s.phase.kind === "awaiting" || s.phase.kind === "retired")
@@ -496,7 +539,7 @@ export class PredictionHost<C, S> implements PredictionSession {
         s.phase.kind === "ready"
           ? this.ctx.admission?.canPlace() === false ||
             (!this.lives.has(s.seat) && this.projection.placed?.(s.seat) === false)
-          : !due
+          : !due && s.deferredAt === undefined
       )
         continue;
       if (!scanned) {
@@ -535,13 +578,17 @@ export class PredictionHost<C, S> implements PredictionSession {
       const selected: ProjectedRecord[] = [];
       let size = this.ctx.profile.snapshotBytes;
       for (const record of records) {
+        if ((pressure === "reduced" || s.link.reduced) && record.priority > 2) break;
         const limit = record.priority <= 1 || !selected.length ? 2048 : 1232;
         if (size + record.bytes.length > limit || selected.length === 255) break;
         selected.push(record);
         size += record.bytes.length;
       }
-      if (!this.send(s, self, "delta", selected, now)) this.due = true;
-      else if (self.correction === "death") s.phase = { kind: "ended" };
+      if (!this.send(s, self, "delta", selected, now)) s.deferredAt ??= now;
+      else {
+        s.deferredAt = undefined;
+        if (self.correction === "death") s.phase = { kind: "ended" };
+      }
     }
   }
   close() {

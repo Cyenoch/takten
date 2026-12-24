@@ -1,6 +1,14 @@
 import { Senses3D } from "@takten/ai/spatial";
 import type { App, Plugin } from "@takten/core";
-import { defineComponent, defineEvent, Read, u8, u32, type EntityId } from "@takten/ecs";
+import {
+  defineComponent,
+  defineEvent,
+  NULL_ENTITY,
+  Read,
+  u8,
+  u32,
+  type EntityId,
+} from "@takten/ecs";
 import { detAtan2, detSin, detCos } from "@takten/math";
 import { NavAgent3D, stopAgent3D } from "@takten/navigation/spatial";
 import type { AuthorityInputs } from "@takten/net";
@@ -13,12 +21,20 @@ import {
 } from "@takten/physics3d";
 import { defineRecordedCommand } from "@takten/replay";
 import { Transform3D } from "@takten/transform";
-import { Action, Pose, phases, transition, type Command, type Self } from "./prediction";
+import {
+  Action,
+  FragMotion,
+  Pose,
+  phases,
+  transition,
+  type Command,
+  type Self,
+} from "./prediction";
 import { releaseTick } from "./grenades";
 import { resetControl } from "./royale/recovery";
 import { Inventory, Weapon, Shield } from "./royale/items";
 import { Life, Member, Squad } from "./royale/match";
-import { entrants, Soldier, slots, guns, packs, Tactics, type Fighter } from "./state";
+import { entrants, Frag, Soldier, slots, guns, packs, Tactics, type Fighter } from "./state";
 
 export const occupancy = defineRecordedCommand("RelayOccupancy", { byteLength: entrants });
 export const botSeat = 1;
@@ -47,7 +63,7 @@ export const ActionOutcome = defineEvent("RelayActionOutcome", () => ({
   inputSeq: 0,
   action: 0,
   accepted: false,
-  projectile: false,
+  projectile: NULL_ENTITY as EntityId,
 }));
 const triggers = ["ready", "held", "blocked", "touchFire"] as const;
 
@@ -261,11 +277,24 @@ export function controlPlugin(authority: AuthorityInputs<Command>): Plugin {
                 e.inputSeq = frame.inputSeq;
                 e.action = next.weapon === 4 ? 2 : 1;
                 e.accepted = false;
-                e.projectile = false;
+                e.projectile = NULL_ENTITY;
               });
             }
           });
         };
+      });
+      b.system("postUpdate", "relay.fragments", (app) => {
+        const fragments = app.world.query(Read(Frag), Read(Transform3D), FragMotion);
+        return () =>
+          fragments.each((_, frag, at, motion) => {
+            motion.x = at.x;
+            motion.y = at.y;
+            motion.z = at.z;
+            motion.vx = frag.vx;
+            motion.vy = frag.vy;
+            motion.vz = frag.vz;
+            motion.explosionTick = app.stepIndex + 1 + frag.fuse;
+          });
       });
       b.system("postUpdate", "relay.public", (app) => {
         const w = app.world;

@@ -136,6 +136,7 @@ function createInMemoryRpcWsHarness(options: {
           get state() {
             return state;
           },
+          protocol: undefined,
           bufferedAmount: 0,
           send() {
             throw new Error("not open");
@@ -266,6 +267,7 @@ function createInMemoryRpcWsHarness(options: {
         get state() {
           return state;
         },
+        protocol: undefined,
         bufferedAmount: 0,
         send(data) {
           if (state !== "open") throw new Error("socket not open");
@@ -365,6 +367,7 @@ describe("@takten/api-client/rpc", () => {
           get state() {
             return wsState;
           },
+          protocol: undefined,
           bufferedAmount: 0,
           send() {},
           close(code = 1000, reason = "") {
@@ -681,6 +684,7 @@ describe("@takten/api-client/rpc", () => {
           get state() {
             return state;
           },
+          protocol: undefined,
           bufferedAmount: 0,
           send: () => {
             // Simulate write frame leaving client wire right before connection drops + subsequent reconnects fail!
@@ -975,6 +979,7 @@ describe("@takten/api-client/rpc", () => {
           get state() {
             return state;
           },
+          protocol: undefined,
           bufferedAmount: 0,
           send() {
             throw new Error("not open");

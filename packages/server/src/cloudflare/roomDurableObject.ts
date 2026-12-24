@@ -269,7 +269,7 @@ function createCfSocketAdapter(
       return byteLength;
     },
     getBufferedAmount() {
-      return outboundBytes;
+      return undefined;
     },
     close(code, reason) {
       closeOnce(code, reason);

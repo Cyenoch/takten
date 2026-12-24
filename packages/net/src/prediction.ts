@@ -112,6 +112,7 @@ export interface PredictionStats {
   readonly rttMs: number | undefined;
   readonly jitterMs: number;
   readonly stateAgeMs: number;
+  readonly blocked: boolean;
   readonly inputDepth: number;
   readonly inputSpeed: number;
   readonly bufferMs: number;
@@ -362,7 +363,7 @@ export function definePredictedWorld<C, S, Cue>(
     "command.batchBytes",
     38 + 6 * (5 + command.byteLength),
     68,
-    2048,
+    140,
   );
   const snapshotBytes = 51 + self.byteLength;
   const componentBytes = Object.freeze(components.map((c) => c.codec.byteLength));

@@ -1,15 +1,15 @@
 import type { App } from "@takten/core";
-import { NULL_ENTITY } from "@takten/ecs";
+import { NULL_ENTITY, Read, type EntityId } from "@takten/ecs";
 import type { WorldHost } from "@takten/net";
 import { Physics3D } from "@takten/physics3d";
 import type { ManagedRoomHandle } from "@takten/server";
 import { Transform3D } from "@takten/transform";
 import { muzzleHeight, spotted } from "../sight";
 import { world } from "../online";
-import { Action, Pose, events, PublicRound } from "../prediction";
+import { Action, FragMotion, Pose, events, PublicRound } from "../prediction";
 import { freezeRoster, roster, type Party } from "../royale/roster";
 import { Match, Member } from "../royale/match";
-import { Shot, entrants, Round, Soldier } from "../state";
+import { Frag, Shot, entrants, Round, sight, Soldier } from "../state";
 import { Control, readActor, ActionOutcome, botSeat, humanSeat, occupancy } from "../control";
 
 export function bindPlayers(
@@ -29,10 +29,24 @@ export function bindPlayers(
     w.add(id, Action, { slot });
     return { id, actorId };
   });
-  let projectileId = 0;
+  function shareFragment(id: EntityId) {
+    const { x, y, z } = w.get(id, Transform3D);
+    const { vx, vy, vz, fuse } = w.get(id, Frag);
+    w.add(id, FragMotion, { x, y, z, vx, vy, vz, explosionTick: app.stepIndex + 1 + fuse });
+    return host.share(id);
+  }
+  const fragments = w.query(Read(Frag));
+  const newFragments: EntityId[] = [];
+  const offFragments = host.onBeforeStep(() => {
+    fragments.each((id) => {
+      if (!w.has(id, FragMotion)) newFragments.push(id);
+    });
+    for (const id of newFragments) shareFragment(id);
+    newFragments.length = 0;
+  });
   const offOutcome = app.onStepEvent(ActionOutcome, (event) => {
     const { seat, controlGen, inputSeq, action, accepted, projectile } = event;
-    const objectId = projectile ? ++projectileId : 0;
+    const objectId = projectile === NULL_ENTITY ? 0 : shareFragment(projectile);
     host.send(
       events[0],
       { action, result: accepted ? 0 : 1, reason: accepted ? 0 : 1, objectId },
@@ -126,7 +140,14 @@ export function bindPlayers(
     result: readSelf,
     priority(id, seat) {
       if (id === match) return "urgent";
-      if (!w.isAlive(id) || !w.getField(id, Soldier, "health")) return "hidden";
+      if (!w.isAlive(id)) return "hidden";
+      if (w.has(id, FragMotion)) {
+        const self = actors[seat - 1]!.id;
+        const dx = w.getField(id, Transform3D, "x") - w.getField(self, Transform3D, "x");
+        const dz = w.getField(id, Transform3D, "z") - w.getField(self, Transform3D, "z");
+        return dx * dx + dz * dz <= sight * sight ? "urgent" : "hidden";
+      }
+      if (!w.getField(id, Soldier, "health")) return "hidden";
       const self = actors[seat - 1]!.id;
       const squad = w.getField(self, Member, "squad");
       if (squad && squad === w.getField(id, Member, "squad")) return "urgent";
@@ -165,6 +186,7 @@ export function bindPlayers(
     offAfter?.();
     offBefore?.();
     offSeats?.();
+    offFragments();
     offShot();
     offOutcome();
     unbind();

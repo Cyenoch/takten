@@ -27,6 +27,8 @@ export class PredictionClock {
   serverTick = 0;
   displayTick = 0;
   bufferMs: number;
+  private allowance = 0;
+  private extraJitter = 0;
   constructor(stepRate: number, snapshotRate: number) {
     this.stepMs = 1000 / stepRate;
     this.interval = 1000 / snapshotRate;
@@ -37,6 +39,7 @@ export class PredictionClock {
     this.offsetMs = undefined;
     this.recomputeAt = Infinity;
     this.arrivals.fill(-Infinity);
+    this.allowance = this.extraJitter = 0;
     this.sampled = this.received = this.adjusted = this.feedback = -Infinity;
     this.inputSpeed = 1;
     this.bufferMs = Math.min(120, 1.5 * this.interval);
@@ -99,7 +102,7 @@ export class PredictionClock {
     const age = this.offsetMs === undefined ? now - this.received : now + this.offsetMs - this.sent;
     return this.anchor + Math.max(0, age) / this.stepMs;
   }
-  sample(now: number) {
+  sample(now: number, reduced = false) {
     if (this.offsetMs !== undefined)
       this.offsetMs += v2.clamp(this.targetOffset - this.offsetMs, -0.5, 0.5);
     if (this.received === -Infinity) return;
@@ -128,8 +131,10 @@ export class PredictionClock {
       this.ordered.fill(Infinity, n);
       this.ordered.sort();
       const jitter = n ? this.ordered[Math.ceil(n * 0.95) - 1]! : 0;
-      this.bufferMs = Math.min(120, 1.5 * this.interval + Math.min(35, jitter));
+      this.extraJitter = Math.min(35, jitter);
     }
+    this.allowance = reduced ? 35 : Math.max(0, this.allowance - (now - this.sampled) * 0.035);
+    this.bufferMs = Math.min(120, 1.5 * this.interval + Math.max(this.extraJitter, this.allowance));
     const locked = this.offsetMs !== undefined;
     this.serverTick = this.estimate(now);
     const target = Math.max(

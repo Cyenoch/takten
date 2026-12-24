@@ -1014,6 +1014,7 @@ export function createRoomManager(
           !Number.isSafeInteger(revision) ||
           revision < 0 ||
           !members.length ||
+          (request.retainOnDisconnect && members.length !== 1) ||
           members.length > 63 ||
           members.some((id) => !id) ||
           new Set(members).size !== members.length
@@ -1027,6 +1028,7 @@ export function createRoomManager(
           const prior = group.request;
           if (
             prior.revision !== revision ||
+            !!prior.retainOnDisconnect !== !!request.retainOnDisconnect ||
             prior.region !== region ||
             prior.build !== build ||
             prior.compatibility !== compatibility ||

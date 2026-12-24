@@ -508,11 +508,8 @@ class HostSession extends Session {
     peer.link.resetStreams(state.step);
     peer.neededFrom = state.step;
     const seat = peer.seat ?? NO_SEAT;
-    this.options.transport.send(
-      peer.id,
-      this.writer.reset().u8(Message.welcome).u8(seat).bytes(),
-      true,
-    );
+    if (!this.sendReliable(peer, this.writer.reset().u8(Message.welcome).u8(seat).bytes()))
+      return undefined;
     this.sendState(peer, state);
     return undefined;
   }
@@ -574,7 +571,7 @@ class HostSession extends Session {
     peer.phase = "playing";
     peer.from = stream.end;
     const message = this.writer.reset().u8(Message.start).u32(peer.from);
-    this.options.transport.send(peer.id, message.bytes(), true);
+    if (!this.sendReliable(peer, message.bytes())) return;
     log.info("Player {seat} joined at step {step}", { seat, step: peer.from });
     this.emit({ type: "join", seat });
   }
@@ -607,7 +604,7 @@ class HostSession extends Session {
       packedBytes: packed.length,
       previous,
     });
-    this.options.transport.send(peer.id, this.writer.bytes(), true);
+    this.sendReliable(peer, this.writer.bytes());
   }
 
   private sendStateParts(peer: Peer): void {
@@ -617,11 +614,11 @@ class HostSession extends Session {
     for (const other of this.peers.values()) {
       if (other !== peer && other.transfer?.goesBefore(transfer, now)) return;
     }
-    while (this.stateBudget > 0) {
+    while (this.stateBudget > 0 && !this.options.transport.isBackpressured?.(peer.id)) {
       const part = transfer.next(now);
       if (!part) return;
       const message = this.writer.reset().u8(Message.stateChunk).raw(part);
-      this.options.transport.send(peer.id, message.bytes(), true);
+      if (!this.sendReliable(peer, message.bytes())) return;
       this.stateBudget -= part.length;
     }
   }
@@ -632,9 +629,17 @@ class HostSession extends Session {
     const w = this.writer.reset().u8(Message.hashes).u8(checkpoints.length);
     for (const { step, hash } of checkpoints) {
       w.u32(step).u32(hash);
-      peer.hashedStep = step;
     }
-    this.options.transport.send(peer.id, w.bytes(), true);
+    if (this.sendReliable(peer, w.bytes())) peer.hashedStep = checkpoints.at(-1)!.step;
+  }
+
+  private sendReliable(peer: Peer, bytes: Uint8Array) {
+    const result = this.options.transport.send(peer.id, bytes, true);
+    if (result === "closed" || result === "dropped") {
+      this.drop(peer, "reliable send declined");
+      return false;
+    }
+    return this.peers.get(peer.id) === peer;
   }
 
   private drop(peer: Peer, reason: string): void {

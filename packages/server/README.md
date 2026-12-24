@@ -53,7 +53,7 @@ Choose an integer minimum from 1 through the remote player capacity (1–63). Or
 
 Set `allocation: { region, build, compatibility }` on a ready room to require reservations. The trusted queue resolves the revision and authorized identities from authenticated sessions. Call `rooms.reserveGroup({ requestId, revision, members, region, build, compatibility })` on the server. A matching room reserves all distinct members together for 30 seconds. Identical retries return the original room and deadline. Each authenticated principal redeems its own `rooms.issueJoinTicket({ roomId, requestId, playerId })`. Derive `playerId` from that session. Keep membership and ticket issuance server-side.
 
-Cancel a failed preparation with `rooms.cancelGroup(requestId, revision)`. A pre-start loss or expiry releases that group. Freezing selects complete groups only. Recovery after freeze uses an individual ticket with the room and player ID.
+Cancel a failed preparation with `rooms.cancelGroup(requestId, revision)`. A pre-start loss or expiry releases that group. The directory sets `retainOnDisconnect` on individual match requests so a player who has completed Hello can retry while waiting for the roster to freeze. The original reservation and seat grace deadlines still apply. Freezing selects complete groups only. Recovery after freeze uses an individual ticket with the room and player ID.
 
 ## Managed replication timing
 

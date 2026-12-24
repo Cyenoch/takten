@@ -3,7 +3,7 @@ import { Clock, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope } from "effe
 import { TestClock } from "effect/testing";
 import { Platform } from "@takten/platform";
 import { Headless, headlessPlatform } from "@takten/platform/headless";
-import { JoinResponse, makeRoomDirectory, roomRecovery, selectRegion } from "./rooms";
+import { Unavailable, JoinResponse, makeRoomDirectory, roomRecovery, selectRegion } from "./rooms";
 import { MAX_UINT64 } from "./split";
 
 const region = {
@@ -299,3 +299,25 @@ for (const status of [403, 409, 410])
       ),
     );
   });
+
+test("retry starts immediately, doubles to two seconds and jitters only the capped retries", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const starts: number[] = [];
+      const run = yield* roomRecovery(
+        () =>
+          Effect.gen(function* () {
+            starts.push(yield* Clock.currentTimeMillis);
+            return yield* new Unavailable({ retryAfterMs: 0 });
+          }),
+        6500,
+      );
+      const worker = yield* Effect.forkChild(Effect.flip(run));
+      yield* TestClock.adjust(6500);
+      expect((yield* Fiber.join(worker))._tag).toBe("Denied");
+      expect(starts.slice(0, 5)).toEqual([0, 250, 750, 1750, 3750]);
+      expect(starts[5]).toBeGreaterThanOrEqual(5350);
+      expect(starts[5]).toBeLessThanOrEqual(6150);
+      expect(starts).toHaveLength(6);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(headlessPlatform(), TestClock.layer()))),
+  ));

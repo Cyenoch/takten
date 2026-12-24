@@ -2,7 +2,7 @@ import { SocketAttachment3D } from "@takten/animation";
 import { AudioMixer } from "@takten/audio";
 import { Camera3D, CameraRig3D } from "@takten/camera";
 import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
-import { Read } from "@takten/ecs";
+import { Read, type EntityId } from "@takten/ecs";
 import { Model3D, Primitive3D } from "@takten/graphics3d";
 import { LiveInput, readInput, type InputReader } from "@takten/input";
 import { affine3D, detAtan2, detCos, detHypot, detSin, type Vec3 } from "@takten/math";
@@ -28,7 +28,7 @@ import { models } from "./models";
 import { onlineLobby } from "./royale/onlineLobby";
 import { world } from "./online";
 import { outpost } from "./outpost";
-import { command, events, Pose, type Command, type Self } from "./prediction";
+import { command, events, FragMotion, Pose, type Command, type Self } from "./prediction";
 import { muzzleHeight } from "./sight";
 import {
   entrants,
@@ -138,6 +138,11 @@ function coverClip(app: App) {
   };
 }
 
+export function bindRoom(app: App, options: WorldJoinOptions) {
+  const session = joinWorld(app, options);
+  return { session, view: world.bindClient(session) };
+}
+
 function enter(
   app: App,
   context: SceneContext,
@@ -212,6 +217,9 @@ function enter(
   const listeners = [listener];
   const landscape = outpost(app, context, visual);
   const remotes = app.world.query(Read(Networked), Read(Pose));
+  const fragments = app.world.query(Read(Networked), Read(FragMotion));
+  const displayedFragments: EntityId[] = [];
+  let visibleFragments = 0;
   const actors = Array.from({ length: entrants - 1 }, () => {
     const id = model("warden.voxel", {});
     shown.setField(id, Model3D, "visible", false);
@@ -266,6 +274,16 @@ function enter(
     client.cancelPreview();
     live.discardPending();
   };
+  context.onCleanup(
+    session.onEvent((event) => {
+      if (event.type === "lost" || event.type === "activated") {
+        cancel();
+        for (const shell of shells) shell.sequence = 0;
+        shot = undefined;
+        pinPulled = false;
+      }
+    }),
+  );
   context.onCleanup(platform.lifecycle.onHide(cancel));
   context.onCleanup(
     platform.lifecycle.onShow(() => {
@@ -329,6 +347,17 @@ function enter(
       trace.age = Math.max(0, trace.age - dt);
       shown.setField(trace.id, Primitive3D, "visible", trace.age > 0);
     }
+    let count = 0;
+    fragments.each((_, networked, frag) => {
+      if (shells.some((shell) => shell.sequence && shell.objectId === networked.id)) return;
+      const id = (displayedFragments[count] ??= model("frag.voxel", {}));
+      count++;
+      shown.set(id, Transform3D, { x: frag.x, y: frag.y, z: frag.z });
+      shown.setField(id, Model3D, "visible", true);
+    });
+    while (visibleFragments > count)
+      shown.setField(displayedFragments[--visibleFragments]!, Model3D, "visible", false);
+    visibleFragments = count;
     const controlGen = client.checkpoint()!.controlGen;
     if (
       state.activeThrowSeq &&
@@ -484,9 +513,9 @@ export function roomClient(
           if (typeof options === "string")
             lobbies.set(app, onlineLobby(app, context, platform, options === "paired", play));
           else {
-            const session = joinWorld(app, options);
+            const { session, view } = bindRoom(app, options);
             context.onCleanup(() => session.close());
-            play(session, world.bindClient(session));
+            play(session, view);
           }
           context.onCleanup(() => {
             active.delete(app);

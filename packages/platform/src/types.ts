@@ -451,6 +451,7 @@ export interface PlatformSocket {
   /** A local client may publish its installed state on the connection that supplied it. */
   readonly onClientPhase?: (phase: "loading" | "ready" | "playing", seat: number) => void;
   readonly state: SocketState;
+  readonly protocol: string | undefined;
   /** Bytes queued but not yet sent; undefined where the host does not tell (mini games). */
   readonly bufferedAmount: number | undefined;
   /** Throws unless `open`. Done with the bytes when it returns: the buffer may be reused. */

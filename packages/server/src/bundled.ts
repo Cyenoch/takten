@@ -33,13 +33,13 @@ import { ServerWsTransport, type ServerRoomTransport } from "./wsTransport";
 const log = logger("server");
 
 export const DEFAULT_WS_MAX_PAYLOAD_LENGTH = 64 * 1024;
-export const DEFAULT_WS_BACKPRESSURE_LIMIT = 256 * 1024;
+export const DEFAULT_WS_BACKPRESSURE_LIMIT = 64 * 1024;
 export const DEFAULT_WS_IDLE_TIMEOUT_SECONDS = 60;
 
 export interface WsServerLimits {
-  /** Max single WebSocket frame size in bytes (default `64 KiB`). */
+  /** Max frame size in bytes (default `8 KiB`, or `64 KiB` when sharing the listener with RPC). */
   readonly maxPayloadLength?: number;
-  /** Backpressure cap in bytes before closing slow connections (default `256 KiB`). */
+  /** Backpressure cap in bytes before closing slow connections (default `64 KiB`). */
   readonly backpressureLimit?: number;
   /** Close connection immediately when `backpressureLimit` is reached (default `true`). */
   readonly closeOnBackpressureLimit?: boolean;
@@ -344,17 +344,24 @@ export function createBundledServer<O extends BundledServerOptions>(
                 request.headers.get("upgrade")?.toLowerCase() !== "websocket"
               )
                 return jsonErrorResponse(426, { error: "WebSocket upgrade required" });
-              if (options.clientOrigin) {
+              if (
+                !options.clientOrigin &&
+                (process.env.NODE_ENV === "production" ||
+                  !["127.0.0.1", "localhost", "::1", "[::1]"].includes(hostname))
+              )
+                return jsonErrorResponse(403, { error: "room origin required" });
+              {
                 const offers =
                   request.headers
                     .get("sec-websocket-protocol")
                     ?.split(",")
                     .map((p) => p.trim()) ?? [];
                 if (
-                  request.headers.get("origin") !== allowedOrigin() ||
+                  (options.clientOrigin && request.headers.get("origin") !== allowedOrigin()) ||
                   /[?#]/.test(request.url) ||
-                  extractRawPathnameFromRequestUrl(request.url) !==
-                    roomPath(normalizedPrefix, roomId) ||
+                  (options.clientOrigin &&
+                    extractRawPathnameFromRequestUrl(request.url) !==
+                      roomPath(normalizedPrefix, roomId)) ||
                   offers.length !== 2 ||
                   !offers.includes("takten.v1") ||
                   !offers.some((p) => /^ticket\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$/.test(p)) ||
@@ -437,10 +444,17 @@ export function createBundledServer<O extends BundledServerOptions>(
             return unifiedHttpHandler(request);
           },
           websocket: {
-            maxPayloadLength: wsLimits.maxPayloadLength ?? DEFAULT_WS_MAX_PAYLOAD_LENGTH,
+            maxPayloadLength:
+              wsLimits.maxPayloadLength ??
+              (options.rpcServer ? DEFAULT_WS_MAX_PAYLOAD_LENGTH : 8192),
             backpressureLimit: wsLimits.backpressureLimit ?? DEFAULT_WS_BACKPRESSURE_LIMIT,
             closeOnBackpressureLimit: wsLimits.closeOnBackpressureLimit ?? true,
             idleTimeout: wsLimits.idleTimeout ?? DEFAULT_WS_IDLE_TIMEOUT_SECONDS,
+            perMessageDeflate: false,
+            drain(ws) {
+              if (ws.data.kind === "room" && ws.data.transport instanceof ServerWsTransport)
+                ws.data.transport.handleDrain(ws);
+            },
             open(ws) {
               if (ws.data.kind === "takten-rpc-ws") {
                 options.rpcServer?.wsHandlers.open(ws as unknown as BunRpcSocketLike);

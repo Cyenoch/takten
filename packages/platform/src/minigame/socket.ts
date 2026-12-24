@@ -25,18 +25,30 @@ export function hostSocket(
     const ignore = () => {};
     task.onOpen((result) => {
       const header = (result as OpenResult | undefined)?.header ?? {};
-      sink.opened(header["Sec-WebSocket-Protocol"] ?? header["sec-websocket-protocol"] ?? "");
+      const key = Object.keys(header).find(
+        (name) => name.toLowerCase() === "sec-websocket-protocol",
+      );
+      sink.opened(key ? (header[key] ?? "") : "");
     });
     task.onMessage(({ data }) => sink.message(data));
     task.onClose(({ code, reason }) => sink.closed(code, reason ?? ""));
-    task.onError((error) => {
+    let ended = false;
+    const failTask = (error: { readonly errMsg?: string }) => {
+      if (ended) return;
+      ended = true;
       failed(error);
       task.close({ fail: ignore });
-    });
+    };
+    task.onError(failTask);
     return {
       bufferedAmount: undefined,
-      send: (data) => task.send({ data, fail: failed }),
-      close: (code, reason) => task.close({ code, reason, fail: ignore }),
+      send: (data) => task.send({ data, fail: failTask }),
+      close: (code, reason) => {
+        if (!ended) {
+          ended = true;
+          task.close({ code, reason, fail: ignore });
+        }
+      },
     };
   };
 }

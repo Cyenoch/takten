@@ -505,3 +505,46 @@ test("a failed natural settlement stops the prepared process before closing star
       expect(events).toEqual(["startup", "bind", "settle", "release"]);
     }).pipe(Effect.scoped),
   ));
+
+test("a waiting player's retry keeps the original reservation and cannot renew its deadline", () =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const transport = createInMemoryRoomTransport();
+      const rooms = yield* createRoomManager({
+        ...managerOptions,
+        transportFactory: () => transport,
+      });
+      const directory = Context.get(
+        yield* Layer.build(matchDirectoryLayer(rooms, directoryOptions)),
+        MatchDirectory,
+      );
+      const request = { kind: "match", requestId: "waiting", build: "v2" } as const;
+      const first = yield* directory.admit(player, request);
+      const room = rooms.getRoom(first.roomId)!;
+      yield* TestClock.adjust("20 seconds");
+      const ticket = yield* directory.admit(player, request);
+      const admission = rooms.acceptWsUpgrade(ticket.roomId, ticket.ticket);
+      if (!admission.ok) throw admission.error;
+      const app = yield* buildApp(build());
+      const session = joinWorld(app, {
+        roomId: ticket.roomId,
+        clock: room.platform.clock,
+        transport: transport.prepareClient(admission.auth).client,
+      });
+      transport.network.advance(0);
+      expect(session.player).toBe(ticket.seat);
+      session.ready();
+      transport.network.advance(0);
+      session.close();
+      transport.network.advance(0);
+      expect(room.seats.roster()).toBeUndefined();
+      yield* TestClock.adjust("9 seconds");
+      const retry = yield* directory.admit(player, request);
+      expect(retry.ticket).not.toBe(ticket.ticket);
+      expect(retry.roomId).toBe(first.roomId);
+      expect(retry.seat).toBe(ticket.seat);
+      yield* TestClock.adjust("1 second");
+      expect((yield* Effect.flip(directory.admit(player, request)))._tag).toBe("Closed");
+      expect(rooms.acceptWsUpgrade(retry.roomId, retry.ticket).ok).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  ));

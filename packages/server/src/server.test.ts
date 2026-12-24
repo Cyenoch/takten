@@ -25,6 +25,8 @@ import {
   HttpApiSecurity,
 } from "effect/http-api";
 import { TestClock } from "effect/testing";
+import { Rpc, RpcGroup } from "effect/rpc";
+import { AdmissionRpc, createTaktenRpcServer } from "./rpc";
 
 import {
   createBundledServer,
@@ -541,6 +543,7 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
           };
         });
 
+      expect((await attemptConnect()).opened).toBe(false);
       const raceResults = await Promise.all([
         attemptConnect([`ticket.${issued.token}`, "takten.v1"]),
         attemptConnect([`ticket.${issued.token}`, "takten.v1"]),
@@ -549,6 +552,7 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       ]);
       const opened = raceResults.filter((r) => r.opened);
       expect(opened.length).toBe(1);
+      expect(opened[0]!.ws?.protocol).toBe("takten.v1");
 
       expect((await attemptConnect()).opened).toBe(false);
       // HTTP requests never enter the ticket authority.
@@ -620,9 +624,7 @@ describe("@takten/server real Bun.serve integration (HTTP + chunked 413 + native
       const ticket = await Effect.runPromise(
         server.rooms.issueJoinTicket({ roomId: "drain-room", playerId: "p1" }),
       );
-      const ws = new WebSocket(
-        `${server.wsUrl("drain-room")}?ticket=${encodeURIComponent(ticket.token)}`,
-      );
+      const ws = new WebSocket(server.wsUrl("drain-room"), ["ticket." + ticket.token, "takten.v1"]);
       await new Promise<void>((resolve, reject) => {
         ws.onopen = () => resolve();
         ws.onerror = () => reject(new Error("ws failed to open"));
@@ -1752,4 +1754,104 @@ describe("@takten/server replicationPlugin + hostWorld rooms (RoomManager & Bund
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
   });
+});
+
+test("a paused TCP reader yields to another room peer and RPC, then drains without resubmission", async () => {
+  const scope = Scope.makeUnsafe();
+  const echo = Rpc.make("Echo", {
+    payload: { value: Schema.String },
+    success: Schema.String,
+  }).middleware(AdmissionRpc);
+  const group = RpcGroup.make(echo);
+  const rpcServer = await Effect.runPromise(
+    createTaktenRpcServer(
+      group,
+      group.toLayer({
+        Echo: ({ value }) => Effect.succeed(value),
+      }),
+      { format: "json" },
+    ).pipe(Scope.provide(scope)),
+  );
+  try {
+    const server = await Effect.runPromise(
+      createBundledServer({
+        rpcServer,
+        rooms: { buildApp: makeTestRoomApp, ticketSecret: crypto.randomUUID(), stepRate: 20 },
+      }).pipe(Scope.provide(scope)),
+    );
+    const roomId = "slow-reader";
+    const room = await Effect.runPromise(server.rooms.createRoom({ roomId, ownerId: "slow" }));
+    const issue = (playerId: string) =>
+      Effect.runPromise(server.rooms.issueJoinTicket({ roomId, playerId }));
+    const slow = await issue("slow");
+    const url = new URL(server.wsUrl(roomId));
+    const upgraded = Promise.withResolvers<void>();
+    let response = "";
+    const reader = await Bun.connect({
+      hostname: url.hostname,
+      port: Number(url.port),
+      socket: {
+        open(socket) {
+          socket.write(
+            [
+              "GET " + url.pathname + " HTTP/1.1",
+              "Host: " + url.host,
+              "Connection: Upgrade",
+              "Upgrade: websocket",
+              "Sec-WebSocket-Version: 13",
+              "Sec-WebSocket-Key: " + crypto.getRandomValues(new Uint8Array(16)).toBase64(),
+              "Sec-WebSocket-Protocol: ticket." + slow.token + ", takten.v1",
+              "",
+              "",
+            ].join("\r\n"),
+          );
+        },
+        data(socket, bytes) {
+          if (response.includes("\r\n\r\n")) return;
+          response += bytes.toString();
+          if (response.includes("\r\n\r\n")) {
+            socket.pause();
+            upgraded.resolve();
+          }
+        },
+        error(_, error) {
+          upgraded.reject(error);
+        },
+      },
+    });
+    try {
+      await upgraded.promise;
+      expect(response.startsWith("HTTP/1.1 101")).toBe(true);
+      const fast = await issue("fast");
+      const client = new WebSocket(url, ["ticket." + fast.token, "takten.v1"]);
+      const rpc = new WebSocket(server.url.replace(/^http/, "ws") + "/rpc");
+      try {
+        await expect.poll(() => [client.readyState, rpc.readyState]).toEqual([1, 1]);
+        const frame = new Uint8Array(2048);
+        let count = 0;
+        while (count++ < 16384 && room.transport.send(1, frame, false) === "accepted") {}
+        expect(room.transport.isBackpressured?.(1)).toBe(true);
+        expect(room.transport.waitingBytes(1)).toBeLessThanOrEqual(65536);
+        const received = Promise.withResolvers<number>();
+        client.binaryType = "arraybuffer";
+        client.onmessage = ({ data }) => received.resolve(data.byteLength);
+        const pong = Promise.withResolvers<string>();
+        rpc.onmessage = ({ data }) => pong.resolve(String(data));
+        rpc.send(JSON.stringify([{ _tag: "Ping" }]));
+        expect(room.transport.send(2, Uint8Array.of(7), true)).toBe("accepted");
+        expect(await received.promise).toBe(1);
+        expect(await pong.promise).toContain("Pong");
+        reader.resume();
+        await expect.poll(() => room.transport.isBackpressured?.(1)).toBe(false);
+        expect(room.transport.send(1, Uint8Array.of(1), true)).toBe("accepted");
+      } finally {
+        client.close();
+        rpc.close();
+      }
+    } finally {
+      reader.end();
+    }
+  } finally {
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+  }
 });

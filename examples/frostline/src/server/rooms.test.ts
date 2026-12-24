@@ -9,13 +9,13 @@ import { createInMemoryRoomTransport } from "@takten/server/testing";
 import { Life, Match, Member } from "../royale/match";
 import { Inventory } from "../royale/items";
 import { addTransform3D, Transform3D } from "@takten/transform";
-import { command } from "../prediction";
+import { command, FragMotion } from "../prediction";
 import { Navigation3D } from "@takten/navigation/spatial";
 import { CharacterMotor3D, Physics3D } from "@takten/physics3d";
 import { createRoomManager } from "@takten/server";
 import { Effect, Redacted } from "effect";
 import { TestClock } from "effect/testing";
-import { relay, relayEntity, Soldier, Frag } from "../state";
+import { Frag, relay, relayEntity, Soldier } from "../state";
 import { relayProjection } from "./projection";
 
 async function offline(seed: number, steps: number) {
@@ -135,7 +135,7 @@ test("ready relay seats use their placed soldiers and one motor writer across bo
         const send = wire.send.bind(wire);
         wire.send = (peer, bytes, reliable) => {
           if (bytes[0] === 5) packets.push(bytes.slice());
-          send(peer, bytes, reliable);
+          return send(peer, bytes, reliable);
         };
         const session = joinWorld(local, {
           transport: wire,
@@ -219,7 +219,8 @@ test("ready relay seats use their placed soldiers and one motor writer across bo
       yield* TestClock.adjust(29950);
       expect(app.stepIndex).toBeGreaterThan(1790);
       const shell = w.spawn();
-      addTransform3D(w, shell, { x: 3, y: 4, z: 3 });
+      const { x, y, z } = w.get(second, Transform3D);
+      addTransform3D(w, shell, { x, y: y + 1, z });
       w.add(shell, Frag, { owner: second, fuse: 45, vx: 4 });
       const deadline = app.stepIndex + 600;
       w.set(second, Life, { phase: "downed", bleedOutAt: deadline, downedHealth: 73 });
@@ -234,6 +235,7 @@ test("ready relay seats use their placed soldiers and one motor writer across bo
         controlGen: 2,
         state: { kitRevision: 9, backpack: "pack-4", lifePhase: "downed", bleedOutAt: deadline },
       });
+      expect(two.local.world.query(FragMotion).isEmpty()).toBe(false);
       expect(w.getField(second, Member, "controller")).toBe("bot");
       two.wire.send(0, stale, true);
       pump();
@@ -253,7 +255,7 @@ test("ready relay seats use their placed soldiers and one motor writer across bo
       expect(w.get(second, Life)).toMatchObject({ bleedOutAt: deadline, downedHealth: 73 });
       expect(w.getField(second, Soldier, "rifle")).toBe(remaining);
       expect(w.getField(shell, Frag, "owner")).toBe(second);
-      expect(w.getField(shell, Transform3D, "x")).toBeGreaterThan(3);
+      expect(w.getField(shell, Transform3D, "x")).toBeGreaterThan(x);
       yield* manager.closeRoom(roomId);
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );

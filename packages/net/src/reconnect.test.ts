@@ -41,6 +41,7 @@ function fakeSocketFactory() {
           get state() {
             return record.closed ? "closed" : "open";
           },
+          protocol: undefined,
           bufferedAmount: 0,
           send() {},
           close() {

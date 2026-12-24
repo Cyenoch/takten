@@ -79,7 +79,7 @@ test("managed prediction authenticates two tickets, resumes the same seat and se
             session.onMessage(result, ({ value }) => received.push(value));
             const view = profile.bindClient(session);
             transport.network.advance(0);
-            return { local, session, view, received };
+            return { local, session, view, received, client };
           });
         const a = yield* connect("one"),
           b = yield* connect("two");
@@ -124,6 +124,42 @@ test("managed prediction authenticates two tickets, resumes the same seat and se
         yield* TestClock.adjust("100 millis");
         pump();
         expect(back.received).toEqual([11]);
+        const samples: number[] = [];
+        const network = transport.network;
+        for (const loss of [0.01, 0.05]) {
+          for (let seconds = 1; seconds <= 10; seconds++) {
+            const old = back.view.checkpoint()!;
+            const prior = back.session.player;
+            back.client.close();
+            network.advance(500);
+            expect(back.session.status).toBe("lost");
+            expect(back.view.firstTick).toBeUndefined();
+            yield* TestClock.adjust(seconds * 1000);
+            network.advance(seconds * 1000 - 500);
+            const started = network.now;
+            const ticket = yield* manager.issueJoinTicket({ roomId, playerId: "one" });
+            const admitted = manager.acceptWsUpgrade(roomId, ticket.token);
+            if (!admitted.ok) throw admitted.error;
+            network.conditions = { ...network.conditions, latency: 40, jitter: 12, loss };
+            const { client } = transport.prepareClient(admitted.auth);
+            back.session.reconnect(client, { roomId });
+            back.client = client;
+            while (back.view.firstTick === undefined && network.now - started <= 2000) {
+              network.advance(10);
+              app.frame(0);
+              for (const c of clients) c.local.frame(0);
+            }
+            expect(back.session.player).toBe(prior);
+            expect(back.view.firstTick).toBeDefined();
+            expect(back.view.checkpoint()!.controlGen).toBeGreaterThan(old.controlGen);
+            expect(back.view.checkpoint()!.actorId).toBe(old.actorId);
+            expect(back.view.state()?.value).toBe(11);
+            expect(back.received).toEqual([11]);
+            samples.push(network.now - started);
+          }
+        }
+        samples.sort((a, b) => a - b);
+        expect(samples[Math.ceil(samples.length * 0.95) - 1]).toBeLessThanOrEqual(2000);
         const end = yield* manager.closeRoom(roomId, "manual");
         expect(end.phase).toBe("closed");
         expect(closed).toEqual([[0, 11, 5]]);
@@ -187,7 +223,7 @@ test("frozen seats retire private views, observe only permitted actors and activ
         const send = client.send.bind(client);
         client.send = (to, bytes, reliable) => {
           frames.push(bytes.slice());
-          send(to, bytes, reliable);
+          return send(to, bytes, reliable);
         };
         const local = yield* buildApp(configure());
         const session = joinWorld(local, { transport: client, clock: room.platform.clock, roomId });

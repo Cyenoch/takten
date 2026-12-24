@@ -18,6 +18,8 @@ Declare `server.regions` in `takten.json`. Each entry supplies a unique `region`
 
 Import `roomManifest` from `@project/rooms` and yield `makeRoomDirectory(roomManifest, region)` with the current Platform. Call `discover()` for capacity, `login(credentials)` for a session and `open(request, active)` inside the player's Scope. Keep the same request ID for retries. On resume, pass the last accepted ticket as the active fence. The client uses Effect's host codec and exact encoded paths on hosts without URL globals. The Web development host supplies its bound loopback origin.
 
+The platform dialer requires `takten.v1` and offers the ticket in the protocol list. Supply `allowedRoomOrigins` for the split dialer. The room adapter rejects pre-open gameplay and emits a single connect after negotiation. Wrap the entire attempt, including activation, in `roomRecovery`. Effect owns the attempt scopes and retry schedule. A generic reconnecting socket would replay queued application data and cannot validate room seats, ticket generations or baseline activation.
+
 Construct `roomRecovery(attempt, deadlineMs)` once per intent. The attempt opens a candidate, sends Hello and waits for an installed baseline and scheduled start. The returned Effect shares concurrent attempts and applies one retry schedule until the absolute deadline. Close the owning Scope on leave or region change. Use `result(matchId)` to retrieve the authenticated player's outcome after closure.
 
 ## Choose an admin contract

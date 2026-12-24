@@ -14,6 +14,9 @@ export function connectSocket(url: string): Effect.Effect<PlatformSocket, never,
         emit({ type: "message", data: typeof data === "string" ? data : new Uint8Array(data) });
       socket.onclose = ({ code, reason }) => emit({ type: "close", code, reason });
       return {
+        get protocol() {
+          return socket.protocol || undefined;
+        },
         get state() {
           return socket.readyState === 0
             ? "connecting"

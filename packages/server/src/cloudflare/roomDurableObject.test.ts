@@ -136,8 +136,9 @@ function createClientTransportOverCfSocket(
       emit({ type: "connect", peer: 0 });
     },
     send(_peer: PeerId, bytes: Uint8Array) {
-      if (closed) return;
+      if (closed) return "closed";
       clientSocket.send(bytes);
+      return "accepted";
     },
     waitingBytes() {
       return 0;
@@ -507,7 +508,8 @@ describe("@takten/server/cloudflare createRoomDurableObject", () => {
 
     const transport = roomDo.getTransport()!;
     // Sending a 32-byte payload exceeds maxOutboundBytes=16 -> closes peer cleanly
-    transport.send(1, new Uint8Array(32), true);
+    expect(transport.waitingBytes(1)).toBeUndefined();
+    expect(transport.send(1, new Uint8Array(32), true)).toBe("closed");
     expect(serverSockets[0]!.closedState.closed).toBe(true);
     expect(serverSockets[0]!.closedState.code).toBe(1008);
 

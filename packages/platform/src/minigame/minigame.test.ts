@@ -305,7 +305,15 @@ function fakeSocketTask(options: Parameters<MiniGameApi["connectSocket"]>[0]) {
     options,
     sent: [] as (ArrayBuffer | string)[],
     closes: [] as { code?: number; reason?: string }[],
-    send({ data }: { readonly data: ArrayBuffer | string }) {
+    failSend: undefined as undefined | ((error: { readonly errMsg?: string }) => void),
+    send({
+      data,
+      fail,
+    }: {
+      readonly data: ArrayBuffer | string;
+      readonly fail: (error: { readonly errMsg?: string }) => void;
+    }) {
+      this.failSend = fail;
       this.sent.push(data);
     },
     close({ code, reason }: { readonly code?: number; readonly reason?: string }) {
@@ -1331,6 +1339,27 @@ describe.each(["wechat", "douyin"] as const)("%s sockets", (name) => {
     expect(socket.state).toBe("closed");
   });
 
+  test("a late send failure retires the negotiated task once and excludes host credentials", async () => {
+    const host = fakeHost(name);
+    const socket = host.start().openSocket(url);
+    const task = host.state.sockets[0]!;
+    const seen: SocketEvent[] = [];
+    task.fire("open", { header: { "SEC-Websocket-PROTOCOL": "takten.v1" } });
+    expect(socket.protocol).toBe("takten.v1");
+    socket.onEvent((event) => seen.push(event));
+    socket.send(Uint8Array.of(1));
+    task.failSend!({ errMsg: "Authorization: private ticket.secret" });
+    task.fire("error", { errMsg: "cookie: private" });
+    task.fire("close", { code: 1006 });
+    await Promise.resolve();
+    expect(task.closes).toHaveLength(1);
+    expect(seen.map((e) => e.type)).toEqual(["open", "close"]);
+    const last = seen.at(-1);
+    expect(last?.type === "close" && last.error?.message).toBe(
+      "[platform] the connection to wss://play.example.com:8443 failed",
+    );
+  });
+
   test("send copies just the viewed bytes, and only while open", () => {
     const host = fakeHost(name);
     const socket = host.start().openSocket(url);
@@ -1358,9 +1387,7 @@ describe.each(["wechat", "douyin"] as const)("%s sockets", (name) => {
     const [close] = seen;
     expect(close).toMatchObject({ type: "close", code: 1006 });
     const message = close?.type === "close" ? close.error?.message : "";
-    expect(message).toBe(
-      "[platform] the connection to wss://play.example.com:8443 failed: connect wss://play.example.com:8443 timed out",
-    );
+    expect(message).toBe("[platform] the connection to wss://play.example.com:8443 failed");
     expect(host.state.sockets[0]?.closes).toHaveLength(1);
   });
 
@@ -1371,9 +1398,7 @@ describe.each(["wechat", "douyin"] as const)("%s sockets", (name) => {
     const seen: string[] = [];
     socket.onEvent((e) => seen.push(e.type === "close" ? (e.error?.message ?? "") : e.type));
     await Promise.resolve();
-    expect(seen).toEqual([
-      "[platform] the connection to wss://play.example.com:8443 failed: connectSocket:fail wss://play.example.com:8443",
-    ]);
+    expect(seen).toEqual(["[platform] the connection to wss://play.example.com:8443 failed"]);
   });
 
   test("closing while connecting, or closing the scope, ends with one close event", async () => {

@@ -9,7 +9,10 @@ function wire(options: Partial<BadConnectionOptions>) {
   let tell: (event: TransportEvent) => void = () => {};
   const inner: Transport = {
     lossy: true,
-    send: (_peer, [value], reliable) => void sent.push(`${reliable ? "r" : "u"}${value}`),
+    send: (_peer, [value], reliable) => {
+      sent.push(`${reliable ? "r" : "u"}${value}`);
+      return "accepted";
+    },
     waitingBytes: () => 0,
     disconnect: (peer, reason) => void sent.push(`disconnect ${peer}: ${reason}`),
     onEvent(listener) {

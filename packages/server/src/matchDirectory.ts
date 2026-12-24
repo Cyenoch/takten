@@ -92,6 +92,8 @@ export function matchDirectoryLayer(
         } = payload;
         return {
           ticket: token,
+          role: payload.role,
+          ...(payload.seat !== undefined && { seat: payload.seat }),
           wsUrl: options.roomOrigin() + roomPath(options.wsPrefix, roomId),
           roomId,
           roomIncarnation,
@@ -118,7 +120,13 @@ export function matchDirectoryLayer(
           return yield* unavailable();
         const key = JSON.stringify([region, playerId, requestId]);
         const prior = requests.get(key);
-        if (prior) return yield* issue(playerId, prior.roomId, key);
+        if (prior) {
+          const frozen = manager
+            .getRoom(prior.roomId)
+            ?.seats.roster()
+            ?.players.some((p) => p.playerId === playerId);
+          return yield* issue(playerId, prior.roomId, frozen ? undefined : key);
+        }
         const capacity = manager.capacity(allocation, playerId);
         if (capacity === "held") return yield* new Denied({ reason: "session" });
         if (capacity === "full") return yield* unavailable();
@@ -128,7 +136,13 @@ export function matchDirectoryLayer(
         return yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             const reservation = yield* manager
-              .reserveGroup({ ...allocation, requestId: key, revision: 0, members: [playerId] })
+              .reserveGroup({
+                ...allocation,
+                requestId: key,
+                revision: 0,
+                members: [playerId],
+                retainOnDisconnect: true,
+              })
               .pipe(Effect.mapError(unavailable));
             requests.set(key, {
               roomId: reservation.roomId,

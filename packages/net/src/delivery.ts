@@ -54,11 +54,6 @@ export class Delivery {
     this.parts.set(key, { acked: version, sent: version, sentAt: 0, since: this.nextPacket });
   }
 
-  /** Has the peer told about it from the packet on that is being written, until it knows. */
-  announce(key: number): void {
-    this.parts.set(key, { acked: -1, sent: -1, sentAt: 0, since: this.nextPacket - 1 });
-  }
-
   /** As if the peer had never heard of it, also where an answer to an old packet is still on its way. */
   forget(key: number): void {
     this.parts.delete(key);
@@ -69,14 +64,20 @@ export class Delivery {
     return this.answered < this.nextPacket - 1;
   }
 
-  /** Reserve nothing until the transport accepts a predicted frame. */
+  /** Reserve nothing until the transport accepts a frame. */
   outgoing() {
     if (this.nextPacket > 0xffffffff) throw new RangeError("[net] packet sequence exhausted");
     return { packet: this.nextPacket, newest: this.newest, before: this.before >>> 0 };
   }
 
   accepted(told: readonly Told[], now: number): void {
-    this.sent(this.nextPacket++, told, now);
+    const packet = this.nextPacket++;
+    this.packets.set(packet, told);
+    this.packets.delete(packet - REMEMBERED);
+    for (const { key, version } of told) {
+      const { acked = -1, since = packet } = this.parts.get(key) ?? {};
+      this.parts.set(key, { acked, sent: version, sentAt: now, since });
+    }
   }
 
   resetParts(): void {
@@ -102,19 +103,9 @@ export class Delivery {
     return packet > this.newest;
   }
 
-  writeHeader(w: ByteWriter): number {
-    const packet = this.nextPacket++;
-    w.u32(packet).u32(this.newest).u32(this.before);
-    return packet;
-  }
-
-  sent(packet: number, told: readonly Told[], now: number): void {
-    this.packets.set(packet, told);
-    this.packets.delete(packet - REMEMBERED);
-    for (const { key, version } of told) {
-      const { acked = -1, since = packet } = this.parts.get(key) ?? {};
-      this.parts.set(key, { acked, sent: version, sentAt: now, since });
-    }
+  writeHeader(w: ByteWriter): void {
+    const { packet, newest, before } = this.outgoing();
+    w.u32(packet).u32(newest).u32(before);
   }
 
   /**

@@ -253,7 +253,7 @@ test("waiting link answers idle timing, missing Hello and silence expire, and dr
       host.share(app.world.spawn(), { kind: 1 });
       pump();
       // The link completed Hello but no further traffic can reach the host.
-      silent.send = () => {};
+      silent.send = () => "accepted";
       for (let i = 1; i <= 10; i++) {
         yield* TestClock.adjust("1 second");
         pump();

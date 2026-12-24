@@ -68,6 +68,8 @@ export interface AuthorizedGroup extends RoomAllocation {
   readonly requestId: string;
   readonly revision: number;
   readonly members: readonly string[];
+  /** A single-player match request may retry after Welcome until its original deadline. */
+  readonly retainOnDisconnect?: boolean;
 }
 
 export interface GroupReservation {
@@ -697,7 +699,7 @@ export class RoomAdmissionController implements WorldAdmission {
       if (seat?.status === "disconnected") {
         this.emit({ kind: "lost", player, graceUntilMs: seat.graceUntilMs });
         const group = this.members.get(player.playerId);
-        if (group) this.cancelGroup(group.request.requestId);
+        if (group && !group.request.retainOnDisconnect) this.cancelGroup(group.request.requestId);
         else if (seat.graceUntilMs <= nowMs) this.sweep(nowMs);
       }
     }

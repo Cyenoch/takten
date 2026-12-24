@@ -46,6 +46,7 @@ type Phase<S> =
       parts: number;
       size: number;
       records: PublicRecord[];
+      eventBytes: number;
       events: Outcome[];
     };
 
@@ -55,6 +56,17 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   private last: SelfFrame<S> | undefined;
   private minimumGen = 0;
   private stateAt = 0;
+  private watchdog = false;
+  private get blocked() {
+    if (!this.watchdog || !this.link) return false;
+    const now = this.ctx.now();
+    const since = this.link.unansweredSince;
+    const backlog = this.ctx.transport().waitingBytes(this.link.peer.id);
+    return (
+      now - this.stateAt >= 250 ||
+      (since !== undefined && now - since >= 250 && (backlog === undefined || backlog > 0))
+    );
+  }
   private readonly history: PredictionHistory<C, S, Cue>;
   private pending?: SelfFrame<S>;
   private recoveryCause?: "overrun" | "gap" | "stalled";
@@ -206,6 +218,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     return {
       rttMs: this.link?.peer.link.rtt,
       jitterMs: this.link?.jitter ?? 0,
+      blocked: this.blocked,
       stateAgeMs: this.last ? this.ctx.now() - this.stateAt : 0,
       inputDepth: this.last?.queuedTicks ?? 0,
       serverTick: this.clock.serverTick,
@@ -224,6 +237,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
   }
   joined(peer: Peer) {
     const { stepRate, snapshotRate, versionCode } = this.ctx.profile;
+    this.watchdog = false;
     this.link = new PredictionLink(this.ctx, peer, stepRate, snapshotRate);
     if (this.last?.correction === "observation") this.clearView();
     this.minimumGen = this.gen = this.eventSeq = 0;
@@ -233,6 +247,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.link.control(0, 0, { op: "ready", versionCode });
   }
   private wait() {
+    this.ctx.app.tryGet(LiveInput)?.discardPending();
     this.phase = { kind: "waiting" };
     this.displayed = this.previewTick = undefined;
     this.cues.reset();
@@ -330,6 +345,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     const link = this.link;
     if (!link || link.peer !== peer) return;
     if (type === WorldMessage.messages) {
+      const eventBytes = r.remaining;
       const events = readOutcomes(r, this.ctx.config.messages);
       // A reset can precede the final outcomes of the last committed step. Continue
       // its sequence until a replacement view establishes a new watermark.
@@ -349,9 +365,10 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
       }
       if (open) {
         requireWire(
-          open.events.length + pending.length <= 128,
+          open.events.length + pending.length <= 128 && open.eventBytes + eventBytes <= 16384,
           "baseline outcome capacity exceeded",
         );
+        open.eventBytes += eventBytes;
         open.events.push(...pending);
       } else this.dispatch(pending);
       link.heard();
@@ -376,6 +393,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
         link.accept(h);
         this.gen = gen;
         this.minimumGen = value;
+        this.watchdog = false;
         this.wait();
         this.clearView();
       } else if (op === "start") {
@@ -388,6 +406,8 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
         );
         link.accept(h);
         if (peer.link.measurement) this.clock.observe(peer.link.measurement);
+        this.stateAt = peer.receivedAt;
+        this.watchdog = true;
         this.phase = { kind: "playing", firstTick: value };
         const rtt = peer.link.rtt ?? 0;
         // Credit the ticks already granted by the host. Extra input only fills the
@@ -404,6 +424,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
         this.ctx.clientPhase("playing");
       } else {
         requireWire(op === "resync" && gen !== 0, "invalid client-only control");
+        this.watchdog = false;
         link.accept(h);
         this.wait();
       }
@@ -464,6 +485,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
       parts: 0,
       size: 0,
       records: [],
+      eventBytes: 0,
       events: [],
     };
     requireWire(
@@ -545,6 +567,7 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     this.late = skipped / Math.max(1, Math.min(self.ackInputSeq, 32));
     const ended = self.correction === "death" || self.correction === "observation";
     if (baseline || ended) {
+      this.watchdog = false;
       this.pending = undefined;
       this.previewTick = undefined;
       this.cues.reset();
@@ -565,14 +588,16 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     if (baseline) {
       this.ctx.clientPhase("ready");
       link.control(self.tick, this.gen, { op: "baselineApplied", tick: self.tick });
+      if (link.peer.isGone) return;
       this.dispatch(events);
+      if (ended) this.ctx.clientPhase("ended");
     }
   }
   beginFrame() {
     this.cues.advance(this.ctx.now());
     const before = this.history.state;
     this.ctx.drain();
-    this.clock.sample(this.ctx.now());
+    this.clock.sample(this.ctx.now(), this.link?.reduced);
     const self = this.pending;
     this.pending = undefined;
     if (self) this.sent = Math.max(this.sent, self.ackInputSeq);
@@ -589,6 +614,10 @@ export class PredictionClient<C, S, Cue> implements ClientPrediction<C, S, Cue>,
     }
   }
   frame() {
+    if (this.watchdog && this.link && this.ctx.now() - this.stateAt >= 1500) {
+      this.ctx.drop(this.link.peer, "room state stalled");
+      return;
+    }
     if (this.phase.kind === "assembling" && this.ctx.now() - this.phase.start >= 1000) {
       this.resync(6);
       return;

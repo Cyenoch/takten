@@ -300,8 +300,7 @@ test("closing a prepared room closes only its socket and drain retires the survi
           const ticket = yield* server.rooms.issueJoinTicket({ roomId, playerId: roomId });
           const socket = yield* Effect.acquireRelease(
             Effect.sync(
-              () =>
-                new WebSocket(`${server.wsUrl(roomId)}?ticket=${encodeURIComponent(ticket.token)}`),
+              () => new WebSocket(server.wsUrl(roomId), ["ticket." + ticket.token, "takten.v1"]),
             ),
             (client) => Effect.sync(() => client.close()),
           );

@@ -118,12 +118,19 @@ export const relayTransport = Effect.fn("Net.relayTransport")(function* (
     lossy: false,
     send(peer, bytes) {
       if (socket.state !== "open") return "closed";
-      if ((waitingBytes() ?? 0) > GIVE_UP_ABOVE_BYTES) {
+      const buffered = waitingBytes();
+      if (buffered !== undefined && buffered > GIVE_UP_ABOVE_BYTES) {
         end(CONNECTION_TOO_SLOW);
         return "closed";
       }
-      socket.send(writer.reset().u8(Frame.data).u16(peer).raw(bytes).bytes());
-      return "accepted";
+      if (!bytes.length) return "dropped";
+      try {
+        socket.send(writer.reset().u8(Frame.data).u16(peer).raw(bytes).bytes());
+        return "accepted";
+      } catch {
+        end("relay send failed");
+        return "closed";
+      }
     },
     waitingBytes,
     disconnect(peer, reason) {

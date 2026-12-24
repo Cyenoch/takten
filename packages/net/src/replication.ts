@@ -110,6 +110,8 @@ export type WorldEvent =
   | { readonly type: "leave"; readonly player: number; readonly reason: string }
   /** Client only: `player` is this machine's number from now on. */
   | { readonly type: "start"; readonly player: number }
+  /** A complete predicted view may now accept control or show results. */
+  | { readonly type: "activated"; readonly player: number; readonly control: boolean }
   /** Client only: this machine was admitted as a spectator. */
   | { readonly type: "spectating" }
   | { readonly type: "lost"; readonly reason: string };
@@ -117,6 +119,8 @@ export type WorldEvent =
 type Handler = (values: Values, from: number, identity?: EventIdentity) => void;
 
 export class Peer implements Source {
+  expectedRoom: ExpectedRoom | undefined;
+  writing = false;
   readonly inbound: { bytes: Uint8Array; at: number }[] = [];
   receivedAt = 0;
   inboundBytes = 0;
@@ -263,7 +267,10 @@ export abstract class WorldSession {
         replicas: this.replicas,
         transport: () => this.transport,
         clientPhase: (phase) => {
-          if (this.player !== undefined) this.transport.onClientPhase?.(phase, this.player);
+          if (this.player === undefined) return;
+          if (phase !== "ended") this.transport.onClientPhase?.(phase, this.player);
+          if (phase === "playing" || phase === "ended")
+            this.emit({ type: "activated", player: this.player, control: phase === "playing" });
         },
         now: () => this.clock.now(),
         drain: () => this.drain(),
@@ -399,6 +406,11 @@ export abstract class WorldSession {
     const { lossy, lossless } = MAX_PACKET_BYTES;
     const most = this.transport.lossy && !message.reliable ? lossy : lossless;
     if (w.length > 0 && w.length + 5 + bytes.length > most) this.sendMessages(peer);
+    if (peer.isGone) return;
+    if (w.length && w.length + 5 + bytes.length > most) {
+      if (message.reliable) this.drop(peer, "reliable message capacity exceeded");
+      return;
+    }
     if (w.length === 0) w.u8(WorldMessage.messages);
     w.u8(this.indexOf(message));
     if (!message.reliable) {
@@ -409,14 +421,24 @@ export abstract class WorldSession {
     w.raw(bytes);
   }
 
-  protected sendMessages({ id, outbox }: Peer): void {
+  protected sendMessages(peer: Peer): void {
+    const { id, outbox } = peer;
+    if (peer.isGone || this.transport.isBackpressured?.(id)) return;
     const { reliable, unreliable } = outbox;
-    if (reliable.length > 0) this.transport.send(id, reliable.bytes(), true);
-    if (unreliable.length > 0 && !isCongested(this.transport, id)) {
-      this.transport.send(id, unreliable.bytes(), false);
+    if (reliable.length > 0) {
+      const bytes = reliable.bytes().slice();
+      reliable.reset();
+      const result = this.transport.send(id, bytes, true);
+      if (peer.isGone) return;
+      if (result === "closed" || result === "dropped")
+        return this.drop(peer, "reliable send declined");
     }
-    reliable.reset();
-    unreliable.reset();
+    if (unreliable.length > 0 && !isCongested(this.transport, id)) {
+      const bytes = unreliable.bytes().slice();
+      unreliable.reset();
+      if (this.transport.send(id, bytes, false) === "closed" && !peer.isGone)
+        this.drop(peer, "message connection closed");
+    } else unreliable.reset();
   }
 
   protected readMessages(peer: Peer, r: ByteReader, from: number): void {
@@ -468,7 +490,7 @@ export abstract class WorldSession {
 
   /** Reads a message and drops the peer if it makes no sense. */
   protected handle(peer: Peer, bytes: Uint8Array): void {
-    if (this.predicted && peer.role.phase !== "pending_handshake") {
+    if (peer.writing || (this.predicted && peer.role.phase !== "pending_handshake")) {
       if (peer.inbound.length >= 64 || peer.inboundBytes + bytes.length > 65536) {
         this.drop(peer, "inbound queue exceeds 64 frames or 65536 bytes");
         return;
@@ -616,13 +638,16 @@ export abstract class WorldSession {
   protected readonly isVisibleSpectator: WorldHostOptions["isVisibleSpectator"];
 
   protected sendState(peer: Peer, self: number, now: number): boolean {
-    if (isCongested(this.transport, peer.id)) return false;
+    if (peer.writing || peer.isGone || isCongested(this.transport, peer.id)) return false;
     const { lossy } = this.transport;
     const w = this.writer.reset().u8(WorldMessage.state);
     const step = this.managedStepRate ? (self < 0 ? IDLE_PROBE : this.app.stepIndex) : 0;
     writeTiming(w, peer.link.timing(step, now));
     w.u8(this.rate);
-    const packet = peer.delivery.writeHeader(w);
+    peer.delivery.writeHeader(w);
+    let next = peer.cursor;
+    const removed: number[] = [];
+    const introduced: number[] = [];
     const told: Told[] = [];
     if (self < 0) {
       // Spectator client sends a zero-entity control tail to keep link/RTT and packet ACKs alive.
@@ -635,7 +660,7 @@ export abstract class WorldSession {
             ? SPECTATOR_PLAYER
             : HOST;
       const { isVisible, isVisibleSpectator } = this;
-      peer.cursor = this.replicas.write(w, peer.delivery, told, {
+      next = this.replicas.write(w, peer.delivery, told, removed, introduced, {
         peerPlayer,
         self,
         cursor: peer.cursor,
@@ -652,11 +677,21 @@ export abstract class WorldSession {
               : undefined,
       });
     }
-    peer.delivery.sent(packet, told, now);
-    peer.lastSentAt = now;
-    peer.awaitingSince ??= now;
-    this.transport.send(peer.id, w.bytes(), false);
-    return true;
+    peer.writing = true;
+    try {
+      const result = this.transport.send(peer.id, w.bytes(), false);
+      if (peer.isGone) return false;
+      if (result === "closed") this.drop(peer, "state connection closed");
+      if (result === "closed" || result === "dropped") return false;
+      this.replicas.acceptState(peer.delivery, told, removed, introduced, now);
+      peer.cursor = next;
+      peer.lastSentAt = now;
+      peer.awaitingSince ??= now;
+      return true;
+    } finally {
+      peer.writing = false;
+      if (!peer.isGone && peer.inbound.length) this.drain();
+    }
   }
 }
 
@@ -1192,8 +1227,9 @@ class HostWorld extends WorldSession {
       .u8(playerByte)
       .u64(this.fenceEpoch)
       .text(this.roomIncarnation);
-    peer.lastSentAt = this.clock.now();
     const result = this.transport.send(peer.id, welcome.bytes(), true);
+    if (peer.isGone) return;
+    if (result === "accepted" || result === "queued") peer.lastSentAt = this.clock.now();
     if (result === "dropped" || result === "closed") this.drop(peer, "welcome send declined");
   }
 
@@ -1416,7 +1452,13 @@ class HostWorld extends WorldSession {
   }
 }
 
+interface ExpectedRoom extends RoomFence {
+  readonly role?: "player" | "spectator";
+  readonly seat?: number;
+}
+
 export interface WorldJoinOptions extends WorldOptions {
+  readonly expectedRoom?: ExpectedRoom;
   /** Completes an entity that the host shared, e.g. with a sprite for its `kind`. Its shared components are set. */
   readonly onSpawn?: (eid: EntityId, kind: number) => void;
   /** Whether to join as a spectator. */
@@ -1442,6 +1484,7 @@ class ClientWorld extends WorldSession {
   status: "joining" | "playing" | "spectating" | "lost" = "joining";
   reason: string | undefined;
   private number: number | undefined;
+  private admittedPlayer: number | undefined;
   private host: Peer;
   private unsubscribe = () => {};
   private activeConnToken = 0;
@@ -1469,6 +1512,7 @@ class ClientWorld extends WorldSession {
     this.fence = options.activeRoomFence;
     this.clientId = options.client ?? generateDefaultClientId(options.clock.now());
     this.host = this.newPeer(HOST);
+    this.host.expectedRoom = options.expectedRoom;
     if (this.predicted) {
       checkedInteger("Hello.client.length", this.clientId.length, 0, 255);
       if (options.spectator) throw new Error("[net] predicted clients cannot spectate");
@@ -1500,6 +1544,10 @@ class ClientWorld extends WorldSession {
     return this.fence;
   }
 
+  isActiveTransport(transport: Transport): boolean {
+    return this.transport === transport && !this.host.isGone && this.host.role.phase === "host";
+  }
+
   protected override get simulationViewer(): number | undefined {
     if (this.status === "playing") return this.number;
     if (this.status === "spectating") return SPECTATOR_PLAYER;
@@ -1513,18 +1561,23 @@ class ClientWorld extends WorldSession {
   /** Comes back over a new transport. All shared entities are removed, and arrive again from the host. */
   reconnect(
     transport: Transport,
-    options?: { readonly roomId?: string; readonly resetFence?: boolean },
+    options?: {
+      readonly roomId?: string;
+      readonly resetFence?: boolean;
+      readonly expectedRoom?: ExpectedRoom;
+    },
   ): void {
     if (this.predicted && !this.config.session) throw new Error("[net] prediction binding closed");
     if (this.status !== "lost") {
       throw new Error(`[net] reconnect needs a lost connection, but the session is ${this.status}`);
     }
     this.cancelPending();
-    if (options?.resetFence) this.fence = undefined;
+    if (options?.resetFence) this.resetFence();
     if (options?.roomId !== undefined) this.roomId = options.roomId;
     if (!this.predicted) this.clearReplicas();
     this.transport = transport;
     this.host = this.newPeer(HOST);
+    this.host.expectedRoom = options?.expectedRoom;
     this.status = "joining";
     this.reason = undefined;
     this.connectActive(transport);
@@ -1534,7 +1587,10 @@ class ClientWorld extends WorldSession {
    * Connects a replacement transport for live failover. Existing connection and replicas remain isolated until
    * a valid higher-epoch `welcome` promotes, at which point old transport & replicas are atomically cleared.
    */
-  switchTransport(transport: Transport, options?: { readonly roomId?: string }): void {
+  switchTransport(
+    transport: Transport,
+    options?: { readonly roomId?: string; readonly expectedRoom?: ExpectedRoom },
+  ): void {
     if (!this.config.session || (this.predicted && !this.prediction)) {
       throw new Error("[net] cannot switchTransport on a closed session");
     }
@@ -1542,6 +1598,7 @@ class ClientWorld extends WorldSession {
     this.cancelPending();
     const token = ++this.nextConnToken;
     const pendingHost = this.newPeer(HOST);
+    pendingHost.expectedRoom = options?.expectedRoom;
     const entry: PendingClientConnection = {
       token,
       roomId: targetRoomId,
@@ -1581,6 +1638,8 @@ class ClientWorld extends WorldSession {
 
   /** Clears `activeRoomFence` after an ended room / new join session without closing the instance. */
   resetFence(): void {
+    this.cancelPending();
+    this.admittedPlayer = undefined;
     this.fence = undefined;
   }
 
@@ -1651,6 +1710,20 @@ class ClientWorld extends WorldSession {
       }
       const targetRoomId =
         this.pending && peer === this.pending.host ? this.pending.roomId : this.roomId;
+      const expected = peer.expectedRoom;
+      if (
+        expected &&
+        (expected.roomId !== targetRoomId ||
+          expected.fenceEpoch !== fenceEpoch ||
+          expected.roomIncarnation !== roomIncarnation ||
+          (expected.role !== undefined &&
+            (expected.role === "spectator") !== (player === SPECTATOR_WELCOME)) ||
+          (expected.seat !== undefined && player !== expected.seat))
+      ) {
+        throw new MalformedMessage("welcome does not match room admission");
+      }
+      if (this.admittedPlayer !== undefined && this.admittedPlayer !== player)
+        throw new MalformedMessage("replacement changed role or seat");
       if (this.isStaleFence(targetRoomId, fenceEpoch, roomIncarnation)) {
         throw new MalformedMessage("stale room fence");
       }
@@ -1720,11 +1793,14 @@ class ClientWorld extends WorldSession {
       this.roomId = targetRoomId;
     }
 
+    this.admittedPlayer = player;
+    peer.expectedRoom = undefined;
     peer.role = { phase: "host" };
     peer.fence = nextFence;
     this.reason = undefined;
     if (oldUnsubscribe) oldUnsubscribe();
     if (oldTransport) oldTransport.close("switched room fence");
+    if (peer.isGone) return;
     if (player === SPECTATOR_WELCOME) {
       this.number = undefined;
       this.status = "spectating";
@@ -1733,7 +1809,7 @@ class ClientWorld extends WorldSession {
       this.number = player;
       this.status = "playing";
       this.prediction?.joined(peer);
-      this.emit({ type: "start", player });
+      if (!peer.isGone) this.emit({ type: "start", player });
     }
   }
 
@@ -1772,9 +1848,11 @@ class ClientWorld extends WorldSession {
       op: "ready",
       versionCode: hashString(this.config.fingerprint),
     });
+    const peer = this.host;
     const result = this.transport.send(HOST, bytes, true);
-    if (result === "closed" || result === "dropped") throw new Error("[net] ready send declined");
-    this.host.delivery.accepted([], now);
+    if (peer.isGone) return;
+    if (result === "closed" || result === "dropped") return this.drop(peer, "ready send declined");
+    peer.delivery.accepted([], now);
   }
 
   private sendHello(transport: Transport): void {
@@ -1784,12 +1862,10 @@ class ClientWorld extends WorldSession {
       client: this.clientId,
       spectator: this.options.spectator ?? false,
     });
+    const peer = this.pending?.transport === transport ? this.pending.host : this.host;
     const result = transport.send(HOST, this.writer.bytes(), true);
-    if (result === "closed" || result === "dropped")
-      this.drop(
-        this.pending?.transport === transport ? this.pending.host : this.host,
-        "hello send declined",
-      );
+    if (!peer.isGone && (result === "closed" || result === "dropped"))
+      this.drop(peer, "hello send declined");
   }
 
   private connectActive(transport: Transport): void {

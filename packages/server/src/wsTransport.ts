@@ -15,7 +15,7 @@ export interface WsRateLimitOptions {
 /** Minimal surface of Bun's `ServerWebSocket` needed by `ServerWsTransport`. */
 export interface ServerSocketLike {
   sendBinary(data: Uint8Array | ArrayBuffer): number;
-  getBufferedAmount(): number;
+  getBufferedAmount(): number | undefined;
   close(code?: number, reason?: string): void;
 }
 
@@ -37,6 +37,7 @@ interface ConnectedPeer {
   readonly socket: ServerSocketLike;
   readonly auth: PeerAuth;
   readonly bucket: TokenBucket;
+  queued: boolean;
 }
 
 const DEFAULT_MESSAGES_PER_SECOND = 120;
@@ -95,6 +96,7 @@ export class ServerWsTransport implements ServerRoomTransport {
       peer,
       socket,
       auth,
+      queued: false,
       bucket: {
         tokens: this.burst,
         lastRefillMs: this.now(),
@@ -126,6 +128,10 @@ export class ServerWsTransport implements ServerRoomTransport {
     }
 
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (!bytes.length || bytes.length > 8192) {
+      this.dropPeer(entry, 1009, "invalid room message size");
+      return;
+    }
     this.emit({ type: "message", peer: entry.peer, bytes });
   }
 
@@ -152,18 +158,31 @@ export class ServerWsTransport implements ServerRoomTransport {
     if (this.closed) return "closed";
     const entry = this.peersById.get(peer);
     if (!entry) return "closed";
+    if (!bytes.length || entry.queued) return "dropped";
     try {
       const result = entry.socket.sendBinary(bytes);
-      return result === 0 ? "dropped" : result === -1 ? "queued" : "accepted";
+      if (this.peersById.get(peer) !== entry) return "closed";
+      if (result > 0) return "accepted";
+      if (result !== -1) return "dropped";
+      entry.queued = true;
+      return "queued";
     } catch {
       this.dropPeer(entry, WS_CLOSE_GOING_AWAY, "send failed");
       return "closed";
     }
   }
 
-  waitingBytes(peer: PeerId): number {
-    const entry = this.peersById.get(peer);
-    return entry ? entry.socket.getBufferedAmount() : 0;
+  handleDrain(socket: ServerSocketLike) {
+    const entry = this.peersBySocket.get(socket);
+    if (entry) entry.queued = false;
+  }
+
+  isBackpressured(peer: PeerId) {
+    return this.peersById.get(peer)?.queued === true;
+  }
+
+  waitingBytes(peer: PeerId): number | undefined {
+    return this.peersById.get(peer)?.socket.getBufferedAmount();
   }
 
   disconnect(peer: PeerId, reason: string): void {

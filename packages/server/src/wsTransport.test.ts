@@ -134,3 +134,58 @@ describe("@takten/server ServerWsTransport two-phase broadcastClose & isolation 
     expect(closed.at(-1)?.code).toBe(WS_CLOSE_GOING_AWAY);
   });
 });
+
+test("a queued binary write is submitted once until drain and a reentrant close wins", () => {
+  const transport = new ServerWsTransport("writes");
+  const writes: number[] = [];
+  const socket: ServerSocketLike = {
+    getBufferedAmount: () => undefined,
+    sendBinary(bytes) {
+      writes.push(bytes.byteLength);
+      if (bytes.byteLength === 4) throw new Error("send failed");
+      if (bytes.byteLength === 5) transport.handleClose(socket, 1000, "done");
+      return bytes.byteLength === 1 ? -1 : bytes.byteLength === 2 ? 0 : bytes.byteLength;
+    },
+    close() {},
+  };
+  const attach = () =>
+    transport.attachSocket(socket, { playerId: "one", role: "player", connectionGen: 1 })!;
+  let peer = attach();
+  const write = (size: number) => transport.send(peer, new Uint8Array(size), false);
+  expect(transport.waitingBytes(peer)).toBeUndefined();
+  expect(write(0)).toBe("dropped");
+  expect(write(1)).toBe("queued");
+  expect(write(2)).toBe("dropped");
+  expect(writes).toEqual([1]);
+  transport.handleDrain(socket);
+  expect(write(2)).toBe("dropped");
+  expect(write(3)).toBe("accepted");
+  expect(write(4)).toBe("closed");
+  expect(write(3)).toBe("closed");
+  peer = attach();
+  expect(write(5)).toBe("closed");
+  expect(writes).toEqual([1, 2, 3, 4, 5]);
+});
+
+test("room admission allows the exact message and burst limits and refills at 120/s", () => {
+  let now = 0;
+  const transport = new ServerWsTransport("limits", { now: () => now });
+  const sizes: number[] = [];
+  transport.onEvent((event) => {
+    if (event.type === "message") sizes.push(event.bytes.length);
+  });
+  const socket = { sendBinary: () => 1, getBufferedAmount: () => 0, close() {} };
+  const attach = () =>
+    transport.attachSocket(socket, { playerId: "a", role: "player", connectionGen: 1 })!;
+  const peer = attach();
+  for (let i = 0; i < 60; i++) transport.handleMessage(socket, new Uint8Array(8192));
+  expect(sizes).toHaveLength(60);
+  now += 25;
+  for (let i = 0; i < 4; i++) transport.handleMessage(socket, Uint8Array.of(1));
+  expect(sizes).toHaveLength(63);
+  expect(transport.resolvePeerAuth(peer)).toBeUndefined();
+  const second = attach();
+  transport.handleMessage(socket, new Uint8Array(8193));
+  expect(sizes).toHaveLength(63);
+  expect(transport.resolvePeerAuth(second)).toBeUndefined();
+});

@@ -1,3 +1,4 @@
+import { documents, names } from "@project/documents";
 import { roomManifest } from "@project/rooms";
 import {
   Connection,
@@ -9,10 +10,13 @@ import {
   type JoinRequest,
 } from "@takten/api-client/rooms";
 import { buildApp, startLoop } from "@takten/core";
-import { joinWorld, type RoomFence, type Transport, type WorldClient } from "@takten/net";
+import type { Transport } from "@takten/net";
 import { Platform } from "@takten/platform";
-import { Clock, Effect } from "effect";
+import { enterScene, provideScenes } from "@takten/scene/runtime";
+import { Clock, Deferred, Effect } from "effect";
+import { bindRoom } from "./roomClient";
 import { client, world } from "./online";
+import { relay } from "./state";
 
 /** The selected manifest and session belong to this player's scope. */
 export const login = Effect.fn("Relay.login")(function* (
@@ -30,70 +34,93 @@ export const join = Effect.fn("Relay.join")(function* (
 ) {
   const platform = yield* Platform;
   const app = yield* buildApp(client());
+  provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
+  enterScene(app, relay);
+  app.step();
   yield* Effect.acquireRelease(
     Effect.sync(() => startLoop(app, platform.clock)),
     (stop) => Effect.sync(stop),
   );
-  let session: WorldClient | undefined;
-  let view: ReturnType<typeof world.bindClient> | undefined;
+  let room: ReturnType<typeof bindRoom> | undefined;
   let active: RegionalTicket | undefined;
-  yield* Effect.addFinalizer(() => Effect.sync(() => session?.leaveRoom()));
+  const departed = yield* Deferred.make<void>();
+  yield* Effect.addFinalizer(() => Effect.sync(() => room?.session.leaveRoom()));
   const operation = yield* roomRecovery(
     () =>
       Effect.gen(function* () {
         const request: JoinRequest = active
           ? { kind: "resume", roomId: active.roomId, roomIncarnation: active.roomIncarnation }
           : { kind: "match", requestId, build: world.fingerprint };
-        const fence: RoomFence | undefined = active;
-        const candidate = yield* directory.open(request, fence);
+        const candidate = yield* directory.open(request, active);
         const { transport, ticket } = candidate;
-        yield* Effect.callback<void, Connection>((resume) => {
-          let stage: "hello" | "baseline" = "hello";
-          const socket: Transport = {
-            ...transport,
-            onClientPhase(phase, seat) {
-              transport.onClientPhase?.(phase, seat);
-              if (phase === "loading") {
-                stage = "baseline";
-                active = ticket;
-              }
-              if (phase === "playing") {
-                off();
-                resume(Effect.void);
-              }
-            },
-          };
-          const off = transport.onEvent((event) => {
-            if (event.type === "close" || event.type === "disconnect") {
-              off();
-              resume(Effect.fail(new Connection({ stage })));
+        const admission = { roomId: ticket.roomId, expectedRoom: ticket };
+        const activated = yield* Deferred.make<void, Connection>();
+        let stage: "hello" | "baseline" = "hello";
+        const socket: Transport = {
+          ...transport,
+          onClientPhase(phase, seat) {
+            transport.onClientPhase?.(phase, seat);
+            if (phase === "loading") {
+              stage = "baseline";
+              if (active) active = ticket;
             }
-          });
-          if (!session) {
-            session = joinWorld(app, {
-              clock: platform.clock,
-              transport: socket,
-              roomId: ticket.roomId,
-              activeRoomFence: ticket,
-            });
-            view = world.bindClient(session);
-          } else if (session.status === "lost")
-            session.reconnect(socket, { roomId: ticket.roomId, resetFence: !active });
-          else session.switchTransport(socket, { roomId: ticket.roomId });
-          return Effect.sync(off);
+          },
+        };
+        const off = transport.onEvent((event) => {
+          if (event.type === "close" || event.type === "disconnect")
+            Deferred.doneUnsafe(activated, Effect.fail(new Connection({ stage })));
         });
+        if (!room) {
+          room = bindRoom(app, { clock: platform.clock, transport: socket, ...admission });
+          room.session.onClose(() => Deferred.doneUnsafe(departed, Effect.void));
+        } else if (room.session.status === "lost")
+          room.session.reconnect(socket, { ...admission, resetFence: !active });
+        else room.session.switchTransport(socket, admission);
+        const unsubscribe = room.session.onEvent((event) => {
+          if (event.type === "activated" && room?.session.isActiveTransport(socket)) {
+            active = ticket;
+            Deferred.doneUnsafe(activated, Effect.void);
+          }
+        });
+        yield* Deferred.await(activated).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              off();
+              unsubscribe();
+            }),
+          ),
+        );
         return candidate;
       }),
     () => Effect.map(Clock.currentTimeMillis, (now) => now + 30000),
   );
   const recover = operation.pipe(Effect.provideService(Platform, platform));
   const { ticket } = yield* recover;
-  return {
-    app,
-    session: session!,
-    view: view!,
-    ticket,
-    recover,
-    result: () => directory.result(ticket.matchId),
-  };
+  const { session, view } = room!;
+  const interrupted = Effect.gen(function* () {
+    const signal = yield* Deferred.make<void>();
+    const wake = () => Deferred.doneUnsafe(signal, Effect.void);
+    const off = session.onEvent((event) => {
+      if (event.type === "lost") wake();
+    });
+    const online = platform.onOnline(wake);
+    const show = platform.lifecycle.onShow(wake);
+    if (session.status === "lost") wake();
+    yield* Deferred.await(signal).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          off();
+          online();
+          show();
+        }),
+      ),
+    );
+  });
+  const worker = yield* Effect.forkScoped(
+    Effect.forever(interrupted.pipe(Effect.andThen(recover))).pipe(
+      Effect.raceFirst(Deferred.await(departed)),
+      Effect.onError(() => Effect.sync(() => session.leaveRoom("recovery ended"))),
+    ),
+  );
+  return { app, session, view, ticket, worker, result: () => directory.result(ticket.matchId) };
 });

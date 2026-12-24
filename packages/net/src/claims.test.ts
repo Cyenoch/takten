@@ -123,12 +123,13 @@ function chaoticWire(inner: Transport, seed: number) {
           bytes: copy,
           reliable,
         });
-        return;
+        return "accepted";
       }
-      inner.send(peer, copy, reliable);
+      const result = inner.send(peer, copy, reliable);
       if (isGameMessages && rng() < 0.35) {
         inner.send(peer, copy.slice(), reliable);
       }
+      return result;
     },
     waitingBytes: (peer) => inner.waitingBytes(peer),
     disconnect(peer, reason) {
@@ -259,9 +260,9 @@ function createClaimMatchHarness(options: ClaimMatchHarnessOptions) {
             send(peer, bytes, reliable) {
               if (bytes[0] === 4) {
                 queue.push({ due: frame + extraFrames, peer, bytes: bytes.slice(), reliable });
-                return;
+                return "accepted";
               }
-              wire.transport.send(peer, bytes, reliable);
+              return wire.transport.send(peer, bytes, reliable);
             },
             waitingBytes: (peer) => wire.transport.waitingBytes(peer),
             disconnect: (peer, reason) => wire.transport.disconnect(peer, reason),

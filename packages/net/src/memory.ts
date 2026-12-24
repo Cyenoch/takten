@@ -107,11 +107,12 @@ export class InMemoryTransport implements Transport {
     this.peers.set(peer, end);
   }
 
-  send(peer: PeerId, bytes: Uint8Array, reliable: boolean): void {
+  send(peer: PeerId, bytes: Uint8Array, reliable: boolean): "accepted" | "closed" {
     const to = this.peers.get(peer);
-    if (!to) return;
+    if (!to || this.closed || to.closed) return "closed";
     const message: TransportEvent = { type: "message", peer: this.id, bytes: bytes.slice() };
     this.network.post(this, to, message, reliable || !this.lossy);
+    return "accepted";
   }
 
   waitingBytes(_peer: PeerId): number {
@@ -139,6 +140,7 @@ export class InMemoryTransport implements Transport {
 
   deliver(event: TransportEvent): void {
     if (this.closed) return;
+    if (event.type === "connect" && !this.peers.has(event.peer)) return;
     if (event.type === "disconnect") {
       this.peers.delete(event.peer);
       // A client without its host has nobody left to talk to.

@@ -6,13 +6,14 @@ import { createTestGame } from "@takten/build/testing";
 import { roomPath } from "@takten/api-client/rooms";
 import { Platform, type PlatformApi } from "@takten/platform";
 import { createSocket, Headless, headlessPlatform } from "@takten/platform/headless";
-import { Effect } from "effect";
+import { Deferred, Effect } from "effect";
 
-test("a cold relay process retries a new room after losing Welcome, restores a seat and persists both outcomes across restart", async () => {
+test("a cold relay retries before Welcome, while waiting and during the first baseline, then resumes and persists both outcomes", async () => {
   const project = await createTestGame(import.meta.dir, { record: false });
   await project.close();
   const { roomManifest } = await import("@project/rooms");
   const multiplayer = await import("../multiplayer");
+  const { command } = await import("../prediction");
   const region = roomManifest.regions[0]!;
   const dir = await mkdtemp(join(tmpdir(), "relay-duel-"));
   const origin = "https://play.example.org";
@@ -70,13 +71,20 @@ test("a cold relay process retries a new room after losing Welcome, restores a s
     await Effect.runPromise(
       Effect.gen(function* () {
         const host = yield* Headless;
-        const connect = Effect.fnUntraced(function* (loseFirstWelcome = false) {
+        const waitingAgain = yield* Deferred.make<void>();
+        const connect = Effect.fnUntraced(function* (interrupt = false) {
+          let loseFirstWelcome = interrupt;
+          const admissions: string[] = [];
+          let welcomes = 0;
+          let lostBaseline = false;
           let socket: WebSocket;
           const previousId = region.region + ":previous";
           const previousUrl = env.ROOM_ORIGIN + roomPath(roomManifest.wsPrefix, previousId);
           const testHost: PlatformApi = {
             ...host,
             httpSend: (request) => {
+              if (request.url.endsWith("/matches")) admissions.push("match");
+              if (request.url.endsWith("/resume")) admissions.push("resume");
               if (loseFirstWelcome && request.url.endsWith("/matches")) {
                 loseFirstWelcome = false;
                 return Effect.succeed({
@@ -122,7 +130,22 @@ test("a cold relay process retries a new room after losing Welcome, restores a s
                     socket = ws;
                     ws.binaryType = "arraybuffer";
                     ws.onopen = () => sink.opened(ws.protocol);
-                    ws.onmessage = ({ data }) => sink.message(data);
+                    ws.onmessage = ({ data }) => {
+                      const type = new Uint8Array(data)[0];
+                      if (interrupt && type === 2) {
+                        welcomes++;
+                        sink.message(data);
+                        if (welcomes === 1) ws.close();
+                        if (welcomes === 2) Deferred.doneUnsafe(waitingAgain, Effect.void);
+                        return;
+                      }
+                      if (interrupt && type === 6 && !lostBaseline) {
+                        lostBaseline = true;
+                        ws.close();
+                        return;
+                      }
+                      sink.message(data);
+                    };
                     ws.onerror = () => sink.failed("");
                     ws.onclose = ({ code, reason }) => sink.closed(code, reason);
                     return {
@@ -140,37 +163,57 @@ test("a cold relay process retries a new room after losing Welcome, restores a s
             .pipe(Effect.provideService(Platform, testHost));
           return {
             directory,
+            admissions,
             socket: () => socket,
-            join: multiplayer
-              .join(directory, "duel")
-              .pipe(Effect.provideService(Platform, testHost)),
+            join: multiplayer.join(directory, "duel").pipe(
+              Effect.provideService(Platform, testHost),
+              Effect.tap(({ app, view }) =>
+                Effect.sync(() => {
+                  expect(view.firstTick).toBeDefined();
+                  // Keep playing while the other participant retries admission.
+                  const idle = command.substitute();
+                  app.registerStepHook("duel.input", () => {
+                    if (view.firstTick !== undefined) view.submit(idle);
+                  });
+                }),
+              ),
+            ),
           };
         });
         const first = yield* connect(true);
         const second = yield* connect();
-        yield* Effect.forkScoped(
-          Effect.forever(Effect.sleep(8).pipe(Effect.map(() => host.clock.advance(8)))),
+        const [a, b] = yield* Effect.all(
+          [first.join, Deferred.await(waitingAgain).pipe(Effect.andThen(second.join))],
+          { concurrency: "unbounded" },
         );
-        const [a, b] = yield* Effect.all([first.join, second.join], { concurrency: "unbounded" });
+        expect(first.admissions).toEqual(["match", "match", "match", "match"]);
         expect(a.ticket.matchId).toBe(b.ticket.matchId);
         expect(a.session.activeRoomFence).toMatchObject({
           roomId: b.ticket.roomId,
           roomIncarnation: b.ticket.roomIncarnation,
           fenceEpoch: b.ticket.fenceEpoch,
         });
-        expect(a.view.firstTick).toBeDefined();
-        expect(b.view.firstTick).toBeDefined();
         expect(first.socket().protocol).toBe("takten.v1");
         const seat = a.session.player;
-        const previous = a.view.checkpoint()!.controlGen;
+        const checkpoint = a.view.checkpoint()!;
+        const previous = checkpoint.controlGen;
+        const move = { ...command.substitute(), moveX: 127 };
+        expect(a.view.submit(move).controlGen).toBe(previous);
         first.socket().close();
         yield* Effect.promise(async () => {
-          await expect.poll(() => a.session.status).toBe("lost");
+          await expect
+            .poll(
+              () => a.view.firstTick !== undefined && a.view.checkpoint()!.controlGen > previous,
+            )
+            .toBe(true);
         });
-        yield* a.recover;
+        expect(first.admissions.at(-1)).toBe("resume");
+        expect(a.view.checkpoint()!.actorId).toBe(checkpoint.actorId);
+        expect(a.view.state()!.stock).toEqual(checkpoint.state.stock);
         expect(a.view.firstTick).toBeDefined();
         expect(a.view.checkpoint()!.controlGen).toBeGreaterThan(previous);
         expect(a.session.player).toBe(seat);
+        expect(a.view.submit(move).controlGen).toBe(a.view.checkpoint()!.controlGen);
         server.processHandle.kill("SIGTERM");
         yield* Effect.promise(async () => {
           await expect.poll(async () => (await fetch(url + "/readyz")).status).toBe(503);
@@ -190,7 +233,15 @@ test("a cold relay process retries a new room after losing Welcome, restores a s
         expect((yield* Effect.flip(other.directory.result(a.ticket.matchId)))._tag).toBe("Closed");
         restarted.processHandle.kill("SIGINT");
         expect(yield* Effect.promise(() => restarted.processHandle.exited)).toBe(0);
-      }).pipe(Effect.scoped, Effect.provide(headlessPlatform())),
+      }).pipe(
+        Effect.raceFirst(
+          Effect.flatMap(Headless, (host) =>
+            Effect.forever(Effect.sleep(8).pipe(Effect.map(() => host.clock.advance(8)))),
+          ),
+        ),
+        Effect.scoped,
+        Effect.provide(headlessPlatform()),
+      ),
     );
   } finally {
     if (child?.processHandle.exitCode === null) child.processHandle.kill("SIGKILL");
