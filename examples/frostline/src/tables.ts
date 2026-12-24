@@ -108,6 +108,11 @@ const attachments = defineTable("attachments", {
       ? part.socket
       : part.socket + "-" + part.level;
     if (part.id !== expected) ctx.error("socket", part.id + " does not fit " + part.socket);
+    if (part.socket.startsWith("optic-")) {
+      if (part.minZoom > part.maxZoom) ctx.error("minZoom", "Zoom exceeds maxZoom");
+      const tier = part.socket === "optic-1x" ? 1 : part.socket === "optic-2x" ? 2 : 3;
+      if (part.level !== tier) ctx.error("level", part.id + " requires level " + tier);
+    }
   },
 });
 const backpacks = defineTable("backpacks", {

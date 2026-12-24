@@ -84,12 +84,21 @@ After 1.4, build location content in parallel with sections 3, 5 and 9. One scen
 
 After 1.3–1.4, use the same transactions for bots and humans. Integrate with 4.4–4.5 for world sources.
 
-- [ ] 5.1 [6.3 Astra high/xhigh] Implement bounded equipment and stack ownership, transfer validation, split, merge, drop, downgrade and exchange. Exercise all five capacities and every stack limit. Verify conservation under simultaneous claims, duplicates, full grids and failed swaps.
-- [ ] 5.2 [6.3 Astra medium] Implement the two gun slots, holster, ten weapon profiles, four reserve pools, partial reloads and cycling. Fire every weapon to empty, swap a third gun and confirm loaded and reserved rounds before and after interruption.
-- [ ] 5.3 [6.3 Astra high/xhigh] Apply attachment eligibility, automatic upgrades, incoming ties, transfer and overflow rules. Measure capacity, reload, recoil, spread, magnification, transition, strafe and bolt cadence across all supported tiers.
-- [ ] 5.4 [6.3 Astra medium] Implement Evo progression, helmets, shield swapping and five recovery actions. Verify thresholds, partial pools, timing, cancellation and absence of credit for ineligible damage.
-- [ ] 5.5 [6.3 Astra medium] Implement Frag, Cryo-Arc and Thermite using committed sweeps and common preview. Exercise a doorway, moving host, separated floors, simultaneous effects, owner loss, pre-release cancellation and replay.
+- [x] 5.1 [6.3 Astra high/xhigh] Implement bounded equipment and stack ownership, transfer validation, split, merge, drop, downgrade and exchange. Exercise all five capacities and every stack limit. Verify conservation under simultaneous claims, duplicates, full grids and failed swaps.
+- [x] 5.2 [6.3 Astra medium] Implement the two gun slots, holster, ten weapon profiles, four reserve pools, partial reloads and cycling. Fire every weapon to empty, swap a third gun and confirm loaded and reserved rounds before and after interruption.
+- [x] 5.3 [6.3 Astra high/xhigh] Apply attachment eligibility, automatic upgrades, incoming ties, transfer and overflow rules. Measure capacity, reload, recoil, spread, magnification, transition, strafe and bolt cadence across all supported tiers.
+- [x] 5.4 [6.3 Astra medium] Implement Evo progression, helmets, shield swapping and five recovery actions. Verify thresholds, partial pools, timing, cancellation and absence of credit for ineligible damage.
+- [x] 5.5 [6.3 Astra medium] Implement Frag, Cryo-Arc and Thermite using committed sweeps and common preview. Exercise a doorway, moving host, separated floors, simultaneous effects, owner loss, pre-release cancellation and replay.
 - [ ] 5.6 [4 Neon] Deliver the grid, nearby and container views, quick swap, attachment comparison and quick-heal key and wheel. Check pointer, keyboard, gamepad and touch focus, stale rejection, item counts and safe-area bounds.
+
+### Verification for 5.1–5.5
+
+- `examples/frostline/src/royale/inventory.test.ts` used the generated Tables service and Arena inventories. The same actor won a contested pickup after restore and reversed delivery. All five grid sizes retained stack remainders. An ordinary downgrade refused overflow. Explicit drops recovered the excess in grid order. A full death box retained both guns, both shields and all 16 stacks.
+- All ten guns fired to empty, then loaded only three available matching rounds. Holstering and replacement cancelled tactical reloads. The fitting tests exercised all 250 gun/part pairs, Summit capacities of 5/6/7/8, stock transitions of 12/11/10/9 steps, incoming optic ties and magazine overflow. Invalid optic tiers and inverted zoom bounds failed CSV validation.
+- The shield crossed 150, 400 and 750 credited points with 17 charge intact. A 20-point base hit dealt 40/36/32/28 head damage. All five recovery items were checked before and at completion, after cancellation and after knockdown.
+- `examples/frostline/src/royale/ordnance.test.ts` ran committed Rapier queries. A closed doorway blocked Frag and its blast. Replay from step 30 followed the preview and reproduced the state hash. Cryo-Arc followed a translated, rotated body until its step-90 blast and detached on a life change. Two Thermite patches on one floor each produced eight pulses over 240 steps after owner loss, with zero damage upstairs.
+- Rapier allowed pickups resting on a floor and behind another operator while blocking a solid wall. A looter took a full box's backpack and then its sixteenth stack. Dropping or exchanging a secondary weapon preserved the primary reload deadline. Cryo-Arc spared the thrower's teammate after the owner entity was destroyed.
+- These checks exercise the shared simulation modules in isolation. Match entry wiring, authored loot placement and player-facing controls belong to sections 3, 4 and 5.6.
 
 ## 6. Deployment and movement
 

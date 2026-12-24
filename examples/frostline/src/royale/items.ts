@@ -11,6 +11,8 @@ import {
 } from "@project/tables";
 import { defineComponent, eid, enumField, f32, f64, fixedArray, u8, u16, u32 } from "@takten/ecs";
 
+import { entrants } from "./match";
+
 // Keep the Arena symbol order independent of authoring row order. Zero is the empty slot.
 const fitting = enumField(["none", ...[...attachments.ids].sort()]);
 const stackIds = [...ammo.ids, ...healing.ids, ...ordnance.ids, ...attachments.ids].sort();
@@ -66,6 +68,7 @@ export const Weapon = defineComponent("RoyaleWeapon", {
   recoilX: f32(),
   recoilY: f32(),
   magazine: fitting,
+  // SMG lasers and barrel stabilizers occupy the same mount.
   barrel: fitting,
   stock: fitting,
   bolt: fitting,
@@ -78,21 +81,26 @@ export const Shield = defineComponent("RoyaleShield", {
 });
 
 /** Owner identity survives elimination, as does the stuck offset until the host life ends. */
-export const Ordnance = defineComponent("RoyaleOrdnance", {
-  item: enumField(["none", ...[...ordnance.ids].sort()]),
-  actor: u32(),
-  life: u32(),
-  sequence: u32(),
-  phase: enumField(["flying", "stuck", "burning"]),
-  vx: f64(),
-  vy: f64(),
-  vz: f64(),
-  host: eid(),
-  hostLife: u32(),
-  offsetX: f64(),
-  offsetY: f64(),
-  offsetZ: f64(),
-  floor: u16(),
-  expiresAt: u32(),
-  nextPulse: u32(),
-});
+export const Ordnance = defineComponent(
+  "RoyaleOrdnance",
+  {
+    item: enumField(["none", ...[...ordnance.ids].sort()]),
+    actor: u32(),
+    squad: eid(),
+    life: u32(),
+    sequence: u32(),
+    phase: enumField(["flying", "stuck", "burning"]),
+    vx: f64(),
+    vy: f64(),
+    vz: f64(),
+    host: eid(),
+    hostLife: u32(),
+    offsetX: f64(),
+    offsetY: f64(),
+    offsetZ: f64(),
+    floor: u16(),
+    expiresAt: u32(),
+    nextPulse: u32(),
+  },
+  { storage: "sparse", capacity: entrants * gridSlots },
+);
