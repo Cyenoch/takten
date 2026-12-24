@@ -44,8 +44,8 @@ export const MAX_QUERY_SCRATCH_CAPACITY = 65536;
 const MAX_CACHED_ROTATIONS = 16;
 const MAX_CACHED_SHAPES = 32;
 
-// One deck, snap and support query per step in a sixteen-step correction.
-const STATIC_PROBES = 3 * 16;
+// Deck, snap, support and overhead clearance in a sixteen-step correction.
+const STATIC_PROBES = 4 * 16;
 const PROBE_HANDLES = 16;
 
 /** Keep only the broad-phase list. Every replay still performs the actual shape casts. */
@@ -557,6 +557,7 @@ export class CharacterScratch {
   readonly delta = { x: 0, y: 0, z: 0 };
   readonly relative = { x: 0, y: 0, z: 0 };
   readonly scratchHit = createHitBuffer3D();
+  readonly cap = { shape: "sphere" as const, radius: 0 };
   readonly scratchShape = { shape: "capsule" as const, radius: 0, halfHeight: 0 };
   readonly scratchPose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
   readonly scratchDir = { x: 0, y: 0, z: 0 };

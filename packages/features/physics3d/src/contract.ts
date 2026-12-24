@@ -8,6 +8,7 @@ import {
 import type { Pose3D, Vec3 } from "@takten/math";
 import type { CharacterController3D, Collider3D, Joint3D } from "./components";
 import type { PhysicsQueries3D, QueryPose3D, CharacterMotion3D } from "./queries";
+import type { MotorIntent3D } from "./motor";
 import type { GeometryShape3D } from "./geometry";
 
 export interface PhysicsPair3D {
@@ -93,6 +94,23 @@ export interface MotorState3D {
   readonly velocity: Readonly<Vec3>;
   readonly phase: "placement" | "supported" | "rising" | "falling";
   readonly grounded: boolean;
+  readonly source: "motor" | "velocity";
+  readonly jumpHeld: boolean;
+  readonly buffered: number;
+  readonly grace: number;
+  readonly releaseCut: boolean;
+  readonly takeoff: boolean;
+  readonly landed: boolean;
+  /** Selected segment half-height, excluding the hemispheres. */
+  readonly halfHeight: number;
+  /** Travel excludes the change in center caused by resizing. */
+  readonly achieved: Readonly<Vec3>;
+  readonly achievedVelocity: Readonly<Vec3>;
+  readonly support: EntityId;
+  readonly supportNormal: Readonly<Vec3>;
+  /** First blocking collider in travel order, or NULL_ENTITY. */
+  readonly firstContact: EntityId;
+  readonly normals: readonly Readonly<Vec3>[];
 }
 
 /** Settings used at a completed physics boundary, independent of pending edits. */
@@ -103,6 +121,11 @@ export interface MotorProfile3D {
   readonly braking: number;
   readonly gravity: number;
   readonly generation: number;
+  readonly jumpSpeed: number;
+  readonly releaseSpeed: number;
+  readonly bufferSteps: number;
+  readonly graceSteps: number;
+  readonly verticalLaunch: boolean;
 }
 
 export interface StaticMotor3D {
@@ -113,6 +136,7 @@ export interface StaticMotor3D {
   /** Read the latest committed state, including a possibly grounded placement. */
   checkpoint(): MotorState3D;
   /** Advance from the supplied checkpoint by one fixed step in seconds. */
+  advance(state: MotorState3D, intent: MotorIntent3D, dt: number): MotorState3D;
   advance(
     state: MotorState3D,
     desiredX: number,
@@ -153,7 +177,7 @@ export interface CharacterMotors3D {
     entity: EntityId,
     supported: boolean,
     dt: number,
-  ): { velocity: Vec3; jump: boolean; staticEligible: boolean } | undefined;
+  ): { velocity: Vec3; jump: boolean; halfHeight: number; staticEligible: boolean } | undefined;
   /** Publish each controller after the backend commits its transforms and contact state. */
   commit(entity: EntityId, motion: CharacterMotion3D, placed: boolean, dt: number): void;
 }

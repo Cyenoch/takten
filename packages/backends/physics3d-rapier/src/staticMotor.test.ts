@@ -15,6 +15,7 @@ import {
   driveMotor3D,
   physics3dPlugin,
   type MotorState3D,
+  type MotorIntent3D,
   type QueryPose3D,
 } from "@takten/physics3d";
 import { headlessPlatform } from "@takten/platform/headless";
@@ -168,7 +169,7 @@ test("reject incompatible dependencies, stale placements and non-representable i
       expect(() => physics.staticMotor(player)).toThrow(/frozen/);
       world.set(player, CharacterMotor3D, { frozen: false, graceSteps: 1 });
       app.step();
-      expect(() => physics.staticMotor(player)).toThrow(/graceSteps/);
+      expect(physics.staticMotor(player).geometryRevision).not.toBe(edited.geometryRevision);
       world.restore(saved);
       physics.displace(player, { ...origin, z: 1 });
       expect(() => physics.staticMotor(player)).toThrow(/displacement/);
@@ -370,12 +371,34 @@ test("a rising checkpoint clears upward speed against the same ceiling as the mo
 
 function authoritative(app: App, id: EntityId) {
   const { x, y, z } = app.world.get(id, Transform3D);
-  const { vx, vy, vz, phase } = app.world.get(id, CharacterMotor3D);
+  const { vx, vy, vz, phase, source, jumpHeld, buffered, grace, cut, takeoff, landed } =
+    app.world.get(id, CharacterMotor3D);
+  const { grounded, achieved, support, supportNormal, firstContact, normals, halfHeight } = app
+    .get(Physics3D)
+    .character(id)!;
   return {
     center: { x, y, z },
     velocity: { x: vx, y: vy, z: vz },
     phase,
-    grounded: app.get(Physics3D).character(id)!.grounded,
+    grounded,
+    achieved,
+    support,
+    supportNormal,
+    firstContact,
+    normals,
+    halfHeight,
+    source,
+    jumpHeld,
+    buffered,
+    grace,
+    releaseCut: cut,
+    takeoff,
+    landed,
+    achievedVelocity: {
+      x: achieved.x / app.stepDt,
+      y: achieved.y / app.stepDt,
+      z: achieved.z / app.stepDt,
+    },
   };
 }
 
@@ -449,39 +472,60 @@ test("10,000 seeded moves and 1–16 step corrections match an independent motor
     platform,
   ));
 
-test("a warmed twelve-step wall slide reuses prediction scratch", () =>
-  runTest(
-    Effect.gen(function* () {
-      const app = yield* buildApp(builder());
-      const { player } = course(app);
-      app.step();
-      const motor = app.get(Physics3D).staticMotor(player);
-      const placed = motor.checkpoint();
-      const dt = app.stepDt;
-      function replay() {
-        let state = placed;
-        for (let i = 0; i < 12; i++) state = motor.advance(state, 14, 3, 0, dt);
-        return state;
-      }
-      for (let i = 0; i < 300; i++) replay();
-      const expected = replay();
-      const live = Native.liveResources;
-      const count = 64;
-      Bun.gc(true);
-      const before = heapStats().objectTypeCounts;
-      let result = placed;
-      for (let i = 0; i < count; i++) result = replay();
-      const after = heapStats().objectTypeCounts;
-      expect(result).toEqual(expected);
-      expect(Native.liveResources).toBe(live);
-      // Allow fixed heapStats overhead, but no per-replay closures, arrays or lexical environments.
-      for (const type of ["Function", "Array", "JSLexicalEnvironment"])
-        expect((after[type] ?? 0) - (before[type] ?? 0)).toBeLessThan(count);
-      // Three immutable checkpoint objects and up to two Rapier hit wrappers per step.
-      expect((after.Object ?? 0) - (before.Object ?? 0)).toBeLessThan(5 * 12 * count + 256);
-    }),
-    platform,
-  ));
+for (const jump of [false, true]) {
+  test(`a warmed twelve-step wall slide reuses prediction scratch (jump=${jump})`, () =>
+    runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(builder());
+        const { player } = course(app);
+        if (jump)
+          app.world.set(player, CharacterMotor3D, {
+            jumpSpeed: 6,
+            releaseSpeed: 2,
+            bufferSteps: 4,
+            graceSteps: 2,
+          });
+        app.step();
+        const motor = app.get(Physics3D).staticMotor(player);
+        const placed = motor.checkpoint();
+        const dt = app.stepDt;
+        const commands = Array.from({ length: 12 }, (_, i) => ({
+          x: 14,
+          z: 3,
+          acceleration: 0,
+          jump: jump && i < 5,
+        }));
+        function replay() {
+          let state = placed;
+          for (let i = 0; i < 12; i++) state = motor.advance(state, commands[i]!, dt);
+          return state;
+        }
+        for (let i = 0; i < 300; i++) replay();
+        const generation = app.world.getField(player, CharacterMotor3D, "generation");
+        for (const command of commands) {
+          driveMotor3D(app.world, player, generation, command);
+          app.step();
+        }
+        const expected = motor.checkpoint();
+        expect(expected.phase).toBe(jump ? "rising" : "supported");
+        const live = Native.liveResources;
+        const count = 64;
+        Bun.gc(true);
+        const before = heapStats().objectTypeCounts;
+        let result = placed;
+        for (let i = 0; i < count; i++) result = replay();
+        const after = heapStats().objectTypeCounts;
+        expect(result).toEqual(expected);
+        expect(Native.liveResources).toBe(live);
+        // Allow fixed heapStats overhead, but no per-replay closures, arrays or lexical environments.
+        for (const type of ["Function", "Array", "JSLexicalEnvironment"])
+          expect((after[type] ?? 0) - (before[type] ?? 0)).toBeLessThan(count);
+        // Keep the original five-object budget per step, including Rapier hit wrappers.
+        expect((after.Object ?? 0) - (before.Object ?? 0)).toBeLessThan(5 * 12 * count + 256);
+      }),
+      platform,
+    ));
+}
 
 test("a single prepared capsule alternates between opposite sides, including the step after a dash", () =>
   runTest(
@@ -671,3 +715,419 @@ test("a moving dependency fails at the committed mask and independent App scopes
   );
   expect(Native.liveResources).toBe(initial);
 });
+
+test("a buffered press survives pause and restore, launches once and releases under a ceiling", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const physics = app.get(Physics3D);
+      const { player } = course(app);
+      world.setField(player, Transform3D, "y", 0.86);
+      world.set(player, CharacterMotor3D, {
+        jumpSpeed: 6,
+        releaseSpeed: 2,
+        graceSteps: 2,
+        bufferSteps: 4,
+      });
+      world.setField(player, CharacterController3D, "snap", 0);
+      const ceiling = body(app, { ...origin, y: 2.34 }, { hx: 4, hz: 4 });
+      app.step();
+      const generation = world.getField(player, CharacterMotor3D, "generation");
+      const binding = physics.staticMotor(player);
+      const start = binding.checkpoint();
+      const press = { x: -3, z: 0, jump: true, acceleration: 0 };
+      driveMotor3D(world, player, generation, press);
+      expect(binding.checkpoint()).toEqual(start);
+      app.step();
+      const pending = binding.advance(start, press, stepDt);
+      expect(pending).toEqual(binding.checkpoint());
+      expect(pending).toMatchObject({ jumpHeld: true, buffered: 4, takeoff: false });
+      const saved = world.snapshot();
+      app.setSystemEnabled("physics", "physics3d.step", false);
+      app.stepN(3);
+      expect(binding.checkpoint()).toEqual(pending);
+      app.setSystemEnabled("physics", "physics3d.step", true);
+      function run() {
+        const motor = physics.staticMotor(player);
+        let state = pending;
+        const results: MotorState3D[] = [];
+        for (let i = 0; i < 24; i++) {
+          const intent = { ...press, jump: i < 3 };
+          state = motor.advance(state, intent, stepDt);
+          driveMotor3D(world, player, generation, intent);
+          app.step();
+          expect(state).toEqual(motor.checkpoint());
+          results.push(state);
+        }
+        expect(results.filter((s) => s.takeoff)).toHaveLength(1);
+        expect(results.filter((s) => s.landed)).toHaveLength(2);
+        expect(results[2]).toMatchObject({ takeoff: true, velocity: { x: -3, y: 6 } });
+        expect(results[3]!.velocity.y).toBe(2);
+        expect(results[4]!.velocity.y).toBeCloseTo(1.7);
+        expect(results.find((s) => s.firstContact === ceiling)).toMatchObject({
+          velocity: { y: 0 },
+        });
+        return results;
+      }
+      const expected = run();
+      world.restore(saved);
+      expect(() => binding.advance(pending, press, stepDt)).toThrow(/stale/);
+      expect(run()).toEqual(expected);
+      world.restore(saved);
+      const old = physics.staticMotor(player);
+      physics.teleport(player, { ...origin, y: 3 }, "clear");
+      expect(() => old.advance(pending, press, stepDt)).toThrow(/stale/);
+      app.step();
+      expect(physics.staticMotor(player).checkpoint()).toMatchObject({
+        buffered: 0,
+        grace: 0,
+        jumpHeld: false,
+      });
+    }),
+    platform,
+  ));
+
+test("a reduced capsule stays foot anchored under a beam and expands on the first clear command after restore", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const { player } = course(app);
+      const physics = app.get(Physics3D);
+      body(app, { x: 0, y: 1.4, z: 2 }, { hx: 3, hy: 0.1, hz: 1 });
+      app.step();
+      const generation = world.getField(player, CharacterMotor3D, "generation");
+      const binding = physics.staticMotor(player);
+      const start = binding.checkpoint();
+      expect(() => binding.advance(start, { x: 0, z: 0, halfHeight: 0.6 }, stepDt)).toThrow(
+        /halfHeight/,
+      );
+      function move(intent: MotorIntent3D) {
+        const motor = physics.staticMotor(player);
+        const predicted = motor.advance(motor.checkpoint(), intent, stepDt);
+        driveMotor3D(world, player, generation, intent);
+        app.step();
+        expect(motor.checkpoint()).toEqual(predicted);
+        return predicted;
+      }
+      const short = move({ x: 0, z: 0, halfHeight: 0.1 });
+      expect(short.halfHeight).toBe(Math.fround(0.1));
+      expect(short.center.y - short.halfHeight).toBeCloseTo(start.center.y - start.halfHeight, 6);
+      expect(short.achievedVelocity.y).toBeCloseTo(0, 4);
+      const below = move({ x: 12, z: 120, halfHeight: 0.1, acceleration: 0 });
+      expect(below.firstContact).not.toBe(0);
+      expect(below.center.z).toBeCloseTo(2, 2);
+      const blocked = move({ x: 0, z: 6, acceleration: 0 });
+      expect(blocked.halfHeight).toBe(short.halfHeight);
+      expect(blocked.achieved.z).toBeCloseTo(0.1, 3);
+      const saved = world.snapshot();
+      const clear = () => {
+        const results: MotorState3D[] = [];
+        for (let i = 0; i < 20; i++) results.push(move({ x: 0, z: 6 }));
+        expect(results[0]!.halfHeight).toBe(short.halfHeight);
+        expect(results.at(-1)!.halfHeight).toBe(start.halfHeight);
+        expect(results.at(-1)!.center.y).toBeCloseTo(start.center.y, 3);
+        return results;
+      };
+      const expected = clear();
+      world.restore(saved);
+      expect(physics.staticMotor(player).checkpoint()).toEqual(blocked);
+      expect(clear()).toEqual(expected);
+    }),
+    platform,
+  ));
+
+test(
+  "10,000 seeded steps replay all suffix lengths over a sloping passage and a ledge",
+  () =>
+    runTest(
+      Effect.gen(function* () {
+        const qz = 0.05;
+        const qw = Math.sqrt(1 - qz * qz);
+        function passage(app: App) {
+          const { world } = app;
+          const { player, floor, wall } = course(app);
+          world.destroyImmediate(wall);
+          world.setField(floor, Transform3D, "y", -1.5);
+          world.set(player, Transform3D, { x: -3, y: 0.8 });
+          world.set(player, CharacterMotor3D, {
+            jumpSpeed: 5,
+            releaseSpeed: 2,
+            graceSteps: 2,
+            bufferSteps: 4,
+          });
+          const ramp = body(app, { ...origin, qz, qw }, { hx: 4, hy: 0.1, hz: 4 });
+          body(app, { ...origin, y: 1.525 }, { hx: 0.6, hy: 0.1, hz: 4 });
+          app.step();
+          return { player, ramp };
+        }
+        const reference = yield* buildApp(builder());
+        const client = yield* buildApp(builder());
+        const { player, ramp } = passage(reference);
+        const motor = client.get(Physics3D).staticMotor(passage(client).player);
+        const { world, stepDt } = reference;
+        const generation = world.getField(player, CharacterMotor3D, "generation");
+        const saved = world.snapshot();
+        const random = createRng(0x42b1);
+        const lengths = new Set<number>();
+        let slopes = 0,
+          blocked = 0,
+          expanded = 0,
+          jumps = 0;
+        for (let run = 0; run < 80; run++) {
+          if (run) world.restore(saved);
+          const inputs: MotorIntent3D[] = [];
+          const history = [motor.checkpoint()];
+          let state = history[0]!;
+          let offEdge = 0;
+          const age = 2 + (run % 2);
+          for (let i = 0; i < 125; i++) {
+            const before = state;
+            if (before.center.x > 3.5) offEdge = before.grounded ? 0 : offEdge + 1;
+            const intent = {
+              x: 5.8 + random() * 0.4,
+              z: random() - 0.5,
+              acceleration: 0,
+              jump: offEdge >= age && offEdge < age + 4,
+              halfHeight: before.center.x > -2 && before.center.x < 0 ? 0.1 : undefined,
+            };
+            inputs.push(intent);
+            driveMotor3D(world, player, generation, intent);
+            reference.step();
+            const expected = {
+              ...authoritative(reference, player),
+              geometryRevision: motor.geometryRevision,
+            };
+            history.push(expected);
+            state = motor.advance(before, intent, stepDt);
+            expect(state).toEqual(expected);
+            if (Math.abs(state.center.x) < 0.6) {
+              // Signed distance from the bottom cap to the ramp's top face.
+              const gap =
+                (1 - 2 * qz * qz) * (state.center.y - state.halfHeight) -
+                2 * qz * qw * state.center.x -
+                0.1 -
+                0.44;
+              expect(gap).toBeGreaterThan(0);
+              expect(gap).toBeLessThan(0.017);
+              expect(state.support).toBe(ramp);
+              expect(state.halfHeight).toBe(Math.fround(0.1));
+            }
+            if (state.support === ramp && state.supportNormal.x < -0.08) slopes++;
+            if (before.center.x >= 0 && before.center.x < 0.5 && state.halfHeight < 0.2) blocked++;
+            if (before.halfHeight < 0.2 && state.halfHeight > 0.3) expanded++;
+            if (state.takeoff) jumps++;
+            if (i >= 16 && i % 17 === 0) {
+              const length = 1 + ((run + i) % 16);
+              lengths.add(length);
+              const start = i + 1 - length;
+              for (let pass = 0; pass < 2; pass++) {
+                let replay = history[start]!;
+                for (let j = start; j <= i; j++) {
+                  replay = motor.advance(replay, inputs[j]!, stepDt);
+                  expect(replay).toEqual(history[j + 1]!);
+                }
+              }
+            }
+          }
+        }
+        expect(lengths.size).toBe(16);
+        expect(slopes).toBeGreaterThan(2000);
+        expect(blocked).toBeGreaterThan(250);
+        expect(expanded).toBe(80);
+        expect(jumps).toBe(40);
+        expect(client.stepIndex).toBe(1);
+      }),
+      platform,
+    ),
+  30_000,
+);
+
+for (const age of [2, 3]) {
+  test(`the ledge grants two eligible decisions, press on decision ${age}`, () =>
+    runTest(
+      Effect.gen(function* () {
+        const app = yield* buildApp(builder());
+        const { world, stepDt } = app;
+        const { player, floor } = course(app);
+        world.setField(floor, Collider3D, "hz", 0.5);
+        world.set(player, CharacterMotor3D, { jumpSpeed: 5, graceSteps: 2 });
+        app.step();
+        const physics = app.get(Physics3D);
+        const motor = physics.staticMotor(player);
+        const generation = world.getField(player, CharacterMotor3D, "generation");
+        let state = motor.checkpoint();
+        for (let step = 0; step <= age; step++) {
+          const intent = { x: 0, z: step === 0 ? 60 : 5, acceleration: 0, jump: step === age };
+          state = motor.advance(state, intent, stepDt);
+          driveMotor3D(world, player, generation, intent);
+          app.step();
+          expect(state).toEqual(motor.checkpoint());
+          expect(state.grounded).toBe(false);
+          expect(state.takeoff).toBe(step === 2 && age === 2);
+        }
+        expect(state.velocity.z).toBe(5);
+        expect(state.grace).toBe(0);
+      }),
+      platform,
+    ));
+}
+
+test("XYZ descent lands on the first reachable surface and yields one solved pose to steering", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const physics = app.get(Physics3D);
+      const { player, wall, floor } = course(app);
+      world.setField(player, Transform3D, "y", 5);
+      world.setField(wall, Collider3D, "hy", 6);
+      const high = body(app, { ...origin, y: 2.5 }, { hx: 2, hz: 0.75 });
+      app.step();
+      const generation = world.getField(player, CharacterMotor3D, "generation");
+      const motor = physics.staticMotor(player);
+      const start = motor.checkpoint();
+      const saved = world.snapshot();
+      for (const cross of [false, true]) {
+        if (cross) world.restore(saved);
+        const binding = physics.staticMotor(player);
+        const surface = cross ? floor : high;
+        let state = start;
+        const commands: MotorIntent3D[] = [];
+        const history: MotorState3D[] = [];
+        let hitWall = false;
+        for (let step = 0; step < 40 && !state.grounded; step++) {
+          const intent = { kind: "velocity", x: 6, y: -8 - step, z: cross ? 18 : 0 } as const;
+          commands.push(intent);
+          state = binding.advance(state, intent, stepDt);
+          driveMotor3D(world, player, generation, intent);
+          expect(() => driveMotor3D(world, player, generation, { x: 1, z: 0 })).toThrow(
+            /duplicate/,
+          );
+          app.step();
+          expect(state).toEqual(binding.checkpoint());
+          expect(state.source).toBe("velocity");
+          expect(state.center.x).toBeLessThan(0.046);
+          if (state.firstContact === wall && state.achievedVelocity.x < 1) hitWall = true;
+          const below = physics.ray(state.center, { x: 0, y: -1, z: 0 }, 8, {
+            exclude: player,
+          })[0]!;
+          if (state.grounded) expect(below.collider).toBe(surface);
+          history.push(state);
+        }
+        expect(hitWall).toBe(true);
+        expect(state).toMatchObject({
+          grounded: true,
+          support: surface,
+          landed: true,
+          velocity: { y: 0 },
+        });
+        expect(state.center.y).toBeCloseTo(cross ? 0.836 : 3.836, 2);
+        const contact = state;
+        const steer = { x: -3, z: 0, acceleration: 0 };
+        state = binding.advance(contact, steer, stepDt);
+        driveMotor3D(world, player, generation, steer);
+        app.step();
+        expect(state).toEqual(binding.checkpoint());
+        expect(state).toMatchObject({
+          source: "motor",
+          grounded: true,
+          velocity: { y: 0 },
+          landed: false,
+        });
+        expect(physics.character(player)!.velocityDelta).toEqual({
+          x: Math.fround(-3 * stepDt),
+          y: 0,
+          z: 0,
+        });
+        expect(state.center.x - contact.center.x).toBeCloseTo(state.achieved.x, 6);
+        expect(state.achieved.x).toBeCloseTo(-3 * stepDt, 3);
+        const from = history.length - 3;
+        let replay = history[from - 1]!;
+        for (let i = from; i < history.length; i++) {
+          replay = binding.advance(replay, commands[i]!, stepDt);
+          expect(replay).toEqual(history[i]!);
+        }
+        expect(binding.advance(replay, steer, stepDt)).toEqual(state);
+        const upward = { kind: "velocity", x: 0, y: 6, z: 0 } as const;
+        state = binding.advance(state, upward, stepDt);
+        driveMotor3D(world, player, generation, upward);
+        app.step();
+        expect(state).toEqual(binding.checkpoint());
+        expect(state.grounded).toBe(false);
+        expect(binding.advance(state, steer, stepDt).velocity.y).toBeCloseTo(-0.3);
+      }
+    }),
+    platform,
+  ));
+
+test("a released buffer, vertical launch and edited settings bind to the committed profile", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const { player, wall } = course(app);
+      const physics = app.get(Physics3D);
+      world.setField(player, Transform3D, "y", 0.92);
+      world.setField(player, CharacterController3D, "snap", 0);
+      world.set(player, CharacterMotor3D, {
+        jumpSpeed: 6,
+        releaseSpeed: 2,
+        bufferSteps: 8,
+        verticalLaunch: true,
+      });
+      app.step();
+      const generation = world.getField(player, CharacterMotor3D, "generation");
+      const binding = physics.staticMotor(player);
+      let state = binding.checkpoint();
+      for (const jump of [true, false]) {
+        const command = { x: -2, z: 0, jump };
+        state = binding.advance(state, command, stepDt);
+        driveMotor3D(world, player, generation, command);
+        app.step();
+        expect(state).toEqual(binding.checkpoint());
+      }
+      expect(state.releaseCut).toBe(true);
+      expect(state.buffered).toBeGreaterThan(0);
+      const saved = world.snapshot();
+      const intent = { x: -4, z: 2 };
+      let predicted = state;
+      for (let i = 0; i < 8 && !predicted.takeoff; i++) {
+        predicted = binding.advance(predicted, intent, stepDt);
+        driveMotor3D(world, player, generation, intent);
+        app.step();
+        expect(predicted).toEqual(binding.checkpoint());
+      }
+      expect(predicted).toMatchObject({
+        takeoff: true,
+        velocity: { x: 0, y: 2, z: 0 },
+        releaseCut: false,
+      });
+      world.restore(saved);
+      const restored = physics.staticMotor(player);
+      expect(restored.checkpoint()).toEqual(state);
+      const before = world.snapshot();
+      expect(restored.advance(state, intent, stepDt)).toEqual(
+        restored.advance(state, intent, stepDt),
+      );
+      expect(world.snapshot()).toEqual(before);
+      world.setField(player, CharacterMotor3D, "verticalLaunch", false);
+      app.step();
+      expect(() => restored.advance(state, intent, stepDt)).toThrow(/stale/);
+      const edited = physics.staticMotor(player);
+      expect(() => edited.advance(state, intent, stepDt)).toThrow(/geometryRevision/);
+      const pending = edited.checkpoint();
+      expect(pending.buffered).toBeGreaterThan(0);
+      world.setField(wall, Transform3D, "x", 5);
+      app.step();
+      expect(() => edited.advance(pending, intent, stepDt)).toThrow(/stale/);
+      const fresh = physics.staticMotor(player);
+      expect(() => fresh.advance(pending, intent, stepDt)).toThrow(/geometryRevision/);
+      const next = fresh.advance(fresh.checkpoint(), intent, stepDt);
+      driveMotor3D(world, player, generation, intent);
+      app.step();
+      expect(next).toEqual(fresh.checkpoint());
+    }),
+    platform,
+  ));

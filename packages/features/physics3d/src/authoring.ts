@@ -109,6 +109,10 @@ export function fixedOccurrences3D(
   return occurrences;
 }
 
+const sourceTitles = {
+  motor: { en: "Motor", "zh-CN": "运动驱动" },
+  velocity: { en: "Velocity", "zh-CN": "三轴速度" },
+};
 const layers = { names: "physics3d", bits: true } as const;
 const driven = { field: "type", values: ["revolute", "prismatic"] };
 const frame = { onlyFor: { field: "type", values: ["fixed"] }, advanced: true } as const;
@@ -177,6 +181,19 @@ export function physics3dAuthoring(geometry: GeometryCatalog3D = geometryCatalog
             owner: { title: { "zh-CN": "控制者编号", en: "Controller ID" } },
             generation: { title: { "zh-CN": "控制权代次", en: "Control generation" } },
             intentStep: { title: { "zh-CN": "输入生效步号", en: "Input step" } },
+            intentMode: {
+              title: { en: "Input mode", "zh-CN": "输入模式" },
+              enumTitles: sourceTitles,
+            },
+            source: {
+              title: { en: "Movement source", "zh-CN": "运动来源" },
+              enumTitles: sourceTitles,
+            },
+            desiredHalfHeight: {
+              unit: "m",
+              title: { en: "Target capsule half-height", "zh-CN": "目标胶囊半高" },
+            },
+            desiredY: { unit: "m/s", title: { "zh-CN": "目标速度 Y", en: "Target velocity Y" } },
             desiredX: { unit: "m/s", title: { "zh-CN": "目标速度 X", en: "Target velocity X" } },
             desiredZ: { unit: "m/s", title: { "zh-CN": "目标速度 Z", en: "Target velocity Z" } },
             intentAcceleration: {

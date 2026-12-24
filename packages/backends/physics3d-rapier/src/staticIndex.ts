@@ -106,6 +106,10 @@ export class StaticIndex {
   }
 
   plan(input: CharacterInput, pose: Readonly<Vec3>, out?: CharacterPlan) {
+    const { colliders, colliderHandles } = this.native;
+    const handle = colliderHandles.get(input.collider)!;
+    const height = input.previous!.halfHeight;
+    if (colliders.coHalfHeight(handle) !== height) colliders.coSetHalfHeight(handle, height);
     this.position(input.entity, pose);
     return planCharacter(this.native, this.queries, input, out);
   }

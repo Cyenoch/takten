@@ -19,10 +19,17 @@ import { compare, measuredPair } from "./contacts";
 import { motion } from "./step";
 
 const header = 8;
-const magic = 0x33504402;
+const magic = 0x33504403;
 const pairWords = 12;
-const characterWords = 27; // entity, grounded, support ids, seven vectors, normal count and motor flag
-const profileWords = 17; // five f64 motor fields and seven f32 controller settings
+const characterWords = 32; // eight vectors, ids, height, flags and normal count
+const profileWords = 27; // seven f64 motor fields, six control words and seven f32 settings
+
+// Submitting the next intent may already have changed the Arena jump level.
+export interface CommittedProfile extends MotorProfile3D {
+  readonly jumpHeld: boolean;
+  readonly buffered: number;
+  readonly cut: boolean;
+}
 function invalid(detail: string): never {
   throw new Error(`[physics3d] invalid solver image: ${detail}`);
 }
@@ -49,19 +56,33 @@ class Cursor {
     if (!Number.isFinite(x + y + z)) invalid("nonfinite vector");
     return { x, y, z };
   }
-  writeProfile(profile: MotorProfile3D) {
+  writeProfile(profile: CommittedProfile) {
     const { settings: c, dt, acceleration, braking, gravity, generation } = profile;
-    for (const value of [dt, acceleration, braking, gravity, generation]) {
+    for (const value of [
+      dt,
+      acceleration,
+      braking,
+      gravity,
+      generation,
+      profile.jumpSpeed,
+      profile.releaseSpeed,
+    ]) {
       this.view.setFloat64(this.offset * 4, value, true);
       this.offset += 2;
     }
+    this.words[this.offset++] = profile.bufferSteps;
+    this.words[this.offset++] = profile.graceSteps;
+    this.words[this.offset++] = Number(profile.verticalLaunch);
+    this.words[this.offset++] = Number(profile.jumpHeld);
+    this.words[this.offset++] = profile.buffered;
+    this.words[this.offset++] = Number(profile.cut);
     this.floats.set(
       [c.skin, c.mass, c.maxSlope, c.minSlide, c.stepHeight, c.stepWidth, c.snap],
       this.offset,
     );
     this.offset += 7;
   }
-  readProfile(id: EntityId): MotorProfile3D {
+  readProfile(id: EntityId): CommittedProfile {
     const next = () => {
       const value = this.view.getFloat64(this.offset * 4, true);
       this.offset += 2;
@@ -72,11 +93,27 @@ class Cursor {
       acceleration = next(),
       braking = next(),
       gravity = next(),
-      generation = next();
+      generation = next(),
+      jumpSpeed = next(),
+      releaseSpeed = next();
+    const bufferSteps = this.words[this.offset++]!;
+    const graceSteps = this.words[this.offset++]!;
+    const launch = this.words[this.offset++]!;
+    const held = this.words[this.offset++]!;
+    const buffered = this.words[this.offset++]!;
+    const cut = this.words[this.offset++]!;
     if (
       dt <= 0 ||
       acceleration < 0 ||
       braking < 0 ||
+      jumpSpeed < 0 ||
+      releaseSpeed < 0 ||
+      bufferSteps > 65535 ||
+      graceSteps > 65535 ||
+      buffered > 65536 ||
+      launch > 1 ||
+      held > 1 ||
+      cut > 1 ||
       !Number.isSafeInteger(generation) ||
       generation <= 0
     )
@@ -91,7 +128,22 @@ class Cursor {
       snap: this.floats[this.offset++]!,
     };
     validateCharacterController3D(settings, id);
-    return { settings, dt, acceleration, braking, gravity, generation };
+    return {
+      settings,
+      dt,
+      acceleration,
+      braking,
+      gravity,
+      generation,
+      jumpSpeed,
+      releaseSpeed,
+      bufferSteps,
+      graceSteps,
+      verticalLaunch: launch === 1,
+      jumpHeld: held === 1,
+      buffered,
+      cut: cut === 1,
+    };
   }
   put<S extends Fields>(table: Definitions<S>, handles: Map<EntityId, number>) {
     for (const { id, a, b, values } of table.rows.values()) {
@@ -156,7 +208,7 @@ export function capture(
   tables: Tables,
   pairs: PhysicsPair3D[],
   characters: Map<EntityId, CharacterMotion3D>,
-  profiles: Map<EntityId, MotorProfile3D>,
+  profiles: Map<EntityId, CommittedProfile>,
 ) {
   const solver = n.serialize();
   const { bodies, colliders, joints } = tables;
@@ -239,6 +291,9 @@ export function capture(
       out.write(c.carry);
       out.write(c.achieved);
       out.write(c.supportPoint);
+      out.write(c.supportNormal);
+      out.words[out.offset++] = c.firstContact;
+      out.floats[out.offset++] = c.halfHeight;
       out.words[out.offset++] = c.normals.length;
       for (const v of c.normals) out.write(v);
       const profile = profiles.get(id);
@@ -353,7 +408,7 @@ export function prepare(
       }
     }
     const characters = new Map<EntityId, CharacterMotion3D>();
-    const profiles = new Map<EntityId, MotorProfile3D>();
+    const profiles = new Map<EntityId, CommittedProfile>();
     while (input.offset < end) {
       if (input.offset + characterWords > end) invalid("character size");
       const id = w[input.offset++]! as EntityId;
@@ -374,7 +429,11 @@ export function prepare(
         requestedCarry = input.read(),
         carry = input.read(),
         achieved = input.read(),
-        supportPoint = input.read();
+        supportPoint = input.read(),
+        supportNormal = input.read();
+      const firstContact = w[input.offset++]! as EntityId;
+      const halfHeight = input.floats[input.offset++]!;
+      if (!Number.isFinite(halfHeight) || halfHeight <= 0) invalid("capsule half-height");
       const length = w[input.offset++]!;
       if (input.offset + 3 * length + 1 > end) invalid("character normals");
       const normals = Array.from({ length }, () => input.read());
@@ -395,6 +454,9 @@ export function prepare(
           carry,
           achieved,
           supportPoint,
+          supportNormal,
+          firstContact,
+          halfHeight,
           normals,
         }),
       );

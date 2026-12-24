@@ -61,7 +61,12 @@ export function applyInputs(n: Native, assembly: Assembly, commands: Map<EntityI
     const handle = n.bodyHandles.get(id)!;
     for (const load of command.loads) apply(n, handle, load);
   }
-  for (const { plan } of assembly.controllers) {
+  for (const { input, plan } of assembly.controllers) {
+    if (plan.heightDelta) {
+      const { from } = assembly.motions.get(input.entity)!;
+      bodies.rbSetTranslation(n.bodyHandles.get(input.entity)!, from.x, from.y, from.z, false);
+      n.colliders.coSetHalfHeight(n.colliderHandles.get(input.collider)!, plan.motion.halfHeight);
+    }
     for (const push of plan.pushes) {
       apply(n, n.bodyHandles.get(push.body)!, {
         action: Action.PointImpulse,
@@ -291,5 +296,6 @@ export function motion(c: CharacterMotion3D): CharacterMotion3D {
     achieved: round(c.achieved),
     normals: Object.freeze(c.normals.map(round)),
     supportPoint: round(c.supportPoint),
+    supportNormal: round(c.supportNormal),
   });
 }

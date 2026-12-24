@@ -145,7 +145,7 @@ test("save and replay restore loaded motors with a pending impulse in fresh and 
       const fresh = (yield* recorded()).app;
       const bad = checkpoint.slice();
       const start = bad.findIndex(
-        (v, i) => v === 2 && bad[i + 1] === 0x44 && bad[i + 2] === 0x50 && bad[i + 3] === 0x33,
+        (v, i) => v === 3 && bad[i + 1] === 0x44 && bad[i + 2] === 0x50 && bad[i + 3] === 0x33,
       );
       expect(start).toBeGreaterThan(0);
       bad[start + 20] = bad[start + 20]! ^ 1;
@@ -306,7 +306,7 @@ test("invalid native data, lifetime maps and pending commands fail before replac
       const generation = world.restoreCount;
       const at =
         good.findIndex(
-          (v, i) => v === 2 && good[i + 1] === 0x44 && good[i + 2] === 0x50 && good[i + 3] === 0x33,
+          (v, i) => v === 3 && good[i + 1] === 0x44 && good[i + 2] === 0x50 && good[i + 3] === 0x33,
         ) - 4;
       expect(at).toBeGreaterThan(0);
       for (const bad of ["version", "native", "mapping", "request"]) {

@@ -156,4 +156,10 @@ export interface CharacterMotion3D {
   readonly supportBody: EntityId;
   /** Witness in the support body's local frame. */
   readonly supportPoint: Vec3;
+  /** World-space supporting plane normal, zero when unsupported. */
+  readonly supportNormal: Vec3;
+  /** First blocking collider in travel order, or NULL_ENTITY. */
+  readonly firstContact: EntityId;
+  /** Actual capsule half-height after clearance checks. */
+  readonly halfHeight: number;
 }

@@ -19,7 +19,10 @@ Optional world-space locomotion for a kinematic capsule. Speeds are metres per s
 - `owner` (Controller ID): integer of at least 0. Default: `1`. System state. Read only.
 - `generation` (Control generation): number. Default: `0`. System state. Read only.
 - `intentStep` (Input step): integer of at least 0. Default: `0`. System state. Read only.
+- `intentMode` (Input mode): one of `"motor"`, `"velocity"`. Default: `"motor"`. System state. Read only.
+- `desiredHalfHeight` (Target capsule half-height): number in m. Default: `0`. System state. Read only.
 - `desiredX` (Target velocity X): number in m/s. Default: `0`. System state. Read only.
+- `desiredY` (Target velocity Y): number in m/s. Default: `0`. System state. Read only.
 - `desiredZ` (Target velocity Z): number in m/s. Default: `0`. System state. Read only.
 - `intentAcceleration` (Input acceleration): number in m/s². Default: `0`. System state. Read only.
 - `facing` (Target heading): angle in radians. Default: `0`. System state. Read only.
@@ -38,6 +41,7 @@ Optional world-space locomotion for a kinematic capsule. Speeds are metres per s
 - `vy` (Velocity Y): number in m/s. Default: `0`. System state. Read only.
 - `vz` (Velocity Z): number in m/s. Default: `0`. System state. Read only.
 - `step` (Motion solve step): integer of at least 0. Default: `0`. System state. Read only.
+- `source` (Movement source): one of `"motor"`, `"velocity"`. Default: `"motor"`. System state. Read only.
 - `phase` (Movement phase): one of `"falling"`, `"placement"`, `"rising"`, `"supported"` (Grounded). Default: `"placement"`. System state. Read only.
 - `takeoff` (Took off this step): true or false. Default: `false`. System state. Read only.
 - `landed` (Landed this step): true or false. Default: `false`. System state. Read only.

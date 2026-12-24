@@ -1,7 +1,12 @@
 import type { RawKinematicCharacterController } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
 import { NULL_ENTITY, type EntityId, type ReadonlyCursor } from "@takten/ecs";
 import { affine3D, detCos, detHypot, type Quaternion, type Vec3 } from "@takten/math";
-import type { CharacterController3D, CharacterMotion3D, QueryFilter3D } from "@takten/physics3d";
+import {
+  Physics3DValidationError,
+  type CharacterController3D,
+  type CharacterMotion3D,
+  type QueryFilter3D,
+} from "@takten/physics3d";
 
 import type { Native } from "./native";
 import { matrix, type Queries, vector } from "./queries";
@@ -16,8 +21,10 @@ export interface CharacterInput {
   readonly velocity: Vec3;
   readonly displacement: Vec3;
   readonly jump: boolean;
+  readonly halfHeight?: number;
+  readonly previousCenter?: Readonly<Vec3>;
   /** Omit during placement, including a replacement capsule. */
-  readonly previous?: Pick<CharacterMotion3D, "grounded">;
+  readonly previous?: Pick<CharacterMotion3D, "grounded" | "halfHeight">;
   /** Pass only for a surviving, continuously attached kinematic support with a regular target. */
   readonly platform?: { readonly motion: CharacterMotion3D; readonly target: Vec3 & Quaternion };
 }
@@ -30,6 +37,7 @@ export interface CharacterPush {
 }
 
 const stationary: Vec3 = Object.freeze({ x: 0, y: 0, z: 0 });
+const upward = Object.freeze({ x: 0, y: 1, z: 0 });
 const downward = Object.freeze({ x: 0, y: -1, z: 0 });
 const noPushes: readonly CharacterPush[] = Object.freeze([]);
 const excludeSensors = 0b1000; // Rapier QueryFilterFlags.EXCLUDE_SENSORS
@@ -38,11 +46,15 @@ const excludeSensors = 0b1000; // Rapier QueryFilterFlags.EXCLUDE_SENSORS
 export class CharacterPlan {
   readonly target: Vec3 | undefined;
   pushes = noPushes;
+  heightDelta = 0;
   readonly motion = {
     grounded: false,
     support: NULL_ENTITY,
     supportBody: NULL_ENTITY,
     supportPoint: { ...stationary },
+    supportNormal: { ...stationary },
+    firstContact: NULL_ENTITY,
+    halfHeight: 0,
     pending: stationary,
     velocityDelta: { ...stationary },
     displacement: stationary,
@@ -57,7 +69,8 @@ export class CharacterPlan {
     this.target = placement ? undefined : { ...stationary };
   }
 
-  addNormal(x: number, y: number, z: number) {
+  addNormal(collider: EntityId, x: number, y: number, z: number) {
+    if (!this.motion.normals.length) this.motion.firstContact = collider;
     const { normals } = this.motion;
     const normal = (this.normalPool[normals.length] ??= { x, y, z });
     normal.x = x;
@@ -108,6 +121,62 @@ function fillCapsule(native: Native, queries: Queries, input: CharacterInput) {
   basePose.qw = scratchPose.qw = scratch[3]!;
 }
 
+export function checkHeight(id: EntityId, height: number, maximum: number) {
+  if (height > maximum)
+    throw new Physics3DValidationError(
+      "Collider3D",
+      "halfHeight",
+      `exceeds authored maximum ${maximum}`,
+      id,
+    );
+}
+
+// Growing an upright capsule sweeps just its upper hemisphere. Testing the whole
+// enlarged capsule against the ground would reject legal changes on a slope.
+function resizeCapsule(native: Native, queries: Queries, input: CharacterInput) {
+  const { scratchShape, scratchPose, cap, scratchFilterSingle, scratchHit } = queries.character;
+  const height = input.halfHeight;
+  if (height === undefined || height === scratchShape.halfHeight) return 0;
+  if (scratchPose.qx || scratchPose.qz)
+    throw new Physics3DValidationError(
+      "Collider3D",
+      "rotation",
+      "resizing requires an upright capsule",
+      input.collider,
+    );
+  const delta = height - scratchShape.halfHeight;
+  if (delta > 0) {
+    cap.radius = scratchShape.radius;
+    scratchPose.y += scratchShape.halfHeight;
+    if (
+      queries.sweepFirstInternal(
+        cap,
+        scratchPose,
+        upward,
+        2 * delta,
+        scratchHit,
+        scratchFilterSingle,
+        input.settings.skin,
+      )
+    )
+      return 0;
+  }
+  const handle = native.colliderHandles.get(input.collider)!;
+  native.colliders.coSetHalfHeight(handle, height);
+  const body = native.bodyHandles.get(input.entity)!;
+  native.bodies.rbTranslation(body, native.scratch);
+  native.bodies.rbSetTranslation(
+    body,
+    native.scratch[0]!,
+    native.scratch[1]! + delta,
+    native.scratch[2]!,
+    false,
+  );
+  native.bodies.propagateModifiedBodyPositionsToColliders(native.colliders);
+  fillCapsule(native, queries, input);
+  return delta;
+}
+
 function groundBelow(
   queries: Queries,
   input: CharacterInput,
@@ -125,9 +194,15 @@ function groundBelow(
   scratchPose.qy = basePose.qy;
   scratchPose.qz = basePose.qz;
   scratchPose.qw = basePose.qw;
+  // Along the upright axis the lower cap sweeps the full newly occupied volume.
+  // A sphere cast also avoids unstable endcap selection at the skin of large boxes.
+  const upright = !basePose.qx && !basePose.qz;
+  const cap = queries.character.cap;
+  cap.radius = scratchShape.radius;
+  if (upright) scratchPose.y -= scratchShape.halfHeight;
   const minimumY = detCos(input.settings.maxSlope);
   const found = queries.sweepFirstInternal(
-    scratchShape,
+    upright ? cap : scratchShape,
     scratchPose,
     downward,
     reach,
@@ -222,7 +297,12 @@ function clipCarry(
     false,
   );
   if (!blocked) return requested;
-  plan.addNormal(scratchHit.normal.x, scratchHit.normal.y, scratchHit.normal.z);
+  plan.addNormal(
+    scratchHit.collider,
+    scratchHit.normal.x,
+    scratchHit.normal.y,
+    scratchHit.normal.z,
+  );
   return scale(requested, Math.min(1, scratchHit.distance / length));
 }
 
@@ -239,8 +319,8 @@ function collectPushes(
   for (let index = 0; index < count; index++) {
     controller.computedCollision(index, collision);
     collision.worldNormal1(scratch);
-    const normal = plan.addNormal(scratch[0]!, scratch[1]!, scratch[2]!);
     const collider = native.colliderIds.get(collision.handle())!;
+    const normal = plan.addNormal(collider, scratch[0]!, scratch[1]!, scratch[2]!);
     const body = native.owners.get(collider)!;
     const handle = native.bodyHandles.get(body)!;
     if (!bodies.rbIsDynamic(handle)) continue;
@@ -292,6 +372,7 @@ export function planCharacter(
   }
 
   motion.normals.length = 0;
+  motion.firstContact = NULL_ENTITY;
   motion.displacement = displacement;
   const { velocityDelta, achieved } = motion;
   velocityDelta.x = input.velocity.x * input.dt;
@@ -306,6 +387,9 @@ export function planCharacter(
     throw new Error(`[physics3d] ${entity} character displacement exceeds float32`);
   }
   fillCapsule(native, queries, input);
+  const originalHeight = queries.character.scratchShape.halfHeight;
+  plan.heightDelta = resizeCapsule(native, queries, input);
+  motion.halfHeight = queries.character.scratchShape.halfHeight;
   collectLevelDecks(queries, input, delta);
   const desired = native.vecScratch;
   desired.x = delta.x;
@@ -319,7 +403,8 @@ export function planCharacter(
   if (settings.stepHeight > 0)
     controller.enableAutostep(settings.stepHeight, settings.stepWidth, false);
   else controller.disableAutostep();
-  if (settings.snap > 0 && !input.jump) controller.enableSnapToGround(settings.snap);
+  if (settings.snap > 0 && !input.jump && (delta.x || delta.y || delta.z))
+    controller.enableSnapToGround(settings.snap);
   else controller.disableSnapToGround();
   // Zero isolates relative movement from the previous platform velocity. Pushes use the real dt below.
   controller.computeColliderMovement(
@@ -352,16 +437,18 @@ export function planCharacter(
     previous.grounded &&
     !input.jump &&
     delta.y <= 0 &&
-    relative.y <= groundTolerance &&
-    (relative.y < 0 || settings.snap > 0)
+    relative.y <= settings.skin &&
+    (relative.y !== 0 || settings.snap > 0)
   ) {
-    const reach = Math.max(-relative.y, settings.snap);
-    const ground = groundBelow(queries, input, relative.x, 0, relative.z, reach);
+    const rise = Math.max(0, relative.y);
+    const reach = rise + Math.max(-relative.y, settings.snap, groundTolerance);
+    const ground = groundBelow(queries, input, relative.x, rise, relative.z, reach);
     if (ground) {
-      if (relative.y < -ground.distance - groundTolerance) {
-        plan.addNormal(ground.normal.x, ground.normal.y, ground.normal.z);
+      if (relative.y < rise - ground.distance - groundTolerance) {
+        plan.addNormal(ground.collider, ground.normal.x, ground.normal.y, ground.normal.z);
       }
-      relative.y = -ground.distance;
+      if (delta.x || delta.y || delta.z || ground.distance > groundTolerance)
+        relative.y = rise - ground.distance;
     }
   }
   motion.requestedCarry = requestedCarry(native, input);
@@ -371,6 +458,18 @@ export function planCharacter(
   target!.x = native.scratch[0]! + achieved.x;
   target!.y = native.scratch[1]! + achieved.y;
   target!.z = native.scratch[2]! + achieved.z;
+  if (plan.heightDelta && queries.source === "committed") {
+    // Other controllers still plan against the preceding committed scene.
+    native.colliders.coSetHalfHeight(handle, originalHeight);
+    native.bodies.rbSetTranslation(
+      native.bodyHandles.get(entity)!,
+      input.previousCenter!.x,
+      input.previousCenter!.y,
+      input.previousCenter!.z,
+      false,
+    );
+    native.bodies.propagateModifiedBodyPositionsToColliders(native.colliders);
+  }
   return plan;
 }
 
@@ -383,15 +482,23 @@ export function finishCharacter(
 ): CharacterMotion3D {
   const { motion } = plan;
   fillCapsule(native, queries, input);
-  const hit = groundBelow(queries, input, 0, 0, 0, groundTolerance);
-  const { supportPoint } = motion;
+  // Start just above the previous contact margin so tangential travel cannot
+  // make a resting support look like a separating initial overlap.
+  const lift = input.previous?.grounded ? groundTolerance : 0;
+  const hit = groundBelow(queries, input, 0, lift, 0, groundTolerance + lift);
+  const { supportPoint, supportNormal } = motion;
+  motion.halfHeight = queries.character.scratchShape.halfHeight;
   if (!hit) {
     motion.grounded = false;
     motion.support = motion.supportBody = NULL_ENTITY;
+    supportNormal.x = supportNormal.y = supportNormal.z = 0;
     supportPoint.x = supportPoint.y = supportPoint.z = 0;
     return motion;
   }
   motion.grounded = true;
+  supportNormal.x = hit.normal.x;
+  supportNormal.y = hit.normal.y;
+  supportNormal.z = hit.normal.z;
   motion.support = hit.collider;
   motion.supportBody = hit.body;
   const bodyHandle = native.bodyHandles.get(hit.body)!;

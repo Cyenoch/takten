@@ -8,7 +8,7 @@ import type {
   RigidBody3D,
   Velocity3D,
 } from "./components";
-import type { CharacterMotor3D } from "./motor";
+import type { CharacterMotor3D, MotorIntent3D } from "./motor";
 import type { MotorState3D } from "./contract";
 import type { GeometryCatalog3D } from "./geometry";
 
@@ -231,24 +231,31 @@ export function validateCharacterMotor3D(
   finite("CharacterMotor3D", "heading", motor.heading, at);
 }
 
-export function validateMotorIntent3D(at: Location, x: number, z: number, acceleration: number) {
-  finite("CharacterMotor3D", "desiredX", x, at);
-  finite("CharacterMotor3D", "desiredZ", z, at);
-  range("CharacterMotor3D", "acceleration", acceleration, at);
+export function validateMotorIntent3D(at: Location, intent: MotorIntent3D) {
+  const name = "CharacterMotor3D";
+  finite(name, "desiredX", intent.x, at);
+  finite(name, "desiredZ", intent.z, at);
+  if (intent.heading !== undefined) finite(name, "heading", intent.heading, at);
+  if (intent.halfHeight !== undefined) positive(name, "halfHeight", intent.halfHeight, at);
+  if (intent.kind === "velocity") {
+    finite(name, "desiredY", intent.y, at);
+    if (intent.acceleration !== undefined || intent.jump !== undefined)
+      throw new Physics3DValidationError(
+        name,
+        "intent",
+        "velocity excludes jump and acceleration",
+        at,
+      );
+  } else {
+    if (intent.kind !== undefined && intent.kind !== "motor")
+      throw new Physics3DValidationError(name, "intent", "unknown motion source", at);
+    if (intent.jump !== undefined && typeof intent.jump !== "boolean")
+      throw new Physics3DValidationError(name, "jump", "expected a boolean", at);
+    range(name, "acceleration", intent.acceleration ?? 0, at);
+  }
 }
 
-const unsupportedSettings = [
-  "frozen",
-  "jumpSpeed",
-  "releaseSpeed",
-  "bufferSteps",
-  "graceSteps",
-  "buffered",
-  "grace",
-  "jumpHeld",
-  "verticalLaunch",
-  "replacePlanar",
-] as const;
+const unsupportedSettings = ["frozen", "replacePlanar"] as const;
 
 export function staticMotorDependency3D(
   motor: ReadonlyCursor<typeof CharacterMotor3D.schema>,
@@ -269,6 +276,13 @@ export function validateMotorState3D(at: Location, state: MotorState3D, revision
   finite(name, "velocity.x", state.velocity?.x, at);
   finite(name, "velocity.y", state.velocity?.y, at);
   finite(name, "velocity.z", state.velocity?.z, at);
+  positive(name, "halfHeight", state.halfHeight, at);
+  mask(name, "buffered", state.buffered, 65536, at);
+  mask(name, "grace", state.grace, 65535, at);
+  if (state.source !== "motor" && state.source !== "velocity")
+    throw new Physics3DValidationError(name, "source", "unknown motion source", at);
+  if (typeof state.jumpHeld !== "boolean" || typeof state.releaseCut !== "boolean")
+    throw new Physics3DValidationError(name, "jumpHeld", "expected boolean jump levels", at);
   if (typeof state.grounded !== "boolean")
     throw new Physics3DValidationError(name, "grounded", "expected a boolean", at);
   const expected = state.grounded ? "supported" : state.velocity.y > 0 ? "rising" : "falling";

@@ -116,12 +116,20 @@ Use `motors: true` and check `builder.serviceCapabilities(Physics3D)?.extra?.["s
 const motor = app.get(Physics3D).staticMotor(player);
 const placed = motor.checkpoint();
 const dash = motor.advance(placed, 14, 0, 0, app.stepDt);
-const walk = motor.advance(dash, 6, 0, motor.acceleration, app.stepDt);
+const jump = motor.advance(dash, { x: 6, z: 0, jump: true, halfHeight: 0.15 }, app.stepDt);
+const descent = motor.advance(jump, { kind: "velocity", x: 3, y: -4, z: 0 }, app.stepDt);
+const walk = motor.advance(descent, { x: 6, z: 0 }, app.stepDt);
 ```
 
 Each call returns an immutable checkpoint. Its center is the world-space body origin in metres. Its velocity in m/s retains the motor's speed through a slide. Supply desired X and Z speeds in m/s, acceleration in m/s² and the exact fixed step in seconds. The live equivalent of the first input is `driveMotor3D(world, player, generation, { x: 14, z: 0, acceleration: 0 })`. A per-input acceleration expires after that step. Sending zero speed applies the character's braking.
 
-Both collision masks must admit each solid. Sensors and excluded actors stay outside the solve. Collidable moving bodies, frozen motors, jump settings, root motion and pending displacements require the full simulation. Prediction leaves the World, history, contacts, committed queries and editing preview intact.
+Pass the same intent to `driveMotor3D` and `advance`. Set `kind: "velocity"` to supply X, Y and Z for one step. This command consumes the same generation and input slot as steering, clears queued jumps and bypasses acceleration and gravity. Resume steering on the following step from the solved center. Vertical input expires even in the air. The checkpoint records `source`, `jumpHeld`, `buffered`, `grace`, `releaseCut`, `takeoff` and `landed`.
+
+For an upright capsule, request a positive `halfHeight` up to the authored `Collider3D.halfHeight` in metres, excluding the end caps. Omission requests full height. The controller keeps the foot fixed during resizing and checks the rising upper cap against solids before growing. If blocked, it moves at the current height and checks again on the next request. Read the selected `halfHeight` from the checkpoint or character motion. The authored maximum stays on the collider.
+
+`achieved` and `achievedVelocity` measure constrained travel in metres and m/s, excluding the center shift during resizing. Use `support` and the world-space `supportNormal` for the supporting plane, and `firstContact` and `normals` for blockers in travel order. Missing colliders use `NULL_ENTITY` and the unsupported normal is zero.
+
+Both collision masks must admit each solid. Sensors and excluded actors stay outside the solve. Collidable moving bodies, frozen motors, root motion and pending displacements require the full simulation. Prediction leaves the World, history, contacts, committed queries and editing preview intact.
 
 Keep `geometryRevision` with each checkpoint. It identifies compatible solver, geometry and movement settings across Apps. Drop speculative inputs and reacquire after a restore, teleport, control change, character replacement or collision revision change. Wait for the new placement or settings to commit. An old binding throws even when a restore returns to the same tick. Closing the App releases its predictors.
 

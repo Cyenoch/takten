@@ -26,7 +26,7 @@ import {
   type Definition,
   type Collider,
 } from "./definitions";
-import { planCharacter, type CharacterInput, type CharacterPlan } from "./character";
+import { checkHeight, planCharacter, type CharacterInput, type CharacterPlan } from "./character";
 import { zero, type Native } from "./native";
 import type { Queries } from "./queries";
 import type { Input } from "./requests";
@@ -449,7 +449,11 @@ export class Assembly {
         this.keepsContact(support, solid.data);
       const platformTarget = supported ? this.motions.get(support.a)?.to : undefined;
       const motor = placed ? undefined : motors?.resolve(entity, supported, dt);
+      const halfHeight = motor ? motor.halfHeight || solid.data.halfHeight : undefined;
+      if (halfHeight !== undefined) checkHeight(collider, halfHeight, solid.data.halfHeight);
       const input: CharacterInput = {
+        halfHeight,
+        previousCenter: motion.from,
         entity,
         collider,
         settings,
@@ -469,8 +473,12 @@ export class Assembly {
           ? this.staticControllers.plan(n, this.tables, input, motion.from)
           : undefined;
       const plan = fixed ?? planCharacter(n, queries, input);
-      if (plan.target)
-        this.motions.set(entity, { from: motion.from, to: { ...motion.to, ...plan.target } });
+      if (plan.target) {
+        const from = plan.heightDelta
+          ? { ...motion.from, y: Math.fround(motion.from.y + plan.heightDelta) }
+          : motion.from;
+        this.motions.set(entity, { from, to: { ...motion.to, ...plan.target } });
+      }
       // A refreshed native handle may still describe the same game collider.
       if (plan.pushes.length && colliders !== this.tables.colliders.rows) {
         plan.pushes = plan.pushes.filter((push) => {

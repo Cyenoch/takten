@@ -14,7 +14,7 @@ The [static motor](../../features/physics3d/README.md#predicting-a-motor-against
 
 An early comparison at a ramp edge found that a moving leaf in Rapier's spatial index changed the order of simultaneous floor and wall hits. Eligible authoritative motors now share a fixed index per collision mask. Each predictor owns an independent index built from the same committed solids in full collider ID order. Both add the capsule after indexing and refit its pose directly before querying. Every advance reuses the same controller and ground probe. The App still solves the complete scene and publishes contacts once per subdivision.
 
-The v2 image preserves committed controller and motor settings across restores, including snapshots taken with pending edits. Each motor profile adds 68 bytes plus a four-byte presence flag per controller. Derived indexes and predictor handles live only in the device scope.
+The v3 image preserves committed controller settings, jump levels, selected capsule height, support normal and first contact across restores, including snapshots taken with pending edits. Each motor profile adds 108 bytes plus a four-byte presence flag per controller. Derived indexes and predictor handles live only in the device scope.
 
 Run `bun examples/frostline/scripts/staticMotor.ts` to capture a real twelve-input dash into cover at 60 Hz. The fixture checks 300 warm-up corrections, times 2,000 corrections against the authoritative endpoint, and restores and rebinds 120 times. It reports process peak memory, JavaScript heap after full collections, shared WASM bytes and persistent native allocations. Time only on an idle qualification host.
 

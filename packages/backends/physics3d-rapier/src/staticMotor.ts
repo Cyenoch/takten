@@ -4,6 +4,9 @@ import {
   createMotorScratch3D,
   finishMotor3D,
   integrateMotor3D,
+  setJumpLevel3D,
+  type CharacterMotion3D,
+  type MotorIntent3D,
   Physics3DValidationError,
   validateMotorIntent3D,
   validateMotorState3D,
@@ -12,7 +15,7 @@ import {
   type MotorState3D,
 } from "@takten/physics3d";
 import type { Assembly } from "./assembly";
-import { CharacterPlan, finishCharacter } from "./character";
+import { CharacterPlan, checkHeight, finishCharacter } from "./character";
 import { StaticIndex, interacts, movingDependency, upright } from "./staticIndex";
 import type { Collider, Definition, Tables } from "./definitions";
 import { rapier3dIdentity } from "./identity";
@@ -46,6 +49,11 @@ function sameProfile(a: MotorProfile3D, b: MotorProfile3D) {
     a.gravity === b.gravity &&
     a.acceleration === b.acceleration &&
     a.braking === b.braking &&
+    a.jumpSpeed === b.jumpSpeed &&
+    a.releaseSpeed === b.releaseSpeed &&
+    a.graceSteps === b.graceSteps &&
+    a.bufferSteps === b.bufferSteps &&
+    a.verticalLaunch === b.verticalLaunch &&
     x.skin === y.skin &&
     x.mass === y.mass &&
     x.maxSlope === y.maxSlope &&
@@ -56,19 +64,91 @@ function sameProfile(a: MotorProfile3D, b: MotorProfile3D) {
   );
 }
 
+type MotorResult = Pick<MotorState3D, "phase" | "source" | "takeoff" | "landed" | "grace"> & {
+  readonly vx: number;
+  readonly vy: number;
+  readonly vz: number;
+};
+type JumpLevels = Pick<MotorState3D, "jumpHeld" | "buffered"> & { readonly cut: boolean };
+
+const noNormals: readonly Vec3[] = Object.freeze([]);
+
+function rounded(v: Vec3) {
+  return Object.freeze({ x: Math.fround(v.x), y: Math.fround(v.y), z: Math.fround(v.z) });
+}
+
+function matchesVector(a: Vec3, b: Vec3) {
+  return (
+    Object.is(a.x, Math.fround(b.x)) &&
+    Object.is(a.y, Math.fround(b.y)) &&
+    Object.is(a.z, Math.fround(b.z))
+  );
+}
+
+// Only share immutable output vectors. Every replay still performs the full solve.
+function sharedMotion(samples: readonly MotorState3D[], motion: CharacterMotion3D) {
+  next: for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i]!;
+    if (
+      !matchesVector(sample.achieved, motion.achieved) ||
+      !matchesVector(sample.supportNormal, motion.supportNormal) ||
+      sample.normals.length !== motion.normals.length
+    )
+      continue;
+    for (let j = 0; j < sample.normals.length; j++) {
+      if (!matchesVector(sample.normals[j]!, motion.normals[j]!)) continue next;
+    }
+    return sample;
+  }
+  return undefined;
+}
+
 export function checkpoint(
   geometryRevision: number,
-  center: Vec3,
-  velocity: Vec3,
-  phase: MotorState3D["phase"],
-  grounded: boolean,
+  center: Float32Array,
+  motor: MotorResult,
+  motion: CharacterMotion3D,
+  levels: JumpLevels,
+  dt: number,
+  shared?: MotorState3D,
 ): MotorState3D {
+  const achieved = shared?.achieved ?? rounded(motion.achieved);
   return Object.freeze({
     geometryRevision,
-    center: Object.freeze(center),
-    velocity: Object.freeze(velocity),
-    phase,
-    grounded,
+    center:
+      shared &&
+      Object.is(shared.center.x, center[0]) &&
+      Object.is(shared.center.y, center[1]) &&
+      Object.is(shared.center.z, center[2])
+        ? shared.center
+        : Object.freeze(vector(center)),
+    velocity:
+      shared &&
+      Object.is(shared.velocity.x, motor.vx) &&
+      Object.is(shared.velocity.y, motor.vy) &&
+      Object.is(shared.velocity.z, motor.vz)
+        ? shared.velocity
+        : Object.freeze({ x: motor.vx, y: motor.vy, z: motor.vz }),
+    phase: motor.phase,
+    grounded: motion.grounded,
+    source: motor.source,
+    jumpHeld: levels.jumpHeld,
+    buffered: levels.buffered,
+    releaseCut: levels.cut,
+    grace: motor.grace,
+    takeoff: motor.takeoff,
+    landed: motor.landed,
+    support: motion.support,
+    supportNormal: shared?.supportNormal ?? rounded(motion.supportNormal),
+    firstContact: motion.firstContact,
+    normals:
+      shared?.normals ??
+      (motion.normals.length ? Object.freeze(motion.normals.map(rounded)) : noNormals),
+    halfHeight: motion.halfHeight,
+    achieved,
+    achievedVelocity:
+      shared?.achievedVelocity ??
+      Object.freeze({ x: achieved.x / dt, y: achieved.y / dt, z: achieved.z / dt }),
   });
 }
 
@@ -78,6 +158,10 @@ export class StaticScene {
   private readonly scratch = createMotorScratch3D();
   private readonly plan = new CharacterPlan();
   private readonly input;
+  private readonly motor;
+  private readonly samples: MotorState3D[] = [];
+  private sampleIndex = 0;
+  private readonly planar = { x: 0, z: 0, acceleration: 0 };
   private bodies: Tables["bodies"]["rows"];
   private colliders: Tables["colliders"]["rows"];
 
@@ -92,6 +176,20 @@ export class StaticScene {
     this.bodies = tables.bodies.rows;
     this.colliders = tables.colliders.rows;
     const entity = capsule.a;
+    this.motor = {
+      ...profile,
+      source: "motor" as MotorState3D["source"],
+      phase: "placement" as MotorState3D["phase"],
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      jumpHeld: false,
+      buffered: 0,
+      grace: 0,
+      cut: false,
+      takeoff: false,
+      landed: false,
+    };
     this.input = {
       entity,
       collider: capsule.id,
@@ -100,7 +198,8 @@ export class StaticScene {
       velocity: this.scratch.movement.velocity,
       displacement: zero,
       jump: false,
-      previous: { grounded: false },
+      halfHeight: capsule.data.halfHeight,
+      previous: { grounded: false, halfHeight: capsule.data.halfHeight },
     };
     const pose = source.pose(source.bodyHandles.get(entity)!, new Float32Array(4));
     if (!upright(capsule, pose))
@@ -132,6 +231,11 @@ export class StaticScene {
           gravity,
           acceleration,
           braking,
+          profile.jumpSpeed,
+          profile.releaseSpeed,
+          profile.bufferSteps,
+          profile.graceSteps,
+          profile.verticalLaunch,
           c.skin,
           c.maxSlope,
           c.minSlide,
@@ -195,8 +299,15 @@ export class StaticScene {
     return true;
   }
 
-  advance(state: MotorState3D, x: number, z: number, acceleration: number, dt: number) {
-    const { entity, profile, geometryRevision, native, index, input, scratch } = this;
+  advance(
+    state: MotorState3D,
+    command: number | MotorIntent3D,
+    zOrDt: number,
+    acceleration?: number,
+    stepDt?: number,
+  ) {
+    const { entity, profile, geometryRevision, native, index, input, scratch, motor } = this;
+    const dt = typeof command === "number" ? stepDt : zOrDt;
     if (dt !== profile.dt)
       throw new Physics3DValidationError(
         "StaticMotor3D",
@@ -205,31 +316,55 @@ export class StaticScene {
         entity,
       );
     validateMotorState3D(entity, state, geometryRevision);
-    validateMotorIntent3D(entity, x, z, acceleration);
-    const { velocity } = integrateMotor3D(
-      state.velocity,
+    let intent: MotorIntent3D;
+    if (typeof command === "number") {
+      this.planar.x = command;
+      this.planar.z = zOrDt;
+      this.planar.acceleration = acceleration!;
+      intent = this.planar;
+    } else {
+      intent = command;
+    }
+    validateMotorIntent3D(entity, intent);
+    const maximum = this.capsule.data.halfHeight;
+    input.halfHeight = Math.fround(intent.halfHeight ?? maximum);
+    checkHeight(entity, input.halfHeight, maximum);
+    checkHeight(entity, state.halfHeight, maximum);
+    input.previous.halfHeight = state.halfHeight;
+    motor.vx = state.velocity.x;
+    motor.vy = state.velocity.y;
+    motor.vz = state.velocity.z;
+    motor.source = state.source;
+    motor.phase = state.phase;
+    motor.jumpHeld = state.jumpHeld;
+    motor.buffered = state.buffered;
+    motor.cut = state.releaseCut;
+    motor.grace = state.grace;
+    setJumpLevel3D(motor, intent.jump ?? false);
+    const movement = integrateMotor3D(
+      motor,
       state.grounded,
-      x,
-      z,
-      acceleration,
-      profile.braking,
+      intent.x,
+      intent.z,
+      intent.acceleration ?? profile.acceleration,
       profile.gravity,
       dt,
-      undefined,
+      intent.kind === "velocity" ? intent.y : undefined,
       scratch,
     );
+    input.jump = movement.jump;
     input.previous.grounded = state.grounded;
     const plan = index.plan(input, state.center, this.plan);
     index.position(entity, plan.target!);
     const motion = finishCharacter(native, index.queries, input, plan);
-    const result = finishMotor3D(velocity.y, motion, false, false, scratch.response);
+    finishMotor3D(motor, motion);
     native.bodies.rbTranslation(native.bodyHandles.get(entity)!, native.scratch);
-    return checkpoint(
-      geometryRevision,
-      vector(native.scratch),
-      { x: velocity.x, y: result.vy, z: velocity.z },
-      result.phase,
-      motion.grounded,
-    );
+    const shared = sharedMotion(this.samples, motion);
+    const result = checkpoint(geometryRevision, native.scratch, motor, motion, motor, dt, shared);
+    if (!shared) {
+      this.samples[this.sampleIndex] = result;
+      this.sampleIndex = (this.sampleIndex + 1) % 16;
+    }
+    return result;
   }
 }

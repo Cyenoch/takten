@@ -8,6 +8,7 @@ export {
   createMotorScratch3D,
   claimMotor3D,
   driveMotor3D,
+  setJumpLevel3D,
   integrateMotor3D,
   finishMotor3D,
   releaseMotor3D,

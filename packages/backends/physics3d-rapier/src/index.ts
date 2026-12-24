@@ -65,7 +65,7 @@ export function rapierPhysics3d({
         "physics3d",
         "image",
         defineRawResource(
-          `Physics3D:v2:rapier-${version}:${sha256}:${catalog.fingerprint}`,
+          `Physics3D:v3:rapier-${version}:${sha256}:${catalog.fingerprint}`,
           imageBytes,
           { resizable: true },
         ),

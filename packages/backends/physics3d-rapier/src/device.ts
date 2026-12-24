@@ -19,7 +19,8 @@ import {
   type PhysicsWork3D,
   type CharacterMotion3D,
   type CharacterMotors3D,
-  type MotorProfile3D,
+  type MotorIntent3D,
+  type MotorState3D,
   type StaticMotor3D,
   type GeometryCatalog3D,
   type HitBuffer3D,
@@ -33,7 +34,7 @@ import { createCollider } from "./create";
 import { colliderFrame, Definitions } from "./definitions";
 import { finishCharacter } from "./character";
 import { Contacts } from "./contacts";
-import { capture, prepare } from "./image";
+import { capture, prepare, type CommittedProfile } from "./image";
 import {
   Native,
   type Bindings,
@@ -45,7 +46,6 @@ import {
 } from "./native";
 import {
   Queries,
-  vector,
   matrix,
   createQueryWorkCounters,
   DEFAULT_QUERY_SCRATCH_CAPACITY,
@@ -69,7 +69,7 @@ export class Device implements Physics3DDevice {
   private readonly assembly: Assembly;
   private readonly contacts = new Contacts();
   private characters = new Map<EntityId, CharacterMotion3D>();
-  private profiles = new Map<EntityId, MotorProfile3D>();
+  private profiles = new Map<EntityId, CommittedProfile>();
   private readonly predictions = new Map<EntityId, { api: StaticMotor3D; scene: StaticScene }>();
   private boundary: number | undefined;
   private readonly detach;
@@ -323,6 +323,8 @@ export class Device implements Physics3DDevice {
     if (this.motorsEnabled && this.world.has(id, CharacterMotor3D)) {
       this.world.set(id, CharacterMotor3D, {
         teleport: velocity,
+        jumpHeld: false,
+        source: "motor",
         grace: 0,
         buffered: 0,
         cut: false,
@@ -438,17 +440,24 @@ export class Device implements Physics3DDevice {
           this.native.bodies.rbTranslation(this.native.bodyHandles.get(id)!, live.native.scratch);
           return checkpoint(
             live.geometryRevision,
-            vector(live.native.scratch),
-            { x: motor.vx, y: motor.vy, z: motor.vz },
-            motor.phase,
-            this.characters.get(id)!.grounded,
+            live.native.scratch,
+            motor,
+            this.characters.get(id)!,
+            this.profiles.get(id)!,
+            profile.dt,
           );
         } catch (error) {
           recordTrap(error);
           throw error;
         }
       },
-      advance: (state, x, z, acceleration, dt) => {
+      advance: (
+        state: MotorState3D,
+        x: number | MotorIntent3D,
+        z: number,
+        acceleration?: number,
+        dt?: number,
+      ) => {
         try {
           return current().advance(state, x, z, acceleration, dt);
         } catch (error) {
@@ -604,7 +613,10 @@ export class Device implements Physics3DDevice {
             body: a,
             pose: { ...pose, scaleX: 1, scaleY: 1, scaleZ: 1 },
             sleeping: n.bodies.rbIsSleeping(n.bodyHandles.get(a)!),
-            collider: { ...data },
+            collider:
+              data.shape === "capsule"
+                ? { ...data, halfHeight: n.colliders.coHalfHeight(n.colliderHandles.get(id)!)! }
+                : { ...data },
             ...(geometry ? { geometry } : {}),
           };
         }),
@@ -726,7 +738,7 @@ export class Device implements Physics3DDevice {
     clearLoads(n, commands);
     contacts.measure(n);
     const characters = new Map<EntityId, CharacterMotion3D>();
-    const profiles = new Map<EntityId, MotorProfile3D>();
+    const profiles = new Map<EntityId, CommittedProfile>();
     for (const { input, plan } of assembly.controllers) {
       characters.set(input.entity, motion(finishCharacter(n, this.queries, input, plan)));
       if (motors && world.has(input.entity, CharacterMotor3D)) {
@@ -739,6 +751,14 @@ export class Device implements Physics3DDevice {
           braking: m.braking,
           gravity: gravityY * m.gravityScale,
           generation: m.generation,
+          jumpSpeed: m.jumpSpeed,
+          releaseSpeed: m.releaseSpeed,
+          bufferSteps: m.bufferSteps,
+          graceSteps: m.graceSteps,
+          verticalLaunch: m.verticalLaunch,
+          jumpHeld: m.jumpHeld,
+          buffered: m.buffered,
+          cut: m.cut,
         });
       }
     }

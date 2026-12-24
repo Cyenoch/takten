@@ -136,7 +136,7 @@ test("a damaged ring and direct snapshot leave queries, Arena, commands and late
     const broken = ring.getBuffer(1)!;
     const magic = broken.findIndex(
       (v, i) =>
-        v === 2 && broken[i + 1] === 0x44 && broken[i + 2] === 0x50 && broken[i + 3] === 0x33,
+        v === 3 && broken[i + 1] === 0x44 && broken[i + 2] === 0x50 && broken[i + 3] === 0x33,
     );
     expect(magic).toBeGreaterThan(0);
     broken[magic + 36] = broken[magic + 36]! ^ 1;
