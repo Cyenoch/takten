@@ -42,7 +42,8 @@ test("CSV diagnostics identify mismatched mounts, duplicate sites and absent mod
     ),
   );
   const model3d = new Set(new Bun.Glob("**/*.voxel").scanSync(import.meta.dir + "/../assets"));
-  expect(validateDatabase(database, rows, { assets: { model3d } })).toEqual([
+  const sound = new Set(new Bun.Glob("**/*.wav").scanSync(import.meta.dir + "/../assets"));
+  expect(validateDatabase(database, rows, { assets: { model3d, sound } })).toEqual([
     expect.objectContaining({
       file: "tables/weapons.csv",
       line: 2,

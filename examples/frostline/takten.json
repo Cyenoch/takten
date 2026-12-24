@@ -12,11 +12,27 @@
   "startScene": "scenes/relay.scene",
   "tables": "src/tables.ts",
   "subpackages": {
-    "valley": ["*.jpg", "*.png"],
+    "valley": ["*.jpg", "*.png", "fx/**"],
     "models": ["*.voxel", "*.clip.json", "*.machine.json"],
     "audio": ["*.wav"]
   },
   "plugins": [
+    {
+      "use": "@takten/media/audio",
+      "config": {
+        "keep": [
+          "carrier-engine.wav",
+          "wind-rush.wav",
+          "jets.wav",
+          "slide-*.wav",
+          "thermite-burn.wav",
+          "revive.wav",
+          "recovery-charge.wav",
+          "package-descent.wav",
+          "ring-hum.wav"
+        ]
+      }
+    },
     {
       "use": "@takten/media/models"
     },

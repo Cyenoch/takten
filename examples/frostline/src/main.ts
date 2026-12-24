@@ -1,3 +1,5 @@
+import { audio } from "@project/tables";
+import { sounds } from "@project/sounds";
 import { animationPlugin } from "@takten/animation";
 import { visualEffectsPlugin } from "@takten/animation/vfx";
 import { spatialEffects } from "@takten/animation/vfx/spatial";
@@ -29,6 +31,7 @@ import { controls } from "./input";
 import { ShotViews } from "./hits";
 import { layers } from "./layers";
 import { mix } from "./mix";
+import { soundBank } from "./royale/soundscape";
 import { battle } from "./rules";
 import { speakers } from "./speakers";
 import { Cover3D, OperatorAim } from "./models";
@@ -75,40 +78,11 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         backend: headless ? silentAudio() : speakers(),
         spatial3D: spatialAudio3D,
         buses: mix,
-        sounds: {
-          "rifle-a.wav": {
-            others: ["rifle-b.wav"],
-            pitch: [0.96, 1.04],
-            volume: [0.94, 1],
-            maxConcurrent: 6,
-          },
-          "scatter.wav": { pitch: [0.95, 1.04], volume: [0.95, 1], maxConcurrent: 4 },
-          "marksman.wav": { pitch: [0.97, 1.03], volume: [0.96, 1], maxConcurrent: 3 },
-          "burst.wav": { pitch: [0.94, 1.05], maxConcurrent: 3 },
-          "powder-a.wav": {
-            others: [
-              "powder-b.wav",
-              "powder-c.wav",
-              "powder-d.wav",
-              "powder-e.wav",
-              "powder-f.wav",
-              "powder-g.wav",
-            ],
-            pitch: [0.96, 1.025],
-            volume: [0.88, 1],
-            maxConcurrent: 2,
-          },
-          "step.wav": {
-            others: ["snow-b.wav", "snow-c.wav", "snow-d.wav", "snow-e.wav", "snow-f.wav"],
-            pitch: [0.94, 1.035],
-            volume: [0.86, 1],
-            maxConcurrent: 6,
-          },
-          "hit.wav": { others: ["hit-b.wav"], pitch: [0.97, 1.045], maxConcurrent: 3 },
-          "swap.wav": { maxConcurrent: 1, cooldown: 0.09, pitch: [0.96, 1.02] },
-          "supply.wav": { cooldown: 0.14 },
-          "wound.wav": { cooldown: 0.14 },
-        },
+        ...soundBank(audio.ids),
+        // Keep the authored balance, using the importer timings on decoders that retain MP3 padding.
+        levels: Object.fromEntries(
+          Object.entries(sounds).map(([path, info]) => [path, { ...info, gain: 1 }]),
+        ),
         obstruction: { spatial: Physics3D },
       }),
     )
@@ -151,7 +125,7 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     mixer.setDucking(mix.music, mix.weapons, { volume: 0.58, attack: 0.05, release: 0.45 });
     mixer.setDucking(mix.weapons, mix.feedback, { volume: 0.72, attack: 0.018, release: 0.12 });
     mixer.setDucking(mix.gear, mix.feedback, { volume: 0.5, attack: 0.015, release: 0.2 });
-    void mixer.playMusic("wind.wav", { crossfade: 1 });
+    void mixer.playMusic("wind-rush.wav", { crossfade: 1 });
     const clearConcussion = (fade = 0.25) => {
       concussion?.leave(fade);
       concussion = undefined;
@@ -191,6 +165,11 @@ export const configure = Effect.fn("Frostline.configure")(function* (
       });
     });
   });
+  builder.presentationFrame(
+    "relay.soundscape",
+    () => (frame) => scene?.listen(frame),
+    FRAME_ORDER.views + 3,
+  );
   builder.presentationFrame(
     "relay.operators",
     () => (frame) => {

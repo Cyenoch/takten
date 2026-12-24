@@ -19,6 +19,10 @@ declare module "@project/subpackages" {
   export const subpackages: { readonly models: typeof import("../src/stage") };
 }
 
+declare module "@project/sounds" {
+  export const sounds: import("@takten/audio").SoundLevels;
+}
+
 declare module "@project/tables" {
   type Definitions = typeof import("../src/tables").default.tables;
   type Row<K extends keyof Definitions> = import("@takten/tables/schema").DecodedTableRow<

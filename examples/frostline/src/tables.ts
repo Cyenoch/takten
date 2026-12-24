@@ -22,9 +22,14 @@ const socket = col.enum([
 const audio = defineTable("audio", {
   columns: {
     id,
-    bus: col.enum(["weapons", "gear", "movement", "feedback"]),
+    bus: col.enum(["weapons", "gear", "movement", "feedback", "storm", "room"]),
     takes: count,
     loop: col.bool(),
+    files: col.list(col.asset("sound"), { unique: true }),
+  },
+  checkRow(cue, ctx) {
+    if (cue.files.length !== cue.takes)
+      ctx.error("files", cue.id + " requires " + cue.takes + " takes");
   },
 });
 const effects = defineTable("effects", {

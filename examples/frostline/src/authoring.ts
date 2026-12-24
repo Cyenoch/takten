@@ -16,7 +16,7 @@ import { layers } from "./layers";
 import { ComponentRegistry, defineAuthoring } from "@takten/scene";
 import { authoring as sprite } from "@takten/sprite/authoring";
 import { authoring as transform } from "@takten/transform/authoring";
-import { entrants, relay, Round, Soldier, Supply, Tactics } from "./state";
+import { AcousticFloor, entrants, relay, Round, Soldier, Supply, Tactics } from "./state";
 
 export const registry = new ComponentRegistry({
   names: {
@@ -39,6 +39,7 @@ export const registry = new ComponentRegistry({
     components: [
       [OperatorAim, { domain: "presentation" }],
       [Cover3D, { domain: "presentation" }],
+      [AcousticFloor, {}],
       [Round, {}],
       [Soldier, { fields: { slot: { min: 0, max: entrants - 1 } } }],
       [Tactics, {}],

@@ -1,7 +1,7 @@
 import { makeNoise3D, Senses3D } from "@takten/ai/spatial";
 import { Assets } from "@takten/assets";
 import { emitSound } from "@takten/audio";
-import { AudioListener3D, emitSound3D } from "@takten/audio/spatial3d";
+import { AudioListener3D } from "@takten/audio/spatial3d";
 import type { App, Plugin } from "@takten/core";
 import {
   defineBinaryResource,
@@ -25,6 +25,7 @@ import {
 import { intersectPlane3D, type ScreenRay3D } from "@takten/render";
 import { markSceneOwned, requestScene } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
+import { reloadSounds } from "./royale/soundscape";
 import { mix } from "./mix";
 import { squad } from "./bots";
 import { grenades, releaseTick } from "./grenades";
@@ -33,6 +34,8 @@ import { inventory } from "./inventory";
 import { aimPull, aimStick, controls, firePull, stopPull } from "./input";
 import { aimAssist, muzzleHeight, spotted } from "./sight";
 import {
+  AcousticFloor,
+  Footstep,
   Collected,
   Eliminated,
   Round,
@@ -100,20 +103,14 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
   const shooterFacing = { aimX: 0, aimZ: -1, dash: 0 };
   const motorIntent = { x: 0, z: 0, acceleration: 0 };
   const sound = assets && {
-    rifle: assets.asset("sound", "rifle-a.wav"),
-    scatter: assets.asset("sound", "scatter.wav"),
-    reload: assets.asset("sound", "reload.wav"),
-    marksman: assets.asset("sound", "marksman.wav"),
-    crack: assets.asset("sound", "crack.wav"),
+    reload: reloadSounds(app, assets),
+    crack: assets.asset("sound", "shield-break.wav"),
     wound: assets.asset("sound", "wound.wav"),
     hit: assets.asset("sound", "hit.wav"),
-    kill: assets.asset("sound", "eliminate.wav"),
-    slide: assets.asset("sound", "slide.wav"),
-    storm: assets.asset("sound", "siren.wav"),
+    kill: assets.asset("sound", "elimination.wav"),
+    storm: assets.asset("sound", "ring-tick.wav"),
     won: assets.asset("sound", "win.wav"),
     lost: assets.asset("sound", "lost.wav"),
-    foot: assets.asset("sound", "step.wav"),
-    boots: assets.asset("sound", "powder-a.wav"),
   };
 
   function dropLoot(round: Match, slot: number, x: number, z: number) {
@@ -265,16 +262,6 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
     const precision = weapon === "marksman";
     shotOrigin.x = at.x;
     shotOrigin.z = at.z;
-    if (sound)
-      emitSound3D(world, sound[weapon], {
-        at: shotOrigin,
-        minDistance: 3,
-        maxDistance: 25,
-        bus: mix.weapons,
-        volume: hero ? 0.56 : 0.32,
-        priority: hero ? 3 : 1,
-        obstruction: { layers: 1, occludedGain: 0.32, body: id },
-      });
     makeNoise3D(world, at, precision ? 27 : heavy ? 21 : 17, id);
     actor[weapon]--;
     actor.cooldown = hero ? gun.interval : heavy ? 42 : precision ? 40 : 10;
@@ -303,6 +290,8 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
       const distance = hit?.distance ?? (blocked ? cover.distance : gun.range);
       const ev = world.events.alloc(Shot);
       ev.owner = id;
+      ev.weapon = weapon;
+      ev.y = shotOrigin.y;
       ev.hitTick = view.tick;
       ev.hitFraction = view.fraction;
       ev.hitReason = view.reason;
@@ -441,7 +430,6 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
       player.dash = 12;
       player.dashWait = 112;
       makeNoise3D(world, at, 9, id);
-      if (sound) emitSound(world, sound.slide, { bus: mix.movement, volume: 0.24 });
     }
     const shooting = firing && player.trigger !== "blocked";
     const useBuffered = input.buffered("use", 7);
@@ -498,7 +486,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
       const status = round.ring;
       forecast(round);
       if (sound && status !== round.ring && round.ring === "closing")
-        emitSound(world, sound.storm, { volume: 0.34, priority: 3 });
+        emitSound(world, sound.storm, { bus: mix.feedback, volume: 0.34, priority: 3 });
       const trigger =
         controller?.(app, player) === undefined && playerInput(player, hero, here, round);
       squadStep(round, dt);
@@ -529,22 +517,14 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
             motor.relativeVz / motor.gait,
             actor.stride > 0.5 ? 0.14 : -0.14,
           );
-          const weight = 0.55 + 0.45 * Math.min(1, motor.gait / 4);
-          if (sound && id === player) {
-            emitSound(world, sound.boots, {
-              bus: mix.movement,
-              volume: 0.135 * weight,
-              priority: 0,
-            });
-          } else if (sound && detHypot(at.x - here.x, at.z - here.z) < 13) {
-            emitSound3D(world, sound.foot, {
-              at,
-              bus: mix.movement,
-              minDistance: 3,
-              maxDistance: 13,
-              volume: 0.36 * weight,
-              priority: 2,
-              obstruction: { layers: 1, occludedGain: 0.48, body: id },
+          if (sound && motor.support && detHypot(at.x - here.x, at.z - here.z) < 13) {
+            world.events.emit(Footstep, (step) => {
+              step.actor = id;
+              step.support = motor.support;
+              step.x = at.x;
+              step.y = at.y;
+              step.z = at.z;
+              step.weight = 0.55 + 0.45 * Math.min(1, motor.gait / 4);
             });
           }
         }
@@ -575,7 +555,15 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
           if (reloadRequested) input.consume("reload");
           actor.busy = gun.reload;
           if (sound && id === player)
-            emitSound(world, sound.reload, { bus: mix.gear, volume: 0.32, priority: 1 });
+            emitSound(world, sound.reload[weapon][actor[weapon] === 0 ? 1 : 0]!, {
+              bus: mix.weapons,
+              volume: 0.32,
+              priority: 3,
+              until: () =>
+                !world.isAlive(id) ||
+                world.getField(id, Soldier, "weapon") !== weapon ||
+                !world.getField(id, Soldier, "busy"),
+            });
           return;
         }
         if (
@@ -611,7 +599,11 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
       }
       if (round.phase !== "active") {
         if (sound)
-          emitSound(world, hero.health ? sound.won : sound.lost, { priority: 6, volume: 0.58 });
+          emitSound(world, hero.health ? sound.won : sound.lost, {
+            bus: mix.feedback,
+            priority: 6,
+            volume: 0.58,
+          });
         combatants.each((id) => {
           if (world.has(id, NavAgent3D)) stopAgent3D(world, id);
         });
@@ -624,9 +616,9 @@ export function battle(start: "menu" | "match", controller?: Controller): Plugin
     name: "frostline",
     requires: ["navigation3d", "perception3d", "physics3d"],
     build(b) {
-      b.component(Round, Soldier, Tactics, Supply, Frag)
+      b.component(Round, Soldier, Tactics, Supply, Frag, AcousticFloor)
         .resource(Matches, Tracks, Targets, ShotViews)
-        .event(Shot, Eliminated, Collected, Detonated);
+        .event(Shot, Eliminated, Collected, Detonated, Footstep);
       b.system("update", "frostline.battle", (app) => matchStep(app, start, controller));
     },
   };

@@ -110,9 +110,11 @@ export function inventory(app: App) {
   const physics = app.get(Physics3D);
   const assets = app.tryGet(Assets);
   const input = readInput(app, controls);
-  const pickup = assets?.asset("sound", "supply.wav");
-  const kit = assets?.asset("sound", "kit.wav");
-  const pin = assets?.asset("sound", "pin.wav");
+  const pickup = assets?.asset("sound", "pickup.wav");
+  const healed = assets?.asset("sound", "heal.wav");
+  const equipPlate = assets?.asset("sound", "equip.wav");
+  const kit = assets?.asset("sound", "heal-tick.wav");
+  const pin = assets?.asset("sound", "frag-pin.wav");
   const swap = assets?.asset("sound", "swap.wav");
   const nearby = nearbyLoot(app);
   const dropOrigin = { x: 0, y: 0.46, z: 0 };
@@ -130,7 +132,8 @@ export function inventory(app: App) {
     else actor.armor = Math.min(75, actor.armor + 45);
     if (actor.slot === 0) {
       report(round, item, "restored");
-      if (pickup !== undefined) emitSound(world, pickup, { bus: mix.gear, volume: 0.31 });
+      const finish = item === "plate" ? equipPlate : healed;
+      if (finish !== undefined) emitSound(world, finish, { bus: mix.gear, volume: 0.31 });
     }
   }
 
@@ -147,7 +150,7 @@ export function inventory(app: App) {
     actor.heat = 0;
     actor.recoil = 0;
     if (swap !== undefined && actor.slot === 0)
-      emitSound(world, swap, { bus: mix.gear, volume: 0.24, priority: 1 });
+      emitSound(world, swap, { bus: mix.weapons, volume: 0.24, priority: 1 });
   }
 
   function collect(round: Match, player: Fighter, at: Vec3) {
@@ -236,7 +239,7 @@ export function inventory(app: App) {
     const sound = item === "grenade" ? pin : kit;
     if (sound !== undefined && actor.slot === 0)
       emitSound(world, sound, {
-        bus: mix.gear,
+        bus: item === "grenade" ? mix.weapons : mix.gear,
         volume: 0.29,
         priority: 1,
       });

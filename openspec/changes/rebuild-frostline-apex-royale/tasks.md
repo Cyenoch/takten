@@ -171,7 +171,7 @@ Start after 1.4. Parallelize independent asset families. The rig owner accepts s
 - [ ] 9.4 [4 Neon] Author layered dive, bank, glide, brake, touchdown, crouch, slide, jump, tucked vault, knock and recovery poses. Inspect both operator variants for ground contact, joint clipping, weapon alignment and continuity without animated displacement.
 - [ ] 9.5 [4 Neon] Bind twin squad trails, flare, landing burst, slide trenches, dust, combat and rescue cues. Verify 64 readable airborne strands, budget attribution, surface changes and one occurrence across correction.
 - [ ] 9.6 [Helium] Reconcile model, motion, cue and subpackage inventories against the catalog. Confirm every source resolves through the delivered build and record the take, license or provenance and measured budget.
-- [ ] 9.7 [4 Neon] Generate and audition original weapon, reload, movement, aircraft, recovery, gear, combat and storm effects using the Sound plugin. Check three distinct shots and two reloads per gun, timing, trims, peaks and loop seams.
+- [x] 9.7 [4 Neon] Generate and audition original weapon, reload, movement, aircraft, recovery, gear, combat and storm effects using the Sound plugin. Check three distinct shots and two reloads per gun, timing, trims, peaks and loop seams.
 - [ ] 9.8 [4 Neon] Integrate variant pools, surface friction, obstruction, indoor reverb and fallback tails. Log listening tests on headphones and phone speakers during rapid fire, knock, shield break, headshot, Evo, ring, indoor transition and reconnect.
 
 ### 9A asset evidence
@@ -180,6 +180,13 @@ Start after 1.4. Parallelize independent asset families. The rig owner accepts s
 - Voxel previews covered loose and fitted equipment, tier markings, props and the station exterior and cutaway. The delivered bin mesh opened around its rear hinge. All 50 structural instances matched their box colliders cell by cell. Both 20-step flights cleared 1.76 m above the treads up to the roof. Doors measure 1.60 × 2.40 m and windows 2.56 × 1.36 m. The furnished station uses 2,720 triangles and the carrier 1,230. Their far models use 12 and 216 respectively, and the spruce proxy uses 84.
 - Offline project checks reported zero errors. The models package measured 4,205,188 B on Web and 4,282,758 B on both mini-game targets, including the stage entry on those targets. WeChat and Douyin main packages exceeded the 4,000,000 B warning threshold with 13,866 B and 11,632 B remaining under the hard limit.
 - The checks above cover asset production. Full-resolution scene and inventory comparisons for the new catalog, live traversal and aerial proxy approval still depend on the level, inventory and rendering integrations in 4.2, 5.2–5.6 and 10.3–10.5.
+
+### Audio review (2026-12-24)
+
+- Sound supplied the original effects. The accepted edits are the 102 files in `examples/frostline/tables/audio.csv`. Each gun has three layered reports and separate tactical and empty reloads in that order. The 1.5 s recovery loop repeats four times over 360 steps at 60 Hz. All 11 loops retain PCM for sample-accurate cuts. Takten's audio importer encodes 91 one-shots to MP3.
+- Codex auditioned the individual edits, doubled loops and decoded release sequence using in-session audio playback. A 17 s offline mix covered rapid fire, three footstep surfaces, indoor tails, shield break, headshot, knock, Evo, storm and recovery. Shortened the metallic ping, softened the magazine and dry-fire transients and recut similar reload attacks. The final mix retained distinct alerts with no obvious seam clicks or abrasive outliers.
+- Waveform and eight-band spectral checks covered all source and release takes. The 24 kHz mono PCM16 sources total 1,500,389 samples (3,005,266 bytes with headers), with zero sample sum per file and zero-valued loop endpoints. Decoded release peak reached −2.62 dBFS, RMS ranged from −29.17 to −18.79 dBFS, and the longest time below 1% of peak at the start and end was 2.5 ms and 34.92 ms. Maximum normalized cross-correlation over all lags within any shot pool was below 0.705. Audio packages measured 1,367,836 bytes on Web and 1,367,850 bytes on both mini-game targets.
+- Relay exercises three guns, snow, storm and combat. The mixer tests cover all ten pools, tagged floor changes, committed wall and floor obstruction, a single voice slot, correction and timeline resume. Live headphone and phone-speaker sessions, including online reconnect, remain open for 9.8. Record listener, device, take and result with the playable Royale encounters.
 
 ## 10. Continuous play and rendering
 

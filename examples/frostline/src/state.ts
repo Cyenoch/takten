@@ -157,11 +157,26 @@ export const Frag = defineComponent("Frag", {
   vz: f64(),
   fuse: u8(fuseTicks),
 });
+/** Attach to the collider returned by CharacterMotor3D.support. Untagged Relay terrain is snow. */
+export const AcousticFloor = defineComponent("AcousticFloor", {
+  material: enumField(["snow", "ice", "metal", "wood"]),
+  indoor: bool(),
+});
+export const Footstep = defineEvent("Footstep", () => ({
+  actor: NULL_ENTITY,
+  support: NULL_ENTITY,
+  x: 0,
+  y: 0,
+  z: 0,
+  weight: 0,
+}));
 export const Detonated = defineEvent("Detonated", () => ({ id: NULL_ENTITY, x: 0, y: 0, z: 0 }));
 export const Eliminated = defineEvent("Eliminated", () => ({ victim: NULL_ENTITY, x: 0, z: 0 }));
 export const Collected = defineEvent("Collected", () => ({ item: NULL_ENTITY, x: 0, z: 0 }));
 export const Shot = defineEvent("Shot", () => ({
   owner: NULL_ENTITY,
+  weapon: "rifle" as Gun,
+  y: 0,
   hitTick: 0,
   hitFraction: 0,
   hitReason: "server" as ShotReason,
@@ -181,7 +196,7 @@ export const Shot = defineEvent("Shot", () => ({
   damage: 0,
 }));
 
-export function relayEntity(world: World, name: "player" | "snow") {
+export function relayEntity(world: World, name: "player" | "snow" | "listener") {
   const id = currentSceneContext(world)?.instance?.entities.get(name);
   if (id === undefined) throw new Error(relay + " requires " + name);
   return id;

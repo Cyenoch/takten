@@ -10,6 +10,7 @@ import type { SceneContext } from "@takten/scene/runtime";
 import { sampleTransform3D, Transform3D } from "@takten/transform";
 import { effects, flight } from "./effects";
 import { cutaway } from "./cutaway";
+import { soundscape } from "./royale/soundscape";
 import { models } from "./models";
 import { fieldMask, foregroundLayer } from "./layers";
 import { hud } from "./hud";
@@ -39,6 +40,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
   const { node, world } = view;
   const render = app.get(Render);
   const player = relayEntity(app.world, "player");
+  const listen = soundscape(app, context, view, player);
   const pivot = node({});
   const camera = node({});
   world.add(camera, Camera3D, {
@@ -326,5 +328,5 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
     fire.draw(frame.dt, shots, reduced());
     shots.length = 0;
   }
-  return { draw, attachments };
+  return { draw, attachments, listen };
 }
