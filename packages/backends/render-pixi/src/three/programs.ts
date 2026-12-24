@@ -37,6 +37,12 @@ export interface DeviceProgram {
   bind(camera: Camera, width: number, height: number, capture?: RenderTarget): void;
 }
 
+export function surfaceWgsl(shader: SurfaceProgram): string {
+  if (!shader.wgsl)
+    throw new Error(`[render-pixi] WebGPU ${shader.sourceFile}: missing prepared WGSL surface`);
+  return shader.wgsl;
+}
+
 export const surfaceSettings = {
   transparent: true,
   depthWrite: false,

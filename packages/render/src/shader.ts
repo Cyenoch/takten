@@ -132,7 +132,7 @@ export interface SurfaceProgram<U extends Uniforms = Uniforms> {
   };
   readonly uniforms: U;
   readonly fragment: string;
-  readonly wgsl: string;
+  readonly wgsl?: string;
 }
 
 export interface SpatialMaterialValues<U extends Uniforms = Uniforms> {

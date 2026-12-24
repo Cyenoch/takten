@@ -557,6 +557,7 @@ export function miniGamePlatform(host: MiniGameHost): Layer.Layer<Platform | Min
         },
         onHide: (listener) => hides.on(listener),
         onShow: (listener) => shows.on(listener),
+        preventUnload: () => () => {},
         onMemoryPressure: (listener) => pressures.on(listener),
       };
       const onOnline = (listener: () => void) => onlines.on(listener);

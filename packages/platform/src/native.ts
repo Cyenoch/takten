@@ -1642,6 +1642,7 @@ export function nativePlatform(
           },
           onHide: (listener) => hides.on(listener),
           onShow: (listener) => shows.on(listener),
+          preventUnload: () => () => {},
           onMemoryPressure: (listener) => pressures.on(listener),
         },
         getCanvas() {

@@ -41,7 +41,7 @@ import type { SpatialDevice } from "./device";
 import { modelDescriptor, modelInstance, registerModels } from "./models";
 import { prepareIds, SpatialPicker } from "./pick";
 import { Cutaways } from "./cutaway";
-import { SpatialMaterials } from "./programs";
+import { SpatialMaterials, surfaceWgsl } from "./programs";
 import { SpatialScene } from "./scene";
 
 export type SpatialOverlay = (
@@ -86,7 +86,7 @@ async function validatePass(gpu: GPUDevice | undefined, submit: () => void | Pro
 
 /** Three wraps the function in a larger shader. Check the original module while its line numbers are intact. */
 async function checkSurfaceModule(gpu: GPUDevice, shader: SurfaceProgram) {
-  const code = shader.wgsl!;
+  const code = surfaceWgsl(shader);
   const module = gpu.createShaderModule({ code, label: shader.sourceFile });
   const info = await module.getCompilationInfo();
   const error = info.messages.find((message) => message.type === "error");

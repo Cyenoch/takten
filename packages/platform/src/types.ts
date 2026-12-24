@@ -259,6 +259,8 @@ export interface PlatformLifecycle {
   readonly hidden: boolean;
   onHide(listener: () => void): Unsubscribe;
   onShow(listener: () => void): Unsubscribe;
+  /** Request browser confirmation before leaving until released. Other hosts ignore this. */
+  preventUnload(): Unsubscribe;
   /** Mini games only: browsers do not tell. */
   onMemoryPressure(listener: (level: MemoryPressure) => void): Unsubscribe;
 }

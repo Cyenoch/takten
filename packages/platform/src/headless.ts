@@ -419,6 +419,7 @@ export function headlessPlatform(options: HeadlessOptions = {}): Layer.Layer<Pla
           },
           onHide: (listener) => hides.on(listener),
           onShow: (listener) => shows.on(listener),
+          preventUnload: () => () => {},
           onMemoryPressure: (listener) => pressures.on(listener),
         },
         getCanvas() {

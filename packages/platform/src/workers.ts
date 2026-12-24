@@ -201,6 +201,7 @@ export function workersPlatform(
           hidden: false,
           onHide: () => noopUnsubscribe,
           onShow: () => noopUnsubscribe,
+          preventUnload: () => noopUnsubscribe,
           onMemoryPressure: () => noopUnsubscribe,
         },
         textInput: { open: text.open },

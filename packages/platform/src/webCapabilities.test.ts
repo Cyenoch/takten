@@ -136,7 +136,133 @@ function withMockBrowserDom<T>(
   }
 }
 
+function openWebPlatform(scope: Scope.Scope) {
+  const layer = webPlatform({ container: document.createElement("div") });
+  return Context.get(Effect.runSync(Layer.buildWithScope(layer, scope)), Platform);
+}
+
 describe("web platform input capabilities", () => {
+  test("Ctrl shortcuts reach the game without triggering browser commands", () => {
+    withMockBrowserDom({}, ({ windowTarget }) => {
+      const scope = Scope.makeUnsafe();
+      try {
+        const host = openWebPlatform(scope);
+        const seen: string[] = [];
+        host.input.onEvent((event) => {
+          if (event.type === "keydown") seen.push(event.code);
+        });
+        const press = (code: string, modifiers: Partial<KeyboardEvent> = {}) => {
+          const event = Object.assign(new Event("keydown", { cancelable: true }), {
+            code,
+            ctrlKey: true,
+            ...modifiers,
+          });
+          windowTarget.dispatchEvent(event);
+          windowTarget.dispatchEvent(Object.assign(new Event("keyup"), { code }));
+          return event.defaultPrevented;
+        };
+        const keys = ["KeyS", "KeyR", "KeyD", "KeyA", "KeyW", "Tab", "Digit0", "ArrowLeft"];
+        for (const code of keys) expect(press(code)).toBe(true);
+        expect(seen).toEqual(keys);
+        expect(press("KeyI", { shiftKey: true })).toBe(false);
+        expect(press("KeyR", { shiftKey: true })).toBe(false);
+        expect(press("KeyW", { ctrlKey: false, metaKey: true })).toBe(false);
+        expect(press("KeyS", { altKey: true })).toBe(false);
+        expect(press("KeyL")).toBe(false);
+        const input = Object.assign(new HTMLElement(), { tagName: "INPUT" });
+        const event = Object.assign(new Event("keydown", { cancelable: true }), {
+          code: "KeyC",
+          ctrlKey: true,
+        });
+        Object.defineProperty(event, "target", { value: input });
+        windowTarget.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+        expect(seen).not.toContain("KeyC");
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+    });
+  });
+
+  test("fullscreen keyboard lock releases on exit and platform disposal", () => {
+    withMockBrowserDom({}, () => {
+      const scope = Scope.makeUnsafe();
+      const locks: string[][] = [];
+      let releases = 0;
+      Object.assign(navigator, {
+        keyboard: {
+          lock(keys: string[]) {
+            locks.push(keys);
+            return Promise.resolve();
+          },
+          unlock() {
+            releases++;
+          },
+        },
+      });
+      const fullscreen = (element: Element | null) => {
+        Object.assign(document, { fullscreenElement: element });
+        document.dispatchEvent(new Event("fullscreenchange"));
+      };
+      try {
+        openWebPlatform(scope);
+        fullscreen(document.body);
+        expect(locks[0]).toEqual([
+          "KeyW",
+          "KeyA",
+          "KeyS",
+          "KeyD",
+          "KeyR",
+          "KeyT",
+          "KeyN",
+          "KeyC",
+          "ControlLeft",
+          "ControlRight",
+          "Tab",
+          "Escape",
+        ]);
+        fullscreen(null);
+        expect(releases).toBe(1);
+        fullscreen(document.body);
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+      expect(releases).toBe(2);
+      fullscreen(document.body);
+      expect(locks).toHaveLength(2);
+    });
+  });
+
+  test("unload guards release independently and expire with the platform", () => {
+    withMockBrowserDom({}, ({ windowTarget }) => {
+      const scope = Scope.makeUnsafe();
+      const unload = () => {
+        const event = new Event("beforeunload", { cancelable: true }) as BeforeUnloadEvent;
+        Object.defineProperty(event, "returnValue", { writable: true, value: "initial" });
+        windowTarget.dispatchEvent(event);
+        return event;
+      };
+      try {
+        const { lifecycle } = openWebPlatform(scope);
+        expect(unload().defaultPrevented).toBe(false);
+        const first = lifecycle.preventUnload();
+        const second = lifecycle.preventUnload();
+        first();
+        first();
+        const guarded = unload();
+        expect(guarded.defaultPrevented).toBe(true);
+        expect(guarded.returnValue).toBe("");
+        second();
+        expect(unload().defaultPrevented).toBe(false);
+        lifecycle.preventUnload();
+        expect(unload().defaultPrevented).toBe(true);
+      } finally {
+        Effect.runSync(Scope.close(scope, Exit.void));
+      }
+      expect(unload().defaultPrevented).toBe(false);
+    });
+  });
+
   test("rotation and tab visibility jointly suspend the game and release held input", () => {
     withMockBrowserDom({ coarsePointer: true }, ({ windowTarget }) => {
       const scope = Scope.makeUnsafe();

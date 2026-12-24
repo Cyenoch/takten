@@ -29,7 +29,7 @@ import {
 import { BlendMode } from "@takten/render";
 import type { ViewInputs } from "./viewMaterials";
 import { destinationInputs } from "./blend";
-import { surfaceSettings, type DeviceProgram } from "./programs";
+import { surfaceSettings, surfaceWgsl, type DeviceProgram } from "./programs";
 import {
   cameraProjectionMatrixInverse,
   getViewPosition,
@@ -275,9 +275,11 @@ export function probeMesh(spatial: SpatialDevice): Texture {
   }
 }
 
-function createSurfaceGPU(shader: DeviceProgram["shader"], vertexColors = false): DeviceProgram {
-  if (!shader.wgsl)
-    throw new Error(`[render-pixi] WebGPU ${shader.sourceFile}: missing prepared WGSL surface`);
+export function createSurfaceGPU(
+  shader: DeviceProgram["shader"],
+  vertexColors = false,
+): DeviceProgram {
+  const code = surfaceWgsl(shader);
   const material = shader.lighting === "pbr" ? new MeshStandardNodeMaterial() : new NodeMaterial();
   if (shader.lighting !== "pbr") Object.assign(material, surfaceSettings);
   material.name = shader.sourceFile;
@@ -317,7 +319,7 @@ function createSurfaceGPU(shader: DeviceProgram["shader"], vertexColors = false)
   const tint = uniform(new Vector4(1, 1, 1, 1));
   const modulation = vertexColors ? tint.mul(vertexColor()) : tint;
   // The managed effect signature guarantees vec4<f32>. Three's native function type erases it.
-  const entry = wgslFn<Record<string, Node>>(shader.wgsl);
+  const entry = wgslFn<Record<string, Node>>(code);
   const channels = shader.channels ?? [];
   const sample = (index: number) =>
     entry(channels.length ? { ...inputs, tkChannel: float(index) } : inputs) as Node<"vec4">;

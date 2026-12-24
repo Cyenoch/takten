@@ -89,6 +89,9 @@ const CAPTURED_KEYS = new Set([
   "Quote",
 ]);
 
+const CTRL_SHORTCUT =
+  /^(?:Key[ABCDEFGMPQRSTVWXZ]|Digit[0-9]|Arrow(?:Up|Down|Left|Right)|Space|Tab)$/;
+
 /** They press what has the focus. If that is a text field, it opens and they write nothing. */
 const PRESS_KEYS = new Set(["Enter", "NumpadEnter"]);
 
@@ -259,11 +262,49 @@ function listenInput(
   hidden: () => boolean,
 ) {
   const heldKeys = new Set<string>();
+  const { keyboard } = navigator as {
+    readonly keyboard?: { lock?(keys: string[]): Promise<void>; unlock?(): void };
+  };
+  if (keyboard?.lock) {
+    const unlock = () => keyboard.unlock?.();
+    document.addEventListener(
+      "fullscreenchange",
+      () => {
+        if (!document.fullscreenElement) {
+          signal.removeEventListener("abort", unlock);
+          unlock();
+          return;
+        }
+        signal.addEventListener("abort", unlock, { once: true });
+        // A denied keyboard lock leaves ordinary keydown handling in place.
+        void keyboard
+          .lock?.([
+            "KeyW",
+            "KeyA",
+            "KeyS",
+            "KeyD",
+            "KeyR",
+            "KeyT",
+            "KeyN",
+            "KeyC",
+            "ControlLeft",
+            "ControlRight",
+            "Tab",
+            "Escape",
+          ])
+          .catch(() => {});
+      },
+      { signal },
+    );
+  }
 
   window.addEventListener(
     "keydown",
     (e) => {
       if (hidden() || isEditable(e.target)) return;
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && CTRL_SHORTCUT.test(e.code)) {
+        e.preventDefault();
+      }
       const captured = CAPTURED_KEYS.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey;
       if (e.repeat || heldKeys.has(e.code)) {
         if (captured) e.preventDefault();
@@ -599,6 +640,11 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
       };
       window.addEventListener("gamepadconnected", pollGamepads, { signal });
       window.addEventListener("gamepaddisconnected", pollGamepads, { signal });
+      let unloadGuards = 0;
+      const beforeUnload = (event: BeforeUnloadEvent) => {
+        event.preventDefault();
+        event.returnValue = "";
+      };
       const input = listenInput(emit, signal, isHidden);
       input.listenTo(canvas);
       const getCanvas = () => canvas;
@@ -789,6 +835,16 @@ export function webPlatform(options: WebPlatformOptions): Layer.Layer<Platform> 
           },
           onHide: (listener) => hides.on(listener),
           onShow: (listener) => shows.on(listener),
+          preventUnload() {
+            if (unloadGuards++ === 0)
+              window.addEventListener("beforeunload", beforeUnload, { signal });
+            let released = false;
+            return () => {
+              if (released) return;
+              released = true;
+              if (--unloadGuards === 0) window.removeEventListener("beforeunload", beforeUnload);
+            };
+          },
           onMemoryPressure: () => () => {},
         },
         textInput: { open: textInput.open },

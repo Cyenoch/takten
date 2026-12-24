@@ -66,7 +66,7 @@ import {
 import { MeshBasicNodeMaterial, FunctionCallNode, OperatorNode } from "three/webgpu";
 import { faceDirection, normalWorldGeometry } from "three/tsl";
 import { createSurfaceGL } from "./deviceGL";
-import { installDecalsGPU } from "./deviceGPU";
+import { createSurfaceGPU, installDecalsGPU } from "./deviceGPU";
 import { setBlend, destinationReaders } from "./blend";
 import { SpatialMaterials } from "./programs";
 import { cutSample } from "./cutaway";
@@ -1100,6 +1100,13 @@ const fieldProgram = {
   spatial: { stage: "opaque", map: true, normal: false, color: false, depth: false, uv: true },
   fragment: "precision highp float;",
 } as const;
+
+test("WebGL accepts a surface without WGSL and WebGPU identifies the missing source", () => {
+  const shader = { ...fieldProgram, wgsl: undefined };
+  const program = createSurfaceGL(shader);
+  program.material.dispose();
+  expect(() => createSurfaceGPU(shader)).toThrow("WebGPU field.shader.wgsl: missing prepared WGSL");
+});
 
 test("rollback expires only the restored world's surface and camera inputs", () => {
   const { app, world, visuals, assets, spatial, materials } = setup();
