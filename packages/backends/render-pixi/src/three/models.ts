@@ -25,6 +25,7 @@ import {
   type AnimationAction,
 } from "three";
 
+import { Semaphore } from "effect";
 import { loadModel, localResources, type ModelFiles, type ModelSource } from "./modelLoader";
 
 interface ModelReplacement {
@@ -132,6 +133,7 @@ export function registerModels(
   assets: AssetsApi,
   files: ModelFiles,
   app: App,
+  maxLoads = 2,
 ): LoaderBinding<ModelSource> {
   const simulation = app.components.has(Model3D.name)
     ? checkConsumers(app.world, "world")
@@ -140,8 +142,9 @@ export function registerModels(
     app.hasPresentation && app.presentationComponents.has(Model3D.name)
       ? checkConsumers(app.presentation, "presentation")
       : undefined;
+  const loads = Semaphore.makeUnsafe(maxLoads);
   const binding = assets.setLoader("model3d", {
-    load: (path) => loadModel(files, path),
+    load: (path) => loads.withPermit(loadModel(files, path)),
     unload: release,
     inUse: (source) => source.references > 1,
     byteSize: (source) => source.bytes,
@@ -180,6 +183,7 @@ export function modelDescriptor(assets: AssetsApi, handle: number): ModelDescrip
 }
 
 export interface ModelInstance {
+  readonly resources: ModelSource["resources"];
   readonly path: string;
   readonly root: Object3D;
   slot(material: Material): string | undefined;
@@ -287,6 +291,7 @@ export function modelInstance(
   return {
     root,
     path,
+    resources: source.resources,
     slot: (material) => source.slots.get(material),
     current: () => binding?.get(handle) === source,
     retain: () => retain(source),

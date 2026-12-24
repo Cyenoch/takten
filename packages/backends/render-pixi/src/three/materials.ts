@@ -42,6 +42,7 @@ function createMaterial(data: Surface, forceSinglePass: boolean) {
 }
 
 export interface SurfaceBinding {
+  readonly layout: string;
   readonly material: MeshBasicMaterial | MeshStandardMaterial;
   readonly handles: readonly number[];
   view: number;
@@ -215,6 +216,7 @@ export class Surfaces {
     if (!entry) {
       const material = create();
       entry = {
+        layout: key,
         material,
         handles: [texture, normal, emissive],
         view: -1,
@@ -228,6 +230,20 @@ export class Surfaces {
     entry.material.alphaTest = cutoff;
     group.samples.set(sample, entry);
     return entry;
+  }
+
+  /** White base for a run whose RGB tint is supplied by instanceColor. */
+  instanced(binding: SurfaceBinding) {
+    const { material, handles, layout } = binding;
+    return this.acquire(
+      layout,
+      () => material.clone(),
+      handles[0]!,
+      { color: 0xffffff, opacity: material.opacity },
+      material.alphaTest,
+      handles[1],
+      handles[2],
+    );
   }
 
   beginView(): void {

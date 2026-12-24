@@ -12,8 +12,9 @@ import {
   type Material,
   type Scene,
 } from "three";
+import { textureStorage } from "./modelTextures";
 
-function bytesOf(texture: Texture): number {
+export function bytesOf(texture: Texture): number {
   const { format, type } = texture;
   let { width, height } = texture;
   // r188 directional maps use a 32-bit comparison depth attachment on either renderer.
@@ -80,17 +81,27 @@ export function measureScene(scene: Scene, primitives: Iterable<BufferGeometry>)
   }
   for (const material of materials) {
     for (const value of Object.values(material)) {
-      if (value instanceof Texture) textures.add(value);
+      if (value instanceof Texture) textures.add(textureStorage(value));
     }
   }
   let textureBytes = 0;
+  let mipBytes = 0;
   // Converted inputs are render targets already counted by the device.
-  for (const texture of textures) if (!texture.renderTarget) textureBytes += bytesOf(texture);
+  for (const texture of textures)
+    if (!texture.renderTarget) {
+      const bytes = bytesOf(texture);
+      textureBytes += bytes;
+      if (texture.generateMipmaps)
+        mipBytes +=
+          bytes -
+          TextureUtils.getByteLength(texture.width, texture.height, texture.format, texture.type);
+    }
   let targetBytes = 0;
   for (const texture of attachments) targetBytes += bytesOf(texture);
   return {
     geometryBytes,
     textureBytes,
+    mipBytes,
     targetBytes,
     skeletonBytes,
     skinnedVertices,

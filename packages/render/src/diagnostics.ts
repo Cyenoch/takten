@@ -28,7 +28,21 @@ export interface ResourceCounts {
   readonly lost?: number;
 }
 
+export interface BatchStats {
+  readonly key: string;
+  readonly capacity: number;
+  readonly instances: number;
+  readonly draws: number;
+  readonly reallocations: number;
+  readonly uploadedBytes: number;
+  readonly fallback?: string;
+}
+
 export interface ViewCost {
+  readonly batches?: readonly BatchStats[];
+  readonly depthBytes?: number;
+  readonly resolveBytes?: number;
+  readonly multisampleBytes?: number;
   readonly view: {
     readonly world: "game" | "presentation";
     readonly entity: EntityId;
@@ -309,6 +323,15 @@ export class PhysicalResourceLedger {
         ...(readers !== undefined && { readers }),
       });
     }
+  }
+
+  /** A retired version becomes reusable only after its last reader releases it. */
+  reuse(id: number): void {
+    const entry = this.live.get(id);
+    if (!entry || entry.state !== "retired") return;
+    if (entry.readers?.size) throw new Error("[render] allocation " + id + " still has readers");
+    this.counts[entry.resourceClass].retired--;
+    entry.state = "live";
   }
 
   /** Terminal release of a live or retired allocation. */
@@ -735,6 +758,13 @@ export interface RenderFrameDiagnostic {
   };
   /** Spatial draws for this frame and resident scene resources counted once across cameras. */
   readonly spatial?: {
+    readonly dormantActors?: number;
+    readonly dormantBytes?: number;
+    readonly scratchBytes?: number;
+    readonly environmentBytes?: number;
+    readonly mipBytes?: number;
+    readonly conversionBytes?: number;
+    readonly retiredBytes?: number;
     readonly instances: number;
     readonly geometryBytes: number;
     readonly particleOutputs?: {
@@ -763,6 +793,7 @@ export interface RenderFrameDiagnostic {
       /** Unavailable when a draw's arguments are resident on the GPU. */
       readonly triangles?: number;
       /** Completed opaque spatial inputs shared by all consumers of this view. */
+      readonly batches?: readonly BatchStats[];
       readonly captures?: number;
       /** Shader sources omitted because the tier exhausted its shared scene captures. */
       readonly skippedSceneInputs?: readonly string[];

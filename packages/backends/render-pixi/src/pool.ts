@@ -1,4 +1,8 @@
-import type { CompiledRenderGraph, PhysicalResourceLedger } from "@takten/render";
+import {
+  physicalSpecKey,
+  type CompiledRenderGraph,
+  type PhysicalResourceLedger,
+} from "@takten/render";
 import { RenderTexture, type TEXTURE_FORMATS, type TextureSource } from "pixi.js";
 
 import { bytesPerPixel } from "./stats";
@@ -46,7 +50,20 @@ export class TargetPool {
   private readonly outputs = new Set<TextureSource>();
   private frame = 0;
 
-  constructor(private readonly ledger?: PhysicalResourceLedger) {}
+  constructor(private ledger?: PhysicalResourceLedger) {}
+
+  attachLedger(ledger: PhysicalResourceLedger) {
+    this.ledger = ledger;
+  }
+
+  get transientBytes(): number {
+    let bytes = 0;
+    for (const {
+      texture: { source },
+    } of this.transient)
+      bytes += attachmentBytes(source.pixelWidth, source.pixelHeight, source);
+    return bytes;
+  }
 
   physicalIdOf(source: TextureSource | undefined): number | undefined {
     if (!source) return undefined;
@@ -94,7 +111,7 @@ export class TargetPool {
     const currentGen = this.ledger.deviceGeneration;
     const existing = this.sourceIds.get(source);
     if (existing && existing.generation === currentGen) return;
-    const bytes = source.pixelWidth * source.pixelHeight * bytesPerPixel(source.format);
+    const bytes = attachmentBytes(source.pixelWidth, source.pixelHeight, source);
     const id = this.ledger.create({
       resourceClass: "target",
       owner,
@@ -174,15 +191,7 @@ export class TargetPool {
       }
       let key = this.slotToKey[tex.aliasSlot];
       if (!key) {
-        const {
-          width,
-          height,
-          resolution,
-          format,
-          scaleMode = "linear",
-          antialias = false,
-        } = tex.desc;
-        const specKey = `${width}x${height}@${resolution}:${format}:${scaleMode}:${antialias}`;
+        const specKey = physicalSpecKey(tex.desc);
         const rank = this.specCounts.get(specKey) ?? 0;
         this.specCounts.set(specKey, rank + 1);
         key = `${specKey}#${rank}`;
@@ -196,15 +205,27 @@ export class TargetPool {
           resolution,
           format,
           scaleMode = "linear",
-          antialias = false,
+          samples,
+          antialias,
+          mipLevelCount,
+          arrayLayerCount,
+          viewDimension,
         } = tex.desc;
+        // Pixi's shared WebGL/WebGPU color path exposes single sample and 4x MSAA.
+        if (samples === 2)
+          throw new Error(
+            `[render-pixi] ${tex.debugName}: requested 2x MSAA, expected 1 or 4 samples`,
+          );
         const texture = RenderTexture.create({
           width,
           height,
           resolution,
           format,
           scaleMode,
-          antialias,
+          antialias: samples === undefined ? (antialias ?? false) : samples > 1,
+          mipLevelCount: mipLevelCount ?? 1,
+          arrayLayerCount: arrayLayerCount ?? 1,
+          viewDimension,
         });
         entry = { texture, usedAt: 0 };
         this.entries.set(key, entry);
@@ -324,4 +345,25 @@ export class TargetPool {
     }
     this.transient.length = 0;
   }
+}
+
+export function attachmentBytes(
+  width: number,
+  height: number,
+  desc: {
+    format: string;
+    samples?: number;
+    antialias?: boolean;
+    mipLevelCount?: number;
+    arrayLayerCount?: number;
+  },
+) {
+  const samples = desc.samples ?? (desc.antialias ? 4 : 1);
+  let pixels = samples > 1 ? width * height * samples : 0;
+  for (let i = 0; i < (desc.mipLevelCount ?? 1); i++) {
+    pixels += width * height;
+    width = Math.max(1, width >> 1);
+    height = Math.max(1, height >> 1);
+  }
+  return pixels * (desc.arrayLayerCount ?? 1) * bytesPerPixel(desc.format);
 }

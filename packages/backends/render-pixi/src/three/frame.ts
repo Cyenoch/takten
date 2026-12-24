@@ -2,6 +2,7 @@ import type { AssetsApi } from "@takten/assets";
 import { spatialViewsForPreparation } from "@takten/camera";
 import type { App } from "@takten/core";
 import type { EntityId, World } from "@takten/ecs";
+import { defaultResidency, type ResidencyPolicy } from "@takten/graphics3d";
 import { logger } from "@takten/log";
 import { trackRenderTimeline } from "@takten/render";
 import type {
@@ -49,7 +50,8 @@ interface Output {
   readonly view: View3D;
 }
 
-const matches = (a: View3D, b: View3D) => a.camera === b.camera && a.cameraWorld === b.cameraWorld;
+const matches = (a: View3D, b: View3D) =>
+  a.camera === b.camera && a.cameraWorld === b.cameraWorld && (a.seat ?? 0) === (b.seat ?? 0);
 
 /** GPU error scopes belong to the shared device. Pop before yielding to unrelated work. */
 async function validatePass(gpu: GPUDevice | undefined, submit: () => void | Promise<unknown>) {
@@ -84,6 +86,8 @@ async function checkSurfaceModule(gpu: GPUDevice, shader: SpatialShader) {
 
 /** One application owns the model bindings. A replacement device owns fresh pictures and reads. */
 export class SpatialFrame {
+  private readonly policy: ResidencyPolicy;
+  private measuring = false;
   readonly materials: SpatialMaterials;
   private completedStep: number | undefined;
   private timeline: () => boolean;
@@ -101,9 +105,16 @@ export class SpatialFrame {
     platform: PixiPlatform,
     private readonly textureOf: (handle: number) => Texture | undefined,
     private readonly visible: (entity: EntityId, of?: "presentation") => boolean,
+    residency?: Partial<ResidencyPolicy>,
   ) {
+    this.policy = { ...defaultResidency, ...residency };
+    for (const [name, value] of Object.entries(this.policy)) {
+      const minimum = name === "maxLoads" || name === "uploadBytesPerFrame" ? 1 : 0;
+      if (!Number.isSafeInteger(value) || value < minimum)
+        throw new Error("[render-pixi] residency." + name + " must be an integer >= " + minimum);
+    }
     this.materials = new SpatialMaterials(app);
-    this.models = registerModels(assets, platform, app);
+    this.models = registerModels(assets, platform, app, this.policy.maxLoads);
     this.timeline = trackRenderTimeline(app);
   }
 
@@ -125,6 +136,7 @@ export class SpatialFrame {
         this.visible,
         this.materials,
         ledger,
+        this.policy,
       ),
       picker: new SpatialPicker(this.app, device, () => this.timeline()),
     };
@@ -149,6 +161,7 @@ export class SpatialFrame {
     const scene = this.generation.scene.measure();
     return {
       ...scene,
+      ...this.generation.device.textureCosts?.(),
       targetBytes: scene.targetBytes + this.generation.device.targetBytes(),
       views: this.work.slice(),
     };
@@ -168,21 +181,28 @@ export class SpatialFrame {
   ) {
     const beforePasses = counter.passCount;
     const before = counter.drawCount;
-    const beforeVertices = counter.vertexCount;
+    const beforeTriangles = counter.triangleCount;
     const beforeIndirect = counter.indirectDrawCount;
     const scene = this.generation!.scene;
     const instances = scene.instanceCount;
     const { device } = this.generation!;
     const captures = device.captures;
-    draw?.();
+    this.measuring = true;
+    try {
+      draw?.();
+    } finally {
+      this.measuring = false;
+    }
     const indirectDraws = counter.indirectDrawCount - beforeIndirect;
     const viewDraws = counter.drawCount - before;
     const viewInstances = scene.instanceCount - instances;
     const viewCaptures = device.captures - captures;
-    const triangles = indirectDraws ? undefined : (counter.vertexCount - beforeVertices) / 3;
+    const triangles = indirectDraws ? undefined : counter.triangleCount - beforeTriangles;
     const skipped =
       draw && device.skippedSceneInputs.length ? device.skippedSceneInputs.slice() : undefined;
+    const batches = draw ? scene.batchStats() : [];
     this.work.push({
+      batches,
       camera: view.camera,
       world: view.cameraWorld ? "presentation" : "game",
       ...(target !== undefined && { target }),
@@ -204,6 +224,7 @@ export class SpatialFrame {
     const physicalHeight = Math.max(1, Math.round(viewport.height * pixelRatio));
     const samples = targetInfo?.samples ?? 1;
     this.viewCostList.push({
+      batches,
       view: {
         world: view.cameraWorld ? "presentation" : "game",
         entity: view.camera,
@@ -221,6 +242,9 @@ export class SpatialFrame {
       resolves: draw && samples > 1 ? 1 : 0,
       opaqueCopies: viewCaptures,
       intermediateBytes: targetInfo?.bytes ?? 0,
+      depthBytes: targetInfo?.depthBytes ?? 0,
+      resolveBytes: targetInfo?.resolveBytes ?? 0,
+      multisampleBytes: targetInfo?.multisampleBytes ?? 0,
       reasons: skipped ?? [],
     });
   }
@@ -248,6 +272,14 @@ export class SpatialFrame {
     this.invalidate();
     this.timeline = trackRenderTimeline(this.app);
     return true;
+  }
+
+  get pending() {
+    return this.generation?.scene.pending ?? false;
+  }
+
+  pendingView(view: View3D) {
+    return this.generation?.scene.pendingView(view);
   }
 
   get available() {
@@ -279,6 +311,12 @@ export class SpatialFrame {
     return this.generation?.scene.materialReader(view, handle);
   }
 
+  failedTarget(destination: number) {
+    this.generation?.picker.invalidateTarget(destination);
+    for (const key of this.outputs)
+      if (key.destination === destination) this.generation?.device.release(key);
+  }
+
   refresh(texture: Texture) {
     this.generation?.device.refresh(texture);
     this.generation?.picker.commit();
@@ -298,9 +336,9 @@ export class SpatialFrame {
     this.work.length = 0;
     this.viewCostList.length = 0;
     device.beginFrame(seconds, quality);
-    scene.beginFrame(alpha);
     const active = views.filter((view) => view.kind === "3d");
     for (const { view } of targets) if (view.kind === "3d") active.push(view);
+    scene.beginFrame(alpha, active);
     picker.retain(active);
     for (let i = this.outputs.length - 1; i >= 0; i--) {
       const key = this.outputs[i]!;
@@ -449,6 +487,7 @@ export class SpatialFrame {
     const width = Math.max(1, Math.round(vp.width * out.pixelRatio));
     const height = Math.max(1, Math.round(vp.height * out.pixelRatio));
     const prepared = scene.prepareView(view, destination);
+    const restore = this.measuring ? scene.observeFallbacks() : undefined;
     const screen = destination === undefined && !out.capture;
     const detach = screen ? this.overlay?.(prepared.scene, prepared.camera) : undefined;
     const cleanup = screen && this.inspectors.size ? new Array<() => void>() : undefined;
@@ -471,6 +510,7 @@ export class SpatialFrame {
       try {
         if (cleanup) for (const remove of cleanup.reverse()) remove();
       } finally {
+        restore?.();
         detach?.();
       }
     }

@@ -1,3 +1,4 @@
+import { PhysicalResourceLedger } from "@takten/render";
 import { Effect, Exit } from "effect";
 import {
   BufferImageSource,
@@ -10,6 +11,9 @@ import {
 } from "pixi.js";
 import {
   DataTexture,
+  CanvasTexture,
+  RepeatWrapping,
+  SRGBColorSpace,
   Mesh,
   MeshBasicMaterial,
   OrthographicCamera,
@@ -17,6 +21,8 @@ import {
   Scene,
 } from "three";
 import { openWebGL2, type RendererOptions } from "../src/device";
+import { shareModelTextures } from "../src/three/modelTextures";
+import { measureScene } from "../src/three/measure";
 import { loadWebGPU } from "../src/programs";
 import { check, close } from "./report";
 import { BACKEND } from "./scene";
@@ -204,6 +210,8 @@ export async function spatialDeviceChecks() {
   };
   try {
     if (!spatial) throw new Error("missing spatial device");
+    const ledger = new PhysicalResourceLedger(1);
+    spatial.attachLedger?.(ledger);
     const gl = device ? null : canvas.getContext("webgl2")!;
     const gpu = "frameAutoUpdate" in spatial.renderer ? spatial.renderer : undefined;
     if (gl) {
@@ -236,6 +244,82 @@ export async function spatialDeviceChecks() {
       pixels,
     );
     hud.visible = false;
+    if (gl) {
+      const cube = RenderTexture.create({
+        width: 32,
+        height: 32,
+        viewDimension: "cube",
+        arrayLayerCount: 6,
+        mipLevelCount: 2,
+      });
+      const array = RenderTexture.create({
+        width: 32,
+        height: 32,
+        viewDimension: "2d-array",
+        arrayLayerCount: 2,
+        mipLevelCount: 2,
+      });
+      const subresources = [
+        { target: cube, layer: 0, mipLevel: 0 },
+        { target: cube, layer: 2, mipLevel: 0 },
+        { target: cube, layer: 2, mipLevel: 1 },
+        { target: array, layer: 0, mipLevel: 0 },
+        { target: array, layer: 1, mipLevel: 0 },
+        { target: array, layer: 1, mipLevel: 1 },
+      ];
+      try {
+        for (const [i, binding] of subresources.entries()) {
+          renderer.renderTarget.bind({
+            ...binding,
+            clear: true,
+            clearColor: [(i + 1) / 8, 0, 0, 1],
+          });
+          read(draw());
+        }
+        const colors = [];
+        for (const binding of subresources) {
+          renderer.renderTarget.bind({ ...binding, clear: false });
+          const pixel = new Uint8Array(4);
+          gl.readPixels(3, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          colors.push(pixel[0]!);
+        }
+        check(
+          "alternating equal-size faces, array layers and mips survive mixed views",
+          colors.every((red, i) => Math.abs(red - (i + 1) * 32) <= 1),
+          colors,
+        );
+      } finally {
+        renderer.renderTarget.bind({ target, clear: false });
+        cube.destroy(true);
+        array.destroy(true);
+      }
+    }
+    const interruptedKey = {};
+    const prior = spatial.draw(scene, camera, interruptedKey, 64, 64, neutral);
+    const failure = new Error("interrupted spatial refresh");
+    const beforeDraw = far.onBeforeRender;
+    let errorDuringDraw: unknown;
+    try {
+      far.onBeforeRender = () => {
+        throw failure;
+      };
+      spatial.draw(scene, camera, interruptedKey, 64, 64, neutral);
+    } catch (error) {
+      errorDuringDraw = error;
+    } finally {
+      far.onBeforeRender = beforeDraw;
+    }
+    const failed = spatial.viewTargetInfo?.(interruptedKey);
+    const recovered = read(spatial.draw(scene, camera, interruptedKey, 64, 64, neutral))(32, 32);
+    check(
+      "a failed refresh retires its output and the next complete draw recovers",
+      errorDuringDraw === failure &&
+        prior.destroyed &&
+        !failed &&
+        close([recovered], [[0, 255, 0, 255]]),
+      recovered,
+    );
+    spatial.release(interruptedKey);
     const first = draw();
     const second = spatial.draw(scene, camera, other, 64, 64, neutral);
     for (let i = 0; i < 10; i++) {
@@ -364,6 +448,52 @@ export async function spatialDeviceChecks() {
     );
     far.visible = true;
     far.material.color.set(0xffffff);
+    const image = document.createElement("canvas");
+    image.width = image.height = 4096;
+    const pen = image.getContext("2d")!;
+    pen.fillStyle = "red";
+    pen.fillRect(0, 0, 2048, 4096);
+    pen.fillStyle = "blue";
+    pen.fillRect(2048, 0, 2048, 4096);
+    const clamp = new CanvasTexture(image);
+    clamp.colorSpace = SRGBColorSpace;
+    clamp.offset.x = 1;
+    const repeat = clamp.clone();
+    repeat.wrapS = RepeatWrapping;
+    const secondMaterial = new MeshBasicMaterial({ map: repeat });
+    far.material.map = clamp;
+    const sharedImages = shareModelTextures([far.material, secondMaterial]);
+    spatial.uploadModelTexture!(clamp);
+    spatial.bindModelTextures!([...sharedImages]);
+    const original = far.material;
+    const sampledColors = [];
+    for (const material of [original, secondMaterial, original]) {
+      far.material = material;
+      material.needsUpdate = true;
+      sampledColors.push(read(draw())(16, 32));
+    }
+    const extra = new Mesh(geometry, secondMaterial);
+    scene.add(extra);
+    const costs = measureScene(scene, []);
+    check(
+      "4096-square color storage serves clamp and repeat with one mip chain",
+      costs.textureBytes - costs.mipBytes === 64 * 1024 * 1024 &&
+        costs.textureBytes <= 86 * 1024 * 1024 &&
+        costs.mipBytes > 0 &&
+        close(sampledColors, [
+          [0, 0, 255, 255],
+          [255, 0, 0, 255],
+          [0, 0, 255, 255],
+        ]),
+      { costs, sampledColors },
+    );
+    extra.removeFromParent();
+    extra.dispose();
+    secondMaterial.dispose();
+    far.material.map = null;
+    for (const texture of sharedImages) texture.dispose();
+    repeat.dispose();
+    image.width = image.height = 1;
     far.material.transparent = true;
     far.material.needsUpdate = true;
     for (const [index, tint] of [0x804020, 0x208040, 0x402080, 0x808080].entries()) {
@@ -419,6 +549,47 @@ export async function spatialDeviceChecks() {
       far.material.map === sampled && close([refreshed], [[255, 0, 255, 255]]),
       refreshed,
     );
+    const releaseA = spatial.retainCoverage(sampled)!;
+    const releaseB = spatial.retainCoverage(sampled)!;
+    pattern.children[3]!.tint = 0x00ffff;
+    paint();
+    const fresh = spatial.sample(input);
+    const held = read(draw())(56, 56);
+    far.material.map = fresh;
+    const current = read(draw())(56, 56);
+    releaseA();
+    releaseA();
+    const pending = ledger.reconcile();
+    releaseB();
+    const settled = ledger.reconcile();
+    check(
+      "two leases pin exact coverage until the final reader and recycle the old attachment",
+      fresh !== sampled &&
+        close(
+          [held, current],
+          [
+            [255, 0, 255, 255],
+            [0, 255, 255, 255],
+          ],
+        ) &&
+        pending.retired === 1 &&
+        settled.retired === 0 &&
+        settled.outstandingReaders.size === 0,
+      { held, current, pending, settled },
+    );
+    const beforeLoop = ledger.snapshot();
+    for (let i = 0; i < 20; i++) {
+      const release = spatial.retainCoverage(far.material.map)!;
+      paint();
+      far.material.map = spatial.sample(input);
+      release();
+    }
+    check(
+      "overlapping held coverage reuses two RGBA8 versions",
+      ledger.snapshot().textures.created === beforeLoop.textures.created &&
+        spatial.textureCosts?.().conversionBytes === 2 * 64 * 64 * 4,
+      spatial.textureCosts?.(),
+    );
     input.resize(16, 16);
     paint();
     const smaller = spatial.sample(input);
@@ -440,6 +611,63 @@ export async function spatialDeviceChecks() {
       roles,
     );
     atlas.destroy(true);
+    input.resize(64, 64);
+    paint();
+    const region = () =>
+      new Texture({
+        source: input.source,
+        frame: new Rectangle(0, 0, 64, 64),
+        orig: new Rectangle(0, 0, 96, 80),
+        trim: new Rectangle(24, 8, 64, 64),
+        rotate: 2,
+      });
+    const rotated = region();
+    const duplicate = region();
+    const old = spatial.sample(rotated);
+    const pin = spatial.retainCoverage(old)!;
+    const sameRegion = spatial.sample(duplicate);
+    rotated.destroy();
+    const points = [
+      [4, 32],
+      [26, 20],
+      [50, 20],
+      [26, 44],
+      [50, 44],
+    ] as const;
+    const corners = (background: number) => {
+      const sample = read(draw(), background);
+      return points.map(([x, y]) => sample(x, y));
+    };
+    far.material.map = old;
+    const beforeUpdate = corners(0);
+    pattern.children[0]!.tint = 0x00ff00;
+    paint();
+    input.source.update();
+    const next = spatial.sample(duplicate);
+    const oldAgain = corners(0);
+    far.material.map = next;
+    const afterUpdate = corners(0);
+    const light = corners(1);
+    pin();
+    check(
+      "rotated trim shares its region and keeps prior translucent coverage through updates",
+      sameRegion === old &&
+        next !== old &&
+        close(beforeUpdate, oldAgain) &&
+        !close(beforeUpdate, afterUpdate) &&
+        close(
+          [afterUpdate[0]!, light[0]!],
+          [
+            [0, 0, 0, 255],
+            [255, 255, 255, 255],
+          ],
+        ),
+      { beforeUpdate, oldAgain, afterUpdate, light },
+    );
+    duplicate.destroy();
+    pattern.children[0]!.tint = 0x804020;
+    input.resize(16, 16);
+    paint();
     const raw = new Texture({
       source: new BufferImageSource({
         width: 1,
@@ -523,6 +751,11 @@ export async function spatialDeviceChecks() {
       );
     }
     await disposeThree();
+    check(
+      "spatial device releases every tracked allocation",
+      ledger.reconcile().live === 0,
+      ledger.reconcile(),
+    );
     const owner = read(input)(8, 8);
     check(
       "Pixi still samples the original after Three teardown",

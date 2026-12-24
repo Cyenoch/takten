@@ -11,11 +11,30 @@ export type PostScope = "per-view" | "screen";
 
 export type TransientTextureFormat = "rgba8unorm" | "rgba16float" | "r32float";
 
-export interface TransientTextureDesc {
+export type ColorEncoding = "linear" | "srgb" | "data";
+export type TextureUse = "attachment" | "sample" | "copySrc" | "copyDst";
+export type TargetFormat =
+  TransientTextureFormat | "r8unorm" | "depth24plus" | "depth24plus-stencil8";
+
+/** Physical storage and interpretation. A subresource is selected at bind time. */
+export interface ViewAttachment {
+  readonly width: number;
+  readonly height: number;
+  readonly format: TargetFormat;
+  readonly samples: 1 | 2 | 4;
+  readonly usage: readonly TextureUse[];
+  readonly encoding: ColorEncoding;
+  readonly alpha: "opaque" | "straight" | "premultiplied" | "none";
+}
+
+export interface TransientTextureDesc extends Partial<ViewAttachment> {
   readonly width: number;
   readonly height: number;
   readonly resolution: number;
-  readonly format: TransientTextureFormat;
+  readonly format: TargetFormat;
+  readonly mipLevelCount?: number;
+  readonly arrayLayerCount?: number;
+  readonly viewDimension?: "2d" | "2d-array" | "cube";
   readonly scaleMode?: "linear" | "nearest";
   readonly antialias?: boolean;
 }
@@ -102,10 +121,23 @@ interface PhysicalSlot {
   lastPass: number;
 }
 
-function physicalSpecKey(desc: TransientTextureDesc): string {
-  const scaleMode = desc.scaleMode ?? "linear";
-  const antialias = desc.antialias ?? false;
-  return `${desc.width}x${desc.height}@${desc.resolution}:${desc.format}:${scaleMode}:${antialias}`;
+export function physicalSpecKey(desc: TransientTextureDesc): string {
+  const samples = desc.samples ?? (desc.antialias ? 4 : 1);
+  const usage = desc.usage ? [...new Set(desc.usage)].sort().join(",") : "attachment,sample";
+  return [
+    desc.width,
+    desc.height,
+    desc.resolution,
+    desc.format,
+    desc.scaleMode ?? "linear",
+    samples,
+    desc.encoding ?? "srgb",
+    desc.alpha ?? "premultiplied",
+    usage,
+    desc.mipLevelCount ?? 1,
+    desc.arrayLayerCount ?? 1,
+    desc.viewDimension ?? "2d",
+  ].join(":");
 }
 
 /**

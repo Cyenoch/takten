@@ -40,7 +40,7 @@ import {
   Sprite,
   Texture,
   type Renderer,
-  type TextureSource,
+  TextureSource,
   type WebGLRenderer,
   type WebGPURenderer,
 } from "pixi.js";
@@ -80,7 +80,8 @@ import { ShadedSprite } from "./shadedSprites";
 import type { CompiledPrefab, PrefabShape } from "@takten/scene/runtime";
 import { forgetDrawCalls, SplitDividerOverlay } from "./splitDivider";
 import { createSpriteSync } from "./sprites";
-import { bytesPerPixel, GlFrameCounter, type FrameCounter } from "./stats";
+import { attachmentBytes } from "./pool";
+import { observeFramebuffers, GlFrameCounter, type FrameCounter } from "./stats";
 import { checkTargetOrder } from "./targetOrder";
 import { createTextureLoader, type TextureFilter } from "./textures";
 import { uiBackdropBlurPipe } from "./uiBackdropBlur";
@@ -108,6 +109,7 @@ export type PixiPlatform = Pick<
 >;
 
 interface CommonOptions {
+  readonly residency?: Partial<import("@takten/graphics3d").ResidencyPolicy>;
   /** Preserve premultiplied alpha when capturing a full-canvas view. */
   readonly transparent?: boolean;
   /** Default: `DEFAULT_LAYERS`. */
@@ -256,6 +258,7 @@ export class PixiRender extends RenderBase {
   private spatialFrame: SpatialFrame | undefined;
   override readonly spatial: SpatialRender;
   private compositor: Compositor | undefined;
+  private framebuffers?: ReturnType<typeof observeFramebuffers>;
   private counter: FrameCounter | undefined;
   private readonly planarCosts: ViewCost[] = [];
   private textures: LoaderBinding<Texture> | undefined;
@@ -328,6 +331,7 @@ export class PixiRender extends RenderBase {
             platform,
             render.syncContext.textureOf,
             (entity, of) => render.isEntityVisible(entity, of),
+            options.residency,
           );
         }
       }
@@ -665,6 +669,7 @@ export class PixiRender extends RenderBase {
 
   override get pending(): boolean {
     return (
+      this.spatialFrame?.pending ||
       this.syncs.some((sync) => sync.pending?.() === true) ||
       this.visualSyncs.some((sync) => sync.pending?.() === true)
     );
@@ -708,6 +713,7 @@ export class PixiRender extends RenderBase {
       const measuring = this.collecting || !!capture || this.ledger.hasTraceListeners;
       if (measuring && !this.ledger.tracking) {
         this.ledger.tracking = true;
+        this.framebuffers?.backfill();
         this.compositor?.targetPool.backfill();
         this.spatialFrame?.backfillResources();
       }
@@ -1137,6 +1143,8 @@ export class PixiRender extends RenderBase {
   }: OpenRenderer): void {
     this.deviceGen++;
     this.ledger.setGeneration(this.deviceGen);
+    if (renderer.name === "webgl")
+      this.framebuffers = observeFramebuffers((renderer as WebGLRenderer).gl, this.ledger);
     if (spatial) {
       spatial.attachLedger?.(this.ledger);
       this.spatialFrame?.connect(renderer, spatial, this.ledger);
@@ -1163,6 +1171,7 @@ export class PixiRender extends RenderBase {
       contextChange: () => {
         // Extensions are per context, and the pictures in render targets are gone.
         this.onDeviceGenerationLost(++this.deviceGen);
+        this.framebuffers?.lost();
         this.compositor?.targetPool.onDeviceGenerationChanged();
         this.mobile = gpuCaps(renderer, this.platform.name).mobile;
         this.targetSamples.clear();
@@ -1363,9 +1372,26 @@ export class PixiRender extends RenderBase {
         held.age++;
         continue;
       }
-      this.drawTarget(target, texture);
+      // Commands on the same device queue are ordered. A later write cannot race an
+      // already submitted read. Pending picks retain separate immutable coverage.
+      this.targetSamples.delete(target.texture);
+      try {
+        this.drawTarget(target, texture);
+      } catch (error) {
+        this.spatialFrame?.failedTarget(target.texture);
+        // Pixi keys its framebuffer by source and only detaches it on destroy.
+        const failed = texture.source;
+        texture.source = new TextureSource({ width, height, scaleMode: failed.scaleMode });
+        failed.destroy();
+        throw error;
+      }
       this.spatialFrame?.refresh(texture);
-      this.publishTarget(target, texture);
+      // Only a view first drawn during staging needs a fresh publication.
+      this.publishTarget(
+        target,
+        texture,
+        target.view.kind === "3d" && this.spatialFrame?.pendingView(target.view),
+      );
     }
   }
 
@@ -1438,10 +1464,11 @@ export class PixiRender extends RenderBase {
     for (const { aliasSlot, desc } of graph?.textures ?? []) {
       if (slots.has(aliasSlot)) continue;
       slots.add(aliasSlot);
-      intermediateBytes +=
-        Math.round(desc.width * desc.resolution) *
-        Math.round(desc.height * desc.resolution) *
-        bytesPerPixel(desc.format);
+      intermediateBytes += attachmentBytes(
+        Math.round(desc.width * desc.resolution),
+        Math.round(desc.height * desc.resolution),
+        desc,
+      );
     }
     const samples = (picture?.desc.antialias ?? out?.target.source.antialias) ? 4 : 1;
     const vertices = counter.vertexCount - beforeVertices;
@@ -1726,8 +1753,9 @@ export class PixiRender extends RenderBase {
     this.globalUbo.dispose();
     this.textures?.release();
     this.shaders?.release();
-    this.ledger.dispose();
+
     if (!renderer) {
+      this.ledger.dispose();
       // `openAndUse` does it when it gets there.
       if (!this.opening) this.destroyScene();
       return;
@@ -1771,6 +1799,9 @@ export class PixiRender extends RenderBase {
     alive--;
     // Pixi would also free what other renderers are using.
     renderer.destroy({ removeView: false, releaseGlobalResources: last && alive === 0 });
+    this.framebuffers?.dispose();
+    this.framebuffers = undefined;
+    if (last) this.ledger.dispose();
     device?.destroy();
     if (last) this.freeCanvas();
   }

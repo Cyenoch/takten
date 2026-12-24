@@ -3,6 +3,7 @@ import {
   type GpuTimingUnavailableReason,
   type RenderPassRecord,
   type RenderStats,
+  type PhysicalResourceLedger,
 } from "@takten/render";
 import { Texture, type TextureSource, type WebGLRenderer, type WebGPURenderer } from "pixi.js";
 
@@ -58,6 +59,10 @@ export abstract class FrameCounter {
   protected draws = 0;
   protected indirect = 0;
   protected vertices = 0;
+  protected triangles = 0;
+  get triangleCount() {
+    return this.triangles;
+  }
   protected passes = 0;
   protected targetSwitches = 0;
   protected maskSwitches = 0;
@@ -109,6 +114,7 @@ export abstract class FrameCounter {
     this.draws = 0;
     this.indirect = 0;
     this.vertices = 0;
+    this.triangles = 0;
     this.passes = 0;
     this.targetSwitches = 0;
     this.maskSwitches = 0;
@@ -200,10 +206,12 @@ export class GlFrameCounter extends FrameCounter {
     super(renderer);
     const { gl } = renderer;
     this.gl = gl;
-    this.before(gl, "drawArrays", (_mode, _first, count) => this.drew(count));
-    this.before(gl, "drawElements", (_mode, count) => this.drew(count));
-    this.before(gl, "drawArraysInstanced", (_mode, _first, count, n) => this.drew(count * n));
-    this.before(gl, "drawElementsInstanced", (_mode, count, _type, _at, n) => this.drew(count * n));
+    this.before(gl, "drawArrays", (mode, _first, count) => this.drew(mode, count));
+    this.before(gl, "drawElements", (mode, count) => this.drew(mode, count));
+    this.before(gl, "drawArraysInstanced", (mode, _first, count, n) => this.drew(mode, count, n));
+    this.before(gl, "drawElementsInstanced", (mode, count, _type, _at, n) =>
+      this.drew(mode, count, n),
+    );
     this.before(gl, "stencilFunc", () => this.maskSwitches++);
     this.before(gl, "scissor", () => this.maskSwitches++);
     this.before(gl, "linkProgram", () => this.programsCompiled++);
@@ -386,11 +394,61 @@ export class GlFrameCounter extends FrameCounter {
     super.stop();
   }
 
-  private drew(vertices: number): void {
+  private drew(mode: number, vertices: number, instances = 1): void {
     this.draws++;
-    this.vertices += vertices;
+    this.vertices += vertices * instances;
+    if (mode === this.gl.TRIANGLES) this.triangles += Math.floor(vertices / 3) * instances;
+    else if (mode === this.gl.TRIANGLE_STRIP || mode === this.gl.TRIANGLE_FAN)
+      this.triangles += Math.max(0, vertices - 2) * instances;
     if (this.drawnInto === this.target) return;
     this.drawnInto = this.target;
     this.passes++;
   }
+}
+
+/** Three and Pixi own the FBOs. Observe the actual handles, including resolves and
+ * temporary draw targets. A single-sample Pixi target deletes its two aliases. */
+export function observeFramebuffers(gl: WebGL2RenderingContext, ledger: PhysicalResourceLedger) {
+  const live = new Map<WebGLFramebuffer, number | undefined>();
+  const create = gl.createFramebuffer;
+  const remove = gl.deleteFramebuffer;
+  const ownCreate = Object.getOwnPropertyDescriptor(gl, "createFramebuffer");
+  const ownDelete = Object.getOwnPropertyDescriptor(gl, "deleteFramebuffer");
+  function track(framebuffer: WebGLFramebuffer) {
+    live.set(
+      framebuffer,
+      ledger.tracking
+        ? ledger.create({ resourceClass: "framebuffer", owner: "webgl.framebuffer", bytes: 0 })
+        : undefined,
+    );
+  }
+  gl.createFramebuffer = function () {
+    const framebuffer = create.call(gl);
+    if (framebuffer) track(framebuffer);
+    return framebuffer;
+  };
+  gl.deleteFramebuffer = function (framebuffer) {
+    if (framebuffer) {
+      const id = live.get(framebuffer);
+      if (id !== undefined) ledger.release(id);
+      live.delete(framebuffer);
+    }
+    remove.call(gl, framebuffer);
+  };
+  return {
+    backfill() {
+      for (const [framebuffer, id] of live) if (id === undefined) track(framebuffer);
+    },
+    lost() {
+      live.clear();
+    },
+    dispose() {
+      if (ownCreate) Object.defineProperty(gl, "createFramebuffer", ownCreate);
+      else Reflect.deleteProperty(gl, "createFramebuffer");
+      if (ownDelete) Object.defineProperty(gl, "deleteFramebuffer", ownDelete);
+      else Reflect.deleteProperty(gl, "deleteFramebuffer");
+      for (const id of live.values()) if (id !== undefined) ledger.release(id);
+      live.clear();
+    },
+  };
 }

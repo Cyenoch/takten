@@ -389,6 +389,82 @@ async function frozenMask() {
   }
 }
 
+async function blendedRuns() {
+  const s = await makeApp(128, 64, { graphics3D: true });
+  const { world, render } = s;
+  try {
+    world.remove(s.camera, Camera2D);
+    const cameras = [];
+    for (const reverse of [false, true]) {
+      const camera = world.spawn();
+      cameras.push(camera);
+      addTransform3D(world, camera, reverse ? { z: -4, qy: 1, qw: 0 } : { z: 4 });
+      world.add(camera, Camera3D, {
+        projection: "orthographic",
+        height: 2,
+        viewportWidth: 0.5,
+        viewportX: reverse ? 0.5 : 0,
+      });
+    }
+    const ids = Array.from({ length: 98 }, (_, i) => {
+      const id = world.spawn();
+      addTransform3D(world, id, { z: (i - 49) * 0.04, scaleX: i === 49 ? -1 : 1 });
+      world.add(id, Primitive3D, { kind: "plane" });
+      world.add(id, Surface3D, {
+        kind: "basic",
+        side: "double",
+        alphaMode: "blend",
+        opacity: 0.2,
+        color: Math.floor(i / 2) % 2 ? 0xff6300 : 0x2060ff,
+      });
+      return id;
+    });
+    const { spatial } = render;
+    if (spatial.kind !== "rendered") throw new Error("missing spatial renderer");
+    const sample = async () => {
+      render.requestFrameDiagnostic();
+      s.frame();
+      const info = render.consumeFrameDiagnostic()!.spatial!;
+      const pixels = (await s.pixels()).all();
+      const hits = [];
+      for (const view of render.views) {
+        if (view.kind !== "3d") throw new Error("expected spatial view");
+        hits.push(result(await spatial.pick(view, view.viewport.x + 32, 32)));
+      }
+      return { hits, pixels, info };
+    };
+    const grouped = await sample();
+    world.setField(cameras[0]!, Camera3D, "order", 1);
+    const reversed = await sample();
+    check(
+      "reversing camera submission preserves both visible runs and picks",
+      reversed.pixels.every((v, i) => v === grouped.pixels[i]) &&
+        reversed.hits[0] === grouped.hits[1] &&
+        reversed.hits[1] === grouped.hits[0],
+      reversed.hits,
+    );
+    world.setField(cameras[0]!, Camera3D, "order", 0);
+    // Alternate layers to force separate submission while keeping both layers visible.
+    for (const [index, id] of ids.entries()) world.setField(id, Primitive3D, "layer", index % 2);
+    const reference = await sample();
+    check(
+      "98 blended planes preserve opposite-camera coverage and selection across reflected winding",
+      grouped.info.instances > 0 &&
+        reference.info.instances === 0 &&
+        grouped.info.views.every((view) =>
+          view.batches?.some((batch) => batch.fallback?.includes("reflected")),
+        ) &&
+        grouped.hits[0] === ids.at(-1) &&
+        grouped.hits[1] === ids[0] &&
+        grouped.hits.every((id, i) => id === reference.hits[i]) &&
+        grouped.pixels.every((v, i) => v === reference.pixels[i]),
+      { hits: grouped.hits, reference: reference.hits, instances: grouped.info.instances },
+    );
+  } finally {
+    s.dispose();
+  }
+}
+
 async function closing() {
   const s = await makeApp(64, 64, { graphics3D: true });
   const { world, render } = s;
@@ -413,6 +489,7 @@ async function closing() {
 }
 
 export const SPATIAL_PICK_SUITES = {
+  "spatial-pick-runs": blendedRuns,
   "spatial-pick-closing": closing,
   "spatial-pick-coverage": coverage,
   "spatial-pick-held": portrait,

@@ -911,10 +911,21 @@ function bucketTraverse(
   const drawPart = view.parts.drawing;
   if (drawPart?.mesh.visible) {
     const db = node.drawing?.bounds;
+    const pad = drawPart.rimOutset;
     const b = db
-      ? transformedBoundsInto(mat, db[0], db[1], db[2], db[3], boundsScratch)
+      ? transformedBoundsInto(
+          mat,
+          db[0] - pad,
+          db[1] - pad,
+          db[2] + pad,
+          db[3] + pad,
+          boundsScratch,
+        )
       : transformedBoundsInto(mat, 0, 0, drawnWidth(node), drawnHeight(node), boundsScratch);
-    scope.emit(drawPart.mesh, "barrier", drawPart.mesh.blendMode, b.minX, b.minY, b.maxX, b.maxY);
+    // Plain drawings and sprites use Pixi's same color/texture batch. Only cross
+    // disjoint bounds when the drawing supplied its actual painted extent.
+    const kind = db && drawPart.mesh.batched ? "image" : "barrier";
+    scope.emit(drawPart.mesh, kind, drawPart.mesh.blendMode, b.minX, b.minY, b.maxX, b.maxY);
   }
 
   const icon = view.icon;

@@ -415,6 +415,7 @@ export class FrameHistory {
             ...v,
             view: { ...v.view },
             reasons: v.reasons.slice(),
+            ...(v.batches && { batches: v.batches.map((batch) => ({ ...batch })) }),
           })),
         }
       : emptyRenderResources(this.gpuGenerations[s] as number);

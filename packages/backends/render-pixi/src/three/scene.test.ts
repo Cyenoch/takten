@@ -37,9 +37,9 @@ import {
 
 import { SpatialScene } from "./scene";
 
-function setup(storage: "simulation" | "presentation" = "simulation") {
+function setup(storage: "simulation" | "presentation" = "simulation", maxEntities = 8) {
   const app = buildTestApp(
-    createApp({ maxEntities: 8, presentationEntities: 8 })
+    createApp({ maxEntities, presentationEntities: 8 })
       .use(transformPlugin)
       .use(assetsPlugin)
       .use(spritePlugin)
@@ -571,4 +571,62 @@ test("animated samples share equal bindings, split on divergence and retire afte
   expect(spatial.measure().textureBytes).toBe(0);
   spatial.dispose();
   map.dispose();
+});
+
+test("instance capacity survives 63/65 oscillation, reuses full IDs and shrinks after 120 quiet frames", () => {
+  const { world, spatial } = setup("simulation", 80);
+  const spawn = () => {
+    const entity = world.spawn();
+    addTransform3D(world, entity);
+    world.add(entity, Primitive3D);
+    return entity;
+  };
+  const ids = Array.from({ length: 65 }, spawn);
+  const draw = (count: number) => {
+    for (let i = 63; i < 65; i++) world.setField(ids[i]!, Primitive3D, "visible", i < count);
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view);
+    const mesh = scene.children.find((o) => o instanceof InstancedMesh)!;
+    expect(mesh.userData.entities).toEqual(ids.slice(0, count));
+    return spatial.batchStats()[0]!;
+  };
+  expect(draw(63)).toMatchObject({ capacity: 64, instances: 63, reallocations: 0 });
+  for (let i = 0; i < 10; i++) {
+    expect(draw(65)).toMatchObject({ capacity: 128, instances: 65, reallocations: 1 });
+    expect(draw(63).capacity).toBe(128);
+  }
+  const old = ids[64]!;
+  world.destroyImmediate(old);
+  ids[64] = spawn();
+  expect(ids[64]).not.toBe(old);
+  expect(entitySlot(ids[64]!)).toBe(entitySlot(old));
+  expect(draw(65).reallocations).toBe(1);
+  for (let i = 0; i < 119; i++) expect(draw(63).capacity).toBe(128);
+  expect(draw(63)).toMatchObject({ capacity: 64, reallocations: 2 });
+  spatial.dispose();
+});
+
+test("one tinted instance column keeps independent colors through edits", () => {
+  const { world, spatial } = setup();
+  const entities = [0x112233, 0xff0022, 0x00ffff].map((color) => {
+    const id = world.spawn();
+    addTransform3D(world, id);
+    world.add(id, Primitive3D);
+    world.add(id, Surface3D, { kind: "basic", color });
+    return id;
+  });
+  const colors = () => {
+    spatial.beginFrame(1);
+    const { scene } = spatial.prepareView(view);
+    const batch = scene.children.find((child) => child instanceof InstancedMesh)!;
+    return entities.map((_, i) => {
+      const c = new Color();
+      batch.getColorAt(i, c);
+      return c.getHex();
+    });
+  };
+  expect(colors()).toEqual([0x112233, 0xff0022, 0x00ffff]);
+  world.setField(entities[1]!, Surface3D, "color", 0x777777);
+  expect(colors()).toEqual([0x112233, 0x777777, 0x00ffff]);
+  spatial.dispose();
 });

@@ -309,7 +309,7 @@ export abstract class RenderBase implements RenderApi {
   private readonly commits = new WeakMap<View, () => void>();
   protected readonly targetSamples = new Map<
     number,
-    { view: View; age: number; resource: unknown }
+    { view: View; age: number; resource: unknown; pending: boolean }
   >();
   private defaultViews: readonly View[] | undefined;
   private readonly features: RenderFeature[] = [];
@@ -389,7 +389,8 @@ export abstract class RenderBase implements RenderApi {
         !next ||
         next.kind !== view.kind ||
         next.camera !== view.camera ||
-        next.cameraWorld !== view.cameraWorld
+        next.cameraWorld !== view.cameraWorld ||
+        (next.seat ?? 0) !== (view.seat ?? 0)
       )
         this.targetSamples.delete(texture);
     }
@@ -503,6 +504,7 @@ export abstract class RenderBase implements RenderApi {
     const { width, height } = target.view.viewport;
     if (
       !last ||
+      last.pending ||
       last.resource !== resource ||
       last.view.viewport.width !== width ||
       last.view.viewport.height !== height
@@ -511,9 +513,9 @@ export abstract class RenderBase implements RenderApi {
     return target.everyFrames === 0 || last.age + 1 < target.everyFrames ? last : undefined;
   }
 
-  protected publishTarget({ texture, view }: TargetView, resource?: unknown) {
+  protected publishTarget({ texture, view }: TargetView, resource?: unknown, pending = false) {
     this._lastFrameOffscreenWrites++;
-    this.targetSamples.set(texture, { view, age: 0, resource });
+    this.targetSamples.set(texture, { view, age: 0, resource, pending });
     this.commitView(view);
   }
 

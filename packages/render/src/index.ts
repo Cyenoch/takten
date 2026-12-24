@@ -62,11 +62,17 @@ export {
   type ResourceCounts,
   type ResourceReconciliation,
   type UiFrameDiagnostic,
+  type BatchStats,
   type ViewCost,
 } from "./diagnostics";
 export type { DrawnPart } from "./drawnPart";
 export {
   buildRenderGraph,
+  physicalSpecKey,
+  type ViewAttachment,
+  type ColorEncoding,
+  type TargetFormat,
+  type TextureUse,
   type CompiledRenderGraph,
   type CompiledRenderPass,
   type CompiledTransientTexture,

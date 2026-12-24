@@ -2,6 +2,7 @@ import { DataReader, readModelDescriptor3D, type ModelDescriptor3D } from "@takt
 import type { LoadedImage, PlatformApi } from "@takten/platform";
 import { Effect } from "effect";
 import {
+  BufferGeometry,
   ClampToEdgeWrapping,
   LinearFilter,
   LinearMipmapLinearFilter,
@@ -20,6 +21,7 @@ import {
 } from "three";
 import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import { clone } from "three/addons/utils/SkeletonUtils.js";
+import { shareModelTextures } from "./modelTextures";
 
 export type ModelFiles = Pick<PlatformApi, "fetchText" | "fetchBytes" | "loadImage">;
 
@@ -30,6 +32,7 @@ export interface ModelSource {
   readonly clips: ReadonlyMap<string, AnimationClip>;
   readonly slots: ReadonlyMap<Material, string>;
   readonly bytes: number;
+  readonly resources: readonly (BufferGeometry | Material | Texture)[];
   readonly dispose: () => void;
   /** One reference from the registry plus live clones and retained pictures. */
   references: number;
@@ -303,6 +306,20 @@ export const loadModel = Effect.fn("Render.loadModel")(function* (files: ModelFi
     const bytes =
       buffers.reduce((sum, item) => sum + item.byteLength, 0) +
       images.reduce((sum, image) => sum + image.width * image.height * 4, 0);
-    return { path, descriptor, ...model, bytes, dispose, references: 1 } satisfies ModelSource;
+    const shared = [...resources].filter(
+      (item): item is BufferGeometry | Material =>
+        item instanceof BufferGeometry || item instanceof Material,
+    );
+    const textures = shareModelTextures(shared.filter((item) => item instanceof Material));
+    for (const texture of textures) resources.add(texture);
+    return {
+      path,
+      descriptor,
+      ...model,
+      bytes,
+      resources: [...shared, ...textures],
+      dispose,
+      references: 1,
+    } satisfies ModelSource;
   }).pipe(Effect.onError(() => Effect.sync(dispose)));
 });

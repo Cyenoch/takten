@@ -46,6 +46,8 @@ import {
 } from "./renderTestHarness";
 import { GlFrameCounter, type TimestampReadResult } from "./stats";
 import { spatialDevice } from "./three/device";
+import { WebGLContextLost } from "./device";
+import { createModelSampler } from "./three/deviceGL";
 import { WebGLRenderTarget } from "three";
 
 function makePixiTestPlugin(
@@ -1266,6 +1268,18 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
     expect(ledger.snapshot().targets.live).toBe(0);
   });
 
+  test("model sampler allocation distinguishes lost contexts from allocation failures", () => {
+    const gl = { isContextLost: () => true, createSampler: () => null };
+    for (const storage of [undefined, {} as WebGLTexture]) {
+      expect(() => createModelSampler(gl, storage)).toThrow(WebGLContextLost);
+    }
+    gl.isContextLost = () => false;
+    expect(() => createModelSampler(gl, undefined)).toThrow("missing WebGL2 model texture");
+    expect(() => createModelSampler(gl, {} as WebGLTexture)).toThrow(
+      "cannot create WebGL2 model sampler",
+    );
+  });
+
   test("spatialDevice retainCoverage only marks retired on producer exit with surviving readers, not normal reader release", () => {
     const ledger = new PhysicalResourceLedger(1);
     const pixiStub = {
@@ -1288,6 +1302,9 @@ describe("PixiRender on-demand RenderFrameDiagnostic", () => {
       bind: () => {},
       publish: () => ({ texture: Texture.EMPTY, update: () => {}, dispose: () => {} }),
       borrow: () => ({}) as never,
+      bindSampler: () => {
+        throw new Error("unexpected model texture");
+      },
       decode: () => {},
       encode: () => {},
       beginFrame: () => {},

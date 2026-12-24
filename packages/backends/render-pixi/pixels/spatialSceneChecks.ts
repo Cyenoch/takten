@@ -544,7 +544,9 @@ async function repeatedProps() {
       world.add(entity, Surface3D, { kind: "basic", color: 0x0080ff });
       return entity;
     });
+    s.render.requestFrameDiagnostic();
     s.frame();
+    const firstBatch = s.render.consumeFrameDiagnostic()?.spatial?.views[0]?.batches?.[0];
     counter.take();
     s.render.requestFrameDiagnostic();
     s.frame();
@@ -554,7 +556,9 @@ async function repeatedProps() {
     // 128 matrices, one box with 24 positions/normals/UVs and 36 16-bit indices.
     check(
       "the frame reports submitted instances and one shared geometry",
-      batch?.instances === 128 &&
+      firstBatch?.uploadedBytes === 128 * 64 &&
+        batch?.views[0]?.batches?.[0]?.uploadedBytes === 0 &&
+        batch.instances === 128 &&
         batch.geometryBytes === 128 * 64 + 24 * 32 + 36 * 2 &&
         batch.textureBytes === 0,
       { batch, draws: diagnostic?.stats.draws, uploadBytes: diagnostic?.stats.uploadBytes },
@@ -570,9 +574,13 @@ async function repeatedProps() {
         ),
       { grouped, first: colors[0], last: colors.at(-1) },
     );
+    addTransform3D(world, entities[2]!, { x: 20 });
+    s.render.requestFrameDiagnostic();
+    s.frame();
+    const editedBatch = s.render.consumeFrameDiagnostic()?.spatial?.views[0]?.batches?.[0];
+    check("moving one prop uploads one matrix", editedBatch?.uploadedBytes === 64, editedBatch);
     world.set(entities[0]!, Surface3D, { color: 0xff4000 });
     world.destroyImmediate(entities[1]!);
-    addTransform3D(world, entities[2]!, { x: 20 });
     s.frame();
     const p = await s.pixels();
     const edited = [4, 12, 20, 28].map((x) => p.at(x, 4));
@@ -589,11 +597,19 @@ async function repeatedProps() {
     for (const entity of entities.slice(3)) world.set(entity, Surface3D, { alphaMode: "blend" });
     counter.take();
     s.frame();
-    const separate = counter.take();
-    check("blended props keep independent submissions", separate.draws >= 125, {
-      grouped,
-      separate,
-    });
+    const blended = counter.take();
+    const after = await s.pixels();
+    check(
+      "adjacent blended props share one run without changing coverage",
+      blended.draws < 10 &&
+        close(
+          entities
+            .slice(3)
+            .map((_, i) => after.at(4 + 8 * ((i + 3) % 16), 4 + 8 * Math.floor((i + 3) / 16))),
+          colors.slice(3),
+        ),
+      { grouped, blended },
+    );
   } finally {
     counter.stop();
     s.dispose();
@@ -899,12 +915,12 @@ async function spatialEffectsScene() {
     render.requestFrameDiagnostic();
     s.frame();
     const initial = render.consumeFrameDiagnostic()!.spatial!;
-    // One masked batch, three separate planes, two billboards.
+    // One masked batch, one adjacent blended pair and three individual surfaces.
     check(
-      "each live view adds six draws and twelve triangles",
+      "each live view adds five draws and twelve triangles",
       baseline.views.every((prior) => {
         const view = initial.views.find((item) => item.camera === prior.camera)!;
-        return view.draws === prior.draws + 6 && view.triangles === prior.triangles! + 12;
+        return view.draws === prior.draws + 5 && view.triangles === prior.triangles! + 12;
       }),
       { baseline, initial },
     );
@@ -958,7 +974,11 @@ async function spatialEffectsScene() {
       });
       check(
         "masked batch agrees with individually drawn petal at x=" + visibleX,
-        single?.instances === 0 && agrees,
+        !!single &&
+          single.views.every((view) =>
+            view.batches?.every((batch) => batch.key !== initial.views[0]!.batches![0]!.key),
+          ) &&
+          agrees,
         single,
       );
       hidden.sample(0, hidden === right ? muted : undefined);

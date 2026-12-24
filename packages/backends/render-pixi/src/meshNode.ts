@@ -409,6 +409,10 @@ export class MeshNode {
     if (this.shown === this.soft.mesh.data) this.moved();
   }
 
+  get rimOutset() {
+    return this.soft ? SmoothMesh.maxOutset / Math.min(this.soft.scaleX, this.soft.scaleY) : 0;
+  }
+
   /** `texture` undefined is plain colour. The wraps are `TextureWrap`s. Call it after showing the mesh. */
   draw(
     texture: Texture | undefined,

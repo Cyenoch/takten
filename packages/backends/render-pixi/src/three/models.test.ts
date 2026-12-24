@@ -14,6 +14,7 @@ import { buildApp, createApp } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import {
   graphics3D,
+  defaultResidency,
   Model3D,
   ModelAnimation3D,
   Primitive3D,
@@ -21,6 +22,7 @@ import {
   Surface3D,
   type ModelSample3D,
 } from "@takten/graphics3d";
+import { affine3D } from "@takten/math";
 import { configureLogging, ringSink } from "@takten/log";
 import { compileParticleProgram, Particles, particlesPlugin } from "@takten/particles";
 import { PlatformError } from "@takten/platform";
@@ -30,6 +32,7 @@ import {
   registerRenderComponents,
   Render,
   type View3D,
+  view3D,
 } from "@takten/render";
 import { spritePlugin } from "@takten/sprite";
 import { addTransform3D, transformPlugin } from "@takten/transform";
@@ -234,9 +237,12 @@ test("a private image supplies two samplers and survives until the last actor de
 
 const drain = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
 
-const surfaceScene = Effect.fnUntraced(function* (files: Parameters<typeof registerModels>[1]) {
+const surfaceScene = Effect.fnUntraced(function* (
+  files: Parameters<typeof registerModels>[1],
+  policy = defaultResidency,
+) {
   const app = yield* buildApp(
-    createApp({ maxEntities: 8, stepRate: 4, rollback: true })
+    createApp({ maxEntities: 40, stepRate: 4, rollback: true })
       .use(transformPlugin)
       .use(assetsPlugin)
       .use(spritePlugin)
@@ -258,6 +264,9 @@ const surfaceScene = Effect.fnUntraced(function* (files: Parameters<typeof regis
     },
     () => undefined,
     () => true,
+    undefined,
+    undefined,
+    policy,
   );
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
@@ -1148,5 +1157,153 @@ test("late clones, shadows and held ID pictures use the controller pose and retu
       expect(closed()).toBe(2);
       picker.dispose();
       expect(closed()).toBe(4);
+    }),
+  ));
+
+const crowdView = view3D({
+  viewport: { x: 0, y: 0, width: 128, height: 64 },
+  clearColor: 0,
+  pose: { ...affine3D.identity(), m23: 5 },
+  projection: { kind: "orthographic", height: 2, near: 0.1, far: 10 },
+});
+
+test("a transparent single-mesh model reports one hierarchy fallback per view", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      Object.assign(descriptor.gltf, {
+        nodes: [{ name: "body", mesh: 0 }, { name: "joint" }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }],
+        animations: [],
+        skins: [],
+      });
+      descriptor.clips = [];
+      const { world, scene, assets, source } = yield* surfaceScene(files);
+      yield* assets.whenLoaded([source]);
+      const id = world.spawn();
+      addTransform3D(world, id);
+      world.add(id, Model3D, { source });
+      world.add(id, Surface3D, { slot: "Shell", kind: "basic", alphaMode: "blend" });
+      scene.beginFrame(1, [crowdView]);
+      scene.prepareView(crowdView);
+      const reports = scene.batchStats();
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatchObject({ key: String(id), fallback: "model hierarchy" });
+    }),
+  ));
+
+test("32 actors retain private skeletons over 100 visibility changes and honor both camera masks", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { world, scene, assets, source } = yield* surfaceScene(fixture().files);
+      yield* assets.whenLoaded([source]);
+      const ids = Array.from({ length: 32 }, (_, i) => {
+        const id = world.spawn();
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source, layer: i === 31 ? 1 : 0 });
+        world.add(id, ModelAnimation3D, { clip: "Move", playing: false, seconds: 0.75 });
+        return id;
+      });
+      const primary = { ...crowdView, layerMask: 1 };
+      const secondary = { ...crowdView, layerMask: 2 };
+      const meshes = (view: View3D) => {
+        const result: SkinnedMesh[] = [];
+        scene.prepareView(view).scene.traverseVisible((node) => {
+          if (node instanceof SkinnedMesh) result.push(node);
+        });
+        return result;
+      };
+      const views = [primary, secondary];
+      scene.beginFrame(1, views);
+      const original = meshes(primary).map((mesh) => mesh.skeleton);
+      expect(original).toHaveLength(31);
+      for (let i = 0; i < 100; i++) {
+        for (const id of ids.slice(0, 31)) world.setField(id, Model3D, "visible", false);
+        scene.beginFrame(1, views);
+        expect(meshes(primary)).toHaveLength(0);
+        expect(meshes(secondary)[0]!.skeleton.bones[0]!.position.x).toBeCloseTo(3);
+        expect(scene.measure().dormantActors).toBe(31);
+        for (const id of ids) world.setField(id, Model3D, "visible", true);
+        scene.beginFrame(1, views);
+        expect(meshes(primary).every((mesh, index) => mesh.skeleton === original[index])).toBe(
+          true,
+        );
+      }
+      scene.beginFrame(1, []);
+      expect(scene.measure().dormantActors).toBe(32);
+      for (const id of ids) world.destroyImmediate(id);
+      scene.beginFrame(1, views);
+      expect(scene.measure().skeletons).toBe(0);
+    }),
+  ));
+
+test("dormant count, private bytes and age retire the least recently seen full identities", () =>
+  runTest(
+    Effect.gen(function* () {
+      for (const limits of [{ maxDormantActors: 1 }, { maxDormantBytes: 0 }, { idleFrames: 1 }]) {
+        const { world, scene, assets, source } = yield* surfaceScene(fixture().files, {
+          ...defaultResidency,
+          ...limits,
+        });
+        yield* assets.whenLoaded([source]);
+        const ids = Array.from({ length: 2 }, () => {
+          const id = world.spawn();
+          addTransform3D(world, id);
+          world.add(id, Model3D, { source });
+          return id;
+        });
+        scene.beginFrame(1);
+        const roots = scene.prepareView(crowdView).scene.children;
+        const originals = ids.map(
+          (id) =>
+            (
+              roots
+                .find((root) => root.userData.entity === id)!
+                .getObjectByName("body") as SkinnedMesh
+            ).skeleton,
+        );
+        scene.beginFrame(1, []);
+        if (limits.idleFrames) {
+          expect(scene.measure().dormantActors).toBe(2);
+          scene.beginFrame(1, []);
+        }
+        expect(originals[0]!.boneTexture).toBeNull();
+        expect(!!originals[1]!.boneTexture).toBe(limits.maxDormantActors === 1);
+      }
+    }),
+  ));
+
+test("two model sources share one admission budget and a destroyed pending actor never appears", () =>
+  runTest(
+    Effect.gen(function* () {
+      const { files, descriptor } = fixture();
+      const { world, scene, assets, source } = yield* surfaceScene(
+        {
+          ...files,
+          fetchText: (file: string) =>
+            Effect.succeed(JSON.stringify(descriptor).replaceAll(path, file)),
+        },
+        { ...defaultResidency, uploadBytesPerFrame: 160 },
+      );
+      const second = assets.asset("model3d", "other.glb");
+      yield* assets.whenLoaded([source, second]);
+      const actors = [source, source, second].map((handle) => {
+        const id = world.spawn();
+        addTransform3D(world, id);
+        world.add(id, Model3D, { source: handle });
+        return id;
+      });
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.pending).toBe(true);
+      const shown = () =>
+        scene
+          .prepareView(crowdView)
+          .scene.children.filter((root) => root.visible)
+          .map((root) => root.userData.entity);
+      expect(shown()).toEqual(actors.slice(0, 2));
+      world.destroyImmediate(actors[2]!);
+      scene.beginFrame(1, [crowdView]);
+      expect(scene.pending).toBe(false);
+      expect(shown()).toEqual(actors.slice(0, 2));
     }),
   ));

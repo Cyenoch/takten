@@ -296,6 +296,7 @@ export class GpuFrameCounter extends FrameCounter {
     const drew = (vertices: number, instances = 1) => {
       this.draws++;
       this.vertices += vertices * instances;
+      this.triangles += Math.floor(vertices / 3) * instances;
       if (!drawn) this.passes++;
       drawn = true;
     };

@@ -150,6 +150,14 @@ function createDevice(
       };
     },
     borrow: (source) => pixi.texture.getGpuSource(source.source),
+    bindSampler(texture, owner) {
+      // r188 WebGPUBackend owns the texture and caches independent GPUSamplers.
+      const backend = renderer.backend as unknown as {
+        get(source: typeof owner): { texture: GPUTexture };
+      };
+      texture.sourceTexture = backend.get(owner).texture;
+      return () => {};
+    },
     decode(source, isData) {
       input.value = source;
       quad.material = isData ? data : color;

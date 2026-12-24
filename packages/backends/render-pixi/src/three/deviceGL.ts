@@ -1,5 +1,14 @@
 import { ExternalSource, Texture, type WebGLRenderer as PixiRenderer } from "pixi.js";
 import {
+  ClampToEdgeWrapping,
+  MirroredRepeatWrapping,
+  RepeatWrapping,
+  LinearFilter,
+  LinearMipmapLinearFilter,
+  LinearMipmapNearestFilter,
+  NearestFilter,
+  NearestMipmapLinearFilter,
+  NearestMipmapNearestFilter,
   Vector2,
   Vector4,
   type IUniform,
@@ -29,6 +38,21 @@ function attachment(gl: WebGL2RenderingContext): WebGLTexture {
     throw new Error("[render-pixi] missing resolved WebGL2 color attachment");
   }
   return texture;
+}
+
+export function createModelSampler(
+  gl: { isContextLost(): boolean; createSampler(): WebGLSampler | null },
+  storage: WebGLTexture | undefined,
+) {
+  const sampler = storage && gl.createSampler();
+  if (storage && sampler) return { storage, sampler };
+  if (gl.isContextLost())
+    throw new WebGLContextLost("WebGL2 context lost during model sampler setup");
+  throw new Error(
+    storage
+      ? "[render-pixi] cannot create WebGL2 model sampler"
+      : "[render-pixi] missing WebGL2 model texture after upload",
+  );
 }
 
 function resetUnpack(gl: WebGL2RenderingContext) {
@@ -79,6 +103,31 @@ export function openSpatialGL(
   antialias: boolean,
 ): SpatialDevice {
   const canvas = platform.getCanvas();
+  const samplers = new Map<WebGLTexture, { storage: WebGLTexture; sampler: WebGLSampler }>();
+  const bound = new Map<number, WebGLSampler>();
+  let detachSamplers: (() => void) | undefined;
+  // Three r188 binds ExternalTexture.sourceTexture through WebGLState. Resolve
+  // each binding to its storage and GL sampler before Three caches the handle.
+  function installSamplers(renderer: WebGLRenderer) {
+    const state = renderer.state;
+    const bind = state.bindTexture;
+    state.bindTexture = (target, handle, slot) => {
+      const binding = samplers.get(handle);
+      if (slot !== undefined) {
+        const unit = slot - context.TEXTURE0;
+        if (bound.get(unit) !== binding?.sampler) {
+          context.bindSampler(unit, binding?.sampler ?? null);
+          if (binding) bound.set(unit, binding.sampler);
+          else bound.delete(unit);
+        }
+      }
+      bind(target, binding?.storage ?? handle, slot);
+    };
+    return () => {
+      state.bindTexture = bind;
+      bound.clear();
+    };
+  }
   function open() {
     resetUnpack(context);
     const renderer = new WebGLRenderer({ canvas, context, antialias, premultipliedAlpha: true });
@@ -186,12 +235,50 @@ void main() {
     leave() {
       if (!current) return;
       current.setRenderTarget(null);
+      for (const unit of bound.keys()) context.bindSampler(unit, null);
+      bound.clear();
       // Pixi's render-target reset assumes that the context already clears to transparent black.
       context.clearColor(0, 0, 0, 0);
       resetUnpack(context);
       pixi.resetState();
     },
     bind: (target) => renderer().setRenderTarget(target),
+    bindSampler(texture, owner) {
+      const gl = context;
+      const current = renderer();
+      const { __webglTexture } = current.properties.get(owner) as {
+        __webglTexture?: WebGLTexture;
+      };
+      const binding = createModelSampler(gl, __webglTexture);
+      const { sampler } = binding;
+      const parameters: Record<number, number> = {
+        [ClampToEdgeWrapping]: gl.CLAMP_TO_EDGE,
+        [RepeatWrapping]: gl.REPEAT,
+        [MirroredRepeatWrapping]: gl.MIRRORED_REPEAT,
+        [LinearFilter]: gl.LINEAR,
+        [NearestFilter]: gl.NEAREST,
+        [LinearMipmapLinearFilter]: gl.LINEAR_MIPMAP_LINEAR,
+        [LinearMipmapNearestFilter]: gl.LINEAR_MIPMAP_NEAREST,
+        [NearestMipmapLinearFilter]: gl.NEAREST_MIPMAP_LINEAR,
+        [NearestMipmapNearestFilter]: gl.NEAREST_MIPMAP_NEAREST,
+      };
+      gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_S, parameters[texture.wrapS]!);
+      gl.samplerParameteri(sampler, gl.TEXTURE_WRAP_T, parameters[texture.wrapT]!);
+      gl.samplerParameteri(sampler, gl.TEXTURE_MIN_FILTER, parameters[texture.minFilter]!);
+      gl.samplerParameteri(sampler, gl.TEXTURE_MAG_FILTER, parameters[texture.magFilter]!);
+      detachSamplers ??= installSamplers(current);
+      // Only Three's state adapter sees this identity. GL always receives storage.
+      texture.sourceTexture = binding;
+      samplers.set(binding, binding);
+      return () => {
+        samplers.delete(binding);
+        gl.deleteSampler(sampler);
+        if (!samplers.size) {
+          detachSamplers?.();
+          detachSamplers = undefined;
+        }
+      };
+    },
     publish({ width, height }) {
       const source = new ExternalSource({
         resource: attachment(context),
@@ -203,12 +290,15 @@ void main() {
       return { texture, update() {}, dispose: () => texture.destroy(true) };
     },
     borrow(texture) {
-      pixi.renderTarget.bind({ target: texture, clear: false });
-      try {
-        return attachment(context);
-      } finally {
-        pixi.renderTarget.finishRenderPass();
+      // getGlSource initializes a missing image and returns a resolved texture even
+      // when the owner is a render target. No temporary attachment is needed.
+      const handle = pixi.texture.getGlSource(texture.source).texture;
+      if (!handle) {
+        if (context.isContextLost())
+          throw new WebGLContextLost("WebGL2 source unavailable during spatial transfer");
+        throw new Error("[render-pixi] missing WebGL2 texture for spatial transfer");
       }
+      return handle;
     },
     decode(source, data) {
       uniforms.source.value = source;

@@ -327,7 +327,11 @@ export class SpatialPicker {
 
   private matches(display: Display, view: View3D) {
     const prior = display.picture.view;
-    return prior.camera === view.camera && prior.cameraWorld === view.cameraWorld;
+    return (
+      prior.camera === view.camera &&
+      prior.cameraWorld === view.cameraWorld &&
+      (prior.seat ?? 0) === (view.seat ?? 0)
+    );
   }
 
   retain(active: readonly View3D[]) {
@@ -461,6 +465,15 @@ export class SpatialPicker {
         display.reading = !!next;
         next?.(true);
       }
+    }
+  }
+
+  invalidateTarget(destination: number) {
+    for (const display of this.displays) {
+      if (display.picture.destination !== destination) continue;
+      supersede(display);
+      this.displays.delete(display);
+      release(display.picture);
     }
   }
 

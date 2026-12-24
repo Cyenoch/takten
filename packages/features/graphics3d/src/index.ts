@@ -56,3 +56,20 @@ export function graphics3D({
     },
   };
 }
+
+/** Presentation-only limits shared by all Worlds and cameras on a device. */
+export interface ResidencyPolicy {
+  readonly maxDormantActors: number;
+  readonly maxDormantBytes: number;
+  readonly idleFrames: number;
+  readonly maxLoads: number;
+  readonly uploadBytesPerFrame: number;
+}
+
+export const defaultResidency: ResidencyPolicy = {
+  maxDormantActors: 64,
+  maxDormantBytes: 8 * 1024 * 1024,
+  idleFrames: 120,
+  maxLoads: 2,
+  uploadBytesPerFrame: 2 * 1024 * 1024,
+};

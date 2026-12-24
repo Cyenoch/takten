@@ -16,6 +16,7 @@ import {
   view2D,
   Vignette,
   type RenderFeature,
+  type TransientTextureDesc,
 } from "@takten/render";
 import { Sprite as SpriteComp, spritePlugin } from "@takten/sprite";
 import { addTransform, transformPlugin } from "@takten/transform";
@@ -974,4 +975,33 @@ describe("Quality Tiers 0/1/2 & Linear HDR + AgX", () => {
     );
     expect(BLOOM_PREFILTER_WGSL).toContain("64.0");
   });
+});
+
+test("attachment interpretation, samples, levels and layers partition pooled storage", () => {
+  const pool = new TargetPool();
+  const base: TransientTextureDesc = { width: 16, height: 16, resolution: 1, format: "rgba8unorm" };
+  function target(desc: Partial<TransientTextureDesc>) {
+    const graph = buildRenderGraph((builder, output) => {
+      const id = builder.createTexture("view", { ...base, ...desc });
+      builder.declarePass({ name: "produce", reads: [], writes: [id], execute() {} });
+      builder.declarePass({ name: "read", reads: [id], writes: [output], execute() {} });
+    });
+    return pool.resolveGraph(graph)[1]!;
+  }
+  const root = target({});
+  expect(target({ usage: ["sample", "attachment"], samples: 1 })).toBe(root);
+  const different = [
+    root,
+    target({ samples: 4 }),
+    target({ encoding: "linear" }),
+    target({ alpha: "straight" }),
+    target({ mipLevelCount: 2 }),
+    target({ usage: ["attachment", "copySrc"] }),
+    target({ arrayLayerCount: 6, viewDimension: "cube" }),
+  ];
+  expect(new Set(different).size).toBe(different.length);
+  expect(different[4]!.source.mipLevelCount).toBe(2);
+  expect(different[6]!.source.viewDimension).toBe("cube");
+  pool.dispose();
+  expect(different.every((texture) => texture.destroyed)).toBe(true);
 });

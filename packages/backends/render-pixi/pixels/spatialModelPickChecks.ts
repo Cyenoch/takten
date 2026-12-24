@@ -109,6 +109,16 @@ async function fox() {
     const sample = async (seconds: number, label: string, covered: boolean) => {
       world.set(actor, ModelAnimation3D, { seconds });
       s.frame();
+      // A cold model can span multiple upload frames, including after device loss.
+      if (render.pending) {
+        render.requestFrameDiagnostic();
+        s.frame();
+        check(
+          label + " finishes staged image and geometry uploads",
+          !render.pending,
+          render.pending,
+        );
+      }
       const [before, selected, after] = await Promise.all([
         displayed(s),
         pick(s, x, y),
@@ -133,7 +143,16 @@ async function fox() {
       );
       return image.all();
     };
+    render.requestFrameDiagnostic();
     const initial = await sample(0, "spatial-pick-fox-start", false);
+    const batches = render
+      .consumeFrameDiagnostic()
+      ?.spatial?.views.flatMap((view) => view.batches ?? []);
+    check(
+      "the posed model reports its individual skinned draw",
+      batches?.some((batch) => batch.fallback === "skinning" && batch.draws > 0) === true,
+      batches,
+    );
     const stride = await sample(0.25, "spatial-pick-fox-stride", true);
     let visible = 0;
     let changed = 0;
