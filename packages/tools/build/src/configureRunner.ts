@@ -69,6 +69,51 @@ export interface Seen {
   /** Without an API of the game's own. */
   readonly wechatServices: readonly { readonly stack: string }[];
   readonly douyinServices: readonly { readonly stack: string }[];
+  /** Read-only plugin/service/system snapshot captured from `builder.inspect()` without mutating state or opening devices. */
+  readonly plan?: {
+    readonly plugins: readonly string[];
+    readonly pluginDependencies: Readonly<
+      Record<
+        string,
+        {
+          readonly requires: readonly string[];
+          readonly includes: readonly string[];
+          readonly isDefault?: true;
+          readonly overridden?: true;
+        }
+      >
+    >;
+    readonly services: Readonly<Record<string, string>>;
+    readonly providerOrder: readonly {
+      readonly service: string;
+      readonly backend: string;
+      readonly plugin: string;
+      readonly overridden?: true;
+    }[];
+    readonly overriddenServices: readonly string[];
+    readonly cycleError?: string;
+    readonly capabilities: Readonly<
+      Record<
+        string,
+        {
+          readonly deterministic?: boolean;
+          readonly rollback?: boolean;
+          readonly presentationOnly?: boolean;
+        }
+      >
+    >;
+    readonly systems: readonly {
+      readonly phase: string;
+      readonly name: string;
+      readonly plugin: string;
+    }[];
+    readonly phases: readonly { readonly name: string; readonly plugin: string }[];
+    readonly inputs?: readonly string[];
+    readonly stepRate?: number;
+    readonly deterministic?: boolean;
+    readonly rollback?: boolean;
+    readonly hasPresentationWorld: boolean;
+  };
 }
 
 export type FromRunner =
@@ -239,6 +284,43 @@ async function configure(): Promise<void> {
       return;
     }
     const builder = exit.value;
+    const inspected = builder.inspect({ materializeDefaults: true });
+    const inputLayout = Array.isArray(code.game.inputs)
+      ? code.game.inputs
+          .map((item) => {
+            if (typeof item === "string") return item;
+            if (item && typeof item === "object" && "name" in item) {
+              const name = String((item as { name: unknown }).name);
+              const size =
+                "byteLength" in item &&
+                typeof (item as { byteLength: unknown }).byteLength === "number"
+                  ? `:${(item as { byteLength: number }).byteLength}`
+                  : "";
+              return `${name}${size}`;
+            }
+            return String(item);
+          })
+          .sort()
+      : [];
+    seen = {
+      ...seen,
+      plan: {
+        plugins: inspected.plugins,
+        pluginDependencies: inspected.pluginDependencies,
+        services: inspected.services,
+        providerOrder: inspected.providerOrder,
+        overriddenServices: inspected.overriddenServices,
+        ...(inspected.cycleError !== undefined && { cycleError: inspected.cycleError }),
+        capabilities: inspected.capabilities,
+        systems: inspected.systems,
+        phases: inspected.phases,
+        ...(inputLayout.length > 0 && { inputs: inputLayout }),
+        ...(inspected.stepRate !== undefined && { stepRate: inspected.stepRate }),
+        ...(inspected.deterministic !== undefined && { deterministic: inspected.deterministic }),
+        ...(inspected.rollback !== undefined && { rollback: inspected.rollback }),
+        hasPresentationWorld: inspected.hasPresentationWorld,
+      },
+    };
     if (builder.has("physics3d") || builder.has("graphics3D") || builder.has("visualEffects")) {
       // Resolve pending providers before inspecting either service. Their Layers remain unopened.
       const error = builder.checkCapabilities();

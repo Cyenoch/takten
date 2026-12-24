@@ -100,6 +100,14 @@ import {
   bakeInputsCurrent,
 } from "./typesFreshness";
 import { hashWasm, wasmBlobs } from "./wasmImports";
+import {
+  buildFeatureChecks,
+  buildFeaturePlan,
+  buildTargetBudgetReport,
+  type FeatureCheck,
+  type FeaturePlan,
+  type TargetBudgetReport,
+} from "./targetAudit";
 import { mergeBundleImports, packageWeb, type PackagedCode } from "./web";
 
 export interface BuildOutput {
@@ -138,6 +146,16 @@ export interface BuildOutput {
   readonly generatedModules?: ReadonlyMap<string, string>;
   /** Main, per-subpackage, and total byte budgets/limits on mini-game targets. */
   readonly packageSizes?: readonly PackageSize[];
+  /** Uncompressed source WASM identities keyed by logical `wasm/<name>.wasm` path (before Douyin Brotli compression). */
+  readonly wasmSources?: Readonly<
+    Record<string, { readonly sha256: string; readonly bytes: number }>
+  >;
+  /** Target-specific budget, media, and solver report computed during `stage()`. */
+  readonly budgetReport?: TargetBudgetReport;
+  /** Target-specific resolved plugin/service/import plan and simulation fingerprint. */
+  readonly featurePlan?: FeaturePlan;
+  /** Dimension-tagged feature availability and host-verification checks. */
+  readonly featureChecks?: readonly FeatureCheck[];
   /** Remote subpackage files emitted outside `dir` for CDN upload. */
   readonly remote?: readonly RemoteFile[];
 }
@@ -1158,6 +1176,7 @@ const createBuildService = (
           render,
           assets,
           code,
+          wasmSources,
           nativeStage,
           cfMode,
           cfWorkerArtifacts,
@@ -1386,6 +1405,12 @@ const createBuildService = (
                   batchModules: batchModMap,
                   workerModules: workerModMap,
                 });
+                const wasmSources = Object.fromEntries(
+                  [...wasm].map(([key, file]) => {
+                    const raw = read.get(file)!;
+                    return [key, { sha256: sha256Hex(raw), bytes: raw.byteLength }];
+                  }),
+                );
                 return {
                   data: scenesData,
                   namedByData: named,
@@ -1395,6 +1420,7 @@ const createBuildService = (
                   render: renderResult,
                   assets: assetsResult,
                   code: cfCode,
+                  wasmSources,
                   nativeStage: undefined as StagedNativePackage | undefined,
                   cfMode: cfMode!,
                   cfWorkerArtifacts: cfCode.workerArtifacts,
@@ -1504,6 +1530,12 @@ const createBuildService = (
                         previousAppid,
                         modules: batchModMap,
                       });
+              const wasmSources = Object.fromEntries(
+                [...wasm].map(([key, file]) => {
+                  const raw = read.get(file)!;
+                  return [key, { sha256: sha256Hex(raw), bytes: raw.byteLength }];
+                }),
+              );
               return {
                 data: scenesData,
                 namedByData: named,
@@ -1513,6 +1545,7 @@ const createBuildService = (
                 render: renderResult,
                 assets: assetsResult,
                 code: codeResult,
+                wasmSources,
                 nativeStage: nativeStaged,
                 cfMode: undefined,
                 cfWorkerArtifacts: undefined,
@@ -1594,9 +1627,38 @@ const createBuildService = (
           ...(batchI18n !== undefined && { i18n: batchI18n }),
           generatedModules: batchModules,
           ...(computedPackageSizes !== undefined && { packageSizes: computedPackageSizes }),
+          wasmSources,
           remote: assets.remote,
         };
+        const budgetReport = yield* Effect.tryPromise({
+          try: () => buildTargetBudgetReport(output, code.buildId),
+          catch: (cause) => cause,
+        });
+        const featurePlan = buildFeaturePlan(output);
+        const featureChecks = buildFeatureChecks(output);
+        const fullOutput: BuildOutput = {
+          ...output,
+          budgetReport,
+          featurePlan,
+          featureChecks,
+        };
         warnings.push(...code.warnings);
+        for (const issue of budgetReport.issues) {
+          if (
+            issue.code === "UncompressedAudio" ||
+            issue.code === "OversizedTexture" ||
+            issue.code === "UnsupportedVariant" ||
+            issue.code === "UnknownPackage"
+          ) {
+            (issue.severity === "error" ? problems : warnings).push({
+              severity: issue.severity,
+              code: issue.code,
+              target: issue.target,
+              ...(issue.file !== undefined ? { file: issue.file } : {}),
+              message: issue.detail,
+            });
+          }
+        }
         if (target === "cloudflare") {
           const cfPlan = project.config.targets.cloudflare?.plan ?? "free";
           const staticFiles = outputFiles
@@ -1612,13 +1674,13 @@ const createBuildService = (
         const checkOutput: BuildOutput =
           target === "cloudflare"
             ? {
-                ...output,
-                files: output.files.filter((f) => f.path.startsWith("public/")),
+                ...fullOutput,
+                files: fullOutput.files.filter((f) => f.path.startsWith("public/")),
                 sourceMaps: Object.fromEntries(
-                  Object.entries(output.sourceMaps).filter(([k]) => k.startsWith("public/")),
+                  Object.entries(fullOutput.sourceMaps).filter(([k]) => k.startsWith("public/")),
                 ),
               }
-            : output;
+            : fullOutput;
         for (const [name, check] of checks.entries()) {
           if (target === "cloudflare" && cfMode === "worker" && name !== "licenses") {
             continue;
@@ -1637,7 +1699,7 @@ const createBuildService = (
         }
         const base: StagedBuildBase = {
           ...code,
-          ...output,
+          ...fullOutput,
           warnings,
           assetChanges: assets.changes,
           remote: assets.remote,

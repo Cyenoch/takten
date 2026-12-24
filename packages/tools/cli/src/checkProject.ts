@@ -7,9 +7,18 @@ import {
   MigrationDiscoveryError,
   MigrationSqlForbiddenError,
   MigrationSqlSyntaxError,
+  pageTargetFiles,
   replayHeadless,
+  type AuditReport,
+  type AuditTarget,
+  type FeatureCheck,
+  type IncompleteTarget,
+  type PagedFilesResult,
+  type SelectableAuditTarget,
+  type TargetBudgetReport,
 } from "@takten/build";
 import {
+  CliUsageError,
   ProblemError,
   problemFile,
   problemsOf,
@@ -152,26 +161,176 @@ export interface CheckProjectOptions {
   readonly frozenTypes?: boolean;
   /** Asset globs ignored by `unreferenced-assets` during this run. */
   readonly ignoreUnusedAssets?: readonly string[];
+  /** Explicit target subset to audit (defaults to `web` plus declared targets in `takten.json`). */
+  readonly targets?: readonly SelectableAuditTarget[];
+  /** Pinned project revision from the caller's snapshot. */
+  readonly revision?: string;
+}
+
+export interface CheckProjectReport extends AuditReport {
+  readonly problems: Problem[];
+}
+
+const VALID_AUDIT_TARGETS = new Set<SelectableAuditTarget>(["web", "wechat", "douyin"]);
+
+/** Parses repeatable or comma-separated target flags into validated selectable audit targets. */
+export function parseAuditTargets(values: readonly string[]): SelectableAuditTarget[] {
+  const out: SelectableAuditTarget[] = [];
+  for (const raw of values) {
+    for (const part of raw.split(",")) {
+      const target = part.trim().toLowerCase();
+      if (target === "") continue;
+      if (!VALID_AUDIT_TARGETS.has(target as SelectableAuditTarget)) {
+        throw new CliUsageError({
+          message: `Invalid audit target "${part.trim()}"; expected one of: web, wechat, douyin`,
+        });
+      }
+      if (!out.includes(target as SelectableAuditTarget)) {
+        out.push(target as SelectableAuditTarget);
+      }
+    }
+  }
+  return out;
+}
+
+const BOUNDED_TOP_FILES = 5;
+
+export interface BoundedTargetSummary {
+  readonly target: AuditTarget;
+  readonly revision: string;
+  readonly sizes: TargetBudgetReport["sizes"];
+  readonly estimates: TargetBudgetReport["estimates"];
+  readonly topFiles: TargetBudgetReport["files"];
+  readonly totalFiles: number;
+  readonly issues: TargetBudgetReport["issues"];
+}
+
+export interface BoundedFeaturePlan {
+  readonly target: AuditTarget;
+  readonly plugins: readonly string[];
+  readonly authoring: readonly string[];
+  readonly services: Readonly<Record<string, string>>;
+  readonly importCount: number;
+  readonly packageImports: readonly string[];
+  readonly subpackages: readonly string[];
+  readonly simulationFingerprint: string;
+}
+
+const BOUNDED_PACKAGE_IMPORTS = 20;
+
+/** Projects per-target reports into a bounded machine-readable payload for CLI `--json` and MCP responses. */
+export function summarizeTargetReports(
+  report: Pick<
+    AuditReport,
+    "revision" | "targets" | "reports" | "incomplete" | "featurePlans" | "featureChecks"
+  >,
+  paging?: {
+    readonly filesTarget?: SelectableAuditTarget;
+    readonly cursor?: string;
+    readonly limit?: number;
+    readonly expectedRevision?: string;
+  },
+): {
+  readonly revision: string;
+  readonly targets: readonly SelectableAuditTarget[];
+  readonly reports: readonly BoundedTargetSummary[];
+  readonly incomplete: readonly IncompleteTarget[];
+  readonly featurePlans: readonly BoundedFeaturePlan[];
+  readonly featureChecks: readonly FeatureCheck[];
+  readonly filesPage?: PagedFilesResult;
+} {
+  const boundedReports: BoundedTargetSummary[] = report.reports.map((entry) => ({
+    target: entry.target,
+    revision: entry.revision,
+    sizes: entry.sizes,
+    estimates: entry.estimates,
+    topFiles: entry.files.slice(0, BOUNDED_TOP_FILES),
+    totalFiles: entry.files.length,
+    issues: entry.issues,
+  }));
+  const boundedPlans: BoundedFeaturePlan[] = report.featurePlans.map((plan) => ({
+    target: plan.target,
+    plugins: plan.plugins,
+    authoring: plan.authoring,
+    services: plan.services,
+    importCount: plan.imports.length,
+    packageImports: plan.imports
+      .filter((spec) => !spec.startsWith("."))
+      .slice(0, BOUNDED_PACKAGE_IMPORTS),
+    subpackages: plan.subpackages,
+    simulationFingerprint: plan.simulationFingerprint,
+  }));
+  let filesPage: PagedFilesResult | undefined;
+  if (paging?.filesTarget !== undefined) {
+    const matched = report.reports.find((r) => r.target === paging.filesTarget);
+    if (matched) {
+      filesPage = pageTargetFiles(matched, {
+        ...(paging.cursor !== undefined ? { cursor: paging.cursor } : {}),
+        ...(paging.limit !== undefined ? { limit: paging.limit } : {}),
+        ...(paging.expectedRevision !== undefined
+          ? { expectedRevision: paging.expectedRevision }
+          : {}),
+      });
+    }
+  }
+  return {
+    revision: report.revision,
+    targets: report.targets,
+    reports: boundedReports,
+    incomplete: report.incomplete,
+    featurePlans: boundedPlans,
+    featureChecks: report.featureChecks,
+    ...(filesPage !== undefined ? { filesPage } : {}),
+  };
+}
+
+/** Formats concise per-target status lines for human-readable CLI summaries. */
+export function formatTargetSummaryLines(
+  report: Pick<AuditReport, "reports" | "incomplete">,
+): string[] {
+  const lines: string[] = [];
+  for (const entry of report.reports) {
+    const main = entry.sizes.find((s) => s.package === "main");
+    const total = entry.sizes.find((s) => s.package === "total");
+    const errors = entry.issues.filter((i) => i.severity === "error").length;
+    const warnings = entry.issues.filter((i) => i.severity === "warning").length;
+    const fmt = (s?: { used: number; limit?: number }) =>
+      s === undefined
+        ? "n/a"
+        : s.limit !== undefined
+          ? `${s.used.toLocaleString("en-US")} / ${s.limit.toLocaleString("en-US")} B`
+          : `${s.used.toLocaleString("en-US")} B`;
+    lines.push(
+      `target ${entry.target}: main ${fmt(main)}, total ${fmt(total)}, ${errors} error(s), ${warnings} warning(s)`,
+    );
+  }
+  for (const item of report.incomplete) {
+    lines.push(`target ${item.target}: INCOMPLETE (${item.reason})`);
+  }
+  return lines;
 }
 
 /**
- * Everything that can be said about a project without a person: its documents, the checks of every build and of
- * `takten audit`, its types, and whether its recordings still play the same.
+ * Everything that can be said about a project without a person, including per-target budget reports,
+ * feature plans/checks, and incomplete targets.
  */
-export function checkProject(
+export function checkProjectReport(
   host: ToolHost,
   options?: CheckProjectOptions,
-): Effect.Effect<Problem[], unknown> {
+): Effect.Effect<CheckProjectReport, unknown> {
   return Effect.gen(function* () {
     const audit = yield* host.service(AuditServiceKey);
     const build = yield* host.service(BuildServiceKey);
     const project = yield* host.project.current;
     const initialFreshness = detectStaleTypes(project);
-    const problems = yield* audit.run(
-      options?.ignoreUnusedAssets?.length
+    const auditReport = yield* audit.runReport({
+      ...(options?.ignoreUnusedAssets?.length
         ? { ignoreUnusedAssets: options.ignoreUnusedAssets }
-        : undefined,
-    );
+        : {}),
+      ...(options?.targets?.length ? { targets: options.targets } : {}),
+      ...(options?.revision !== undefined ? { revision: options.revision } : {}),
+    });
+    const problems = [...auditReport.problems];
 
     const pushUniqueProblem = (problem: Problem) => {
       if (!problems.some((existing) => Bun.deepEquals(existing, problem))) {
@@ -318,18 +477,33 @@ export function checkProject(
     }
 
     const broken = problems.some(({ severity, code }) => severity === "error" && code !== "types");
-    if (!broken) {
-      const recProblems = yield* recordingProblems(host, project.root);
-      return sortProblemsBySeverity([...problems, ...recProblems]);
-    }
-    if (existsSync(join(project.root, RECORDINGS))) {
-      problems.push({
-        severity: "info",
-        code: "recording",
-        message: "not played because of the errors above",
-        file: RECORDINGS,
-      });
-    }
-    return sortProblemsBySeverity(problems);
+    const finalProblems = !broken
+      ? sortProblemsBySeverity([...problems, ...(yield* recordingProblems(host, project.root))])
+      : (() => {
+          if (existsSync(join(project.root, RECORDINGS))) {
+            problems.push({
+              severity: "info",
+              code: "recording",
+              message: "not played because of the errors above",
+              file: RECORDINGS,
+            });
+          }
+          return sortProblemsBySeverity(problems);
+        })();
+    return {
+      ...auditReport,
+      problems: finalProblems,
+    };
   });
+}
+
+/**
+ * Everything that can be said about a project without a person: its documents, the checks of every build and of
+ * `takten audit`, its types, and whether its recordings still play the same.
+ */
+export function checkProject(
+  host: ToolHost,
+  options?: CheckProjectOptions,
+): Effect.Effect<Problem[], unknown> {
+  return Effect.map(checkProjectReport(host, options), (report) => report.problems);
 }

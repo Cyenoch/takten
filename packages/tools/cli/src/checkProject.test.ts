@@ -8,7 +8,12 @@ import { buildTools } from "@takten/build";
 import { createHostEffect, type Problem } from "@takten/tools-host";
 import { Effect } from "effect";
 
-import { checkProject } from "./checkProject";
+import {
+  checkProject,
+  checkProjectReport,
+  parseAuditTargets,
+  summarizeTargetReports,
+} from "./checkProject";
 
 setDefaultTimeout(90_000);
 
@@ -291,4 +296,151 @@ test("checkProject supports frozenTypes staleness check and ignoreUnusedAssets r
   );
   expect(frozenProblems[0]?.message).toContain("tables/lamps.csv");
   expect(frozenProblems[0]?.message).toContain("Run `takten types` to regenerate.");
+});
+
+test("parseAuditTargets, checkProjectReport, and summarizeTargetReports propagate targets and bounded paging", async () => {
+  expect(parseAuditTargets(["web,wechat", "douyin", "web"])).toEqual(["web", "wechat", "douyin"]);
+  expect(() => parseAuditTargets(["invalid"])).toThrow(/Invalid audit target/);
+
+  const project = join(tempDir, "lampwright-multi-target-report");
+  cpSync(LAMPWRIGHT, project, {
+    recursive: true,
+    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
+  });
+
+  const report = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = yield* createHostEffect();
+        yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
+        yield* host.project.open(project);
+        return yield* checkProjectReport(host, {
+          targets: ["web", "wechat"],
+          revision: "pinned-rev-1",
+        });
+      }),
+    ).pipe(Effect.provide(BunServices.layer)),
+  );
+
+  expect(report.revision).toBe("pinned-rev-1");
+  expect(report.targets).toEqual(["web", "wechat"]);
+  expect(report.reports.some((r) => r.target === "web")).toBe(true);
+  expect(report.reports.some((r) => r.target === "wechat")).toBe(true);
+
+  const summary = summarizeTargetReports(report, { filesTarget: "web", limit: 2 });
+  expect(summary.filesPage?.stale).toBe(false);
+  if (summary.filesPage && !summary.filesPage.stale) {
+    expect(summary.filesPage.files.length).toBeLessThanOrEqual(2);
+    expect(summary.filesPage.revision).toBe("pinned-rev-1");
+  }
+
+  const staleSummary = summarizeTargetReports(report, {
+    filesTarget: "web",
+    expectedRevision: "old-rev-0",
+  });
+  expect(staleSummary.filesPage?.stale).toBe(true);
+});
+
+test("CLI check enforces --files-target, --limit bounds, failing mini game beside passing web, and exit 1 on stale cursor", async () => {
+  const project = join(tempDir, "lampwright-cli-parity");
+  cpSync(LAMPWRIGHT, project, {
+    recursive: true,
+    filter: (path) => !/\/(?:\.takten|dist)$/.test(path),
+  });
+  await Bun.write(
+    join(project, "assets/bad_mobile.glsl"),
+    `#version 300 es\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n`,
+  );
+
+  const cliMain = resolve(import.meta.dir, "main.ts");
+  const runCli = async (args: string[]) => {
+    const proc = Bun.spawn([process.execPath, cliMain, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { stdout, stderr, exitCode };
+  };
+
+  // 1. Failing mini game (wechat) alongside passing web build fails check without masking web report.
+  const multi = await runCli(["check", project, "--target", "web,wechat", "--json"]);
+  expect(multi.exitCode).toBe(1);
+  const multiJson = JSON.parse(multi.stdout) as {
+    ok: boolean;
+    problems: { code: string; target?: string; severity: string }[];
+    result: { targets: string[]; reports: { target: string; sizes: unknown[] }[] };
+  };
+  expect(multiJson.ok).toBe(false);
+  expect(multiJson.result.targets).toEqual(["web", "wechat"]);
+  expect(multiJson.result.reports.map((r) => r.target)).toEqual(["web", "wechat"]);
+  expect(
+    multiJson.problems.some(
+      (p) =>
+        p.code === "mobile-fragment-precision" && p.target === "wechat" && p.severity === "error",
+    ),
+  ).toBe(true);
+  expect(
+    multiJson.problems.some((p) => p.code === "mobile-fragment-precision" && p.target === "web"),
+  ).toBe(false);
+
+  // 2. --limit out of bounds and --cursor without single target fail explicitly.
+  const badLimit = await runCli(["check", project, "--target", "web", "--limit", "0", "--json"]);
+  expect(badLimit.exitCode).not.toBe(0);
+  const badPaging = await runCli([
+    "check",
+    project,
+    "--target",
+    "web,wechat",
+    "--limit",
+    "2",
+    "--json",
+  ]);
+  expect(badPaging.exitCode).not.toBe(0);
+
+  // 3. Valid page 1 -> edit file -> stale cursor returns exit 1, ok: false, stale-cursor error.
+  const page1 = await runCli([
+    "check",
+    project,
+    "--target",
+    "web",
+    "--files-target",
+    "web",
+    "--limit",
+    "2",
+    "--json",
+  ]);
+  const page1Json = JSON.parse(page1.stdout) as {
+    result: { filesPage: { stale: boolean; nextCursor: string | null } };
+  };
+  expect(page1Json.result.filesPage.stale).toBe(false);
+  const cursor = page1Json.result.filesPage.nextCursor!;
+  expect(cursor).toBeTruthy();
+
+  await Bun.write(join(project, "assets/extra.txt"), "edited");
+  const staleRes = await runCli([
+    "check",
+    project,
+    "--target",
+    "web",
+    "--files-target",
+    "web",
+    "--cursor",
+    cursor,
+    "--json",
+  ]);
+  expect(staleRes.exitCode).toBe(1);
+  const staleJson = JSON.parse(staleRes.stdout) as {
+    ok: boolean;
+    problems: { code: string; severity: string }[];
+    result: { filesPage: { stale: boolean } };
+  };
+  expect(staleJson.ok).toBe(false);
+  expect(staleJson.result.filesPage.stale).toBe(true);
+  expect(staleJson.problems.some((p) => p.code === "stale-cursor" && p.severity === "error")).toBe(
+    true,
+  );
 });

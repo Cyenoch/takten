@@ -379,7 +379,10 @@ export function attachAppSystemHmr(
     const knownRelations = new Set(baseline.priorRelations);
     const knownServices = new Map(baseline.priorServices);
 
-    type PublicAppBuilder = Omit<AnyAppBuilder, "checkCapabilities" | "instantiateShell">;
+    type PublicAppBuilder = Omit<
+      AnyAppBuilder,
+      "checkCapabilities" | "instantiateShell" | "inspect"
+    >;
     type BuilderCollector = {
       readonly [K in keyof PublicAppBuilder]: PublicAppBuilder[K] extends (
         ...args: infer A

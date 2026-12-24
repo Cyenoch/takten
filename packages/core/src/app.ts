@@ -205,6 +205,7 @@ interface SystemEntry {
   readonly phase: string;
   readonly name: string;
   readonly factory: SystemFactory;
+  readonly owner: string;
   readonly meta?: SystemSourceMeta | undefined;
 }
 
@@ -250,6 +251,9 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
   private readonly overriddenServices = new Set<string>();
   private materializeUserProvideCount: number | undefined;
   private readonly phases: string[] = [...DEFAULT_PHASES];
+  private readonly phaseOwners = new Map<string, string>(
+    DEFAULT_PHASES.map((phase) => [phase, "(core)"]),
+  );
   private readonly components: AnyComponentDef[] = [];
   private readonly presentationOnly: AnyComponentDef[] = [];
   private previewPresentationComponents = false;
@@ -371,29 +375,33 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     for (const [name, p] of userPlugins) this.plugins.set(name, p);
   }
 
-  private transitiveRequires(pluginName: string): ReadonlySet<string> {
-    const visited = new Set<string>();
-    const stack = [...(this.plugins.get(pluginName)?.requires ?? [])];
-    while (stack.length > 0) {
-      const dep = stack.pop()!;
-      if (visited.has(dep)) continue;
-      visited.add(dep);
-      for (const next of this.plugins.get(dep)?.requires ?? []) {
-        if (!visited.has(next)) stack.push(next);
-      }
-    }
-    return visited;
-  }
+  private computeOrderedProvides(
+    provides: readonly ProvideEntry[],
+    pluginMap: ReadonlyMap<string, AnyPlugin>,
+    overriddenDefaults: ReadonlySet<string>,
+  ): ProvideEntry[] {
+    const n = provides.length;
+    if (n <= 1) return [...provides];
 
-  private orderProvides(): ProvideEntry[] {
-    const n = this.provides.length;
-    if (n <= 1) return [...this.provides];
+    const transitive = (pluginName: string): ReadonlySet<string> => {
+      const visited = new Set<string>();
+      const stack = [...(pluginMap.get(pluginName)?.requires ?? [])];
+      while (stack.length > 0) {
+        const dep = stack.pop()!;
+        if (visited.has(dep)) continue;
+        visited.add(dep);
+        for (const next of pluginMap.get(dep)?.requires ?? []) {
+          if (!visited.has(next)) stack.push(next);
+        }
+      }
+      return visited;
+    };
 
     const depsCache = new Map<string, ReadonlySet<string>>();
     const depsOf = (pluginName: string): ReadonlySet<string> => {
       let deps = depsCache.get(pluginName);
       if (!deps) {
-        deps = this.transitiveRequires(pluginName);
+        deps = transitive(pluginName);
         depsCache.set(pluginName, deps);
       }
       return deps;
@@ -407,16 +415,16 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     };
 
     for (let i = 0; i < n; i++) {
-      const pi = this.provides[i]!.plugin;
+      const pi = provides[i]!.plugin;
       for (let j = 0; j < n; j++) {
         if (i === j) continue;
-        const pj = this.provides[j]!.plugin;
+        const pj = provides[j]!.plugin;
         if (pi === pj && i < j) {
           addEdge(i, j);
           continue;
         }
         if (pj === "(app)") {
-          if (i < j || this.overriddenDefaults.has(pi)) addEdge(i, j);
+          if (i < j || overriddenDefaults.has(pi)) addEdge(i, j);
           continue;
         }
         if (depsOf(pj).has(pi)) {
@@ -430,7 +438,7 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     const computeRank = (u: number): number => {
       if (state[u] === 2) return rank[u]!;
       if (state[u] === 1) {
-        throw new Error(`[app] plugin dependency cycle involving "${this.provides[u]!.plugin}"`);
+        throw new Error(`[app] plugin dependency cycle involving "${provides[u]!.plugin}"`);
       }
       state[u] = 1;
       let minRank = u;
@@ -459,13 +467,17 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
         }
       }
       const u = ready.splice(bestPos, 1)[0]!;
-      ordered.push(this.provides[u]!);
+      ordered.push(provides[u]!);
       for (const v of adj[u]!) {
         inDegree[v]!--;
         if (inDegree[v] === 0) ready.push(v);
       }
     }
     return ordered;
+  }
+
+  private orderProvides(): ProvideEntry[] {
+    return this.computeOrderedProvides(this.provides, this.plugins, this.overriddenDefaults);
   }
 
   /** Adds a plugin. Adding the same plugin object twice is a no-op; two plugins with one name is an error. */
@@ -639,6 +651,7 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
     const at = this.phases.indexOf(anchor);
     if (at < 0) throw new Error(`[app] phase "${anchor}" does not exist (adding "${name}")`);
     this.phases.splice(typeof where === "string" ? at + 1 : at, 0, name);
+    this.phaseOwners.set(name, this.currentPlugin);
     if (process.env.NODE_ENV !== "production") {
       const pos = typeof where === "string" ? `after:${where}` : `before:${where.before}`;
       this.baselineOf()!.phases.push(`${name}\0${pos}`);
@@ -658,6 +671,7 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
       phase,
       name,
       factory,
+      owner: this.currentPlugin,
       ...(process.env.NODE_ENV !== "production" && meta !== undefined && { meta }),
     });
     if (process.env.NODE_ENV !== "production") {
@@ -869,6 +883,155 @@ export class AppBuilder<out E = never, out R = never, out Out = CurrentApp | San
       }
     }
     return undefined;
+  }
+
+  /**
+   * Read-only snapshot of registered and pending-default plugins, dependency chains, provider order,
+   * overrides, cycle errors, and phase/system ownership without constructing Layers or opening devices.
+   * Non-destructive by default; pass `{ materializeDefaults: true }` only after `configure()` completes
+   * to include services and systems registered by default plugins.
+   */
+  inspect(options?: { readonly materializeDefaults?: boolean }): {
+    readonly plugins: readonly string[];
+    readonly pluginDependencies: Readonly<
+      Record<
+        string,
+        {
+          readonly requires: readonly string[];
+          readonly includes: readonly string[];
+          readonly isDefault?: true;
+          readonly overridden?: true;
+        }
+      >
+    >;
+    readonly services: Readonly<Record<string, string>>;
+    readonly providerOrder: readonly {
+      readonly service: string;
+      readonly backend: string;
+      readonly plugin: string;
+      readonly overridden?: true;
+    }[];
+    readonly overriddenServices: readonly string[];
+    readonly cycleError?: string;
+    readonly capabilities: Readonly<
+      Record<
+        string,
+        {
+          readonly deterministic?: boolean;
+          readonly rollback?: boolean;
+          readonly presentationOnly?: boolean;
+        }
+      >
+    >;
+    readonly systems: readonly {
+      readonly phase: string;
+      readonly name: string;
+      readonly plugin: string;
+    }[];
+    readonly phases: readonly { readonly name: string; readonly plugin: string }[];
+    readonly stepRate: number | undefined;
+    readonly deterministic: boolean | undefined;
+    readonly rollback: boolean | undefined;
+    readonly hasPresentationWorld: boolean;
+  } {
+    if (options?.materializeDefaults) {
+      this.materializeDefaults();
+    }
+    const combinedPlugins = new Map<string, AnyPlugin>();
+    const pluginDependencies: Record<
+      string,
+      {
+        readonly requires: readonly string[];
+        readonly includes: readonly string[];
+        readonly isDefault?: true;
+        readonly overridden?: true;
+      }
+    > = {};
+
+    for (const [name, plugin] of this.pendingDefaults) {
+      if (this.plugins.has(name)) continue;
+      combinedPlugins.set(name, plugin);
+      pluginDependencies[name] = {
+        requires: [...(plugin.requires ?? [])],
+        includes: (plugin.includes ?? []).map((dep) => dep.name),
+        isDefault: true,
+      };
+    }
+    for (const [name, plugin] of this.plugins) {
+      combinedPlugins.set(name, plugin);
+      pluginDependencies[name] = {
+        requires: [...(plugin.requires ?? [])],
+        includes: (plugin.includes ?? []).map((dep) => dep.name),
+        ...(this.overriddenDefaults.has(name) && { overridden: true as const }),
+      };
+    }
+
+    let orderedProvides: ProvideEntry[] = [];
+    let cycleError: string | undefined;
+    try {
+      orderedProvides = this.computeOrderedProvides(
+        this.provides,
+        combinedPlugins,
+        this.overriddenDefaults,
+      );
+    } catch (error) {
+      orderedProvides = [...this.provides];
+      cycleError = error instanceof Error ? error.message : String(error);
+    }
+
+    const services: Record<string, string> = {};
+    const capabilities: Record<
+      string,
+      {
+        readonly deterministic?: boolean;
+        readonly rollback?: boolean;
+        readonly presentationOnly?: boolean;
+      }
+    > = {};
+    const providerOrder: {
+      readonly service: string;
+      readonly backend: string;
+      readonly plugin: string;
+      readonly overridden?: true;
+    }[] = [];
+
+    for (const p of orderedProvides) {
+      if (!p.service?.key || p.backend === undefined) continue;
+      services[p.service.key] = p.backend;
+      providerOrder.push({
+        service: p.service.key,
+        backend: p.backend,
+        plugin: p.plugin,
+        ...(this.overriddenServices.has(p.service.key) && { overridden: true as const }),
+      });
+      if (p.capabilities) {
+        capabilities[p.service.key] = {
+          ...(p.capabilities.deterministic !== undefined && {
+            deterministic: p.capabilities.deterministic,
+          }),
+          ...(p.capabilities.rollback !== undefined && { rollback: p.capabilities.rollback }),
+          ...(p.capabilities.presentationOnly !== undefined && {
+            presentationOnly: p.capabilities.presentationOnly,
+          }),
+        };
+      }
+    }
+    return {
+      plugins: [...combinedPlugins.keys()],
+      pluginDependencies,
+      services,
+      providerOrder,
+      overriddenServices: [...this.overriddenServices],
+      ...(cycleError !== undefined && { cycleError }),
+      capabilities,
+      systems: this.systems.map((s) => ({ phase: s.phase, name: s.name, plugin: s.owner })),
+      phases: this.phases.map((name) => ({ name, plugin: this.phaseOwners.get(name) ?? "(core)" })),
+      stepRate: this.options.stepRate,
+      deterministic: this.options.deterministic,
+      rollback: this.options.rollback,
+      hasPresentationWorld:
+        this.options.presentationEntities !== undefined && this.options.presentationEntities > 0,
+    };
   }
 
   /** @internal */

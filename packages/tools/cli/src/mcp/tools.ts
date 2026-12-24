@@ -4,6 +4,7 @@ import {
   AssetsServiceKey,
   runHeadless,
   captureScreenshot,
+  verifyPageCursor,
   type LoadedAuthoring,
 } from "@takten/build";
 import { vfxBakeRequest } from "@takten/editor/vfx-bake";
@@ -24,7 +25,7 @@ import { Effect, Fiber, Predicate, Queue, Schema, Semaphore, Stream } from "effe
 
 import { answerText, hashText } from "../answer";
 import { bakeVfx, vfxBakeDescription } from "../commands/vfxBake";
-import { checkProject } from "../checkProject";
+import { checkProjectReport, summarizeTargetReports } from "../checkProject";
 import { activeLayers } from "../modelLayers";
 import { inspect3d, navigationInspectionInput, physicsInspectionInput } from "../inspection3d";
 import { sceneInput } from "../sceneSelection";
@@ -945,7 +946,7 @@ export function projectTools(
       ),
       defineTool(
         "check",
-        `Says what is wrong with the project: types, scenes and other files, assets, the checks of a build for every target, package sizes, and whether recordings still play the same. ${sourceHelp}`,
+        `Says what is wrong with the project: types, scenes and other files, assets, target-specific dependency/feature audits, package sizes, media costs, and whether recordings still play the same. ${sourceHelp}`,
         Schema.Struct({
           ...snapshotFields,
           frozen: Schema.optionalKey(
@@ -953,13 +954,142 @@ export function projectTools(
               description: "Use saved files only and fail if generated types are out of date.",
             }),
           ),
+          targets: Schema.optionalKey(
+            Schema.Array(Schema.Literals(["web", "wechat", "douyin"])).annotate({
+              description: "Explicit target subset to audit (e.g. ['web', 'wechat', 'douyin']).",
+            }),
+          ),
+          filesTarget: Schema.optionalKey(
+            Schema.Literals(["web", "wechat", "douyin"]).annotate({
+              description: "Target whose staged file evidence should be paged via cursor/limit.",
+            }),
+          ),
+          cursor: queryCursor,
+          limit: Schema.optionalKey(
+            Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 })),
+          ),
         }),
-        ({ frozen = false, ...selection }) =>
+        ({ frozen = false, targets, filesTarget, cursor, limit, ...selection }) =>
           Effect.scoped(
             Effect.gen(function* () {
               const view = yield* openSnapshot(host, selection, { frozen });
-              const problems = yield* checkProject(view.host, { frozenTypes: frozen });
-              const result = { ...view.receipt, frozen };
+              const currentProject = yield* view.host.project.current;
+              const effectiveTargets =
+                targets && targets.length > 0
+                  ? [...new Set(targets)]
+                  : (["web", "wechat", "douyin"] as const).filter(
+                      (t) => t === "web" || Boolean(currentProject.config.targets[t]),
+                    );
+              const wantsPaging =
+                cursor !== undefined || limit !== undefined || filesTarget !== undefined;
+              const resolvedFilesTarget = wantsPaging
+                ? (filesTarget ?? (effectiveTargets.length === 1 ? effectiveTargets[0] : undefined))
+                : undefined;
+              if (wantsPaging) {
+                if (resolvedFilesTarget === undefined) {
+                  const problems = [
+                    {
+                      severity: "error" as const,
+                      code: "usage",
+                      message:
+                        "cursor/limit requires filesTarget ('web' | 'wechat' | 'douyin') or a single target",
+                    },
+                  ];
+                  const result = {
+                    ...view.receipt,
+                    frozen,
+                    targets: effectiveTargets,
+                    reports: [],
+                    incomplete: [],
+                  };
+                  return structured(
+                    { ...result, ok: false, problems },
+                    answerText({ problems, result }),
+                  );
+                }
+                if (!effectiveTargets.includes(resolvedFilesTarget)) {
+                  const problems = [
+                    {
+                      severity: "error" as const,
+                      code: "usage",
+                      target: resolvedFilesTarget,
+                      message: `filesTarget "${resolvedFilesTarget}" is not included in audited targets (${effectiveTargets.join(", ")})`,
+                    },
+                  ];
+                  const result = {
+                    ...view.receipt,
+                    frozen,
+                    targets: effectiveTargets,
+                    reports: [],
+                    incomplete: [],
+                  };
+                  return structured(
+                    { ...result, ok: false, problems },
+                    answerText({ problems, result }),
+                  );
+                }
+                if (cursor !== undefined) {
+                  const verified = verifyPageCursor(
+                    cursor,
+                    view.receipt.revision,
+                    resolvedFilesTarget,
+                  );
+                  if ("stale" in verified) {
+                    const problems = [
+                      {
+                        severity: "error" as const,
+                        code: "stale-cursor",
+                        target: resolvedFilesTarget,
+                        currentRevision: view.receipt.revision,
+                        message: verified.reason,
+                      },
+                    ];
+                    const result = {
+                      ...view.receipt,
+                      frozen,
+                      targets: effectiveTargets,
+                      reports: [],
+                      incomplete: [],
+                      filesPage: verified,
+                    };
+                    return structured(
+                      { ...result, ok: false, problems },
+                      answerText({ problems, result }),
+                    );
+                  }
+                }
+              }
+              const report = yield* checkProjectReport(view.host, {
+                frozenTypes: frozen,
+                revision: view.receipt.revision,
+                ...(targets && targets.length > 0 ? { targets } : {}),
+              });
+              const summary = summarizeTargetReports(
+                report,
+                wantsPaging && resolvedFilesTarget !== undefined
+                  ? {
+                      filesTarget: resolvedFilesTarget,
+                      ...(cursor !== undefined ? { cursor } : {}),
+                      ...(limit !== undefined ? { limit } : {}),
+                      ...(selection.expectedRevision !== undefined
+                        ? { expectedRevision: selection.expectedRevision }
+                        : {}),
+                    }
+                  : undefined,
+              );
+              const problems = summary.filesPage?.stale
+                ? [
+                    ...report.problems,
+                    {
+                      severity: "error" as const,
+                      code: "stale-cursor",
+                      target: summary.filesPage.target,
+                      currentRevision: summary.filesPage.currentRevision,
+                      message: summary.filesPage.reason,
+                    },
+                  ]
+                : report.problems;
+              const result = { ...view.receipt, frozen, ...summary };
               return structured(
                 {
                   ...result,
@@ -975,6 +1105,9 @@ export function projectTools(
           frozen: Schema.Boolean,
           ok: Schema.Boolean,
           problems: Schema.Array(Schema.Unknown),
+          targets: Schema.Array(Schema.String),
+          reports: Schema.Array(Schema.Unknown),
+          incomplete: Schema.Array(Schema.Unknown),
         }),
       ),
       defineTool(

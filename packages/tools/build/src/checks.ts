@@ -21,8 +21,9 @@ import { transform } from "esbuild";
 
 import { AssetsServiceKey, scanAssets, scenesInSubpackages, subpackageOf } from "./assets";
 import { authoringFile } from "./authoring";
-import { sizeProblems } from "./budget";
+import { sizeProblems, webSizeProblems } from "./budget";
 import { BuildServiceKey, type BuildOutput, type CheckResult } from "./build";
+import { detectDuplicateWasm, toAuditTarget } from "./targetAudit";
 import { formatPlace } from "./configuredGame";
 import { generatedEntry, generatedModule } from "./engineResolver";
 import { managedLocaleFiles, validateProjectSceneMessages } from "./i18n";
@@ -106,7 +107,68 @@ async function dynamicCode({ target, dir, files }: BuildOutput): Promise<string[
 
 function sizes({ project, target, files }: BuildOutput) {
   const platform = platformOf(target);
-  return isMiniGameTarget(platform) ? sizeProblems(project, platform, files) : [];
+  if (isMiniGameTarget(platform)) return sizeProblems(project, platform, files);
+  return platform === "web" ? webSizeProblems(project, files) : [];
+}
+
+function duplicateWasmCheck({ target, files }: BuildOutput): CheckResult[] {
+  return detectDuplicateWasm(files, toAuditTarget(target)).map((issue) => ({
+    severity: issue.severity,
+    ...(issue.file !== undefined ? { file: issue.file } : {}),
+    message: issue.detail,
+  }));
+}
+
+const FRAGMENT_PRECISION_EXT = /\.(?:frag|fs|glsl)$/i;
+const HIGHP_FLOAT_DIRECTIVE_RE =
+  /^\uFEFF?(?:#version\s+300\s+es\r?\n)?precision\s+highp\s+float\s*;/;
+const ES3_FRAGMENT_OUT_RE = /\bout\s+(?:(?:highp|mediump|lowp)\s+)?vec4\b/;
+
+/** Mobile WebGL2 (iOS WeChat ANGLE-Metal) executes `mediump` as fp16; custom fragment shaders must declare `precision highp float;`. */
+function mobileFragmentPrecisionCheck({ project, target }: BuildOutput): CheckResult[] {
+  const platform = platformOf(target);
+  if (!isMiniGameTarget(platform)) return [];
+  const results: CheckResult[] = [];
+  const checkFragmentText = (absFile: string, source: string, forceFragment: boolean) => {
+    if (
+      !forceFragment &&
+      !/\.(?:frag|fs)$/i.test(absFile) &&
+      !/\bgl_FragColor\b/.test(source) &&
+      !ES3_FRAGMENT_OUT_RE.test(source)
+    ) {
+      return;
+    }
+    if (!HIGHP_FLOAT_DIRECTIVE_RE.test(source)) {
+      const rel = problemFile(project, absFile);
+      results.push({
+        severity: "error",
+        file: rel,
+        message: `${rel}: mobile WebGL2 fragment shader must declare "precision highp float;" at the top (or immediately after "#version 300 es\\n" with no blank line)`,
+        fix: "Add `precision highp float;` at the top of the fragment shader (or right after `#version 300 es\\n`)",
+      });
+    }
+  };
+  const scanDir = (rootDir: string) => {
+    if (!existsSync(rootDir)) return;
+    for (const rel of new Bun.Glob("**/*").scanSync({ cwd: rootDir, onlyFiles: true })) {
+      const absFile = join(rootDir, rel);
+      if (FRAGMENT_PRECISION_EXT.test(rel)) {
+        checkFragmentText(absFile, readFileSync(absFile, "utf8"), false);
+      } else if (rel.endsWith(".shader.json")) {
+        try {
+          const parsed = JSON.parse(readFileSync(absFile, "utf8")) as { fragment?: unknown };
+          if (typeof parsed.fragment === "string" && /\bvoid\s+main\s*\(/.test(parsed.fragment)) {
+            checkFragmentText(absFile, parsed.fragment, true);
+          }
+        } catch {
+          // Malformed JSON is reported by shader compilation / webgpu check.
+        }
+      }
+    }
+  };
+  scanDir(project.assetsDir);
+  scanDir(join(project.root, "src"));
+  return results;
 }
 
 /**
@@ -1215,6 +1277,12 @@ export const buildChecks = definePlugin({
           "build-checks",
         );
         yield* build.check("sizes", sizes, "build-checks");
+        yield* build.check("duplicate-wasm", duplicateWasmCheck, "build-checks");
+        yield* build.check(
+          "mobile-fragment-precision",
+          mobileFragmentPrecisionCheck,
+          "build-checks",
+        );
         yield* build.check("remote-url", secureRemoteUrl, "build-checks");
         yield* build.check("webgpu", webGPUShaders, "build-checks");
         yield* build.check("missing-plugins", missingPlugins, "build-checks");

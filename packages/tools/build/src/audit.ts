@@ -29,6 +29,20 @@ import {
 import { BuildServiceKey, readAppid, type BuildOutput } from "./build";
 import { referredAliasTargets, validateTargetOverrides } from "./overrides";
 import { isReferred, referringTexts, sourceFiles } from "./references";
+import { savedBuildInputs } from "./snapshot";
+import {
+  buildFeatureChecks,
+  buildFeaturePlan,
+  buildTargetBudgetReport,
+  toAuditTarget,
+  type AuditReport,
+  type FeatureCheck,
+  type FeaturePlan,
+  type IncompleteTarget,
+  type TargetBudgetReport,
+} from "./targetAudit";
+
+export type SelectableAuditTarget = "web" | "wechat" | "douyin";
 
 export interface UnusedAssetRule {
   readonly ignoreUnusedAssets?: readonly string[];
@@ -37,6 +51,10 @@ export interface UnusedAssetRule {
 
 export interface AuditRunOptions {
   readonly ignoreUnusedAssets?: readonly string[];
+  /** Explicit target subset to audit (defaults to `web` plus declared mini games/native in `takten.json`). */
+  readonly targets?: readonly SelectableAuditTarget[];
+  /** Optional pinned project revision from the caller's snapshot. */
+  readonly revision?: string;
 }
 
 export interface AuditInput {
@@ -129,6 +147,7 @@ export interface AuditServiceShape {
     owner?: string,
   ) => Effect.Effect<void, DuplicateRegistrationError, Scope.Scope>;
   readonly run: (options?: AuditRunOptions) => Effect.Effect<Problem[], unknown>;
+  readonly runReport: (options?: AuditRunOptions) => Effect.Effect<AuditReport, unknown>;
 }
 
 export type AuditService = AuditServiceShape;
@@ -168,71 +187,120 @@ export const auditServicePlugin = definePlugin({
                   ),
               );
 
+        const runReport = (options?: AuditRunOptions): Effect.Effect<AuditReport, unknown> =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const project = yield* projectService.current;
+              const revision =
+                options?.revision ??
+                (yield* Effect.try({
+                  try: () => savedBuildInputs(project).receipt.revision,
+                  catch: (cause) => cause,
+                }));
+              const tempDir = yield* acquireTempDir();
+              const builds: BuildOutput[] = [];
+              const findings: Problem[] = [];
+              const reports: TargetBudgetReport[] = [];
+              const incomplete: IncompleteTarget[] = [];
+              const featurePlans: FeaturePlan[] = [];
+              const featureChecks: FeatureCheck[] = [];
+              /** What concerns the whole project is found again for every target. */
+              const add = (problems: readonly Problem[]) =>
+                findings.push(
+                  ...problems.filter((p) => !findings.some((f) => Bun.deepEquals(f, p))),
+                );
+              const requestedTargets: readonly (typeof PLATFORM_TARGETS)[number][] =
+                options?.targets && options.targets.length > 0
+                  ? [...new Set(options.targets)]
+                  : PLATFORM_TARGETS.filter(
+                      (target) => target === "web" || Boolean(project.config.targets[target]),
+                    );
+              const reportedTargets: SelectableAuditTarget[] = requestedTargets.filter(
+                (t): t is SelectableAuditTarget => t === "web" || t === "wechat" || t === "douyin",
+              );
+
+              for (const target of requestedTargets) {
+                const dir = join(tempDir, target);
+                yield* Effect.tryPromise({
+                  try: () => mkdir(dir),
+                  catch: (cause) => cause,
+                });
+                const staged = yield* Effect.exit(
+                  Effect.gen(function* () {
+                    const appid = yield* Effect.tryPromise({
+                      try: () => readAppid(join(project.root, "dist", target)),
+                      catch: (cause) => cause,
+                    });
+                    return yield* buildService.stage(target, dir, { previousAppid: appid });
+                  }),
+                );
+                if (staged._tag === "Success") {
+                  builds.push(staged.value);
+                  add([...staged.value.warnings, ...staged.value.problems]);
+                  const report = staged.value.budgetReport
+                    ? { ...staged.value.budgetReport, revision }
+                    : yield* Effect.tryPromise({
+                        try: () => buildTargetBudgetReport(staged.value, revision),
+                        catch: (cause) => cause,
+                      });
+                  reports.push(report);
+                  featurePlans.push(staged.value.featurePlan ?? buildFeaturePlan(staged.value));
+                  featureChecks.push(
+                    ...(staged.value.featureChecks ?? buildFeatureChecks(staged.value)),
+                  );
+                } else {
+                  // One broken target should not hide what the checks find in the others.
+                  const targetProblems = problemsOf(Cause.squash(staged.cause)).map((problem) =>
+                    problem.target !== undefined ? problem : { ...problem, target },
+                  );
+                  add(targetProblems);
+                  incomplete.push({
+                    target: toAuditTarget(target),
+                    reason: targetProblems[0]?.message ?? `staging failed for target "${target}"`,
+                    problems: targetProblems,
+                  });
+                }
+              }
+              const ignorePatterns: string[] = [...(options?.ignoreUnusedAssets ?? [])];
+              let unusedAssetSeverity: "info" | "warning" = "info";
+              for (const [, rule] of unusedAssetRules.entries()) {
+                if (rule.ignoreUnusedAssets) ignorePatterns.push(...rule.ignoreUnusedAssets);
+                if (rule.unusedAssetSeverity === "warning") unusedAssetSeverity = "warning";
+              }
+              const input: AuditInput = {
+                project,
+                assets: scanAssets(project),
+                builds,
+                unusedAssetRule: {
+                  ignoreUnusedAssets: ignorePatterns,
+                  unusedAssetSeverity,
+                },
+              };
+              for (const [name, check] of checks.entries()) {
+                const raw = check(input);
+                const found = Effect.isEffect(raw)
+                  ? yield* raw
+                  : yield* Effect.tryPromise({ try: () => raw, catch: (cause) => cause });
+                add(found.map((finding) => ({ code: name, ...finding })));
+              }
+              return {
+                revision,
+                targets: reportedTargets,
+                reports,
+                incomplete,
+                featurePlans,
+                featureChecks,
+                problems: findings,
+              };
+            }),
+          );
+
         return {
           check: (name, check, owner = "audit") => checks.add(name, check, owner),
           configureUnusedAssets: (name, rule, owner = "audit") =>
             unusedAssetRules.add(name, rule, owner),
-          run: (options) =>
-            Effect.scoped(
-              Effect.gen(function* () {
-                const project = yield* projectService.current;
-                const tempDir = yield* acquireTempDir();
-                const builds: BuildOutput[] = [];
-                const findings: Problem[] = [];
-                /** What concerns the whole project is found again for every target. */
-                const add = (problems: readonly Problem[]) =>
-                  findings.push(
-                    ...problems.filter((p) => !findings.some((f) => Bun.deepEquals(f, p))),
-                  );
-                for (const target of PLATFORM_TARGETS) {
-                  if (target !== "web" && !project.config.targets[target]) continue;
-                  const dir = join(tempDir, target);
-                  yield* Effect.tryPromise({
-                    try: () => mkdir(dir),
-                    catch: (cause) => cause,
-                  });
-                  const staged = yield* Effect.exit(
-                    Effect.gen(function* () {
-                      const appid = yield* Effect.tryPromise({
-                        try: () => readAppid(join(project.root, "dist", target)),
-                        catch: (cause) => cause,
-                      });
-                      return yield* buildService.stage(target, dir, { previousAppid: appid });
-                    }),
-                  );
-                  if (staged._tag === "Success") {
-                    builds.push(staged.value);
-                    add([...staged.value.warnings, ...staged.value.problems]);
-                  } else {
-                    // One broken target should not hide what the checks find in the others.
-                    add(problemsOf(Cause.squash(staged.cause)));
-                  }
-                }
-                const ignorePatterns: string[] = [...(options?.ignoreUnusedAssets ?? [])];
-                let unusedAssetSeverity: "info" | "warning" = "info";
-                for (const [, rule] of unusedAssetRules.entries()) {
-                  if (rule.ignoreUnusedAssets) ignorePatterns.push(...rule.ignoreUnusedAssets);
-                  if (rule.unusedAssetSeverity === "warning") unusedAssetSeverity = "warning";
-                }
-                const input: AuditInput = {
-                  project,
-                  assets: scanAssets(project),
-                  builds,
-                  unusedAssetRule: {
-                    ignoreUnusedAssets: ignorePatterns,
-                    unusedAssetSeverity,
-                  },
-                };
-                for (const [name, check] of checks.entries()) {
-                  const raw = check(input);
-                  const found = Effect.isEffect(raw)
-                    ? yield* raw
-                    : yield* Effect.tryPromise({ try: () => raw, catch: (cause) => cause });
-                  add(found.map((finding) => ({ code: name, ...finding })));
-                }
-                return findings;
-              }),
-            ),
+          runReport,
+          run: (options) => Effect.map(runReport(options), (report) => [...report.problems]),
         };
       }),
     ),

@@ -49,6 +49,8 @@ export interface ConfiguredGame {
   /** Calls of `wechatServices` and `douyinServices`, without an API of the game's own. */
   readonly wechatServices: readonly CodePlace[];
   readonly douyinServices: readonly CodePlace[];
+  /** Read-only plugin/service/system snapshot captured from `builder.inspect()` without opening devices. */
+  readonly plan?: NonNullable<Seen["plan"]>;
   /** Why it got no further. */
   readonly failure?: Pick<Failure, "message" | "device"> & CodePlace;
 }
@@ -227,6 +229,57 @@ const fromRunner: Schema.Decoder<FromRunner> = Schema.Union([
       ),
       wechatServices: Schema.Array(Schema.Struct(call)),
       douyinServices: Schema.Array(Schema.Struct(call)),
+      plan: Schema.optionalKey(
+        Schema.Struct({
+          plugins: Schema.Array(Schema.String),
+          pluginDependencies: Schema.Record(
+            Schema.String,
+            Schema.Struct({
+              requires: Schema.Array(Schema.String),
+              includes: Schema.Array(Schema.String),
+              isDefault: Schema.optionalKey(Schema.Literal(true)),
+              overridden: Schema.optionalKey(Schema.Literal(true)),
+            }),
+          ),
+          services: Schema.Record(Schema.String, Schema.String),
+          providerOrder: Schema.Array(
+            Schema.Struct({
+              service: Schema.String,
+              backend: Schema.String,
+              plugin: Schema.String,
+              overridden: Schema.optionalKey(Schema.Literal(true)),
+            }),
+          ),
+          overriddenServices: Schema.Array(Schema.String),
+          cycleError: Schema.optionalKey(Schema.String),
+          capabilities: Schema.Record(
+            Schema.String,
+            Schema.Struct({
+              deterministic: Schema.optionalKey(Schema.Boolean),
+              rollback: Schema.optionalKey(Schema.Boolean),
+              presentationOnly: Schema.optionalKey(Schema.Boolean),
+            }),
+          ),
+          systems: Schema.Array(
+            Schema.Struct({
+              phase: Schema.String,
+              name: Schema.String,
+              plugin: Schema.String,
+            }),
+          ),
+          phases: Schema.Array(
+            Schema.Struct({
+              name: Schema.String,
+              plugin: Schema.String,
+            }),
+          ),
+          inputs: Schema.optionalKey(Schema.Array(Schema.String)),
+          stepRate: Schema.optionalKey(Schema.Finite),
+          deterministic: Schema.optionalKey(Schema.Boolean),
+          rollback: Schema.optionalKey(Schema.Boolean),
+          hasPresentationWorld: Schema.Boolean,
+        }),
+      ),
     }),
     failure: Schema.optionalKey(
       Schema.Struct({ message: Schema.String, stack: Schema.String, device: Schema.Boolean }),
@@ -421,6 +474,7 @@ export { game, seen };`;
     defineShader: calls(seen.defineShader),
     wechatServices: calls(seen.wechatServices),
     douyinServices: calls(seen.douyinServices),
+    ...(seen.plan && { plan: seen.plan }),
     ...(failure && {
       failure: {
         message: failure.message.replaceAll(NO_BUN, "Bun"),

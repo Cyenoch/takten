@@ -976,6 +976,13 @@ const configSchema = Schema.Struct({
     web: Schema.optionalKey(
       Schema.Struct({
         fit: Schema.optionalKey(Schema.Literals(["fill", "contain"])),
+        /** Project budgets for web builds, in bytes. Exceeding emits a warning (no hard host limit). */
+        budgets: Schema.optionalKey(
+          Schema.Struct({
+            main: Schema.optionalKey(bytes),
+            total: Schema.optionalKey(bytes),
+          }),
+        ),
       }),
     ),
     wechat: Schema.optionalKey(wechat),

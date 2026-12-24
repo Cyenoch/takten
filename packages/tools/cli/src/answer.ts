@@ -149,6 +149,7 @@ const FALSE_LITERALS: ReadonlySet<string> = new Set(["false", "0", "n", "no", "o
 
 const VALUE_TAKING_FLAGS: ReadonlySet<string> = new Set([
   "--target",
+  "--files-target",
   "--out",
   "--out-dir",
   "--project",

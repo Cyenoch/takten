@@ -1184,4 +1184,64 @@ export const dataKinds = [
       }),
     ).toBe(false);
   });
+
+  test("MCP check propagates targets, pages file evidence, refuses stale cursors, and fails mini-game without masking web", async () => {
+    const project = await newProject("mcp-check-targets");
+    await Bun.write(
+      join(project, "assets/bad_es3.glsl"),
+      `#version 300 es\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n`,
+    );
+    const { client, call } = await connectAgent(project);
+    try {
+      const multi = await call("check", {
+        targets: ["web", "wechat"],
+        filesTarget: "web",
+        limit: 2,
+      });
+      const multiData = JSON.parse(multi.text) as {
+        ok: boolean;
+        problems: { code: string; target?: string; severity: string }[];
+        result: {
+          targets: string[];
+          reports: { target: string }[];
+          filesPage: { stale: boolean; nextCursor: string | null; files: unknown[] };
+        };
+      };
+      expect(multiData.ok).toBe(false);
+      expect(multiData.result.targets).toEqual(["web", "wechat"]);
+      expect(multiData.result.reports.map((r) => r.target)).toEqual(["web", "wechat"]);
+      expect(
+        multiData.problems.some(
+          (p) =>
+            p.code === "mobile-fragment-precision" &&
+            p.target === "wechat" &&
+            p.severity === "error",
+        ),
+      ).toBe(true);
+      expect(multiData.result.filesPage.stale).toBe(false);
+      expect(multiData.result.filesPage.files.length).toBeLessThanOrEqual(2);
+      const cursor = multiData.result.filesPage.nextCursor!;
+      expect(cursor).toBeTruthy();
+
+      // Edit project to invalidate revision -> stale cursor must return ok: false with stale-cursor error.
+      await Bun.write(join(project, "assets/changed.txt"), "new-bytes");
+      const stale = await call("check", {
+        targets: ["web"],
+        filesTarget: "web",
+        cursor,
+      });
+      const staleData = JSON.parse(stale.text) as {
+        ok: boolean;
+        problems: { code: string; severity: string }[];
+        result: { filesPage: { stale: boolean } };
+      };
+      expect(staleData.ok).toBe(false);
+      expect(staleData.result.filesPage.stale).toBe(true);
+      expect(
+        staleData.problems.some((p) => p.code === "stale-cursor" && p.severity === "error"),
+      ).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
 });

@@ -22,6 +22,11 @@ import {
   splitGlobPatterns,
   summarizeProblems,
 } from "../answer";
+import {
+  formatTargetSummaryLines,
+  parseAuditTargets,
+  summarizeTargetReports,
+} from "../checkProject";
 import { invalidScene, parseScene, sceneHelp } from "../sceneSelection";
 import { auditRender, formatRenderAuditReport } from "../renderAudit";
 
@@ -156,11 +161,20 @@ export const auditCommand = definePlugin({
                 "Asset glob(s) to ignore in unused-asset checks (repeatable or comma-separated)",
               ),
             ),
+            target: Flag.atLeast(Flag.String("target"), 0).pipe(
+              Flag.withDescription(
+                "Target(s) to audit: web, wechat, douyin (repeatable or comma-separated)",
+              ),
+            ),
             json: jsonFlag,
           },
-          ({ source, expectedRevision, dir, remoteUrl, ignoreUnusedAssets, json }) =>
+          ({ source, expectedRevision, dir, remoteUrl, ignoreUnusedAssets, target, json }) =>
             Effect.gen(function* () {
               const print = reserveStdout();
+              const targets = yield* Effect.try({
+                try: () => parseAuditTargets(target),
+                catch: (cause) => cause,
+              });
               const overrides = yield* resolveCliProjectOverrides({ remoteUrl });
               yield* host.project.open(
                 Option.getOrElse(dir, () => "."),
@@ -171,9 +185,12 @@ export const auditCommand = definePlugin({
               });
               const audit = yield* view.host.service(AuditServiceKey);
               const globs = splitGlobPatterns(ignoreUnusedAssets);
-              const problems = sortProblemsBySeverity(
-                yield* audit.run(globs.length > 0 ? { ignoreUnusedAssets: globs } : undefined),
-              );
+              const report = yield* audit.runReport({
+                revision: view.receipt.revision,
+                ...(globs.length > 0 ? { ignoreUnusedAssets: globs } : {}),
+                ...(targets.length > 0 ? { targets } : {}),
+              });
+              const problems = sortProblemsBySeverity(report.problems);
               const next_actions = json
                 ? nextActionsForProblems(["audit", Option.getOrElse(dir, () => ".")], problems)
                 : undefined;
@@ -183,11 +200,17 @@ export const auditCommand = definePlugin({
                 {
                   problems,
                   ...(json
-                    ? { result: { ...view.receipt, summary: summarizeProblems(problems) } }
+                    ? {
+                        result: {
+                          ...view.receipt,
+                          summary: summarizeProblems(problems),
+                          ...summarizeTargetReports(report),
+                        },
+                      }
                     : {}),
                   ...(next_actions !== undefined ? { next_actions } : {}),
                 },
-                [],
+                json ? [] : formatTargetSummaryLines(report),
                 { structured: true },
               );
               if (code !== 0) return yield* new CliExitError({ code, message: "" });
