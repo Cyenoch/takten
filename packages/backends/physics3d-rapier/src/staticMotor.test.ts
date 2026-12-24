@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { heapStats } from "bun:jsc";
 import { buildApp, createApp, type App } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import { entitySlot, type ComponentInit, type EntityId } from "@takten/ecs";
@@ -201,6 +202,80 @@ test("reject incompatible dependencies, stale placements and non-representable i
     platform,
   ));
 
+test("static lookup observes only this motor's net displacement before the next commit", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const physics = app.get(Physics3D);
+      const { player } = course(app);
+      const other = body(app, origin, { shape: "capsule", filter: 0 }, "kinematic");
+      app.step();
+      const motor = physics.staticMotor(player);
+      const placed = motor.checkpoint();
+      physics.target(other, { ...origin, x: 1 });
+      app.world.add(other, CharacterController3D);
+      expect(physics.staticMotor(player)).toBe(motor);
+      physics.displace(player, { x: 1, y: -2, z: 3 });
+      physics.displace(player, { x: -1, y: 2, z: -2 });
+      expect(() => physics.staticMotor(player)).toThrow(/displacement/);
+      physics.displace(player, { ...origin, z: -1 });
+      expect(physics.staticMotor(player).checkpoint()).toEqual(placed);
+      expect(() => app.step()).toThrow(/target conflicts/);
+    }),
+    platform,
+  ));
+
+test("two motors sharing a mask cross a flush seam with independent targets and contacts", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { world, stepDt } = app;
+      const physics = app.get(Physics3D);
+      const { floor, player } = course(app);
+      world.setField(floor, Transform3D, "z", -5);
+      world.setField(floor, Collider3D, "hz", 5);
+      const far = body(app, { ...origin, y: -0.5, z: 5 }, { hx: 40, hz: 5 });
+      world.setField(player, Transform3D, "z", -0.6);
+      const other = body(
+        app,
+        { x: -4, y: 0.836, z: 0.6 },
+        world.get(player, Collider3D),
+        "kinematic",
+      );
+      world.add(other, CharacterController3D, world.get(player, CharacterController3D));
+      world.add(other, CharacterMotor3D);
+      app.step();
+      const a = physics.staticMotor(player);
+      const b = physics.staticMotor(other);
+      let first = a.checkpoint();
+      let second = b.checkpoint();
+      for (let i = 0; i < 12; i++) {
+        first = a.advance(first, 14, 6, 0, stepDt);
+        second = b.advance(second, 0, -6, 0, stepDt);
+        driveMotor3D(world, player, world.getField(player, CharacterMotor3D, "generation"), {
+          x: 14,
+          z: 6,
+          acceleration: 0,
+        });
+        driveMotor3D(world, other, world.getField(other, CharacterMotor3D, "generation"), {
+          x: 0,
+          z: -6,
+          acceleration: 0,
+        });
+        app.step();
+        expect(a.checkpoint()).toEqual(first);
+        expect(b.checkpoint()).toEqual(second);
+      }
+      expect(first.center.z).toBeCloseTo(0.6, 2);
+      expect(second.center.z).toBeCloseTo(-0.6, 2);
+      expect(physics.character(player)!.support).toBe(far);
+      expect(physics.character(other)!.support).toBe(floor);
+      expect(physics.character(player)!.normals.some((n) => n.x < -0.99)).toBe(true);
+      expect(physics.character(other)!.normals.some((n) => n.x < -0.99)).toBe(false);
+    }),
+    platform,
+  ));
+
 test("teleport keep and clear preserve the placement policy and the next eligible step", () =>
   runTest(
     Effect.gen(function* () {
@@ -370,6 +445,40 @@ test("10,000 seeded moves and 1–16 step corrections match an independent motor
       expect(surfaces.has(stair)).toBe(true);
       expect(surfaces.has(ramp)).toBe(true);
       expect(client.stepIndex).toBe(1);
+    }),
+    platform,
+  ));
+
+test("a warmed twelve-step wall slide reuses prediction scratch", () =>
+  runTest(
+    Effect.gen(function* () {
+      const app = yield* buildApp(builder());
+      const { player } = course(app);
+      app.step();
+      const motor = app.get(Physics3D).staticMotor(player);
+      const placed = motor.checkpoint();
+      const dt = app.stepDt;
+      function replay() {
+        let state = placed;
+        for (let i = 0; i < 12; i++) state = motor.advance(state, 14, 3, 0, dt);
+        return state;
+      }
+      for (let i = 0; i < 300; i++) replay();
+      const expected = replay();
+      const live = Native.liveResources;
+      const count = 64;
+      Bun.gc(true);
+      const before = heapStats().objectTypeCounts;
+      let result = placed;
+      for (let i = 0; i < count; i++) result = replay();
+      const after = heapStats().objectTypeCounts;
+      expect(result).toEqual(expected);
+      expect(Native.liveResources).toBe(live);
+      // Allow fixed heapStats overhead, but no per-replay closures, arrays or lexical environments.
+      for (const type of ["Function", "Array", "JSLexicalEnvironment"])
+        expect((after[type] ?? 0) - (before[type] ?? 0)).toBeLessThan(count);
+      // Three immutable checkpoint objects and up to two Rapier hit wrappers per step.
+      expect((after.Object ?? 0) - (before.Object ?? 0)).toBeLessThan(5 * 12 * count + 256);
     }),
     platform,
   ));

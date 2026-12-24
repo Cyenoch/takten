@@ -18,7 +18,7 @@ import { compare, measuredPair } from "./contacts";
 import { motion } from "./step";
 
 const header = 8;
-const magic = 0x33504401;
+const magic = 0x33504402;
 const pairWords = 12;
 const characterWords = 27; // entity, grounded, support ids, seven vectors, normal count and motor flag
 const profileWords = 17; // five f64 motor fields and seven f32 controller settings

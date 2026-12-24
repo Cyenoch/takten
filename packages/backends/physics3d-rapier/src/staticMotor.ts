@@ -1,6 +1,7 @@
 import type { EntityId } from "@takten/ecs";
 import { hashString, xxHash32Words, type Vec3 } from "@takten/math";
 import {
+  createMotorScratch3D,
   finishMotor3D,
   integrateMotor3D,
   Physics3DValidationError,
@@ -11,7 +12,7 @@ import {
   type MotorState3D,
 } from "@takten/physics3d";
 import type { Assembly } from "./assembly";
-import { finishCharacter } from "./character";
+import { CharacterPlan, finishCharacter } from "./character";
 import { StaticIndex, interacts, movingDependency, upright } from "./staticIndex";
 import type { Collider, Definition, Tables } from "./definitions";
 import { rapier3dIdentity } from "./identity";
@@ -74,6 +75,9 @@ export function checkpoint(
 export class StaticScene {
   readonly geometryRevision: number;
   private readonly index: StaticIndex;
+  private readonly scratch = createMotorScratch3D();
+  private readonly plan = new CharacterPlan();
+  private readonly input;
   private bodies: Tables["bodies"]["rows"];
   private colliders: Tables["colliders"]["rows"];
 
@@ -88,6 +92,16 @@ export class StaticScene {
     this.bodies = tables.bodies.rows;
     this.colliders = tables.colliders.rows;
     const entity = capsule.a;
+    this.input = {
+      entity,
+      collider: capsule.id,
+      settings: profile.settings,
+      dt: profile.dt,
+      velocity: this.scratch.movement.velocity,
+      displacement: zero,
+      jump: false,
+      previous: { grounded: false },
+    };
     const pose = source.pose(source.bodyHandles.get(entity)!, new Float32Array(4));
     if (!upright(capsule, pose))
       throw new Physics3DValidationError(
@@ -182,7 +196,7 @@ export class StaticScene {
   }
 
   advance(state: MotorState3D, x: number, z: number, acceleration: number, dt: number) {
-    const { entity, profile, geometryRevision, native, index } = this;
+    const { entity, profile, geometryRevision, native, index, input, scratch } = this;
     if (dt !== profile.dt)
       throw new Physics3DValidationError(
         "StaticMotor3D",
@@ -201,27 +215,19 @@ export class StaticScene {
       profile.braking,
       profile.gravity,
       dt,
+      undefined,
+      scratch,
     );
-    const input = {
-      entity,
-      collider: this.capsule.id,
-      settings: profile.settings,
-      dt,
-      velocity,
-      displacement: zero,
-      jump: false,
-      previous: state,
-    };
-    const plan = index.plan(input, state.center);
+    input.previous.grounded = state.grounded;
+    const plan = index.plan(input, state.center, this.plan);
     index.position(entity, plan.target!);
     const motion = finishCharacter(native, index.queries, input, plan);
-    const result = finishMotor3D(velocity.y, motion);
-    velocity.y = result.vy;
+    const result = finishMotor3D(velocity.y, motion, false, false, scratch.response);
     native.bodies.rbTranslation(native.bodyHandles.get(entity)!, native.scratch);
     return checkpoint(
       geometryRevision,
       vector(native.scratch),
-      velocity,
+      { x: velocity.x, y: result.vy, z: velocity.z },
       result.phase,
       motion.grounded,
     );

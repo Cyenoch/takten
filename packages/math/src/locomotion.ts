@@ -1,5 +1,5 @@
 import { detHypot } from "./detMath";
-import type { Vec2 } from "./vec2";
+import { set, vec2, type Vec2 } from "./vec2";
 
 /** Limit the length of a velocity change, including diagonal steering. Zero means immediate. */
 export function approachVelocity(
@@ -9,13 +9,14 @@ export function approachVelocity(
   desiredY: number,
   limits: { readonly acceleration: number; readonly braking: number },
   dt: number,
+  out: Vec2 = vec2(),
 ): Vec2 {
   const limit = (desiredX || desiredY ? limits.acceleration : limits.braking) * dt;
   const dx = desiredX - x,
     dy = desiredY - y;
   const distance = detHypot(dx, dy);
-  if (limit === 0 || distance <= limit) return { x: desiredX, y: desiredY };
-  return { x: x + (dx * limit) / distance, y: y + (dy * limit) / distance };
+  if (limit === 0 || distance <= limit) return set(out, desiredX, desiredY);
+  return set(out, x + (dx * limit) / distance, y + (dy * limit) / distance);
 }
 
 interface JumpState {

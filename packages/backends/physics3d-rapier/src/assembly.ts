@@ -468,16 +468,15 @@ export class Assembly {
         !input.displacement.z
           ? this.staticControllers.plan(n, this.tables, input, motion.from)
           : undefined;
-      let plan = fixed ?? planCharacter(n, queries, input);
+      const plan = fixed ?? planCharacter(n, queries, input);
       if (plan.target)
         this.motions.set(entity, { from: motion.from, to: { ...motion.to, ...plan.target } });
       // A refreshed native handle may still describe the same game collider.
       if (plan.pushes.length && colliders !== this.tables.colliders.rows) {
-        const pushes = plan.pushes.filter((push) => {
+        plan.pushes = plan.pushes.filter((push) => {
           const next = colliders.get(push.collider);
           return next?.a === push.body && this.keepsContact(next, solid.data);
         });
-        plan = { ...plan, pushes };
       }
       this.controllers.push({ input, plan });
     }

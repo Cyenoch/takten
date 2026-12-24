@@ -118,6 +118,24 @@ export function submit(
   for (let i = 0; i < fields.length; i++) view.setFloat64(8 + i * 8, fields[i]!, true);
 }
 
+/** Prediction depends only on this motor's net one-shot displacement. */
+export function hasDisplacement(world: World, id: EntityId) {
+  const bytes = world.rawResource(requests);
+  if (!bytes.length) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let x = 0,
+    y = 0,
+    z = 0;
+  for (let at = 0; at < bytes.length; at += stride) {
+    if (view.getUint32(at, true) !== id || view.getUint32(at + 4, true) !== Action.Displace)
+      continue;
+    x += view.getFloat64(at + 8, true);
+    y += view.getFloat64(at + 16, true);
+    z += view.getFloat64(at + 24, true);
+  }
+  return x !== 0 || y !== 0 || z !== 0;
+}
+
 export function inputs(world: World, motorsEnabled: boolean) {
   const bytes = world.rawResource(requests);
   const result = new Map<EntityId, Input>();

@@ -1,7 +1,7 @@
 import type { EntityId } from "@takten/ecs";
 import { hashString, xxHash32Words, type Pose3D, type Vec3 } from "@takten/math";
 import type { GeometryCatalog3D } from "@takten/physics3d";
-import { planCharacter, type CharacterInput } from "./character";
+import { planCharacter, type CharacterInput, type CharacterPlan } from "./character";
 import { createBody, createCollider, groups } from "./create";
 import type { Collider, Definition, Tables } from "./definitions";
 import { Native } from "./native";
@@ -58,7 +58,7 @@ export class StaticIndex {
         createCollider(native, row, catalog);
       }
       native.indexFixed();
-      this.queries = new Queries(native, "committed", undefined, scratchCapacity);
+      this.queries = new Queries(native, "static", undefined, scratchCapacity);
     } catch (error) {
       native.free();
       throw error;
@@ -105,9 +105,9 @@ export class StaticIndex {
     bodies.propagateModifiedBodyPositionsToColliders(colliders);
   }
 
-  plan(input: CharacterInput, pose: Readonly<Vec3>) {
+  plan(input: CharacterInput, pose: Readonly<Vec3>, out?: CharacterPlan) {
     this.position(input.entity, pose);
-    return planCharacter(this.native, this.queries, input);
+    return planCharacter(this.native, this.queries, input, out);
   }
 }
 

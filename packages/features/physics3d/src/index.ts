@@ -5,6 +5,7 @@ export * from "./layer";
 export * from "./queries";
 export {
   CharacterMotor3D,
+  createMotorScratch3D,
   claimMotor3D,
   driveMotor3D,
   integrateMotor3D,

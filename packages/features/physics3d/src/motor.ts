@@ -154,6 +154,16 @@ export function driveMotor3D(
   return true;
 }
 
+/** Integration and contact results are borrowed until this scratch is reused. */
+export function createMotorScratch3D() {
+  return {
+    limits: { acceleration: 0, braking: 0 },
+    planar: { x: 0, y: 0 },
+    movement: { velocity: { x: 0, y: 0, z: 0 }, jump: false },
+    response: { vy: 0, phase: "placement" as MotorState3D["phase"] },
+  };
+}
+
 /** Only jumping mutates the optional jump windows. Static playback has no jump inputs. */
 export function integrateMotor3D(
   velocity: Readonly<Vec3>,
@@ -165,22 +175,22 @@ export function integrateMotor3D(
   gravity: number,
   dt: number,
   windows?: Parameters<typeof advanceJump>[0],
+  scratch = createMotorScratch3D(),
 ) {
-  const jump = advanceJump(
-    windows ?? { graceSteps: 0, jumpSpeed: 0, releaseSpeed: 0, buffered: 0, grace: 0, cut: false },
-    supported,
-    velocity.y,
-    gravity * dt,
-  );
-  const planar = approachVelocity(
-    velocity.x,
-    velocity.z,
-    desiredX,
-    desiredZ,
-    { acceleration, braking },
-    dt,
-  );
-  return { velocity: { x: planar.x, y: jump.speed, z: planar.y }, jump: jump.takeoff };
+  const jump = windows ? advanceJump(windows, supported, velocity.y, gravity * dt) : undefined;
+  const { limits, planar, movement } = scratch;
+  limits.acceleration = acceleration;
+  limits.braking = braking;
+  approachVelocity(velocity.x, velocity.z, desiredX, desiredZ, limits, dt, planar);
+  movement.velocity.x = planar.x;
+  movement.velocity.y = jump?.speed ?? (supported ? 0 : velocity.y + gravity * dt);
+  movement.velocity.z = planar.y;
+  movement.jump = jump?.takeoff ?? false;
+  return movement;
+}
+
+function isCeiling(normal: Vec3) {
+  return normal.y < -0.5;
 }
 
 export function finishMotor3D(
@@ -188,18 +198,22 @@ export function finishMotor3D(
   motion: CharacterMotion3D,
   placed = false,
   frozen = false,
-): Pick<MotorState3D, "phase"> & { vy: number } {
-  if (placed) return { phase: "placement", vy };
+  out: { phase: MotorState3D["phase"]; vy: number } = { phase: "placement", vy },
+) {
   if (
+    !placed &&
     !frozen &&
-    ((motion.grounded && vy < 0) || (vy > 0 && motion.normals.some((n) => n.y < -0.5)))
+    ((motion.grounded && vy < 0) || (vy > 0 && motion.normals.some(isCeiling)))
   )
     vy = 0;
-  return { vy, phase: motion.grounded ? "supported" : vy > 0 ? "rising" : "falling" };
+  out.vy = vy;
+  out.phase = placed ? "placement" : motion.grounded ? "supported" : vy > 0 ? "rising" : "falling";
+  return out;
 }
 
 export function characterMotors3D(world: World, physics: Physics3DApi) {
   const motors = world.query(CharacterMotor3D);
+  const scratch = createMotorScratch3D();
   function prepare(dt: number) {
     const step = world.tick + 1;
     motors.each((id, m) => {
@@ -247,6 +261,7 @@ export function characterMotors3D(world: World, physics: Physics3DApi) {
         gravity * m.gravityScale,
         dt,
         m,
+        scratch,
       );
       m.takeoff = movement.jump;
       const stop = m.replacePlanar || (m.takeoff && m.verticalLaunch);
@@ -254,7 +269,11 @@ export function characterMotors3D(world: World, physics: Physics3DApi) {
       m.vx = movement.velocity.x;
       m.vy = movement.velocity.y;
       m.vz = movement.velocity.z;
-      return { ...movement, staticEligible: !staticMotorDependency3D(m, world.tick + 1) };
+      return {
+        velocity: { ...movement.velocity },
+        jump: movement.jump,
+        staticEligible: !staticMotorDependency3D(m, world.tick + 1),
+      };
     });
   }
 
@@ -270,7 +289,7 @@ export function characterMotors3D(world: World, physics: Physics3DApi) {
       m.gait = detHypot(m.relativeVx, m.relativeVz);
       m.landed = !placed && motion.grounded && (m.phase === "falling" || m.phase === "rising");
       if (!placed && !m.frozen && motion.grounded && !m.takeoff) m.grace = m.graceSteps;
-      const next = finishMotor3D(m.vy, motion, placed, m.frozen);
+      const next = finishMotor3D(m.vy, motion, placed, m.frozen, scratch.response);
       m.vy = next.vy;
       m.phase = next.phase;
     });

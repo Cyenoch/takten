@@ -66,7 +66,7 @@ export class Queries implements PhysicsQueries3D {
 
   constructor(
     private readonly native: Native,
-    source: "committed" | "preview" = "committed",
+    readonly source: QueryScratch["source"] = "committed",
     private readonly work: QueryWorkCounters = createQueryWorkCounters(),
     scratchCapacity = DEFAULT_QUERY_SCRATCH_CAPACITY,
   ) {

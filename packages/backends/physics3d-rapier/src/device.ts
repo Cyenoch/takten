@@ -51,7 +51,15 @@ import {
   DEFAULT_QUERY_SCRATCH_CAPACITY,
   MAX_QUERY_SCRATCH_CAPACITY,
 } from "./queries";
-import { requests, inputs, submit, Action, validateDirectMove, validateRequests } from "./requests";
+import {
+  requests,
+  inputs,
+  hasDisplacement,
+  submit,
+  Action,
+  validateDirectMove,
+  validateRequests,
+} from "./requests";
 import { applyInputs, targets, clearLoads, stage, publish, motion, solveSubdivision } from "./step";
 import { capsuleFor, checkpoint, StaticScene } from "./staticMotor";
 
@@ -377,8 +385,7 @@ export class Device implements Physics3DDevice {
         id,
       );
     const pending = this.characters.get(id)!.pending;
-    const queued = inputs(world, true).get(id)?.displacement;
-    if (pending.x || pending.y || pending.z || queued?.x || queued?.y || queued?.z)
+    if (pending.x || pending.y || pending.z || hasDisplacement(world, id))
       throw new Physics3DValidationError(
         "CharacterMotor3D",
         "displacement",
@@ -425,19 +432,30 @@ export class Device implements Physics3DDevice {
       geometryRevision: scene.geometryRevision,
       acceleration: profile.acceleration,
       checkpoint: () => {
-        const live = current();
-        const motor = world.get(id, CharacterMotor3D);
-        this.native.bodies.rbTranslation(this.native.bodyHandles.get(id)!, live.native.scratch);
-        return checkpoint(
-          live.geometryRevision,
-          vector(live.native.scratch),
-          { x: motor.vx, y: motor.vy, z: motor.vz },
-          motor.phase,
-          this.characters.get(id)!.grounded,
-        );
+        try {
+          const live = current();
+          const motor = world.get(id, CharacterMotor3D);
+          this.native.bodies.rbTranslation(this.native.bodyHandles.get(id)!, live.native.scratch);
+          return checkpoint(
+            live.geometryRevision,
+            vector(live.native.scratch),
+            { x: motor.vx, y: motor.vy, z: motor.vz },
+            motor.phase,
+            this.characters.get(id)!.grounded,
+          );
+        } catch (error) {
+          recordTrap(error);
+          throw error;
+        }
       },
-      advance: (state, x, z, acceleration, dt) =>
-        withBinding(() => current().advance(state, x, z, acceleration, dt)),
+      advance: (state, x, z, acceleration, dt) => {
+        try {
+          return current().advance(state, x, z, acceleration, dt);
+        } catch (error) {
+          recordTrap(error);
+          throw error;
+        }
+      },
     });
     this.predictions.set(id, { scene, api });
     return api;

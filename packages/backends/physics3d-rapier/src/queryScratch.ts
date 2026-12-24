@@ -44,6 +44,22 @@ export const MAX_QUERY_SCRATCH_CAPACITY = 65536;
 const MAX_CACHED_ROTATIONS = 16;
 const MAX_CACHED_SHAPES = 32;
 
+// One deck, snap and support query per step in a sixteen-step correction.
+const STATIC_PROBES = 3 * 16;
+const PROBE_HANDLES = 16;
+
+/** Keep only the broad-phase list. Every replay still performs the actual shape casts. */
+class StaticProbe {
+  cx = 0;
+  cy = 0;
+  cz = 0;
+  hx = 0;
+  hy = 0;
+  hz = 0;
+  count = -1;
+  readonly handles = new Float64Array(PROBE_HANDLES);
+}
+
 const SHAPE_SPHERE = 0;
 const SHAPE_BOX = 1;
 const SHAPE_CAPSULE = 2;
@@ -180,6 +196,8 @@ export class QueryScratch {
   private shapeCursor = 0;
 
   private readonly candidateHandles: Float64Array;
+  private readonly probes: StaticProbe[] | undefined;
+  private probeCursor = 0;
   private candidateCount = 0;
   private candidateOverflowed = false;
   private fallbackHandles = new Float64Array(0);
@@ -215,12 +233,14 @@ export class QueryScratch {
 
   constructor(
     readonly native: Native,
-    readonly source: "committed" | "preview",
+    readonly source: "committed" | "preview" | "static",
     readonly work: QueryWorkCounters,
     scratchCapacity = DEFAULT_QUERY_SCRATCH_CAPACITY,
   ) {
     // Allocate JS typed array first so out-of-range capacities fail before acquiring native handles.
     this.candidateHandles = new Float64Array(scratchCapacity);
+    if (source === "static")
+      this.probes = Array.from({ length: STATIC_PROBES }, () => new StaticProbe());
     this.activeHandles = this.candidateHandles;
     const { raw } = native;
     this.aabbCenter = native.own(new raw.RawVector(0, 0, 0));
@@ -429,6 +449,28 @@ export class QueryScratch {
     const hx = Math.abs(dx) + extent;
     const hy = Math.abs(dy) + extent;
     const hz = Math.abs(dz) + extent;
+    // StaticIndex never refits its tree. Exact bounds preserve deck selection and traversal order,
+    // and a hit skips wasm-bindgen's per-candidate callback allocations.
+    const probes = this.probes;
+    if (probes) {
+      for (let i = 0; i < probes.length; i++) {
+        const probe = probes[i]!;
+        if (probe.count < 0) break;
+        if (
+          probe.cx !== cx ||
+          probe.cy !== cy ||
+          probe.cz !== cz ||
+          probe.hx !== hx ||
+          probe.hy !== hy ||
+          probe.hz !== hz
+        )
+          continue;
+        this.activeHandles = probe.handles;
+        this.activeCount = probe.count;
+        if (charge) this.work.candidates += this.activeCount;
+        return;
+      }
+    }
     if (cx !== this.centerX) {
       this.centerX = cx;
       this.aabbCenter.x = cx;
@@ -467,6 +509,18 @@ export class QueryScratch {
     if (!this.candidateOverflowed) {
       this.activeHandles = this.candidateHandles;
       this.activeCount = this.candidateCount;
+      if (probes && this.activeCount <= PROBE_HANDLES) {
+        const probe = probes[this.probeCursor]!;
+        this.probeCursor = (this.probeCursor + 1) % probes.length;
+        probe.cx = cx;
+        probe.cy = cy;
+        probe.cz = cz;
+        probe.hx = hx;
+        probe.hy = hy;
+        probe.hz = hz;
+        probe.count = this.activeCount;
+        for (let i = 0; i < probe.count; i++) probe.handles[i] = this.activeHandles[i]!;
+      }
     } else {
       if (charge) this.work.scratchFallbacks++;
       this.fillAllColliders(charge);
@@ -495,8 +549,13 @@ export function passesColliderFilter(
   return sensor ? 1 : 0;
 }
 
-/** Per-scene capsule probes and controller callback. */
+// Rapier's 0.1 mm normal nudge plus float32 cast error at the skin.
+export const groundTolerance = 0.001;
+
+/** Per-scene capsule probes and controller callbacks. */
 export class CharacterScratch {
+  readonly delta = { x: 0, y: 0, z: 0 };
+  readonly relative = { x: 0, y: 0, z: 0 };
   readonly scratchHit = createHitBuffer3D();
   readonly scratchShape = { shape: "capsule" as const, radius: 0, halfHeight: 0 };
   readonly scratchPose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
@@ -505,12 +564,31 @@ export class CharacterScratch {
   readonly scratchExcludePair: [EntityId, EntityId] = [NULL_ENTITY, NULL_ENTITY];
   readonly scratchFilterPair = { layers: 0xffff, mask: 0xffff, exclude: this.scratchExcludePair };
 
-  deckHandles = new Float64Array(16);
+  private deckHandles = new Float64Array(16);
   deckCount = 0;
+  deckSkin = 0;
 
   readonly basePose = { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 };
 
   constructor(private readonly native: Native) {}
+  readonly collectDeck = (handle: number, _collider: EntityId, body: EntityId) => {
+    const { colliders, bodies, bodyHandles, scratch } = this.native;
+    if (!colliders.coHalfExtents(handle, scratch) || bodies.rbIsDynamic(bodyHandles.get(body)!))
+      return;
+    const height = scratch[1]!;
+    colliders.coRotation(handle, scratch);
+    if (scratch[0] !== 0 || scratch[2] !== 0) return;
+    colliders.coTranslation(handle, scratch);
+    const gap = this.scratchPose.y - scratch[1]! - height - this.deckSkin;
+    if (gap < -groundTolerance || gap > groundTolerance) return;
+    if (this.deckCount === this.deckHandles.length) {
+      const grown = new Float64Array(this.deckHandles.length * 2);
+      grown.set(this.deckHandles);
+      this.deckHandles = grown;
+    }
+    this.deckHandles[this.deckCount++] = handle;
+  };
+
   readonly movementFilter = (other: number): boolean => {
     for (let i = 0; i < this.deckCount; i++) {
       if (this.deckHandles[i] === other) return false;

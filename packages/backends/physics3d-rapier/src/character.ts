@@ -1,10 +1,11 @@
 import type { RawKinematicCharacterController } from "@dimforge/rapier3d-deterministic/rapier_wasm3d";
 import { NULL_ENTITY, type EntityId, type ReadonlyCursor } from "@takten/ecs";
-import { affine3D, detCos, type Quaternion, type Vec3 } from "@takten/math";
+import { affine3D, detCos, detHypot, type Quaternion, type Vec3 } from "@takten/math";
 import type { CharacterController3D, CharacterMotion3D, QueryFilter3D } from "@takten/physics3d";
 
 import type { Native } from "./native";
 import { matrix, type Queries, vector } from "./queries";
+import { groundTolerance } from "./queryScratch";
 
 export interface CharacterInput {
   readonly entity: EntityId;
@@ -28,26 +29,50 @@ export interface CharacterPush {
   readonly point: Vec3;
 }
 
-/** planCharacter(native, queries, input) before reconciliation, finishCharacter(native, queries, input, plan) after the last subdivision. */
-export interface CharacterPlan {
-  /** World body position. Undefined during placement. */
-  readonly target: Vec3 | undefined;
-  readonly pushes: readonly CharacterPush[];
-  readonly motion: CharacterMotion3D;
-}
-
-const stationary = Object.freeze({ x: 0, y: 0, z: 0 });
+const stationary: Vec3 = Object.freeze({ x: 0, y: 0, z: 0 });
 const downward = Object.freeze({ x: 0, y: -1, z: 0 });
-const airborne = {
-  grounded: false,
-  support: NULL_ENTITY,
-  supportBody: NULL_ENTITY,
-  supportPoint: stationary,
-};
+const noPushes: readonly CharacterPush[] = Object.freeze([]);
 const excludeSensors = 0b1000; // Rapier QueryFilterFlags.EXCLUDE_SENSORS
 
-function plus(a: Vec3, b: Vec3): Vec3 {
-  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+/** Authority keeps each plan through publication. A predictor owns one reusable plan. */
+export class CharacterPlan {
+  readonly target: Vec3 | undefined;
+  pushes = noPushes;
+  readonly motion = {
+    grounded: false,
+    support: NULL_ENTITY,
+    supportBody: NULL_ENTITY,
+    supportPoint: { ...stationary },
+    pending: stationary,
+    velocityDelta: { ...stationary },
+    displacement: stationary,
+    requestedCarry: stationary,
+    carry: stationary,
+    achieved: { ...stationary },
+    normals: [] as Vec3[],
+  };
+  private readonly normalPool: Vec3[] = [];
+
+  constructor(placement = false) {
+    this.target = placement ? undefined : { ...stationary };
+  }
+
+  addNormal(x: number, y: number, z: number) {
+    const { normals } = this.motion;
+    const normal = (this.normalPool[normals.length] ??= { x, y, z });
+    normal.x = x;
+    normal.y = y;
+    normal.z = z;
+    normals.push(normal);
+    return normal;
+  }
+}
+
+function plus(out: Vec3, a: Vec3, b: Vec3) {
+  out.x = a.x + b.x;
+  out.y = a.y + b.y;
+  out.z = a.z + b.z;
+  return out;
 }
 
 function minus(a: Vec3, b: Vec3): Vec3 {
@@ -82,9 +107,6 @@ function fillCapsule(native: Native, queries: Queries, input: CharacterInput) {
   basePose.qz = scratchPose.qz = scratch[2]!;
   basePose.qw = scratchPose.qw = scratch[3]!;
 }
-
-// Rapier adds a 0.1 mm normal nudge. Include float32 cast error when testing contact at the skin.
-const groundTolerance = 0.001;
 
 function groundBelow(
   queries: Queries,
@@ -121,11 +143,11 @@ function groundBelow(
 // Rapier can repeatedly collide with two coplanar decks at their common edge.
 // Treat level box tops at the feet as support in the downward cast, so they
 // cannot also block tangential locomotion. Dynamic contacts still need witnesses.
-function collectLevelDecks(native: Native, queries: Queries, input: CharacterInput, delta: Vec3) {
+function collectLevelDecks(queries: Queries, input: CharacterInput, delta: Vec3) {
   const scratch = queries.character;
   const { scratchFilterSingle, scratchShape, scratchPose, scratchDir, basePose } = scratch;
   scratch.deckCount = 0;
-  const length = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
+  const length = detHypot(delta.x, delta.z);
   if (!input.previous?.grounded || input.jump || !length) return;
   const axisY = 1 - 2 * (basePose.qx * basePose.qx + basePose.qz * basePose.qz);
   const sole = basePose.y - scratchShape.halfHeight * Math.abs(axisY) - scratchShape.radius;
@@ -135,32 +157,14 @@ function collectLevelDecks(native: Native, queries: Queries, input: CharacterInp
   scratchDir.x = delta.x / length;
   scratchDir.y = 0;
   scratchDir.z = delta.z / length;
-  const skin = input.settings.skin;
+  scratch.deckSkin = input.settings.skin;
   queries.forEachCandidate(
     scratchPose,
     scratchDir,
     length,
-    scratchShape.radius + skin,
+    scratchShape.radius + scratch.deckSkin,
     scratchFilterSingle,
-    (handle, _collider, body) => {
-      if (
-        !native.colliders.coHalfExtents(handle, native.scratch) ||
-        native.bodies.rbIsDynamic(native.bodyHandles.get(body)!)
-      )
-        return;
-      const height = native.scratch[1]!;
-      native.colliders.coRotation(handle, native.scratch);
-      if (native.scratch[0] !== 0 || native.scratch[2] !== 0) return;
-      native.colliders.coTranslation(handle, native.scratch);
-      if (Math.abs(sole - native.scratch[1]! - height - skin) <= groundTolerance) {
-        if (scratch.deckCount === scratch.deckHandles.length) {
-          const grown = new Float64Array(scratch.deckHandles.length * 2);
-          grown.set(scratch.deckHandles);
-          scratch.deckHandles = grown;
-        }
-        scratch.deckHandles[scratch.deckCount++] = handle;
-      }
-    },
+    scratch.collectDeck,
     false,
   );
   if (scratch.deckCount === 1) scratch.deckCount = 0;
@@ -182,7 +186,7 @@ function clipCarry(
   input: CharacterInput,
   relative: Vec3,
   requested: Vec3,
-  normals: Vec3[],
+  plan: CharacterPlan,
 ) {
   const length = Math.sqrt(dot(requested, requested));
   if (!length) return stationary;
@@ -218,7 +222,7 @@ function clipCarry(
     false,
   );
   if (!blocked) return requested;
-  normals.push({ x: scratchHit.normal.x, y: scratchHit.normal.y, z: scratchHit.normal.z });
+  plan.addNormal(scratchHit.normal.x, scratchHit.normal.y, scratchHit.normal.z);
   return scale(requested, Math.min(1, scratchHit.distance / length));
 }
 
@@ -226,17 +230,16 @@ function collectPushes(
   native: Native,
   controller: RawKinematicCharacterController,
   input: CharacterInput,
-  normals: Vec3[],
+  plan: CharacterPlan,
 ) {
   const { bodies, scratch, characterCollision: collision, vecScratch: at } = native;
   const count = controller.numComputedCollisions();
-  if (!count) return [];
+  if (!count) return noPushes;
   let pushes: Map<EntityId, { applied: Vec3; push: CharacterPush }> | undefined;
   for (let index = 0; index < count; index++) {
     controller.computedCollision(index, collision);
     collision.worldNormal1(scratch);
-    const normal = vector(scratch);
-    normals.push(normal);
+    const normal = plan.addNormal(scratch[0]!, scratch[1]!, scratch[2]!);
     const collider = native.colliderIds.get(collision.handle())!;
     const body = native.owners.get(collider)!;
     const handle = native.bodyHandles.get(body)!;
@@ -270,7 +273,7 @@ function collectPushes(
       push: { body, collider, point, impulse: scale(normal, -closing * reducedMass) },
     });
   }
-  if (!pushes) return [];
+  if (!pushes) return noPushes;
   return Array.from(pushes.values(), (entry) => entry.push).sort((a, b) => a.body - b.body);
 }
 
@@ -279,27 +282,22 @@ export function planCharacter(
   native: Native,
   queries: Queries,
   input: CharacterInput,
+  plan = new CharacterPlan(!input.previous),
 ): CharacterPlan {
   const { settings, entity, displacement, previous } = input;
+  const { motion, target } = plan;
   if (!previous) {
-    return {
-      target: undefined,
-      pushes: [],
-      motion: {
-        ...airborne,
-        pending: displacement,
-        velocityDelta: stationary,
-        displacement: stationary,
-        requestedCarry: stationary,
-        carry: stationary,
-        achieved: stationary,
-        normals: [],
-      },
-    };
+    motion.pending = displacement;
+    return plan;
   }
 
-  const velocityDelta = scale(input.velocity, input.dt);
-  const delta = plus(velocityDelta, displacement);
+  motion.normals.length = 0;
+  motion.displacement = displacement;
+  const { velocityDelta, achieved } = motion;
+  velocityDelta.x = input.velocity.x * input.dt;
+  velocityDelta.y = input.velocity.y * input.dt;
+  velocityDelta.z = input.velocity.z * input.dt;
+  const delta = plus(queries.character.delta, velocityDelta, displacement);
   if (
     !Number.isFinite(Math.fround(delta.x)) ||
     !Number.isFinite(Math.fround(delta.y)) ||
@@ -308,7 +306,7 @@ export function planCharacter(
     throw new Error(`[physics3d] ${entity} character displacement exceeds float32`);
   }
   fillCapsule(native, queries, input);
-  collectLevelDecks(native, queries, input, delta);
+  collectLevelDecks(queries, input, delta);
   const desired = native.vecScratch;
   desired.x = delta.x;
   desired.y = delta.y;
@@ -336,12 +334,18 @@ export function planCharacter(
     undefined,
     excludeSensors,
     native.colliders.coCollisionGroups(handle),
-    queries.character.movementFilter,
+    // Only fixed solids enter the static broad phase. Deck seams still need filtering.
+    // @ts-expect-error Rapier 0.21 accepts undefined here despite the generated Function type.
+    queries.source === "static" && !queries.character.deckCount
+      ? undefined
+      : queries.character.movementFilter,
   );
   controller.computedMovement(native.scratch);
-  const relative = vector(native.scratch);
-  const normals: Vec3[] = [];
-  const pushes = collectPushes(native, controller, input, normals);
+  const relative = queries.character.relative;
+  relative.x = native.scratch[0]!;
+  relative.y = native.scratch[1]!;
+  relative.z = native.scratch[2]!;
+  plan.pushes = collectPushes(native, controller, input, plan);
   // A grazing cast starting exactly at the skin can miss the floor, or nudge the
   // capsule upward enough to suppress native snap. Bound descent at the final XZ.
   if (
@@ -355,34 +359,19 @@ export function planCharacter(
     const ground = groundBelow(queries, input, relative.x, 0, relative.z, reach);
     if (ground) {
       if (relative.y < -ground.distance - groundTolerance) {
-        normals.push({ x: ground.normal.x, y: ground.normal.y, z: ground.normal.z });
+        plan.addNormal(ground.normal.x, ground.normal.y, ground.normal.z);
       }
       relative.y = -ground.distance;
     }
   }
-  const requested = requestedCarry(native, input);
-  const carry = clipCarry(queries, input, relative, requested, normals);
-  const achieved = plus(relative, carry);
+  motion.requestedCarry = requestedCarry(native, input);
+  motion.carry = clipCarry(queries, input, relative, motion.requestedCarry, plan);
+  plus(achieved, relative, motion.carry);
   native.bodies.rbTranslation(native.bodyHandles.get(entity)!, native.scratch);
-  const target = {
-    x: native.scratch[0]! + achieved.x,
-    y: native.scratch[1]! + achieved.y,
-    z: native.scratch[2]! + achieved.z,
-  };
-  return {
-    target,
-    pushes,
-    motion: {
-      ...airborne,
-      pending: stationary,
-      velocityDelta,
-      displacement,
-      requestedCarry: requested,
-      carry,
-      achieved,
-      normals,
-    },
-  };
+  target!.x = native.scratch[0]! + achieved.x;
+  target!.y = native.scratch[1]! + achieved.y;
+  target!.z = native.scratch[2]! + achieved.z;
+  return plan;
 }
 
 /** Resolve the next anchor on the solved scene, including placement steps and changes of support. */
@@ -395,7 +384,16 @@ export function finishCharacter(
   const { motion } = plan;
   fillCapsule(native, queries, input);
   const hit = groundBelow(queries, input, 0, 0, 0, groundTolerance);
-  if (!hit) return motion;
+  const { supportPoint } = motion;
+  if (!hit) {
+    motion.grounded = false;
+    motion.support = motion.supportBody = NULL_ENTITY;
+    supportPoint.x = supportPoint.y = supportPoint.z = 0;
+    return motion;
+  }
+  motion.grounded = true;
+  motion.support = hit.collider;
+  motion.supportBody = hit.body;
   const bodyHandle = native.bodyHandles.get(hit.body)!;
   const v = native.scratch;
   native.bodies.rbTranslation(bodyHandle, v);
@@ -407,9 +405,10 @@ export function finishCharacter(
   const qy = v[1]!;
   const qz = v[2]!;
   const qw = v[3]!;
-  let supportPoint: Vec3;
   if (qx === 0 && qy === 0 && qz === 0 && qw === 1) {
-    supportPoint = { x: dx, y: dy, z: dz };
+    supportPoint.x = dx;
+    supportPoint.y = dy;
+    supportPoint.z = dz;
   } else {
     // Inverse unit quaternion (-qx, -qy, -qz, qw) rotates world offset into body-local frame.
     const ix = -qx;
@@ -418,11 +417,9 @@ export function finishCharacter(
     const tx = 2 * (iy * dz - iz * dy);
     const ty = 2 * (iz * dx - ix * dz);
     const tz = 2 * (ix * dy - iy * dx);
-    supportPoint = {
-      x: dx + qw * tx + (iy * tz - iz * ty),
-      y: dy + qw * ty + (iz * tx - ix * tz),
-      z: dz + qw * tz + (ix * ty - iy * tx),
-    };
+    supportPoint.x = dx + qw * tx + (iy * tz - iz * ty);
+    supportPoint.y = dy + qw * ty + (iz * tx - ix * tz);
+    supportPoint.z = dz + qw * tz + (ix * ty - iy * tx);
   }
-  return { ...motion, grounded: true, support: hit.collider, supportBody: hit.body, supportPoint };
+  return motion;
 }
