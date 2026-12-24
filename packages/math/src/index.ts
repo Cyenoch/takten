@@ -11,6 +11,7 @@ export { hashString, xxHash32Words } from "./hash";
 export { rectContains, type Rect } from "./rect";
 export { gridOutlines } from "./gridOutline";
 export { closestOnSegment } from "./segment";
+export { rayCapsuleDistance3D } from "./rayCapsule";
 export { angleDelta, wrapAngle } from "./angle";
 export { cubicBezier, solveCubicBezier } from "./bezier";
 export { decomposeTRS, type Trs } from "./trs";

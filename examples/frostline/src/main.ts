@@ -29,13 +29,14 @@ import { icons } from "./equipment";
 import { hud } from "./hud";
 import { theme } from "./menus";
 import { controls } from "./input";
+import { ShotViews } from "./hits";
 import { layers } from "./layers";
 import { mix } from "./mix";
 import { battle } from "./rules";
 import { speakers } from "./speakers";
 import { stage } from "./stage";
 
-export const inputs = [controls.resource];
+export const inputs = [controls.resource, ShotViews];
 
 export const configure = Effect.fn("Frostline.configure")(function* (
   options: AppOptions,

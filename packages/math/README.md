@@ -20,3 +20,11 @@ const recovered = affine3D.decompose(affine3D.multiply(inverse, inverse, world))
 - `affine3D.normalizeRotation(pose)` normalizes the quaternion in place. `affine3D.interpolate(out, a, b, alpha)` linearly interpolates translation and scale. It follows the shorter quaternion arc by reversing the second sign when the dot product is negative. At an absolute dot product of at least `1 - 1e-6` it normalizes the linear blend.
 - Inversion and decomposition reject bases with absolute determinant at most `1e-12` times the product of axis lengths. Decomposition puts a reflection on X and recomposes the result. A reconstruction error greater than `1e-9` times the respective axis length rejects that pose as shear.
 - [gl-matrix](https://github.com/toji/gl-matrix/blob/v3.4.4/src/quat.js#L296-L330) and [wgpu-matrix](https://github.com/greggman/wgpu-matrix/blob/06c8d8c0f66779a2008e0697cc092fa3d9d2cfcf/src/quat-impl.ts#L316-L319) use host trigonometry for quaternion interpolation. Takten uses `detAtan2` and `detSin` so that the same replay samples match across engines.
+
+## Solid capsule rays
+
+`rayCapsuleDistance3D(origin, direction, metres, center, radius, halfHeight)` returns the first distance in metres along a finite, nonzero direction. A ray starting in or on the solid returns zero. A miss returns `undefined`. Both range endpoints count. The radius is positive and the range and half-height are nonnegative. The axis runs between `center.y ± halfHeight`. A zero half-height gives a sphere.
+
+The analytic query works directly on a sampled pose. It needs neither a solver collider nor a rendering object. Use the committed physics query for cover. Compare the original distances strictly so cover wins a tie.
+
+[Rapier reference tests](../backends/physics3d-rapier/src/queries.test.ts) allow 1 mm of distance error and require matching hit or miss results. The edge set covers both sides of the cylinder and both caps at tangency and 1 cm inside and outside. The zero-height reference uses a sphere. The tolerance applies only to the tests.

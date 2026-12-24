@@ -84,6 +84,7 @@ export function colliderOwner(world: World, id: EntityId) {
 }
 
 export class Assembly {
+  unstableLayers = 0;
   readonly tables;
   readonly controllers: Controller[] = [];
   readonly rotationLocks: { id: EntityId; mask: number; before: Float32Array }[] = [];
@@ -249,19 +250,29 @@ export class Assembly {
       for (const row of bodies.rows.values())
         if (nextBodies.get(row.id)?.data.canSleep !== row.data.canSleep) removedBodies.add(row.id);
     }
+    this.unstableLayers = 0;
     const bodiesUnchanged = nextBodies === bodies.rows;
     const colliderRows = colliders.rows;
     for (const id of colliders.collect()) {
       const body = colliderOwner(world, id);
       const previous = colliderRows.get(id);
       const row = this.resolveCollider(id, body, previous);
-      if (row !== previous || !bodiesUnchanged) {
-        const type = nextBodies.get(body)!.data.type;
-        if (row !== previous || type !== bodies.rows.get(body)?.data.type)
-          validateCollider3D(row.data, type, catalog, id);
+      const type = nextBodies.get(body)!.data.type;
+      const changed =
+        row !== previous || (!bodiesUnchanged && type !== bodies.rows.get(body)?.data.type);
+      if (changed) validateCollider3D(row.data, type, catalog, id);
+      if (!row.data.sensor && (changed || type !== "fixed" || placements.has(body))) {
+        this.unstableLayers |= row.data.membership;
       }
     }
     const nextColliders = colliders.next();
+    // Removal, a new membership or conversion to a sensor also changes the old layer.
+    if (nextColliders !== colliders.rows) {
+      for (const [id, old] of colliders.rows) {
+        if (!old.data.sensor && old !== nextColliders.get(id))
+          this.unstableLayers |= old.data.membership;
+      }
+    }
     for (const id of joints.collect()) {
       const a = world.getTarget(id, JointBodyA3D),
         b = world.getTarget(id, JointBodyB3D);

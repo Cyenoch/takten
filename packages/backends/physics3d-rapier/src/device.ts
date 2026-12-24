@@ -4,6 +4,7 @@ import { affine3D, type Vec3 } from "@takten/math";
 import {
   CharacterMotor3D,
   Collider3D,
+  Physics3DChanges,
   Physics3DSettings,
   RigidBody3D,
   Velocity3D,
@@ -503,6 +504,10 @@ export class Device implements Physics3DDevice {
       if (tCommit !== undefined && tAfterCommit !== undefined)
         this.captureMs += tAfterCommit - tCommit;
       publish(world, staged);
+      const changes = world.resource(Physics3DChanges).lastUnstable;
+      for (let bit = 0; bit < 16; bit++) {
+        if (this.assembly.unstableLayers & (1 << bit)) changes.set(bit, step);
+      }
       world.resizeRawResource(requests, 0);
       this.characters = characters;
       this.boundary = step;

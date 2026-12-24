@@ -14,6 +14,7 @@ import {
 } from "@takten/ecs";
 import { detSin } from "@takten/math";
 import { currentSceneContext } from "@takten/scene/runtime";
+import type { ShotReason } from "./hits";
 
 export const relay = "scenes/relay.scene";
 export const entrants = 32;
@@ -148,6 +149,10 @@ export const Eliminated = defineEvent("Eliminated", () => ({ victim: NULL_ENTITY
 export const Collected = defineEvent("Collected", () => ({ item: NULL_ENTITY, x: 0, z: 0 }));
 export const Shot = defineEvent("Shot", () => ({
   owner: NULL_ENTITY,
+  hitTick: 0,
+  hitFraction: 0,
+  hitReason: "server" as ShotReason,
+  coverRevision: 0,
   pellet: 0,
   x: 0,
   z: 0,

@@ -72,6 +72,8 @@ if (physics.stepIndex !== undefined) {
 
 Directions are normalized. A cast returns the world point and outward normal unless `initialOverlap` is true. Each hit identifies the collider and owning body. The filter tests collider membership against `layers` and its interaction bits against `mask`. Both default to all 16 bits.
 
+`world.resource(Physics3DChanges).lastUnstable.get(bit)` gives the latest commit where a solid changed or a non-fixed solid occupied that layer. For example, for cover with `layers: 1`, check bit zero before reusing historical targets. A removed collider marks its previous layer. Sensors contribute no bits. This conservative check applies to the entire layer and survives snapshot restores.
+
 Casts sort by distance then full collider id. Overlaps sort by collider id. Set `sensors: true` to include triggers and `exclude` to skip one or more collider or body lifetimes. Check liveness before acting on a hit from a previous commit.
 
 ## Character movement

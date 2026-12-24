@@ -5,11 +5,17 @@ import {
   defineRelation,
   enumField,
   f32,
+  fixedArray,
   i32,
   u8,
   u16,
   u32,
 } from "@takten/ecs";
+
+/** Last commit per bit where a solid changed or a non-fixed solid occupied that layer. */
+export const Physics3DChanges = defineBinaryResource("Physics3DChanges", {
+  lastUnstable: fixedArray(u32(), 16),
+});
 
 /** A body at a unit-scale Transform3D. Dynamic and kinematic bodies are spatial roots. */
 export const RigidBody3D = defineComponent("RigidBody3D", {

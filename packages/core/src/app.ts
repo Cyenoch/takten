@@ -1344,6 +1344,7 @@ export class App {
   private profilerNow: (() => number) | undefined;
   private readonly frameStarts: ((realDt: number) => void)[] = [];
   private readonly afterSteps: (() => void)[] = [];
+  private readonly committedSteps: (() => void)[] = [];
   private readonly stepEnds: (() => void)[] = [];
   private readonly timelineSeekHandlers: TimelineSeekHandler[] = [];
   private readonly executionPhaseHandlers: ((phase: AppExecutionPhase) => void)[] = [];
@@ -1786,6 +1787,7 @@ export class App {
       for (const fn of this.stepEnds) fn();
     }
     if (now && start !== undefined) this.lastStepMs = now() - start;
+    for (const publish of this.committedSteps) publish();
   }
 
   /** Host millisecond profiler clock when `setProfiler` is active, or undefined when off. */
@@ -1969,12 +1971,14 @@ export class App {
   /**
    * Calls `fn` after every step, once the World is at the step boundary (safe to hash or snapshot).
    * It must not write to the World.
+   * Use `committed` to publish observations only after all normal observers and cleanup hooks succeed.
    */
-  onAfterStep(fn: () => void): () => void {
-    this.afterSteps.push(fn);
+  onAfterStep(fn: () => void, options?: { readonly committed: true }): () => void {
+    const listeners = options?.committed ? this.committedSteps : this.afterSteps;
+    listeners.push(fn);
     return () => {
-      const i = this.afterSteps.indexOf(fn);
-      if (i >= 0) this.afterSteps.splice(i, 1);
+      const i = listeners.indexOf(fn);
+      if (i >= 0) listeners.splice(i, 1);
     };
   }
 

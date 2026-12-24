@@ -10,6 +10,18 @@ Multiplayer for 2 to 4 players and a little beyond (at most 16 seats). One machi
 
 Rollback and lockstep compute **one shared result** on every machine. If a player must decide about their own hits, and nobody may overrule them, use replication: each entity has an owner whose machine decides.
 
+## Authoritative hits
+
+Use one `createHitHistory(maxActors)` per room timeline. Record placement and use `app.onAfterStep(() => history.record(app.stepIndex, poses), { committed: true })` for each completed step, including catch-up. Ticks increase strictly. Keep the history across connection changes. Reset on scene changes and every restore, then rebuild the required lookback from the matching authority inputs. `history.has(tick)` distinguishes an empty commit from missing evidence.
+
+- Each pose has a unique unsigned 32-bit network `id`, a `life` changed on reuse or respawn, a `jump` changed on discontinuity, `alive`, `center`, `radius` and `halfHeight`. Both generations are unsigned 32-bit integers. Use a new identity before a generation overflows.
+- The history owns 16 committed columns plus one staging column. Each live row uses 32 bytes, including five float32 geometry values. For 32 actors that is 16 KiB of committed rows and 1 KiB for staging, plus tags and scratch. A rejected write leaves all commits intact.
+- `history.sample(tick, fraction, visit)` lends each pose to the callback in ID order. Copy any retained fields, including the centre. A positive fraction (1–255, in units of 1/256 tick) requires the immediate next commit and matching living generations. Zero reads a single commit.
+- Call `selectHitTime(latestTick, earliestTick, stepRate, evidence)` once per action. Supply the last displayed instant and server measurements, or use `unavailable` or `server` as the evidence kind. Save the decision, evidence and cover revision with the command. The rewind limit is the smaller of 12 ticks and 200 ms. A valid display time already includes network delay.
+- Cast from the current authoritative muzzle against committed cover, excluding the shooter, sensors and actor proxies. Supply its distance (or `undefined`) to `firstCapsuleHit(history, decision, ray)`. Call it once per pellet with a live eligibility check. Cover wins equality. If cover changed since the selected view, record the switch to current time before resolving the action.
+
+The ECS snapshot ring restores a whole World. The [snapshot-interpolation vault](https://github.com/geckosio/snapshot-interpolation#vault) finds neighbours by timestamp. Hit testing needs read-only, consecutive tick lookups with life and teleport checks, so the room stores just the target columns.
+
 ## Rollback and lockstep
 
 ```ts

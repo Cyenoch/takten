@@ -110,6 +110,7 @@
         "@takten/input": "workspace:*",
         "@takten/math": "workspace:*",
         "@takten/navigation": "workspace:*",
+        "@takten/net": "workspace:*",
         "@takten/physics3d": "workspace:*",
         "@takten/physics3d-rapier": "workspace:*",
         "@takten/platform": "workspace:*",

@@ -14,6 +14,7 @@ import {
   Joint3D,
   JointBodyA3D,
   JointBodyB3D,
+  Physics3DChanges,
   Physics3DSettings,
   RigidBody3D,
   Velocity3D,
@@ -76,7 +77,7 @@ export function physics3dPlugin<E, R>({
       b.use(transform3D());
       b.component(RigidBody3D, Velocity3D, Collider3D, Joint3D, CharacterController3D)
         .relation(JointBodyA3D, JointBodyB3D)
-        .resource(Physics3DSettings)
+        .resource(Physics3DSettings, Physics3DChanges)
         .event(PhysicsTransition3D);
       if (motors) {
         b.component(CharacterMotor3D)

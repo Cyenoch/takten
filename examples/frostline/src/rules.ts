@@ -14,6 +14,7 @@ import {
 import { readInput } from "@takten/input";
 import { detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { NavAgent3D, stopAgent3D } from "@takten/navigation/spatial";
+import { firstCapsuleHit } from "@takten/net";
 import {
   CharacterMotor3D,
   claimMotor3D,
@@ -26,6 +27,7 @@ import { addTransform3D, Transform3D } from "@takten/transform";
 import { mix } from "./mix";
 import { squad } from "./bots";
 import { grenades, releaseTick } from "./grenades";
+import { bindTargets, coverLayer, shotView, ShotViews, Targets } from "./hits";
 import { inventory } from "./inventory";
 import { aimPull, aimStick, controls, firePull, stopPull } from "./input";
 import { aimAssist, muzzleHeight, spotted } from "./sight";
@@ -56,8 +58,6 @@ import { exposed, forecast, startStorm } from "./storm";
 import { footfall, Tracks } from "./tracks";
 
 const Matches = defineBinaryResource("Matches", { played: u16() });
-const coverLayer = { layers: 1 } as const;
-const shotLayers = { layers: 3, exclude: NULL_ENTITY as EntityId };
 
 function hitRank(kind: Match["hitKind"]) {
   return kind === "killed" ? 2 : kind === "broken" ? 1 : 0;
@@ -65,6 +65,7 @@ function hitRank(kind: Match["hitKind"]) {
 
 function matchStep(app: App) {
   const { world } = app;
+  const targets = bindTargets(app);
   const physics = app.get(Physics3D);
   const input = readInput(app, controls);
   const assets = app.get(Assets);
@@ -81,6 +82,8 @@ function matchStep(app: App) {
     mouse = { x: 0, y: 0 };
   const shotOrigin = { x: 0, y: muzzleHeight, z: 0 };
   const shotDir = { x: 0, y: 0, z: 0 };
+  const shotLayers = { ...coverLayer, exclude: NULL_ENTITY as EntityId };
+  const cover = createHitBuffer3D();
   const dropOrigin = { x: 0, y: 0.46, z: 0 };
   const dropDir = { x: 0, y: 0, z: 0 };
   const dropHit = createHitBuffer3D();
@@ -247,6 +250,7 @@ function matchStep(app: App) {
 
   function volley(round: Match, id: EntityId, actor: Fighter, at: Vec3, weapon: Gun) {
     const gun = weapons[weapon];
+    const view = shotView(app, targets, id, actor.slot);
     const hero = actor.slot === 0;
     const heavy = weapon === "scatter";
     const precision = weapon === "marksman";
@@ -277,14 +281,22 @@ function matchStep(app: App) {
       shotDir.x = actor.aimX * c - actor.aimZ * s;
       shotDir.y = 0;
       shotDir.z = actor.aimZ * c + actor.aimX * s;
-      const hits = physics.ray(shotOrigin, shotDir, gun.range, shotLayers);
-      const hit = hits.find(
-        (item) =>
-          !world.has(item.body, Soldier) || world.getField(item.body, Soldier, "health") > 0,
-      );
-      const distance = hit?.distance ?? gun.range;
+      const blocked = physics.rayFirst(shotOrigin, shotDir, gun.range, cover, shotLayers);
+      const hit = firstCapsuleHit(targets.history, view, {
+        origin: shotOrigin,
+        direction: shotDir,
+        metres: gun.range,
+        shooter: actor.slot,
+        coverDistance: blocked ? cover.distance : undefined,
+        eligible: targets.eligible,
+      });
+      const distance = hit?.distance ?? (blocked ? cover.distance : gun.range);
       const ev = world.events.alloc(Shot);
       ev.owner = id;
+      ev.hitTick = view.tick;
+      ev.hitFraction = view.fraction;
+      ev.hitReason = view.reason;
+      ev.coverRevision = view.revision;
       ev.pellet = i;
       ev.x = at.x;
       ev.z = at.z;
@@ -293,8 +305,8 @@ function matchStep(app: App) {
       ev.distance = distance;
       ev.heavy = heavy;
       ev.precision = precision;
-      ev.victim = hit && world.has(hit.body, Soldier) ? hit.body : NULL_ENTITY;
-      ev.wall = !!hit && ev.victim === NULL_ENTITY;
+      ev.victim = hit ? (hit.life as EntityId) : NULL_ENTITY;
+      ev.wall = blocked && !hit;
       ev.damage = 0;
       ev.lethal = false;
       ev.armorBroken = false;
@@ -545,7 +557,12 @@ function matchStep(app: App) {
             emitSound(world, sound.reload, { bus: mix.gear, volume: 0.32, priority: 1 });
           return;
         }
-        if (actor.cooldown || physics.stepIndex === undefined) return;
+        if (
+          actor.cooldown ||
+          physics.stepIndex === undefined ||
+          !targets.history.has(app.stepIndex)
+        )
+          return;
         if (id === player) {
           if (trigger) volley(round, id, actor, at, weapon);
         } else {
@@ -582,7 +599,7 @@ export const battle: Plugin = {
   requires: ["navigation3d", "perception3d", "physics3d"],
   build(b) {
     b.component(Round, Soldier, Tactics, Supply, Frag)
-      .resource(Matches, Tracks)
+      .resource(Matches, Tracks, Targets, ShotViews)
       .event(Shot, Eliminated, Collected, Detonated);
     b.system("update", "frostline.battle", matchStep);
   },

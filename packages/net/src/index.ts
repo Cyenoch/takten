@@ -1,4 +1,13 @@
 export { actionsInput } from "./actionsInput";
+export {
+  createHitHistory,
+  firstCapsuleHit,
+  type CapsulePose,
+  type CapsuleHit,
+  type HitRay,
+  type LagCompensation,
+} from "./hitHistory";
+export { selectHitTime, type HitDecision, type ViewEvidence, type ViewTime } from "./hitTime";
 export { joinGame, type ClientSession, type ClientStatus, type JoinOptions } from "./client";
 export { NetSessionError, RelayConnectionError } from "./errors";
 export { hostGame, type HostOptions, type HostSession, type PeerAuth } from "./host";

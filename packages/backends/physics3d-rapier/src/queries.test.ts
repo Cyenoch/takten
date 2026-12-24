@@ -2,14 +2,18 @@ import { expect, test } from "bun:test";
 import { buildApp, createApp, type App } from "@takten/core";
 import { runTest } from "@takten/core/testing";
 import type { ComponentInit, EntityId } from "@takten/ecs";
-import type { Vec3 } from "@takten/math";
+import { rayCapsuleDistance3D, type Vec3 } from "@takten/math";
+import { createHitHistory, firstCapsuleHit } from "@takten/net";
 import {
   CharacterController3D,
+  createHitBuffer3D,
   CharacterMotor3D,
   driveMotor3D,
   claimMotor3D,
   releaseMotor3D,
   Physics3DSettings,
+  Physics3DChanges,
+  PhysicsTransition3D,
   Collider3D,
   Joint3D,
   JointBodyA3D,
@@ -73,6 +77,126 @@ function character(app: App, pose: Vec3, settings: Controller = {}) {
   app.world.add(entity, CharacterController3D, settings);
   return entity;
 }
+
+for (const halfHeight of [1, 0]) {
+  test(`analytic rays match a committed ${halfHeight ? "capsule" : "sphere"} including the 1 cm edge band`, () =>
+    scenario((app, physics) => {
+      const center = { x: 4, y: 0, z: 0 };
+      const radius = 0.5;
+      body(
+        app,
+        center,
+        halfHeight === 0 ? { shape: "sphere", radius } : { shape: "capsule", radius, halfHeight },
+      );
+      app.step();
+      const compare = (start: Vec3, direction: Vec3, range = 8) => {
+        const distance = rayCapsuleDistance3D(start, direction, range, center, radius, halfHeight);
+        const reference = physics.ray(start, direction, range)[0]?.distance;
+        const label = JSON.stringify({ start, direction, range, distance, reference });
+        if (reference === undefined) expect(distance, label).toBeUndefined();
+        else expect(Math.abs(distance! - reference), label).toBeLessThanOrEqual(0.001);
+      };
+      compare(center, right, 0);
+      compare({ ...center, y: 4 }, { x: 0, y: -3, z: 0 });
+      compare({ ...center, z: 1 }, { x: 0, y: 3, z: 0 });
+      compare(origin, right, 3.5);
+      compare(origin, right, 3.499);
+      compare({ ...origin, y: 2 }, { x: 2, y: -1, z: 0 });
+      for (const sign of [-1, 1]) {
+        compare({ ...origin, y: sign * halfHeight }, right);
+        compare({ ...origin, y: sign * (halfHeight + 0.25) }, right);
+        for (const offset of [-0.01, 0, 0.01]) {
+          compare({ ...origin, z: sign * (radius + offset) }, right);
+          compare({ ...origin, y: sign * (halfHeight + radius + offset) }, right);
+        }
+      }
+    }));
+}
+
+test("a committed cover ray bounds historical targets without touching solver state or events", () =>
+  scenario((app, physics) => {
+    const shooter = body(app, origin, box);
+    body(app, origin, { ...box, membership: 2 }, "kinematic");
+    body(app, right, { ...box, sensor: true });
+    body(app, right, { ...box, filter: 4 });
+    const wall = body(app, { ...right, x: 4 }, box);
+    const transitions: string[] = [];
+    app.onStepEvent(PhysicsTransition3D, (event) => transitions.push(event.kind));
+    app.step();
+    const target = (id: number) => ({
+      id,
+      life: 1,
+      jump: 0,
+      alive: true,
+      center: { ...right, x: 4 },
+      radius: 0.5,
+      halfHeight: 1,
+    });
+    const history = createHitHistory(3);
+    const filter = { layers: 1, mask: 2, exclude: shooter };
+    const cover = createHitBuffer3D();
+    function resolve(tick: number, expected: number | undefined) {
+      const hash = app.world.stateHash();
+      const pairs = physics.pairs();
+      const events = transitions.slice();
+      expect(physics.rayFirst(origin, right, 10, cover, filter)).toBe(true);
+      expect(cover.body).toBe(wall);
+      const hit = firstCapsuleHit(
+        history,
+        { tick, fraction: 0 },
+        {
+          origin,
+          direction: right,
+          metres: 10,
+          shooter: 1,
+          coverDistance: cover.distance,
+          eligible: () => true,
+        },
+      );
+      expect(hit?.id).toBe(expected);
+      expect(physics.ray(origin, right, 10, filter)).toEqual([cover]);
+      expect(physics.pairs()).toEqual(pairs);
+      expect(transitions).toEqual(events);
+      expect(app.world.stateHash()).toBe(hash);
+    }
+    const self = { ...target(1), center: origin };
+    history.record(1, [self, target(9), target(3)]);
+    history.record(2, [target(3), target(9), self]);
+    resolve(1, undefined);
+    physics.teleport(wall, { ...right, x: 5 }, "clear");
+    app.step();
+    resolve(1, 3);
+    resolve(2, 3);
+  }));
+
+test("committed solid changes include moved and retired cover and exclude sensors", () =>
+  scenario((app, physics) => {
+    const wall = body(app, right, null);
+    const block = child(app, wall, { ...box, membership: 1 });
+    body(app, origin, { ...box, sensor: true, membership: 2 });
+    body(app, origin, { ...box, membership: 4 }, "kinematic");
+    const changes = app.world.resource(Physics3DChanges).lastUnstable;
+    const revisions = () => [changes.get(0), changes.get(1), changes.get(2), changes.get(3)];
+    app.step();
+    expect(revisions()).toEqual([1, 0, 1, 0]);
+    app.step();
+    expect(revisions()).toEqual([1, 0, 2, 0]);
+    const stable = app.world.snapshot();
+    physics.teleport(wall, { ...right, x: 7 }, "clear");
+    expect(revisions()).toEqual([1, 0, 2, 0]);
+    app.step();
+    expect(revisions()).toEqual([3, 0, 3, 0]);
+    app.world.restore(stable);
+    expect(revisions()).toEqual([1, 0, 2, 0]);
+    app.world.set(block, Collider3D, { membership: 8 });
+    app.step();
+    expect(revisions()).toEqual([3, 0, 3, 3]);
+    app.world.destroyImmediate(block);
+    app.step();
+    expect(revisions()).toEqual([3, 0, 4, 4]);
+    app.step();
+    expect(revisions()).toEqual([3, 0, 5, 4]);
+  }));
 
 test("queries see a complete commit, including removed lifetimes, until the next physics step", () =>
   scenario((app, physics) => {
