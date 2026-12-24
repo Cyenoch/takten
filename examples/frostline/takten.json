@@ -6,8 +6,8 @@
     "regions": [
       {
         "region": "cn",
-        "apiOrigin": "https://api.cn.example.com",
-        "allowedRoomOrigins": ["wss://rooms.cn.example.com"]
+        "apiOrigin": "https://frostline-cn.xiaoshuiguai.cn",
+        "allowedRoomOrigins": ["wss://frostline-cn.xiaoshuiguai.cn"]
       }
     ]
   },
