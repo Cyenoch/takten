@@ -134,8 +134,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
   const fire = effects(app, view, player, team);
   const fx = createEffects(app, context);
   const physics = app.get(Physics3D);
-  const reduced = () => platform.getDisplay?.().reducedMotion ?? false;
-  const shakeAllowed = () => !reduced() && visualPrefs.cameraShake;
+  const shakeAllowed = () => visualPrefs.cameraShake;
   const sky = weather(app, context, view, camera, platform, landscape.cover);
   let trauma = 0;
   let shakeClock = 0;
@@ -157,7 +156,6 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
       Eliminated,
       (event) => event.victim,
       ({ x, z, victim }, step) => {
-        if (reduced()) return;
         const eye = app.world.get(player, Transform3D);
         if (spotted(physics, eye.x, eye.z, app.world.get(player, Soldier), x, z))
           fx.eliminate({ x, y: 0, z }, (step ^ victim) >>> 0);
@@ -169,7 +167,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
       Collected,
       (event) => event.item,
       ({ x, z, item }, step) => {
-        if (!reduced()) fx.pickup({ x, y: 0, z }, (step ^ item) >>> 0);
+        fx.pickup({ x, y: 0, z }, (step ^ item) >>> 0);
       },
     ),
   );
@@ -178,9 +176,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
       Detonated,
       (event) => event.id,
       ({ x, y, z, id }, step) => {
-        const quiet = reduced();
-        fire.blast(x, y, z, quiet);
-        if (quiet) return;
+        fire.blast(x, y, z, false);
         fx.blast({ x, y, z }, (step ^ id) >>> 0);
         const eye = app.world.get(player, Transform3D);
         const dist = detHypot(x - eye.x, z - eye.z);
@@ -262,7 +258,7 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
         }
         const c = detCos(round.heading),
           s = detSin(round.heading);
-        const recoil = reduced() ? 0 : hero.recoil ** 2 * 0.048;
+        const recoil = hero.recoil ** 2 * 0.048;
         const shake = canShake ? trauma * trauma * 0.34 : 0;
         const jitterR = shake * (detSin(shakeClock * 47) * 0.65 + detCos(shakeClock * 83) * 0.35);
         const jitterF = shake * (detCos(shakeClock * 53) * 0.65 + detSin(shakeClock * 97) * 0.35);
@@ -305,16 +301,15 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
           hero,
           c,
           s,
-          reduced(),
           round.phase === "active" && panel() === "play",
         );
         tracks(round.elapsed, x, z, canSee);
         team.draw(round, canSee, frame, panel() === "bag");
         combat?.(canSee);
-        flying(frame.alpha, reduced(), frame.dt);
+        flying(frame.alpha, false, frame.dt);
         for (const shot of shots) {
           if (shot.pellet === 0) team.recoil(shot.owner);
-          if (shot.owner !== player || reduced()) continue;
+          if (shot.owner !== player) continue;
           if (shot.armorBroken) live.rumble(0, { strong: 0.56, weak: 0.95, duration: 0.105 });
           else if (shot.pellet === 0) {
             const heavy = shot.heavy || shot.precision;
@@ -335,8 +330,8 @@ export function stage(app: App, context: SceneContext, platform: PlatformApi, po
       return;
     }
     team.trail(frame.dt);
-    movement?.draw(frame, visible, reduced());
-    fire.draw(frame.dt, shots, reduced());
+    movement?.draw(frame, visible);
+    fire.draw(frame.dt, shots, false);
     shots.length = 0;
   }
   return { draw, attachments, listen };

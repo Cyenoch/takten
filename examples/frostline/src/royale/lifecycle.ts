@@ -1,3 +1,5 @@
+import { Tables } from "@takten/tables";
+import { advanceEvo } from "./evo";
 import { ordnance, weapons } from "@project/tables";
 import type { App } from "@takten/core";
 import { NULL_ENTITY, type ComponentSnapshot, type EntityId, type World } from "@takten/ecs";
@@ -51,6 +53,7 @@ function compareImpacts(a: Impact, b: Impact) {
 
 /** Bind to a frozen roster. Run once per active step after accepting shots, before motor advance. */
 export function createLifecycle(app: App, world: World, match: EntityId, terrain: Terrain) {
+  const tables = app.get(Tables);
   const { id, roster: slots } = world.get(match, Match);
   const roster = slots
     .filter(Boolean)
@@ -157,6 +160,14 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
     if (health + absorbed <= 0) return;
     recovery.cancel(entity);
     world.setField(entity, Life, pool, life[pool] - health);
+    const levels =
+      source &&
+      source !== victim &&
+      !down &&
+      world.has(source.entity, Inventory) &&
+      world.getField(source.entity, Life, "life") === hit.life
+        ? advanceEvo({ world, tables }, source.entity, health + absorbed)
+        : [];
     stats.record(
       {
         match: id,
@@ -173,17 +184,17 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
         health,
         shield: down ? 0 : absorbed,
         shieldBroken,
-        levels: [],
+        levels,
         knockdown: down ? absorbed : 0,
       },
       source,
     );
-    if (health < life[pool]) return;
+    if (health < life[pool]) return health + absorbed;
     const killer = source && source !== victim ? source.actor : life.downedBy;
     const partner = partners.get(entity);
     if (down || !partner || !standing.has(partner.entity)) {
       deaths.set(victim, killer);
-      return;
+      return health + absorbed;
     }
     world.set(entity, Life, {
       phase: "downed",
@@ -202,6 +213,7 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
     resetControl(world, entity);
     stats.credit(victim, killer, "knocks");
     outcome("knock", killer, victim);
+    return health + absorbed;
   }
 
   function blocks(entity: EntityId, hit: Impact) {
@@ -310,9 +322,9 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
     }
   }
 
-  function step(hits: readonly Impact[] = []) {
+  function step(hits: readonly Impact[] = [], attacks?: (apply: (hit: Impact) => number) => void) {
     const pulse = storm.advance(world.tick);
-    if (world.getField(match, Match, "phase") !== "active") return;
+    if (!["active", "carrier"].includes(world.getField(match, Match, "phase"))) return;
     standing.clear();
     deaths.clear();
     for (const p of roster) {
@@ -337,6 +349,12 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
         world.setField(entity, Life, "shieldRaised", raised ? "raised" : "lowered");
       }
     }
+    attacks?.((hit) => {
+      const source = actors.get(hit.actor);
+      const victim = actors.get(hit.victim);
+      if (!source || !victim || (source.squad === victim.squad && source !== victim)) return 0;
+      return loseHealth(victim, hit, source) ?? 0;
+    });
     if (hits.length) applyImpacts(hits);
     if (pulse) {
       const ring = world.get(match, Ring);
@@ -355,7 +373,7 @@ export function createLifecycle(app: App, world: World, match: EntityId, terrain
       }
     }
     if (deaths.size || hits.length || pulse) settle();
-    if (world.getField(match, Match, "phase") !== "active") return;
+    if (!["active", "carrier"].includes(world.getField(match, Match, "phase"))) return;
     for (const p of roster) {
       const kind = world.getField(p.entity, Action, "kind");
       if (kind !== "reviving" && kind !== "recovering") continue;

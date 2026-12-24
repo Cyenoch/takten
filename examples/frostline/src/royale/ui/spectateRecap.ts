@@ -207,7 +207,8 @@ export function sampleSpectateState(
     squadStatus === "competing" &&
     (localMember.controller === "observer" || localLifeComp.phase === "eliminated");
 
-  const roster = world.get(matchEntity, Match).roster;
+  const match = world.get(matchEntity, Match);
+  const roster = match.roster;
   let aliveCombatants = 0;
   const standingSquads = new Set<EntityId>();
   let partnerEntity: EntityId | undefined;
@@ -231,6 +232,7 @@ export function sampleSpectateState(
       else if (phase === "downed" && !partnerFallback) partnerFallback = entity;
     }
   }
+  if (match.totalSquads) aliveCombatants = match.alive;
   const target = partnerEntity ?? partnerFallback;
 
   let ringPhase: SpectateSnapshot["ringPhase"] = "pending";
@@ -253,7 +255,7 @@ export function sampleSpectateState(
       localLife: localLifeComp.life,
       localPhase: localLifeComp.phase,
       aliveCombatants,
-      aliveSquads: standingSquads.size,
+      aliveSquads: match.totalSquads ? match.standing : standingSquads.size,
       ringPhase,
       ringRound,
       ringSec,
@@ -314,7 +316,7 @@ export function sampleSpectateState(
     evoMax,
     weapons: gunViews,
     aliveCombatants,
-    aliveSquads: standingSquads.size,
+    aliveSquads: match.totalSquads ? match.standing : standingSquads.size,
     ringPhase,
     ringRound,
     ringSec,
@@ -341,7 +343,7 @@ export function royaleSpectateRecap(options: RoyaleSpectateRecapOptions): UiChil
     readRecap,
     disclose,
   } = options;
-  const { label, reduced } = prompts;
+  const { label } = prompts;
   const ui = useUi();
 
   const recapLifeOffset = signal(0);
@@ -629,7 +631,7 @@ export function royaleSpectateRecap(options: RoyaleSpectateRecapOptions): UiChil
     () => panels.panel() === "recap",
     () => {
       const bounds = () => safeBounds(ui.viewport(), 16);
-      const fade = reduced() ? false : { opacity: 0, transition: "fast" as const };
+      const fade = { opacity: 0, transition: "fast" as const };
       return FocusScope(
         {
           role: "dialog",

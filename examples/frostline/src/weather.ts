@@ -97,18 +97,7 @@ function visibility(
   return { paint, handle: texture.handle };
 }
 
-const blizzard = defineShader({
-  name: "Frostline",
-  uniforms: {
-    uView: "vec4",
-    uRing: "vec4",
-    uNext: "vec4",
-    uImpact: "vec4",
-    uAim: "vec4",
-    uBasis: "vec2",
-  },
-  fragment: `
-float hash21(vec2 p) {
+const snowNoise = `float hash21(vec2 p) {
   vec3 p3 = fract(p.xyx * vec3(.1031,.1030,.0973));
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x+p3.y)*p3.z);
@@ -127,6 +116,46 @@ float flakes(vec2 p, float t) {
   float d = max(abs(local.x)*1.35,abs(local.y));
   return (1.-smoothstep(.006,.026,d)) * smoothstep(.35,1.,seed);
 }
+`;
+const valleySnow = defineShader({
+  name: "ValleySnow",
+  uniforms: { uWeather: "vec2" },
+  fragment: `
+${snowNoise}
+vec4 effect(vec2 uv) {
+  vec3 rgb=source(uv).rgb;
+  float t=uWeather.x;
+  float outside=uWeather.y;
+  vec2 edge=abs(uv-.5)*2.;
+  float rim=smoothstep(.61,1.,max(edge.x,edge.y));
+  float snow=flakes(uv*vec2(52.,30.),t*1.7);
+  float gust=noise(uv*3.+vec2(t*.3,-t*.17));
+  vec3 fog=vec3(.8,.86,1.);
+  rgb=mix(rgb,fog,(.02+.07*outside)*gust+snow*.32);
+  rgb=mix(rgb,vec3(.54,.16,.94),outside*rim*(.17+.12*gust));
+  return vec4(rgb,1.);
+}`,
+});
+export function valleyWeather({ world, assets }: Models, camera: EntityId) {
+  world.add(camera, PostShader, { shader: shaderHandle(assets, valleySnow) });
+  return (step: number, outside: number) =>
+    setUniforms(world, camera, PostShader, valleySnow, {
+      uWeather: [step / 60, saturate(outside)],
+    });
+}
+
+const blizzard = defineShader({
+  name: "Frostline",
+  uniforms: {
+    uView: "vec4",
+    uRing: "vec4",
+    uNext: "vec4",
+    uImpact: "vec4",
+    uAim: "vec4",
+    uBasis: "vec2",
+  },
+  fragment: `
+${snowNoise}
 float shadow(vec2 at) {
   vec2 uv = at / ${maskWidth}. + .5;
   vec2 e = vec2(.0042 + .00047 * length(at),0.);
@@ -255,7 +284,6 @@ export function weather(
     alpha = 0,
   ) => {
     mask.paint(x, z, eyeHeight(hero));
-    const reduced = platform.getDisplay?.().reducedMotion;
     const hit = hero.hurt ? saturate(1 - (round.elapsed + round.finished - hero.hurt) / 23) : 0;
     const length = Math.max(0.01, Math.sqrt(hero.sourceX ** 2 + hero.sourceZ ** 2));
     const outside = Math.sqrt((x - round.centerX) ** 2 + (z - round.centerZ) ** 2) - round.radius;
@@ -275,8 +303,8 @@ export function weather(
       uImpact: [
         (hero.sourceX * c + hero.sourceZ * s) / length,
         (hero.sourceZ * c - hero.sourceX * s) / length,
-        reduced ? hit * 0.35 : hit,
-        reduced ? 0 : (round.elapsed + alpha) / 60,
+        hit,
+        (round.elapsed + alpha) / 60,
       ],
     });
   };

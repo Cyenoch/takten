@@ -44,7 +44,7 @@ export const textMuted = "#adc4de";
 
 export type PanelOwnership = "play" | "captured" | "closing";
 export type RoyalePanelKind =
-  "play" | "inventory" | "container" | "healWheel" | "map" | "recap" | "summary";
+  "play" | "pause" | "inventory" | "container" | "healWheel" | "map" | "recap" | "summary";
 
 export type HealId = (typeof healing.ids)[number];
 export type AmmoId = (typeof ammo.ids)[number];
@@ -450,6 +450,8 @@ export function itemTier(
 
 export function transferErrorLabel(reason: string, prompts: Prompts): string {
   switch (reason) {
+    case "online":
+      return prompts.label("Online transfers unavailable", "联机暂不支持背包转移");
     case "stale":
       return prompts.label("Updated — try again", "物品已变更，请重试");
     case "full":

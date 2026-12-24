@@ -1,3 +1,4 @@
+import { currentSceneContext } from "@takten/scene/runtime";
 import { evo, knockdown } from "@project/tables";
 import type { App } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
@@ -11,6 +12,7 @@ import type { Participant } from "./recap";
 
 type Point = { x: number; y: number; z: number };
 export interface RecoveryTerrain {
+  readonly spawnOffset?: number;
   floor(entity: EntityId): number;
   /** Reachable surface beneath the victim, including exits from airborne or obstructed poses. */
   boxPosition(entity: EntityId, floor: number): Point;
@@ -32,7 +34,11 @@ function placement(world: World, terrain: RecoveryTerrain, box: EntityId) {
   }
   for (let r = 1; r <= 3; r++) {
     for (const [dx, dz] of directions) {
-      const point = { x: origin.x + dx * r, y: origin.y, z: origin.z + dz * r };
+      const point = {
+        x: origin.x + dx * r,
+        y: origin.y + (terrain.spawnOffset ?? 0),
+        z: origin.z + dz * r,
+      };
       if (terrain.clear(point, floor)) return point;
     }
   }
@@ -74,7 +80,7 @@ export function createRecovery(app: App, world: World, match: EntityId) {
     const { x, y, z } = terrain.boxPosition(entity, floor);
     const state =
       world.getField(entity, Member, "controller") === "retired" ? "revoked" : "available";
-    const box = world.spawn();
+    const box = currentSceneContext(world)?.spawn() ?? world.spawn();
     addTransform3D(world, box, { x, y, z });
     world.add(box, RecoveryRight, { match, squad, victim: actor, life, floor, state });
     const kit = world.get(entity, Inventory);
@@ -199,8 +205,8 @@ export function createRecovery(app: App, world: World, match: EntityId) {
       const point = placement(world, terrain, action.target);
       if (!point) return;
       addTransform3D(world, entity, { ...point, qx: 0, qy: 0, qz: 0, qw: 1 });
-      const armor = world.spawn();
-      const guard = world.spawn();
+      const armor = currentSceneContext(world)?.spawn() ?? world.spawn();
+      const guard = currentSceneContext(world)?.spawn() ?? world.spawn();
       world.add(armor, Shield, { item: white.id, charge: Math.floor(white.hp / 2) });
       world.add(guard, Shield, { item: basic.id, charge: basic.hp });
       world.add(entity, Inventory, { evo: armor, knockdown: guard });
@@ -217,6 +223,9 @@ export function createRecovery(app: App, world: World, match: EntityId) {
         member.controller = member.controller === "observer" ? "human" : "bot";
       });
     }
+    world.mutate(rescuer.entity, Member, (member) => {
+      member.revives++;
+    });
     resetControl(world, entity);
     const yaw = revive ? world.getField(entity, Motion, "yaw") : 0;
     world.remove(entity, Motion);

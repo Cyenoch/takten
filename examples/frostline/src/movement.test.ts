@@ -9,7 +9,11 @@ import { relayEntity } from "./state";
 
 // A cold test process builds the full relay navigation surface and authored assets.
 test("a Frostline dash replays from the authored capsule and leaves both actors' navigation settings intact", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world } = app;

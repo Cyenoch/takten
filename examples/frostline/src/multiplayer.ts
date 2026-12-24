@@ -1,4 +1,3 @@
-import { documents, names } from "@project/documents";
 import { roomManifest } from "@project/rooms";
 import {
   Connection,
@@ -9,17 +8,14 @@ import {
   type RoomDirectory,
   type JoinRequest,
 } from "@takten/api-client/rooms";
-import { buildApp, startLoop } from "@takten/core";
-import type { Transport } from "@takten/net";
+import { buildApp, startLoop, type App } from "@takten/core";
+import { joinWorld, type Transport, type WorldClient } from "@takten/net";
 import { Platform } from "@takten/platform";
-import { enterScene, provideScenes } from "@takten/scene/runtime";
 import { Clock, Deferred, Effect } from "effect";
-import { bindRoom } from "./roomClient";
-import { client, world } from "./online";
-import { relay } from "./state";
+import { client, network as world, type ValleyClient } from "./royale/network";
 
 /** The selected manifest and session belong to this player's scope. */
-export const login = Effect.fn("Relay.login")(function* (
+export const login = Effect.fn("Valley.login")(function* (
   credentials: typeof Login.Type,
   region = roomManifest.regions[0]!.region,
 ) {
@@ -28,20 +24,19 @@ export const login = Effect.fn("Relay.login")(function* (
   return directory;
 });
 
-export const join = Effect.fn("Relay.join")(function* (
+export const join = Effect.fn("Valley.join")(function* (
   directory: RoomDirectory,
   requestId: string,
+  running?: App,
 ) {
   const platform = yield* Platform;
-  const app = yield* buildApp(client());
-  provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
-  enterScene(app, relay);
-  app.step();
-  yield* Effect.acquireRelease(
-    Effect.sync(() => startLoop(app, platform.clock)),
-    (stop) => Effect.sync(stop),
-  );
-  let room: ReturnType<typeof bindRoom> | undefined;
+  const app = running ?? (yield* buildApp(client()));
+  if (!running)
+    yield* Effect.acquireRelease(
+      Effect.sync(() => startLoop(app, platform.clock)),
+      (stop) => Effect.sync(stop),
+    );
+  let room: { session: WorldClient; view: ValleyClient } | undefined;
   let active: RegionalTicket | undefined;
   const departed = yield* Deferred.make<void>();
   yield* Effect.addFinalizer(() => Effect.sync(() => room?.session.leaveRoom()));
@@ -71,7 +66,12 @@ export const join = Effect.fn("Relay.join")(function* (
             Deferred.doneUnsafe(activated, Effect.fail(new Connection({ stage })));
         });
         if (!room) {
-          room = bindRoom(app, { clock: platform.clock, transport: socket, ...admission });
+          const session = joinWorld(app, {
+            clock: platform.clock,
+            transport: socket,
+            ...admission,
+          });
+          room = { session, view: world.bindClient(session) };
           room.session.onClose(() => Deferred.doneUnsafe(departed, Effect.void));
         } else if (room.session.status === "lost")
           room.session.reconnect(socket, { ...admission, resetFence: !active });

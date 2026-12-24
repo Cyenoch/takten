@@ -11,12 +11,12 @@ const json = HttpServerResponse.jsonUnsafe;
 const conflict = (reason: string) => json({ reason }, { status: 409 });
 const Claim = Schema.Struct({ requestId: Schema.String });
 
-export function admission(paired: boolean, clock: Clock.Clock) {
+export function admission(paired: boolean, clock: Clock.Clock, fingerprint = world.fingerprint) {
   const parties = lobby();
   const allocation = {
     build: import.meta.env.BUILD_ID ?? "dev",
     region: "cn",
-    compatibility: world.fingerprint,
+    compatibility: fingerprint,
   };
   const changed = Latch.makeUnsafe();
   const mutex = Semaphore.makeUnsafe(1);
@@ -175,11 +175,32 @@ export function admission(paired: boolean, clock: Clock.Clock) {
                         }),
                       ),
                     );
+                  const {
+                    roomIncarnation,
+                    ownerServerId,
+                    ownerGen,
+                    fenceEpoch,
+                    connectionGen,
+                    matchId,
+                    seat,
+                    role,
+                    exp,
+                  } = issued.payload;
                   return json({
                     roomId,
                     ticket: issued.token,
                     wsUrl: url(),
-                    seconds: parties.view(playerId, now).seconds,
+                    roomIncarnation,
+                    ownerServerId,
+                    ownerGen: String(ownerGen),
+                    fenceEpoch: String(fenceEpoch),
+                    connectionGen,
+                    matchId,
+                    seat,
+                    role,
+                    region: allocation.region,
+                    expiresAtMs: exp,
+                    acceptedProtocol: "takten.v1",
                   });
                 }).pipe(Effect.uninterruptible),
               );

@@ -4,11 +4,11 @@ import { createRng, detAtan2, hashString, v2, type Vec3 } from "@takten/math";
 import type { TablesApi } from "@takten/tables";
 import { Action, Intent, Motion, buttons } from "./control";
 import { Deployment } from "./layout";
-import { Match, Member, Squad, layoutRevision } from "./match";
+import { Match, Member, Squad, valleySeedRevision } from "./match";
 
 export function selectRoute(tables: TablesApi, seed: number, start: number) {
   const ids = [...carrier.ids].sort();
-  const draw = createRng(hashString(layoutRevision + "/carrier", seed));
+  const draw = createRng(hashString(valleySeedRevision + "/carrier", seed));
   const route = ids[Math.floor(draw() * ids.length)]!;
   const { startX, startZ, endX, endZ, altitude, countdown, transit } = tables.get(carrier, route);
   const departure = start + countdown;
@@ -30,7 +30,7 @@ export function carrierMap(route: Route, step: number) {
     x: route.startX + dx * progress,
     y: route.altitude,
     z: route.startZ + dz * progress,
-    yaw: detAtan2(dz, dx),
+    yaw: detAtan2(-dx, -dz),
   };
 }
 

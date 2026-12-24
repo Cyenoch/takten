@@ -89,12 +89,14 @@ After 1.4, build location content in parallel with sections 3, 5 and 9. One scen
 
 - [x] 4.1 [4 Neon] Author the 512 m valley, ten POIs, road network, outposts, terrain, cover and map data. Compare boundaries and actual elevation against the navigation bake, collisions and both maps.
 - [x] 4.2 [4 Neon] Add multi-room interiors and three multi-storey compounds with alternate exits, roof access, stairs, windows, lighting and loot anchors. Walk every floor and verify headroom and visible openings against physical queries.
-- [ ] 4.3 [6.3 Astra medium] Bind occupancy and per-view roof and upper-floor cutaways. Check entry, stairs, exit, spectator transfer and two opposing observers with shots and loot separated by floors.
+- [x] 4.3 [6.3 Astra medium] Bind occupancy and per-view roof and upper-floor cutaways. Check entry, stairs, exit, spectator transfer and two opposing observers with shots and loot separated by floors.
 - [x] 4.4 [6.3 Astra medium] Implement independent seed streams, weighted tiers, Hot Zone, bundle guarantees and bins. Compare source inventories under reversed opening order, changed bot draws, same-seed restore and multiple seeds. Check all positive pools and reachable placements.
 - [x] 4.5 [6.3 Astra medium] Deliver announced care packages on rounds two and four. Verify no access before landing, a valid reachable site, one winning claim and no depletion reset after replay.
 - [x] 4.6 [6.3 Astra medium] Integrate bot landing goals, gear selection, sight, hearing, spacing, rotation, hazard avoidance and partner rescue with 2.6. Observe long routes through occupied buildings and verify identical cold-cache decisions.
 
 ### Valley verification
+
+- The Valley motor fixture checked entry, both stair directions, exit, opposing floor and roof focus, squadmate spectator transfer, blocked vertical shots and floor-specific pickup access at all ten compounds. The mounted project test published the compiled presentation and found all twenty upper-floor and roof groups.
 
 - The [scene bake](../../../examples/frostline/scripts/valley.ts) produced 15 terrain strips with 0–20 m relief, 38 road segments, four outposts and ten furnished station compounds. The shipped 2,565-node Navigation3D surface matched a fresh bake from the expanded scene. [Valley tests](../../../examples/frostline/src/royale/valley.test.ts) checked four rims, seven elevation samples, 64 m and 512 m chart projections, both exits, window and sill rays, ceiling clearance, and both directions on 20 flights with the Rapier motor. The station groups are ground-floor, upper-floor and roof. Per-view cutaways remain in 4.3.
 - [Source tests](../../../examples/frostline/src/royale/loot.test.ts) checked capsule clearance, support and navigation at 40 floor and roof anchors and ten bin approaches, positive pools, matching ammunition, reversed bin order after restore and 193 unrelated RNG draws. Seeds 42 and 93 produced different Hot Zones and inventories. The source rolls use the same Takten math primitives as the carrier, keyed by revision, purpose, source and ordinal. The Frostline package does not declare procgen and this section excludes the workspace lockfile.
@@ -149,16 +151,18 @@ After 2.3, 3.2 and the first gun and control profiles, pair the simulation and p
 
 - [x] 7.1 [6.3 Astra high/xhigh] Resolve recorded rays, directional aim, physical eye and muzzle checks and separate raw and faded reticles. Verify zero-spread registration within one logical pixel through an elevated window, blocked sill, camera turn, letterbox, capture and restore.
 - [x] 7.2 [6.3 Astra high/xhigh] Retain a directly contacted part offset for 13 steps. Exercise slight target motion, deliberate departure, new contact, lost sight or range, changed stance and identity replacement. Verify the cursor remains raw and retention cannot renew itself.
-- [ ] 7.3 [4 Neon] Bind hold and toggle RMB, optic zoom, ADS exit and touch equivalents. Measure cone, visible reach, spread, recoil, stock-dependent transitions and strafe speed. Verify panel closure cannot fire or re-enter ADS.
+- [x] 7.3 [4 Neon] Bind hold and toggle RMB, optic zoom, ADS exit and touch equivalents. Measure cone, visible reach, spread, recoil, stock-dependent transitions and strafe speed. Verify panel closure cannot fire or re-enter ADS.
 - [x] 7.4 [6.3 Astra high/xhigh] Resolve the six hit volumes using bounded view time and stable projectile order. Test 20/16/40/36/32/28 damage, equal-distance cover, the 12-step limit, a dead target in a volley and a changed blocker. Verify one gold headshot response and no concealed location leak.
-- [ ] 7.5 [6.3 Astra medium] Complete the first public paired slice through readiness, carrier, pickup, sprint, shot, correction and result. Replay its authoritative record offline and compare every committed decision and hash.
+- [x] 7.5 [6.3 Astra medium] Complete the first public paired slice through readiness, carrier, pickup, sprint, shot, correction and result. Replay its authoritative record offline and compare every committed decision and hash.
 
-### Simulation verification for 7.1–7.4
+### Simulation verification for 7.1–7.5
 
 - `firefight.test.ts` sampled recorded v5 input in a letterboxed headless view. The central impact matched the logical pointer within one pixel through an elevated window before and after a quarter turn and zoom. A raised sill stopped the muzzle while the eye retained sight of the head. Capture, outside input, directional aim and Arena restore were exercised with Rapier.
 - Head and off-centre torso offsets followed the quadratic decay and cleared at elapsed step 13. Tests covered cumulative pointer travel, fresh part and actor contact, loss of sight or range, elimination, identity replacement and a motor-driven crouch with a new segment.
 - The 32 × 6 × 16 history held 3,072 shapes. A six-pellet volley used H − 12 and the current muzzle. A moved blocker forced H. Cover won exact equality and a 1 mm gap exposed the torso. Tests measured 20/16/40/36/32/28 damage, shield depletion, ordered pass-through, a single gold 48-damage headshot cue across rollback and no shooter feedback for concealed hits.
-- `ads.test.ts` exercised secondary mouse, gamepad and virtual button input, hold and toggle, a simulated capture/close/release, 12/11/10/9-step transitions and iron/4×/8× reach of 32/90/135 m on Summit. Live HUD, panel routing, audible cues and the public match entry remain integration work under 7.3, 7.5 and 9.8.
+- `ads.test.ts` exercised secondary mouse, gamepad and virtual button input, hold and toggle, a simulated capture/close/release, 12/11/10/9-step transitions and iron/4×/8× reach of 32/90/135 m on Summit. The mounted Valley test held forward sprint across Tab and M, blocked both triggers through closure, then verified a fresh RMB and a one-round shot. Device listening remains open under 9.8.
+- The WebKit paired development test reached playing on two distinct seats and resumed B. The seed 42 in-memory room test used two predicted clients, actual carrier and motor steps, a Traverse pickup at Depot, sprint, firing, prediction corrections, 150 damage, one kill and the victim's placement. Offline playback verified the authoritative recording, each recorded step hash, the full Outcome and Damage streams and the final Arena hash.
+- A cold App resumed using platform storage without another sign-in. It retained the seat, health and pack revision, resumed movement after a 503, and cleared ownership on a 410. The bundled regional duel verified independent guest credentials and persisted both interrupted outcomes across a server restart.
 
 ## 8. Squad lifecycle, storm and results
 
@@ -221,6 +225,10 @@ After 2.7, integrate the level, motion, media and lifecycle sections through the
 - [ ] 10.3 [6.3 Astra medium] Configure spatial chunks, instancing, projected detail, room visibility, far range, shadows and fog. Capture all POIs and 64 trails above 180 m with zero hidden interior draws, then verify complete models and exposed rooms during descent.
 - [ ] 10.4 [6.3 Astra high/xhigh] Measure cold and retained transitions and both workloads per host. At 720p verify air ≤110 draws/180k triangles, ground ≤90/140k and p95/p99 ≤16.67/20 ms. At 540p verify ≤72/95k, ≤65/85k and ≤33.34/40 ms respectively. Fail on a blank frame, an unexplained snap or an interval above two periods.
 - [ ] 10.5 [4 Neon] Inspect 1:1 captures in quadrants and measure bounds, contrast, minimap, reticles and host capsules with reduced motion and varied aspect ratios. Obtain independent visual review and verify no stale actors, retained voices or resource growth after 50 rematches and disposal.
+
+### Valley presentation integration evidence
+
+- The mounted test checked a 128-segment open wall, its depth and normal shader inputs, 224 m height, animated closure uniforms, shared ring sample, collapse and disposal. The compiled scene produced all ten far station placements, distance gates on interior models and 64 distinct strands above 180 m. The scoped preparation test verified invalidation, replacement and cancellation during acquisition. GPU draw counts, exposed-room captures, shader and particle preparation and first-use timings remain open.
 
 ## 11. Integrated release evidence
 

@@ -16,7 +16,7 @@ import {
 import { Physics3D, Physics3DSettings, createHitBuffer3D } from "@takten/physics3d";
 import type { PlatformApi } from "@takten/platform";
 import { Render, intersectPlane3D } from "@takten/render";
-import { onSceneEnter, type SceneContext } from "@takten/scene/runtime";
+import { requestScene, onSceneEnter, type SceneContext } from "@takten/scene/runtime";
 import { setPresentationBasis3D, Transform3D } from "@takten/transform";
 import { UiApi, Text, Box, poll } from "@takten/ui";
 import { along } from "./effects";
@@ -416,20 +416,20 @@ function enter(
     }
     if (!preview && input.justPressed("pause")) pressed = !pressed;
     const suppress =
-      pressed ||
-      (preview && input.justPressed("pause")) ||
-      platform.lifecycle.hidden ||
+      pressed || (preview && input.justPressed("pause")) || platform.lifecycle.hidden;
+    const suppressCombat =
+      suppress ||
       input.pressed("inspect") ||
       input.pressed("wheel") ||
       input.pressed("bag") ||
       input.pressed("map");
     const intent = read(input, state);
-    if (suppress) blocked = true;
+    if (suppressCombat) blocked = true;
     if (blocked) {
-      if (!suppress && !intent.buttons && !intent.moveX && !intent.moveZ && !intent.equip)
-        blocked = false;
+      if (!suppressCombat && !(intent.buttons & 3) && !intent.equip) blocked = false;
       client.cancelPreview();
-      if (!preview) client.submit(intent, undefined, true);
+      if (!preview)
+        client.submit({ ...intent, buttons: 0, equip: 0, aimYaw: state.yaw }, undefined, suppress);
       return state;
     }
     if (preview) return client.preview(intent);
@@ -502,7 +502,7 @@ export function roomClient(
     name: "relay.client",
     build(b) {
       const active = new WeakMap<App, ReturnType<typeof enter>>();
-      const lobbies = new WeakMap<App, () => void>();
+
       b.startup((app) =>
         onSceneEnter(app, ({ file, context }) => {
           if (file !== relay) return;
@@ -511,7 +511,9 @@ export function roomClient(
             ready?.(client);
           };
           if (typeof options === "string")
-            lobbies.set(app, onlineLobby(app, context, platform, options === "paired", play));
+            onlineLobby(app, context, platform, options === "paired", world, play, () =>
+              requestScene(app.world, relay),
+            );
           else {
             const { session, view } = bindRoom(app, options);
             context.onCleanup(() => session.close());
@@ -519,7 +521,6 @@ export function roomClient(
           }
           context.onCleanup(() => {
             active.delete(app);
-            lobbies.delete(app);
           });
         }),
       );
@@ -529,7 +530,6 @@ export function roomClient(
       b.presentationFrame(
         "relay.prediction",
         (app) => (frame) => {
-          lobbies.get(app)?.();
           active.get(app)?.draw(frame.steps, frame.realDt);
         },
         // After routed input.poll and before the camera reads the presentation basis.

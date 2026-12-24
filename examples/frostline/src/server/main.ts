@@ -25,10 +25,13 @@ import { bunSqlClientLayer } from "@takten/server/db/bun";
 import { Clock, Config, ConfigProvider, Effect, Redacted } from "effect";
 import { SqlClient } from "effect/sql";
 import { host, remotePlayers, world as network } from "../online";
-import { relay, Soldier } from "../state";
+import { relay } from "../state";
+import { Member, Life } from "../royale/match";
 import { bindPlayers } from "./players";
 import { relayProjection } from "./projection";
 import { headlessPlatform } from "@takten/platform/headless";
+import { valleyRooms } from "./valley";
+import { network as valleyNetwork } from "../royale/network";
 import { admission } from "./admission";
 import { relayRooms, warmRelay } from "./rooms";
 
@@ -64,8 +67,12 @@ const verify = Effect.gen(function* () {
 
 const pairedProgram = Effect.gen(function* () {
   const ticketSecret = yield* Config.Redacted("TICKET_SECRET");
-  const queue = admission(process.env.TAKTEN_ROOM_PEERS === "2", yield* Clock.Clock);
-  const options = yield* relayRooms(ticketSecret, undefined, queue.ready, queue.parties);
+  const queue = admission(
+    process.env.TAKTEN_ROOM_PEERS === "2",
+    yield* Clock.Clock,
+    valleyNetwork.fingerprint,
+  );
+  const options = yield* valleyRooms(ticketSecret, queue.ready, queue.parties);
   const rooms = yield* createRoomManager({ ...options, idleTimeoutMs: Infinity });
   const room = yield* rooms.createRoom({
     roomId: "relay",
@@ -101,9 +108,9 @@ const program = Effect.gen(function* () {
   const { apiPrefix, wsPrefix } = roomManifest;
   const region = config.region.region;
   let publicRoomOrigin = config.development ? "" : config.roomOrigin;
-  const rooms = yield* relayRooms(config.ticketSecret).pipe(
+  const rooms = yield* valleyRooms(config.ticketSecret).pipe(
     Effect.mapError(
-      () => new RoomServerError({ stage: "preflight", detail: "relay simulation inputs" }),
+      () => new RoomServerError({ stage: "preflight", detail: "valley simulation inputs" }),
     ),
   );
   yield* Effect.gen(function* () {
@@ -148,8 +155,8 @@ const program = Effect.gen(function* () {
         onDrainSnapshot: ({ matchId, roster, reason, app }) => {
           if (!roster) return Effect.void;
           const survivors = new Set<number>();
-          app.world.query(Soldier).each((_id, soldier) => {
-            if (soldier.health > 0) survivors.add(soldier.slot + 1);
+          app.world.query(Member, Life).each((_id, member, life) => {
+            if (life.phase !== "eliminated") survivors.add(member.seat);
           });
           return sql.withTransaction(
             Effect.forEach(
@@ -171,7 +178,7 @@ const program = Effect.gen(function* () {
       directory: (rooms) =>
         matchDirectoryLayer(rooms, {
           region,
-          build: network.fingerprint,
+          build: valleyNetwork.fingerprint,
           minimumPlayers: 2,
           wsPrefix,
           roomOrigin: () => publicRoomOrigin,
@@ -207,7 +214,7 @@ if (import.meta.main) {
   configureLogging({ level: "info" });
   const entry = process.argv.includes("--verify")
     ? verify
-    : process.env.TAKTEN_ROOM_PEERS
+    : process.env.TAKTEN_ROOM_PEERS || process.env.TAKTEN_DEV === "1"
       ? pairedProgram
       : program;
   await Effect.runPromise(

@@ -97,7 +97,11 @@ test("five warmed 600-frame Frostline runs meet UI update budget with zero stead
   try {
     // 1 warmup + 5 measured 600-frame runs on the exact same trace
     for (let run = 0; run < 6; run++) {
-      const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+      const game = await createTestGame(import.meta.dir, {
+        scene: "scenes/relay.scene",
+        seed: 42,
+        record: false,
+      });
       try {
         const { app, platform } = game;
         const ui = app.get(UiApi);
@@ -191,7 +195,11 @@ test("five warmed 600-frame Frostline runs meet UI update budget with zero stead
 }, 45_000);
 
 test("Frostline spatial HUD enforces rounded minimap clipping, offscreen safe bounds, host capsule clearance across camera rotation, and timeline restore", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const ui = app.get(UiApi);
@@ -293,6 +301,7 @@ test("Frostline spatial HUD enforces rounded minimap clipping, offscreen safe bo
 test("Frostline simulation hashes are bit-identical with HUD enabled versus HUD disabled", async () => {
   const runAndHash = async (disableHud: boolean) => {
     const game = await createTestGame(import.meta.dir, {
+      scene: "scenes/relay.scene",
       seed: 42,
       record: false,
       ...(disableHud && {

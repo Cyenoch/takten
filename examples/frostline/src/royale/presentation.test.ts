@@ -23,6 +23,7 @@ import { Life, Member, RecoveryRight, Squad } from "./match";
 
 async function deploy() {
   const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
     seed: 42,
     record: false,
   });
@@ -41,8 +42,8 @@ async function deploy() {
       world.add(id, Member, { actor: slot + 1, slot, squad });
     }
     if (!world.has(id, Life)) world.add(id, Life);
-    if (world.has(id, Motion)) world.set(id, Motion, { phase: "descending", yaw: -Math.PI / 2 });
-    else world.add(id, Motion, { phase: "descending", yaw: -Math.PI / 2 });
+    if (world.has(id, Motion)) world.set(id, Motion, { phase: "descending", yaw: 0 });
+    else world.add(id, Motion, { phase: "descending", yaw: 0 });
     if (!world.has(id, Action)) world.add(id, Action);
     if (world.has(id, Aim)) world.set(id, Aim, { endZ: -200 });
     else world.add(id, Aim, { endZ: -200 });

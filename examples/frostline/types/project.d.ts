@@ -3,6 +3,11 @@ declare module "@project/documents" {
 }
 /** Workspace declaration. Takten generates the project module from the shader. */
 declare module "@project/shaders.gen" {
+  export const RING_SHADER: import("@takten/render").SurfaceProgram<{
+    readonly closing: "float";
+    readonly danger: "float";
+    readonly circumference: "float";
+  }>;
   export const CRUST_SHADER: import("@takten/render").SurfaceProgram<{ readonly span: "float" }>;
 }
 
@@ -19,7 +24,6 @@ declare module "@project/subpackages" {
   export const subpackages: {
     readonly models: typeof import("../src/stage");
     readonly multiplayer: typeof import("../src/multiplayer");
-    readonly valley: typeof import("../src/royale/field");
   };
 }
 

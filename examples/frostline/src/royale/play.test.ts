@@ -1,0 +1,374 @@
+import { expect, test } from "bun:test";
+import { createTestGame } from "@takten/build/testing";
+import {
+  particleBindings3D,
+  sampleParticleMaterial3D,
+  Model3D,
+  Interior3D,
+  Cutaway3D,
+  VisibilityRange3D,
+} from "@takten/graphics3d";
+import { Tables } from "@takten/tables";
+import { UiApi, type InspectedNode } from "@takten/ui";
+import { Effect, Latch, Fiber, Deferred } from "effect";
+import { prepared, PreparationFailure } from "@takten/assets";
+import { Match, Member, Life, Ring, Squad } from "./match";
+import { Motion, Intent, buttons, Aim, OperatorView } from "./control";
+import { Transform3D } from "@takten/transform";
+
+test("project start enters the valley, launches from the carrier and hands off to a live motor", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { world } = game.app;
+    const match = world.query(Match).first();
+    expect(world.getField(match, Match, "phase")).toBe("selecting");
+    game.platform.input.emit({ type: "keydown", code: "Enter" });
+    game.frame(2);
+    expect(world.getField(match, Match, "phase")).toBe("carrier");
+    const actors = world.get(match, Match).roster;
+    const self = actors[0]!;
+    expect(world.getField(self, Member, "controller")).toBe("human");
+    game.step(200);
+    game.platform.input.emit({ type: "keydown", code: "Space" });
+    game.platform.input.emit({ type: "keydown", code: "KeyX" });
+    game.frame(3);
+    expect(world.getField(self, Motion, "phase")).toBe("descending");
+    game.step(600);
+    game.frame();
+    expect(world.getField(match, Ring, "phase")).toBe("waiting");
+    expect(world.getField(self, Life, "phase")).toBe("alive");
+    expect(world.getField(self, Motion, "phase")).toBe("walking");
+    expect(world.getField(self, Transform3D, "y")).toBeLessThan(30);
+    const { Inventory, Weapon } = await import("./items");
+    const gun = world.spawn();
+    world.add(gun, Weapon, { gun: "carbine", loaded: 24 });
+    world.set(self, Inventory, { guns: [gun, 0 as typeof gun], active: "primary" });
+    const pointer = (buttons: number) =>
+      game.platform.input.emit({
+        type: buttons ? "pointerdown" : "pointerup",
+        pointerType: "mouse",
+        id: 1,
+        x: 360,
+        y: 230,
+        buttons,
+      });
+    game.platform.input.emit({ type: "keyup", code: "Space" });
+    game.platform.input.emit({ type: "keyup", code: "KeyX" });
+    game.hold("move.up");
+    game.hold("sprint");
+    game.hold("aim.up");
+    for (const key of ["Tab", "KeyM"]) {
+      game.platform.input.emit({ type: "keydown", code: key });
+      game.frame(2);
+      game.platform.input.emit({ type: "keyup", code: key });
+      game.frame();
+      const before = world.getField(self, Transform3D, "z");
+      pointer(3);
+      game.frame(5);
+      const intent = world.get(self, Intent);
+      expect(intent.captured).toBe(true);
+      expect(intent.levels & buttons.sprint).toBeTruthy();
+      expect(world.getField(self, Transform3D, "z")).toBeLessThan(before);
+      expect(world.getField(self, Aim, "ads")).toBe(false);
+      expect(world.getField(gun, Weapon, "loaded")).toBe(24);
+      game.platform.input.emit({ type: "keydown", code: key });
+      game.frame();
+      game.platform.input.emit({ type: "keyup", code: key });
+      game.frame(3);
+      expect(world.getField(self, Intent, "captured")).toBe(true);
+      pointer(0);
+      game.frame(2);
+      expect(world.getField(self, Intent, "captured")).toBe(false);
+    }
+    const pause = () => {
+      game.platform.input.emit({ type: "keydown", code: "Escape" });
+      game.frame();
+      game.platform.input.emit({ type: "keyup", code: "Escape" });
+      game.frame();
+    };
+    pause();
+    const heading = world.getField(self, OperatorView, "heading");
+    game.hold("turnLeft");
+    pointer(3);
+    game.frame(4);
+    expect(world.getField(self, OperatorView, "heading")).toBe(heading);
+    expect(world.get(self, Intent)).toMatchObject({ moveX: 0, moveZ: 0, captured: true });
+    game.hold("turnLeft", false);
+    pause();
+    game.frame(4);
+    expect(world.getField(self, Intent, "captured")).toBe(true);
+    expect(world.getField(self, Aim, "ads")).toBe(false);
+    expect(world.getField(gun, Weapon, "loaded")).toBe(24);
+    pointer(0);
+    game.frame(2);
+    expect(world.getField(self, Intent, "captured")).toBe(false);
+    game.hold("sprint", false);
+    game.hold("move.up", false);
+    game.frame(15);
+    pointer(2);
+    game.frame(15);
+    expect(world.getField(self, Aim, "ads")).toBe(true);
+    pointer(3);
+    game.frame();
+    expect(world.getField(gun, Weapon, "loaded")).toBe(23);
+    const { app } = game;
+    const { presentation } = app;
+    const { peerOrders } = await import("./peer");
+    const { ordersWire, panelBit } = await import("./network");
+    const encode = peerOrders(app);
+    const state = { x: 0, y: 2.836, z: -13, yaw: 0, motion: "walking" as const };
+    const cursor = {
+      ...world.get(self, Intent),
+      aim: "ray" as const,
+      originX: 0,
+      originY: 50,
+      originZ: -32,
+      dirX: 0,
+      dirY: -1,
+      dirZ: 0,
+      levels: 0,
+    };
+    const wire = new Uint8Array(ordersWire.byteLength);
+    ordersWire.encode(encode(state, cursor), wire);
+    expect(ordersWire.decode(wire)).toMatchObject({ kind: "ok", value: { tilt: 15, yaw: 0 } });
+    // Inside the same compound the cutaway omits the roof and upper slab.
+    expect(encode({ ...state, z: -26 }, cursor).tilt).toBeLessThan(0);
+    ordersWire.encode(
+      encode(state, { ...cursor, aim: "none", captured: true, request: "inspect" }),
+      wire,
+    );
+    expect(ordersWire.decode(wire)).toMatchObject({
+      kind: "ok",
+      value: { levels: panelBit | buttons.cancel },
+    });
+    const { RING_SHADER } = await import("@project/shaders.gen");
+    const { sampleTacticalMap } = await import("./ui/tacticalMap");
+    const binding = [...particleBindings3D(app)].find(
+      (row) => row.kind === "ribbon" && row.particles.emitter === "storm-wall",
+    );
+    if (binding?.kind !== "ribbon") throw Error("Missing Valley storm wall");
+    expect(binding.material?.shader).toBe(RING_SHADER);
+    expect(binding.material?.shader.spatial).toMatchObject({ depth: true, normal: true });
+    const rows = binding.particles;
+    expect(rows.count).toBe(129);
+    expect(rows.worldPosition(0)).toEqual(rows.worldPosition(128));
+    expect(sampleParticleMaterial3D(binding, 0)?.values.uniforms.closing).toBe(0);
+    world.set(match, Ring, {
+      phase: "closing",
+      round: 6,
+      radius: 33,
+      centerX: 17,
+      centerZ: -32,
+      until: world.tick + 180,
+    });
+    app.frame(0);
+    expect(rows.worldPosition(0)).toEqual({ x: 50, y: -4, z: -32 });
+    expect(rows.value("edge", 0)).toEqual({ x: 50, y: 220, z: -32 });
+    expect(rows.worldPosition(32).z).toBeCloseTo(1);
+    expect(sampleParticleMaterial3D(binding, 0)?.values.uniforms).toMatchObject({
+      closing: 1,
+      danger: 1,
+    });
+    const sample = sampleTacticalMap(world, app.get(Tables), match, self, world.tick);
+    expect(sample.currentRing).toMatchObject({
+      radius: 33,
+      centerX: 17,
+      centerZ: -32,
+      round: 6,
+      remainingSec: 3,
+    });
+    world.set(match, Ring, { phase: "final", radius: 0 });
+    app.frame(0);
+    expect(rows.count).toBe(0);
+    expect(presentation.query(Interior3D).count()).toBe(20);
+    // Headless GameRun omits presentation components. Publish the real compiled
+    // scene explicitly with null asset handles to exercise its part bindings.
+    const { provideScenes, enterScene } = await import("@takten/scene/runtime");
+    const { documents, names } = await import("@project/documents");
+    provideScenes(app, Object.values(documents), { names, resolveAsset: () => 0 });
+    enterScene(app, "scenes/valley.scene");
+    game.frame(2);
+    const groups = new Set<number>();
+    presentation.query(Cutaway3D, VisibilityRange3D).each((_, cutaway) => {
+      groups.add(cutaway.group);
+    });
+    expect(groups.size).toBe(20);
+    expect(presentation.query(Interior3D).count()).toBe(20);
+    expect([...particleBindings3D(app)]).not.toContain(binding);
+    const { valleyMap } = await import("./valley");
+    const { valleyVariants } = await import("./prepare");
+    const { variants, sounds } = valleyVariants(app.get(Tables));
+    expect(variants.map((v) => v.path)).toEqual(
+      expect.arrayContaining([
+        "station-far.voxel",
+        "spruce-far.voxel",
+        "carrier-far.voxel",
+        "ranger.voxel",
+        "traverse.voxel",
+      ]),
+    );
+    expect(sounds).toContain("ring-hum.wav");
+    const districts = valleyMap(app.get(Tables)).districts;
+    const distant = new Set<number>();
+    let rooms = 0;
+    presentation.query(Model3D, VisibilityRange3D, Transform3D).each((_, _model, range, at) => {
+      if (range.near > 0)
+        distant.add(districts.findIndex((d) => Math.abs(d.x - at.x) < 0.01 && d.z === at.z));
+      if (range.zone) {
+        rooms++;
+        expect(range.far).toBeLessThan(180);
+        expect(range.far).toBeGreaterThan(0);
+      }
+    });
+    expect(rooms).toBeGreaterThanOrEqual(20);
+    expect([...distant].sort((a, b) => a - b)).toEqual(districts.map((_, i) => i));
+    const roster = world.get(world.query(Match).first(), Match).roster;
+    for (const [slot, id] of roster.entries()) {
+      world.set(id, Motion, { phase: "descending", launchedAt: world.tick });
+      world.set(id, Transform3D, {
+        x: (slot % 8) * 48 - 168,
+        z: Math.floor(slot / 8) * 70 - 105,
+        y: 214,
+      });
+    }
+    world.setField(world.query(Match).first(), Match, "phase", "results");
+    for (let i = 0; i < 6; i++) {
+      for (const id of roster) world.setField(id, Transform3D, "y", 214 - i);
+      game.frame();
+    }
+    const trails = [...particleBindings3D(app)].find(
+      (b) => b.kind === "ribbon" && b.particles.emitter === "squad-trails",
+    );
+    if (trails?.kind !== "ribbon") throw Error("Missing Valley aerial strands");
+    const strands = new Set(
+      Array.from({ length: trails.particles.count }, (_, i) =>
+        trails.particles.value("segment", i),
+      ),
+    );
+    expect(strands.size).toBe(64);
+  } finally {
+    await game.close();
+    expect([...particleBindings3D(game.app)]).toHaveLength(0);
+  }
+}, 30000);
+
+test("mounted Valley menu and settled Duos support touch rematches and a clean return to No-Fill", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { world } = game.app,
+      ui = game.app.get(UiApi);
+    function find(node: InspectedNode, label: string): InspectedNode | undefined {
+      if (node.label === label) return node;
+      for (const child of node.children) {
+        const found = find(child, label);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    function click(label: string) {
+      game.frame(18);
+      const button = find(ui.inspect(), label);
+      if (!button) throw Error("Missing mounted action " + label);
+      const { rect } = button,
+        { scale } = ui.viewport();
+      for (const type of ["pointerdown", "pointerup"] as const) {
+        game.platform.input.emit({
+          type,
+          id: 17,
+          pointerType: "touch",
+          x: (rect.x + rect.width / 2) * scale,
+          y: (rect.y + rect.height / 2) * scale,
+          buttons: Number(type === "pointerdown"),
+        });
+        game.frame();
+      }
+      game.frame(3);
+    }
+    const match = () => world.query(Match).first();
+    click("Duos");
+    for (const status of ["eliminated", "champion"] as const) {
+      const previous = match();
+      const { mode, phase, roster } = world.get(previous, Match);
+      expect(mode).toBe("duos");
+      expect(phase).toBe("carrier");
+      expect(world.query(Member).count()).toBe(32);
+      expect(world.query(Squad).count()).toBe(16);
+      const squad = world.getField(roster[0]!, Member, "squad");
+      expect(world.getField(roster[1]!, Member, "squad")).toBe(squad);
+      world.set(squad, Squad, { status, placement: status === "champion" ? 1 : 4 });
+      world.setField(previous, Match, "phase", "results");
+      click(status === "champion" ? "Return to Lobby" : "Play Again");
+      expect(match()).not.toBe(previous);
+    }
+    expect(world.getField(match(), Match, "phase")).toBe("selecting");
+    click("No-Fill");
+    const self = world.get(match(), Match).roster[0]!;
+    expect(world.getField(self, Member, "entry")).toBe("duos_no_fill");
+    expect(world.query(Squad).count()).toBe(17);
+  } finally {
+    await game.close();
+  }
+}, 30000);
+
+test("Valley preparation retires invalid generations before reacquisition and cancels a pending scene load", async () => {
+  const { retainGeneration } = await import("./prepare");
+  const log: string[] = [];
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const wake = Latch.makeUnsafe();
+        const ready = yield* Deferred.make<void>(),
+          unavailable = yield* Deferred.make<void>(),
+          replaced = yield* Deferred.make<void>(),
+          pending = yield* Deferred.make<void>();
+        let generation = 1;
+        const task = Effect.gen(function* () {
+          const id = generation;
+          log.push("start " + id);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              log.push("release " + id);
+            }),
+          );
+          if (id === 2) {
+            yield* Deferred.succeed(unavailable, undefined);
+            return yield* new PreparationFailure({
+              subject: "render",
+              reason: "capability",
+              detail: "Device reconnecting",
+            });
+          }
+          if (id === 3) yield* Deferred.succeed(replaced, undefined);
+          if (id === 4) {
+            yield* Deferred.succeed(pending, undefined);
+            yield* Effect.never;
+          }
+          yield* Deferred.succeed(ready, undefined);
+          return prepared(id, () => (generation === id ? undefined : "device replaced"));
+        });
+        const worker = yield* Effect.forkScoped(retainGeneration(task, wake, "rendered"));
+        yield* Deferred.await(ready);
+        generation++;
+        wake.openUnsafe();
+        yield* Deferred.await(unavailable);
+        generation++;
+        wake.openUnsafe();
+        yield* Deferred.await(replaced);
+        generation++;
+        wake.openUnsafe();
+        yield* Deferred.await(pending);
+        yield* Fiber.interrupt(worker);
+      }),
+    ),
+  );
+  expect(log).toEqual([
+    "start 1",
+    "release 1",
+    "start 2",
+    "release 2",
+    "start 3",
+    "release 3",
+    "start 4",
+    "release 4",
+  ]);
+});

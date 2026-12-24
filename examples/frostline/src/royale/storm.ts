@@ -32,6 +32,7 @@ export function createStorm(
     const random = createRng(hashString("frostline/rings/1", seed));
     const anchors = tables
       .all(sites)
+      .map(({ id, valleyX: x, valleyZ: z }) => ({ id, x, z }))
       .filter(reachable)
       .sort((a, b) => (a.id < b.id ? -1 : 1));
     let x = 0;

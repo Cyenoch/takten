@@ -79,7 +79,7 @@ export function skydiveStep(
     const turn = ((profile.turn * Math.PI) / 180) * dt;
     motion.bank = 0;
     if (course.moveX || course.moveZ) {
-      const change = angleDelta(motion.yaw, detAtan2(course.moveZ, course.moveX));
+      const change = angleDelta(motion.yaw, detAtan2(-course.moveX, -course.moveZ));
       motion.bank = v2.clamp(change / turn, -1, 1);
       motion.yaw = wrapAngle(motion.yaw + v2.clamp(change, -turn, turn));
     }
@@ -91,8 +91,8 @@ export function skydiveStep(
       profile.acceleration * dt,
     );
   }
-  const x = detCos(motion.yaw);
-  const z = detSin(motion.yaw);
+  const x = -detSin(motion.yaw);
+  const z = -detCos(motion.yaw);
   const remaining =
     clearance(physics, state, body.radius, x * speed * dt, z * speed * dt) - descent * dt;
   if (!braking && remaining <= profile.flare) {

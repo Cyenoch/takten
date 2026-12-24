@@ -53,6 +53,18 @@ export const commands = animationCommands;
 
 export const navigation3D: MapRecipe3D[] = [
   {
+    name: "valley",
+    scene: "scenes/valley.scene",
+    profile: {
+      radius: 0.47,
+      height: 1.64,
+      climb: 0.32,
+      slope: 35,
+      cellSize: 0.52,
+      cellHeight: 0.16,
+    },
+  },
+  {
     name: "relay",
     scene: relay,
     profile: {

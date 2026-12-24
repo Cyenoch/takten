@@ -1,4 +1,6 @@
-import { helmets, type WeaponsRow } from "@project/tables";
+import { hitDamage } from "./evo";
+import type { Impact } from "./lifecycle";
+import { type WeaponsRow } from "@project/tables";
 import type { App } from "@takten/core";
 import { defineEvent, type EntityId, type World } from "@takten/ecs";
 import { createRng, detCos, detSin, xxHash32Words } from "@takten/math";
@@ -38,7 +40,7 @@ export function onHitFeedback(
   );
 }
 
-interface AcceptedShot {
+export interface AcceptedShot {
   aim: AimSolution;
   gun: WeaponsRow;
   sequence: number;
@@ -57,10 +59,7 @@ function absorb(world: World, id: EntityId, damage: number) {
 
 function damagePart(world: World, tables: TablesApi, id: EntityId, zone: Zone, gun: WeaponsRow) {
   const helmet = world.getField(id, Inventory, "helmet");
-  const reduction = helmet === "none" ? 0 : tables.get(helmets, helmet).bonusReduction;
-  const multiplier =
-    zone === "head" ? 1 + (gun.head - 1) * (1 - reduction) : zone === "torso" ? 1 : gun.limb;
-  const damage = Math.round(gun.damage * multiplier);
+  const damage = hitDamage(tables, gun, zone, helmet);
   return world.mutate(id, Life, (life) => {
     const standing = life.phase === "alive";
     const shield = standing ? absorb(world, world.getField(id, Inventory, "evo"), damage) : 0;
@@ -81,6 +80,7 @@ export function resolveFirefights(
   tables: TablesApi,
   match: { id: number; seed: number },
   shots: readonly AcceptedShot[],
+  apply?: (impact: Impact) => number,
 ) {
   const { world } = targets;
   const ordered = [...shots].sort((a, b) => a.aim.actor - b.aim.actor || a.sequence - b.sequence);
@@ -108,23 +108,34 @@ export function resolveFirefights(
       const victim = hit.id;
       const victimLife = hit.life;
       const disclosed = aim.visible(victim, along(aim.muzzle, direction, distance));
-      const loss = damagePart(world, tables, targets.entity(victim), zone, gun);
-      const total = loss.shield + loss.health + loss.knockdown;
-      if (!total) continue;
-      Object.assign(world.events.alloc(Damage), {
-        match: match.id,
+      const entity = targets.entity(victim);
+      const contact = {
         actor,
         life,
         generation,
         sequence,
-        step,
         pellet,
         cause: gun.id,
         zone,
         victim,
         victimLife,
-        ...loss,
-      });
+      };
+      let total: number;
+      if (apply) {
+        total = apply({
+          ...contact,
+          victimSegment: world.getField(entity, Life, "segment"),
+          dirX: direction.x,
+          dirZ: direction.z,
+          amount: hitDamage(tables, gun, zone, world.getField(entity, Inventory, "helmet")),
+        });
+      } else {
+        const loss = damagePart(world, tables, entity, zone, gun);
+        total = loss.shield + loss.health + loss.knockdown;
+        if (total)
+          Object.assign(world.events.alloc(Damage), { match: match.id, step, ...contact, ...loss });
+      }
+      if (!total) continue;
       if (!disclosed) continue;
       let entry = feedback.get(victim);
       if (!entry) {

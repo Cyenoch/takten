@@ -1,6 +1,6 @@
 import type { motion, SurfacesRow, WeaponsRow } from "@project/tables";
 import { NULL_ENTITY, type Cursor, type EntityId, type World } from "@takten/ecs";
-import { button, defineActions, vector, virtualButton, type InputReader } from "@takten/input";
+import type { InputReader } from "@takten/input";
 import { angleDelta, approachVelocity, detAtan2, detCos, detHypot, detSin, v2 } from "@takten/math";
 import type { ViewTime } from "@takten/net";
 import {
@@ -10,8 +10,8 @@ import {
   type StaticMotor3D,
 } from "@takten/physics3d";
 import type { MainTableRef } from "@takten/tables";
-import { moveStick } from "../input";
-import { Action, Aim, Intent, Motion, bindings, buttons } from "./control";
+
+import { Action, Aim, Intent, Motion, buttons } from "./control";
 import type { Weapon } from "./items";
 import { predictVault, type VaultLink } from "./vault";
 import { Life, Member } from "./match";
@@ -24,30 +24,8 @@ export function operatorMotor(profile: MotionProfile) {
   return { jumpSpeed: profile.jump, bufferSteps: profile.buffer, graceSteps: profile.grace };
 }
 
-function control(binding: keyof typeof bindings, pad: number, x: number, y: number) {
-  return button({
-    ...bindings[binding],
-    gamepadButtons: [pad],
-    touch: virtualButton({ anchor: { x: 1, y: 1 }, offset: { x, y }, radius: 30 }),
-  });
-}
-export const movementActions = defineActions({
-  move: vector({
-    left: ["KeyA"],
-    right: ["KeyD"],
-    up: ["KeyW"],
-    down: ["KeyS"],
-    gamepadStick: "left",
-    joystick: moveStick,
-  }),
-  sprint: control("sprint", 10, -250, -56),
-  crouch: control("crouch", 1, -180, -56),
-  jump: control("jump", 0, -110, -56),
-  ads: control("ads", 6, -180, -128),
-  fire: control("fire", 7, -110, -128),
-  detach: control("detach", 11, -250, -128),
-});
-
+import { movementActions } from "./movementBindings";
+export { movementActions };
 /** Resolve quick taps as a one-step level before prediction and recording. */
 export function movementInput(input: InputReader<typeof movementActions.defs>) {
   const move = input.vector("move");
@@ -79,6 +57,7 @@ export interface MovementFrame {
   controlled: boolean;
   /** Current aim and muzzle eligibility, resolved against the committed pose. */
   canFire: boolean;
+  sightResolved?: boolean;
   input: Pick<Cursor<typeof Intent.schema>, "levels" | "moveX" | "moveZ" | "request">;
   gun?: HeldGun;
   surface: SurfacesRow;
@@ -212,7 +191,8 @@ export function groundStep(
   const sprintRequest = !!(levels & buttons.sprint) && magnitude > 0;
   if (!canRun || !gun || sliding || (sprintRequest && pressed & buttons.sprint && state.grounded))
     aim.ads = false;
-  else aim.ads = !!(levels & buttons.ads) && (aim.ads || !!(pressed & buttons.ads));
+  else if (!frame.sightResolved)
+    aim.ads = !!(levels & buttons.ads) && (aim.ads || !!(pressed & buttons.ads));
   let sprinting =
     canRun &&
     state.grounded &&

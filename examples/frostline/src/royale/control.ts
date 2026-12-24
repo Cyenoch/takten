@@ -35,6 +35,11 @@ export const Intent = defineComponent(
     pitch: i16(),
     levels: u16(),
     zoom: u8(),
+    captured: bool(),
+    toggle: bool(),
+    pointerX: f32(),
+    pointerY: f32(),
+    edge: f32(),
     aim: enumField(["none", "ray", "direction"]),
     originX: f32(),
     originY: f32(),
@@ -55,6 +60,8 @@ export const Intent = defineComponent(
       "fit",
       "remove",
       "inspect",
+      "exchange",
+      "mode",
     ]),
     source: u32(),
     destination: u32(),
@@ -63,6 +70,7 @@ export const Intent = defineComponent(
     from: u8(),
     to: u8(),
     quantity: u8(),
+    overflow: bool(),
   },
   actorStorage,
 );
@@ -89,6 +97,7 @@ export const Motion = defineComponent(
       "crawling",
     ]),
     since: u32(),
+    // World rotation around +Y. Forward is (-sin(yaw), 0, -cos(yaw)).
     yaw: f64(),
     bank: f64(),
     surface: enumField(surfaceIds),
@@ -105,6 +114,23 @@ export const Motion = defineComponent(
     travelZ: f64(),
     boostReadyAt: u32(),
     vault: eid(),
+  },
+  actorStorage,
+);
+
+export const OperatorView = defineComponent(
+  "RoyaleOperator",
+  {
+    sightHeight: f32(24),
+    cone: f32(120),
+    reach: f32(24),
+    spread: f32(),
+    toggle: bool(),
+    sequence: u32(),
+    wireGeneration: u32(),
+    viewTick: u32(),
+    viewFraction: u8(),
+    heading: f64(),
   },
   actorStorage,
 );

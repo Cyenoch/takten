@@ -33,6 +33,11 @@ interface Sight {
 
 type Sample = PointerRay | { direction: Vec3 } | undefined;
 
+export function firingHeight(centerY: number, halfHeight: number, radius: number) {
+  const eye = centerY + halfHeight + radius - 0.15;
+  return { eye, muzzle: eye - 0.3 };
+}
+
 export function along(origin: Vec3, direction: Vec3, metres: number) {
   return {
     x: origin.x + metres * direction.x,
@@ -139,6 +144,7 @@ export function resolveAim(
   sight: Sight,
   sample: Sample,
   evidence: ViewEvidence,
+  decision?: ReturnType<typeof shotView>,
 ) {
   const { world, physics, history, cover } = targets;
   return world.mutate(shooter, Aim, (aim) => {
@@ -157,14 +163,12 @@ export function resolveAim(
     const yaw = world.getField(shooter, Motion, "yaw");
     const half =
       physics.character(shooter)?.halfHeight ?? world.getField(shooter, Collider3D, "halfHeight");
-    const eye = world.read(shooter, Transform3D, (at) => ({
-      x: at.x,
-      y: at.y + half + world.getField(shooter, Collider3D, "radius") - 0.15,
-      z: at.z,
-    }));
-    const muzzle = { x: eye.x, y: eye.y - 0.3, z: eye.z };
+    const { x, y, z } = world.get(shooter, Transform3D);
+    const height = firingHeight(y, half, world.getField(shooter, Collider3D, "radius"));
+    const eye = { x, y: height.eye, z };
+    const muzzle = { x, y: height.muzzle, z };
     const filter = { layers: 1, exclude: shooter };
-    const view = shotView(targets, evidence);
+    const view = decision ?? shotView(targets, evidence);
     const enemy = (id: number) =>
       id !== actor && world.getField(targets.entity(id), Member, "squad") !== squad;
     const eligible = (pose: CapsulePose) => targets.eligible(pose) && enemy(pose.id);

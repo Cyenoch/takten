@@ -116,7 +116,7 @@ export function sampleSummaryFromWorld(
         assists: m.assists,
         damage: m.damage,
         survivalSteps: m.survivalSteps,
-        revives: revivesOf ? revivesOf(m.actor) : 0,
+        revives: revivesOf ? revivesOf(m.actor) : m.revives,
       });
     }
   }
@@ -126,7 +126,7 @@ export function sampleSummaryFromWorld(
     match: matchComp.id,
     status: squad.status,
     placement: squad.placement,
-    totalSquads: Math.max(1, distinctSquads.size),
+    totalSquads: matchComp.totalSquads || Math.max(1, distinctSquads.size),
     settledAt: squad.settledAt,
     settlement: "confirmed",
     members,
@@ -141,7 +141,7 @@ export function sampleSummaryFromWorld(
 export function royaleSummaryOverlay(options: RoyaleSummaryOptions): UiChild {
   const { world, match, actor, prompts, panels, commands, summary, revivesOf, onOpenRecap } =
     options;
-  const { label, reduced } = prompts;
+  const { label } = prompts;
   const ui = useUi();
 
   // Per-match one-shot dispatch latch: prevents double-clicks within one match while automatically
@@ -211,7 +211,7 @@ export function royaleSummaryOverlay(options: RoyaleSummaryOptions): UiChild {
 
   return Show(visible, () => {
     const bounds = () => safeBounds(ui.viewport(), 16);
-    const fade = reduced() ? false : { opacity: 0, transition: "fast" as const };
+    const fade = { opacity: 0, transition: "fast" as const };
     const accent = () => {
       const st = data.view?.status;
       if (st === "champion") return lime;

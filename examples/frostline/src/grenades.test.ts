@@ -7,7 +7,11 @@ import { trajectory } from "./grenades";
 import { Detonated, Frag, Round, Soldier, Supply, relayEntity } from "./state";
 
 test("a throw follows its preview and holding aim through recovery cannot fire the rifle", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world } = app;
@@ -82,7 +86,11 @@ test("a throw follows its preview and holding aim through recovery cannot fire t
 
 for (const visible of [true, false]) {
   test(`blast feedback respects each target's result and line of sight (visible=${visible})`, async () => {
-    const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+    const game = await createTestGame(import.meta.dir, {
+      scene: "scenes/relay.scene",
+      seed: 42,
+      record: false,
+    });
     try {
       const { world } = game.app;
       const player = relayEntity(world, "player");
@@ -135,7 +143,11 @@ for (const visible of [true, false]) {
 }
 
 test("live grenades finish cleanly after round end instead of freezing mid-air", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { world } = game.app;
     game.platform.input.emit({ type: "keydown", code: "Enter" });
@@ -155,7 +167,11 @@ test("live grenades finish cleanly after round end instead of freezing mid-air",
 });
 
 test("bot elimination drops loot, smart auto-pickup stows minor-scratch medkits, and buffered dash fires on cooldown", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world } = app;
@@ -200,7 +216,11 @@ test("bot elimination drops loot, smart auto-pickup stows minor-scratch medkits,
 });
 
 test("bots have weapon variety, evade nearby live grenades, and restart/title actions work deterministically", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world } = app;
@@ -248,7 +268,11 @@ test("bots have weapon variety, evade nearby live grenades, and restart/title ac
 
 test("combat simulation remains bitwise deterministic across runs with the same seed", async () => {
   async function runSeed() {
-    const game = await createTestGame(import.meta.dir, { seed: 77, record: false });
+    const game = await createTestGame(import.meta.dir, {
+      scene: "scenes/relay.scene",
+      seed: 77,
+      record: false,
+    });
     try {
       const { platform } = game;
       platform.input.emit({ type: "keydown", code: "Enter" });

@@ -10,7 +10,7 @@ import { Transform3D } from "@takten/transform";
 import { accessible, canAct, type LootContext } from "./inventory";
 import { Pickup, Shield, Weapon } from "./items";
 import { Deployment, Source } from "./layout";
-import { Match, layoutRevision } from "./match";
+import { Match, valleySeedRevision } from "./match";
 import {
   anchors,
   binPosition,
@@ -23,7 +23,7 @@ import {
 type Kind = ComponentSnapshot<typeof Source.schema>["kind"];
 const tiers = ["common", "white", "blue", "purple", "gold"] as const;
 export function rolls(seed: number, key: string, ordinal = 0) {
-  return createRng(hashString(layoutRevision + "/valley/" + key + "/" + ordinal, seed));
+  return createRng(hashString(valleySeedRevision + "/valley/" + key + "/" + ordinal, seed));
 }
 
 function draw(

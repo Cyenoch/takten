@@ -19,7 +19,11 @@ import { Frag, relay, relayEntity, Soldier } from "../state";
 import { relayProjection } from "./projection";
 
 async function offline(seed: number, steps: number) {
-  const game = await createTestGame(import.meta.dir, { seed, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed,
+    record: false,
+  });
   try {
     game.platform.input.emit({ type: "keydown", code: "Enter" });
     const trace = [];
@@ -101,7 +105,11 @@ test("interleaved relay rooms follow their own offline traces across the other r
 }, 30000);
 
 test("ready relay seats use their placed soldiers and one motor writer across bot takeover", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   await game.close();
   const { relayRooms } = await import("./rooms");
   const { client, world: network } = await import("../online");

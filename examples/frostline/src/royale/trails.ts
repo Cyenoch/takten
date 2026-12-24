@@ -141,7 +141,7 @@ export function movementEffects(app: App, context: SceneContext, team: Team, mod
       }
     }
   }
-  function draw({ dt, alpha }: FrameInfo, canSee: CanSee, reduced: boolean) {
+  function draw({ dt, alpha }: FrameInfo, canSee: CanSee) {
     if (!epoch()) {
       clear();
       epoch = trackRenderTimeline(app);
@@ -163,8 +163,8 @@ export function movementEffects(app: App, context: SceneContext, team: Team, mod
       if (phase === "descending" || phase === "braking") {
         const squad = world.getField(member.squad, Squad, "id");
         const color = colors[squad % colors.length]!;
-        const dx = -detSin(travel.yaw),
-          dz = detCos(travel.yaw);
+        const dx = detCos(travel.yaw),
+          dz = -detSin(travel.yaw);
         for (const side of [-1, 1]) {
           const socket = team.socket(id, side < 0 ? "jet.L" : "jet.R");
           if (!socket) continue;
@@ -290,7 +290,7 @@ export function movementEffects(app: App, context: SceneContext, team: Team, mod
               32,
             );
         }
-        if (reduced) continue;
+
         const shard = effect === "ice-shards";
         const output = shard ? ice.rows : dust.rows;
         const color = shard ? 0x75edff : effect === "snow-trenches" ? 0xd6f3ff : 0xbf9272;

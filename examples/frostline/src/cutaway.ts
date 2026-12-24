@@ -26,7 +26,6 @@ export function cutaway(app: App, camera: EntityId) {
     hero: Fighter,
     c: number,
     s: number,
-    reduced: boolean,
     playing: boolean,
   ) => {
     const { spatial } = render;
@@ -53,7 +52,7 @@ export function cutaway(app: App, camera: EntityId) {
       at: { x, y: 1.06, z },
       groups: 1,
       radiusPixels: (render.size.height * 2.05) / height,
-      fadeSeconds: reduced ? 0 : 0.1,
+      fadeSeconds: 0.1,
     });
   };
 }

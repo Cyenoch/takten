@@ -617,7 +617,7 @@ function buildMapCanvas(
           shipTf,
           toX(sample.carrier.x),
           toY(sample.carrier.z),
-          sample.carrier.yaw,
+          -Math.PI / 2 - sample.carrier.yaw,
         );
       } else {
         setConcealed(carrierRouteBar, true);
@@ -662,7 +662,13 @@ function buildMapCanvas(
       const partnerEntry = sample.squadMarkers.find((m) => !m.isSelf);
       if (selfEntry) {
         setConcealed(selfMarker, false);
-        placeTransform(selfMarker, selfTf, toX(selfEntry.x), toY(selfEntry.z), selfEntry.yaw);
+        placeTransform(
+          selfMarker,
+          selfTf,
+          toX(selfEntry.x),
+          toY(selfEntry.z),
+          -Math.PI / 2 - selfEntry.yaw,
+        );
       } else {
         setConcealed(selfMarker, true);
       }
@@ -673,7 +679,7 @@ function buildMapCanvas(
           partnerTf,
           toX(partnerEntry.x),
           toY(partnerEntry.z),
-          partnerEntry.yaw,
+          -Math.PI / 2 - partnerEntry.yaw,
         );
       } else {
         setConcealed(partnerMarker, true);
@@ -739,7 +745,7 @@ function buildMapCanvas(
  */
 export function royaleTacticalMap(options: RoyaleTacticalMapOptions): UiChild {
   const { app, world, tables, match, actor, step, prompts, panels, cues } = options;
-  const { label, touch, pad, reduced } = prompts;
+  const { label, touch, pad } = prompts;
   const ui = useUi();
 
   // Pre-sort rings once at mount and share one committed sample per UI frame across minimap,
@@ -989,7 +995,7 @@ export function royaleTacticalMap(options: RoyaleTacticalMapOptions): UiChild {
     () => {
       const bounds = () => safeBounds(ui.viewport(), 14);
       const mapDim = () => Math.max(240, Math.min(bounds().height - 36, bounds().width - 230));
-      const fade = reduced() ? false : { opacity: 0, transition: "fast" as const };
+      const fade = { opacity: 0, transition: "fast" as const };
       const mapShortcuts: FocusShortcuts = {
         closeMap: {
           keys: ["KeyM"],

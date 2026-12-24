@@ -736,9 +736,9 @@ test("unreachable sites never become forecasts and a pending storm rejects an em
   const { world, match } = arena();
   expect(() => createStorm(game.app, world, match, () => false)).toThrow(/round 1/);
   expect(world.get(match, Ring).phase).toBe("pending");
-  const storm = createStorm(game.app, world, match, (point) => point.x === 0 && point.z === -26);
-  expect(storm.preview()).toEqual({ centerX: 0, centerZ: -26, radius: 205 });
-  expect(world.get(match, Ring).targetZ).toEqual(Array(6).fill(-26));
+  const storm = createStorm(game.app, world, match, (point) => point.x === 0 && point.z === -32);
+  expect(storm.preview()).toEqual({ centerX: 0, centerZ: -32, radius: 205 });
+  expect(world.get(match, Ring).targetZ).toEqual(Array(6).fill(-32));
 });
 
 test("a different squad cannot take over an available right and a spent right cannot recover a later life", () => {

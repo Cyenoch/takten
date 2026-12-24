@@ -98,7 +98,7 @@ function course(run: (app: App, id: EntityId) => void, pose: QueryPose3D = origi
       world.setField(id, RigidBody3D, "type", "kinematic");
       world.add(id, CharacterController3D, { skin: 0.016, snap: 0.12 });
       world.add(id, CharacterMotor3D, operatorMotor(profile));
-      world.add(id, Motion, { phase: pose.y > 1 ? "descending" : "walking" });
+      world.add(id, Motion, { phase: pose.y > 1 ? "descending" : "walking", yaw: -Math.PI / 2 });
       world.add(id, Intent, { moveX: 32767 });
       world.add(id, Action);
       world.add(id, Aim);

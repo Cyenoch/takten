@@ -5,7 +5,9 @@ export const actorStorage = { storage: "sparse", capacity: entrants } as const;
 export const modes = ["solo", "duos", "duos_no_fill"] as const;
 export const ringRounds = 6;
 // Bump for semantic changes even when field widths and enum symbols stay identical.
-export const layoutRevision = "frostline/royale/2";
+export const layoutRevision = "frostline/royale/3";
+// Presentation and wire changes must not reroll an established map seed.
+export const valleySeedRevision = "frostline/royale/2";
 
 /** A single scene entity, independent of the lifetime of any roster member. */
 export const Match = defineComponent(
@@ -26,6 +28,9 @@ export const Match = defineComponent(
     ]),
     phaseStart: u32(),
     roster: fixedArray(eid(), entrants),
+    totalSquads: u8(),
+    standing: u8(),
+    alive: u8(),
     result: enumField(["pending", "champion", "draw"]),
     winner: eid(),
   },
@@ -59,6 +64,7 @@ export const Member = defineComponent(
     kills: u16(),
     knocks: u16(),
     assists: u16(),
+    revives: u16(),
     damage: u32(),
     survivalSteps: u32(),
   },

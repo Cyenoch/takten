@@ -1,3 +1,4 @@
+import { currentSceneContext } from "@takten/scene/runtime";
 import { motion, ordnance } from "@project/tables";
 import { NULL_ENTITY, Read, type ComponentSnapshot, type EntityId } from "@takten/ecs";
 import { affine3D, type Vec3 } from "@takten/math";
@@ -5,6 +6,7 @@ import { createHitBuffer3D } from "@takten/physics3d";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { Action, Motion } from "./control";
 import { Detonation } from "./events";
+import type { Impact as Contact } from "./lifecycle";
 import { damage } from "./evo";
 import {
   beginAction,
@@ -100,7 +102,7 @@ export function ordnanceSystem(ctx: Scene) {
     cancelAction(world, actor);
     if (!plan) return;
     if (world.aliveCount === world.maxEntities || projectiles.count() >= Ordnance.capacity) return;
-    const entity = world.spawn();
+    const entity = currentSceneContext(world)?.spawn() ?? world.spawn();
     world.add(entity, Ordnance, plan.state);
     addTransform3D(world, entity, plan.at);
     world.setField(actor, Life, "protectedUntil", 0);
@@ -206,7 +208,14 @@ export function ordnanceSystem(ctx: Scene) {
     return path;
   }
 
-  function pulse(state: Projectile, at: Vec3, owner: EntityId, step: number, impacts: Impact[]) {
+  function pulse(
+    state: Projectile,
+    at: Vec3,
+    owner: EntityId,
+    step: number,
+    impacts: Impact[],
+    apply?: (hit: Contact) => number,
+  ) {
     if (state.item === "none") throw Error("Ordnance missing item");
     const row = tables.get(ordnance, state.item);
     for (const victim of roster) {
@@ -245,6 +254,31 @@ export function ordnanceSystem(ctx: Scene) {
           ? Math.round(row.damage * (1 - distance / row.radius))
           : row.damage;
       const { actor, life, sequence, squad, match, generation } = state;
+      if (apply) {
+        const total = apply({
+          actor,
+          life,
+          generation,
+          sequence,
+          cause: row.id,
+          victim: world.getField(victim, Member, "actor"),
+          victimLife: world.getField(victim, Life, "life"),
+          victimSegment: world.getField(victim, Life, "segment"),
+          dirX: x,
+          dirZ: z,
+          zone: "none",
+          pellet: 0,
+          amount,
+        });
+        if (total && row.slow < 1)
+          world.setField(
+            victim,
+            Life,
+            "slowedUntil",
+            Math.max(world.getField(victim, Life, "slowedUntil"), step + row.duration),
+          );
+        continue;
+      }
       const loss = damage(
         ctx,
         victim,
@@ -271,7 +305,7 @@ export function ordnanceSystem(ctx: Scene) {
     }
   }
 
-  function advance(step: number) {
+  function advance(step: number, apply?: (hit: Contact) => number) {
     const impacts: Impact[] = [];
     sources.length = 0;
     projectiles.each((id) => {
@@ -292,7 +326,7 @@ export function ordnanceSystem(ctx: Scene) {
         roster.find((entity) => world.getField(entity, Member, "actor") === state.actor) ??
         NULL_ENTITY;
       if (state.phase === "burning") {
-        pulse(state, at, owner, step, impacts);
+        pulse(state, at, owner, step, impacts, apply);
         state.nextPulse += tables.get(ordnance, "thermite").pulse;
       } else {
         state.nextPulse = step + 1;
@@ -314,7 +348,7 @@ export function ordnanceSystem(ctx: Scene) {
           );
         }
         if (step >= state.expiresAt && state.item !== "thermite")
-          pulse(state, at, owner, step, impacts);
+          pulse(state, at, owner, step, impacts, apply);
       }
       if (step >= state.expiresAt) world.destroyImmediate(id);
       else {

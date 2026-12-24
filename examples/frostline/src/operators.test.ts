@@ -22,7 +22,11 @@ import { configure, inputs } from "./main";
 import { Soldier, relayEntity } from "./state";
 
 test("legs follow diagonal travel independently of mouse aim and camera rotation", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { platform, app } = game;
     const player = relayEntity(app.world, "player");
@@ -136,7 +140,11 @@ test("legs follow diagonal travel independently of mouse aim and camera rotation
 }, 15_000);
 
 test("slow strafing blends continuously into backpedaling on both sticks", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const animation = presentationAnimation(app);
@@ -178,7 +186,11 @@ test("slow strafing blends continuously into backpedaling on both sticks", async
 }, 15_000);
 
 test("menu splash disables main 3D camera until deploy, lamps use billboards, and low cover never fades", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const cameras = app.presentation.query(Camera3D);
@@ -211,7 +223,11 @@ test("menu splash disables main 3D camera until deploy, lamps use billboards, an
 }, 15_000);
 
 test("recorded v5 spatial pointer rays drive Frostline gun and grenade aiming across camera rotation and replay identically without device input", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: true });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: true,
+  });
   try {
     const { app, platform } = game;
     const player = relayEntity(app.world, "player");
@@ -260,6 +276,7 @@ test("recorded v5 spatial pointer rays drive Frostline gun and grenade aiming ac
     // Replay the recorded v5 input stream headlessly without any live device events or frames!
     const recording = recordingFromBytes(bytes);
     const replayGame = await createTestGame(import.meta.dir, {
+      scene: "scenes/relay.scene",
       seed: recording.seed,
       record: false,
       configure: (options, start) =>

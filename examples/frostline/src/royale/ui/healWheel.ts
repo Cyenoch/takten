@@ -234,7 +234,7 @@ function navigateHealSector(current: number | undefined, dir: Direction): number
  */
 export function royaleHealWheel(options: RoyaleHealWheelOptions): UiChild {
   const { world, tables, actor, step, prompts, panels, commands } = options;
-  const { label, touch, pad, reduced } = prompts;
+  const { label, touch, pad } = prompts;
   const ui = useUi();
 
   const highlighted = signal<number | undefined>(undefined);
@@ -382,8 +382,8 @@ export function royaleHealWheel(options: RoyaleHealWheelOptions): UiChild {
         hit: "block",
         wrapFocus: true,
         background: "#020b1894",
-        enter: reduced() ? false : { opacity: 0, scale: 0.94, transition: "fast" },
-        exit: reduced() ? false : { opacity: 0, transition: "fast" },
+        enter: { opacity: 0, scale: 0.94, transition: "fast" },
+        exit: { opacity: 0, transition: "fast" },
         onBack: () => {
           highlighted.set(undefined);
           panels.close();

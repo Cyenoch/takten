@@ -51,7 +51,7 @@ function equipBot(app: App, actor: EntityId) {
   world.add(actor, Bot);
   world.add(actor, NavAgent3D, {
     continuation: true,
-    drive: true,
+    drive: !app.plugins.includes("royale.play"),
     speed: body.pace,
     acceleration: 0,
     turnRate: 0,
@@ -329,12 +329,12 @@ function filterTarget(
     eyes.lastX = x;
     eyes.lastY = y;
     eyes.lastZ = z;
-    eyes.lastStep = world.tick + 1;
+    eyes.lastStep = world.tick;
   }
   if (
     !eyes.visible &&
     sound &&
-    world.tick + 1 - sound.lastStep <= eyes.memory &&
+    world.tick - sound.lastStep <= eyes.memory &&
     (!sound.target || hostile(sound.target))
   ) {
     eyes.known = true;

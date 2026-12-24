@@ -94,7 +94,7 @@ function portraitCamera({ world, node }: Models, subject: EntityId, texture: num
   return camera;
 }
 
-export function operators(app: App, view: Models, portrait: number) {
+export function operators(app: App, view: Models, portrait: number, player?: EntityId) {
   const { world, model, node, decal, assets } = view;
   const animation = presentationAnimation(app);
   const { library } = animation;
@@ -167,10 +167,9 @@ export function operators(app: App, view: Models, portrait: number) {
             : carbine;
       guns.set(gun.id, { ...base, model: assets.byPath("model3d", gun.model), muzzle: gun.id });
     }
-  const relayActors = app.world.query(Read(CharacterMotor3D), Read(Soldier));
+  const relayActors = player ? undefined : app.world.query(Read(CharacterMotor3D), Read(Soldier));
   const members = royale
     ? app.world.query(
-        Read(CharacterMotor3D),
         Read(Member),
         Read(Motion),
         Read(Life),
@@ -235,7 +234,9 @@ export function operators(app: App, view: Models, portrait: number) {
       legYaw: 0,
     };
   }
-  const localSlot = app.world.getField(relayEntity(app.world, "player"), Soldier, "slot");
+  const localSlot = player
+    ? app.world.getField(player, Member, "slot")
+    : app.world.getField(relayEntity(app.world, "player"), Soldier, "slot");
   const skins = Array.from({ length: entrants }, (_, i) => outfit(i === localSlot));
   const closeup = portraitCamera(view, skins[localSlot]!.body, portrait);
   const flutter = scarf(view, skins[localSlot]!.body);
@@ -259,20 +260,26 @@ export function operators(app: App, view: Models, portrait: number) {
     if (skin === skins[localSlot]) flutter.show(false);
     visible.delete(id);
   }
-  function draw(round: Match, canSee: CanSee, { alpha, dt }: FrameInfo, inspecting: boolean) {
+  function draw(
+    round: Pick<Match, "elapsed">,
+    canSee: CanSee,
+    { alpha, dt }: FrameInfo,
+    inspecting: boolean,
+  ) {
     world.setField(closeup, Camera3D, "active", inspecting);
     const sim = app.world;
     for (const id of visible.keys()) {
       if (
         !sim.isActive(id) ||
-        !sim.has(id, CharacterMotor3D) ||
-        (!sim.has(id, Soldier) && (!royale || !sim.has(id, Member) || !sim.has(id, Inventory)))
+        (!player && !sim.has(id, CharacterMotor3D)) ||
+        ((!relayActors || !sim.has(id, Soldier)) &&
+          (!royale || !sim.has(id, Member) || !sim.has(id, Inventory)))
       )
         hide(id);
     }
     presented.clear();
-    members?.each((id, motor, member, travel, life, action, kit, aim) => {
-      const hasSoldier = sim.has(id, Soldier);
+    members?.each((id, member, travel, life, action, kit, aim) => {
+      const hasSoldier = !!relayActors && sim.has(id, Soldier);
       const royaleDriven =
         !hasSoldier ||
         travel.phase !== "walking" ||
@@ -285,14 +292,14 @@ export function operators(app: App, view: Models, portrait: number) {
         life.phase !== "alive";
       if (!royaleDriven) return;
       presented.add(id);
-      present(id, motor, member.slot, { travel, life: life.phase, action, kit, aim });
+      present(id, undefined, member.slot, { travel, life: life.phase, action, kit, aim });
     });
-    relayActors.each((id, motor, actor) => {
+    relayActors?.each((id, motor, actor) => {
       if (!presented.has(id)) present(id, motor, actor.slot, { actor });
     });
     function present(
       id: EntityId,
-      motor: ReadonlyCursor<typeof CharacterMotor3D.schema>,
+      motor: ReadonlyCursor<typeof CharacterMotor3D.schema> | undefined,
       slot: number,
       state:
         | { actor: ReadonlyCursor<typeof Soldier.schema> }
@@ -371,13 +378,9 @@ export function operators(app: App, view: Models, portrait: number) {
       world.setField(shadow, Primitive3D, "visible", !air);
       world.setField(halo, Primitive3D, "visible", !air);
       const angle =
-        "actor" in state
-          ? detAtan2(-state.actor.aimX, -state.actor.aimZ)
-          : air
-            ? detAtan2(-detCos(state.travel.yaw), -detSin(state.travel.yaw))
-            : detAtan2(pose.m03 - state.aim.endX, pose.m23 - state.aim.endZ);
-      const vx = travel?.travelX ?? motor.relativeVx;
-      const vz = travel?.travelZ ?? motor.relativeVz;
+        "actor" in state ? detAtan2(-state.actor.aimX, -state.actor.aimZ) : state.travel.yaw;
+      const vx = travel?.travelX ?? motor!.relativeVx;
+      const vz = travel?.travelZ ?? motor!.relativeVz;
       const forward = -vx * detSin(angle) - vz * detCos(angle);
       if (hero) {
         motion.time = (round.elapsed + alpha) / 60;
@@ -385,7 +388,7 @@ export function operators(app: App, view: Models, portrait: number) {
         motion.forward = forward;
         motion.lateral = -vz * detSin(angle) + vx * detCos(angle);
       }
-      const speed = travel?.tangentSpeed ?? motor.gait;
+      const speed = travel?.tangentSpeed ?? motor!.gait;
       const stride =
         (("actor" in state ? state.actor.stride : state.travel.stride) +
           (alpha * Math.min(speed, 6)) / 162) %

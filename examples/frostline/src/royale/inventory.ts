@@ -1,3 +1,4 @@
+import { currentSceneContext } from "@takten/scene/runtime";
 import {
   ammo,
   attachments,
@@ -518,7 +519,7 @@ export function transfer(ctx: LootContext, request: Transfer) {
     if (ctx.floorAt(point) !== ctx.floorAt(world.get(actor, Transform3D))) return reject("floor");
     const floor = ctx.floorAt(point);
     for (const goods of drops) {
-      const entity = world.spawn();
+      const entity = currentSceneContext(world)?.spawn() ?? world.spawn();
       addTransform3D(world, entity, point);
       world.add(entity, Pickup, { ...goods, floor });
       dropped.push(entity);

@@ -18,7 +18,11 @@ function findNode(
 }
 
 test("two thumbs can walk, aim while moving, push through the fire ring and pull back to track silently", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     platform.setViewport({ width: 693, height: 390, devicePixelRatio: 2 });
@@ -110,7 +114,11 @@ test("two thumbs can walk, aim while moving, push through the fire ring and pull
 });
 
 test("touch UI deploys, respects mini-game capsule clearance, opens overlays without stick bleed, and controls pause actions", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   const initialShake = visualPrefs.cameraShake;
   try {
     const { app, platform } = game;

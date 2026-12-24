@@ -1,7 +1,7 @@
 import { Touchdown } from "./contact";
 import { carrier, sites } from "@project/tables";
 import { defineComponent, enumField, f64, shortString, u8, u32 } from "@takten/ecs";
-import { Action, Aim, Intent, Motion } from "./control";
+import { Action, Aim, Intent, Motion, OperatorView } from "./control";
 import { Damage, DamageRecap, Outcome, Detonation } from "./events";
 import { Inventory, Ordnance, Pickup, Shield, Weapon } from "./items";
 import { actorStorage, Life, Match, Member, RecoveryRight, Ring, Squad } from "./match";
@@ -70,6 +70,7 @@ export const royaleLayout = {
     Member,
     Life,
     Motion,
+    OperatorView,
     Intent,
     Action,
     Aim,

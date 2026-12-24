@@ -1,3 +1,4 @@
+import { currentSceneContext } from "@takten/scene/runtime";
 import type { EntityId, World } from "@takten/ecs";
 import { Damage, DamageRecap } from "./events";
 import { Life, Match, Member, Squad } from "./match";
@@ -55,7 +56,7 @@ export function createRecap(world: World, match: EntityId, roster: readonly Part
       });
       return;
     }
-    const entity = world.spawn();
+    const entity = currentSceneContext(world)?.spawn() ?? world.spawn();
     world.add(entity, DamageRecap, {
       actor,
       life,

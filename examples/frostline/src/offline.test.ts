@@ -8,6 +8,7 @@ test("offline Solo and Duos own their round without a network or a surviving fir
   const { configureOffline } = await import("./main");
   for (const mode of ["solo", "duos", "duos_no_fill"] as const) {
     const game = await createTestGame(import.meta.dir, {
+      scene: "scenes/relay.scene",
       seed: 42,
       record: false,
       configure: (options, start) =>

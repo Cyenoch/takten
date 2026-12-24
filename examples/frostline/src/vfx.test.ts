@@ -97,7 +97,11 @@ test("critical memory pressure keeps idle effects playable until leaving the sce
   ));
 
 test("a visible elimination scatters masked armor and collecting a supply draws ice at its location", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world, presentation } = app;

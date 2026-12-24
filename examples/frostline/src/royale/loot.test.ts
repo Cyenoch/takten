@@ -1,3 +1,4 @@
+import { configureField } from "../main";
 import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { Tables } from "@takten/tables";
@@ -8,6 +9,7 @@ import { Action, Motion } from "./control";
 
 async function field(seed: number) {
   const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
     scene: "scenes/valley.scene",
     seed,
     record: false,

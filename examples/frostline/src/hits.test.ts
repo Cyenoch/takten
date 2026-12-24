@@ -9,7 +9,11 @@ import { approveShotView, Targets, ShotViews } from "./hits";
 import { Round, Shot, Soldier, relayEntity } from "./state";
 
 test("placement and successful steps publish poses, a failed step and foreign timeline do not", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   const { app } = game;
   const { world } = app;
   const targets = world.getResource(Targets);
@@ -47,7 +51,11 @@ test("placement and successful steps publish poses, a failed step and foreign ti
 }, 30_000);
 
 test("moving committed cover forces a current-time shot and stops every pellet", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world } = app;
@@ -101,7 +109,11 @@ test("moving committed cover forces a current-time shot and stops every pellet",
 });
 
 test("later pellets can hit the next living target after the first pellet eliminates a nearer one", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     const { app, platform } = game;
     const { world } = app;
@@ -133,7 +145,7 @@ test("later pellets can hit the next living target after the first pellet elimin
 });
 
 test("a recorded shot replays from its moving target prefix with the live muzzle and one ammo charge", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42 });
+  const game = await createTestGame(import.meta.dir, { scene: "scenes/relay.scene", seed: 42 });
   try {
     const { app, platform } = game;
     const { world } = app;

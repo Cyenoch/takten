@@ -8,12 +8,12 @@ import { Platform, type PlatformApi } from "@takten/platform";
 import { createSocket, Headless, headlessPlatform } from "@takten/platform/headless";
 import { Deferred, Effect } from "effect";
 
-test("a cold relay retries before Welcome, while waiting and during the first baseline, then resumes and persists both outcomes", async () => {
+test("a cold Valley room retries before Welcome, while waiting and during the first baseline, then resumes and persists both outcomes", async () => {
   const project = await createTestGame(import.meta.dir, { record: false });
   await project.close();
   const { roomManifest } = await import("@project/rooms");
   const multiplayer = await import("../multiplayer");
-  const { command } = await import("../prediction");
+  const { ordersWire: command } = await import("../royale/network");
   const region = roomManifest.regions[0]!;
   const dir = await mkdtemp(join(tmpdir(), "relay-duel-"));
   const origin = "https://play.example.org";
@@ -209,7 +209,7 @@ test("a cold relay retries before Welcome, while waiting and during the first ba
         });
         expect(first.admissions.at(-1)).toBe("resume");
         expect(a.view.checkpoint()!.actorId).toBe(checkpoint.actorId);
-        expect(a.view.state()!.stock).toEqual(checkpoint.state.stock);
+        expect(a.view.state()!.quantities).toEqual(checkpoint.state.quantities);
         expect(a.view.firstTick).toBeDefined();
         expect(a.view.checkpoint()!.controlGen).toBeGreaterThan(previous);
         expect(a.session.player).toBe(seat);

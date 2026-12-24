@@ -14,6 +14,14 @@ import { graphics3D } from "@takten/graphics3d";
 import { inputPlugin } from "@takten/input";
 import { detHypot } from "@takten/math";
 import { Physics3D } from "@takten/physics3d";
+import { network as valleyNetwork, type ValleyClient } from "./royale/network";
+import { prepareValley } from "./royale/prepare";
+import { valleyPeer } from "./royale/peer";
+import { valleyPresentation } from "./royale/display";
+import { valleyField } from "./royale/field";
+import { orders } from "./royale/orders";
+import { playable } from "./royale/play";
+import { localPlayer } from "./royale/player";
 import { relaySimulation, spatialSimulation } from "./simulation";
 import { Platform } from "@takten/platform";
 import { headlessRender, targetTexture } from "@takten/render";
@@ -23,10 +31,11 @@ import { spritePlugin } from "@takten/sprite";
 import { textPlugin } from "@takten/text";
 import { Transform3D, transformPlugin } from "@takten/transform";
 import { uiPlugin } from "@takten/ui";
-import { Effect, Schema } from "effect";
+import { Effect } from "effect";
 import { Detonated, entrants, relay, relayEntity } from "./state";
 import { icons } from "./equipment";
 import { theme } from "./theme";
+import { matchInput } from "./royale/movementBindings";
 import { controls } from "./input";
 import { ShotViews } from "./hits";
 import { layers } from "./layers";
@@ -41,24 +50,25 @@ import { world as predicted } from "./online";
 import type { WorldJoinOptions } from "@takten/net";
 
 import type { Entry } from "./royale/roster";
-export { client, world as predictedWorld } from "./online";
+export { client } from "./royale/network";
+export { network as predictedWorld } from "./royale/network";
 export const multiplayer = Effect.fn("Frostline.multiplayer")(function* () {
   const platform = yield* Platform;
   yield* platform.loadSubpackage("multiplayer");
   return subpackages.multiplayer;
 });
-export const inputs = [controls.resource, ShotViews];
+export const inputs = [controls.resource, ShotViews, orders.resource];
 export const startupSubpackages = ["valley", "models", "audio"];
-
-const decodeValley = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(Schema.Struct({ data: Schema.String, digest: Schema.String })),
-);
 
 export const configure = Effect.fn("Frostline.configure")(function* (
   options: AppOptions,
   start: GameStart,
-  room?: { options: WorldJoinOptions | "paired" | "online"; ready?: (view: RelayClient) => void },
-  mode?: Entry,
+  room?: {
+    options: WorldJoinOptions | "paired" | "online";
+    ready?: (view: RelayClient) => void;
+    onValley?: (view: ValleyClient) => void;
+  },
+  mode?: Entry | "field",
 ) {
   const platform = yield* Platform;
   const headless = platform.name === "headless";
@@ -84,23 +94,27 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         Math.max(1, height) / 450,
       ),
   });
-  const valley = start.scene === "scenes/valley.scene";
+  const valley = start.scene !== relay;
   const base = createApp({
     maxEntities: valley ? 4096 : 1280,
     presentationEntities: 4096,
     deterministic: true,
     rollback: true,
     ...options,
-    ...(room && { deterministic: false, rollback: false, stepRate: predicted.profile.stepRate }),
+    ...(room && {
+      deterministic: false,
+      rollback: false,
+      stepRate: (valley ? valleyNetwork : predicted).profile.stepRate,
+    }),
   })
     .use(scenesPlugin)
     .use(transformPlugin)
     .use(assetsPlugin)
     .use(spritePlugin)
     .use(cameraPlugin);
-  if (valley) yield* platform.loadSubpackage("valley");
+
   const simulation = valley
-    ? spatialSimulation(base, yield* decodeValley(yield* platform.fetchText("valley.nav.txt")), {
+    ? spatialSimulation(base, start.navigation3D!.valley!, {
         capacity: entrants,
         frontier: 4096,
         suffix: 4096,
@@ -122,8 +136,13 @@ export const configure = Effect.fn("Frostline.configure")(function* (
       }),
     )
     .use(
-      valley ? subpackages.valley.valleyField : battle(room ? "client" : "menu", undefined, mode),
+      valley
+        ? room
+          ? valleyNetwork.plugin
+          : valleyField
+        : battle(room ? "client" : "menu", undefined, mode === "field" ? undefined : mode),
     )
+    .use(orders.plugin)
     .use(graphics3D({ storage: "presentation" }))
     .presentationComponent(Cover3D, OperatorAim)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))
@@ -143,10 +162,15 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     .use(headless ? headlessRender({ platform, layers }) : pixiRender({ layers }))
     .use(textPlugin(headless ? {} : { platform }))
     .use(ui)
-    .use(inputPlugin(controls, ui.input));
+    .use(inputPlugin(controls, valley ? matchInput(ui.input, platform.input) : ui.input));
+  if (valley && !room && mode !== "field")
+    builder.use(playable(mode)).use(localPlayer).use(valleyPresentation(platform));
   if (!headless) builder.use(pixiText()).use(pixiUi());
+  if (valley && !headless) builder.use(prepareValley(platform));
+  if (room && valley) return builder.use(valleyPeer(platform, room.options, room.onValley));
   if (room)
     return builder.use(predicted.plugin).use(roomClient(platform, room.options, room.ready));
+  if (valley) return builder;
   let scene: ReturnType<typeof subpackages.models.stage> | undefined;
   let concussion: MixerSnapshot | undefined;
   let concussionLeft = 0;
@@ -232,10 +256,15 @@ export const configure = Effect.fn("Frostline.configure")(function* (
 });
 
 /** Use with the authenticated transport returned by the room admission flow. */
-export function configureRoom(options: WorldJoinOptions, ready?: (view: RelayClient) => void) {
+export function configureRoom(options: WorldJoinOptions, onValley?: (view: ValleyClient) => void) {
+  return (app: AppOptions, start: GameStart) => configure(app, start, { options, onValley });
+}
+export function configureRelayRoom(options: WorldJoinOptions, ready?: (view: RelayClient) => void) {
   return (app: AppOptions, start: GameStart) => configure(app, start, { options, ready });
 }
 
 export function configureOffline(mode: Entry) {
   return (app: AppOptions, start: GameStart) => configure(app, start, undefined, mode);
 }
+export const configureField = (options: AppOptions, start: GameStart) =>
+  configure(options, start, undefined, "field");

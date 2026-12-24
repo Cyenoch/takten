@@ -1,3 +1,4 @@
+import { JoinResponse } from "@takten/api-client/rooms";
 import { Schema } from "effect";
 import { modes } from "./match";
 
@@ -30,12 +31,7 @@ export const Guest = Schema.Struct({
   token: Schema.NonEmptyString,
   playerId: Schema.NonEmptyString,
 });
-export const Admission = Schema.Struct({
-  ticket: Schema.NonEmptyString,
-  wsUrl: Schema.NonEmptyString,
-  roomId: Schema.NonEmptyString,
-  seconds: Schema.Int,
-});
+export const Admission = JoinResponse;
 export const Revision = Schema.Struct({
   build: Schema.String,
   region: Schema.String,

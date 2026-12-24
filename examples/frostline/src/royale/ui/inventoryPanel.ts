@@ -108,7 +108,7 @@ interface LootRowModel {
  */
 export function royaleInventoryPanel(options: RoyaleInventoryPanelOptions): UiChild {
   const { world, tables, actor, prompts, panels, commands, nearbyRange = 2 } = options;
-  const { label, touch, pad, reduced } = prompts;
+  const { label, touch, pad } = prompts;
   const ui = useUi();
 
   const open = () => panels.panel() === "inventory" || panels.panel() === "container";
@@ -331,7 +331,7 @@ export function royaleInventoryPanel(options: RoyaleInventoryPanelOptions): UiCh
 
     const shortcuts: FocusShortcuts = {
       closeBag: {
-        keys: ["Tab"],
+        keys: ["Tab", "KeyB"],
         gamepadButtons: [13],
         navigation: true,
         onPress: () => panels.close(),
@@ -394,7 +394,7 @@ export function royaleInventoryPanel(options: RoyaleInventoryPanelOptions): UiCh
     const bounds = () => safeBounds(ui.viewport(), 12);
     const compact = () => ui.viewport().height < 560 || ui.viewport().width < 920;
     const cellSize = () => (touch() ? 60 : compact() ? 52 : 60);
-    const fade = reduced() ? false : { opacity: 0, transition: "fast" as const };
+    const fade = { opacity: 0, transition: "fast" as const };
 
     function renderWeaponCard(gunIndex: 0 | 1): UiNode {
       const slotName = gunIndex === 0 ? "primary" : "secondary";

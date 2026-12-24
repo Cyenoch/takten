@@ -2,7 +2,7 @@
   "name": "frostline",
   "server": {
     "entry": "src/server/main.ts",
-    "prediction": "src/online.ts",
+    "prediction": "src/royale/network.ts",
     "regions": [
       {
         "region": "cn",
@@ -19,12 +19,12 @@
       "fit": "contain"
     }
   },
-  "startScene": "scenes/relay.scene",
+  "startScene": "scenes/valley.scene",
   "tables": "src/tables.ts",
   "subpackages": {
     "valley": {
       "assets": ["*.jpg", "*.png", "valley.nav.txt"],
-      "scenes": ["scenes/valley.scene"]
+      "scenes": ["scenes/relay.scene"]
     },
     "models": ["*.voxel", "*.clip.json", "*.machine.json", "*.vfx.json", "fx/**"],
     "audio": ["*.wav"]
@@ -54,8 +54,7 @@
       "config": {
         "entries": {
           "models": "src/stage.ts",
-          "multiplayer": "src/multiplayer.ts",
-          "valley": "src/royale/field.ts"
+          "multiplayer": "src/multiplayer.ts"
         },
         "wasm": {
           "wechat": {

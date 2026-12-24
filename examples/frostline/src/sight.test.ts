@@ -7,7 +7,11 @@ import { muzzleHeight, spotted } from "./sight";
 import { Shot, Soldier, relayEntity } from "./state";
 
 test("standing close to the low barricade reveals more ground but does not clear the muzzle", async () => {
-  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    scene: "scenes/relay.scene",
+    seed: 42,
+    record: false,
+  });
   try {
     game.platform.input.emit({ type: "keydown", code: "Enter" });
     game.frame(3);
@@ -30,7 +34,11 @@ test("standing close to the low barricade reveals more ground but does not clear
 
 test("weapon shots pass through an eliminated soldier in front of a live target and replay identically", async () => {
   async function runShot() {
-    const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+    const game = await createTestGame(import.meta.dir, {
+      scene: "scenes/relay.scene",
+      seed: 42,
+      record: false,
+    });
     try {
       const { app, platform } = game;
       const { world } = app;

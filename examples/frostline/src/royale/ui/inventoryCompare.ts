@@ -16,6 +16,7 @@ import type { Gun, Mount } from "../attachments";
 import { fittedStats } from "../handling";
 import { stackLimit, type Kit } from "../inventory";
 import { gridSlots, Inventory, Pickup, Shield, Weapon } from "../items";
+import { Source } from "../layout";
 import { RecoveryRight } from "../match";
 import { crimson, ice, lime, textMuted, type Prompts } from "./shared";
 
@@ -325,10 +326,13 @@ export function collectNearbyPickups(world: World, actor: EntityId, range = 2): 
   if (!actor || !world.isAlive(actor) || !world.has(actor, Transform3D)) return [];
   const origin = world.get(actor, Transform3D);
   const found: NearbyLootEntry[] = [];
-  const query = world.query(Pickup, Transform3D);
-  query.each((entity, pickup, pos) => {
+  const query = world.query(Pickup);
+  query.each((entity, pickup) => {
     if (pickup.item === "none" || pickup.quantity <= 0) return;
-    if (pickup.source && pickup.source !== entity) return;
+    const anchor = pickup.source || entity;
+    if (!world.has(anchor, Transform3D)) return;
+    if (world.has(anchor, Source) && world.getField(anchor, Source, "state") !== "open") return;
+    const pos = world.get(anchor, Transform3D);
     const dx = pos.x - origin.x;
     const dy = pos.y - origin.y;
     const dz = pos.z - origin.z;

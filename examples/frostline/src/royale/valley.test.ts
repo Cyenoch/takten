@@ -1,3 +1,4 @@
+import { configureField } from "../main";
 import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { NavAgent3D, Navigation3D } from "@takten/navigation/spatial";
@@ -17,7 +18,12 @@ import { Read, type EntityId, type World } from "@takten/ecs";
 
 const scene = "scenes/valley.scene";
 test("both charts, valley bake and committed snow agree from rim to rim", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     game.frame();
     const { app } = game;
@@ -94,7 +100,11 @@ function capsule(world: World, at: Vec3) {
 }
 
 test("every compound has two open doors, window and sill, solid floors and two walkable flights", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    record: false,
+  });
   try {
     const { app } = game;
     const { world } = app;
@@ -105,7 +115,38 @@ test("every compound has two open doors, window and sill, solid floors and two w
     const id = capsule(world, { x: 0, y: 2, z: -32 });
     game.step(2);
     const motor = physics.staticMotor(id);
-    for (const { id: name, x, y, z } of map.districts) {
+    const { occupancy, observer } = await import("./compound");
+    const { viewFocus } = await import("./display");
+    const { accessible } = await import("./inventory");
+    const { lootContext } = await import("./loot");
+    const ctx = lootContext(app, map);
+    const { mate } = await partners(game, id);
+    const match = world.query(Match).first();
+    const loot = world.spawn();
+    addTransform3D(world, loot, {});
+    for (const [index, { id: name, x, y, z }] of map.districts.entries()) {
+      world.set(id, Transform3D, { x, y: y + 0.836, z: z + 13 });
+      expect(viewFocus(app, map, id, 24)).toBeUndefined();
+      world.set(id, Transform3D, { x, y: y + 0.836, z });
+      world.set(mate, Transform3D, { x, y: y + 7.236, z });
+      const indoor = viewFocus(app, map, id, 24);
+      expect(indoor).toMatchObject({ at: { world: "game", entity: id }, groups: 3 << (index * 2) });
+      expect(viewFocus(app, map, mate, 24)).toBeUndefined();
+      world.set(mate, Transform3D, { x, y: y + 4.036, z });
+      world.set(loot, Transform3D, { x, y: y + 3.2, z });
+      expect(accessible(ctx, id, loot, 1)).toBe(false);
+      expect(accessible(ctx, mate, loot, 1)).toBe(true);
+      expect(
+        physics.occluded(world.get(id, Transform3D), { x: 0, y: 1, z: 0 }, 3.2, { layers: 1 }),
+      ).toBe(true);
+      world.setField(id, Life, "phase", "eliminated");
+      expect(viewFocus(app, map, observer(world, match, id), 24)).toMatchObject({
+        at: { entity: mate },
+        groups: 2 << (index * 2),
+      });
+      world.setField(id, Life, "phase", "alive");
+      world.set(id, Transform3D, { x, y: y + 0.836, z: z - 13 });
+      expect(viewFocus(app, map, id, 24)).toBeUndefined();
       const line = (dx: number, dy: number, dz: number, sign: number) =>
         physics.occluded({ x: x + dx, y: y + dy, z: z + dz }, { x: 0, y: 0, z: sign }, 5, {
           layers: 1,
@@ -133,6 +174,12 @@ test("every compound has two open doors, window and sill, solid floors and two w
             name + " " + h + " " + direction,
           ).toBeGreaterThan(8.8);
           expect(state.center.y).toBeCloseTo(y + h + 0.836 + (direction < 0 ? 3.2 : 0), 1);
+          const floor = h / 3.2 + Number(direction < 0);
+          expect(occupancy(map, { ...state.center, y: state.center.y - 0.82 })).toEqual({
+            index,
+            floor,
+            groups: [3, 2, 0][floor]! << (index * 2),
+          });
         }
       }
       for (const height of [0, 3.2, 6.4]) {
@@ -148,7 +195,11 @@ test("every compound has two open doors, window and sill, solid floors and two w
   }
 }, 30000);
 test("a long committed motor route refills and reaches an occupied upstairs room", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    record: false,
+  });
   try {
     const { app } = game;
     const { world } = app;
@@ -225,7 +276,12 @@ async function partners(game: Awaited<ReturnType<typeof createTestGame>>, actor:
   };
 }
 test("the same snapshot in a fresh valley makes identical route and rescue decisions", async () => {
-  const warm = await createTestGame(import.meta.dir, { scene, seed: 79, record: false });
+  const warm = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 79,
+    record: false,
+  });
   try {
     const { world } = warm.app;
     const actor = capsule(world, { x: -183, y: 9, z: -80 });
@@ -235,7 +291,12 @@ test("the same snapshot in a fresh valley makes identical route and rescue decis
     crew.down();
     warm.step(5);
     const checkpoint = world.snapshot();
-    const cold = await createTestGame(import.meta.dir, { scene, seed: 79, record: false });
+    const cold = await createTestGame(import.meta.dir, {
+      configure: configureField,
+      scene,
+      seed: 79,
+      record: false,
+    });
     try {
       cold.app.world.restore(checkpoint);
       for (let i = 0; i < 5; i++) {
@@ -254,7 +315,12 @@ test("the same snapshot in a fresh valley makes identical route and rescue decis
 }, 30000);
 
 test("a bot secures a loaded weapon, hears an unseen shot, avoids fire and rotates to safety", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world } = game.app;
     const { Inventory, Weapon, Ordnance } = await import("./items");
@@ -300,7 +366,12 @@ test("a bot secures a loaded weapon, hears an unseen shot, avoids fire and rotat
   }
 }, 30000);
 test("the carrier distributes 16 squads with reachable paired approaches and replayable launches", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 61, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 61,
+    record: false,
+  });
   try {
     const { world } = game.app;
     const { boardCarrier, carrierMap, carrierStep } = await import("./carrier");
@@ -381,7 +452,12 @@ test("the carrier distributes 16 squads with reachable paired approaches and rep
 }, 30000);
 
 test("bots mount a compatible upgrade and only fire with physical sight", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world } = game.app;
     const { Inventory, Weapon, Pickup } = await import("./items");
@@ -425,7 +501,12 @@ test("bots mount a compatible upgrade and only fire with physical sight", async 
   }
 }, 30000);
 test("bots walk to and open all ten district bins through navigation", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world } = game.app;
     const { Source } = await import("./layout");
@@ -517,7 +598,12 @@ async function patrol(game: Awaited<ReturnType<typeof createTestGame>>) {
   };
 }
 test("a nearer squadmate cannot mask a visible enemy or hide a gunshot behind cover", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world, actor, screen, opponent, start, Senses3D } = await patrol(game);
     screen();
@@ -549,7 +635,12 @@ test("a nearer squadmate cannot mask a visible enemy or hide a gunshot behind co
   }
 }, 30000);
 test("a long optic finds distant opponents even after drawing a shotgun", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world, actor, gun, Inventory, Weapon, opponent, enlist, Senses3D } = await patrol(game);
     world.set(gun, Weapon, { gun: "breacher", loaded: 5 });
@@ -576,7 +667,12 @@ test("a long optic finds distant opponents even after drawing a shotgun", async 
   }
 }, 30000);
 test("aim at a higher opponent is a unit direction", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world, actor, opponent, start } = await patrol(game);
     opponent(111, 3.2);
@@ -590,7 +686,12 @@ test("aim at a higher opponent is a unit direction", async () => {
   }
 }, 30000);
 test("a full pack prioritizes new slots, while partial stacks still accept ammunition", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world, actor, Inventory, enlist } = await patrol(game);
     const { Pickup } = await import("./items");
@@ -631,7 +732,12 @@ test("a full pack prioritizes new slots, while partial stacks still accept ammun
   }
 }, 30000);
 test("a bot waits for the first committed physics frame before taking floor loot", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world } = game.app;
     const actor = capsule(world, { x: 0, y: 2, z: -26 });
@@ -647,7 +753,12 @@ test("a bot waits for the first committed physics frame before taking floor loot
   }
 }, 30000);
 test("a vacant or reassigned roster slot cannot become a rescue target", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 42, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 42,
+    record: false,
+  });
   try {
     const { world, actor, mate, match, start } = await patrol(game);
     world.remove(mate, Member);
@@ -661,7 +772,12 @@ test("a vacant or reassigned roster slot cannot become a rescue target", async (
   }
 }, 30000);
 test("midair takeovers preserve other plans and choose local landings for the remaining descent", async () => {
-  const game = await createTestGame(import.meta.dir, { scene, seed: 61, record: false });
+  const game = await createTestGame(import.meta.dir, {
+    configure: configureField,
+    scene,
+    seed: 61,
+    record: false,
+  });
   try {
     const { world } = game.app;
     const { Bot, Deployment } = await import("./layout");

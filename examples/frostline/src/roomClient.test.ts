@@ -19,7 +19,7 @@ for (const rtt of [20, 50, 100, 120])
       " ms RTT",
     async () => {
       const { relayRooms } = await import("./server/rooms");
-      const { configureRoom } = await import("./main");
+      const { configureRelayRoom } = await import("./main");
       const { createInMemoryRoomTransport } = await import("@takten/server/testing");
       const { MemoryNetwork } = await import("@takten/net");
       const network = new MemoryNetwork({ lossy: false, latency: rtt / 2 });
@@ -41,12 +41,17 @@ for (const rtt of [20, 50, 100, 120])
               const admitted = manager.acceptWsUpgrade(roomId, ticket.token);
               if (!admitted.ok) throw admitted.error;
               const { client } = transport.prepareClient(admitted.auth);
-              const configure = configureRoom(
+              const configure = configureRelayRoom(
                 { roomId, transport: client, clock: { now: () => network.now } },
                 (view) => views.push(view),
               );
               const game = yield* Effect.promise(() =>
-                createTestGame(import.meta.dir, { record: false, seed: 42, configure }),
+                createTestGame(import.meta.dir, {
+                  scene: "scenes/relay.scene",
+                  record: false,
+                  seed: 42,
+                  configure,
+                }),
               );
               games.push(game);
             }
@@ -222,6 +227,7 @@ test("a disconnected queued client sees the cancellation and can ready and queue
       const httpSend = webHandlerToHttpSend(server.webHandler);
       yield* Effect.promise(async () => {
         const game = await createTestGame(import.meta.dir, {
+          scene: "scenes/relay.scene",
           record: false,
           configure: (options, start) =>
             Effect.gen(function* () {

@@ -1,3 +1,4 @@
+import { currentSceneContext } from "@takten/scene/runtime";
 import { evo, healing, helmets, knockdown, ordnance, type WeaponsRow } from "@project/tables";
 import type { EntityId } from "@takten/ecs";
 import type { TablesApi } from "@takten/tables";
@@ -18,8 +19,8 @@ import { Damage } from "./events";
 export function spawnProtection({ world, tables }: KitContext, actor: EntityId) {
   const kit = world.get(actor, Inventory);
   if (kit.evo || kit.knockdown) throw Error("Actor " + actor + " already owns protection");
-  const armor = world.spawn();
-  const guard = world.spawn();
+  const armor = currentSceneContext(world)?.spawn() ?? world.spawn();
+  const guard = currentSceneContext(world)?.spawn() ?? world.spawn();
   world.add(armor, Shield, { item: "evo-1", charge: tables.get(evo, "evo-1").hp });
   world.add(guard, Shield, {
     item: "knockdown-1",
@@ -128,21 +129,27 @@ function applyLoss(
     world.getField(source.owner, Life, "life") !== source.life
   )
     return result;
-  const armor = world.getField(source.owner, Inventory, "evo");
-  if (!armor) return result;
+  result.levels = advanceEvo({ world, tables }, source.owner, result.health + result.shield);
+  return result;
+}
+
+export function advanceEvo({ world, tables }: KitContext, owner: EntityId, points: number) {
+  const levels: (typeof evo.ids)[number][] = [];
+  const armor = world.getField(owner, Inventory, "evo");
+  if (!armor) return levels;
   const state = world.get(armor, Shield);
   const tier = tables.tryGet(evo, state.item);
   if (!tier) throw Error("Invalid Evo shield " + armor);
-  state.progress += result.health + result.shield;
+  state.progress += points;
   for (const row of tables
     .all(evo)
     .filter((row) => row.level > tier.level && row.threshold <= state.progress)
     .sort((a, b) => a.level - b.level)) {
-    result.levels.push(row.id);
+    levels.push(row.id);
     state.item = row.id;
   }
   world.set(armor, Shield, state);
-  return result;
+  return levels;
 }
 
 function recovery({ world, tables }: KitContext, actor: EntityId, kit: Kit, slot: number) {
