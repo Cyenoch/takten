@@ -18,7 +18,7 @@ import type { LoopMode } from "./time";
 
 // What games load. `@takten/animation/documents` makes it from the files the tools edit.
 
-export const ANIMATION_DATA_VERSION = 1;
+export const ANIMATION_DATA_VERSION = 2;
 
 /** How values of several clips are mixed. */
 export type Blend = "number" | "angle" | "color" | "discrete";
@@ -62,6 +62,8 @@ declare const PARAMETERS: unique symbol;
 export type MachineData<P extends ParameterDocs = ParameterDocs> = MachineDoc<P> & {
   readonly version: typeof ANIMATION_DATA_VERSION;
   readonly kind: "machine";
+  readonly takes?: Readonly<Record<string, ModelBindingData>>;
+  readonly references?: Readonly<Record<string, ModelBindingData>>;
   readonly [PARAMETERS]?: P;
 };
 

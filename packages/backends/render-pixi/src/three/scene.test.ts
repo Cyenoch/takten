@@ -140,7 +140,7 @@ test("a blade samples both animated sockets on the same actor and cancels at own
   const { app, world, spatial } = setup();
   const rest = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] };
   const clip = app.get(Animations).defineClip("swing", {
-    version: 1,
+    version: 2,
     kind: "clip",
     model: {
       source: "blade.glb",

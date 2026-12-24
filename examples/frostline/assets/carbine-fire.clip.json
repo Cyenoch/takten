@@ -3,5 +3,12 @@
     "source": "ranger.voxel",
     "clip": "CarbineFire"
   },
-  "loop": "none"
+  "loop": "none",
+  "markers": {
+    "release": {
+      "keys": {
+        "0": "fire"
+      }
+    }
+  }
 }

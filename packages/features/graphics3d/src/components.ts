@@ -28,6 +28,8 @@ export const Billboard3D = defineComponent("Billboard3D", {
 export const Model3D = defineComponent("Model3D", {
   /** Visual handle from `assets.asset("model3d", path)`. */
   source: u32(0),
+  /** Optional replacement geometry with the same ordered rest skeleton as the controller source. */
+  skin: u32(0),
   /** Scene selector. An empty string selects the model's default scene. */
   scene: shortString(MODEL_SELECTOR_BYTES),
   ...drawable,

@@ -2,7 +2,6 @@ import type { EntityId, World } from "@takten/ecs";
 import type { Affine3D, Pose3D } from "@takten/math";
 import type { App } from "@takten/core";
 import { easeId, type EaseName } from "@takten/tween";
-
 import type { AnimationMarker, MachineCursor } from "./animator";
 import {
   AnimationOneShot,
@@ -22,8 +21,12 @@ import type { ModelSceneData } from "./modelData";
 import { oneShotCount, startOneShot } from "./oneShots";
 import { PartFinder } from "./parts";
 import { TICKS_PER_STEP, clipTimeAt, toFadeSteps, toTicks } from "./time";
+import type { AnimationLayerApi } from "./parallel";
 
 export { AnimatorContract };
+export function animationLayers(target: AnimationTarget): AnimationLayerApi {
+  return animatorOf(target).parallel;
+}
 
 export interface PresentationAnimationTarget {
   readonly world: World;
@@ -278,6 +281,7 @@ export function playOneShot(
     );
   }
   const source = libraryOf(app).clipOf(clip);
+  if (source.model?.rootMotion) animatorOf(app).models.checkClip(e, source);
   const shot = {
     clip,
     additive: additive ? 1 : 0,
@@ -425,6 +429,16 @@ export function machineParameters<P extends MachineParamsSchema>(
         return;
       }
       const num = Number(value);
+      if (currentMachine().layers?.some((layer) => layer.weight === name)) {
+        if (typeof value !== "number" || !(value >= 0 && value <= 1))
+          throw new Error(
+            "[animation] actor " + e + " layer weight " + name + " must be in [0, 1]",
+          );
+        if (!("animator" in app) && !app.isStepping)
+          throw new Error(
+            "[animation] actor " + e + " layer weight " + name + " requires a fixed step",
+          );
+      }
       if (!Number.isFinite(num)) {
         throw new Error(
           `[animation] parameter "${name}" of entity ${e} cannot be ${String(value)}`,

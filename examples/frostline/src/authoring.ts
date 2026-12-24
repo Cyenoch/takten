@@ -4,7 +4,7 @@ import {
   animationCommands,
   animationKinds,
 } from "@takten/animation/authoring";
-import { Cover3D } from "./models";
+import { Cover3D, OperatorAim } from "./models";
 import { mix } from "./mix";
 import { authoring as audio } from "@takten/audio/authoring";
 import { authoring as camera } from "@takten/camera/authoring";
@@ -37,6 +37,7 @@ export const registry = new ComponentRegistry({
   ai,
   defineAuthoring({
     components: [
+      [OperatorAim, { domain: "presentation" }],
       [Cover3D, { domain: "presentation" }],
       [Round, {}],
       [Soldier, { fields: { slot: { min: 0, max: entrants - 1 } } }],

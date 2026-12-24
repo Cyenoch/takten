@@ -42,7 +42,16 @@ function response(hash: string, node: number) {
   return Response.json({
     descriptor: JSON.stringify({ hash, node }),
     parts: { [part(hash)]: hash },
-    clips: { [clip]: { version: 1, kind: "clip", model: binding } },
+    machines: {
+      "wave.machine.json": {
+        version: 2,
+        kind: "machine",
+        start: "wave",
+        states: { wave: { clip: { library: model, take: "Wave", loop: "loop" } } },
+        takes: { [JSON.stringify([model, null, "Wave"])]: binding },
+      },
+    },
+    clips: { [clip]: { version: 2, kind: "clip", model: binding } },
   });
 }
 
@@ -86,6 +95,12 @@ test("the editor replaces model bytes and game tracks together at a frame bounda
         );
         const handle = registry.byPath("model3d", model);
         yield* registry.whenLoaded();
+        const machine = animations.machine("wave.machine.json");
+        const boundNode = () => {
+          const motion = animations.machineOf(machine).states[0]!.motion;
+          return motion.kind === "clip" ? motion.take?.model?.take.channels[0]!.node : undefined;
+        };
+        expect(boundNode()).toBe(1);
         const initial = animations.revision;
         expect(loader.get(handle)?.hash).toBe("a");
         const update = (hash: string) => {
@@ -103,6 +118,7 @@ test("the editor replaces model bytes and game tracks together at a frame bounda
         expect(errors).toHaveLength(0);
         expect(animations.revision).toBe(initial + 1);
         expect(loader.get(handle)).toEqual({ hash: "b", node: 0 });
+        expect(boundNode()).toBe(0);
         expect(models.url(part("a"))).toBeUndefined();
         yield* update("c");
         registry.advance(0);

@@ -21,7 +21,7 @@ function describeValue(raw: unknown): string {
 export class DocReader {
   private readonly issues: DocumentIssue[] = [];
 
-  constructor(private readonly file: string) {}
+  constructor(readonly file: string) {}
 
   fail(path: Path, message: string): void {
     this.issues.push({ file: this.file, path: jsonPointer(path), message });

@@ -222,7 +222,7 @@ function updateActor(
   }
   if (surface && !found) {
     throw new Error(
-      `[render-pixi] entity ${entity} Surface3D.slot "${slot}" missing in model ${data.source} scene "${data.scene}"`,
+      `[render-pixi] entity ${entity} Surface3D.slot "${slot}" missing in model ${data.skin || data.source} scene "${data.scene}"`,
     );
   }
   return targets;
@@ -639,7 +639,8 @@ export class SpatialScene {
     if (
       world.isAlive(entity) &&
       world.has(entity, Model3D) &&
-      world.getField(entity, Model3D, "source") === sampling.source &&
+      (world.getField(entity, Model3D, "skin") || world.getField(entity, Model3D, "source")) ===
+        sampling.source &&
       world.getField(entity, Model3D, "scene") === sampling.scene &&
       modelDescriptor(this.assets, sampling.source) === sampling.descriptor &&
       sampling.epoch === this.app.timelineEpoch &&
@@ -658,7 +659,9 @@ export class SpatialScene {
     if (!state || !world.isActive(entity) || !world.has(entity, Model3D))
       throw new Error(`${label}: expected a live model in this app`);
     if (!(alpha >= 0 && alpha <= 1)) throw new Error(`${label}: expected alpha in [0, 1]`);
-    const { source, scene } = world.get(entity, Model3D);
+    const model = world.get(entity, Model3D);
+    const { scene } = model;
+    const source = model.skin || model.source;
     const binding =
       `${label} source ${source} scene "${scene}"` + (slot === undefined ? "" : ` slot "${slot}"`);
     const transform =
@@ -805,7 +808,7 @@ export class SpatialScene {
       const transform = sampleDrawable3D(world, entity, alpha);
       if (!transform) return;
       const previous = actors.get(entity);
-      const actor = this.acquireActor(previous, data.source, data.scene);
+      const actor = this.acquireActor(previous, data.skin || data.source, data.scene);
       if (!actor) {
         this.missingModel = true;
         return;

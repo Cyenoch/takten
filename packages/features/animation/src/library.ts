@@ -18,6 +18,7 @@ import {
 import type { AnimationEventDef } from "./clipDoc";
 import type { ParameterDocs } from "./condition";
 import {
+  ANIMATION_DATA_VERSION,
   checkData,
   type AnimationData,
   type Blend,
@@ -35,6 +36,8 @@ import {
   type MachineParamsSchema,
 } from "./machineDef";
 import type { ModelBindingData } from "./modelData";
+import { takeKey, type ClipRef3D } from "./layerSource";
+import { planLayers } from "./layerPlan";
 import { machineModel, shareModelTables } from "./modelLibrary";
 import { rootOf } from "./modelPose";
 import { partId } from "./parts";
@@ -53,6 +56,9 @@ export type MachineHandle<P extends MachineParamsSchema = ParameterDocs> = numbe
 
 /** Parameters of the project's state machines by path. The build fills it, see `machineTypes`. */
 export interface MachineParameterMap {}
+
+/** Ordered layer names and their machine paths, supplied by the project declarations. */
+export interface MachineLayerMap {}
 
 type ParametersOf<N extends string> = N extends keyof MachineParameterMap
   ? Extract<MachineParameterMap[N], ParameterDocs>
@@ -97,9 +103,13 @@ export interface AnimationsApi {
   proposedModels(
     clips: ReadonlyMap<string, ClipData>,
     inspect: (world: World, entity: EntityId, model: ModelBindingData) => void,
+    linked?: ReadonlyMap<string, MachineData>,
   ): void;
   /** Validate linked clips and machines together, then publish them under one revision. */
-  replaceClips(clips: ReadonlyMap<string, ClipData>): void;
+  replaceClips(
+    clips: ReadonlyMap<string, ClipData>,
+    linked?: ReadonlyMap<string, MachineData>,
+  ): void;
   /**
    * The same for a machine. Its clips must have loaded if it is in use. States, parameters and the goal of `travel`
    * go on under their names. An entity whose state is gone starts over, with its parameters as they are.
@@ -137,6 +147,8 @@ export interface AnimationLibraryOptions {
   readonly buses?: Buses<string>;
   /** The lists the project gave its registry, e.g. `{ layer: layerNames }`, for clips that animate named fields. */
   readonly names?: Readonly<Record<string, NameList>>;
+  /** Resolved takes for TS-defined machines, from the same delivered model generation. */
+  readonly modelTake?: (ref: Exclude<ClipRef3D, string>) => ModelBindingData | undefined;
   /** TS-as-Data state machines (`defineMachine` / `extendMachine`) to register synchronously at startup. */
   readonly machines?: readonly AnyDefinedMachine[] | Readonly<Record<string, AnyDefinedMachine>>;
 }
@@ -304,9 +316,59 @@ export function createAnimations(
   let hasModelClips = false;
   const share = shareModelTables();
   const loadedMachines = new Map<string, Machine>();
-  function checkMachine(machine: Machine) {
-    machineModel(machine, (handle) => clips.peek(handle));
-    return machine;
+  function linkHandles(machine: Machine): Machine {
+    return machine.layers?.length
+      ? {
+          ...machine,
+          ...(options.modelTake && { modelTake: options.modelTake }),
+          handles: machine.layers.map((layer, i) => {
+            if (layer.machine === machine.name)
+              throw new Error(machine.name + "/layers/" + i + "/machine: recursive layer");
+            return machines.handle(layer.machine);
+          }),
+        }
+      : machine;
+  }
+  function checkMachine(machine: Machine): Machine {
+    const next = linkHandles(machine);
+    const peek = (handle: number) => clips.peek(handle);
+    const proposed = (handle: number) =>
+      assets.nameOf(handle) === next.name ? next : machines.peek(handle);
+    machineModel(next, peek);
+    planLayers(next, proposed, peek, false);
+    for (const current of loadedMachines.values())
+      if (
+        current.name !== next.name &&
+        current.layers?.some((layer) => layer.machine === next.name)
+      )
+        planLayers(current, proposed, peek, false);
+    return next;
+  }
+  function resolveTake(name: string, data?: MachineData) {
+    return (ref: Exclude<ClipRef3D, string>) => {
+      const model = data?.takes?.[takeKey(ref)] ?? options.modelTake?.(ref);
+      if (
+        !model ||
+        model.source !== ref.library ||
+        (ref.binding && ref.binding !== model.scene.name) ||
+        (model.take.name !== ref.take && model.take.id !== ref.take)
+      )
+        throw new Error(name + ": unresolved take " + takeKey(ref));
+      const clip = share(
+        loadClip(
+          name + "#" + ref.take,
+          {
+            version: ANIMATION_DATA_VERSION,
+            kind: "clip",
+            model,
+            loop: ref.loop === "loop" ? "loop" : "none",
+          },
+          context,
+        ),
+      );
+      hasModelClips = true;
+      return clip;
+    };
   }
   const clips = new Shelf<Clip>(
     "animation",
@@ -314,14 +376,14 @@ export function createAnimations(
     assets,
     (data, name) => {
       const clip = share(loadClip(name, data as ClipData, context));
-      if (!clip.model) return clip;
-      if (clip.model.rootMotion) rootOf(clip.model);
+      if (clip.model?.rootMotion) rootOf(clip.model);
       for (const machine of loadedMachines.values()) {
-        machineModel(machine, (handle) =>
-          assets.nameOf(handle) === name ? clip : clips.peek(handle),
-        );
+        const proposed = (handle: number) =>
+          assets.nameOf(handle) === name ? clip : clips.peek(handle);
+        machineModel(machine, proposed);
+        planLayers(machine, (id) => machines.peek(id), proposed, false);
       }
-      hasModelClips = true;
+      if (clip.model) hasModelClips = true;
       return clip;
     },
     readText,
@@ -332,7 +394,15 @@ export function createAnimations(
     "machine",
     assets,
     (data, name) =>
-      checkMachine(loadMachine(name, data as MachineData, stepDt, (clip) => clips.handle(clip))),
+      checkMachine(
+        loadMachine(
+          name,
+          data as MachineData,
+          stepDt,
+          (clip) => clips.handle(clip),
+          resolveTake(name, data as MachineData),
+        ),
+      ),
     readText,
     true,
     (name, machine) => loadedMachines.set(name, machine),
@@ -360,8 +430,26 @@ export function createAnimations(
     ? createReplacing(app.presentation, (handle) => clips.get(handle))
     : undefined;
 
-  function replaceClips(changes: ReadonlyMap<string, ClipData>) {
-    if (!changes.size) return;
+  function stageMachines(linked?: ReadonlyMap<string, MachineData>) {
+    const staged = new Map<number, Machine>();
+    for (const [name, data] of linked ?? []) {
+      const machine = loadMachine(
+        name,
+        checkData(data, name, "machine"),
+        stepDt,
+        (clip) => clips.handle(clip),
+        resolveTake(name, data),
+      );
+      staged.set(machines.handle(name), linkHandles(machine));
+    }
+    return { staged, proposedMachine: (id: number) => staged.get(id) ?? machines.peek(id) };
+  }
+
+  function replaceClips(
+    changes: ReadonlyMap<string, ClipData>,
+    linked?: ReadonlyMap<string, MachineData>,
+  ) {
+    if (!changes.size && !linked?.size) return;
     const staged = new Map<string, { clip: Clip; key: string; dependencies: [string, string][] }>();
     for (const [name, data] of changes) {
       const dependencies: [string, string][] = [];
@@ -380,8 +468,12 @@ export function createAnimations(
     }
     const proposed = (handle: number) =>
       staged.get(assets.nameOf(handle))?.clip ?? clips.peek(handle);
-    for (const machine of loadedMachines.values()) {
+    const { staged: nextMachines, proposedMachine } = stageMachines(linked);
+    const closure = new Map(loadedMachines);
+    for (const machine of nextMachines.values()) closure.set(machine.name, machine);
+    for (const machine of closure.values()) {
       machineModel(machine, proposed);
+      planLayers(machine, proposedMachine, proposed, !!linked?.has(machine.name));
       for (const state of machine.states) {
         const handles = clipsOf(state.motion);
         if (handles.some((handle) => staged.has(assets.nameOf(handle))) && handles.every(proposed))
@@ -390,11 +482,17 @@ export function createAnimations(
     }
 
     if (hasModelClips || Array.from(staged.values()).some(({ clip }) => clip.model)) {
-      const currentMachine = (handle: number) => machines.peek(handle);
-      replacing.validateModels(app, proposed, currentMachine);
-      presentation?.validateModels(app, proposed, currentMachine);
+      replacing.validateModels(app, proposed, proposedMachine);
+      presentation?.validateModels(app, proposed, proposedMachine);
     }
 
+    const migrations = [];
+    for (const [handle, next] of nextMachines) {
+      const old = machines.peek(handle);
+      if (!old) continue;
+      migrations.push(replacing.prepareMachine(handle, old, next, (id) => proposed(id)!));
+      migrations.push(presentation?.prepareMachine(handle, old, next, (id) => proposed(id)!));
+    }
     // Claim every handle before any replacement. Only the registry can check for collisions.
     const pending = Array.from(staged, ([name, entry]) => {
       const handle = clips.handle(name);
@@ -408,6 +506,14 @@ export function createAnimations(
       });
       if (clip.model) hasModelClips = true;
     }
+    for (const migrate of migrations) migrate?.();
+    for (const machine of nextMachines.values()) {
+      machines.replaceRaw(machine.name, JSON.stringify(linked!.get(machine.name)), () => {
+        for (const state of machine.states)
+          for (const clip of clipsOf(state.motion)) clips.handle(assets.nameOf(clip));
+        return linkHandles(machine);
+      });
+    }
     for (const { handle, old, clip } of pending) {
       if (!old) continue;
       replacing.clip(handle, old, clip, (machine) => machines.get(machine));
@@ -418,7 +524,9 @@ export function createAnimations(
 
   const registerDefinedMachine = (name: string, def: AnyDefinedMachine): number =>
     machines.defineRaw(name, def, () =>
-      checkMachine(loadDefinedMachine(name, def, stepDt, (clip) => clips.handle(clip))),
+      checkMachine(
+        loadDefinedMachine(name, def, stepDt, (clip) => clips.handle(clip), resolveTake(name)),
+      ),
     );
 
   if (options.machines) {
@@ -478,14 +586,14 @@ export function createAnimations(
         replaceClips(new Map([[name, data]]));
         return clips.handle(name);
       },
-      proposedModels(changes, inspect) {
+      proposedModels(changes, inspect, linked) {
         const proposed = (handle: number) => {
           const name = assets.nameOf(handle);
           const candidate = changes.get(name);
           if (!candidate) return clips.peek(handle);
           return candidate.model ? { name, model: candidate.model } : { name };
         };
-        const current = (handle: number) => machines.peek(handle);
+        const { proposedMachine: current } = stageMachines(linked);
         const simulation = replacing.validateModels(app, proposed, current);
         const portraits = presentation?.validateModels(app, proposed, current);
         for (const [entity, model] of simulation) inspect(world, entity, model);
@@ -514,7 +622,15 @@ export function createAnimations(
               name,
               data,
               () =>
-                checkMachine(loadDefinedMachine(name, data, stepDt, (clip) => clips.handle(clip))),
+                checkMachine(
+                  loadDefinedMachine(
+                    name,
+                    data,
+                    stepDt,
+                    (clip) => clips.handle(clip),
+                    resolveTake(name),
+                  ),
+                ),
               bringOver,
             )
           : machines.replace(name, data, bringOver);

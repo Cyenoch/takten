@@ -2,6 +2,8 @@ import {
   NULL_ENTITY,
   bool,
   defineComponent,
+  defineBinaryResource,
+  eid,
   defineEvent,
   f64,
   fixedArray,
@@ -101,6 +103,21 @@ export const AnimationStateMachine = defineComponent(
   },
   { storage: "sparse", capacity: 1024 },
 );
+
+export const AnimationLayerState3D = defineComponent(
+  "AnimationLayerState3D",
+  {
+    actor: eid(),
+    base: u32(),
+    layer: u16(),
+    weight: f64(1),
+    generation: u32(),
+    crossing: u32(),
+    baseCrossing: u32(),
+  },
+  { storage: "sparse", capacity: 128 },
+);
+export const AnimationBindings = defineBinaryResource("AnimationBindings", { generation: u32() });
 
 /** Fields that one `capture` can fade from. */
 export const MAX_CAPTURED = 64;

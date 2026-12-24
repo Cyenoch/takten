@@ -1,3 +1,4 @@
+import { machineClipRefs, type MachineDoc, type ClipDoc } from "@takten/animation/documents";
 import { Animations } from "@takten/animation";
 import { Assets, type AssetRegistry } from "@takten/assets";
 import { siblingSource } from "@takten/build/runtime";
@@ -100,6 +101,10 @@ export class EditModels {
   prime() {
     const models = new Set<string>();
     for (const [file, value] of this.data) {
+      if (file.endsWith(".machine.json")) {
+        for (const ref of machineClipRefs(value as unknown as MachineDoc))
+          if (typeof ref !== "string") models.add(ref.library);
+      }
       if (!file.endsWith(".clip.json")) continue;
       const path = sourceOf(file, value);
       if (path) models.add(path);
@@ -119,10 +124,13 @@ export class EditModels {
     const animations = app.tryGet(Animations);
     if (!animations) return;
     const clips = new Map<string, ModelGeneration["clips"][string]>();
+    const machines = new Map<string, ModelGeneration["machines"][string]>();
     for (const { active } of this.entries.values()) {
+      if (active)
+        for (const [name, machine] of Object.entries(active.machines)) machines.set(name, machine);
       if (active) for (const [name, clip] of Object.entries(active.clips)) clips.set(name, clip);
     }
-    if (clips.size) animations.replaceClips(clips);
+    animations.replaceClips(clips, machines);
   }
 
   text(path: string) {
@@ -152,6 +160,22 @@ export class EditModels {
       const collect = (from: DataSet, to: DataSet) => {
         for (const [file, value] of from) {
           if (to.get(file) === value) continue;
+          if (file.endsWith(".machine.json")) {
+            for (const [path, entry] of this.entries) {
+              if (
+                entry.active &&
+                Object.hasOwn(entry.active.machines, this.editor.assetPathOf(file)!)
+              )
+                changed.add(path);
+            }
+            for (const ref of machineClipRefs(value as unknown as MachineDoc)) {
+              const path =
+                typeof ref === "string"
+                  ? (from.get(this.editor.assetFileOf(ref)) as ClipDoc | undefined)?.model?.source
+                  : ref.library;
+              if (path) changed.add(path);
+            }
+          }
           const model = file.endsWith(".voxel")
             ? this.editor.assetPathOf(file)
             : sourceOf(file, value);
@@ -179,6 +203,7 @@ export class EditModels {
       entry.pending = staged;
       const animations = app.tryGet(Animations);
       const clips = new Map(Object.entries(generation.clips));
+      const machines = new Map(Object.entries(generation.machines));
       const cancelled = () => {
         if (entry.pending === staged) delete entry.pending;
       };
@@ -189,7 +214,7 @@ export class EditModels {
       };
       const commit = () => {
         if (entry.pending !== staged) return false;
-        animations?.replaceClips(clips);
+        animations?.replaceClips(clips, machines);
         entry.active = generation;
         delete entry.pending;
         this.redraw();
@@ -199,7 +224,7 @@ export class EditModels {
         const registry = app.tryGet(Assets) as AssetRegistry | undefined;
         if (
           !registry?.reload("model3d", model, {
-            related: { clips, animations },
+            related: { clips, machines, animations },
             ready: this.redraw,
             commit,
             failed,

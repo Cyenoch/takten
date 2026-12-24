@@ -115,6 +115,9 @@ export function renameParameter(doc: MachineDoc, from: string, to: string): Mach
   return {
     ...doc,
     parameters: mapEntries(parameters, renamed),
+    ...(doc.layers && {
+      layers: doc.layers.map((layer) => (layer.weight === from ? { ...layer, weight: to } : layer)),
+    }),
     states: mapEntries(doc.states, (name) => name, state),
     ...(doc.transitions && { transitions: mapEntries(doc.transitions, (id) => id, transition) }),
   };

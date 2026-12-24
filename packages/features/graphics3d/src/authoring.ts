@@ -70,10 +70,13 @@ export const authoring = defineBuiltinAuthoring({
       Model3D,
       {
         title: { "zh-CN": "三维模型" },
+        version: 2,
+        migrations: { 1: (fields) => fields },
         fields: {
           ...drawable,
           source: { asset: "model3d", inSteps: false, title: { "zh-CN": "模型文件" } },
           scene: { title: { "zh-CN": "模型场景" } },
+          skin: { asset: "model3d", inSteps: false, title: { "zh-CN": "兼容蒙皮" } },
         },
       },
     ],

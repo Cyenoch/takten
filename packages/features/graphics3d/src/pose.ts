@@ -8,6 +8,10 @@ export interface ModelPose3D {
   /** Shared immutable identifiers from the delivered glTF. */
   readonly sceneData: {
     readonly nodes: readonly {
+      readonly id: string;
+      readonly translation: readonly number[];
+      readonly rotation: readonly number[];
+      readonly scale: readonly number[];
       readonly index: number;
       readonly parent: number;
       readonly weights?: readonly number[];

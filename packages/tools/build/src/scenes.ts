@@ -102,7 +102,11 @@ export async function compileScenes(
     async (motions, references, scenes, effects) => {
       const linked = new Set(
         references
-          .filter(({ file, path }) => file.endsWith(".clip.json") && path === "/model/source")
+          .filter(
+            ({ file, path }) =>
+              (file.endsWith(".clip.json") && path === "/model/source") ||
+              (file.endsWith(".machine.json") && path.endsWith("/clip/library")),
+          )
           .map(({ asset }) => asset),
       );
       const animations = new Set<string>();

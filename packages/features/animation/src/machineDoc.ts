@@ -1,6 +1,20 @@
-import { isObject, stringifyCanonical, type JsonObject, type JsonValue } from "@takten/scene";
+import {
+  DocumentError,
+  jsonPointer,
+  isObject,
+  stringifyCanonical,
+  type JsonObject,
+  type JsonValue,
+} from "@takten/scene";
 import { easeNames, type EaseName } from "@takten/tween";
 
+import {
+  readLayers,
+  readClipRef,
+  type MachineLayerDoc,
+  type ClipRef3D,
+  type TypedLayers,
+} from "./layerSource";
 import { parseJson } from "./clipDoc";
 import {
   parseCondition,
@@ -36,7 +50,7 @@ export interface AddDoc {
 }
 
 export interface ClipMotionDoc {
-  readonly clip: string;
+  readonly clip: ClipRef3D;
   /**
    * Number parameter that says how many seconds into the clip to show, instead of playing it: an aim, a lever, a
    * wound that closes. Such a clip sends no events.
@@ -51,6 +65,19 @@ export type MotionDoc =
   | ClipMotionDoc
   | { readonly blend: BlendSpaceDoc; readonly clip?: undefined; readonly add?: undefined }
   | { readonly add: AddDoc; readonly clip?: undefined; readonly blend?: undefined };
+
+/** Every clip leaf in a state, including additive deltas and nested blend spaces. */
+export function motionClipRefs(motion: MotionDoc): ClipRef3D[] {
+  if (motion.blend) return Object.values(motion.blend.points).flatMap(motionClipRefs);
+  if (motion.add) return [...motionClipRefs(motion.add.base), ...motionClipRefs(motion.add.delta)];
+  return [motion.clip];
+}
+
+export function machineClipRefs(doc: MachineDoc): ClipRef3D[] {
+  return Object.values(doc.states).flatMap((state) =>
+    state.machine === undefined ? motionClipRefs(state) : [],
+  );
+}
 
 export type StateDoc =
   | (MotionDoc & {
@@ -91,6 +118,7 @@ export interface TransitionDoc {
  */
 export interface MachineDoc<P extends ParameterDocs = ParameterDocs> {
   readonly parameters?: P;
+  readonly layers?: readonly MachineLayerDoc[];
   readonly start: string;
   /** Start state of every group that a transition enters as a whole. */
   readonly groups?: { readonly [group: string]: string };
@@ -127,6 +155,7 @@ export function stateMachine<
   const T extends { readonly [id: string]: TransitionDoc } = {},
 >(doc: {
   readonly parameters?: P;
+  readonly layers?: TypedLayers<P>;
   readonly start: keyof S & string;
   readonly groups?: { readonly [G in GroupsOf<keyof S & string>]?: keyof S & `${G}/${string}` };
   readonly states: S & { readonly [K in keyof S]: TypedState<P> };
@@ -153,6 +182,7 @@ class MachineReader {
     this.reader = new DocReader(file);
     this.doc = this.reader.section([], raw, [
       "parameters",
+      "layers",
       "start",
       "groups",
       "states",
@@ -162,7 +192,11 @@ class MachineReader {
     const parameters: Record<string, number | boolean | "trigger"> = {};
     this.doc.map("parameters", (path, name, value) => {
       if (!/^[A-Za-z_]\w*$/.test(name)) this.reader.fail(path, `"${name}" is not a valid name`);
-      if (typeof value !== "number" && typeof value !== "boolean" && value !== "trigger") {
+      if (
+        (typeof value !== "number" || !Number.isFinite(value)) &&
+        typeof value !== "boolean" &&
+        value !== "trigger"
+      ) {
         this.reader.fail(path, `expected a number, true, false or "trigger"`);
         return undefined;
       }
@@ -256,10 +290,20 @@ class MachineReader {
       at.number("y");
       return at.out;
     });
+    const layers = doc.has("layers")
+      ? readLayers(doc.source["layers"], this.parameters, (path, message) =>
+          this.invalid(["layers", ...path], message),
+        )
+      : [];
     reader.finish();
-    return doc.out;
+    return { ...doc.out, ...(layers.length && { layers: layers as unknown as JsonValue }) };
   }
 
+  private invalid(path: readonly string[], message: string): never {
+    throw new DocumentError({
+      issues: [{ file: this.reader.file, path: jsonPointer(path), message }],
+    });
+  }
   private condition(transition: Section): void {
     const text = transition.text("when");
     try {
@@ -281,7 +325,10 @@ class MachineReader {
     const motion = reader.section(path, raw, ["clip", "at", "blend", "add", ...extra]);
     const kinds = ["clip", "blend", "add"].filter((kind) => motion.has(kind));
     if (kinds.length !== 1) reader.fail(path, `expected either "clip", "blend" or "add"`);
-    if (motion.has("clip")) motion.text("clip");
+    if (motion.has("clip"))
+      motion.out["clip"] = readClipRef(motion.source["clip"], (key, message) =>
+        this.invalid([...path, "clip", ...key], message),
+      );
     if (motion.has("at")) {
       if (motion.has("clip")) this.number(motion, "at");
       else motion.fail("at", `needs a "clip"`);

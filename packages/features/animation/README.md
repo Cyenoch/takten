@@ -268,6 +268,43 @@ Event tracks accept `forward`, `reverse` or the default `both`. Entry keys fire 
 
 Tools pass a `ReadonlyMap<string, ModelAnimationData>` keyed by source as the fourth argument to `compileClip` or `compileAnimations`. The compiler resolves the selected scene, take and mask into the game clip. Headless playback reads the compiled data directly. Wait for dynamically selected clip and machine handles with `assets.whenLoaded` before their first step. Use `animations.proposedModels(changes, (world, entity, binding) => ...)` to inspect each actor's effective rig before publication. The callback covers both Worlds, including held poses and unchanged clips. Between steps, call `animations.replaceClips(new Map([[path, data], ...]))` with all the clips of a changed model. Both Worlds validate the new layers, machine bindings and active captures before the revision advances. For an editor sample, construct `new ModelPose(binding.source, binding.scene)` from `@takten/animation/documents` and call `pose.preview([{ binding, phase, weight: 1, mode: "mix" }])` with normalized phase. The fixed-step sampler uses glTF key times and the engine's deterministic math. Three.js handles inverse binds and skinning on each visual clone. The shared sampler lets the editor and headless games evaluate the same layers without a renderer or an additional animation runtime.
 
+#### Parallel 3D machines
+
+A full-body actor uses one _AnimationStateMachine_. Add up to two ordered machines when actions need independent transitions or interruptions. For example, this controller keeps the feet on the gait clock and blends an action over the shoulder and arm.
+
+```json
+{
+  "parameters": { "strength": 0.8 },
+  "start": "walk",
+  "states": { "walk": { "clip": "walk.clip.json" } },
+  "layers": [
+    {
+      "id": "reach",
+      "machine": "action.machine.json",
+      "mode": "override",
+      "mask": {
+        "include": ["shoulder"],
+        "descendants": true,
+        "exclude": ["hand"],
+        "weights": { "shoulder": 0.5 }
+      },
+      "weight": "strength",
+      "speed": 1,
+      "sync": "base",
+      "events": "active"
+    }
+  ]
+}
+```
+
+A clip can also select a delivered take directly with `{ "library": "courier.glb", "take": "reach", "loop": "hold" }`. Use the stable take ID or name, an optional `binding` scene and `once`, `hold` or `loop`. Supply `animationPlugin({ modelTake })` to resolve these bindings for TypeScript definitions. File compilation resolves them with the clip generation. An additive layer takes `"reference": "rest"` or a sample such as `"reference": { "take": "neutral", "time": 0.1 }` in seconds. Each mask uses stable joint IDs. After descendant expansion and exclusions the clip mask restricts the result further. Only the base supplies root motion. One-shots, IK and sockets use the composed pose.
+
+Use `animationLayers(app)` during a simulation step or `animationLayers(presentationAnimation(app))` for the display World. `setLayerWeight(actor, "reach", value)` controls literal weights. Drive a named weight through the base machine's `machineParameters` instead. All weights must be in [0, 1]. `setLayerParameter` and `triggerLayer` address the selected child instance, even when two layers share a machine asset. `readLayer(actor, "reach", out)` returns false for a missing binding and otherwise writes state, normalized phase, weight, transition share and binding generation.
+
+Sync follows `base` or an earlier layer. Omit it to run at the layer's own signed speed. Zero weight keeps the clock moving and suppresses events. `events: "none"` mutes all crossings. Markers carry the actor, layer, binding generation and crossing ordinal. Seeks stay silent unless a forward presentation seek requests `emitMarkers`. With `sampleNow`, subscribers see the new pose immediately.
+
+Each additional layer consumes one entity, one `AnimationStateMachine` and one `AnimationLayerState3D` slot in the actor's World. Set both sparse capacities in `animationPlugin({ capacity })`. The default budget is 128 extra layers per World. The Arena owns playheads and parameters so restored games can rebuild poses headlessly. Use `Model3D.skin` for geometry with matching joint indices, hierarchy, rest transforms and morph counts while keeping `Model3D.source` as the motion source.
+
 ### Movement, controls and sockets
 
 Add `"rootMotion": { "node": "hips", "x": true, "z": true, "yaw": true }` under `model` for a locomotion clip. Select any of `x`, `y`, `z` and `yaw` on a rigid chain. By default all movement stays in the visual pose. With extraction, `animation.advance` writes the step's local displacement and yaw in radians to `RootMotion3D` and the pose retains the initial value of the extracted channels. The component stays on the actor until removed and clears to zero each step. A synchronized blend with an extraction clip advances its shared clock in this phase, even when that clip has zero weight. Parameter changes later in `update` affect the next movement request. Independent gestures without root extraction remain cancellable during `update`. The compiler records continuous yaw across turns, with a limit of 131,072 node evaluations per table. Schedule the movement system later in `update`, before physics. Convert to body units and heading once and submit one displacement to the controller. The controller commits actual travel, including collisions and support motion. Discard any blocked remainder. A physics-free game can apply the request directly. `RootMotion3D` and `SocketAttachment3D` each have room for 256 entities by default.

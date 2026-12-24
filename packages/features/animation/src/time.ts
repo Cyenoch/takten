@@ -79,13 +79,21 @@ export function eachCue<T extends { readonly time: number }>(
     const entry = pass === first ? from - start : forward ? 0 : length;
     // A loop enters its next pass on the cue at that edge; a ping-pong has just visited it.
     const inclusive = pass !== first && !pingPong;
-    for (let n = 0; n < cues.length; n++) {
-      const cue = cues[ascending ? n : cues.length - 1 - n] as T;
+    // Reverse time groups, keeping authored track order for simultaneous events.
+    let cursor = ascending ? 0 : cues.length;
+    while (ascending ? cursor < cues.length : cursor > 0) {
+      const end = ascending ? cursor + 1 : cursor;
+      let firstCue = end - 1;
+      if (!ascending)
+        while (firstCue > 0 && cues[firstCue - 1]!.time === cues[end - 1]!.time) firstCue--;
+      cursor = ascending ? end : firstCue;
+      const cue = cues[firstCue]!;
       const at = cue.time * scale;
       const x = mirrored ? length - at : at;
       const entered = inclusive || (forward ? x > entry : x < entry);
       const reached = forward ? start + x <= to : start + x >= to;
-      if (entered && reached) visit(cue, start + x, ascending);
+      if (entered && reached)
+        for (let i = firstCue; i < end; i++) visit(cues[i]!, start + x, ascending);
     }
   }
 }

@@ -1,0 +1,130 @@
+{
+  "parameters": {
+    "item": 0,
+    "carry": false,
+    "busy": false,
+    "actionTime": 0,
+    "strideTime": 0
+  },
+  "start": "carbine/aim",
+  "states": {
+    "carbine/aim": {
+      "clip": "carbine-aim.clip.json"
+    },
+    "carbine/carry": {
+      "clip": "carbine-carry.clip.json",
+      "at": "strideTime"
+    },
+    "carbine/action": {
+      "clip": "carbine-reload.clip.json",
+      "at": "actionTime"
+    },
+    "grenade/aim": {
+      "clip": "grenade-aim.clip.json"
+    },
+    "grenade/carry": {
+      "clip": "grenade-carry.clip.json",
+      "at": "strideTime"
+    },
+    "grenade/action": {
+      "clip": "grenade-throw.clip.json",
+      "at": "actionTime"
+    },
+    "medic/aim": {
+      "clip": "medic-aim.clip.json"
+    },
+    "medic/carry": {
+      "clip": "medic-carry.clip.json",
+      "at": "strideTime"
+    },
+    "medic/action": {
+      "clip": "medic-reload.clip.json",
+      "at": "actionTime"
+    },
+    "plate/aim": {
+      "clip": "plate-aim.clip.json"
+    },
+    "plate/carry": {
+      "clip": "plate-carry.clip.json",
+      "at": "strideTime"
+    },
+    "plate/action": {
+      "clip": "plate-reload.clip.json",
+      "at": "actionTime"
+    }
+  },
+  "transitions": {
+    "carbine-aim": {
+      "from": "*",
+      "to": "carbine/aim",
+      "when": "item == 0 && !busy && !carry",
+      "duration": 0.04
+    },
+    "carbine-carry": {
+      "from": "*",
+      "to": "carbine/carry",
+      "when": "item == 0 && !busy && carry",
+      "duration": 0.12
+    },
+    "carbine-action": {
+      "from": "*",
+      "to": "carbine/action",
+      "when": "item == 0 && busy",
+      "duration": 0.04
+    },
+    "grenade-aim": {
+      "from": "*",
+      "to": "grenade/aim",
+      "when": "item == 1 && !busy && !carry",
+      "duration": 0.04
+    },
+    "grenade-carry": {
+      "from": "*",
+      "to": "grenade/carry",
+      "when": "item == 1 && !busy && carry",
+      "duration": 0.12
+    },
+    "grenade-action": {
+      "from": "*",
+      "to": "grenade/action",
+      "when": "item == 1 && busy",
+      "duration": 0.04
+    },
+    "medic-aim": {
+      "from": "*",
+      "to": "medic/aim",
+      "when": "item == 2 && !busy && !carry",
+      "duration": 0.04
+    },
+    "medic-carry": {
+      "from": "*",
+      "to": "medic/carry",
+      "when": "item == 2 && !busy && carry",
+      "duration": 0.12
+    },
+    "medic-action": {
+      "from": "*",
+      "to": "medic/action",
+      "when": "item == 2 && busy",
+      "duration": 0.04
+    },
+    "plate-aim": {
+      "from": "*",
+      "to": "plate/aim",
+      "when": "item == 3 && !busy && !carry",
+      "duration": 0.04
+    },
+    "plate-carry": {
+      "from": "*",
+      "to": "plate/carry",
+      "when": "item == 3 && !busy && carry",
+      "duration": 0.12
+    },
+    "plate-action": {
+      "from": "*",
+      "to": "plate/action",
+      "when": "item == 3 && busy",
+      "duration": 0.04
+    }
+  }
+}

@@ -64,6 +64,8 @@ function modelClip(clip: Clip, ticks: number): Pick<ClipReport, "model"> {
 
 export interface LayerReport {
   /** "" in an `AnimationPlayer`. */
+  readonly parallel?: string;
+  readonly generation?: number;
   readonly state: string;
   readonly weight: number;
   /** Seconds. Clips of different lengths that are mixed share a round of their average length. */
@@ -213,38 +215,57 @@ function inspectPlayback(
         return { ...about, layers: [], parameters, transition: undefined, destination: undefined };
       }
       const leaves = new Leaves(clipOf, app.stepDt);
+      const parallel = (animator.parallel.of(e) ?? []).flatMap((b) => {
+        const report = inspectPlayback(app, world, b.slot, false);
+        if (!report) return [];
+        const weight = animator.parallel.weight(b);
+        if (weight && b.plan.source.events === "active") eventOwners.push(...report.eventOwners);
+        return report.layers.map((layer) => ({
+          ...layer,
+          parallel: b.plan.source.id,
+          generation: b.generation,
+          weight: layer.weight * weight,
+          clips: layer.clips.map((clip) => ({
+            ...clip,
+            additive: clip.additive || b.plan.source.mode === "additive",
+          })),
+        }));
+      });
       return {
         ...about,
         ...(m.depth && { tick: m.time.get(m.depth - 1) }),
-        layers: layersOf(m, (i, weight) => {
-          const state = machine.states[m.source.get(i)] as State;
-          const { name, motion } = state;
-          const { clips, weights, additive } = leaves.collect(motion, m.parameters, m.fading);
-          if (i === m.depth - 1) {
-            const owner = leaves.main();
-            if (leaves.fixed[owner]! < 0) eventOwners.unshift(clips[owner]!.name);
-            for (const edge of machine.states[m.source.get(i)]!.transitions)
-              nextTransitions.push(machine.transitionIds[edge.index]!);
-          }
-          const length = leaves.length();
-          const round = lengthOfMotion(motion, clipOf);
-          const time = clipTimeAt(m.time.get(i), round, loopModeOfState(machine, state, clipOf));
-          return {
-            state: name,
-            weight,
-            time: seconds((time / round) * length),
-            length: seconds(length),
-            clips: clips.map((clip, k) => ({
-              clip: clip.name,
-              weight: weights[k] as number,
-              additive: additive[k] as boolean,
-              ...modelClip(
-                clip,
-                leaves.fixed[k]! >= 0 ? leaves.fixed[k]! : (time * clip.length) / round,
-              ),
-            })),
-          };
-        }),
+        layers: [
+          ...layersOf(m, (i, weight) => {
+            const state = machine.states[m.source.get(i)] as State;
+            const { name, motion } = state;
+            const { clips, weights, additive } = leaves.collect(motion, m.parameters, m.fading);
+            if (i === m.depth - 1) {
+              const owner = leaves.main();
+              if (leaves.fixed[owner]! < 0) eventOwners.unshift(clips[owner]!.name);
+              for (const edge of machine.states[m.source.get(i)]!.transitions)
+                nextTransitions.push(machine.transitionIds[edge.index]!);
+            }
+            const length = leaves.length();
+            const round = lengthOfMotion(motion, clipOf);
+            const time = clipTimeAt(m.time.get(i), round, loopModeOfState(machine, state, clipOf));
+            return {
+              state: name,
+              weight,
+              time: seconds((time / round) * length),
+              length: seconds(length),
+              clips: clips.map((clip, k) => ({
+                clip: clip.name,
+                weight: weights[k] as number,
+                additive: additive[k] as boolean,
+                ...modelClip(
+                  clip,
+                  leaves.fixed[k]! >= 0 ? leaves.fixed[k]! : (time * clip.length) / round,
+                ),
+              })),
+            };
+          }),
+          ...parallel,
+        ],
         parameters: Object.fromEntries(
           machine.parameterNames.map((name, i) => {
             const value = m.parameters.get(i);
@@ -343,6 +364,7 @@ export function inspectModelLayers(app: App, world: World, entity: EntityId, sou
           ...child.model,
           component: player ? AnimationPlayer.name : AnimationStateMachine.name,
           gameClip: child.clip,
+          ...(layer.parallel && { layer: layer.parallel, generation: layer.generation }),
           playing: report.playing,
           controllerSpeed: report.speed,
           ...(report.machine && {

@@ -5,6 +5,8 @@ import { blendWeights, nearestPoint } from "./blendSpace";
 import type { Clip } from "./clip";
 import { MAX_FADING_POINTS } from "./components";
 import { parseCondition, type ParameterDocs, type ParameterValues, type Test } from "./condition";
+import { readLayers, takeKey, type MachineLayerDoc, type ClipRef3D } from "./layerSource";
+import type { ModelBindingData } from "./modelData";
 import type { MachineData } from "./data";
 import {
   isInside,
@@ -40,6 +42,7 @@ export type Motion =
   | {
       readonly kind: "clip";
       readonly clip: number;
+      readonly take?: Clip;
       /** Index of the parameter that holds the time in seconds, or -1 to play it. */
       readonly at: number;
     }
@@ -86,6 +89,10 @@ export interface State {
 
 /** A state machine ready to run. Immutable, so it needs no place in the Arena. */
 export interface Machine {
+  readonly layers?: readonly MachineLayerDoc[];
+  readonly references?: Readonly<Record<string, ModelBindingData>>;
+  readonly modelTake?: (ref: Exclude<ClipRef3D, string>) => ModelBindingData | undefined;
+  readonly handles?: readonly number[];
   readonly name: string;
   readonly parameters: MachineParamsSchema;
   readonly parameterNames: readonly string[];
@@ -115,6 +122,7 @@ function createMotionCompiler(
   parameterNames: readonly string[],
   stepDt: number,
   clip: (name: string) => number,
+  take?: (ref: Exclude<ClipRef3D, string>) => Clip,
 ) {
   const index = (parameter: string | undefined) =>
     parameter === undefined ? -1 : parameterNames.indexOf(parameter);
@@ -122,7 +130,10 @@ function createMotionCompiler(
 
   const compileMotion = (motion: MotionDoc, fading: BlendMotion[]): Motion => {
     if (motion.clip !== undefined) {
-      return { kind: "clip", clip: clip(motion.clip), at: index(motion.at) };
+      const ref = motion.clip;
+      if (typeof ref === "string") return { kind: "clip", clip: clip(ref), at: index(motion.at) };
+      if (!take) throw new Error(name + ": unresolved take " + takeKey(ref));
+      return { kind: "clip", clip: 0, take: take(ref), at: index(motion.at) };
     }
     if (motion.add !== undefined) {
       const { base, delta, weight } = motion.add;
@@ -169,11 +180,12 @@ export function loadMachine(
   doc: MachineData,
   stepDt: number,
   clip: (name: string) => number,
+  take?: (ref: Exclude<ClipRef3D, string>) => Clip,
 ): Machine {
   const parameters = doc.parameters ?? {};
   const parameterNames = Object.keys(parameters).sort();
   const stateNames = Object.keys(doc.states).sort();
-  const { index, compileMotion } = createMotionCompiler(name, parameterNames, stepDt, clip);
+  const { index, compileMotion } = createMotionCompiler(name, parameterNames, stepDt, clip, take);
 
   const transitionIds = Object.keys(doc.transitions ?? {}).sort();
   const transitions = transitionIds.map((id, idx) => {
@@ -203,6 +215,12 @@ export function loadMachine(
     name,
     parameters,
     parameterNames,
+    ...(doc.layers !== undefined && {
+      layers: readLayers(doc.layers, parameters, (path, reason) => {
+        throw new Error(name + "/layers/" + path.join("/") + ": " + reason);
+      }),
+    }),
+    ...(doc.references && { references: doc.references }),
     enumIndices: NO_ENUMS,
     start: stateNames.indexOf(doc.start),
     transitionIds,
@@ -303,6 +321,7 @@ export function loadDefinedMachine(
   def: AnyDefinedMachine,
   stepDt: number,
   clip: (name: string) => number,
+  take?: (ref: Exclude<ClipRef3D, string>) => Clip,
 ): Machine {
   const parameters = def.params as MachineParamsSchema;
   const parameterNames = Object.keys(parameters).sort();
@@ -316,7 +335,7 @@ export function loadDefinedMachine(
     }
   }
   const stateNames = Object.keys(def.states).sort();
-  const { index, compileMotion } = createMotionCompiler(name, parameterNames, stepDt, clip);
+  const { index, compileMotion } = createMotionCompiler(name, parameterNames, stepDt, clip, take);
   const { ctx, beginEval, endEval } = buildEvalContext(parameterNames, parameters);
 
   const transitionIds = def.metadata.transitions.map((t) => t.id);
@@ -401,6 +420,7 @@ export function loadDefinedMachine(
     parameters,
     parameterNames,
     enumIndices,
+    ...(def.layers && { layers: def.layers }),
     start: stateNames.indexOf(def.initial),
     states,
     transitionIds,
@@ -518,7 +538,7 @@ export class Leaves {
     additive: boolean,
   ): void {
     if (motion.kind === "clip") {
-      const clip = this.clipOf(motion.clip);
+      const clip = motion.take ?? this.clipOf(motion.clip);
       this.clips.push(clip);
       this.weights.push(weight);
       this.additive.push(additive);
@@ -561,7 +581,7 @@ export function startValue(machine: Machine, parameter: string): number {
 export const MIXED_LENGTH = 2 ** 28;
 
 export const lengthOfMotion = (motion: Motion, clipOf: (handle: number) => Clip): number =>
-  motion.kind === "clip" ? clipOf(motion.clip).length : MIXED_LENGTH;
+  motion.kind === "clip" ? (motion.take ?? clipOf(motion.clip)).length : MIXED_LENGTH;
 
 /** Every playing clip of a motion must loop the same way: they share one playback time. */
 export function loopModeOf(motion: Motion, clipOf: (handle: number) => Clip): LoopMode {
@@ -583,15 +603,20 @@ export function loopModeOfState(
   }
 }
 
+export function modelLeaves(motion: Motion): Extract<Motion, { kind: "clip" }>[] {
+  if (motion.kind === "clip") return [motion];
+  if (motion.kind === "add") return [...modelLeaves(motion.base), ...modelLeaves(motion.delta)];
+  return motion.motions.flatMap(modelLeaves);
+}
+
 /** Handles of every clip a motion can play. */
 export function clipsOf(motion: Motion): number[] {
-  if (motion.kind === "clip") return [motion.clip];
-  if (motion.kind === "add") return [...clipsOf(motion.base), ...clipsOf(motion.delta)];
-  return motion.motions.flatMap(clipsOf);
+  return modelLeaves(motion).flatMap((leaf) => (leaf.take ? [] : [leaf.clip]));
 }
 
 function playingLoopMode(motion: Motion, clipOf: (handle: number) => Clip): LoopMode | undefined {
-  if (motion.kind === "clip") return motion.at < 0 ? clipOf(motion.clip).loop : undefined;
+  if (motion.kind === "clip")
+    return motion.at < 0 ? (motion.take ?? clipOf(motion.clip)).loop : undefined;
   if (motion.kind === "add") return playingLoopMode(motion.base, clipOf);
   const modes = motion.motions
     .map((m) => playingLoopMode(m, clipOf))

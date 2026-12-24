@@ -1,15 +1,13 @@
 import {
-  AnimationPlayer,
+  animationLayers,
+  type ModelControls,
   AnimationStateMachine,
   machineParameters,
   SocketAttachment3D,
-  seek,
   modelPoseOf,
   modelSocketOf,
-  play,
   playOneShot,
   presentationAnimation,
-  stopAnimation,
   stopOneShot,
 } from "@takten/animation";
 import { Camera3D, CameraRig3D } from "@takten/camera";
@@ -20,13 +18,31 @@ import { angleDelta, detAtan2, detCos, detSin, wrapAngle } from "@takten/math";
 import { CharacterMotor3D, createHitBuffer3D, Physics3D } from "@takten/physics3d";
 import { RenderTarget2D } from "@takten/render";
 import { sampleTransform3D, Transform3D } from "@takten/transform";
-import { type Models, saturate, yaw } from "./models";
+import { type Models, OperatorAim, saturate, yaw } from "./models";
 import { rangerLayer, studioLayer } from "./layers";
 import { releaseTick } from "./grenades";
 import { scarf } from "./scarf";
 import type { CanSee } from "./sight";
 import { entrants, Soldier, duration, packs, type Match } from "./state";
 
+export const operatorControls: ModelControls = (world, actor) => {
+  if (!world.has(actor, OperatorAim) || !world.getField(actor, Model3D, "visible")) return [];
+  const { yaw, pitch } = world.get(actor, OperatorAim);
+  const distance = 100;
+  return [
+    {
+      kind: "aim",
+      node: "waist",
+      forward: { x: 0, y: 0, z: -1 },
+      up: { x: 0, y: 1, z: 0 },
+      target: {
+        x: -detSin(yaw) * detCos(pitch) * distance,
+        y: 0.89 + detSin(pitch) * distance,
+        z: -detCos(yaw) * detCos(pitch) * distance,
+      },
+    },
+  ];
+};
 const cycle = 2 / 3;
 
 // The equipment view shares the live skeleton, grip, magazine and scarf. Its
@@ -83,6 +99,7 @@ export function operators(app: App, view: Models, portrait: number) {
   const { library } = animation;
   const gait = library.machine("stride.machine.json");
   const parameters = machineParameters(animation, gait);
+  const layers = animationLayers(animation);
   const physics = app.get(Physics3D);
   const magazine = assets.asset("model3d", "magazine.voxel");
   const carbine = {
@@ -91,21 +108,8 @@ export function operators(app: App, view: Models, portrait: number) {
     magazine,
     muzzle: "carbine",
     reach: 1.43,
-    aim: library.clip("carbine-aim.clip.json"),
-    carry: library.clip("carbine-carry.clip.json"),
-    action: library.clip("carbine-reload.clip.json"),
+    item: 0,
     fire: library.clip("carbine-fire.clip.json"),
-  };
-  const sentry = {
-    kind: "gun" as const,
-    model: assets.asset("model3d", "sentry.voxel"),
-    magazine,
-    muzzle: "sentry",
-    reach: 1.31,
-    aim: library.clip("warden-aim.clip.json"),
-    carry: library.clip("warden-carry.clip.json"),
-    action: library.clip("warden-reload.clip.json"),
-    fire: library.clip("warden-fire.clip.json"),
   };
   const loadout = {
     rifle: carbine,
@@ -127,74 +131,36 @@ export function operators(app: App, view: Models, portrait: number) {
     grenade: {
       kind: "item" as const,
       model: assets.asset("model3d", "frag.voxel"),
-      aim: library.clip("grenade-aim.clip.json"),
-      carry: library.clip("grenade-carry.clip.json"),
-      action: library.clip("grenade-throw.clip.json"),
+      item: 1,
     },
     medic: {
       kind: "item" as const,
       model: assets.asset("model3d", "satchel.voxel"),
-      aim: library.clip("medic-aim.clip.json"),
-      carry: library.clip("medic-carry.clip.json"),
-      action: library.clip("medic-reload.clip.json"),
+      item: 2,
     },
     plate: {
       kind: "item" as const,
       model: assets.asset("model3d", "insert.voxel"),
-      aim: library.clip("plate-aim.clip.json"),
-      carry: library.clip("plate-carry.clip.json"),
-      action: library.clip("plate-reload.clip.json"),
+      item: 3,
     },
   };
-  const wardenLoadout = {
-    rifle: sentry,
-    scatter: {
-      ...sentry,
-      model: assets.asset("model3d", "breacher.voxel"),
-      magazine: assets.asset("model3d", "drum.voxel"),
-      reach: 1.25,
-    },
-    marksman: {
-      ...sentry,
-      model: assets.asset("model3d", "marksman.voxel"),
-      reach: 1.7,
-    },
-    grenade: {
-      kind: "item" as const,
-      model: assets.asset("model3d", "frag.voxel"),
-      aim: sentry.aim,
-      carry: sentry.carry,
-      action: sentry.action,
-    },
-    medic: {
-      kind: "item" as const,
-      model: assets.asset("model3d", "satchel.voxel"),
-      aim: sentry.aim,
-      carry: sentry.carry,
-      action: sentry.action,
-    },
-    plate: {
-      kind: "item" as const,
-      model: assets.asset("model3d", "insert.voxel"),
-      aim: sentry.aim,
-      carry: sentry.carry,
-      action: sentry.action,
-    },
+  const sentry = {
+    ...carbine,
+    model: assets.asset("model3d", "sentry.voxel"),
+    muzzle: "sentry",
+    reach: 1.31,
   };
   type Actions = (typeof loadout)[keyof typeof loadout];
   const actors = app.world.query(Read(Soldier), Read(CharacterMotor3D));
   function outfit(hero: boolean) {
     const root = node({});
-    const legs = model("stride.voxel", {}, root);
-    const torso = node({ y: 0.89 }, root);
-    const upper = model(hero ? "ranger.voxel" : "warden.voxel", {}, torso);
-    world.add(upper, AnimationPlayer);
-    // Empty-handed bind pose. Equipment follows the animated palm and magazine
-    // sockets in model space, with no second transform parent.
+    const body = model("ranger.voxel", {}, root);
+    if (!hero) world.setField(body, Model3D, "skin", assets.asset("model3d", "warden.voxel"));
+    world.add(body, OperatorAim);
     const held = model(hero ? "carbine.voxel" : "sentry.voxel", {});
     const mag = model("magazine.voxel", {});
-    world.add(held, SocketAttachment3D, { actor: upper, socket: "grip" });
-    world.add(mag, SocketAttachment3D, { actor: upper, socket: "magazine" });
+    world.add(held, SocketAttachment3D, { actor: body, socket: "grip" });
+    world.add(mag, SocketAttachment3D, { actor: body, socket: "magazine" });
     const shadow = decal(
       "contact.png",
       { scaleX: 1.65, scaleY: 1.3, y: 0.02 },
@@ -209,7 +175,7 @@ export function operators(app: App, view: Models, portrait: number) {
       hero ? 0.64 : 0.62,
       root,
     );
-    for (const id of [upper, legs, held, mag]) {
+    for (const id of [body, held, mag]) {
       world.setField(id, Model3D, "visible", false);
       if (hero) world.setField(id, Model3D, "layer", rangerLayer);
     }
@@ -217,9 +183,7 @@ export function operators(app: App, view: Models, portrait: number) {
     world.setField(halo, Primitive3D, "visible", false);
     return {
       root,
-      legs,
-      torso,
-      upper,
+      body,
       held,
       mag,
       actions: (hero ? carbine : sentry) as Actions,
@@ -237,8 +201,8 @@ export function operators(app: App, view: Models, portrait: number) {
     };
   }
   const skins = Array.from({ length: entrants }, (_, i) => outfit(i === 0));
-  const closeup = portraitCamera(view, skins[0]!.legs, portrait);
-  const flutter = scarf(view, skins[0]!.torso);
+  const closeup = portraitCamera(view, skins[0]!.body, portrait);
+  const flutter = scarf(view, skins[0]!.body);
   const visible = new Map<EntityId, ReturnType<typeof outfit>>();
   const motion = { time: 0, angle: 0, forward: 0, lateral: 0 };
   const wallOrigin = { x: 0, y: 1.31, z: 0 };
@@ -248,10 +212,10 @@ export function operators(app: App, view: Models, portrait: number) {
   function hide(id: EntityId) {
     const skin = visible.get(id);
     if (!skin) return;
-    stopOneShot(animation, skin.upper);
-    stopAnimation(animation, skin.upper);
-    if (skin.gaitReady) world.setField(skin.legs, AnimationStateMachine, "playing", false);
-    for (const part of [skin.upper, skin.legs, skin.held, skin.mag])
+    stopOneShot(animation, skin.body);
+
+    if (skin.gaitReady) world.setField(skin.body, AnimationStateMachine, "playing", false);
+    for (const part of [skin.body, skin.held, skin.mag])
       world.setField(part, Model3D, "visible", false);
     world.setField(skin.halo, Primitive3D, "visible", false);
     world.setField(skin.shadow, Primitive3D, "visible", false);
@@ -266,28 +230,28 @@ export function operators(app: App, view: Models, portrait: number) {
       const pose = sampleTransform3D(app.world, id, alpha);
       if (!actor.health || (!hero && !canSee(pose.m03, pose.m23))) return hide(id);
       const skin = skins[actor.slot]!;
-      const actions = hero ? loadout[actor.weapon] : wardenLoadout[actor.weapon];
-      const { root, legs, torso, upper, held, mag, shadow, halo } = skin;
+      const actions = !hero && actor.weapon === "rifle" ? sentry : loadout[actor.weapon];
+      const { root, body, held, mag, shadow, halo } = skin;
       const throwing = actor.weapon === "grenade" && actor.busy > 0;
       const released = throwing && actor.busy <= packs.grenade.duration - releaseTick;
       const entering = !visible.has(id);
       if (entering) {
         visible.set(id, skin);
         if (!skin.gaitReady) {
-          world.add(legs, AnimationStateMachine, { machine: gait });
+          world.add(body, AnimationStateMachine, { machine: gait });
           skin.gaitReady = true;
         } else {
-          world.setField(legs, AnimationStateMachine, "playing", true);
+          world.setField(body, AnimationStateMachine, "playing", true);
         }
         skin.rayCooldown = 0;
         if (hero) flutter.show(true);
-        world.setField(legs, Model3D, "visible", true);
-        world.setField(upper, Model3D, "visible", true);
+        world.setField(body, Model3D, "visible", true);
+
         world.setField(shadow, Primitive3D, "visible", true);
         world.setField(halo, Primitive3D, "visible", true);
       }
       if (entering || skin.actions !== actions) {
-        stopOneShot(animation, upper);
+        stopOneShot(animation, body);
 
         skin.actions = actions;
         world.setField(held, Model3D, "source", actions.model);
@@ -336,12 +300,12 @@ export function operators(app: App, view: Models, portrait: number) {
       const strafe = (across < 0 ? 1 - stride : stride) * cycle;
       const slide = skin.slide;
       world.set(root, Transform3D, { x: pose.m03, y: Math.max(0, pose.m13 - 0.834), z: pose.m23 });
-      world.set(legs, Transform3D, yaw(skin.legYaw));
-      parameters.set(legs, "runTime", run);
-      parameters.set(legs, "strafeTime", strafe);
-      parameters.set(legs, "lateral", lateral);
-      parameters.set(legs, "movement", skin.run);
-      parameters.set(legs, "slide", slide);
+      world.set(body, Transform3D, yaw(skin.legYaw));
+      parameters.set(body, "runTime", run);
+      parameters.set(body, "strafeTime", strafe);
+      parameters.set(body, "lateral", lateral);
+      parameters.set(body, "movement", skin.run);
+      parameters.set(body, "slide", slide);
       // Shoulder recoil and impact only affect the upper skeleton.
       const hurt = actor.hurt ? saturate(1 - (round.elapsed - actor.hurt) / 9) : 0;
       const kick = actor.recoil * actor.recoil * 0.043;
@@ -364,44 +328,18 @@ export function operators(app: App, view: Models, portrait: number) {
       skin.lift += (skin.wallRaise - skin.lift) * Math.min(1, dt * 24);
 
       const pitch = throwing ? 0 : kick + slide * 0.23 + hurt * 0.12 + skin.lift * 0.53;
-      const bob = skin.run * (0.026 * detSin(stride * Math.PI * 4) - 0.021);
-      world.set(torso, Transform3D, {
-        x: -actor.aimX * kick,
-        z: -actor.aimZ * kick,
-        y: throwing ? 0.89 : 0.89 + bob - slide * 0.26,
-        qx: detCos(angle / 2) * detSin(pitch / 2),
-        qy: detSin(angle / 2) * detCos(pitch / 2),
-        qz: -detSin(angle / 2) * detSin(pitch / 2),
-        qw: detCos(angle / 2) * detCos(pitch / 2),
-      });
-      const next = actor.busy
-        ? actions.action
-        : !firing && speed > 0.65
-          ? actions.carry
-          : actions.aim;
-      const previous = world.getField(upper, AnimationPlayer, "clip");
-      if (previous !== next) {
-        const ticks = duration(actor.weapon);
-        const clipSeconds = library.peekClip(next)?.model?.take.duration;
-        const length = throwing
-          ? packs.grenade.duration
-          : clipSeconds
-            ? Math.max(1, clipSeconds / app.stepDt)
-            : 80;
-        const from = actor.busy
-          ? ((1 - actor.busy / ticks) * length) / 60
-          : next === actions.carry
-            ? stride * cycle
-            : 0;
-        play(animation, upper, next, {
-          fade: previous === 0 ? 0 : firing || throwing ? 0.04 : 0.12,
-          from,
-          speed: actor.busy ? length / ticks : 1,
-        });
-      } else if (throwing) {
-        // Release is a simulation event. The hand must agree even across a long frame.
-        seek(animation, upper, (packs.grenade.duration - actor.busy) / 60);
-      }
+      world.set(body, OperatorAim, { yaw: angleDelta(skin.legYaw, angle), pitch });
+      layers.setLayerParameter(body, "equipment", "item", actions.item);
+      layers.setLayerParameter(body, "equipment", "busy", actor.busy > 0);
+      layers.setLayerParameter(body, "equipment", "carry", !firing && speed > 0.65);
+      layers.setLayerParameter(body, "equipment", "strideTime", stride * cycle);
+      const length = throwing ? packs.grenade.duration / 60 : 4 / 3;
+      layers.setLayerParameter(
+        body,
+        "equipment",
+        "actionTime",
+        (1 - actor.busy / duration(actor.weapon)) * length,
+      );
       const haloAlpha = hero ? 0.64 : Math.round((0.62 + 0.38 * hurt) * 16) / 16;
       if (haloAlpha !== skin.haloAlpha) {
         skin.haloAlpha = haloAlpha;
@@ -412,15 +350,15 @@ export function operators(app: App, view: Models, portrait: number) {
   function recoil(id: EntityId) {
     const skin = visible.get(id);
     if (skin?.actions.kind === "gun")
-      playOneShot(animation, skin.upper, skin.actions.fire, { additive: true });
+      playOneShot(animation, skin.body, skin.actions.fire, { additive: true });
   }
   function socket(id: EntityId, point: "muzzle" | "eject") {
     const skin = visible.get(id);
     if (skin?.actions.kind !== "gun") return;
-    return modelSocketOf(animation, skin.upper, point === "muzzle" ? skin.actions.muzzle : point);
+    return modelSocketOf(animation, skin.body, point === "muzzle" ? skin.actions.muzzle : point);
   }
   function trail(dt: number) {
-    const knot = modelPoseOf(animation, skins[0]!.upper)?.sockets.get("knot");
+    const knot = modelPoseOf(animation, skins[0]!.body)?.sockets.get("knot");
     if (knot) flutter.animate(knot, motion.time, dt, motion.angle, motion.forward, motion.lateral);
   }
   return { draw, recoil, socket, trail };

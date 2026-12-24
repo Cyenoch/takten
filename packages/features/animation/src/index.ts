@@ -1,4 +1,5 @@
 export {
+  animationLayers,
   animationTime,
   currentState,
   enterState,
@@ -31,6 +32,7 @@ export {
   type JointPose,
 } from "./api";
 export type * from "./modelData";
+export type { ClipRef3D, BoneMaskDoc, MachineLayerDoc } from "./layerSource";
 export { solveModelControls, type ModelControl3D, type ModelControlResult } from "./modelIk";
 export { SocketAttachment3D, type ModelControls } from "./modelPlayback";
 export { RootMotion3D, type ModelDisplacement } from "./modelRoot";
@@ -93,6 +95,7 @@ export {
   type AnimationsApi,
   type MachineHandle,
   type MachineParameterMap,
+  type MachineLayerMap,
 } from "./library";
 export { AnimationPart, partId } from "./parts";
 export { PhysicalBone2D } from "./physicalBone";
@@ -105,6 +108,7 @@ export type { Skin } from "./skinData";
 export type { LoopMode } from "./time";
 export { SkinSet, type LoadedSkinSet } from "./skinSet";
 
+export type { AnimationLayerApi, LayerStatus3D } from "./parallel";
 export type { AnimationMarker } from "./animator";
 export {
   TIMELINE_SUFFIX,

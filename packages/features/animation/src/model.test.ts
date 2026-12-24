@@ -304,95 +304,142 @@ test("movement consumes only this step's request, before physics and pose public
   expect(history()).toEqual(steps);
 });
 
-test("a modeled stride survives placement once, rides a platform and stops at a Rapier wall across restore", () => {
-  const builder = createApp({ maxEntities: 16, stepRate: 60, deterministic: true, rollback: true })
-    .use(transformPlugin)
-    .use(assetsPlugin)
-    .use(animationPlugin())
-    .use(
-      physics3dPlugin({
-        motors: true,
-        backend: rapierPhysics3d(),
-        settings: { gravityY: 0, substeps: 4 },
-      }),
-    )
-    .use(characterAnimationPlugin());
-  return runTest(
-    Effect.map(buildApp(builder), (app) => {
-      const { world } = app;
-      const physics = app.get(Physics3D);
-      const body = world.spawn();
-      addTransform3D(world, body, { y: 0.81 });
-      world.add(body, RigidBody3D, { type: "kinematic" });
-      world.add(body, Collider3D, { shape: "capsule", radius: 0.3, halfHeight: 0.5 });
-      world.add(body, CharacterController3D);
-      world.add(body, CharacterMotor3D);
-      const generation = world.getField(body, CharacterMotor3D, "generation");
-      const platform = world.spawn();
-      addTransform3D(world, platform, { y: -0.2 });
-      world.add(platform, RigidBody3D, { type: "kinematic" });
-      world.add(platform, Collider3D, { shape: "box", hx: 2, hy: 0.2, hz: 2 });
-      const wall = world.spawn();
-      addTransform3D(world, wall, { x: 1.45 });
-      world.add(wall, RigidBody3D, { type: "fixed" });
-      world.add(wall, Collider3D, { shape: "box", hx: 0.5, hy: 3, hz: 3 });
-      const actor = world.spawn();
-      world.relate(actor, ChildOf, body);
-      addTransform3D(world, actor, { scaleX: 0.1, scaleY: 0.1, scaleZ: 0.1 });
-      const clip = app
-        .get(Animations)
-        .defineClip(
-          "stride",
-          compileClip(
-            { model: { ...binding, rootMotion: { node: "root", x: true } }, loop: "loop" },
+test.each([false, true])(
+  "a modeled stride (layered=%s) survives placement once, rides a platform and stops at a Rapier wall across restore",
+  (layered) => {
+    const builder = createApp({
+      maxEntities: 16,
+      stepRate: 60,
+      deterministic: true,
+      rollback: true,
+    })
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(animationPlugin())
+      .use(
+        physics3dPlugin({
+          motors: true,
+          backend: rapierPhysics3d(),
+          settings: { gravityY: 0, substeps: 4 },
+        }),
+      )
+      .use(characterAnimationPlugin());
+    return runTest(
+      Effect.map(buildApp(builder), (app) => {
+        const { world } = app;
+        const physics = app.get(Physics3D);
+        const body = world.spawn();
+        addTransform3D(world, body, { y: 0.81 });
+        world.add(body, RigidBody3D, { type: "kinematic" });
+        world.add(body, Collider3D, { shape: "capsule", radius: 0.3, halfHeight: 0.5 });
+        world.add(body, CharacterController3D);
+        world.add(body, CharacterMotor3D);
+        const generation = world.getField(body, CharacterMotor3D, "generation");
+        const platform = world.spawn();
+        addTransform3D(world, platform, { y: -0.2 });
+        world.add(platform, RigidBody3D, { type: "kinematic" });
+        world.add(platform, Collider3D, { shape: "box", hx: 2, hy: 0.2, hz: 2 });
+        const wall = world.spawn();
+        addTransform3D(world, wall, { x: 1.45 });
+        world.add(wall, RigidBody3D, { type: "fixed" });
+        world.add(wall, Collider3D, { shape: "box", hx: 0.5, hy: 3, hz: 3 });
+        const actor = world.spawn();
+        world.relate(actor, ChildOf, body);
+        addTransform3D(world, actor, { scaleX: 0.1, scaleY: 0.1, scaleZ: 0.1 });
+        const clip = app
+          .get(Animations)
+          .defineClip(
             "stride",
-            schema,
-            models,
-          ),
-        );
-      world.add(actor, AnimationPlayer, { clip, speed: 45 });
-      world.add(actor, CharacterRoot, { blend: "replacePlanar" });
-      app.step();
-      expect(physics.character(body)!.support).toBe(platform);
-      physics.target(platform, { x: 0, y: -0.2, z: 0.1 });
-      driveMotor3D(world, body, generation, { x: 6, z: 0 });
-      app.step();
-      expect(physics.character(body)!.velocityDelta.x).toBe(0);
-      expect(physics.character(body)!.carry.z).toBeCloseTo(0.1, 5);
-      expect(modelSocketOf(app, actor, "tip").m03).toBeCloseTo(0.5, 5);
-      physics.teleport(body, { x: 0, y: 0.81, z: 0 }, "clear");
-      app.step();
-      expect(physics.character(body)!.pending.x).toBeCloseTo(0.3, 5);
-      const checkpoint = world.snapshot();
-      const resume = () => {
-        world.set(actor, AnimationPlayer, { playing: false });
-        driveMotor3D(world, body, generation, { x: 0, z: 6 });
+            compileClip(
+              { model: { ...binding, rootMotion: { node: "root", x: true } }, loop: "loop" },
+              "stride",
+              schema,
+              models,
+            ),
+          );
+        if (layered) {
+          const library = app.get(Animations);
+          library.defineClip(
+            "gesture",
+            compileClip(
+              { model: { ...binding, mask: ["hand"] }, loop: "loop" },
+              "gesture",
+              schema,
+              models,
+            ),
+          );
+          library.defineMachine(
+            "gestureMachine",
+            defineMachine({ initial: "gesture", states: { gesture: { clip: "gesture" } } }),
+          );
+          const machine = library.defineMachine(
+            "locomotion",
+            defineMachine({
+              initial: "walk",
+              states: { walk: { clip: "stride" } },
+              layers: [
+                {
+                  id: "upper",
+                  machine: "gestureMachine",
+                  mode: "override",
+                  mask: { include: ["shoulder"], descendants: true },
+                  weight: 0.5,
+                  speed: 1,
+                  events: "active",
+                },
+              ],
+            }),
+          );
+          world.add(actor, AnimationStateMachine, { machine, speed: 45 });
+        } else world.add(actor, AnimationPlayer, { clip, speed: 45 });
+        const setPlaying = (playing: boolean) => {
+          if (layered) world.set(actor, AnimationStateMachine, { playing });
+          else world.set(actor, AnimationPlayer, { playing });
+        };
+        world.add(actor, CharacterRoot, { blend: "replacePlanar" });
         app.step();
-        const motion = physics.character(body)!;
-        expect(motion.achieved.x).toBeCloseTo(0.3, 3);
-        expect(motion.achieved.z).toBeCloseTo(0.1, 3);
-        expect(motion.pending.x).toBe(0);
+        expect(physics.character(body)!.support).toBe(platform);
+        physics.target(platform, { x: 0, y: -0.2, z: 0.1 });
+        driveMotor3D(world, body, generation, { x: 6, z: 0 });
         app.step();
-        expect(physics.character(body)!.achieved.x).toBe(0);
-        world.set(actor, AnimationPlayer, { playing: true });
-        app.stepN(2);
-        expect(physics.character(body)!.displacement.x).toBeCloseTo(0.3, 5);
-        expect(physics.character(body)!.achieved.x).toBeCloseTo(0.04, 3);
-        expect(modelSocketOf(app, actor, "tip").m03).toBeCloseTo(0.84, 3);
-        stopAnimation(app, actor);
-        driveMotor3D(world, body, generation, { x: 0, z: 6 });
+        expect(physics.character(body)!.velocityDelta.x).toBe(0);
+        expect(physics.character(body)!.carry.z).toBeCloseTo(0.1, 5);
+        expect(modelSocketOf(app, actor, "tip").m03).toBeCloseTo(0.5, 5);
+        physics.teleport(body, { x: 0, y: 0.81, z: 0 }, "clear");
         app.step();
-        expect(physics.character(body)!.achieved.x).toBe(0);
-        expect(physics.character(body)!.achieved.z).toBeCloseTo(0.1, 3);
-        return [world.stateHash(), modelSocketOf(app, actor, "tip")];
-      };
-      const result = resume();
-      world.restore(checkpoint);
-      expect(resume()).toEqual(result);
-    }),
-    headlessPlatform({ readFile: (path) => Bun.file(path).bytes() }),
-  );
-});
+        expect(physics.character(body)!.pending.x).toBeCloseTo(0.3, 5);
+        const checkpoint = world.snapshot();
+        const resume = () => {
+          setPlaying(false);
+          driveMotor3D(world, body, generation, { x: 0, z: 6 });
+          app.step();
+          const motion = physics.character(body)!;
+          expect(motion.achieved.x).toBeCloseTo(0.3, 3);
+          expect(motion.achieved.z).toBeCloseTo(0.1, 3);
+          expect(motion.pending.x).toBe(0);
+          app.step();
+          expect(physics.character(body)!.achieved.x).toBe(0);
+          setPlaying(true);
+          app.stepN(2);
+          expect(physics.character(body)!.displacement.x).toBeCloseTo(0.3, 5);
+          expect(physics.character(body)!.achieved.x).toBeCloseTo(0.04, 3);
+          expect(modelSocketOf(app, actor, "tip").m03).toBeCloseTo(0.84, 3);
+          if (layered) setPlaying(false);
+          else stopAnimation(app, actor);
+          driveMotor3D(world, body, generation, { x: 0, z: 6 });
+          app.step();
+          expect(physics.character(body)!.achieved.x).toBe(0);
+          expect(physics.character(body)!.achieved.z).toBeCloseTo(0.1, 3);
+          return [world.stateHash(), modelSocketOf(app, actor, "tip")];
+        };
+        const result = resume();
+        world.restore(checkpoint);
+        expect(resume()).toEqual(result);
+      }),
+      headlessPlatform({ readFile: (path) => Bun.file(path).bytes() }),
+    );
+  },
+);
 
 test("a masked swing and additive recoil ride above a gait and interrupted machine fades", () => {
   const { app, anim, world } = setup();

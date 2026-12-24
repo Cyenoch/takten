@@ -324,7 +324,11 @@ test("a replay reports the first step that differs, and which component", () => 
 test("a recording from another component layout is refused before the first step", () => {
   const { recording } = record();
   const app = game({ speed: IntSpeed });
-  expect(() => new ReplayPlayer(app, recording, same)).toThrow(/LAYOUT_MISMATCH.*component layout/);
+  const hash = app.world.stateHash();
+  expect(() => new ReplayPlayer(app, recording, same)).toThrow(
+    /LAYOUT_MISMATCH.*component layout.*Re-record.*recording format/,
+  );
+  expect(app.world.stateHash()).toBe(hash);
   expect(app.stepIndex).toBe(0);
 });
 

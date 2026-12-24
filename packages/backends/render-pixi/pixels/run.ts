@@ -90,6 +90,18 @@ async function publishAtlas(root: string, out: string, astc: boolean) {
         yield* host.host.loadAll(buildTools.map((plugin) => ({ plugin })));
         const project = yield* host.project.open(root);
         const assets = yield* host.service(AssetsServiceKey);
+        if (fox) {
+          const { file } = yield* Effect.promise(() =>
+            assets.convert("Fox.glb", Bun.file(join(root, "assets/Fox.glb")), {
+              project,
+              target: "web",
+              readModelAnimation: true,
+            }),
+          );
+          yield* Effect.promise(() =>
+            Bun.write(join(temp, "fox-pose.json"), JSON.stringify(file.modelAnimation)),
+          );
+        }
         return yield* Effect.promise(() =>
           assets.publish(project, "web", out, { hashNames: false }),
         );
@@ -295,6 +307,7 @@ using server = Bun.serve({
         : new Response("", { status: 404 });
     },
     "/published.json": Response.json(published),
+    "/fox-pose.json": () => new Response(Bun.file(join(temp, "fox-pose.json"))),
     "/encounter.json": Response.json(fixture ?? null),
     "/astc.json": Response.json({
       ...astc,

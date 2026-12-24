@@ -1,10 +1,12 @@
 import { Assets, type AssetPath } from "@takten/assets";
 import type { App } from "@takten/core";
-import { defineComponent, enumField, type EntityId } from "@takten/ecs";
+import { defineComponent, enumField, f64, type EntityId } from "@takten/ecs";
 import { Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detCos, detSin, type Pose3D } from "@takten/math";
 import type { SceneContext } from "@takten/scene/runtime";
 import { addTransform3D, ChildOf } from "@takten/transform";
+
+export const OperatorAim = defineComponent("OperatorAim", { yaw: f64(), pitch: f64() });
 
 /** The shadow and cutaway policy travels with the authored display part. */
 export const Cover3D = defineComponent("Cover3D", {

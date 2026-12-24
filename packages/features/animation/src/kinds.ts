@@ -171,7 +171,12 @@ export function animationKinds(
       assets: (data) =>
         findAssets(data, (path) => {
           const key = path.at(-1);
-          return path[0] === "states" && (key === "clip" || key === "machine");
+          return path[0] === "layers"
+            ? path.length === 3 && key === "machine"
+            : path[0] === "states" &&
+                (key === "clip" ||
+                  key === "machine" ||
+                  (path.at(-2) === "clip" && key === "library"));
         }),
     },
     {

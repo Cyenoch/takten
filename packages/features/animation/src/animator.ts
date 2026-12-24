@@ -1,5 +1,6 @@
 import type { App } from "@takten/core";
-import { NULL_ENTITY, type Cursor, type EntityId, type World } from "@takten/ecs";
+import { ParallelMachines, type Binding } from "./parallel";
+import { Without, NULL_ENTITY, type Cursor, type EntityId, type World } from "@takten/ecs";
 import { emitSound } from "@takten/audio";
 import { logger } from "@takten/log";
 import { detAtan2, mat2d, v2 } from "@takten/math";
@@ -15,6 +16,8 @@ import {
   AnimationPlayer,
   AnimationStateChanged,
   AnimationStateMachine,
+  AnimationLayerState3D,
+  MAX_LAYERS,
   MAX_CAPTURED,
   MAX_QUEUE,
   PENDING_SHOW,
@@ -79,11 +82,18 @@ export interface StartOptions {
 }
 
 export interface AnimationMarker {
+  readonly actor: EntityId;
+  readonly layer: string;
+  readonly generation: number;
+  readonly crossing: number;
   readonly entity: EntityId;
   readonly name: string;
 }
 
 interface PendingSeek {
+  readonly actor: EntityId;
+  readonly binding?: Binding | undefined;
+  readonly generation: number;
   readonly clip: Clip;
   readonly source: Clip | State;
   readonly from: number;
@@ -91,7 +101,7 @@ interface PendingSeek {
   readonly emitMarkers: boolean;
 }
 
-type TimedMarker = AnimationMarker & { readonly at: number };
+type TimedMarker = Pick<AnimationMarker, "entity" | "name"> & { readonly at: number };
 type Playback = "active" | "poseOnly" | "idle";
 
 const NO_CUES: readonly Cue[] = [];
@@ -122,6 +132,12 @@ export class Animator {
   private revision = 0;
   private readonly hops = new WeakMap<State, Map<number, Transition | undefined>>();
   readonly models: ModelPlayback;
+  readonly parallel: ParallelMachines;
+  private readonly travelBySlot = new Map<
+    EntityId,
+    { from: number; delta: number; period: number }
+  >();
+  private activeLayer: Binding | undefined;
   private readonly roots3D;
   private readonly extracting = new Set<EntityId>();
   private readonly covered = new Set<EntityId>();
@@ -173,6 +189,9 @@ export class Animator {
         (t.when === undefined || t.when(this.evalParams!))));
   private readonly cues: {
     readonly entity: EntityId;
+    readonly actor: EntityId;
+    readonly binding: Binding | undefined;
+    readonly order: number;
     readonly cue: Cue;
     readonly until: (() => boolean) | undefined;
     readonly at: number;
@@ -188,9 +207,7 @@ export class Animator {
   private readonly clipOf = (handle: number) => this.library.clipOf(handle);
   private readonly passCue = (cue: Cue, position: number, ascending: boolean) => {
     const { from, delta } = this.passing;
-    const at = this.presentation
-      ? this.frameEnd - this.clockTicks * (1 - (position - from) / delta)
-      : 0;
+    const at = this.frameEnd - this.clockTicks * (1 - (position - from) / delta);
     this.collectCue(cue, at, ascending);
   };
   /** What passes the cues that are being collected: see `clipOver`. */
@@ -215,6 +232,7 @@ export class Animator {
   ) {
     this.leaves = new Leaves(this.clipOf, stepDt);
     this.models = new ModelPlayback(app, world, library, (e) => this.pose(e, "rebuild"), controls);
+    this.parallel = new ParallelMachines(app, world, library, this);
     this.roots3D = world.query(RootMotion3D);
     this.roots = world.query(RootMotion2D);
     this.rootPart = world.field(RootMotion2D, "part");
@@ -226,7 +244,7 @@ export class Animator {
     const machine = world.field(AnimationStateMachine, "machine");
     this.parts = new PartFinder(world, (e) => player.has(e) || machine.has(e));
     this.players = world.query(AnimationPlayer);
-    this.machines = world.query(AnimationStateMachine);
+    this.machines = world.query(AnimationStateMachine, Without(AnimationLayerState3D));
     this.oneShots = world.query(AnimationOneShot);
   }
 
@@ -251,7 +269,7 @@ export class Animator {
   /** A synchronized blend advances one clock, even when its root leaf currently has zero weight. */
   private extracts(motion: Motion): boolean {
     if (motion.kind === "clip")
-      return motion.at < 0 && !!this.clipOf(motion.clip).model?.rootMotion;
+      return motion.at < 0 && !!(motion.take ?? this.clipOf(motion.clip)).model?.rootMotion;
     if (motion.kind === "add") return this.extracts(motion.base) || this.extracts(motion.delta);
     for (const point of motion.motions) if (this.extracts(point)) return true;
     return false;
@@ -261,6 +279,7 @@ export class Animator {
    * Resolve ownership and extraction before any playhead advances.
    */
   private prepareModels() {
+    this.parallel.bind();
     if (!this.library.hasModelClips) return;
     const { world, models, library, players, machines, oneShots } = this;
     models.beginStep();
@@ -368,9 +387,10 @@ export class Animator {
   }
 
   /** Moves everything else on, starts what the game has started since `advance`, and writes the poses. */
-  step(seeks?: ReadonlyMap<EntityId, PendingSeek>): void {
+  step(seeks?: Map<EntityId, PendingSeek>): void {
     const { world, players, machines, oneShots, posed, starts, advanced } = this;
     this.tweens = this.tweensOf();
+    if (!this.presentation) this.parallel.bind();
     const [p] = players.cursors;
     for (let i = 0, n = players.count(); i < n; i++) {
       const e = players.seek(i);
@@ -391,6 +411,29 @@ export class Animator {
           ? this.advanceMachine(e, m) !== "idle"
           : this.updateMachine(e, m, sample.wasAtEnd, sample.wasTime);
       this.showBase(e, shown);
+      const layers = this.parallel.of(e);
+      if (!layers) continue;
+      if (!m.playing) {
+        if (shown)
+          for (const { slot } of layers)
+            world.mutate(slot, AnimationStateMachine, (layer) => this.showPaused(layer));
+        continue;
+      }
+      for (const b of layers) {
+        const source = b.plan.sync === 0 ? e : layers[b.plan.sync - 1]?.slot;
+        this.activeLayer = b;
+        try {
+          world.mutate(b.slot, AnimationStateMachine, (layer) =>
+            this.advanceMachine(
+              e,
+              layer,
+              source === undefined ? undefined : this.travelBySlot.get(source),
+            ),
+          );
+        } finally {
+          this.activeLayer = undefined;
+        }
+      }
     }
     // Removed at once and not by a command: what the game starts later in this step would go with it.
     const idle = this.idleOneShots;
@@ -438,20 +481,19 @@ export class Animator {
     }
     for (const e of idle) releaseCapture(world, e);
     // Last, so sounds and effects come from where the parts are now.
-    if (seeks) {
-      const markers = this.markersForSeeks(seeks);
-      for (const { entity, name } of markers) {
-        this.emitMarker({ entity, name });
-      }
-    }
-    if (this.presentation) this.cues.sort((a, b) => a.at - b.at);
-    for (const { entity, cue, until } of this.cues) {
-      if (world.isAlive(entity)) this.sendCue(entity, cue, until);
+    if (seeks) this.deliverSeeks(seeks);
+    if (this.presentation || world.componentCount(AnimationLayerState3D))
+      this.cues.sort((a, b) => a.at - b.at || a.order - b.order);
+    for (const { entity, cue, until, actor, binding } of this.cues) {
+      if (!world.isAlive(entity) || !world.isAlive(actor)) continue;
+      if (cue.kind === "marker") this.notify(actor, entity, cue.name, binding);
+      else this.sendCue(entity, cue, until);
     }
     this.forget();
   }
 
   private forget(): void {
+    this.travelBySlot.clear();
     this.extracting.clear();
     this.covered.clear();
     this.advanced.clear();
@@ -610,7 +652,12 @@ export class Animator {
     }
   }
 
-  private advanceMachine(e: EntityId, m: MachineCursor): Playback {
+  private advanceMachine(
+    e: EntityId,
+    m: MachineCursor,
+    sync?: { from: number; delta: number; period: number },
+  ): Playback {
+    const binding = this.activeLayer;
     if (m.machine === 0) {
       this.models.clear(e);
       return "idle";
@@ -634,7 +681,8 @@ export class Animator {
       this.library.hasModelClips &&
       m.depth > 1 &&
       !!this.models.modelOf(machine);
-    if (advanceFades(m, this.clockSteps, displayFade) && displayFade) this.covered.add(e);
+    if (advanceFades(m, this.clockSteps, displayFade) && displayFade)
+      this.covered.add(binding?.slot ?? e);
     const top = m.depth - 1;
     const weights = layerWeights(m, this.weights);
     for (let i = 0; i <= top; i++) {
@@ -646,15 +694,32 @@ export class Animator {
       const speed = state.speedParameter < 0 ? state.speed : m.parameters.get(state.speedParameter);
       const ticks = deltaTicks(e, m.speed * speed, this.clockTicks);
       const length = this.lengthOf(state);
-      const delta = mixed ? Math.round((ticks * MIXED_LENGTH) / leaves.length()) : ticks;
+      let delta = mixed ? Math.round((ticks * MIXED_LENGTH) / leaves.length()) : ticks;
+      const period = periodOf(length, loop);
+      if (sync) {
+        const start = Math.round((sync.from * period) / sync.period);
+        delta = Math.round(((sync.from + sync.delta) * period) / sync.period) - start;
+        m.time.set(i, start);
+        if (i === top && m.pending !== 0) m.time.set(i, advanceTime(start, delta, length, loop));
+      }
       const time = m.time.get(i);
       const advances = i < top || m.pending === 0;
       if (i < top) {
         m.time.set(i, advanceTime(time, delta, length, loop));
       } else {
+        if (binding || machine.layers?.length) {
+          const travel = advances
+            ? loop === "none"
+              ? advanceTime(time, delta, length, loop) - time
+              : delta
+            : 0;
+          this.travelBySlot.set(binding?.slot ?? e, { from: time, delta: travel, period });
+        }
         const main = leaves.main();
         const clip = leaves.clips[main] as Clip;
-        const cues = (leaves.fixed[main] as number) < 0 ? clip.cues : NO_CUES;
+        const muted =
+          binding && (binding.plan.source.events === "none" || !this.parallel.weight(binding));
+        const cues = !muted && (leaves.fixed[main] as number) < 0 ? clip.cues : NO_CUES;
         if (this.advanceTop(e, m, cues, length / clip.length, length, loop, delta)) {
           this.finish(e, state.motion.kind === "clip" ? state.motion.clip : 0, state.name);
         }
@@ -671,7 +736,7 @@ export class Animator {
           delta,
           share * captureShare(m),
           false,
-          i,
+          i + (binding?.order ?? 0) * MAX_LAYERS,
         );
       }
     }
@@ -703,6 +768,13 @@ export class Animator {
     const cues = (leaves.fixed[main] as number) < 0 ? clip.cues : NO_CUES;
     const length = this.lengthOf(state);
     const speed = state.speedParameter < 0 ? state.speed : m.parameters.get(state.speedParameter);
+    if (machine.layers?.length) {
+      this.travelBySlot.set(e, {
+        from: m.time.get(m.depth - 1),
+        delta: 0,
+        period: periodOf(length, this.loopOf(state, machine)),
+      });
+    }
     this.showNewest(
       e,
       m,
@@ -782,7 +854,12 @@ export class Animator {
     );
     m.taken = taken.index + 1;
     if (taken === hop && taken.to !== destination - 1) m.destination = destination;
-    if (this.presentation) return;
+    if (
+      this.presentation ||
+      (this.activeLayer &&
+        (this.activeLayer.plan.source.events === "none" || !this.parallel.weight(this.activeLayer)))
+    )
+      return;
     const ev = this.world.events.alloc(AnimationStateChanged);
     ev.entity = e;
     ev.from = from.name;
@@ -973,7 +1050,12 @@ export class Animator {
   }
 
   private finish(entity: EntityId, clip: number, state: string): void {
-    if (this.presentation) return;
+    if (
+      this.presentation ||
+      (this.activeLayer &&
+        (this.activeLayer.plan.source.events === "none" || !this.parallel.weight(this.activeLayer)))
+    )
+      return;
     const ev = this.world.events.alloc(AnimationFinished);
     ev.entity = entity;
     ev.clip = clip;
@@ -1010,9 +1092,24 @@ export class Animator {
     const { world, library, passing } = this;
     const until =
       cue.kind === "sound" && cue.stopWithClip
-        ? clipOver(world, library, passing.entity, passing.source, passing.isOneShot)
+        ? clipOver(
+            world,
+            library,
+            this.activeLayer?.slot ?? passing.entity,
+            passing.source,
+            passing.isOneShot,
+          )
         : undefined;
-    this.cues.push({ entity, cue, until, at });
+    const binding = this.activeLayer;
+    this.cues.push({
+      entity,
+      cue,
+      until,
+      at,
+      actor: passing.entity,
+      binding,
+      order: passing.isOneShot ? 3 : (binding?.order ?? 0),
+    });
   }
 
   private startPart({ entity, clip, at }: (typeof this.starts)[number], end: number): void {
@@ -1067,8 +1164,25 @@ export class Animator {
     return this.onMarker !== undefined || this.entityMarkers.size > 0;
   }
 
-  private emitMarker(marker: AnimationMarker): void {
-    const { entity } = marker;
+  private notify(actor: EntityId, entity: EntityId, name: string, binding?: Binding) {
+    if (!this.world.isActive(actor)) return;
+    const first = this.parallel.of(actor)?.[0];
+    if (binding && binding.generation !== first?.generation) return;
+    const slot = binding?.slot ?? first?.slot;
+    const crossing =
+      slot === undefined
+        ? 0
+        : this.world.mutate(slot, AnimationLayerState3D, (data) =>
+            binding ? data.crossing++ : data.baseCrossing++,
+          );
+    const marker: AnimationMarker = {
+      actor,
+      entity,
+      name,
+      layer: binding?.plan.source.id ?? "base",
+      generation: first?.generation ?? actor,
+      crossing,
+    };
     if (!this.world.isActive(entity)) return;
     this.onMarker?.(marker);
     if (!this.world.isActive(entity)) return;
@@ -1131,37 +1245,50 @@ export class Animator {
       (emitMarkers || this.hasMarkerListeners() || this.pendingSeeks?.has(e) === true);
     const touchedParts = sampleNow ? ([] as EntityId[]) : undefined;
     if (this.world.has(e, AnimationStateMachine)) {
-      this.world.mutate(e, AnimationStateMachine, (m) => {
-        const machine = this.prepareMachine(m);
-        const top = m.depth - 1;
-        const state = machine.states[m.source.get(top)] as State;
-        const leaves = this.leaves.collect(state.motion, m.parameters, m.fading);
-        const length = leaves.length();
-        const time = Math.min(ticks, length);
-        const stateLength = this.lengthOf(state);
-        const previous = m.time.get(top);
-        const position = Math.round((time / length) * stateLength);
-        m.time.set(top, position);
-        m.pending = PENDING_SHOW;
-        m.ended = false;
-        const main = leaves.main();
-        const clip = leaves.clips[main] as Clip;
-        if ((leaves.fixed[main] as number) < 0) {
-          const target = (time / length) * clip.length;
-          if (trackSeek) {
-            const from = clipTimeAt(previous, stateLength, this.loopOf(state, machine));
-            this.rememberSeek(
-              e,
-              clip,
-              state,
-              (from * clip.length) / stateLength,
-              (position * clip.length) / stateLength,
-              emitMarkers,
-            );
-          }
-          this.seekParts(e, clip, target, touchedParts);
-        } else this.pendingSeeks?.delete(e);
-      });
+      this.parallel.bind();
+      const phases: number[] = [];
+      const seekMachine = (binding?: Binding) =>
+        this.world.mutate(binding?.slot ?? e, AnimationStateMachine, (m) => {
+          const machine = this.prepareMachine(m);
+          const top = m.depth - 1;
+          const state = machine.states[m.source.get(top)] as State;
+          const leaves = this.leaves.collect(state.motion, m.parameters, m.fading);
+          const length = leaves.length();
+          const phase =
+            binding && binding.plan.sync >= 0
+              ? phases[binding.plan.sync]!
+              : Math.min(ticks, length) / length;
+          phases.push(phase);
+          const time = phase * length;
+          const stateLength = this.lengthOf(state);
+          const previous = m.time.get(top);
+          const position = Math.round((time / length) * stateLength);
+          m.time.set(top, position);
+          m.pending = PENDING_SHOW;
+          m.ended = false;
+          const main = leaves.main();
+          const clip = leaves.clips[main] as Clip;
+          if ((leaves.fixed[main] as number) < 0) {
+            const target = (time / length) * clip.length;
+            if (trackSeek) {
+              const from = clipTimeAt(previous, stateLength, this.loopOf(state, machine));
+              this.rememberSeek(
+                e,
+                clip,
+                state,
+                (from * clip.length) / stateLength,
+                (position * clip.length) / stateLength,
+                emitMarkers &&
+                  (!binding ||
+                    (binding.plan.source.events === "active" && this.parallel.weight(binding) > 0)),
+                binding,
+              );
+            }
+            this.seekParts(e, clip, target, touchedParts);
+          } else this.pendingSeeks?.delete(binding?.slot ?? e);
+        });
+      seekMachine();
+      for (const b of this.parallel.of(e) ?? []) seekMachine(b);
     } else {
       this.world.mutate(e, AnimationPlayer, (p) => {
         if (
@@ -1207,6 +1334,7 @@ export class Animator {
     if (world.isAlive(e)) {
       this.pose(e);
       clearPending(e);
+      for (const b of this.parallel.of(e) ?? []) clearPending(b.slot);
     }
     for (const child of touchedParts) {
       if (!world.isAlive(child)) continue;
@@ -1220,12 +1348,7 @@ export class Animator {
         s.shown = s.set;
       });
     }
-    const pending = this.pendingSeeks?.get(e);
-    if (!pending) return;
-    this.pendingSeeks!.delete(e);
-    for (const { entity, name } of this.sortedSeekMarkers(e, pending)) {
-      this.emitMarker({ entity, name });
-    }
+    if (this.pendingSeeks) this.deliverSeeks(this.pendingSeeks, e);
   }
 
   private rememberSeek(
@@ -1235,10 +1358,15 @@ export class Animator {
     from: number,
     to: number,
     emitMarkers: boolean,
+    binding?: Binding,
   ): void {
     const seeks = (this.pendingSeeks ??= new Map());
-    const prior = seeks.get(e);
-    seeks.set(e, {
+    const key = binding?.slot ?? e;
+    const prior = seeks.get(key);
+    seeks.set(key, {
+      actor: e,
+      binding,
+      generation: this.parallel.of(e)?.[0]?.generation ?? e,
       clip,
       source,
       from: prior?.source === source && prior.clip === clip ? prior.from : from,
@@ -1254,8 +1382,21 @@ export class Animator {
     return markers.sort((a, b) => a.at - b.at);
   }
 
-  private *markersForSeeks(seeks: ReadonlyMap<EntityId, PendingSeek>): Iterable<TimedMarker> {
-    for (const [e, pending] of seeks) yield* this.sortedSeekMarkers(e, pending);
+  private deliverSeeks(seeks: Map<EntityId, PendingSeek>, only?: EntityId) {
+    const events: { seek: PendingSeek; marker: TimedMarker; at: number }[] = [];
+    for (const [key, seek] of seeks) {
+      if (only !== undefined && only !== seek.actor) continue;
+      seeks.delete(key);
+      if ((this.parallel.of(seek.actor)?.[0]?.generation ?? seek.actor) !== seek.generation)
+        continue;
+      for (const marker of this.sortedSeekMarkers(seek.actor, seek))
+        events.push({ seek, marker, at: (marker.at - seek.from) / (seek.to - seek.from) });
+    }
+    events.sort(
+      (a, b) => a.at - b.at || (a.seek.binding?.order ?? 0) - (b.seek.binding?.order ?? 0),
+    );
+    for (const { seek, marker } of events)
+      this.notify(seek.actor, marker.entity, marker.name, seek.binding);
   }
 
   private collectSeekMarkers(
@@ -1358,10 +1499,6 @@ export class Animator {
   }
 
   private sendCue(entity: EntityId, cue: Cue, until: (() => boolean) | undefined): void {
-    if (cue.kind === "marker") {
-      this.emitMarker({ entity, name: cue.name });
-      return;
-    }
     if (this.presentation) return;
     if (cue.kind === "event") {
       const ev = this.world.events.alloc(cue.event);
@@ -1429,8 +1566,10 @@ export class Animator {
         previousShare = p.playing && mode === "step" ? captureShare(p, 1) : share;
         return p.reset;
       });
-    } else if (world.has(e, AnimationStateMachine)) {
-      reset = world.read(e, AnimationStateMachine, (m) => {
+    }
+    const collect = (binding?: Binding) =>
+      world.read(binding?.slot ?? e, AnimationStateMachine, (m) => {
+        const amount = binding ? this.parallel.weight(binding) : 1;
         if (m.machine === 0 || m.running === 0) return 0;
         const machine = this.library.machineOf(m.running);
         const weights = layerWeights(m, this.weights);
@@ -1450,27 +1589,59 @@ export class Animator {
             const fixed = leaves.fixed[k] as number;
             const at = fixed >= 0 ? fixed : (time * clip.length) / length;
             const w = weight * (leaves.weights[k] as number);
-            const slot = fixed < 0 ? i : undefined;
+            const slot = fixed < 0 ? i + (binding?.order ?? 0) * MAX_LAYERS : undefined;
             const previousWeight = prior[i]! * leaves.weights[k]!;
             if (leaves.additive[k])
               deltas.push({ clip, time: at, weight: w, slot, previousWeight });
             else {
-              if (w) mixer?.add(clip, at, w);
-              if (clip.model) models.add(e, clip, at, w, "mix", slot, previousWeight);
+              if (w && !binding) mixer?.add(clip, at, w);
+              if (clip.model)
+                models.add(
+                  e,
+                  clip,
+                  at,
+                  w,
+                  "mix",
+                  slot,
+                  previousWeight,
+                  binding?.plan.blend,
+                  amount,
+                );
             }
           }
         }
+        if (binding) return 0;
         share = captureShare(m);
         previousShare = m.playing && mode === "step" ? captureShare(m, 1) : share;
         return m.reset;
       });
-    }
+    if (world.has(e, AnimationStateMachine)) reset = collect();
     mixer?.settle(reset === 0 ? undefined : this.library.clipOf(reset));
-    for (let i = 0, n = deltas.length; i < n; i++) {
-      const d = deltas[i]!;
-      if (d.weight) mixer?.addDelta(d.clip, d.time, d.weight);
-      if (d.clip.model) models.add(e, d.clip, d.time, d.weight, "add", d.slot, d.previousWeight);
-    }
+    const applyDeltas = (binding?: Binding) => {
+      for (const d of deltas) {
+        if (d.weight && !binding) mixer?.addDelta(d.clip, d.time, d.weight);
+        if (d.clip.model)
+          models.add(
+            e,
+            d.clip,
+            d.time,
+            d.weight,
+            "add",
+            d.slot,
+            d.previousWeight,
+            binding?.plan.blend,
+            binding ? this.parallel.weight(binding) : 1,
+          );
+      }
+      deltas.length = 0;
+    };
+    applyDeltas();
+    const layers = this.parallel.of(e);
+    if (layers)
+      for (const binding of layers) {
+        collect(binding);
+        applyDeltas(binding);
+      }
     if (world.has(e, AnimationOneShot)) {
       world.read(e, AnimationOneShot, (o) => {
         for (let i = 0, n = oneShotCount(o); i < n; i++) {

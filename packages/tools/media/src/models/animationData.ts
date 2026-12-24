@@ -5,6 +5,7 @@ import type { MotionDocument } from "@takten/animation/motion";
 import { targetIds } from "./motion";
 
 export interface AnimationInputs {
+  readonly takes?: MotionDocument["clips"];
   readonly targets?: Readonly<Record<string, number>>;
   readonly sockets?: MotionDocument["sockets"];
 }
@@ -25,7 +26,7 @@ export function animationData(
   scenes: readonly string[],
   defaultScene: string,
   clips: readonly string[],
-  { targets = {}, sockets = {} }: AnimationInputs,
+  { targets = {}, sockets = {}, takes = {} }: AnimationInputs,
 ): ModelAnimationData {
   const nodes = root.listNodes();
   const indices = new Map(nodes.map((node, index) => [node, index]));
@@ -98,7 +99,8 @@ export function animationData(
           values: values(sampler.getOutput()!),
         };
       });
-      return { name: clips[i]!, duration, channels };
+      const id = Object.keys(takes).find((key) => takes[key]!.name === clips[i]);
+      return { ...(id && { id }), name: clips[i]!, duration, channels };
     }),
   };
 }

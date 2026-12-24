@@ -2,6 +2,7 @@ import { Animations, AnimationStateMachine } from "@takten/animation";
 import {
   compileClip,
   compileMachine,
+  machineClipRefs,
   compileSkin,
   compileSkinSet,
   normalizeClip,
@@ -173,8 +174,19 @@ export const animationPlugin = definePlugin({
           owner,
         );
         yield* editor.dataFiles(
-          files(".machine.json", (app, path, content) => {
-            app.get(Animations).replaceMachine(path, compileMachine(content, path, machineOf));
+          files(".machine.json", (app, path, content, options) => {
+            const compiled = compileMachine(content, path, machineOf);
+            if (
+              options?.forEdit &&
+              machineClipRefs(compiled).some(
+                (ref) =>
+                  typeof ref !== "string" ||
+                  (editor.connection.state.data.get(editor.assetFileOf(ref)) as ClipDoc | undefined)
+                    ?.model,
+              )
+            )
+              return;
+            app.get(Animations).replaceMachine(path, compiled);
           }),
           owner,
         );

@@ -28,6 +28,8 @@ import {
   type TrackData,
 } from "./data";
 import type { ModelAnimationData, ModelBindingData, ModelBindingDoc } from "./modelData";
+import { resolveLayerBlend } from "./layerPlan";
+import { takeKey } from "./layerSource";
 import { ModelRoot } from "./modelRoot";
 import { validateModelBinding } from "./modelValidation";
 import { normalizeMachine, type MachineDoc, type MotionDoc } from "./machineDoc";
@@ -121,7 +123,9 @@ function linkModel(
   const scene =
     data.scenes.find((s) => s.name === name) ?? fail("scene", `unknown scene "${name}"`);
   const take =
-    data.clips.find((t) => t.name === doc.clip) ?? fail("clip", `unknown take "${doc.clip}"`);
+    data.clips.find((t) => t.id === doc.clip) ??
+    data.clips.find((t) => t.name === doc.clip) ??
+    fail("clip", `unknown take "${doc.clip}"`);
   const selected = new Set<number>();
   if (doc.mask) {
     for (const id of doc.mask) {
@@ -294,10 +298,66 @@ export async function compileAnimations(
     if (data) out[path] = data;
   }
   for (const [file, data] of Object.entries(out)) {
-    if (data.kind === "machine") machineBinding(file, data, out, issues);
+    if (data.kind !== "machine") continue;
+    const resolved = attempt(() => resolveMachineSources(file, data, out, models));
+    if (resolved) out[file] = resolved;
   }
   if (issues.length > 0) throw new DocumentError({ issues });
   return out;
+}
+
+/** Link the complete machine closure before any editor or build can publish it. */
+export function resolveMachineSources(
+  file: string,
+  machine: MachineData,
+  compiled: Readonly<Record<string, AnimationData>>,
+  models?: ReadonlyMap<string, ModelAnimationData>,
+): MachineData {
+  const issues: DocumentIssue[] = [];
+  const takes: Record<string, ModelBindingData> = {};
+  const references: Record<string, ModelBindingData> = Object.create(null);
+  const binding = machineBinding(
+    file,
+    machine,
+    compiled,
+    issues,
+    models,
+    takes,
+    !!machine.layers?.length,
+  );
+  for (const [i, layer] of (machine.layers ?? []).entries()) {
+    const path = "/layers/" + i + "/";
+    function fail(key: string, message: string): never {
+      throw new DocumentError({
+        issues: [{ file, path: path + key, message: layer.id + ": " + message }],
+      });
+    }
+    const child = compiled[layer.machine];
+    if (layer.machine === file) fail("machine", "recursive layer");
+    if (child?.kind !== "machine") fail("machine", "missing machine " + layer.machine);
+    if (child.layers?.length) fail("machine", "nested parallel layers in " + layer.machine);
+    if (!binding) fail("machine", "base needs a resolved model clip");
+    const other = machineBinding(layer.machine, child, compiled, issues, models, {}, true, true);
+    if (!other || other.source !== binding.source || other.scene.name !== binding.scene.name)
+      fail("machine", "incompatible model in " + layer.machine);
+    let reference: ModelBindingData | undefined;
+    if (layer.mode === "additive" && layer.reference !== "rest") {
+      const take = layer.reference.take;
+      const data = models?.get(binding.source);
+      const found =
+        data?.clips.find((t) => t.id === take) ?? data?.clips.find((t) => t.name === take);
+      if (!found) fail("reference/take", "unknown take " + take);
+      reference = { source: binding.source, scene: binding.scene, take: found };
+      references[layer.id] = reference;
+    }
+    resolveLayerBlend(layer, binding, reference?.take, fail);
+  }
+  if (issues.length) throw new DocumentError({ issues });
+  return {
+    ...machine,
+    ...(Object.keys(takes).length && { takes }),
+    ...(Object.keys(references).length && { references }),
+  };
 }
 
 function machineBinding(
@@ -305,6 +365,10 @@ function machineBinding(
   machine: MachineData,
   compiled: Readonly<Record<string, AnimationData>>,
   issues: DocumentIssue[],
+  models?: ReadonlyMap<string, ModelAnimationData>,
+  takes: Record<string, ModelBindingData> = {},
+  required = false,
+  overlay = false,
 ): ModelBindingData | undefined {
   let binding: ModelBindingData | undefined;
   function visit(motion: MotionDoc, path: string[]) {
@@ -315,9 +379,36 @@ function machineBinding(
       visit(motion.add.base, [...path, "add", "base"]);
       visit(motion.add.delta, [...path, "add", "delta"]);
     } else {
-      const clip = compiled[motion.clip];
-      if (clip?.kind !== "clip" || !clip.model) return;
-      const model = clip.model;
+      const ref = motion.clip;
+      let model: ModelBindingData | undefined;
+      if (typeof ref === "string") {
+        const clip = compiled[ref];
+        if (clip?.kind === "clip") model = clip.model;
+        if (!model) {
+          if (required)
+            issues.push({
+              file,
+              path: jsonPointer([...path, "clip"]),
+              message: "expected a model clip: " + ref,
+            });
+          return;
+        }
+      } else {
+        const key = takeKey(ref);
+        model =
+          machine.takes?.[key] ??
+          (takes[key] ??= linkModel(
+            file,
+            { source: ref.library, clip: ref.take, ...(ref.binding && { scene: ref.binding }) },
+            models,
+          ));
+      }
+      if (overlay && model.rootMotion)
+        issues.push({
+          file,
+          path: jsonPointer([...path, "clip"]),
+          message: "only the base machine can extract rootMotion",
+        });
       if (binding && (model.source !== binding.source || model.scene.name !== binding.scene.name)) {
         issues.push({
           file,
@@ -342,6 +433,12 @@ export function validateModelDrivers(
   const issues: DocumentIssue[] = [];
   for (const [entity, { components }] of entities) {
     const visual = components["Model3D"];
+    if (components["AnimationPlayer"] && components["AnimationStateMachine"])
+      issues.push({
+        file,
+        path: jsonPointer(["entities", entity, "AnimationStateMachine"]),
+        message: "entity " + entity + ": AnimationPlayer conflicts with AnimationStateMachine",
+      });
     for (const [owner, field] of [
       ["AnimationPlayer", "clip"],
       ["AnimationStateMachine", "machine"],

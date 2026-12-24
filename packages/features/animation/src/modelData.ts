@@ -28,6 +28,7 @@ export interface ModelSceneData {
 }
 
 export interface ModelTakeData {
+  readonly id?: string;
   readonly name: string;
   readonly duration: number;
   readonly channels: readonly ModelChannelData[];

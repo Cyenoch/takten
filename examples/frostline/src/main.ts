@@ -32,7 +32,8 @@ import { layers } from "./layers";
 import { mix } from "./mix";
 import { battle } from "./rules";
 import { speakers } from "./speakers";
-import { Cover3D } from "./models";
+import { Cover3D, OperatorAim } from "./models";
+import { operatorControls } from "./operators";
 import { stage } from "./stage";
 
 export { client, world as predictedWorld } from "./online";
@@ -114,15 +115,16 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     )
     .use(battle("menu"))
     .use(graphics3D({ storage: "presentation" }))
-    .presentationComponent(Cover3D)
+    .presentationComponent(Cover3D, OperatorAim)
     .use(visualEffectsPlugin({ platform, spatial: spatialEffects }))
     .use(
       animationPlugin({
         readText: platform.fetchText,
         presentationClock: "scaled",
+        modelControls: operatorControls,
         capacity: {
-          AnimationPlayer: entrants,
-          AnimationStateMachine: entrants,
+          AnimationLayerState3D: entrants,
+          AnimationStateMachine: entrants * 2,
           AnimationOneShot: entrants,
           SocketAttachment3D: entrants * 2,
         },

@@ -1,9 +1,16 @@
+import { TICKS_PER_STEP, type Clip, type MachineData } from "@takten/animation";
 import { playedTime } from "@takten/animation/editing";
 import { easeFns } from "@takten/tween";
 import {
   chooseTransition,
   eachCue,
-  type loadMachine,
+  loadMachine,
+  Leaves,
+  advanceFading,
+  resolveLayerBlend,
+  type ModelContribution,
+  type MachineLayerDoc,
+  type ClipRef3D,
   compileClip,
   ModelPose,
   type AnimationSchema,
@@ -30,6 +37,7 @@ export type LayerPreview = {
   weight: number;
   mode: "cover" | "add";
   stepDt: number;
+  contributions?: (time: number) => ModelContribution[];
   transition?: {
     from: string;
     to: string;
@@ -143,6 +151,7 @@ export function prepareLayers(
   weight: number,
   mode: LayerPreview["mode"],
   stepDt: number,
+  machine?: MachinePreview,
 ): LayerPreview {
   const { rig, model } = doc;
   const name = base.take.scene;
@@ -191,22 +200,86 @@ export function prepareLayers(
         {
           defaultScene: name,
           scenes: [scene],
-          clips: [{ name: take.name, duration: take.duration, channels }],
+          clips: [{ id: doc.model!.clip, name: take.name, duration: take.duration, channels }],
         },
       ],
     ]);
     return compileClip(doc, file, schema, models).model!;
   }
-  return {
+  const primary = link(base);
+  const secondary = overlay ? link(overlay) : null;
+  const preview: LayerPreview = {
     base,
     overlay,
     weight,
     mode,
     stepDt,
-    primary: link(base),
-    secondary: overlay ? link(overlay) : null,
+    primary,
+    secondary,
     player: new ModelPose(model, scene),
   };
+  if (machine) {
+    const { result, children, values, takeOf } = machine;
+    if (result.transition) preview.transition = result.transition;
+    const bind = (sample: StateSample) =>
+      sample.parts.map((part) => ({ ...part, binding: link(part.game) }));
+    const from = bind(result.from);
+    const to = result.to ? bind(result.to) : [];
+    const groups = children.map(({ source, sample }) => {
+      const ref = source.mode === "additive" ? source.reference : "rest";
+      const reference =
+        ref === "rest"
+          ? undefined
+          : link(takeOf({ library: model, take: ref.take, loop: "hold" })).take;
+      const blend = resolveLayerBlend(source, primary, reference, (key, reason) => {
+        throw new Error(source.id + "/" + key + ": " + reason);
+      });
+      const influence = typeof source.weight === "number" ? source.weight : values[source.weight]!;
+      if (!(influence >= 0 && influence <= 1))
+        throw new Error(source.id + "/weight: expected 0..1");
+      const parts = bind(sample);
+      if (parts.some((part) => part.binding.rootMotion))
+        throw new Error(source.id + ": only base may extract rootMotion");
+      return { source, parts, blend, influence, sample };
+    });
+    preview.contributions = (time) => {
+      const { phase, secondaryPhase, weight } = layerSample(preview, time);
+      const out: ModelContribution[] = [];
+      function add(
+        parts: typeof from,
+        position: number,
+        share: number,
+        group?: (typeof groups)[number],
+      ) {
+        for (const part of parts)
+          out.push({
+            binding: part.binding,
+            phase: part.fixed ?? position,
+            weight: part.weight * share,
+            mode: part.additive ? "add" : "mix",
+            group: group?.blend,
+            influence: group?.influence ?? 1,
+          });
+      }
+      add(from, phase, preview.transition ? 1 - weight : 1);
+      add(to, secondaryPhase, weight);
+      const phases = new Map([["base", preview.transition ? secondaryPhase : phase]]);
+      for (const group of groups) {
+        const { source, sample } = group;
+        const speed = source.speed * sample.speed;
+        const length = gameLength(sample.game);
+        const seconds = time * speed + (speed < 0 ? length : sample.offset);
+        const position = source.sync
+          ? phases.get(source.sync)!
+          : playedTime({ length, loop: sample.game.doc.loop }, 0, seconds / stepDt, stepDt) /
+            length;
+        phases.set(source.id, position);
+        add(group.parts, position, 1, group);
+      }
+      return out;
+    };
+  }
+  return preview;
 }
 
 export function gameLength(game: GameClip) {
@@ -243,26 +316,28 @@ export function layerSample(layer: LayerPreview, elapsed: number) {
 export function gameTracks(base: MotionPose, layer: LayerPreview, time: number) {
   const { primary, secondary, player, mode } = layer;
   const { phase, secondaryPhase, weight } = layerSample(layer, time);
-  player.preview([
-    {
-      binding: primary,
-      phase,
-      weight: layer.transition ? 1 - weight : 1,
-      mode: "mix",
-      interval: undefined,
-    },
-    ...(secondary
-      ? [
-          {
-            binding: secondary,
-            phase: secondaryPhase,
-            weight,
-            mode: layer.transition ? ("mix" as const) : mode,
-            interval: undefined,
-          },
-        ]
-      : []),
-  ]);
+  player.preview(
+    layer.contributions?.(time) ?? [
+      {
+        binding: primary,
+        phase,
+        weight: layer.transition ? 1 - weight : 1,
+        mode: "mix",
+        interval: undefined,
+      },
+      ...(secondary
+        ? [
+            {
+              binding: secondary,
+              phase: secondaryPhase,
+              weight,
+              mode: layer.transition ? ("mix" as const) : mode,
+              interval: undefined,
+            },
+          ]
+        : []),
+    ],
+  );
   for (const { id, local, weights, global } of player.nodes) {
     const { x, y, z, qx, qy, qz, qw, scaleX, scaleY, scaleZ } = local;
     base.local[id] = {
@@ -277,6 +352,85 @@ export function gameTracks(base: MotionPose, layer: LayerPreview, time: number) 
     [...player.sockets].map(([id, transform]) => [id, { ...transform }]),
   );
   return base;
+}
+
+type StateSample = {
+  game: GameClip;
+  speed: number;
+  offset: number;
+  parts: { game: GameClip; weight: number; additive: boolean; fixed: number | undefined }[];
+};
+type MachinePreview = {
+  result: ReturnType<typeof machineTransition>;
+  children: { source: MachineLayerDoc; sample: StateSample }[];
+  values: Record<string, number>;
+  takeOf: (ref: Exclude<ClipRef3D, string>) => GameClip;
+};
+
+export function previewMachine(
+  model: MotionDocument,
+  takes: MotionClip[],
+  games: GameClip[],
+  paths: string[],
+  compiled: MachineData,
+  child: (path: string) => MachineData,
+  state: string,
+  values: Record<string, number>,
+  elapsed: number,
+  stepDt: number,
+): MachinePreview {
+  const takeOf = (ref: Exclude<ClipRef3D, string>): GameClip => {
+    const take = model.clips[ref.take] ?? takes.find((t) => t.name === ref.take);
+    if (ref.library !== model.model || !take || (ref.binding && ref.binding !== take.scene))
+      throw new Error(ref.library + ": missing take " + ref.take);
+    return {
+      file: ref.library + "#" + ref.take,
+      take,
+      doc: {
+        model: { source: model.model, clip: ref.take },
+        loop: ref.loop === "loop" ? "loop" : "none",
+      },
+    };
+  };
+  const all = [...games];
+  function load(name: string, data: MachineData) {
+    return loadMachine(
+      name,
+      data,
+      stepDt,
+      (path) => paths.indexOf(path),
+      (ref) => {
+        const game = takeOf(ref);
+        all.push(game);
+        return previewClip(game, stepDt);
+      },
+    );
+  }
+  const machine = load(model.model, compiled);
+  const result = machineTransition(machine, all, state, values, elapsed, stepDt);
+  const children = (compiled.layers ?? []).map((source) => {
+    const data = child(source.machine);
+    if (data.layers?.length) throw new Error(source.id + ": nested parallel machine");
+    const preview = machineTransition(load(source.machine, data), all, "", {}, elapsed, stepDt);
+    return { source, sample: preview.to ?? preview.from };
+  });
+  const defaults = Object.fromEntries(
+    Object.entries(compiled.parameters ?? {}).filter(
+      (entry): entry is [string, number] => typeof entry[1] === "number",
+    ),
+  );
+  return { result, children, values: { ...defaults, ...values }, takeOf };
+}
+
+function previewClip(game: GameClip, stepDt: number): Clip {
+  return {
+    name: game.file,
+    length: Math.round((gameLength(game) / stepDt) * TICKS_PER_STEP),
+    loop: game.doc.loop ?? "none",
+    cues: [],
+    tracks: [],
+    fadeFrom: new Map(),
+  };
 }
 
 export function machineTransition(
@@ -295,19 +449,38 @@ export function machineTransition(
       return values[name] ?? (typeof initial === "number" ? initial : Number(initial === true));
     },
   };
-  function sample(node: typeof from) {
-    if (node.motion.kind !== "clip")
-      throw new Error(node.name + " uses a blend tree. Preview its component clips under Layers.");
-    const game = games[node.motion.clip];
-    if (!game) throw new Error(node.name + " needs a clip from another model or scene.");
-    const fixed = node.motion.at >= 0;
-    const speed = fixed
-      ? 0
-      : node.speedParameter < 0
-        ? node.speed
-        : params.get(node.speedParameter);
-    const offset = fixed ? Math.max(0, Math.min(gameLength(game), params.get(node.motion.at))) : 0;
-    return { game, speed, offset };
+  function sample(node: typeof from): StateSample {
+    const fading: number[] = [];
+    const weights = {
+      get: (i: number) => fading[i] ?? 0,
+      set: (i: number, value: number) => {
+        fading[i] = value;
+      },
+    };
+    for (const blend of node.fading) advanceFading(blend, params, weights, true);
+    const leaves = new Leaves((index) => {
+      const game = games[index];
+      if (!game) throw new Error(node.name + " needs a clip from another model or scene.");
+      return previewClip(game, stepDt);
+    }, stepDt).collect(node.motion, params, weights);
+    const parts = leaves.clips.map((clip, i) => ({
+      game: games.find((game) => game.file === clip.name)!,
+      weight: leaves.weights[i]!,
+      additive: leaves.additive[i]!,
+      fixed: leaves.fixed[i]! < 0 ? undefined : leaves.fixed[i]! / clip.length,
+    }));
+    const main = parts[leaves.main()]!;
+    const game = {
+      ...main.game,
+      doc: { ...main.game.doc, length: (leaves.length() * stepDt) / TICKS_PER_STEP },
+    };
+    const speed =
+      main.fixed !== undefined
+        ? 0
+        : node.speedParameter < 0
+          ? node.speed
+          : params.get(node.speedParameter);
+    return { game, speed, offset: (main.fixed ?? 0) * gameLength(game), parts };
   }
   const base = sample(from);
   const length = gameLength(base.game);
@@ -320,7 +493,8 @@ export function machineTransition(
     (t) =>
       (!t.atEnd || Math.abs(at) >= period) && steps >= t.afterSteps && (!t.when || t.when(params)),
   );
-  if (!taken) return { base: base.game, state: from.name, overlay: null };
+  if (!taken)
+    return { base: base.game, state: from.name, overlay: null, from: base, to: undefined };
   const to = machine.states[taken.to]!;
   const other = sample(to);
   const start =
@@ -331,6 +505,8 @@ export function machineTransition(
   return {
     base: base.game,
     state: to.name,
+    from: base,
+    to: other,
     overlay: other.game,
     transition: {
       name: machine.transitionIds[taken.index]!,

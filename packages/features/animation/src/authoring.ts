@@ -54,6 +54,13 @@ export const authoring = defineBuiltinAuthoring({
   validateResolved(entities, _registry, report) {
     const owners = new Map<string, string>();
     for (const [actor, { components, parent }] of entities) {
+      if (components.AnimationPlayer && components.AnimationStateMachine)
+        report(
+          actor,
+          "AnimationStateMachine",
+          "machine",
+          "AnimationPlayer conflicts with AnimationStateMachine",
+        );
       const root = components.CharacterRoot;
       if (!root) continue;
       const spatial = root.space !== "planar";
@@ -307,6 +314,7 @@ export const authoring = defineBuiltinAuthoring({
   // What `play(..., { capture })` and `playOneShot` set up, and the speed the engine tracks for ragdolls.
   internal: [
     "ModelHold",
+    "AnimationLayerState3D",
     "ModelPoseCapture",
     "AnimationCapture",
     "AnimationOneShot",

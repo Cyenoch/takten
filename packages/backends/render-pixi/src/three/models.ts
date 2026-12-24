@@ -1,4 +1,4 @@
-import type { AnimationsApi, ClipData, ModelBindingData } from "@takten/animation";
+import type { AnimationsApi, ClipData, MachineData, ModelBindingData } from "@takten/animation";
 import {
   DataReader,
   validateModelSelection3D,
@@ -30,6 +30,7 @@ import { loadModel, localResources, type ModelFiles, type ModelSource } from "./
 
 interface ModelReplacement {
   readonly clips: ReadonlyMap<string, ClipData>;
+  readonly machines?: ReadonlyMap<string, MachineData>;
   readonly animations: Pick<AnimationsApi, "proposedModels"> | undefined;
 }
 
@@ -65,7 +66,7 @@ function validatePose(
 ) {
   const selected = scene || descriptor.defaultScene;
   const sceneName = "sceneData" in pose ? pose.scene : pose.scene.name;
-  if (pose.source !== path || sceneName !== selected)
+  if (sceneName !== selected)
     throw new Error(
       `${location} scene "${selected}" cannot display ${pose.source} scene "${sceneName}"`,
     );
@@ -73,7 +74,7 @@ function validatePose(
   const nodes = gltf.at("nodes");
   const roots = gltf.at("scenes").item(descriptor.scenes.indexOf(selected));
   const sceneData = "sceneData" in pose ? pose.sceneData : pose.scene;
-  for (const { index, parent, weights } of sceneData.nodes) {
+  for (const { index, parent, weights, id, translation, rotation, scale } of sceneData.nodes) {
     const container = parent === -1 ? roots : nodes.item(parent);
     const members = container.optional(
       parent === -1 ? "nodes" : "children",
@@ -85,6 +86,24 @@ function validatePose(
         `${location} scene "${selected}" missing posed node ${index} under parent ${parent}`,
       );
     const node = nodes.item(index);
+    if (pose.source !== path) {
+      if (!node.has("mesh") && descriptor.nodeNames[index] !== id)
+        node.fail("incompatible skin joint " + id);
+      for (const [key, rest, defaults] of [
+        ["translation", translation, [0, 0, 0]],
+        ["rotation", rotation, [0, 0, 0, 1]],
+        ["scale", scale, [1, 1, 1]],
+      ] as const) {
+        const values = node.optional(key, (field) => field.list().map((v) => v.number()), [
+          ...defaults,
+        ]);
+        if (
+          values.length !== rest.length ||
+          values.some((v, i) => Math.fround(v) !== Math.fround(rest[i]!))
+        )
+          node.fail("incompatible skin " + id + "." + key);
+      }
+    }
     if (!node.has("mesh")) {
       if (weights?.length) node.fail("missing morph mesh");
       continue;
@@ -98,16 +117,29 @@ function validatePose(
   }
 }
 
-function checkConsumers(world: World, label: string) {
-  const models = world.query(Read(Model3D));
+function checkConsumers(world: World, label: string, assets: AssetsApi) {
+  const consumers = world.query(Read(Model3D));
   return (
     handle: number,
     { path, descriptor }: ModelSource,
     proposed?: ReadonlyMap<EntityId, ModelBindingData>,
   ) => {
-    models.each((entity, model) => {
-      if (model.source !== handle) return;
+    consumers.each((entity, model) => {
       const location = `${path} ${label} entity ${entity}`;
+      if (model.source === handle && model.skin && model.skin !== handle) {
+        const skin = models.get(assets)?.get(model.skin);
+        const pose = proposed?.get(entity);
+        if (skin && pose)
+          validatePose(
+            location + " skin " + skin.path,
+            skin.path,
+            skin.descriptor,
+            model.scene,
+            pose,
+          );
+        return;
+      }
+      if ((model.skin || model.source) !== handle) return;
       const animation = world.has(entity, ModelAnimation3D)
         ? world.get(entity, ModelAnimation3D)
         : undefined;
@@ -136,11 +168,11 @@ export function registerModels(
   maxLoads = 2,
 ): LoaderBinding<ModelSource> {
   const simulation = app.components.has(Model3D.name)
-    ? checkConsumers(app.world, "world")
+    ? checkConsumers(app.world, "world", assets)
     : undefined;
   const presentation =
     app.hasPresentation && app.presentationComponents.has(Model3D.name)
-      ? checkConsumers(app.presentation, "presentation")
+      ? checkConsumers(app.presentation, "presentation", assets)
       : undefined;
   const loads = Semaphore.makeUnsafe(maxLoads);
   const binding = assets.setLoader("model3d", {
@@ -150,7 +182,7 @@ export function registerModels(
     byteSize: (source) => source.bytes,
     fileChanged() {},
     validateReplacement(handle, source, related) {
-      if (!related?.clips.size) {
+      if (!related?.clips.size && !related?.machines?.size) {
         simulation?.(handle, source);
         presentation?.(handle, source);
         return;
@@ -167,9 +199,13 @@ export function registerModels(
       }
       const actors = new Map<EntityId, ModelBindingData>();
       const portraits = new Map<EntityId, ModelBindingData>();
-      related.animations?.proposedModels(related.clips, (world, entity, model) => {
-        (world === app.world ? actors : portraits).set(entity, model);
-      });
+      related.animations?.proposedModels(
+        related.clips,
+        (world, entity, model) => {
+          (world === app.world ? actors : portraits).set(entity, model);
+        },
+        related.machines,
+      );
       simulation?.(handle, source, actors);
       presentation?.(handle, source, portraits);
     },

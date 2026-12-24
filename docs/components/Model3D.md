@@ -7,6 +7,7 @@ One instance of a model scene at the entity's Transform3D.
 ## Fields
 
 - `source`: path of a model3d, or "" for none. Default: `""`. Visual handle from `assets.asset("model3d", path)`.
+- `skin`: path of a model3d, or "" for none. Default: `""`. Optional replacement geometry with the same ordered rest skeleton as the controller source.
 - `scene`: text. Default: `""`. Scene selector. An empty string selects the model's default scene.
 - `layer`: name from the project's `layer` list. Default: the one with index 0. Index in the project's render layers.
 - `visible`: true or false. Default: `true`.

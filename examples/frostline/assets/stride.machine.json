@@ -49,5 +49,19 @@
         }
       }
     }
-  }
+  },
+  "layers": [
+    {
+      "id": "equipment",
+      "machine": "equipment.machine.json",
+      "mode": "override",
+      "weight": 1,
+      "speed": 1,
+      "events": "active",
+      "mask": {
+        "include": ["chest"],
+        "descendants": true
+      }
+    }
+  ]
 }

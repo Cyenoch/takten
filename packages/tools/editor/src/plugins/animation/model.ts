@@ -8,7 +8,7 @@ import {
   type ClipDoc,
   type KeyRef,
   type MachineDoc,
-  type MotionDoc,
+  motionClipRefs,
   type TrackRef,
 } from "@takten/animation/documents";
 import {
@@ -75,12 +75,6 @@ export function rootFor(
   return roots.size === 1 ? root : null;
 }
 
-const clipsIn = (motion: MotionDoc): readonly string[] => {
-  if (motion.clip !== undefined) return [motion.clip];
-  if (motion.blend) return Object.values(motion.blend.points).flatMap(clipsIn);
-  return [...clipsIn(motion.add.base), ...clipsIn(motion.add.delta)];
-};
-
 /** The clips an entity can play, as far as its components and state machines say. */
 export function clipsOf(
   { components }: ResolvedEntity,
@@ -91,9 +85,11 @@ export function clipsOf(
   const visit = (name: string) => {
     if (machines.has(name)) return;
     machines.add(name);
-    for (const state of Object.values(machineOf(name)?.states ?? {})) {
+    const doc = machineOf(name);
+    for (const layer of doc?.layers ?? []) visit(layer.machine);
+    for (const state of Object.values(doc?.states ?? {})) {
       if (state.machine !== undefined) visit(state.machine);
-      else for (const clip of clipsIn(state)) clips.add(clip);
+      else for (const clip of motionClipRefs(state)) if (typeof clip === "string") clips.add(clip);
     }
   };
   const machine = own(components, AnimationStateMachine.name);

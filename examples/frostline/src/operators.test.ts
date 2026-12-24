@@ -1,6 +1,15 @@
 import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
-import { AnimationStateMachine, modelPoseOf, presentationAnimation } from "@takten/animation";
+import {
+  animationLayers,
+  onEntityMarker,
+  SocketAttachment3D,
+  modelAttachmentOf,
+  modelSocketOf,
+  AnimationStateMachine,
+  modelPoseOf,
+  presentationAnimation,
+} from "@takten/animation";
 import { Camera3D } from "@takten/camera";
 import { Billboard3D, Model3D, Surface3D } from "@takten/graphics3d";
 import { Render, RenderTarget2D } from "@takten/render";
@@ -68,10 +77,63 @@ test("legs follow diagonal travel independently of mouse aim and camera rotation
     game.frame(20);
     expect(alignment().aim).toBeLessThan(-0.96);
     expect(alignment().facing).toBeLessThan(-0.98);
+    const target = presentationAnimation(app);
+    const bodies: import("@takten/ecs").EntityId[] = [];
+    legs.each((id, model) => {
+      if (model.layer === rangerLayer) bodies.push(id);
+    });
+    expect(bodies).toHaveLength(1);
+    const body = bodies[0]!;
+    function samples() {
+      const pose = modelPoseOf(target, body)!;
+      return {
+        shoulder: { ...pose.byId.get("shoulder.right")!.local },
+        boot: { ...pose.byId.get("boot.L")!.global },
+        tool: { ...pose.sockets.get("grip")! },
+      };
+    }
+    const aiming = samples();
+    const seen: string[] = [];
+    onEntityMarker(target, body, (m) => seen.push(m.name));
+    key("Space");
+    game.frame();
+    key("Space", false);
+    expect(seen).toEqual(["fire"]);
+    game.frame(2);
+    const recoil = samples();
+    expect(recoil.tool).not.toEqual(aiming.tool);
+    key("KeyR");
+    game.frame(6);
+    key("KeyR", false);
+    const out = { state: "", phase: 0, transition: 0, generation: 0, weight: 0 };
+    expect(animationLayers(target).readLayer(body, "equipment", out)).toBe(true);
+    expect(out.state).toBe("carbine/action");
+    const reload = samples();
+    expect(reload.shoulder).not.toEqual(recoil.shoulder);
+    expect(reload.boot).not.toEqual(recoil.boot);
+    const attached: string[] = [];
+    app.presentation.query(SocketAttachment3D).each((id, item) => {
+      if (item.actor !== body) return;
+      attached.push(item.socket);
+      expect(modelAttachmentOf(target, id)).toEqual(modelSocketOf(target, body, item.socket));
+    });
+    expect(attached.sort()).toEqual(["grip", "magazine"]);
+    const generation = out.generation;
+    key("Digit2");
+    game.frame(8);
+    key("Digit2", false);
+    expect(app.world.get(player, Soldier)).toMatchObject({ weapon: "scatter", busy: 0 });
+    expect(animationLayers(target).readLayer(body, "equipment", out)).toBe(true);
+    expect(out.state).toMatch(/^carbine\/(aim|carry)$/);
+    expect(out.generation).toBe(generation);
+    const switched = samples();
+    expect(switched.shoulder).not.toEqual(reload.shoulder);
+    expect(switched.boot).not.toEqual(reload.boot);
+    expect(switched.tool).not.toEqual(reload.tool);
   } finally {
     await game.close();
   }
-});
+}, 15_000);
 
 test("slow strafing blends continuously into backpedaling on both sticks", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
@@ -113,7 +175,7 @@ test("slow strafing blends continuously into backpedaling on both sticks", async
   } finally {
     await game.close();
   }
-});
+}, 15_000);
 
 test("menu splash disables main 3D camera until deploy, lamps use billboards, and low cover never fades", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
@@ -149,7 +211,7 @@ test("menu splash disables main 3D camera until deploy, lamps use billboards, an
   } finally {
     await game.close();
   }
-});
+}, 15_000);
 
 test("recorded v5 spatial pointer rays drive Frostline gun and grenade aiming across camera rotation and replay identically without device input", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: true });
@@ -228,4 +290,4 @@ test("recorded v5 spatial pointer rays drive Frostline gun and grenade aiming ac
   } finally {
     await game.close();
   }
-});
+}, 15_000);

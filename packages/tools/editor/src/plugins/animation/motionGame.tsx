@@ -332,6 +332,7 @@ export function GameFields({
             time={time}
             setClock={setClock}
             all={all}
+            takes={takes}
             current={current}
             send={send}
             assign={placement ? assign : null}

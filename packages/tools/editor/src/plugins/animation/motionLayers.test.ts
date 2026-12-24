@@ -9,6 +9,7 @@ import {
   layerSample,
   machineTransition,
   prepareLayers,
+  previewMachine,
   type GameClip,
 } from "./motionLayers";
 
@@ -163,4 +164,64 @@ test("the short layer repeats its cues across the longer one, respecting directi
   expect(steps()).toEqual([0.4, 1.2, 2, 2.8]);
   base.doc = { ...base.doc, loop: "pingPong" };
   expect(steps()).toEqual([0.4, 0.8, 2, 2.4]);
+});
+
+test("machine scrub shares blend trees, explicit takes and weighted masks with gameplay", () => {
+  const machine = compileMachine(
+    {
+      parameters: { speed: 0.5 },
+      start: "walk",
+      states: {
+        walk: {
+          blend: {
+            x: "speed",
+            points: { a: { x: 0, clip: walk.file }, b: { x: 1, clip: walk.file } },
+          },
+        },
+      },
+      layers: [
+        {
+          id: "upper",
+          machine: "arm",
+          mode: "override",
+          speed: 1,
+          mask: { include: ["hand"], weights: { hand: 0.5 } },
+          weight: "speed",
+          events: "none",
+          sync: "base",
+        },
+      ],
+    },
+    "actor",
+  );
+  const child = compileMachine(
+    { start: "hit", states: { hit: { clip: { library: model, take: "Hit", loop: "loop" } } } },
+    "arm",
+  );
+  const controller = previewMachine(
+    doc,
+    [walk.take, hit.take],
+    [walk],
+    [walk.file],
+    machine,
+    () => child,
+    "",
+    {},
+    0,
+    dt,
+  );
+  const layer = prepareLayers(
+    doc,
+    rest(),
+    schema,
+    controller.result.base,
+    null,
+    1,
+    "cover",
+    dt,
+    controller,
+  );
+  const pose = gameTracks(rest(), layer, 0.5);
+  expect(pose.world.foot!.m03).toBeCloseTo(1);
+  expect(pose.sockets.grip!.m03).toBeCloseTo(1.5);
 });

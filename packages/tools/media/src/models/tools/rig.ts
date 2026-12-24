@@ -4,7 +4,7 @@ import {
   compileClip,
   type ClipDoc,
   type MachineDoc,
-  type MotionDoc,
+  motionClipRefs,
 } from "@takten/animation/documents";
 import { validateModelSelection3D } from "@takten/assets";
 import type { LoadedAuthoring } from "@takten/build";
@@ -48,11 +48,6 @@ export async function motionSource(input: ModelInput) {
   return { doc, imported, takes };
 }
 type Source = Awaited<ReturnType<typeof motionSource>>;
-function clipsIn(motion: MotionDoc): string[] {
-  if (motion.blend) return Object.values(motion.blend.points).flatMap(clipsIn);
-  if (motion.add) return [...clipsIn(motion.add.base), ...clipsIn(motion.add.delta)];
-  return [motion.clip];
-}
 
 export function gameUsers(selection: Selection, authoring: LoadedAuthoring, selector?: string) {
   const { model } = selection.input;
@@ -97,6 +92,11 @@ export function gameUsers(selection: Selection, authoring: LoadedAuthoring, sele
   for (const [file, data] of selection.data) {
     if (!file.startsWith(selection.assetsFolder + "/") || !file.endsWith(MACHINE_SUFFIX)) continue;
     const machine = data as unknown as MachineDoc;
+    for (const layer of machine.layers ?? []) {
+      const refs = parents.get(layer.machine) ?? [];
+      refs.push({ file, name: layer.id });
+      parents.set(layer.machine, refs);
+    }
     for (const [name, state] of Object.entries(machine.states)) {
       if ("machine" in state) {
         if (state.machine) {
@@ -106,7 +106,11 @@ export function gameUsers(selection: Selection, authoring: LoadedAuthoring, sele
         }
         continue;
       }
-      const used = clipsIn(state).filter((clip) => clips.has(clip));
+      const used = motionClipRefs(state).filter((clip) =>
+        typeof clip === "string"
+          ? clips.has(clip)
+          : clip.library === model && (!selector || clip.take === selector),
+      );
       if (!used.length) continue;
       machines.add(asset(file));
       users.push({ id: file + "/" + name, file, kind: "state", clips: used });

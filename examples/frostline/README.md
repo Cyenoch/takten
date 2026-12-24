@@ -14,6 +14,8 @@ Run `bun packages/tools/cli/src/main.ts dev examples/frostline --no-server` from
 | Take or drop                             | F / X                               |
 | Pause                                    | Escape or P                         |
 
+The operator uses one full-body rig. The stride machine blends locomotion while the equipment layer controls the chest, arms and tool sockets. Recoil plays as a one-shot. The Warden skin uses the Ranger motion library with its own geometry and loadout. Each of the 32 operators reserves two machine slots and one extra layer slot in the presentation World.
+
 The terrain bake uses [USGS 3DEP elevation](https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer) near 39.484° N, 106.175° W in Colorado. The snow surface, contour lines and placement of outer vegetation use the sampled relief. Roads, cover and compounds are authored for a 320 m arena. Movement and collision use a level playing surface.
 
 Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario](scripts/vfx.ts) uses seed 42 for repeatable combat and pickups.

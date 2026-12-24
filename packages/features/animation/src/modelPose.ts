@@ -10,6 +10,7 @@ import {
   product,
   type PoseNode,
 } from "./modelCurves";
+import type { LayerBlend } from "./layerPlan";
 import type { ModelBindingData, ModelSceneData } from "./modelData";
 import { applyModelControls, type ModelControl3D, type ModelControlResult } from "./modelIk";
 import { sceneKey } from "./modelLibrary";
@@ -30,6 +31,8 @@ const poseFields = ["x", "y", "z", "qx", "qy", "qz", "qw", "scaleX", "scaleY", "
 const identity = identityPose();
 
 export interface ModelContribution {
+  group?: LayerBlend | undefined;
+  influence?: number;
   binding: ModelBindingData;
   phase: number;
   weight: number;
@@ -90,6 +93,7 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
   sampledChannels = 0;
   private readonly captureOrder: readonly number[];
   private readonly sample: PoseHierarchy;
+  private groupPose?: PoseHierarchy;
   private readonly sampler = new ChannelSampler();
   private readonly delta = identityPose();
   private readonly weighted = identityPose();
@@ -115,8 +119,16 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
     });
   }
 
-  private blend(node: PoseNode, sample: PoseNode, weight: number, mode: ModelContribution["mode"]) {
-    const { local, rest, weights, restWeights } = node;
+  private blend(
+    node: PoseNode,
+    sample: PoseNode,
+    weight: number,
+    mode: ModelContribution["mode"],
+    reference?: PoseNode,
+  ) {
+    const { local, weights } = node;
+    const rest = reference?.local ?? node.rest;
+    const restWeights = reference?.weights ?? node.restWeights;
     const next = sample.local;
     if (mode === "add") {
       if (!rest.scaleX || !rest.scaleY || !rest.scaleZ)
@@ -158,16 +170,35 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
   private mix(layers: readonly ModelContribution[], alpha: number) {
     this.reset();
     this.sampledChannels = 0;
+    let active: LayerBlend | undefined;
+    let influence = 1;
+    const applyGroup = () => {
+      if (!active) return;
+      for (const [index, joint] of active.joints) {
+        const sample = this.groupPose!.byIndex.get(index)!;
+        if (!sample.weight || !joint) continue;
+        const ref = active.reference?.byIndex.get(index);
+        this.blend(this.byIndex.get(index)!, sample, joint * influence, ref ? "add" : "cover", ref);
+      }
+    };
     for (const {
       binding,
+      group,
+      influence: amount = 1,
       phase,
       weight: current,
       previousWeight = current,
       mode,
       interval,
     } of layers) {
+      if (group !== active) {
+        applyGroup();
+        active = group;
+        influence = amount;
+        if (group) (this.groupPose ??= new PoseHierarchy(this.sceneData)).reset();
+      }
       const weight = alpha === 1 ? current : previousWeight + (current - previousWeight) * alpha;
-      if (weight <= 0) continue;
+      if (weight <= 0 || !amount) continue;
       const { mask, take } = binding;
       let t = phase;
       if (interval && alpha < 1) {
@@ -182,13 +213,27 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
       const seconds = t * take.duration;
       const sample = this.sample;
       sample.reset();
+      // Missing channels, including whole joints omitted by a clip mask, fade to the underlying pose.
+      if ((group && mode !== "add") || mode === "cover") {
+        const underlying = group?.reference ?? this;
+        for (const node of sample.nodes) {
+          if (group && !group.joints.has(node.index)) continue;
+          const basis = underlying.byIndex.get(node.index)!;
+          Object.assign(node.local, basis.local);
+          for (let i = 0; i < node.weights.length; i++) node.weights[i] = basis.weights[i]!;
+        }
+      }
       for (const channel of take.channels) {
+        if (group && !group.joints.get(channel.node)) continue;
         if (mask && !mask.includes(channel.node) && !binding.rootMotion) continue;
         this.sampler.sample(sample.byIndex.get(channel.node)!, channel, seconds);
         this.sampledChannels++;
       }
       if (binding.rootMotion) rootOf(binding).strip(sample);
-      if (mask) {
+      if (group) {
+        for (const index of group.joints.keys())
+          this.blend(this.groupPose!.byIndex.get(index)!, sample.byIndex.get(index)!, weight, mode);
+      } else if (mask) {
         for (const index of mask)
           this.blend(this.byIndex.get(index)!, sample.byIndex.get(index)!, weight, mode);
       } else {
@@ -196,6 +241,7 @@ export class ModelPose extends PoseHierarchy implements ModelPose3D {
           this.blend(this.nodes[i]!, sample.nodes[i]!, weight, mode);
       }
     }
+    applyGroup();
   }
 
   evaluate(

@@ -1,6 +1,7 @@
 // `@takten/animation/documents`: the formats the tools edit, and the compiler that makes game data of them.
 // Never part of a game.
 export type * from "./modelData";
+export type { ClipRef3D, BoneMaskDoc, MachineLayerDoc } from "./layerSource";
 export {
   clipBuilder,
   normalizeClip,
@@ -32,7 +33,8 @@ export {
   type TrackRef,
 } from "./clipEdit";
 export { machineTypes } from "./machineTypes";
-export { loadMachine, chooseTransition } from "./machine";
+export { resolveLayerBlend } from "./layerPlan";
+export { loadMachine, chooseTransition, Leaves, advanceFading } from "./machine";
 export { eachCue } from "./time";
 export { deleteStates, renameParameter, renameState } from "./machineEdit";
 export {
@@ -43,6 +45,7 @@ export {
   compileAnimations,
   compileClip,
   compileMachine,
+  resolveMachineSources,
   compileSkin,
   compileSkinSet,
   skinSetConflicts,
@@ -51,6 +54,8 @@ export {
 } from "./compile";
 export {
   normalizeMachine,
+  machineClipRefs,
+  motionClipRefs,
   parseMachine,
   serializeMachine,
   stateMachine,

@@ -1,6 +1,5 @@
 import {
   compileMachine,
-  loadMachine,
   normalizeMachine,
   type MachineDoc,
   type TransitionDoc,
@@ -12,7 +11,7 @@ import { Button, TextInput } from "../../ui";
 import {
   gameLength,
   layerTimeline,
-  machineTransition,
+  previewMachine,
   prepareLayers,
   layerSample,
   type GameClip,
@@ -27,10 +26,12 @@ interface MachineProps extends Pick<
   model: GameProps["doc"];
   current: GameClip;
   all: GameClip[];
+  takes: GameProps["supplied"];
   assign: ((component: string, fields: Record<string, unknown>) => void) | null;
 }
 export function MachineFields({
   all,
+  takes,
   current,
   send,
   assign,
@@ -47,23 +48,29 @@ export function MachineFields({
   function evaluate() {
     if (!doc) return;
     try {
-      const compiled = compileMachine(
-        doc,
-        file,
-        (name) => data.get(editor.assetFileOf(name)) as MachineDoc | undefined,
-      );
+      const machineOf = (name: string) =>
+        data.get(editor.assetFileOf(name)) as MachineDoc | undefined;
+      const compiled = compileMachine(doc, file, machineOf);
       const stepDt = editor.view.state.current?.app.stepDt ?? 1 / 60;
-      const machine = loadMachine(file, compiled, stepDt, (clip) => clips.indexOf(clip));
       const active = layer?.transition;
       const elapsed = layer ? time : (time / current.take.duration) * gameLength(current);
-      const result = machineTransition(
-        machine,
+      const controller = previewMachine(
+        model,
+        takes,
         all,
+        clips,
+        compiled,
+        (path) => {
+          const child = machineOf(path);
+          if (!child) throw new Error("Missing layer machine " + path);
+          return compileMachine(child, path, machineOf);
+        },
         previewState,
         values,
         elapsed + (active?.offset ?? 0),
         stepDt,
       );
+      const { result } = controller;
       const next = prepareLayers(
         model,
         rest,
@@ -73,6 +80,7 @@ export function MachineFields({
         1,
         "cover",
         stepDt,
+        controller,
       );
       setPreviewState(result.state);
       setValues(
@@ -230,7 +238,7 @@ export function MachineFields({
             change={(v) => {
               setState(v);
               const node = doc.states[v];
-              setClip(node && "clip" in node ? (node.clip ?? "") : "");
+              setClip(node && "clip" in node && typeof node.clip === "string" ? node.clip : "");
             }}
           />
         </>

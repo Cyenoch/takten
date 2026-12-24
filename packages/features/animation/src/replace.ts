@@ -1,5 +1,7 @@
 import type { EntityId, World } from "@takten/ecs";
 import type { App } from "@takten/core";
+import { planLayers } from "./layerPlan";
+import { checkLayerBudget } from "./parallel";
 import { machineModel, sceneKey } from "./modelLibrary";
 import { ModelPoseCapture, modelRigKey } from "./modelPose";
 import { ModelHold, validateModelOwner } from "./modelPlayback";
@@ -8,6 +10,7 @@ import { oneShotCount } from "./oneShots";
 
 import type { Clip } from "./clip";
 import {
+  AnimationLayerState3D,
   AnimationOneShot,
   AnimationPlayer,
   AnimationStateMachine,
@@ -50,10 +53,13 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
     periodOf(lengthOfMotion(motion, clipOf), loop ?? loopModeOf(motion, clipOf));
 
   /** Where a layer goes on: at the same time of the same clip, else after the same share of the round. */
-  const timeIn = (time: number, from: State, to: State): number => {
+  const timeIn = (time: number, from: State, to: State, nextClip: typeof clipOf): number => {
     const [a, b] = [from.motion, to.motion];
     const same = a.kind === "clip" && b.kind === "clip" ? a.clip === b.clip : a.kind === b.kind;
-    const period = periodOfState(to);
+    const period = periodOf(
+      lengthOfMotion(to.motion, nextClip),
+      to.loop ?? loopModeOf(to.motion, nextClip),
+    );
     return Math.min(period, same ? time : Math.round((time / periodOfState(from)) * period));
   };
 
@@ -98,9 +104,16 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
         if (p.clip) accept(entity, proposed(p.clip)?.model);
         for (let i = 0; i < p.depth; i++) accept(entity, proposed(p.source.get(i))?.model);
       });
+      let needed = 0;
       machines.each((entity, m) => {
+        if (world.has(entity, AnimationLayerState3D)) return;
         const machine = m.machine && machineOf(m.machine);
-        if (machine) accept(entity, machineModel(machine, proposed));
+        if (!machine) return;
+        if (machine.layers?.length) {
+          needed += planLayers(machine, machineOf, proposed, true).length;
+          checkLayerBudget(app, world, needed, entity);
+        }
+        accept(entity, machineModel(machine, proposed));
       });
       oneShots.each((entity, o) => {
         for (let i = 0; i < oneShotCount(o); i++) accept(entity, proposed(o.clip.get(i))?.model);
@@ -158,7 +171,12 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
      * States, parameters and the goal of `travel` are the ones of the same name. Where the current state is gone, the
      * machine starts over with its parameters as they are. Throws before anything changes if a clip cannot be used.
      */
-    prepareMachine(handle: number, old: Machine, next: Machine): (() => void) | undefined {
+    prepareMachine(
+      handle: number,
+      old: Machine,
+      next: Machine,
+      nextClip = clipOf,
+    ): (() => void) | undefined {
       const [m] = machines.cursors;
       const running: number[] = [];
       let starting = false;
@@ -169,8 +187,8 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
       }
       if (running.length === 0 && !starting) return;
       for (const state of next.states) {
-        clipsOf(state.motion).forEach(clipOf);
-        loopModeOfState(next, state, clipOf);
+        clipsOf(state.motion).forEach(nextClip);
+        loopModeOfState(next, state, nextClip);
       }
 
       const stateIn = old.states.map(({ name }) => next.states.findIndex((s) => s.name === name));
@@ -232,7 +250,7 @@ export function createReplacing(world: World, clipOf: (handle: number) => Clip) 
             for (let k = 0; k < m.depth; k++) {
               const from = old.states[m.source.get(k)] as State;
               const to = moved(k);
-              m.time.set(k, timeIn(m.time.get(k), from, next.states[to] as State));
+              m.time.set(k, timeIn(m.time.get(k), from, next.states[to] as State, nextClip));
               m.source.set(k, to);
             }
           }

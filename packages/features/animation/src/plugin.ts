@@ -6,6 +6,8 @@ import { Animator, type AnimationMarker } from "./animator";
 import { AnimatorContract } from "./api";
 import {
   AnimationCapture,
+  AnimationBindings,
+  AnimationLayerState3D,
   AnimationFinished,
   AnimationOneShot,
   AnimationPlayer,
@@ -29,6 +31,7 @@ import { createDressing, SkinSet } from "./skinSet";
 const COMPONENTS = [
   AnimationPlayer,
   AnimationStateMachine,
+  AnimationLayerState3D,
   AnimationOneShot,
   AnimationCapture,
   AnimationPart,
@@ -72,7 +75,9 @@ export function animationPlugin(options: AnimationPluginOptions = {}): Plugin {
       const { capacity = {} } = options;
       b.component(
         ...COMPONENTS.map((def) => withCapacity("animation", def.name, def, capacity[def.name])),
-      ).event(AnimationFinished, AnimationStateChanged, ...(options.events ?? []));
+      )
+        .resource(AnimationBindings)
+        .event(AnimationFinished, AnimationStateChanged, ...(options.events ?? []));
       const capabilities = { deterministic: true, rollback: true };
       // Compiled assets never change, and the animator keeps nothing between steps.
       provideAnimation(

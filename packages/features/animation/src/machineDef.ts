@@ -1,5 +1,12 @@
 import { easeNames, type EaseName } from "@takten/tween";
 
+import {
+  readLayers,
+  readClipRef,
+  type MachineLayerDoc,
+  type ClipRef3D,
+  type TypedLayers,
+} from "./layerSource";
 import { MAX_PARAMETERS } from "./components";
 import type { NumberParameter } from "./condition";
 import { LOOP_MODES, type LoopMode } from "./time";
@@ -100,7 +107,7 @@ export interface MachineAddConfig<P extends MachineParamsSchema = MachineParamsS
 
 export type MachineMotionConfig<P extends MachineParamsSchema = MachineParamsSchema> =
   | {
-      readonly clip: string;
+      readonly clip: ClipRef3D;
       readonly at?: NumberParameter<P>;
       readonly blend?: undefined;
       readonly add?: undefined;
@@ -136,6 +143,7 @@ export interface MachineConfig<
 > {
   readonly name?: TName;
   readonly params?: TParams;
+  readonly layers?: TypedLayers<NoInfer<TParams>>;
   readonly initial: keyof NoInfer<TStates> & string;
   readonly groups?: {
     readonly [G in GroupsOf<keyof NoInfer<TStates> & string>]?: keyof NoInfer<TStates> &
@@ -160,7 +168,7 @@ export interface MachineStatePatch<
   TStateName extends string = string,
   TTarget extends string = TStateName,
 > {
-  readonly clip?: string;
+  readonly clip?: ClipRef3D;
   readonly at?: NumberParameter<TParams>;
   readonly blend?: MachineBlendSpaceConfig<TParams>;
   readonly add?: MachineAddConfig<TParams>;
@@ -183,6 +191,7 @@ export interface MachineExtendPatch<
 > {
   readonly name?: TName;
   readonly params?: TPatchParams;
+  readonly layers?: readonly MachineLayerDoc[];
   readonly initial?: keyof (Omit<TBaseStates, keyof TPatchStates> & TPatchStates) & string;
   readonly groups?: {
     readonly [
@@ -245,7 +254,7 @@ export interface MachineTransitionMeta {
 
 export interface MachineMotionMeta {
   readonly kind: "clip" | "blend" | "add";
-  readonly clip?: string;
+  readonly clip?: ClipRef3D;
   readonly at?: string;
   readonly blend?: {
     readonly x: string;
@@ -293,6 +302,7 @@ export interface DefinedMachine<
   readonly [DEFINED_MACHINE]: true;
   readonly name: TName;
   readonly params: Readonly<TParams>;
+  readonly layers?: readonly MachineLayerDoc[];
   readonly initial: keyof TStates & string;
   readonly groups: Readonly<Record<string, string>>;
   readonly states: Readonly<TStates>;
@@ -428,11 +438,10 @@ function validateAndCloneMotion(
   }
 
   if (raw["clip"] !== undefined) {
-    const clip = raw["clip"];
-    if (typeof clip !== "string" || clip.trim().length === 0) {
-      fail(label, `${path}.clip`, "clip must be a non-empty string");
-    }
-    clipsOut.push(clip);
+    const clip = readClipRef(raw["clip"], (key, reason) =>
+      fail(label, [path, "clip", ...key].join("."), reason),
+    );
+    clipsOut.push(typeof clip === "string" ? clip : clip.library);
     const out: Record<string, unknown> = { clip };
     let at: string | undefined;
     if (raw["at"] !== undefined) {
@@ -780,7 +789,12 @@ export function defineMachine(
 
   const label = name ? `machine "${name}"` : "defineMachine";
   if (!isPlainObject(raw)) fail(label, "", "expected a machine configuration object");
-  checkAllowedKeys(raw, ["name", "params", "initial", "groups", "states", "anyState"], label, "");
+  checkAllowedKeys(
+    raw,
+    ["name", "params", "initial", "groups", "states", "anyState", "layers"],
+    label,
+    "",
+  );
 
   // 1. Parameters
   const rawParams = raw["params"] ?? {};
@@ -973,6 +987,11 @@ export function defineMachine(
   };
 
   const machine: Record<string, unknown> = {
+    ...(raw["layers"] !== undefined && {
+      layers: readLayers(raw["layers"], params, (path, reason) =>
+        fail(label, ["layers", ...path].join("."), reason),
+      ),
+    }),
     name,
     params,
     initial,
@@ -1072,8 +1091,8 @@ export function extendMachine(
   checkAllowedKeys(
     patch,
     hasExplicitNameArg
-      ? ["params", "initial", "groups", "states", "anyState"]
-      : ["name", "params", "initial", "groups", "states", "anyState"],
+      ? ["params", "initial", "groups", "states", "anyState", "layers"]
+      : ["name", "params", "initial", "groups", "states", "anyState", "layers"],
     label,
     "",
   );
@@ -1189,6 +1208,7 @@ export function extendMachine(
   }
 
   const mergedConfig = {
+    layers: patch["layers"] ?? base.layers,
     params: mergedParams,
     initial: (patch["initial"] ?? base.initial) as string,
     ...(Object.keys(mergedGroups).length > 0 && { groups: mergedGroups }),

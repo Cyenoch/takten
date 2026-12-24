@@ -1,3 +1,11 @@
+import {
+  Animations,
+  animationPlugin,
+  AnimationStateMachine,
+  ANIMATION_DATA_VERSION,
+  seek,
+  type ModelAnimationData,
+} from "@takten/animation";
 import type { AssetRegistry, ModelDescriptor3D } from "@takten/assets";
 import type { PublishedAssets } from "@takten/build/runtime";
 import { Camera2D, Camera3D } from "@takten/camera";
@@ -69,7 +77,7 @@ async function displayed(s: Scene) {
 
 async function fox() {
   const published = (await (await fetch("/published.json")).json()) as PublishedAssets;
-  const s = await makeApp(128, 128, { graphics3D: true, published });
+  const s = await makeApp(128, 128, { graphics3D: true, published, plugins: [animationPlugin()] });
   const { world, assets, render } = s;
   try {
     world.remove(s.camera, Camera2D);
@@ -233,6 +241,84 @@ async function fox() {
     world.remove(actor, Surface3D);
     s.frame();
     await sameColor(s, "clearing the slot restores the original material", stride);
+    const data = (await (await fetch("/fox-pose.json")).json()) as ModelAnimationData;
+    const scene = data.scenes.find((item) => item.name === data.defaultScene)!;
+    const walk = data.clips.find((item) => item.name === "Walk")!;
+    const library = s.app.get(Animations);
+    const version = ANIMATION_DATA_VERSION;
+    library.defineClip("walk", {
+      version,
+      kind: "clip",
+      model: { source: "Fox.glb", scene, take: walk },
+    });
+    library.defineClip("idle", {
+      version,
+      kind: "clip",
+      model: { source: "Fox.glb", scene, take: data.clips.find((item) => item.name === "Survey")! },
+    });
+    const state = {
+      version,
+      kind: "machine",
+      start: "stride",
+      states: { stride: { clip: "walk" } },
+    } as const;
+    library.defineMachine("overlay", state);
+    const machine = library.defineMachine("actor", {
+      ...state,
+      states: { stride: { clip: "idle" } },
+      layers: [
+        { id: "reach", machine: "overlay", mode: "override", speed: 1, weight: 1, events: "none" },
+      ],
+    });
+    world.remove(actor, ModelAnimation3D);
+    world.add(actor, AnimationStateMachine, { machine, playing: false });
+    seek(s.app, actor, 0.25, { sampleNow: true });
+    s.frame();
+    const layered = (await s.pixels()).all();
+    const diff = layered.reduce((n, v, i) => n + Number(Math.abs(v - stride[i]!) > 2), 0);
+    check("One composed actor matches the direct Walk pose", diff <= 16, { diff });
+    const hit = await pick(s, x, y);
+    check(
+      "The ID pass sees the layered stride",
+      hit.kind === "hit" && hit.entity === actor,
+      hit.kind,
+    );
+    const second = camera();
+    world.add(second, RenderTarget2D, {
+      texture: targetTexture(assets, "active"),
+      width: 128,
+      height: 128,
+      everyFrames: 1,
+    });
+    await Effect.runPromise(assets.whenLoaded());
+    s.frame();
+    render.requestFrameDiagnostic();
+    s.frame();
+    const cost = render.consumeFrameDiagnostic()!.spatial!;
+    const live = cost.views.filter((view) => view.refreshed);
+    check(
+      "Two live cameras share one pose and charge both primitive draws",
+      cost.posedModels === 1 &&
+        cost.skeletons === 1 &&
+        live.length === 2 &&
+        live.every((view) => view.draws > 0 && view.triangles! >= 576) &&
+        cost.views.some((view) => !view.refreshed && view.draws === 0),
+      cost,
+    );
+    check(
+      "Palette uploads reflect actual transfers",
+      cost.paletteUploads !== undefined && cost.paletteUploads > 0 && cost.paletteUploadBytes! > 0,
+      cost,
+    );
+    world.setField(actor, Model3D, "visible", false);
+    render.requestFrameDiagnostic();
+    s.frame();
+    const hidden = render.consumeFrameDiagnostic()!.spatial!;
+    check(
+      "A hidden actor costs no display pose, clone or upload",
+      hidden.posedModels === 0 && hidden.skeletons === 0 && hidden.paletteUploads === 0,
+      hidden,
+    );
   } finally {
     s.dispose();
   }

@@ -23,6 +23,7 @@ export function inlineMachines(
     throw new DocumentError({ issues: [{ file, path: "", message }] });
   };
   if (outer.includes(name)) fail(`a state machine contains itself: ${path.join(" > ")}`);
+  if (outer.length && doc.layers?.length) fail(name + "/layers: nested parallel layers");
   if (subMachinesOf(doc).length === 0) return doc;
 
   const starts = new Map<string, string>();
@@ -58,7 +59,14 @@ export function inlineMachines(
   for (const [group, start] of starts) groups[group] = start;
   // Only now is it known whether the names inside of other machines exist.
   return normalizeMachine(
-    { parameters, start: startOf(doc.start), groups, states, transitions },
+    {
+      parameters,
+      start: startOf(doc.start),
+      groups,
+      states,
+      transitions,
+      ...(doc.layers && { layers: doc.layers }),
+    },
     name,
   );
 }

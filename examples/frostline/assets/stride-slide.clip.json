@@ -1,6 +1,6 @@
 {
   "model": {
-    "source": "stride.voxel",
+    "source": "ranger.voxel",
     "clip": "Slide"
   },
   "loop": "loop"

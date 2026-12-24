@@ -587,7 +587,7 @@ export function checkRecordingCompatible(
         : "";
     throw new ReplayError(
       "LAYOUT_MISMATCH",
-      `the recording was made with component layout ${recording.layoutHash}, this build has ${layout}${inputDetail}: components, relations, resources or maxEntities changed, so its state hashes cannot be compared. Regenerate the recording with this build.`,
+      `the recording was made with component layout ${recording.layoutHash}, this build has ${layout}${inputDetail}: components, relations, resources or maxEntities changed, so its state hashes cannot be compared. Re-record / regenerate the recording with this build (recording format ${recording.formatVersion}).`,
     );
   }
   mismatch(

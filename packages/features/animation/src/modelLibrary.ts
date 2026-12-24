@@ -1,5 +1,5 @@
 import type { Clip } from "./clip";
-import { clipsOf, type Machine } from "./machine";
+import { modelLeaves, type Machine } from "./machine";
 import type { ModelBindingData, ModelSceneData, ModelTakeData } from "./modelData";
 
 const sceneKeys = new WeakMap<ModelSceneData, string>();
@@ -32,8 +32,8 @@ export function machineModel(
 ): ModelBindingData | null {
   let model: ModelBindingData | null = null;
   for (const state of machine.states)
-    for (const handle of clipsOf(state.motion)) {
-      const clip = clipOf(handle);
+    for (const leaf of modelLeaves(state.motion)) {
+      const clip = leaf.take ?? clipOf(leaf.clip);
       if (!clip?.model) continue;
       const { source, scene } = clip.model;
       if (model && (model.source !== source || sceneKey(model.scene) !== sceneKey(scene))) {

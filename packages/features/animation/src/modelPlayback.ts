@@ -25,6 +25,7 @@ import {
   MAX_LAYERS,
 } from "./components";
 import type { AnimationsApi } from "./library";
+import type { LayerBlend } from "./layerPlan";
 import type { Machine } from "./machine";
 import { machineModel, sceneKey } from "./modelLibrary";
 import type { ModelBindingData } from "./modelData";
@@ -227,6 +228,17 @@ export class ModelPlayback {
 
   checkClip(entity: EntityId, clip: Clip) {
     if (!clip.model) return false;
+    if (clip.model.rootMotion && this.world.has(entity, AnimationStateMachine)) {
+      const handle = this.world.getField(entity, AnimationStateMachine, "machine");
+      if (handle && this.library.machineOf(handle).layers?.length)
+        throw new Error(
+          "[animation] actor " +
+            entity +
+            " one-shot " +
+            clip.name +
+            ": only base may extract rootMotion",
+        );
+    }
     validateModelOwner(this.app, this.world, entity, clip.model);
     return !!clip.model.rootMotion;
   }
@@ -295,6 +307,8 @@ export class ModelPlayback {
     mode: ModelContribution["mode"],
     slot?: number,
     previousWeight?: number,
+    group?: LayerBlend,
+    influence = 1,
   ) {
     const { model } = clip;
     if (!model) return;
@@ -309,6 +323,8 @@ export class ModelPlayback {
     if (weight === 0 && !prior && mode === "mix") return;
     const index = actor.count++;
     const layer = (actor.layers[index] ??= { binding: model, phase: 0, weight, mode, interval });
+    layer.group = group;
+    layer.influence = influence;
     layer.binding = model;
     layer.phase = ticks / clip.length;
     layer.weight = weight;
@@ -328,7 +344,8 @@ export class ModelPlayback {
     actor.alpha = 1;
     actor.share = share;
     actor.previousShare = previousShare;
-    if (!deferControls || !this.controls) this.evaluate(entity, actor);
+    actor.status = "pending";
+    if (!deferControls) this.evaluate(entity, actor);
   }
 
   /** Targets may move while the playhead holds, or refer to a later actor's socket. */
@@ -339,12 +356,16 @@ export class ModelPlayback {
       if (actor.count && this.world.isActive(entity)) actor.status = "pending";
     for (const [entity, actor] of this.actors)
       if (actor.status === "pending" && actor.count && this.world.isActive(entity))
-        this.evaluate(entity, actor);
+        this.evaluate(entity, actor, true);
   }
 
-  private evaluate(entity: EntityId, actor: Actor) {
+  private evaluate(entity: EntityId, actor: Actor, controlsOnly = false) {
     actor.status = "solving";
     if (this.controls) actor.controls = this.controls(this.world, entity);
+    if (controlsOnly && !actor.controls.length) {
+      actor.status = "pending";
+      return;
+    }
     actor.fixed.evaluate(actor.layers, 1, actor.controls, this.world, entity, actor.share);
     actor.status = "ready";
   }
@@ -367,7 +388,7 @@ export class ModelPlayback {
     if (!actor) return undefined;
     if (actor.status === "solving")
       throw new Error(`[animation] entity ${entity} has a cyclic model control target`);
-    if (actor.status === "pending") this.evaluate(entity, actor);
+    if (actor.status === "pending" && this.controls) this.evaluate(entity, actor);
     if (
       alpha === 1 ||
       app.world !== world ||
@@ -378,8 +399,10 @@ export class ModelPlayback {
         !actor.layers.some(
           (layer) => layer.previousWeight !== undefined && layer.previousWeight !== layer.weight,
         ))
-    )
+    ) {
+      if (actor.status === "pending") this.evaluate(entity, actor);
       return actor.fixed;
+    }
     if (actor.alpha !== alpha) {
       const display = (actor.display ??= new ModelPose(actor.fixed.source, actor.fixed.sceneData));
       const share = actor.previousShare + (actor.share - actor.previousShare) * alpha;
