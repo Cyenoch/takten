@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { currentSceneContext } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
+import { uiKey } from "@takten/ui";
 import { trajectory } from "./grenades";
-import { Detonated, Frag, Round, Soldier, relayEntity } from "./state";
+import { Detonated, Frag, Round, Soldier, Supply, relayEntity } from "./state";
 
 test("a throw follows its preview and holding aim through recovery cannot fire the rifle", async () => {
   const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
@@ -104,9 +105,10 @@ for (const visible of [true, false]) {
       expect(round.hit).toBe(round.elapsed);
       expect(world.get(second, Soldier).health).toBe(35);
       if (visible) {
-        expect(round.hitSlot).toBe(2);
-        expect(round.hitPoints).toBe(65);
-        expect(round.hitKind).toBe("normal");
+        // Kill marker on bot1 (slot 1, 150 dealt) must not be overwritten by bot2's normal wound in the same step.
+        expect(round.hitSlot).toBe(1);
+        expect(round.hitPoints).toBe(150);
+        expect(round.hitKind).toBe("killed");
         expect(round.hitAt).toBe(round.elapsed);
       } else {
         expect(round.hitAt).toBe(0);
@@ -117,3 +119,144 @@ for (const visible of [true, false]) {
     }
   });
 }
+
+test("live grenades finish cleanly after round end instead of freezing mid-air", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { world } = game.app;
+    const player = relayEntity(world, "player");
+    game.platform.input.emit({ type: "keydown", code: "Enter" });
+    game.step(4);
+    const frag = world.spawn();
+    addTransform3D(world, frag, { x: 0, y: 1.5, z: 10 });
+    world.add(frag, Frag, { vx: 4, vy: 2, vz: 0, fuse: 5 });
+    world.setField(player, Round, "phase", "victory");
+    const startX = world.getField(frag, Transform3D, "x");
+    game.step(2);
+    expect(world.getField(frag, Transform3D, "x")).toBeGreaterThan(startX);
+    game.step(4);
+    expect(world.query(Frag).count()).toBe(0);
+  } finally {
+    await game.close();
+  }
+});
+
+test("bot elimination drops loot, smart auto-pickup stows minor-scratch medkits, and buffered dash fires on cooldown", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { app, platform } = game;
+    const { world } = app;
+    const player = relayEntity(world, "player");
+    platform.input.emit({ type: "keydown", code: "Enter" });
+    game.step(4);
+    platform.input.emit({ type: "keyup", code: "Enter" });
+
+    // Bot elimination via grenade spawns a nearby Supply drop.
+    const entities = currentSceneContext(world)!.instance!.entities;
+    const targetBot = entities.get("bot1")!;
+    world.set(targetBot, Transform3D, { x: 0, z: 22 });
+    const suppliesBefore = world.query(Supply).count();
+    const frag = world.spawn();
+    addTransform3D(world, frag, { x: 0, y: 0.12, z: 22 });
+    world.add(frag, Frag, { fuse: 1 });
+    game.step();
+    expect(world.query(Supply).count()).toBe(suppliesBefore + 1);
+
+    // At 96 HP with bag room, walking over a medkit stows it instead of wasting 45 HP for +4 HP.
+    const px = world.getField(player, Transform3D, "x");
+    const pz = world.getField(player, Transform3D, "z");
+    world.set(player, Soldier, { health: 96, medic: 1 });
+    const med = world.spawn();
+    addTransform3D(world, med, { x: px, z: pz });
+    world.add(med, Supply, { kind: "medic", dropped: false });
+    game.step();
+    expect(world.getField(player, Soldier, "health")).toBe(96);
+    expect(world.getField(player, Soldier, "medic")).toBe(2);
+
+    // Pressing dash 3 ticks before dashWait expires buffers and triggers on recovery.
+    world.setField(player, Soldier, "dashWait", 4);
+    platform.input.emit({ type: "keydown", code: "ShiftLeft" });
+    game.step();
+    platform.input.emit({ type: "keyup", code: "ShiftLeft" });
+    expect(world.getField(player, Soldier, "dash")).toBe(0);
+    game.step(4);
+    expect(world.getField(player, Soldier, "dash")).toBeGreaterThan(0);
+  } finally {
+    await game.close();
+  }
+});
+
+test("bots have weapon variety, evade nearby live grenades, and restart/title actions work deterministically", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { app, platform } = game;
+    const { world } = app;
+    const player = relayEntity(world, "player");
+    platform.input.emit({ type: "keydown", code: "Enter" });
+    game.step(4);
+    platform.input.emit({ type: "keyup", code: "Enter" });
+
+    // Bots equip varied archetypes (rifle, scatter, marksman).
+    const botWeapons = new Set<string>();
+    world.query(Soldier).each((id, s) => {
+      if (id !== player) botWeapons.add(s.weapon);
+    });
+    expect(botWeapons.has("rifle")).toBe(true);
+    expect(botWeapons.has("scatter")).toBe(true);
+    expect(botWeapons.has("marksman")).toBe(true);
+
+    // Bots evade a live Frag placed right next to them.
+    const entities = currentSceneContext(world)!.instance!.entities;
+    const evader = entities.get("bot2")!;
+    const bx = world.getField(evader, Transform3D, "x");
+    const bz = world.getField(evader, Transform3D, "z");
+    const liveFrag = world.spawn();
+    addTransform3D(world, liveFrag, { x: bx + 1.2, y: 0.12, z: bz });
+    world.add(liveFrag, Frag, { fuse: 40 });
+    game.step(20);
+    expect(world.getField(evader, Transform3D, "x")).toBeLessThan(bx - 0.3);
+
+    // Pause menu UI actions: "restart" reloads straight into active, "title" returns to menu.
+    platform.input.emit({ type: "keydown", code: uiKey("restart") });
+    game.step(2);
+    platform.input.emit({ type: "keyup", code: uiKey("restart") });
+    game.step(2);
+    const restartedPlayer = relayEntity(world, "player");
+    expect(world.getField(restartedPlayer, Round, "phase")).toBe("active");
+
+    platform.input.emit({ type: "keydown", code: uiKey("title") });
+    game.step(2);
+    platform.input.emit({ type: "keyup", code: uiKey("title") });
+    game.step(2);
+    const titlePlayer = relayEntity(world, "player");
+    expect(world.getField(titlePlayer, Round, "phase")).toBe("menu");
+  } finally {
+    await game.close();
+  }
+});
+
+test("combat simulation remains bitwise deterministic across runs with the same seed", async () => {
+  async function runSeed() {
+    const game = await createTestGame(import.meta.dir, { seed: 77, record: false });
+    try {
+      const { platform } = game;
+      platform.input.emit({ type: "keydown", code: "Enter" });
+      game.step(2);
+      platform.input.emit({ type: "keyup", code: "Enter" });
+      platform.input.emit({ type: "keydown", code: "KeyW" });
+      platform.input.emit({ type: "keydown", code: "Space" });
+      game.step(25);
+      platform.input.emit({ type: "keydown", code: "ShiftLeft" });
+      game.step(15);
+      platform.input.emit({ type: "keyup", code: "ShiftLeft" });
+      platform.input.emit({ type: "keyup", code: "Space" });
+      platform.input.emit({ type: "keyup", code: "KeyW" });
+      game.step(20);
+      return game.stateHash;
+    } finally {
+      await game.close();
+    }
+  }
+  const [first, second] = [await runSeed(), await runSeed()];
+  expect(first).toBe(second);
+});

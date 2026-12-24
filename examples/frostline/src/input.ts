@@ -66,4 +66,6 @@ export const controls = defineActions({
   drop: button({ keys: ["KeyX", uiKey("drop")], gamepadButtons: [15] }),
   begin: button({ keys: ["Enter", uiKey("begin")], gamepadButtons: [9] }),
   pause: button({ keys: ["Escape", "KeyP"], gamepadButtons: [8], fixed: true }),
+  restart: button({ keys: [uiKey("restart")], fixed: true }),
+  title: button({ keys: [uiKey("title")], fixed: true }),
 });

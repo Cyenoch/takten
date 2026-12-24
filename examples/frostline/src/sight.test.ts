@@ -18,6 +18,9 @@ test("standing close to the low barricade reveals more ground but does not clear
     expect(spotted(physics, 1, 13.4, hero, 1, 11)).toBe(true);
     expect(spotted(physics, 1, 13.4, hero, 1, 11, muzzleHeight, muzzleHeight)).toBe(false);
     expect(spotted(physics, 5, 17, hero, 5, 7)).toBe(false);
+    // Out-of-range targets beyond sight (15m) are rejected; close-quarters behind player (<= 3.25m) remain visible.
+    expect(spotted(physics, 1, 17, hero, 1, 1)).toBe(false);
+    expect(spotted(physics, 1, 17, hero, 1, 19.5)).toBe(true);
   } finally {
     await game.close();
   }

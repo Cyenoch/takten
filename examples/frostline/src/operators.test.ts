@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { AnimationStateMachine, modelPoseOf, presentationAnimation } from "@takten/animation";
-import { Model3D } from "@takten/graphics3d";
+import { Camera3D } from "@takten/camera";
+import { Billboard3D, Model3D, Surface3D } from "@takten/graphics3d";
+import { RenderTarget2D } from "@takten/render";
 import { Transform3D } from "@takten/transform";
 import { CharacterMotor3D } from "@takten/physics3d";
-import { rangerLayer } from "./layers";
+import { foregroundLayer, rangerLayer } from "./layers";
 import { Soldier, relayEntity } from "./state";
 
 test("legs follow diagonal travel independently of mouse aim and camera rotation", async () => {
@@ -105,6 +107,42 @@ test("slow strafing blends continuously into backpedaling on both sticks", async
     }
     expect(largest).toBeGreaterThan(0.01);
     expect(largest).toBeLessThan(0.09);
+  } finally {
+    await game.close();
+  }
+});
+
+test("menu splash disables main 3D camera until deploy, lamps use billboards, and low cover never fades", async () => {
+  const game = await createTestGame(import.meta.dir, { seed: 42, record: false });
+  try {
+    const { app, platform } = game;
+    const cameras = app.presentation.query(Camera3D);
+    const billboards = app.presentation.query(Billboard3D);
+    const fadedModels = app.presentation.query(Model3D, Surface3D);
+    const mainActive = () => {
+      let active = false;
+      cameras.each((id, cam) => {
+        if (!app.presentation.has(id, RenderTarget2D) && cam.active) active = true;
+      });
+      return active;
+    };
+    game.frame(2);
+    expect(mainActive()).toBe(false);
+    platform.input.emit({ type: "keydown", code: "Enter" });
+    game.frame(2);
+    platform.input.emit({ type: "keyup", code: "Enter" });
+    expect(mainActive()).toBe(true);
+    // 3 streetlamp halos + 1 relay beacon + 1 cutaway lens = 5 billboards.
+    expect(billboards.count()).toBeGreaterThanOrEqual(4);
+    // Walk north near low cover (crate1 at (-3, 10), barricade1 at (1.5, 12.4)) and verify no non-foreground model fades.
+    platform.input.emit({ type: "keydown", code: "KeyW" });
+    game.frame(30);
+    platform.input.emit({ type: "keyup", code: "KeyW" });
+    let lowCoverFaded = 0;
+    fadedModels.each((_, model, surface) => {
+      if (model.layer !== foregroundLayer && surface.alphaMode === "blend") lowCoverFaded++;
+    });
+    expect(lowCoverFaded).toBe(0);
   } finally {
     await game.close();
   }

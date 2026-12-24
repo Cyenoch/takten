@@ -42,6 +42,8 @@ export const packs = {
 export const duration = (item: Equipment) =>
   isGun(item) ? weapons[item].reload : packs[item].duration;
 export const viewHeight = 16;
+/** Presentation-only user preferences (never read by deterministic simulation). */
+export const visualPrefs = { cameraShake: true };
 const state = { authoring: { role: "state" } } as const;
 const steps = u32(0, state);
 const value = f64(0, state);
@@ -135,6 +137,7 @@ export const Supply = defineComponent("Supply", {
 });
 export const fuseTicks = 78;
 export const Frag = defineComponent("Frag", {
+  owner: eid(NULL_ENTITY),
   vx: f64(),
   vy: f64(),
   vz: f64(),

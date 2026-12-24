@@ -14,7 +14,7 @@ import { Transform3D } from "@takten/transform";
 import { controls } from "./input";
 import { fieldMask, foregroundLayer } from "./layers";
 import type { Models } from "./models";
-import type { Cover } from "./outpost";
+import { canopyHeight, type Cover } from "./outpost";
 import { type Fighter, foreshortening, pitch } from "./state";
 
 // A small second orthographic view omits the foreground layer. Only actors
@@ -25,8 +25,8 @@ const aperture = defineShader({
   fragment: `
 vec4 effect(vec2 uv) {
   float d = length(uv-.5);
-  float window = 1.-smoothstep(.25,.495,d);
-  return source(uv) * (.83 * window);
+  float window = 1.-smoothstep(.30,.49,d);
+  return source(uv) * (.88 * window);
 }`,
 });
 const span = 4.1;
@@ -48,7 +48,7 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
   });
   world.add(camera, CameraRig3D, { subject: pivot, mode: "orbit", distance: 32, pitch });
   world.add(camera, Environment3D, { toneMapping: "neutral", shadows: false });
-  world.add(camera, RenderTarget2D, { texture, width: 256, height: 256, clearAlpha: 0 });
+  world.add(camera, RenderTarget2D, { texture, width: 384, height: 384, clearAlpha: 0 });
   world.add(camera, PostShader, { shader: shaderHandle(assets, aperture) });
   const lens = node({});
   world.add(lens, Billboard3D, {
@@ -60,6 +60,15 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
   });
   world.add(lens, Surface3D, { kind: "basic", alphaMode: "blend" });
   let amount = 0;
+  let active = false;
+  let shownOpacity = -1;
+
+  function setVisible(on: boolean) {
+    if (active === on) return;
+    active = on;
+    world.setField(camera, Camera3D, "active", on);
+    world.setField(lens, Billboard3D, "visible", on);
+  }
 
   return (
     eyeX: number,
@@ -75,10 +84,10 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
     playing: boolean,
   ) => {
     if (!playing) {
-      if (amount) {
-        world.setField(camera, Camera3D, "active", false);
-        world.setField(lens, Billboard3D, "visible", false);
+      if (amount || active) {
+        setVisible(false);
         amount = 0;
+        shownOpacity = -1;
       }
       return;
     }
@@ -93,23 +102,21 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
       : distance * (c * hero.aimZ - s * hero.aimX);
     const x = eyeX + c * dx - s * dz;
     const z = eyeZ + s * dx + c * dz;
+    // Only activate the second camera when a tall roof actually occludes the aim target.
     const blocked = objects.some((part) => {
       if (part.height <= 1.55) return false;
-      const reach = (part.type === "relay" ? 7.3 : part.height) * depth;
+      const top = canopyHeight(part);
+      const reach = Math.max(0, top - 1.06) * depth;
       const rx = part.x - x,
         rz = part.z - z;
       const right = Math.abs(c * rx + s * rz) - part.hx * Math.abs(c) - part.hz * Math.abs(s);
-      const down =
-        Math.abs(c * rz - s * rx - reach * 0.5 + 1.06 * depth) -
-        part.hz * Math.abs(c) -
-        part.hx * Math.abs(s) -
-        reach * 0.5;
-      return right < span * 0.5 && down * foreshortening < span * 0.5;
+      const ahead = c * rz - s * rx;
+      const halfDepth = part.hz * Math.abs(c) + part.hx * Math.abs(s);
+      return right < 1.15 && ahead > -halfDepth - 0.35 && ahead < reach + halfDepth + 0.35;
     });
     const delta = reduced ? 1 : dt * 10;
     amount = blocked ? Math.min(1, amount + delta) : Math.max(0, amount - delta);
-    world.setField(camera, Camera3D, "active", amount > 0);
-    world.setField(lens, Billboard3D, "visible", amount > 0);
+    setVisible(amount > 0);
     if (!amount) return;
     world.set(pivot, Transform3D, { x, z });
     world.setField(camera, CameraRig3D, "yaw", -heading);
@@ -119,6 +126,10 @@ export function cutaway(app: App, { world, assets, node }: Models, objects: read
       y: 1.06 + foreshortening * 20,
       z: z + c * rise * 20,
     });
-    world.setField(lens, Surface3D, "opacity", amount);
+    const opacity = Math.round(amount * 16) / 16;
+    if (opacity !== shownOpacity) {
+      shownOpacity = opacity;
+      world.setField(lens, Surface3D, "opacity", opacity);
+    }
   };
 }

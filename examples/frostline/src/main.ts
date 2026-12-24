@@ -3,7 +3,7 @@ import { animationPlugin } from "@takten/animation";
 import { visualEffectsPlugin } from "@takten/animation/vfx";
 import { spatialEffects } from "@takten/animation/vfx/spatial";
 import { Assets, assetsPlugin } from "@takten/assets";
-import { AudioMixer, audioPlugin } from "@takten/audio";
+import { AudioMixer, audioPlugin, type MixerSnapshot } from "@takten/audio";
 import { spatialAudio3D } from "@takten/audio/spatial3d";
 import { silentAudio } from "@takten/audio-silent";
 import type { GameStart } from "@takten/build/runtime";
@@ -11,6 +11,7 @@ import { cameraPlugin } from "@takten/camera";
 import { createApp, type AppOptions, FRAME_ORDER } from "@takten/core";
 import { graphics3D } from "@takten/graphics3d";
 import { inputPlugin } from "@takten/input";
+import { detHypot } from "@takten/math";
 import { navigation3DPlugin } from "@takten/navigation/spatial";
 import { Physics3D, physics3dPlugin } from "@takten/physics3d";
 import { rapierPhysics3d } from "@takten/physics3d-rapier";
@@ -20,10 +21,10 @@ import { pixiRender, pixiText, pixiUi } from "@takten/render-pixi";
 import { onSceneEnter, scenesPlugin } from "@takten/scene/runtime";
 import { spritePlugin } from "@takten/sprite";
 import { textPlugin } from "@takten/text";
-import { transformPlugin } from "@takten/transform";
+import { Transform3D, transformPlugin } from "@takten/transform";
 import { uiPlugin } from "@takten/ui";
 import { Effect, Layer } from "effect";
-import { entrants, relay } from "./state";
+import { Detonated, entrants, relay, relayEntity } from "./state";
 import { icons } from "./equipment";
 import { hud } from "./hud";
 import { theme } from "./menus";
@@ -91,6 +92,15 @@ export const configure = Effect.fn("Frostline.configure")(function* (
         spatial3D: spatialAudio3D,
         buses: mix,
         sounds: {
+          "rifle-a.wav": {
+            others: ["rifle-b.wav"],
+            pitch: [0.96, 1.04],
+            volume: [0.94, 1],
+            maxConcurrent: 6,
+          },
+          "scatter.wav": { pitch: [0.95, 1.04], volume: [0.95, 1], maxConcurrent: 4 },
+          "marksman.wav": { pitch: [0.97, 1.03], volume: [0.96, 1], maxConcurrent: 3 },
+          "burst.wav": { pitch: [0.94, 1.05], maxConcurrent: 3 },
           "powder-a.wav": {
             others: [
               "powder-b.wav",
@@ -138,6 +148,9 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     .use(ui)
     .use(inputPlugin(controls, ui.input));
   if (!headless) builder.use(pixiText()).use(pixiUi());
+  let scene: ReturnType<typeof stage> | undefined;
+  let concussion: MixerSnapshot | undefined;
+  let concussionLeft = 0;
   builder.startup((app) => {
     if (!headless) {
       const assets = app.get(Assets);
@@ -153,22 +166,58 @@ export const configure = Effect.fn("Frostline.configure")(function* (
     mixer.setDucking(mix.weapons, mix.feedback, { volume: 0.72, attack: 0.018, release: 0.12 });
     mixer.setDucking(mix.gear, mix.feedback, { volume: 0.5, attack: 0.015, release: 0.2 });
     void mixer.playMusic("wind.wav", { crossfade: 1 });
+    const clearConcussion = (fade = 0.25) => {
+      concussion?.leave(fade);
+      concussion = undefined;
+      concussionLeft = 0;
+    };
+    app.onTimelineSeek(() => clearConcussion(0.05));
+    app.onceEvent(
+      Detonated,
+      (ev) => `concussion:${ev.id}`,
+      (ev) => {
+        if (!scene) return;
+        const player = relayEntity(app.world, "player");
+        const px = app.world.getField(player, Transform3D, "x");
+        const pz = app.world.getField(player, Transform3D, "z");
+        const dist = detHypot(ev.x - px, ev.z - pz);
+        if (dist > 8.5) return;
+        const severity = 1 - dist / 8.5;
+        concussion?.leave(0.05);
+        concussion = mixer.enter(
+          {
+            sfx: { lowpass: Math.round(1450 - 800 * severity) },
+            music: { volume: 0.45, lowpass: 620 },
+          },
+          0.035,
+        );
+        concussionLeft = 0.28 + 0.32 * severity;
+      },
+    );
+    onSceneEnter(app, ({ file, context }) => {
+      if (file !== relay) return;
+      clearConcussion(0.05);
+      const portrait = targetTexture(app.get(Assets), "loadout");
+      const overlay = hud(app, platform, portrait);
+      context.onCleanup(overlay.unmount);
+      scene = stage(app, context, platform, overlay.panel, portrait);
+      context.onCleanup(() => {
+        clearConcussion(0.05);
+        scene = undefined;
+      });
+    });
   });
-  let scene: ReturnType<typeof stage> | undefined;
   builder.presentationFrame(
     "relay.operators",
-    (app) => {
-      onSceneEnter(app, ({ file, context }) => {
-        if (file !== relay) return;
-        const portrait = targetTexture(app.get(Assets), "loadout");
-        const overlay = hud(app, platform, portrait);
-        context.onCleanup(overlay.unmount);
-        scene = stage(app, context, platform, overlay.panel, portrait);
-        context.onCleanup(() => {
-          scene = undefined;
-        });
-      });
-      return (frame) => scene?.draw(frame);
+    () => (frame) => {
+      if (concussionLeft > 0) {
+        concussionLeft = Math.max(0, concussionLeft - frame.realDt);
+        if (concussionLeft === 0) {
+          concussion?.leave(0.45);
+          concussion = undefined;
+        }
+      }
+      scene?.draw(frame);
     },
     FRAME_ORDER.views - 3,
   );

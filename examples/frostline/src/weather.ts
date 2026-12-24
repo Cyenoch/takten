@@ -29,7 +29,9 @@ function visibility(
   context.onCleanup(() => texture.dispose());
   let lastX = Infinity,
     lastZ = Infinity,
-    lastEye = 0;
+    lastEye = 0,
+    lastCover = -1,
+    cooldown = 0;
   const scale = maskSize / maskWidth;
   ctx.setTransform(scale, 0, 0, scale, maskSize * 0.5, maskSize * 0.5);
   function cast(ax: number, az: number, bx: number, bz: number, projection: number) {
@@ -40,10 +42,22 @@ function visibility(
     ctx!.closePath();
   }
   function paint(x: number, z: number, eye: number) {
-    if (eye === lastEye && Math.abs(x - lastX) + Math.abs(z - lastZ) < 0.022) return;
+    const moved = Math.abs(x - lastX) + Math.abs(z - lastZ);
+    // One mask texel spans ~0.117 m. Skip micro-moves and throttle smooth walks
+    // to avoid uploading a 256x256 canvas every single frame while staying crisp on dashes.
+    if (
+      eye === lastEye &&
+      cover.length === lastCover &&
+      (moved < 0.06 || (moved < 0.25 && cooldown > 0))
+    ) {
+      if (cooldown > 0) cooldown--;
+      return;
+    }
     lastEye = eye;
     lastX = x;
     lastZ = z;
+    lastCover = cover.length;
+    cooldown = 2;
     ctx!.fillStyle = "black";
     ctx!.fillRect(-sight, -sight, maskWidth, maskWidth);
     ctx!.fillStyle = "white";
@@ -121,7 +135,7 @@ float shadow(vec2 at) {
   occluded += map(uv+e.xx).r + map(uv-e.xx).r + map(uv+e-e.yx).r + map(uv-e+e.yx).r;
   return occluded / 16.;
 }
-vec3 storm(vec3 color, vec2 point, float d, float time) {
+vec3 storm(vec3 color, vec2 point, float d, float time, float isLdr) {
   vec2 drift = point * .86 + vec2(.43,-.68)*time;
   float fog = noise(drift)*.68 + noise(drift*2.65+time*.97)*.32;
   float warp = fog-.5;
@@ -130,7 +144,9 @@ vec3 storm(vec3 color, vec2 point, float d, float time) {
   float energy = exp(-abs(m)*2.14);
   float arc = 1.-smoothstep(.011,.055,abs(d+.29*warp+.061*(noise(drift*8.)-.5)));
   vec3 vapor = mix(vec3(.135,.037,.35),vec3(.7,.28,1.),fog);
-  color = mix(color, color*vec3(.49,.25,.83)+.69*vapor,wall*.93);
+  vapor = mix(vapor, pow(max(vapor, vec3(0.)), vec3(.455)), isLdr);
+  vec3 wallTint = mix(vec3(.49,.25,.83), vec3(.72,.54,.92), isLdr);
+  color = mix(color, color*wallTint + .69*vapor, wall*.93);
   color += vec3(.43,.12,.86) * energy * (.54+.88*fog);
   color += vec3(.91,.8,1.) * (arc*.93+exp(-abs(d)*21.)*.51);
   float sparks = flakes(point*1.7, -time*2.);
@@ -142,6 +158,8 @@ vec4 effect(vec2 uv) {
   vec2 offset = mat2(uBasis,down)*(screen*uView.zw) - uAim.xy*uAim.z;
   vec2 point = uView.xy + offset - down*uRing.w;
   float t = uImpact.w;
+  float isLdr = step(uAim.w, 0.);
+  float stormLevel = max(0., abs(uAim.w) - 1.);
   float range = length(offset);
   float edge = dot(screen,screen)*2.;
   vec3 rgb = source(uv).rgb;
@@ -158,7 +176,8 @@ vec4 effect(vec2 uv) {
   float nearby = 1.-smoothstep(-feather,feather,boundary+drift);
   float farFog = smoothstep(${sight - 3}.,${sight}.,range+drift);
   float field = nearby*(1.-farFog);
-  float veil = shadow(offset)*smoothstep(.65,1.38,range);
+  // Skip the 9-tap visibility blur completely outside the sight cone or inside close range.
+  float veil = (field > .001 && range > .65) ? shadow(offset)*smoothstep(.65,1.38,range) : 0.;
   // Keep the relief of roofs, trails and pines in the unobserved ground.
   // Dynamic actors and loot are culled before this pass.
   float visible = field*(1.-veil);
@@ -167,17 +186,23 @@ vec4 effect(vec2 uv) {
   float accent = smoothstep(.21,.58,chroma);
   vec3 lit = mix(vec3(luma),rgb,.78+.30*accent)*vec3(1.,1.03,1.08);
   lit += light * vec3(.16,.058,.015);
-  lit += vec3(.004,.009,.022);
-  float eddy = noise(point*.115+vec2(-.032,.038)*t);
-  vec3 shade = mix(vec3(.006,.014,.036),vec3(.023,.06,.116),haze*eddy);
-  vec3 terrain = mix(vec3(luma),rgb,.18)*vec3(.17,.27,.42);
-  shade += terrain*(.75+.3*haze);
-  rgb = mix(shade,lit,visible);
-  rgb *= 1.-.36*edge;
-  float band = smoothstep(.29,.55,abs(screen.y));
-  rgb *= 1.-band*.4;
+  lit += mix(vec3(.004,.009,.022), vec3(.018,.032,.058), isLdr);
+  if (visible < .999) {
+    float eddy = noise(point*.115+vec2(-.032,.038)*t);
+    vec3 shade = mix(vec3(.006,.014,.036),vec3(.023,.06,.116),haze*eddy);
+    vec3 terrain = mix(vec3(luma),rgb,.18)*vec3(.17,.27,.42);
+    shade += terrain*(.75+.3*haze);
+    // Lift fog-of-war floor on sRGB LDR tiers (phones/low/medium) to match linear HDR high tier.
+    shade = mix(shade, pow(max(shade, vec3(0.)), vec3(.47)) * .78, isLdr);
+    rgb = mix(shade,lit,visible);
+  } else {
+    rgb = lit;
+  }
+  rgb *= 1.-.34*edge;
+  float band = smoothstep(.31,.56,abs(screen.y));
+  rgb *= 1.-band*.36;
   float d = length(point-uRing.xy)-uRing.z;
-  if(d>-3.)rgb=storm(rgb,point,d,t);
+  if(d>-3.)rgb=storm(rgb,point,d,t,isLdr);
   if(uNext.z>0.) {
     vec2 delta = point-uNext.xy;
     float next = abs(length(delta)-uNext.z);
@@ -186,13 +211,23 @@ vec4 effect(vec2 uv) {
       rgb = mix(rgb,vec3(.67,1.,.97),(.16+.5*field)*step(.35,dash)*(1.-smoothstep(.018,.057,next)));
     }
   }
-  float snow = flakes(point*.57,t*.54)*.58 + flakes(point*1.33,t*1.65)*.31;
-  rgb += snow*vec3(.84,.95,1.)*(.23+.77*field);
-  float warn = uNext.w * smoothstep(.16,.69,edge);
-  rgb += vec3(.34,.046,.5) * warn;
+  float snowSpeed = 1. + stormLevel * .45;
+  float snowDensity = 1. + stormLevel * .48;
+  float snow = flakes(point*.57,t*.54*snowSpeed)*.58 + flakes(point*1.33,t*1.65*snowSpeed)*.31;
+  if (stormLevel > .15) {
+    snow += flakes(point*2.15 + vec2(.37,-.24)*t, t*2.35*snowSpeed) * .28 * smoothstep(.15,.9,stormLevel);
+  }
+  rgb += snow*snowDensity*vec3(.84,.95,1.)*(.23+.77*field);
+  float warnPulse = .84 + .16*sin(t*9.);
+  float warn = uNext.w * smoothstep(.2,.69,edge) * warnPulse;
+  rgb += mix(vec3(.34,.046,.5), vec3(.58,.2,.78), isLdr) * warn;
+  // Crisp directional crimson-frost hit flash: tight perimeter rim focused toward the attacker.
   float from = dot(normalize(screen+vec2(.00001)),uImpact.xy);
-  float hit = uImpact.z * (1. + 2.*smoothstep(.8,1.,from));
-  rgb = mix(rgb,vec3(1.,.117,.056),min(.82,hit*.28*smoothstep(.135,.55,edge)));
+  float dir = smoothstep(.22,.92,from);
+  float rim = smoothstep(.25,.66,edge);
+  float hit = uImpact.z * (.22 + 1.48*dir);
+  vec3 woundColor = mix(vec3(.74,.018,.014), vec3(.88,.15,.11), isLdr);
+  rgb = mix(rgb, woundColor, min(.78, hit*.46*rim));
   return vec4(rgb,1.);
 }`,
 });
@@ -206,6 +241,7 @@ export function weather(
   cover: readonly Cover[],
 ) {
   if (platform.name === "headless") return;
+  const render = app.get(Render);
   const mask = visibility(app, context, platform, cover);
   world.add(camera, PostShader, { shader: shaderHandle(assets, blizzard), map: mask.handle });
   return (
@@ -216,6 +252,7 @@ export function weather(
     width: number,
     height: number,
     recoil: number,
+    alpha = 0,
   ) => {
     mask.paint(x, z, eyeHeight(hero));
     const reduced = platform.getDisplay?.().reducedMotion;
@@ -224,17 +261,22 @@ export function weather(
     const outside = Math.sqrt((x - round.centerX) ** 2 + (z - round.centerZ) ** 2) - round.radius;
     const c = detCos(round.heading),
       s = detSin(round.heading);
+    const stormLevel = Math.min(
+      1.4,
+      round.stage * 0.16 + (outside > -8 ? saturate((outside + 8) / 10) * 0.6 : 0),
+    );
+    const ldr = render.quality !== "high";
     setUniforms(world, camera, PostShader, blizzard, {
       uBasis: [c, s],
       uView: [x, z, width, height / foreshortening],
-      uAim: [hero.aimX, hero.aimZ, recoil, 0],
+      uAim: [hero.aimX, hero.aimZ, recoil, (ldr ? -1 : 1) * (1 + stormLevel)],
       uRing: [round.centerX, round.centerZ, round.radius, horizon],
       uNext: [round.nextX, round.nextZ, round.nextRadius, saturate(outside + 0.3)],
       uImpact: [
         (hero.sourceX * c + hero.sourceZ * s) / length,
         (hero.sourceZ * c - hero.sourceX * s) / length,
         reduced ? hit * 0.35 : hit,
-        reduced ? 0 : round.elapsed / 60,
+        reduced ? 0 : (round.elapsed + alpha) / 60,
       ],
     });
   };

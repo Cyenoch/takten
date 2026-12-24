@@ -1,7 +1,7 @@
 import { Assets, type AssetPath } from "@takten/assets";
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
-import { Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
+import { Billboard3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detCos, detSin, type Pose3D } from "@takten/math";
 import type { SceneContext } from "@takten/scene/runtime";
 import { addTransform3D, ChildOf } from "@takten/transform";
@@ -51,7 +51,30 @@ export function models(app: App, context: SceneContext) {
     });
     return id;
   }
-  return { world, assets, node, model, decal };
+  function billboard(
+    file: AssetPath<"texture">,
+    pose: Partial<Pose3D>,
+    width: number,
+    height: number,
+    color: number,
+    opacity: number,
+    parent?: EntityId,
+  ) {
+    const id = node(pose, parent);
+    world.add(id, Billboard3D, {
+      texture: assets.asset("texture", file),
+      width,
+      height,
+    });
+    world.add(id, Surface3D, {
+      kind: "basic",
+      alphaMode: "blend",
+      color,
+      opacity,
+    });
+    return id;
+  }
+  return { world, assets, node, model, decal, billboard };
 }
 
 export type Models = ReturnType<typeof models>;

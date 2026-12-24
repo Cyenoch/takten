@@ -13,7 +13,7 @@ export const coneSine = Math.sqrt(1 - coneCosine * coneCosine);
 export const joinWidth = 2.2;
 export type CanSee = (x: number, z: number, height?: number) => boolean;
 
-export function eyeHeight(facing: Fighter) {
+export function eyeHeight(facing: Pick<Fighter, "dash">) {
   return facing.dash ? 1.38 : 1.64;
 }
 
@@ -36,11 +36,15 @@ export function inField(
   return range <= sight && Math.min(cone, circle) <= (overlap * overlap) / (4 * joinWidth);
 }
 
+const rayOrigin = { x: 0, y: 0, z: 0 };
+const rayDirection = { x: 0, y: 0, z: 0 };
+const coverLayer = { layers: 1 } as const;
+
 export function spotted(
   physics: Physics3DApi,
   x: number,
   z: number,
-  facing: Fighter,
+  facing: Pick<Fighter, "aimX" | "aimZ" | "dash">,
   toX: number,
   toZ: number,
   targetHeight = chestHeight,
@@ -48,17 +52,22 @@ export function spotted(
 ) {
   const dx = toX - x,
     dz = toZ - z;
+  if (Math.abs(dx) > sight || Math.abs(dz) > sight) return false;
   const range = detHypot(dx, dz);
   if (physics.stepIndex === undefined || !inField(dx, dz, range, facing)) return false;
-  return (
-    range < 0.001 ||
-    !physics.ray(
-      { x, y: fromHeight, z },
-      { x: dx, y: targetHeight - fromHeight, z: dz },
-      detHypot(range, targetHeight - fromHeight),
-      { layers: 1 },
-    ).length
-  );
+  if (range < 0.001) return true;
+  rayOrigin.x = x;
+  rayOrigin.y = fromHeight;
+  rayOrigin.z = z;
+  rayDirection.x = dx;
+  rayDirection.y = targetHeight - fromHeight;
+  rayDirection.z = dz;
+  return !physics.ray(
+    rayOrigin,
+    rayDirection,
+    detHypot(range, targetHeight - fromHeight),
+    coverLayer,
+  ).length;
 }
 
 // Arrow keys only have eight headings. Give directional controls a narrow
@@ -73,10 +82,12 @@ export function aimAssist(app: App) {
     let best = 0.922;
     let locked = 0;
     bots.each((_, _mind, target, position) => {
+      if (!target.health) return;
       const dx = position.x - at.x,
         dz = position.z - at.z;
+      if (Math.abs(dx) > sight || Math.abs(dz) > sight) return;
       const range = detHypot(dx, dz);
-      if (!target.health || range < 0.001 || range > sight) return;
+      if (range < 0.001 || range > sight) return;
       const retained = target.slot === player.tracking ? 0.065 : 0;
       const score = (dx * aimX + dz * aimZ) / range - range * 0.0007 + retained;
       if (

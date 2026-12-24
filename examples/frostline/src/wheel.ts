@@ -26,19 +26,22 @@ import {
   slots,
   supplies,
   type Equipment,
-  type Item,
   type Fighter,
+  type Item,
   type Match,
 } from "./state";
 
 type Source =
-  { kind: "key" | "pad" } | { kind: "touch"; item: Item; id: number; x: number; y: number };
+  | { kind: "key"; origin?: { readonly x: number; readonly y: number } }
+  | { kind: "pad" }
+  | { kind: "touch"; item: Item; id: number; x: number; y: number };
 export type Panel =
   | { kind: "play" | "map" | "bag" | "pause" }
   | { kind: "holding"; source: Source; opensAt: number }
   | { kind: "wheel"; source: Source };
 const top = -Math.PI / 2;
 const choices = (source: Source) => (source.kind === "touch" ? supplies : slots);
+const blocksGameplay = (kind: Panel["kind"]) => kind !== "play" && kind !== "holding";
 
 export function combatMenus(
   app: App,
@@ -53,16 +56,25 @@ export function combatMenus(
   const selected = signal<number | undefined>(undefined);
   const game = () => mode().kind === "play";
   const active = () => match.phase === "active";
+  let inspecting = false;
   const pulse = (action: string) => {
     ui.input.press(action);
     ui.input.release(action);
   };
 
+  function setInspect(on: boolean) {
+    if (inspecting === on) return;
+    inspecting = on;
+    if (on) ui.input.press("inspect");
+    else ui.input.release("inspect");
+  }
+
   function change(next: Panel) {
     const current = mode.peek();
     if (current.kind === next.kind) return;
-    if (current.kind === "play") ui.input.press("inspect");
-    if (next.kind === "play") ui.input.release("inspect");
+    // Only assert "inspect" when an overlay/wheel actually opens — never during the 200ms
+    // "holding" tap window so quick weapon-swap taps do not stall aiming or sliding.
+    setInspect(blocksGameplay(next.kind));
     mode.set(next);
   }
   const close = () => change({ kind: "play" });
@@ -132,7 +144,21 @@ export function combatMenus(
     if (game()) {
       if (live.justPressed("map")) return toggle("map");
       if (live.justPressed("bag")) return toggle("bag");
-      if (live.justPressed("wheel")) start({ kind: prompts.pad() ? "pad" : "key" });
+      if (live.justPressed("wheel")) {
+        if (prompts.pad()) {
+          start({ kind: "pad" });
+        } else {
+          const mouse = ui.pointer.mousePosition;
+          const ptr = input.pointer;
+          const scale = ui.viewport.peek().scale;
+          const origin = mouse
+            ? { x: mouse.x, y: mouse.y }
+            : ptr.seen && ptr.canvasHeight
+              ? { x: ptr.x / scale, y: ptr.y / scale }
+              : undefined;
+          start({ kind: "key", origin });
+        }
+      }
     }
     const state = mode.peek();
     if (!("source" in state)) return;
@@ -141,18 +167,26 @@ export function combatMenus(
     if (state.kind === "holding" && ui.time >= state.opensAt) change({ kind: "wheel", source });
     if (source.kind === "touch") return;
     const stick = input.vector("aim");
-    const mouse = input.pointer;
-    if (source.kind === "pad" || stick.x || stick.y) point(source, stick.x, stick.y, 0.36);
-    else if (mouse.seen && mouse.canvasHeight)
-      point(
-        source,
-        (mouse.x - mouse.canvasWidth / 2) / ui.viewport().scale,
-        (mouse.y - mouse.canvasHeight / 2) / ui.viewport().scale,
-        34,
-      );
+    if (source.kind === "pad" || stick.x || stick.y) {
+      point(source, stick.x, stick.y, 0.36);
+    } else {
+      const vp = ui.viewport.peek();
+      const liveMouse = ui.pointer.mousePosition;
+      const ptr = input.pointer;
+      const curX = liveMouse ? liveMouse.x : ptr.seen ? ptr.x / vp.scale : undefined;
+      const curY = liveMouse ? liveMouse.y : ptr.seen ? ptr.y / vp.scale : undefined;
+      if (curX !== undefined && curY !== undefined) {
+        const originX = source.origin?.x ?? vp.width / 2;
+        const originY = source.origin?.y ?? vp.height / 2;
+        point(source, curX - originX, curY - originY, 26);
+      }
+    }
     if (live.justReleased("wheel") || !live.isDown("wheel")) release();
   });
-  onCleanup(close);
+  onCleanup(() => {
+    close();
+    setInspect(false);
+  });
   const wheel = () =>
     Show(
       () => mode().kind === "wheel",
@@ -242,8 +276,9 @@ function dial(
               width: 96,
               height: 58,
               opacity: () => (available(i) ? 1 : 0.42),
+              opacityMode: "cascade",
               scale: () => (hot() && !prompts.reduced() ? 1.1 : 1),
-              transition: prompts.reduced() ? "none" : "fast",
+              transition: () => (prompts.reduced() ? "none" : "fast"),
             },
             [
               Image({ src: icons[slot], width: () => Math.min(94, diameter() * 0.26), height: 32 }),
@@ -277,13 +312,17 @@ function dial(
               },
             ),
             Text(
-              () =>
-                current() === undefined
-                  ? ""
-                  : available(selected()!)
-                    ? prompts.label("Release to equip", "松开装备")
-                    : prompts.label("Empty", "已用完"),
-              { fontSize: 12, color: lime },
+              () => {
+                const chosen = current();
+                if (chosen === undefined) return "";
+                if (!available(selected()!)) return prompts.label("Empty", "已用完");
+                if (chosen === hero.weapon) return prompts.label("Equipped", "已装备");
+                return prompts.label("Release to equip", "松开装备");
+              },
+              {
+                fontSize: 12,
+                color: () => (current() === hero.weapon ? "#72ecff" : lime),
+              },
             ),
           ],
         ),

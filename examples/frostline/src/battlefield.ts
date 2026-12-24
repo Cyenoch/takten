@@ -23,17 +23,28 @@ import {
   poll,
   pop,
   watch,
+  type Color,
   type UiNode,
   useUi,
   type UiChild,
 } from "@takten/ui";
 import { Button, Cooldown, Joystick } from "@takten/ui-kit";
 import { aimStick, fireBand, moveStick } from "./input";
-import { clock, ice, lime, plate, type Prompts } from "./menus";
+import { clock, ice, lime, plate, topRightClearance, type Prompts } from "./menus";
 import type { CombatMenus } from "./wheel";
 import { capacityOf, feedback, icons, itemName, progressName } from "./equipment";
 import { compass, radar, sights } from "./radar";
-import { duration, guns, weapons, isGun, type Item, type Fighter, type Match } from "./state";
+import {
+  duration,
+  guns,
+  slots,
+  weapons,
+  isGun,
+  type Equipment,
+  type Item,
+  type Fighter,
+  type Match,
+} from "./state";
 import { exposed } from "./storm";
 
 const lettering = {
@@ -195,7 +206,7 @@ function armory(hero: Fighter, small: () => boolean, prompts: Prompts) {
       { defer: true },
     ),
   );
-  return Column({ width: () => (small() ? 143 : 190), gap: 4, hit: "ignoreAll" }, [
+  return Column({ width: () => (small() ? 132 : 168), gap: 4, hit: "ignoreAll" }, [
     Row({ align: "center", justify: "between" }, [
       Column({ align: "center" }, [
         weapon,
@@ -210,14 +221,14 @@ function armory(hero: Fighter, small: () => boolean, prompts: Prompts) {
           },
         ),
       ]),
-      Row({ align: "end", gap: 4 }, [
+      Row({ align: "end", gap: 3 }, [
         rounds,
         Text(() => "/ " + capacityOf(hero.weapon), {
           fontWeight: "bold",
-          fontSize: 13,
+          fontSize: 12,
           marginBottom: 2,
           color: "#d1e2f2",
-          width: 29,
+          width: 27,
           textWrap: "none",
         }),
       ]),
@@ -226,24 +237,35 @@ function armory(hero: Fighter, small: () => boolean, prompts: Prompts) {
   ]);
 }
 
-function weaponBar(hero: Fighter, prompts: Prompts, menu: CombatMenus) {
+function weaponBar(
+  hero: Fighter,
+  prompts: Prompts,
+  menu: CombatMenus,
+  items: readonly Equipment[],
+) {
   const ui = useUi();
-  const width = () => Math.min(120, ui.viewport().width * 0.123);
-  const height = () => Math.max(62, 46 / ui.viewport().scale);
+  const compact = items.length > 3;
+  const width = () =>
+    compact ? Math.min(82, ui.viewport().width * 0.082) : Math.min(116, ui.viewport().width * 0.12);
+  const height = () =>
+    compact ? Math.max(54, 42 / ui.viewport().scale) : Math.max(62, 46 / ui.viewport().scale);
   return Row(
     { gap: 2 },
-    guns.map((gun, index) => {
-      const selected = () => hero.weapon === gun;
-      const color = () => (selected() ? lime : "#e0ecff");
-      const rounds = Text(() => String(hero[gun]), {
-        fontSize: 16,
+    items.map((item, index) => {
+      const gun = isGun(item);
+      const selected = () => hero.weapon === item;
+      const empty = () => hero[item] === 0;
+      const low = () => (gun ? hero[item] <= weapons[item].magazine * 0.2 : empty());
+      const color = () => (selected() ? lime : empty() ? "#8da3ba" : "#e0ecff");
+      const rounds = Text(() => (gun ? String(hero[item]) : "×" + hero[item]), {
+        fontSize: compact ? 14 : 16,
         fontWeight: "bold",
         tabularNumbers: true,
-        color: () => (hero[gun] <= weapons[gun].magazine * 0.2 ? "#ff9472" : color()),
+        color: () => (low() ? "#ff9472" : color()),
       });
       watch(
         on(
-          computed(() => hero[gun]),
+          computed(() => hero[item]),
           () => {
             if (!prompts.reduced()) pop(rounds, { scale: 1.22, duration: 0.12 });
           },
@@ -257,22 +279,23 @@ function weaponBar(hero: Fighter, prompts: Prompts, menu: CombatMenus) {
           role: "button",
           focusable: false,
           hit: "block",
-          label: itemName(gun, prompts),
+          label: itemName(item, prompts),
           align: "center",
           justify: "center",
           onPress: () => {
-            if (!selected()) menu.pulse(gun);
+            if (!selected()) menu.pulse(item);
           },
           pressStyle: { scale: prompts.reduced() ? 1 : 0.95 },
           hoverStyle: { opacity: 1 },
-          opacity: () => (selected() ? 1 : 0.82),
+          opacity: () => (selected() ? 1 : empty() ? 0.56 : 0.82),
+          opacityMode: "cascade",
         },
         [
           plate(() => (selected() ? "#bdea403e" : "#06132894")),
           Image({
-            src: icons[gun],
-            width: () => width() * 0.88,
-            height: 36,
+            src: icons[item],
+            width: () => (gun ? width() * 0.84 : 26),
+            height: gun ? (compact ? 26 : 36) : 26,
             ref: reactTo(selected, prompts, 1.08),
           }),
           Show(
@@ -281,19 +304,23 @@ function weaponBar(hero: Fighter, prompts: Prompts, menu: CombatMenus) {
               Text(String(index + 1), {
                 position: "absolute",
                 top: 3,
-                left: 14,
-                fontSize: 12,
+                left: compact ? 10 : 14,
+                fontSize: 11,
                 fontWeight: "bold",
-                color: "#acc3d8",
+                color: () => (selected() ? lime : "#acc3d8"),
               }),
           ),
-          Row({ align: "center", gap: 5 }, [
+          Row({ align: "center", gap: 3 }, [
             rounds,
-            Text("/ " + weapons[gun].magazine, {
-              fontSize: 12,
-              color: "#b8cbe0",
-              fontWeight: "bold",
-            }),
+            ...(gun
+              ? [
+                  Text("/ " + weapons[item].magazine, {
+                    fontSize: compact ? 11 : 12,
+                    color: "#b8cbe0",
+                    fontWeight: "bold",
+                  }),
+                ]
+              : []),
           ]),
           Show(selected, () =>
             Icon({
@@ -455,36 +482,51 @@ function slideStatus(hero: Fighter, prompts: Prompts) {
 
 function notice(match: Match, prompts: Prompts) {
   const { label } = prompts;
-  const kill = computed(() => match.lastKill > 0 && match.elapsed - match.lastKill < 80);
-  const loot = computed(() => match.pickup > 0 && match.elapsed - match.pickup < 75);
-  return Show(
-    () => kill() || loot(),
-    () =>
-      Row(
-        {
-          ...lettering,
-          paddingX: 8,
-          paddingY: 7,
-          gap: 6,
-          hit: "ignoreAll",
-          enter: prompts.reduced() ? false : { opacity: 0, y: 7, scale: 0.91, transition: "fast" },
-          exit: prompts.reduced() ? false : { opacity: 0, y: -8, transition: "fast" },
-        },
-        [
-          Image({
-            src: () =>
-              kill() ? "target.png" : match.item === "plate" ? "shield.png" : "cross.png",
-            width: 16,
-            height: 16,
-            color: lime,
-          }),
-          Text(() => (kill() ? label("Eliminated", "淘汰对手") : feedback(match, prompts)), {
-            fontWeight: "bold",
-            fontSize: 14,
-          }),
-        ],
+  const kill = computed(() => match.lastKill > 0 && match.elapsed - match.lastKill < 95);
+  const loot = computed(() => match.pickup > 0 && match.elapsed - match.pickup < 80);
+  const badge = (
+    icon: () => "target.png" | "shield.png" | "cross.png",
+    color: () => Color,
+    borderColor: () => Color,
+    text: () => string,
+  ) =>
+    Row(
+      {
+        ...lettering,
+        paddingX: 10,
+        paddingY: 5,
+        gap: 6,
+        radius: 4,
+        background: "#061426a8",
+        borderWidth: 1,
+        borderColor,
+        hit: "ignoreAll",
+        enter: prompts.reduced() ? false : { opacity: 0, y: 7, scale: 0.91, transition: "fast" },
+        exit: prompts.reduced() ? false : { opacity: 0, y: -8, transition: "fast" },
+      },
+      [
+        Image({ src: icon, width: 15, height: 15, color }),
+        Text(text, { fontWeight: "bold", fontSize: 14 }),
+      ],
+    );
+  return Column({ gap: 4, align: "center", hit: "ignoreAll" }, [
+    Show(kill, () =>
+      badge(
+        () => "target.png",
+        () => lime,
+        () => "#d4fa3866",
+        () => label("Eliminated", "淘汰对手"),
       ),
-  );
+    ),
+    Show(loot, () =>
+      badge(
+        () => (match.item === "plate" ? "shield.png" : "cross.png"),
+        () => (match.item === "plate" ? ice : lime),
+        () => (match.item === "plate" ? "#63e6ff66" : "#d4fa3866"),
+        () => feedback(match, prompts),
+      ),
+    ),
+  ]);
 }
 
 export function battlefield(
@@ -502,8 +544,14 @@ export function battlefield(
   const edge = () => (tight() ? 12 : 22);
   const inset = (side: "top" | "bottom" | "left" | "right") => () =>
     ui.viewport().safeArea[side] + edge();
+  const topRight = computed(() => topRightClearance(ui.viewport(), edge(), edge()));
   const size = () => (tight() ? 86 : 130);
-  const outside = poll(() => exposed(match, app.world.get(player, Transform3D)));
+  const outside = poll(() =>
+    exposed(match, {
+      x: app.world.getField(player, Transform3D, "x"),
+      z: app.world.getField(player, Transform3D, "z"),
+    }),
+  );
   const closing = () => match.ring === "closing";
   const time = computed(() => clock(Math.ceil(match.countdown / 60)));
   const warning = () => (outside() ? "#f5b5ff" : closing() ? "#ffcf77" : "#e5f5ff");
@@ -516,6 +564,7 @@ export function battlefield(
         const { kind } = menu.mode();
         return kind === "play" || kind === "holding" || kind === "wheel" ? 1 : 0;
       },
+      opacityMode: "cascade",
       transition: prompts.reduced() ? "none" : "fast",
       exit: prompts.reduced() ? false : { opacity: 0, transition: "fast" },
       enter: prompts.reduced() ? false : { opacity: 0, transition: "fast" },
@@ -531,6 +580,8 @@ export function battlefield(
         () => {
           const physics = app.get(Physics3D);
           const age = () => match.elapsed - match.hitAt;
+          let seenHitAt = -1;
+          let seenHitVisible = false;
           const screen = computed(() => {
             const { width, height, scale } = ui.viewport();
             return view2D({
@@ -549,8 +600,18 @@ export function battlefield(
               at() {
                 const camera = ui.services.mainView();
                 if (camera.kind !== "3d") return;
-                const eye = app.world.get(player, Transform3D);
-                if (!spotted(physics, eye.x, eye.z, hero, match.hitX, match.hitZ)) return;
+                if (match.hitAt !== seenHitAt) {
+                  seenHitAt = match.hitAt;
+                  seenHitVisible = spotted(
+                    physics,
+                    app.world.getField(player, Transform3D, "x"),
+                    app.world.getField(player, Transform3D, "z"),
+                    hero,
+                    match.hitX,
+                    match.hitZ,
+                  );
+                }
+                if (!seenHitVisible) return;
                 const point = project3D(camera, { x: match.hitX, y: 1.7, z: match.hitZ });
                 if (point.kind !== "visible") return;
                 const { scale, width } = ui.viewport();
@@ -695,63 +756,23 @@ export function battlefield(
                   ]),
                 ],
               ),
-              Box({ direction: "row", gap: 8, align: "end" }, [
-                Box(
-                  {
-                    width: 46,
-                    height: 46,
-                    justify: "center",
-                    align: "center",
-                    role: "button",
-                    focusable: false,
-                    label: label("Backpack", "背包"),
-                    onPress: () => menu.toggle("bag"),
-                    hoverStyle: { color: lime },
-                    pressStyle: { scale: prompts.reduced() ? 1 : 0.94 },
-                  },
-                  [
-                    Icon({
-                      name: {
-                        strokes: [
-                          [9, 5, 9, 3, 15, 3, 15, 5],
-                          [6, 6, 18, 6, 20, 10, 20, 20, 4, 20, 4, 10, 6, 6],
-                          [8, 19, 8, 13, 16, 13, 16, 19],
-                          [9, 9, 15, 9],
-                        ],
-                        width: 2,
-                      },
-                      size: 23,
-                    }),
-                  ],
-                ),
-                Box(
-                  {
-                    width: 46,
-                    height: 46,
-                    align: "center",
-                    justify: "center",
-                    focusable: false,
-                    onPress: menu.pause,
-                    role: "button",
-                    label: label("Pause", "暂停"),
-                    hoverStyle: { color: lime },
-                    pressStyle: { scale: prompts.reduced() ? 1 : 0.94 },
-                  },
-                  Icon({ name: pauseIcon, size: 22 }),
-                ),
-              ]),
             ],
           ),
           Row(
             {
               justify: "between",
               opacity: () => (menu.mode().kind === "wheel" ? 0 : 1),
+              opacityMode: "cascade",
               align: "end",
               enter: prompts.reduced() ? false : { y: 13, opacity: 0, transition: "normal" },
             },
             [
               vitals(hero, tight, prompts),
-              weaponBar(hero, prompts, menu),
+              Show(
+                touch,
+                () => weaponBar(hero, prompts, menu, guns),
+                () => weaponBar(hero, prompts, menu, slots),
+              ),
               Show(
                 touch,
                 () =>
@@ -773,6 +794,62 @@ export function battlefield(
                 () => armory(hero, tight, prompts),
               ),
             ],
+          ),
+        ],
+      ),
+      Box(
+        {
+          position: "absolute",
+          top: () => topRight().top,
+          right: () => topRight().right,
+          direction: "row",
+          gap: 8,
+          align: "end",
+          enter: prompts.reduced() ? false : { y: -10, opacity: 0, transition: "normal" },
+        },
+        [
+          Box(
+            {
+              width: 46,
+              height: 46,
+              justify: "center",
+              align: "center",
+              role: "button",
+              focusable: false,
+              label: label("Backpack", "背包"),
+              onPress: () => menu.toggle("bag"),
+              hoverStyle: { color: lime },
+              pressStyle: { scale: prompts.reduced() ? 1 : 0.94 },
+            },
+            [
+              Icon({
+                name: {
+                  strokes: [
+                    [9, 5, 9, 3, 15, 3, 15, 5],
+                    [6, 6, 18, 6, 20, 10, 20, 20, 4, 20, 4, 10, 6, 6],
+                    [8, 19, 8, 13, 16, 13, 16, 19],
+                    [9, 9, 15, 9],
+                  ],
+                  width: 2,
+                },
+                size: 23,
+              }),
+            ],
+          ),
+          Box(
+            {
+              width: 46,
+              height: 46,
+              align: "center",
+              justify: "center",
+              focusable: false,
+              onPress: menu.pause,
+              role: "button",
+              label: label("Pause", "暂停"),
+              hoverStyle: { color: lime },
+              pressStyle: { scale: prompts.reduced() ? 1 : 0.94 },
+            },
+            Icon({ name: pauseIcon, size: 22 }),
           ),
         ],
       ),
@@ -821,6 +898,7 @@ export function battlefield(
               justify: "center",
               hit: "ignoreAll",
               opacity: () => (active() ? 0 : 1),
+              opacityMode: "cascade",
               background: "#0715284d",
               borderWidth: () => (moving || !isGun(hero.weapon) ? 0 : units(fireBand)),
               borderColor: "#e1f3ff25",
@@ -904,6 +982,7 @@ export function battlefield(
               position: "absolute",
               inset: 0,
               opacity: () => (menu.mode().kind === "wheel" ? 0 : aiming() ? 0.22 : 1),
+              opacityMode: "cascade",
             },
             touchButtons(hero, prompts, menu, units),
           ),

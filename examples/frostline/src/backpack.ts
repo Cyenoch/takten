@@ -5,8 +5,8 @@ import { MeshWriter } from "@takten/render";
 import { Transform3D } from "@takten/transform";
 import {
   Box,
-  Drawing,
   Column,
+  Drawing,
   FocusScope,
   Icon,
   Image,
@@ -17,19 +17,28 @@ import {
   poll,
   pollStore,
   useUi,
+  type Color,
   type FocusShortcuts,
 } from "@takten/ui";
 import { vitals } from "./battlefield";
+import { capacityOf, feedback, icons, itemName } from "./equipment";
 import { canRestore, nearbyLoot, takeAction } from "./inventory";
-import { capacityOf, icons, itemName, feedback } from "./equipment";
-import { clock, fieldAction, lime, plate, type Prompts } from "./menus";
+import {
+  clock,
+  fieldAction,
+  lime,
+  padButton,
+  plate,
+  topRightClearance,
+  type Prompts,
+} from "./menus";
 import { gridCells, radar } from "./radar";
 import {
   guns,
-  mapSize,
-  supplies,
-  slots,
   isGun,
+  mapSize,
+  slots,
+  supplies,
   type Equipment,
   type Fighter,
   type Match,
@@ -70,7 +79,7 @@ export function fieldPanel(
     return Row(
       {
         role: "button",
-        label: label("Back to battle", "返回战场"),
+        label: () => label("Back to battle", "返回战场"),
         autoFocus,
         focusable: true,
         height: 48,
@@ -78,17 +87,21 @@ export function fieldPanel(
         gap: 9,
         color: "#edf7ff",
         hoverStyle: { color: lime },
-        focusStyle: { color: lime },
+        focusStyle: { color: lime, outlineWidth: 2, outlineColor: "#ffffff", outlineOffset: 2 },
         pressStyle: { opacity: 0.62 },
         onPress: menu.close,
-        transition: reduced() ? "none" : "fast",
+        transition: () => (reduced() ? "none" : "fast"),
       },
       [
-        Icon({ name: { strokes: [[14, 5, 7, 12, 14, 19]], width: 3 }, size: 19 }),
-        Text(label("BACK", "返回"), { fontWeight: "bold", fontSize: 16, letterSpacing: 1.1 }),
+        Icon({ name: "chevronLeft", size: 19 }),
+        Text(() => label("BACK", "返回"), { fontWeight: "bold", fontSize: 16, letterSpacing: 1.1 }),
         Show(
           () => !touch(),
-          () => Text(() => (pad() ? "[B]" : "[" + key + "]"), { fontSize: 14, fontWeight: "bold" }),
+          () =>
+            Text(() => (pad() ? `[${padButton(prompts, 1)}]` : "[" + key + "]"), {
+              fontSize: 14,
+              fontWeight: "bold",
+            }),
         ),
       ],
     );
@@ -110,14 +123,16 @@ export function fieldPanel(
       },
     } as const;
   }
+
   function chart() {
     const size = () => Math.min(area().height, area().width);
     const inset = () => area().safeArea.left + edge();
     const distance = poll(() => {
-      const at = app.world.get(player, Transform3D);
+      const px = app.world.getField(player, Transform3D, "x");
+      const pz = app.world.getField(player, Transform3D, "z");
       return Math.max(
         0,
-        Math.ceil(detHypot(at.x - match.nextX, at.z - match.nextZ) - match.nextRadius),
+        Math.ceil(detHypot(px - match.nextX, pz - match.nextZ) - match.nextRadius),
       );
     });
     const closing = () => match.ring === "closing";
@@ -128,11 +143,22 @@ export function fieldPanel(
         ? label("Ring " + stage + " closing", "第 " + stage + " 圈收缩中")
         : label("Ring " + stage + " in", "距第 " + stage + " 次缩圈");
     };
+    const legendItem = (swatch: Color, text: () => string, ring = false) =>
+      Row({ gap: 7, align: "center" }, [
+        Box({
+          width: 11,
+          height: 11,
+          radius: "full",
+          background: ring ? "transparent" : swatch,
+          ...(ring && { borderWidth: 2, borderColor: swatch }),
+        }),
+        Text(text, { fontSize: 12, color: "#cfe2f7", fontWeight: "bold", textWrap: "none" }),
+      ]);
     const fade = reduced() ? false : { opacity: 0, transition: "fast" as const };
     return FocusScope(
       {
         ...scope(controls),
-        label: label("Tactical map", "战术地图"),
+        label: () => label("Tactical map", "战术地图"),
         background: {
           kind: "linear",
           angle: 90,
@@ -187,6 +213,29 @@ export function fieldPanel(
                   ),
                 ]),
             ),
+            Row({ gap: 14, marginTop: 8, align: "center" }, [
+              Row({ gap: 5, align: "center" }, [
+                Image({ src: "helmet.png", width: 16, height: 16, color: "#edf6ff" }),
+                Text(() => String(match.alive), {
+                  fontSize: 16,
+                  fontWeight: "bold",
+                  tabularNumbers: true,
+                }),
+                Text(() => label("Alive", "存活"), { fontSize: 12, color: "#b7cce4" }),
+              ]),
+              Row({ gap: 5, align: "center" }, [
+                Image({ src: "target.png", width: 15, height: 15, color: lime }),
+                Text(() => String(hero.kills), {
+                  fontSize: 16,
+                  fontWeight: "bold",
+                  tabularNumbers: true,
+                }),
+                Text(() => label(hero.kills === 1 ? "Kill" : "Kills", "淘汰"), {
+                  fontSize: 12,
+                  color: "#b7cce4",
+                }),
+              ]),
+            ]),
           ],
         ),
         Column(
@@ -199,7 +248,7 @@ export function fieldPanel(
             color: "#e1f1ff",
           },
           [
-            Text(label(mapSize / gridCells + " m", mapSize / gridCells + " 米"), {
+            Text(() => label(mapSize / gridCells + " m", mapSize / gridCells + " 米"), {
               fontSize: 13,
               fontWeight: "bold",
             }),
@@ -211,20 +260,63 @@ export function fieldPanel(
             }),
           ],
         ),
+        Column(
+          {
+            position: "absolute",
+            right: () => area().safeArea.right + edge(),
+            bottom: () => area().safeArea.bottom + edge(),
+            align: "start",
+            gap: 5,
+            paddingX: 11,
+            paddingY: 8,
+            radius: 4,
+            background: "#061425cc",
+            borderWidth: 1,
+            borderColor: "#b8e1ff24",
+            hit: "ignoreAll",
+          },
+          [
+            legendItem("#b96aff", () => label("Storm front", "风暴前线")),
+            legendItem("#ffffff", () => label("Next safe zone", "下一安全区"), true),
+            legendItem(lime, () => label("You", "当前位置")),
+            legendItem("#ff5c38", () => label("Gunfire", "交火声源")),
+          ],
+        ),
         Box(
           {
             position: "absolute",
-            top: () => area().safeArea.top + edge() - 12,
-            right: () => area().safeArea.right + edge() - 10,
+            top: () => topRightClearance(area(), edge() - 12, edge() - 10).top,
+            right: () => topRightClearance(area(), edge() - 12, edge() - 10).right,
           },
           back("M", true),
         ),
       ],
     );
   }
+
   function bag() {
     const nearby = nearbyLoot(app);
-    const ground = pollStore(() => nearby(app.world.get(player, Transform3D)), { key: "id" });
+    // Throttle/cache ground loot raycasts: only re-query when moved, picked up, or every 10 ticks.
+    let cachedGround: ReturnType<typeof nearby> = [];
+    let lastX = Number.NaN;
+    let lastZ = Number.NaN;
+    let lastPickup = -1;
+    let lastTick = -100;
+    const ground = pollStore(() => {
+      const px = app.world.getField(player, Transform3D, "x");
+      const pz = app.world.getField(player, Transform3D, "z");
+      const moved = Number.isNaN(lastX) || Math.abs(px - lastX) + Math.abs(pz - lastZ) > 0.15;
+      const tick = match.elapsed;
+      const picked = match.pickup;
+      if (moved || picked !== lastPickup || tick < lastTick || tick - lastTick >= 10) {
+        lastX = px;
+        lastZ = pz;
+        lastPickup = picked;
+        lastTick = tick;
+        cachedGround = nearby({ x: px, y: 0, z: pz });
+      }
+      return cachedGround;
+    });
     const canDrop = () => !isGun(hero.weapon) && hero[hero.weapon] > 0 && !hero.busy;
     function use() {
       if (hero.busy) return;
@@ -239,7 +331,10 @@ export function fieldPanel(
           {
             keys: ["Digit" + (i + 1)],
             onPress: () => {
-              if (isGun(slot) || hero[slot]) ui.focusById(slot);
+              if (isGun(slot) || hero[slot]) {
+                const target = ui.focus.byId(slot);
+                if (target) ui.focus.set(target);
+              }
               menu.pulse(slot);
             },
           },
@@ -247,7 +342,7 @@ export function fieldPanel(
       ),
       drop: {
         keys: ["KeyX"],
-        gamepadButtons: [2],
+        gamepadButtons: [15],
         navigation: true,
         onPress: () => {
           if (canDrop()) menu.pulse("drop");
@@ -255,7 +350,7 @@ export function fieldPanel(
       },
       take: {
         keys: ["KeyF"],
-        gamepadButtons: [3],
+        gamepadButtons: [14],
         navigation: true,
         onPress: () => menu.pulse("take"),
       },
@@ -267,9 +362,14 @@ export function fieldPanel(
     const unit = () => tall() / 675;
     const line = () => Math.floor(tall() * 0.204);
     const top = () => Math.round(center() - line() * 1.5);
-    const portraitSize = () => Math.round(tall() * 0.85);
+    const portraitSize = () => Math.round(Math.min(tall() * 0.85, area().width * 0.42));
     const xCenter = () => area().width * 0.513;
-    const outside = poll(() => exposed(match, app.world.get(player, Transform3D)));
+    const outside = poll(() =>
+      exposed(match, {
+        x: app.world.getField(player, Transform3D, "x"),
+        z: app.world.getField(player, Transform3D, "z"),
+      }),
+    );
     const takingFire = () => hero.hurt > 0 && match.elapsed - hero.hurt < 42;
     const blocked = () =>
       !!hero.busy ||
@@ -277,16 +377,18 @@ export function fieldPanel(
         hero.weapon !== "grenade" &&
         (!!hero.dash || !canRestore(hero, hero.weapon)));
     const fade = reduced() ? false : { opacity: 0, transition: "fast" as const };
-    const transition = reduced() ? ("none" as const) : ("fast" as const);
+    const transition = () => (reduced() ? ("none" as const) : ("fast" as const));
+
     function choice(slot: Equipment) {
       const gun = isGun(slot);
       const active = () => hero.weapon === slot;
       const empty = () => !gun && !hero[slot];
-      const title = itemName(slot, prompts);
+      const title = () => itemName(slot, prompts);
       const interaction = createInteraction();
       const pointed = () => interaction.focused() || interaction.hovered();
       const highlight = () => (active() ? lime : pointed() ? "#ffffff" : "#acc2dc");
-      const width = () => Math.round(tall() * (gun ? 0.505 : 0.456));
+      const width = () =>
+        Math.round(Math.min(tall() * (gun ? 0.505 : 0.456), area().width * (gun ? 0.31 : 0.29)));
       const number = String(slots.indexOf(slot) + 1);
       const iconSize = () => line() * (gun ? 0.58 : 0.596);
       const amount = Row({ gap: 4, align: "baseline", color: highlight }, [
@@ -332,7 +434,8 @@ export function fieldPanel(
             else if (!blocked()) use();
           },
           opacity: () => (empty() ? 0.42 : 1),
-          pressStyle: { scale: reduced() ? 1 : 0.97 },
+          opacityMode: "cascade",
+          pressStyle: () => ({ scale: reduced() ? 1 : 0.97 }),
           paddingX: () => 13 * unit(),
           transition,
         },
@@ -392,6 +495,7 @@ export function fieldPanel(
         ],
       );
     }
+
     function nearbyItems() {
       return Row(
         {
@@ -403,11 +507,16 @@ export function fieldPanel(
           exit: fade,
         },
         [
-          Text(() => (touch() ? "" : pad() ? "[Y] " : "[F] ") + label("Pick up", "拾取"), {
-            fontSize: 14,
-            color: "#deecff",
-            fontWeight: "bold",
-          }),
+          Text(
+            () =>
+              (touch() ? "" : pad() ? `[${padButton(prompts, 14)}] ` : "[F] ") +
+              label("Pick up", "拾取"),
+            {
+              fontSize: 14,
+              color: "#deecff",
+              fontWeight: "bold",
+            },
+          ),
           ...supplies.map((item) =>
             Show(
               () => ground.some((g) => g.kind === item),
@@ -416,7 +525,7 @@ export function fieldPanel(
                   {
                     role: "button",
                     focusable: true,
-                    label: itemName(item, prompts),
+                    label: () => itemName(item, prompts),
                     height: 48,
                     gap: 3,
                     paddingX: 4,
@@ -442,6 +551,7 @@ export function fieldPanel(
         ],
       );
     }
+
     const actionName = () => {
       if (hero.weapon === "medic")
         return hero.health === 100 ? label("Full HP", "生命已满") : label("Heal", "治疗");
@@ -449,10 +559,11 @@ export function fieldPanel(
         return hero.armor === 75 ? label("Full", "护甲已满") : label("Repair", "补甲");
       return label("Equip", "装备");
     };
+
     return FocusScope(
       {
         ...scope(keys),
-        label: label("Backpack", "背包"),
+        label: () => label("Backpack", "背包"),
         enter: fade,
         exit: fade,
         background: {
@@ -501,7 +612,7 @@ export function fieldPanel(
               height: () => 35 * unit(),
               color: lime,
             }),
-            Text(label("LOADOUT", "作战装备"), {
+            Text(() => label("LOADOUT", "作战装备"), {
               fontSize: () => Math.round(36 * unit()),
               italic: true,
               fontWeight: "bold",
@@ -512,8 +623,8 @@ export function fieldPanel(
         Box(
           {
             position: "absolute",
-            top: () => area().safeArea.top + inset() * 0.76 - 6,
-            right: () => right() - 9,
+            top: () => topRightClearance(area(), inset() * 0.76 - 6, inset() - 9).top,
+            right: () => topRightClearance(area(), inset() * 0.76 - 6, inset() - 9).right,
           },
           back("Tab"),
         ),
@@ -527,18 +638,22 @@ export function fieldPanel(
                 gap: 7,
                 enter: fade,
                 exit: fade,
-                color: () => (outside() ? "#f4baff" : "#ff947c"),
+                color: () => (takingFire() ? "#ff947c" : "#f4baff"),
                 textShadow: { color: "#011326", y: 2 },
               },
               [
                 Image({
-                  src: () => (outside() ? "bolt.png" : "target.png"),
+                  src: () => (takingFire() ? "target.png" : "bolt.png"),
                   width: 19,
                   height: 19,
                 }),
                 Text(
                   () =>
-                    outside() ? label("IN STORM", "圈外受伤") : label("TAKING FIRE", "遭到攻击"),
+                    takingFire() && outside()
+                      ? label("TAKING FIRE · IN STORM", "遭到攻击 · 圈外受伤")
+                      : takingFire()
+                        ? label("TAKING FIRE", "遭到攻击")
+                        : label("IN STORM", "圈外受伤"),
                   { fontWeight: "bold", fontSize: 16, letterSpacing: 1.1 },
                 ),
               ],
@@ -578,6 +693,7 @@ export function fieldPanel(
               Row(
                 {
                   role: "button",
+                  label: () => label("Drop", "丢弃"),
                   focusable: true,
                   height: 48,
                   paddingX: 7,
@@ -587,10 +703,15 @@ export function fieldPanel(
                   pressStyle: { opacity: 0.62 },
                   transition,
                 },
-                Text(() => (touch() ? "" : "[X] ") + label("Drop", "丢弃"), {
-                  fontSize: 14,
-                  fontWeight: "bold",
-                }),
+                Text(
+                  () =>
+                    (touch() ? "" : pad() ? `[${padButton(prompts, 15)}] ` : "[X] ") +
+                    label("Drop", "丢弃"),
+                  {
+                    fontSize: 14,
+                    fontWeight: "bold",
+                  },
+                ),
               ),
             ),
             fieldAction(actionName, prompts, use, true, blocked),

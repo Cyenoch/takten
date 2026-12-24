@@ -1,15 +1,22 @@
-import { makeNoise3D } from "@takten/ai/spatial";
+import { makeNoise3D, Senses3D } from "@takten/ai/spatial";
 import { Assets } from "@takten/assets";
 import { emitSound } from "@takten/audio";
 import { AudioListener3D, emitSound3D } from "@takten/audio/spatial3d";
 import type { App, Plugin } from "@takten/core";
-import { defineBinaryResource, NULL_ENTITY, Read, u16, type EntityId } from "@takten/ecs";
+import {
+  defineBinaryResource,
+  NULL_ENTITY,
+  Read,
+  u16,
+  type EntityId,
+  type World,
+} from "@takten/ecs";
 import { readInput } from "@takten/input";
 import { detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { NavAgent3D, stopAgent3D } from "@takten/navigation/spatial";
-import { CharacterMotor3D, driveMotor3D, Physics3D } from "@takten/physics3d";
-import { requestScene } from "@takten/scene/runtime";
-import { Transform3D } from "@takten/transform";
+import { CharacterMotor3D, claimMotor3D, driveMotor3D, Physics3D } from "@takten/physics3d";
+import { markSceneOwned, requestScene } from "@takten/scene/runtime";
+import { addTransform3D, Transform3D } from "@takten/transform";
 import { mix } from "./mix";
 import { squad } from "./bots";
 import { grenades, releaseTick } from "./grenades";
@@ -28,6 +35,7 @@ import {
   Detonated,
   isGun,
   packs,
+  supplies,
   viewHeight,
   type Gun,
   Shot,
@@ -42,6 +50,12 @@ import { exposed, forecast, startStorm } from "./storm";
 import { footfall, Tracks } from "./tracks";
 
 const Matches = defineBinaryResource("Matches", { played: u16() });
+const coverLayer = { layers: 1 } as const;
+const shotLayers = { layers: 3, exclude: NULL_ENTITY as EntityId };
+
+function hitRank(kind: Match["hitKind"]) {
+  return kind === "killed" ? 2 : kind === "broken" ? 1 : 0;
+}
 
 function matchStep(app: App) {
   const { world } = app;
@@ -59,8 +73,15 @@ function matchStep(app: App) {
   const move = { x: 0, y: 0 },
     aim = { x: 0, y: 0 },
     mouse = { x: 0, y: 0 };
+  const shotOrigin = { x: 0, y: muzzleHeight, z: 0 };
+  const shotDir = { x: 0, y: 0, z: 0 };
+  const dropOrigin = { x: 0, y: 0.46, z: 0 };
+  const dropDir = { x: 0, y: 0, z: 0 };
+  const shooterFacing = { aimX: 0, aimZ: -1, dash: 0 };
+  const motorIntent = { x: 0, z: 0 };
+  let baseAcceleration = 42;
   const sound = {
-    rifle: [assets.asset("sound", "rifle-a.wav"), assets.asset("sound", "rifle-b.wav")],
+    rifle: assets.asset("sound", "rifle-a.wav"),
     scatter: assets.asset("sound", "scatter.wav"),
     reload: assets.asset("sound", "reload.wav"),
     marksman: assets.asset("sound", "marksman.wav"),
@@ -76,41 +97,122 @@ function matchStep(app: App) {
     boots: assets.asset("sound", "powder-a.wav"),
   };
 
+  function dropLoot(round: Match, slot: number, x: number, z: number) {
+    const kind = supplies[(slot + round.elapsed) % supplies.length]!;
+    // Deterministic radial offset so elimination drops never stack on the exact death point or clip cover.
+    const angle = (((slot * 37 + round.elapsed * 13) % 360) * Math.PI) / 180;
+    const dx = detCos(angle);
+    const dz = detSin(angle);
+    let dropX = x;
+    let dropZ = z;
+    if (physics.stepIndex !== undefined) {
+      dropOrigin.x = x;
+      dropOrigin.z = z;
+      dropDir.x = dx;
+      dropDir.z = dz;
+      const hit = physics.ray(dropOrigin, dropDir, 0.85, coverLayer)[0];
+      const clearance = hit ? Math.max(0, hit.distance - 0.22) : 0.65;
+      dropX = x + dx * clearance;
+      dropZ = z + dz * clearance;
+    }
+    const dropId = world.spawn();
+    markSceneOwned(world, dropId);
+    addTransform3D(world, dropId, { x: dropX, z: dropZ });
+    world.add(dropId, Supply, { kind, dropped: false });
+  }
+
   function hurt(round: Match, id: EntityId, points: number, source?: EntityId, origin?: Vec3) {
-    const victim = world.get(id, Soldier);
-    if (!victim.health) return 0;
-    const absorbed = source !== undefined ? Math.min(victim.armor, points) : 0;
-    const damage = Math.min(victim.health, points - absorbed);
-    const from = origin ?? (source !== undefined ? world.get(source, Transform3D) : undefined);
-    const here = world.get(id, Transform3D);
+    const victimHealth = world.getField(id, Soldier, "health");
+    if (!victimHealth) return 0;
+    const victimArmor = world.getField(id, Soldier, "armor");
+    const victimSlot = world.getField(id, Soldier, "slot");
+    const absorbed = source !== undefined ? Math.min(victimArmor, points) : 0;
+    const damage = Math.min(victimHealth, points - absorbed);
+    const dealt = damage + absorbed;
+    const hereX = world.getField(id, Transform3D, "x");
+    const hereZ = world.getField(id, Transform3D, "z");
+    const fromX =
+      origin !== undefined
+        ? origin.x
+        : source !== undefined
+          ? world.getField(source, Transform3D, "x")
+          : hereX;
+    const fromY =
+      origin !== undefined
+        ? origin.y
+        : source !== undefined
+          ? world.getField(source, Transform3D, "y")
+          : 0;
+    const fromZ =
+      origin !== undefined
+        ? origin.z
+        : source !== undefined
+          ? world.getField(source, Transform3D, "z")
+          : hereZ;
+    const hasFrom = origin !== undefined || source !== undefined;
     world.set(id, Soldier, {
-      health: victim.health - damage,
-      armor: victim.armor - absorbed,
+      health: victimHealth - damage,
+      armor: victimArmor - absorbed,
       hurt: round.elapsed,
-      sourceX: from ? from.x - here.x : 0,
-      sourceZ: from ? from.z - here.z : 0,
+      sourceX: hasFrom ? fromX - hereX : 0,
+      sourceZ: hasFrom ? fromZ - hereZ : 0,
     });
-    const killed = damage === victim.health;
-    if (victim.slot === 0 && source !== undefined)
+    const killed = damage === victimHealth;
+    if (victimSlot === 0 && source !== undefined)
       emitSound(world, sound.wound, { bus: mix.feedback, volume: 0.38, priority: 4 });
+    if (!killed && victimSlot !== 0 && hasFrom && world.has(id, Senses3D)) {
+      if (!world.getField(id, Senses3D, "visible")) {
+        world.set(id, Senses3D, {
+          known: true,
+          evidence: "noise",
+          lastX: fromX,
+          lastY: fromY,
+          lastZ: fromZ,
+          lastStep: app.stepIndex,
+        });
+      }
+    }
     if (source !== undefined && source !== id) {
-      const shooter = world.get(source, Soldier);
-      if (killed) world.setField(source, Soldier, "kills", shooter.kills + 1);
-      if (shooter.slot === 0) {
-        round.damage += damage + absorbed;
+      const shooterSlot = world.getField(source, Soldier, "slot");
+      if (killed)
+        world.setField(source, Soldier, "kills", world.getField(source, Soldier, "kills") + 1);
+      if (shooterSlot === 0) {
+        round.damage += dealt;
         round.hit = round.elapsed;
-        const broken = absorbed > 0 && absorbed === victim.armor;
+        const broken = absorbed > 0 && absorbed === victimArmor;
         if (broken) round.armorBreak = round.elapsed;
-        const eye = world.get(source, Transform3D);
-        if (spotted(physics, eye.x, eye.z, shooter, here.x, here.z)) {
-          const chain = round.hitSlot === victim.slot && round.elapsed - round.hitAt < 18;
-          const shattered = chain && round.hitAt === round.elapsed && round.hitKind === "broken";
-          round.hitPoints = (chain ? round.hitPoints : 0) + damage + absorbed;
-          round.hitKind = killed ? "killed" : broken || shattered ? "broken" : "normal";
-          round.hitAt = round.elapsed;
-          round.hitSlot = victim.slot;
-          round.hitX = here.x;
-          round.hitZ = here.z;
+        const eyeX = world.getField(source, Transform3D, "x");
+        const eyeZ = world.getField(source, Transform3D, "z");
+        shooterFacing.aimX = world.getField(source, Soldier, "aimX");
+        shooterFacing.aimZ = world.getField(source, Soldier, "aimZ");
+        shooterFacing.dash = world.getField(source, Soldier, "dash");
+        if (spotted(physics, eyeX, eyeZ, shooterFacing, hereX, hereZ)) {
+          const kind: Match["hitKind"] = killed ? "killed" : broken ? "broken" : "normal";
+          if (round.hitAt === round.elapsed) {
+            if (round.hitSlot === victimSlot) {
+              round.hitPoints += dealt;
+              if (hitRank(kind) > hitRank(round.hitKind)) round.hitKind = kind;
+              round.hitX = hereX;
+              round.hitZ = hereZ;
+            } else if (
+              hitRank(kind) > hitRank(round.hitKind) ||
+              (hitRank(kind) === hitRank(round.hitKind) && dealt > round.hitPoints)
+            ) {
+              round.hitPoints = dealt;
+              round.hitKind = kind;
+              round.hitSlot = victimSlot;
+              round.hitX = hereX;
+              round.hitZ = hereZ;
+            }
+          } else {
+            const chain = round.hitSlot === victimSlot && round.elapsed - round.hitAt < 18;
+            round.hitPoints = (chain ? round.hitPoints : 0) + dealt;
+            round.hitKind = kind;
+            round.hitAt = round.elapsed;
+            round.hitSlot = victimSlot;
+            round.hitX = hereX;
+            round.hitZ = hereZ;
+          }
         }
         if (killed) round.lastKill = round.elapsed;
       }
@@ -118,20 +220,21 @@ function matchStep(app: App) {
     if (killed) {
       world.events.emit(Eliminated, (event) => {
         event.victim = id;
-        event.x = here.x;
-        event.z = here.z;
+        event.x = hereX;
+        event.z = hereZ;
       });
-      if (victim.slot === 0) {
+      if (victimSlot === 0) {
         round.phase = "defeat";
         round.eliminatedBy =
           source === undefined ? entrants : world.getField(source, Soldier, "slot");
       } else {
+        dropLoot(round, victimSlot, hereX, hereZ);
         world.commands.destroy(id);
         round.alive--;
         if (round.alive === 1) round.phase = "victory";
       }
     }
-    return damage + absorbed;
+    return dealt;
   }
 
   function volley(round: Match, id: EntityId, actor: Fighter, at: Vec3, weapon: Gun) {
@@ -139,36 +242,34 @@ function matchStep(app: App) {
     const hero = actor.slot === 0;
     const heavy = weapon === "scatter";
     const precision = weapon === "marksman";
-    const origin = { x: at.x, y: muzzleHeight, z: at.z };
-    const variation = world.rng.nextFloat();
-    const sample = weapon === "rifle" ? sound.rifle[variation < 0.5 ? 0 : 1]! : sound[weapon];
-    emitSound3D(world, sample, {
-      at: origin,
+    shotOrigin.x = at.x;
+    shotOrigin.z = at.z;
+    emitSound3D(world, sound[weapon], {
+      at: shotOrigin,
       minDistance: 3,
       maxDistance: 25,
       bus: mix.weapons,
       volume: hero ? 0.56 : 0.32,
-      pitch: 0.96 + 0.08 * variation,
       priority: hero ? 3 : 1,
       obstruction: { layers: 1, occludedGain: 0.32, body: id },
     });
     makeNoise3D(world, at, precision ? 27 : heavy ? 21 : 17, id);
     actor[weapon]--;
-    actor.cooldown = hero ? gun.interval : 10;
+    actor.cooldown = hero ? gun.interval : heavy ? 42 : precision ? 40 : 10;
     actor.recoil = heavy ? 1.6 : precision ? 1.4 : 1;
     if (hero) round.shots++;
+    shotLayers.exclude = id;
+    const shotDamage = hero ? gun.damage : heavy ? 7 : precision ? 36 : 10;
     for (let i = 0; i < gun.pellets; i++) {
       const spread = heavy
         ? (i - (gun.pellets - 1) / 2) * 0.047 + (world.rng.nextFloat() - 0.5) * 0.025
         : (world.rng.nextFloat() - 0.5) * actor.heat * (precision ? 0.01 : hero ? 0.088 : 0.15);
       const c = detCos(spread),
         s = detSin(spread);
-      const direction = {
-        x: actor.aimX * c - actor.aimZ * s,
-        y: 0,
-        z: actor.aimZ * c + actor.aimX * s,
-      };
-      const hits = physics.ray(origin, direction, gun.range, { layers: 3, exclude: id });
+      shotDir.x = actor.aimX * c - actor.aimZ * s;
+      shotDir.y = 0;
+      shotDir.z = actor.aimZ * c + actor.aimX * s;
+      const hits = physics.ray(shotOrigin, shotDir, gun.range, shotLayers);
       const hit = hits.find(
         (item) =>
           !world.has(item.body, Soldier) || world.getField(item.body, Soldier, "health") > 0,
@@ -179,8 +280,8 @@ function matchStep(app: App) {
       ev.pellet = i;
       ev.x = at.x;
       ev.z = at.z;
-      ev.endX = at.x + direction.x * distance;
-      ev.endZ = at.z + direction.z * distance;
+      ev.endX = at.x + shotDir.x * distance;
+      ev.endZ = at.z + shotDir.z * distance;
       ev.distance = distance;
       ev.heavy = heavy;
       ev.precision = precision;
@@ -191,7 +292,7 @@ function matchStep(app: App) {
       ev.armorBroken = false;
       if (ev.victim !== NULL_ENTITY) {
         const armor = world.getField(ev.victim, Soldier, "armor");
-        ev.damage = hurt(round, ev.victim, hero ? gun.damage : 10, id);
+        ev.damage = hurt(round, ev.victim, shotDamage, id);
         ev.armorBroken = armor > 0 && ev.damage >= armor;
         ev.lethal = world.getField(ev.victim, Soldier, "health") === 0;
         if (round.phase !== "active") break;
@@ -269,7 +370,7 @@ function matchStep(app: App) {
     ) {
       const x = stick ? aim.x : pointer.x - pointer.canvasWidth / 2;
       const ground =
-        grenade && !stick ? (1.06 * detCos(pitch) * pointer.canvasHeight) / viewHeight : 0;
+        grenade && !stick ? (muzzleHeight * detCos(pitch) * pointer.canvasHeight) / viewHeight : 0;
       const z = (stick ? aim.y : pointer.y - pointer.canvasHeight / 2 - ground) / foreshortening;
       const length = detHypot(x, z);
       if (length > (stick ? 0.06 : 3)) {
@@ -285,41 +386,56 @@ function matchStep(app: App) {
     if (player.dashWait) player.dashWait--;
     if (
       !choosing &&
-      input.justPressed("dash") &&
+      input.buffered("dash", 7) &&
       !player.dashWait &&
       !(player.weapon === "grenade" && player.busy)
     ) {
+      input.consume("dash");
       if (!isGun(player.weapon)) player.busy = 0;
       const length = detHypot(move.x, move.y);
       player.dashX = length ? move.x / length : player.aimX;
       player.dashZ = length ? move.y / length : player.aimZ;
       player.dash = 12;
       player.dashWait = 112;
+      makeNoise3D(world, at, 9, id);
       emitSound(world, sound.slide, { bus: mix.movement, volume: 0.24 });
     }
     const shooting = firing && player.trigger !== "blocked";
-    if (
-      !isGun(player.weapon) &&
-      ((shooting && player.trigger === "ready") || input.justPressed("use"))
-    ) {
-      pack.use(round, player, player.weapon);
+    const useBuffered = input.buffered("use", 7);
+    if (!isGun(player.weapon) && ((shooting && player.trigger === "ready") || useBuffered)) {
+      if (pack.use(round, player, player.weapon) && useBuffered) input.consume("use");
     }
     if (shooting) player.trigger = touchFire ? "touchFire" : "held";
     const speed = player.busy ? (isGun(player.weapon) ? 4.1 : 3.2) : shooting ? 4.65 : 6;
     const dashing = player.dash > 0;
-    const motor = world.get(id, CharacterMotor3D);
-    if (dashing !== (motor.acceleration === 0))
-      world.setField(id, CharacterMotor3D, "acceleration", dashing ? 0 : 42);
-    driveMotor3D(world, id, motor.generation, {
-      x: dashing ? player.dashX * 14 : move.x * speed,
-      z: dashing ? player.dashZ * 14 : move.y * speed,
-    });
+    const currentAccel = world.getField(id, CharacterMotor3D, "acceleration");
+    if (currentAccel > 0) baseAcceleration = currentAccel;
+    if (dashing !== (currentAccel === 0))
+      world.setField(id, CharacterMotor3D, "acceleration", dashing ? 0 : baseAcceleration);
+    const generation =
+      world.getField(id, CharacterMotor3D, "owner") === 1
+        ? world.getField(id, CharacterMotor3D, "generation")
+        : claimMotor3D(world, id, 1);
+    motorIntent.x = dashing ? player.dashX * 14 : move.x * speed;
+    motorIntent.z = dashing ? player.dashZ * 14 : move.y * speed;
+    driveMotor3D(world, id, generation, motorIntent);
     if (dashing) player.dash--;
     return shooting;
   }
 
-  return () =>
+  return (_world: World, dt: number) =>
     players.each((player, round, hero, here) => {
+      if (input.justPressed("restart")) {
+        const matches = world.resource(Matches);
+        matches.played = Math.max(1, matches.played + 1);
+        requestScene(world, relay);
+        return;
+      }
+      if (input.justPressed("title")) {
+        world.resource(Matches).played = 0;
+        requestScene(world, relay);
+        return;
+      }
       const begin = input.justPressed("begin");
       if (round.phase === "menu") {
         input.vector("move", move);
@@ -330,6 +446,7 @@ function matchStep(app: App) {
         startStorm(round, world.rng.nextFloat());
       }
       if (round.phase !== "active") {
+        explosives.advance(round, player, dt);
         round.finished++;
         if (begin && round.finished > 18) {
           world.resource(Matches).played++;
@@ -343,16 +460,20 @@ function matchStep(app: App) {
       if (status !== round.ring && round.ring === "closing")
         emitSound(world, sound.storm, { volume: 0.34, priority: 3 });
       const trigger = playerInput(player, hero, here, round);
-      squadStep(round);
-      explosives.advance(round, player);
+      squadStep(round, dt);
+      explosives.advance(round, player, dt);
+      const stormCadence = Math.max(1, Math.round(0.5 / dt));
       combatants.each((id, actor, at, motor) => {
         if (!actor.health || round.phase !== "active") return;
-        if (round.elapsed % 30 === 0 && exposed(round, at)) {
+        if (round.elapsed % stormCadence === 0 && exposed(round, at)) {
           hurt(round, id, round.ring === "final" ? 19 : 4 + round.stage * 2);
           if (!actor.health || round.phase !== "active") return;
         }
         const stride = actor.stride;
         actor.stride = (stride + Math.min(motor.gait, 6) / 162) % 1;
+        if (actor.dash > 0 && actor.dash % 3 === 0) {
+          footfall(tracks, round.elapsed, actor.slot, at, actor.dashX, actor.dashZ, 0, true);
+        }
         if (
           !actor.dash &&
           motor.gait > 0.25 &&
@@ -394,7 +515,7 @@ function matchStep(app: App) {
           if (actor.busy) {
             actor.busy--;
             if (weapon === "grenade" && actor.busy === packs.grenade.duration - releaseTick)
-              explosives.launch(at, actor);
+              explosives.launch(id, at, actor);
             if (!actor.busy) pack.finish(round, actor, weapon);
           }
           return;
@@ -404,13 +525,13 @@ function matchStep(app: App) {
           if (!--actor.busy) actor[weapon] = gun.magazine;
           return;
         }
-        if (
-          actor[weapon] === 0 ||
-          (id === player &&
-            !input.pressed("inspect") &&
-            input.justPressed("reload") &&
-            actor[weapon] < gun.magazine)
-        ) {
+        const reloadRequested =
+          id === player &&
+          !input.pressed("inspect") &&
+          input.buffered("reload", 7) &&
+          actor[weapon] < gun.magazine;
+        if (actor[weapon] === 0 || reloadRequested) {
+          if (reloadRequested) input.consume("reload");
           actor.busy = gun.reload;
           if (id === player)
             emitSound(world, sound.reload, { bus: mix.gear, volume: 0.32, priority: 1 });
@@ -420,12 +541,14 @@ function matchStep(app: App) {
         if (id === player) {
           if (trigger) volley(round, id, actor, at, weapon);
         } else {
-          const mind = world.get(id, Tactics);
-          if (!mind.burst || mind.target === NULL_ENTITY) return;
-          if (!world.getField(mind.target, Soldier, "health")) return;
+          const burst = world.getField(id, Tactics, "burst");
+          if (!burst) return;
+          const target = world.getField(id, Tactics, "target");
+          if (target === NULL_ENTITY || !world.isActive(target)) return;
+          if (!world.getField(target, Soldier, "health")) return;
           volley(round, id, actor, at, weapon);
-          world.setField(id, Tactics, "burst", mind.burst - 1);
-          if (mind.burst === 1) actor.cooldown = 36 + Math.floor(world.rng.nextFloat() * 24);
+          world.setField(id, Tactics, "burst", burst - 1);
+          if (burst === 1) actor.cooldown = 36 + Math.floor(world.rng.nextFloat() * 24);
         }
       });
       if (round.hit === round.elapsed) {

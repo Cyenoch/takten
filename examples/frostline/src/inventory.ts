@@ -35,26 +35,60 @@ type GroundItem = {
   dropped: boolean;
 };
 
+const lootOrigin = { x: 0, y: 0.46, z: 0 };
+const lootDir = { x: 0, y: 0, z: 0 };
+const coverLayer = { layers: 1 } as const;
+
 // Both the inventory and the simulation check reach against the same cover.
 // Even a tiny gap between two points does not allow looting through a wall.
 export function nearbyLoot(app: App) {
+  const { world } = app;
   const physics = app.get(Physics3D);
-  const items = app.world.query(Read(Supply), Read(Transform3D));
+  const items = world.query(Read(Supply), Read(Transform3D));
+  const losCache = new Map<EntityId, { x: number; z: number; clear: boolean }>();
+  let cachedX = NaN;
+  let cachedZ = NaN;
+  let cachedRestore = -1;
+  let cachedEpoch = -1;
+  let cachedPhysicsStep: number | undefined;
   return (at: Vec3) => {
+    const physicsReady = physics.stepIndex !== undefined;
+    if (
+      at.x !== cachedX ||
+      at.z !== cachedZ ||
+      world.restoreCount !== cachedRestore ||
+      app.timelineEpoch !== cachedEpoch ||
+      (physicsReady && cachedPhysicsStep === undefined)
+    ) {
+      losCache.clear();
+      cachedX = at.x;
+      cachedZ = at.z;
+      cachedRestore = world.restoreCount;
+      cachedEpoch = app.timelineEpoch;
+      cachedPhysicsStep = physics.stepIndex;
+    }
     const found: GroundItem[] = [];
+    lootOrigin.x = at.x;
+    lootOrigin.z = at.z;
     items.each((id, item, { x, z }) => {
       const dx = x - at.x,
         dz = z - at.z;
       if (Math.abs(dx) > 2.5 || Math.abs(dz) > 2.5) return;
       const distance = detHypot(dx, dz);
       if (distance > 2.5) return;
-      if (
-        distance > 0.01 &&
-        physics.stepIndex !== undefined &&
-        physics.ray({ x: at.x, y: 0.46, z: at.z }, { x: dx, y: 0, z: dz }, distance, { layers: 1 })
-          .length
-      )
-        return;
+      if (distance > 0.01 && physicsReady) {
+        const hit = losCache.get(id);
+        let clear: boolean;
+        if (hit && hit.x === x && hit.z === z) {
+          clear = hit.clear;
+        } else {
+          lootDir.x = dx;
+          lootDir.z = dz;
+          clear = !physics.ray(lootOrigin, lootDir, distance, coverLayer).length;
+          losCache.set(id, { x, z, clear });
+        }
+        if (!clear) return;
+      }
       found.push({ id, kind: item.kind, x, z, distance, dropped: item.dropped });
     });
     return found.sort((a, b) => a.distance - b.distance || a.id - b.id);
@@ -65,8 +99,15 @@ export function canRestore(player: Fighter, kind: Item) {
   return (kind === "medic" && player.health < 100) || (kind === "plate" && player.armor < 75);
 }
 
+function shouldAutoRestore(player: Fighter, kind: "medic" | "plate") {
+  // Don't burn a 45-point medkit/plate on tiny scratches if the bag still has room to stow it.
+  if (player[kind] >= packs[kind].limit) return canRestore(player, kind);
+  return kind === "medic" ? player.health <= 90 : player.armor <= 65;
+}
+
 export function inventory(app: App) {
   const { world } = app;
+  const physics = app.get(Physics3D);
   const assets = app.get(Assets);
   const input = readInput(app, controls);
   const pickup = assets.asset("sound", "supply.wav");
@@ -74,29 +115,37 @@ export function inventory(app: App) {
   const pin = assets.asset("sound", "pin.wav");
   const swap = assets.asset("sound", "swap.wav");
   const nearby = nearbyLoot(app);
+  const dropOrigin = { x: 0, y: 0.46, z: 0 };
+  const dropDir = { x: 0, y: 0, z: 0 };
+
   function report(round: Match, item: Item, event: Match["pickupKind"]) {
     round.item = item;
     round.pickupKind = event;
     round.pickup = round.elapsed;
   }
 
-  function restore(round: Match, player: Fighter, item: "medic" | "plate") {
-    if (item === "medic") player.health = Math.min(100, player.health + 45);
-    else player.armor = Math.min(75, player.armor + 45);
-    report(round, item, "restored");
-    emitSound(world, pickup, { bus: mix.gear, volume: 0.31 });
+  function restore(round: Match, actor: Fighter, item: "medic" | "plate") {
+    if (item === "medic") actor.health = Math.min(100, actor.health + 45);
+    else actor.armor = Math.min(75, actor.armor + 45);
+    if (actor.slot === 0) {
+      report(round, item, "restored");
+      emitSound(world, pickup, { bus: mix.gear, volume: 0.31 });
+    }
   }
 
-  function equip(round: Match, player: Fighter, next: Equipment) {
-    if (player.weapon === next) return;
-    if (!isGun(next) && !player[next]) return report(round, next, "empty");
-    player.weapon = next;
-    if (isGun(next)) player.lastGun = next;
-    player.busy = 0;
-    player.cooldown = Math.max(10, player.cooldown);
-    player.heat = 0;
-    player.recoil = 0;
-    emitSound(world, swap, { bus: mix.gear, volume: 0.24, priority: 1 });
+  function equip(round: Match, actor: Fighter, next: Equipment) {
+    if (actor.weapon === next) return;
+    if (!isGun(next) && !actor[next]) {
+      if (actor.slot === 0) report(round, next, "empty");
+      return;
+    }
+    actor.weapon = next;
+    if (isGun(next)) actor.lastGun = next;
+    actor.busy = 0;
+    actor.cooldown = Math.max(10, actor.cooldown);
+    actor.heat = 0;
+    actor.recoil = 0;
+    if (actor.slot === 0) emitSound(world, swap, { bus: mix.gear, volume: 0.24, priority: 1 });
   }
 
   function collect(round: Match, player: Fighter, at: Vec3) {
@@ -115,8 +164,8 @@ export function inventory(app: App) {
       );
     if (!found) return;
     const { kind, id, x, z } = found;
-    // Walking over aid repairs damage first. An explicit pick-up goes into the bag.
-    if (!take && kind !== "grenade" && canRestore(player, kind)) {
+    // Walking over aid repairs meaningful damage first; minor scratches stow into the bag if there is room.
+    if (!take && kind !== "grenade" && shouldAutoRestore(player, kind)) {
       restore(round, player, kind);
     } else {
       if (player[kind] >= packs[kind].limit) return report(round, kind, "full");
@@ -136,41 +185,66 @@ export function inventory(app: App) {
     collect(round, player, at);
     if (player.weapon === "grenade" && player.busy) return;
     const next = slots.find((slot) => input.justPressed(slot));
-    if (next) equip(round, player, next);
-    else if (input.justPressed("swap")) {
+    if (next) {
+      equip(round, player, next);
+      input.consume("swap");
+    } else if (input.buffered("swap", 6)) {
       const index = slots.indexOf(player.weapon);
       for (let step = 1; step < slots.length; step++) {
         const candidate = slots[(index + step) % slots.length]!;
         if (isGun(candidate) || player[candidate]) {
           equip(round, player, candidate);
+          input.consume("swap");
           break;
         }
       }
     }
     const item = player.weapon;
     if (isGun(item) || !input.justPressed("drop") || !player[item]) return;
+    let dropX = at.x;
+    let dropZ = at.z;
+    const stepOut = 0.55;
+    if (physics.stepIndex !== undefined) {
+      dropOrigin.x = at.x;
+      dropOrigin.z = at.z;
+      dropDir.x = player.aimX;
+      dropDir.z = player.aimZ;
+      const hit = physics.ray(dropOrigin, dropDir, stepOut + 0.2, coverLayer)[0];
+      const clearance = hit ? Math.max(0, hit.distance - 0.22) : stepOut;
+      dropX = at.x + player.aimX * clearance;
+      dropZ = at.z + player.aimZ * clearance;
+    }
     const id = world.spawn();
     markSceneOwned(world, id);
-    addTransform3D(world, id, { x: at.x, z: at.z });
+    addTransform3D(world, id, { x: dropX, z: dropZ });
     world.add(id, Supply, { kind: item, dropped: true });
     player.busy = 0;
     if (!--player[item]) equip(round, player, player.lastGun);
     report(round, item, "dropped");
   }
 
-  function use(round: Match, player: Fighter, item: Item) {
-    if (player.busy || player.dash || !player[item]) return;
-    if (item !== "grenade" && !canRestore(player, item)) return report(round, item, "unneeded");
-    player.busy = packs[item].duration;
-    emitSound(world, item === "grenade" ? pin : kit, { bus: mix.gear, volume: 0.29, priority: 1 });
-  }
-  function finish(round: Match, player: Fighter, item: Item) {
-    if (item !== "grenade" && canRestore(player, item)) {
-      player[item]--;
-      restore(round, player, item);
+  function use(round: Match, actor: Fighter, item: Item) {
+    if (actor.busy || actor.dash || !actor[item]) return false;
+    if (item !== "grenade" && !canRestore(actor, item)) {
+      if (actor.slot === 0) report(round, item, "unneeded");
+      return false;
     }
-    equip(round, player, player.lastGun);
-    player.trigger = "blocked";
+    actor.busy = packs[item].duration;
+    if (actor.slot === 0)
+      emitSound(world, item === "grenade" ? pin : kit, {
+        bus: mix.gear,
+        volume: 0.29,
+        priority: 1,
+      });
+    return true;
+  }
+  function finish(round: Match, actor: Fighter, item: Item) {
+    if (item !== "grenade" && canRestore(actor, item)) {
+      actor[item]--;
+      restore(round, actor, item);
+    }
+    equip(round, actor, actor.lastGun);
+    if (actor.slot === 0) actor.trigger = "blocked";
   }
   return { update, use, finish };
 }
