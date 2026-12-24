@@ -1,0 +1,5 @@
+id,startX,startZ,endX,endZ,altitude,countdown,transit
+west-east,-256,-64,256,48,200,180,600
+east-west,256,-80,-256,-24,200,180,600
+north-south,-56,-256,72,256,200,180,600
+south-north,-32,256,16,-256,200,180,600

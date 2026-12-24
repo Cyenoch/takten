@@ -31,6 +31,7 @@
     "@takten/scene": "workspace:*",
     "@takten/server": "workspace:*",
     "@takten/sprite": "workspace:*",
+    "@takten/tables": "workspace:*",
     "@takten/text": "workspace:*",
     "@takten/transform": "workspace:*",
     "@takten/tween": "workspace:*",

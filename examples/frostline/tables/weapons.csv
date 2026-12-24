@@ -1,0 +1,11 @@
+id,name,role,ammo,automatic,damage,pellets,head,limb,magazine,interval,reload,range,hipSpread,adsSpread,verticalKick,lateralKick,recovery,adsRecoil,adsSteps,strafe,sockets,model,shotCue,reloadCue,muzzle
+flurry,Flurry,smg,light,true,12,1,2,0.8,22,4,96,32,3.2,1.44,0.7,0.38,6,0.7,12,0.55,light-mag|laser|stock|optic-1x|optic-2x,carbine.voxel,flurry-shot,flurry-reload,muzzle-flash
+carbine,Relay,assault,light,true,17,1,2,0.8,24,6,108,58,2.6,1.17,0.9,0.4,8,0.7,12,0.55,light-mag|stabilizer|stock|optic-1x|optic-2x|optic-3x,carbine.voxel,carbine-shot,carbine-reload,muzzle-flash
+kite,Kite,marksman,light,false,34,1,2,0.8,12,16,120,78,2,0.9,1.2,0.45,12,0.7,12,0.55,light-mag|stabilizer|stock|optic-1x|optic-2x|optic-3x|optic-4x-8x,marksman.voxel,kite-shot,kite-reload,muzzle-flash
+drift,Drift,smg,heavy,true,16,1,2,0.8,18,5,108,36,3.4,1.53,0.85,0.42,7,0.7,12,0.55,heavy-mag|laser|stock|optic-1x|optic-2x,sentry.voxel,drift-shot,drift-reload,muzzle-flash
+sentry,Sentry,assault,heavy,true,22,1,2,0.8,20,8,126,64,2.8,1.26,1.1,0.5,10,0.7,12,0.55,heavy-mag|stabilizer|stock|optic-1x|optic-2x|optic-3x,sentry.voxel,sentry-shot,sentry-reload,muzzle-flash
+marksman,Crest,marksman,heavy,false,46,1,2,0.8,10,22,138,90,1.8,0.81,1.6,0.6,16,0.7,12,0.55,heavy-mag|stabilizer|stock|optic-1x|optic-2x|optic-3x|optic-4x-8x,marksman.voxel,marksman-shot,marksman-reload,muzzle-flash
+breacher,Breacher,shotgun,shells,false,11,9,2,0.8,5,54,144,17,6,2.7,3.4,1.2,28,0.7,12,0.55,bolt|optic-1x,breacher.voxel,breacher-shot,breacher-reload,muzzle-flash
+rime,Rime,shotgun,shells,true,8,6,2,0.8,8,24,132,14,7,3.15,2.3,0.9,18,0.7,12,0.55,bolt|optic-1x,breacher.voxel,rime-shot,rime-reload,muzzle-flash
+summit-bolt,Summit,sniper,sniper,false,84,1,2,0.8,5,78,174,135,1.2,0.54,4.2,1.2,36,0.7,12,0.55,sniper-mag|stabilizer|stock|optic-1x|optic-2x|optic-3x|optic-4x-8x,marksman.voxel,summit-bolt-shot,summit-bolt-reload,muzzle-flash
+traverse,Traverse,sniper,sniper,false,52,1,2,0.8,8,32,150,112,1.6,0.72,2.6,0.8,24,0.7,12,0.55,sniper-mag|stabilizer|stock|optic-1x|optic-2x|optic-3x|optic-4x-8x,marksman.voxel,traverse-shot,traverse-reload,muzzle-flash

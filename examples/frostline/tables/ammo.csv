@@ -1,0 +1,5 @@
+id,stack,model
+light,60,magazine.voxel
+heavy,60,magazine.voxel
+shells,16,magazine.voxel
+sniper,24,magazine.voxel

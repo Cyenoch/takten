@@ -1,0 +1,2 @@
+id,pace,armed,holstered,armedAcceleration,holsteredAcceleration,raise,crouch,healing,crawl,radius,standingHalfHeight,crouchedHalfHeight,slideThreshold,boost,cap,lockout,slideExit,turn,jump,gravity,buffer,grace,vaultHeight,vaultDepth
+operator,6.4,7.5,9,75,135,9,0.45,0.6,1.2,0.44,0.38,0.10,6.5,3.5,16,60,4,90,7.5,-18,4,2,1.30,0.80

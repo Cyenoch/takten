@@ -1,0 +1,6 @@
+id,weapons,ammo,attachments,backpacks,evo,helmets,knockdown,healing,ordnance
+common,flurry|carbine|drift|breacher,light|heavy|shells|sniper,,,,,,cell|syringe,frag
+white,kite|sentry|rime,,light-mag-1|heavy-mag-1|sniper-mag-1|stabilizer-1|laser-1|stock-1|bolt-1|optic-1x,pack-1,evo-1,helmet-1,knockdown-1,battery|medkit,thermite
+blue,marksman|traverse,,light-mag-2|heavy-mag-2|sniper-mag-2|stabilizer-2|laser-2|stock-2|bolt-2|optic-2x,pack-2,evo-2,helmet-2,knockdown-2,,cryo-arc
+purple,summit-bolt,,light-mag-3|heavy-mag-3|sniper-mag-3|stabilizer-3|laser-3|stock-3|bolt-3|optic-3x|optic-4x-8x,pack-3,evo-3,helmet-3,knockdown-3,phoenix,
+gold,,,,pack-4,,,,,

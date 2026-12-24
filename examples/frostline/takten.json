@@ -10,6 +10,7 @@
     }
   },
   "startScene": "scenes/relay.scene",
+  "tables": "src/tables.ts",
   "subpackages": {
     "valley": ["*.jpg", "*.png"],
     "models": ["*.voxel", "*.clip.json", "*.machine.json"],

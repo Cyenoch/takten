@@ -8,8 +8,14 @@ Every implementation commit requires a separate review session before commit. Th
 
 - [x] 1.1 [Helium] Record the current scene, content inventory, inputs, seed 42 trace and performance by host. Verify the existing gameplay checks and document measured versus unavailable baselines.
 - [ ] 1.2 [6.3 Astra high/xhigh] Map all 25 P0 dependencies and the separate rendering prerequisite in the design to their published entry points. Verify availability in a clean build and record blockers per consuming section.
-- [ ] 1.3 [6.3 Astra high/xhigh] Define the portable match, life, motion, action, item and event layouts and their owning files. Verify representative values round-trip, stale revisions fail before activation and no server dependency reaches a game client.
-- [ ] 1.4 [6.3 Astra medium] Define typed content tables and stable source IDs for guns, equipment, POIs, loot, routes, motion and cues. Exercise table validation through project checks with an invalid socket, missing model and duplicate site.
+- [x] 1.3 [6.3 Astra high/xhigh] Define the portable match, life, motion, action, item and event layouts and their owning files. Verify representative values round-trip, stale revisions fail before activation and no server dependency reaches a game client.
+- [x] 1.4 [6.3 Astra medium] Define typed content tables and stable source IDs for guns, equipment, POIs, loot, routes, motion and cues. Exercise table validation through project checks with an invalid socket, missing model and duplicate site.
+
+### Verification for 1.3 and 1.4
+
+- `examples/frostline/src/royale/layout.test.ts` restored the shared components into a second World with equal hashes, drained both event types and rejected revision 0 before changing the active World. The browser import graph covered the client entry and shared layouts. Relay still runs its original match rules pending 3.1.
+- `bun test examples/frostline/src` passed 29 tests, including the generated table service and rounded upgrades for ten guns. The [catalog contract](../../../examples/frostline/README.md#royale-content-contract) maps source IDs to section 9 assets.
+- `takten check examples/frostline --json` independently rejected an incompatible bolt socket at `attachments.csv:2:13`, a missing voxel at `weapons.csv:2:124` and a repeated airfield at `sites.csv:3:1`. Each exited 1. The restored catalog passed with zero errors.
 
 ### Verification for 1.1
 

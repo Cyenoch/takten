@@ -1,0 +1,6 @@
+id,common,white,blue,purple,gold
+standard,50,30,15,5,0
+mid,35,30,23,10,2
+high,20,25,30,20,5
+hot-zone,10,20,30,30,10
+package,0,0,30,50,20

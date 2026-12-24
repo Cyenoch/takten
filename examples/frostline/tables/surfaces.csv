@@ -1,0 +1,4 @@
+id,friction,slide,trail
+snow,4,slide-snow,snow-trenches
+ice,2,slide-ice,ice-shards
+hard,6,slide-hard,slide-dust

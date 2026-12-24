@@ -1,3 +1,4 @@
+import { sites } from "@project/tables";
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
 import { readInput } from "@takten/input";
@@ -5,6 +6,7 @@ import { detAtan2, detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { Physics3D } from "@takten/physics3d";
 import type { PlatformApi } from "@takten/platform";
 import { MeshWriter, projectUnclipped3D } from "@takten/render";
+import { Tables } from "@takten/tables";
 import { Transform3D } from "@takten/transform";
 import {
   Box,
@@ -302,19 +304,6 @@ export function compass(match: Match) {
   );
 }
 
-const districts = [
-  [-111, -62, "Airfield", "旧机场"],
-  [2, -52, "Depot", "输油站"],
-  [76, -16, "Rail yard", "货运站"],
-  [0, -26, "Relay", "中继站"],
-  [-54, 78, "Sawmill", "锯木厂"],
-  [113, 108, "Clinic", "野战医院"],
-  [-34, -95, "North array", "北坡电站"],
-  [113, -83, "Tank farm", "东部油库"],
-  [-104, 127, "Solar field", "山麓电站"],
-  [-66, 28, "Ice lake", "冰湖"],
-] as const;
-
 // One 40 m cell corresponds to the scale drawn beside the chart.
 export const gridCells = 8;
 function surveyGrid() {
@@ -358,6 +347,7 @@ export function radar(
     z: app.world.getField(player, Transform3D, "z"),
   }));
   const span = label ? mapSize : 64;
+  const districts = label ? app.get(Tables).all(sites) : [];
   const limit = (mapSize - span) / 2;
   const center = (value: number) => Math.max(-limit, Math.min(limit, value));
   const chart = () => (size() * mapSize) / span;
@@ -498,7 +488,7 @@ export function radar(
         },
       }),
       ...(label
-        ? districts.map(([x, z, en, cn]) => {
+        ? districts.map(({ x, z, en, cn }) => {
             const anchor = (value: number) => (0.5 + value / mapSize) * size();
             const width = () => Math.min(150, size() * 0.28);
             return Text(() => label(en, cn), {

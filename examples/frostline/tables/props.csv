@@ -1,0 +1,7 @@
+id,model
+carrier,truck.voxel
+thrusters,satchel.voxel
+supply-bin,crate.voxel
+death-box,crate.voxel
+recovery-beacon,light.voxel
+care-package,crate.voxel

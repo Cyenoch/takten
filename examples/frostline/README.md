@@ -20,6 +20,21 @@ The terrain bake uses [USGS 3DEP elevation](https://elevation.nationalmap.gov/ar
 
 Run `bun test examples/frostline/src` for gameplay checks. [The effects scenario](scripts/vfx.ts) uses seed 42 for repeatable combat and pickups.
 
+## Royale content contract
+
+The [shared layout](src/royale/layout.ts) registers a separate match entity, roster, actor and item data for the upcoming rules. Relay already reads the [districts](tables/sites.csv) through `app.get(Tables)` and `@project/tables`. Coordinates still refer to the 320 m Relay map. The new carrier routes and forecasts target the 512 m valley.
+
+Use the [CSV primary keys](tables/) as stable source IDs. The [schema](src/tables.ts) checks the current `model` paths, which include temporary Relay models. For section 9, use these paths relative to `assets/` and replace each temporary path when the source lands.
+
+| Source                                                                                        | Path                                                                                |
+| --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Weapons, attachments, backpacks, Evo, helmets, knockdown shields, healing, ordnance and props | `<id>.voxel` for each row except the empty backpack `none`                          |
+| Ammunition                                                                                    | `ammo-<id>.voxel`                                                                   |
+| [Audio](tables/audio.csv)                                                                     | `<id>.wav` for one take, `<id>-a.wav` through the requested take count for variants |
+| [Effects](tables/effects.csv)                                                                 | `<id>.vfx.json`                                                                     |
+
+Weapon intervals, reloads, recovery and transitions use 60 Hz steps. RPM equals `3600 / interval`. Spread and kick use degrees and start with provisional tuning. Attachment multipliers use integer percentages. Apply each once to the base value before rounding. Motion uses metres, seconds, degrees and fixed steps. The physics checkpoint owns achieved velocity, support, posture height and jump windows.
+
 ## Relay server
 
 Build from the repository root with `bun run takten build examples/frostline --target server`. Run `bun examples/frostline/dist/server/server.js --verify` to enter the relay layout with seed 42, start through the room manager and print the third step's navigation, collision and gameplay projection. For a standalone executable, add `--aot` to the build and run the script named by `server.json` with `--verify`.

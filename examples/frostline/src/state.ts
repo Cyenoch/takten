@@ -15,9 +15,10 @@ import {
 import { detSin } from "@takten/math";
 import { currentSceneContext } from "@takten/scene/runtime";
 import type { ShotReason } from "./hits";
+import { entrants } from "./royale/match";
 
 export const relay = "scenes/relay.scene";
-export const entrants = 32;
+export { entrants };
 export const mapSize = 320;
 export const openingRadius = mapSize / Math.SQRT2;
 export const pitch = 0.87;

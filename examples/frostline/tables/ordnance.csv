@@ -1,0 +1,4 @@
+id,stack,contact,fuse,damage,radius,duration,pulse,slow,model,effect
+frag,1,bounce,78,90,4.8,0,0,1,frag.voxel,frag-blast
+cryo-arc,1,stick,90,45,3,120,0,0.65,grenade.voxel,cryo-blast
+thermite,1,ignite,0,12,3,240,30,1,grenade.voxel,thermite-burn
