@@ -40,6 +40,7 @@ export type SettleReason =
   | "all_left"
   | "drain_deadline"
   | "server_drain"
+  | "overload"
   | "idle_timeout"
   | "simulation_error"
   | "lease_fenced"

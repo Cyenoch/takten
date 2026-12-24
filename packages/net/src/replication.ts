@@ -1,4 +1,4 @@
-import type { ComponentInit, ComponentSchema, ComponentSnapshot, EntityId } from "@takten/ecs";
+import type { ComponentSchema, ComponentSnapshot, EntityId } from "@takten/ecs";
 import type { App, FrameClock } from "@takten/core";
 
 import { ByteReader, ByteWriter, MalformedMessage, MAX_UINT64 } from "./bytes";
@@ -28,6 +28,8 @@ const MESSAGES_PER_SECOND = 1000;
 const COLLECT_FOR = 15;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
 const SPECTATOR_PLAYER = -1;
+// Reserved timing value on a zero-entity state. An acknowledgement uses the normal client step (0).
+const IDLE_PROBE = 0xffff_ffff;
 
 /** Welcome player byte indicating spectator admission (aligned with `NO_SEAT`). */
 export const SPECTATOR_WELCOME = 0xff;
@@ -120,6 +122,9 @@ export class Peer implements Source {
   interval = 50;
   /** Seconds of our own frames in which nothing we sent was answered. */
   unansweredFor = 0;
+  lastReceivedAt: number;
+  lastSentAt: number;
+  awaitingSince: number | undefined;
   role: PeerRole;
   auth: PeerAuth | undefined;
   connectedAt: number;
@@ -146,6 +151,8 @@ export class Peer implements Source {
     this.role = role;
     this.auth = auth;
     this.connectedAt = now;
+    this.lastReceivedAt = now;
+    this.lastSentAt = now;
     this.sending = new RateLimit(MESSAGES_PER_SECOND, now);
     this.receiving = new RateLimit(MESSAGES_PER_SECOND * 1.5, now);
   }
@@ -168,13 +175,29 @@ export abstract class WorldSession {
   protected prediction?: PredictionSession;
   private session?: ReplicationConfig["session"];
   private lastFrameAt: number;
-  private lastUpdateAt = -Infinity;
   private lastMessagesAt = -Infinity;
+  private lastUpdateAt = -Infinity;
+  private skipped = 0;
+  private sent = 0;
+  private congested = 0;
+  private lastIntervalMs = 0;
+
+  /** Managed frame sends, coalesced boundaries and individual congestion skips. */
+  get snapshotStats() {
+    return {
+      rate: this.rate,
+      sent: this.sent,
+      skipped: this.skipped,
+      congested: this.congested,
+      lastIntervalMs: this.lastIntervalMs,
+    };
+  }
 
   constructor(
     protected readonly app: App,
     protected transport: Transport,
     options: WorldOptions,
+    protected readonly managedStepRate?: number,
   ) {
     const config = app.get(Replication);
     if (config.session) {
@@ -202,7 +225,9 @@ export abstract class WorldSession {
   protected activate(): void {
     this.session = this.config.session = {
       beforeStep: () => this.beforeStep(),
-      frame: () => this.frame(),
+      frame: () => {
+        if (this.managedStepRate || this.app.executionPhase === "playing") this.frame();
+      },
       close: () => this.close("the game was closed"),
     };
   }
@@ -356,12 +381,7 @@ export abstract class WorldSession {
   }
 
   /** Puts a game message into the next ones that go out. */
-  protected sendMessage(
-    peer: Peer,
-    message: NetMessage,
-    values: ComponentInit<ComponentSchema>,
-  ): void {
-    const bytes = message.codec.encode(values as Values, "message");
+  protected sendMessage(peer: Peer, message: NetMessage, bytes: Uint8Array): void {
     if (!peer.sending.take(this.clock.now())) {
       throw new Error(
         `[net] more than ${MESSAGES_PER_SECOND} messages per second to one machine, the last one "${message.name}"`,
@@ -414,14 +434,20 @@ export abstract class WorldSession {
   }
 
   /** Undefined for a state packet that a newer one has overtaken. */
-  protected readStateHeader(peer: Peer, r: ByteReader): Arrival | undefined {
+  protected readStateHeader(
+    peer: Peer,
+    r: ByteReader,
+  ): (Arrival & { readonly step: number }) | undefined {
     const now = this.clock.now();
     const timing = readTiming(r);
     peer.link.receiveTiming(timing, now);
     const rate = r.u8();
     if (rate < 1 || rate > 60) throw new MalformedMessage(`${rate} updates per second`);
     const { isNewest, hasAnswer } = peer.delivery.readHeader(r);
-    if (hasAnswer) peer.unansweredFor = 0;
+    if (hasAnswer) {
+      peer.unansweredFor = 0;
+      peer.awaitingSince = peer.delivery.isUnanswered ? now : undefined;
+    }
     if (!isNewest) return undefined;
     peer.interval = 1000 / rate;
     const offset = timing.sentAt - now;
@@ -429,7 +455,7 @@ export abstract class WorldSession {
       peer.clockOffset === undefined || Math.abs(offset - peer.clockOffset) > 1000
         ? offset
         : peer.clockOffset + (offset - peer.clockOffset) * 0.1;
-    return { time: timing.sentAt, now };
+    return { time: timing.sentAt, now, step: timing.step };
   }
 
   /** Reads a message and drops the peer if it makes no sense. */
@@ -459,7 +485,10 @@ export abstract class WorldSession {
 
   private parse(peer: Peer, bytes: Uint8Array) {
     try {
-      peer.link.accept(bytes, this.clock.now());
+      const now = this.clock.now();
+      if (this.managedStepRate && this.expired(peer, now)) return;
+      peer.link.accept(bytes, now);
+      peer.lastReceivedAt = now;
       const r = new ByteReader(bytes);
       this.receive(peer, r.u8(), r);
     } catch (error) {
@@ -498,6 +527,15 @@ export abstract class WorldSession {
     if (this.prediction && this.session) this.frame();
   }
 
+  private expired(peer: Peer, now: number) {
+    if (peer.role.phase === "pending_handshake") return false;
+    if (now - peer.lastReceivedAt >= this.timeout * 1000) this.drop(peer, "timed out");
+    else if (peer.awaitingSince !== undefined && now - peer.awaitingSince >= this.timeout * 1000)
+      this.drop(peer, "ignores what it is sent");
+    else return false;
+    return true;
+  }
+
   private frame(): void {
     const now = this.clock.now();
     this.beforeFrame(now);
@@ -509,21 +547,39 @@ export abstract class WorldSession {
     const seconds = Math.min(0.25, (now - this.lastFrameAt) / 1000);
     this.lastFrameAt = now;
     for (const peer of Array.from(this.peers)) {
+      if (this.managedStepRate) {
+        this.expired(peer, now);
+        continue;
+      }
       peer.link.silentFor += seconds;
       peer.unansweredFor = peer.delivery.isUnanswered ? peer.unansweredFor + seconds : 0;
       if (peer.link.silentFor > this.timeout) this.drop(peer, "timed out");
       // Otherwise everything that was ever destroyed would be kept for them.
       else if (peer.unansweredFor > this.timeout) this.drop(peer, "ignores what it is sent");
     }
-    if (now - this.lastMessagesAt >= COLLECT_FOR) {
+    if (this.managedStepRate || now - this.lastMessagesAt >= COLLECT_FOR) {
       this.lastMessagesAt = now;
       for (const peer of this.peers) this.sendMessages(peer);
     }
     const viewer = this.simulationViewer;
-    if (viewer === undefined || now - this.lastUpdateAt < this.interval * 0.9) return;
-    this.lastUpdateAt = now;
+    if (viewer === undefined) return;
+    const stepRate = this.managedStepRate;
+    if (stepRate) {
+      const boundary = (tick: number) => Math.floor((tick * this.rate) / stepRate);
+      const crossed = boundary(this.app.stepIndex) - boundary(this.app.frameStepStart);
+      if (!crossed) {
+        for (const peer of this.peers) {
+          // An empty state carries the ordinary timing and delivery acknowledgements only.
+          if (now - peer.lastSentAt >= 1000) this.sendState(peer, SPECTATOR_PLAYER, now);
+        }
+        return;
+      }
+      this.skipped += crossed - 1;
+    } else if (now - this.lastUpdateAt < this.interval * 0.9) return;
+    if (!stepRate) this.lastUpdateAt = now;
     this.beforeUpdate();
     if (viewer >= 0) this.replicas.scan(viewer, now);
+    let published = false;
     for (const peer of this.peers) {
       switch (peer.role.phase) {
         case "pending_handshake":
@@ -531,9 +587,15 @@ export abstract class WorldSession {
         case "player":
         case "spectator":
         case "host":
-          this.sendState(peer, viewer, now);
+          if (this.sendState(peer, viewer, now)) published = true;
+          else this.congested++;
           break;
       }
+    }
+    if (published && stepRate) {
+      if (this.lastUpdateAt !== -Infinity) this.lastIntervalMs = now - this.lastUpdateAt;
+      this.lastUpdateAt = now;
+      this.sent++;
     }
   }
 
@@ -542,11 +604,12 @@ export abstract class WorldSession {
   protected readonly isVisible: WorldHostOptions["isVisible"];
   protected readonly isVisibleSpectator: WorldHostOptions["isVisibleSpectator"];
 
-  private sendState(peer: Peer, self: number, now: number): void {
-    if (isCongested(this.transport, peer.id)) return;
+  protected sendState(peer: Peer, self: number, now: number): boolean {
+    if (isCongested(this.transport, peer.id)) return false;
     const { lossy } = this.transport;
     const w = this.writer.reset().u8(WorldMessage.state);
-    writeTiming(w, peer.link.timing(0, now));
+    const step = this.managedStepRate ? (self < 0 ? IDLE_PROBE : this.app.stepIndex) : 0;
+    writeTiming(w, peer.link.timing(step, now));
     w.u8(this.rate);
     const packet = peer.delivery.writeHeader(w);
     const told: Told[] = [];
@@ -579,11 +642,16 @@ export abstract class WorldSession {
       });
     }
     peer.delivery.sent(packet, told, now);
+    peer.lastSentAt = now;
+    peer.awaitingSince ??= now;
     this.transport.send(peer.id, w.bytes(), false);
+    return true;
   }
 }
 
 export interface WorldHostOptions extends WorldOptions {
+  /** @internal Host publishes by committed frame boundaries at this simulation rate. */
+  readonly managedStepRate?: number;
   /** Most players, the host included, 1 to 64. Default 8. */
   readonly maxPlayers?: number;
   /** Maximum concurrent spectators (0 to 64). Defaults to 0 when `isVisible` is set without `isVisibleSpectator`, else 4. */
@@ -650,7 +718,7 @@ class HostWorld extends WorldSession {
   private nextId = 1;
 
   constructor(app: App, options: WorldHostOptions) {
-    super(app, options.transport, options);
+    super(app, options.transport, options, options.managedStepRate);
     if (this.predicted && (options.isVisible || !options.resolvePeerAuth || options.maxSpectators))
       throw new Error(
         "[net] predicted host requires resolvePeerAuth, priority only and maxSpectators=0",
@@ -701,6 +769,16 @@ class HostWorld extends WorldSession {
       1,
       256,
     );
+    if (this.managedStepRate) {
+      this.onClose(
+        this.onBeforeStep(() => {
+          this.staged = [];
+        }),
+      );
+      this.onClose(() => {
+        this.staged = undefined;
+      });
+    }
     this.activate();
     if (!this.predicted) this.subscribe();
   }
@@ -757,6 +835,17 @@ class HostWorld extends WorldSession {
     if (this.app.world.isAlive(eid)) this.app.world.setField(eid, Networked, "owner", owner);
   }
 
+  private staged: (() => void)[] | undefined;
+
+  /** @internal Release results only once the manager has returned from App.step, including late hooks. */
+  commitStep() {
+    const staged = this.staged;
+    this.staged = undefined;
+    if (!staged) return;
+    for (const publish of staged) publish();
+    for (const peer of this.peers) this.sendMessages(peer);
+  }
+
   /** Without `to`, every other active player and spectator gets it. */
   send<S extends ComponentSchema>(
     message: NetMessage<S>,
@@ -770,11 +859,20 @@ class HostWorld extends WorldSession {
       this.prediction.outcome(message, values as Values, to, action);
       return;
     }
+    const bytes = message.codec.encode(values as Values, "message");
+    if (this.staged) {
+      this.staged.push(() => this.sendEncoded(message as unknown as NetMessage, bytes, to));
+      return;
+    }
+    this.sendEncoded(message as unknown as NetMessage, bytes, to);
+  }
+
+  private sendEncoded(message: NetMessage, bytes: Uint8Array, to?: number) {
     for (const peer of this.peersById.values()) {
       if (peer.role.phase !== "player" && peer.role.phase !== "spectator") continue;
       if (to !== undefined && (peer.role.phase !== "player" || peer.role.playerNum !== to))
         continue;
-      this.sendMessage(peer, message as unknown as NetMessage, values as Values);
+      this.sendMessage(peer, message, bytes);
     }
   }
 
@@ -1062,6 +1160,7 @@ class HostWorld extends WorldSession {
       .u64(this.fenceEpoch)
       .text(this.roomIncarnation);
     this.prediction?.joined(peer);
+    peer.lastSentAt = this.clock.now();
     const result = this.transport.send(peer.id, welcome.bytes(), true);
     if (result === "dropped" || result === "closed") this.drop(peer, "welcome send declined");
   }
@@ -1191,7 +1290,12 @@ class HostWorld extends WorldSession {
       this.emit({ type: "lost", reason: event.reason });
     } else {
       const peer = this.pendingHandshakes.get(event.peer) ?? this.peersById.get(event.peer);
-      if (peer) this.handle(peer, event.bytes);
+      if (
+        peer?.role.phase === "pending_handshake" &&
+        this.clock.now() - peer.connectedAt >= this.handshakeTimeoutMs
+      ) {
+        this.drop(peer, "handshake timed out");
+      } else if (peer) this.handle(peer, event.bytes);
     }
   }
 
@@ -1449,7 +1553,11 @@ class ClientWorld extends WorldSession {
   send<S extends ComponentSchema>(message: NetMessage<S>, values: ComponentSnapshot<S>): void {
     if (this.predicted) throw new Error("[net] only the host sends predicted outcomes");
     if (this.status !== "playing") return;
-    this.sendMessage(this.host, message as unknown as NetMessage, values as Values);
+    this.sendMessage(
+      this.host,
+      message as unknown as NetMessage,
+      message.codec.encode(values as Values, "message"),
+    );
   }
 
   protected drop(peer: Peer, reason: string): void {
@@ -1515,6 +1623,11 @@ class ClientWorld extends WorldSession {
     } else if (type === WorldMessage.state) {
       const arrival = this.readStateHeader(peer, r);
       if (!arrival) return;
+      if (arrival.step === IDLE_PROBE && r.remaining === 1) {
+        if (r.u8() !== 0) throw new MalformedMessage("invalid timing probe");
+        this.sendState(peer, SPECTATOR_PLAYER, arrival.now);
+        return;
+      }
       const self =
         this.status === "spectating" ? SPECTATOR_PLAYER : (this.number ?? SPECTATOR_PLAYER);
       this.replicas.readFromHost(r, self, peer, peer.delivery, arrival, ({ eid, kind }) =>

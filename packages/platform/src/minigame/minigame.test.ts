@@ -1315,6 +1315,7 @@ describe.each(["wechat", "douyin"] as const)("%s sockets", (name) => {
     const socket = host.start().openSocket(url, { protocols: ["eggs.v1"] });
     const seen: unknown[] = [];
     socket.onEvent((e) => seen.push(e.type === "message" ? [...(e.data as Uint8Array)] : e));
+    expect(host.state.sockets).toHaveLength(1);
     const [task] = host.state.sockets;
     expect(task?.options).toMatchObject({ url, protocols: ["eggs.v1"] });
     task?.fire("open", { header: { "Sec-WebSocket-Protocol": "eggs.v1" } });

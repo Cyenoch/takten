@@ -376,6 +376,9 @@ describe("@takten/server in-memory deterministic lifecycle (InMemoryTransport + 
             clock: room.platform.clock,
           });
           transport.network.advance(0);
+          yield* TestClock.adjust("1 second");
+          expect(room.app.stepIndex).toBe(0);
+          expect(room.platform.clock.now()).toBe(0);
           yield* manager.startRoom("net-room", "p1");
           for (let i = 0; i < 6; i++) {
             clientApp.frame(0.05);

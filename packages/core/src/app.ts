@@ -1726,9 +1726,13 @@ export class App implements CapacityInspection {
   }
 
   /** Observes the current and subsequent persistent phases, even when the frame loop is stopped. */
-  onExecutionPhaseChange(fn: (phase: AppExecutionPhase) => void): void {
+  onExecutionPhaseChange(fn: (phase: AppExecutionPhase) => void): () => void {
     this.executionPhaseHandlers.push(fn);
     fn(this._executionPhase);
+    return () => {
+      const index = this.executionPhaseHandlers.indexOf(fn);
+      if (index >= 0) this.executionPhaseHandlers.splice(index, 1);
+    };
   }
 
   setExecutionPhase(phase: AppExecutionPhase): void {
@@ -2142,6 +2146,7 @@ export class App implements CapacityInspection {
    * restores the built-in one, with no time owed.
    */
   setStepper(stepper: Stepper | undefined): void {
+    if (stepper && this.stepper) throw new Error("[app] a stepper already owns this App");
     this.stepper = stepper;
     this.time.ignore(stepper !== undefined);
     this.accumulator = 0;

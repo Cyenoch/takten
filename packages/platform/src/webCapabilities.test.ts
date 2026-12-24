@@ -510,3 +510,48 @@ describe("web platform input capabilities", () => {
     });
   });
 });
+
+test("Web keeps binary traffic on one WSS connection until scope close", () => {
+  withMockBrowserDom({}, () => {
+    const scope = Scope.makeUnsafe();
+    const sockets: Socket[] = [];
+    class Socket {
+      binaryType = "";
+      onopen?: () => void;
+      sent: ArrayBuffer[] = [];
+      closed = false;
+      constructor(readonly url: string) {
+        sockets.push(this);
+      }
+      send(data: ArrayBuffer) {
+        this.sent.push(data);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: Socket });
+    try {
+      const layer = webPlatform({ container: document.createElement("div") });
+      const host = Context.get(Effect.runSync(Layer.buildWithScope(layer, scope)), Platform);
+      const url = "wss://play.example.com/rooms/a/ws";
+      const client = Effect.runSync(host.connectSocket(url).pipe(Scope.provide(scope)));
+      const socket = sockets[0];
+      expect(socket).toMatchObject({ url, binaryType: "arraybuffer" });
+      socket?.onopen?.();
+      client.send(new Uint8Array([1, 2]));
+      client.send(new Uint8Array([3, 4]));
+      expect(sockets).toHaveLength(1);
+      expect(socket?.sent.map((bytes) => [...new Uint8Array(bytes)])).toEqual([
+        [1, 2],
+        [3, 4],
+      ]);
+    } finally {
+      if (original) Object.defineProperty(globalThis, "WebSocket", original);
+      else Reflect.deleteProperty(globalThis, "WebSocket");
+      Effect.runSync(Scope.close(scope, Exit.void));
+    }
+    expect(sockets[0]?.closed).toBe(true);
+  });
+});

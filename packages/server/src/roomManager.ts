@@ -17,6 +17,7 @@ import {
   Exit,
   Fiber,
   FiberSet,
+  Latch,
   Layer,
   Redacted,
   Scope,
@@ -26,7 +27,7 @@ import { bytesToHex, randomBytes, randomUUID } from "./crypto";
 import {
   InvalidRoomTransitionError,
   RoomCapacityError,
-  type RoomLoadFailure,
+  RoomLoadFailure,
   RoomNotFoundError,
   RoomPolicyError,
   ServerDrainError,
@@ -56,6 +57,7 @@ import {
   type RoomState,
   type SettleReason,
 } from "./roomState";
+import { RoomTicks } from "./roomTicks";
 import { createTicketAuthority, type IssuedTicket, type TicketAuthority } from "./tickets";
 import { MAX_UINT64 } from "./u64Codec";
 import {
@@ -162,9 +164,13 @@ export type RoomManagerOptions =
 function validateStartup(options: RoomManagerOptions): void {
   if (
     options.stepRate !== undefined &&
-    (!Number.isFinite(options.stepRate) || options.stepRate <= 0)
+    (!Number.isFinite(options.stepRate) ||
+      options.stepRate <= 0 ||
+      (options.mode === "replication" && !Number.isSafeInteger(options.stepRate)))
   )
-    throw new TypeError("[server] stepRate must be positive and finite");
+    throw new TypeError(
+      "[server] stepRate must be positive and finite, and integral for replication",
+    );
   if (options.mode !== undefined && options.mode !== "rollback" && options.mode !== "replication")
     throw new TypeError("[server] mode must be rollback or replication");
   if (options.prepareApp === undefined) {
@@ -237,7 +243,13 @@ interface ManagedRoomHandleBase {
 }
 
 export type ManagedRoomHandle<M extends RoomHostMode = RoomHostMode> = ManagedRoomHandleBase &
-  RoomHostByMode[M];
+  (M extends "replication"
+    ? RoomHostByMode["replication"] & {
+        readonly timing: RoomTicks["diagnostics"];
+        /** Synchronously retire the current batch after this step. */
+        readonly finishMatch: () => void;
+      }
+    : RoomHostByMode["rollback"]);
 
 export type AcceptWsUpgradeResult =
   | {
@@ -260,6 +272,8 @@ export type AcceptWsUpgradeResult =
 export interface RoomManagerApi<M extends RoomHostMode = RoomHostMode> {
   readonly tickets: TicketAuthority;
   readonly isDraining: () => boolean;
+  /** First reason that initiated this manager's drain, including sustained overload. */
+  readonly drainStarted: Effect.Effect<SettleReason>;
   readonly createRoom: (
     input: CreateRoomInput,
   ) => Effect.Effect<
@@ -334,7 +348,11 @@ interface InternalRoomBase {
   settlingStarted: boolean;
 }
 
-type InternalRoom = InternalRoomBase & RoomHostByMode[RoomHostMode];
+type InternalRoom = InternalRoomBase &
+  (
+    | RoomHostByMode["rollback"]
+    | (RoomHostByMode["replication"] & { readonly ticks: RoomTicks; readonly signal: Latch.Latch })
+  );
 
 /** Creates an authoritative `RoomManager` scoped to the caller's Effect `Scope`. */
 export function createRoomManager(
@@ -355,6 +373,10 @@ export function createRoomManager(
     const firstSeat = mode === "replication" ? 1 : 0;
     const stepRate = options.stepRate ?? DEFAULT_STEP_RATE;
     const stepMs = 1000 / stepRate;
+    const clock = yield* Clock.Clock;
+    const nowNs = () => clock.monotonicTimeNanosUnsafe();
+    const origin = nowNs();
+    const networkClock = { now: () => Number(nowNs() - origin) / 1e6 };
     const defaultMaxPlayers = options.maxPlayers ?? DEFAULT_MAX_PLAYERS;
     const defaultMaxSpectators = options.maxSpectators ?? DEFAULT_MAX_SPECTATORS;
     const gracePeriodMs = options.gracePeriodMs ?? DEFAULT_GRACE_PERIOD_MS;
@@ -374,18 +396,15 @@ export function createRoomManager(
     const activeRooms = new Map<string, InternalRoom>();
     const closedStates = new Map<string, Extract<RoomState, { readonly phase: "closed" }>>();
     const drainDeferred = yield* Deferred.make<void>();
-    const abortSetup = yield* Deferred.make<never, ServerDrainError>();
+    const drainStarted = yield* Deferred.make<SettleReason>();
+    const abortSetup = Deferred.await(drainStarted).pipe(
+      Effect.flatMap(
+        () => new ServerDrainError({ detail: "room creation aborted because server is draining" }),
+      ),
+    );
     // Single process-level O(1) monotonic u64 epoch scalar (zero per-room epoch map!)
     let nextBundledRoomEpoch = 0n;
-    const isDraining = () => Deferred.isDoneUnsafe(abortSetup);
-    const beginDrain = () => {
-      Deferred.doneUnsafe(
-        abortSetup,
-        Effect.fail(
-          new ServerDrainError({ detail: "room creation aborted because server is draining" }),
-        ),
-      );
-    };
+    const isDraining = () => Deferred.isDoneUnsafe(drainStarted);
 
     const recordClosedState = (
       roomId: string,
@@ -414,6 +433,10 @@ export function createRoomManager(
             ...base,
             mode: "replication",
             host: room.host,
+            get timing() {
+              return room.ticks.diagnostics;
+            },
+            finishMatch: room.ticks.finishMatch,
             get state() {
               return room.admission.state;
             },
@@ -451,7 +474,10 @@ export function createRoomManager(
         let settleError: string | undefined;
         let timedOut = false;
 
-        if (options.onDrainSnapshot) {
+        if (
+          options.onDrainSnapshot &&
+          (room.mode === "rollback" || reason !== "simulation_error")
+        ) {
           const snapshotEffect = Effect.exit(
             Effect.suspend(() =>
               options.onDrainSnapshot!({ roomId: room.roomId, app: room.app, reason }),
@@ -571,6 +597,7 @@ export function createRoomManager(
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           if (!room.settlingStarted) {
+            if (room.mode === "replication") room.ticks.stop();
             room.settlingStarted = true;
             yield* Effect.forkDetach(executeSettle(room, reason));
           }
@@ -578,67 +605,76 @@ export function createRoomManager(
         }),
       );
 
+    const checkRoom = (
+      room: Pick<InternalRoom, "admission" | "host">,
+    ): SettleReason | undefined => {
+      const nowMs = clock.currentTimeMillisUnsafe();
+      room.admission.lastKnownNowMs = nowMs;
+      room.admission.releaseExpiredGraceSeats(nowMs, room.host);
+      const state = room.admission.state;
+      if (state.phase === "draining") {
+        if (countConnectedPlayers(state) === 0) return "all_left";
+        if (nowMs >= state.drainDeadlineMs) return "drain_deadline";
+      }
+      if (
+        (state.phase === "waiting" || state.phase === "running") &&
+        state.emptySinceMs !== undefined &&
+        nowMs - state.emptySinceMs >= idleTimeoutMs
+      )
+        return "idle_timeout";
+      return undefined;
+    };
+
     const runRoomLoop = (room: InternalRoom): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const readState = (): RoomState => room.admission.state;
-        for (;;) {
-          const before = readState();
-          if (before.phase === "settling" || before.phase === "closed") break;
-          yield* Effect.sleep(Duration.millis(stepMs));
-          const current = readState();
-          if (current.phase === "settling" || current.phase === "closed") break;
-
-          const nowMs = yield* Clock.currentTimeMillis;
-          room.admission.lastKnownNowMs = nowMs;
-
-          // 1. Release expired grace seats (and invalidate their stale connection generations).
-          room.admission.releaseExpiredGraceSeats(nowMs, room.host);
-
-          // 2. Check drain completion / deadline.
-          if (room.admission.state.phase === "draining") {
-            if (countConnectedPlayers(room.admission.state) === 0) {
-              runBg(settleRoom(room, "all_left"));
+        while (!room.settlingStarted) {
+          if (room.mode === "replication") {
+            const delay = room.ticks.delay(yield* Clock.monotonicTimeNanos);
+            if (delay === undefined) {
+              room.signal.closeUnsafe();
+              // Wake immediately on start/resume, otherwise poll idle links at 20 Hz.
+              yield* Effect.raceFirst(Effect.sleep("50 millis"), room.signal.await);
+            } else {
+              // A positive timer gives other rooms and socket callbacks a turn even under debt.
+              yield* Effect.sleep(Duration.nanos(delay > 0n ? delay : 1_000_000n));
+            }
+          } else yield* Effect.sleep(Duration.millis(stepMs));
+          if (room.settlingStarted) break;
+          try {
+            const reason = checkRoom(room);
+            if (reason) {
+              runBg(settleRoom(room, reason));
               break;
             }
-            if (nowMs >= room.admission.state.drainDeadlineMs) {
-              runBg(settleRoom(room, "drain_deadline"));
-              break;
+            if (room.mode === "replication") {
+              room.ticks.wake(room.platform.clock, yield* Clock.monotonicTimeNanos);
+              if (room.ticks.reason) {
+                runBg(settleRoom(room, room.ticks.reason));
+                break;
+              }
+              if (room.ticks.overloaded && !isDraining()) {
+                log.error("room.overload", {
+                  roomId: room.roomId,
+                  debt: String(room.ticks.diagnostics.debt),
+                });
+                runBg(drain("overload"));
+              }
+            } else if (mayRoomStep(room.admission.state)) {
+              room.platform.clock.advance(stepMs);
+              if (room.app.lastStepMs > stepMs)
+                log.warn("room.step_overrun", {
+                  roomId: room.roomId,
+                  lastStepMs: room.app.lastStepMs,
+                  budgetMs: stepMs,
+                });
             }
-          }
-
-          // 3. Check idle empty room reclamation.
-          if (
-            (room.admission.state.phase === "waiting" ||
-              room.admission.state.phase === "running") &&
-            room.admission.state.emptySinceMs !== undefined &&
-            nowMs - room.admission.state.emptySinceMs >= idleTimeoutMs
-          ) {
-            runBg(settleRoom(room, "idle_timeout"));
+          } catch (error) {
+            log.error("room simulation threw exception; isolating and closing room", {
+              roomId: room.roomId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            runBg(settleRoom(room, "simulation_error"));
             break;
-          }
-
-          // 4. Advance single-layer fixed-step simulation while `running` or `draining`.
-          const stepping = mayRoomStep(room.admission.state);
-          if (stepping || (room.mode === "replication" && room.host.predicted)) {
-            try {
-              if (stepping) room.platform.clock.advance(stepMs);
-              else if (room.mode === "replication") room.host.pumpPrediction();
-            } catch (error) {
-              log.error("room simulation threw exception; isolating and closing room", {
-                roomId: room.roomId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-              runBg(settleRoom(room, "simulation_error"));
-              break;
-            }
-
-            if (stepping && room.app.lastStepMs > stepMs) {
-              log.warn("room.step_overrun", {
-                roomId: room.roomId,
-                lastStepMs: room.app.lastStepMs,
-                budgetMs: stepMs,
-              });
-            }
           }
         }
       });
@@ -679,6 +715,18 @@ export function createRoomManager(
                     reason: `room "${roomId}" already exists`,
                   }),
                 };
+              }
+              const sample = nowNs();
+              for (const active of activeRooms.values()) {
+                if (active.mode === "replication" && active.ticks.debt(sample) >= 6n) {
+                  return {
+                    ok: false,
+                    error: new RoomCapacityError({
+                      roomId,
+                      reason: "host is catching up overdue room ticks",
+                    }),
+                  };
+                }
               }
               if (activeRooms.size + creatingRooms.size >= maxRooms) {
                 return {
@@ -782,9 +830,10 @@ export function createRoomManager(
                   : new ServerWsTransport(roomId, options.rateLimit),
               networkClock: { now: () => admission.lastKnownNowMs },
               canStart: () => mayRoomStep(admission.state),
+              ...(mode === "replication" && { networkClock }),
             });
 
-            const internal: InternalRoom = {
+            const base: InternalRoomBase = {
               roomId,
               roomInstanceId,
               fenceEpoch,
@@ -796,10 +845,38 @@ export function createRoomManager(
               closedDeferred,
               admission,
               settlingStarted: false,
-              ...(booted.mode === "replication"
-                ? { mode: "replication", host: booted.host }
-                : { mode: "rollback", host: booted.host }),
             };
+            let internal: InternalRoom;
+            if (booted.mode === "replication") {
+              const { app, host } = booted;
+              const signal = Latch.makeUnsafe();
+              const lifecycle = { admission, host };
+              const ticks = new RoomTicks(
+                app,
+                host,
+                stepRate,
+                nowNs,
+                () => checkRoom(lifecycle),
+                () => signal.openUnsafe(),
+              );
+              internal = { ...base, mode: "replication", host, ticks, signal };
+              yield* Effect.acquireRelease(
+                Effect.try({
+                  try: () => {
+                    app.setStepper(ticks.stepper);
+                    return app.onExecutionPhaseChange(ticks.phaseChanged);
+                  },
+                  catch: (cause) =>
+                    new RoomLoadFailure({ roomId, stage: "bind", detail: String(cause) }),
+                }),
+                (off) =>
+                  Effect.sync(() => {
+                    ticks.stop();
+                    off();
+                    app.setStepper(undefined);
+                  }),
+              );
+            } else internal = { ...base, mode: "rollback", host: booted.host };
             const handle = toHandle(internal);
             if (options.bindRoom && handle.mode === "replication") {
               yield* options
@@ -813,7 +890,10 @@ export function createRoomManager(
                   ...(input.autoStartAtPlayers !== undefined && {
                     autoStartAtPlayers: input.autoStartAtPlayers,
                   }),
-                  getNowMs: () => admission.lastKnownNowMs,
+                  getNowMs: () => clock.currentTimeMillisUnsafe(),
+                  onStart: () => {
+                    if (internal.mode === "replication") internal.ticks.start();
+                  },
                   onDrainingAllLeft: () => {
                     runBg(settleRoom(internal, "all_left"));
                   },
@@ -822,7 +902,10 @@ export function createRoomManager(
               (unsubscribe) => Effect.sync(unsubscribe),
             );
             yield* Effect.forkIn(
-              Deferred.await(doneDeferred).pipe(Effect.andThen(runRoomLoop(internal))),
+              Deferred.await(doneDeferred).pipe(
+                Effect.andThen(runRoomLoop(internal)),
+                Effect.provideService(Clock.Clock, clock),
+              ),
               roomScope,
             );
             return { internal, handle };
@@ -830,9 +913,7 @@ export function createRoomManager(
 
           // The caller owns preparation. Drain interrupts it and waits for the same cleanup.
           return yield* Effect.gen(function* () {
-            const { internal, handle } = yield* restore(
-              Effect.raceFirst(setup, Deferred.await(abortSetup)),
-            );
+            const { internal, handle } = yield* restore(Effect.raceFirst(setup, abortSetup));
             const readyNowMs = yield* restore(Clock.currentTimeMillis);
             if (isDraining() || creatingRooms.get(roomId) !== entry) {
               return yield* new ServerDrainError({
@@ -921,6 +1002,7 @@ export function createRoomManager(
           type: "start",
           nowMs,
         });
+        if (room.mode === "replication") room.ticks.start();
         return room.admission.state;
       });
 
@@ -1060,7 +1142,7 @@ export function createRoomManager(
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           if (!isDraining()) {
-            beginDrain();
+            Deferred.doneUnsafe(drainStarted, Effect.succeed(reason));
             yield* Effect.forkDetach(executeDrain(reason));
           }
           return yield* restore(Deferred.await(drainDeferred));
@@ -1069,7 +1151,7 @@ export function createRoomManager(
 
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
-        beginDrain();
+        Deferred.doneUnsafe(drainStarted, Effect.succeed("server_drain"));
         const creating = Array.from(creatingRooms.values());
         const rooms = Array.from(activeRooms.values());
         const tasks: Effect.Effect<unknown>[] = [
@@ -1094,6 +1176,7 @@ export function createRoomManager(
     return {
       tickets,
       isDraining,
+      drainStarted: Deferred.await(drainStarted),
       createRoom,
       getRoom: (roomId) => {
         const room = activeRooms.get(roomId);

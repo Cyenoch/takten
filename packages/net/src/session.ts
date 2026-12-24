@@ -127,12 +127,17 @@ export abstract class Session {
   /** Takes over the app only once subclass configuration and initialization have succeeded. */
   protected attach(transport: Transport, receive: (event: TransportEvent) => void): () => void {
     const { app, config } = this;
-    if (config.input.liveHook) app.setStepHookEnabled(config.input.liveHook, false);
     const unsubscribe = transport.onEvent(receive);
+    try {
+      app.setStepper((realSeconds) => this.frame(realSeconds));
+    } catch (error) {
+      unsubscribe();
+      throw error;
+    }
+    if (config.input.liveHook) app.setStepHookEnabled(config.input.liveHook, false);
     config.seatsAlone = undefined;
     config.finalEvents.begin(() => this.finalStep);
     running.add(app);
-    app.setStepper((realSeconds) => this.frame(realSeconds));
     config.activeSessionClose = () => this.close("the game was closed");
     return unsubscribe;
   }

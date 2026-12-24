@@ -284,7 +284,7 @@ export function compileReplication(
         const config = app.get(Replication);
         return () => config.session?.beforeStep();
       });
-      b.frame("net.replication", (app) => {
+      b.presentationFrame("net.replication", (app) => {
         const config = app.get(Replication);
         return () => config.session?.frame();
       });

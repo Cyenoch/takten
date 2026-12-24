@@ -53,6 +53,7 @@ test("room manager rejects invalid startup options before reserving a room", asy
     [{ ...prepared, bindRoom: undefined }, /bindRoom/],
     [{ ...prepared, ticketSecret: "plain" }, /ticketSecret/],
     [{ ...prepared, stepRate: 0 }, /stepRate/],
+    [{ ...prepared, stepRate: 29.97 }, /stepRate/],
     [{ ...prepared, tickets: {} }, /tickets/],
     [{ buildApp: createApp, bindRoom: prepared.bindRoom }, /bindRoom/],
   ] as const) {

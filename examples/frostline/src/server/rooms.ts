@@ -32,6 +32,7 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
     mode: "replication",
     maxPlayers: entrants,
     stepRate: 60,
+    worldOptions: { rate: 30 },
     ticketSecret,
     headless,
     prepareApp({ roomId, seed, stepRate }) {
@@ -95,7 +96,7 @@ export const relayRooms = Effect.fn("Frostline.rooms")(function* (
         }
         if (afterStep) {
           yield* Effect.acquireRelease(
-            Effect.sync(() => app.onAfterStep(() => afterStep(app))),
+            Effect.sync(() => app.onAfterStep(() => afterStep(app), { committed: true })),
             (unsubscribe) => Effect.sync(unsubscribe),
           );
         }

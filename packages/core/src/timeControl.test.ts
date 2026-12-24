@@ -8,6 +8,15 @@ const FRAME = 1 / 60;
 const setup = () => buildTestApp(createApp({ stepRate: 100, maxStepsPerFrame: 100 }));
 
 describe("app.time", () => {
+  test("a local pause excludes background time and resumes with the local frame limit", () => {
+    const app = buildTestApp(createApp({ stepRate: 60, maxStepsPerFrame: 2 }));
+    const pause = app.time.hold(0);
+    expect(app.frame(10).steps).toBe(0);
+    pause.release();
+    expect(app.frame(1 / 60).steps).toBe(1);
+    expect(app.frame(1).steps).toBe(2);
+    expect(app.frame(0).steps).toBe(0);
+  });
   test("a pause opened during a freeze outlasts it, and closing it restores full speed", () => {
     const app = setup();
     app.time.freeze({ seconds: 0.05 });

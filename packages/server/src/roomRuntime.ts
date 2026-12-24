@@ -1,6 +1,5 @@
 import { buildApp, startLoop, type App, type AppBuildError, type AppBuilder } from "@takten/core";
 import {
-  configuredPrediction,
   hostGame,
   hostWorld,
   NetSessionError,
@@ -51,6 +50,7 @@ export type RoomWorldOptions = Omit<
   WorldHostOptions,
   | "transport"
   | "clock"
+  | "managedStepRate"
   | "maxPlayers"
   | "maxSpectators"
   | "resolvePeerAuth"
@@ -126,6 +126,7 @@ export interface RoomTransportBindingOptions {
   readonly gracePeriodMs: number;
   readonly autoStartAtPlayers?: number;
   readonly getNowMs: () => number;
+  readonly onStart?: () => void;
   readonly onDrainingAllLeft?: () => void;
 }
 
@@ -321,6 +322,7 @@ export function createRoomAdmissionController(input: {
             });
             if (started.ok) {
               controller.state = started.state;
+              opts.onStart?.();
             }
           }
         } else if (event.type === "disconnect") {
@@ -596,7 +598,7 @@ export type BootRoomHostOptions<P extends RoomRuntimePlatform, T extends ServerR
   readonly platformLayer: Layer.Layer<Platform>;
   readonly createTransport: () => T;
   readonly canStart: () => boolean;
-  readonly networkClock?: { now(): number };
+  readonly networkClock?: WorldHostOptions["clock"];
   readonly closeReason?: string;
 } & (
   | {
@@ -675,18 +677,18 @@ export const bootRoomHost = <
     const preparation = options.prepareApp ? options.prepareApp(context) : buildApp(builder!);
     const app = yield* preparation.pipe(Effect.provide(platformCtx));
     if (
-      options.prepareApp &&
-      ((app.options.seed ?? 1) !== options.seed ||
-        app.stepDt !== 1 / options.stepRate ||
-        app.options.rollback ||
-        app.options.deterministic ||
-        app.stepIndex !== 0)
+      options.networkClock &&
+      (app.stepDt !== 1 / options.stepRate ||
+        app.stepIndex !== 0 ||
+        (options.prepareApp &&
+          ((app.options.seed ?? 1) !== options.seed ||
+            app.options.rollback ||
+            app.options.deterministic)))
     ) {
       return yield* new RoomLoadFailure({
         roomId: options.roomId,
         stage: "build",
-        detail:
-          "prepareApp must return an unstepped replication App with the requested seed and stepRate",
+        detail: "expected an unstepped replication App with the requested seed and stepRate",
       });
     }
     app.setProfiler(() => performance.now());
@@ -712,10 +714,8 @@ export const bootRoomHost = <
                       return hostWorld(app, {
                         ...options.worldOptions,
                         transport,
-                        clock:
-                          builder && configuredPrediction(builder)
-                            ? (options.networkClock ?? platform.clock)
-                            : platform.clock,
+                        clock: options.networkClock ?? platform.clock,
+                        ...(options.networkClock && { managedStepRate: options.stepRate }),
                         // HostWorld reserves seat 0 for the dedicated headless host, so N remote players require N + 1 slots (1..N).
                         maxPlayers: options.maxPlayers + 1,
                         maxSpectators: options.maxSpectators,
@@ -752,15 +752,6 @@ export const bootRoomHost = <
         return hostBinding;
       }),
     );
-    // A scheduled tick is already one step. Reconstructing it from floating-point
-    // clock deltas at 60 Hz can yield alternating zero and double steps.
-    if (options.prepareApp) {
-      app.setStepper(() => {
-        if (!options.canStart()) return { steps: 0, alpha: 0 };
-        app.step();
-        return { steps: 1, alpha: 0 };
-      });
-    }
     yield* Effect.acquireRelease(
       Effect.sync(() => startLoop(app, platform.clock)),
       (stop) => Effect.sync(stop),

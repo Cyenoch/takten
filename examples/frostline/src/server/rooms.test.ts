@@ -69,7 +69,7 @@ test("interleaved relay rooms follow their own offline traces across the other r
       yield* manager.startRoom("a", "a");
       yield* TestClock.adjust("17 millis");
       expect(a.app.stepIndex).toBe(1);
-      expect(b.platform.clock.now()).toBe(0);
+      expect(b.app.stepIndex).toBe(0);
       yield* manager.startRoom("b", "b");
       yield* TestClock.adjust("34 millis");
       expect(traces.get(a.app)).toEqual(first);

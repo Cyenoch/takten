@@ -17,6 +17,14 @@ Use `createRoomManager`, `roomManagerLayer` or the `rooms` option of `createBund
 3. In `bindRoom(room)`, use `room.host.share` and register subscriptions with `Effect.acquireRelease`. The private room is still creating. Return a `RoomLoadFailure` with its room ID, stage and a safe logical input name and build revision for expected failures. Keep paths and secrets out of diagnostics.
 4. Successful binding publishes a waiting room. Start it with `startRoom` or the player threshold. The manager drives its clock. Cancellation and drain interrupt outstanding setup and wait for scoped cleanup. On close, subscriptions release before the host, transport and App.
 
+## Managed replication timing
+
+The manager owns the sole App stepper for both replication construction paths. Supply a positive integral step rate and forward it to the App. At 60 Hz with `worldOptions.rate` set to 30, every second committed tick crosses a snapshot boundary. Each manual frame runs up to three due steps. Excess work carries over to a later turn. Waiting and explicitly paused rooms still service links. A running room keeps its deadlines through drain. Rollback sessions own their own stepper and Worker rooms use their platform driver.
+
+Use `app.onAfterStep` to produce results with `room.host.send`. The host stages these messages until the step returns, flushes them in order and sends at most one latest state per frame. Record history with `app.onAfterStep(fn, { committed: true })`. Call `room.finishMatch()` at the terminal boundary to prevent another step. A failed simulation closes with `simulation_error` and skips the persistence snapshot.
+
+`room.timing` reports committed ticks, effective Hz, last deadline error and step cost in milliseconds, overruns and current and peak debt in whole steps (bigint). `room.host.snapshotStats` counts published frames, skipped boundaries and congested peers and reports the latest send interval. Six overdue steps block new rooms until recovery. A full second at that level starts an `overload` drain.
+
 ## Typed server queries with Drizzle
 
 Install the optional peer in the game project with `bun add drizzle-orm@1.0.0-rc.6 --exact`. Keep tables and queries under `src/server/`. Use the same Drizzle version for schema declarations and the server adapter. The ordinary SQL, API and game runtime entry points work without this peer.

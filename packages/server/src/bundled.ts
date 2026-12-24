@@ -437,6 +437,9 @@ export function createBundledServer<O extends BundledServerOptions>(
         }),
       );
 
+    // A room can initiate drain independently of a process signal.
+    yield* Effect.forkScoped(rooms.drainStarted.pipe(Effect.flatMap(drain)));
+
     if (options.installSignalHandlers) {
       const runBg = yield* FiberSet.makeRuntime();
       const onSignal = () => {
