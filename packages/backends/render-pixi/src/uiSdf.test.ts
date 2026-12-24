@@ -635,6 +635,25 @@ describe("Phase U1 GPU Analytic SDF, Batched MSDF Text, Blur, and Zero-GC", () =
       expect(view.segments[0]!.data[15]).toBe(2); // mtsdf mode
       expect(view.segments[0]!.data[16]).toBe(0); // single-pass (not outlineOnly)
 
+      // At native size the 12px bitmap overlaps its neighbour after a 10px advance.
+      const bitmap = mkLayout(24);
+      const { field: _field, ...font } = msdf.font;
+      view.draw(
+        {
+          ...bitmap,
+          glyphs: bitmap.glyphs.map((glyph, i) => ({
+            ...glyph,
+            x: i * 10,
+            advance: 10,
+            face: { kind: "bitmap" as const, font },
+          })),
+        },
+        { color: 0xffffff, shadowAlpha: 1, shadowX: 1, combineShadow: true },
+        1,
+        0,
+      );
+      expect(view.hasGlyphOverlap).toBe(true);
+      expect(view.segments[0]!.count).toBe(2);
       // 10px < msdfMinPx(14): falls back to GlyphAtlas bitmap cell (mode = 3).
       atlas.beginFrame();
       view.draw(mkLayout(10), { color: 0xffffff }, 1, 0);

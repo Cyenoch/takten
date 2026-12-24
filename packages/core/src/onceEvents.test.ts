@@ -46,6 +46,23 @@ describe("onceEvent", () => {
     expect(shown).toEqual(["0:0", "1:1"]);
   });
 
+  test("unsubscribing during dispatch keeps the next listener's reconciled events", () => {
+    const { app, shown } = setup((world, step) => hit(world, step));
+    const unsubscribe = app.onceEvent(
+      Hit,
+      (ev) => ev.target,
+      () => unsubscribe(),
+    );
+    app.onceEvent(
+      Hit,
+      (ev) => ev.target,
+      (_, step) => shown.push(`next:${step}`),
+    );
+    app.step();
+    app.frame(0);
+    expect(shown).toEqual(["0:0", "next:0"]);
+  });
+
   test("a step that runs again delivers only what it did not have before", () => {
     let corrected = false;
     const { app, shown } = setup((world, step) => {

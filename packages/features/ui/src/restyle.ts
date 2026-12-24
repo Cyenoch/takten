@@ -307,9 +307,18 @@ export function setPlaced(node: UiNode, placed: Style): void {
   const before = node.sources.placed as Readonly<Record<string, unknown>> | undefined;
   const changed = Object.entries(placed).some(([key, value]) => {
     const old = before?.[key];
-    return typeof value === "number" && typeof old === "number"
-      ? Math.abs(value - old) > 0.25
-      : value !== old;
+    if (typeof value === "number" && typeof old === "number") {
+      const eps =
+        key === "rotate" ||
+        key === "scale" ||
+        key === "scaleX" ||
+        key === "scaleY" ||
+        key === "opacity"
+          ? 1e-4
+          : 0.25;
+      return Math.abs(value - old) > eps;
+    }
+    return value !== old;
   });
   if (!changed) return;
   node.sources.placed = placed;

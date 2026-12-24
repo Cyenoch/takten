@@ -343,7 +343,7 @@ fn sampleGradient(in: UiSdfOut, localPos: vec2<f32>, boxSize: vec2<f32>) -> vec4
     let dIn = sdRoundedBox(in.vCoords.xy - boxHalf, inHalf, inRadii);
     let cov = clamp(0.5 - dOut / localPerPx, 0.0, 1.0) * clamp(0.5 + dIn / localPerPx, 0.0, 1.0);
     col = in.vBorderColor * cov;
-  } else {
+  } else if (kind < 4.5) {
     let iconSize = max(in.vExtra.z, 1e-6);
     let p24 = (in.vCoords.xy - in.vExtra.xy) * (24.0 / iconSize);
     let segOffset = i32(in.vMode.y + 0.5);
@@ -358,6 +358,51 @@ fn sampleGradient(in: UiSdfOut, localPos: vec2<f32>, boxSize: vec2<f32>) -> vec4
     let distLocal = (minDist - strokeHalf) * (iconSize / 24.0);
     let cov = clamp(0.5 - distLocal / localPerPx, 0.0, 1.0);
     col = in.vBorderColor * cov;
+  } else {
+    let rIn = in.vRadii.x;
+    let rOut = in.vRadii.y;
+    let aStartRaw = in.vRadii.z;
+    let sweep = in.vRadii.w;
+    let absSweep = abs(sweep);
+    if (absSweep > 1e-6 && rOut > 0.0) {
+      let p = in.vCoords.xy - boxSize;
+      let r = length(p);
+      let dRadial = select(max(rIn - r, r - rOut), r - rOut, rIn <= 0.0);
+      let aStart = select(aStartRaw + sweep, aStartRaw, sweep >= 0.0);
+      var dShape = dRadial;
+      if (absSweep < 6.28318530718 - 1e-5) {
+        let halfSweep = min(absSweep, 6.28318530718) * 0.5;
+        let midAngle = aStart + halfSweep;
+        let ca = cos(midAngle);
+        let sa = sin(midAngle);
+        let q = vec2<f32>(ca * p.x + sa * p.y, abs(-sa * p.x + ca * p.y));
+        let sc = vec2<f32>(cos(halfSweep), sin(halfSweep));
+        let t = dot(q, sc);
+        let perp = q.y * sc.x - q.x * sc.y;
+        let dCap = length(q - sc * clamp(t, rIn, rOut));
+        dShape = select(max(dRadial, -dCap), dCap, perp > 0.0);
+      }
+      let dashLen = in.vBorder.x;
+      let gapLen = in.vBorder.y;
+      if (dashLen > 0.0 && gapLen > 0.0) {
+        let dashR = max(0.5 * (rIn + rOut), 1e-4);
+        let ca0 = cos(aStart);
+        let sa0 = sin(aStart);
+        let ps = vec2<f32>(ca0 * p.x + sa0 * p.y, -sa0 * p.x + ca0 * p.y);
+        var ang = atan2(ps.y, ps.x);
+        if (ang < 0.0) { ang = ang + 6.28318530718; }
+        let s = ang * dashR;
+        let period = dashLen + gapLen;
+        let phase = fract((s + in.vBorder.z) / period) * period;
+        var delta = phase - 0.5 * dashLen;
+        if (delta > 0.5 * period) { delta = delta - period; }
+        if (delta < -0.5 * period) { delta = delta + period; }
+        let dDash = (abs(delta) - 0.5 * dashLen) * (max(r, 1e-4) / dashR);
+        dShape = max(dShape, dDash);
+      }
+      let cov = clamp(0.5 - dShape / localPerPx, 0.0, 1.0);
+      col = in.vFillColor * cov;
+    }
   }
 
   col = vec4<f32>(mix(col.rgb, in.vFlash.rgb * col.a, in.vFlash.a), col.a);

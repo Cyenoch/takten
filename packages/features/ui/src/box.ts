@@ -110,8 +110,14 @@ function bind<T>(node: UiNode, value: Reactive<T>, apply: (value: T) => void, pr
   if (typeof value === "function") {
     const bindingKey = {};
     let initialized = false;
+    let prev: T | undefined;
     watch(() => {
-      apply(read(value));
+      const next = read(value);
+      if (initialized && (typeof next !== "object" || next === null) && Object.is(next, prev)) {
+        return;
+      }
+      prev = next;
+      apply(next);
       recordBoundSignals(node, bindingKey);
       if (process.env.NODE_ENV !== "production") {
         if (initialized) recordSignalBindingWrite(node, bindingKey, prop, value);

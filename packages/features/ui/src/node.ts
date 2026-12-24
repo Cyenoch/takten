@@ -22,6 +22,7 @@ import type { ResolvedTransition, Style, UiMaterial } from "./style";
 import type { Shadow, Theme } from "./theme";
 import type { ThemeScope } from "./themeScope";
 import type { Ui } from "./ui";
+import type { VectorContent } from "./vector";
 
 export type Direction = "up" | "down" | "left" | "right";
 
@@ -369,6 +370,7 @@ export interface UiNode extends LayoutNode {
   icon: IconShape | undefined;
   labels: LabelContent | undefined;
   drawing: DrawingContent | undefined;
+  vector: VectorContent | undefined;
 
   readonly on: NodeHandlers;
   hit: HitMode;
@@ -527,6 +529,7 @@ export function makeNode(ui: Ui, theme: ThemeScope, name: string, animate: Anima
     icon: undefined,
     labels: undefined,
     drawing: undefined,
+    vector: undefined,
     on: {},
     hit: "auto",
     hitSlop: 0,

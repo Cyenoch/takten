@@ -1,6 +1,7 @@
 import type { EntityId, World } from "@takten/ecs";
 import type { Affine3D, Pose3D } from "@takten/math";
-import { currentTransform3D, sampleTransform3D } from "@takten/transform";
+import { registerSpatialPointSampler3D, type SpatialPointSampler3D } from "@takten/render";
+import { currentTransform3D, sampleTransform3D, Transform3D } from "@takten/transform";
 
 export interface ModelPose3D {
   readonly source: string;
@@ -34,6 +35,17 @@ export interface ModelPoseSource3D {
 
 const sources = new WeakMap<World, ModelPoseSource3D>();
 
+export const graphics3DPointSampler: SpatialPointSampler3D = {
+  sample(world, entity, socket, alpha) {
+    if (!world.isActive(entity)) return undefined;
+    if (socket !== undefined) return sampleSocket3D(world, entity, socket, alpha);
+    const attached = sources.get(world)?.attachment(entity, alpha);
+    if (attached !== undefined) return attached ?? undefined;
+    if (!world.has(entity, Transform3D)) return undefined;
+    return sampleTransform3D(world, entity, alpha);
+  },
+};
+
 export function sampleSocket3D(world: World, entity: EntityId, socket: string, alpha?: number) {
   return sources.get(world)?.socket(entity, socket, alpha);
 }
@@ -41,6 +53,7 @@ export function sampleSocket3D(world: World, entity: EntityId, socket: string, a
 /** An animation plugin provides the same display pose to every spatial view of this World. */
 export function registerModelPoseSource3D(world: World, source: ModelPoseSource3D): void {
   sources.set(world, source);
+  registerSpatialPointSampler3D(world, graphics3DPointSampler);
 }
 
 export function sampleModelPose3D(

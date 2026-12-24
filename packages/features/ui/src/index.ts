@@ -30,6 +30,42 @@ export { poll, pollStore, UiContext, useFrame, useTouchSize, useUi } from "./cre
 export type { Content, JsxElement, UiChild } from "./element";
 export { Drawing, type DrawingProps } from "./drawing";
 export {
+  evaluateArcSdf,
+  inspectVectorGeometry,
+  Vector,
+  type HudPath,
+  type InspectedVectorClip,
+  type InspectedVectorGeometry,
+  type InspectedVectorTriangle,
+  type VectorContent,
+  type VectorProps,
+} from "./vector";
+export {
+  DEFAULT_ICON_CHORD_ERROR,
+  DEFAULT_MAX_ICON_SEGMENTS,
+  DEFAULT_MAX_PATH_CHARS,
+  DEFAULT_MAX_PATH_COMMANDS,
+  DEFAULT_MAX_PATH_SEGMENTS,
+  fitIconPath,
+  parseAndFlattenSvgPath,
+  VectorPathError,
+  type CompiledVectorPath,
+  type FlattenedSubpath,
+  type IconPathOptions,
+  type ParseSvgPathOptions,
+  type VectorPathErrorDetails,
+} from "./vectorPath";
+export {
+  computeMeshChunksBounds,
+  DEFAULT_VECTOR_CHUNK_INDICES,
+  DEFAULT_VECTOR_CHUNK_VERTICES,
+  meshChunksGeometryBytes,
+  tessellateFilledPath,
+  tessellateStrokedPath,
+  type TessellateBudget,
+  type VectorFillRule,
+} from "./vectorTessellate";
+export {
   navigationDistance,
   type FocusShortcutBinding,
   type FocusShortcutNavigation,
@@ -57,7 +93,7 @@ export {
   originInParent,
   screenScale,
 } from "./geometry";
-export { icons, type IconName, type IconShape } from "./icons";
+export { iconPath, icons, type IconName, type IconShape } from "./icons";
 export {
   Icon,
   Image,
@@ -233,6 +269,8 @@ export {
   type InputDevice,
   type KeyHintResolver,
   type MountOptions,
+  type UiDiagnostics,
+  type UiGroupDiagnostic,
   type UiOptions,
   type UiPlatform,
   type UiViewport,
@@ -256,7 +294,11 @@ export {
   Follow,
   Offscreen,
   type Followed,
+  type Follow2DProps,
+  type Follow3DProps,
   type FollowProps,
+  type Offscreen2DProps,
+  type Offscreen3DProps,
   type OffscreenProps,
   type PointerState,
 } from "./widgets/follow";
@@ -264,8 +306,12 @@ export {
   FloatingNumberLayer,
   FloatingNumbers,
   type FloatingNumber,
+  type FloatingNumber3D,
   type FloatingNumberLayerProps,
+  type FloatingNumberRetirement,
   type FloatingNumbersOptions,
+  type InspectedFloatingNumberItem,
+  type InspectedFloatingNumbers,
   type NumberLook,
 } from "./widgets/floatingNumbers";
 export { FocusScope, Overlay, type FocusScopeProps } from "./widgets/overlay";

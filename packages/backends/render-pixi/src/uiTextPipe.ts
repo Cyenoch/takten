@@ -25,6 +25,7 @@ import {
   DEFAULT_MSDF_MIN_PX,
   Sharpness,
   TextQuadCollector,
+  type CombinedShadowQuad,
   type TextInlineItem,
   type TextNode,
   type TextPaint,
@@ -44,7 +45,8 @@ const FIRST_ROOM = 128;
 // 12..13: outlineColor (0xRRGGBB), pxRange
 // 14..16: outlineNorm, mode, flags (outlineOnly + gradDir * 2)
 // 17: gradColor (0xRRGGBB)
-export const UI_TEXT_QUAD_FLOATS = 18;
+// 18..26: shadowColor, shadowAlpha, fgU0, fgV0, fgU1, fgV1, shOffU, shOffV, combinedFlag
+export const UI_TEXT_QUAD_FLOATS = 27;
 
 interface UiTextSegment {
   pass: number;
@@ -61,12 +63,18 @@ const LOOK: readonly (keyof TextPaint)[] = [
   "shadowY",
   "shadowColor",
   "shadowAlpha",
+  "combineShadow",
   "revealDuration",
   "revealVersion",
 ];
 
-function packRgbAlphaWithGroup(rgb: number, alpha: number, groupColorAlpha: number): number {
-  const ga = ((groupColorAlpha >>> 24) & 0xff) / 255;
+function packRgbAlphaWithGroup(
+  rgb: number,
+  alpha: number,
+  groupColorAlpha: number,
+  applyGroupAlpha = true,
+): number {
+  const ga = applyGroupAlpha ? ((groupColorAlpha >>> 24) & 0xff) / 255 : 1;
   const gb = ((groupColorAlpha >>> 16) & 0xff) / 255;
   const gg = ((groupColorAlpha >>> 8) & 0xff) / 255;
   const gr = (groupColorAlpha & 0xff) / 255;
@@ -119,6 +127,14 @@ export class UiTextView extends ViewContainer implements TextNode, TextQuadRecei
 
   get inlineCount(): number {
     return this.collector.inlineCount;
+  }
+
+  get hasGlyphOverlap(): boolean {
+    return this.collector.hasGlyphOverlap;
+  }
+
+  get hasDecorations(): boolean {
+    return this.collector.hasDecorations;
   }
 
   retainAtlasResources(): boolean {
@@ -217,6 +233,7 @@ export class UiTextView extends ViewContainer implements TextNode, TextQuadRecei
     v1: number,
     gradColor = color,
     gradDir: 0 | 1 | 2 = 0,
+    combinedShadow?: CombinedShadowQuad,
   ): void {
     if (alpha <= 0) return;
     const uid = texture.source.uid;
@@ -284,6 +301,27 @@ export class UiTextView extends ViewContainer implements TextNode, TextQuadRecei
     d[at + 15] = msdfType !== undefined ? MSDF_MODE_VALUE[msdfType] : 3;
     d[at + 16] = (outlineOnly ? 1 : 0) + gradDir * 2;
     d[at + 17] = gradColor;
+    if (combinedShadow) {
+      d[at + 18] = combinedShadow.color;
+      d[at + 19] = combinedShadow.alpha;
+      d[at + 20] = combinedShadow.fgU0;
+      d[at + 21] = combinedShadow.fgV0;
+      d[at + 22] = combinedShadow.fgU1;
+      d[at + 23] = combinedShadow.fgV1;
+      d[at + 24] = combinedShadow.shOffU;
+      d[at + 25] = combinedShadow.shOffV;
+      d[at + 26] = 1;
+    } else {
+      d[at + 18] = 0;
+      d[at + 19] = 0;
+      d[at + 20] = 0;
+      d[at + 21] = 0;
+      d[at + 22] = 1;
+      d[at + 23] = 1;
+      d[at + 24] = 0;
+      d[at + 25] = 0;
+      d[at + 26] = 0;
+    }
     seg.count++;
   }
 
@@ -585,10 +623,12 @@ export class UiTextPipe implements RenderPipe<UiTextView> {
       floats[at + 9] = src[sAt + 9] as number;
 
       const alpha = src[sAt + 11] as number;
-      colors[at + 10] = packRgbAlphaWithGroup(src[sAt + 10] as number, alpha, gca);
-      colors[at + 11] = packRgbAlphaWithGroup(src[sAt + 12] as number, alpha, gca);
+      const combined = (src[sAt + 26] as number) > 0.5;
+      const applyGca = !combined;
+      colors[at + 10] = packRgbAlphaWithGroup(src[sAt + 10] as number, alpha, gca, applyGca);
+      colors[at + 11] = packRgbAlphaWithGroup(src[sAt + 12] as number, alpha, gca, applyGca);
       colors[at + 12] = flash;
-      colors[at + 13] = packRgbAlphaWithGroup(src[sAt + 17] as number, alpha, gca);
+      colors[at + 13] = packRgbAlphaWithGroup(src[sAt + 17] as number, alpha, gca, applyGca);
 
       floats[at + 14] = src[sAt + 13] as number;
       floats[at + 15] = src[sAt + 14] as number;
@@ -596,6 +636,18 @@ export class UiTextPipe implements RenderPipe<UiTextView> {
       floats[at + 17] = src[sAt + 16] as number;
 
       writeUiClipAttributes(view.activeClip, tick, floats, at + 18, at + 26, at + 30);
+
+      colors[at + 34] = combined
+        ? packRgbAlphaWithGroup(src[sAt + 18] as number, src[sAt + 19] as number, gca, false)
+        : 0;
+      floats[at + 35] = src[sAt + 20] as number;
+      floats[at + 36] = src[sAt + 21] as number;
+      floats[at + 37] = src[sAt + 22] as number;
+      floats[at + 38] = src[sAt + 23] as number;
+      floats[at + 39] = src[sAt + 24] as number;
+      floats[at + 40] = src[sAt + 25] as number;
+      floats[at + 41] = combined ? ((gca >>> 24) & 0xff) / 255 : 1;
+      floats[at + 42] = combined ? 1 : 0;
 
       this.count++;
     }

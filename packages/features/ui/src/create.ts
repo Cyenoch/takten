@@ -1,5 +1,5 @@
 import { animateNode } from "./motion/animate";
-import { makeNode, markPaint, markStyle, type UiNode } from "./node";
+import { isInside, makeNode, markPaint, markStyle, type UiNode } from "./node";
 import {
   createContext,
   createStore,
@@ -67,6 +67,7 @@ export function createNode(name: string): UiNode {
   markStyle(node);
   onCleanup(() => {
     node.disposed = true;
+    if (node.vector && !isInside(node, ui.root)) node.vector = undefined;
     node.owner = undefined;
     node.signalBindings?.clear();
     node.signalBindings = undefined;

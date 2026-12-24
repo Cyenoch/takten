@@ -54,6 +54,7 @@ import {
   paintMaterial,
   paintOutline,
   paintShadows,
+  paintVector,
   refreshBoxMaterial,
   refreshImageMaterial,
   syncInlineSdfs,
@@ -88,7 +89,9 @@ interface View {
   box: UiSdfNode | undefined;
   outline: UiSdfNode | undefined;
   icon: UiSdfNode | undefined;
+  vectorSdf: UiSdfNode | undefined;
   readonly parts: Partial<Record<MeshPart, MeshNode>>;
+  readonly vectorMeshes: MeshNode[];
   materialParams: Float32Array | undefined;
   materialSize: [number, number] | undefined;
   materialSourceRect: [number, number, number, number] | undefined;
@@ -108,6 +111,7 @@ interface View {
   clip: UiMask | undefined;
   wasVisible: boolean;
   hasSkew: boolean;
+  cascadesOpacity: boolean;
   /** Active analytic clip state produced by this box when `overflow: "hidden"` and upright. */
   clipState: UiClipState | undefined;
   /** Active analytic clip state produced by this box when `paint.reveal < 1` and upright. */
@@ -133,12 +137,49 @@ function writeOriginInParent(node: UiNode, out: { x: number; y: number }): void 
   out.y = box.y + paint.y + paint.dy + paint.shakeY - (parent?.scrollY ?? 0);
 }
 
+/** True when `node` is a standalone shadowed label eligible for single-pass combined opacity (0 extra RTs). */
+function canCombineShadowedText(node: UiNode, view: View | undefined, tier: QualityTier): boolean {
+  const { paint, text, image, icon, shadows, labels, drawing, vector, material, inherited } = node;
+  if (!text || !inherited?.shadow || inherited.shadow.color[3] <= 0) return false;
+  if (node.opacityMode === "cascade") return false;
+  for (let parent = node.parent; parent; parent = parent.parent) {
+    if (parent.opacityMode === "cascade" && parent.paint.opacity < 1) return false;
+  }
+  if (image || material || icon || drawing || vector || labels) return false;
+  if (paint.background[3] > 0 || node.gradient !== undefined || hasBoxBorder(node)) return false;
+  if (tier !== "low" && node.backdropBlur > 0) return false;
+  if (paint.outlineWidth > 0 && paint.outlineColor[3] > 0) return false;
+  if (shadows) {
+    for (let i = 0; i < shadows.length; i++) {
+      if (shadows[i]!.color[3] > 0) return false;
+    }
+  }
+  if (text.options.markup) return false;
+  if (view?.text && (view.text.hasGlyphOverlap || view.text.hasDecorations)) return false;
+  // Check if any visible child contributes parts.
+  for (let i = 0; i < node.painted.length; i++) {
+    const child = node.painted[i]!;
+    if (child.layout.display === "none" || child.concealed || child.paint.opacity <= 0) continue;
+    if (!node.ui.shared.flying.has(child)) return false;
+  }
+  return true;
+}
+
 /**
  * Pieces drawn for a box and what is in it, as far as `enough`.
  */
-function countParts(node: UiNode, enough: number, tier: QualityTier): number {
-  const { paint, text, image, icon, shadows, labels, drawing, material, inherited } = node;
-  let n = Number(Boolean(image || material)) + Number(Boolean(icon)) + Number(Boolean(drawing));
+function countParts(
+  node: UiNode,
+  enough: number,
+  tier: QualityTier,
+  views?: ReadonlyMap<UiNode, View>,
+): number {
+  const { paint, text, image, icon, shadows, labels, drawing, vector, material, inherited } = node;
+  let n =
+    Number(Boolean(image || material)) +
+    Number(Boolean(icon)) +
+    Number(Boolean(drawing)) +
+    Number(Boolean(vector));
   const hasBox = paint.background[3] > 0 || node.gradient !== undefined || hasBoxBorder(node);
   if (hasBox) n += 1;
   if (tier !== "low" && node.backdropBlur > 0) n += 1;
@@ -151,14 +192,29 @@ function countParts(node: UiNode, enough: number, tier: QualityTier): number {
     }
   }
   n += Number(paint.outlineWidth > 0 && paint.outlineColor[3] > 0);
-  if (text) n += inherited?.shadow ? 2 : 1;
+  if (text) {
+    const view = views?.get(node);
+    const needsTwo =
+      Boolean(inherited?.shadow && inherited.shadow.color[3] > 0) &&
+      !canCombineShadowedText(node, view, tier);
+    n += needsTwo ? 2 : 1;
+  }
   if (labels) n += 2;
   for (const child of node.painted) {
     if (n >= enough) break;
     if (child.layout.display === "none" || child.concealed || child.paint.opacity <= 0) continue;
-    if (!node.ui.shared.flying.has(child)) n += countParts(child, enough - n, tier);
+    if (!node.ui.shared.flying.has(child)) n += countParts(child, enough - n, tier, views);
   }
   return n;
+}
+
+function classifyGroupReason(node: UiNode, view: View, tier: QualityTier): string {
+  if (tier !== "low" && node.backdropBlur > 0) return "backdrop-blur";
+  if (node.text && view.text?.hasGlyphOverlap) return "overlapping-glyphs";
+  if (node.text && (view.text?.hasDecorations || node.text.options.markup)) {
+    return "decorated-shadowed-text";
+  }
+  return "multi-part-group";
 }
 
 function resolveIconSource(
@@ -206,6 +262,7 @@ class UiSync implements PixiSync {
     shadowY: number | undefined;
     shadowColor: number | undefined;
     shadowAlpha: number | undefined;
+    combineShadow: boolean;
     revealEffect: TypewriterRevealEffect | undefined;
     revealDuration: number | undefined;
     revealStarts: ReadonlyMap<number, number> | undefined;
@@ -221,6 +278,7 @@ class UiSync implements PixiSync {
     shadowY: undefined,
     shadowColor: undefined,
     shadowAlpha: undefined,
+    combineShadow: false,
     revealEffect: undefined,
     revealDuration: undefined,
     revealStarts: undefined,
@@ -381,6 +439,27 @@ class UiSync implements PixiSync {
         const prevAnimated = text.animated;
         const inlineChanged = this.drawText(node, view, text, scale * screenScale(node), ui.time);
         text.activeClip = view.withinClip;
+        // Glyph collection can change the isolation decision for any translucent ancestor.
+        const combine = canCombineShadowedText(node, view, tier);
+        if (combine !== this.textPaintScratch.combineShadow) {
+          this.drawText(node, view, text, scale * screenScale(node), ui.time);
+          for (let owner: UiNode | null = node; owner; owner = owner.parent) {
+            if (owner.paint.opacity >= 1 || owner.opacityMode === "cascade") continue;
+            const target = this.views.get(owner)!;
+            const before = target.fade;
+            this.fade(owner, target);
+            if (before === target.fade) continue;
+            if (target.fade) target.scope ??= new UiScope();
+            else if (target.scope && owner.parent && !ui.shared.flying.has(owner) && !target.clip) {
+              target.scope.destroy();
+              target.scope = undefined;
+            }
+            this.arrange(owner, target);
+            markEnclosingScopeDirty(owner, ui.shared.flying, this.views, this.dirtyScopes);
+            if (owner.parent)
+              markEnclosingScopeDirty(owner.parent, ui.shared.flying, this.views, this.dirtyScopes);
+          }
+        }
         if (text.animated) this.animatedTexts.add(node);
         else this.animatedTexts.delete(node);
         if (text.ready && !text.settling) this.dirtyTexts.delete(node);
@@ -435,11 +514,13 @@ class UiSync implements PixiSync {
       if (flash[3] <= 0) this.flashing.delete(node);
     }
 
+    ui.resetGroups();
+
     this.lastPlacements = ui.lastPlacements;
     if (diag) {
       const syncMs = Math.max(0, performance.now() - syncStart);
       this.lastSyncMs = syncMs;
-      diag.onUiSync(ui.lastPlacements, syncMs);
+      diag.onUiSync(ui.lastPlacements, syncMs, ui.diagnostics);
     } else {
       this.lastSyncMs = 0;
     }
@@ -468,7 +549,9 @@ class UiSync implements PixiSync {
         box: undefined,
         outline: undefined,
         icon: undefined,
+        vectorSdf: undefined,
         parts: {},
+        vectorMeshes: [],
         materialParams: undefined,
         materialSize: undefined,
         materialSourceRect: undefined,
@@ -487,6 +570,7 @@ class UiSync implements PixiSync {
         clip: undefined,
         wasVisible: false,
         hasSkew: false,
+        cascadesOpacity: false,
         clipState: undefined,
         revealClipState: undefined,
         withinClip: undefined,
@@ -547,6 +631,9 @@ class UiSync implements PixiSync {
 
     const prevScaleX = container.scale.x;
     const prevScaleY = container.scale.y;
+    const cascade = node.opacityMode === "cascade" && node.paint.opacity < 1;
+    const cascadeChanged = view.cascadesOpacity !== cascade;
+    view.cascadesOpacity = cascade;
     const prevFade = view.fade;
     const prevClip = view.clip;
     const prevBlur = view.backdropBlur?.visible ?? false;
@@ -676,7 +763,7 @@ class UiSync implements PixiSync {
         const childClip = isFlying ? undefined : insideSdfClip;
         this.visit(
           child,
-          everything || scaleChanged,
+          everything || scaleChanged || cascadeChanged,
           childCut,
           cut || insideCutChanged,
           childClip,
@@ -711,12 +798,16 @@ class UiSync implements PixiSync {
     if (view.backdropBlur) view.backdropBlur.activeClip = clip;
     if (view.box) view.box.activeClip = clip;
     if (view.icon) view.icon.activeClip = clip;
+    if (view.vectorSdf) view.vectorSdf.activeClip = clip;
     if (view.outline) view.outline.activeClip = clip;
     if (view.text) view.text.activeClip = clip;
     for (let i = 0; i < view.inlineBgSdfs.length; i++) view.inlineBgSdfs[i]!.activeClip = clip;
     for (let i = 0; i < view.inlineFgSdfs.length; i++) view.inlineFgSdfs[i]!.activeClip = clip;
     for (let i = 0; i < MESH_PARTS.length; i++) {
       view.parts[MESH_PARTS[i]!]?.setUiClip(clip);
+    }
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      view.vectorMeshes[i]!.setUiClip(clip);
     }
   }
 
@@ -751,6 +842,7 @@ class UiSync implements PixiSync {
     if (view.box) view.box.flash = flash;
     for (let i = 0; i < view.insetShadows.length; i++) view.insetShadows[i]!.flash = flash;
     if (view.icon) view.icon.flash = flash;
+    if (view.vectorSdf) view.vectorSdf.flash = flash;
     if (view.outline) view.outline.flash = flash;
     for (const part of MESH_PARTS) {
       const drawn = view.parts[part];
@@ -759,6 +851,14 @@ class UiSync implements PixiSync {
       if (part === "image") paintImage(node, view, this.materialEnv);
       if (part === "material") paintMaterial(node, view, this.materialEnv);
       if (part === "drawing") paintDrawing(node, view, this.density);
+    }
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      const drawn = view.vectorMeshes[i]!;
+      if (drawn.mesh.flash === flash) continue;
+      setFlash(drawn.mesh, flash);
+    }
+    if (view.vectorMeshes.length > 0 && node.vector) {
+      paintVector(node, view, this.density);
     }
     if (view.text) view.text.flash = flash;
     for (let i = 0; i < view.inlineBgSdfs.length; i++) view.inlineBgSdfs[i]!.flash = flash;
@@ -790,9 +890,14 @@ class UiSync implements PixiSync {
     view.box?.destroy();
     view.outline?.destroy();
     view.icon?.destroy();
+    view.vectorSdf?.destroy();
     for (const name of MESH_PARTS) {
       view.parts[name]?.destroy();
     }
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      view.vectorMeshes[i]!.destroy();
+    }
+    view.vectorMeshes.length = 0;
     if (view.text?.parentRenderLayer) view.text.parentRenderLayer.detach(view.text);
     view.text?.destroy();
     if (view.scope) {
@@ -894,6 +999,7 @@ class UiSync implements PixiSync {
     paintImage(node, view, this.materialEnv);
     paintMaterial(node, view, this.materialEnv, width, height);
     paintDrawing(node, view, this.density);
+    paintVector(node, view, this.density);
     if (node.text) {
       if (!view.text) view.text = this.text.createUiNode();
       this.textNodes.add(node);
@@ -932,6 +1038,11 @@ class UiSync implements PixiSync {
       if (mesh) order.push(mesh);
     }
     if (view.icon?.visible) order.push(view.icon);
+    if (view.vectorSdf?.visible) order.push(view.vectorSdf);
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      const mesh = view.vectorMeshes[i]!.mesh;
+      if (mesh.visible) order.push(mesh);
+    }
     for (let i = 0; i < view.inlineBgSdfs.length; i++) {
       const s = view.inlineBgSdfs[i]!;
       if (s.visible) order.push(s);
@@ -984,7 +1095,7 @@ class UiSync implements PixiSync {
       opacity > 0 &&
       opacity < 1 &&
       container.visible &&
-      countParts(node, 2, tier) > 1;
+      countParts(node, 2, tier, this.views) > 1;
     container.alpha = asOne ? 1 : opacity;
     node.canvasGroup = asOne;
     if (asOne) {
@@ -994,10 +1105,14 @@ class UiSync implements PixiSync {
       } else {
         view.fade.alpha = opacity;
       }
-    } else if (view.fade) {
-      container.removeEffect(view.fade);
-      view.fade.destroy();
-      view.fade = undefined;
+      view.fade.owner = node;
+      view.fade.reason = classifyGroupReason(node, view, tier);
+    } else {
+      if (view.fade) {
+        container.removeEffect(view.fade);
+        view.fade.destroy();
+        view.fade = undefined;
+      }
     }
   }
 
@@ -1028,6 +1143,8 @@ class UiSync implements PixiSync {
     p.shadowY = shadow?.y;
     p.shadowColor = shadow ? toRgbNumber(shadow.color) : undefined;
     p.shadowAlpha = shadow?.color[3];
+    const tier = this.app.get(Render).quality;
+    p.combineShadow = canCombineShadowedText(node, view, tier);
     p.revealEffect = node.text.revealEffect;
     p.revealDuration = node.text.revealDuration;
     p.revealStarts = node.text.revealStarts;

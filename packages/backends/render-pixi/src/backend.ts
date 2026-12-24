@@ -1493,6 +1493,13 @@ export class PixiRender extends RenderBase {
     }
   }
 
+  protected override selectTargetView(target: TargetView): View | undefined {
+    const texture = this.textures?.get(target.texture);
+    if (!(texture instanceof RenderTexture)) return undefined;
+    if (this.spatialFrame && !this.spatialFrame.timelineCurrent) return target.view;
+    return this.holdTarget(target, texture)?.view ?? target.view;
+  }
+
   override displayedTarget(handle: number): View | undefined {
     const last = this.targetSamples.get(handle);
     return last && last.resource === this.textures?.get(handle) ? last.view : undefined;

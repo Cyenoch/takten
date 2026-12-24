@@ -15,6 +15,8 @@ import {
 import type { HitMode, Paint, UiClipMode, UiNode, DebugSignalBinding } from "./node";
 import type { Style } from "./style";
 import { textLayoutOf } from "./text";
+import type { UiDiagnostics } from "./ui";
+import { inspectVectorGeometry, type InspectedVectorGeometry } from "./vector";
 
 export { clearDebugStyleOverride, setDebugStyleOverride } from "./restyle";
 
@@ -72,6 +74,8 @@ export interface InspectedNode {
   readonly disabled?: true;
   readonly debugSource?: { readonly file: string; readonly line: number; readonly column: number };
   readonly signals?: readonly InspectedSignal[];
+  readonly vector?: InspectedVectorGeometry;
+  readonly diagnostics?: UiDiagnostics;
   readonly children: readonly InspectedNode[];
 }
 
@@ -102,9 +106,20 @@ function countPartsHeadless(node: UiNode, limit: number): number {
   if (paint.background[3] > 0 || node.gradient !== undefined) parts++;
   if (hasBorder) parts++;
   if (node.image && node.image.texture !== 0) parts++;
-  if (node.text && node.text.value !== "") parts++;
+  if (node.text && node.text.value !== "") {
+    const sh = node.inherited?.shadow;
+    const hasShadow = Boolean(sh && sh.color[3] > 0);
+    const hasOverlapRisk =
+      hasShadow &&
+      (node.text.options.markup === true ||
+        (node.inherited?.text.letterSpacing ?? 0) < 0 ||
+        (node.inherited?.text.lineHeight ?? 1.25) < 1 ||
+        Math.abs(sh!.x) > node.inherited!.text.size * 0.45);
+    parts += hasOverlapRisk ? 2 : 1;
+  }
   if (node.icon !== undefined) parts++;
   if (node.drawing?.mesh !== undefined) parts++;
+  if (node.vector !== undefined) parts++;
   if (node.material !== undefined) parts++;
   if (parts >= limit) return parts;
   for (let i = 0; i < node.painted.length; i++) {
@@ -148,7 +163,15 @@ const hasBoxBorder = (node: UiNode): boolean =>
   node.paint.borderColor[3] > 0;
 
 const drawsNode = (node: UiNode): boolean =>
-  Boolean(node.text ?? node.image ?? node.icon ?? node.drawing ?? node.shadows ?? node.material) ||
+  Boolean(
+    node.text ??
+    node.image ??
+    node.icon ??
+    node.drawing ??
+    node.vector ??
+    node.shadows ??
+    node.material,
+  ) ||
   node.backdropBlur > 0 ||
   node.paint.background[3] > 0 ||
   hasBoxBorder(node);
@@ -332,8 +355,8 @@ function visitClipSubtree(
         shadowPad,
         paint.outlineColor[3] > 0 ? paint.outlineWidth + paint.outlineOffset : 0,
       );
-      // Drawing coordinates are local to the box and may extend through any edge.
-      const ink = child.drawing?.bounds;
+      // Drawing and Vector coordinates are local to the box and may extend through any edge.
+      const ink = child.drawing?.bounds ?? child.vector?.bounds;
       const rim = raster?.drawingOutset ?? 0;
       const left = ink ? Math.min(0, ink[0] - rim) : 0;
       const top = ink ? Math.min(0, ink[1] - rim) : 0;
@@ -347,9 +370,14 @@ function visitClipSubtree(
         bottom + pad,
         clipBoundsScratch,
       );
-      const hasMeshContent = Boolean(child.image || child.drawing || child.material);
+      const hasMeshVector =
+        child.vector !== undefined &&
+        (child.vector.kind === "path" || child.vector.kind === "polyline");
+      const hasMeshContent = Boolean(
+        child.image || child.drawing || hasMeshVector || child.material,
+      );
       if (!insideClipBounds(padded, width, height)) {
-        if (child.drawing || child.material) return true;
+        if (child.drawing || hasMeshVector || child.material) return true;
         if (hasMeshContent && (rotatedOrSkewed || child.image?.fit === "tile")) return true;
         if (hasMeshContent && clipResultMode === "nothing") clipResultMode = "cut";
         else if (!hasMeshContent) clipResultMode = "sdf";
@@ -572,6 +600,9 @@ export function inspect(node: UiNode): InspectedNode {
     ...(node.disabled && { disabled: true }),
     ...(node.debugSource !== undefined && { debugSource: node.debugSource }),
     ...(inspectedSignals !== undefined && { signals: inspectedSignals }),
+    ...(node.vector !== undefined &&
+      process.env.NODE_ENV !== "production" && { vector: inspectVectorGeometry(node) }),
+    ...(node.parent === null && { diagnostics: node.ui.diagnostics }),
     children,
   };
 }

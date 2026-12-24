@@ -233,7 +233,10 @@ export { createGroupOf, DrawOrder, SortGroup, SortOrigin } from "./sorting";
 export { emptyStats, type RenderStats } from "./stats";
 export {
   requireView2D,
+  resolveViewRef,
+  sameViewRef,
   viewAt,
+  viewRefOf,
   screenToWorld,
   showsLayer,
   worldOfCamera,
@@ -248,6 +251,9 @@ export {
   type SpatialRange,
 } from "./view";
 export {
+  isVisualPointRef,
+  registerSpatialPointSampler3D,
+  resolveVisualPoint3D,
   view3D,
   project3D,
   projectUnclipped3D,
@@ -255,7 +261,9 @@ export {
   screenRay3D,
   intersectPlane3D,
   type Projected3D,
+  type SpatialPointSampler3D,
   type UnclippedProjection3D,
   type ScreenRay3D,
   type View3DInit,
+  type VisualPoint,
 } from "./view3D";

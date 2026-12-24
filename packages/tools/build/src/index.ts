@@ -21,6 +21,14 @@ export const buildTools: readonly AnyToolPlugin[] = [
 
 export { exportAdminApi } from "./adminExport";
 export {
+  compileIconPath,
+  compileVectorPath,
+  type CompileVectorPathOptions,
+  type PixiPathVerification,
+  type ToolCompiledIconPath,
+  type ToolCompiledVectorPath,
+} from "./vectorPathCompile";
+export {
   AssetsServiceKey,
   assetsServicePlugin,
   looseAssets,

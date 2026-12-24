@@ -148,10 +148,71 @@ export function play(
   return run;
 }
 
+type DirectNumericPaintKey =
+  "x" | "y" | "rotate" | "scale" | "scaleX" | "scaleY" | "opacity" | "reveal";
+
+function isDirectNumericPaintKey(key: string): key is DirectNumericPaintKey {
+  return (
+    key === "x" ||
+    key === "y" ||
+    key === "rotate" ||
+    key === "scale" ||
+    key === "scaleX" ||
+    key === "scaleY" ||
+    key === "opacity" ||
+    key === "reveal"
+  );
+}
+
+const NOOP = (): void => {};
+let settledPromise: Promise<boolean> | undefined;
+const SETTLED_PLAYBACK: Playback = {
+  get finished(): Promise<boolean> {
+    return (settledPromise ??= Promise.resolve(true));
+  },
+  pause: NOOP,
+  resume: NOOP,
+  setSpeed: NOOP,
+  seek: NOOP,
+  reverse: NOOP,
+  finish: NOOP,
+  stop: NOOP,
+  cancel: NOOP,
+};
+
+function tryDirectInstantAnimate(node: UiNode, to: AnimateTo): boolean {
+  if (!node.styled || node.disposed || node.sources.debug || node.sources.placed) return false;
+  for (const key in to) {
+    if (!Object.hasOwn(to, key)) continue;
+    if (!isDirectNumericPaintKey(key)) return false;
+    const val = to[key];
+    if (typeof val !== "number") return false;
+    if (trackOf(node, key) !== undefined) return false;
+  }
+  const animated = (node.sources.animated ??= {}) as Record<string, unknown>;
+  const resolved = node.resolved as Record<string, unknown>;
+  let changed = false;
+  for (const key in to) {
+    if (!Object.hasOwn(to, key)) continue;
+    const k = key as DirectNumericPaintKey;
+    const val = to[k] as number;
+    animated[k] = val;
+    resolved[k] = val;
+    if (node.paint[k] !== val || node.targets[k] !== val) {
+      node.paint[k] = val;
+      node.targets[k] = val;
+      changed = true;
+    }
+  }
+  if (changed) markPaint(node);
+  return true;
+}
+
 export function animateNode(
   this: UiNode,
   to: AnimateTo,
   options: MotionToken | AnimateOptions = {},
 ): Playback {
+  if (options === "none" && tryDirectInstantAnimate(this, to)) return SETTLED_PLAYBACK;
   return play([this], to, options, 0);
 }

@@ -1,9 +1,57 @@
-import type { WorldRef } from "@takten/core";
+import type { WorldRef, WorldTag } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
 import { mat2d, rectContains, type Affine3D, type Mat2d, type Rect, type Vec2 } from "@takten/math";
 
 /** Identifies a published or target camera view by World tag, full entity ID, seat, and optional texture destination. */
 export type ViewRef = WorldRef & { readonly seat: number; readonly destination?: number };
+
+/** Constructs a complete `ViewRef` for `view`, resolving `"game"` vs `"presentation"` against the provided Worlds. */
+export function viewRefOf(
+  view: View,
+  worlds: { readonly game: World; readonly presentation?: World },
+  destination?: number,
+): ViewRef {
+  const world: WorldTag =
+    view.cameraWorld !== undefined && view.cameraWorld === worlds.presentation
+      ? "presentation"
+      : "game";
+  const seat = view.seat ?? 0;
+  return destination === undefined
+    ? { world, entity: view.camera, seat }
+    : { world, entity: view.camera, seat, destination };
+}
+
+/** True when two `ViewRef`s refer to the exact same World, full camera entity ID, seat, and destination. */
+export function sameViewRef(a: ViewRef, b: ViewRef): boolean {
+  return (
+    a.world === b.world &&
+    a.entity === b.entity &&
+    a.seat === b.seat &&
+    a.destination === b.destination
+  );
+}
+
+/** Resolves a `ViewRef` against prepared views (or a held target texture) for the current frame. */
+export function resolveViewRef(
+  render: {
+    readonly views: readonly View[];
+    targetViewForFrame(texture: number): View | undefined;
+  },
+  ref: ViewRef,
+  worlds: { readonly game: World; readonly presentation?: World },
+): View | undefined {
+  const targetWorld = ref.world === "presentation" ? worlds.presentation : worlds.game;
+  if (!targetWorld) return undefined;
+  const matches = (view: View): boolean =>
+    view.camera === ref.entity &&
+    (view.seat ?? 0) === ref.seat &&
+    worldOfCamera(view, worlds.game) === targetWorld;
+  if (ref.destination !== undefined) {
+    const held = render.targetViewForFrame(ref.destination);
+    return held && matches(held) ? held : undefined;
+  }
+  return render.views.find(matches);
+}
 
 /** What one camera shows this frame, already interpolated. */
 interface CameraView {

@@ -173,6 +173,13 @@ export const Footstep = defineEvent("Footstep", () => ({
 export const Detonated = defineEvent("Detonated", () => ({ id: NULL_ENTITY, x: 0, y: 0, z: 0 }));
 export const Eliminated = defineEvent("Eliminated", () => ({ victim: NULL_ENTITY, x: 0, z: 0 }));
 export const Collected = defineEvent("Collected", () => ({ item: NULL_ENTITY, x: 0, z: 0 }));
+export const Hit = defineEvent("Hit", () => ({
+  victim: NULL_ENTITY,
+  x: 0,
+  z: 0,
+  damage: 0,
+  kind: "normal" as "normal" | "broken" | "killed",
+}));
 export const Shot = defineEvent("Shot", () => ({
   owner: NULL_ENTITY,
   weapon: "rifle" as Gun,

@@ -37,6 +37,7 @@ export const UI_SDF_KIND = {
   insetShadow: 2,
   outline: 3,
   icon: 4,
+  arc: 5,
 } as const;
 
 export type UiSdfKind = (typeof UI_SDF_KIND)[keyof typeof UI_SDF_KIND];
@@ -521,6 +522,17 @@ export class UiSdfNode extends ViewContainer {
 
   constructor(label = "sdf") {
     super({ label });
+  }
+
+  setQuadBounds(x: number, y: number, width: number, height: number): boolean {
+    if (x === this.quadX && y === this.quadY && width === this.quadW && height === this.quadH)
+      return false;
+    this.quadX = x;
+    this.quadY = y;
+    this.quadW = width;
+    this.quadH = height;
+    this.onViewUpdate();
+    return true;
   }
 
   protected override updateBounds(): void {

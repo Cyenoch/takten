@@ -166,16 +166,19 @@ app.onceEvent(
 );
 ```
 
-- **`Follow`** stays on an entity or a position, between two steps as well, and costs no layout.
-- **`Offscreen`** stands at the edge of the screen while its target is out of view, and points at it.
-- **`FloatingNumbers`** is a pool: no boxes and no layout per hit. Hits on one target within 0.1 s become one number that pops again, numbers avoid each other, and a full pool gives up the least important one. `app.onceEvent` keeps a rollback from showing one twice.
+- **`Follow`** stays on a 2D or 3D (`space: "3d"`) entity, socket+offset, or world point between steps and costs no layout.
+- **`Offscreen`** stands at the inset safe edge of the screen while its 2D or 3D (`space: "3d"`) target is out of view, clears mini-game host capsules, and reports clockwise radians from `+X` and distance in metres via `onDirection`.
+- **`FloatingNumbers`** is a pool: no boxes and no layout per hit. Use `add` in 2D or `push3D` with `VisualPoint`, complete `ViewRef`, and `occurrence` in 3D. Deduplicates by timeline/view/occurrence, merges per `(view, target, look)` within `merge`, retires lowest-priority oldest entries when full, and clears cleanly on timeline rewind/restore. `app.onceEvent` keeps rollbacks from duplicating feedback.
 
 ## Building blocks
 
-`FocusScope`, `Overlay`, `DragArea` / `Draggable` / `DropTarget`, `Scroll`, `VirtualList`, `Image`, `NineSlice`, `Icon`, `Text`, `Drawing`. The controls are in `@takten/ui-kit`; libraries of controls of their own import `@takten/ui/compose` as well, which game code does not need.
+`FocusScope`, `Overlay`, `DragArea` / `Draggable` / `DropTarget`, `Scroll`, `VirtualList`, `Image`, `NineSlice`, `Icon`, `Text`, `Vector`, `Drawing`. The controls are in `@takten/ui-kit`; libraries of controls of their own import `@takten/ui/compose` as well, which game code does not need.
 
 - **`Scroll` with `snap`** stops only where one of its children begins. Children as large as the view are pages, and a flick turns one.
-- **`Drawing`** is for shapes of your own, made with the `MeshWriter` of `@takten/render`.
+- **`Vector`** renders retained analytic arcs/sectors/radial fills/dashed arcs and tessellated filled SVG paths (`nonzero` / `evenodd`) or polylines. The project builder turns `<Vector d="M0 0h12v12z" color={0xffffff} />` and literal path shapes into numeric contours and absolute commands. Curves adapt when the display scale crosses a power of two. Arc paint, width and dash changes reuse the quad. Mesh stroke and dash changes rebuild the affected geometry. The bounded scanline fill handles crossing contours under both winding rules. The math package triangulates simple polygons, and the minified libtess.js distribution alone exceeds Frostline’s remaining mini-game main package space.
+- **`iconPath(d, viewBox)`** compiles literal SVG paths uniformly into 24×24 stroke icons (max chord error 0.125 UI units). Built-in stroke icons include `direction`, `aim`, `ammunition`, `pack`, `map`, and `sound`.
+- **`Drawing`** is for arbitrary custom meshes made with `MeshWriter` from `@takten/render`.
+- **Diagnostics**: `ui.diagnostics` and root `inspect(ui.root).diagnostics` report `layouts`, `textMeasures`, `vectorRebuilds`, `vectorGeometryBytes`, `groupBytes`, and per-node `groups` allocations. `vectorGeometryBytes` counts CPU mesh arrays built since reset. A rendered frame’s `stats.uploadBytes` measures transfers across all GPU resources.
 
 `Text` takes the markup of `@takten/text` with `markup`.
 

@@ -39,6 +39,7 @@ import {
   Footstep,
   Collected,
   Eliminated,
+  Hit,
   Round,
   Soldier,
   Supply,
@@ -210,6 +211,13 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
         shooterFacing.dash = world.getField(source, Soldier, "dash");
         if (spotted(physics, eyeX, eyeZ, shooterFacing, hereX, hereZ)) {
           const kind: Match["hitKind"] = killed ? "killed" : broken ? "broken" : "normal";
+          world.events.emit(Hit, (event) => {
+            event.victim = id;
+            event.x = hereX;
+            event.z = hereZ;
+            event.damage = dealt;
+            event.kind = kind;
+          });
           if (round.hitAt === round.elapsed) {
             if (round.hitSlot === victimSlot) {
               round.hitPoints += dealt;
@@ -458,7 +466,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
     return shooting;
   }
 
-  return (_world: World, dt: number) =>
+  return (_world: World, dt: number) => {
     players.each((player, round, hero, here) => {
       if (input.justPressed("restart")) {
         const matches = world.resource(Matches);
@@ -645,6 +653,7 @@ function matchStep(app: App, start: "menu" | "match", controller?: Controller) {
         });
       }
     });
+  };
 }
 
 export function battle(start: "menu" | "match" | "client", controller?: Controller): Plugin {
@@ -654,7 +663,7 @@ export function battle(start: "menu" | "match" | "client", controller?: Controll
     build(b) {
       b.component(Round, Soldier, Tactics, Supply, Frag, AcousticFloor)
         .resource(Matches, Tracks, Targets, ShotViews)
-        .event(Shot, Eliminated, Collected, Detonated, Footstep);
+        .event(Shot, Eliminated, Collected, Detonated, Footstep, Hit);
       if (start !== "client")
         b.system("update", "frostline.battle", (app) => matchStep(app, start, controller));
     },

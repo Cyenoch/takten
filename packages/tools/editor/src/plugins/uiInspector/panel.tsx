@@ -1276,6 +1276,60 @@ export function ActiveUiInspector({
                 )}
               </section>
 
+              {selectedNode.vector && (
+                <section {...stylex.props(styles.section)}>
+                  <div {...stylex.props(styles.sectionHeader)}>
+                    <span>Vector ({selectedNode.vector.kind})</span>
+                  </div>
+                  <div {...stylex.props(styles.listItem)}>
+                    <span {...stylex.props(styles.listKey)}>geometryRevision</span>
+                    <span {...stylex.props(styles.listVal, shared.number)}>
+                      {selectedNode.vector.geometryRevision}
+                    </span>
+                  </div>
+                  <div {...stylex.props(styles.listItem)}>
+                    <span {...stylex.props(styles.listKey)}>paintRevision</span>
+                    <span {...stylex.props(styles.listVal, shared.number)}>
+                      {selectedNode.vector.paintRevision}
+                    </span>
+                  </div>
+                  <div {...stylex.props(styles.listItem)}>
+                    <span {...stylex.props(styles.listKey)}>chunks / bytes</span>
+                    <span {...stylex.props(styles.listVal, shared.number)}>
+                      {selectedNode.vector.chunkCount} / {selectedNode.vector.geometryBytes} B
+                    </span>
+                  </div>
+                </section>
+              )}
+
+              {rootSnapshot?.diagnostics && (
+                <section {...stylex.props(styles.section)}>
+                  <div {...stylex.props(styles.sectionHeader)}>
+                    <span>UI Diagnostics</span>
+                  </div>
+                  <div {...stylex.props(styles.listItem)}>
+                    <span {...stylex.props(styles.listKey)}>layouts / textMeasures</span>
+                    <span {...stylex.props(styles.listVal, shared.number)}>
+                      {rootSnapshot.diagnostics.layouts} / {rootSnapshot.diagnostics.textMeasures}
+                    </span>
+                  </div>
+                  <div {...stylex.props(styles.listItem)}>
+                    <span {...stylex.props(styles.listKey)}>vectorRebuilds / geometryBytes</span>
+                    <span {...stylex.props(styles.listVal, shared.number)}>
+                      {rootSnapshot.diagnostics.vectorRebuilds} /{" "}
+                      {rootSnapshot.diagnostics.vectorGeometryBytes} B
+                    </span>
+                  </div>
+                  <div {...stylex.props(styles.listItem)}>
+                    <span {...stylex.props(styles.listKey)}>groups / groupBytes</span>
+                    <span {...stylex.props(styles.listVal, shared.number)}>
+                      {rootSnapshot.diagnostics.groups.length} /{" "}
+                      {rootSnapshot.diagnostics.groupBytes} B
+                    </span>
+                  </div>
+                </section>
+              )}
+
               <section {...stylex.props(styles.section)}>
                 <div {...stylex.props(styles.sectionHeader)}>
                   <span>Bound Signals ({selectedNode.signals?.length ?? 0})</span>

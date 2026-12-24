@@ -23,15 +23,30 @@ interface PendingEvent<T> {
   readonly step: number;
   readonly key: Key;
   readonly nth: number;
+  shown?: Shown;
 }
 
 /** An event the player has seen or heard. */
-interface Shown {
-  readonly key: Key;
+class Shown {
+  active = true;
+  private readonly timeline: number;
   /** The step it had when it was shown. */
   readonly shownAt: number;
-  /** The step it has now, after corrections. */
-  step: number;
+
+  constructor(
+    private readonly owner: Readonly<{ timeline: number }>,
+    readonly key: Key,
+    /** The step it has now, after corrections. */
+    public step: number,
+  ) {
+    this.timeline = owner.timeline;
+    this.shownAt = step;
+  }
+
+  /** A committed event can outlive the rollback window, but never its timeline. */
+  get live(): boolean {
+    return this.active && this.timeline === this.owner.timeline;
+  }
 }
 
 /**
@@ -45,10 +60,13 @@ interface Shown {
  */
 export class OnceListener<T extends object> {
   private pending: PendingEvent<T>[] = [];
+  private readonly fresh: PendingEvent<T>[] = [];
+  timeline = 0;
   /** What happened in the current timeline, by step. */
   private shown: Shown[] = [];
   /** What does not, or not yet. */
   private readonly released = new Map<Key, Shown[]>();
+  delivery: Readonly<Pick<Shown, "live" | "step">> | undefined;
   private newestStep = -1;
   private readonly tolerance: number;
 
@@ -71,20 +89,14 @@ export class OnceListener<T extends object> {
   /** At the end of a step, also of one without events: what it emitted before no longer happened. */
   collect(world: World, step: number, silent = false): void {
     this.goBackTo(step);
-    if (step <= this.newestStep - ROLLBACK_WINDOW) {
-      this.released.clear();
-      this.shown = [];
-      this.newestStep = step;
-    } else {
-      this.newestStep = Math.max(this.newestStep, step);
-    }
+    this.newestStep = Math.max(this.newestStep, step);
     if (silent) {
       const oldest = this.newestStep - ROLLBACK_WINDOW + 1;
       this.forget(oldest);
       world.events.peek(this.def, (pooled) => {
         if (!this.rollback || step < oldest) return;
         const key = this.keyOf(pooled);
-        this.show({ key, shownAt: step, step });
+        this.show(new Shown(this, key, step));
       });
       return;
     }
@@ -111,16 +123,13 @@ export class OnceListener<T extends object> {
 
   /** Aligns shown/pending watermarks to an intentional timeline jump so scrubbing never replays past bursts. */
   onTimelineSeek(stepIndex: number): void {
-    this.pending = [];
-    this.released.clear();
-    if (this.shown.length > 0) {
-      this.shown = this.shown.filter((s) => s.step < stepIndex);
-    }
-    this.newestStep = stepIndex - 1;
+    this.resetTimeline(stepIndex);
+    while ((this.shown.at(-1)?.step ?? -1) >= stepIndex) this.shown.pop();
   }
 
   /** `stepIndex` is the number of steps completed. */
-  deliver(stepIndex: number): void {
+  reconcile(stepIndex: number): void {
+    this.fresh.length = 0;
     this.goBackTo(stepIndex);
     const oldest = this.newestStep - ROLLBACK_WINDOW + 1;
     this.forget(oldest);
@@ -128,26 +137,44 @@ export class OnceListener<T extends object> {
 
     const batch = this.pending.filter(({ step }) => step >= oldest);
     this.pending = [];
-    const claims = batch.map(({ key, step }) => this.claim(key, (s) => s.step === step));
-    const fresh = batch.filter((event, i) => {
+    for (const event of batch) {
+      event.shown = this.claim(event.key, (s) => s.step === event.step);
+    }
+    for (const event of batch) {
       const { key, step } = event;
       const isNear = (s: Shown) => Math.abs(s.shownAt - step) <= this.tolerance;
       // The oldest first: events that all moved the same way then match in order.
-      const claimed = claims[i] ?? this.claim(key, (s) => s.step < stepIndex && isNear(s));
+      const claimed = event.shown ?? this.claim(key, (s) => s.step < stepIndex && isNear(s));
       if (!claimed && this.released.get(key)?.some(isNear)) {
         // A frame in the middle of a correction: the step of that one may still have it when it runs again.
         this.pending.push(event);
-        return false;
+        continue;
       }
       if (claimed) claimed.step = step;
-      if (this.rollback) this.show(claimed ?? { key, shownAt: step, step });
-      return !claimed;
-    });
-    for (const { ev, step, nth } of fresh) this.fn(ev, step, nth);
+      if (this.rollback) {
+        event.shown = claimed ?? new Shown(this, key, step);
+        this.show(event.shown);
+      }
+      if (!claimed) this.fresh.push(event);
+    }
+  }
+
+  dispatch(): void {
+    if (this.fresh.length === 0) return;
+    try {
+      for (const { ev, step, nth, shown } of this.fresh) {
+        this.delivery = shown;
+        this.fn(ev, step, nth);
+      }
+    } finally {
+      this.delivery = undefined;
+      this.fresh.length = 0;
+    }
   }
 
   /** Keeps `shown` in order: an event that had to wait comes after those of later steps. */
   private show(shown: Shown): void {
+    shown.active = true;
     let at = this.shown.length;
     while (at > 0 && (this.shown[at - 1] as Shown).step > shown.step) at--;
     this.shown.splice(at, 0, shown);
@@ -163,10 +190,24 @@ export class OnceListener<T extends object> {
     return best;
   }
 
+  private resetTimeline(step: number): void {
+    this.timeline++;
+    this.newestStep = step - 1;
+    this.pending.length = 0;
+    this.fresh.length = 0;
+    this.released.clear();
+  }
+
   private goBackTo(step: number): void {
+    if (step <= this.newestStep - ROLLBACK_WINDOW) {
+      this.resetTimeline(step);
+      this.shown.length = 0;
+      return;
+    }
     while ((this.pending.at(-1)?.step ?? -1) >= step) this.pending.pop();
     while ((this.shown.at(-1)?.step ?? -1) >= step) {
       const shown = this.shown.pop() as Shown;
+      shown.active = false;
       const list = this.released.get(shown.key);
       if (list) list.push(shown);
       else this.released.set(shown.key, [shown]);

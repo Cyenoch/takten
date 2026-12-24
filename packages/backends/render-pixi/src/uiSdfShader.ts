@@ -449,7 +449,7 @@ void main() {
     float dIn = sdRoundedBox(vCoords.xy - boxHalf, inHalf, inRadii);
     float cov = clamp(0.5 - dOut / localPerPx, 0.0, 1.0) * clamp(0.5 + dIn / localPerPx, 0.0, 1.0);
     col = vBorderColor * cov;
-  } else {
+  } else if (kind < 4.5) {
     float iconSize = max(vExtra.z, 1e-6);
     vec2 p24 = (vCoords.xy - vExtra.xy) * (24.0 / iconSize);
     int segOffset = int(vMode.y + 0.5);
@@ -464,6 +464,39 @@ void main() {
     float distLocal = (minDist - strokeHalf) * (iconSize / 24.0);
     float cov = clamp(0.5 - distLocal / localPerPx, 0.0, 1.0);
     col = vBorderColor * cov;
+  } else {
+    float rIn = vRadii.x;
+    float rOut = vRadii.y;
+    float sweep = vRadii.w;
+    float absSweep = abs(sweep);
+    if (absSweep > 1e-6 && rOut > 0.0) {
+      vec2 p = vCoords.xy - boxSize;
+      float r = length(p);
+      float dR = rIn <= 0.0 ? (r - rOut) : max(rIn - r, r - rOut);
+      float a0 = sweep >= 0.0 ? vRadii.z : (vRadii.z + sweep);
+      float dS = dR;
+      if (absSweep < 6.2831753) {
+        float hs = min(absSweep, 6.2831853) * 0.5;
+        float m = a0 + hs;
+        float ca = cos(m), sa = sin(m);
+        vec2 q = vec2(ca * p.x + sa * p.y, abs(-sa * p.x + ca * p.y));
+        vec2 sc = vec2(cos(hs), sin(hs));
+        float dC = length(q - sc * clamp(dot(q, sc), rIn, rOut));
+        dS = (q.y * sc.x - q.x * sc.y) > 0.0 ? dC : max(dR, -dC);
+      }
+      if (vBorder.x > 0.0 && vBorder.y > 0.0) {
+        float dr = max(0.5 * (rIn + rOut), 1e-4);
+        float c0 = cos(a0), s0 = sin(a0);
+        float ang = atan(-s0 * p.x + c0 * p.y, c0 * p.x + s0 * p.y);
+        if (ang < 0.0) ang += 6.2831853;
+        float per = vBorder.x + vBorder.y;
+        float dl = fract((ang * dr + vBorder.z) / per) * per - 0.5 * vBorder.x;
+        if (dl > 0.5 * per) dl -= per;
+        if (dl < -0.5 * per) dl += per;
+        dS = max(dS, (abs(dl) - 0.5 * vBorder.x) * (max(r, 1e-4) / dr));
+      }
+      col = vFillColor * clamp(0.5 - dS / localPerPx, 0.0, 1.0);
+    }
   }
 
   col.rgb = mix(col.rgb, vFlash.rgb * col.a, vFlash.a);

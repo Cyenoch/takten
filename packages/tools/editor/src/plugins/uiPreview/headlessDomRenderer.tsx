@@ -229,6 +229,59 @@ export function renderInspectedNode(
             })}
           </svg>
         )}
+        {liveNode?.vector && (
+          <svg
+            width={Math.max(1, node.rect.width)}
+            height={Math.max(1, node.rect.height)}
+            viewBox={`0 0 ${Math.max(1, node.rect.width)} ${Math.max(1, node.rect.height)}`}
+            style={{ position: "absolute", inset: 0, overflow: "visible", pointerEvents: "none" }}
+          >
+            {(() => {
+              const v = liveNode.vector;
+              const fill = `rgba(${(v.rgb >>> 16) & 255}, ${(v.rgb >>> 8) & 255}, ${v.rgb & 255}, ${v.alpha})`;
+              if (v.kind === "arc" || v.kind === "sector") {
+                const absSweep = Math.abs(v.sweep);
+                if (absSweep <= 1e-6) return null;
+                const rIn =
+                  v.strokeWidth > 0
+                    ? Math.max(0, (v.inner + v.outer) * 0.5 - v.strokeWidth * 0.5)
+                    : v.inner;
+                const rOut =
+                  v.strokeWidth > 0 ? (v.inner + v.outer) * 0.5 + v.strokeWidth * 0.5 : v.outer;
+                const a0 = v.sweep >= 0 ? v.start : v.start + v.sweep;
+                const radius = (rIn + rOut) / 2;
+                const sweep = Math.min(absSweep, Math.PI * 2);
+                const point = (angle: number) =>
+                  [v.cx + radius * Math.cos(angle), v.cy + radius * Math.sin(angle)].join(" ");
+                const arc = " A " + radius + " " + radius + " 0 0 1 ";
+                const path =
+                  "M " + point(a0) + arc + point(a0 + sweep / 2) + arc + point(a0 + sweep);
+                return (
+                  <path
+                    d={path}
+                    fill="none"
+                    stroke={fill}
+                    strokeWidth={rOut - rIn}
+                    strokeDasharray={v.dash?.join(" ")}
+                    strokeDashoffset={v.dashOffset}
+                  />
+                );
+              }
+              return v.chunks.map((chunk, chunkIdx) => {
+                const parts: string[] = [];
+                for (let i = 0; i + 2 < chunk.indices.length; i += 3) {
+                  const i0 = chunk.indices[i]! * 2;
+                  const i1 = chunk.indices[i + 1]! * 2;
+                  const i2 = chunk.indices[i + 2]! * 2;
+                  parts.push(
+                    `M ${chunk.positions[i0]} ${chunk.positions[i0 + 1]} L ${chunk.positions[i1]} ${chunk.positions[i1 + 1]} L ${chunk.positions[i2]} ${chunk.positions[i2 + 1]} Z`,
+                  );
+                }
+                return <path key={chunkIdx} d={parts.join(" ")} fill={fill} />;
+              });
+            })()}
+          </svg>
+        )}
         {node.text !== undefined && node.text.length > 0 && (
           <span
             {...stylex.props(styles.nodeText)}

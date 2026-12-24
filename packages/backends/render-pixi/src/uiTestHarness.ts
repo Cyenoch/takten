@@ -13,13 +13,13 @@ import {
   Mesh,
   RenderLayer,
   Texture,
+  TextureSource,
   type Geometry,
   type Renderer,
 } from "pixi.js";
 
 import { PixiRender, type PixiPlatform } from "./backend";
-import { activeDiagnostic } from "./diagnostics";
-import { CanvasGroup } from "./groupFade";
+import { CanvasGroup, CanvasGroupPipe } from "./groupFade";
 import { ensureNonPremultipliedTexture } from "./msdf";
 import type { PixiTextOptions } from "./text";
 import { UiBackdropBlurNode, UiBackdropBlurPipe } from "./uiBackdropBlur";
@@ -99,6 +99,7 @@ export interface RecordedDraw {
   readonly pipe: "uiSdf" | "uiText" | "uiBackdropBlur" | "canvasGroup" | "stencil" | "mesh";
   readonly instanceCount: number;
   readonly firstInstance: number;
+  readonly instances?: Float32Array;
 }
 
 export interface UiTestRendererOptions {
@@ -179,6 +180,12 @@ export function createRecordingRenderer(
   const trackMasksAndGroups = opts.trackMasksAndGroups ?? false;
   const draws: RecordedDraw[] = [];
   let lastBoundBufferOffset = 0;
+  let bound: Geometry | undefined;
+  function instances(geometry: Geometry | undefined, first: number, count: number) {
+    const { stride, buffer } = instancesBeginAt(geometry);
+    const data = (buffer as { data?: Float32Array } | undefined)?.data;
+    return data?.slice((first * stride) / 4, ((first + count) * stride) / 4);
+  }
 
   const renderer = {
     uid: opts.uid ?? (backend === "webgpu" ? 2 : 1),
@@ -210,6 +217,7 @@ export function createRecordingRenderer(
     geometry: {
       // A draw that starts at another quad binds a geometry whose attributes begin there.
       bind(geometry?: Geometry) {
+        bound = geometry;
         const { offset, stride } = instancesBeginAt(geometry);
         lastBoundBufferOffset = stride > 0 ? Math.round(offset / stride) : 0;
       },
@@ -218,16 +226,18 @@ export function createRecordingRenderer(
           pipe: currentPipe,
           instanceCount,
           firstInstance: lastBoundBufferOffset,
+          instances: instances(bound, lastBoundBufferOffset, instanceCount),
         });
       },
     },
     state: { set() {} },
     encoder: {
-      draw(d: { instanceCount?: number; firstInstance?: number }) {
+      draw(d: { geometry: Geometry; instanceCount?: number; firstInstance?: number }) {
         draws.push({
           pipe: currentPipe,
           instanceCount: d.instanceCount ?? 1,
           firstInstance: d.firstInstance ?? 0,
+          instances: instances(d.geometry, d.firstInstance ?? 0, d.instanceCount ?? 1),
         });
       },
     },
@@ -245,12 +255,7 @@ export function createRecordingRenderer(
       viewport: { x: 0, y: 0, width, height },
       renderTarget: {
         isRoot: false,
-        colorTexture: {
-          _resolution: 1,
-          format: "rgba8unorm",
-          pixelWidth: width,
-          pixelHeight: height,
-        },
+        colorTexture: new TextureSource({ width, height }),
       },
       getBindState(out: Record<string, unknown>) {
         out.target = renderer.view.texture;
@@ -310,9 +315,10 @@ export function createRecordingRenderer(
   renderPipes.uiSdf = sdfPipe;
   renderPipes.uiText = textPipe;
   renderPipes.uiBackdropBlur = blurPipe;
+  const groups = trackMasksAndGroups ? new CanvasGroupPipe(renderer) : undefined;
   if (trackMasksAndGroups) {
     renderPipes.stencilMask = { execute() {} };
-    renderPipes.canvasGroup = { setPool() {}, abort() {}, execute() {} };
+    renderPipes.canvasGroup = groups;
   }
 
   const instructionSet = new InstructionSet();
@@ -332,6 +338,7 @@ export function createRecordingRenderer(
           if (eff instanceof CanvasGroup) activeCg = eff;
         }
       }
+      if (activeCg) groups!.push(activeCg, c, instructionSet);
       if (c.mask) {
         instructionSet.add({ renderPipeId: "stencilMask", action: "pushMaskBegin" } as never);
       }
@@ -351,7 +358,7 @@ export function createRecordingRenderer(
     }
     if (trackMasksAndGroups) {
       if (activeCg) {
-        instructionSet.add({ renderPipeId: "canvasGroup", effect: activeCg } as never);
+        groups!.pop(activeCg, c, instructionSet);
       }
       if (c.mask) {
         instructionSet.add({ renderPipeId: "stencilMask", action: "popMaskEnd" } as never);
@@ -385,7 +392,8 @@ export function createRecordingRenderer(
       } else if (trackMasksAndGroups && instr.renderPipeId === "stencilMask") {
         (renderPipes.stencilMask as { execute(arg: unknown): void }).execute(instr);
       } else if (trackMasksAndGroups && instr.renderPipeId === "canvasGroup" && instr.effect) {
-        activeDiagnostic(renderer)?.onCanvasGroupComposite(instr.effect.alpha, 64, 64);
+        currentPipe = "canvasGroup";
+        groups!.execute(instr as never);
       }
     }
     sdfPipe.renderEnd();

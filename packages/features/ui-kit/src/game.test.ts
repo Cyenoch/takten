@@ -13,6 +13,7 @@ import {
   Draggable,
   DropTarget,
   FocusScope,
+  inspectVectorGeometry,
   Row,
   Show,
   signal,
@@ -324,31 +325,42 @@ test("a tap in the middle of a line shows all of it, the next one goes on", () =
   expect([shown(), next]).toEqual([-1, 1]);
 });
 
-test("a cooldown covers as much of its box as is left of it", () => {
+test("a cooldown covers as much of its box as is left of it with zero steady vector rebuilds", () => {
   const left = signal(1);
   let node!: UiNode;
   const t = setup(() => Box({ width: 60, height: 40 }, (node = Cooldown({ left, radius: 8 }))));
-  const area = () => {
-    const { positions: p, indices } = node.drawing?.mesh ?? { positions: [], indices: [] };
-    const at = (i: number) =>
-      [p[2 * (indices[i] ?? 0)] ?? 0, p[2 * (indices[i] ?? 0) + 1] ?? 0] as const;
-    let sum = 0;
-    for (let i = 0; i < indices.length; i += 3) {
-      const [[ax, ay], [bx, by], [cx, cy]] = [at(i), at(i + 1), at(i + 2)];
-      sum += ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) / 2;
+  t.frames(2);
+  const vectorChild = node.children[0]!;
+  expect(vectorChild.vector?.kind).toBe("sector");
+  const covered = () => {
+    const geom = inspectVectorGeometry(vectorChild)!;
+    // Sample a fine grid inside the 60x40 box to verify rounded-clip sector coverage fraction.
+    let hits = 0;
+    const cols = 60;
+    const rows = 40;
+    for (let r = 0; r < rows; r++) {
+      const y = r + 0.5;
+      for (let c = 0; c < cols; c++) {
+        const x = c + 0.5;
+        if (geom.containsPoint(x, y)) hits++;
+      }
     }
-    return sum;
+    return hits;
   };
-  const all = area();
+  const all = covered();
   expect(all).toBeGreaterThan(60 * 40 - 8 * 8);
+  t.ui.resetDiagnostics();
   for (const share of [0.75, 0.5, 0.25]) {
     left.set(share);
     t.frames();
-    expect(area()).toBeCloseTo(all * share, 1);
+    expect(covered()).toBeCloseTo(all * share, -1);
   }
+  expect(t.ui.diagnostics.vectorRebuilds).toBe(0);
+  expect(t.ui.diagnostics.vectorGeometryBytes).toBe(0);
   left.set(0);
   t.frames();
-  expect(node.drawing?.mesh).toBeUndefined();
+  expect(covered()).toBe(0);
+  expect(vectorChild.vector?.sweep).toBe(0);
 });
 
 describe("the first confirm after a click", () => {
@@ -401,4 +413,16 @@ describe("the first confirm after a click", () => {
     confirm.gamepad(t);
     expect(bought).toBe(before + 1);
   });
+});
+
+test("Cooldown resolves transparent and theme percentages", () => {
+  let clear!: UiNode;
+  let accent!: UiNode;
+  const t = setup(() => [
+    (clear = Cooldown({ left: 0.5, color: "transparent" })),
+    (accent = Cooldown({ left: 0.5, color: "accent/50" })),
+  ]);
+  t.frames(2);
+  expect(clear.children[0]!.paint.opacity).toBe(0);
+  expect(accent.children[0]!.paint.opacity).toBeCloseTo(0.5);
 });

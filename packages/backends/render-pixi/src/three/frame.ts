@@ -271,6 +271,10 @@ export class SpatialFrame {
     this.completedStep = this.app.stepIndex;
   }
 
+  get timelineCurrent() {
+    return this.timeline();
+  }
+
   get canCapture() {
     return (
       this.completedStep === this.app.stepIndex &&

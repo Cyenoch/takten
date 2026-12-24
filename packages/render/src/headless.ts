@@ -26,7 +26,7 @@ import {
 import { DEFAULT_LAYERS, type Layers } from "./layers";
 import { loadShader } from "./shader";
 import { emptyStats } from "./stats";
-import { isTargetPath } from "./target";
+import { isTargetPath, type TargetView } from "./target";
 
 export interface HeadlessRenderOptions {
   readonly layers?: Layers;
@@ -144,6 +144,11 @@ class HeadlessRender extends RenderBase {
     this.shaders?.release();
   }
 
+  timeline: () => boolean = () => true;
+  protected override selectTargetView(target: TargetView) {
+    return this.timeline() ? super.selectTargetView(target) : target.view;
+  }
+
   syncFrame(dtSeconds: number, resetTargets: boolean): void {
     this.beginRenderFrameMetrics();
     if (resetTargets) this.targetSamples.clear();
@@ -225,10 +230,10 @@ export function headlessRender(options: HeadlessRenderOptions = {}): Plugin<neve
         (app) => {
           const render = app.get(Render) as HeadlessRender;
           const { debug } = render;
-          let timeline = trackRenderTimeline(app);
+          render.timeline = trackRenderTimeline(app);
           return (frame) => {
-            const resetTargets = !timeline();
-            if (resetTargets) timeline = trackRenderTimeline(app);
+            const resetTargets = !render.timeline();
+            if (resetTargets) render.timeline = trackRenderTimeline(app);
             render.syncFrame(frame.realDt, resetTargets);
             debug.age(frame.realDt);
             debug.clear();

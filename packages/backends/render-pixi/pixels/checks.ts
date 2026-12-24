@@ -744,7 +744,11 @@ async function textNumbers() {
 }
 
 /** A 400 x 300 scene with text in the world and an interface. */
-export function withInterface(dpr = 1, text: Partial<Parameters<typeof textPlugin>[0]> = {}) {
+export function withInterface(
+  dpr = 1,
+  text: Partial<Parameters<typeof textPlugin>[0]> = {},
+  transparent = false,
+) {
   const viewport = {
     width: 400,
     height: 300,
@@ -760,6 +764,7 @@ export function withInterface(dpr = 1, text: Partial<Parameters<typeof textPlugi
   } as unknown as Parameters<typeof uiPlugin>[0]["platform"];
   return makeApp(400, 300, {
     dpr,
+    transparent,
     plugins: [
       textPlugin({ platform: textPlatform, ...text }),
       pixiText(),

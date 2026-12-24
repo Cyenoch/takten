@@ -30,11 +30,56 @@ function layoutText(api: TextApi, node: UiNode, width: number, wrap?: "none"): T
       `[ui] cannot lay out ${node.name} ${node.id} ("${value}") before its first restyle`,
     );
   }
+  node.ui.recordTextMeasure();
   return api.layout(value, inherited.text, width, {
     align: inherited.textAlign,
     ...options,
     ...(wrap && { wrap, overflow: "visible" }),
   });
+}
+
+function firstBaselineOf(layout: TextLayout, node: UiNode): number {
+  const line0 = layout.lines[0];
+  if (line0 && line0.firstGlyph < line0.endGlyph) {
+    return layout.glyphs[line0.firstGlyph]!.y;
+  }
+  const { size, lineHeight } = node.inherited!.text;
+  return ((lineHeight ?? 1.3) + 0.6) * 0.5 * size;
+}
+
+function sameUniformGlyphFace(a: TextLayout, b: TextLayout): boolean {
+  const ag = a.glyphs;
+  const bg = b.glyphs;
+  if (ag.length === 0 || bg.length === 0) return ag.length === bg.length;
+  const face = ag[0]!.face;
+  for (let i = 1; i < ag.length; i++) {
+    if (ag[i]!.face !== face) return false;
+  }
+  for (let i = 0; i < bg.length; i++) {
+    if (bg[i]!.face !== face) return false;
+  }
+  return true;
+}
+
+function canReuseTextLayout(
+  node: UiNode,
+  prev: TextLayout,
+  next: TextLayout,
+  contentWidth: number,
+): boolean {
+  if (typeof node.layout.width !== "number") return false;
+  if (node.text!.options.markup) return false;
+  if (prev.lines.length !== next.lines.length || next.lines.length > 1) return false;
+  if (prev.height !== next.height) return false;
+  if (prev.truncated !== next.truncated) return false;
+  if (prev.width > contentWidth || next.width > contentWidth) return false;
+  if (firstBaselineOf(prev, node) !== firstBaselineOf(next, node)) return false;
+  const pLine = prev.lines[0];
+  const nLine = next.lines[0];
+  if (Boolean(pLine) !== Boolean(nLine)) return false;
+  if (pLine && nLine && (pLine.y !== nLine.y || pLine.height !== nLine.height)) return false;
+  if (!sameUniformGlyphFace(prev, next)) return false;
+  return true;
 }
 
 function measureWith(node: UiNode): NonNullable<UiNode["measure"]> {
@@ -48,7 +93,16 @@ function measureWith(node: UiNode): NonNullable<UiNode["measure"]> {
       if (overflow !== undefined && overflow !== "visible") return 0;
       return wrap === "none" ? natural().width : natural().minWidth;
     },
-    height: (width) => layoutText(api, node, width).height,
+    height(width) {
+      const layout = layoutText(api, node, width);
+      if (Number.isFinite(width)) {
+        const text = node.text as TextContent;
+        text.layout = layout;
+        text.width = width;
+        text.version = api.version;
+      }
+      return layout.height;
+    },
     baseline(width) {
       const layout = layoutText(api, node, width);
       const line0 = layout.lines[0];
@@ -64,7 +118,39 @@ function measureWith(node: UiNode): NonNullable<UiNode["measure"]> {
 export function setText(node: UiNode, value: string): void {
   const text = node.text as TextContent;
   if (text.value === value) return;
+  const prevLayout = text.layout;
+  const prevWidth = text.width;
+  const prevVersion = text.version;
   text.value = value;
+
+  if (
+    node.styled &&
+    node.inherited !== undefined &&
+    node.cache !== undefined &&
+    typeof node.layout.width === "number" &&
+    !text.options.markup &&
+    !value.includes("\n") &&
+    prevLayout !== undefined &&
+    prevVersion === node.ui.text.version
+  ) {
+    const contentWidth = Math.max(0, node.box.width - frameX(node.layout));
+    if (prevWidth === contentWidth) {
+      const nextLayout = layoutText(node.ui.text, node, contentWidth);
+      if (canReuseTextLayout(node, prevLayout, nextLayout, contentWidth)) {
+        text.layout = nextLayout;
+        text.width = contentWidth;
+        text.version = node.ui.text.version;
+        markPaint(node);
+        return;
+      }
+      // Metrics, fallback face, baseline, wrapping, or ellipsis changed: invalidate layout and keep fresh layout cached only after relayout.
+      text.layout = undefined;
+      markLayout(node);
+      markPaint(node);
+      return;
+    }
+  }
+
   text.layout = undefined;
   markLayout(node);
   markPaint(node);

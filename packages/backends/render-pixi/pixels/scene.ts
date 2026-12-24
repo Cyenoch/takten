@@ -48,6 +48,7 @@ export interface SceneOptions {
   readonly layers?: Layers;
   readonly dpr?: number;
   readonly antialias?: boolean;
+  readonly transparent?: boolean;
   readonly textureFilter?: "linear" | "nearest";
   /** Load images the way a published build does: from atlas pages. */
   readonly published?: PublishedAssets;
@@ -214,7 +215,15 @@ export async function makeApp(width: number, height: number, options: SceneOptio
     .use(cameraPlugin);
   if (options.graphics3D) builder.use(graphics3D());
   builder
-    .use(pixiRender({ layers, antialias, textureFilter, ...gpuOptions }))
+    .use(
+      pixiRender({
+        layers,
+        antialias,
+        textureFilter,
+        transparent: options.transparent,
+        ...gpuOptions,
+      }),
+    )
     .component(Collider2D);
   for (const plugin of plugins) builder.use(plugin);
   const scope = Scope.makeUnsafe();

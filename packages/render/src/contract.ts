@@ -157,6 +157,8 @@ export interface RenderApi {
   readonly displayedViews: readonly View[];
   /** Last completed pass for the currently bound texture generation. */
   displayedTarget(texture: number): View | undefined;
+  /** View selected for this frame, including a retained texture pose between refreshes. */
+  targetViewForFrame(texture: number): View | undefined;
   /** Commit presentation state once, only if this candidate actually reaches its destination. */
   onPresented(view: View, commit: () => void): void;
   readonly debug: DebugDraw;
@@ -518,6 +520,15 @@ export abstract class RenderBase implements RenderApi {
   protected clearSamples() {
     this.canvasSample = [];
     this.targetSamples.clear();
+  }
+
+  targetViewForFrame(texture: number): View | undefined {
+    const target = this.targetViews.find((entry) => entry.texture === texture);
+    return target && this.selectTargetView(target);
+  }
+
+  protected selectTargetView(target: TargetView): View | undefined {
+    return this.holdTarget(target)?.view ?? target.view;
   }
 
   protected holdTarget(target: TargetView, resource?: unknown) {

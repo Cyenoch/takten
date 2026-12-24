@@ -3,6 +3,7 @@ import type { JoystickDef, LiveInput } from "@takten/input";
 import {
   onCleanup,
   signal,
+  untrack,
   type ReadSignal,
   Box,
   type BoxProps,
@@ -11,6 +12,7 @@ import {
   type UiChild,
   type UiNode,
 } from "@takten/ui";
+import { onPlace, setPlaced } from "@takten/ui/compose";
 
 /** An on-screen stick as it is now, in UI units. */
 export interface StickState {
@@ -81,7 +83,22 @@ export function StickFace(
   state: ReadSignal<StickState>,
   looks: { readonly baseStyle?: BoxProps; readonly knobStyle?: BoxProps } = {},
 ): UiNode {
+  const ui = useUi();
   const inset = () => state().radius * (1 - KNOB);
+  const knob = Box({
+    position: "absolute",
+    inset,
+    radius: "full",
+    background: "#ffffffcc",
+    shadow: "sm",
+    ...looks.knobStyle,
+  });
+  onCleanup(
+    onPlace(ui, () => {
+      const { x, y } = untrack(() => state().push);
+      setPlaced(knob, { x, y });
+    }),
+  );
   return Box({ grow: 1 }, [
     Box({
       position: "absolute",
@@ -92,16 +109,7 @@ export function StickFace(
       borderColor: "#ffffff80",
       ...looks.baseStyle,
     }),
-    Box({
-      position: "absolute",
-      inset,
-      x: () => state().push.x,
-      y: () => state().push.y,
-      radius: "full",
-      background: "#ffffffcc",
-      shadow: "sm",
-      ...looks.knobStyle,
-    }),
+    knob,
   ]);
 }
 
@@ -120,19 +128,18 @@ export interface JoystickProps {
  * `TouchControls` draws all controls.
  */
 export function Joystick(props: JoystickProps): UiChild {
+  const ui = useUi();
   const state = trackStick(props.input, props.stick, props.player, false);
   return Show(
     () => state().visible,
-    () =>
-      Box(
+    () => {
+      const root = Box(
         {
           position: "absolute",
           left: 0,
           top: 0,
           width: () => 2 * state().radius,
           height: () => 2 * state().radius,
-          x: () => state().base.x - state().radius,
-          y: () => state().base.y - state().radius,
           hit: "ignoreAll",
           opacity: () => state().opacity,
           transition: "none",
@@ -140,6 +147,14 @@ export function Joystick(props: JoystickProps): UiChild {
           exit: { opacity: 0, transition: "fast" },
         },
         StickFace(state, props),
-      ),
+      );
+      onCleanup(
+        onPlace(ui, () => {
+          const s = untrack(() => state());
+          setPlaced(root, { x: s.base.x - s.radius, y: s.base.y - s.radius });
+        }),
+      );
+      return root;
+    },
   );
 }

@@ -704,6 +704,19 @@ export interface UiFrameDiagnostic {
   readonly placements: number;
   readonly syncMs: number;
   readonly groups?: readonly string[];
+  readonly layouts?: number;
+  readonly textMeasures?: number;
+  readonly vectorRebuilds?: number;
+  readonly vectorGeometryBytes?: number;
+  readonly groupBytes?: number;
+  readonly groupAllocations?: readonly {
+    readonly nodeId: number;
+    readonly width: number;
+    readonly height: number;
+    readonly format: string;
+    readonly reason: string;
+    readonly bytes: number;
+  }[];
 }
 
 export interface ParticleOutputDiagnostic {

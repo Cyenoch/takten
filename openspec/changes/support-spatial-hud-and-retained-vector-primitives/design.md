@@ -69,9 +69,16 @@ export interface UiDiagnosticsDelta {
   layouts: number;
   textMeasures: number;
   vectorRebuilds: number;
-  vectorUploadBytes: number;
+  vectorGeometryBytes: number; // CPU mesh arrays. RenderStats.uploadBytes covers device transfers.
   groupBytes: number;
-  groups: readonly { nodeId: number; reason: string; bytes: number }[];
+  groups: readonly {
+    nodeId: number;
+    reason: string;
+    width: number;
+    height: number;
+    format: string;
+    bytes: number;
+  }[];
 }
 export declare function iconPath(d: string, viewBox: Rect): IconShape;
 ```

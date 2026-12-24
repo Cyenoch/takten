@@ -1,4 +1,14 @@
-import { Box, Image, UiApi, type BoxProps, type UiNode } from "@takten/ui";
+import {
+  Box,
+  Image,
+  Text,
+  Vector,
+  signal,
+  inspectVectorGeometry,
+  UiApi,
+  type BoxProps,
+  type UiNode,
+} from "@takten/ui";
 import { Effect } from "effect";
 
 import { withInterface } from "./checks";
@@ -162,4 +172,128 @@ const wash = () =>
     ],
   );
 
-export const UI_SUITES = { "ui-clip": clipping, "ui-opacity": opacity, "ui-wash": wash };
+async function retainedHud() {
+  for (const dpr of [1, 2]) {
+    const scene = await withInterface(dpr, {}, true);
+    const ui = scene.app.get(UiApi);
+    const ring = (left: number, sweep: number, color: number) =>
+      Vector({
+        position: "absolute",
+        left,
+        top: 10,
+        width: 60,
+        height: 60,
+        color,
+        shape: { kind: "arc", cx: 30, cy: 30, inner: 15, outer: 25, start: 0, sweep },
+      });
+    const label = () =>
+      Text("H", {
+        position: "absolute",
+        left: 6,
+        top: 4,
+        fontSize: 32,
+        color: "#ff3030",
+        textShadow: { x: 2, y: 2, color: "#ffffffcc" },
+      });
+    const pair = (y: number, bg: number | "transparent") =>
+      at(0, y, 180, 50, { background: bg }, [
+        at(0, 0, 60, 50, { opacity: 0.5 }, [label()]),
+        at(80, 0, 60, 50, { opacity: 0.5 }, [label(), at(50, 0, 2, 2, { background: 1 })]),
+      ]);
+    const phase = signal(0);
+    let clipped!: UiNode;
+    ui.mount(() => [
+      ring(0, 0, 0xff0000),
+      ring(70, 2 * Math.PI, 0xff0000),
+      ring(140, Math.PI / 2, 0x00ff00),
+      // The last ring is in a later instance chunk and must cover all earlier rings.
+      ...Array.from({ length: 1025 }, (_, i) =>
+        ring(320, 2 * Math.PI, i === 1024 ? 0x00ff00 : 0xff0000),
+      ),
+      pair(100, 0),
+      pair(160, 0xffffff),
+      pair(220, "transparent"),
+      Vector({
+        position: "absolute",
+        left: 220,
+        top: 10,
+        color: 0xff0000,
+        dash: [12, 12],
+        dashOffset: phase,
+        shape: { kind: "arc", cx: 30, cy: 30, inner: 15, outer: 25, start: 0, sweep: 2 * Math.PI },
+      }),
+      at(220, 90, 100, 100, { overflow: "hidden", radius: 50 }, [
+        at(0, 0, 100, 100, { overflow: "hidden", radius: 20 }, [
+          (clipped = Vector({ color: 0xff0000, d: "M0 0H100V100H0Z" })),
+        ]),
+      ]),
+    ]);
+    await Effect.runPromise(scene.assets.whenLoaded());
+    scene.frame();
+    scene.frame();
+    const groups = ui.diagnostics.groups;
+    const shot = await scene.pixels();
+    const points: Point[] = [
+      ["empty", 50, 40, BLACK],
+      ["hole", 100, 40, BLACK],
+      ["full", 120, 40, RED],
+      ["after split", 370, 40, GREEN],
+      ["clockwise", 184, 54, GREEN],
+      ["outside sweep", 184, 26, BLACK],
+      ["corner", 223, 93, BLACK],
+      ["inside clip", 270, 140, RED],
+    ];
+    const geometry = inspectVectorGeometry(clipped)!;
+    check(
+      "inspected rounded clip at " + dpr + "x",
+      geometry.containsPoint(270, 140) &&
+        !geometry.containsPoint(223, 93) &&
+        geometry.triangles.length > 0,
+      geometry.clippedBounds,
+    );
+    const failures = points.filter(
+      ([, x, y, expected]) => !close([[...expected]], [shot.at(x, y)]),
+    );
+    check(
+      "retained vector coverage at " + dpr + "x",
+      failures.length === 0,
+      failures.map(([name, x, y]) => [name, shot.at(x, y)]),
+    );
+    const pixels = shot.all();
+    let error = 0,
+      ink = 0;
+    for (const y0 of [100, 160, 220])
+      for (let y = y0; y < y0 + 50; y++)
+        for (let x = 0; x < 45; x++) {
+          const i = (400 * y + x) * 4;
+          if (pixels[i]! > pixels[i + 1]! + 30) ink++;
+          const other = i + 80 * 4;
+          for (let c = 0; c < 4; c++) {
+            const channel = (base: number) =>
+              pixels[base + c]! * (c === 3 ? 1 : pixels[base + 3]! / 255);
+            error = Math.max(error, Math.abs(channel(i) - channel(other)));
+          }
+        }
+    check(
+      "ancestor fade matches isolated RT at " + dpr + "x",
+      ink > 20 && error <= 2 && groups.length === 3 && pixels[4 * (225 * 400 + 1) + 3] === 0,
+      { ink, error, groups },
+    );
+    shots["ui-hud-" + dpr + "x"] = shot.png;
+    const dashBefore = shot.at(269, 46);
+    phase.set(12);
+    scene.frame();
+    const shifted = await scene.pixels();
+    check("dash phase at " + dpr + "x", dashBefore[0]! > 240 && shifted.at(269, 46)[0]! < 10, [
+      dashBefore,
+      shifted.at(269, 46),
+    ]);
+    scene.dispose();
+  }
+}
+export const UI_SUITES = {
+  "ui-hud": retainedHud,
+  "ui-clip": clipping,
+  "ui-opacity": opacity,
+  "ui-wash": wash,
+};

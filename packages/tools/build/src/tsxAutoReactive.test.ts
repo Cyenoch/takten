@@ -362,6 +362,74 @@ export function* GenHud(hp: () => number) {
 });
 
 describe("End-to-end TSX auto-reactive build, typecheck, and runtime execution", () => {
+  test("the project bundle uses numeric paths, fitted icons and planar entity getters", async () => {
+    const ctx = await makeProject("literal-hud", {
+      "src/icons.ts": `import { iconPath as fit } from "@takten/ui";
+export const shape = fit("M2 3h36v8", { x: 0, y: 0, width: 48, height: 24 });`,
+      "src/hud.tsx": `import { Vector, Follow, Offscreen, inspectVectorGeometry, uiPlugin, UiApi } from "@takten/ui";
+import { createApp, buildApp } from "@takten/core";
+import { assetsPlugin } from "@takten/assets";
+import { textPlugin } from "@takten/text";
+import { headlessRender, Render } from "@takten/render";
+import { addTransform, transformPlugin } from "@takten/transform";
+import { Effect } from "effect";
+import { shape } from "./icons";
+
+export function run(platform) {
+  return Effect.runSync(Effect.scoped(Effect.gen(function* () {
+    const app = yield* buildApp(createApp()
+      .use(transformPlugin)
+      .use(assetsPlugin)
+      .use(headlessRender())
+      .use(textPlugin())
+      .use(uiPlugin({ platform })));
+    const ui = app.get(UiApi);
+    const props = { enemy: app.world.spawn() };
+    addTransform(app.world, props.enemy, { x: 1200, y: 20 });
+    app.get(Render).resize(800, 400, 1);
+    let path, bar, mark;
+    ui.mount(() => [
+      <Vector ref={v => path = v} d="M1 2h38v30h-38z M8 8h8v8h-8z" fillRule="evenodd" width={40} height={40} color={1}/>,
+      <Follow ref={v => bar = v} at={props.enemy} width={10} height={10}/>,
+      <Offscreen ref={v => mark = v} at={props.enemy} inset={20}/>,
+    ]);
+    app.frame(1 / 60);
+    app.frame(1 / 60);
+    const geometry = inspectVectorGeometry(path);
+    return [shape.strokes[0], geometry.containsPoint(4, 4), geometry.containsPoint(10, 10),
+      ui.rectOf(bar).x + 5, app.get(Render).worldToScreen(1200, 20).x,
+      ui.rectOf(mark).x + ui.rectOf(mark).width / 2];
+  })));
+}`,
+    });
+    try {
+      const entry = join(ctx.root, "src/hud.tsx");
+      const bundle = await bundleCode(
+        ctx.project,
+        "web",
+        "export {run} from " + JSON.stringify(entry),
+        { minify: false, splitting: false },
+      );
+      const code = await bundle.entry.text();
+      expect(code).not.toContain("M1 2h38v30");
+      expect(code).not.toContain("M2 3h36v8");
+      const file = join(ctx.root, "hud.mjs");
+      await Bun.write(file, code);
+      const { headlessForTests } = await import("@takten/platform/testing");
+      const { run } = await import(pathToFileURL(file).href);
+      const [stroke, inside, hole, bar, expected, mark] = run(
+        headlessForTests({ viewport: { width: 800, height: 400 } }),
+      );
+      expect(stroke).toEqual([1, 7.5, 19, 7.5, 19, 11.5]);
+      expect(inside).toBe(true);
+      expect(hole).toBe(false);
+      expect(bar).toBeCloseTo(expected);
+      expect(mark).toBeGreaterThan(700);
+    } finally {
+      await ctx.close();
+    }
+  });
+
   test("typechecks natural reactive TSX, bundles dev/web/wechat/HMR, updates signals reactively, and preserves jsxDEV debugSource lines", async () => {
     const hudSource = `import { Box, signal, Text, type UiNode, type UiTextNode } from "@takten/ui";
 

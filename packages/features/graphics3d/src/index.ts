@@ -1,7 +1,7 @@
 import { camera3D } from "@takten/camera";
 import { FRAME_ORDER, type App, type Plugin } from "@takten/core";
 import type { Heightfield3D } from "@takten/math";
-import { Render } from "@takten/render";
+import { Render, registerSpatialPointSampler3D } from "@takten/render";
 import { transform3D } from "@takten/transform";
 
 import {
@@ -20,6 +20,7 @@ import {
   Surface3D,
 } from "./components";
 import { ModelClock3D, presentationClocks, simulationClocks } from "./playback";
+import { graphics3DPointSampler } from "./pose";
 
 export * from "./components";
 export * from "./pose";
@@ -71,6 +72,12 @@ export function graphics3D({
           fields.set(app, terrain);
         });
       b.presentationComponent(Terrain3D, VisibilityRange3D, Interior3D, Opening3D, Fog3D, Sky3D);
+      b.startup((app) => {
+        registerSpatialPointSampler3D(app.world, graphics3DPointSampler);
+        if (app.hasPresentation) {
+          registerSpatialPointSampler3D(app.presentation, graphics3DPointSampler);
+        }
+      });
       b.presentationFrame(
         "graphics3D.playback",
         presentationClocks(storage),

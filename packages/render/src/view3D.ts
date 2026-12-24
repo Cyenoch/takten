@@ -1,6 +1,85 @@
+import type { WorldRef } from "@takten/core";
 import { NULL_ENTITY, type EntityId, type World } from "@takten/ecs";
-import { affine3D, detCos, detSin, rectContains, type Vec3 } from "@takten/math";
+import { affine3D, detCos, detSin, rectContains, type Affine3D, type Vec3 } from "@takten/math";
+import { sampleTransform3D, Transform3D } from "@takten/transform";
 import type { Projection3D, View3D } from "./view";
+
+/** A 3D world point: either a literal Vec3 coordinate or a World-tagged entity reference with optional socket and local offset. */
+export type VisualPoint =
+  Readonly<Vec3> | (WorldRef & { readonly socket?: string; readonly offset?: Readonly<Vec3> });
+
+/** Type guard distinguishing a World-tagged entity/socket `VisualPoint` from a literal `Vec3`. */
+export function isVisualPointRef(
+  point: VisualPoint,
+): point is WorldRef & { readonly socket?: string; readonly offset?: Readonly<Vec3> } {
+  return "world" in point && "entity" in point;
+}
+
+/** Spatial pose resolver registered by `@takten/graphics3d` so HUD, surfaces, and particles share displayed poses. */
+export interface SpatialPointSampler3D {
+  sample(
+    world: World,
+    entity: EntityId,
+    socket: string | undefined,
+    alpha: number,
+  ): Affine3D | undefined;
+}
+
+const spatialPointSamplers = new WeakMap<World, SpatialPointSampler3D>();
+
+/** Registers the displayed 3D point/socket sampler for `world`. */
+export function registerSpatialPointSampler3D(world: World, sampler: SpatialPointSampler3D): void {
+  spatialPointSamplers.set(world, sampler);
+}
+
+/**
+ * Resolves a `VisualPoint` to displayed world-space coordinates at interpolation `alpha`,
+ * applying any local `offset` once. Returns `undefined` for missing, inactive, recycled, or invalid anchors.
+ */
+export function resolveVisualPoint3D(
+  point: VisualPoint,
+  worlds: { readonly game: World; readonly presentation?: World },
+  alpha: number,
+  out: Vec3 = { x: 0, y: 0, z: 0 },
+): Vec3 | undefined {
+  if (!isVisualPointRef(point)) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) {
+      return undefined;
+    }
+    out.x = point.x;
+    out.y = point.y;
+    out.z = point.z;
+    return out;
+  }
+  const targetWorld = point.world === "presentation" ? worlds.presentation : worlds.game;
+  if (!targetWorld || !targetWorld.isActive(point.entity)) return undefined;
+  const sampler = spatialPointSamplers.get(targetWorld);
+  let pose: Affine3D | undefined;
+  if (sampler) {
+    pose = sampler.sample(targetWorld, point.entity, point.socket, alpha);
+  } else if (point.socket === undefined && targetWorld.has(point.entity, Transform3D)) {
+    pose = sampleTransform3D(targetWorld, point.entity, alpha);
+  }
+  if (!pose) return undefined;
+  if (point.offset) {
+    if (
+      !Number.isFinite(point.offset.x) ||
+      !Number.isFinite(point.offset.y) ||
+      !Number.isFinite(point.offset.z)
+    ) {
+      return undefined;
+    }
+    affine3D.transformPoint(out, pose, point.offset);
+  } else {
+    out.x = pose.m03;
+    out.y = pose.m13;
+    out.z = pose.m23;
+  }
+  if (!Number.isFinite(out.x) || !Number.isFinite(out.y) || !Number.isFinite(out.z)) {
+    return undefined;
+  }
+  return out;
+}
 
 export interface View3DInit extends Pick<
   View3D,

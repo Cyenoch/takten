@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createTestGame } from "@takten/build/testing";
 import { currentSceneContext } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
-import { uiKey } from "@takten/ui";
+import { uiKey, UiApi, type UiNode } from "@takten/ui";
 import { trajectory } from "./grenades";
 import { Detonated, Frag, Round, Soldier, Supply, relayEntity } from "./state";
 
@@ -92,6 +92,9 @@ for (const visible of [true, false]) {
       const first = entities.get("bot1")!;
       const second = entities.get("bot2")!;
       world.set(player, Transform3D, { x: 0, z: 17 });
+      world.set(player, Soldier, { aimX: 0, aimZ: visible ? -1 : 1 });
+      game.step();
+      game.app.frame(0);
       world.set(player, Soldier, { aimX: 0, aimZ: visible ? 1 : -1 });
       world.set(first, Transform3D, { x: 1, z: 22 });
       world.set(second, Transform3D, { x: 3.5, z: 22 });
@@ -101,6 +104,17 @@ for (const visible of [true, false]) {
       world.add(frag, Frag, { fuse: 1 });
       game.step();
       const round = world.get(player, Round);
+      game.step();
+      game.app.frame(0);
+      const feedback = (node: UiNode): number[] =>
+        node.name === "FloatingNumbers"
+          ? (node.labels?.items ?? [])
+              .filter((item) => item.visible)
+              .map((item) => Number(item.text))
+          : node.children.flatMap(feedback);
+      expect(feedback(game.app.get(UiApi).root).sort((a, b) => a - b)).toEqual(
+        visible ? [65, 150] : [],
+      );
       expect(round.lastKill).toBe(round.elapsed);
       expect(round.hit).toBe(round.elapsed);
       expect(world.get(second, Soldier).health).toBe(35);

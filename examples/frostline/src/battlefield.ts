@@ -1,18 +1,19 @@
 import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
 import { LiveInput } from "@takten/input";
+import { detHypot } from "@takten/math";
 import type { PlatformApi } from "@takten/platform";
-import { Physics3D } from "@takten/physics3d";
-import { spotted } from "./sight";
-import { MeshWriter, project3D, view2D } from "@takten/render";
+import { MeshWriter, viewRefOf } from "@takten/render";
 import { Transform3D } from "@takten/transform";
 import {
   Box,
   Column,
   Drawing,
-  Follow,
+  FloatingNumberLayer,
+  FloatingNumbers,
   Icon,
   Image,
+  Offscreen,
   Row,
   Show,
   Switch,
@@ -20,8 +21,10 @@ import {
   computed,
   flash,
   on,
+  onCleanup,
   poll,
   pop,
+  signal,
   watch,
   type Color,
   type UiNode,
@@ -35,6 +38,7 @@ import type { CombatMenus } from "./wheel";
 import { capacityOf, feedback, icons, itemName, progressName } from "./equipment";
 import { compass, radar, sights } from "./radar";
 import {
+  Hit,
   duration,
   guns,
   slots,
@@ -189,6 +193,8 @@ function armory(hero: Fighter, small: () => boolean, prompts: Prompts) {
     lineHeight: 1,
     tabularNumbers: true,
     textWrap: "none",
+    width: () => (small() ? 38 : 50),
+    textAlign: "end",
     color: () => (count() <= capacityOf(hero.weapon) * 0.2 ? "#ff9871" : "#ffffff"),
   });
   watch(
@@ -216,6 +222,8 @@ function armory(hero: Fighter, small: () => boolean, prompts: Prompts) {
             fontSize: 12,
             fontWeight: "bold",
             textWrap: "none",
+            width: () => (small() ? 82 : 96),
+            textAlign: "center",
             color: () => (reloading() ? lime : "#e0edf9"),
             ref: reactTo(reloading, prompts),
           },
@@ -261,6 +269,9 @@ function weaponBar(
         fontSize: compact ? 14 : 16,
         fontWeight: "bold",
         tabularNumbers: true,
+        textWrap: "none",
+        width: 24,
+        textAlign: "end",
         color: () => (low() ? "#ff9472" : color()),
       });
       watch(
@@ -555,6 +566,59 @@ export function battlefield(
   const closing = () => match.ring === "closing";
   const time = computed(() => clock(Math.ceil(match.countdown / 60)));
   const warning = () => (outside() ? "#f5b5ff" : closing() ? "#ffcf77" : "#e5f5ff");
+  const hits = new FloatingNumbers<"normal" | "broken" | "killed">({
+    looks: {
+      normal: {
+        color: "#ffffff",
+        fontSize: 21,
+        duration: 0.55,
+        pop: 1.24,
+        rise: prompts.reduced() ? 0 : 28,
+        priority: 1,
+      },
+      broken: {
+        color: "#63efff",
+        fontSize: 22,
+        duration: 0.55,
+        pop: 1.28,
+        rise: prompts.reduced() ? 0 : 30,
+        priority: 2,
+      },
+      killed: {
+        color: "#ff7858",
+        fontSize: 24,
+        duration: 0.65,
+        pop: 1.35,
+        rise: prompts.reduced() ? 0 : 34,
+        priority: 3,
+      },
+    },
+    max: 16,
+    merge: 0.3,
+  });
+  onCleanup(
+    app.onceEvent(
+      Hit,
+      (ev) => ev.victim,
+      (ev, step, nth) => {
+        if (menu.mode().kind !== "play") return;
+        const view = ui.services.mainView();
+        if (view.kind !== "3d") return;
+        hits.push3D({
+          space: "3d",
+          at: { x: ev.x, y: 1.7, z: ev.z },
+          value: ev.damage,
+          look: ev.kind,
+          target: { world: "game", entity: ev.victim },
+          view: viewRefOf(view, { game: app.world, presentation: app.presentation }),
+          occurrence: `${step}:${ev.victim}:${nth}`,
+        });
+      },
+    ),
+  );
+  const safeMeters = signal("");
+  let safeArrowNode: UiNode | undefined;
+  let lastSafeAngle = Number.NaN;
   return Box(
     {
       position: "absolute",
@@ -575,72 +639,56 @@ export function battlefield(
         () => menu.mode().kind === "play",
         () => sights(app, player, hero, match, prompts, platform),
       ),
-      Show(
-        () => match.hitAt > 0 && match.elapsed - match.hitAt < 30 && menu.mode().kind === "play",
-        () => {
-          const physics = app.get(Physics3D);
-          const age = () => match.elapsed - match.hitAt;
-          let seenHitAt = -1;
-          let seenHitVisible = false;
-          const screen = computed(() => {
-            const { width, height, scale } = ui.viewport();
-            return view2D({
-              x: width / 2,
-              y: height / 2,
-              zoom: scale,
-              rotation: 0,
-              clearColor: 0,
-              viewport: { x: 0, y: 0, width: width * scale, height: height * scale },
-            });
-          });
-          return Follow(
-            {
-              view: screen,
-              hit: "ignoreAll",
-              at() {
-                const camera = ui.services.mainView();
-                if (camera.kind !== "3d") return;
-                if (match.hitAt !== seenHitAt) {
-                  seenHitAt = match.hitAt;
-                  seenHitVisible = spotted(
-                    physics,
-                    app.world.getField(player, Transform3D, "x"),
-                    app.world.getField(player, Transform3D, "z"),
-                    hero,
-                    match.hitX,
-                    match.hitZ,
-                  );
-                }
-                if (!seenHitVisible) return;
-                const point = project3D(camera, { x: match.hitX, y: 1.7, z: match.hitZ });
-                if (point.kind !== "visible") return;
-                const { scale, width } = ui.viewport();
-                const x = point.x / scale;
-                const lift = prompts.reduced() ? 0 : age() * 0.7;
-                return {
-                  x: Math.max(26, Math.min(width - 26, x + (x < width / 2 ? -32 : 32))),
-                  y: Math.max(18, point.y / scale - 18 - lift),
-                };
-              },
-            },
-            Text(() => String(match.hitPoints), {
-              fontSize: 21,
-              fontWeight: "bold",
-              hit: "ignoreAll",
-              transition: prompts.reduced() ? "none" : "fast",
-              ...lettering,
-              textOutline: { color: "#061322", width: 2 },
-              color: () =>
-                match.hitKind === "killed"
-                  ? "#ff7858"
-                  : match.hitKind === "broken"
-                    ? "#63efff"
-                    : "#ffffff",
-              opacity: computed(() => (age() < 22 ? 1 : 0)),
-              ref: reactTo(() => match.hitAt, prompts, 1.24),
-            }),
-          );
+      FloatingNumberLayer(hits, { view: () => ui.services.mainView() }),
+      Offscreen(
+        {
+          space: "3d",
+          hit: "ignoreAll",
+          label: "Safe zone direction",
+          inset: 34,
+          at: () =>
+            match.nextRadius > 0 ? { x: match.nextX, y: 1.06, z: match.nextZ } : undefined,
+          view: () => {
+            const view = ui.services.mainView();
+            return view.kind === "3d" ? view : undefined;
+          },
+          visible: () => {
+            if (menu.mode().kind !== "play" || match.ring !== "closing" || match.nextRadius <= 0) {
+              return false;
+            }
+            const px = app.world.getField(player, Transform3D, "x");
+            const pz = app.world.getField(player, Transform3D, "z");
+            return detHypot(match.nextX - px, match.nextZ - pz) > match.nextRadius + 1;
+          },
+          onDirection: (angle, distance) => {
+            if (safeArrowNode && !(Math.abs(angle - lastSafeAngle) < 1e-3)) {
+              lastSafeAngle = angle;
+              safeArrowNode.animate({ rotate: angle }, "none");
+            }
+            const text = `${Math.max(1, Math.round(distance))}m`;
+            if (safeMeters.peek() !== text) safeMeters.set(text);
+          },
         },
+        () =>
+          Column({ align: "center", gap: 2, hit: "ignoreAll" }, [
+            Icon({
+              name: "direction",
+              size: 18,
+              color: "#b3fffe",
+              ref: (node) => {
+                safeArrowNode = node;
+              },
+            }),
+            Text(safeMeters, {
+              width: 44,
+              textAlign: "center",
+              textWrap: "none",
+              fontSize: 11,
+              fontWeight: "bold",
+              tabularNumbers: true,
+              color: "#b3fffe",
+            }),
+          ]),
       ),
       compass(match),
       Show(
@@ -750,7 +798,13 @@ export function battlefield(
                             color: warning,
                           },
                         ),
-                        Text(time, { fontSize: 15, fontWeight: "bold", tabularNumbers: true }),
+                        Text(time, {
+                          fontSize: 15,
+                          fontWeight: "bold",
+                          tabularNumbers: true,
+                          textWrap: "none",
+                          width: 44,
+                        }),
                       ],
                     ),
                   ]),
@@ -823,15 +877,7 @@ export function battlefield(
             },
             [
               Icon({
-                name: {
-                  strokes: [
-                    [9, 5, 9, 3, 15, 3, 15, 5],
-                    [6, 6, 18, 6, 20, 10, 20, 20, 4, 20, 4, 10, 6, 6],
-                    [8, 19, 8, 13, 16, 13, 16, 19],
-                    [9, 9, 15, 9],
-                  ],
-                  width: 2,
-                },
+                name: "pack",
                 size: 23,
               }),
             ],
@@ -906,23 +952,17 @@ export function battlefield(
               outlineColor: "#d4ecff80",
             },
             Icon({
-              name: {
-                width: 1.7,
-                strokes: moving
-                  ? [
+              name: moving
+                ? {
+                    width: 1.7,
+                    strokes: [
                       [9, 5, 12, 2, 15, 5],
                       [9, 19, 12, 22, 15, 19],
                       [5, 9, 2, 12, 5, 15],
                       [19, 9, 22, 12, 19, 15],
-                    ]
-                  : [
-                      [12, 2, 12, 7],
-                      [12, 17, 12, 22],
-                      [2, 12, 7, 12],
-                      [17, 12, 22, 12],
-                      [12, 5, 17, 7, 19, 12, 17, 17, 12, 19, 7, 17, 5, 12, 7, 7, 12, 5],
                     ],
-              },
+                  }
+                : "aim",
               size: moving ? 46 : 36,
               color: "#effaffbf",
             }),

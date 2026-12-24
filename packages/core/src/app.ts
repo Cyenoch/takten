@@ -1364,6 +1364,11 @@ export class App implements CapacityInspection {
   private _frameTimestampMs: number | undefined;
   private _frameCycleId: number | undefined;
   private _frameStepStart = 0;
+  private _displayAlpha = 1;
+  /** Interpolation selected for the display frame, available during onceEvent delivery. */
+  get displayAlpha(): number {
+    return this._displayAlpha;
+  }
   /** Seconds of simulation owed to the next step. */
   private accumulator = 0;
   private _executionPhase: AppExecutionPhase = "playing";
@@ -1396,7 +1401,12 @@ export class App implements CapacityInspection {
     readonly def: EventDef<string, object>;
     readonly fn: (ev: object) => void;
   }[] = [];
-  private readonly onceListeners: OnceListener<object>[] = [];
+  private readonly onceListeners = new Set<OnceListener<object>>();
+  /** During a rollback-aware onceEvent callback, identifies the delivery that a replay can reclaim. */
+  get onceDelivery(): OnceListener<object>["delivery"] {
+    for (const listener of this.onceListeners) if (listener.delivery) return listener.delivery;
+    return undefined;
+  }
   private readonly requiredEvents: ReadonlySet<number>;
   private readonly unconsumedListeners: UnconsumedEventHandler[] = [];
   private readonly unconsumedTracker: UnconsumedEventTracker | undefined;
@@ -2070,8 +2080,9 @@ export class App implements CapacityInspection {
     try {
       for (const fn of this.frameStarts) fn(realSeconds);
       if (this._executionPhase !== "playing") {
+        this._displayAlpha = 1;
         if (this._executionPhase === "stepping_once") {
-          for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
+          this.deliverOnceEvents();
         } else {
           for (const listener of this.onceListeners) listener.discardPending();
         }
@@ -2087,13 +2098,14 @@ export class App implements CapacityInspection {
       }
       const dt = this.time.advance(realSeconds);
       const { steps, alpha } = this.stepper?.(realSeconds) ?? this.runOwedSteps(dt);
+      this._displayAlpha = alpha;
       const info: FrameInfo = {
         dt,
         realDt: realSeconds,
         alpha,
         steps,
       };
-      for (const listener of this.onceListeners) listener.deliver(this.stepIndex);
+      this.deliverOnceEvents();
       this.tellPresentationTime();
       for (const entry of this.frameRunners) entry.run(info);
       if (!this.budgetSampledInFrame && this.capacityTracker.hasWarningListeners()) {
@@ -2108,6 +2120,12 @@ export class App implements CapacityInspection {
       this._frameStepStart = prevStepStart;
       this.budgetSampledInFrame = prevBudgetSampled;
     }
+  }
+
+  private deliverOnceEvents(): void {
+    // Callbacks can share presentation state. All replayed events must be claimed before any callback reads it.
+    for (const listener of this.onceListeners) listener.reconcile(this.stepIndex);
+    for (const listener of this.onceListeners) listener.dispatch();
   }
 
   /** Receives the elapsed real seconds before input sampling, simulation steps and event delivery. */
@@ -2172,10 +2190,9 @@ export class App implements CapacityInspection {
   ): () => void {
     const listener = new OnceListener(def, keyOf, fn, this.options.rollback ?? false, options);
     const entry = listener as unknown as OnceListener<object>;
-    this.onceListeners.push(entry);
+    this.onceListeners.add(entry);
     return () => {
-      const i = this.onceListeners.indexOf(entry);
-      if (i >= 0) this.onceListeners.splice(i, 1);
+      this.onceListeners.delete(entry);
     };
   }
 

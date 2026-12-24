@@ -4,6 +4,7 @@ import { parse, type ParserPlugin } from "@babel/parser";
 import _traverse, { type Binding, type Node, type NodePath } from "@babel/traverse";
 import type { Problem, Project } from "@takten/tools-host";
 
+import { compileVectorPath, compileIconPath } from "./vectorPathCompile";
 import { transformUiHotMountSource, type UiHotMountTransformMode } from "./uiHotMountTransform";
 
 type ProgramNode = Extract<Node, { type: "Program" }>;
@@ -38,6 +39,7 @@ interface WrapSpan {
 }
 
 interface InsertionEdit {
+  readonly end?: number;
   readonly offset: number;
   readonly text: string;
   readonly order: 0 | 1 | 2;
@@ -218,7 +220,14 @@ const TAKTEN_PRIMITIVES = new Map<string, ComponentSpec>([
   ["Grid", DISPLAY_BOX_SPEC],
   ["Stack", DISPLAY_BOX_SPEC],
   ["Scroll", DISPLAY_BOX_SPEC],
-  ["Follow", DISPLAY_BOX_SPEC],
+  [
+    "Follow",
+    {
+      kind: "primitive",
+      reactiveProps: withProps(BOX_REACTIVE_PROPS, "at", "visible"),
+      reactiveChildren: true,
+    },
+  ],
   [
     "Draggable",
     {
@@ -268,9 +277,24 @@ const TAKTEN_PRIMITIVES = new Map<string, ComponentSpec>([
     },
   ],
   ["Drawing", LEAF_BOX_SPEC],
+  [
+    "Vector",
+    {
+      kind: "primitive",
+      reactiveProps: withProps(BOX_REACTIVE_PROPS, "shape", "strokeWidth", "dashOffset"),
+      reactiveChildren: false,
+    },
+  ],
   ["FocusScope", LEAF_BOX_SPEC],
   ["FloatingNumberLayer", LEAF_BOX_SPEC],
-  ["Offscreen", LEAF_BOX_SPEC],
+  [
+    "Offscreen",
+    {
+      kind: "primitive",
+      reactiveProps: withProps(BOX_REACTIVE_PROPS, "at", "visible"),
+      reactiveChildren: false,
+    },
+  ],
   [
     "VirtualList",
     {
@@ -665,6 +689,30 @@ function collectComponentAttributeWraps(
     return;
   }
 
+  if (propName === "shape" && expr.type === "ObjectExpression" && spec.kind === "primitive") {
+    // Keep the outer HudPath object static while making dynamic arc/sector `sweep` reactive.
+    const canSplitShape = expr.properties.every(
+      (prop) =>
+        prop.type === "ObjectProperty" &&
+        !prop.computed &&
+        ((prop.key.type === "Identifier" && prop.key.name === "sweep") ||
+          !shouldWrapExpr(prop.value)),
+    );
+    if (canSplitShape) {
+      for (const prop of expr.properties) {
+        if (
+          prop.type === "ObjectProperty" &&
+          prop.key.type === "Identifier" &&
+          prop.key.name === "sweep" &&
+          shouldWrapExpr(prop.value)
+        ) {
+          addWrap(prop.value);
+        }
+      }
+      return;
+    }
+  }
+
   if (STYLE_OBJECT_PROPS.has(propName)) {
     if (expr.type === "ObjectExpression") {
       if (spec.kind === "primitive") {
@@ -731,9 +779,8 @@ function applyEdits(
   source: string,
   spans: readonly WrapSpan[],
   getterPrefixes: readonly number[],
+  replacements: readonly InsertionEdit[],
 ): string {
-  if (spans.length === 0 && getterPrefixes.length === 0) return source;
-
   // Validate non-overlapping wrap spans (strict nesting or disjoint).
   const ordered = [...spans].sort((a, b) => a.start - b.start || b.end - a.end);
   const stack: WrapSpan[] = [];
@@ -747,7 +794,7 @@ function applyEdits(
     stack.push(span);
   }
 
-  const insertions: InsertionEdit[] = [];
+  const insertions: InsertionEdit[] = [...replacements];
   for (const span of spans) {
     insertions.push({ offset: span.start, text: "() => (", order: 1 });
     insertions.push({ offset: span.end, text: ")", order: 0 });
@@ -759,7 +806,7 @@ function applyEdits(
 
   let out = source;
   for (const ins of insertions) {
-    out = out.slice(0, ins.offset) + ins.text + out.slice(ins.offset);
+    out = out.slice(0, ins.offset) + ins.text + out.slice(ins.end ?? ins.offset);
   }
   return out;
 }
@@ -801,19 +848,38 @@ export function transformTsxAutoReactive(
   filename: string,
   options: TsxAutoReactiveOptions = {},
 ): TsxAutoReactiveResult {
-  if (!TSX_FILE_RE.test(filename) || !source.includes("<")) {
+  if (!(TSX_FILE_RE.test(filename) && source.includes("<")) && !source.includes("iconPath")) {
     return { code: source, changed: false };
   }
 
   const ast = parse(source, {
     sourceType: "module",
-    plugins: parserPluginsFor(filename),
+    plugins: TSX_FILE_RE.test(filename) ? parserPluginsFor(filename) : ["typescript"],
   });
 
   if (!isEligibleTaktenJsxFile(ast, options.assumeTaktenJsxRuntime === true)) {
     return { code: source, changed: false };
   }
 
+  const replacements: InsertionEdit[] = [];
+  const iconBindings = new Set<Binding>();
+  const replace = (node: Node, code: string) => {
+    const offset = node.start!,
+      end = node.end!;
+    const newlines = source.slice(offset, end).match(/\n/g)?.length ?? 0;
+    replacements.push({ offset, end, text: code + "\n".repeat(newlines), order: 0 });
+  };
+  const compileLiteral = (value: Node, jsx: boolean) => {
+    if (value.type !== "StringLiteral") return;
+    const { commands, subpaths } = compileVectorPath(value.value, { source: filename });
+    const contours = subpaths.map(
+      ({ points, closed }) =>
+        "{points:new Float32Array([" + points.join(",") + "]),closed:" + closed + "}",
+    );
+    const numeric =
+      "{commands:" + JSON.stringify(commands) + ",subpaths:[" + contours.join(",") + "]}";
+    replace(value, jsx ? "{" + numeric + "}" : numeric);
+  };
   const componentBindings = new Map<Binding, ComponentSpec>();
   const namespaceBindings = new Map<Binding, ReadonlyMap<string, ComponentSpec>>();
   const spans: WrapSpan[] = [];
@@ -854,6 +920,10 @@ export function transformTsxAutoReactive(
           if (spec.type === "ImportSpecifier" && spec.importKind !== "type") {
             const imported =
               spec.imported.type === "Identifier" ? spec.imported.name : spec.imported.value;
+            if (imported === "iconPath" && table === TAKTEN_PRIMITIVES) {
+              const binding = programPath.scope.getBinding(spec.local.name);
+              if (binding) iconBindings.add(binding);
+            }
             const component = table.get(imported);
             if (!component) continue;
             const binding = programPath.scope.getBinding(spec.local.name);
@@ -866,6 +936,52 @@ export function transformTsxAutoReactive(
       }
     },
 
+    CallExpression(path) {
+      const { callee, arguments: args } = path.node;
+      const [literal, box] = args;
+      if (
+        args.length !== 2 ||
+        literal?.type !== "StringLiteral" ||
+        box?.type !== "ObjectExpression"
+      )
+        return;
+      const binding = callee.type === "Identifier" ? path.scope.getBinding(callee.name) : undefined;
+      const namespaced =
+        callee.type === "MemberExpression" &&
+        !callee.computed &&
+        callee.object.type === "Identifier" &&
+        callee.property.type === "Identifier" &&
+        callee.property.name === "iconPath" &&
+        namespaceBindings.get(path.scope.getBinding(callee.object.name)!) === TAKTEN_PRIMITIVES;
+      if (!namespaced && !(binding && iconBindings.has(binding))) return;
+      const fields = new Map<string, number>();
+      for (const prop of box.properties) {
+        if (prop.type !== "ObjectProperty" || prop.computed || prop.key.type !== "Identifier")
+          return;
+        const val = prop.value;
+        if (val.type === "NumericLiteral") fields.set(prop.key.name, val.value);
+        else if (
+          val.type === "UnaryExpression" &&
+          val.operator === "-" &&
+          val.argument.type === "NumericLiteral"
+        )
+          fields.set(prop.key.name, -val.argument.value);
+        else return;
+      }
+      const x = fields.get("x"),
+        y = fields.get("y"),
+        width = fields.get("width"),
+        height = fields.get("height");
+      if (x === undefined || y === undefined || width === undefined || height === undefined) return;
+      replace(
+        path.node,
+        "(" +
+          JSON.stringify(
+            compileIconPath(literal.value, { x, y, width, height }, { source: filename }).icon,
+          ) +
+          ")",
+      );
+    },
     JSXOpeningElement(path) {
       const component = resolveComponentForOpeningElement(
         path,
@@ -874,6 +990,25 @@ export function transformTsxAutoReactive(
       );
       for (const attr of path.node.attributes) {
         if (attr.type !== "JSXAttribute") continue;
+        if (
+          component === TAKTEN_PRIMITIVES.get("Vector") &&
+          attr.name.type === "JSXIdentifier" &&
+          attr.value
+        ) {
+          const value =
+            attr.value.type === "JSXExpressionContainer" ? attr.value.expression : attr.value;
+          if (attr.name.name === "d") compileLiteral(value, attr.value.type === "StringLiteral");
+          if (attr.name.name === "shape" && value.type === "ObjectExpression") {
+            for (const prop of value.properties)
+              if (
+                prop.type === "ObjectProperty" &&
+                !prop.computed &&
+                prop.key.type === "Identifier" &&
+                prop.key.name === "d"
+              )
+                compileLiteral(prop.value, false);
+          }
+        }
         if (component) {
           collectComponentAttributeWraps(attr, component, addWrap, addGetterPrefix);
         } else {
@@ -903,12 +1038,12 @@ export function transformTsxAutoReactive(
     },
   });
 
-  if (spans.length === 0 && getterPrefixes.length === 0) {
+  if (spans.length === 0 && getterPrefixes.length === 0 && replacements.length === 0) {
     return { code: source, changed: false };
   }
 
   return {
-    code: applyEdits(source, spans, getterPrefixes),
+    code: applyEdits(source, spans, getterPrefixes, replacements),
     changed: true,
   };
 }
@@ -975,9 +1110,6 @@ export function tsxAutoReactivePlugin(
 
         const isTsx = TSX_FILE_RE.test(realPath);
         const mayHotMount = options.hotMountMode !== undefined;
-        if (!isTsx && !mayHotMount) {
-          return undefined;
-        }
 
         const known = options.given?.[path] ?? options.given?.[realPath];
         let rawBytes: Uint8Array | undefined;
@@ -997,7 +1129,7 @@ export function tsxAutoReactivePlugin(
                 sourceText.includes(".system(") ||
                 (isTsx && sourceText.includes("signal")))) ||
             (options.hotMountMode === "production" && sourceText.includes("hotSignal")));
-        const needsTsx = isTsx && sourceText.includes("<");
+        const needsTsx = (isTsx && sourceText.includes("<")) || sourceText.includes("iconPath");
         if (!needsHotMount && !needsTsx) {
           return undefined;
         }
@@ -1030,7 +1162,7 @@ export function tsxAutoReactivePlugin(
           if (tsxResult.changed) {
             sourceText = tsxResult.code;
             changed = true;
-            tsxChanged = true;
+            tsxChanged = isTsx;
           }
         }
 

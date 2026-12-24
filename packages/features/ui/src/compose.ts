@@ -15,7 +15,7 @@ export { attachNodeShortcuts } from "./focus";
 export { staticChildOf } from "./mount";
 export { isInside } from "./node";
 export { setPlaced } from "./restyle";
-export { FOCUS_RING, NO_RING } from "./style";
+export { FOCUS_RING, NO_RING, resolveColor } from "./style";
 
 /** Whatever is in `area` moves aside for what the host draws, until the returned function is called. */
 export const keepClear = (ui: Ui, area: UiNode): (() => void) => ui.keepClear(area);

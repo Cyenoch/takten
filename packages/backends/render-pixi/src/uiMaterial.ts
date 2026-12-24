@@ -70,6 +70,7 @@ export interface MaterialCustomState {
 
 export interface UiMaterialView {
   readonly parts: Partial<Record<MeshPart, MeshNode>>;
+  readonly vectorMeshes: MeshNode[];
   materialParams: Float32Array | undefined;
   materialSize: [number, number] | undefined;
   materialSourceRect: [number, number, number, number] | undefined;
@@ -83,6 +84,7 @@ export interface UiSdfView {
   box: UiSdfNode | undefined;
   outline: UiSdfNode | undefined;
   icon: UiSdfNode | undefined;
+  vectorSdf: UiSdfNode | undefined;
 }
 
 export interface UiInlineSdfView {
@@ -503,6 +505,100 @@ export function paintDrawing(
   part.smooth(density, density);
   const { Clamp } = TextureWrap;
   part.draw(undefined, Clamp, Clamp, toRgbNumber(paint.color), paint.color[3]);
+}
+
+export function paintVector(
+  { vector }: UiNode,
+  view: UiMaterialView & UiSdfView,
+  density: number,
+): boolean {
+  if (!vector) {
+    if (view.vectorSdf) view.vectorSdf.visible = false;
+    let changed = false;
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      if (view.vectorMeshes[i]!.mesh.visible) {
+        view.vectorMeshes[i]!.mesh.visible = false;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  if (vector.kind === "arc" || vector.kind === "sector") {
+    let changed = false;
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      if (view.vectorMeshes[i]!.mesh.visible) {
+        view.vectorMeshes[i]!.mesh.visible = false;
+        changed = true;
+      }
+    }
+    const mid = (vector.inner + vector.outer) * 0.5;
+    const effOuter = vector.strokeWidth > 0 ? mid + vector.strokeWidth * 0.5 : vector.outer;
+    const effInner =
+      vector.strokeWidth > 0 ? Math.max(0, mid - vector.strokeWidth * 0.5) : vector.inner;
+    const show = Math.abs(vector.sweep) > 1e-6 && effOuter > 0 && vector.alpha > 0;
+    if (show) {
+      const wasMissing = view.vectorSdf === undefined;
+      const sdf = (view.vectorSdf ??= new UiSdfNode("vectorArc"));
+      const wasVisible = sdf.visible;
+      const pad = effOuter + 2;
+      sdf.kind = UI_SDF_KIND.arc;
+      if (sdf.setQuadBounds(vector.cx - pad, vector.cy - pad, pad * 2, pad * 2)) changed = true;
+      sdf.boxW = vector.cx;
+      sdf.boxH = vector.cy;
+      sdf.rTL = effInner;
+      sdf.rTR = effOuter;
+      sdf.rBR = vector.start;
+      sdf.rBL = vector.sweep;
+      sdf.bTop = vector.dash ? vector.dash[0] : 0;
+      sdf.bRight = vector.dash ? vector.dash[1] : 0;
+      sdf.bBottom = vector.dashOffset;
+      sdf.bLeft = 0;
+      sdf.fillColor = [
+        (vector.rgb >>> 16) & 0xff,
+        (vector.rgb >>> 8) & 0xff,
+        vector.rgb & 0xff,
+        vector.alpha,
+      ];
+      sdf.visible = true;
+      if (wasMissing || !wasVisible) changed = true;
+    } else if (view.vectorSdf?.visible) {
+      view.vectorSdf.visible = false;
+      changed = true;
+    }
+    return changed;
+  }
+
+  let changed = false;
+  if (view.vectorSdf?.visible) {
+    view.vectorSdf.visible = false;
+    changed = true;
+  }
+  const { chunks, geometryRevision, rgb, alpha } = vector;
+  const { Clamp } = TextureWrap;
+  for (let i = 0; i < chunks.length; i++) {
+    let part = view.vectorMeshes[i];
+    if (!part) {
+      part = new MeshNode();
+      view.vectorMeshes.push(part);
+      changed = true;
+    }
+    const prevVisible = part.mesh.visible;
+    const chunk = chunks[i]!;
+    part.mesh.visible = part.update([geometryRevision, i], () => chunk);
+    if (part.mesh.visible) {
+      part.smooth(density, density);
+      part.draw(undefined, Clamp, Clamp, rgb, alpha);
+    }
+    if (part.mesh.visible !== prevVisible) changed = true;
+  }
+  for (let i = chunks.length; i < view.vectorMeshes.length; i++) {
+    if (view.vectorMeshes[i]!.mesh.visible) {
+      view.vectorMeshes[i]!.mesh.visible = false;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 export function writeNodeBorders(node: UiNode, out: [number, number, number, number]): void {

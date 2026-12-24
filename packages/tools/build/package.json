@@ -117,6 +117,7 @@
     "@takten/tools-host": "workspace:*",
     "@takten/transform": "workspace:*",
     "@takten/tween": "workspace:*",
+    "@takten/ui": "workspace:*",
     "@takten/voxel": "workspace:*",
     "@types/bun": "1.5.0",
     "effect": "4.2.0",
@@ -129,7 +130,6 @@
     "mathcat": "0.0.12"
   },
   "devDependencies": {
-    "@takten/ui": "workspace:*",
     "@types/babel__traverse": "7.28.0",
     "@types/three": "0.188.0"
   }

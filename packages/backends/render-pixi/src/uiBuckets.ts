@@ -198,7 +198,9 @@ export interface UiBucketView {
   box: UiSdfNode | undefined;
   outline: UiSdfNode | undefined;
   icon: UiSdfNode | undefined;
+  vectorSdf: UiSdfNode | undefined;
   readonly parts: Partial<Record<MeshPart, MeshNode>>;
+  readonly vectorMeshes: MeshNode[];
   text: UiTextView | undefined;
   readonly inlineBgSdfs: UiSdfNode[];
   readonly inlineFgSdfs: UiSdfNode[];
@@ -939,6 +941,40 @@ function bucketTraverse(
       boundsScratch,
     );
     scope.emit(icon, "sdf", "normal", b.minX, b.minY, b.maxX, b.maxY);
+  }
+
+  const vectorSdf = view.vectorSdf;
+  if (vectorSdf?.visible) {
+    const b = transformedBoundsInto(
+      mat,
+      vectorSdf.quadX,
+      vectorSdf.quadY,
+      vectorSdf.quadX + vectorSdf.quadW,
+      vectorSdf.quadY + vectorSdf.quadH,
+      boundsScratch,
+    );
+    scope.emit(vectorSdf, "sdf", "normal", b.minX, b.minY, b.maxX, b.maxY);
+  }
+
+  if (view.vectorMeshes.length > 0) {
+    const vb = node.vector?.bounds;
+    for (let i = 0; i < view.vectorMeshes.length; i++) {
+      const part = view.vectorMeshes[i]!;
+      if (!part.mesh.visible) continue;
+      const pad = part.rimOutset;
+      const b = vb
+        ? transformedBoundsInto(
+            mat,
+            vb[0] - pad,
+            vb[1] - pad,
+            vb[2] + pad,
+            vb[3] + pad,
+            boundsScratch,
+          )
+        : transformedBoundsInto(mat, 0, 0, drawnWidth(node), drawnHeight(node), boundsScratch);
+      const kind = vb && part.mesh.batched ? "image" : "barrier";
+      scope.emit(part.mesh, kind, part.mesh.blendMode, b.minX, b.minY, b.maxX, b.maxY);
+    }
   }
 
   for (let i = 0; i < view.inlineBgSdfs.length; i++) {

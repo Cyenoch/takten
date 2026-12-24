@@ -1,9 +1,16 @@
 import { Assets, type AssetPath } from "@takten/assets";
 import { AudioMixer } from "@takten/audio";
-import type { App, FrameInfo, Plugin } from "@takten/core";
+import type { App, Plugin } from "@takten/core";
 import { v2 } from "@takten/math";
 import type { GamepadSnapshot, PlatformInput } from "@takten/platform";
-import { FRAME_ORDER, Render, type View } from "@takten/render";
+import {
+  FRAME_ORDER,
+  isVisualPointRef,
+  Render,
+  resolveViewRef,
+  resolveVisualPoint3D,
+  type View,
+} from "@takten/render";
 import { Text } from "@takten/text";
 import { DrawnTransforms } from "@takten/transform";
 
@@ -61,8 +68,7 @@ class UiSounds {
 export function uiPlugin(options: UiPluginOptions): UiPlugin {
   const { platform } = options;
   const input = new InputRouter(platform.input);
-  let alpha = 1;
-  let onFrame: ((frame: FrameInfo) => void) | undefined;
+  let onFrame: (() => void) | undefined;
   return {
     name: "ui",
     requires: ["render", "text", "assets"],
@@ -73,8 +79,7 @@ export function uiPlugin(options: UiPluginOptions): UiPlugin {
         const sounds = new UiSounds(app);
         // Only for who follows an entity: an interface also works without transforms.
         let drawn: DrawnTransforms | undefined;
-        onFrame = (frame) => {
-          alpha = frame.alpha;
+        onFrame = () => {
           sounds.load();
         };
         return new Ui(
@@ -90,8 +95,39 @@ export function uiPlugin(options: UiPluginOptions): UiPlugin {
             positionOf: (entity) => {
               drawn ??= new DrawnTransforms(app.world);
               const at = v2.vec2();
-              return drawn.positionAt(at, entity, alpha) ? at : undefined;
+              return drawn.positionAt(at, entity, app.displayAlpha) ? at : undefined;
             },
+            resolvePoint3D: (point) => {
+              const render = app.get(Render);
+              if (
+                isVisualPointRef(point) &&
+                render.isEntityVisible &&
+                !render.isEntityVisible(
+                  point.entity,
+                  point.world === "presentation" ? "presentation" : undefined,
+                )
+              ) {
+                return undefined;
+              }
+              return resolveVisualPoint3D(
+                point,
+                {
+                  game: app.world,
+                  ...(app.hasPresentation && { presentation: app.presentation }),
+                },
+                app.displayAlpha,
+              );
+            },
+            resolveView: (ref) =>
+              resolveViewRef(app.get(Render), ref, {
+                game: app.world,
+                ...(app.hasPresentation && { presentation: app.presentation }),
+              }),
+            pixelRatio: () => app.get(Render).size.pixelRatio,
+            restoreCount: () => app.world.restoreCount,
+            stepIndex: () => app.stepIndex,
+            onceDelivery: () => app.onceDelivery,
+            timelineKey: () => String(app.timelineEpoch),
           },
           input,
           options,
@@ -116,7 +152,7 @@ export function uiPlugin(options: UiPluginOptions): UiPlugin {
           const ui = app.get(UiApi);
           // Not `dt`: that one stands still while the game is paused, and menus must not.
           return (frame) => {
-            onFrame?.(frame);
+            onFrame?.();
             if (app.executionPhase !== "paused_idle") {
               reconcileSeekWhilePaused = false;
             }

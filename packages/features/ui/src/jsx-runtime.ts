@@ -7,6 +7,7 @@ import type { UiNode } from "./node";
 import { Scroll, VirtualList } from "./scroll";
 import { isStyleKey } from "./style";
 import { Text } from "./text";
+import { Vector } from "./vector";
 import { Draggable, DropTarget } from "./widgets/drag";
 import { FloatingNumberLayer } from "./widgets/floatingNumbers";
 import { Follow, Offscreen } from "./widgets/follow";
@@ -62,6 +63,7 @@ const BOX_PRIMITIVES = new Set<unknown>([
   NineSlice,
   Icon,
   Drawing,
+  Vector,
   Scroll,
   VirtualList,
   FocusScope,
@@ -82,6 +84,9 @@ const EXTRA_PRIMITIVE_CONTROL_PROPS = new Map<unknown, readonly string[]>([
   [Text, ["textWrap", "maxLines", "visibleCharacters"]],
   [VirtualList, ["lanes"]],
   [ViewportHud, ["viewport", "safeArea", "occluded"]],
+  [Follow, ["at", "visible"]],
+  [Offscreen, ["at", "visible"]],
+  [Vector, ["shape", "strokeWidth", "dashOffset"]],
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

@@ -1,8 +1,9 @@
+import type { App } from "@takten/core";
 import type { EntityId } from "@takten/ecs";
 import type { AssetPath } from "@takten/assets";
-import type { Rect, Vec2 } from "@takten/math";
+import type { Rect, Vec2, Vec3 } from "@takten/math";
 import type { PlatformApi, SafeArea, Viewport } from "@takten/platform";
-import type { View } from "@takten/render";
+import type { View, ViewRef, VisualPoint } from "@takten/render";
 import type { TextApi, TextOptions } from "@takten/text";
 import { createMotionPool } from "@takten/tween";
 
@@ -118,6 +119,24 @@ export type UiPlatform = Pick<
   "input" | "clock" | "textInput" | "getViewport" | "onResize" | "getDisplay"
 >;
 
+export interface UiGroupDiagnostic {
+  readonly width: number;
+  readonly height: number;
+  readonly format: string;
+  readonly nodeId: number;
+  readonly reason: string;
+  readonly bytes: number;
+}
+
+export interface UiDiagnostics {
+  readonly layouts: number;
+  readonly textMeasures: number;
+  readonly vectorRebuilds: number;
+  readonly vectorGeometryBytes: number;
+  readonly groupBytes: number;
+  readonly groups: readonly UiGroupDiagnostic[];
+}
+
 /** What the rest of the engine provides. */
 export interface UiServices {
   readonly text: TextApi;
@@ -134,6 +153,15 @@ export interface UiServices {
   readonly views?: () => readonly View[];
   /** Where an entity is drawn this frame, in the world. Undefined when it is gone. */
   readonly positionOf: (entity: EntityId) => Vec2 | undefined;
+  /** Resolves a 3D `VisualPoint` (literal, entity, or socket + offset) at the current frame's displayed pose. */
+  readonly resolvePoint3D?: (point: VisualPoint) => Vec3 | undefined;
+  /** Resolves a complete `ViewRef` (World, full camera EntityId, seat, destination) to its active `View`. */
+  readonly resolveView?: (ref: ViewRef) => View | undefined;
+  readonly pixelRatio?: () => number;
+  readonly restoreCount?: () => number;
+  readonly stepIndex?: () => number;
+  readonly onceDelivery?: () => App["onceDelivery"];
+  readonly timelineKey?: () => string;
 }
 
 interface Timer {
@@ -223,6 +251,13 @@ export class Ui {
   readonly pendingImages = new Set<UiNode>();
   /** Nodes laid out again in the last frame, for tests and the profiler. */
   lastPlacements = 0;
+  /** Cumulative and current-frame UI diagnostic counters (excluded from simulation hashes). */
+  private _diagLayouts = 0;
+  private _diagTextMeasures = 0;
+  private _diagVectorRebuilds = 0;
+  private _diagVectorGeometryBytes = 0;
+  private _diagGroupBytes = 0;
+  private _diagGroups: readonly UiGroupDiagnostic[] = [];
   /** True when a renderer sync (e.g. `UiSync`) populates `clipMode` and `canvasGroup` on nodes. */
   renderSynced = false;
   /** @internal True while `dispose()` is tearing down the UI tree. */
@@ -246,11 +281,15 @@ export class Ui {
   private readonly frames = new Set<(dt: number) => void>();
   private readonly placers = new Set<() => void>();
   private readonly afterLayout = new Set<() => void>();
+  private readonly timelineRestores = new Set<() => void>();
+  private timelineGeneration = 0;
   private readonly snapshotAdapters = new Map<string, UiSnapshotAdapter>();
   private cancelPendingSnapshotRestore: (() => void) | undefined;
   private snapTransitionsPending = false;
   private readonly dismissables: Dismissable[] = [];
   /** Nodes with a layout transition that already have a place to slide from. */
+  /** @internal Curve tolerance depends on the final frame transform. */
+  readonly pathRefreshers = new Set<() => void>();
   private readonly sliding = new Set<UiNode>();
   private laidOutFor: UiViewport | undefined;
   private readonly clearance = new Clearance(this);
@@ -578,6 +617,8 @@ export class Ui {
    * mount on the following `frame()`).
    */
   restore(snapshot: UiSnapshot): void {
+    this.timelineGeneration++;
+    for (const fn of this.timelineRestores) fn();
     this.cancelPendingSnapshotRestore?.();
     this.cancelPendingSnapshotRestore = undefined;
     if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
@@ -610,6 +651,8 @@ export class Ui {
    * settled pose on the next frame.
    */
   onTimelineSeek(): void {
+    this.timelineGeneration++;
+    for (const fn of this.timelineRestores) fn();
     this.shared.clearGone();
     if (process.env.NODE_ENV !== "production") this.internalSignalWrites++;
     try {
@@ -619,6 +662,59 @@ export class Ui {
       if (process.env.NODE_ENV !== "production") this.internalSignalWrites--;
     }
     this.snapTransitionsPending = true;
+  }
+
+  /** Subscribes to timeline seek/restore invalidation events. */
+  onTimelineRestore(fn: () => void): () => void {
+    this.timelineRestores.add(fn);
+    return () => void this.timelineRestores.delete(fn);
+  }
+
+  /** @internal Current timeline + World restore identity token. */
+  get timelineId(): string {
+    return `${this.timelineGeneration}:${this.services.timelineKey?.() ?? ""}`;
+  }
+
+  /** Returns the current UI diagnostic counters (layouts, text measurements, vector rebuilds and CPU geometry bytes, and active offscreen groups). */
+  get diagnostics(): UiDiagnostics {
+    return {
+      layouts: this._diagLayouts,
+      textMeasures: this._diagTextMeasures,
+      vectorRebuilds: this._diagVectorRebuilds,
+      vectorGeometryBytes: this._diagVectorGeometryBytes,
+      groupBytes: this._diagGroupBytes,
+      groups: this._diagGroups,
+    };
+  }
+
+  /** Resets cumulative UI diagnostic counters (layouts, textMeasures, vectorRebuilds, vectorGeometryBytes). */
+  resetDiagnostics(): void {
+    this._diagLayouts = 0;
+    this._diagTextMeasures = 0;
+    this._diagVectorRebuilds = 0;
+    this._diagVectorGeometryBytes = 0;
+  }
+
+  /** @internal */
+  recordTextMeasure(): void {
+    this._diagTextMeasures++;
+  }
+
+  /** @internal */
+  recordVectorRebuild(geometryBytes: number): void {
+    this._diagVectorRebuilds++;
+    this._diagVectorGeometryBytes += geometryBytes;
+  }
+
+  /** @internal A CanvasGroup has acquired a render target. */
+  recordGroup(group: UiGroupDiagnostic): void {
+    this._diagGroups = [...this._diagGroups, group];
+    this._diagGroupBytes += group.bytes;
+  }
+  /** @internal */
+  resetGroups(): void {
+    this._diagGroups = [];
+    this._diagGroupBytes = 0;
   }
 
   /** @internal Called when every box has its place; may change styles, which causes another pass. */
@@ -759,6 +855,7 @@ export class Ui {
     if (this.dirtyStyles.size > 0 || this.dirtyPaints.size > 0 || this.root.cache === undefined) {
       this.settle();
     }
+    for (const refresh of this.pathRefreshers) refresh();
     this.input.handOver();
   }
 
@@ -899,6 +996,7 @@ export class Ui {
     }
     const report = layoutTree(this.root, width, height);
     this.lastPlacements += report.placements;
+    this._diagLayouts += report.placements;
     if (report.moved.length > 0) {
       this.pendingMoved = report.moved as readonly UiNode[];
       batch(this.runMovedResize);
@@ -991,6 +1089,7 @@ export class Ui {
       for (const [node, parts] of this.leaving) {
         if (parts.some(isMoving)) continue;
         this.leaving.delete(node);
+        for (const n of walk(node)) if (n.disposed) n.vector = undefined;
         const { parent } = node;
         node.parent = null;
         if (!parent) continue;
@@ -1005,6 +1104,7 @@ export class Ui {
     for (const [node] of this.leaving) {
       this.leaving.delete(node);
       for (const n of walk(node)) {
+        if (n.disposed) n.vector = undefined;
         const { tracks } = n;
         for (let i = tracks.length - 1; i >= 0; i--) {
           removeTrack(n, tracks[i]!, false, false, false);

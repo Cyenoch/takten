@@ -62,7 +62,7 @@ export function registerTsxPreload(): boolean {
         }
 
         const sourceText = new TextDecoder().decode(rawBytes);
-        if (!sourceText.includes("<")) {
+        if (!sourceText.includes("<") && !sourceText.includes("iconPath")) {
           return { contents: rawBytes, loader: targetLoader };
         }
 

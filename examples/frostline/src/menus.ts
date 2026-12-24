@@ -86,10 +86,6 @@ export function clock(seconds: number) {
 }
 
 const sound = [[3, 10, 7, 10, 12, 6, 12, 18, 7, 14, 3, 14, 3, 10]];
-const audioOn = {
-  strokes: [...sound, [15.5, 9.5, 16.5, 12, 15.5, 14.5], [18, 6, 20, 9, 20.5, 12, 20, 15, 18, 18]],
-  width: 2,
-};
 const audioOff = { strokes: [...sound, [16, 10, 21, 15], [21, 10, 16, 15]], width: 2 };
 
 function audioButton(mixer: AudioMixerApi, { label }: Prompts, compact = false) {
@@ -112,7 +108,7 @@ function audioButton(mixer: AudioMixerApi, { label }: Prompts, compact = false) 
       pressStyle: { opacity: 0.65 },
     },
     [
-      Icon({ name: () => (muted() ? audioOff : audioOn), size: compact ? 26 : 22 }),
+      Icon({ name: () => (muted() ? audioOff : "sound"), size: compact ? 26 : 22 }),
       !compact && Text(text, { fontSize: 16, fontWeight: "bold" }),
     ],
   );

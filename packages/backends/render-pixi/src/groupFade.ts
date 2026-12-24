@@ -1,3 +1,4 @@
+import type { UiNode } from "@takten/ui";
 import type { EntityId } from "@takten/ecs";
 import {
   Bounds,
@@ -29,7 +30,7 @@ import { boundsOf, hasMeasure } from "./bounds";
 import type { Drawable } from "./device";
 import { activeDiagnostic } from "./diagnostics";
 import { unitQuad } from "./pass";
-import { TargetPool } from "./pool";
+import { attachmentBytes, TargetPool } from "./pool";
 import { programs, setTexture, textureResources } from "./programs";
 
 const NAME = "canvasGroup";
@@ -90,6 +91,8 @@ export class CanvasGroup implements Effect {
   readonly pipe = NAME;
   readonly priority = 1;
 
+  owner?: UiNode;
+  reason = "";
   constructor(public alpha = 1) {}
 
   destroy(): void {}
@@ -511,6 +514,20 @@ export class CanvasGroupPipe implements InstructionPipe<CanvasGroupInstruction> 
     const pool = this.activePool();
     const rt = pool.acquire({ width: texW, height: texH, resolution, format, antialias: false });
     try {
+      const { owner, reason } = instruction.effect;
+      if (owner) {
+        const { pixelWidth: width, pixelHeight: height, format } = rt.source;
+        const allocation = {
+          nodeId: owner.id,
+          reason,
+          width,
+          height,
+          format,
+          bytes: attachmentBytes(width, height, rt.source),
+        };
+        owner.ui.recordGroup(allocation);
+        activeDiagnostic(renderer)?.recordUiGroup(allocation);
+      }
       renderer.renderTarget.getBindState(slot.savedBindState);
       slot.subFrame.set(0, 0, w, h);
       renderer.renderTarget.bind({

@@ -113,7 +113,7 @@ export function writeLocalAffine(
   return true;
 }
 
-function toParent(node: UiNode, p: Readonly<Vec2>): Vec2 {
+export function toParent(node: UiNode, p: Readonly<Vec2>): Vec2 {
   if (!writeLocalAffine(node, affineScratch)) {
     return { x: p.x + affineScratch[4]!, y: p.y + affineScratch[5]! };
   }

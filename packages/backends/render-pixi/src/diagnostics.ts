@@ -140,6 +140,19 @@ export class DiagnosticSession {
   uiBackdropBlurPasses = 0;
   uiPlacements = 0;
   uiSyncMs = 0;
+  uiLayouts: number | undefined;
+  uiTextMeasures: number | undefined;
+  uiVectorRebuilds: number | undefined;
+  uiVectorGeometryBytes: number | undefined;
+  uiGroupBytes: number | undefined;
+  uiGroupAllocations: readonly {
+    readonly nodeId: number;
+    readonly width: number;
+    readonly height: number;
+    readonly format: string;
+    readonly reason: string;
+    readonly bytes: number;
+  }[] = [];
   readonly uiGroups = new Set<string>();
 
   private activePass: ActivePass | undefined;
@@ -576,10 +589,41 @@ export class DiagnosticSession {
     );
   }
 
-  onUiSync(placements: number, syncMs: number): void {
+  onUiSync(
+    placements: number,
+    syncMs: number,
+    details?: {
+      readonly layouts: number;
+      readonly textMeasures: number;
+      readonly vectorRebuilds: number;
+      readonly vectorGeometryBytes: number;
+      readonly groupBytes: number;
+      readonly groups: readonly {
+        readonly nodeId: number;
+        readonly width: number;
+        readonly height: number;
+        readonly format: string;
+        readonly reason: string;
+        readonly bytes: number;
+      }[];
+    },
+  ): void {
     this.uiPlacements = placements;
     this.uiSyncMs += syncMs;
+    if (details) {
+      this.uiLayouts = details.layouts;
+      this.uiTextMeasures = details.textMeasures;
+      this.uiVectorRebuilds = details.vectorRebuilds;
+      this.uiVectorGeometryBytes = details.vectorGeometryBytes;
+      this.uiGroupBytes = details.groupBytes;
+      this.uiGroupAllocations = details.groups;
+    }
     this.hasUiSync = true;
+  }
+
+  recordUiGroup(group: (typeof this.uiGroupAllocations)[number]): void {
+    this.uiGroupAllocations = [...this.uiGroupAllocations, group];
+    this.uiGroupBytes = (this.uiGroupBytes ?? 0) + group.bytes;
   }
 
   onMaskSwitch(pipeName: string, action?: string): void {
@@ -702,6 +746,16 @@ export class DiagnosticSession {
           backdropBlurPasses: this.uiBackdropBlurPasses,
           placements: this.uiPlacements,
           syncMs: this.uiSyncMs,
+          ...(this.uiLayouts !== undefined ? { layouts: this.uiLayouts } : {}),
+          ...(this.uiTextMeasures !== undefined ? { textMeasures: this.uiTextMeasures } : {}),
+          ...(this.uiVectorRebuilds !== undefined ? { vectorRebuilds: this.uiVectorRebuilds } : {}),
+          ...(this.uiVectorGeometryBytes !== undefined
+            ? { vectorGeometryBytes: this.uiVectorGeometryBytes }
+            : {}),
+          ...(this.uiGroupBytes !== undefined ? { groupBytes: this.uiGroupBytes } : {}),
+          ...(this.uiGroupAllocations.length > 0
+            ? { groupAllocations: this.uiGroupAllocations }
+            : {}),
           ...(this.uiGroups.size > 0 ? { groups: [...this.uiGroups] } : {}),
         },
       }),

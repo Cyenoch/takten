@@ -52,6 +52,8 @@ export interface TextPaint {
   readonly shadowColor?: number;
   /** 0 or absent: no shadow. */
   readonly shadowAlpha?: number;
+  /** When true, composes non-overlapping glyph + shadow coverage in a single pass before applying group opacity once. */
+  readonly combineShadow?: boolean;
   /** Only characters that start before this UTF-16 offset are drawn; negative or absent draws all. */
   readonly visibleCharacters?: number;
   /** Only this part of the characters is drawn, 0 to 1; absent draws all. */
@@ -340,6 +342,17 @@ export class Sharpness {
   }
 }
 
+export interface CombinedShadowQuad {
+  readonly color: number;
+  readonly alpha: number;
+  readonly fgU0: number;
+  readonly fgV0: number;
+  readonly fgU1: number;
+  readonly fgV1: number;
+  readonly shOffU: number;
+  readonly shOffV: number;
+}
+
 /** Shared zero-allocation glyph/bar collector used by both `MeshTextNode` and `UiTextView`. */
 export interface TextQuadReceiver {
   onQuad(
@@ -367,6 +380,7 @@ export interface TextQuadReceiver {
     v1: number,
     gradColor?: number,
     gradDir?: 0 | 1 | 2,
+    combinedShadow?: CombinedShadowQuad,
   ): void;
 }
 
@@ -386,9 +400,22 @@ export class TextQuadCollector {
   buildingScaleDependent = false;
   usedMsdf = false;
   usedBitmapFallback = false;
+  hasGlyphOverlap = false;
+  hasDecorations = false;
   readonly pages = new Map<AtlasPage, number>();
   readonly inlineItems: TextInlineItem[] = [];
   inlineCount = 0;
+  private readonly glyphBounds: number[] = [];
+  private readonly combinedShadowScratch = {
+    color: 0,
+    alpha: 0,
+    fgU0: 0,
+    fgV0: 0,
+    fgU1: 0,
+    fgV1: 0,
+    shOffU: 0,
+    shOffV: 0,
+  };
   private readonly textureDeps: TextureDep[] = [];
   private textureDepCount = 0;
   private readonly effectCtx = { index: 0, size: 0, time: 0 };
@@ -435,6 +462,9 @@ export class TextQuadCollector {
     this.buildingScaleDependent = false;
     this.usedMsdf = false;
     this.usedBitmapFallback = false;
+    this.hasGlyphOverlap = false;
+    this.hasDecorations = false;
+    this.glyphBounds.length = 0;
 
     const { glyphs, boxes } = layout;
     const { pose, effectCtx, hGradSpan } = this;
@@ -497,6 +527,7 @@ export class TextQuadCollector {
         }
       }
       if (run.image) {
+        this.hasDecorations = true;
         this.addInlineTexture(
           receiver,
           glyph,
@@ -507,6 +538,7 @@ export class TextQuadCollector {
           0xffffff,
         );
       } else if (run.icon) {
+        this.hasDecorations = true;
         const iconSize = run.icon.size ?? run.size;
         const iconColor = run.icon.color ?? pose.color;
         const resolved = paint.resolveIcon?.(run.icon.name);
@@ -524,6 +556,7 @@ export class TextQuadCollector {
           );
         }
       } else if (run.keyHint?.icon) {
+        this.hasDecorations = true;
         const boxW = run.keyHint.width ?? glyph.advance;
         const boxH = run.keyHint.height ?? run.size;
         const iconSize = Math.min(boxW, boxH);
@@ -546,10 +579,18 @@ export class TextQuadCollector {
       }
     }
     for (let i = 0; i < boxes.length; i++) {
+      this.hasDecorations = true;
       this.buildingScaleDependent = true;
       this.addBox(receiver, boxes[i]!);
     }
     this.addBars(receiver, layout, paint, time);
+    if (this.inlineCount > 0 || this.animated) this.hasDecorations = true;
+    for (let i = 0; i < glyphs.length; i++) {
+      if (isDecorated(glyphs[i]!.run)) {
+        this.hasDecorations = true;
+        break;
+      }
+    }
   }
 
   texturesValid(): boolean {
@@ -677,6 +718,39 @@ export class TextQuadCollector {
     );
   }
 
+  private recordGlyphInkBounds(
+    pose: GlyphPose,
+    left: number,
+    top: number,
+    right: number,
+    bottom: number,
+  ): void {
+    // cut() already applied the glyph shift, font offsets, raster scale and snapping.
+    if (pose.rotation !== 0 || pose.scale !== 1) {
+      this.hasGlyphOverlap = true;
+      return;
+    }
+    const minX = left + pose.x,
+      minY = top + pose.y,
+      maxX = right + pose.x,
+      maxY = bottom + pose.y;
+    const rects = this.glyphBounds;
+    if (!this.hasGlyphOverlap) {
+      for (let i = 0; i < rects.length; i += 4) {
+        if (
+          minX < rects[i + 2]! &&
+          maxX > rects[i]! &&
+          minY < rects[i + 3]! &&
+          maxY > rects[i + 1]!
+        ) {
+          this.hasGlyphOverlap = true;
+          break;
+        }
+      }
+    }
+    rects.push(minX, minY, maxX, maxY);
+  }
+
   private addGlyph(
     receiver: TextQuadReceiver,
     glyph: TextGlyph,
@@ -697,6 +771,56 @@ export class TextQuadCollector {
         if (c.msdfType !== undefined) {
           if (shadowAlpha > 0) {
             const { shadowColor = 0, shadowX = 0, shadowY = 0 } = paint;
+            const ux0 = Math.min(c.left, c.left + shadowX);
+            const uy0 = Math.min(c.top, c.top + shadowY);
+            const ux1 = Math.max(c.left + c.width, c.left + shadowX + c.width);
+            const uy1 = Math.max(c.top + c.height, c.top + shadowY + c.height);
+            this.recordGlyphInkBounds(pose, ux0, uy0, ux1, uy1);
+            if (paint.combineShadow && c.width > 0 && c.height > 0) {
+              const uw = ux1 - ux0;
+              const uh = uy1 - uy0;
+              const du = c.u1 - c.u0;
+              const dv = c.v1 - c.v0;
+              const qU0 = c.u0 + ((ux0 - c.left) / c.width) * du;
+              const qV0 = c.v0 + ((uy0 - c.top) / c.height) * dv;
+              const qU1 = qU0 + (uw / c.width) * du;
+              const qV1 = qV0 + (uh / c.height) * dv;
+              const sh = this.combinedShadowScratch;
+              sh.color = shadowColor;
+              sh.alpha = shadowAlpha;
+              sh.fgU0 = c.u0;
+              sh.fgV0 = c.v0;
+              sh.fgU1 = c.u1;
+              sh.fgV1 = c.v1;
+              sh.shOffU = (shadowX / c.width) * du;
+              sh.shOffV = (shadowY / c.height) * dv;
+              this.emitPosed(
+                receiver,
+                FILL,
+                c.texture,
+                c.msdfType,
+                c.msdfRange,
+                c.outlineNorm,
+                false,
+                pose.color,
+                pose.alpha,
+                outlineColor,
+                glyph,
+                pose,
+                ux0,
+                uy0,
+                uw,
+                uh,
+                qU0,
+                qV0,
+                qU1,
+                qV1,
+                gradColor,
+                gradDir,
+                sh,
+              );
+              return;
+            }
             this.emitPosed(
               receiver,
               SHADOW,
@@ -747,6 +871,67 @@ export class TextQuadCollector {
           return;
         }
       }
+    }
+
+    if (shadowAlpha > 0 && !outlined && this.cut(glyph, 0)) {
+      const c = this.cutOut;
+      const { shadowColor = 0, shadowX = 0, shadowY = 0 } = paint;
+      const sx = isField && !this.usedBitmapFallback ? shadowX : this.snap(shadowX);
+      const sy = isField && !this.usedBitmapFallback ? shadowY : this.snap(shadowY);
+      const ux0 = Math.min(c.left, c.left + sx);
+      const uy0 = Math.min(c.top, c.top + sy);
+      const ux1 = Math.max(c.left + c.width, c.left + sx + c.width);
+      const uy1 = Math.max(c.top + c.height, c.top + sy + c.height);
+      this.recordGlyphInkBounds(pose, ux0, uy0, ux1, uy1);
+      if (paint.combineShadow && c.width > 0 && c.height > 0) {
+        const uw = ux1 - ux0;
+        const uh = uy1 - uy0;
+        const du = c.u1 - c.u0;
+        const dv = c.v1 - c.v0;
+        const qU0 = c.u0 + ((ux0 - c.left) / c.width) * du;
+        const qV0 = c.v0 + ((uy0 - c.top) / c.height) * dv;
+        const qU1 = qU0 + (uw / c.width) * du;
+        const qV1 = qV0 + (uh / c.height) * dv;
+        const sh = this.combinedShadowScratch;
+        sh.color = shadowColor;
+        sh.alpha = shadowAlpha;
+        sh.fgU0 = c.u0;
+        sh.fgV0 = c.v0;
+        sh.fgU1 = c.u1;
+        sh.fgV1 = c.v1;
+        sh.shOffU = (sx / c.width) * du;
+        sh.shOffV = (sy / c.height) * dv;
+        const tint = c.colored ? 0xffffff : pose.color;
+        this.emitPosed(
+          receiver,
+          FILL,
+          c.texture,
+          c.msdfType,
+          c.msdfRange,
+          c.outlineNorm,
+          false,
+          tint,
+          pose.alpha,
+          0,
+          glyph,
+          pose,
+          ux0,
+          uy0,
+          uw,
+          uh,
+          qU0,
+          qV0,
+          qU1,
+          qV1,
+          c.colored ? 0xffffff : gradColor,
+          c.colored ? 0 : gradDir,
+          sh,
+        );
+        return;
+      }
+    } else if (shadowAlpha > 0 && outlined) {
+      // Bitmap glyph with outline + shadow requires multi-pass isolation.
+      this.hasDecorations = true;
     }
 
     const emitPass = (
@@ -821,6 +1006,7 @@ export class TextQuadCollector {
     v1: number,
     gradColor = color,
     gradDir: 0 | 1 | 2 = 0,
+    combinedShadow?: CombinedShadowQuad,
   ): void {
     const hasTransform = pose.x !== 0 || pose.y !== 0 || pose.rotation !== 0 || pose.scale !== 1;
     if (!hasTransform) {
@@ -849,6 +1035,7 @@ export class TextQuadCollector {
         v1,
         gradColor,
         gradDir,
+        combinedShadow,
       );
       return;
     }
@@ -881,6 +1068,7 @@ export class TextQuadCollector {
       v1,
       gradColor,
       gradDir,
+      combinedShadow,
     );
   }
 

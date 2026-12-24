@@ -13,6 +13,7 @@ import {
   Drawing,
   Image,
   Text,
+  Vector,
   computed,
   on,
   onCleanup,
@@ -21,6 +22,8 @@ import {
   signal,
   useUi,
   watch,
+  type HudPath,
+  type Reactive,
   type Ui,
   type UiNode,
 } from "@takten/ui";
@@ -333,6 +336,57 @@ function surveyGrid() {
   });
 }
 
+function chevronPath(scale: number): string {
+  const tipX = scale;
+  const backX = -0.75 * scale;
+  const wingY = 0.8 * scale;
+  const notchX = -0.36 * scale;
+  return `M ${tipX} 0 L ${backX} ${wingY} L ${notchX} 0 L ${backX} ${-wingY} Z`;
+}
+
+function placeOffset(
+  node: UiNode,
+  state: { x: number; y: number; rotate: number },
+  x: number,
+  y: number,
+  rotate = 0,
+): void {
+  if (
+    Math.abs(x - state.x) < 0.05 &&
+    Math.abs(y - state.y) < 0.05 &&
+    (rotate === 0 ? state.rotate === 0 : Math.abs(rotate - state.rotate) < 1e-3)
+  ) {
+    return;
+  }
+  state.x = x;
+  state.y = y;
+  state.rotate = rotate;
+  node.animate({ x, y, rotate }, "none");
+}
+
+function overlayVector(color: number, shape: Reactive<HudPath>): UiNode {
+  return Vector({ position: "absolute", left: 0, top: 0, width: 0, height: 0, color, shape });
+}
+
+function ringShape(
+  inner: () => number,
+  thickness: () => number,
+  sweep: number | (() => number) = full,
+) {
+  return () => {
+    const r = Math.max(0, inner());
+    return {
+      kind: "arc" as const,
+      cx: 0,
+      cy: 0,
+      inner: r,
+      outer: Math.max(0.5, r + thickness()),
+      start: 0,
+      sweep,
+    };
+  };
+}
+
 export function radar(
   app: App,
   player: EntityId,
@@ -342,16 +396,136 @@ export function radar(
   label?: Prompts["label"],
 ) {
   const ui = useUi();
-  const pose = pollStore(() => ({
-    x: app.world.getField(player, Transform3D, "x"),
-    z: app.world.getField(player, Transform3D, "z"),
-  }));
+  const pose = label
+    ? pollStore(() => ({
+        x: app.world.getField(player, Transform3D, "x"),
+        z: app.world.getField(player, Transform3D, "z"),
+      }))
+    : undefined;
   const span = label ? mapSize : 64;
   const districts = label ? app.get(Tables).all(sites) : [];
   const limit = (mapSize - span) / 2;
   const center = (value: number) => Math.max(-limit, Math.min(limit, value));
   const chart = () => (size() * mapSize) / span;
   const offset = (value: number) => (size() - chart()) / 2 - (center(value) * size()) / span;
+  const scaleU = () => size() / span;
+  const exterior = () => mapSize * scaleU() * 2;
+  const nextActive = () => (match.nextRadius > 0 ? full : 0);
+
+  const mapImage = Image({
+    src: "sector.jpg",
+    position: "absolute",
+    width: chart,
+    height: chart,
+    left: 0,
+    top: 0,
+    transition: "none",
+  });
+  const futureStormShade = label
+    ? overlayVector(
+        0x541a0b33,
+        ringShape(() => match.nextRadius * scaleU(), exterior, nextActive),
+      )
+    : undefined;
+  const stormFill = overlayVector(
+    0xac8e32d4,
+    ringShape(() => match.radius * scaleU(), exterior),
+  );
+  const stormRim = overlayVector(
+    0xffebadff,
+    ringShape(
+      () => match.radius * scaleU(),
+      () => 1.9,
+    ),
+  );
+  const nextRing = overlayVector(
+    0xf9ffffff,
+    ringShape(
+      () => match.nextRadius * scaleU(),
+      () => (label ? 2 : 1.3),
+      nextActive,
+    ),
+  );
+  const playerHaloFill = label
+    ? overlayVector(0x92081527, {
+        kind: "arc",
+        cx: 0,
+        cy: 0,
+        inner: 0,
+        outer: 16,
+        start: 0,
+        sweep: full,
+      })
+    : undefined;
+  const playerHaloRim = label
+    ? overlayVector(0x9fd4fa38, {
+        kind: "arc",
+        cx: 0,
+        cy: 0,
+        inner: 16,
+        outer: 17,
+        start: 0,
+        sweep: full,
+      })
+    : undefined;
+  const playerOutline = overlayVector(0xeb041124, {
+    kind: "path",
+    d: chevronPath(label ? 14 : 11),
+  });
+  const playerMarker = overlayVector(0xffe4ff2d, { kind: "path", d: chevronPath(label ? 11 : 8) });
+
+  const pos = () => ({ x: Number.NaN, y: Number.NaN, rotate: Number.NaN });
+  const [
+    mapPos,
+    stormPos,
+    rimPos,
+    nextPos,
+    futurePos,
+    haloFillPos,
+    haloRimPos,
+    outlinePos,
+    markerPos,
+  ] = Array.from({ length: 9 }, pos) as [
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+    ReturnType<typeof pos>,
+  ];
+
+  onCleanup(
+    ui.onPlace(() => {
+      const width = size();
+      const u = width / span;
+      const worldX = app.world.getField(player, Transform3D, "x");
+      const worldZ = app.world.getField(player, Transform3D, "z");
+      const cx0 = center(worldX);
+      const cz0 = center(worldZ);
+      const toX = (v: number) => width / 2 + (v - cx0) * u;
+      const toY = (v: number) => width / 2 + (v - cz0) * u;
+      placeOffset(mapImage, mapPos, Math.round(offset(worldX)), Math.round(offset(worldZ)));
+      const sx = toX(match.centerX);
+      const sy = toY(match.centerZ);
+      placeOffset(stormFill, stormPos, sx, sy);
+      placeOffset(stormRim, rimPos, sx, sy);
+      const nx = toX(match.nextX);
+      const ny = toY(match.nextZ);
+      placeOffset(nextRing, nextPos, nx, ny);
+      if (futureStormShade) placeOffset(futureStormShade, futurePos, nx, ny);
+      const px = toX(worldX);
+      const py = toY(worldZ);
+      if (playerHaloFill) placeOffset(playerHaloFill, haloFillPos, px, py);
+      if (playerHaloRim) placeOffset(playerHaloRim, haloRimPos, px, py);
+      const aimAngle = detAtan2(hero.aimZ, hero.aimX);
+      placeOffset(playerOutline, outlinePos, px, py, aimAngle);
+      placeOffset(playerMarker, markerPos, px, py, aimAngle);
+    }),
+  );
+
   return Box(
     {
       width: size,
@@ -365,17 +539,7 @@ export function radar(
       hit: "ignoreAll",
     },
     [
-      Image({
-        src: "sector.jpg",
-        position: "absolute",
-        width: chart,
-        height: chart,
-        left: 0,
-        top: 0,
-        x: computed(() => Math.round(offset(pose.x))),
-        y: computed(() => Math.round(offset(pose.z))),
-        transition: "none",
-      }),
+      mapImage,
       label &&
         Box({
           position: "absolute",
@@ -392,49 +556,36 @@ export function radar(
           },
         }),
       label && surveyGrid(),
+      futureStormShade,
+      stormFill,
+      stormRim,
+      nextRing,
       Drawing({
         position: "absolute",
         inset: 0,
         color: "#ffffff",
         draw(width) {
-          const mesh = new MeshWriter();
+          const ctx = radarContexts.get(ui);
+          if (ctx) ctx.version();
+          const hasBlips = Boolean(ctx && ctx.blips.length > 0);
+          const hasBearing = Boolean(label && match.nextRadius > 0);
+          if (!hasBlips && !hasBearing) return undefined;
           const u = width / span;
-          const px = (v: number) => width / 2 + (v - center(pose.x)) * u;
-          const py = (v: number) => width / 2 + (v - center(pose.z)) * u;
-          const ringSegments = label ? 96 : 48;
-          // On the tactical map, subtly shade everything outside the next safe zone so
-          // players immediately read safe vs future storm territory even before Ring 1 enters view.
-          if (label && match.nextRadius > 0) {
-            const nx = px(match.nextX),
-              ny = py(match.nextZ);
-            arc(
-              mesh,
-              nx,
-              ny,
-              match.nextRadius * u,
-              mapSize * u * 2,
-              0x1a0b3354,
-              1,
-              1,
-              ringSegments,
-            );
-          }
-          const cx = px(match.centerX),
-            cy = py(match.centerZ);
-          // The storm mesh extends past the cropped chart. Its inner rim is the
-          // damaging front, while the thin white circle marks the next safe area.
-          arc(mesh, cx, cy, match.radius * u, mapSize * u * 2, 0x8e32d4ac, 1, 1, ringSegments);
-          arc(mesh, cx, cy, match.radius * u, 1.9, 0xebadffff, 1, 1, ringSegments);
-          const x = px(pose.x),
-            y = py(pose.z);
-          if (match.nextRadius > 0) {
+          const worldX = pose ? pose.x : app.world.getField(player, Transform3D, "x");
+          const worldZ = pose ? pose.z : app.world.getField(player, Transform3D, "z");
+          const px = (v: number) => width / 2 + (v - center(worldX)) * u;
+          const py = (v: number) => width / 2 + (v - center(worldZ)) * u;
+          const mesh = new MeshWriter();
+          let drawn = false;
+          if (hasBearing) {
+            const x = px(worldX),
+              y = py(worldZ);
             const nx = px(match.nextX),
               ny = py(match.nextZ);
             const radius = match.nextRadius * u;
-            arc(mesh, nx, ny, radius, label ? 2 : 1.3, white, 1, 1, ringSegments);
-            // A straight bearing ends at the near edge of the next circle.
             const distance = detHypot(nx - x, ny - y);
-            if (label && distance > radius + 22) {
+            if (distance > radius + 22) {
+              drawn = true;
               const dx = (nx - x) / distance,
                 dy = (ny - y) / distance;
               const step = (t: number, side: number) =>
@@ -445,10 +596,7 @@ export function radar(
               }
             }
           }
-          // Transient gunfire blips from nearby enemy volleys.
-          const ctx = radarContexts.get(ui);
-          if (ctx) {
-            ctx.version();
+          if (hasBlips && ctx) {
             const now = ui.time;
             for (const blip of ctx.blips) {
               const age = now - blip.at;
@@ -456,6 +604,7 @@ export function radar(
               const bx = px(blip.x),
                 by = py(blip.z);
               if (bx < -8 || bx > width + 8 || by < -8 || by > width + 8) continue;
+              drawn = true;
               const fade = 1 - age / blipLifetime;
               const core = (0xff5c3800 + Math.round(235 * fade)) >>> 0;
               const ring = (0xffa85200 + Math.round(165 * fade)) >>> 0;
@@ -464,30 +613,14 @@ export function radar(
               arc(mesh, bx, by, 0, label ? 3.2 : 2.4, core, 1, 1, 10);
             }
           }
-          const marker = (s: number, color: number) => {
-            const point = (a: number, b: number) =>
-              mesh.vertex(
-                x + s * (hero.aimX * a - hero.aimZ * b),
-                y + s * (hero.aimZ * a + hero.aimX * b),
-                0,
-                0,
-                color,
-              );
-            const tip = point(1, 0),
-              base = point(-0.36, 0);
-            mesh.triangle(tip, point(-0.75, 0.8), base);
-            mesh.triangle(tip, base, point(-0.75, -0.8));
-          };
-          if (label) {
-            arc(mesh, x, y, 0, 16, 0x08152792, 1, 1, 28);
-            arc(mesh, x, y, 16, 1, 0xd4fa389f, 1, 1, 28);
-          }
-          marker(label ? 14 : 11, dark);
-          marker(label ? 11 : 8, 0xe4ff2dff);
-          return mesh.build();
+          return drawn ? mesh.build() : undefined;
         },
       }),
-      ...(label
+      playerHaloFill,
+      playerHaloRim,
+      playerOutline,
+      playerMarker,
+      ...(label && pose
         ? districts.map(({ x, z, en, cn }) => {
             const anchor = (value: number) => (0.5 + value / mapSize) * size();
             const width = () => Math.min(150, size() * 0.28);
@@ -671,101 +804,134 @@ export function sights(
       style.cursor = previous;
     });
   }
-  return Drawing({
-    position: "absolute",
-    inset: 0,
-    hit: "ignoreAll",
-    color: "#ffffff",
-    draw(width, height) {
-      const mouse = aim.pointer && hero.pointerAim;
+  const reloadTrack = overlayVector(0xeb041124, {
+    kind: "arc",
+    cx: 0,
+    cy: 0,
+    inner: 23,
+    outer: 27.2,
+    start: -Math.PI / 2,
+    sweep: () => (hero.weapon !== "grenade" && hero.busy > 0 ? full : 0),
+  });
+  const reloadFill = overlayVector(0xffd4fa38, {
+    kind: "arc",
+    cx: 0,
+    cy: 0,
+    inner: 24,
+    outer: 26.2,
+    start: -Math.PI / 2,
+    sweep: () =>
+      hero.weapon !== "grenade" && hero.busy > 0
+        ? full * (1 - hero.busy / duration(hero.weapon))
+        : 0,
+  });
+  const reloadPos = { x: Number.NaN, y: Number.NaN, rotate: 0 };
+  const reloadFillPos = { x: Number.NaN, y: Number.NaN, rotate: 0 };
+  onCleanup(
+    ui.onPlace(() => {
+      if (hero.weapon === "grenade" || !hero.busy) return;
+      const { width, height } = ui.viewport.peek();
+      const { x: ptrX, y: ptrY, seen, canvasWidth, canvasHeight } = input.pointer;
+      const mouse = seen && hero.pointerAim;
       const distance = Math.min(width, height) * 0.21;
-      const c = detCos(match.heading),
-        s = detSin(match.heading);
-      const x = mouse ? aim.x * width : width / 2 + distance * (c * hero.aimX + s * hero.aimZ);
+      const c = detCos(match.heading);
+      const s = detSin(match.heading);
+      const x = mouse
+        ? (canvasWidth ? ptrX / canvasWidth : 0.5) * width
+        : width / 2 + distance * (c * hero.aimX + s * hero.aimZ);
       const y = mouse
-        ? aim.y * height
+        ? (canvasHeight ? ptrY / canvasHeight : 0.5) * height
         : height / 2 + distance * (c * hero.aimZ - s * hero.aimX) * foreshortening;
-      const mesh = new MeshWriter();
-      if (hero.weapon === "grenade") {
-        guide(mesh, width, height, c, s);
-      } else {
-        const showGunReticle = gunEquipped() && !native();
-        const gap = showGunReticle ? spread() : 0;
-        const armTint = lowAmmo() ? 0xff9871ff : white;
-        const dotTint = lowAmmo() ? 0xff7858ff : 0xd4fa38ff;
-        function line(a: number, inner: number, outer: number, half: number, color: number) {
-          const dx = detCos(a),
-            dy = detSin(a);
-          const point = (r: number, w: number) =>
-            mesh.vertex(x + dx * r - dy * w, y + dy * r + dx * w, 0, 0, color);
-          mesh.quad(
-            point(inner, -half),
-            point(outer, -half),
-            point(outer, half),
-            point(inner, half),
-          );
-        }
-        let hit = false;
-        let killed = false;
-        let outer = 0;
-        let tint = 0xe2ff42ff;
-        if (hitActive()) {
-          const age = match.elapsed - match.hit;
-          killed = match.lastKill === match.hit;
-          const broken = match.armorBreak === match.hit;
-          hit = age < (killed ? 25 : broken ? 20 : 14);
-          const impulse = reduced() ? 0 : Math.max(0, 1 - age / 6) ** 2;
-          outer = (killed ? 26 : broken ? 22 : 18) + impulse * 7.5;
-          tint = killed ? 0xff5634ff : broken ? 0x52edffff : 0xe2ff42ff;
-        }
-        if (showGunReticle || hit) {
-          for (let i = 0; i < 4; i++) {
-            const a = i * Math.PI * 0.5;
-            if (showGunReticle) {
-              line(a, gap - 1.2, gap + 9.2, 2.2, dark);
-              line(a, gap, gap + 8, 1.15, armTint);
+      placeOffset(reloadTrack, reloadPos, x, y);
+      placeOffset(reloadFill, reloadFillPos, x, y);
+    }),
+  );
+
+  return Box(
+    {
+      position: "absolute",
+      inset: 0,
+      hit: "ignoreAll",
+    },
+    [
+      Drawing({
+        position: "absolute",
+        inset: 0,
+        hit: "ignoreAll",
+        color: "#ffffff",
+        draw(width, height) {
+          const isGrenade = hero.weapon === "grenade";
+          const showGunReticle = !isGrenade && gunEquipped() && !native();
+          const showHit = !isGrenade && hitActive();
+          if (!isGrenade && !showGunReticle && !showHit) return undefined;
+          const mouse = aim.pointer && hero.pointerAim;
+          const distance = Math.min(width, height) * 0.21;
+          const c = detCos(match.heading),
+            s = detSin(match.heading);
+          const x = mouse ? aim.x * width : width / 2 + distance * (c * hero.aimX + s * hero.aimZ);
+          const y = mouse
+            ? aim.y * height
+            : height / 2 + distance * (c * hero.aimZ - s * hero.aimX) * foreshortening;
+          const mesh = new MeshWriter();
+          if (isGrenade) {
+            guide(mesh, width, height, c, s);
+          } else {
+            const gap = showGunReticle ? spread() : 0;
+            const armTint = lowAmmo() ? 0xff9871ff : white;
+            const dotTint = lowAmmo() ? 0xff7858ff : 0xd4fa38ff;
+            function line(a: number, inner: number, outer: number, half: number, color: number) {
+              const dx = detCos(a),
+                dy = detSin(a);
+              const point = (r: number, w: number) =>
+                mesh.vertex(x + dx * r - dy * w, y + dy * r + dx * w, 0, 0, color);
+              mesh.quad(
+                point(inner, -half),
+                point(outer, -half),
+                point(outer, half),
+                point(inner, half),
+              );
             }
-            if (hit) {
-              const angle = a + Math.PI * 0.25;
-              line(angle, 3.5, outer + 1.8, 3.6, dark);
-              line(angle, 5, outer, 2.2, tint);
-              if (killed) {
-                line(angle, outer + 3.5, outer + 7.5, 2.5, dark);
-                line(angle, outer + 4.3, outer + 6.7, 1.3, tint);
+            let hit = false;
+            let killed = false;
+            let outer = 0;
+            let tint = 0xe2ff42ff;
+            if (showHit) {
+              const age = match.elapsed - match.hit;
+              killed = match.lastKill === match.hit;
+              const broken = match.armorBreak === match.hit;
+              hit = age < (killed ? 25 : broken ? 20 : 14);
+              const impulse = reduced() ? 0 : Math.max(0, 1 - age / 6) ** 2;
+              outer = (killed ? 26 : broken ? 22 : 18) + impulse * 7.5;
+              tint = killed ? 0xff5634ff : broken ? 0x52edffff : 0xe2ff42ff;
+            }
+            if (showGunReticle || hit) {
+              for (let i = 0; i < 4; i++) {
+                const a = i * Math.PI * 0.5;
+                if (showGunReticle) {
+                  line(a, gap - 1.2, gap + 9.2, 2.2, dark);
+                  line(a, gap, gap + 8, 1.15, armTint);
+                }
+                if (hit) {
+                  const angle = a + Math.PI * 0.25;
+                  line(angle, 3.5, outer + 1.8, 3.6, dark);
+                  line(angle, 5, outer, 2.2, tint);
+                  if (killed) {
+                    line(angle, outer + 3.5, outer + 7.5, 2.5, dark);
+                    line(angle, outer + 4.3, outer + 6.7, 1.3, tint);
+                  }
+                }
               }
             }
+            if (showGunReticle) {
+              line(0, -2.3, 2.3, 2.3, dark);
+              line(0, -1.25, 1.25, 1.25, dotTint);
+            }
           }
-        }
-        if (showGunReticle) {
-          line(0, -2.3, 2.3, 2.3, dark);
-          line(0, -1.25, 1.25, 1.25, dotTint);
-        }
-        if (hero.busy) {
-          arc(mesh, x, y, 23, 4.2, dark, 1, 1, 40);
-          arc(mesh, x, y, 24, 2.2, 0xd4fa38ff, 1 - hero.busy / duration(hero.weapon), 1, 40);
-        }
-      }
-      if (match.ring === "closing") {
-        const dx = c * (match.nextX - aim.worldX) + s * (match.nextZ - aim.worldZ);
-        const dz = c * (match.nextZ - aim.worldZ) - s * (match.nextX - aim.worldX);
-        if (detHypot(dx, dz) > match.nextRadius + 1) {
-          const dist = detHypot(dx, dz * foreshortening);
-          const forward = dx / dist,
-            down = (dz * foreshortening) / dist;
-          const point = (s: number, t: number) =>
-            mesh.vertex(
-              width / 2 + forward * s - down * t,
-              height / 2 + down * s + forward * t,
-              0,
-              0,
-              0xb3fffeff,
-            );
-          const r = Math.min(width, height) * 0.155;
-          mesh.triangle(point(r + 10, 0), point(r, 6), point(r + 3, 0));
-          mesh.triangle(point(r + 10, 0), point(r + 3, 0), point(r, -6));
-        }
-      }
-      return mesh.build();
-    },
-  });
+          return mesh.build();
+        },
+      }),
+      reloadTrack,
+      reloadFill,
+    ],
+  );
 }

@@ -126,6 +126,7 @@ function leave(node: UiNode): void {
   } else {
     node.parent = null;
     for (const n of walk(node)) {
+      if (n.disposed) n.vector = undefined;
       for (let i = n.tracks.length - 1; i >= 0; i--) {
         removeTrack(n, n.tracks[i]!, false, false, false);
       }

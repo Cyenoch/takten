@@ -182,3 +182,15 @@ test("buttons sound as the theme says, once, and silent ones do not", () => {
   t.ui.focus.move("down");
   expect(t.silent.played()).toEqual(["tick.mp3"]);
 });
+
+test("auto-reactive planar entity getters resolve Follow and Offscreen", () => {
+  let bar!: UiNode;
+  let pointer!: UiNode;
+  const t = setup((props) => [
+    (bar = Follow({ at: () => props.enemy, width: 10, height: 10 })),
+    (pointer = Offscreen({ at: () => props.enemy, inset: 20 })),
+  ]);
+  expect(t.center(bar)).toEqual(t.app.get(Render).worldToScreen(100, 0));
+  t.lookAt(-1000, 0);
+  expect(t.center(pointer).x).toBeCloseTo(760);
+});
