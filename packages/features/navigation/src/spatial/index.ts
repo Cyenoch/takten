@@ -5,6 +5,7 @@ import { transform3D } from "@takten/transform";
 import { Navigation3D, provideNavigation3D, NavigationStep3D } from "../layer";
 import { NavAgent3D, MAX_PATH, Requests3D } from "./agent";
 import { openSurface, type Clearance3D, type NavigationAsset3D } from "./map";
+import { defineSuffixes, releaseSuffix, Suffixes } from "./suffix";
 import { createRoutes, RouteWork, type RouteLimits3D } from "./scheduler";
 
 export { NavAgent3D, setDestination3D, stopAgent3D } from "./agent";
@@ -23,12 +24,17 @@ export function navigation3DPlugin(
     expansions: 256,
     frontier: 1024,
     corridor: MAX_PATH,
+    suffix: 0,
     retries: 2,
     stallSteps: 60,
     ...budget,
   };
   for (const [key, value] of Object.entries(limits)) {
-    if (!Number.isSafeInteger(value) || value < (key === "retries" ? 0 : 1) || value > 65535)
+    if (
+      !Number.isSafeInteger(value) ||
+      value < (key === "retries" || key === "suffix" ? 0 : 1) ||
+      value > 65535
+    )
       throw new Error("[navigation3d] invalid " + key);
   }
   if (limits.corridor > MAX_PATH) throw new Error("[navigation3d] corridor exceeds " + MAX_PATH);
@@ -59,10 +65,16 @@ export function navigation3DPlugin(
         RouteWork,
         Requests3D,
       );
+      const suffixes = limits.suffix ? defineSuffixes(limits.suffix) : undefined;
+      if (suffixes) b.resource(suffixes, Suffixes);
       b.onRemove(NavAgent3D, ({ world }, id, agent) => {
         releaseMotor3D(world, id, agent.motor);
+        releaseSuffix(world, agent.suffixHead, agent.suffixCount);
       });
-      provideNavigation3D(b, (app) => createRoutes(app.world, surface, limits, image, source));
+      provideNavigation3D(b, ({ world }) => {
+        if (suffixes) world.setResource(Suffixes, world.resource(suffixes));
+        return createRoutes(world, surface, limits, image, source);
+      });
       b.system("update", "navigation3d.steer", (app) => {
         const update = app.world.getResource(NavigationStep3D);
         return (_world, dt) => update(dt);

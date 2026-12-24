@@ -14,7 +14,16 @@ import {
 import { Transform3D } from "@takten/transform";
 import { CharacterMotor3D, claimMotor3D } from "@takten/physics3d";
 import type { Vec3 } from "navcat";
-import { NavAgent3D, nextRequest, publishRoute, replan, retryRoute } from "./agent";
+import { createWindows } from "./continuation";
+import {
+  clearSuffix,
+  NavAgent3D,
+  nextRequest,
+  publishRoute,
+  replan,
+  retryRoute,
+  routeOutcome,
+} from "./agent";
 import {
   project,
   routeFilter,
@@ -24,6 +33,7 @@ import {
 } from "./map";
 import {
   advanceBounded,
+  advanceCorridor,
   route3D,
   begin,
   packSearch,
@@ -53,6 +63,8 @@ export interface RouteLimits3D {
   expansions: number;
   frontier: number;
   corridor: number;
+  /** Room-wide polygon and link slots reserved for opted-in agents. */
+  suffix: number;
   retries: number;
   stallSteps: number;
 }
@@ -72,6 +84,8 @@ export function createRoutes(
   const [a, pose] = agents.cursors;
   const indices = new Map<EntityId, number>();
   const ids: EntityId[] = [];
+  const windows = createWindows(world, surface, filter, limits);
+  let checkedRevision = -1;
   const steer = createSteering3D(world, surface, filter, limits);
   const synchronize = () => {
     closed.clear();
@@ -90,6 +104,7 @@ export function createRoutes(
     synchronize();
     if (restored !== world.restoreCount) {
       restored = world.restoreCount;
+      checkedRevision = -1;
       active = undefined;
     }
     ids.length = 0;
@@ -104,6 +119,7 @@ export function createRoutes(
         (!world.has(id, CharacterMotor3D) ||
           world.getField(id, CharacterMotor3D, "generation") !== a.motor)
       ) {
+        clearSuffix(world, a);
         a.status = "idle";
         a.motor = 0;
         a.vx = a.vz = 0;
@@ -111,17 +127,21 @@ export function createRoutes(
         a.generation = nextRequest(world);
       }
       if (a.status === "walking" || a.status === "traversing") {
+        let withdrawn = checkedRevision !== work.revision && windows.withdrawn(a);
         for (let j = a.corner; j < a.count; j++) {
           const crossing = a.crossings.get(j);
           if (crossing >= 0 && work.closed.get(crossing)) {
-            if (a.status === "traversing" && a.motor) a.motor = claimMotor3D(world, id, 2);
-            replan(world, a);
+            withdrawn = true;
             break;
           }
         }
+        if (withdrawn) {
+          if (a.status === "traversing" && a.motor) a.motor = claimMotor3D(world, id, 2);
+          replan(world, a);
+        }
       }
-      if (a.status === "pending") work.waiting++;
     }
+    checkedRevision = work.revision;
     ids.sort((x, y) => x - y);
     if (work.current !== NULL_ENTITY) {
       const index = indices.get(work.current);
@@ -154,31 +174,37 @@ export function createRoutes(
         index = (index + 1) % ids.length;
         seen++;
         agents.seek(indices.get(id)!);
-        if (a.status !== "pending") continue;
+        if (a.status !== "pending" && !a.refill) continue;
         work.cursor = id;
         work.starts++;
         const from = foot([pose.x, pose.y - a.footOffset, pose.z]);
-        const to = foot([a.goalX, a.goalY, a.goalZ]);
+        const to: Endpoint3D = foot([a.goalX, a.goalY, a.goalZ]);
+        if (a.goalFloor >= 0) to.floor = a.goalFloor;
+        if (a.refill) {
+          const location = project(surface, from, filter);
+          if (location.status === "located") windows.refill(a, location, to);
+          else replan(world, a);
+          if (a.status === "capacity") work.exhausted++;
+          continue;
+        }
         work.consulted.fill(false);
         const request = begin(surface, agentFilter, {
           from,
-          to: a.goalFloor < 0 ? to : { ...to, floor: a.goalFloor },
+          to,
           partial: a.partial,
         });
         if ("status" in request) {
           publishRoute(a, request);
-          work.waiting--;
           continue;
         }
         search = request;
         work.current = id;
         work.generation = a.generation;
       }
-      const { used, result } = advanceBounded(
+      const { used, result } = advanceCorridor(
         surface,
         search,
         limits.expansions - work.expanded,
-        limits.corridor,
         limits.frontier,
       );
       work.expanded += used;
@@ -188,14 +214,16 @@ export function createRoutes(
         world.resizeRawResource(image, values.byteLength).set(new Uint8Array(values.buffer));
         break;
       }
-      publishRoute(a, result);
-      work.waiting--;
-      if (result.status === "capacity") work.exhausted++;
+      if ("polygons" in result) windows.publish(a, search.query.startPosition, result);
+      else publishRoute(a, result);
+      if (a.status === "capacity") work.exhausted++;
       drop();
     }
-    const steering = steer(ids, indices, agents, dt);
-    work.retried = steering.retried;
-    work.waiting += steering.queued;
+    work.retried = steer(ids, indices, agents, dt);
+    for (let i = 0; i < ids.length; i++) {
+      agents.seek(i);
+      if (a.status === "pending" || a.refill) work.waiting++;
+    }
   };
   function foot(point: Vec3) {
     const p = surface.profile;
@@ -224,6 +252,7 @@ export function createRoutes(
         waiting: work.waiting,
         retried: work.retried,
         exhausted: work.exhausted,
+        suffixAvailable: windows.available(),
         frontierBytes: world.readRawResource(image).byteLength,
         repeated: 0,
       };
@@ -337,6 +366,7 @@ export function createRoutes(
           : undefined;
       return {
         ...agent,
+        outcome: routeOutcome(agent),
         solved:
           motor && motor.generation === agent.motor
             ? ([motor.relativeVx, motor.relativeVz] as const)

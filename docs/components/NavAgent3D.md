@@ -17,6 +17,12 @@ Attach to a root Transform3D. Positions refer to the foot of the agent.
 - `turnRate`: number of at least 0 in rad/s. Default: `8`.
 - `stopDistance`: number of at least 0 in m. Default: `0.08`.
 - `partial` (Allow partial paths): true or false. Default: `false`.
+- `continuation` (Continue long routes): true or false. Default: `false`. Keep the proven route beyond the active corridor in the room's suffix budget.
+- `suffixHead` (First suffix slot): integer from 0 to 65535. Default: `0`. System state. Read only.
+- `suffixCount` (Retained entries): integer from 0 to 65535. Default: `0`. System state. Read only.
+- `suffixRequired` (Slots requested): integer from 0 to 65535. Default: `0`. System state. Read only.
+- `suffixAvailable` (Free slots at request): integer from 0 to 65535. Default: `0`. System state. Read only.
+- `refill` (Refill pending): true or false. Default: `false`. System state. Read only.
 - `goalX`: number in m. Default: `0`. System state. Read only.
 - `goalY`: number in m. Default: `0`. System state. Read only.
 - `goalZ`: number in m. Default: `0`. System state. Read only.
@@ -31,7 +37,7 @@ Attach to a root Transform3D. Positions refer to the foot of the agent.
 - `stalled` (Stalled steps): integer from 0 to 65535. Default: `0`. System state. Read only.
 - `remaining` (Distance to corner): number in m. Default: `0`. System state. Read only.
 - `status`: one of `"ambiguous"`, `"arrived"`, `"blocked"`, `"capacity"`, `"idle"`, `"invalid"`, `"outside"`, `"partial"`, `"pending"`, `"traversing"`, `"unreachable"`, `"walking"`. Default: `"idle"`. System state. Read only.
-- `resource` (Resource exhausted): one of `"corridor"`, `"expansions"`, `"frontier"`, `"none"`. Default: `"none"`. System state. Read only.
+- `resource` (Resource exhausted): one of `"corridor"`, `"expansions"`, `"frontier"`, `"none"`, `"suffix"`. Default: `"none"`. System state. Read only.
 - `vx` (Desired velocity X): number in m/s. Default: `0`. System state. Read only.
 - `vz` (Desired velocity Z): number in m/s. Default: `0`. System state. Read only.
 - `floor` (Current floor): integer. Default: `-1`. System state. Read only.

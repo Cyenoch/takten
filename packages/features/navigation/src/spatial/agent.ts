@@ -18,6 +18,7 @@ import {
 import { claimMotor3D, releaseMotor3D } from "@takten/physics3d";
 import type { Vec3 } from "navcat";
 import type { Route3D } from "./search";
+import { releaseSuffix } from "./suffix";
 
 export const MAX_PATH = 32;
 
@@ -43,6 +44,13 @@ export const NavAgent3D = defineComponent(
     turnRate: f64(8),
     stopDistance: f64(0.08),
     partial: bool(),
+    /** Keep the proven route beyond the active corridor in the room's suffix budget. */
+    continuation: bool(),
+    suffixHead: u16(),
+    suffixCount: u16(),
+    suffixRequired: u16(),
+    suffixAvailable: u16(),
+    refill: bool(),
     goalX: f64(),
     goalY: f64(),
     goalZ: f64(),
@@ -70,7 +78,7 @@ export const NavAgent3D = defineComponent(
       "invalid",
       "capacity",
     ]),
-    resource: enumField(["none", "corridor", "frontier", "expansions"]),
+    resource: enumField(["none", "corridor", "frontier", "expansions", "suffix"]),
     vx: f64(),
     vz: f64(),
     floor: i32(-1),
@@ -90,7 +98,21 @@ export const NavAgent3D = defineComponent(
 
 export type Agent3D = Cursor<typeof NavAgent3D.schema>;
 
+const emptySuffix = {
+  suffixHead: 0,
+  suffixCount: 0,
+  suffixRequired: 0,
+  suffixAvailable: 0,
+  refill: false,
+};
+
+export function clearSuffix(world: World, a: Agent3D) {
+  releaseSuffix(world, a.suffixHead, a.suffixCount);
+  Object.assign(a, emptySuffix);
+}
+
 export function replan(world: World, a: Agent3D) {
+  clearSuffix(world, a);
   a.generation = nextRequest(world);
   a.status = "pending";
   a.yieldTo = NULL_ENTITY;
@@ -113,7 +135,9 @@ export function setDestination3D(world: World, id: EntityId, goal: Vec3, floor =
   const generation = nextRequest(world);
   if (!previous.drive) releaseMotor3D(world, id, previous.motor);
   const motor = previous.drive ? claimMotor3D(world, id, 2) : 0;
+  releaseSuffix(world, previous.suffixHead, previous.suffixCount);
   world.set(id, NavAgent3D, {
+    ...emptySuffix,
     generation,
     motor,
     goalX: goal[0],
@@ -137,8 +161,12 @@ export function setDestination3D(world: World, id: EntityId, goal: Vec3, floor =
 }
 
 export function stopAgent3D(world: World, id: EntityId) {
-  releaseMotor3D(world, id, world.getField(id, NavAgent3D, "motor"));
+  world.read(id, NavAgent3D, (a) => {
+    releaseMotor3D(world, id, a.motor);
+    releaseSuffix(world, a.suffixHead, a.suffixCount);
+  });
   world.set(id, NavAgent3D, {
+    ...emptySuffix,
     status: "idle",
     yieldTo: NULL_ENTITY,
     wait: 0,
@@ -152,7 +180,18 @@ export function stopAgent3D(world: World, id: EntityId) {
   });
 }
 
-export function publishRoute(agent: Agent3D, result: Route3D) {
+export function routeOutcome(a: Pick<Agent3D, "refill" | "suffixCount" | "status" | "incomplete">) {
+  if (a.refill) return "pending";
+  if (a.suffixCount) return "continuing";
+  if (a.status === "walking" || a.status === "traversing" || a.status === "arrived")
+    return a.incomplete ? "partial" : "complete";
+  return a.status;
+}
+
+export function publishRoute(
+  agent: Agent3D,
+  result: Route3D | { status: "capacity"; resource: "suffix" },
+) {
   agent.count = agent.length = agent.corner = agent.stalled = 0;
   agent.vx = agent.vz = 0;
   agent.yieldTo = NULL_ENTITY;
@@ -170,6 +209,11 @@ export function publishRoute(agent: Agent3D, result: Route3D) {
     agent.status = "unreachable";
     return;
   }
+  publishWindow(agent, result);
+}
+
+export function publishWindow(agent: Agent3D, result: Extract<Route3D, { polygons: number[] }>) {
+  agent.corner = agent.stalled = 0;
   agent.status = "walking";
   agent.incomplete = result.status === "partial";
   agent.cost = result.cost;

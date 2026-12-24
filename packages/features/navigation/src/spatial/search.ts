@@ -52,7 +52,7 @@ export function begin(
   surface: Surface3D,
   filter: QueryFilter,
   request: RouteRequest3D,
-): RouteSearch3D | Route3D {
+): RouteSearch3D | Extract<Route3D, { status: "endpoint" }> {
   const from = project(surface, request.from, filter);
   if (from.status !== "located") return { status: "endpoint", end: "from", reason: from };
   const to = project(surface, request.to, filter);
@@ -70,21 +70,17 @@ export function begin(
   return { query, partial: request.partial ?? false };
 }
 
-export function advance(
-  surface: Surface3D,
-  search: RouteSearch3D,
-  budget: number,
-  capacity: number,
-) {
-  const { mesh } = surface;
-  const { query } = search;
-  const used =
-    query.status === Status.IN_PROGRESS ? updateSlicedFindNodePath(mesh, query, budget) : 0;
-  if (query.status === Status.IN_PROGRESS) return { used };
-  return { used, result: finish(surface, search, capacity) };
-}
+export type Corridor3D = {
+  status: "complete" | "partial";
+  polygons: number[];
+  target: Vec3;
+  cost: number;
+};
 
-function finish({ mesh }: Surface3D, { query, partial }: RouteSearch3D, capacity: number): Route3D {
+function finish(
+  { mesh }: Surface3D,
+  { query, partial }: RouteSearch3D,
+): Corridor3D | { status: "unreachable" } {
   // A partial route can approach an action without having reached its exit.
   const best = query.lastBestNode;
   if (best && getNodeByRef(mesh, best.nodeRef).type === NodeType.OFFMESH) {
@@ -96,10 +92,26 @@ function finish({ mesh }: Surface3D, { query, partial }: RouteSearch3D, capacity
   const last = polygons.at(-1)!;
   const complete = last === query.endNodeRef && !(status & Status.PARTIAL_RESULT);
   if (!complete && !partial) return { status: "unreachable" };
-  if (polygons.length > capacity) return { status: "capacity", resource: "corridor" };
   const target = complete
     ? endPosition
     : getClosestPointOnPoly(createGetClosestPointOnPolyResult(), mesh, last, endPosition).position;
+  const cost =
+    polygons.length === 1
+      ? query.filter.getCost(startPosition, target, mesh, undefined, last, undefined)
+      : lastBestNode!.cost +
+        (complete
+          ? 0
+          : query.filter.getCost(lastBestNode!.position, target, mesh, undefined, last, undefined));
+  return { status: complete ? "complete" : "partial", polygons, target, cost };
+}
+
+export function funnel(
+  { mesh }: Surface3D,
+  startPosition: Vec3,
+  { status, polygons, target, cost }: Corridor3D,
+  capacity: number,
+): Route3D {
+  if (polygons.length > capacity) return { status: "capacity", resource: "corridor" };
   const path: Waypoint3D[] = [];
   let start = 0,
     point = startPosition;
@@ -120,14 +132,7 @@ function finish({ mesh }: Surface3D, { query, partial }: RouteSearch3D, capacity
     }
   }
   if (path.length > capacity) return { status: "capacity", resource: "corridor" };
-  const cost =
-    polygons.length === 1
-      ? query.filter.getCost(startPosition, target, mesh, undefined, last, undefined)
-      : lastBestNode!.cost +
-        (complete
-          ? 0
-          : query.filter.getCost(lastBestNode!.position, target, mesh, undefined, last, undefined));
-  return { status: complete ? "complete" : "partial", polygons, path, cost };
+  return { status, polygons, path, cost };
 }
 
 /** A node appears once, followed by indices into that array in heap order. */
@@ -223,11 +228,10 @@ function nodeCount(query: SlicedNodePathQuery) {
 }
 
 /** Bound both the number of expanded nodes and the retained frontier. */
-export function advanceBounded(
+export function advanceCorridor(
   surface: Surface3D,
   search: RouteSearch3D,
   budget: number,
-  capacity: number,
   frontier: number,
 ) {
   let used = 0;
@@ -235,14 +239,32 @@ export function advanceBounded(
   while (used < budget) {
     // A baked node has at most 32 outgoing edges.
     const slice = Math.min(budget - used, Math.max(1, Math.floor((frontier - count) / 32)));
-    const step = advance(surface, search, slice, capacity);
-    used += step.used;
+    if (search.query.status === Status.IN_PROGRESS)
+      used += updateSlicedFindNodePath(surface.mesh, search.query, slice);
     count = nodeCount(search.query);
     if (count > frontier)
       return { used, result: { status: "capacity", resource: "frontier" } as const };
-    if (step.result) return { used, result: step.result };
+    if (search.query.status !== Status.IN_PROGRESS)
+      return { used, result: finish(surface, search) };
   }
   return { used, result: undefined };
+}
+
+export function advanceBounded(
+  surface: Surface3D,
+  search: RouteSearch3D,
+  budget: number,
+  capacity: number,
+  frontier: number,
+) {
+  const { used, result } = advanceCorridor(surface, search, budget, frontier);
+  return {
+    used,
+    result:
+      result && "polygons" in result
+        ? funnel(surface, search.query.startPosition, result, capacity)
+        : result,
+  };
 }
 
 export function route3D(

@@ -2,17 +2,11 @@ import { NULL_ENTITY, type EntityId, type Query, type ReadTerm, type World } fro
 import { detAtan2, detHypot } from "@takten/math";
 import { CharacterMotor3D, claimMotor3D, driveMotor3D } from "@takten/physics3d";
 import type { Transform3D } from "@takten/transform";
-import {
-  getNodeByRef,
-  NodeType,
-  getPortalPoints,
-  raycast,
-  type QueryFilter,
-  type Vec3,
-} from "navcat";
+import { getPortalPoints, raycast, type QueryFilter, type Vec3 } from "navcat";
 import { AvoidanceVelocities, MAX_LINES, type AgentBody } from "../avoidance";
 import { easeVelocity } from "../velocity";
 import { nextRequest, replan, retryRoute, type NavAgent3D } from "./agent";
+import { canRefill, legIndex } from "./continuation";
 import { project, type Location3D, type Surface3D } from "./map";
 import type { RouteLimits3D } from "./scheduler";
 
@@ -102,22 +96,18 @@ export function createSteering3D(
   }
   return (ids: EntityId[], indices: Map<EntityId, number>, agents: AgentQuery, dt: number) => {
     const [a, pose] = agents.cursors;
+    const activeLeg: QueryFilter = {
+      getCost: filter.getCost,
+      passFilter: (ref) => legIndex(a, ref) >= 0,
+    };
     occupants.clear();
     reserved.clear();
     entrants.clear();
-    let retried = 0,
-      queued = 0;
-    const invalidate = () => {
-      queued++;
-      replan(world, a);
-    };
+    let retried = 0;
     const retry = () => {
       a.vx = a.vz = 0;
       if (retried >= limits.starts && a.retries < limits.retries) return;
-      if (retryRoute(world, a, limits.retries)) {
-        retried++;
-        queued++;
-      }
+      if (retryRoute(world, a, limits.retries)) retried++;
     };
     for (const id of ids) {
       agents.seek(indices.get(id)!);
@@ -140,7 +130,7 @@ export function createSteering3D(
         continue;
       }
       if (a.status === "walking" && a.yieldTo !== NULL_ENTITY && a.floor !== location.floor)
-        invalidate();
+        replan(world, a);
       a.floor = location.floor;
       if (!a.layers && !a.mask && !a.speed) continue;
       let next = -1;
@@ -183,27 +173,18 @@ export function createSteering3D(
           world.getField(id, CharacterMotor3D, "phase") !== "placement" &&
           world.getField(id, CharacterMotor3D, "teleport") === "none");
       const { polygon, point } = self.location;
+      let index = -1;
       if (a.yieldTo === NULL_ENTITY) {
-        // Only the walk between the last and next action belongs to this leg.
-        let leg = 0;
-        for (let i = 0; i < a.corner; i++) if (a.crossings.get(i) >= 0) leg++;
-        let inCorridor = false;
-        for (let i = 0; i < a.length; i++) {
-          const ref = a.polygons.get(i);
-          if (getNodeByRef(mesh, ref).type === NodeType.OFFMESH) {
-            if (leg === 0) break;
-            leg--;
-          } else if (leg === 0 && ref === polygon) {
-            inCorridor = true;
-            break;
-          }
-        }
-        if (!inCorridor) {
+        index = legIndex(a, polygon);
+        if (index < 0) {
           retry();
           continue;
         }
+        a.refill =
+          a.suffixCount > 0 && a.length - index <= Math.min(8, Math.max(1, limits.corridor - 2));
         const bay = waitingBay(self);
         if (bay) {
+          a.refill = false;
           a.yieldTo = bay.other;
           a.bayX = bay.target[0];
           a.bayZ = bay.target[2];
@@ -220,7 +201,7 @@ export function createSteering3D(
           detHypot(self.x - winner.x, self.y - winner.y) > profile.radius * 14 ||
           raycast(mesh, polygon, point, [a.bayX, self.foot, a.bayZ], filter).t < 1
         ) {
-          invalidate();
+          replan(world, a);
           continue;
         }
         if (solved && ++a.wait >= limits.stallSteps * 4) {
@@ -232,13 +213,14 @@ export function createSteering3D(
         dz = (yielding ? a.bayZ : a.zs.get(a.corner)) - pose.z;
       let gap = detHypot(dx, dz);
       const final = a.corner + 1 === a.count;
+      const reach = final && a.suffixCount ? 0.001 : Math.max(0.001, a.stopDistance);
       if (yielding && gap <= a.stopDistance) {
         a.vx = a.vz = 0;
         continue;
       }
       if (
         !yielding &&
-        gap <= Math.max(0.001, a.stopDistance) &&
+        gap <= reach &&
         Math.abs(a.ys.get(a.corner) - self.foot) <= profile.climb + 2 * profile.cellHeight
       ) {
         const link = a.crossings.get(a.corner);
@@ -253,9 +235,11 @@ export function createSteering3D(
         }
         if (final) {
           a.vx = a.vz = 0;
-          if (a.incomplete) a.status = "partial";
+          if (canRefill(world, mesh, a, index, limits.corridor)) a.refill = true;
+          else if (a.suffixCount) retry();
+          else if (a.incomplete) a.status = "partial";
           else if (
-            self.goalDistance <= Math.max(0.001, a.stopDistance) &&
+            self.goalDistance <= reach &&
             (a.goalFloor < 0 || a.floor === a.goalFloor) &&
             raycast(
               mesh,
@@ -320,8 +304,9 @@ export function createSteering3D(
       }
       solver.near.sort((x, y) => x.distance - y.distance || x.body.entity - y.body.entity);
       if (solver.near.length > MAX_LINES) solver.near.length = MAX_LINES;
+      const movement = a.suffixCount && !yielding ? activeLeg : filter;
       const trace = (x: number, z: number) =>
-        raycast(mesh, polygon, point, [point[0] + x * dt, point[1], point[2] + z * dt], filter);
+        raycast(mesh, polygon, point, [point[0] + x * dt, point[1], point[2] + z * dt], movement);
       solver.solve(
         self,
         out.x,
@@ -357,11 +342,12 @@ export function createSteering3D(
     }
     for (const { id } of entrants.values()) {
       agents.seek(indices.get(id)!);
+      a.refill = false;
       a.status = "traversing";
       a.wait = 0;
       a.generation = nextRequest(world);
       if (a.motor) a.motor = claimMotor3D(world, id, 3);
     }
-    return { retried, queued };
+    return retried;
   };
 }

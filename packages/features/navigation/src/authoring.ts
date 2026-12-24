@@ -32,6 +32,8 @@ export const spatialAuthoring = defineBuiltinAuthoring({
     [
       NavAgent3D,
       {
+        version: 2,
+        migrations: { 1: (fields) => fields },
         title: { "zh-CN": "三维寻路角色", en: "3D navigation agent" },
         fields: {
           speed: { min: 0, unit: "m/s", title: { "zh-CN": "移动速度" } },
@@ -41,6 +43,15 @@ export const spatialAuthoring = defineBuiltinAuthoring({
           footOffset: { unit: "m", title: { "zh-CN": "脚底偏移" } },
           drive: { title: { en: "Drive character motor", "zh-CN": "驱动角色运动" } },
           partial: { title: { en: "Allow partial paths", "zh-CN": "允许部分路径" } },
+          continuation: { title: { en: "Continue long routes", "zh-CN": "分段跟随长路径" } },
+          suffixHead: { ...state, title: { en: "First suffix slot", "zh-CN": "后续路径首槽位" } },
+          suffixCount: { ...state, title: { en: "Retained entries", "zh-CN": "后续路径项数" } },
+          suffixRequired: { ...state, title: { en: "Slots requested", "zh-CN": "申请槽位数" } },
+          suffixAvailable: {
+            ...state,
+            title: { en: "Free slots at request", "zh-CN": "申请时可用槽位数" },
+          },
+          refill: { ...state, title: { en: "Refill pending", "zh-CN": "等待补充路径" } },
           priority: { title: { en: "Avoidance priority", "zh-CN": "避让优先级" } },
           horizon: { min: 0, unit: "s", title: { en: "Time ahead", "zh-CN": "提前避让时间" } },
           layers: { ...layers, title: { "zh-CN": "所在层", en: "Own layers" } },
@@ -68,6 +79,7 @@ export const spatialAuthoring = defineBuiltinAuthoring({
             title: { "zh-CN": "耗尽的资源", en: "Resource exhausted" },
             enumTitles: {
               corridor: { "zh-CN": "路径走廊" },
+              suffix: { "zh-CN": "后续路径空间" },
               frontier: { "zh-CN": "待搜索节点" },
               expansions: { "zh-CN": "扩展次数" },
             },
