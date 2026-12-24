@@ -4,7 +4,7 @@ import type { App } from "@takten/core";
 import { Read, type EntityId } from "@takten/ecs";
 import { Billboard3D, Light3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { detCos, detSin } from "@takten/math";
-import { Collider3D, Physics3D } from "@takten/physics3d";
+import { Collider3D, createOverlapBuffer3D, Physics3D } from "@takten/physics3d";
 import { Render } from "@takten/render";
 import type { SceneContext } from "@takten/scene/runtime";
 import { Transform3D } from "@takten/transform";
@@ -142,6 +142,11 @@ export function outpost(app: App, context: SceneContext, view: Models) {
     lastZ = Infinity,
     lastWidth = 0,
     lastHeight = 0;
+  const regionShape = { shape: "box" as const, hx: 0, hy: 1, hz: 0 };
+  const regionPose = { x: 0, y: 1.1, z: 0 };
+  const coverFilter = { layers: 1 } as const;
+  let regionHits = createOverlapBuffer3D(64);
+  const region = new Set<EntityId>();
 
   function refresh(x: number, z: number, width: number, height: number) {
     if (physics.stepIndex === undefined) return;
@@ -157,12 +162,16 @@ export function outpost(app: App, context: SceneContext, view: Models) {
     lastWidth = width;
     lastHeight = height;
     const radius = 0.5 * Math.sqrt(width ** 2 + (height / foreshortening) ** 2) + apron;
-    const hits = physics.overlap(
-      { shape: "box", hx: radius, hy: 1, hz: radius },
-      { x, y: 1.1, z },
-      { layers: 1 },
-    );
-    const region = new Set(hits.map((hit) => hit.collider));
+    regionShape.hx = radius;
+    regionShape.hz = radius;
+    regionPose.x = x;
+    regionPose.z = z;
+    if (physics.overlapInto(regionShape, regionPose, regionHits, coverFilter) === "overflow") {
+      regionHits = createOverlapBuffer3D(regionHits.required);
+      physics.overlapInto(regionShape, regionPose, regionHits, coverFilter);
+    }
+    region.clear();
+    for (let i = 0; i < regionHits.count; i++) region.add(regionHits.colliders[i]! as EntityId);
     for (const [source, id] of active) {
       if (region.has(source)) continue;
       world.setField(id, Model3D, "visible", false);

@@ -8,6 +8,7 @@ import "@takten/platform/wasmTextDecoder";
 import * as raw from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.js";
 import path from "@dimforge/rapier3d-deterministic/rapier_wasm3d_bg.wasm";
 import { Device } from "./device";
+import { MAX_QUERY_SCRATCH_CAPACITY } from "./queries";
 import { requests } from "./requests";
 
 import { rapier3dIdentity } from "./identity";
@@ -40,7 +41,21 @@ const acquire = Effect.suspend(() => {
 
 export function rapierPhysics3d({
   imageBytes = 1048576,
-}: { readonly imageBytes?: number } = {}): Physics3DBackend<DownloadError | WasmError, Platform> {
+  queryScratchCapacity,
+}: {
+  readonly imageBytes?: number;
+  readonly queryScratchCapacity?: number;
+} = {}): Physics3DBackend<DownloadError | WasmError, Platform> {
+  if (
+    queryScratchCapacity !== undefined &&
+    (!Number.isSafeInteger(queryScratchCapacity) ||
+      queryScratchCapacity < 1 ||
+      queryScratchCapacity > MAX_QUERY_SCRATCH_CAPACITY)
+  ) {
+    throw new Error(
+      `[physics3d] queryScratchCapacity must be an integer from 1 to ${MAX_QUERY_SCRATCH_CAPACITY}`,
+    );
+  }
   return {
     name: "rapier",
     capabilities: { deterministic: true, rollback: true },
@@ -54,7 +69,7 @@ export function rapierPhysics3d({
       return (app) =>
         Effect.flatMap(acquire, (heap) =>
           Effect.acquireRelease(
-            Effect.sync(() => new Device(app, raw, heap, catalog, image)),
+            Effect.sync(() => new Device(app, raw, heap, catalog, image, queryScratchCapacity)),
             (device) => Effect.sync(() => device.dispose()),
           ),
         );

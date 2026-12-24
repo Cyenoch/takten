@@ -89,6 +89,14 @@ class Cursor {
   }
 }
 
+interface PackedTablesCache {
+  bodies: Tables["bodies"]["rows"];
+  colliders: Tables["colliders"]["rows"];
+  joints: Tables["joints"]["rows"];
+  words: Uint32Array;
+}
+const packedCache = new WeakMap<Native, PackedTablesCache>();
+
 export function capture(
   world: World,
   image: ResizableRawResourceDef,
@@ -100,12 +108,11 @@ export function capture(
 ) {
   const solver = n.serialize();
   const { bodies, colliders, joints } = tables;
-  let words =
-    header +
+  const tableWords =
     bodies.rows.size * (5 + bodies.width) +
     colliders.rows.size * (5 + colliders.width) +
-    joints.rows.size * (5 + joints.width) +
-    pairs.length * pairWords;
+    joints.rows.size * (5 + joints.width);
+  let words = header + tableWords + pairs.length * pairWords;
   for (const c of characters.values()) words += characterWords + 3 * c.normals.length;
   const size = (words + Math.ceil(solver.byteLength / 4)) * 4;
   if (size > image.maxByteLength)
@@ -125,9 +132,27 @@ export function capture(
       joints.rows.size,
       pairs.length,
     ]);
-    out.put(bodies, n.bodyHandles);
-    out.put(colliders, n.colliderHandles);
-    out.put(joints, n.jointHandles);
+    const cached = packedCache.get(n);
+    if (
+      cached &&
+      cached.bodies === bodies.rows &&
+      cached.colliders === colliders.rows &&
+      cached.joints === joints.rows &&
+      cached.words.length === tableWords
+    ) {
+      out.words.set(cached.words, header);
+      out.offset = header + tableWords;
+    } else {
+      out.put(bodies, n.bodyHandles);
+      out.put(colliders, n.colliderHandles);
+      out.put(joints, n.jointHandles);
+      packedCache.set(n, {
+        bodies: bodies.rows,
+        colliders: colliders.rows,
+        joints: joints.rows,
+        words: out.words.slice(header, header + tableWords),
+      });
+    }
     for (const pair of pairs) {
       out.words[out.offset++] = pair.a;
       out.words[out.offset++] = pair.b;

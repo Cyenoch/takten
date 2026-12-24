@@ -9,7 +9,7 @@ import {
   type World,
 } from "@takten/ecs";
 import { Navigation3D, type Endpoint3D } from "@takten/navigation/spatial";
-import { Physics3D } from "@takten/physics3d";
+import { createHitBuffer3D, createOverlapBuffer3D, Physics3D } from "@takten/physics3d";
 import { GlobalTransform3D } from "@takten/transform";
 import type { Vec3 } from "@takten/math";
 import {
@@ -88,6 +88,14 @@ export function perception3DPlugin(options: Partial<PerceptionBudget> = {}): Plu
       b.system("preUpdate", "perception3d.look", (app) => {
         const { world } = app;
         const physics = app.get(Physics3D);
+        const nearShape = { shape: "sphere" as const, radius: 0 };
+        const nearFilter = { layers: 0, exclude: NULL_ENTITY as EntityId };
+        let nearBuffer = createOverlapBuffer3D(64);
+        const nearResult: EntityId[] = [];
+        const blockerDir = { x: 0, y: 0, z: 0 };
+        const blockerExclude: [EntityId, EntityId] = [NULL_ENTITY, NULL_ENTITY];
+        const blockerFilter = { layers: 0, exclude: blockerExclude };
+        const blockerHit = createHitBuffer3D();
         const activity = sense(
           app,
           {
@@ -98,21 +106,29 @@ export function perception3DPlugin(options: Partial<PerceptionBudget> = {}): Plu
               return { x: m.m03, y: m.m13, z: m.m23, forward: { x: -m.m02, y: -m.m12, z: -m.m22 } };
             },
             near(self, at, s) {
-              return physics
-                .overlap({ shape: "sphere", radius: s.sightRange }, at, {
-                  layers: s.targets,
-                  exclude: self,
-                })
-                .map((h) => h.body);
+              nearShape.radius = s.sightRange;
+              nearFilter.layers = s.targets;
+              nearFilter.exclude = self;
+              if (physics.overlapInto(nearShape, at, nearBuffer, nearFilter) === "overflow") {
+                nearBuffer = createOverlapBuffer3D(nearBuffer.required);
+                physics.overlapInto(nearShape, at, nearBuffer, nearFilter);
+              }
+              nearResult.length = nearBuffer.count;
+              for (let i = 0; i < nearBuffer.count; i++) {
+                nearResult[i] = nearBuffer.bodies[i]! as EntityId;
+              }
+              return nearResult;
             },
             blocker(self, target, at, to, s, distance) {
-              const direction = { x: to.x - at.x, y: to.y - at.y, z: to.z - at.z };
-              return (
-                physics.ray(at, direction, distance, {
-                  layers: s.blockers,
-                  exclude: [self, target],
-                })[0]?.body ?? NULL_ENTITY
-              );
+              blockerDir.x = to.x - at.x;
+              blockerDir.y = to.y - at.y;
+              blockerDir.z = to.z - at.z;
+              blockerExclude[0] = self;
+              blockerExclude[1] = target;
+              blockerFilter.layers = s.blockers;
+              return physics.rayFirst(at, blockerDir, distance, blockerHit, blockerFilter)
+                ? blockerHit.body
+                : NULL_ENTITY;
             },
             noises: (visit) => world.events.peek(Noise3D, visit),
             version: () => app.get(Navigation3D).revision,

@@ -20,7 +20,7 @@ export function assertBinding() {
   if (trap) throw new Error("[physics3d] Rapier trapped. Reload the game module", { cause: trap });
 }
 
-function recordTrap(error: unknown) {
+export function recordTrap(error: unknown) {
   if (
     typeof WebAssembly !== "undefined" &&
     typeof WebAssembly.RuntimeError === "function" &&
@@ -65,8 +65,12 @@ export class Native {
   readonly events;
   readonly pipeline;
   readonly serializer;
+  readonly vecScratch;
+  readonly characterController;
+  readonly characterCollision;
   readonly scratch = new Float32Array(4);
   private readonly owned: { free(): void }[] = [];
+  private readonly disposers: (() => void)[] = [];
 
   constructor(
     readonly raw: Bindings,
@@ -97,6 +101,9 @@ export class Native {
       this.ccd = this.own(new raw.RawCCDSolver());
       this.events = this.own(new raw.RawEventQueue(true));
       this.pipeline = this.own(new raw.RawPhysicsPipeline());
+      this.vecScratch = this.own(new raw.RawVector(0, 0, 0));
+      this.characterController = this.own(new raw.RawKinematicCharacterController(0));
+      this.characterCollision = this.own(new raw.RawCharacterCollision());
     } catch (error) {
       recordTrap(error);
       this.free();
@@ -105,13 +112,23 @@ export class Native {
       if (!trap) saved?.free();
     }
   }
-  private own<T extends { free(): void }>(item: T | undefined): T {
+  own<T extends { free(): void }>(item: T | undefined): T {
     if (!item) throw new Error("[physics3d] incomplete Rapier image");
     this.owned.push(item);
     Native.liveResources++;
     return item;
   }
+  onFree(fn: () => void) {
+    this.disposers.push(fn);
+  }
+  releaseResource(resource: { free(): void }) {
+    Native.liveResources--;
+    if (!trap) resource.free();
+  }
   free() {
+    while (this.disposers.length) {
+      this.disposers.pop()!();
+    }
     while (this.owned.length) {
       const resource = this.owned.pop()!;
       Native.liveResources--;

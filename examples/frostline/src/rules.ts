@@ -14,7 +14,13 @@ import {
 import { readInput } from "@takten/input";
 import { detCos, detHypot, detSin, type Vec3 } from "@takten/math";
 import { NavAgent3D, stopAgent3D } from "@takten/navigation/spatial";
-import { CharacterMotor3D, claimMotor3D, driveMotor3D, Physics3D } from "@takten/physics3d";
+import {
+  CharacterMotor3D,
+  claimMotor3D,
+  createHitBuffer3D,
+  driveMotor3D,
+  Physics3D,
+} from "@takten/physics3d";
 import { markSceneOwned, requestScene } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { mix } from "./mix";
@@ -77,6 +83,7 @@ function matchStep(app: App) {
   const shotDir = { x: 0, y: 0, z: 0 };
   const dropOrigin = { x: 0, y: 0.46, z: 0 };
   const dropDir = { x: 0, y: 0, z: 0 };
+  const dropHit = createHitBuffer3D();
   const shooterFacing = { aimX: 0, aimZ: -1, dash: 0 };
   const motorIntent = { x: 0, z: 0 };
   let baseAcceleration = 42;
@@ -110,8 +117,9 @@ function matchStep(app: App) {
       dropOrigin.z = z;
       dropDir.x = dx;
       dropDir.z = dz;
-      const hit = physics.ray(dropOrigin, dropDir, 0.85, coverLayer)[0];
-      const clearance = hit ? Math.max(0, hit.distance - 0.22) : 0.65;
+      const clearance = physics.rayFirst(dropOrigin, dropDir, 0.85, dropHit, coverLayer)
+        ? Math.max(0, dropHit.distance - 0.22)
+        : 0.65;
       dropX = x + dx * clearance;
       dropZ = z + dz * clearance;
     }

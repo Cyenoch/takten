@@ -43,6 +43,23 @@ export interface PhysicsStats3D {
   readonly wasmBytes: number;
 }
 
+export interface PhysicsWork3D {
+  candidates: number;
+  narrowTests: number;
+  earlyExits: number;
+  resultWrappers: number;
+  /** Transient JS query allocations (wrapper objects, fallback growth, full-result arrays/hits). */
+  jsAllocs: number;
+  /** Transient or cache-miss WASM query allocations (wrappers, native shapes/rotations). */
+  wasmAllocs: number;
+  wasmBytes: number;
+  imageBytes: number;
+  syncMs: number;
+  motorMs: number;
+  solveMs: number;
+  captureMs: number;
+}
+
 export interface PhysicsDebug3D {
   readonly stepIndex: number;
   readonly colliders: readonly {
@@ -78,9 +95,12 @@ export interface Physics3DApi extends PhysicsQueries3D {
   character(entity: EntityId): CharacterMotion3D | undefined;
   pairs(): readonly PhysicsPair3D[];
   stats(): PhysicsStats3D;
+  queryStats(): Readonly<PhysicsWork3D>;
   debug(): PhysicsDebug3D;
 }
 export interface CharacterMotors3D {
+  /** Prepare per-step motor state before reconciliation. */
+  prepare?(dt: number): void;
   /** Resolve once before a move, after excluding placements and checking the previous support. */
   resolve(
     entity: EntityId,

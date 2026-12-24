@@ -20,6 +20,7 @@ export interface Definition<T> {
   readonly a: EntityId;
   readonly b: EntityId;
   readonly local?: Pose3D;
+  directPose?: Pose3D;
 }
 export type Body = ComponentSnapshot<typeof RigidBody3D.schema>;
 export type Collider = ComponentSnapshot<typeof Collider3D.schema>;
@@ -48,7 +49,11 @@ export class Definitions<S extends Fields> {
   rows = new Map<EntityId, Definition<ComponentSnapshot<S>>>();
   private readonly edits = new Map<EntityId, Definition<ComponentSnapshot<S>>>();
   private readonly ids: EntityId[] = [];
+  private lastId = 0;
+  private sorted = true;
   private readonly collectId = (id: EntityId) => {
+    if (id < this.lastId) this.sorted = false;
+    this.lastId = id;
     this.ids.push(id);
   };
   private readonly query;
@@ -70,8 +75,10 @@ export class Definitions<S extends Fields> {
   collect() {
     this.edits.clear();
     this.ids.length = 0;
+    this.lastId = 0;
+    this.sorted = true;
     this.query.each(this.collectId);
-    this.ids.sort((a, b) => a - b);
+    if (!this.sorted) this.ids.sort((a, b) => a - b);
     return this.ids;
   }
 
@@ -90,7 +97,12 @@ export class Definitions<S extends Fields> {
     return true;
   }
 
-  resolve(id: EntityId, a = NULL_ENTITY, b = NULL_ENTITY, local?: Pose3D) {
+  resolve(
+    id: EntityId,
+    a = NULL_ENTITY,
+    b = NULL_ENTITY,
+    local?: Pose3D,
+  ): Definition<ComponentSnapshot<S>> {
     const previous = this.rows.get(id);
     if (
       previous &&

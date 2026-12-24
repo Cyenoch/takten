@@ -109,7 +109,6 @@ export function physics3dPlugin<E, R>({
         const device = app.get(Physics3D) as Physics3DDevice;
         const controllers = motors ? characterMotors3D(app.world, device) : undefined;
         return (_world, dt) => {
-          controllers?.prepare(dt);
           device.step(dt, controllers);
         };
       });

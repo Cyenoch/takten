@@ -54,8 +54,8 @@ for (const projection of ["perspective", "orthographic"] as const) {
       app.frame(0);
       expect(shot().status).toBe("uncommitted");
       game.step();
-      const sweep = spyOn(physics, "sweep");
-      const overlap = spyOn(physics, "overlap");
+      const sweep = spyOn(physics, "sweepFirst");
+      const overlap = spyOn(physics, "overlapInto");
       try {
         app.frame(0);
         expect(sweep).toHaveBeenCalledTimes(1);
@@ -95,7 +95,7 @@ for (const projection of ["perspective", "orthographic"] as const) {
       local.show(start);
       app.frame(0);
       local.show(camera, { seconds: 1 });
-      const overlapOnly = spyOn(physics, "overlap");
+      const overlapOnly = spyOn(physics, "overlapInto");
       try {
         app.frame(0);
         expect(shot()).toMatchObject({ status: "clear", distance: 0 });

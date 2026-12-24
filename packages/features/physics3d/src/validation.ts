@@ -99,10 +99,12 @@ export function validateRigidPose3D(pose: Pose3D, at: Location): void {
   finite(name, "y", pose.y, at);
   finite(name, "z", pose.z, at);
   unit(name, "qw", pose.qx, pose.qy, pose.qz, pose.qw, at);
-  for (const axis of ["scaleX", "scaleY", "scaleZ"] as const) {
-    if (pose[axis] !== 1)
-      throw new Physics3DValidationError(name, axis, "physics requires unit scale", at);
-  }
+  if (pose.scaleX !== 1)
+    throw new Physics3DValidationError(name, "scaleX", "physics requires unit scale", at);
+  if (pose.scaleY !== 1)
+    throw new Physics3DValidationError(name, "scaleY", "physics requires unit scale", at);
+  if (pose.scaleZ !== 1)
+    throw new Physics3DValidationError(name, "scaleZ", "physics requires unit scale", at);
 }
 
 export function validateRigidBody3D(body: Body, at: Location): void {
@@ -118,8 +120,12 @@ export function validateVelocity3D(
   value: ReadonlyCursor<typeof Velocity3D.schema>,
   at: Location,
 ): void {
-  for (const field of ["x", "y", "z", "wx", "wy", "wz"] as const)
-    finite("Velocity3D", field, value[field], at);
+  finite("Velocity3D", "x", value.x, at);
+  finite("Velocity3D", "y", value.y, at);
+  finite("Velocity3D", "z", value.z, at);
+  finite("Velocity3D", "wx", value.wx, at);
+  finite("Velocity3D", "wy", value.wy, at);
+  finite("Velocity3D", "wz", value.wz, at);
 }
 
 export function validateCollider3D(

@@ -62,12 +62,12 @@ export function spotted(
   rayDirection.x = dx;
   rayDirection.y = targetHeight - fromHeight;
   rayDirection.z = dz;
-  return !physics.ray(
+  return !physics.occluded(
     rayOrigin,
     rayDirection,
     detHypot(range, targetHeight - fromHeight),
     coverLayer,
-  ).length;
+  );
 }
 
 // Arrow keys only have eight headings. Give directional controls a narrow

@@ -11,7 +11,12 @@ import {
   type World,
 } from "@takten/ecs";
 import { affine3D, v2, type Affine3D, type Vec3 } from "@takten/math";
-import { Physics3D, type QueryFilter3D } from "@takten/physics3d";
+import {
+  createHitBuffer3D,
+  createOverlapBuffer3D,
+  Physics3D,
+  type QueryFilter3D,
+} from "@takten/physics3d";
 import {
   projectionSpan3D,
   view3D,
@@ -450,6 +455,10 @@ export function resolveShot(
   return view;
 }
 
+const cameraSweepHit = createHitBuffer3D();
+const cameraFirstOverlap = createOverlapBuffer3D(1);
+const cameraClearOverlap = createOverlapBuffer3D(0);
+
 /** A single oriented cast covers the whole final near plane, including its corners during a blend. */
 function protectShot(
   app: App,
@@ -494,34 +503,36 @@ function protectShot(
     qw,
   });
   const filter: QueryFilter3D = { exclude, layers: rig.layers, mask: rig.mask };
-  const hit =
-    distance === 0
-      ? undefined
-      : physics.sweep(shape, center(pivot), direction, distance, filter)[0];
-  const blocked =
-    distance === 0
-      ? physics.overlap(shape, center(pivot), filter)[0]
-      : hit?.initialOverlap
-        ? hit
-        : undefined;
-  if (blocked) {
+  const pivotPose = center(pivot);
+  const hasHit =
+    distance > 0 &&
+    physics.sweepFirst(shape, pivotPose, direction, distance, cameraSweepHit, filter);
+  let blockedCollider: EntityId | undefined;
+  if (distance === 0) {
+    physics.overlapInto(shape, pivotPose, cameraFirstOverlap, filter);
+    if (cameraFirstOverlap.count > 0)
+      blockedCollider = cameraFirstOverlap.colliders[0]! as EntityId;
+  } else if (hasHit && cameraSweepHit.initialOverlap) {
+    blockedCollider = cameraSweepHit.collider;
+  }
+  if (blockedCollider !== undefined) {
     const eye =
       previous &&
       (previous.status !== "blocked-origin" || previous.distance > 0) &&
-      !physics.overlap(shape, center(previous.eye), filter).length
+      physics.overlapInto(shape, center(previous.eye), cameraClearOverlap, filter) === "complete"
         ? previous.eye
         : pivot;
     return {
       ...shot,
       step,
       status: "blocked-origin",
-      collider: blocked.collider,
+      collider: blockedCollider,
       eye,
       distance: Math.hypot(eye.x - pivot.x, eye.y - pivot.y, eye.z - pivot.z),
     };
   }
   if (distance === 0) return { ...shot, step, status: "clear" };
-  const safe = hit ? Math.min(distance, hit.distance) : distance;
+  const safe = hasHit ? Math.min(distance, cameraSweepHit.distance) : distance;
   const recovering =
     !preview &&
     previous &&
@@ -533,7 +544,7 @@ function protectShot(
   const travel = recovering
     ? v2.lerpScalar(previous.distance, safe, 1 - Math.exp(-dt / rig.recovery))
     : safe;
-  if (travel >= distance - 1e-8 && !hit) return { ...shot, step, status: "clear" };
+  if (travel >= distance - 1e-8 && !hasHit) return { ...shot, step, status: "clear" };
   const ratio = travel / distance;
   const eye = {
     x: pivot.x + direction.x * ratio,
@@ -545,7 +556,7 @@ function protectShot(
     step,
     eye,
     distance: travel,
-    status: hit ? "constrained" : "recovering",
-    collider: hit?.collider,
+    status: hasHit ? "constrained" : "recovering",
+    collider: hasHit ? cameraSweepHit.collider : undefined,
   };
 }

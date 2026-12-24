@@ -1,7 +1,7 @@
 import type { App } from "@takten/core";
-import type { EntityId } from "@takten/ecs";
+import { NULL_ENTITY, type EntityId } from "@takten/ecs";
 import type { Physics2D } from "@takten/physics2d";
-import type { Physics3D } from "@takten/physics3d";
+import type { HitBuffer3D, Physics3D } from "@takten/physics3d";
 import type { Obstruction } from "./components";
 import type { Dimension, Location, Point } from "./spatial";
 
@@ -36,6 +36,23 @@ export class Obstructions {
   private reserved = 0;
   private readonly budget: number;
   private readonly maxAge: number;
+  private readonly rayDir = { x: 0, y: 0, z: 0 };
+  private readonly rayHit: HitBuffer3D = {
+    collider: NULL_ENTITY,
+    body: NULL_ENTITY,
+    sensor: false,
+    distance: 0,
+    initialOverlap: false,
+    point: { x: 0, y: 0, z: 0 },
+    normal: { x: 0, y: 0, z: 0 },
+  };
+  private readonly exclude: EntityId[] = [];
+  private readonly filter: {
+    layers: number | undefined;
+    mask: number | undefined;
+    sensors: false;
+    exclude: EntityId[];
+  } = { layers: undefined, mask: undefined, sensors: false, exclude: this.exclude };
   constructor(
     private readonly app: App,
     private readonly options: ObstructionOptions = {},
@@ -107,20 +124,21 @@ export class Obstructions {
     if (probe.sample?.key !== key || probe.sample.provider !== provider) probe.sample = undefined;
     if (this.remaining > this.reserved) {
       this.remaining--;
-      const exclude: EntityId[] = [];
-      if (listener.body) exclude.push(listener.body);
-      if (body) exclude.push(body);
-      const filter = { layers, mask, sensors: false, exclude };
+      this.exclude.length = 0;
+      if (listener.body) this.exclude.push(listener.body);
+      if (body) this.exclude.push(body);
+      this.filter.layers = layers;
+      this.filter.mask = mask;
       let obstacle: EntityId | undefined;
       if (spatial && "z" in listener) {
-        const direction = {
-          x: (at.x - listener.x) / distance,
-          y: (at.y - listener.y) / distance,
-          z: (at.z! - listener.z) / distance,
-        };
-        obstacle = spatial.ray(listener, direction, distance, filter)[0]?.collider;
+        this.rayDir.x = (at.x - listener.x) / distance;
+        this.rayDir.y = (at.y - listener.y) / distance;
+        this.rayDir.z = (at.z! - listener.z) / distance;
+        obstacle = spatial.rayFirst(listener, this.rayDir, distance, this.rayHit, this.filter)
+          ? this.rayHit.collider
+          : undefined;
       } else if (planar) {
-        obstacle = planar.raycast(listener.x, listener.y, at.x, at.y, filter)?.entity;
+        obstacle = planar.raycast(listener.x, listener.y, at.x, at.y, this.filter)?.entity;
       }
       probe.sample = { key, provider, frame: this.frame, obstacle };
     }

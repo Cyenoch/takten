@@ -17,7 +17,7 @@ import type { App, FrameInfo } from "@takten/core";
 import { Read, type EntityId } from "@takten/ecs";
 import { Environment3D, Light3D, Model3D, Primitive3D, Surface3D } from "@takten/graphics3d";
 import { angleDelta, detAtan2, detCos, detSin, wrapAngle } from "@takten/math";
-import { CharacterMotor3D, Physics3D } from "@takten/physics3d";
+import { CharacterMotor3D, createHitBuffer3D, Physics3D } from "@takten/physics3d";
 import { RenderTarget2D } from "@takten/render";
 import { sampleTransform3D, Transform3D } from "@takten/transform";
 import { type Models, saturate, yaw } from "./models";
@@ -241,6 +241,10 @@ export function operators(app: App, view: Models, portrait: number) {
   const flutter = scarf(view, skins[0]!.torso);
   const visible = new Map<EntityId, ReturnType<typeof outfit>>();
   const motion = { time: 0, angle: 0, forward: 0, lateral: 0 };
+  const wallOrigin = { x: 0, y: 1.31, z: 0 };
+  const wallDir = { x: 0, y: 0, z: 0 };
+  const wallFilter = { layers: 1 } as const;
+  const wallHit = createHitBuffer3D();
   function hide(id: EntityId) {
     const skin = visible.get(id);
     if (!skin) return;
@@ -344,17 +348,16 @@ export function operators(app: App, view: Models, portrait: number) {
       const reach = actions.kind === "gun" ? actions.reach : 0;
       if (hero || skin.rayCooldown <= 0) {
         skin.rayCooldown = hero ? 0 : 2;
-        const wall =
-          reach && physics.stepIndex !== undefined
-            ? physics.ray(
-                { x: pose.m03, y: 1.31, z: pose.m23 },
-                { x: actor.aimX, y: 0, z: actor.aimZ },
-                reach,
-                { layers: 1 },
-              )[0]
-            : undefined;
+        let wall = false;
+        if (reach && physics.stepIndex !== undefined) {
+          wallOrigin.x = pose.m03;
+          wallOrigin.z = pose.m23;
+          wallDir.x = actor.aimX;
+          wallDir.z = actor.aimZ;
+          wall = physics.rayFirst(wallOrigin, wallDir, reach, wallHit, wallFilter);
+        }
         skin.wallRaise =
-          wall && !(hero && inspecting) ? saturate((reach - wall.distance) / 0.72) : 0;
+          wall && !(hero && inspecting) ? saturate((reach - wallHit.distance) / 0.72) : 0;
       } else {
         skin.rayCooldown--;
       }

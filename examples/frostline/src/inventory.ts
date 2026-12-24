@@ -4,7 +4,7 @@ import type { App } from "@takten/core";
 import { Read, type EntityId } from "@takten/ecs";
 import { readInput } from "@takten/input";
 import { detHypot, type Vec3 } from "@takten/math";
-import { Physics3D } from "@takten/physics3d";
+import { createHitBuffer3D, Physics3D } from "@takten/physics3d";
 import { markSceneOwned } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { mix } from "./mix";
@@ -84,7 +84,7 @@ export function nearbyLoot(app: App) {
         } else {
           lootDir.x = dx;
           lootDir.z = dz;
-          clear = !physics.ray(lootOrigin, lootDir, distance, coverLayer).length;
+          clear = !physics.occluded(lootOrigin, lootDir, distance, coverLayer);
           losCache.set(id, { x, z, clear });
         }
         if (!clear) return;
@@ -117,6 +117,7 @@ export function inventory(app: App) {
   const nearby = nearbyLoot(app);
   const dropOrigin = { x: 0, y: 0.46, z: 0 };
   const dropDir = { x: 0, y: 0, z: 0 };
+  const dropHit = createHitBuffer3D();
 
   function report(round: Match, item: Item, event: Match["pickupKind"]) {
     round.item = item;
@@ -209,8 +210,9 @@ export function inventory(app: App) {
       dropOrigin.z = at.z;
       dropDir.x = player.aimX;
       dropDir.z = player.aimZ;
-      const hit = physics.ray(dropOrigin, dropDir, stepOut + 0.2, coverLayer)[0];
-      const clearance = hit ? Math.max(0, hit.distance - 0.22) : stepOut;
+      const clearance = physics.rayFirst(dropOrigin, dropDir, stepOut + 0.2, dropHit, coverLayer)
+        ? Math.max(0, dropHit.distance - 0.22)
+        : stepOut;
       dropX = at.x + player.aimX * clearance;
       dropZ = at.z + player.aimZ * clearance;
     }

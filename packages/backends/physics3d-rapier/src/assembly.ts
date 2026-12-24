@@ -83,12 +83,6 @@ export function colliderOwner(world: World, id: EntityId) {
   throw new Error(`[physics3d] ${id} Collider3D has no RigidBody3D ancestor`);
 }
 
-const poseFields = Object.keys(Transform3D.schema) as (keyof Pose3D)[];
-function samePose(a: Pose3D, b: Pose3D) {
-  for (const key of poseFields) if (a[key] !== b[key]) return false;
-  return true;
-}
-
 export class Assembly {
   readonly tables;
   readonly controllers: Controller[] = [];
@@ -104,7 +98,6 @@ export class Assembly {
   };
   private readonly characters;
   private readonly transforms;
-  private readonly directPoses = new WeakMap<Definition<Collider>, Pose3D>();
   private indexedColliders: Map<EntityId, Definition<Collider>> | undefined;
   private readonly solids = new Map<EntityId, Definition<Collider> | null>();
   private readonly local: Pose3D = {
@@ -146,13 +139,34 @@ export class Assembly {
     return p;
   }
 
+  private matchesDirectPose(id: EntityId, pose: Pose3D) {
+    const slot = entitySlot(id);
+    const c = this.transforms;
+    return (
+      c.x[slot] === pose.x &&
+      c.y[slot] === pose.y &&
+      c.z[slot] === pose.z &&
+      c.qx[slot] === pose.qx &&
+      c.qy[slot] === pose.qy &&
+      c.qz[slot] === pose.qz &&
+      c.qw[slot] === pose.qw &&
+      c.scaleX[slot] === pose.scaleX &&
+      c.scaleY[slot] === pose.scaleY &&
+      c.scaleZ[slot] === pose.scaleZ
+    );
+  }
+
   private readPose(id: EntityId, body: Body) {
     if (!this.world.has(id, Transform3D))
       throw new Error(`[physics3d] ${id} RigidBody3D needs Transform3D`);
     return bodyPose(this.world, id, body, this.readLocal(id));
   }
 
-  private resolveCollider(id: EntityId, body: EntityId) {
+  private resolveCollider(
+    id: EntityId,
+    body: EntityId,
+    previous: Definition<Collider> | undefined,
+  ) {
     const {
       world,
       tables: { colliders },
@@ -160,18 +174,14 @@ export class Assembly {
     if (id === body) return colliders.resolve(id, body);
     // A direct child has exactly one transform between its shape and its owner.
     // Compare the f64 inputs, not the rounded Rapier frame. Restored rows start cold.
-    const child =
-      world.getTarget(id, ChildOf) === body && world.has(id, Transform3D)
-        ? this.readLocal(id)
-        : undefined;
-    const previous = colliders.rows.get(id);
-    if (child && previous?.a === body) {
-      const pose = this.directPoses.get(previous);
-      if (pose && samePose(pose, child) && colliders.matches(previous)) return previous;
+    const isDirectChild = world.getTarget(id, ChildOf) === body && world.has(id, Transform3D);
+    if (isDirectChild && previous?.a === body) {
+      const pose = previous.directPose;
+      if (pose && this.matchesDirectPose(id, pose) && colliders.matches(previous)) return previous;
     }
     const frame = colliderFrame(world, id, body, world.get(id, Collider3D));
     const row = colliders.resolve(id, body, NULL_ENTITY, frame);
-    if (child) this.directPoses.set(row, { ...child });
+    if (isDirectChild) row.directPose = { ...this.readLocal(id) };
     return row;
   }
 
@@ -239,12 +249,17 @@ export class Assembly {
       for (const row of bodies.rows.values())
         if (nextBodies.get(row.id)?.data.canSleep !== row.data.canSleep) removedBodies.add(row.id);
     }
+    const bodiesUnchanged = nextBodies === bodies.rows;
+    const colliderRows = colliders.rows;
     for (const id of colliders.collect()) {
       const body = colliderOwner(world, id);
-      const row = this.resolveCollider(id, body);
-      const type = nextBodies.get(body)!.data.type;
-      if (row !== colliders.rows.get(id) || type !== bodies.rows.get(body)?.data.type)
-        validateCollider3D(row.data, type, catalog, id);
+      const previous = colliderRows.get(id);
+      const row = this.resolveCollider(id, body, previous);
+      if (row !== previous || !bodiesUnchanged) {
+        const type = nextBodies.get(body)!.data.type;
+        if (row !== previous || type !== bodies.rows.get(body)?.data.type)
+          validateCollider3D(row.data, type, catalog, id);
+      }
     }
     const nextColliders = colliders.next();
     for (const id of joints.collect()) {

@@ -5,7 +5,12 @@ import { emitSound3D } from "@takten/audio/spatial3d";
 import type { App } from "@takten/core";
 import { NULL_ENTITY, Read, type EntityId } from "@takten/ecs";
 import { detHypot, type Vec3 } from "@takten/math";
-import { Physics3D, Physics3DSettings, type Physics3DApi } from "@takten/physics3d";
+import {
+  createHitBuffer3D,
+  Physics3D,
+  Physics3DSettings,
+  type Physics3DApi,
+} from "@takten/physics3d";
 import { markSceneOwned } from "@takten/scene/runtime";
 import { addTransform3D, Transform3D } from "@takten/transform";
 import { muzzleHeight } from "./sight";
@@ -26,23 +31,27 @@ export const releaseTick = 16;
 
 type Velocity = { vx: number; vy: number; vz: number };
 
+const releaseAim = { x: 0, y: 0, z: 0 };
 const sweepDir = { x: 0, y: 0, z: 0 };
+const sweepHit = createHitBuffer3D();
 const flyFilter = { layers: 1, exclude: NULL_ENTITY as EntityId };
 const blastDir = { x: 0, y: 0, z: 0 };
 const blastEpicenter = { x: 0, y: 0, z: 0 };
 
 function release(physics: Physics3DApi, at: Vec3, hero: Fighter, gravityY: number) {
-  const aim = { x: hero.aimX, y: 0, z: hero.aimZ };
+  releaseAim.x = hero.aimX;
+  releaseAim.y = 0;
+  releaseAim.z = hero.aimZ;
   const origin = { x: at.x, y: 1.58, z: at.z };
-  const obstacle = physics.sweep(shell, origin, aim, 0.64, cover)[0];
-  const offset = obstacle ? Math.max(0, obstacle.distance - 0.025) : 0.64;
-  origin.x += aim.x * offset;
-  origin.z += aim.z * offset;
+  const obstacle = physics.sweepFirst(shell, origin, releaseAim, 0.64, sweepHit, cover);
+  const offset = obstacle ? Math.max(0, sweepHit.distance - 0.025) : 0.64;
+  origin.x += releaseAim.x * offset;
+  origin.z += releaseAim.z * offset;
   // With the fixed-step gravity below (-18 m/s²) the shell reaches snow level after 0.852 seconds.
   const gravity = Math.max(1, Math.abs(gravityY));
   const flightTime = 0.852 * (18 / gravity);
   const speed = (hero.throwRange - offset) / flightTime;
-  return { origin, velocity: { vx: aim.x * speed, vy: 6.1, vz: aim.z * speed } };
+  return { origin, velocity: { vx: releaseAim.x * speed, vy: 6.1, vz: releaseAim.z * speed } };
 }
 
 // Only static cover influences the arc, so the UI can replay the exact same fixed steps.
@@ -66,17 +75,17 @@ function fly(
   sweepDir.y = v.vy;
   sweepDir.z = v.vz;
   flyFilter.exclude = snow;
-  const hit = physics.sweep(shell, at, sweepDir, speed * travelTime, flyFilter)[0];
-  const stepDt = hit ? Math.max(0, hit.distance - 0.002) / speed : travelTime;
+  const hit = physics.sweepFirst(shell, at, sweepDir, speed * travelTime, sweepHit, flyFilter);
+  const stepDt = hit ? Math.max(0, sweepHit.distance - 0.002) / speed : travelTime;
   at.x += v.vx * stepDt;
   at.y += v.vy * stepDt;
   at.z += v.vz * stepDt;
   if (!hit && toSnow > stepDt) return;
-  const n = hit?.normal;
-  if (!n || (n.y > 0.7 && Math.abs(v.vy) < 1.15)) {
+  if (!hit || sweepHit.initialOverlap || (sweepHit.normal.y > 0.7 && Math.abs(v.vy) < 1.15)) {
     v.vx = v.vy = v.vz = 0;
     return;
   }
+  const n = sweepHit.normal;
   const normalSpeed = v.vx * n.x + v.vy * n.y + v.vz * n.z;
   v.vx = (v.vx - 1.72 * normalSpeed * n.x) * 0.45;
   v.vy = (v.vy - 1.72 * normalSpeed * n.y) * 0.45;
@@ -150,8 +159,7 @@ export function grenades(
         blastDir.z = target.z - at.z;
         const distance = detHypot(detHypot(blastDir.x, blastDir.z), blastDir.y);
         if (distance >= blastRadius) return;
-        if (distance > 0.01 && physics.ray(blastEpicenter, blastDir, distance, cover).length)
-          return;
+        if (distance > 0.01 && physics.occluded(blastEpicenter, blastDir, distance, cover)) return;
         const points = Math.round(188 * Math.min(1, (blastRadius - distance) / 3.55));
         if (victim === source) selfDamage = points;
         else if (points) hurt(round, victim, points, source, blastEpicenter);

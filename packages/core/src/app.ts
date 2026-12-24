@@ -1788,6 +1788,11 @@ export class App {
     if (now && start !== undefined) this.lastStepMs = now() - start;
   }
 
+  /** Host millisecond profiler clock when `setProfiler` is active, or undefined when off. */
+  get profilerClock(): (() => number) | undefined {
+    return this.profilerNow;
+  }
+
   /**
    * Times systems, frame callbacks, steps and frames with the given millisecond clock, e.g. `platform.clock.now`.
    * Pass undefined to turn it off. Times never enter the World, so hashes do not change.

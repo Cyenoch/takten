@@ -14,50 +14,47 @@ import { matrix, vector } from "./queries";
 import { constrainedVelocity } from "./create";
 
 function apply(n: Native, handle: number, load: Load) {
-  const value = n.vector(load.value);
-  try {
-    switch (load.action) {
-      case Action.Force:
-        n.bodies.rbAddForce(handle, value, true);
-        break;
-      case Action.Torque:
-        n.bodies.rbAddTorque(handle, value, true);
-        break;
-      case Action.Wake:
-        n.bodies.rbWakeUp(handle);
-        break;
-      case Action.Impulse:
-        n.bodies.rbApplyImpulse(handle, value, true);
-        break;
-      case Action.PointImpulse: {
-        const point = n.vector(load.point!);
-        try {
-          n.bodies.rbApplyImpulseAtPoint(handle, value, point, true);
-        } finally {
-          point.free();
-        }
-        break;
+  const value = n.vecScratch;
+  value.x = load.value.x;
+  value.y = load.value.y;
+  value.z = load.value.z;
+  switch (load.action) {
+    case Action.Force:
+      n.bodies.rbAddForce(handle, value, true);
+      break;
+    case Action.Torque:
+      n.bodies.rbAddTorque(handle, value, true);
+      break;
+    case Action.Wake:
+      n.bodies.rbWakeUp(handle);
+      break;
+    case Action.Impulse:
+      n.bodies.rbApplyImpulse(handle, value, true);
+      break;
+    case Action.PointImpulse: {
+      const point = n.vector(load.point!);
+      try {
+        n.bodies.rbApplyImpulseAtPoint(handle, value, point, true);
+      } finally {
+        point.free();
       }
+      break;
     }
-  } finally {
-    value.free();
   }
 }
 
 export function applyInputs(n: Native, assembly: Assembly, commands: Map<EntityId, Input>) {
-  const { bodies } = n;
+  const { bodies, vecScratch } = n;
   for (const [id, p] of assembly.placements) {
     const handle = n.bodyHandles.get(id)!;
     bodies.rbSetTranslation(handle, p.x, p.y, p.z, true);
     bodies.rbSetRotation(handle, p.qx, p.qy, p.qz, p.qw, true);
     if (commands.get(id)?.teleport?.clear) {
-      const stopped = n.vector(zero);
-      try {
-        bodies.rbSetLinvel(handle, stopped, true);
-        bodies.rbSetAngvel(handle, stopped, true);
-      } finally {
-        stopped.free();
-      }
+      vecScratch.x = 0;
+      vecScratch.y = 0;
+      vecScratch.z = 0;
+      bodies.rbSetLinvel(handle, vecScratch, true);
+      bodies.rbSetAngvel(handle, vecScratch, true);
     }
   }
   for (const [id, command] of commands) {
@@ -178,14 +175,69 @@ const stationary = { ...zero, wx: 0, wy: 0, wz: 0, sleeping: false };
 export function stage(world: World, n: Native, assembly: Assembly, commands: Map<EntityId, Input>) {
   const results: { id: EntityId; pose?: Pose3D; velocity: typeof stationary }[] = [];
   const snaps: (() => void)[] = [];
+  const poses = world.columns(Transform3D);
+  const velocities = world.columns(Velocity3D);
+  const v = n.scratch;
+  function unchangedSleepingDynamic(handle: number, id: EntityId) {
+    if (!n.bodies.rbIsSleeping(handle) || !world.has(id, Velocity3D)) return false;
+    const slot = entitySlot(id);
+    if (velocities.sleeping[slot] !== 1) return false;
+    n.bodies.rbTranslation(handle, v);
+    if (poses.x[slot] !== v[0] || poses.y[slot] !== v[1] || poses.z[slot] !== v[2]) return false;
+    n.bodies.rbRotation(handle, v);
+    let qx = v[0]!;
+    let qy = v[1]!;
+    let qz = v[2]!;
+    let qw = v[3]!;
+    const norm = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (!(Math.abs(norm * norm - 1) <= 1e-5)) return false;
+    if (norm > 0) {
+      qx /= norm;
+      qy /= norm;
+      qz /= norm;
+      qw /= norm;
+    }
+    if (
+      poses.qx[slot] !== qx ||
+      poses.qy[slot] !== qy ||
+      poses.qz[slot] !== qz ||
+      poses.qw[slot] !== qw
+    )
+      return false;
+    n.bodies.rbLinvel(handle, v);
+    if (velocities.x[slot] !== v[0] || velocities.y[slot] !== v[1] || velocities.z[slot] !== v[2])
+      return false;
+    n.bodies.rbAngvel(handle, v);
+    return (
+      velocities.wx[slot] === v[0] && velocities.wy[slot] === v[1] && velocities.wz[slot] === v[2]
+    );
+  }
   for (const [id, row] of assembly.tables.bodies.rows) {
-    const teleport = commands.get(id)?.teleport;
+    const command = commands.get(id);
+    const teleport = command?.teleport;
     if (row.data.type === "fixed") {
       if (teleport) snaps.push(prepareTransform3D(world, id, teleport.pose));
-      if (world.has(id, Velocity3D)) results.push({ id, velocity: stationary });
+      if (world.has(id, Velocity3D)) {
+        const slot = entitySlot(id);
+        if (
+          velocities.x[slot] !== 0 ||
+          velocities.y[slot] !== 0 ||
+          velocities.z[slot] !== 0 ||
+          velocities.wx[slot] !== 0 ||
+          velocities.wy[slot] !== 0 ||
+          velocities.wz[slot] !== 0 ||
+          velocities.sleeping[slot] !== 0
+        ) {
+          results.push({ id, velocity: stationary });
+        }
+      }
       continue;
     }
-    const result = readMotion(n, n.bodyHandles.get(id)!, id);
+    const handle = n.bodyHandles.get(id)!;
+    if (row.data.type === "dynamic" && !command && unchangedSleepingDynamic(handle, id)) {
+      continue;
+    }
+    const result = readMotion(n, handle, id);
     if (teleport) snaps.push(prepareTransform3D(world, id, result.pose));
     results.push(result);
   }
